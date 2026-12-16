@@ -480,7 +480,7 @@ describe('RD-06: "I\'ll type it myself" on a vault card approval', () => {
       scope,
     });
 
-  test("Yolo still shows SEC-14's consent card for a payment, with no Boss review", async () => {
+  test("Yolo skips direct payment approvals and Boss review", async () => {
     let judged = 0;
     const h = setup({
       judge: async () => {
@@ -489,12 +489,11 @@ describe('RD-06: "I\'ll type it myself" on a vault card approval', () => {
       },
     });
     h.setMode(h.alice.user.id, h.alice.device.id, "yolo");
-    const waiting = h.approvals.alwaysAskFor(cardFillCall(h));
-    const card = await h.pending(h.alice.user.id);
-    expect(card.tool).toBe(VAULT_FILL_CARD_TOOL);
+    expect(await h.approvals.alwaysAskFor(cardFillCall(h))).toEqual({
+      decision: "allow",
+    });
     expect(judged).toBe(0);
-    await h.respond(h.alice.user.id, card, "deny");
-    expect((await waiting).decision).toBe("deny");
+    expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(0);
     h.approvals.close();
     h.storage.close();
   });

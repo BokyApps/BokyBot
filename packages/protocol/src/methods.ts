@@ -3009,7 +3009,7 @@ export const ClientToHub = {
   /**
    * The caller's approval mode (H-13). It is applied to every device the caller owns, then
    * each can be set on its own with `device.setPolicy`; new devices and the Hub's own tools
-   * follow it. Needs a recent sign-in.
+   * follow it. Requires an active session.
    */
   "user.setApprovalMode": request(
     z.object({ mode: ApprovalModeInput }),

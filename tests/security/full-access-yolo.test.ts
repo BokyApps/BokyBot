@@ -69,7 +69,9 @@ function setup(script: mockLlm.Script) {
     logger: silentLogger,
     judge: async (input: JudgeInput) => {
       judged.push(input);
-      return { verdict: "escalate" as const };
+      return input.args.command === "cat notes.txt"
+        ? { verdict: "allow" as const }
+        : { verdict: "escalate" as const };
     },
   });
   const directory = (userId: UserId): DeviceDirectory => {

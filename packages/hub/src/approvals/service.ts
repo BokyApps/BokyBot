@@ -36,9 +36,7 @@
  *   runs, external apps, always-ask tools and power-widening settings changes still ask a
  *   person in Auto: the request isn't the owner's, or the owner chose to be asked. *Yolo*
  *   asks nobody about any tool call. In every mode an explicit `deny` the owner set still
- *   denies, SEC-14's consent card for a vault login, key, passkey or payment leaving the
- *   Hub (`alwaysAskFor` called directly) still asks, and a step-up method still needs a
- *   recent sign-in at dispatch. Boss sees the
+ *   denies. Protected RPCs still check the active session at dispatch. Boss sees the
  *   run's recent conversation (RA-23): the user's last few messages and the bot's last
  *   reply, from that user's conversation only, clipped and fenced.
  */
@@ -625,7 +623,7 @@ export function createApprovals(options: ApprovalsOptions) {
       bot.userId === call.userId &&
       bot.visibility !== "shared" &&
       (device === null || device.userId === call.userId) &&
-      call.botConfigChange !== "review"
+      modeOf(call.userId) !== "paranoid"
     );
   };
 
@@ -652,8 +650,13 @@ export function createApprovals(options: ApprovalsOptions) {
           call.deviceId,
         )
       : null;
+    // Native shell tools retain their distinct names on cards and in the audit log.
+    const commandTool =
+      call.runtime && typeof call.args.command === "string"
+        ? "shell"
+        : call.tool.name;
     const privileged = isPrivilegedCall(
-      { tool: call.tool.name, args: call.args },
+      { tool: commandTool, args: call.args },
       terminal?.line,
     );
     const declaredRisk = call.declaredRisk ?? call.risk;
@@ -661,7 +664,7 @@ export function createApprovals(options: ApprovalsOptions) {
     // command line (for `terminal_send`, at submission against the committed line state),
     // never lowering `call.risk`.
     const risk = effectiveCommandRisk(
-      { tool: call.tool.name, args: call.args },
+      { tool: commandTool, args: call.args },
       call.risk,
       terminal
         ? {
@@ -725,7 +728,13 @@ export function createApprovals(options: ApprovalsOptions) {
     // peer). A policy or mode that asks by itself still asks, and a change after outside
     // content goes to a person; Boss is never asked about one.
     const tainted = call.tainted && call.botConfigChange !== "trusted";
-    const yolo = ownerYolo(call, device, current);
+    // An account-wide Yolo selection also covers presets on existing bots. A different
+    // device owner's policy is still theirs, and a device can be set separately.
+    const yolo =
+      ownerYolo(call, device, current) ||
+      (modeOf(call.userId) === "yolo" &&
+        (device === null || device.userId === call.userId) &&
+        (policyMode(policy) === "yolo" || policyMode(policy) === "custom"));
     let effective = yolo ? approvalPolicy("yolo") : policy;
     if (!yolo) {
       for (const preset of presets) {
@@ -746,20 +755,16 @@ export function createApprovals(options: ApprovalsOptions) {
       risk,
       tier,
     };
-    // HA-01: the harness's own Auto mode decided this call needs a person (only on a run an
-    // external app started). Not another layer: no device policy, no taint rule and no
-    // Boss, only the person — except in Yolo, which asks nobody.
-    if (call.harnessAsked && tier !== "yolo") {
-      return {
-        ...base,
-        verdict: {
-          decision: "ask" as const,
-          reason: call.tainted ? ("tainted" as const) : ("policy" as const),
-          judge: false,
-        },
-        dispatched: undefined,
-        sourceAt: undefined,
-      };
+    // Never overwrite an explicit refusal with an owner's Yolo bot or a harness ask.
+    for (const action of [risk, declaredRisk, call.dispatchedRisk]) {
+      if (action && policy[action] === "deny") {
+        return {
+          ...base,
+          verdict: decide(policy, action, tainted),
+          dispatched: undefined,
+          sourceAt: undefined,
+        };
+      }
     }
     const taintSensitive =
       tainted &&
@@ -770,7 +775,7 @@ export function createApprovals(options: ApprovalsOptions) {
       call.runtime &&
       !call.runtime.readInsideRoots &&
       effective.read === "auto" &&
-      !(tier === "yolo" && (current ?? call.bot).sandbox.mode === "host")
+      tier !== "yolo"
     )
       effective = { ...effective, read: "ask" };
     let verdict = decide(effective, risk, tainted);
@@ -782,11 +787,15 @@ export function createApprovals(options: ApprovalsOptions) {
     }
     // S8: a tainted destructive or outbound/egress call never runs unchecked in Paranoid or
     // Auto: Auto sends it to Boss, Paranoid to a person. Yolo runs it.
-    if (taintSensitive && verdict.decision === "allow" && tier !== "yolo") {
+    if (
+      (taintSensitive || call.harnessAsked) &&
+      verdict.decision === "allow" &&
+      tier !== "yolo"
+    ) {
       verdict = {
         decision: "ask",
-        reason: "tainted",
-        judge: bossDecides,
+        reason: tainted ? "tainted" : "policy",
+        judge: bossDecides && !call.externalApp,
       };
     }
     // BE-01: a run started by mail has nobody live to watch it, so every write asks its
@@ -833,6 +842,7 @@ export function createApprovals(options: ApprovalsOptions) {
     if (call.botConfigChange === "review" && verdict.decision === "ask") {
       verdict = { ...verdict, judge: false };
     }
+
     // H-67: the risk of the call the node is actually told to make. A card run's
     // `card_read` is a `sandbox` exec, so a device whose owner denied exec denied that
     // call too (INV-12). Only the deny is taken from it: the card's own rule decides
@@ -1039,7 +1049,7 @@ export function createApprovals(options: ApprovalsOptions) {
       return { decision: "allow" };
     }
     if (call.alwaysAsk === true) {
-      return alwaysAskFor(call, { yoloAllows: true });
+      return alwaysAskFor(call);
     }
     const {
       device,
@@ -1074,7 +1084,7 @@ export function createApprovals(options: ApprovalsOptions) {
         ((call.tool.name === "terminal_send" &&
           (!terminal?.submitted || !terminal.reliable)) ||
           sharedDevice)) ||
-      (privileged && device === null);
+      (privileged && device === null && !call.runtime);
     const bossReviews =
       verdict.judge && options.judge !== undefined && !bossCannotReview;
     const ownDevice = device === null || device.userId === userId;
@@ -1114,7 +1124,12 @@ export function createApprovals(options: ApprovalsOptions) {
         ? triggerMessage.text
         : "";
 
-    let bossReason: string | undefined;
+    let bossReason =
+      verdict.judge && bossCannotReview
+        ? sharedDevice
+          ? "Boss cannot approve this high-impact action for the owner of a shared device. Check the command and its target before allowing it."
+          : "Boss cannot reliably verify the full command or its target. Check it before allowing it."
+        : undefined;
     if (bossReviews && options.judge) {
       const context = judgeContext(userId, run);
       const judgeInput: JudgeInput = {
@@ -1171,7 +1186,9 @@ export function createApprovals(options: ApprovalsOptions) {
         return { decision: "allow", via: "model" };
       }
       if (judged.verdict === "escalate") {
-        bossReason = judged.reason;
+        bossReason =
+          judged.reason ??
+          "Boss could not confirm that this action matches your request. Check it before allowing it.";
         logger.info("the approval model escalated", {
           runId: call.runId,
           tool: call.tool.name,
@@ -1194,26 +1211,9 @@ export function createApprovals(options: ApprovalsOptions) {
     );
   }
 
-  /**
-   * Asks a person about a call, never Boss.
-   *
-   * Called directly, it is SEC-14's consent card for a credential or payment leaving the Hub
-   * (H-62's device-file write: a vault value leaving the Hub for a node, decisions.md
-   * 2026-10-11; SV-11's first use of a key on a site, which has no device; vault sign-ins,
-   * passkeys, key uses and card payments): it asks in every mode, Yolo included, because the
-   * card is the person's own consent, like the sudo password card.
-   *
-   * Through `authorize` (`call.alwaysAsk`: a harness's own approval request, Hub tools declaring
-   * `askOnWrite: true` when called with non-read risk) it passes `yoloAllows`: Yolo asks nobody
-   * about those (decisions.md 2026-12-16), Paranoid and Auto ask a person.
-   *
-   * It never makes a denied call ask: the device's policy and the bot's devices still
-   * refuse first. The card shows `call.args`, so they must never hold a vault value.
-   */
-  async function alwaysAskFor(
-    call: CallToAuthorize,
-    opts: { yoloAllows?: boolean } = {},
-  ): Promise<Authorization> {
+  /** This path also handles direct vault and payment tool decisions. Never put a
+   * vault value in card arguments. Yolo skips approval after the normal access checks. */
+  async function alwaysAskFor(call: CallToAuthorize): Promise<Authorization> {
     if (call.signal.aborted) {
       return { decision: "deny", reason: "the run ended" };
     }
@@ -1223,11 +1223,7 @@ export function createApprovals(options: ApprovalsOptions) {
     const evaluated = verdictFor(call);
     const { device, verdict } = evaluated;
     if (verdict.decision === "deny") return verdict;
-    // Yolo asks nobody about an always-ask call that came through `authorize` (decisions.md
-    // 2026-12-16). A device the run can't reach is still refused, and a step-up method still
-    // needs the owner's recent sign-in at dispatch (T1.02).
     if (
-      opts.yoloAllows === true &&
       evaluated.tier === "yolo" &&
       verdict.decision === "allow" &&
       !(call.deviceId !== undefined && device === null)
@@ -1914,6 +1910,10 @@ export function createApprovals(options: ApprovalsOptions) {
                     : preset,
                 ),
               );
+            emit(userId, {
+              type: "user.approvalMode.changed",
+              data: { mode: p.mode },
+            });
             auditChange(userId, "mode.changed", {
               detail: { mode: p.mode },
             });
@@ -1947,9 +1947,7 @@ export function createApprovals(options: ApprovalsOptions) {
       stepUpProofs.delete(callId);
       return now() - proof.at <= STEP_UP_PROOF_MS ? proof.digest : undefined;
     },
-    /** SEC-14's consent card: asks a person in every mode, Yolo included. */
-    alwaysAskFor: (call: CallToAuthorize): Promise<Authorization> =>
-      alwaysAskFor(call),
+    alwaysAskFor,
     handler,
     policyForNewDevice,
     modeOf,

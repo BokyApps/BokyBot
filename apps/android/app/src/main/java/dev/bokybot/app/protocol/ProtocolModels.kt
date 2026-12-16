@@ -837,6 +837,14 @@ sealed interface HubEvent {
     override val type: String = "bot.deleted"
   }
 
+  data class ApprovalModeChanged(
+    override val seq: Long,
+    override val ts: Long,
+    val mode: String,
+  ) : HubEvent {
+    override val type: String = "user.approvalMode.changed"
+  }
+
   /** The user's notification categories changed on the Hub (any device). Wakes nobody. */
   data class PushPreferencesChanged(
     override val seq: Long,
@@ -978,6 +986,11 @@ object HubEventParser {
           seq,
           ts,
           data.getValue("botId").jsonPrimitive.content,
+        )
+        "user.approvalMode.changed" -> HubEvent.ApprovalModeChanged(
+          seq,
+          ts,
+          ApprovalModeValues.normalize(data.getValue("mode").jsonPrimitive.content) ?: return null,
         )
         "push.preferences.changed" -> HubEvent.PushPreferencesChanged(
           seq,

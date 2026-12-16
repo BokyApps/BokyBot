@@ -441,11 +441,7 @@ export function mountSettings(options: SettingsOptions): SettingsScreen {
           });
           for (const m of APPROVAL_MODES)
             mode.append(
-              h(
-                "option",
-                { attrs: { value: m } },
-                APPROVAL_MODE_LABEL[m],
-              ),
+              h("option", { attrs: { value: m } }, APPROVAL_MODE_LABEL[m]),
             );
           mode.value = s.approvalMode;
           mode.addEventListener("change", () => {

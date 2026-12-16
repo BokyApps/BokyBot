@@ -331,7 +331,9 @@ describe("ApprovalModePicker", () => {
     expect(html.indexOf("Paranoid")).toBeLessThan(html.indexOf(">Auto<"));
     expect(html.indexOf(">Auto<")).toBeLessThan(html.indexOf("Yolo"));
     expect(html).toContain("Ask me before running actions (strict checks).");
-    expect(html).toContain("only asks you in plain English if Boss thinks it should be denied");
+    expect(html).toContain(
+      "only asks you in plain English if Boss thinks it should be denied",
+    );
     expect(html).toContain("No approvals at all.");
     expect(YOLO_CONFIRM).toContain("no approvals at all");
   });

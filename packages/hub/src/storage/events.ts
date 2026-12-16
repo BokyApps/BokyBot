@@ -105,6 +105,7 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
     case "hub.update.changed":
     // A user's own notification categories: only `push.preferences.set` emits it, to the caller.
     case "push.preferences.changed":
+    case "user.approvalMode.changed":
     // DF-48: the owner's own sign-in progress, sent only to the caller who started it.
     case "runtime.login":
       return {};

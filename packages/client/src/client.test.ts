@@ -1272,6 +1272,28 @@ describe("the push calls the browser makes (H-31)", () => {
     ]);
   });
 
+  test("approval mode follows the Hub on both connections, even without paired devices", async () => {
+    const hub = await startHub();
+    const phone = makeClient(hub);
+    const browser = makeClient(hub);
+    await phone.connect();
+    await browser.connect();
+    await live(phone);
+    await live(browser);
+    for (const [writer, mode] of [
+      [phone, "paranoid"],
+      [browser, "yolo"],
+      [phone, "auto"],
+    ] as const) {
+      expect((await writer.setApprovalMode(mode)).user.approvalMode).toBe(mode);
+      await waitFor(
+        () =>
+          browser.user?.approvalMode === mode &&
+          phone.user?.approvalMode === mode,
+      );
+    }
+  });
+
   test("a preference change reaches every connected client live as push.preferences.changed", async () => {
     const hub = await startHub();
     const phone = makeClient(hub);

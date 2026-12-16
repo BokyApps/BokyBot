@@ -10,11 +10,13 @@
 import {
   type Bot,
   type ConversationId,
+  DEFAULT_APPROVAL_MODE,
   type HarnessBrain,
   hashArgs,
   LIMITS,
   MAX_ATTACHMENTS,
   newId,
+  policyMode,
   type Run,
   TASK_CHECKIN_MAX_SECONDS,
   TASK_CHECKIN_MIN_SECONDS,
@@ -498,19 +500,52 @@ export async function executeRuntime(
     : undefined;
   // External Bot Bridge (B1): from the run's own provenance, which only the loop sets.
   const external = state.provenance.externalApp === true;
-  /**
-   * A native call on a run an external app started. The Hub's sandbox check refuses
-   * protected paths first; a read inside the bot's own folders runs; anything else asks the
-   * owner on a card (never the approval model, never a mode's auto-allow), and a run nobody
-   * can answer for is refused. Fail closed on anything malformed or failing.
-   */
-  const approveExternalNative = async (
+  // Always check the sandbox, including in Yolo. Serialize overlapping callbacks so the
+  // next call sees the taint from the preceding one before its output arrives.
+  let decisions: Promise<unknown> = Promise.resolve();
+  const oneAtATime = <T>(decide: () => Promise<T>): Promise<T> => {
+    const next = decisions.then(decide, decide);
+    decisions = next.catch(() => undefined);
+    return next;
+  };
+  const hostAccess = !external && ownerUnshared && bot.sandbox.mode === "host";
+  const approvalsNow = (): HarnessApprovals => {
+    const current = storage.bots.getVisible(userId, bot.id);
+    if (!current || current.userId !== userId || external) return "hub";
+    const account =
+      storage.users.get(userId)?.approvalMode ?? DEFAULT_APPROVAL_MODE;
+    const device = folders.deviceId
+      ? storage.devices.getAccessible(userId, folders.deviceId)
+      : null;
+    if (folders.deviceId && !device) return "hub";
+    const mode = device ? policyMode(device.policy) : account;
+    if (mode === "custom" || mode === "paranoid") return "hub";
+    if (mode === "yolo" && account === "yolo") return "yolo";
+    if (
+      current.safetyPreset === "cautious" ||
+      delegation?.ceiling === "cautious"
+    )
+      return "hub";
+    if (
+      ownerUnshared &&
+      current.safetyPreset === "full_access" &&
+      (!delegation?.ceiling || delegation.ceiling === "full_access")
+    )
+      return "yolo";
+    if (state.provenance.emailRun) return "hub";
+    return mode === "yolo" && !current.safetyPreset && !delegation?.ceiling
+      ? "yolo"
+      : "auto";
+  };
+  const approveNative = async (
     req: RuntimeApproval,
   ): Promise<"allow" | "deny"> => {
+    if (signal.aborted || sessionEnded) return "deny";
     if (
       !req ||
       typeof req.tool !== "string" ||
       req.tool.length > 128 ||
+      (req.ask !== undefined && req.ask !== "person" && req.ask !== "hub") ||
       !["read", "write", "exec", "destructive"].includes(req.risk) ||
       !req.args ||
       typeof req.args !== "object" ||
@@ -538,6 +573,7 @@ export async function executeRuntime(
     });
     let outcome: "allow" | "deny" = "deny";
     let approvalId: string | undefined;
+    let mode: HarnessApprovals = "hub";
     try {
       if (!argsHash) return "deny";
       const scope = await runtimeApprovalPolicy(req, {
@@ -545,9 +581,17 @@ export async function executeRuntime(
         cwd: rulesDir,
         rules: rulesDir,
         dataDir: runtimeOptions.dataDir,
+        hostAccess,
       });
-      if (scope.denied) return "deny";
-      if (scope.risk === "read" && scope.readInsideRoots) {
+      if (scope.denied || signal.aborted || sessionEnded) return "deny";
+      mode = approvalsNow();
+      if (
+        mode === "yolo" ||
+        (external &&
+          scope.risk === "read" &&
+          scope.readInsideRoots &&
+          !folders.deviceId)
+      ) {
         outcome = "allow";
         if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
         return "allow";
@@ -566,15 +610,20 @@ export async function executeRuntime(
           egress: true,
         },
         args: req.args,
-        deviceId: undefined,
+        deviceId: folders.deviceId,
         risk: scope.risk,
         tainted: state.tainted,
         unattended: ctx.unattended,
         callId,
         runtime: { readInsideRoots: scope.readInsideRoots },
-        alwaysAsk: true,
-        externalApp: true,
-        harnessAsked: true,
+        ...(delegation?.ceiling ? { ceiling: delegation.ceiling } : {}),
+        ...(state.provenance.emailRun ? { emailRun: true } : {}),
+        ...(external && !(scope.risk === "read" && scope.readInsideRoots)
+          ? { externalApp: true, alwaysAsk: true }
+          : {}),
+        ...(mode === "auto" && req.ask === "person"
+          ? { harnessAsked: true }
+          : {}),
         signal,
         ...(req.summary
           ? { summary: clip(scrub(cleanUntrusted(req.summary)), 500) }
@@ -599,8 +648,8 @@ export async function executeRuntime(
         closedAt: now(),
         detail: {
           decision: outcome,
-          approvals: "hub",
-          external: true,
+          approvals: mode,
+          ...(external ? { external: true } : {}),
           ...(approvalId ? { approvalId, approverUserId: userId } : {}),
         },
       });
@@ -650,10 +699,6 @@ export async function executeRuntime(
       now,
       rulesScope,
     );
-    // External Bot Bridge: a run an external app started never runs a harness in YOLO or
-    // with the host sandbox off. The harness opens in the Hub's mode, and every native call
-    // beyond a read inside the bot's own folders goes to the owner on a card (B1).
-    const approvalsNow = (): HarnessApprovals => (external ? "hub" : "yolo");
     session = await adapter.openSession({
       accountId: brain.accountId,
       botId: bot.id,
@@ -669,7 +714,7 @@ export async function executeRuntime(
           : {}),
         rules: rulesDir,
       }),
-      hostAccess: !external,
+      hostAccess,
       mcp,
       signal,
       instructions,
@@ -687,7 +732,7 @@ export async function executeRuntime(
       ownerOnly: ownerUnshared,
       approve: async (req) => {
         if (signal.aborted || sessionEnded) return "deny";
-        if (external) return approveExternalNative(req);
+
         if (ctx.taskContext !== undefined && !ctx.taskContext.allowSwarm) {
           const nativeName = (req?.tool ?? "").trim().toLowerCase();
           if (NATIVE_SWARM_TOOLS.has(nativeName)) {
@@ -708,7 +753,7 @@ export async function executeRuntime(
             nativeSubagentsAllowed++;
           }
         }
-        return "allow";
+        return oneAtATime(() => approveNative(req));
       },
     });
     if (maxRunMs !== undefined) {

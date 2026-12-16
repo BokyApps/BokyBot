@@ -450,7 +450,8 @@ describe("Settings over Bearer against a real Hub", () => {
     expect((await auth.invites())[0]?.status).toBe("revoked");
     expect(await auth.passkeys()).toEqual([]);
 
-    // The sign-in grows stale: a sensitive change asks for the password, then works.
+    // OB-94: an active Bearer session keeps working past the old re-auth window without a
+    // "Recent sign-in required" step-up wall.
     clock.t += REAUTH_MS + 1_000;
     const prompts: (string | undefined)[] = [];
     const seed = await withStepUp(
@@ -458,12 +459,10 @@ describe("Settings over Bearer against a real Hub", () => {
       auth,
       async (reason) => {
         prompts.push(reason);
-        return prompts.length === 1
-          ? { password: "not the password at all" }
-          : { password };
+        return { password };
       },
     );
-    expect(prompts).toHaveLength(2);
+    expect(prompts).toHaveLength(0);
     expect(seed.secret.length).toBeGreaterThan(10);
 
     // Sign out everywhere ends this token too.

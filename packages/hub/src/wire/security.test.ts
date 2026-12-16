@@ -321,8 +321,9 @@ describe("wireApprovals Approval Brain resolution", () => {
     h.storage.close();
   });
 
-  test("OB-88: an unready selected harness account fails closed to a person without falling back", async () => {
+  test("OB-88: an unready selected harness account falls back to Boss before the requesting bot", async () => {
     const h = setup({
+      bossScript: [reply({ text: "ALLOW" })],
       botScript: [reply({ text: "ALLOW" })],
       harnessScan: async () => [
         {
@@ -340,16 +341,13 @@ describe("wireApprovals Approval Brain resolution", () => {
     };
     h.storage.runtimeSettings.setApprovalBrain(chosen);
 
-    const waiting = h.sec.approvals.authorize(h.destructiveCall());
-    await new Promise((r) => setTimeout(r, 20));
-    const pending = h.storage.approvals.list(h.alice.user.id, {
-      status: "pending",
+    expect(await h.sec.approvals.authorize(h.destructiveCall())).toEqual({
+      decision: "allow",
+      via: "model",
     });
-    expect(pending).toHaveLength(1);
+    expect(h.bossLlm.requests).toHaveLength(1);
     expect(h.botLlm.requests).toHaveLength(0);
-
     h.sec.approvals.close();
-    expect((await waiting).decision).toBe("deny");
     h.storage.close();
   });
 });

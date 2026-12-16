@@ -73,7 +73,7 @@ fun PeopleAndAccountSection(
 @Composable
 private fun Profile(user: User, isOwner: Boolean, settings: SettingsController, toast: (String) -> Unit) {
   val actions = rememberActions(settings, toast)
-  var profile by remember(user) { mutableStateOf(user) }
+  var profile by remember(user.id) { mutableStateOf(user) }
   var pending by remember { mutableStateOf<String?>(null) }
   SettingsPanel(profile.displayName) {
     StatusPill(if (isOwner) "Hub owner" else "Member")
@@ -94,11 +94,11 @@ private fun Profile(user: User, isOwner: Boolean, settings: SettingsController, 
     }
     Text("Approval mode")
     Hint("Applies to the Hub and all devices you own. You can adjust each device separately.")
-    ApprovalModePicker(profile.approvalMode ?: ApprovalModeValues.DEFAULT, !actions.busy) { pending = it }
+    ApprovalModePicker(user.approvalMode ?: ApprovalModeValues.DEFAULT, !actions.busy) { pending = it }
     pending?.let { mode ->
       SettingsDialog("Switch to ${ApprovalModeValues.label(mode)}?", "Apply", { pending = null }, {
         pending = null
-        actions.run("Change approval mode", { settings.rpc().setApprovalMode(mode) }) { profile = it.user }
+        actions.run("Change approval mode", { settings.rpc().setApprovalMode(mode) }) { pending = null }
       }, enabled = !actions.busy) {
         Text(approvalModeConfirmation(mode))
         Hint("This replaces the approval settings on every device you own.")

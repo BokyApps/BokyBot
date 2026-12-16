@@ -6,6 +6,7 @@ import { DesktopDeviceView } from "./desktop.ts";
 import { DesktopHelp } from "./desktop-help.ts";
 import {
   Approval,
+  ApprovalMode,
   Bot,
   Conversation,
   Device,
@@ -300,6 +301,12 @@ export const HubUpdateChanged = event(
   z.object({ status: HubUpdateStatus }),
 );
 
+/** Account-scoped, including users with no paired devices. */
+export const ApprovalModeChanged = event(
+  "user.approvalMode.changed",
+  z.object({ mode: ApprovalMode }),
+);
+
 export const HubSettingsChanged = event(
   "hub.settings.changed",
   z.object({ settings: HubSettings }),
@@ -349,6 +356,7 @@ export const Event = z.discriminatedUnion("type", [
   McpServerChanged,
   HubSettingsChanged,
   HubUpdateChanged,
+  ApprovalModeChanged,
   PushPreferencesChanged,
   BotChanged,
   BotDeleted,

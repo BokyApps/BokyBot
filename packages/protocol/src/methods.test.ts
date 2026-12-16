@@ -3599,4 +3599,3 @@ describe("approval mode names on the wire (decisions.md 2026-12-16)", () => {
     ).toBe(false);
   });
 });
-

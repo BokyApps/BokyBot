@@ -169,6 +169,21 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     bot: Bot,
     userId: UserId,
   ): ResolvedModel | null => {
+    const requester = () =>
+      modelFor(bot, userId) ??
+      harnessJudge.forBot(bot) ??
+      (storage.users.get(userId)?.role === "owner"
+        ? harnessJudge.anyManaged()
+        : null);
+    const primary = (): ResolvedModel | null => {
+      const boss = storage.bots.list(userId).find((b) => b.primary === true);
+      if (!boss) return requester();
+      return (
+        modelFor(boss, userId) ??
+        (boss.brain && harnessJudge.forBrain(boss.brain, requester)) ??
+        requester()
+      );
+    };
     const chosen = storage.runtimeSettings.approvalBrainRef();
     if (chosen) {
       let configured: ResolvedModel | null = null;
@@ -185,21 +200,12 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
               : resolved;
         }
       } else {
-        configured = harnessJudge.forBrain(chosen);
+        configured = harnessJudge.forBrain(chosen, primary);
       }
       if (configured) return configured;
       logger.info("approval brain unavailable; falling back to Boss's brain");
     }
-    const boss = storage.bots.list(userId).find((b) => b.primary === true);
-    if (boss) {
-      const bossModel = modelFor(boss, userId) ?? harnessJudge.forBot(boss);
-      if (bossModel) return bossModel;
-    }
-    const own = modelFor(bot, userId) ?? harnessJudge.forBot(bot);
-    if (own) return own;
-    return storage.users.get(userId)?.role === "owner"
-      ? harnessJudge.anyManaged()
-      : null;
+    return primary();
   };
   // H-64: credentials a run finds are held in the vault, replaced by a placeholder, and
   // offered to their owner (`secret.quarantined`; the card is U-34).
@@ -247,7 +253,7 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     // H-63: the external secret-store write asks the owner in Paranoid and Auto.
     // OB-52: a power-widening settings change is never judged by Boss; a person answers
     // every card in Paranoid and Auto. Yolo has no approvals at all, but a step-up method
-    // still needs the owner's recent sign-in at dispatch (T1.02).
+    // still needs an active owner session at dispatch.
     alwaysAskTool: (tool) =>
       tool === SECRET_STORE_TOOL || tool === CHANGE_POWER_TOOL,
     // OB-52: a step-up method reached through change_power still needs the person's click

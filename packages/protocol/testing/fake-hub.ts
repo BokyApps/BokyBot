@@ -916,7 +916,7 @@ export class FakeHub {
     );
     this.clientToken = options.clientToken ?? DEFAULT_CLIENT_TOKEN;
     this.nodeToken = options.nodeToken ?? DEFAULT_NODE_TOKEN;
-    this.user = options.user ?? fixtures.owner;
+    this.user = { ...(options.user ?? fixtures.owner) };
     if (options.notificationPreferences) {
       this.notificationPreferences.set(this.user.id, {
         ...DEFAULT_NOTIFICATION_PREFERENCES,
@@ -1777,6 +1777,16 @@ export class FakeHub {
       case "hub.settings.get":
         this.respond(conn, ClientToHub, msg.method, msg.id, this.hubSettings);
         return;
+      case "user.setApprovalMode": {
+        const mode = msg.params.mode;
+        this.user.approvalMode = mode;
+        this.emit({ type: "user.approvalMode.changed", data: { mode } });
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          user: this.user,
+          devices: [],
+        });
+        return;
+      }
       case "push.preferences.get": {
         const preferences = this.notificationPreferences.get(this.user.id) ?? {
           ...DEFAULT_NOTIFICATION_PREFERENCES,

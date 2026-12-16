@@ -1107,6 +1107,7 @@ notification. Each event is `{ seq, ts, type, data }`:
 | `task.deleted` | `{ taskId, userId }`: a background task and its thread were deleted. Clients drop the task from store |
 | `bot.changed` | `{ bot }`: one of the user's own bots was created, changed or archived (`archivedAt` set), by a client's `bot.*` call or a bot's `create_bot`/`update_bot` (OB-01). An upsert keyed by bot id; sent only to the bot's owner |
 | `bot.deleted` | `{ botId }`: the bot was deleted outright (OB-66). A tombstone with no owner in it, sent to the bot's owner, every user it was shared with and every user whose chat it was in; an open client reads `bot.list` again and drops it |
+| `user.approvalMode.changed` | `{ mode }` sent to the caller’s own sessions in the same transaction as the device updates, even with no devices paired. |
 | `push.preferences.changed` | `{ preferences }`: the user's notification categories (`messages`, `approvals`, `errors`, `routines`, `tasks`) after a `push.preferences.set` that changed them, from any device. Sent only to that user. Clients that gate local notifications (Android's background connection) switch to these at once; it never wakes anyone itself. Older clients drop it as an unknown type |
 
 **Final answers vs the trace.** Only user input and the final assistant answer are `message`s. Reasoning,

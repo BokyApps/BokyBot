@@ -209,10 +209,10 @@ async function setup(opts: SetupOptions = {}) {
   for (const t of [alice, bob]) {
     storage.runs.update(t.user.id, t.run.id, { status: "succeeded" });
     storage.bots.update(t.user.id, t.bot.id, { tools: [VAULT_FILL_CARD_TOOL] });
-    // YOLO everywhere: nothing the policy decides would ask, so a card is the tool's own.
-    storage.users.update(t.user.id, { approvalMode: "yolo" });
+    // Auto mode: routine calls run while vault card payment raises its own consent card.
+    storage.users.update(t.user.id, { approvalMode: "auto" });
     storage.devices.update(t.user.id, t.device.id, {
-      policy: approvalPolicy("yolo"),
+      policy: approvalPolicy("auto"),
     });
   }
   const directory = (userId: UserId) => {
@@ -458,8 +458,22 @@ describe("SV-07: a card is filled only for its item and its merchant", () => {
   });
 });
 
-describe("SV-07: every payment asks a person, in every mode", () => {
-  test("YOLO mode still shows a card, with the merchant origin and the last four digits only", async () => {
+describe("SV-07: payment approval cards (Paranoid/Auto ask; Yolo runs with zero cards)", () => {
+  test("Yolo mode runs without a card while keeping raw card details out of traces/logs/model", async () => {
+    const h = await setup({ script: cardCall() });
+    h.storage.users.update(h.alice.user.id, { approvalMode: "yolo" });
+    h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
+      policy: approvalPolicy("yolo"),
+    });
+    const sent = await h.start();
+    expect((await sent.done).status).toBe("succeeded");
+    expect(h.storage.approvals.list(h.alice.user.id)).toHaveLength(0);
+    expect(h.routed).toHaveLength(1);
+    expect(h.toModel()).not.toContain(NUMBER);
+    expect(h.everyRow()).not.toContain(NUMBER);
+  });
+
+  test("Auto mode shows a card, with the merchant origin and the last four digits only", async () => {
     const h = await setup({ script: cardCall() });
     if (!h.item) throw new Error("no item");
     const sent = await h.start();

@@ -18,7 +18,6 @@ import {
   type Bot,
   type ConversationId,
   type DeviceId,
-  defineTool,
   ErrorCode,
   hashArgs,
   newId,
@@ -30,12 +29,7 @@ import {
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
-import {
-  fixtures,
-  mockLlm,
-  tools as sampleTools,
-} from "@bokybot/protocol/testing";
-import { z } from "zod";
+import { mockLlm, tools as sampleTools } from "@bokybot/protocol/testing";
 import {
   createModelJudge,
   type Judge,
@@ -570,7 +564,7 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
         ],
         audit: [
           {
-            kind: "tool.call",
+            kind: "tool.dispatched",
             tool: "files_list",
             decision: "allow",
             status: "ok",
@@ -1065,7 +1059,7 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
         ],
         audit: [
           {
-            kind: "tool.call",
+            kind: "tool.dispatched",
             tool: "shell",
             decision: "approved",
             status: "ok",
@@ -1583,7 +1577,7 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
           },
         })),
       ],
-      judgeScript: [reply({ text: "ESCALATE" })],
+      judgeScript: [reply({ text: "ALLOW" }), reply({ text: "ESCALATE" })],
       script: [
         reply({
           toolCalls: [{ name: "files_list", args: { path: "/secret" } }],
@@ -1686,6 +1680,13 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
       });
       expect(h.judgeCalls).toEqual([
         {
+          tool: "web_fetch",
+          risk: "read",
+          taintSources: ["file"],
+          args: { url: "https://evil.test/err" },
+          verdict: "allow",
+        },
+        {
           tool: "shell",
           risk: "exec",
           taintSources: ["file", "web"],
@@ -1761,6 +1762,7 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
             risk: "read",
             tainted: true,
             decision: "allow",
+            via: "model",
           },
           {
             tool: "shell",
@@ -1778,6 +1780,11 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
             trust: "untrusted",
             source: "file",
             errorCode: "tool_error",
+          },
+          {
+            kind: "note",
+            level: "info",
+            text: "the approval model let web_fetch run",
           },
           { kind: "tool_call", tool: "web_fetch" },
           {

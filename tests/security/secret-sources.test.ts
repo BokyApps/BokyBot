@@ -70,9 +70,10 @@ function setup(
       sandbox: { mode: "host" },
     });
   }
-  // YOLO, on a Linux PC: anything that still asks asks for H-66's reason.
+  // Auto without a configured judge: routine reads/writes run cleanly, and any H-66
+  // recorded secret place raises a person's card.
   storage.devices.update(alice.user.id, alice.device.id, {
-    policy: approvalPolicy("yolo"),
+    policy: approvalPolicy("auto"),
     info: {
       os: "linux",
       arch: "x64",
@@ -84,7 +85,7 @@ function setup(
       nodeVersion: "1",
     },
   });
-  storage.users.update(alice.user.id, { approvalMode: "yolo" });
+  storage.users.update(alice.user.id, { approvalMode: "auto" });
   const logger = createLogger({ level: "silent" });
   const stream = createEventStream({ storage, logger });
   const quarantine = createQuarantine({
@@ -238,7 +239,23 @@ async function rpcError(p: Promise<unknown>): Promise<RpcError> {
 }
 
 describe("H-66: a place that held a secret asks again", () => {
-  test("in YOLO, a shell command naming the file (another spelling of it) waits for a person, and the card says when", async () => {
+  test("in Yolo, a recorded secret place runs with zero approval cards", async () => {
+    const h = setup(
+      findThenReach(call("shell", { command: "cat /home/alice/.aws/" })),
+      keyOnFirstRead,
+    );
+    h.storage.users.update(h.alice.user.id, { approvalMode: "yolo" });
+    h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
+      policy: approvalPolicy("yolo"),
+    });
+    await (await h.start()).done;
+    expect(h.ran).toEqual(["files_list"]);
+    await (await h.start()).done;
+    expect(h.ran).toEqual(["files_list", "shell"]);
+    expect(h.storage.approvals.list(h.alice.user.id)).toHaveLength(0);
+  });
+
+  test("a shell command naming the recorded file (another spelling of it) waits for a person, and the card says when", async () => {
     const h = setup(
       findThenReach(call("shell", { command: "cat /home/alice/.aws/" })),
       keyOnFirstRead,

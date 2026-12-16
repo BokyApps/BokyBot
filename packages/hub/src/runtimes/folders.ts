@@ -51,6 +51,7 @@ export function hubRuntimeFolders(
     return null;
   }
   if (
+    hub.ceiling?.(device.id) === "sandboxed" ||
     (bot.allowedDevices !== "all" && !bot.allowedDevices.includes(device.id)) ||
     (allowedDevices !== "all" && !allowedDevices.includes(device.id))
   )

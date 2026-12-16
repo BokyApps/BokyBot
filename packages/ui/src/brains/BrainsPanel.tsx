@@ -341,9 +341,8 @@ export function BrainsPanel({
           >
             <div className="flex min-w-0 flex-col gap-2 text-sm">
               <p className="text-danger">
-                This Approval brain is unavailable. Until you pick another
-                brain or clear it, Boss&apos;s own brain reviews Auto-mode
-                approvals.
+                This Approval brain is unavailable. Until you pick another brain
+                or clear it, Boss&apos;s own brain reviews Auto-mode approvals.
               </p>
               {approval.kind === "api" && approval.model ? (
                 <p className="text-xs text-muted">

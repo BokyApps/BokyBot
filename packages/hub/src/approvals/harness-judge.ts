@@ -197,8 +197,11 @@ async function spawnTurn(
 export interface HarnessJudgeResolver {
   /** Automatic harness judge for `bot` (Claude Code then Codex), or null for an API bot. */
   forBot(bot: Bot): ResolvedModel | null;
-  /** Explicit Approval Brain harness judge (no fallback to other harnesses). */
-  forBrain(brain: BotBrain): ResolvedModel | null;
+  /** Try the next brain only if this harness never started an answer. */
+  forBrain(
+    brain: BotBrain,
+    fallback?: () => ResolvedModel | null,
+  ): ResolvedModel | null;
   /**
    * Boss's last fallback in Auto mode: any managed harness the owner switched on (Claude
    * Code, then Codex), on its default account, or null when none is on.
@@ -310,6 +313,7 @@ export function harnessJudgeResolver(
 
   const fromCandidates = (
     candidates: readonly JudgeCandidate[],
+    fallback?: () => ResolvedModel | null,
   ): ResolvedModel | null => {
     const first = candidates[0];
     if (!first) return null;
@@ -344,9 +348,26 @@ export function harnessJudgeResolver(
             ).catch(() => "failed" as const);
             // Only a judge that never started an answer lets the next one try.
             if (result === "failed") continue;
-            if (result === "spoiled") break;
+            if (result === "spoiled") {
+              yield fail;
+              return;
+            }
             yield { type: "text", text: result.answer.slice(0, OUTPUT_LIMIT) };
             yield { type: "done", reason: "stop" };
+            return;
+          }
+          // Account readiness and binary availability are asynchronous. A configured
+          // but signed-out account must not hide the primary bot's working brain.
+          const next = !signal.aborted && fallback?.();
+          if (next) {
+            yield* next.llm.stream({
+              ...request,
+              signal,
+              model: next.model,
+              ...(next.reasoningEffort
+                ? { reasoningEffort: next.reasoningEffort }
+                : {}),
+            });
             return;
           }
           yield fail;
@@ -359,13 +380,13 @@ export function harnessJudgeResolver(
     forBot(bot) {
       return fromCandidates(judgesFor(bot, options.enabled));
     },
-    forBrain(brain) {
+    forBrain(brain, fallback) {
       const candidate = candidateForBrain(
         brain,
         options.enabled,
         options.accountExists,
       );
-      return candidate ? fromCandidates([candidate]) : null;
+      return candidate ? fromCandidates([candidate], fallback) : null;
     },
     anyManaged() {
       return fromCandidates(

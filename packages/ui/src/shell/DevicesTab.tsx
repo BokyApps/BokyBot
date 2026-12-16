@@ -64,12 +64,6 @@ export function DevicesTab({
   const devices = useDevices();
   const connection = useConnection();
   const client = useHubClient();
-  /**
-   * The approval mode picked in this session. Until one is picked, the Hub's copy is what shows:
-   * `client.user` can arrive after mount, so freezing the default at mount would render the
-   * wrong mode (say Paranoid) on an account that is actually Auto.
-   */
-  const [chosen, setChosen] = useState<ApprovalMode>();
   // DF-18: the device whose settings are open, inside its own row of the list.
   const editor = useInlineEditor<DeviceId>(initialManageDeviceId);
   const editing = editor.editing;
@@ -89,7 +83,7 @@ export function DevicesTab({
   // From the connection, not `client.user`: that getter is a snapshot, and the user arrives after
   // `client.auth`, so reading it at render would leave the Settings buttons and the mode stale.
   const owner = connection.user;
-  const mode = chosen ?? owner?.approvalMode ?? DEFAULT_APPROVAL_MODE;
+  const mode = owner?.approvalMode ?? DEFAULT_APPROVAL_MODE;
   // RA-17: the owner's own joined devices, for a bot on "all" moved to a list.
   const ownDeviceIds = devices
     .filter((d) => d.userId === owner?.id && d.revokedAt === undefined)
@@ -159,7 +153,6 @@ export function DevicesTab({
     void run(async () => {
       const r = await client.setApprovalMode(next);
       const saved = r.user.approvalMode ?? DEFAULT_APPROVAL_MODE;
-      setChosen(saved);
       setMessage(`Approval mode saved: ${MODE_LABEL[saved]}.`);
     });
   };
