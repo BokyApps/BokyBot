@@ -42,12 +42,18 @@ class ApprovalRespondGuardTest {
   }
 
   @Test
-  fun `a parked decision is sent only while the approval is still pending for the same call`() {
+  fun `initial sends and retries require the original Hub and pending call`() {
     val original = approval("apr_1")
-    assertTrue(ApprovalRespondGuard.stillAnswerable(original, original))
-    assertFalse(ApprovalRespondGuard.stillAnswerable(null, original))
-    assertFalse(ApprovalRespondGuard.stillAnswerable(original.copy(status = "approved"), original))
-    assertFalse(ApprovalRespondGuard.stillAnswerable(original.copy(argsHash = "other"), original))
+    fun allowed(current: Approval?, sameClient: Boolean = true) =
+      ApprovalRespondGuard.stillAnswerable(current, original, sameClient)
+
+    assertTrue(allowed(original))
+    assertFalse(allowed(original, sameClient = false))
+    assertFalse(allowed(null))
+    assertFalse(allowed(original.copy(id = "apr_2")))
+    assertFalse(allowed(original.copy(status = "approved")))
+    assertFalse(allowed(original.copy(status = "denied")))
+    assertFalse(allowed(original.copy(argsHash = "other")))
   }
 
   @Test

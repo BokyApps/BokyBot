@@ -918,27 +918,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
   private fun approvalErrorText(code: Int): String =
     when (code) {
-      ErrorCode.REAUTH_REQUIRED -> "Recent sign-in required for Always on device"
+      ErrorCode.REAUTH_REQUIRED -> "Sign in again to answer this approval"
       ErrorCode.NOT_FOUND -> "This approval has expired or been answered"
       else -> "Could not submit decision"
     }
 
   private val approvalGuard = ApprovalRespondGuard()
 
-  fun respondApproval(approval: Approval, decision: String, scope: String = "once") {
-    val client = activeClient.value ?: return
+  private fun canRespond(client: HubRpcClient, approval: Approval): Boolean =
+    ApprovalRespondGuard.stillAnswerable(
+      current = client.hubState.value.approvals[approval.id],
+      original = approval,
+      sameClient = activeClient.value === client && activeHub.value?.id == client.hub.id,
+    )
+
+  fun respondApproval(client: HubRpcClient, approval: Approval, decision: String, scope: String = "once") {
     // One decision per approval at a time (a double tap, or the same card mirrored into the
     // bot's main chat, sends once).
     if (!approvalGuard.tryBegin(approval.id)) return
     viewModelScope.launch {
       var parked = false
       try {
+        if (!canRespond(client, approval)) {
+          showMessage("This approval is no longer available")
+          return@launch
+        }
         client.respondApproval(approval.id, decision, approval.argsHash, scope)
       } catch (e: RpcCallException) {
-        if (e.code == ErrorCode.REAUTH_REQUIRED) {
-          parked = parkApprovalStepUp(client, approval, decision, scope)
-        } else {
-          showMessage(approvalErrorText(e.code))
+        // Older Hubs can still request step-up. The normal path never opens a prompt.
+        when {
+          !canRespond(client, approval) -> return@launch
+          e.code == ErrorCode.REAUTH_REQUIRED -> parked = parkApprovalStepUp(client, approval, decision, scope)
+          else -> showMessage(approvalErrorText(e.code))
         }
       } catch (_: Exception) {
         showMessage("Could not submit approval")
@@ -968,9 +979,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
       reason = ApprovalRespondGuard.stepUpReason(decision, scope),
       retry = {
         try {
-          val current = client.hubState.value.approvals[approval.id]
-          if (activeClient.value !== client || !ApprovalRespondGuard.stillAnswerable(current, approval)) {
-            showMessage("This approval has expired or been answered")
+          if (!canRespond(client, approval)) {
+            showMessage("This approval is no longer available")
           } else {
             client.respondApproval(approval.id, decision, approval.argsHash, scope)
           }

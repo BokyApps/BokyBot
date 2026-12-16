@@ -46,12 +46,10 @@ class ApprovalRespondGuard {
         else -> "Confirm it's you to answer this approval"
       }
 
-    /**
-     * Whether a decision parked behind step-up may still be sent: [current] is the approval as
-     * the live state has it now; it must still be pending and ask for the same call.
-     */
-    fun stillAnswerable(current: Approval?, original: Approval): Boolean =
-      current != null &&
+    /** Check the live request before every send, including after a confirmation dialog. */
+    fun stillAnswerable(current: Approval?, original: Approval, sameClient: Boolean): Boolean =
+      sameClient &&
+        current != null &&
         current.id == original.id &&
         current.status == "pending" &&
         current.argsHash == original.argsHash
