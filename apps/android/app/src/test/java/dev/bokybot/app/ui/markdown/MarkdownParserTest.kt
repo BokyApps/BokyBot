@@ -143,4 +143,84 @@ class MarkdownParserTest {
     val ext = nestedInExternal.inlines.single() as MdInline.LinkSpan
     assertTrue(ext.children.none { it is MdInline.WikiLinkSpan })
   }
+
+  @Test
+  fun `parses labeled wikilinks inside GFM tables without breaking inline code or fenced blocks`() {
+    val md =
+      """
+      | Page | Notes |
+      | ---- | ----- |
+      | [[home|Home Page]] | other |
+      """.trimIndent()
+    val table = MarkdownParser.parse(md, parseWikiLinks = true).single() as MdBlock.Table
+    assertEquals(2, table.headers.size)
+    assertEquals(1, table.rows.size)
+    val row = table.rows.single()
+    assertEquals(2, row.size)
+    assertEquals(
+      listOf(MdInline.WikiLinkSpan(slug = "home", label = "Home Page")),
+      row[0],
+    )
+    assertEquals(listOf(MdInline.TextSpan("other")), row[1])
+
+    // Inline code spans inside tables are never rewritten by the pipe escaper.
+    val inlineCodeTable =
+      """
+      | Code | Notes |
+      | ---- | ----- |
+      | `[[a|b]]` | ok |
+      """.trimIndent()
+    assertEquals(inlineCodeTable, MarkdownParser.escapeWikiLinkPipesInTables(inlineCodeTable))
+    val parsedUnescapedCode = MarkdownParser.parse(inlineCodeTable, parseWikiLinks = true).single() as MdBlock.Table
+    assertTrue(parsedUnescapedCode.rows.flatten().flatten().none { it is MdInline.WikiLinkSpan })
+
+    // Standard GFM escaped pipe in inline code stays a CodeSpan with literal `[[a|b]]`.
+    val escapedCodeTable =
+      """
+      | Code | Notes |
+      | ---- | ----- |
+      | `[[a\|b]]` | ok |
+      """.trimIndent()
+    val parsedEscapedCode = MarkdownParser.parse(escapedCodeTable, parseWikiLinks = true).single() as MdBlock.Table
+    assertEquals(listOf(MdInline.CodeSpan("[[a|b]]")), parsedEscapedCode.rows.single()[0])
+    assertEquals(listOf(MdInline.TextSpan("ok")), parsedEscapedCode.rows.single()[1])
+
+    // Fenced code blocks containing table-like wikilinks remain untouched.
+    val fenced =
+      """
+      ```markdown
+      | Page | Notes |
+      | ---- | ----- |
+      | [[home|Home Page]] | other |
+      ```
+      """.trimIndent()
+    val codeBlock = MarkdownParser.parse(fenced, parseWikiLinks = true).single() as MdBlock.CodeBlock
+    assertTrue(codeBlock.code.contains("| [[home|Home Page]] | other |"))
+  }
+
+  @Test
+  fun `caps oversized GFM tables by row and total cell count`() {
+    val manyRows =
+      buildString {
+        appendLine("| A | B |")
+        appendLine("| - | - |")
+        repeat(150) { idx -> appendLine("| r$idx | v$idx |") }
+      }
+    val rowCapped = MarkdownParser.parse(manyRows).single() as MdBlock.Table
+    assertEquals(MarkdownParser.MAX_TABLE_ROWS, rowCapped.rows.size)
+
+    val wideHeader = (1..10).joinToString(" | ", prefix = "| ", postfix = " |") { "H$it" }
+    val wideDelim = (1..10).joinToString(" | ", prefix = "| ", postfix = " |") { "---" }
+    val wideBody = (1..10).joinToString(" | ", prefix = "| ", postfix = " |") { "c$it" }
+    val cellHeavy =
+      buildString {
+        appendLine(wideHeader)
+        appendLine(wideDelim)
+        repeat(80) { appendLine(wideBody) }
+      }
+    val cellCapped = MarkdownParser.parse(cellHeavy).single() as MdBlock.Table
+    val totalCells = cellCapped.headers.size + cellCapped.rows.sumOf { it.size }
+    assertTrue("Total cells ($totalCells) must not exceed ${MarkdownParser.MAX_TABLE_CELLS}", totalCells <= MarkdownParser.MAX_TABLE_CELLS)
+    assertEquals(49, cellCapped.rows.size)
+  }
 }

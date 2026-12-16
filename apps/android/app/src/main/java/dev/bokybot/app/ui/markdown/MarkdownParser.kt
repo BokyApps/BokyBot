@@ -95,8 +95,13 @@ object MarkdownParser {
     parseWikiLinks: Boolean = false,
   ): List<MdBlock> {
     if (markdown.isEmpty()) return emptyList()
-    val doc = parser.parse(markdown) as? Document ?: return emptyList()
-    return collectBlocks(doc, parseWikiLinks)
+    val preprocessed = if (parseWikiLinks) escapeWikiLinkPipesInTables(markdown) else markdown
+    val parsed =
+      runCatching {
+        val doc = parser.parse(preprocessed) as? Document ?: return@runCatching null
+        collectBlocks(doc, parseWikiLinks)
+      }.getOrNull()
+    return parsed ?: listOf(MdBlock.ParagraphBlock(listOf(MdInline.TextSpan(markdown))))
   }
 
   private fun collectBlocks(parent: Node, parseWikiLinks: Boolean): List<MdBlock> {
@@ -156,6 +161,7 @@ object MarkdownParser {
   private fun parseTable(table: TableBlock, parseWikiLinks: Boolean): MdBlock.Table? {
     val headers = ArrayList<List<MdInline>>()
     val rows = ArrayList<List<List<MdInline>>>()
+    var totalCells = 0
     var child = table.firstChild
     while (child != null) {
       when (child) {
@@ -163,16 +169,26 @@ object MarkdownParser {
           var row = child.firstChild
           while (row != null) {
             if (row is TableRow && headers.isEmpty()) {
-              headers.addAll(collectRowCells(row, parseWikiLinks))
+              val remaining = MAX_TABLE_CELLS - totalCells
+              if (remaining > 0) {
+                val headCells = collectRowCells(row, parseWikiLinks, remaining)
+                headers.addAll(headCells)
+                totalCells += headCells.size
+              }
             }
             row = row.next
           }
         }
         is TableBody -> {
           var row = child.firstChild
-          while (row != null) {
+          while (row != null && rows.size < MAX_TABLE_ROWS && totalCells < MAX_TABLE_CELLS) {
             if (row is TableRow) {
-              rows.add(collectRowCells(row, parseWikiLinks))
+              val remaining = MAX_TABLE_CELLS - totalCells
+              val cells = collectRowCells(row, parseWikiLinks, remaining)
+              if (cells.isNotEmpty() || headers.isNotEmpty()) {
+                rows.add(cells)
+                totalCells += cells.size
+              }
             }
             row = row.next
           }
@@ -184,10 +200,14 @@ object MarkdownParser {
     return MdBlock.Table(headers, rows)
   }
 
-  private fun collectRowCells(row: TableRow, parseWikiLinks: Boolean): List<List<MdInline>> {
+  private fun collectRowCells(
+    row: TableRow,
+    parseWikiLinks: Boolean,
+    maxCells: Int,
+  ): List<List<MdInline>> {
     val cells = ArrayList<List<MdInline>>()
     var cell = row.firstChild
-    while (cell != null) {
+    while (cell != null && cells.size < maxCells) {
       if (cell is TableCell) {
         cells.add(collectInlines(cell, parseWikiLinks = parseWikiLinks))
       }
@@ -335,6 +355,155 @@ object MarkdownParser {
     }
   }
 
+  /**
+   * Escapes `|` inside `[[...|...]]` wikilinks on GFM table lines (outside fenced code blocks
+   * and inline backtick spans) so CommonMark's `TableBlockParser` does not split labeled
+   * wikilinks across cells. CommonMark unescapes `\|` back to `|` inside the parsed table cell.
+   */
+  internal fun escapeWikiLinkPipesInTables(markdown: String): String {
+    if (!markdown.contains("[[") || !markdown.contains('|')) return markdown
+    val normalized = markdown.replace("\r\n", "\n").replace('\r', '\n')
+    val lines = normalized.split('\n')
+    val out = ArrayList<String>(lines.size)
+    var fenceChar: Char? = null
+    var fenceLen = 0
+    var i = 0
+    while (i < lines.size) {
+      val line = lines[i]
+      if (fenceChar != null) {
+        out.add(line)
+        if (isClosingFence(line, fenceChar, fenceLen)) {
+          fenceChar = null
+          fenceLen = 0
+        }
+        i += 1
+        continue
+      }
+      val opened = openingFence(line)
+      if (opened != null) {
+        fenceChar = opened.first
+        fenceLen = opened.second
+        out.add(line)
+        i += 1
+        continue
+      }
+      if (i + 1 < lines.size && line.contains('|') && isTableDelimiterLine(lines[i + 1])) {
+        out.add(escapeWikiLinkPipesInLine(line))
+        out.add(lines[i + 1])
+        i += 2
+        while (i < lines.size) {
+          val rowLine = lines[i]
+          if (rowLine.isBlank() || !rowLine.contains('|') || openingFence(rowLine) != null) break
+          out.add(escapeWikiLinkPipesInLine(rowLine))
+          i += 1
+        }
+        continue
+      }
+      out.add(line)
+      i += 1
+    }
+    return out.joinToString("\n")
+  }
+
+  private fun escapeWikiLinkPipesInLine(line: String): String {
+    if (!line.contains("[[")) return line
+    val out = StringBuilder(line.length + 8)
+    var idx = 0
+    while (idx < line.length) {
+      if (line[idx] == '`') {
+        var tickEnd = idx
+        while (tickEnd < line.length && line[tickEnd] == '`') tickEnd += 1
+        val tickCount = tickEnd - idx
+        val closeEnd = findClosingBackticks(line, tickEnd, tickCount)
+        if (closeEnd > 0) {
+          out.append(line, idx, closeEnd)
+          idx = closeEnd
+        } else {
+          out.append(line, idx, tickEnd)
+          idx = tickEnd
+        }
+        continue
+      }
+      if (line.startsWith("[[", idx)) {
+        val searchStart = idx + 2
+        val windowEnd = minOf(line.length, searchStart + WIKI_LINK_WINDOW)
+        val close = findClosingWikiBrackets(line, searchStart, windowEnd)
+        if (close > searchStart) {
+          out.append("[[")
+          var j = searchStart
+          while (j < close) {
+            val ch = line[j]
+            if (ch == '|' && (j == searchStart || line[j - 1] != '\\')) {
+              out.append("\\|")
+            } else {
+              out.append(ch)
+            }
+            j += 1
+          }
+          out.append("]]")
+          idx = close + 2
+          continue
+        }
+      }
+      out.append(line[idx])
+      idx += 1
+    }
+    return out.toString()
+  }
+
+  private fun findClosingBackticks(line: String, from: Int, count: Int): Int {
+    var i = from
+    while (i < line.length) {
+      if (line[i] == '`') {
+        var end = i
+        while (end < line.length && line[end] == '`') end += 1
+        if (end - i == count) return end
+        i = end
+      } else {
+        i += 1
+      }
+    }
+    return -1
+  }
+
+  private fun openingFence(line: String): Pair<Char, Int>? {
+    var i = 0
+    while (i < line.length && i < 3 && line[i] == ' ') i += 1
+    if (i >= line.length) return null
+    val marker = line[i]
+    if (marker != '`' && marker != '~') return null
+    var end = i
+    while (end < line.length && line[end] == marker) end += 1
+    val len = end - i
+    if (len < 3) return null
+    if (marker == '`' && line.indexOf('`', end) >= 0) return null
+    return marker to len
+  }
+
+  private fun isClosingFence(line: String, marker: Char, minLen: Int): Boolean {
+    var i = 0
+    while (i < line.length && i < 3 && line[i] == ' ') i += 1
+    var end = i
+    while (end < line.length && line[end] == marker) end += 1
+    if (end - i < minLen) return false
+    while (end < line.length) {
+      if (line[end] != ' ' && line[end] != '\t') return false
+      end += 1
+    }
+    return true
+  }
+
+  private fun isTableDelimiterLine(line: String): Boolean {
+    val trimmed = line.trim()
+    if (!trimmed.contains('|')) return false
+    val inner = trimmed.removePrefix("|").removeSuffix("|")
+    if (inner.isBlank()) return false
+    return inner.split('|').all { cell ->
+      val c = cell.trim()
+      c.isNotEmpty() && DELIMITER_CELL_REGEX.matches(c)
+    }
+  }
+
   private fun findClosingWikiBrackets(
     text: String,
     start: Int,
@@ -350,6 +519,9 @@ object MarkdownParser {
     return -1
   }
 
+  internal const val MAX_TABLE_ROWS = 100
+  internal const val MAX_TABLE_CELLS = 500
+  private val DELIMITER_CELL_REGEX = Regex("^:?-+:?$")
   private const val MAX_AUTOLINK_LENGTH = 2048
   private const val WIKI_LINK_WINDOW = 300
   private const val AUTOLINK_STOP_CHARS = "<>\"'`[]"
