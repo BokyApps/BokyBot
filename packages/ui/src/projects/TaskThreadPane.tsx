@@ -504,7 +504,7 @@ export function TaskThreadPane({
                   onKeyDown={(e) => {
                     if (e.key === "Escape") setEditingTitle(false);
                   }}
-                  className="min-h-9 min-w-[12rem] flex-1 rounded-card border border-border bg-bg px-2.5 py-1 text-sm font-semibold text-fg"
+                  className="min-h-11 min-w-0 flex-1 basis-full rounded-card border border-border bg-bg px-2.5 py-1 text-sm font-semibold text-fg sm:min-h-9 sm:basis-auto sm:min-w-[12rem]"
                 />
                 <button
                   type="submit"

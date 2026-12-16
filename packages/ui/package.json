@@ -14,6 +14,7 @@
     "e2e:chat": "bun run testing/chat-e2e.ts",
     "e2e:xss": "bun run testing/xss-e2e.ts",
     "e2e:layout": "bun run testing/layout-e2e.ts",
+    "e2e:mobile": "bun run testing/layout-e2e.ts --mobile-only",
     "e2e:inline-editor": "bun run testing/inline-editor-e2e.ts",
     "e2e:folders": "bun run testing/folder-picker-e2e.ts",
     "e2e:chat-list": "bun run testing/chat-list-e2e.ts"

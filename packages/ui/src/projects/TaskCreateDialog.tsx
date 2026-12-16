@@ -9,7 +9,7 @@ import { brainLabel } from "../chat/brain-label.ts";
 import { visible } from "../shared/text.ts";
 
 const INPUT_CLASS =
-  "min-h-11 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
+  "min-h-11 min-w-0 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
 const PRIMARY_BTN =
   "min-h-11 rounded-card bg-accent px-4 py-2 text-sm font-medium text-accent-fg disabled:opacity-60";
 const SECONDARY_BTN =
@@ -151,7 +151,7 @@ export function TaskCreateDialog({
         if (dialogRef.current) dialogRef.current.returnValue = "";
         onClose();
       }}
-      className="m-auto max-h-[90dvh] w-[min(36rem,calc(100%-2rem))] overflow-y-auto rounded-card border border-border bg-surface p-5 text-fg shadow-xl backdrop:bg-black/50"
+      className="m-auto max-h-[calc(100dvh-2rem)] w-[min(36rem,calc(100%-2rem))] overflow-y-auto rounded-card border border-border bg-surface p-5 text-fg shadow-xl backdrop:bg-black/50"
     >
       <div className="mb-4 flex items-center justify-between gap-2">
         <h2 id={headingId} className="text-lg font-semibold text-fg">
@@ -161,7 +161,7 @@ export function TaskCreateDialog({
           type="button"
           aria-label="Close dialog"
           onClick={onClose}
-          className="min-h-9 rounded-card border border-border px-2.5 py-1 text-xs text-muted hover:text-fg"
+          className="min-h-11 md:min-h-9 rounded-card border border-border px-2.5 py-1 text-xs text-muted hover:text-fg"
         >
           Close
         </button>
@@ -255,7 +255,7 @@ export function TaskCreateDialog({
             Schedule
           </legend>
           <div className="flex flex-wrap gap-3">
-            <label className="flex min-h-9 items-center gap-2 text-sm text-fg">
+            <label className="flex min-h-11 md:min-h-9 items-center gap-2 text-sm text-fg">
               <input
                 type="radio"
                 name={`${idBase}-schedule`}
@@ -266,7 +266,7 @@ export function TaskCreateDialog({
               />
               <span>Run immediately</span>
             </label>
-            <label className="flex min-h-9 items-center gap-2 text-sm text-fg">
+            <label className="flex min-h-11 md:min-h-9 items-center gap-2 text-sm text-fg">
               <input
                 type="radio"
                 name={`${idBase}-schedule`}
@@ -304,7 +304,7 @@ export function TaskCreateDialog({
           </p>
         ) : null}
 
-        <div className="mt-1 flex flex-wrap justify-end gap-2">
+        <div className="sticky bottom-0 mt-1 flex flex-wrap justify-end gap-2 bg-surface py-2 md:static md:py-0">
           <button
             type="button"
             disabled={busy}

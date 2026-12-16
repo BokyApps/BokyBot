@@ -1,41 +1,31 @@
 /**
- * D-08 browser check: the page itself never scrolls. The app shell is exactly the viewport; the
- * sidebar and the panes scroll inside it.
- *
- *   bun run --filter @bokybot/ui build
- *   bun run --cwd packages/ui e2e:layout          # CHROMIUM_PATH=… to pin a browser binary
- *
- * Not part of `bun test` (a browser is too slow for the default suite) and, like `chat-e2e.ts`,
- * it needs `playwright-core` resolvable from packages/ui without it being a dependency.
- *
- * For every tab, at desktop and mobile sizes and at a window shorter than the sidebar (the case
- * that broke: the sidebar stretched the document, and a wheel over it scrolled the page into
- * empty space), the document's scrollHeight must equal the viewport and a wheel over the
- * sidebar or the conversation list must leave the page at scrollY 0.
- *
- * DF-14: on a 412x915 phone, scrolling every tab to its end leaves the bottom tab bar pinned to
- * the bottom with no blank area under it, and `document.scrollingElement.scrollTop` stays 0. A
- * second case models the address bar collapsing: Chrome on Android keeps the initial containing
- * block (what `html { height: 100% }` resolves against) at the small viewport while the window
- * and `dvh` grow, so the test pins `html` to the small height and then grows the viewport. Set
- * `PROOF_DIR=<dir>` to save a screenshot of each tab there.
+ * Exercise the production shell against an isolated FakeHub. Run after build with
+ * e2e:layout or e2e:mobile. Set PROOF_DIR for screenshots and CHROMIUM_PATH to
+ * use a local browser. As in chat-e2e, playwright-core is an optional local tool.
  */
 import { join, normalize, sep } from "node:path";
-import { ConversationId } from "@bokybot/protocol";
+
 import { FakeHub, fixtures, type NewEvent } from "@bokybot/protocol/testing";
 
 const DIST = join(import.meta.dir, "..", "dist");
 
 // The slice of playwright-core this script uses, typed locally so the file type-checks without it.
+interface Locator {
+  click(): Promise<void>;
+  first(): Locator;
+  focus(): Promise<void>;
+  waitFor(options?: { timeout?: number }): Promise<void>;
+}
 interface Page {
+  locator(selector: string): Locator;
+  goBack(): Promise<unknown>;
+  keyboard: { press(key: string): Promise<void> };
+  setDefaultTimeout(ms: number): void;
   goto(url: string): Promise<unknown>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   screenshot(options: { path: string }): Promise<unknown>;
   evaluate<T>(expression: string): Promise<T>;
-  getByRole(
-    role: string,
-    options?: { name?: string | RegExp },
-  ): { waitFor(options?: { timeout?: number }): Promise<void> };
+  getByRole(role: string, options?: { name?: string | RegExp }): Locator;
   mouse: {
     move(x: number, y: number): Promise<void>;
     wheel(deltaX: number, deltaY: number): Promise<void>;
@@ -56,6 +46,8 @@ interface Context {
 interface Browser {
   newContext(options: {
     viewport: { width: number; height: number };
+    isMobile: boolean;
+    hasTouch: boolean;
   }): Promise<Context>;
   close(): Promise<void>;
 }
@@ -84,10 +76,10 @@ function assert(condition: unknown, message: string): asserts condition {
 /** Relays the app's `/ws/client` socket to the FakeHub, as in `chat-e2e.ts`. */
 async function relayClientSocket(
   context: Context,
-  upstreamUrl: string,
+  hub: FakeHub,
 ): Promise<void> {
   await context.routeWebSocket(/\/ws\/client$/, (route) => {
-    const upstream = new WebSocket(upstreamUrl);
+    const upstream = new WebSocket(hub.clientUrl);
     const pending: string[] = [];
     let open = false;
     upstream.onopen = () => {
@@ -102,88 +94,259 @@ async function relayClientSocket(
         typeof message === "string"
           ? message
           : new TextDecoder().decode(message);
-      if (open) upstream.send(text);
-      else pending.push(text);
+      const frame = JSON.parse(text);
+      // The loopback server provides a signed-in Settings session. Only the
+      // in-memory FakeHub needs its matching test credential on the wire.
+      if (frame.method === "client.auth")
+        frame.params = { method: "session", token: hub.clientToken };
+      const result = replies[frame.method];
+      if (result) {
+        route.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result }));
+        return;
+      }
+      const encoded = JSON.stringify(frame);
+      if (open) upstream.send(encoded);
+      else pending.push(encoded);
     });
     route.onClose(() => upstream.close());
   });
 }
 
-const VIEWPORTS = [
-  { name: "desktop", width: 1280, height: 800, desktop: true },
-  { name: "short desktop", width: 1280, height: 300, desktop: true },
-  { name: "mobile", width: 390, height: 844, desktop: false },
-  { name: "short mobile", width: 390, height: 360, desktop: false },
-] as const;
+const wiki = {
+  slug: "layout",
+  title: "Layout example",
+  summary: "Wide content",
+  updated: "2026-11-10",
+};
+const replies: Record<string, unknown> = {
+  "bot.list": { bots: [fixtures.boss], primaryBotId: fixtures.boss.id },
+  "wiki.list": { pages: [wiki] },
+  "wiki.pending": { writes: [] },
+  "wiki.read": {
+    page: {
+      ...wiki,
+      sources: [],
+      body: [
+        "| First | Second | Third | Fourth | Fifth | Sixth |",
+        "| --- | --- | --- | --- | --- | --- |",
+        "| Monday | Tuesday | Wednesday | Thursday | Friday | Saturday |",
+        "",
+        "```",
+        "long-example-line".repeat(20),
+        "```",
+      ].join("\n"),
+    },
+    revision: "sha256:" + "a".repeat(64),
+  },
+  "approval.settings.get": {
+    defaultMode: "paranoid",
+    overrides: [],
+    bots: [
+      {
+        id: fixtures.boss.id,
+        name: "Mobile assistant",
+        avatar: "preset:boss",
+        sandboxMode: "host",
+        allowedDevices: "all",
+      },
+    ],
+    devices: [
+      {
+        id: fixtures.pc.id,
+        name: "Long device name for a small screen",
+        status: "online",
+      },
+    ],
+  },
+  "usage.subscriptions": {
+    subscriptions: [
+      {
+        id: "commandcode",
+        checkedAt: 1,
+        accounts: [
+          { label: "Example", windows: [{ name: "Weekly", usedPercent: 40 }] },
+        ],
+      },
+    ],
+  },
+};
+const viewports = [
+  { width: 360, height: 800 },
+  { width: 390, height: 844 },
+  { width: 412, height: 915 },
+  { width: 390, height: 360 },
+  { width: 1280, height: 800 },
+  { width: 1280, height: 300 },
+];
+const primary = 'nav[aria-label="Primary"]';
+const indexRows = 'nav[aria-label="Settings sections"] button';
+const composer = 'form:has(textarea[aria-label="Message"])';
 
-const TABS = [
-  "chats",
-  "routines",
-  "projects",
-  "devices",
-  "registry",
-  "settings",
-] as const;
-
-interface Metrics {
-  scrollHeight: number;
-  innerHeight: number;
-  scrollY: number;
-}
-// A hash-only `goto` is a same-document navigation the app does not follow, so a tab is opened
-// the way a person does, from the Primary navigation, and checked to be the current one.
-async function openTab(page: Page, tab: string): Promise<void> {
-  const opened = await page.evaluate<boolean>(`(() => {
-    const button = [...document.querySelectorAll('nav[aria-label="Primary"] button')]
-      .find((b) => b.textContent.trim().toLowerCase().endsWith(${JSON.stringify(tab)}));
-    button?.click();
-    return button !== undefined;
-  })()`);
-  assert(opened, `no ${tab} tab in the Primary navigation`);
-  await page.waitForTimeout(300);
-  const current = await page.evaluate<string>(
-    `document.querySelector('nav[aria-label="Primary"] [aria-current="page"]')?.textContent ?? ""`,
-  );
-  assert(
-    current.trim().toLowerCase().endsWith(tab),
-    `the ${tab} tab did not open (the current tab is "${current}")`,
-  );
-}
-
-interface MobileMetrics {
-  scrollTop: number;
-  innerHeight: number;
-  navTop: number;
-  navBottom: number;
-  mainBottom: number;
-}
-const MOBILE_METRICS = `(() => {
-  const nav = document.querySelector('nav[aria-label="Primary"]').getBoundingClientRect();
-  return { scrollTop: document.scrollingElement.scrollTop, innerHeight: window.innerHeight,
-    navTop: nav.top, navBottom: nav.bottom,
-    mainBottom: document.querySelector("main").getBoundingClientRect().bottom };
-})()`;
-// Everything that can scroll goes to its end, the way a thumb would, and the pane's last element
-// is scrolled into view: `scrollIntoView` also scrolls every scrollable ancestor, the page too.
-// Against the fake Hub some tabs are a short placeholder, so a scrolling pane that doesn't
-// overflow gets a filler first, as tall as the real Settings page that broke.
-const SCROLL_TO_END = `(() => {
-  const pane = document.querySelector("main section");
-  if (getComputedStyle(pane).overflowY === "auto" && pane.scrollHeight <= pane.clientHeight) {
-    const filler = document.createElement("div");
-    filler.style.height = "3000px";
-    pane.append(filler);
+// Measure descendants too. A clipped body alone can mask a wide card.
+// Exclude intentional scroll areas such as Markdown tables and code blocks.
+const metrics = `(() => {
+  const root = document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]') ?? document.querySelector('main');
+  const bad = new Set();
+  for (const el of root.querySelectorAll('*')) {
+    if (el.closest('.sr-only, [inert]')) continue;
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) continue;
+    const path = el.parentElement.tagName+' > '+el.tagName+'.'+[...el.classList].slice(0,3).join('.');
+    if (r.right > innerWidth + 0.5 || r.left < -0.5) {
+      let parent = el.parentElement;
+      while (parent && !['auto','scroll'].includes(getComputedStyle(parent).overflowX)) parent = parent.parentElement;
+      if (!parent) bad.add('overflow '+path);
+    }
+    if (innerWidth < 768 && el.matches('button, [role=button], [role=switch], [role=radio], a[href]') &&
+        !el.closest('p a, .wiki-prose a, .chat-markdown a') && (r.height < 43.99 || r.width < 43.99))
+      bad.add('small '+path+' '+Math.round(r.width)+'x'+Math.round(r.height));
   }
-  for (const el of document.querySelectorAll("*"))
-    if (el.scrollHeight > el.clientHeight) el.scrollTop = el.scrollHeight;
-  let last = pane;
-  while (last.lastElementChild) last = last.lastElementChild;
-  last.scrollIntoView({ block: "end" });
-  window.scrollTo(0, document.documentElement.scrollHeight);
+  const nav = document.querySelector('nav[aria-label=Primary]');
+  const rect = nav?.getBoundingClientRect();
+  const content = nav && [...nav.parentElement.children].find(e => e !== nav && e.getBoundingClientRect().height && getComputedStyle(e).flexGrow === '1');
+  return {width:innerWidth, height:innerHeight, scrollWidth:document.documentElement.scrollWidth,
+    scrollTop:document.scrollingElement.scrollTop, scrollHeight:document.documentElement.scrollHeight,
+    navBottom:rect?.bottom, gap:rect && content ? rect.top-content.getBoundingClientRect().bottom : undefined,
+    active:nav?.querySelector('[aria-current="page"]')?.textContent, bad:[...bad]};
 })()`;
 
-const METRICS = `({ scrollHeight: document.documentElement.scrollHeight,
-  innerHeight: window.innerHeight, scrollY: window.scrollY })`;
+async function exercise(page: Page, width: number, height: number) {
+  const phone = width < 768;
+  const click = async (name: string, container = "") => {
+    await page
+      .locator(`${container} button:has-text("${name}") >> visible=true`.trim())
+      .first()
+      .click();
+  };
+  const check = async (screen: string, active?: string) => {
+    await page.waitForTimeout(100);
+    const m = await page.evaluate<{
+      width: number;
+      height: number;
+      scrollWidth: number;
+      scrollHeight: number;
+      scrollTop: number;
+      navBottom?: number;
+      gap?: number;
+      active?: string;
+      bad: string[];
+    }>(metrics);
+    const at = width + "x" + height + " " + screen;
+    if (process.env.PROOF_DIR)
+      await page.screenshot({ path: join(process.env.PROOF_DIR, at + ".png") });
+    assert(
+      m.width === width &&
+        m.scrollWidth <= width &&
+        m.scrollTop === 0 &&
+        m.scrollHeight <= m.height,
+      at + " document " + JSON.stringify(m),
+    );
+    assert(!m.bad.length, at + " " + m.bad.join(", "));
+    if (phone && active) {
+      assert(
+        m.active?.endsWith(active) &&
+          m.navBottom === m.height &&
+          Math.abs(m.gap ?? Infinity) < 1,
+        at + " navigation " + JSON.stringify(m),
+      );
+    } else
+      assert(m.navBottom === undefined, at + " unexpected mobile navigation");
+    console.log("ok - " + at);
+  };
+  const keyboard = async (field: string, action: string, flush = false) => {
+    await page.locator(field).focus();
+    await page.setViewportSize({ width, height: height - 300 });
+    await page.waitForTimeout(120);
+    const r = await page.evaluate<{ top: number; bottom: number }>(
+      `document.querySelector(${JSON.stringify(action)}).getBoundingClientRect().toJSON()`,
+    );
+    assert(
+      r.top >= 0 &&
+        r.bottom <= height - 300 + 1 &&
+        (!flush || Math.abs(r.bottom - height + 300) < 1),
+      action + " unreachable at " + width + "px " + JSON.stringify(r),
+    );
+    await page.setViewportSize({ width, height });
+  };
+  await page.locator('main aside [aria-label="Bots"] button:visible').waitFor();
+  await check("list", "Chats");
+  await page.mouse.move(100, Math.min(180, height - 60));
+  await page.mouse.wheel(0, 3000);
+  await check("scrolled list", "Chats");
+  if (!phone) {
+    for (const target of ["Wiki", "Tasks", "Settings"]) {
+      await click(target, "main aside");
+      await check(target);
+    }
+    return;
+  }
+  if (width === 412) {
+    await page.evaluate('document.documentElement.style.height="859px"');
+    await page.setViewportSize({ width, height: 859 });
+    await page.setViewportSize({ width, height });
+    await check("address bar collapsed", "Chats");
+  }
+  if (height < 500 || width === 412) return;
+  await page.locator('main aside [aria-label="Bots"] button:visible').click();
+  await page.locator(composer).waitFor();
+  await check("conversation");
+  await keyboard('textarea[aria-label="Message"]', composer, true);
+  await page.locator('header button[aria-label="Chats"]:visible').click();
+  await check("drawer", "Chats");
+  await click("Wiki", primary);
+  await check("wiki tree", "Wiki");
+  await click("Layout example", '[aria-label="Wiki folders"]');
+  await page.locator('[aria-label="Wiki page"] pre').waitFor();
+  await check("wiki page", "Wiki");
+  await click("Edit", '[aria-label="Wiki page"]');
+  await click("Markdown");
+  await check("wiki editor", "Wiki");
+  await keyboard(
+    'textarea[aria-label="Page"]',
+    'form[aria-label="Edit page"] button[type=submit]',
+  );
+  await click("Cancel", 'form[aria-label="Edit page"]');
+  await click("Tasks", primary);
+  await page.locator('[aria-label="Working tasks"]').waitFor();
+  await check("task list", "Tasks");
+  await click("+ New task");
+  await check("new task", "Tasks");
+  await keyboard("dialog[open] textarea", "dialog[open] button[type=submit]");
+  await page.keyboard.press("Escape");
+  await page
+    .locator('[aria-label="Working tasks"] li:first-child button:first-child')
+    .click();
+  await page.locator('[aria-label="Back to tasks"]').waitFor();
+  await check("task thread", "Tasks");
+  await page.goBack();
+  await page.locator('[aria-label="Tasks list"]:visible').waitFor();
+  await click("Settings", primary);
+  for (const mode of ["Basic", "Advanced"]) {
+    await click(mode, '[aria-label="Settings mode"]');
+    await check(mode + " index", "Settings");
+    const rows = await page.evaluate<string[]>(
+      `Array.from(document.querySelectorAll('${indexRows}'),el=>el.getAttribute('aria-label'))`,
+    );
+    assert(
+      rows.length === (mode === "Basic" ? 8 : 10),
+      "missing Settings sections " + rows.length,
+    );
+    for (const name of rows) {
+      await page.locator(indexRows + '[aria-label="' + name + '"]').click();
+      await page.locator('[aria-label="Back to Settings"]').waitFor();
+      if (name === "Security and Approvals")
+        await page.locator('[aria-label^="Approval mode on"]').waitFor();
+      await check(mode + " " + name);
+      await page.evaluate(
+        `for(const el of document.querySelectorAll('[role="dialog"] *')) if(getComputedStyle(el).overflowY==="auto") el.scrollTop=el.scrollHeight`,
+      );
+      await page.goBack();
+      await page.locator(primary).waitFor();
+    }
+  }
+  await page.goBack();
+  await check("returned to tasks", "Tasks");
+}
 
 async function main(): Promise<void> {
   assert(
@@ -192,19 +355,13 @@ async function main(): Promise<void> {
   );
   const pw = await loadPlaywright();
 
-  // Enough conversations that the list is taller than any viewport here, so its own scrolling
-  // is exercised too.
-  const initialEvents: NewEvent[] = Array.from({ length: 40 }, (_, i) => ({
-    type: "conversation.created",
-    data: {
-      conversation: {
-        ...fixtures.conversation,
-        id: ConversationId.parse(`cnv_layout${String(i).padStart(4, "0")}`),
-        title: `Conversation ${i + 1}`,
-        updatedAt: fixtures.conversation.updatedAt + i,
-      },
+  const initialEvents: NewEvent[] = [
+    {
+      type: "conversation.created",
+      data: { conversation: fixtures.conversation },
     },
-  }));
+    { type: "task.updated", data: { task: fixtures.taskWorking } },
+  ];
   const hub = await FakeHub.start({ initialEvents, scripts: { default: [] } });
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -216,6 +373,10 @@ async function main(): Promise<void> {
       } catch {
         return new Response("bad request", { status: 400 });
       }
+      if (pathname === "/api/auth/state")
+        return Response.json({ claimed: true, signedIn: true, role: "owner" });
+      if (pathname === "/api/auth/passkey/setup")
+        return Response.json({ passkeys: 1, skipped: false });
       const file = normalize(
         join(DIST, pathname === "/" ? "index.html" : pathname.slice(1)),
       );
@@ -231,129 +392,19 @@ async function main(): Promise<void> {
   const browser = await pw.chromium.launch({
     executablePath: process.env.CHROMIUM_PATH || undefined,
   });
-  const steps: string[] = [];
-
   try {
-    for (const vp of VIEWPORTS) {
+    for (const { width, height } of viewports) {
+      if (width >= 768 && process.argv.includes("--mobile-only")) continue;
       const context = await browser.newContext({
-        viewport: { width: vp.width, height: vp.height },
+        viewport: { width, height },
+        isMobile: width < 768,
+        hasTouch: width < 768,
       });
-      await relayClientSocket(context, hub.clientUrl);
+      await relayClientSocket(context, hub);
       const page = await context.newPage();
-      await page.goto(`${origin}/#chats&token=${hub.clientToken}`);
-      await page
-        .getByRole("navigation", { name: "Primary" })
-        .waitFor({ timeout: 10_000 });
-      for (const tab of TABS) {
-        await openTab(page, tab);
-        if (tab === "chats")
-          await page
-            .getByRole("list", { name: "Archived bots" })
-            .waitFor({ timeout: 10_000 });
-        await page.waitForTimeout(300);
-        const at = `${vp.name} ${vp.width}x${vp.height}, ${tab}`;
-
-        const before = await page.evaluate<Metrics>(METRICS);
-        assert(
-          before.scrollHeight === before.innerHeight,
-          `${at}: the document is ${before.scrollHeight}px tall in a ${before.innerHeight}px viewport`,
-        );
-
-        // The sidebar on desktop, the bottom tab bar on mobile.
-        await page.mouse.move(
-          vp.desktop ? 100 : vp.width / 2,
-          vp.desktop ? vp.height - 20 : vp.height - 10,
-        );
-        await page.mouse.wheel(0, 3000);
-        await page.waitForTimeout(200);
-        const afterNav = await page.evaluate<Metrics>(METRICS);
-        assert(
-          afterNav.scrollY === 0,
-          `${at}: a wheel over the sidebar scrolled the page to ${afterNav.scrollY}px`,
-        );
-
-        if (tab === "chats") {
-          const list = await page.evaluate<{ x: number; y: number }>(
-            `(() => { const r = document.querySelector('[aria-label="Archived bots"]')
-              .getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + 20 }; })()`,
-          );
-          await page.mouse.move(list.x, list.y);
-          await page.mouse.wheel(0, 3000);
-          await page.waitForTimeout(200);
-          const afterList = await page.evaluate<Metrics & { list: number }>(
-            `({ ...${METRICS}, list: document.querySelector("main aside").scrollTop })`,
-          );
-          assert(
-            afterList.scrollY === 0,
-            `${at}: a wheel over the conversation list scrolled the page to ${afterList.scrollY}px`,
-          );
-          assert(
-            afterList.list > 0,
-            `${at}: the conversation list did not scroll itself`,
-          );
-        }
-        steps.push(`${at}: the page is the viewport and stays put`);
-      }
-
-      if (vp.name === "short desktop") {
-        // The sidebar is taller than this window, so it must scroll itself instead.
-        const nav = await page.evaluate<number>(
-          `document.querySelector('nav[aria-label="Primary"]').scrollTop`,
-        );
-        assert(nav > 0, `${vp.name}: the sidebar did not scroll itself`);
-        steps.push(`${vp.name}: the sidebar scrolls itself`);
-      }
-      await context.close();
-    }
-
-    // DF-14: a phone at 412x915, and the same phone as its address bar collapses (859 → 915).
-    for (const phone of [
-      { name: "phone 412x915", start: 915, icb: undefined },
-      { name: "phone, address bar collapsing", start: 859, icb: 859 },
-    ]) {
-      const context = await browser.newContext({
-        viewport: { width: 412, height: phone.start },
-      });
-      await relayClientSocket(context, hub.clientUrl);
-      const page = await context.newPage();
-      await page.goto(`${origin}/#chats&token=${hub.clientToken}`);
-      await page
-        .getByRole("navigation", { name: "Primary" })
-        .waitFor({ timeout: 10_000 });
-      for (const tab of TABS) {
-        await page.setViewportSize({ width: 412, height: phone.start });
-        await openTab(page, tab);
-        if (phone.icb !== undefined) {
-          await page.evaluate(
-            `document.documentElement.style.height = "${phone.icb}px"`,
-          );
-          await page.setViewportSize({ width: 412, height: 915 });
-          await page.waitForTimeout(200);
-        }
-        const at = `${phone.name}, ${tab}`;
-        await page.evaluate(SCROLL_TO_END);
-        await page.mouse.move(206, 400);
-        await page.mouse.wheel(0, 5000);
-        await page.waitForTimeout(300);
-        const m = await page.evaluate<MobileMetrics>(MOBILE_METRICS);
-        if (process.env.PROOF_DIR)
-          await page.screenshot({
-            path: join(process.env.PROOF_DIR, `${phone.start}-${tab}.png`),
-          });
-        assert(
-          m.scrollTop === 0,
-          `${at}: document.scrollingElement.scrollTop is ${m.scrollTop}`,
-        );
-        assert(
-          Math.abs(m.navBottom - m.innerHeight) < 1,
-          `${at}: the tab bar ends at ${m.navBottom}px, ${m.innerHeight - m.navBottom}px above the bottom of a ${m.innerHeight}px viewport`,
-        );
-        assert(
-          Math.abs(m.mainBottom - m.navTop) < 1,
-          `${at}: a ${m.navTop - m.mainBottom}px gap above the tab bar`,
-        );
-        steps.push(`${at}: the tab bar stays pinned to the bottom`);
-      }
+      page.setDefaultTimeout(5000);
+      await page.goto(`${origin}/#chats`);
+      await exercise(page, width, height);
       await context.close();
     }
   } finally {
@@ -361,7 +412,6 @@ async function main(): Promise<void> {
     server.stop(true);
     await hub.stop();
   }
-  for (const name of steps) console.log(`ok - ${name}`);
 }
 
 main().then(

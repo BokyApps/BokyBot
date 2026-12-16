@@ -114,6 +114,7 @@ export function ChatView({
   share,
   onShareApplied,
   barFooter,
+  mobileNav,
   taskByConversation,
   runs,
   onOpenTask,
@@ -253,6 +254,15 @@ export function ChatView({
   const topicStateOf = (id: Conversation["id"]) =>
     avatarState(activity[id], typing && selected?.id === id);
   const draftKey = selected?.id ?? (draft ? `new:${draft.id}` : undefined);
+  // Mobile overhaul: the bottom tab bar belongs to the root screens (the list, the drawer,
+  // the panes). A conversation keeps the whole height, its composer on the bottom edge.
+  const conversationOnScreen = open && !chatsOpen && pane === undefined;
+  const showMobileNav =
+    mobileNav !== undefined && !desktop && !conversationOnScreen;
+  // Wiki and Tasks are tabs of their own on a phone; only Routines (no tab) keeps "‹ Chats".
+  const paneHasTab =
+    showMobileNav &&
+    (nav?.state.screen === "wiki" || nav?.state.screen === "tasks");
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       {/* On mobile the list is its own screen; on md+ it is a fixed side column. OB-44: it is
@@ -316,7 +326,7 @@ export function ChatView({
             </>
           )}
         </div>
-        {powerUser && powerUser.needsYouCount > 0 ? (
+        {desktop && powerUser && powerUser.needsYouCount > 0 ? (
           <div className="shrink-0 border-b border-border px-2 py-1.5">
             <button
               type="button"
@@ -487,7 +497,7 @@ export function ChatView({
       >
         {pane !== undefined ? (
           <>
-            {onClosePane ? (
+            {onClosePane && !paneHasTab ? (
               // A phone shows the list or the pane, never both: this is the way back, and it
               // also clears the open chat, as tapping Chats in the old bar did.
               <div className="flex shrink-0 items-center border-b border-border bg-surface px-2 py-1 md:hidden">
@@ -501,7 +511,9 @@ export function ChatView({
                 </button>
               </div>
             ) : null}
-            <div className="min-h-0 flex-1 overflow-y-auto p-4">{pane}</div>
+            <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-3 md:p-4">
+              {pane}
+            </div>
           </>
         ) : (
           <ConversationPane
@@ -599,6 +611,7 @@ export function ChatView({
           />
         )}
       </section>
+      {showMobileNav ? mobileNav : null}
     </div>
   );
 }

@@ -76,10 +76,10 @@ function Command({
       <span id={`${id}-label`} className="text-sm font-medium">
         {label}
       </span>
-      <div className="flex min-w-0 items-start gap-2">
+      <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-start">
         <code
           id={`${id}-command`}
-          className="min-w-0 flex-1 break-all rounded-card bg-surface-2 px-2 py-2 font-mono text-xs"
+          className="min-w-0 break-all sm:flex-1 rounded-card bg-surface-2 px-2 py-2 font-mono text-xs"
         >
           {command}
         </code>
@@ -175,13 +175,13 @@ export function InstallNodePanel({
             <a
               href={`${origin}/install/${d.file}`}
               download
-              className="font-medium text-[var(--link)] underline underline-offset-2"
+              className="inline-flex items-center font-medium text-[var(--link)] underline underline-offset-2"
             >
               {d.label}
             </a>
             <a
               href={`${origin}/install/${d.file}.sha256`}
-              className="text-muted underline"
+              className="inline-flex items-center text-muted underline"
             >
               SHA-256
             </a>

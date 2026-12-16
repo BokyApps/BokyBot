@@ -89,7 +89,7 @@ export function ImageLightbox({ src, name, onClose }: ImageLightboxProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby={title}
-        className="relative flex max-h-[90vh] max-w-[95vw] flex-col items-center gap-2"
+        className="relative flex max-h-[calc(100dvh-2rem)] overflow-y-auto max-w-[95vw] flex-col items-center gap-2"
       >
         <h2
           id={title}
@@ -101,7 +101,7 @@ export function ImageLightbox({ src, name, onClose }: ImageLightboxProps) {
         <img
           src={src}
           alt={name}
-          className="max-h-[85vh] max-w-[90vw] rounded-card border border-border bg-bg object-contain"
+          className="max-h-[calc(100dvh-6rem)] max-w-[90vw] rounded-card border border-border bg-bg object-contain"
         />
         <button
           ref={closeButton}

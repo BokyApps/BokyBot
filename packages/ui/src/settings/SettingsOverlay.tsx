@@ -49,10 +49,16 @@ function wrapFocus(dialog: HTMLElement | null, event: KeyboardEvent): void {
 export function SettingsOverlay({
   children,
   onClose,
+  footer,
 }: {
   /** The Settings page: `SettingsPage`, or the notice a token-only tab gets. */
   children: ReactNode;
   onClose: () => void;
+  /**
+   * Mobile overhaul: the phone tab bar on the Settings index. Inside the dialog box, after
+   * the scrolling body, so the focus trap and `aria-modal` still cover it.
+   */
+  footer?: ReactNode | undefined;
 }) {
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -129,9 +135,9 @@ export function SettingsOverlay({
         aria-modal="true"
         aria-labelledby={headingId}
         tabIndex={-1}
-        className="relative flex h-full w-full max-w-[1200px] flex-col overflow-hidden bg-bg text-fg shadow-xl md:h-[calc(100dvh-4rem)] md:rounded-card md:border md:border-border"
+        className="relative flex h-full w-full max-w-[1200px] flex-col overflow-hidden bg-bg pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-fg shadow-xl md:h-[calc(100dvh-4rem)] md:rounded-card md:border md:border-border"
       >
-        <div className="flex shrink-0 items-center justify-between border-b border-border bg-surface py-1 pr-2 pl-4">
+        <div className="flex shrink-0 items-center justify-between border-b border-border bg-surface py-1 pt-[max(0.25rem,env(safe-area-inset-top))] pr-2 pl-4 md:pt-1">
           {/* The dialog's one visible title, beside its × (Sol's review of #492: one line,
               not an empty bar above a second heading). It also names the dialog when the
               content is the token-tab notice, which has no SettingsPage. */}
@@ -149,7 +155,16 @@ export function SettingsOverlay({
             ×
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>
+        <div
+          className={`min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain p-3 md:p-4 ${
+            footer
+              ? ""
+              : "pb-[max(0.75rem,env(safe-area-inset-bottom))] md:pb-4"
+          }`}
+        >
+          {children}
+        </div>
+        {footer}
       </div>
     </div>
   );

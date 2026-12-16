@@ -202,7 +202,7 @@ export function TracePanel({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="relative flex max-h-[85dvh] w-full flex-col rounded-t-card border border-border bg-bg md:h-full md:max-h-none md:w-[28rem] md:rounded-none md:border-l"
+        className="relative flex max-h-[calc(100dvh-2rem)] overflow-y-auto w-full flex-col rounded-t-card border border-border bg-bg md:h-full md:max-h-none md:w-[28rem] md:rounded-none md:border-l"
       >
         <header className="flex items-start gap-3 border-b border-border bg-surface px-4 py-3">
           <div className="min-w-0 flex-1">

@@ -659,7 +659,7 @@ export function Composer({
         event.preventDefault();
         addFiles(Array.from(event.dataTransfer.files), false);
       }}
-      className="relative border-t border-border bg-surface px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className="relative min-w-0 shrink-0 border-t border-border bg-surface px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
     >
       {fileError !== undefined ? (
         <p role="alert" className="mb-2 text-sm text-danger">
@@ -698,11 +698,11 @@ export function Composer({
         }}
       />
       {brainSlot ? (
-        <div className="mb-1.5 flex items-center justify-between gap-2">
+        <div className="mb-1.5 flex min-w-0 flex-wrap items-center justify-between gap-2">
           {brainSlot}
         </div>
       ) : null}
-      <div className="flex items-end gap-2">
+      <div className="flex min-w-0 items-end gap-1.5 md:gap-2">
         <button
           type="button"
           aria-label="Attach files"
@@ -811,7 +811,7 @@ export function Composer({
             title="Stop this reply (Esc)"
             disabled={stopping}
             onClick={onStop}
-            className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-card border border-danger/50 bg-danger/10 px-3 text-sm font-medium text-danger hover:bg-danger/20 disabled:opacity-50"
+            className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-card border border-danger bg-danger px-2 text-sm font-semibold text-white hover:opacity-90 md:px-3 disabled:opacity-50"
           >
             <span
               aria-hidden="true"
@@ -824,7 +824,7 @@ export function Composer({
           type="submit"
           disabled={!canSend}
           title={steering ? `Send now to ${steerTo ?? "the bot"}` : undefined}
-          className="min-h-11 shrink-0 rounded-card bg-accent px-4 text-sm font-medium text-accent-fg disabled:opacity-40"
+          className="min-h-11 shrink-0 rounded-card bg-accent px-2 text-sm md:px-4 font-medium text-accent-fg disabled:opacity-40"
         >
           {sending
             ? uploading

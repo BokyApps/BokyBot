@@ -29,7 +29,7 @@ export interface WikiVisualEditorProps {
 }
 
 const TOOL_BUTTON =
-  "min-h-9 rounded-md border border-border px-2 text-xs text-fg aria-pressed:border-accent aria-pressed:bg-surface-2 disabled:opacity-50";
+  "min-h-11 min-w-11 md:min-h-9 md:min-w-0 shrink-0 rounded-md border border-border px-2 text-xs text-fg aria-pressed:border-accent aria-pressed:bg-surface-2 disabled:opacity-50";
 
 function ToolButton({
   label,
@@ -106,7 +106,7 @@ function Toolbar({ editor, disabled }: { editor: Editor; disabled: boolean }) {
     <div
       role="toolbar"
       aria-label="Formatting"
-      className="flex flex-wrap items-center gap-1 rounded-card border border-border bg-surface p-1"
+      className="sticky top-0 z-10 flex min-w-0 items-center gap-1 overflow-x-auto overscroll-x-contain rounded-card md:static md:flex-wrap md:overflow-visible border border-border bg-surface p-1"
     >
       <ToolButton
         label="Heading 1"

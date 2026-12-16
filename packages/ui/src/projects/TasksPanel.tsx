@@ -238,6 +238,14 @@ export interface TasksPanelProps {
   onOpenRoutines?: (() => void) | undefined;
   onSend?: ChatViewProps["onSend"] | undefined;
   defaultActivityOpen?: boolean | undefined;
+  /**
+   * Mobile overhaul (phase D): below `md` the list and the thread are two screens. `true`
+   * shows the thread with a "‹ Tasks" back row, `false` the list. Undefined keeps the old
+   * stacked layout (a bare panel in a test or the proof). Desktop always shows both.
+   */
+  detailOpen?: boolean | undefined;
+  /** The thread's phone back row, for a task; a routine just clears its selection. */
+  onBack?: (() => void) | undefined;
 }
 
 export function TasksPanel({
@@ -308,6 +316,8 @@ export function TasksPanel({
   onOpenRoutines,
   onSend,
   defaultActivityOpen = false,
+  detailOpen,
+  onBack,
 }: TasksPanelProps) {
   const now = (clock ?? Date.now)();
   const [createOpen, setCreateOpen] = useState(false);
@@ -506,6 +516,99 @@ export function TasksPanel({
     );
   };
 
+  const masterDetail = detailOpen !== undefined;
+  const thread = (
+    <TaskThreadPane
+      task={selectedTask}
+      routine={selectedRoutine}
+      bots={bots}
+      swarmByBot={swarmByBot}
+      messages={messages}
+      activeRun={activeRun}
+      runs={runs}
+      runIds={activeRunIds}
+      stepsByRun={stepsByRun}
+      devices={devices}
+      approvals={approvals}
+      onApproval={onApproval}
+      busyApprovalId={busyApprovalId}
+      approvalError={approvalError}
+      browserHelps={browserHelps}
+      onTakeOver={onTakeOver}
+      busyBrowserHelpId={busyBrowserHelpId}
+      browserHelpError={browserHelpError}
+      desktopHelps={desktopHelps}
+      onDesktopOpen={onDesktopOpen}
+      onDesktopDone={onDesktopDone}
+      openedDesktopHelpId={openedDesktopHelpId}
+      busyDesktopHelpId={busyDesktopHelpId}
+      desktopHelpError={desktopHelpError}
+      screenSessions={screenSessions}
+      onEndScreenSession={onEndScreenSession}
+      busyScreenSessionKey={busyScreenSessionKey}
+      screenSessionError={screenSessionError}
+      secretRequests={secretRequests}
+      onSecretSubmit={onSecretSubmit}
+      onSecretCancel={onSecretCancel}
+      busySecretId={busySecretId}
+      secretError={secretError}
+      quarantines={quarantines}
+      onQuarantineKeep={onQuarantineKeep}
+      onQuarantineDiscard={onQuarantineDiscard}
+      busyQuarantineId={busyQuarantineId}
+      quarantineError={quarantineError}
+      trace={trace}
+      onOpenTrace={onOpenTrace}
+      onStopRun={onStopRun}
+      stoppingRunId={stoppingRunId}
+      stopError={stopError}
+      userAvatar={userAvatar}
+      clock={clock}
+      upload={upload}
+      busy={busy}
+      onNewTask={onCreateTask ? () => setCreateOpen(true) : undefined}
+      onUpdateTask={
+        onUpdateTask
+          ? async (input) => {
+              await runAction(() => onUpdateTask(input));
+            }
+          : undefined
+      }
+      onHandoffTask={
+        onHandoffTask
+          ? async (input) => {
+              await runAction(() => onHandoffTask(input));
+            }
+          : undefined
+      }
+      onRunTask={
+        onRunTask
+          ? async (taskId) => {
+              await runAction(() => onRunTask(taskId));
+            }
+          : undefined
+      }
+      onDeleteTask={
+        onDeleteTask
+          ? async (taskId) => {
+              await runAction(() => onDeleteTask(taskId));
+            }
+          : undefined
+      }
+      onToggleRoutine={
+        onToggleRoutine
+          ? async (routine) => {
+              await runAction(() => onToggleRoutine(routine));
+            }
+          : undefined
+      }
+      onOpenSourceChat={onOpenSourceChat}
+      onOpenRoutines={onOpenRoutines}
+      onSend={onSend}
+      defaultActivityOpen={defaultActivityOpen}
+    />
+  );
+
   return (
     <section
       aria-label="Tasks"
@@ -514,7 +617,11 @@ export function TasksPanel({
       {/* Left sidebar */}
       <aside
         aria-label="Tasks list"
-        className="flex max-h-72 w-full shrink-0 flex-col gap-3 overflow-y-auto border-b border-border bg-surface p-3 md:max-h-none md:w-72 md:border-r md:border-b-0"
+        className={
+          masterDetail
+            ? `${detailOpen ? "hidden" : "flex"} min-h-0 w-full flex-1 flex-col gap-3 overflow-y-auto bg-surface p-3 md:flex md:w-72 md:flex-none md:shrink-0 md:border-r md:border-border`
+            : "flex max-h-72 w-full shrink-0 flex-col gap-3 overflow-y-auto border-b border-border bg-surface p-3 md:max-h-none md:w-72 md:border-r md:border-b-0"
+        }
       >
         <div className="flex items-center justify-between gap-2">
           <h1 className="text-base font-semibold text-fg">Tasks</h1>
@@ -523,7 +630,7 @@ export function TasksPanel({
               type="button"
               disabled={busy}
               onClick={() => setCreateOpen(true)}
-              className="min-h-9 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-60"
+              className="min-h-11 shrink-0 rounded-card bg-accent px-3 py-1 text-xs font-medium text-accent-fg disabled:opacity-60 md:min-h-9 md:px-2.5"
             >
               + New task
             </button>
@@ -663,95 +770,28 @@ export function TasksPanel({
       </aside>
 
       {/* Right thread pane */}
-      <TaskThreadPane
-        task={selectedTask}
-        routine={selectedRoutine}
-        bots={bots}
-        swarmByBot={swarmByBot}
-        messages={messages}
-        activeRun={activeRun}
-        runs={runs}
-        runIds={activeRunIds}
-        stepsByRun={stepsByRun}
-        devices={devices}
-        approvals={approvals}
-        onApproval={onApproval}
-        busyApprovalId={busyApprovalId}
-        approvalError={approvalError}
-        browserHelps={browserHelps}
-        onTakeOver={onTakeOver}
-        busyBrowserHelpId={busyBrowserHelpId}
-        browserHelpError={browserHelpError}
-        desktopHelps={desktopHelps}
-        onDesktopOpen={onDesktopOpen}
-        onDesktopDone={onDesktopDone}
-        openedDesktopHelpId={openedDesktopHelpId}
-        busyDesktopHelpId={busyDesktopHelpId}
-        desktopHelpError={desktopHelpError}
-        screenSessions={screenSessions}
-        onEndScreenSession={onEndScreenSession}
-        busyScreenSessionKey={busyScreenSessionKey}
-        screenSessionError={screenSessionError}
-        secretRequests={secretRequests}
-        onSecretSubmit={onSecretSubmit}
-        onSecretCancel={onSecretCancel}
-        busySecretId={busySecretId}
-        secretError={secretError}
-        quarantines={quarantines}
-        onQuarantineKeep={onQuarantineKeep}
-        onQuarantineDiscard={onQuarantineDiscard}
-        busyQuarantineId={busyQuarantineId}
-        quarantineError={quarantineError}
-        trace={trace}
-        onOpenTrace={onOpenTrace}
-        onStopRun={onStopRun}
-        stoppingRunId={stoppingRunId}
-        stopError={stopError}
-        userAvatar={userAvatar}
-        clock={clock}
-        upload={upload}
-        busy={busy}
-        onNewTask={onCreateTask ? () => setCreateOpen(true) : undefined}
-        onUpdateTask={
-          onUpdateTask
-            ? async (input) => {
-                await runAction(() => onUpdateTask(input));
-              }
-            : undefined
-        }
-        onHandoffTask={
-          onHandoffTask
-            ? async (input) => {
-                await runAction(() => onHandoffTask(input));
-              }
-            : undefined
-        }
-        onRunTask={
-          onRunTask
-            ? async (taskId) => {
-                await runAction(() => onRunTask(taskId));
-              }
-            : undefined
-        }
-        onDeleteTask={
-          onDeleteTask
-            ? async (taskId) => {
-                await runAction(() => onDeleteTask(taskId));
-              }
-            : undefined
-        }
-        onToggleRoutine={
-          onToggleRoutine
-            ? async (routine) => {
-                await runAction(() => onToggleRoutine(routine));
-              }
-            : undefined
-        }
-        onOpenSourceChat={onOpenSourceChat}
-        onOpenRoutines={onOpenRoutines}
-        onSend={onSend}
-        defaultActivityOpen={defaultActivityOpen}
-      />
+      {masterDetail ? (
+        <div
+          className={`${detailOpen ? "flex" : "hidden"} min-h-0 min-w-0 flex-1 flex-col md:flex`}
+        >
+          <div className="flex shrink-0 items-center border-b border-border bg-surface px-2 py-1 md:hidden">
+            <button
+              type="button"
+              aria-label="Back to tasks"
+              onClick={() => {
+                if (selectedRoutine) onSelectRoutine?.(undefined);
+                else onBack?.();
+              }}
+              className="min-h-11 rounded-card px-2 text-sm text-accent"
+            >
+              ‹ Tasks
+            </button>
+          </div>
+          {thread}
+        </div>
+      ) : (
+        thread
+      )}
 
       {onCreateTask ? (
         <TaskCreateDialog

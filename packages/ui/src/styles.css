@@ -247,6 +247,19 @@ body {
   height: 100%;
   background: #2a2d36;
 }
+/* Mobile overhaul: on a phone the ten fixed segments (~240px) could push a narrow card wider
+   than the screen. Below `md` the bar may shrink to its container and each segment with it;
+   desktop keeps OB-U5's fixed segments. */
+.hp-bar {
+  max-width: calc(100% - 4px);
+}
+@media (max-width: 767px) {
+  .hp-seg {
+    flex: 0 1 22px;
+    width: auto;
+    min-width: 6px;
+  }
+}
 .hp-fill {
   display: block;
   height: 100%;
@@ -491,6 +504,70 @@ body {
   line-height: var(--chat-line-height);
 }
 
+/* ── Mobile overhaul (360×800 / 390×844, browsers and the Android Hub WebView) ─────────── */
+
+/* Long words, URLs, ids and code never widen the page: they wrap or scroll in their own box. */
+.chat-markdown,
+.wiki-prose {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-markdown pre,
+.wiki-prose pre {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.chat-markdown pre code,
+.wiki-prose pre code {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+/* A table scrolls inside its own wrapper (TableBlock, TipTap's `.tableWrapper`). A bare table
+   with no wrapper becomes its own horizontal scroller instead of stretching the column. */
+.wiki-prose .tableWrapper {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.chat-markdown > table,
+.wiki-prose > table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (max-width: 767px) {
+  /* Inline code, pills and long links wrap instead of stretching a bubble or card. */
+  .chat-markdown :not(pre) > code,
+  .wiki-prose :not(pre) > code,
+  .chat-markdown a,
+  .wiki-prose a {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  /* No phone screen scrolls sideways or rubber-bands the whole shell. */
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: hidden;
+    overscroll-behavior-y: none;
+  }
+}
+
+/* iOS Safari zooms the page into any focused field under 16px and never zooms back out. The
+   guard is scoped to iOS (`-webkit-touch-callout`) so the chat-font setting still applies on
+   Android and the desktop. */
+@supports (-webkit-touch-callout: none) {
+  @media (max-width: 767px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    select,
+    textarea {
+      font-size: max(16px, 1em);
+    }
+  }
+}
+
 /* Live Room (`BotCallRoom.tsx`) and the live Kanban card: a soft glow on a tile whose bot is
    working, thinking or talking, a pulsing live dot, and tiny speaking bars. Theme tokens only,
    and all of it holds still under reduced motion. */
@@ -577,5 +654,32 @@ dialog::backdrop {
   }
   .bot-speaking-bars > span {
     transform: scaleY(0.6);
+  }
+}
+
+@media (max-width: 767px) {
+  /* Include controls in nested dialogs and panels. Keep prose links inline. */
+  :where(main, [role="dialog"], dialog)
+  :where(
+    button,
+    summary,
+    [role="button"],
+    [role="radio"],
+    [role="switch"],
+    a:not(p a, .wiki-prose a, .chat-markdown a)
+  ) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  :where(main, [role="dialog"], dialog)
+    :where(
+      select,
+      input:not([type="radio"], [type="checkbox"], [type="file"]),
+      textarea
+    ) {
+    max-width: 100%;
+  }
+  :where([role="dialog"], dialog, main) {
+    overflow-wrap: anywhere;
   }
 }
