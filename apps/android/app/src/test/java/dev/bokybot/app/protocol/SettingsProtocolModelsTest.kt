@@ -188,4 +188,61 @@ class SettingsProtocolModelsTest {
     assertEquals(PolicyModeValues.ASK, res.device.policy.write)
     assertEquals(emptyList<String>(), res.device.sharedWith)
   }
+
+  @Test
+  fun `subscription usage decodes every provider, many windows and unavailable accounts`() {
+    val raw =
+      """
+      {"subscriptions":[
+        {"id":"claude-code","checkedAt":1700000000000,"accounts":[{"label":"me@example.com","windows":[
+          {"name":"5-hour","usedPercent":12,"resetsAt":1700000600000},
+          {"name":"Weekly","usedPercent":48.5,"resetsAt":1700600000000},
+          {"name":"Weekly Opus","usedPercent":100}]}]},
+        {"id":"codex","checkedAt":1,"accounts":[
+          {"label":"a@example.com","windows":[{"name":"Weekly","usedPercent":60}]},
+          {"label":"b@example.com","windows":[],"unavailable":true}]},
+        {"id":"grok","checkedAt":1,"accounts":[{"label":"Grok","windows":[{"name":"Monthly","usedPercent":0}]}]},
+        {"id":"antigravity","checkedAt":1,"accounts":[{"label":"x","windows":[]}]},
+        {"id":"opencode-go","checkedAt":1,"accounts":[{"label":"y","windows":[{"name":"Daily","usedPercent":5}]}]},
+        {"id":"commandcode","checkedAt":1,"accounts":[{"label":"z","windows":[{"name":"Monthly","usedPercent":99}]}]}
+      ]}
+      """.trimIndent()
+    val res = json.decodeFromString(SubscriptionUsageResult.serializer(), raw)
+    assertEquals(
+      listOf("claude-code", "codex", "grok", "antigravity", "opencode-go", "commandcode"),
+      res.subscriptions.map { it.id },
+    )
+    val claude = res.subscriptions[0]
+    assertEquals(1_700_000_000_000L, claude.checkedAt)
+    val windows = claude.accounts.single().windows
+    assertEquals(listOf("5-hour", "Weekly", "Weekly Opus"), windows.map { it.name })
+    assertEquals(12.0, windows[0].usedPercent, 0.0)
+    assertEquals(1_700_000_600_000L, windows[0].resetsAt)
+    assertEquals(48.5, windows[1].usedPercent, 0.0)
+    assertNull(windows[2].resetsAt)
+    val codex = res.subscriptions[1].accounts
+    assertEquals(2, codex.size)
+    assertNull(codex[0].unavailable)
+    assertEquals(true, codex[1].unavailable)
+    assertTrue(codex[1].windows.isEmpty())
+  }
+
+  @Test
+  fun `subscription usage tolerates missing and unknown fields`() {
+    val empty = json.decodeFromString(SubscriptionUsageResult.serializer(), "{}")
+    assertTrue(empty.subscriptions.isEmpty())
+
+    val raw =
+      """{"subscriptions":[{"future":"x","accounts":[{"windows":[{"extra":1}]},{}]},{"id":"new-provider","accounts":[{"label":"q","windows":[{"name":"Hourly","usedPercent":3,"burst":true}],"tier":"pro"}]}],"servedBy":"hub"}"""
+    val res = json.decodeFromString(SubscriptionUsageResult.serializer(), raw)
+    val partial = res.subscriptions[0]
+    assertEquals("", partial.id)
+    assertEquals(0L, partial.checkedAt)
+    assertEquals("", partial.accounts[0].label)
+    assertEquals(UsageWindow(name = "", usedPercent = 0.0, resetsAt = null), partial.accounts[0].windows.single())
+    assertTrue(partial.accounts[1].windows.isEmpty())
+    assertNull(partial.accounts[1].unavailable)
+    assertEquals("new-provider", res.subscriptions[1].id)
+    assertEquals(3.0, res.subscriptions[1].accounts.single().windows.single().usedPercent, 0.0)
+  }
 }

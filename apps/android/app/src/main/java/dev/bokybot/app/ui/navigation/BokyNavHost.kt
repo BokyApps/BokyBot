@@ -37,11 +37,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,6 +59,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import dev.bokybot.app.protocol.Approval
+import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.ui.AppViewModel
 import dev.bokybot.app.ui.NavEvent
@@ -68,6 +71,8 @@ import dev.bokybot.app.ui.settings.DeviceAccessActions
 import dev.bokybot.app.ui.settings.SettingsScreen
 import dev.bokybot.app.ui.settings.StepUpReauthDialog
 import dev.bokybot.app.ui.tasks.TasksScreen
+import dev.bokybot.app.ui.usage.SubscriptionUsageController
+import dev.bokybot.app.ui.usage.SubscriptionUsageTopBarChip
 import kotlinx.serialization.Serializable
 
 @Serializable data object OnboardingRoute
@@ -137,6 +142,21 @@ fun BokyNavHost(
   val uploadsByComposer by viewModel.uploadsByComposer.collectAsStateWithLifecycle()
   val routines by viewModel.routines.collectAsStateWithLifecycle()
   val tasksRefreshing by viewModel.tasksRefreshing.collectAsStateWithLifecycle()
+
+  // Subscription usage (owner only): one controller feeds the top bar, Settings and Brains › Usage.
+  val usageScope = rememberCoroutineScope()
+  val usageController =
+    remember(viewModel) {
+      SubscriptionUsageController(
+        scope = usageScope,
+        fetchUsage = { refresh -> viewModel.settings.rpc().usageSubscriptions(refresh) },
+      )
+    }
+  DisposableEffect(usageController) { onDispose { usageController.close() } }
+  LaunchedEffect(usageController, activeHub?.id, hubState.user?.id, isOwner, connectionState) {
+    usageController.updateSession(activeHub?.id, hubState.user?.id, isOwner, connectionState)
+  }
+  val usageState by usageController.state.collectAsStateWithLifecycle()
 
   val snackbarHostState = remember { SnackbarHostState() }
   var selectedTab by rememberSaveable { mutableStateOf(HomeTab.CHATS) }
@@ -341,6 +361,16 @@ fun BokyNavHost(
                     style = MaterialTheme.typography.titleLarge,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              },
+              actions = {
+                if (isOwner && connectionState is ConnectionState.Live) {
+                  SubscriptionUsageTopBarChip(
+                    state = usageState,
+                    isOwner = isOwner,
+                    onRefresh = { usageController.refresh(force = true) },
+                    modifier = Modifier.padding(end = 8.dp),
                   )
                 }
               },
@@ -566,6 +596,8 @@ fun BokyNavHost(
                   onSetAutoDownloadOnWifi = onSetAutoDownloadOnWifi,
                   onSetThemeMode = { mode -> viewModel.setThemeMode(mode) },
                   onShowToast = { msg -> viewModel.showMessage(msg) },
+                  usageState = usageState,
+                  onRefreshUsage = { usageController.refresh(force = true) },
                 )
               }
             }

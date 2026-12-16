@@ -131,6 +131,17 @@ Gradle invocation on Hilda must hold `/tmp/bokybot-gradle.lock`, including tests
 flock -w 600 /tmp/bokybot-gradle.lock env JAVA_HOME="$HOME/.local/jdk-17" ANDROID_HOME="$HOME/Android/Sdk" apps/android/gradlew -p apps/android testDebugUnitTest guardFoss assembleDebug lintDebug --no-daemon --no-configuration-cache
 ```
 
+## Subscription usage (owner only)
+
+The owner sees the same limits as the website's usage panel (`packages/ui/src/brains/SubscriptionUsage.tsx`),
+read live from the Hub's `usage.subscriptions`; the app keeps no copy of its own. One
+`SubscriptionUsageController` (`ui/usage/`) feeds three places: a cycling heart pill in the top bar
+(tap for the full panel in a bottom sheet), a collapsible card at the top of Settings, and the top of
+Brains › Usage. It reads once when the connection goes live (the Hub's 5-minute cache answers), polls
+every 5 minutes while live, and Refresh sends `refresh: true`. Changing Hub or user, losing
+ownership, or signing out wipes what was shown at once and drops any reply still in flight. A
+member never calls `usage.subscriptions`.
+
 ## Widget and shortcuts
 
 **The favourite-bot widget.** A widget shows one bot: its avatar, its name and its Hub. It
