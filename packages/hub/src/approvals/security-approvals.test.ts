@@ -694,8 +694,14 @@ describe("device.rename (custom display name, reset, sharing privacy, and step-u
     );
 
     // Both owner and sharee receive device.updated, with sharedWith redacted for sharee
-    const ownerEvents: Event[] = h.storage.events.list(u, 0, 100);
-    const shareeEvents: Event[] = h.storage.events.list(bob.user.id, 0, 100);
+    const ownerEvents: Event[] = h.storage.events.list(u, {
+      after: 0,
+      limit: 100,
+    });
+    const shareeEvents: Event[] = h.storage.events.list(bob.user.id, {
+      after: 0,
+      limit: 100,
+    });
     const ownerUpdate = ownerEvents.findLast(
       (e) => e.type === "device.updated",
     );
