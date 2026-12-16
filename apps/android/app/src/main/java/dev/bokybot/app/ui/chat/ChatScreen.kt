@@ -215,8 +215,9 @@ fun ChatScreen(
     remember(activeRun?.id, latestRun?.id, latestRun?.status, latestRun?.finishedAt, messages) {
       HubSelectors.shouldShowFailedRunCard(activeRun, latestRun, messages)
     }
-  // The chat's own approvals plus, in a bot's main chat (or its draft), the pending ones of
-  // the bot's background tasks and other threads, each once (resolved by the same approvalId).
+  // As on the Hub website: the chat's own approvals plus the pending ones of background tasks
+  // routed to it (their source chat, else their bot's main chat; unattached tasks in the bot's
+  // draft), each once and answered by the same approvalId.
   val pendingApprovals =
     remember(
       hubState.approvals,

@@ -71,6 +71,7 @@ import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.protocol.Conversation
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.share.StagedShare
+import dev.bokybot.app.state.ApprovalBadgeIndex
 import dev.bokybot.app.state.BotChatGroup
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.state.HubState
@@ -116,25 +117,23 @@ fun ChatsScreen(
   val runningBotIds = remember(hubState.runs) {
     hubState.runs.values.asSequence().filter { it.isActive }.map { it.botId }.toHashSet()
   }
+  // Approval attention, built once from exactly the cards the chats show; reused by the
+  // bot ordering, the bot badges and the topic rows.
+  val approvalBadges =
+    remember(hubState.bots, hubState.approvals, hubState.tasks, hubState.conversations, hubState.runs) {
+      HubSelectors.approvalBadgeIndex(hubState)
+    }
   val botGroups =
     remember(
       hubState.bots,
       hubState.conversations,
       hubState.tasks,
       hubState.messages,
-      hubState.approvals,
-      hubState.runs,
       hubState.primaryBotId,
       selectedBotFilter,
+      approvalBadges,
     ) {
-      HubSelectors.botChatGroups(hubState, selectedBotFilter)
-    }
-  // Bots with an approval waiting anywhere (main chat, topics, background tasks).
-  val pendingApprovalCountByBot =
-    remember(activeBots, hubState.approvals, hubState.tasks, hubState.conversations, hubState.runs) {
-      activeBots
-        .associate { it.id to HubSelectors.pendingApprovalCountForBot(hubState, it.id) }
-        .filterValues { it > 0 }
+      HubSelectors.botChatGroups(hubState, selectedBotFilter, approvalBadges)
     }
 
   Scaffold(
@@ -170,7 +169,7 @@ fun ChatsScreen(
           bots = activeBots,
           selectedBotId = selectedBotFilter,
           runningBotIds = runningBotIds,
-          pendingApprovalBotIds = pendingApprovalCountByBot.keys,
+          pendingApprovalBotIds = approvalBadges.countByBot.keys,
           hubOrigin = hub?.origin,
           imageLoader = imageLoader,
           onSelectBot = { botId ->
@@ -230,7 +229,7 @@ fun ChatsScreen(
         SingleBotChatView(
           group = group,
           hubState = hubState,
-          pendingApprovalCount = pendingApprovalCountByBot[group.bot.id] ?: 0,
+          approvalBadges = approvalBadges,
           hubOrigin = hub?.origin,
           imageLoader = imageLoader,
           topicsExpanded = isTopicsExpanded,
@@ -260,7 +259,7 @@ fun ChatsScreen(
             AllBotsGroupItem(
               group = group,
               hubState = hubState,
-              pendingApprovalCount = pendingApprovalCountByBot[group.bot.id] ?: 0,
+              approvalBadges = approvalBadges,
               hubOrigin = hub?.origin,
               imageLoader = imageLoader,
               topicsExpanded = isExpanded,
@@ -560,7 +559,7 @@ private fun BotSelectorStrip(
 private fun SingleBotChatView(
   group: BotChatGroup,
   hubState: HubState,
-  pendingApprovalCount: Int,
+  approvalBadges: ApprovalBadgeIndex,
   hubOrigin: String?,
   imageLoader: ImageLoader,
   topicsExpanded: Boolean,
@@ -575,6 +574,7 @@ private fun SingleBotChatView(
 ) {
   val bot = group.bot
   val mainConv = group.mainConversation
+  val pendingApprovalCount = approvalBadges.countForBot(bot.id)
   val mainPreview = rememberConversationPreview(hubState, mainConv, isMain = true, botName = bot.name)
   val hasTopicActivity =
     remember(hubState.runs, hubState.messages, hubState.lastReadAtByConversation, group.topics) {
@@ -777,6 +777,7 @@ private fun SingleBotChatView(
           TopicThreadsBranch(
             topics = group.topics,
             hubState = hubState,
+            approvalBadges = approvalBadges,
             startIndent = 10.dp,
             onOpenTopic = { topic -> onOpenChat(topic.id, topic.botId) },
             onRenameTopic = onRenameTopic,
@@ -795,7 +796,7 @@ private fun SingleBotChatView(
 private fun AllBotsGroupItem(
   group: BotChatGroup,
   hubState: HubState,
-  pendingApprovalCount: Int,
+  approvalBadges: ApprovalBadgeIndex,
   hubOrigin: String?,
   imageLoader: ImageLoader,
   topicsExpanded: Boolean,
@@ -810,6 +811,7 @@ private fun AllBotsGroupItem(
 ) {
   val bot = group.bot
   val mainConv = group.mainConversation
+  val pendingApprovalCount = approvalBadges.countForBot(bot.id)
   val mainPreview = rememberConversationPreview(hubState, mainConv, isMain = true, botName = bot.name)
   val hasTopicActivity =
     remember(hubState.runs, hubState.messages, hubState.lastReadAtByConversation, group.topics) {
@@ -955,6 +957,7 @@ private fun AllBotsGroupItem(
           TopicThreadsBranch(
             topics = group.topics,
             hubState = hubState,
+            approvalBadges = approvalBadges,
             startIndent = 12.dp,
             onOpenTopic = { topic -> onOpenChat(topic.id, topic.botId) },
             onRenameTopic = onRenameTopic,
@@ -1028,6 +1031,7 @@ private fun TopicsTogglePill(
 private fun TopicThreadsBranch(
   topics: List<Conversation>,
   hubState: HubState,
+  approvalBadges: ApprovalBadgeIndex,
   startIndent: androidx.compose.ui.unit.Dp,
   onOpenTopic: (Conversation) -> Unit,
   onRenameTopic: (Conversation) -> Unit,
@@ -1060,6 +1064,7 @@ private fun TopicThreadsBranch(
         TopicThreadRow(
           conversation = topic,
           hubState = hubState,
+          approvalCount = approvalBadges.countForConversation(topic.id),
           onClick = { onOpenTopic(topic) },
           onRename = { onRenameTopic(topic) },
           onManageGroup = { onManageGroup(topic) },
@@ -1076,6 +1081,7 @@ private fun TopicThreadsBranch(
 private fun TopicThreadRow(
   conversation: Conversation,
   hubState: HubState,
+  approvalCount: Int,
   onClick: () -> Unit,
   onRename: () -> Unit,
   onManageGroup: () -> Unit,
@@ -1083,10 +1089,6 @@ private fun TopicThreadRow(
   onDelete: () -> Unit,
 ) {
   val preview = rememberConversationPreview(hubState, conversation, isMain = false, botName = null)
-  val approvalCount =
-    remember(hubState.approvals, hubState.tasks, hubState.conversations, hubState.runs, conversation.id) {
-      HubSelectors.pendingApprovalCountForConversation(hubState, conversation.id)
-    }
   val title = conversation.title.ifBlank { "Untitled topic" }
   val extraBots = (conversation.participantBotIds.size - 1).coerceAtLeast(0)
   val haptics = LocalHapticFeedback.current

@@ -650,7 +650,11 @@ fun BokyNavHost(
           onBack = { navController.popBackStack() },
           onLoadOlderMessages = { convId -> viewModel.loadOlderMessages(convId) },
           onLoadTraceSteps = { runId -> viewModel.loadRunTraceSteps(runId) },
-          onOpenConversation = { cid, bid -> navigateToChat(cid, bid) },
+          // Pushed on top of this chat (not via navigateToChat, which pops to Home), so Back
+          // returns to the main chat the mirrored card was opened from.
+          onOpenConversation = { cid, bid ->
+            navController.navigate(ChatRoute(conversationId = cid, botId = bid))
+          },
         )
       }
     }

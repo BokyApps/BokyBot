@@ -43,8 +43,8 @@ data class HubState(
 )
 
 /**
- * Where a card mirrored into a bot's main chat came from: a background task ([isTask], with
- * [taskId] when its record is known) or another thread of the bot. [conversationId] opens it.
+ * Where a card routed into a chat came from: a background task ([isTask], with [taskId] when
+ * its record is known) or another thread. [conversationId] opens it.
  */
 data class MirroredApprovalSource(
   val label: String,
@@ -53,6 +53,23 @@ data class MirroredApprovalSource(
   val isTask: Boolean,
   val taskId: String? = null,
 )
+
+/** Per-bot and per-conversation approval attention, from [HubSelectors.approvalBadgeIndex]. */
+data class ApprovalBadgeIndex(
+  val countByBot: Map<String, Int>,
+  val latestAtByBot: Map<String, Long>,
+  val countByConversation: Map<String, Int>,
+) {
+  fun countForBot(botId: String): Int = countByBot[botId] ?: 0
+
+  fun latestAtForBot(botId: String): Long? = latestAtByBot[botId]
+
+  fun countForConversation(conversationId: String): Int = countByConversation[conversationId] ?: 0
+
+  companion object {
+    val EMPTY = ApprovalBadgeIndex(emptyMap(), emptyMap(), emptyMap())
+  }
+}
 
 data class BotChatGroup(
   val bot: Bot,
@@ -122,6 +139,7 @@ object HubSelectors {
   fun botChatGroups(
     state: HubState,
     selectedBotId: String? = null,
+    badges: ApprovalBadgeIndex = approvalBadgeIndex(state),
   ): List<BotChatGroup> {
     val taskConvIds = taskConversationIds(state)
     val visibleBots =
@@ -148,7 +166,7 @@ object HubSelectors {
         val mainActivity = mainConv?.let { conversationActivityAt(state, it) } ?: 0L
         val topicsActivity = topics.maxOfOrNull { conversationActivityAt(state, it) } ?: 0L
         // A bot whose background task just asked for an approval rises to the top.
-        val approvalActivity = latestPendingApprovalAtForBot(state, bot.id) ?: 0L
+        val approvalActivity = badges.latestAtForBot(bot.id) ?: 0L
         BotChatGroup(
           bot = bot,
           mainConversation = mainConv,
@@ -255,66 +273,97 @@ object HubSelectors {
   fun pendingApprovalsFor(state: HubState, conversationId: String): List<Approval> =
     pendingApprovals(state).filter { it.conversationId == conversationId }
 
-  /** OQ-01: an ask on a shared device decided by its owner, never mirrored into a chat. */
+  /** OQ-01: an ask on a shared device decided by its owner, never routed into another chat. */
   private fun isCrossUser(approval: Approval): Boolean =
     approval.deciderId != null && approval.deciderId != approval.userId
 
-  private fun isMirrorable(approval: Approval): Boolean =
-    approval.status == "pending" && !isCrossUser(approval)
-
-  private fun tasksByConversation(state: HubState): Map<String, Task> =
-    state.tasks.values.associateBy { it.conversationId }
-
   /**
-   * The bot whose main chat mirrors [approval]: a background task's assigned bot
-   * (`task.botId`, so a handed-off task follows its new bot), a live non-main thread's own
-   * bot, or — while the conversation has not synced yet — its run's bot. Null for a main
-   * chat's own approvals and for archived threads.
+   * Where each background task's cards are routed, exactly as the Hub website routes them
+   * (`selectTaskTargetConversationId` in `packages/client`):
+   * 1. the task's live, unarchived, non-task source chat (`sourceConversationId`);
+   * 2. otherwise its assigned bot's (`task.botId`) active main chat — the oldest live,
+   *    non-task `main` conversation;
+   * 3. otherwise nowhere yet: the task is "unattached" and shows in that bot's draft chat.
    */
-  private fun mirrorBotIdFor(
-    state: HubState,
-    approval: Approval,
-    taskByConv: Map<String, Task>,
-  ): String? {
-    taskByConv[approval.conversationId]?.let { return it.botId }
-    val conv = state.conversations[approval.conversationId]
-    if (conv != null) return if (!conv.isMain && conv.archivedAt == null) conv.botId else null
-    return state.runs[approval.runId]?.botId
+  class TaskRouting(
+    val targetByTaskId: Map<String, String>,
+    val tasksByTarget: Map<String, List<Task>>,
+    val unattachedByBot: Map<String, List<Task>>,
+    val taskByConversation: Map<String, Task>,
+  )
+
+  fun taskRouting(state: HubState): TaskRouting {
+    val taskByConv = state.tasks.values.associateBy { it.conversationId }
+    val mainByBot = HashMap<String, Conversation>()
+    for (c in state.conversations.values) {
+      if (!c.isMain || c.archivedAt != null || c.id in taskByConv) continue
+      val prev = mainByBot[c.botId]
+      if (prev == null || c.createdAt < prev.createdAt || (c.createdAt == prev.createdAt && c.id < prev.id)) {
+        mainByBot[c.botId] = c
+      }
+    }
+    val targetByTaskId = HashMap<String, String>()
+    val tasksByTarget = HashMap<String, MutableList<Task>>()
+    val unattachedByBot = HashMap<String, MutableList<Task>>()
+    for (task in orderedTasks(state)) {
+      var target: String? = null
+      val source = task.sourceConversationId
+      if (source != null && source != task.conversationId && source !in taskByConv) {
+        val src = state.conversations[source]
+        if (src != null && src.archivedAt == null) target = src.id
+      }
+      if (target == null) {
+        val main = mainByBot[task.botId]
+        if (main != null && main.id != task.conversationId) target = main.id
+      }
+      if (target != null) {
+        targetByTaskId[task.id] = target
+        tasksByTarget.getOrPut(target) { ArrayList() } += task
+      } else {
+        unattachedByBot.getOrPut(task.botId) { ArrayList() } += task
+      }
+    }
+    return TaskRouting(targetByTaskId, tasksByTarget, unattachedByBot, taskByConv)
   }
 
+  /** The chat a background task's cards are routed to, or null while it has none (draft). */
+  fun taskTargetConversationId(state: HubState, taskId: String): String? =
+    taskRouting(state).targetByTaskId[taskId]
+
   /**
-   * The pending approvals a chat shows, oldest first (`createdAt`, then `id`), each once:
-   * - a background task's own thread: only its direct approvals;
-   * - a bot's main chat, or its draft ([conversationId] null with [fallbackBotId]): its direct
-   *   approvals plus every pending, non-OQ-01 approval of the bot's tasks (by `task.botId`),
-   *   of tasks started from this chat, of the bot's other live threads, and of the bot's runs
-   *   whose conversation has not synced yet;
-   * - a topic: its direct approvals plus those of tasks started from it.
-   * Approvals of another bot's tasks or threads never appear, unless started from this chat.
+   * The pending approvals a chat shows, oldest first (`createdAt`, then `id`), each once —
+   * the Hub website's `selectChatApprovals`: the chat's own pending approvals plus the
+   * pending, non-OQ-01 approvals of the background tasks routed to it ([taskRouting]). With
+   * no [conversationId], the bot's draft chat ([fallbackBotId]) shows the approvals of its
+   * unattached tasks. A task's own thread shows only its own approvals (no task routes into
+   * a task thread). Resolving an approval drops it from every chat at once.
    */
   fun chatPendingApprovalsFor(
     state: HubState,
     conversationId: String?,
     fallbackBotId: String? = null,
+  ): List<Approval> = chatPendingApprovalsFor(state, taskRouting(state), pendingApprovals(state), conversationId, fallbackBotId)
+
+  private fun chatPendingApprovalsFor(
+    state: HubState,
+    routing: TaskRouting,
+    pending: List<Approval>,
+    conversationId: String?,
+    fallbackBotId: String?,
   ): List<Approval> {
-    val pending = pendingApprovals(state)
-    val taskByConv = tasksByConversation(state)
-    if (conversationId == null) {
-      if (fallbackBotId == null) return emptyList()
-      return pending.filter { isMirrorable(it) && mirrorBotIdFor(state, it, taskByConv) == fallbackBotId }
+    val routedTasks =
+      when {
+        conversationId != null -> routing.tasksByTarget[conversationId].orEmpty()
+        fallbackBotId != null -> routing.unattachedByBot[fallbackBotId].orEmpty()
+        else -> return emptyList()
+      }
+    val routedConvIds = routedTasks.mapTo(HashSet()) { it.conversationId }
+    if (conversationId != null && routedConvIds.isEmpty()) {
+      return pending.filter { it.conversationId == conversationId }
     }
-    if (conversationId in taskByConv) return pending.filter { it.conversationId == conversationId }
-    val conv = state.conversations[conversationId]
-    val mainBotId = conv?.takeIf { it.isMain }?.botId
     return pending.filter { a ->
-      a.conversationId == conversationId ||
-        (
-          isMirrorable(a) &&
-            (
-              taskByConv[a.conversationId]?.sourceConversationId == conversationId ||
-                (mainBotId != null && mirrorBotIdFor(state, a, taskByConv) == mainBotId)
-            )
-        )
+      (conversationId != null && a.conversationId == conversationId) ||
+        (a.conversationId in routedConvIds && !isCrossUser(a))
     }
   }
 
@@ -355,32 +404,47 @@ object HubSelectors {
     )
   }
 
-  /** The bot's distinct pending, non-OQ-01 approvals across its main chat, topics, and tasks. */
-  private fun pendingApprovalsForBot(state: HubState, botId: String): List<Approval> {
-    val taskByConv = tasksByConversation(state)
-    return pendingApprovals(state).filter { a ->
-      if (!isMirrorable(a)) return@filter false
-      val conv = state.conversations[a.conversationId]
-      val owner =
-        if (conv != null && conv.isMain && a.conversationId !in taskByConv) {
-          conv.botId
-        } else {
-          mirrorBotIdFor(state, a, taskByConv)
-        }
-      owner == botId
+  /**
+   * Approval attention for the chats list, built once per state from exactly the cards the
+   * chats show ([chatPendingApprovalsFor]): per chat, its cards; per bot, the distinct cards
+   * across its main chat and topics (or its draft when it has no main chat), so a bot whose
+   * task asks in one of its chats is highlighted, as the website's bot list does.
+   */
+  fun approvalBadgeIndex(state: HubState): ApprovalBadgeIndex {
+    val pending = pendingApprovals(state)
+    if (pending.isEmpty()) return ApprovalBadgeIndex.EMPTY
+    val routing = taskRouting(state)
+    val countByConversation = HashMap<String, Int>()
+    val byBot = HashMap<String, MutableMap<String, Approval>>()
+    for (conv in chatConversations(state)) {
+      val cards = chatPendingApprovalsFor(state, routing, pending, conv.id, null)
+      if (cards.isEmpty()) continue
+      countByConversation[conv.id] = cards.size
+      val forBot = byBot.getOrPut(conv.botId) { LinkedHashMap() }
+      cards.forEach { forBot[it.id] = it }
     }
+    for (bot in state.bots) {
+      if (mainConversationForBot(state, bot.id) != null) continue
+      val cards = chatPendingApprovalsFor(state, routing, pending, null, bot.id)
+      if (cards.isNotEmpty()) {
+        val forBot = byBot.getOrPut(bot.id) { LinkedHashMap() }
+        cards.forEach { forBot[it.id] = it }
+      }
+    }
+    return ApprovalBadgeIndex(
+      countByBot = byBot.mapValues { it.value.size },
+      latestAtByBot = byBot.mapValues { (_, cards) -> cards.values.maxOf { it.createdAt } },
+      countByConversation = countByConversation,
+    )
   }
 
-  /** How many approvals wait on [botId] (main chat, topics, and background tasks). */
+  /** How many approval cards wait across [botId]'s chats (main chat and topics, or its draft). */
   fun pendingApprovalCountForBot(state: HubState, botId: String): Int =
-    pendingApprovalsForBot(state, botId).size
+    approvalBadgeIndex(state).countForBot(botId)
 
-  /** How many approvals [conversationId]'s chat shows (direct plus mirrored/routed). */
+  /** How many approval cards [conversationId]'s chat shows (its own plus routed task ones). */
   fun pendingApprovalCountForConversation(state: HubState, conversationId: String): Int =
     chatPendingApprovalsFor(state, conversationId).size
-
-  private fun latestPendingApprovalAtForBot(state: HubState, botId: String): Long? =
-    pendingApprovalsForBot(state, botId).maxOfOrNull { it.createdAt }
 
   fun activeSecretRequestsFor(state: HubState, conversationId: String): List<SecretRequest> =
     state.secretRequests.values
