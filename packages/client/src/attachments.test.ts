@@ -3,9 +3,11 @@ import { type Attachment, AttachmentId } from "@bokybot/protocol";
 import {
   attachmentPath,
   attachmentUrl,
+  jpegExtent,
   needsJpegRepair,
   normalizeJpegArrayBuffer,
   readBlobBytes,
+  repairJpegLossless,
   UploadError,
   uploadFile,
 } from "./attachments.ts";
@@ -497,33 +499,199 @@ describe("client-side JPEG EOI repair", () => {
     expect(new Uint8Array(trimmedBuf)).toEqual(VALID_JPEG);
   });
 
-  test("normalizeJpegArrayBuffer invokes reencoder for missing-EOI JPEG and falls back gracefully on failure", async () => {
+  // SOI + an APP0 whose length runs past the end: nothing to follow, so no lossless repair.
+  const UNFOLLOWABLE = new Uint8Array([
+    0xff, 0xd8, 0xff, 0xe0, 0x40, 0x00, 0x4a, 0x46, 0x49, 0x46,
+  ]);
+  const ENTROPY = [0x12, 0x34, 0xff, 0x00, 0x56, 0xff, 0xd0, 0x78, 0x9a];
+  /** A baseline-shaped JPEG: APP0, DQT, SOF0, DHT, SOS, then `entropy` (stuffing and RST). */
+  const jpeg = (entropy: number[], tail: number[] = [0xff, 0xd9]) =>
+    new Uint8Array([
+      0xff,
+      0xd8,
+      // APP0 "JFIF"
+      0xff,
+      0xe0,
+      0x00,
+      0x07,
+      0x4a,
+      0x46,
+      0x49,
+      0x46,
+      0x00,
+      // DQT (dummy body)
+      0xff,
+      0xdb,
+      0x00,
+      0x04,
+      0x00,
+      0x01,
+      // SOF0 1x1, 1 component
+      0xff,
+      0xc0,
+      0x00,
+      0x0b,
+      0x08,
+      0x00,
+      0x01,
+      0x00,
+      0x01,
+      0x01,
+      0x01,
+      0x11,
+      0x00,
+      // DHT (dummy body)
+      0xff,
+      0xc4,
+      0x00,
+      0x04,
+      0x00,
+      0x01,
+      // SOS
+      0xff,
+      0xda,
+      0x00,
+      0x08,
+      0x01,
+      0x01,
+      0x00,
+      0x00,
+      0x3f,
+      0x00,
+      ...entropy,
+      ...tail,
+    ]);
+
+  test("jpegExtent finds the real end of a JPEG, or where its data stops", () => {
+    const full = jpeg(ENTROPY);
+    expect(jpegExtent(full)).toEqual({ kind: "complete", end: full.length });
+    // A trailer after EOI does not move the end.
+    expect(jpegExtent(new Uint8Array([...full, 0x4d, 0x49]))).toEqual({
+      kind: "complete",
+      end: full.length,
+    });
+    // Data that stops inside the scan: usable up to the end.
+    const stops = jpeg(ENTROPY, []);
+    expect(jpegExtent(stops)).toEqual({ kind: "truncated", end: stops.length });
+    // No SOS yet, or not a JPEG: nothing to repair.
+    expect(jpegExtent(UNFOLLOWABLE)).toEqual({ kind: "invalid" });
+    expect(jpegExtent(PNG_BYTES)).toEqual({ kind: "invalid" });
+    expect(jpegExtent(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]))).toEqual({
+      kind: "invalid",
+    });
+  });
+
+  test("repairJpegLossless appends FF D9 to a Xiaomi/HyperOS-style JPEG without touching its data", () => {
+    const stops = jpeg(ENTROPY, []);
+    expect(repairJpegLossless(stops)).toEqual(jpeg(ENTROPY));
+    // Zero padding after the scan is dropped before the marker.
+    const padded = jpeg(ENTROPY, new Array(64).fill(0));
+    expect(repairJpegLossless(padded)).toEqual(jpeg(ENTROPY));
+    // ...but a zero that completes a stuffed FF 00 is image data and is kept.
+    const stuffedEnd = jpeg([0x12, 0xff, 0x00], [0x00, 0x00, 0x00]);
+    expect(repairJpegLossless(stuffedEnd)).toEqual(jpeg([0x12, 0xff, 0x00]));
+    // A dangling FF (half a marker) is cut.
+    expect(repairJpegLossless(jpeg(ENTROPY, [0xff]))).toEqual(jpeg(ENTROPY));
+  });
+
+  test("repairJpegLossless trims post-EOI trailers and NUL padding, and cuts a broken segment after a scan", () => {
+    const full = jpeg(ENTROPY);
+    expect(
+      repairJpegLossless(new Uint8Array([...full, 0x58, 0x4d, 0x50, 0x00])),
+    ).toEqual(full);
+    expect(repairJpegLossless(new Uint8Array([...full, 0, 0, 0]))).toEqual(
+      full,
+    );
+    // Progressive-style: a second DHT after the first scan, cut off mid-segment.
+    const brokenSecond = jpeg(ENTROPY, [0xff, 0xc4, 0x00, 0x20, 0x00]);
+    expect(repairJpegLossless(brokenSecond)).toEqual(full);
+    // Two complete scans, the second one missing EOI.
+    const twoScans = jpeg(
+      ENTROPY,
+      [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x21, 0x43],
+    );
+    expect(repairJpegLossless(twoScans)).toEqual(
+      new Uint8Array([...twoScans, 0xff, 0xd9]),
+    );
+    expect(repairJpegLossless(UNFOLLOWABLE)).toBeNull();
+    expect(repairJpegLossless(PNG_BYTES)).toBeNull();
+  });
+
+  test("repairJpegLossless refuses headers followed only by zeros (never a flat gray image)", () => {
+    expect(repairJpegLossless(jpeg([], new Array(4096).fill(0)))).toBeNull();
+    expect(repairJpegLossless(jpeg([], []))).toBeNull();
+    expect(repairJpegLossless(jpeg([], [0xff, 0xd9]))).toBeNull();
+    // A later empty scan after one with data is cut off; the first scan is kept.
+    const emptySecond = jpeg(
+      ENTROPY,
+      [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0, 0, 0],
+    );
+    expect(repairJpegLossless(emptySecond)).toEqual(jpeg(ENTROPY));
+  });
+
+  test("a missing-EOI JPEG is repaired losslessly: no canvas re-encode, so no blank white image", async () => {
+    let reencodeCalls = 0;
+    const reencode = async () => {
+      reencodeCalls++;
+      return VALID_JPEG;
+    };
     const missingEoi = VALID_JPEG.slice(0, -2);
+    expect(
+      new Uint8Array(
+        await normalizeJpegArrayBuffer(missingEoi.slice().buffer, reencode),
+      ),
+    ).toEqual(VALID_JPEG);
+    const zeroPadded = new Uint8Array([
+      ...missingEoi,
+      ...new Array(32).fill(0),
+    ]);
+    expect(
+      new Uint8Array(
+        await normalizeJpegArrayBuffer(zeroPadded.slice().buffer, reencode),
+      ),
+    ).toEqual(VALID_JPEG);
+    expect(reencodeCalls).toBe(0);
+  });
+
+  test("normalizeJpegArrayBuffer re-encodes only an unfollowable JPEG, and falls back to the original on failure", async () => {
     const repairedBuf = await normalizeJpegArrayBuffer(
-      missingEoi.slice().buffer,
+      UNFOLLOWABLE.slice().buffer,
       async () => VALID_JPEG,
     );
     expect(new Uint8Array(repairedBuf)).toEqual(VALID_JPEG);
 
     const fallbackNull = await normalizeJpegArrayBuffer(
-      missingEoi.slice().buffer,
+      UNFOLLOWABLE.slice().buffer,
       async () => null,
     );
-    expect(new Uint8Array(fallbackNull)).toEqual(missingEoi);
+    expect(new Uint8Array(fallbackNull)).toEqual(UNFOLLOWABLE);
 
     const fallbackInvalid = await normalizeJpegArrayBuffer(
-      missingEoi.slice().buffer,
+      UNFOLLOWABLE.slice().buffer,
       async () => PNG_BYTES,
     );
-    expect(new Uint8Array(fallbackInvalid)).toEqual(missingEoi);
+    expect(new Uint8Array(fallbackInvalid)).toEqual(UNFOLLOWABLE);
 
     const fallbackThrow = await normalizeJpegArrayBuffer(
-      missingEoi.slice().buffer,
+      UNFOLLOWABLE.slice().buffer,
       async () => {
         throw new Error("canvas boom");
       },
     );
-    expect(new Uint8Array(fallbackThrow)).toEqual(missingEoi);
+    expect(new Uint8Array(fallbackThrow)).toEqual(UNFOLLOWABLE);
+  });
+
+  test("PNG, WebP and valid JPEG uploads pass through byte-for-byte", async () => {
+    const webp = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x04, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+    ]);
+    const never = async () => {
+      throw new Error("must not re-encode");
+    };
+    for (const bytes of [PNG_BYTES, webp, VALID_JPEG, jpeg(ENTROPY)]) {
+      const buf = bytes.slice().buffer;
+      expect(await normalizeJpegArrayBuffer(buf, never)).toBe(buf);
+    }
   });
 
   test("uploadFile repairs trailing-metadata and missing-EOI JPEGs before uploading", async () => {
@@ -563,7 +731,8 @@ describe("client-side JPEG EOI repair", () => {
         return VALID_JPEG;
       },
     });
-    expect(reencodeCount).toBe(1);
+    // Repaired by appending FF D9: the image data is the original's, not a re-encode.
+    expect(reencodeCount).toBe(0);
     expect(uploadedBodies[1]).toEqual(VALID_JPEG);
   });
 });

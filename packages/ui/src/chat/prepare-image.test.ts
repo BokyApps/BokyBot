@@ -1,4 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  type FakeCanvasInstall,
+  installFakeCanvas,
+} from "@bokybot/client/testing/fake-canvas";
 import { LIMITS } from "@bokybot/protocol";
 import {
   DEFAULT_MAX_IMAGE_BYTES,
@@ -172,5 +176,77 @@ describe("mobile screenshot preparation helpers", () => {
     });
     expect(stillTooLarge.converted).toBe(false);
     expect(stillTooLarge.file).toBe(heic);
+  });
+});
+
+describe("the browser transcoder never uploads a blank canvas", () => {
+  let fake: FakeCanvasInstall | undefined;
+  afterEach(() => {
+    fake?.restore();
+    fake = undefined;
+  });
+  const heic = () =>
+    new File([new Uint8Array(2048)], "IMG_003.heic", { type: "image/heic" });
+  const hugeJpeg = () =>
+    new File([new Uint8Array(LIMITS.attachmentBytes + 1)], "big.jpg", {
+      type: "image/jpeg",
+    });
+  const bytesOf = async (blob: Blob) =>
+    Array.from(new Uint8Array(await blob.arrayBuffer()));
+
+  test("a HEIC that decodes but paints nothing is left as it is (no white JPEG)", async () => {
+    fake = installFakeCanvas({ width: 400, height: 300 });
+    const input = heic();
+    const out = await prepareImageUpload(input, input.name);
+    expect(out.converted).toBe(false);
+    expect(out.file).toBe(input);
+    expect(fake.contexts.length).toBeGreaterThan(0);
+    expect(fake.encodes).toBe(0);
+  });
+
+  test("an oversized JPEG that decodes only partly is left as it is", async () => {
+    fake = installFakeCanvas({
+      width: 400,
+      height: 300,
+      pixel: (_x, y) => (y < 280 ? [9, 9, 9, 255] : [0, 0, 0, 0]),
+    });
+    const input = hugeJpeg();
+    const out = await prepareImageUpload(input, input.name);
+    expect(out.converted).toBe(false);
+    expect(out.file).toBe(input);
+    expect(fake.encodes).toBe(0);
+  });
+
+  test("a genuinely white HEIC still converts (no false refusal)", async () => {
+    fake = installFakeCanvas({
+      width: 400,
+      height: 300,
+      pixel: () => [255, 255, 255, 255],
+    });
+    const input = heic();
+    const out = await prepareImageUpload(input, input.name);
+    expect(out.converted).toBe(true);
+    expect(out.name).toBe("IMG_003.jpg");
+    expect(fake.encodes).toBe(1);
+  });
+
+  test("a transparent PNG converts with white behind its transparent pixels", async () => {
+    fake = installFakeCanvas({
+      width: 400,
+      height: 300,
+      pixel: (x) => (x < 200 ? [0, 0, 0, 0] : [0, 128, 0, 255]),
+    });
+    const input = new File(
+      [new Uint8Array(LIMITS.attachmentBytes + 1)],
+      "logo.png",
+      { type: "image/png" },
+    );
+    const out = await prepareImageUpload(input, input.name);
+    expect(out.converted).toBe(true);
+    expect(out.mediaType).toBe("image/jpeg");
+    // The fake encoder carries the top-left and bottom-right pixels.
+    expect((await bytesOf(out.file)).slice(5, 13)).toEqual([
+      255, 255, 255, 255, 0, 128, 0, 255,
+    ]);
   });
 });
