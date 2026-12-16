@@ -45,6 +45,7 @@ import type {
   Task,
   ToolResultStatus,
   TraceStep,
+  UiPreferences,
   VaultItem,
 } from "@bokybot/protocol";
 import { TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
@@ -81,6 +82,11 @@ export interface HubState {
    * `push.preferences.get` for the current value. In memory only, never cached.
    */
   readonly notificationPreferences?: NotificationPreferences;
+  /**
+   * The user's UI appearance preferences (color scheme + mode) as populated by bootstrap,
+   * `user.preferences.get/set`, or live `user.preferences.changed` events. In memory only.
+   */
+  readonly uiPreferences?: UiPreferences;
   /** The last `seq` applied. 0 means nothing yet. Resume with this. */
   readonly lastSeq: number;
   readonly conversations: Readonly<Record<string, Conversation>>;
@@ -379,6 +385,9 @@ class Draft {
         break;
       case "push.preferences.changed":
         this.s.notificationPreferences = e.data.preferences;
+        break;
+      case "user.preferences.changed":
+        this.s.uiPreferences = e.data.preferences;
         break;
       case "bot.changed":
         this.s.botsVersion += 1;
@@ -1850,6 +1859,8 @@ export interface HubStore {
   pruneDevices(validIds: ReadonlySet<string>): void;
   /** Replaces the state with a validated snapshot. */
   hydrate(snapshot: PersistedSnapshot): void;
+  /** Stores the user's current UI appearance preferences (bootstrap or RPC response). */
+  setUiPreferences(preferences: UiPreferences): void;
   /** Back to the empty state (a CursorExpired, a logout, another user). */
   reset(): void;
 }
@@ -1920,6 +1931,15 @@ export function createStore(initial: HubState = initialState): HubStore {
       set(draft.finish(state));
     },
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),
+    setUiPreferences: (preferences) => {
+      if (
+        state.uiPreferences?.themeScheme === preferences.themeScheme &&
+        state.uiPreferences?.themeMode === preferences.themeMode
+      ) {
+        return;
+      }
+      set({ ...state, uiPreferences: preferences });
+    },
     reset: () => set(initialState),
   };
 }

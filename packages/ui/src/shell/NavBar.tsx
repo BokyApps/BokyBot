@@ -132,7 +132,7 @@ export function BarFooter({
                     <span
                       aria-hidden="true"
                       data-testid="tasks-attention-dot"
-                      className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-amber-500 ring-1 ring-surface"
+                      className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-warning ring-1 ring-surface"
                     />
                   ) : rail && workingTaskCount > 0 ? (
                     <span

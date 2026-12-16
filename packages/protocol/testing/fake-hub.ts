@@ -138,6 +138,7 @@ import type {
   ToolCallSandbox,
   ToolResultStatus,
   TraceStep,
+  UiPreferences,
   User,
   UserId,
 } from "../src/index.ts";
@@ -146,6 +147,7 @@ import {
   ClientToHub,
   DEFAULT_NOTIFICATION_PREFERENCES,
   DEFAULT_TOPIC_EXPIRY_DAYS,
+  DEFAULT_UI_PREFERENCES,
   decodeFrame,
   defaultDevicePolicy,
   deriveSessionId,
@@ -323,6 +325,8 @@ export interface FakeHubOptions {
   hubSettings?: HubSettings;
   /** Initial per-user notification preferences for the fake Hub's user. */
   notificationPreferences?: Partial<NotificationPreferences>;
+  /** Initial per-user UI preferences for the fake Hub's user. */
+  uiPreferences?: Partial<UiPreferences>;
   /** Optional initial update status for Hub software update tests. */
   hubUpdate?: HubUpdateStatus;
   /** 0 (the default) picks a random free port. Always binds 127.0.0.1. */
@@ -808,6 +812,7 @@ export class FakeHub {
     UserId,
     NotificationPreferences
   >();
+  private readonly uiPreferences = new Map<UserId, UiPreferences>();
   /** Security and Approvals: the user's per-bot, per-device approval modes. */
   private readonly botDeviceModes = new Map<
     string,
@@ -927,6 +932,12 @@ export class FakeHub {
       this.notificationPreferences.set(this.user.id, {
         ...DEFAULT_NOTIFICATION_PREFERENCES,
         ...options.notificationPreferences,
+      });
+    }
+    if (options.uiPreferences) {
+      this.uiPreferences.set(this.user.id, {
+        ...DEFAULT_UI_PREFERENCES,
+        ...options.uiPreferences,
       });
     }
     this.bots = options.bots ?? [fixtures.boss];
@@ -1876,6 +1887,39 @@ export class FakeHub {
         ) {
           this.emit({
             type: "push.preferences.changed",
+            data: { preferences: { ...next } },
+          });
+        }
+        return;
+      }
+      case "user.preferences.get": {
+        const preferences = this.uiPreferences.get(this.user.id) ?? {
+          ...DEFAULT_UI_PREFERENCES,
+        };
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          preferences: { ...preferences },
+        });
+        return;
+      }
+      case "user.preferences.set": {
+        const current = this.uiPreferences.get(this.user.id) ?? {
+          ...DEFAULT_UI_PREFERENCES,
+        };
+        const p = msg.params;
+        const next: UiPreferences = {
+          themeScheme: p.themeScheme ?? current.themeScheme,
+          themeMode: p.themeMode ?? current.themeMode,
+        };
+        this.uiPreferences.set(this.user.id, next);
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          preferences: { ...next },
+        });
+        if (
+          next.themeScheme !== current.themeScheme ||
+          next.themeMode !== current.themeMode
+        ) {
+          this.emit({
+            type: "user.preferences.changed",
             data: { preferences: { ...next } },
           });
         }

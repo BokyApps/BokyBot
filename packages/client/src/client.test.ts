@@ -1397,6 +1397,43 @@ describe("the push calls the browser makes (H-31)", () => {
       () => phone.store.getState().notificationPreferences?.tasks === false,
     );
   });
+
+  test("UI appearance preferences persist via userPreferencesGet/Set and sync live across clients", async () => {
+    const hub = await startHub();
+    const desktop = makeClient(hub);
+    const phone = makeClient(hub);
+    await desktop.connect();
+    await phone.connect();
+    await live(desktop);
+    await live(phone);
+
+    const initial = await desktop.userPreferencesGet();
+    expect(initial.preferences).toEqual({
+      themeScheme: "default",
+      themeMode: "system",
+    });
+
+    await desktop.userPreferencesSet({
+      themeScheme: "tokyo-night",
+      themeMode: "dark",
+    });
+    await waitFor(
+      () => phone.store.getState().uiPreferences?.themeScheme === "tokyo-night",
+    );
+    expect(phone.store.getState().uiPreferences).toEqual({
+      themeScheme: "tokyo-night",
+      themeMode: "dark",
+    });
+
+    await phone.userPreferencesSet({ themeMode: "light" });
+    await waitFor(
+      () => desktop.store.getState().uiPreferences?.themeMode === "light",
+    );
+    expect(desktop.store.getState().uiPreferences).toEqual({
+      themeScheme: "tokyo-night",
+      themeMode: "light",
+    });
+  });
 });
 
 describe("M5 read cache and single-flight deduplication", () => {

@@ -96,6 +96,8 @@ class HubWebViewHost(
     fun pinWidget(hub: Hub, botId: String): Boolean
 
     fun onSessionChanged()
+
+    fun onThemeChanged(bgHex: String, surfaceHex: String, isDark: Boolean)
   }
 
   enum class PageStatus { IDLE, LOADING, READY, ERROR }
@@ -639,6 +641,8 @@ class HubWebViewHost(
         deliverShareIfReady()
       }
       BridgeMessage.PhoneControlsOpen -> callbacks.openPhoneControls()
+      is BridgeMessage.ThemeChanged ->
+        main.post { callbacks.onThemeChanged(parsed.bgHex, parsed.surfaceHex, parsed.isDark) }
       BridgeMessage.Unknown, BridgeMessage.Invalid -> Unit
     }
   }

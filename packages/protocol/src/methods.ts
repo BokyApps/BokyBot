@@ -248,6 +248,7 @@ import {
   Nonce,
 } from "./signing.ts";
 import { ArgsHash, ToolName, ToolSpec } from "./tools.ts";
+import { UiPreferences, UiPreferencesPatch } from "./ui-preferences.ts";
 import {
   SshUsername,
   VAULT_BULK_MAX,
@@ -3429,6 +3430,16 @@ export const ClientToHub = {
   "push.preferences.set": request(
     NotificationPreferencesPatch,
     z.object({ preferences: NotificationPreferences }),
+  ),
+  /** Reads the signed-in user's UI appearance preferences (color scheme & mode). */
+  "user.preferences.get": request(
+    z.object({}),
+    z.object({ preferences: UiPreferences }),
+  ),
+  /** Updates one or more of the signed-in user's UI appearance preferences. */
+  "user.preferences.set": request(
+    UiPreferencesPatch,
+    z.object({ preferences: UiPreferences }),
   ),
   // Tasks: background task threads run asynchronously by bots using their
   // configured brain. Owner-only (INV-03/H-60); a member gets Forbidden before

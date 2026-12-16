@@ -66,7 +66,7 @@ import {
   redirectBrainRoute,
   tabUrl,
 } from "./shell/tabs";
-import { applyStoredTheme } from "./theme.ts";
+import { applyStoredTheme, useHubThemeSync } from "./theme.ts";
 import { HubUpdatesPanel } from "./updates/HubUpdateControl.tsx";
 import { VaultSection } from "./vault/VaultPanel";
 import "./styles.css";
@@ -294,6 +294,8 @@ function Root() {
       off();
     };
   }, [client, session]);
+
+  useHubThemeSync(client);
 
   const again = () => setGeneration((g) => g + 1);
 

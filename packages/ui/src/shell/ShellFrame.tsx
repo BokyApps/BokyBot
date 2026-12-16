@@ -79,9 +79,9 @@ export function ShellFrame({
                   type="button"
                   onClick={powerUser.openNeedsYou}
                   aria-label={`Needs You (${powerUser.needsYouCount})`}
-                  className="flex min-h-11 items-center whitespace-nowrap rounded-full px-1 text-xs font-medium text-amber-600 dark:text-amber-400"
+                  className="flex min-h-11 items-center whitespace-nowrap rounded-full px-1 text-xs font-medium text-warning"
                 >
-                  <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1">
+                  <span className="rounded-full border border-warning/40 bg-warning/15 px-2.5 py-1">
                     Needs You · {powerUser.needsYouCount}
                   </span>
                 </button>

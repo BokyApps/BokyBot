@@ -72,6 +72,7 @@ import {
   parseInbound,
   parseResult,
   RpcError,
+  UiPreferences,
 } from "@bokybot/protocol";
 import {
   createIdbCache,
@@ -2368,6 +2369,24 @@ export class HubClient {
     return this.#request("push.preferences.set", patch);
   }
 
+  /** Reads the signed-in user's UI appearance preferences (color scheme & mode). */
+  async userPreferencesGet(): Promise<
+    ResultOf<typeof ClientToHub, "user.preferences.get">
+  > {
+    const res = await this.#request("user.preferences.get", {});
+    this.store.setUiPreferences(res.preferences);
+    return res;
+  }
+
+  /** Updates one or more of the signed-in user's UI appearance preferences. */
+  async userPreferencesSet(
+    patch: ParamsIn<typeof ClientToHub, "user.preferences.set">,
+  ): Promise<ResultOf<typeof ClientToHub, "user.preferences.set">> {
+    const res = await this.#request("user.preferences.set", patch);
+    this.store.setUiPreferences(res.preferences);
+    return res;
+  }
+
   /** The caller's skill proposals waiting for a decision (H-42), newest first. */
   skillProposals(): Promise<ResultOf<typeof ClientToHub, "skill.proposals">> {
     return this.#request("skill.proposals", {});
@@ -2692,6 +2711,11 @@ export class HubClient {
       const snapshot = parseBootstrapSnapshot(body);
       if (!snapshot) return false;
       this.store.hydrate(snapshot);
+      const rawPrefs = (body as { uiPreferences?: unknown }).uiPreferences;
+      const parsedPrefs = UiPreferences.safeParse(rawPrefs);
+      if (parsedPrefs.success) {
+        this.store.setUiPreferences(parsedPrefs.data);
+      }
       this.#persistSoon();
       return true;
     } catch {

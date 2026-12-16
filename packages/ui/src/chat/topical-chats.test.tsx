@@ -439,7 +439,7 @@ describe("OB-61/OB-86 a bot's chats under its row", () => {
     expect(reviewBtn.getAttribute("aria-label")).toContain("Needs review");
     expect(
       reviewBtn.querySelector('[data-topic-state="review"]')?.className,
-    ).toContain("bg-amber-500");
+    ).toContain("bg-warning");
     expect(reviewBtn.querySelector('[data-state-badge="review"]')).toBeTruthy();
 
     const idleBtn = row("Quiet chat");

@@ -39,9 +39,14 @@ object Insets {
     val night =
       activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
         Configuration.UI_MODE_NIGHT_YES
+    applyBarAppearance(activity, root, night)
+  }
+
+  /** Updates status/navigation bar icon contrast for an explicit light/dark polarity. */
+  fun applyBarAppearance(activity: Activity, root: View, isDark: Boolean) {
     WindowInsetsControllerCompat(activity.window, root).apply {
-      isAppearanceLightStatusBars = !night
-      isAppearanceLightNavigationBars = !night
+      isAppearanceLightStatusBars = !isDark
+      isAppearanceLightNavigationBars = !isDark
     }
   }
 }
