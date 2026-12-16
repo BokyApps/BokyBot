@@ -34,10 +34,12 @@ import {
 import { mockLlm } from "@bokybot/protocol/testing";
 import { createAttachmentStore } from "../attachments/store.ts";
 import { silentLogger } from "../log.ts";
+import { createQuarantine } from "../quarantine/index.ts";
 import { fakeRuntime } from "../runtimes/fake.ts";
 import { runtimeRegistry } from "../runtimes/index.ts";
 import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
+import { openVault } from "../vault/index.ts";
 import { type CallToAuthorize, createAgentLoop } from "./loop.ts";
 
 const cleanups: (() => void)[] = [];
@@ -62,13 +64,35 @@ interface Harness {
 }
 
 function harness(
-  options: { runtime?: boolean; historyMessages?: number } = {},
+  options: {
+    runtime?: boolean;
+    historyMessages?: number;
+    withQuarantine?: boolean;
+  } = {},
 ): Harness {
   const dir = mkdtempSync(join(tmpdir(), "boky-scratch-ob47-loop-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const storage = memoryStorage();
   const alice = seedTenant(storage, "alice", "owner");
   const bob = seedTenant(storage, "bob");
+  const stream = createEventStream({ storage, logger: silentLogger });
+  const quarantine = options.withQuarantine
+    ? createQuarantine({
+        db: storage.db,
+        vault: openVault({
+          db: storage.db,
+          dataDir: join(dir, "vault"),
+          key: {
+            secretFile: join(dir, "secret"),
+            secretFileRequired: false,
+            envSecret: Buffer.alloc(32, 9).toString("base64"),
+          },
+          logger: silentLogger,
+        }),
+        stream,
+        logger: silentLogger,
+      })
+    : undefined;
   // The bot's workspace exists, and stays empty: the Hub never copies an upload into it.
   const workspace = join(dir, "workspace");
   mkdirSync(workspace, { recursive: true });
@@ -95,7 +119,8 @@ function harness(
   const authorized: CallToAuthorize[] = [];
   const agent = createAgentLoop({
     storage,
-    stream: createEventStream({ storage, logger: silentLogger }),
+    stream,
+    ...(quarantine ? { quarantine } : {}),
     router: {
       call: async () => ({
         callId: newId("toolCall"),
@@ -372,6 +397,105 @@ describe("quoted model turns", () => {
       expect(content).toContain(">>>\n\nexplain");
     });
   }
+
+  test("verified owner email quotes are not falsely tainted with email, while unverified mail is", async () => {
+    const h = harness({ historyMessages: 1 });
+    const { user, conversation, run } = h.alice;
+    const verifiedMail = h.storage.messages.create(user.id, {
+      id: newId("message"),
+      conversationId: conversation.id,
+      role: "user",
+      final: true,
+      createdAt: run.startedAt,
+      text: "owner verified note",
+      email: { from: "owner@example.com", verified: true },
+    });
+    const sentClean = await h.agent.send(user.id, {
+      conversationId: conversation.id,
+      replyToMessageId: verifiedMail.id,
+      text: "summarize",
+    });
+    const cleanRun = await sentClean.done;
+    expect(cleanRun.tainted).toBe(false);
+    expect(cleanRun.taintSources).toEqual([]);
+    const cleanPrompt = h.llm.requests.at(-1)?.messages.at(-1)?.content;
+    expect(cleanPrompt).toContain('"owner verified note"');
+    expect(cleanPrompt).not.toContain("source=email");
+
+    const unverifiedMail = h.storage.messages.create(user.id, {
+      id: newId("message"),
+      conversationId: conversation.id,
+      role: "user",
+      final: true,
+      createdAt: run.startedAt + 1,
+      text: "spoofed sender note",
+      email: { from: "spoof@example.com", verified: false },
+    });
+    const sentUnverified = await h.agent.send(user.id, {
+      conversationId: conversation.id,
+      replyToMessageId: unverifiedMail.id,
+      text: "check",
+    });
+    const taintedRun = await sentUnverified.done;
+    expect(taintedRun.tainted).toBe(true);
+    expect(taintedRun.taintSources).toContain("email");
+    const taintedPrompt = h.llm.requests.at(-1)?.messages.at(-1)?.content;
+    expect(taintedPrompt).toContain("source=email");
+  });
+
+  test("quoting an unheld message with a secret quarantines it before storing reply_to and before model injection", async () => {
+    const h = harness({ withQuarantine: true, historyMessages: 1 });
+    const { user, conversation, run } = h.alice;
+    const rawSecret = `sk-9876${"z".repeat(36)}`;
+    // Simulates an unheld incoming email stored without passing through chat.send's hold().
+    const unheldEmail = h.storage.messages.create(user.id, {
+      id: newId("message"),
+      conversationId: conversation.id,
+      role: "system",
+      final: true,
+      createdAt: run.startedAt,
+      text: `api key: ${rawSecret}`,
+      email: { from: "vendor@example.com", verified: false },
+    });
+    const sent = await h.agent.send(user.id, {
+      conversationId: conversation.id,
+      replyToMessageId: unheldEmail.id,
+      text: "what is this?",
+    });
+    expect((await sent.done).status).toBe("succeeded");
+    const storedReply = h.storage.messages.get(user.id, sent.messageId);
+    expect(storedReply?.replyTo?.text).not.toContain(rawSecret);
+    expect(storedReply?.replyTo?.text).toContain("[secret held:");
+    const prompt = h.llm.requests.at(-1)?.messages.at(-1)?.content;
+    expect(prompt).not.toContain(rawSecret);
+    expect(prompt).toContain("[secret held:");
+
+    // Defense-in-depth: even if a legacy DB row already had a raw secret in `reply_to`,
+    // `userText()` holds it before passing it to the model.
+    const rawSecret2 = `sk-5432${"y".repeat(36)}`;
+    const legacyRow = h.storage.messages.create(user.id, {
+      id: newId("message"),
+      conversationId: conversation.id,
+      role: "user",
+      final: true,
+      createdAt: run.startedAt + 10,
+      text: "legacy follow-up",
+      replyToMessageId: unheldEmail.id,
+      replyTo: {
+        messageId: unheldEmail.id,
+        role: "system",
+        text: `leaked ${rawSecret2}`,
+      },
+    });
+    expect(legacyRow.replyTo?.text).toContain(rawSecret2);
+    const nextSent = await h.agent.send(user.id, {
+      conversationId: conversation.id,
+      text: "ping",
+    });
+    expect((await nextSent.done).status).toBe("succeeded");
+    const serialized = JSON.stringify(h.llm.requests.at(-1)?.messages ?? []);
+    expect(serialized).not.toContain(rawSecret2);
+  });
 });
 
 describe("OB-47 the model sees the files", () => {

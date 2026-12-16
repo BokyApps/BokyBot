@@ -211,6 +211,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     attachments: options.attachments,
     historyLimit: limits.historyLimit,
     held: sanitizers.held,
+    waitingMessageIds: (conversationId) =>
+      chat.waitingMessageIds(conversationId),
   });
 
   const handoffs = createHandoffCoordinator({

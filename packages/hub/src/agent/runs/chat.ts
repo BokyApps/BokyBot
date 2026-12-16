@@ -15,6 +15,7 @@ import {
   MAX_REPLY_TEXT,
   MAX_WAITING_MESSAGES,
   type Message,
+  type MessageId,
   type MessageReply,
   newId,
   RpcError,
@@ -103,6 +104,8 @@ export interface ChatCoordinator {
   cancelAllFor: AgentLoop["cancelAllFor"];
   stopConversation: AgentLoop["stopConversation"];
   stopBot: AgentLoop["stopBot"];
+  /** OB-63: message ids currently queued in `waiting` for this conversation. */
+  waitingMessageIds: (conversationId: ConversationId) => ReadonlySet<MessageId>;
   takeSteering: (params: {
     userId: UserId;
     conversationId: ConversationId;
@@ -446,7 +449,7 @@ export function createChatCoordinator(
       created = main === null;
     }
     if (!bot) throw notFound();
-    let replyTo: MessageReply | undefined;
+    let replyTarget: Message | undefined;
     if (params.replyToMessageId !== undefined) {
       const target = storage.messages.get(userId, params.replyToMessageId);
       if (
@@ -457,18 +460,7 @@ export function createChatCoordinator(
         (target.role === "assistant" && !target.final)
       )
         throw notFound();
-      // A slice can split a surrogate pair. Leave the final high surrogate out.
-      const excerpt = cleanUntrusted(target.text)
-        .trim()
-        .replace(/\s+/gu, " ")
-        .slice(0, MAX_REPLY_TEXT)
-        .replace(/[\uD800-\uDBFF]$/, "");
-      replyTo = {
-        messageId: target.id,
-        role: target.role,
-        text: excerpt,
-        ...(target.attachments?.length ? { hasAttachments: true } : {}),
-      };
+      replyTarget = target;
     }
     const isTask =
       fromTask !== undefined ||
@@ -587,6 +579,30 @@ export function createChatCoordinator(
           botId: bot.id,
           source: { kind: "message" },
         });
+    let replyTo: MessageReply | undefined;
+    if (replyTarget !== undefined) {
+      // H-64: a quoted target may come from an unheld source (e.g. a queued incoming email
+      // or a pre-rule row). Hold any credential before copying the excerpt into `reply_to`.
+      const safeTargetText = held(replyTarget.text, {
+        ownerId: userId,
+        runId: steerRun ?? runId,
+        botId: bot.id,
+        source: { kind: "message" },
+        exposed: true,
+      });
+      // A slice can split a surrogate pair. Leave the final high surrogate out.
+      const excerpt = cleanUntrusted(safeTargetText)
+        .trim()
+        .replace(/\s+/gu, " ")
+        .slice(0, MAX_REPLY_TEXT)
+        .replace(/[\uD800-\uDBFF]$/, "");
+      replyTo = {
+        messageId: replyTarget.id,
+        role: replyTarget.role,
+        text: excerpt,
+        ...(replyTarget.attachments?.length ? { hasAttachments: true } : {}),
+      };
+    }
     // OB-47: a message with no text still needs a title; it is the Hub's own word, not the
     // file's (an untrusted name makes a better label in the message than in the sidebar).
     const attachmentIds = queuedMessage ? [] : (params.attachments ?? []);
@@ -1314,6 +1330,8 @@ export function createChatCoordinator(
     cancelAllFor,
     stopConversation,
     stopBot,
+    waitingMessageIds: (conversationId) =>
+      new Set((waiting.get(conversationId) ?? []).map((w) => w.messageId)),
     takeSteering,
     handler,
   };

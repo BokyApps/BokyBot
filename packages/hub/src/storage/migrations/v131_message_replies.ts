@@ -5,5 +5,5 @@ export const v131MessageReplies: Migration = {
   version: 131,
   name: "message_replies",
   sql: `ALTER TABLE messages ADD COLUMN reply_to_message_id TEXT;
-        ALTER TABLE messages ADD COLUMN reply_to TEXT;`,
+        ALTER TABLE messages ADD COLUMN reply_to TEXT CHECK (reply_to IS NULL OR json_valid(reply_to));`,
 };

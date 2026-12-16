@@ -24,6 +24,10 @@ export interface HistoryLoaderDeps {
   attachments: Pick<AttachmentStore, "read"> | undefined;
   historyLimit: number;
   held: (text: string, found: HoldContext) => string;
+  /** OB-63: user messages currently queued in `waiting` for an active run. */
+  waitingMessageIds?: (
+    conversationId: ConversationId,
+  ) => ReadonlySet<MessageId>;
 }
 
 /**
@@ -63,6 +67,7 @@ export interface HistoryLoader {
     userId: UserId,
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
+    excludeMessageIds?: ReadonlySet<MessageId>,
   ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }>;
   /**
    * OB-47: the triggering user message as this run's model reads it: the user's text, then
@@ -77,7 +82,7 @@ export interface HistoryLoader {
 }
 
 export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
-  const { storage, attachments, historyLimit, held } = deps;
+  const { storage, attachments, historyLimit, held, waitingMessageIds } = deps;
 
   // Resolve provenance even when the original is outside the history window.
   // Only the stored excerpt is quoted. Never expand a reply chain or reread a file.
@@ -85,6 +90,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     userId: UserId,
     message: Message,
     taint: Set<TrustSource>,
+    found?: HoldContext,
   ): string {
     const quote = message.replyTo;
     if (!quote) return message.text;
@@ -98,7 +104,9 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     const source = target?.runId
       ? storage.runs.get(userId, target.runId)
       : null;
-    const mail = !!target?.email || quote.role === "system";
+    // Verified owner email (`role: "user"`, `email.verified === true`) is trusted like a
+    // user turn in `loadHistory`; only unverified or stranger/system mail taints as `email`.
+    const mail = target?.email?.verified === false || quote.role === "system";
     const unknown = !target || (quote.role === "assistant" && !source);
     if (mail) taint.add("email");
     if (app || unknown || (source?.tainted && !source.taintSources.length))
@@ -106,19 +114,23 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     if (source?.tainted) for (const t of source.taintSources) taint.add(t);
     if (quote.hasAttachments) taint.add("file");
 
-    const text = cleanUntrusted(quote.text);
+    // Defense in depth (H-64): quarantine any raw credential that may still sit in a
+    // stored `reply_to` excerpt before passing it to a model.
+    const safeQuote = held(
+      quote.text,
+      found ?? {
+        ownerId: userId,
+        source: { kind: "message" },
+        exposed: true,
+      },
+    );
+    const text = cleanUntrusted(safeQuote);
     const excerpt = app
       ? externalAppTurn(app, text)
       : mail || unknown || source?.tainted
         ? fenceUntrusted(mail ? "email" : "model", text)
         : JSON.stringify(text);
-    const label =
-      "[Replying to " +
-      quote.role +
-      " message " +
-      quote.messageId +
-      (quote.hasAttachments ? " with attachments" : "") +
-      "]";
+    const label = `[Replying to ${quote.role} message ${quote.messageId}${quote.hasAttachments ? " with attachments" : ""}]`;
     return [label, excerpt, "", message.text].join("\n");
   }
 
@@ -126,6 +138,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     userId: UserId,
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
+    excludeMessageIds?: ReadonlySet<MessageId>,
   ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }> {
     // OB-62: a restart divider is where this bot's context starts fresh: everything above
     // the newest one is shown in the transcript but never reaches a model again (the query
@@ -133,10 +146,10 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     const all = storage.messages.historySince(userId, conversationId, {
       limit: historyLimit,
     });
-    // A send can arrive between run creation and this read. Later turns belong
-    // to takeSteering or the follow-up, never to both history and steering.
-    const triggerIndex = all.findIndex((m) => m.id === triggerMessageId);
-    if (triggerIndex >= 0) all.length = triggerIndex + 1;
+    // OB-63: exclude only user messages currently queued in `waiting` for an active run,
+    // so a fast steer turn is not duplicated between `loadHistory` and `takeSteering` while
+    // follow-up runs keep preceding assistant replies and sticky taint (INV-10).
+    const excluded = excludeMessageIds ?? waitingMessageIds?.(conversationId);
     const taint = new Set<TrustSource>();
     const messages: LlmMessage[] = [];
     // B7: which user turns an external app wrote comes from what was stored with each.
@@ -146,6 +159,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     );
     for (const m of all) {
       if (m.boundary) continue;
+      if (m.role === "user" && excluded?.has(m.id)) continue;
       // A handoff's task is another model's words, not the Hub's instruction: it must
       // never reach a later run's system prompt, or a prompt injection would spread to
       // every bot in the conversation (INV-10, INV-11, INV-15). It is fenced as untrusted
@@ -250,7 +264,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
         taint: ["model"],
       };
     const taint = new Set<TrustSource>();
-    const text = userText(userId, message, taint);
+    const text = userText(userId, message, taint, found);
     if ((message.attachments?.length ?? 0) === 0)
       return { content: text, images: [], taint: [...taint] };
     taint.add("file");

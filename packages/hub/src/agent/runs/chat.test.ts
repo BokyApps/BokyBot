@@ -45,11 +45,14 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
       logger: silentLogger,
       quarantine: undefined,
     });
+    let coordinator!: ReturnType<typeof createChatCoordinator>;
     const historyLoader = createHistoryLoader({
       storage,
       attachments: undefined,
       historyLimit: 20,
       held: sanitizers.held,
+      waitingMessageIds: (conversationId) =>
+        coordinator.waitingMessageIds(conversationId),
     });
     const handoffs = createHandoffCoordinator({
       storage,
@@ -99,7 +102,7 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     };
 
     let runStarts = 0;
-    const coordinator = createChatCoordinator({
+    coordinator = createChatCoordinator({
       options,
       sanitizers,
       historyLoader,
@@ -333,6 +336,59 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     expect(msgs.at(-1)?.content).toContain("source=model");
     expect(msgs.at(-1)?.content).toContain(">>>\n\nclarify");
     await first.done;
+  });
+
+  test("OB-63 follow-up run preserves preceding assistant answer and sticky taint (INV-10)", async () => {
+    const { alice, storage, coordinator, historyLoader } = setup();
+    const userId = alice.user.id;
+    const conversationId = alice.conversation.id;
+    // Simulate M2 stored while tainted Run 1 was executing, followed by Run 1 writing A1.
+    const taintedRun = storage.runs.create(userId, {
+      id: newId("run"),
+      conversationId,
+      botId: alice.bot.id,
+      status: "succeeded",
+      trigger: "user",
+      tainted: true,
+      taintSources: ["web"],
+      startedAt: T0 + 10,
+      finishedAt: T0 + 20,
+    });
+    const queuedM2 = storage.messages.create(userId, {
+      id: newId("message"),
+      conversationId,
+      role: "user",
+      text: "follow up while busy",
+      final: true,
+      createdAt: T0 + 15,
+    });
+    const assistantA1 = storage.messages.create(userId, {
+      id: newId("message"),
+      conversationId,
+      role: "assistant",
+      runId: taintedRun.id,
+      text: "answer from tainted run 1",
+      final: true,
+      createdAt: T0 + 19,
+    });
+    // `drainWaiting` has already claimed M2, so waitingMessageIds is empty.
+    expect(coordinator.waitingMessageIds(conversationId).size).toBe(0);
+    const loaded = await historyLoader.loadHistory(
+      userId,
+      conversationId,
+      queuedM2.id,
+    );
+    expect(loaded.taint).toContain("web");
+    expect(
+      loaded.messages.some(
+        (m) => m.role === "assistant" && m.content === assistantA1.text,
+      ),
+    ).toBe(true);
+    expect(
+      loaded.messages.some(
+        (m) => m.role === "user" && m.content === queuedM2.text,
+      ),
+    ).toBe(true);
   });
 
   test("dedupes resends sharing clientMessageId while bypassing dedupe for internal origins (G1-T7)", async () => {

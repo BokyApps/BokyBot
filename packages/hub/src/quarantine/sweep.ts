@@ -28,6 +28,7 @@ import {
   type BotId,
   type ClientToHub,
   ErrorCode,
+  MAX_REPLY_TEXT,
   RpcError,
   type UserId,
 } from "@bokybot/protocol";
@@ -74,7 +75,7 @@ interface Row {
   rid: number;
   user_id: string;
   text: string | null;
-  /** The second text column, only `memory_pending.entry_text`; null for every other store. */
+  /** The second column: `messages.reply_to` (JSON) or `memory_pending.entry_text` (plain text); null elsewhere. */
   entry_text: string | null;
   bot_id: string | null;
 }
@@ -98,7 +99,7 @@ export function createStoredSweep(options: StoredSweepOptions) {
       case "messages":
         return db
           .query<Row, [number, number]>(
-            `SELECT m.rowid AS rid, m.user_id, m.text, NULL AS entry_text, c.bot_id FROM messages m
+            `SELECT m.rowid AS rid, m.user_id, m.text, m.reply_to AS entry_text, c.bot_id FROM messages m
              JOIN conversations c ON c.id = m.conversation_id AND c.user_id = m.user_id
              WHERE m.rowid > ? ORDER BY m.rowid LIMIT ?`,
           )
@@ -154,6 +155,18 @@ export function createStoredSweep(options: StoredSweepOptions) {
     old: Row,
     next: { text: string | null; entry_text: string | null },
   ): boolean => {
+    if (store === "messages") {
+      // Both columns (`text` + `reply_to`), compare-and-set: `IS` matches NULL as well as a value.
+      return (
+        db
+          .query(
+            `UPDATE messages SET text = ?, reply_to = ?
+             WHERE rowid = ? AND text IS ? AND reply_to IS ?`,
+          )
+          .run(next.text, next.entry_text, rid, old.text, old.entry_text)
+          .changes > 0
+      );
+    }
     if (store === "memory_pending") {
       // Both columns, compare-and-set: `IS` matches NULL as well as a value.
       return (
@@ -167,7 +180,6 @@ export function createStoredSweep(options: StoredSweepOptions) {
       );
     }
     const sql = {
-      messages: "UPDATE messages SET text = ? WHERE rowid = ? AND text = ?",
       trace_steps:
         "UPDATE trace_steps SET data = ? WHERE rowid = ? AND data = ?",
       memories:
@@ -267,7 +279,12 @@ export function createStoredSweep(options: StoredSweepOptions) {
   };
 
   /** The row's text with every credential held or redacted; the same text if none. */
-  const redactRow = (store: SweepStore, row: Row, text: string): string => {
+  const redactRow = (
+    store: SweepStore,
+    row: Row,
+    text: string,
+    asJson = !PLAIN.has(store),
+  ): string => {
     const ctx: HoldContext = {
       ownerId: row.user_id as UserId,
       botId: (row.bot_id ?? undefined) as BotId | undefined,
@@ -278,12 +295,28 @@ export function createStoredSweep(options: StoredSweepOptions) {
       exposed: true,
     };
     const redact = (s: string) => hold(s, ctx);
-    if (PLAIN.has(store)) return redact(text);
+    if (!asJson) return redact(text);
     // JSON: leave the row byte-for-byte alone when no string hit, so a round-trip that only
     // reformats (whitespace, `\u` escapes, a big integer) is not a rewrite with no credential.
     const changed = { any: false };
-    const next = JSON.stringify(redactJson(JSON.parse(text), redact, changed));
-    return changed.any ? next : text;
+    const redacted = redactJson(JSON.parse(text), redact, changed);
+    if (!changed.any) return text;
+    // `messages.reply_to` enforces `text.length <= MAX_REPLY_TEXT`: keep redacted text
+    // within the schema bound without splitting surrogate pairs.
+    if (
+      store === "messages" &&
+      redacted !== null &&
+      typeof redacted === "object" &&
+      !Array.isArray(redacted)
+    ) {
+      const obj = redacted as Record<string, unknown>;
+      if (typeof obj.text === "string" && obj.text.length > MAX_REPLY_TEXT) {
+        obj.text = obj.text
+          .slice(0, MAX_REPLY_TEXT)
+          .replace(/[\uD800-\uDBFF]$/, "");
+      }
+    }
+    return JSON.stringify(redacted);
   };
 
   const zero = (store: SweepStore): SweepState => ({
@@ -344,7 +377,12 @@ export function createStoredSweep(options: StoredSweepOptions) {
         const entryText =
           row.entry_text === null
             ? null
-            : redactRow(st.store, row, row.entry_text);
+            : redactRow(
+                st.store,
+                row,
+                row.entry_text,
+                st.store === "messages" ? true : !PLAIN.has(st.store),
+              );
         if (text === row.text && entryText === row.entry_text) continue;
         if (write(st.store, row.rid, row, { text, entry_text: entryText })) {
           next.redacted++;

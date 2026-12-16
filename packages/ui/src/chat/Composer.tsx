@@ -264,22 +264,6 @@ export function Composer({
     id: string | undefined;
     nonce: number | undefined;
   }>({ id: undefined, nonce: undefined });
-  useEffect(() => {
-    if (!replyTo) {
-      lastReplyFocus.current = { id: undefined, nonce: replyFocusNonce };
-      return;
-    }
-    if (
-      lastReplyFocus.current.id !== replyTo.messageId ||
-      lastReplyFocus.current.nonce !== replyFocusNonce
-    ) {
-      lastReplyFocus.current = {
-        id: replyTo.messageId,
-        nonce: replyFocusNonce,
-      };
-      box.current?.focus();
-    }
-  }, [replyTo, replyFocusNonce]);
   const retryKey = useRef<{ signature: string; key: string } | undefined>(
     undefined,
   );
@@ -584,6 +568,24 @@ export function Composer({
     env: dictationEnv,
   });
   const dictating = dictation.phase !== "idle";
+  // Defer reply focus while dictating so focus isn't consumed on a hidden textarea.
+  useEffect(() => {
+    if (!replyTo) {
+      lastReplyFocus.current = { id: undefined, nonce: replyFocusNonce };
+      return;
+    }
+    if (dictating) return;
+    if (
+      lastReplyFocus.current.id !== replyTo.messageId ||
+      lastReplyFocus.current.nonce !== replyFocusNonce
+    ) {
+      lastReplyFocus.current = {
+        id: replyTo.messageId,
+        nonce: replyFocusNonce,
+      };
+      box.current?.focus();
+    }
+  }, [replyTo, replyFocusNonce, dictating]);
   // The box is visible again once dictation ends: focus it with the cursor after the words.
   useEffect(() => {
     if (dictating) return;
@@ -821,7 +823,7 @@ export function Composer({
       {replyTo ? (
         <div
           data-testid="composer-reply-bar"
-          className="mb-2 flex min-w-0 items-center gap-2 rounded-card border border-border border-l-[3px] border-l-accent bg-surface-2 px-2.5 py-1.5"
+          className="mb-2 flex min-w-0 items-center gap-2 rounded-card border border-border border-l-[3px] border-l-accent bg-bg px-2.5 py-1.5"
         >
           <span
             aria-hidden="true"
@@ -829,9 +831,15 @@ export function Composer({
           />
           <div className="min-w-0 flex-1">
             <p className="truncate text-xs font-semibold text-accent">
-              Replying to {replyTo.senderLabel}
+              Replying to{" "}
+              <span dir="auto" className="[unicode-bidi:isolate]">
+                {replyTo.senderLabel}
+              </span>
             </p>
-            <p className="truncate text-xs text-muted">
+            <p
+              dir="auto"
+              className="truncate text-xs text-muted [unicode-bidi:isolate]"
+            >
               {replySnippet(replyTo.text, replyTo.hasAttachments)}
             </p>
           </div>

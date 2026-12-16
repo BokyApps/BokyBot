@@ -24,8 +24,10 @@ import {
   replySnippet,
   resolveMessageReply,
   SWIPE_AXIS_LOCK_PX,
+  SWIPE_EDGE_GUARD_PX,
   SWIPE_FLICK_MIN_PX,
   SWIPE_FLICK_VELOCITY,
+  SWIPE_LONG_PRESS_MS,
   SWIPE_TRIGGER_PX,
 } from "./reply.ts";
 import { DeviceChipView, deviceChip } from "./TracePanel.tsx";
@@ -90,12 +92,18 @@ export function MessageRow({
   const canReply = Boolean(
     onReply &&
       !message.boundary &&
+      (message.role !== "system" || Boolean(message.email)) &&
       (message.role !== "assistant" || message.final),
   );
   const resolvedReply = resolveMessageReply(message, messagesById);
   const quoteSender = resolvedReply
     ? replySenderLabel(resolvedReply.role, bot?.name)
     : undefined;
+  const canJumpToQuote = Boolean(
+    resolvedReply &&
+      onJumpToMessage &&
+      (!messagesById || messagesById.has(resolvedReply.messageId)),
+  );
   const rowRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const iconRef = useRef<HTMLSpanElement>(null);
@@ -112,6 +120,7 @@ export function MessageRow({
     interface SwipeGesture {
       startX: number;
       startY: number;
+      startTime: number;
       lastX: number;
       lastTime: number;
       locked: "none" | "horizontal" | "vertical";
@@ -122,14 +131,27 @@ export function MessageRow({
 
     let gesture: SwipeGesture | null = null;
 
+    const hasExpandedSelection = (): boolean => {
+      if (
+        typeof window === "undefined" ||
+        typeof window.getSelection !== "function"
+      ) {
+        return false;
+      }
+      const sel = window.getSelection();
+      return Boolean(sel && !sel.isCollapsed);
+    };
+
     const snapBack = () => {
       const contentEl = contentRef.current;
       const iconEl = iconRef.current;
       if (contentEl) {
+        contentEl.classList.remove("message-swipe-dragging");
         contentEl.classList.add("message-swipe-snap");
         contentEl.style.transform = "";
       }
       if (iconEl) {
+        iconEl.classList.remove("message-swipe-dragging");
         iconEl.classList.add("message-swipe-snap");
         iconEl.style.opacity = "";
         iconEl.style.transform = "";
@@ -142,16 +164,30 @@ export function MessageRow({
         gesture = null;
         return;
       }
-      if (isInsideHorizontalScroller(e.target, rowEl)) {
+      if (
+        hasExpandedSelection() ||
+        isInsideHorizontalScroller(e.target, rowEl)
+      ) {
         gesture = null;
         return;
       }
       const touch = e.touches[0];
       if (!touch) return;
+      // Reserve viewport left/right edges for OS back/forward gesture navigation.
+      if (
+        typeof window !== "undefined" &&
+        window.innerWidth > SWIPE_EDGE_GUARD_PX * 2 &&
+        (touch.clientX <= SWIPE_EDGE_GUARD_PX ||
+          touch.clientX >= window.innerWidth - SWIPE_EDGE_GUARD_PX)
+      ) {
+        gesture = null;
+        return;
+      }
       const now = e.timeStamp || Date.now();
       gesture = {
         startX: touch.clientX,
         startY: touch.clientY,
+        startTime: now,
         lastX: touch.clientX,
         lastTime: now,
         locked: "none",
@@ -163,7 +199,7 @@ export function MessageRow({
 
     const onTouchMove = (e: TouchEvent) => {
       if (!gesture) return;
-      if (e.touches.length !== 1) {
+      if (e.touches.length !== 1 || hasExpandedSelection()) {
         if (gesture.locked === "horizontal") snapBack();
         gesture = null;
         return;
@@ -172,8 +208,14 @@ export function MessageRow({
       if (!touch) return;
       const dx = touch.clientX - gesture.startX;
       const dy = touch.clientY - gesture.startY;
+      const now = e.timeStamp || Date.now();
       if (gesture.locked === "vertical") return;
       if (gesture.locked === "none") {
+        // Yield after a stationary hold so mobile long-press text selection is never hijacked.
+        if (now - gesture.startTime > SWIPE_LONG_PRESS_MS) {
+          gesture.locked = "vertical";
+          return;
+        }
         if (Math.hypot(dx, dy) < SWIPE_AXIS_LOCK_PX) return;
         if (Math.abs(dy) > Math.abs(dx) * 0.85 || dx >= 0) {
           gesture.locked = "vertical";
@@ -181,11 +223,12 @@ export function MessageRow({
         }
         gesture.locked = "horizontal";
         contentRef.current?.classList.remove("message-swipe-snap");
+        contentRef.current?.classList.add("message-swipe-dragging");
         iconRef.current?.classList.remove("message-swipe-snap");
+        iconRef.current?.classList.add("message-swipe-dragging");
       }
       if (e.cancelable) e.preventDefault();
       const offset = dampSwipeOffset(dx);
-      const now = e.timeStamp || Date.now();
       const dt = Math.max(1, now - gesture.lastTime);
       gesture.vx = (touch.clientX - gesture.lastX) / dt;
       gesture.lastX = touch.clientX;
@@ -251,7 +294,7 @@ export function MessageRow({
       aria-label="Reply to message"
       title="Reply"
       onClick={() => onReply?.(message)}
-      className="message-reply-btn mb-7 inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-transparent text-muted hover:border-border hover:bg-surface-2 hover:text-fg focus-visible:border-accent focus-visible:text-accent focus-visible:outline-none"
+      className="message-reply-btn mb-7 inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-transparent text-muted hover:border-border hover:bg-surface-2 hover:text-fg focus-visible:border-accent focus-visible:text-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
     >
       <span aria-hidden="true" className="icon-mask icon-reply size-3.5" />
     </button>
@@ -345,24 +388,53 @@ export function MessageRow({
           >
             <span className="sr-only">{mine ? "You: " : "Assistant: "}</span>
             {resolvedReply && quoteSender ? (
-              <button
-                type="button"
-                data-testid="quoted-reply"
-                onClick={() => onJumpToMessage?.(resolvedReply.messageId)}
-                disabled={!onJumpToMessage}
-                aria-label={`Jump to quoted message from ${quoteSender}`}
-                className="mb-2 flex w-full min-w-0 cursor-pointer flex-col items-start gap-0.5 rounded-r border-l-[3px] border-accent bg-surface-2 px-2.5 py-1.5 text-left transition-colors hover:bg-bg disabled:cursor-default"
-              >
-                <span className="max-w-full truncate text-[11px] font-semibold leading-tight text-accent">
-                  {quoteSender}
-                </span>
-                <span className="line-clamp-2 w-full break-words text-xs leading-snug text-muted">
-                  {replySnippet(
-                    resolvedReply.text,
-                    resolvedReply.hasAttachments,
-                  )}
-                </span>
-              </button>
+              canJumpToQuote ? (
+                <button
+                  type="button"
+                  data-testid="quoted-reply"
+                  onClick={() => onJumpToMessage?.(resolvedReply.messageId)}
+                  aria-label={`Jump to quoted message from ${quoteSender}`}
+                  className="mb-2 flex w-full min-w-0 cursor-pointer flex-col items-start gap-0.5 rounded-r border-l-[3px] border-accent bg-surface-2 px-2.5 py-1.5 text-left transition-colors hover:bg-bg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                >
+                  <span
+                    dir="auto"
+                    className="max-w-full truncate text-[11px] font-semibold leading-tight text-accent [unicode-bidi:isolate]"
+                  >
+                    {quoteSender}
+                  </span>
+                  <span
+                    dir="auto"
+                    className="line-clamp-2 w-full break-words text-xs leading-snug text-muted [unicode-bidi:isolate]"
+                  >
+                    {replySnippet(
+                      resolvedReply.text,
+                      resolvedReply.hasAttachments,
+                    )}
+                  </span>
+                </button>
+              ) : (
+                <div
+                  data-testid="quoted-reply"
+                  data-unavailable="true"
+                  className="mb-2 flex w-full min-w-0 flex-col items-start gap-0.5 rounded-r border-l-[3px] border-accent/60 bg-surface-2 px-2.5 py-1.5 text-left"
+                >
+                  <span
+                    dir="auto"
+                    className="max-w-full truncate text-[11px] font-semibold leading-tight text-accent [unicode-bidi:isolate]"
+                  >
+                    {quoteSender}
+                  </span>
+                  <span
+                    dir="auto"
+                    className="line-clamp-2 w-full break-words text-xs leading-snug text-muted [unicode-bidi:isolate]"
+                  >
+                    {replySnippet(
+                      resolvedReply.text,
+                      resolvedReply.hasAttachments,
+                    )}
+                  </span>
+                </div>
+              )
             ) : null}
             {message.email ? (
               <p

@@ -2,11 +2,12 @@
  * Quoted message reply helpers and swipe-to-reply gesture physics (pure functions so
  * `MessageRow`, `Composer`, and `ConversationPane` share one source of truth).
  */
-import type {
-  Message,
-  MessageId,
-  MessageReply,
-  MessageRole,
+import {
+  MAX_REPLY_TEXT,
+  type Message,
+  type MessageId,
+  type MessageReply,
+  type MessageRole,
 } from "@bokybot/protocol";
 
 export interface ReplyTarget {
@@ -27,6 +28,10 @@ export const SWIPE_AXIS_LOCK_PX = 8;
 export const SWIPE_FLICK_MIN_PX = 28;
 /** Leftward velocity threshold in px/ms for a quick flick to trigger reply. */
 export const SWIPE_FLICK_VELOCITY = -0.45;
+/** Viewport horizontal edge margin in px reserved for OS back/forward gestures. */
+export const SWIPE_EDGE_GUARD_PX = 24;
+/** Maximum hold duration in ms before axis lock so mobile long-press text selection wins. */
+export const SWIPE_LONG_PRESS_MS = 300;
 
 export function replySenderLabel(
   role: MessageRole,
@@ -42,7 +47,10 @@ export function replySnippet(
   hasAttachments?: boolean | undefined,
 ): string {
   const normalized = text.trim().replace(/\s+/gu, " ");
-  if (normalized !== "") return normalized;
+  if (normalized !== "") {
+    if (normalized.length <= MAX_REPLY_TEXT) return normalized;
+    return normalized.slice(0, MAX_REPLY_TEXT).replace(/[\uD800-\uDBFF]$/, "");
+  }
   return hasAttachments ? "Attachment" : "Message";
 }
 

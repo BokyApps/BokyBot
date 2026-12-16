@@ -925,6 +925,9 @@ body {
 
 /* Quoted message replies: GPU-composited swipe-to-reply snap-back, desktop hover-gated
    reply arrow button, and jump-to-original bubble highlight. */
+.message-swipe-dragging {
+  will-change: transform, opacity;
+}
 .message-swipe-snap {
   transition:
     transform 220ms cubic-bezier(0.23, 1, 0.32, 1),
@@ -934,19 +937,24 @@ body {
   opacity: 0;
   transform: scale(0.6);
 }
+.message-row-wrap {
+  --row-accent: var(--accent);
+}
 .message-reply-btn {
   opacity: 0;
   transition:
     opacity 150ms ease,
-    transform 120ms ease,
-    background-color 150ms ease,
-    color 150ms ease;
+    transform 120ms ease;
 }
 .message-reply-btn:focus-visible,
 .message-reply-btn:focus {
   opacity: 1;
 }
 @media (hover: hover) and (pointer: fine) {
+  .message-reply-btn {
+    min-width: 1.75rem;
+    min-height: 1.75rem;
+  }
   .message-row-wrap:hover .message-reply-btn,
   .message-row-wrap:focus-within .message-reply-btn {
     opacity: 1;
@@ -956,34 +964,39 @@ body {
   }
 }
 @media (hover: none) and (pointer: coarse) {
-  .message-reply-btn:not(:focus-visible):not(:focus) {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    min-width: 0;
-    min-height: 0;
-    padding: 0;
-    margin: 0;
-    overflow: hidden;
-    clip-path: inset(50%);
+  .message-reply-btn {
+    display: none;
   }
 }
 .message-jump-highlight {
-  outline: 3px solid color-mix(in srgb, var(--accent) 85%, transparent);
+  outline: 3px solid
+    color-mix(in srgb, var(--row-accent, var(--accent)) 85%, transparent);
   outline-offset: 6px;
   animation: message-jump-flash 1.4s ease-out;
 }
 @keyframes message-jump-flash {
   0% {
-    outline-color: color-mix(in srgb, var(--accent) 95%, transparent);
+    outline-color: color-mix(
+      in srgb,
+      var(--row-accent, var(--accent)) 95%,
+      transparent
+    );
     outline-offset: 8px;
   }
   40% {
-    outline-color: color-mix(in srgb, var(--accent) 85%, transparent);
+    outline-color: color-mix(
+      in srgb,
+      var(--row-accent, var(--accent)) 85%,
+      transparent
+    );
     outline-offset: 6px;
   }
   100% {
-    outline-color: color-mix(in srgb, var(--accent) 0%, transparent);
+    outline-color: color-mix(
+      in srgb,
+      var(--row-accent, var(--accent)) 0%,
+      transparent
+    );
     outline-offset: 4px;
   }
 }
@@ -1382,4 +1395,8 @@ dialog::backdrop {
 .chat-message-row:not(:nth-last-child(-n + 12)) {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 96px;
+}
+.chat-message-row:has([data-highlighted="true"]) {
+  content-visibility: visible;
+  contain: layout style;
 }

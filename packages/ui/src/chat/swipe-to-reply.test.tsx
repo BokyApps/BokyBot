@@ -125,6 +125,11 @@ describe("reply helpers", () => {
     expect(replySnippet("  hello \n\t world  ")).toBe("hello world");
     expect(replySnippet("   ", true)).toBe("Attachment");
     expect(replySnippet("", false)).toBe("Message");
+    // Bounds long client-resolved snippets without splitting UTF-16 surrogate pairs.
+    const longWithEmoji = `${"a".repeat(239)}🥑tail`;
+    const bounded = replySnippet(longWithEmoji);
+    expect(bounded.length).toBeLessThanOrEqual(240);
+    expect(bounded).toBe("a".repeat(239));
   });
 
   test("resolveMessageReply prefers replyTo and falls back to messagesById", () => {
@@ -190,6 +195,7 @@ describe("mobile swipe-to-reply gesture", () => {
         bubble.dispatchEvent(move1);
         expect(move1.defaultPrevented).toBe(true);
         expect(content.style.transform).toBe("translateX(-35px)");
+        expect(content.classList.contains("message-swipe-dragging")).toBe(true);
         expect(Number(indicator.style.opacity)).toBeGreaterThan(0);
         expect(vibrated).toEqual([]);
 
@@ -211,9 +217,10 @@ describe("mobile swipe-to-reply gesture", () => {
         bubble.dispatchEvent(makeTouchEvent("touchend", [], 210));
       });
 
-      // Snapped back cleanly.
+      // Snapped back cleanly and active dragging will-change class removed.
       expect(content.style.transform).toBe("");
       expect(content.classList.contains("message-swipe-snap")).toBe(true);
+      expect(content.classList.contains("message-swipe-dragging")).toBe(false);
       expect(indicator.style.opacity).toBe("");
 
       // Composer reply bar is shown and composer textarea is focused.
@@ -431,6 +438,84 @@ describe("mobile swipe-to-reply gesture", () => {
 
     expect(s.q.queryByTestId("composer-reply-bar")).toBeNull();
   });
+
+  test("viewport right/left edge swipes, active text selections, and long-press holds do not hijack into swipe-to-reply", async () => {
+    const origWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      value: 390,
+      configurable: true,
+    });
+    const origGetSelection = window.getSelection;
+    try {
+      const s = renderChat();
+      const row = s.view.container.querySelector(
+        `li[data-message-id="${f.answer.id}"]`,
+      ) as HTMLLIElement;
+      const bubble = row.querySelector(".pixel-bubble") as HTMLElement;
+      const content = row.querySelector(
+        '[data-testid="message-swipe-content"]',
+      ) as HTMLElement;
+
+      // 1. Right-edge Android Back / iOS Forward swipe (clientX within 24px of right edge).
+      await rtl.act(async () => {
+        bubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 380, clientY: 100 }], 100),
+        );
+        const move = makeTouchEvent(
+          "touchmove",
+          [{ clientX: 300, clientY: 100 }],
+          130,
+        );
+        bubble.dispatchEvent(move);
+        expect(move.defaultPrevented).toBe(false);
+        expect(content.style.transform).toBe("");
+        bubble.dispatchEvent(makeTouchEvent("touchend", [], 160));
+      });
+
+      // 2. Stationary long-press (>300ms) followed by drag left yields to mobile text selection.
+      await rtl.act(async () => {
+        bubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 200, clientY: 100 }], 100),
+        );
+        const lateMove = makeTouchEvent(
+          "touchmove",
+          [{ clientX: 120, clientY: 100 }],
+          520,
+        );
+        bubble.dispatchEvent(lateMove);
+        expect(lateMove.defaultPrevented).toBe(false);
+        expect(content.style.transform).toBe("");
+        bubble.dispatchEvent(makeTouchEvent("touchend", [], 560));
+      });
+
+      // 3. Active non-collapsed text selection aborts swipe capture.
+      window.getSelection = (() => ({
+        isCollapsed: false,
+      })) as unknown as typeof window.getSelection;
+      await rtl.act(async () => {
+        bubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 200, clientY: 100 }], 100),
+        );
+        const selMove = makeTouchEvent(
+          "touchmove",
+          [{ clientX: 120, clientY: 100 }],
+          130,
+        );
+        bubble.dispatchEvent(selMove);
+        expect(selMove.defaultPrevented).toBe(false);
+        expect(content.style.transform).toBe("");
+        bubble.dispatchEvent(makeTouchEvent("touchend", [], 160));
+      });
+
+      expect(s.q.queryByTestId("composer-reply-bar")).toBeNull();
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        value: origWidth,
+        configurable: true,
+      });
+      window.getSelection = origGetSelection;
+    }
+  });
 });
 
 describe("desktop reply button, composer reply bar, Escape precedence, and sending", () => {
@@ -582,6 +667,84 @@ describe("desktop reply button, composer reply bar, Escape precedence, and sendi
     );
     expect(s.q.queryByTestId("composer-reply-bar")).toBeNull();
   });
+
+  test("viewport right/left edge swipes, active text selections, and long-press holds do not hijack into swipe-to-reply", async () => {
+    const origWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      value: 390,
+      configurable: true,
+    });
+    const origGetSelection = window.getSelection;
+    try {
+      const s = renderChat();
+      const row = s.view.container.querySelector(
+        `li[data-message-id="${f.answer.id}"]`,
+      ) as HTMLLIElement;
+      const bubble = row.querySelector(".pixel-bubble") as HTMLElement;
+      const content = row.querySelector(
+        '[data-testid="message-swipe-content"]',
+      ) as HTMLElement;
+
+      // 1. Right-edge Android Back / iOS Forward swipe (clientX within 24px of right edge).
+      await rtl.act(async () => {
+        bubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 380, clientY: 100 }], 100),
+        );
+        const move = makeTouchEvent(
+          "touchmove",
+          [{ clientX: 300, clientY: 100 }],
+          130,
+        );
+        bubble.dispatchEvent(move);
+        expect(move.defaultPrevented).toBe(false);
+        expect(content.style.transform).toBe("");
+        bubble.dispatchEvent(makeTouchEvent("touchend", [], 160));
+      });
+
+      // 2. Stationary long-press (>300ms) followed by drag left yields to mobile text selection.
+      await rtl.act(async () => {
+        bubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 200, clientY: 100 }], 100),
+        );
+        const lateMove = makeTouchEvent(
+          "touchmove",
+          [{ clientX: 120, clientY: 100 }],
+          520,
+        );
+        bubble.dispatchEvent(lateMove);
+        expect(lateMove.defaultPrevented).toBe(false);
+        expect(content.style.transform).toBe("");
+        bubble.dispatchEvent(makeTouchEvent("touchend", [], 560));
+      });
+
+      // 3. Active non-collapsed text selection aborts swipe capture.
+      window.getSelection = (() => ({
+        isCollapsed: false,
+      })) as unknown as typeof window.getSelection;
+      await rtl.act(async () => {
+        bubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 200, clientY: 100 }], 100),
+        );
+        const selMove = makeTouchEvent(
+          "touchmove",
+          [{ clientX: 120, clientY: 100 }],
+          130,
+        );
+        bubble.dispatchEvent(selMove);
+        expect(selMove.defaultPrevented).toBe(false);
+        expect(content.style.transform).toBe("");
+        bubble.dispatchEvent(makeTouchEvent("touchend", [], 160));
+      });
+
+      expect(s.q.queryByTestId("composer-reply-bar")).toBeNull();
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        value: origWidth,
+        configurable: true,
+      });
+      window.getSelection = origGetSelection;
+    }
+  });
 });
 
 describe("quoted bubble header and scroll-to-original", () => {
@@ -615,14 +778,21 @@ describe("quoted bubble header and scroll-to-original", () => {
 
     const quotes = s.q.getAllByTestId("quoted-reply");
     expect(quotes).toHaveLength(2);
+    // Mounted original renders as an interactive jump button with BiDi isolation.
+    expect(quotes[0]?.tagName).toBe("BUTTON");
     expect(quotes[0]?.textContent).toContain("Boss");
     expect(quotes[0]?.textContent).toContain(f.answer.text);
+    expect(quotes[0]?.querySelector('[dir="auto"]')).toBeTruthy();
+    // Unmounted original renders as a non-interactive static quote block (no dead button).
+    expect(quotes[1]?.tagName).toBe("DIV");
+    expect(quotes[1]?.getAttribute("data-unavailable")).toBe("true");
     expect(quotes[1]?.textContent).toContain("You");
     expect(quotes[1]?.textContent).toContain("Attachment");
 
     const targetRow = s.view.container.querySelector(
       `li[data-message-id="${f.answer.id}"]`,
     ) as HTMLLIElement;
+    expect(targetRow.classList.contains("chat-message-row")).toBe(true);
     const scrolled: unknown[] = [];
     targetRow.scrollIntoView = (opts?: boolean | ScrollIntoViewOptions) => {
       scrolled.push(opts);
@@ -640,11 +810,6 @@ describe("quoted bubble header and scroll-to-original", () => {
     expect(targetBubble.classList.contains("message-jump-highlight")).toBe(
       true,
     );
-
-    // Clicking a quote whose original isn't mounted fails gracefully without throwing.
-    await rtl.act(async () => {
-      rtl.fireEvent.click(quotes[1] as HTMLButtonElement);
-    });
   });
 
   test("ChatTab forwards replyToMessageId to client.chatSend", async () => {
