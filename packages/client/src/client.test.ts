@@ -1271,6 +1271,31 @@ describe("the push calls the browser makes (H-31)", () => {
       ["push.preferences.get", {}],
     ]);
   });
+
+  test("a preference change reaches every connected client live as push.preferences.changed", async () => {
+    const hub = await startHub();
+    const phone = makeClient(hub);
+    const browser = makeClient(hub);
+    await phone.connect();
+    await browser.connect();
+    await live(phone);
+    await live(browser);
+    expect(browser.store.getState().notificationPreferences).toBeUndefined();
+
+    await phone.pushPreferencesSet({ tasks: true });
+    await waitFor(
+      () => browser.store.getState().notificationPreferences?.tasks === true,
+    );
+    expect(browser.store.getState().notificationPreferences).toEqual({
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      tasks: true,
+    });
+
+    await browser.pushPreferencesSet({ tasks: false });
+    await waitFor(
+      () => phone.store.getState().notificationPreferences?.tasks === false,
+    );
+  });
 });
 
 describe("M5 read cache and single-flight deduplication", () => {

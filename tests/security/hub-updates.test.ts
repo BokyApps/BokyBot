@@ -2,8 +2,9 @@
  * Security & abuse tests for 1-click Hub updates:
  * - Access control: member callers are refused with Forbidden on all hub.update.* methods
  *   and never receive `hub.update.changed` events.
- * - Strict step-up auth (`OB-94`): `hub.update.apply` rejects stale/sessionless calls with
- *   `ReauthRequired`, writes nothing to `request.json`, and succeeds only after reauth.
+ * - Session auth: `hub.update.apply` rejects sessionless calls on a claimed Hub with
+ *   `ReauthRequired` and writes nothing to `request.json`; an active owner session (however
+ *   long ago it signed in) succeeds without re-authenticating (2026-12-16).
  * - Fail-closed transport: non-HTTPS `BOKY_UPDATE_URL` refuses without making network requests.
  * - Host updater (`deploy/update-agent.sh`): rejects symlinked `request.json`, rejects shell
  *   metacharacter `id` values without command execution, refuses dirty working trees, and
@@ -282,7 +283,7 @@ test("access control: member callers are refused with Forbidden on all hub.updat
   ).toEqual([]);
 });
 
-test("OB-94 strict step-up: hub.update.apply rejects stale/sessionless calls and succeeds after reauth", async () => {
+test("hub.update.apply rejects sessionless calls and succeeds on an active session without a recent sign-in", async () => {
   expect(STEP_UP_METHODS).toContain("hub.update.apply");
   expect(STRICT_STEP_UP).toContain("hub.update.apply");
 
@@ -300,26 +301,15 @@ test("OB-94 strict step-up: hub.update.apply rejects stale/sessionless calls and
     }),
   );
 
-  // Advance clock beyond step-up window -> must refuse with ReauthRequired.
-  h.clock.t += REAUTH_MS + 1_000;
-  await expect(
-    h.call(h.ownerId, "hub.update.apply", {}, h.ownerDigest),
-  ).rejects.toMatchObject({ code: ErrorCode.ReauthRequired });
-  expect(existsSync(join(h.dir, "updates", "request.json"))).toBe(false);
-
   // Sessionless (bootstrap token) on a claimed Hub -> ReauthRequired.
   await expect(h.call(h.ownerId, "hub.update.apply", {})).rejects.toMatchObject(
     { code: ErrorCode.ReauthRequired },
   );
   expect(existsSync(join(h.dir, "updates", "request.json"))).toBe(false);
 
-  // Re-authenticate -> succeeds, creates request.json, emits owner event, and audits.
-  const reauth = await h.assembled.accounts.reauth({
-    token: h.ownerSession,
-    password: OWNER_PASS,
-    ip: "127.0.0.1",
-  });
-  expect(reauth.ok).toBe(true);
+  // Past the old 10-minute window, the active session alone succeeds: creates
+  // request.json, emits owner event, and audits.
+  h.clock.t += REAUTH_MS + 1_000;
 
   const res = (await h.call(
     h.ownerId,

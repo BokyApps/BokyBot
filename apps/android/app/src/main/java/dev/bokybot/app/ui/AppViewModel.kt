@@ -170,6 +170,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
       rpcProvider = { container.activeSettingsRpc() },
       account = container.accountApi,
       stepUp = stepUp,
+      notificationPreferencesSink = { onlyIfUnchanged -> container.activeNotificationPreferencesSink(onlyIfUnchanged) },
+      liveNotificationPreferences = container.activeNotificationPreferencesUpdates,
     )
 
   private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 16)

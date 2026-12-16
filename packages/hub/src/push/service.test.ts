@@ -9,6 +9,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { fixtures } from "@bokybot/protocol/testing";
+import { bridgeStore } from "../bridge/store.ts";
 import type { ClientConnection } from "../connection.ts";
 import { tasksRepo } from "../projects/repo.ts";
 import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
@@ -16,7 +17,7 @@ import { createEventStream } from "../stream/index.ts";
 import { captureLogs } from "../testing.ts";
 import type { PushOutcome, PushRequest } from "./sender.ts";
 import { createPushSender } from "./sender.ts";
-import { createPush } from "./service.ts";
+import { createPush, type PushServiceOptions } from "./service.ts";
 
 const ENDPOINT = "https://push.example/sub/abc";
 const KEYS = {
@@ -25,7 +26,10 @@ const KEYS = {
   auth: "BTBZMqHH6r4Tts7J_aSIgg",
 };
 
-function setup(maxFailures?: number) {
+function setup(
+  maxFailures?: number,
+  extra: Pick<PushServiceOptions, "onPreferencesChanged"> = {},
+) {
   const storage = memoryStorage(() => T0);
   const owner = seedTenant(storage, "Sarel", "owner");
   const other = seedTenant(storage, "Anna");
@@ -69,6 +73,7 @@ function setup(maxFailures?: number) {
     logger,
     now: () => T0,
     ...(maxFailures === undefined ? {} : { maxFailures }),
+    ...extra,
   });
   const conn = (userId: UserId, session: string | undefined) =>
     ({
@@ -2111,6 +2116,175 @@ describe("notification preferences", () => {
         expectedTopics,
       );
     }
+  });
+
+  test("a task's report posted to the main chat never wakes on its own, whatever the categories", async () => {
+    const ctx = setup();
+    ctx.call(ctx.owner.user.id, "s1", { endpoint: ENDPOINT, keys: KEYS });
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/summary",
+      keys: KEYS,
+      content: "summary",
+    });
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/preview",
+      keys: KEYS,
+      content: "preview",
+    });
+    const taskRun = makeTaskRun(ctx, "Add first-class Wiki");
+    // What `projects/service.ts` posts back: a final assistant message in the bot's main
+    // chat that carries the task run's id.
+    const report: Event = {
+      seq: 2,
+      ts: T0,
+      type: "message.created",
+      data: {
+        message: {
+          ...ctx.owner.message,
+          id: newId("message"),
+          conversationId: ctx.owner.conversation.id,
+          role: "assistant",
+          text: "**Task completed:** Add first-class Wiki\n\nDone.",
+          final: true,
+          runId: taskRun.id,
+        },
+      },
+    } as unknown as Event;
+    // Defaults (tasks off): neither the task run nor its report wakes anyone, in any mode.
+    ctx.push.notify(ctx.owner.user.id, [ctx.runEvent(taskRun, 1), report]);
+    // The report on its own, in a later commit, stays quiet too.
+    ctx.push.notify(ctx.owner.user.id, [report]);
+    await ctx.push.close();
+    expect(ctx.sends).toHaveLength(0);
+
+    // Tasks on: exactly one "task" wake per subscription, none from the report.
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      tasks: true,
+    });
+    ctx.push.notify(ctx.owner.user.id, [ctx.runEvent(taskRun, 3), report]);
+    await ctx.push.close();
+    expect(ctx.sends.map((s) => s.topic)).toEqual(["task", "task", "task"]);
+  });
+
+  test("a bridge app thread's copy of a bot's outbound message is not an error wake-up", async () => {
+    const ctx = setup();
+    ctx.call(ctx.owner.user.id, "s1", { endpoint: ENDPOINT, keys: KEYS });
+    const thread = ctx.storage.conversations.create(ctx.owner.user.id, {
+      id: newId("conversation"),
+      botId: ctx.owner.bot.id,
+      title: "Ops app",
+      kind: "topic",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const store = bridgeStore(ctx.storage.db);
+    const appId = newId("externalApp");
+    store.insertApp(
+      {
+        id: appId,
+        user_id: ctx.owner.user.id,
+        name: "Ops app",
+        slug: "ops-app",
+        token_hash: "hash",
+        token_prefix: "bkb_",
+        enabled: 1,
+        webhook_url: null,
+        webhook_secret_enc: null,
+        allow_private_webhook: 0,
+        read_scopes: null,
+        forward_owner_replies: 0,
+        created_at: T0,
+        updated_at: T0,
+        last_seen_at: null,
+      },
+      [ctx.owner.bot.id],
+    );
+    store.setThread(appId, ctx.owner.bot.id, thread.id);
+    const outbound = (seq: number, conversationId = thread.id): Event =>
+      ({
+        seq,
+        ts: T0,
+        type: "message.created",
+        data: {
+          message: {
+            ...ctx.owner.message,
+            id: newId("message"),
+            conversationId,
+            role: "assistant",
+            text: "Deploy finished",
+            final: true,
+          },
+        },
+      }) as unknown as Event;
+    // A task or routine bot messaging an app must not wake as "errors" (and so bypass
+    // `tasks: false`): the run that sent it wakes under its own category.
+    ctx.push.notify(ctx.owner.user.id, [outbound(1)]);
+    await ctx.push.close();
+    expect(ctx.sends).toHaveLength(0);
+    // The Hub's own notice outside a bridge thread is still an error wake-up.
+    ctx.push.notify(ctx.owner.user.id, [
+      outbound(2, ctx.owner.conversation.id),
+    ]);
+    await ctx.push.close();
+    expect(ctx.sends.map((s) => s.topic)).toEqual(["error"]);
+    // ...and it is gated by `errors`.
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      errors: false,
+    });
+    ctx.push.notify(ctx.owner.user.id, [
+      outbound(3, ctx.owner.conversation.id),
+    ]);
+    await ctx.push.close();
+    expect(ctx.sends).toHaveLength(1);
+  });
+
+  test("push.preferences.set announces a real change once, and that event wakes nobody", async () => {
+    const changes: { userId: UserId; preferences: unknown }[] = [];
+    const ctx = setup(undefined, {
+      onPreferencesChanged: (userId, preferences) =>
+        changes.push({ userId, preferences }),
+    });
+    ctx.call(ctx.owner.user.id, "s1", { endpoint: ENDPOINT, keys: KEYS });
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      tasks: true,
+    });
+    // The same value again is not a change.
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      tasks: true,
+    });
+    expect(changes).toEqual([
+      {
+        userId: ctx.owner.user.id,
+        preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES, tasks: true },
+      },
+    ]);
+    ctx.push.notify(ctx.owner.user.id, [
+      {
+        seq: 1,
+        ts: T0,
+        type: "push.preferences.changed",
+        data: {
+          preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES, tasks: true },
+        },
+      },
+    ]);
+    await ctx.push.close();
+    expect(ctx.sends).toHaveLength(0);
+  });
+
+  test("a failing change listener never fails push.preferences.set", () => {
+    const ctx = setup(undefined, {
+      onPreferencesChanged: () => {
+        throw new Error("stream closed");
+      },
+    });
+    expect(
+      ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+        messages: false,
+      }),
+    ).toEqual({
+      preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES, messages: false },
+    });
   });
 
   test("preferences are isolated per user", async () => {

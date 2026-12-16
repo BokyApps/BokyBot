@@ -298,10 +298,11 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
       resolveDiagnostics: deps.boot.configDiagnostics,
       formatDiagnostics: deps.boot.formatConfigDiagnostics,
       validateSettings: deps.boot.validateConfigSettings,
-      // OB-94: hub.config.set is in STRICT_STEP_UP; keep the 10-minute rule here too.
+      // An active signed-in session is enough (recent-sign-in wall removed 2026-12-16).
       stepUp: (conn) =>
         assertRecentAuth(conn, {
           recent: accounts.recentAuth,
+          trusted: accounts.trustedSession,
           claimed: accounts.claimed,
         }),
       now,

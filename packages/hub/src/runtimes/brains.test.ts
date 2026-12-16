@@ -666,7 +666,7 @@ test("brain.swarm.set toggles per-brain allowSwarm with owner-only validation, a
   });
 });
 
-test("brain.swarm.set step-up is directional: widening requires 10-min reauth, narrowing accepts a trusted session, ambiguous fails closed", async () => {
+test("brain.swarm.set: an active session may widen or narrow without a recent sign-in; a dead session can do neither", async () => {
   const {
     DIRECTIONAL_STEP_UP,
     requireRecentAuth,
@@ -698,24 +698,21 @@ test("brain.swarm.set step-up is directional: widening requires 10-min reauth, n
   } as unknown as ClientConnection;
   const brain = { kind: "api", providerId: h.provider.id };
 
-  // Trusted-only session cannot widen (`allowSwarm: true`).
-  expect(() => setSwarm(conn, { brain, allowSwarm: true })).toThrow(
-    "confirm it's you",
-  );
-  // Trusted-only session CAN narrow (`allowSwarm: false`).
-  expect(setSwarm(conn, { brain, allowSwarm: false })).toEqual({
-    brain,
-    allowSwarm: false,
-  });
-  // Dead/untrusted session cannot narrow either.
-  recentState.trusted = false;
-  expect(() => setSwarm(conn, { brain, allowSwarm: false })).toThrow(
-    "confirm it's you",
-  );
-  // Fresh recent auth can widen.
-  recentState.recent = true;
+  // An active session signed in long ago widens (`allowSwarm: true`) and narrows.
   expect(setSwarm(conn, { brain, allowSwarm: true })).toEqual({
     brain,
     allowSwarm: true,
   });
+  expect(setSwarm(conn, { brain, allowSwarm: false })).toEqual({
+    brain,
+    allowSwarm: false,
+  });
+  // A dead session can do neither, even if it once signed in recently.
+  recentState.trusted = false;
+  recentState.recent = true;
+  for (const allowSwarm of [true, false]) {
+    expect(() => setSwarm(conn, { brain, allowSwarm })).toThrow(
+      "sign in again",
+    );
+  }
 });

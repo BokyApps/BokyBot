@@ -163,7 +163,7 @@ async function setup(
   return { peer, home, dir, deviceId, assembled, live, signed, now };
 }
 
-test("Hub roots are owner-only, require recent authentication and audit each added or removed canonical path", async () => {
+test("Hub roots are owner-only, require an active session and audit each added or removed canonical path", async () => {
   const h = await setup(undefined, true);
   expect(await h.peer.call(ClientToHub, "folder.roots.get", {})).toMatchObject({
     kind: "result",
@@ -208,7 +208,8 @@ test("Hub roots are owner-only, require recent authentication and audit each add
     { action: "removed", path: h.home },
     { action: "added", path: projects },
   ]);
-  const stale = requireRecentAuth(
+  // A dead (expired or revoked) session is refused, and nothing changes.
+  const dead = requireRecentAuth(
     {
       client: {
         methods: {
@@ -218,14 +219,14 @@ test("Hub roots are owner-only, require recent authentication and audit each add
         },
       },
     },
-    { claimed: () => true, recent: () => false },
+    { claimed: () => true, recent: () => false, trusted: () => false },
   );
   const owner = {
-    identity: { userId: BOOTSTRAP_USER_ID, session: "stale" },
+    identity: { userId: BOOTSTRAP_USER_ID, session: "dead" },
   } as ClientConnection;
   await expect(
     Promise.resolve().then(() =>
-      stale.client?.methods?.["folder.roots.set"]?.(owner, { roots: [h.home] }),
+      dead.client?.methods?.["folder.roots.set"]?.(owner, { roots: [h.home] }),
     ),
   ).rejects.toMatchObject({ code: ErrorCode.ReauthRequired });
   expect(h.assembled.storage.folderRoots.get()).toEqual([projects]);

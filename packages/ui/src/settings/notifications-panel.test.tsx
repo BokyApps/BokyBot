@@ -613,6 +613,46 @@ describe("what sends notifications preferences", () => {
     ]);
   });
 
+  test("a live push.preferences.changed from another device updates the switches without a reload", async () => {
+    const b = browser();
+    const h = hub();
+    let live: NotificationPreferences | undefined;
+    const listeners = new Set<() => void>();
+    const client = Object.assign(h.client, {
+      store: {
+        getState: () => ({ notificationPreferences: live }),
+        subscribe: (cb: () => void) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+      },
+    });
+    const view = rtl.render(<NotificationsPanel client={client} env={b.env} />);
+    const q = rtl.within(view.container);
+    await settle();
+    const tasks = () =>
+      q
+        .getByRole("switch", { name: "Completed tasks" })
+        .getAttribute("aria-checked");
+    expect(tasks()).toBe("false");
+
+    await rtl.act(async () => {
+      live = { ...DEFAULT_NOTIFICATION_PREFERENCES, tasks: true };
+      for (const cb of listeners) cb();
+    });
+    expect(tasks()).toBe("true");
+
+    await rtl.act(async () => {
+      live = { ...DEFAULT_NOTIFICATION_PREFERENCES, tasks: false };
+      for (const cb of listeners) cb();
+    });
+    expect(tasks()).toBe("false");
+    // Following a change never writes one back.
+    expect(h.prefCalls).toEqual([
+      { method: "push.preferences.get", params: {} },
+    ]);
+  });
+
   test("failed save rolls back optimistically and shows friendly error without raw Hub text", async () => {
     const b = browser();
     const h = hub();

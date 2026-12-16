@@ -5,7 +5,8 @@
  * - another person's handle is NotFound for reveal and update, and skipped by delete and
  *   revoke (as an unknown one is), and absent from their list and their bots' view;
  * - a revoked or expired item is not offered to a bot;
- * - showing or editing a value without a recent sign-in is ReauthRequired;
+ * - showing or editing a value from an ended (dead) session is ReauthRequired, while an
+ *   active session needs no recent sign-in (2026-12-16);
  * - an oversized value is refused without echoing it;
  * - no value appears in an event, an audit row or a log line.
  *
@@ -86,7 +87,8 @@ function setup() {
     now,
   });
 
-  // The real wiring (assemble.ts): step-up gated by accounts/index.ts's recent sign-in.
+  // The real wiring (assemble.ts): step-up gated by the session being active
+  // (`trustedSession`); a recent sign-in is never required (2026-12-16).
   const identity = (userId: UserId, session?: string) => {
     const conn = { identity: { userId } } as unknown as ClientConnection;
     if (session !== undefined) {
@@ -94,9 +96,11 @@ function setup() {
     }
     return conn;
   };
-  const gate = (recent: boolean) => {
+  const gate = (alive: boolean) => {
     const handler = requireRecentAuth(composeHandlers(items.handler), {
-      recent: () => recent,
+      // Signed in long ago: never "recent". Only liveness decides.
+      recent: () => false,
+      trusted: () => alive,
       claimed: () => true,
     });
     // biome-ignore lint/suspicious/noExplicitAny: test-only dispatch across method types
@@ -105,9 +109,9 @@ function setup() {
     return (userId: UserId, method: string, params: unknown) =>
       (methods[method] as Dispatch)(identity(userId, "session"), params);
   };
-  /** No recent sign-in: the step-up methods are the only ones that refuse. */
+  /** An ended session: the step-up methods are the only ones that refuse. */
   const call = gate(false);
-  /** A fresh sign-in, for the cases that prove the refusal was the step-up alone. */
+  /** An active session signed in long ago, proving the refusal was the session check alone. */
   const callAfterStepUp = gate(true);
 
   const add = (userId: UserId, overrides: Record<string, unknown> = {}) =>
@@ -257,7 +261,7 @@ describe("SV-02: more items than one event holds", () => {
 });
 
 describe("SV-02: step-up", () => {
-  test("reveal and update without a recent sign-in are ReauthRequired and change nothing", () => {
+  test("reveal and update from an ended session are ReauthRequired and change nothing; an active one needs no recent sign-in", () => {
     const h = setup();
     const item = h.add(h.alice.user.id);
     for (const [method, params] of [
@@ -273,7 +277,7 @@ describe("SV-02: step-up", () => {
     expect(h.call(h.alice.user.id, "vault.list", {}).items[0]?.name).toBe(
       "Tavily",
     );
-    // With a recent sign-in the same calls work: the step-up was the only difference.
+    // An active session (however old its sign-in) makes the same calls work.
     expect(
       h.callAfterStepUp(h.alice.user.id, "vault.reveal", { id: item.id })
         .values,

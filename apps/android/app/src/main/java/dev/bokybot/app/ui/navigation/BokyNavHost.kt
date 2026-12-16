@@ -15,14 +15,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -35,13 +40,16 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,7 +57,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -57,6 +68,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import dev.bokybot.app.protocol.Approval
+import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.ui.AppViewModel
 import dev.bokybot.app.ui.NavEvent
@@ -68,6 +80,12 @@ import dev.bokybot.app.ui.settings.DeviceAccessActions
 import dev.bokybot.app.ui.settings.SettingsScreen
 import dev.bokybot.app.ui.settings.StepUpReauthDialog
 import dev.bokybot.app.ui.tasks.TasksScreen
+import dev.bokybot.app.ui.usage.SubscriptionUsageController
+import dev.bokybot.app.ui.usage.SubscriptionUsageTopBarChip
+import dev.bokybot.app.ui.usage.UsageFetcher
+import dev.bokybot.app.ui.usage.UsageSessionKey
+import dev.bokybot.app.ui.wiki.WikiController
+import dev.bokybot.app.ui.wiki.WikiScreen
 import kotlinx.serialization.Serializable
 
 @Serializable data object OnboardingRoute
@@ -78,6 +96,7 @@ import kotlinx.serialization.Serializable
 
 enum class HomeTab(val label: String) {
   CHATS("Chats"),
+  WIKI("Wiki"),
   TASKS("Tasks"),
   SETTINGS("Settings"),
 }
@@ -137,6 +156,41 @@ fun BokyNavHost(
   val uploadsByComposer by viewModel.uploadsByComposer.collectAsStateWithLifecycle()
   val routines by viewModel.routines.collectAsStateWithLifecycle()
   val tasksRefreshing by viewModel.tasksRefreshing.collectAsStateWithLifecycle()
+
+  // Subscription usage (owner only): one controller feeds the top bar, Settings and Brains › Usage.
+  val usageScope = rememberCoroutineScope()
+  val usageController =
+    remember(viewModel) {
+      SubscriptionUsageController(
+        scope = usageScope,
+        // Bound when a live stretch starts, to that Hub's client only: a read never follows a
+        // later Hub switch onto another session.
+        fetcherFor = { key ->
+          val rpc = viewModel.container.activeSettingsRpc()
+          if (rpc == null || viewModel.activeHub.value?.id != key.hubId) {
+            null
+          } else {
+            val bound: UsageFetcher = { refresh -> rpc.usageSubscriptions(refresh) }
+            bound
+          }
+        },
+      )
+    }
+  DisposableEffect(usageController) { onDispose { usageController.close() } }
+  // Poll only while the UI is at least STARTED.
+  val usageLifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+  val usageForeground = usageLifecycle.isAtLeast(Lifecycle.State.STARTED)
+  LaunchedEffect(usageController, usageForeground, activeHub?.id, hubState.user?.id, isOwner, connectionState) {
+    usageController.updateSession(
+      activeHub?.id, hubState.user?.id, isOwner, connectionState, foreground = usageForeground,
+    )
+  }
+  val usageSession = UsageSessionKey(activeHub?.id, hubState.user?.id)
+  val usageControllerState by usageController.state.collectAsStateWithLifecycle()
+  // Matched against the session on screen now, so a Hub switch never flashes the old Hub's
+  // usage in the frame before the effect above rescopes the controller.
+  val usageState = usageControllerState.forSession(usageSession)
+  val usageOnline = connectionState is ConnectionState.Live
 
   val snackbarHostState = remember { SnackbarHostState() }
   var selectedTab by rememberSaveable { mutableStateOf(HomeTab.CHATS) }
@@ -248,6 +302,36 @@ fun BokyNavHost(
 
   val workingTaskCount = remember(hubState.tasks) { HubSelectors.workingTaskCount(hubState) }
   val activeHubId = activeHub?.id
+  val authenticatedUserId = hubState.user?.id
+  val wikiScope = rememberCoroutineScope()
+  val wikiController =
+    remember(viewModel, wikiScope) {
+      WikiController(
+        scope = wikiScope,
+        rpcProvider = { viewModel.settings.rpc() },
+        onToast = { msg -> viewModel.showMessage(msg) },
+      )
+    }
+  val wikiState by wikiController.state.collectAsStateWithLifecycle()
+  val wikiPendingCount = wikiState.pendingCount
+  var pendingHubSwitchId by remember { mutableStateOf<String?>(null) }
+
+  LaunchedEffect(activeHubId, authenticatedUserId, connectionState) {
+    wikiController.syncSession(
+      hubId = activeHubId,
+      userId = authenticatedUserId,
+      connectionState = connectionState,
+    )
+  }
+
+  fun requestHubSwitch(targetHubId: String) {
+    if (targetHubId == activeHub?.id) return
+    if (wikiController.hasUnsavedDraft) {
+      pendingHubSwitchId = targetHubId
+    } else {
+      viewModel.switchHub(targetHubId)
+    }
+  }
   val pinnedKeyFingerprint =
     remember(activeHubId, connectionState, settingsRefreshNonce) {
       activeHubId?.let { viewModel.container.secretStore.getPinnedHubKeyId(it) }
@@ -329,7 +413,7 @@ fun BokyNavHost(
                           },
                           onClick = {
                             hubMenuExpanded = false
-                            viewModel.switchHub(hub.id)
+                            requestHubSwitch(hub.id)
                           },
                         )
                       }
@@ -341,6 +425,17 @@ fun BokyNavHost(
                     style = MaterialTheme.typography.titleLarge,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              },
+              actions = {
+                if (isOwner && connectionState is ConnectionState.Live) {
+                  SubscriptionUsageTopBarChip(
+                    state = usageState,
+                    online = usageOnline,
+                    isOwner = isOwner,
+                    onRefresh = { usageController.refresh(force = true) },
+                    modifier = Modifier.padding(end = 8.dp),
                   )
                 }
               },
@@ -360,6 +455,27 @@ fun BokyNavHost(
                   )
                 },
                 label = { Text(HomeTab.CHATS.label) },
+              )
+              NavigationBarItem(
+                selected = selectedTab == HomeTab.WIKI,
+                onClick = { selectedTab = HomeTab.WIKI },
+                icon = {
+                  BadgedBox(
+                    badge = {
+                      if (wikiPendingCount > 0) {
+                        Badge { Text(wikiPendingCount.toString()) }
+                      }
+                    },
+                  ) {
+                    Icon(
+                      imageVector =
+                        if (selectedTab == HomeTab.WIKI) Icons.Filled.MenuBook
+                        else Icons.Outlined.MenuBook,
+                      contentDescription = HomeTab.WIKI.label,
+                    )
+                  }
+                },
+                label = { Text(HomeTab.WIKI.label) },
               )
               NavigationBarItem(
                 selected = selectedTab == HomeTab.TASKS,
@@ -442,6 +558,16 @@ fun BokyNavHost(
                   onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },
                   onRouteShareToBot = { botId -> viewModel.routePendingShareToBot(botId) },
                   onDismissShare = { viewModel.dismissPendingSharePicker() },
+                )
+              }
+              HomeTab.WIKI -> {
+                WikiScreen(
+                  controller = wikiController,
+                  connectionState = connectionState,
+                  onOpenExternalUrl = onOpenExternalUrl,
+                  onSignIn = { activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab) } },
+                  onRetryConnection = { viewModel.reconnect() },
+                  onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },
                 )
               }
               HomeTab.TASKS -> {
@@ -534,7 +660,7 @@ fun BokyNavHost(
                         }
                       },
                     ),
-                  onSelectHub = { hubId -> viewModel.switchHub(hubId) },
+                  onSelectHub = { hubId -> requestHubSwitch(hubId) },
                   onAddHub = { url, name, onError ->
                     viewModel.addHubAndSignIn(
                       rawUrl = url,
@@ -566,6 +692,9 @@ fun BokyNavHost(
                   onSetAutoDownloadOnWifi = onSetAutoDownloadOnWifi,
                   onSetThemeMode = { mode -> viewModel.setThemeMode(mode) },
                   onShowToast = { msg -> viewModel.showMessage(msg) },
+                  onOpenWiki = { selectedTab = HomeTab.WIKI },
+                  usageState = usageState,
+                  onRefreshUsage = { usageController.refresh(force = true) },
                 )
               }
             }
@@ -657,6 +786,30 @@ fun BokyNavHost(
           },
         )
       }
+    }
+
+    pendingHubSwitchId?.let { targetHubId ->
+      AlertDialog(
+        onDismissRequest = { pendingHubSwitchId = null },
+        title = { Text("Discard unsaved Wiki changes and switch Hub?") },
+        text = { Text("You have unsaved edits in the Wiki editor. Switching Hubs will discard them.") },
+        confirmButton = {
+          Button(
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+            onClick = {
+              pendingHubSwitchId = null
+              viewModel.switchHub(targetHubId)
+            },
+          ) {
+            Text("Discard & switch")
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = { pendingHubSwitchId = null }) {
+            Text("Keep editing")
+          }
+        },
+      )
     }
 
     stepUpPrompt?.let { prompt ->

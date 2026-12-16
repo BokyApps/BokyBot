@@ -918,23 +918,29 @@ describe("SEC H-13: second review (2026-10-10)", () => {
     restart.approvals.close();
   });
 
-  test("approving for always on this device needs a recent sign-in, approving once doesn't, and a stale session's refusal changes nothing", async () => {
+  test("approving for always on this device needs only an active session, not a recent sign-in; a dead session's refusal changes nothing", async () => {
     const h = setup([shell("make build"), done]);
     h.setMode(h.alice.user.id, h.alice.device.id, "manual");
-    const gated = requireRecentAuth(h.approvals.handler, {
-      recent: () => false,
-      claimed: () => true,
-    });
-    const methods = gated.client?.methods as Record<
-      string,
-      (c: ClientConnection, p: unknown) => unknown
-    >;
-    const stale = {
-      identity: { userId: h.alice.user.id, session: "stale" },
+    const gate = (alive: boolean) =>
+      requireRecentAuth(h.approvals.handler, {
+        // Signed in long ago: never "recent". Only liveness decides.
+        recent: () => false,
+        trusted: () => alive,
+        claimed: () => true,
+      }).client?.methods as Record<
+        string,
+        (c: ClientConnection, p: unknown) => unknown
+      >;
+    const conn = {
+      identity: { userId: h.alice.user.id, session: "digest" },
     } as unknown as ClientConnection;
-    const respond = (a: Approval, scope: "once" | "always_device") =>
+    const respond = (
+      alive: boolean,
+      a: Approval,
+      scope: "once" | "always_device",
+    ) =>
       Promise.resolve().then(() =>
-        methods["approval.respond"]?.(stale, {
+        gate(alive)["approval.respond"]?.(conn, {
           approvalId: a.id,
           decision: "approve",
           argsHash: a.argsHash,
@@ -943,7 +949,8 @@ describe("SEC H-13: second review (2026-10-10)", () => {
       );
     const sent = await h.start();
     const a = await h.pendingFor(h.alice.user.id);
-    const err = await rpcError(respond(a, "always_device"));
+    // A dead (expired/revoked) session is still refused, and nothing changes.
+    const err = await rpcError(respond(false, a, "always_device"));
     expect(err.code).toBe(ErrorCode.ReauthRequired);
     expect(h.storage.approvals.get(h.alice.user.id, a.id)?.status).toBe(
       "pending",
@@ -951,7 +958,13 @@ describe("SEC H-13: second review (2026-10-10)", () => {
     expect(
       h.storage.devices.get(h.alice.user.id, h.alice.device.id)?.policy,
     ).toEqual(approvalPolicy("manual"));
-    expect(await respond(a, "once")).toEqual({ status: "approved" });
+    // An active session, however old its sign-in, allows "Always on this device" at once.
+    expect(await respond(true, a, "always_device")).toEqual({
+      status: "approved",
+    });
+    expect(
+      h.storage.devices.get(h.alice.user.id, h.alice.device.id)?.policy,
+    ).not.toEqual(approvalPolicy("manual"));
     await sent.done;
     expect(h.routed).toHaveLength(1);
   });

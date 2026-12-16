@@ -5,6 +5,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalUriHandler
 import dev.bokybot.app.protocol.*
 import dev.bokybot.app.ui.settings.SettingsController
+import dev.bokybot.app.ui.usage.SubscriptionUsageCard
+import dev.bokybot.app.ui.usage.SubscriptionUsageUiState
 import java.time.YearMonth
 import java.time.ZoneOffset
 import kotlinx.coroutines.delay
@@ -13,6 +15,9 @@ import kotlinx.coroutines.delay
 fun BrainsSettingsSection(
   settings: SettingsController,
   onShowToast: (String) -> Unit,
+  usageState: SubscriptionUsageUiState = SubscriptionUsageUiState(),
+  usageOnline: Boolean = false,
+  onRefreshUsage: () -> Unit = {},
 ) {
   val tabs = listOf("Providers", "Runtimes", "Presets & Defaults", "Capabilities", "Usage")
   AgentPanel(settings, onShowToast, tabs) { actions, tab ->
@@ -21,7 +26,7 @@ fun BrainsSettingsSection(
       1 -> Runtimes(actions)
       2 -> Defaults(actions)
       3 -> Capabilities(actions)
-      else -> Usage(actions)
+      else -> Usage(actions, usageState, usageOnline, onRefreshUsage)
     }
   }
 }
@@ -165,21 +170,6 @@ private fun Runtimes(actions: AgentActions) {
           if (installed) {
             TextButton({ accounts = !accounts }) { Text(if (accounts) "Hide accounts" else "Manage accounts") }
             if (accounts) RuntimeAccounts(actions, id)
-          }
-        }
-      }
-    }
-  }
-  Text("Subscription usage", style = MaterialTheme.typography.titleMedium)
-  AgentData(actions, load = { usageSubscriptions().subscriptions }) { subscriptions ->
-    if (subscriptions.isEmpty()) AgentNote("No usage reported.")
-    subscriptions.forEach { subscription ->
-      subscription.accounts.forEach { account ->
-        AgentCard("${subscription.id} · ${account.label}") {
-          if (account.windows.isEmpty()) AgentNote("Usage unavailable.")
-          account.windows.forEach { window ->
-            AgentNote("${window.name} · ${window.usedPercent}% used" +
-              (window.resetsAt?.let { " · resets ${agentDate(it)}" } ?: ""))
           }
         }
       }
@@ -454,8 +444,15 @@ internal fun dailyBudget(monthly: Long, days: Int): Long? =
   if (days in 28..31 && monthly >= days && monthly / days <= 1_000_000_000_000L) monthly / days else null
 
 @Composable
-private fun Usage(actions: AgentActions) {
+private fun Usage(
+  actions: AgentActions,
+  usageState: SubscriptionUsageUiState,
+  usageOnline: Boolean,
+  onRefreshUsage: () -> Unit,
+) {
   var target by remember { mutableStateOf<String?>(null) }
+  // Live subscription limits first, shared with the top bar so Refresh really asks the Hub again.
+  SubscriptionUsageCard(usageState, online = usageOnline, onRefresh = onRefreshUsage)
   AgentData(actions, load = { actions.settings.account.members() }) { members ->
     val names = members.associate { it.userId to it.loginName }
     val user = target ?: members.find { it.role == "owner" }?.userId

@@ -429,6 +429,8 @@ object HubStateReducer {
           botsVersion++
           botsChanged = true
         }
+        // Notification categories live in the per-Hub preference cache, not in HubState.
+        is HubEvent.PushPreferencesChanged -> Unit
         is HubEvent.Unknown -> Unit
       }
     }
