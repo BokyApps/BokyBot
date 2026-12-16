@@ -10,12 +10,24 @@ import type {
   Message,
   TraceStep,
 } from "@bokybot/protocol";
+import { useEffect, useRef } from "react";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
 import type { State } from "../bots/pixel-avatar.ts";
 import { Markdown } from "../shared/markdown.tsx";
 import { AttachmentList } from "./AttachmentList.tsx";
 import { touchedDeviceIds } from "./activity.ts";
 import { SpeakMessage } from "./ChatVoice.tsx";
+import {
+  dampSwipeOffset,
+  isInsideHorizontalScroller,
+  replySenderLabel,
+  replySnippet,
+  resolveMessageReply,
+  SWIPE_AXIS_LOCK_PX,
+  SWIPE_FLICK_MIN_PX,
+  SWIPE_FLICK_VELOCITY,
+  SWIPE_TRIGGER_PX,
+} from "./reply.ts";
 import { DeviceChipView, deviceChip } from "./TracePanel.tsx";
 import {
   type DayDivider,
@@ -39,6 +51,10 @@ export function MessageRow({
   onOpenTrace,
   showAttachment,
   dayDivider,
+  messagesById,
+  onReply,
+  onJumpToMessage,
+  highlighted = false,
 }: {
   message: Message;
   /** True on the latest reply while no thought bubble carries the live state (U-12). */
@@ -61,8 +77,185 @@ export function MessageRow({
   showAttachment: (attachment: Attachment) => void;
   /** Optional local calendar day divider shown above the first message of that day. */
   dayDivider?: DayDivider | undefined;
+  /** Optional lookup of mounted messages to resolve quote fallback when `replyTo` is absent. */
+  messagesById?: ReadonlyMap<string, Message> | undefined;
+  /** Selects this message as the active reply target (mobile swipe & desktop reply button). */
+  onReply?: ((message: Message) => void) | undefined;
+  /** Scrolls to and briefly highlights the quoted original message. */
+  onJumpToMessage?: ((messageId: Message["id"]) => void) | undefined;
+  /** True while this bubble is highlighted after jumping from a quoted reply. */
+  highlighted?: boolean | undefined;
 }) {
   const mine = message.role === "user";
+  const canReply = Boolean(
+    onReply &&
+      !message.boundary &&
+      (message.role !== "assistant" || message.final),
+  );
+  const resolvedReply = resolveMessageReply(message, messagesById);
+  const quoteSender = resolvedReply
+    ? replySenderLabel(resolvedReply.role, bot?.name)
+    : undefined;
+  const rowRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const iconRef = useRef<HTMLSpanElement>(null);
+  const onReplyRef = useRef(onReply);
+  onReplyRef.current = onReply;
+  const messageRef = useRef(message);
+  messageRef.current = message;
+
+  useEffect(() => {
+    if (!canReply) return;
+    const rowEl = rowRef.current;
+    if (!rowEl) return;
+
+    interface SwipeGesture {
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastTime: number;
+      locked: "none" | "horizontal" | "vertical";
+      offset: number;
+      vx: number;
+      vibrated: boolean;
+    }
+
+    let gesture: SwipeGesture | null = null;
+
+    const snapBack = () => {
+      const contentEl = contentRef.current;
+      const iconEl = iconRef.current;
+      if (contentEl) {
+        contentEl.classList.add("message-swipe-snap");
+        contentEl.style.transform = "";
+      }
+      if (iconEl) {
+        iconEl.classList.add("message-swipe-snap");
+        iconEl.style.opacity = "";
+        iconEl.style.transform = "";
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        if (gesture?.locked === "horizontal") snapBack();
+        gesture = null;
+        return;
+      }
+      if (isInsideHorizontalScroller(e.target, rowEl)) {
+        gesture = null;
+        return;
+      }
+      const touch = e.touches[0];
+      if (!touch) return;
+      const now = e.timeStamp || Date.now();
+      gesture = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        lastX: touch.clientX,
+        lastTime: now,
+        locked: "none",
+        offset: 0,
+        vx: 0,
+        vibrated: false,
+      };
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!gesture) return;
+      if (e.touches.length !== 1) {
+        if (gesture.locked === "horizontal") snapBack();
+        gesture = null;
+        return;
+      }
+      const touch = e.touches[0];
+      if (!touch) return;
+      const dx = touch.clientX - gesture.startX;
+      const dy = touch.clientY - gesture.startY;
+      if (gesture.locked === "vertical") return;
+      if (gesture.locked === "none") {
+        if (Math.hypot(dx, dy) < SWIPE_AXIS_LOCK_PX) return;
+        if (Math.abs(dy) > Math.abs(dx) * 0.85 || dx >= 0) {
+          gesture.locked = "vertical";
+          return;
+        }
+        gesture.locked = "horizontal";
+        contentRef.current?.classList.remove("message-swipe-snap");
+        iconRef.current?.classList.remove("message-swipe-snap");
+      }
+      if (e.cancelable) e.preventDefault();
+      const offset = dampSwipeOffset(dx);
+      const now = e.timeStamp || Date.now();
+      const dt = Math.max(1, now - gesture.lastTime);
+      gesture.vx = (touch.clientX - gesture.lastX) / dt;
+      gesture.lastX = touch.clientX;
+      gesture.lastTime = now;
+      gesture.offset = offset;
+
+      const contentEl = contentRef.current;
+      if (contentEl) {
+        contentEl.style.transform = `translateX(${offset}px)`;
+      }
+      const progress = Math.min(1, -offset / SWIPE_TRIGGER_PX);
+      const iconEl = iconRef.current;
+      if (iconEl) {
+        iconEl.style.opacity = String(progress);
+        const scale = 0.6 + 0.4 * progress + (progress >= 1 ? 0.08 : 0);
+        iconEl.style.transform = `scale(${scale.toFixed(3)})`;
+      }
+      if (-offset >= SWIPE_TRIGGER_PX && !gesture.vibrated) {
+        gesture.vibrated = true;
+        try {
+          if (typeof navigator !== "undefined") navigator.vibrate?.(10);
+        } catch {
+          // Ignore environments where vibrate is restricted.
+        }
+      }
+    };
+
+    const finish = (cancelled: boolean) => {
+      const g = gesture;
+      gesture = null;
+      if (!g) return;
+      const triggered =
+        !cancelled &&
+        g.locked === "horizontal" &&
+        (-g.offset >= SWIPE_TRIGGER_PX ||
+          (-g.offset >= SWIPE_FLICK_MIN_PX && g.vx <= SWIPE_FLICK_VELOCITY));
+      if (g.locked === "horizontal") {
+        snapBack();
+      }
+      if (triggered) {
+        onReplyRef.current?.(messageRef.current);
+      }
+    };
+
+    const onTouchEnd = () => finish(false);
+    const onTouchCancel = () => finish(true);
+
+    rowEl.addEventListener("touchstart", onTouchStart, { passive: true });
+    rowEl.addEventListener("touchmove", onTouchMove, { passive: false });
+    rowEl.addEventListener("touchend", onTouchEnd, { passive: true });
+    rowEl.addEventListener("touchcancel", onTouchCancel, { passive: true });
+    return () => {
+      rowEl.removeEventListener("touchstart", onTouchStart);
+      rowEl.removeEventListener("touchmove", onTouchMove);
+      rowEl.removeEventListener("touchend", onTouchEnd);
+      rowEl.removeEventListener("touchcancel", onTouchCancel);
+    };
+  }, [canReply]);
+
+  const replyButton = canReply ? (
+    <button
+      type="button"
+      aria-label="Reply to message"
+      title="Reply"
+      onClick={() => onReply?.(message)}
+      className="message-reply-btn mb-7 inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-transparent text-muted hover:border-border hover:bg-surface-2 hover:text-fg focus-visible:border-accent focus-visible:text-accent focus-visible:outline-none"
+    >
+      <span aria-hidden="true" className="icon-mask icon-reply size-3.5" />
+    </button>
+  ) : null;
   // U-12: whose face a reply carries. The bot is only drawn when the chat
   // knows who is answering: a reply from a bot this session never listed
   // (`bot.list` failed, the bot was deleted) shows no face rather than a
@@ -85,7 +278,7 @@ export function MessageRow({
       : undefined;
   const hasTrace = Boolean(message.runId && onOpenTrace);
   return (
-    <li className="flex min-w-0 flex-col gap-3">
+    <li data-message-id={message.id} className="flex min-w-0 flex-col gap-3">
       {dayDivider ? (
         <div
           data-testid="chat-day-divider"
@@ -100,127 +293,174 @@ export function MessageRow({
         </div>
       ) : null}
       <div
-        className={`flex min-w-0 items-end gap-2 ${mine ? "justify-end" : "justify-start"}`}
+        ref={rowRef}
+        className="message-row-wrap relative -mx-2 flex min-w-0 items-end overflow-x-clip px-2"
       >
-        {/* U-12: the bot's avatar beside its own answers, in the run's state on
-          the latest one while no thought bubble carries it. */}
-        {face ? (
-          <BotAvatar
-            avatar={face.avatar}
-            state={last ? live : "idle"}
-            {...(doneAnimationRunId
-              ? {
-                  doneRunId: doneAnimationRunId,
-                  onDone,
-                }
-              : {})}
-          />
-        ) : null}
-        {/* The avatar, its gap and the bubble's pixel edges take 4rem of the row. */}
-        <div
-          className={`pixel-bubble min-w-0 max-w-[calc(100%-4rem)] px-3.5 py-2.5 md:max-w-[72%] ${
-            mine ? "pixel-bubble-mine" : "pixel-bubble-bot"
-          }`}
-        >
-          <span className="sr-only">{mine ? "You: " : "Assistant: "}</span>
-          {message.email ? (
-            <p
-              className={`mb-1 flex flex-wrap items-center gap-1 text-xs ${
-                message.email.verified ? "text-accent" : "text-muted"
-              }`}
-              title={[
-                message.email.spf ? `SPF ${message.email.spf}` : undefined,
-                message.email.dkim ? `DKIM ${message.email.dkim}` : undefined,
-                message.email.dmarc
-                  ? `DMARC ${message.email.dmarc}`
-                  : undefined,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
+        {canReply ? (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-3 flex items-center"
+          >
+            <span
+              ref={iconRef}
+              data-testid="swipe-reply-indicator"
+              className="message-swipe-icon mb-6 flex size-8 items-center justify-center rounded-full border border-border bg-surface-2 text-accent"
             >
-              <span aria-hidden="true">📧</span>
-              <span className="min-w-0 wrap-anywhere">
-                {message.email.from}
-              </span>
-              <span className="rounded-full bg-surface-2 px-2 py-0.5">
-                {message.email.verified
-                  ? "verified sender ✓"
-                  : "unverified sender"}
-              </span>
-            </p>
-          ) : null}
-          <Markdown
-            text={message.text}
-            // OB-80: a card only for a bot's reply; another person's message
-            // in a shared chat keeps the link it wrote.
-            xPosts={message.role === "assistant" ? xPosts : undefined}
-          />
-          {message.waiting ? (
-            // OB-63: the message is stored and queued for the going run; its next
-            // `message.updated` without the flag takes this line away.
-            <p className="mt-1 text-xs text-muted">
-              Waiting for {bot?.name ?? "the bot"}
-            </p>
-          ) : null}
-          {!mine && voiceTts ? <SpeakMessage messageId={message.id} /> : null}
-          {message.requestedBy ? (
-            <p className="mt-1 text-xs text-muted">
-              Requested by {message.requestedBy.name}
-            </p>
-          ) : null}
-          {/* U-23: images the answer's run produced, fetched by id. OB-48: a person's
-            own upload too, as a thumbnail that opens full size. */}
-          {message.attachments && message.attachments.length > 0 ? (
-            <div className="mt-2">
-              <AttachmentList
-                attachments={message.attachments}
-                onOpenImage={showAttachment}
+              <span
+                aria-hidden="true"
+                className="icon-mask icon-reply size-4"
               />
-            </div>
+            </span>
+          </div>
+        ) : null}
+        <div
+          ref={contentRef}
+          data-testid="message-swipe-content"
+          className={`message-swipe-content flex min-w-0 flex-1 items-end gap-2 ${mine ? "justify-end" : "justify-start"}`}
+        >
+          {/* U-12: the bot's avatar beside its own answers, in the run's state on
+            the latest one while no thought bubble carries it. */}
+          {face ? (
+            <BotAvatar
+              avatar={face.avatar}
+              state={last ? live : "idle"}
+              {...(doneAnimationRunId
+                ? {
+                    doneRunId: doneAnimationRunId,
+                    onDone,
+                  }
+                : {})}
+            />
           ) : null}
-          {touched.length > 0 ? (
-            <ul
-              aria-label="Devices this reply used"
-              className="mt-2 flex flex-wrap gap-1"
-            >
-              {touched.map((id) => (
-                <li key={id}>
-                  <DeviceChipView chip={deviceChip(devices, id)} />
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          {hasTrace || timeText !== "" ? (
-            <div
-              className={`mt-1 flex items-center gap-3 ${
-                hasTrace ? "justify-between" : "justify-end"
-              }`}
-            >
-              {hasTrace && onOpenTrace ? (
-                <button
-                  type="button"
-                  onClick={() => onOpenTrace(message.runId)}
-                  className="min-h-11 cursor-pointer text-xs text-accent hover:underline"
-                >
-                  Show trace
-                </button>
-              ) : null}
-              {timeText !== "" ? (
-                <time
-                  data-testid="message-timestamp"
-                  {...(timeIso ? { dateTime: timeIso } : {})}
-                  {...(timeTitle ? { title: timeTitle } : {})}
-                  className="shrink-0 select-none text-[11px] leading-none tabular-nums text-muted"
-                >
-                  {timeText}
-                </time>
-              ) : null}
-            </div>
+          {mine ? replyButton : null}
+          {/* The avatar, its gap and the bubble's pixel edges take 4rem of the row. */}
+          <div
+            data-highlighted={highlighted ? "true" : undefined}
+            className={`pixel-bubble min-w-0 max-w-[calc(100%-4rem)] px-3.5 py-2.5 md:max-w-[72%] ${
+              mine ? "pixel-bubble-mine" : "pixel-bubble-bot"
+            }${highlighted ? " message-jump-highlight" : ""}`}
+          >
+            <span className="sr-only">{mine ? "You: " : "Assistant: "}</span>
+            {resolvedReply && quoteSender ? (
+              <button
+                type="button"
+                data-testid="quoted-reply"
+                onClick={() => onJumpToMessage?.(resolvedReply.messageId)}
+                disabled={!onJumpToMessage}
+                aria-label={`Jump to quoted message from ${quoteSender}`}
+                className="mb-2 flex w-full min-w-0 cursor-pointer flex-col items-start gap-0.5 rounded-r border-l-[3px] border-accent bg-surface-2 px-2.5 py-1.5 text-left transition-colors hover:bg-bg disabled:cursor-default"
+              >
+                <span className="max-w-full truncate text-[11px] font-semibold leading-tight text-accent">
+                  {quoteSender}
+                </span>
+                <span className="line-clamp-2 w-full break-words text-xs leading-snug text-muted">
+                  {replySnippet(
+                    resolvedReply.text,
+                    resolvedReply.hasAttachments,
+                  )}
+                </span>
+              </button>
+            ) : null}
+            {message.email ? (
+              <p
+                className={`mb-1 flex flex-wrap items-center gap-1 text-xs ${
+                  message.email.verified ? "text-accent" : "text-muted"
+                }`}
+                title={[
+                  message.email.spf ? `SPF ${message.email.spf}` : undefined,
+                  message.email.dkim ? `DKIM ${message.email.dkim}` : undefined,
+                  message.email.dmarc
+                    ? `DMARC ${message.email.dmarc}`
+                    : undefined,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              >
+                <span aria-hidden="true">📧</span>
+                <span className="min-w-0 wrap-anywhere">
+                  {message.email.from}
+                </span>
+                <span className="rounded-full bg-surface-2 px-2 py-0.5">
+                  {message.email.verified
+                    ? "verified sender ✓"
+                    : "unverified sender"}
+                </span>
+              </p>
+            ) : null}
+            <Markdown
+              text={message.text}
+              // OB-80: a card only for a bot's reply; another person's message
+              // in a shared chat keeps the link it wrote.
+              xPosts={message.role === "assistant" ? xPosts : undefined}
+            />
+            {message.waiting ? (
+              // OB-63: the message is stored and queued for the going run; its next
+              // `message.updated` without the flag takes this line away.
+              <p className="mt-1 text-xs text-muted">
+                Waiting for {bot?.name ?? "the bot"}
+              </p>
+            ) : null}
+            {!mine && voiceTts ? <SpeakMessage messageId={message.id} /> : null}
+            {message.requestedBy ? (
+              <p className="mt-1 text-xs text-muted">
+                Requested by {message.requestedBy.name}
+              </p>
+            ) : null}
+            {/* U-23: images the answer's run produced, fetched by id. OB-48: a person's
+            own upload too, as a thumbnail that opens full size. */}
+            {message.attachments && message.attachments.length > 0 ? (
+              <div className="mt-2">
+                <AttachmentList
+                  attachments={message.attachments}
+                  onOpenImage={showAttachment}
+                />
+              </div>
+            ) : null}
+            {touched.length > 0 ? (
+              <ul
+                aria-label="Devices this reply used"
+                className="mt-2 flex flex-wrap gap-1"
+              >
+                {touched.map((id) => (
+                  <li key={id}>
+                    <DeviceChipView chip={deviceChip(devices, id)} />
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {hasTrace || timeText !== "" ? (
+              <div
+                className={`mt-1 flex items-center gap-3 ${
+                  hasTrace ? "justify-between" : "justify-end"
+                }`}
+              >
+                {hasTrace && onOpenTrace ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenTrace(message.runId)}
+                    className="min-h-11 cursor-pointer text-xs text-accent hover:underline"
+                  >
+                    Show trace
+                  </button>
+                ) : null}
+                {timeText !== "" ? (
+                  <time
+                    data-testid="message-timestamp"
+                    {...(timeIso ? { dateTime: timeIso } : {})}
+                    {...(timeTitle ? { title: timeTitle } : {})}
+                    className="shrink-0 select-none text-[11px] leading-none tabular-nums text-muted"
+                  >
+                    {timeText}
+                  </time>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+          {!mine ? replyButton : null}
+          {mine && userAvatar ? (
+            <BotAvatar avatar={userAvatar} className="size-12" />
           ) : null}
         </div>
-        {mine && userAvatar ? (
-          <BotAvatar avatar={userAvatar} className="size-12" />
-        ) : null}
       </div>
     </li>
   );

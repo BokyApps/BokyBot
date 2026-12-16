@@ -828,6 +828,79 @@ body {
   mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMyAxMyIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIiBmaWxsPSIjZmZmIj48cmVjdCB4PSI2IiB5PSIxIiB3aWR0aD0iMSIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iNSIgeT0iMiIgd2lkdGg9IjMiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjQiIHk9IjMiIHdpZHRoPSI1IiBoZWlnaHQ9IjEiLz48cmVjdCB4PSIzIiB5PSI0IiB3aWR0aD0iNyIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iMiIgeT0iNSIgd2lkdGg9IjkiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjEiIHk9IjYiIHdpZHRoPSIxMSIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iMiIgeT0iNyIgd2lkdGg9IjkiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjIiIHk9IjgiIHdpZHRoPSIzIiBoZWlnaHQ9IjQiLz48cmVjdCB4PSI4IiB5PSI4IiB3aWR0aD0iMyIgaGVpZ2h0PSI0Ii8+PC9zdmc+");
   -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMyAxMyIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIiBmaWxsPSIjZmZmIj48cmVjdCB4PSI2IiB5PSIxIiB3aWR0aD0iMSIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iNSIgeT0iMiIgd2lkdGg9IjMiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjQiIHk9IjMiIHdpZHRoPSI1IiBoZWlnaHQ9IjEiLz48cmVjdCB4PSIzIiB5PSI0IiB3aWR0aD0iNyIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iMiIgeT0iNSIgd2lkdGg9IjkiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjEiIHk9IjYiIHdpZHRoPSIxMSIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iMiIgeT0iNyIgd2lkdGg9IjkiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjIiIHk9IjgiIHdpZHRoPSIzIiBoZWlnaHQ9IjQiLz48cmVjdCB4PSI4IiB5PSI4IiB3aWR0aD0iMyIgaGVpZ2h0PSI0Ii8+PC9zdmc+");
 }
+.icon-reply {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBvbHlsaW5lIHBvaW50cz0iOSAxNCA0IDkgOSA0Ii8+PHBhdGggZD0iTTIwIDIwdi03YTQgNCAwIDAgMC00LTRINCIvPjwvc3ZnPg==");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBvbHlsaW5lIHBvaW50cz0iOSAxNCA0IDkgOSA0Ii8+PHBhdGggZD0iTTIwIDIwdi03YTQgNCAwIDAgMC00LTRINCIvPjwvc3ZnPg==");
+}
+
+/* Quoted message replies: GPU-composited swipe-to-reply snap-back, desktop hover-gated
+   reply arrow button, and jump-to-original bubble highlight. */
+.message-swipe-content {
+  will-change: transform;
+}
+.message-swipe-snap {
+  transition:
+    transform 220ms cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 180ms ease;
+}
+.message-swipe-icon {
+  opacity: 0;
+  transform: scale(0.6);
+  will-change: transform, opacity;
+}
+.message-reply-btn {
+  opacity: 0;
+  transition:
+    opacity 150ms ease,
+    transform 120ms ease,
+    background-color 150ms ease,
+    color 150ms ease;
+}
+.message-reply-btn:focus-visible,
+.message-reply-btn:focus {
+  opacity: 1;
+}
+@media (hover: hover) and (pointer: fine) {
+  .message-row-wrap:hover .message-reply-btn,
+  .message-row-wrap:focus-within .message-reply-btn {
+    opacity: 1;
+  }
+  .message-reply-btn:active {
+    transform: scale(0.95);
+  }
+}
+@media (hover: none) and (pointer: coarse) {
+  .message-reply-btn:not(:focus-visible):not(:focus) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+.message-jump-highlight {
+  outline: 3px solid color-mix(in srgb, var(--accent) 85%, transparent);
+  outline-offset: 6px;
+  animation: message-jump-flash 1.4s ease-out;
+}
+@keyframes message-jump-flash {
+  0% {
+    outline-color: color-mix(in srgb, var(--accent) 95%, transparent);
+    outline-offset: 8px;
+  }
+  40% {
+    outline-color: color-mix(in srgb, var(--accent) 85%, transparent);
+    outline-offset: 6px;
+  }
+  100% {
+    outline-color: color-mix(in srgb, var(--accent) 0%, transparent);
+    outline-offset: 4px;
+  }
+}
 
 /* OB-56: the wiki page's visual editor. All of this lives in the stylesheet because the Hub's
    CSP (style-src 'self') has no `unsafe-inline`: TipTap's `injectCSS` is off, and a table or
@@ -1171,8 +1244,13 @@ dialog::backdrop {
 @media (prefers-reduced-motion: reduce) {
   .live-dot,
   .bot-tile-live,
-  .bot-speaking-bars > span {
+  .bot-speaking-bars > span,
+  .message-jump-highlight {
     animation: none;
+  }
+  .message-swipe-snap,
+  .message-reply-btn {
+    transition: none;
   }
   .bot-speaking-bars > span {
     transform: scaleY(0.6);
