@@ -317,7 +317,7 @@ async function exercise(page: Page, width: number, height: number) {
     .locator('[aria-label="Working tasks"] li:first-child button:first-child')
     .click();
   await page.locator('[aria-label="Back to tasks"]').waitFor();
-  await check("task thread", "Tasks");
+  await check("task thread");
   await page.goBack();
   await page.locator('[aria-label="Tasks list"]:visible').waitFor();
   await click("Settings", primary);

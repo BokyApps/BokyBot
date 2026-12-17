@@ -23,6 +23,7 @@ import type { Upload } from "../chat/ComposerAttachments.tsx";
 import type { TraceView } from "../chat/TracePanel.tsx";
 import type { ChatViewProps } from "../chat/types.ts";
 import { visible } from "../shared/text.ts";
+import { useImmersivePane } from "../shell/immersive-pane.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import type { SecretAnswer } from "../vault/SecretCard.tsx";
 import { TaskCreateDialog, type TaskCreateInput } from "./TaskCreateDialog.tsx";
@@ -327,6 +328,8 @@ export function TasksPanel({
 }: TasksPanelProps) {
   const now = (clock ?? Date.now)();
   const nav = useNav();
+  const masterDetail = detailOpen !== undefined;
+  useImmersivePane(masterDetail && detailOpen === true);
   const [createOpen, setCreateOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
@@ -500,7 +503,7 @@ export function TasksPanel({
               onSelectRoutine?.(undefined);
               onSelectTask(t.id);
             }}
-            className="flex min-w-0 flex-1 flex-col gap-1 text-left"
+            className="flex min-h-11 min-w-0 flex-1 flex-col justify-center gap-1 text-left md:min-h-0"
           >
             <div className="flex items-center gap-2">
               <StatusIndicator kind={kind} />
@@ -514,9 +517,9 @@ export function TasksPanel({
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 pl-4 text-[11px] text-muted">
-              <span className="truncate">{botLabel}</span>
+              <span className="min-w-0 truncate">{botLabel}</span>
               <span
-                className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none ${
+                className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] leading-none ${
                   isSwarm
                     ? "bg-accent/15 text-accent"
                     : "bg-surface-2 text-muted"
@@ -528,12 +531,12 @@ export function TasksPanel({
                 <time
                   dateTime={scheduledIso}
                   title={formatScheduledTime(t.scheduledAt)}
-                  className="ml-auto shrink-0"
+                  className="ml-auto shrink-0 whitespace-nowrap"
                 >
                   {formatScheduledTime(t.scheduledAt, { now, compact: true })}
                 </time>
               ) : (
-                <span className="ml-auto shrink-0">
+                <span className="ml-auto shrink-0 whitespace-nowrap">
                   {formatRelativeTime(t.updatedAt, now)}
                 </span>
               )}
@@ -558,7 +561,7 @@ export function TasksPanel({
                       }),
                     );
                   }}
-                  className="min-h-11 shrink-0 rounded-card border border-danger/40 bg-danger/10 px-2 text-xs font-medium text-danger hover:bg-danger/20 disabled:opacity-50 md:min-h-8"
+                  className="min-h-11 shrink-0 whitespace-nowrap rounded-card border border-danger/40 bg-danger/10 px-2 text-xs font-medium text-danger hover:bg-danger/20 disabled:opacity-50 md:min-h-8"
                 >
                   Cancel?
                 </button>
@@ -619,7 +622,6 @@ export function TasksPanel({
     );
   };
 
-  const masterDetail = detailOpen !== undefined;
   const thread = (
     <TaskThreadPane
       task={selectedTask}
@@ -707,6 +709,14 @@ export function TasksPanel({
       }
       onOpenSourceChat={onOpenSourceChat}
       onOpenRoutines={onOpenRoutines}
+      onBack={
+        masterDetail
+          ? () => {
+              if (selectedRoutine) onSelectRoutine?.(undefined);
+              else onBack?.();
+            }
+          : undefined
+      }
       onSend={onSend}
       defaultActivityOpen={defaultActivityOpen}
     />
@@ -715,7 +725,9 @@ export function TasksPanel({
   return (
     <section
       aria-label="Tasks"
-      className="flex h-full min-h-0 flex-col overflow-hidden rounded-card border border-border bg-bg md:flex-row"
+      className={`flex h-full min-h-0 flex-col overflow-hidden rounded-card border border-border bg-bg md:flex-row${
+        masterDetail && detailOpen ? " max-md:rounded-none max-md:border-0" : ""
+      }`}
     >
       {/* Left sidebar */}
       <aside
@@ -733,7 +745,7 @@ export function TasksPanel({
               type="button"
               disabled={busy}
               onClick={() => setCreateOpen(true)}
-              className="min-h-11 shrink-0 rounded-card bg-accent px-3 py-1 text-xs font-medium text-accent-fg disabled:opacity-60 md:min-h-9 md:px-2.5"
+              className="min-h-11 shrink-0 whitespace-nowrap rounded-card bg-accent px-3 py-1 text-xs font-medium text-accent-fg disabled:opacity-60 md:min-h-9 md:px-2.5"
             >
               + New task
             </button>
@@ -843,7 +855,7 @@ export function TasksPanel({
                   aria-label="Manage routines"
                   title="Open full Routines manager"
                   onClick={onOpenRoutines}
-                  className="min-h-11 shrink-0 rounded-card border border-border bg-bg px-2 text-xs font-medium text-muted hover:border-accent/50 hover:bg-surface-2 hover:text-fg md:min-h-7"
+                  className="min-h-11 shrink-0 whitespace-nowrap rounded-card border border-border bg-bg px-2 text-xs font-medium text-muted hover:border-accent/50 hover:bg-surface-2 hover:text-fg md:min-h-7"
                 >
                   Manage
                 </button>
@@ -866,7 +878,7 @@ export function TasksPanel({
                             onSelectTask(undefined);
                             onSelectRoutine?.(r.id);
                           }}
-                          className={`flex w-full flex-col gap-0.5 rounded-card border px-2 py-1.5 text-left transition-colors ${
+                          className={`flex min-h-11 w-full flex-col justify-center gap-0.5 rounded-card border px-2 py-1.5 text-left transition-colors md:min-h-0 ${
                             isSelected
                               ? "border-accent bg-accent/10"
                               : "border-transparent bg-bg hover:border-border hover:bg-surface-2"
@@ -889,11 +901,13 @@ export function TasksPanel({
                             </span>
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 pl-4 text-[11px] text-muted">
-                            <span className="truncate">{botLabel}</span>
-                            <span>·</span>
-                            <span className="truncate">{visible(r.cron)}</span>
+                            <span className="min-w-0 truncate">{botLabel}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="min-w-0 truncate">
+                              {visible(r.cron)}
+                            </span>
                             {r.enabled && r.nextRunAt !== undefined ? (
-                              <span className="ml-auto shrink-0">
+                              <span className="ml-auto shrink-0 whitespace-nowrap">
                                 {formatNextRun(r.nextRunAt, now)}
                               </span>
                             ) : null}
@@ -912,21 +926,9 @@ export function TasksPanel({
       {/* Right thread pane */}
       {masterDetail ? (
         <div
+          data-testid="task-detail"
           className={`${detailOpen ? "flex" : "hidden"} min-h-0 min-w-0 flex-1 flex-col md:flex`}
         >
-          <div className="flex shrink-0 items-center border-b border-border bg-surface px-2 py-1 md:hidden">
-            <button
-              type="button"
-              aria-label="Back to tasks"
-              onClick={() => {
-                if (selectedRoutine) onSelectRoutine?.(undefined);
-                else onBack?.();
-              }}
-              className="min-h-11 rounded-card px-2 text-sm text-accent"
-            >
-              ‹ Tasks
-            </button>
-          </div>
           {thread}
         </div>
       ) : (
