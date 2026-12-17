@@ -35,10 +35,12 @@ import { cleanUntrusted, fenceUntrusted } from "./untrusted.ts";
 export interface LoadedAttachment {
   meta: Attachment;
   kind: "image" | "text" | "file";
-  /** Only for an image: the bytes as stored. */
+  /** Only for an image: the bytes as stored (omitted if unreadable or rejected). */
   bytes?: Uint8Array;
   /** Only for text or JSON: the decoded, cleaned text. */
   text?: string;
+  /** Set when an attached image was rejected as corrupt/unrepairable before reaching the model. */
+  unreadableReason?: string;
 }
 
 /** The name a label may show: cleaned, quoted and newline characters replaced, bounded. */
@@ -83,22 +85,28 @@ export async function loadAttachments(
     const maybeText =
       meta.mediaType === "application/octet-stream" &&
       meta.size <= UPLOAD_TEXT_MAX_BYTES;
-    const read =
-      store && image
+    if (image) {
+      const read = store
         ? store.readForModel
           ? await store.readForModel(userId, meta.id)
           : await store.read(userId, meta.id)
-        : store && maybeText
-          ? await store.read(userId, meta.id)
-          : null;
-    if (image) {
-      out.push({
-        meta,
-        kind: "image",
-        ...(read ? { bytes: read.bytes } : {}),
-      });
+        : null;
+      if (read && "rejected" in read && read.rejected) {
+        out.push({
+          meta,
+          kind: "image",
+          unreadableReason: read.reason,
+        });
+      } else {
+        out.push({
+          meta,
+          kind: "image",
+          ...(read?.bytes ? { bytes: read.bytes } : {}),
+        });
+      }
       continue;
     }
+    const read = store && maybeText ? await store.read(userId, meta.id) : null;
     if (maybeText && read) {
       const kind = uploadKind(read.bytes);
       if (kind === "text/plain" || kind === "application/json") {
@@ -133,6 +141,14 @@ export function attachmentSection(
   for (const one of loaded) {
     const name = labelName(one.meta);
     if (one.kind === "image") {
+      if (one.unreadableReason) {
+        lines.push(
+          options.full
+            ? `[An attached image "${name}" could not be decoded because the file appears malformed or corrupted. Let the user know so they can re-save or re-send it as PNG.]`
+            : `Attached image "${name}" (could not be decoded; file appears malformed or corrupted).`,
+        );
+        continue;
+      }
       lines.push(
         options.full
           ? `Attached image "${name}":`

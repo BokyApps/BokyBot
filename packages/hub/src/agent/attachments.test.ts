@@ -7,7 +7,7 @@ import { structuralJpegNormalizer } from "../attachments/jpeg.ts";
 import { createAttachmentStore } from "../attachments/store.ts";
 import { silentLogger } from "../log.ts";
 import { openStorage } from "../storage/index.ts";
-import { loadAttachments } from "./attachments.ts";
+import { attachmentSection, loadAttachments } from "./attachments.ts";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -129,5 +129,128 @@ describe("loadAttachments model-read JPEG defense-in-depth", () => {
     expect(readCalls).toBe(1);
     expect(loaded[0]?.kind).toBe("image");
     expect(loaded[0]?.bytes).toEqual(pngBytes);
+  });
+
+  test("blocks unrepairable/rejected JPEGs from reaching any runtime while keeping valid and Xiaomi-repaired JPEGs intact", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "boky-agent-att-reject-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const storage = openStorage({ dir, now: () => 2_000 });
+    cleanups.push(() => storage.close());
+    const user = newId("user");
+    storage.users.create({
+      id: user,
+      displayName: "Owner",
+      role: "owner",
+      createdAt: 1,
+    });
+
+    const validJpeg = new Uint8Array(
+      readFileSync(
+        join(
+          import.meta.dir,
+          "../attachments/__fixtures__/sample-64x48-exif6.jpg",
+        ),
+      ),
+    );
+    const xiaomiTruncatedWithEoi = Buffer.concat([
+      Buffer.from(validJpeg.subarray(0, validJpeg.byteLength - 120)),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    const corruptUnrepairable = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9,
+    ]);
+
+    const legacyStore = createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      logger: silentLogger,
+      now: () => 2_000,
+      jpeg: structuralJpegNormalizer,
+    });
+    const validMeta = await legacyStore.saveUpload(user, {
+      bytes: validJpeg,
+      name: "clean.jpg",
+    });
+    const xiaomiMeta = await legacyStore.saveUpload(user, {
+      bytes: xiaomiTruncatedWithEoi,
+      name: "Screenshot-edit.jpg",
+    });
+    const corruptMeta = await legacyStore.saveUpload(user, {
+      bytes: corruptUnrepairable,
+      name: "broken.jpg",
+    });
+
+    let corruptChecks = 0;
+    const upgradedStore = createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      logger: silentLogger,
+      now: () => 2_000,
+      jpeg: {
+        async normalize(bytes) {
+          if (Buffer.from(bytes).equals(Buffer.from(validJpeg))) {
+            return { status: "valid", bytes };
+          }
+          if (Buffer.from(bytes).equals(xiaomiTruncatedWithEoi)) {
+            return {
+              status: "repaired",
+              bytes: validJpeg,
+              method: "jpegtran",
+            };
+          }
+          corruptChecks++;
+          return {
+            status: "rejected",
+            reason: "jpeg could not be decoded",
+          };
+        },
+      },
+    });
+
+    const loaded = await loadAttachments(upgradedStore, user, [
+      validMeta,
+      xiaomiMeta,
+      corruptMeta,
+    ]);
+    expect(loaded).toHaveLength(3);
+
+    // Valid JPEG passes through cleanly.
+    expect(loaded[0]?.kind).toBe("image");
+    expect(loaded[0]?.bytes).toEqual(validJpeg);
+    expect(loaded[0]?.unreadableReason).toBeUndefined();
+
+    // Xiaomi truncated-EOI JPEG is repaired and passes through cleanly.
+    expect(loaded[1]?.kind).toBe("image");
+    expect(loaded[1]?.bytes).toEqual(validJpeg);
+    expect(loaded[1]?.unreadableReason).toBeUndefined();
+
+    // Unrepairable JPEG has NO bytes (so Claude/Codex/ACP/Antigravity/API brains never send it)
+    // and records a structured unreadableReason.
+    expect(loaded[2]?.kind).toBe("image");
+    expect(loaded[2]?.bytes).toBeUndefined();
+    expect(loaded[2]?.unreadableReason).toBe("jpeg could not be decoded");
+
+    // Verify full and history prompt sections emit a clear note for the blocked image
+    // while keeping standard labels for valid and repaired images.
+    const fullSection = attachmentSection(loaded, { full: true });
+    expect(fullSection).toContain('Attached image "clean.jpg":');
+    expect(fullSection).toContain('Attached image "Screenshot-edit.jpg":');
+    expect(fullSection).toContain(
+      '[An attached image "broken.jpg" could not be decoded because the file appears malformed or corrupted. Let the user know so they can re-save or re-send it as PNG.]',
+    );
+    expect(fullSection).not.toContain('Attached image "broken.jpg":');
+
+    const historySection = attachmentSection(loaded, { full: false });
+    expect(historySection).toContain('Attached image "clean.jpg".');
+    expect(historySection).toContain('Attached image "Screenshot-edit.jpg".');
+    expect(historySection).toContain(
+      'Attached image "broken.jpg" (could not be decoded; file appears malformed or corrupted).',
+    );
+
+    // Subsequent replay hits cached rejection -> zero extra normalizer calls, still blocked.
+    const replay = await loadAttachments(upgradedStore, user, [corruptMeta]);
+    expect(replay[0]?.bytes).toBeUndefined();
+    expect(replay[0]?.unreadableReason).toBe("jpeg could not be decoded");
+    expect(corruptChecks).toBe(1);
   });
 });

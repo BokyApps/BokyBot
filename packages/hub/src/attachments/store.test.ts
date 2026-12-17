@@ -19,6 +19,7 @@ import type { NodeConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
 import { openStorage, type Storage } from "../storage/index.ts";
 import { type JpegNormalizer, structuralJpegNormalizer } from "./jpeg.ts";
+import { createNativeJpegNormalizer } from "./jpeg-native.ts";
 import {
   type AttachmentStore,
   attachmentMediaType,
@@ -949,5 +950,175 @@ describe("OB-47: a person's uploads", () => {
     const secondRead = await upgradedStore.readForModel(user, saved.id);
     expect(secondRead?.bytes).toEqual(repairedBytes);
     expect(normalizeCalls).toBe(1);
+  });
+
+  test("subprocess timeout returns busy (503/RateLimited), preserves valid device claim, and is NOT cached as pass-through in readForModel", async () => {
+    const validJpeg = new Uint8Array(
+      readFileSync(
+        join(import.meta.dir, "__fixtures__", "sample-64x48-exif6.jpg"),
+      ),
+    );
+    const repairedBytes = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0x03, 0xff, 0xd9,
+    ]);
+    const clock = { now: 6_000 };
+
+    // Native normalizer whose subprocess times out on first calls, then succeeds.
+    let shouldTimeout = true;
+    let runnerCalls = 0;
+    const nativeWithTimeout = createNativeJpegNormalizer({
+      binaries: {
+        djpeg: "/usr/bin/djpeg",
+        jpegtran: "/usr/bin/jpegtran",
+        cjpeg: "/usr/bin/cjpeg",
+      },
+      runner: async () => {
+        runnerCalls++;
+        if (shouldTimeout) {
+          return {
+            exitCode: null,
+            stdout: new Uint8Array(0),
+            stderr: "",
+            timedOut: true,
+            stdoutOverflow: false,
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: new Uint8Array(0),
+          stderr: "",
+          timedOut: false,
+          stdoutOverflow: false,
+        };
+      },
+    });
+
+    const { dir, storage, store, user } = uploadStore(clock, nativeWithTimeout);
+
+    // 1. saveUpload under subprocess timeout throws RateLimited (HTTP 503), NOT InvalidParams (HTTP 400).
+    const uploadErr = await store
+      .saveUpload(user, { bytes: validJpeg, name: "under-load.jpg" })
+      .catch((e: unknown) => e);
+    expect(uploadErr).toBeInstanceOf(RpcError);
+    expect((uploadErr as RpcError).code).toBe(ErrorCode.RateLimited);
+
+    // 2. Device claim under subprocess timeout does NOT drop a structurally valid JPEG,
+    //    and does NOT seed the readForModel cache.
+    const conn = fakeConn(newId("device"));
+    const callId = newId("toolCall");
+    const put = await store.put(
+      conn,
+      first(callId, Buffer.from(validJpeg), { mediaType: "image/jpeg" }),
+      live,
+    );
+    const claimed = await store.claim(user, conn.identity.deviceId, callId, [
+      { id: put.id, mediaType: "image/jpeg", size: validJpeg.byteLength },
+    ]);
+    expect(claimed).toHaveLength(1);
+    const callsAfterClaim = runnerCalls;
+
+    // 3. First readForModel hits timeout -> returns busy pass-through WITHOUT caching.
+    const firstModelRead = await store.readForModel(user, put.id);
+    expect(firstModelRead?.rejected).toBeFalsy();
+    expect(firstModelRead?.bytes).toEqual(validJpeg);
+    expect(runnerCalls).toBeGreaterThan(callsAfterClaim);
+    const callsAfterFirstRead = runnerCalls;
+
+    // 4. Once load clears, second readForModel runs the normalizer again (was NOT cached!),
+    //    succeeds, and THEN caches as valid.
+    shouldTimeout = false;
+    const secondModelRead = await store.readForModel(user, put.id);
+    expect(secondModelRead?.rejected).toBeFalsy();
+    expect(secondModelRead?.bytes).toEqual(validJpeg);
+    expect(runnerCalls).toBe(callsAfterFirstRead + 1);
+
+    // Third readForModel now hits the valid cache -> zero extra runner calls.
+    const thirdModelRead = await store.readForModel(user, put.id);
+    expect(thirdModelRead?.bytes).toEqual(validJpeg);
+    expect(runnerCalls).toBe(callsAfterFirstRead + 1);
+
+    // Also verify a malformed stored JPEG that hits busy on turn 1 is repaired on turn 2.
+    let repairAttempt = 0;
+    const retryStore = createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      logger: silentLogger,
+      now: () => clock.now,
+      jpeg: {
+        async normalize() {
+          repairAttempt++;
+          if (repairAttempt === 1) {
+            return { status: "busy", reason: "jpeg decode timed out" };
+          }
+          return {
+            status: "repaired",
+            bytes: repairedBytes,
+            method: "jpegtran",
+          };
+        },
+      },
+    });
+    const busyRead = await retryStore.readForModel(user, put.id);
+    expect(busyRead?.bytes).toEqual(validJpeg);
+    expect(repairAttempt).toBe(1);
+    const recoveredRead = await retryStore.readForModel(user, put.id);
+    expect(recoveredRead?.bytes).toEqual(repairedBytes);
+    expect(repairAttempt).toBe(2);
+  });
+
+  test("readForModel rejects unrepairable stored JPEG without returning raw corrupt bytes and caches the rejection", async () => {
+    const corruptStored = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9,
+    ]);
+    const clock = { now: 7_000 };
+    const { dir, storage, user } = uploadStore(clock, structuralJpegNormalizer);
+    const legacyStore = createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      logger: silentLogger,
+      now: () => clock.now,
+      jpeg: structuralJpegNormalizer,
+    });
+    const saved = await legacyStore.saveUpload(user, {
+      bytes: corruptStored,
+      name: "corrupt-history.jpg",
+    });
+
+    let normalizeCalls = 0;
+    const strictStore = createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      logger: silentLogger,
+      now: () => clock.now,
+      jpeg: {
+        async normalize() {
+          normalizeCalls++;
+          return {
+            status: "rejected",
+            reason: "repaired image decoded blank or all-filler",
+          };
+        },
+      },
+    });
+
+    const first = await strictStore.readForModel(user, saved.id);
+    expect(first).not.toBeNull();
+    expect(first?.rejected).toBe(true);
+    expect(first?.bytes).toBeUndefined();
+    if (first?.rejected) {
+      expect(first.reason).toBe("repaired image decoded blank or all-filler");
+    }
+    expect(normalizeCalls).toBe(1);
+
+    // Second readForModel hits the cached rejection -> zero extra normalizer calls, still no bytes!
+    const second = await strictStore.readForModel(user, saved.id);
+    expect(second?.rejected).toBe(true);
+    expect(second?.bytes).toBeUndefined();
+    expect(normalizeCalls).toBe(1);
+
+    // Disk bytes remain untouched.
+    expect(
+      readFileSync(strictStore.fileFor(saved.id)).equals(corruptStored),
+    ).toBe(true);
   });
 });

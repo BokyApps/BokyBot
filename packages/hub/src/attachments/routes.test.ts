@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +16,7 @@ import type { HubEnv } from "../http.ts";
 import { silentLogger } from "../log.ts";
 import { openStorage, type Storage } from "../storage/index.ts";
 import { type JpegNormalizer, structuralJpegNormalizer } from "./jpeg.ts";
+import { createNativeJpegNormalizer } from "./jpeg-native.ts";
 import { attachmentRoutes } from "./routes.ts";
 import {
   type AttachmentStore,
@@ -621,5 +622,39 @@ describe("POST /api/uploads (OB-47)", () => {
       mediaType: "image/jpeg",
       size: repairedJpeg.byteLength,
     });
+
+    // Subprocess timeout in native normalizer maps to 503 busy (NOT 400 invalid)
+    const realJpeg = new Uint8Array(
+      readFileSync(
+        join(import.meta.dir, "__fixtures__", "sample-64x48-exif6.jpg"),
+      ),
+    );
+    const timeoutEnv = open({
+      jpeg: createNativeJpegNormalizer({
+        binaries: {
+          djpeg: "/usr/bin/djpeg",
+          jpegtran: "/usr/bin/jpegtran",
+          cjpeg: "/usr/bin/cjpeg",
+        },
+        runner: async () => ({
+          exitCode: null,
+          stdout: new Uint8Array(0),
+          stderr: "",
+          timedOut: true,
+          stdoutOverflow: false,
+        }),
+      }),
+    });
+    const timeoutApp = appFor(
+      timeoutEnv.store,
+      timeoutEnv.owner,
+      timeoutEnv.other,
+    );
+    const timeoutRes = await post(timeoutApp, realJpeg, {
+      name: "timed-out.jpg",
+    });
+    expect(timeoutRes.status).toBe(503);
+    expect(timeoutRes.headers.get("retry-after")).toBe("2");
+    expect(await timeoutRes.json()).toEqual({ error: "busy" });
   });
 });
