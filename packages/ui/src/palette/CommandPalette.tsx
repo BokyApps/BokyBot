@@ -47,6 +47,12 @@ function isTakeoverCapturingKeys(): boolean {
 export interface CommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /**
+   * Optional custom executor (used by `PowerUserShell` to wrap command execution in
+   * `nav.consumeLayer("palette", ...)` so selecting a destination replaces the palette
+   * history entry directly instead of doing `back()` + `push()`).
+   */
+  onExecute?: ((cmd: PaletteCommand) => void) | undefined;
   commands: readonly PaletteCommand[];
   /** Disable global Cmd+K capture when another full-screen remote input owns keys. */
   disabledShortcut?: boolean | undefined;
@@ -55,6 +61,7 @@ export interface CommandPaletteProps {
 export function CommandPalette({
   open,
   onOpenChange,
+  onExecute,
   commands,
   disabledShortcut = false,
 }: CommandPaletteProps) {
@@ -155,6 +162,10 @@ export function CommandPalette({
 
   const execute = (cmd: PaletteCommand | undefined) => {
     if (!cmd) return;
+    if (onExecute) {
+      onExecute(cmd);
+      return;
+    }
     close();
     void cmd.run();
   };

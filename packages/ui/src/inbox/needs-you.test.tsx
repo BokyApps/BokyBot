@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import type { HubClient } from "@bokybot/client";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import type {
   Approval,
@@ -19,6 +20,7 @@ import {
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { approvalShortcutAction } from "../chat/ApprovalCard.tsx";
+import { SplitSupervisionDrawer } from "../shell/SplitSupervisionDrawer.tsx";
 import { NeedsYouInbox } from "./NeedsYouInbox.tsx";
 import { selectNeedsYouItems } from "./needs-you.ts";
 
@@ -204,7 +206,7 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     ).toBeUndefined();
   });
 
-  test("<NeedsYouInbox /> handles Y/A/D keyboard triage and renders zero <svg>/<img>", () => {
+  test("<NeedsYouInbox /> handles Y/A/D keyboard triage, marks keyboard hints with .kbd-hint, and renders zero <svg>/<img>", () => {
     const decisions: [string, string, string][] = [];
     const items = selectNeedsYouItems({
       approvals: [policyApproval],
@@ -226,6 +228,19 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     expect(view.container.querySelector("svg")).toBeNull();
     expect(view.container.querySelector("img")).toBeNull();
 
+    // Desktop shortcut legend and approval keycap suffixes carry .kbd-hint so touch/mobile hides them cleanly.
+    const hints = view.container.querySelectorAll(".kbd-hint");
+    expect(hints.length).toBeGreaterThanOrEqual(4);
+    expect(hints[0]?.textContent).toContain("Shortcuts:");
+    const buttonHints = [
+      ...view.container.querySelectorAll("button .kbd-hint"),
+    ];
+    expect(buttonHints.map((el) => el.textContent?.trim())).toEqual([
+      "(Y)",
+      "(A)",
+      "(D)",
+    ]);
+
     const card = view.getByTestId("needs-you-item-approval");
     rtl.fireEvent.keyDown(card, { key: "y" });
     rtl.fireEvent.keyDown(card, { key: "a" });
@@ -238,10 +253,18 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     ]);
   });
 
-  test("<NeedsYouInbox /> renders Save to Vault, Dismiss, Dismiss all, and S/D shortcuts for held secrets", () => {
+  test("<NeedsYouInbox /> renders streamlined Held Secret cards, single top-level Secret Vault →, Save/Dismiss/Dismiss all, and S/D/Enter shortcuts", () => {
     const q1 = {
       ...f.quarantine,
       id: "q_heldone001" as typeof f.quarantine.id,
+      label: "GitHub token (ghp_••••)",
+      kind: "token" as const,
+      source: {
+        kind: "file" as const,
+        deviceId: f.pc.id,
+        path: "~/.aws/credentials",
+      },
+      placeholder: "[secret held: GitHub token (ghp_••••), q_heldone001]",
     };
     const q2 = {
       ...f.quarantine,
@@ -260,10 +283,21 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
 
     expect(items).toHaveLength(2);
     expect(items[0]?.deviceName).toBe(f.pc.name);
+    // Compact titles and compact summaries without redundant device name repetition.
+    expect(items.map((i) => i.title)).toEqual([
+      "GitHub token (ghp_••••)",
+      "Held token",
+    ]);
+    expect(items.map((i) => i.summary)).toEqual([
+      `.aws/credentials · ${f.boss.name}`,
+      `shell · ${f.boss.name}`,
+    ]);
+    expect(items[0]?.summary).not.toContain(f.pc.name);
 
     const saved: string[] = [];
     const dismissed: string[] = [];
     let dismissedAll = 0;
+    let openedVault = 0;
 
     const view = rtl.render(
       <NeedsYouInbox
@@ -278,14 +312,31 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
         onDiscardAllQuarantines={() => {
           dismissedAll++;
         }}
+        onOpenVault={() => {
+          openedVault++;
+        }}
       />,
     );
 
     const q = rtl.within(view.container);
     expect(view.container.textContent).toContain("2 held secrets waiting");
+    expect(view.container.textContent).toContain("Held Secret");
+    expect(view.container.textContent).not.toContain("Vault Hold");
 
-    // One-tap Save to Vault & Dismiss buttons work directly on cards
-    const saveButtons = q.getAllByRole("button", { name: "Save to Vault" });
+    // Exactly ONE top-level Secret Vault → button, and 0 per-card Secret Vault → buttons.
+    const vaultButtons = q.getAllByRole("button", { name: "Secret Vault →" });
+    expect(vaultButtons).toHaveLength(1);
+    const cards = q.getAllByTestId("needs-you-item-quarantine");
+    for (const card of cards) {
+      expect(
+        rtl.within(card).queryByRole("button", { name: "Secret Vault →" }),
+      ).toBeNull();
+    }
+    rtl.fireEvent.click(vaultButtons[0] as HTMLElement);
+    expect(openedVault).toBe(1);
+
+    // One-tap Save & Dismiss buttons work directly on cards
+    const saveButtons = q.getAllByRole("button", { name: "Save" });
     const dismissButtons = q.getAllByRole("button", { name: "Dismiss" });
     expect(saveButtons).toHaveLength(2);
     expect(dismissButtons).toHaveLength(2);
@@ -294,11 +345,11 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     rtl.fireEvent.click(dismissButtons[1] as HTMLElement);
     rtl.fireEvent.click(q.getByRole("button", { name: "Dismiss all" }));
 
-    // Keyboard shortcuts S (save) and D (dismiss) work on focused quarantine cards
-    const cards = q.getAllByTestId("needs-you-item-quarantine");
+    // Keyboard shortcuts S (save), D (dismiss), and Enter (open Secret Vault) work on focused quarantine cards
     rtl.fireEvent.focus(cards[0] as HTMLElement);
     rtl.fireEvent.keyDown(cards[0] as HTMLElement, { key: "s" });
     rtl.fireEvent.keyDown(cards[0] as HTMLElement, { key: "d" });
+    rtl.fireEvent.keyDown(cards[0] as HTMLElement, { key: "Enter" });
 
     const q0Id = items[0]?.quarantine?.id ?? "";
     const q1Id = items[1]?.quarantine?.id ?? "";
@@ -307,5 +358,52 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     expect(saved).toEqual([q0Id, q0Id]);
     expect(dismissed).toEqual([q1Id, q0Id]);
     expect(dismissedAll).toBe(1);
+    expect(openedVault).toBe(2);
+  });
+
+  test("<NeedsYouInbox /> shows single-item Held Secrets header with Secret Vault → and no Dismiss all", () => {
+    const items = selectNeedsYouItems({
+      quarantines: [f.quarantine],
+      bots: [f.boss],
+      devices: [f.pc],
+      now: f.quarantine.createdAt + 1_000,
+    });
+    const view = rtl.render(
+      <NeedsYouInbox
+        items={items}
+        now={f.quarantine.createdAt + 1_000}
+        onOpenVault={() => {}}
+        onDiscardAllQuarantines={() => {}}
+      />,
+    );
+    const q = rtl.within(view.container);
+    expect(view.container.textContent).toContain("1 held secret waiting");
+    expect(q.getAllByRole("button", { name: "Secret Vault →" })).toHaveLength(
+      1,
+    );
+    expect(q.queryByRole("button", { name: "Dismiss all" })).toBeNull();
+  });
+
+  test("<SplitSupervisionDrawer /> mounts split-supervision-drawer and needs-you-inbox exactly once", () => {
+    const items = selectNeedsYouItems({
+      quarantines: [f.quarantine],
+      bots: [f.boss],
+      devices: [f.pc],
+      now: f.quarantine.createdAt + 1_000,
+    });
+    const view = rtl.render(
+      <SplitSupervisionDrawer
+        client={{} as HubClient}
+        tab="needs_you"
+        onTabChange={() => {}}
+        onClose={() => {}}
+        stepsByRun={{}}
+        devices={[f.pc]}
+        needsYouItems={items}
+        now={f.quarantine.createdAt + 1_000}
+      />,
+    );
+    expect(view.getAllByTestId("split-supervision-drawer")).toHaveLength(1);
+    expect(view.getAllByTestId("needs-you-inbox")).toHaveLength(1);
   });
 });

@@ -1407,3 +1407,10 @@ dialog::backdrop {
   content-visibility: visible;
   contain: layout style;
 }
+
+/* Hide desktop keyboard shortcut hints on mobile widths and touch-primary devices. */
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  .kbd-hint {
+    display: none;
+  }
+}

@@ -25,6 +25,7 @@ import {
   useProviderRead,
 } from "../brains/useProviderRead.ts";
 import { AttachmentList } from "../chat/AttachmentList.tsx";
+import { useBackDismiss } from "../shell/nav-layer.ts";
 
 export type CapabilitiesClient = Pick<
   HubClient,
@@ -1150,6 +1151,7 @@ function DeleteRecipeDialog({
   const cancelButton = useRef<HTMLButtonElement>(null);
   const cancel = useRef(onCancel);
   cancel.current = onCancel;
+  useBackDismiss(true, onCancel, "delete-recipe");
   useEffect(() => {
     const opener = document.activeElement;
     cancelButton.current?.focus();

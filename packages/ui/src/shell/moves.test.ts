@@ -31,6 +31,7 @@ function fakeNav(
       index: 0,
       ...(overlay !== undefined ? { overlay } : {}),
     } satisfies NavState,
+    topLayer: undefined,
     pushed: [] as NavPatch[],
     replaced: [] as NavPatch[],
     closed: 0,
@@ -44,6 +45,12 @@ function fakeNav(
     closeOverlay: () => {
       nav.closed += 1;
       return true;
+    },
+    openLayer: () => {},
+    replaceTopLayer: () => {},
+    closeLayer: () => false,
+    consumeLayer: (_kind: unknown, run: () => void) => {
+      run();
     },
   };
   return nav;

@@ -83,6 +83,7 @@ import { conversationActivity } from "./activity.ts";
 import { useDesktopHandoffs } from "./desktop-handoff.ts";
 import { BarFooter } from "./NavBar";
 import { useNav } from "./nav-history.ts";
+import { useNavLayer } from "./nav-layer.ts";
 import type { Tab } from "./tabs";
 import { usePublishTaskBadges } from "./task-badges.tsx";
 import type { OpenRequest, ShellAuth } from "./types.ts";
@@ -195,7 +196,26 @@ export function ChatTab({
     mainOfNavBot?.id;
   const picked =
     navBot !== undefined && mainOfNavBot === undefined ? navBot : undefined;
-  const [traceRunId, setTraceRunId] = useState(initialTraceRunId);
+  const [seededTraceRunId, setSeededTraceRunId] = useState(initialTraceRunId);
+  const traceLayer = useNavLayer("trace");
+  const traceRunId =
+    pane === undefined
+      ? traceLayer.open
+        ? traceLayer.key
+        : seededTraceRunId
+      : undefined;
+  const handleTrace = useCallback(
+    (runId: string | undefined) => {
+      setSeededTraceRunId(undefined);
+      if (runId === undefined) traceLayer.close();
+      else traceLayer.show(runId);
+    },
+    [traceLayer.close, traceLayer.show],
+  );
+  const clearTraceBeforeNav = useCallback(() => {
+    setSeededTraceRunId(undefined);
+    if (!nav) traceLayer.close();
+  }, [nav, traceLayer.close]);
   const selected = useConversation(openId);
   const messages = useMessages(selected?.id);
   const activeRun = useActiveRun(selected?.id);
@@ -276,14 +296,35 @@ export function ChatTab({
   const screenSessions = useChatScreenSessions(selected?.id, fallbackBotId);
   // RD-01: the bot's browser pages waiting for this owner (plus routed task handovers).
   const browserHelps = useChatBrowserHelps(selected?.id, fallbackBotId);
-  const [takeover, setTakeover] = useState<BrowserHelp>();
-  const closeTakeover = useCallback(() => setTakeover(undefined), []);
+  const takeoverLayer = useNavLayer("takeover");
+  const takeover =
+    pane === undefined && takeoverLayer.open && takeoverLayer.key !== undefined
+      ? browserHelps.find((help) => help.id === takeoverLayer.key)
+      : undefined;
+  const openTakeover = useCallback(
+    (help: BrowserHelp) => {
+      takeoverLayer.show(help.id);
+    },
+    [takeoverLayer.show],
+  );
+  const takeoverKeyRef = useRef<string | undefined>(undefined);
+  takeoverKeyRef.current = takeoverLayer.key;
+  const closeTakeover = useCallback(() => {
+    takeoverLayer.close(takeoverKeyRef.current);
+  }, [takeoverLayer.close]);
   // A help that ended elsewhere (another tab drove it, or its time ran out) closes here.
   useEffect(() => {
-    if (takeover === undefined) return;
-    if (browserHelps.some((help) => help.id === takeover.id)) return;
-    setTakeover(undefined);
-  }, [browserHelps, takeover]);
+    if (pane !== undefined) return;
+    if (!takeoverLayer.open || takeoverLayer.key === undefined) return;
+    if (browserHelps.some((help) => help.id === takeoverLayer.key)) return;
+    takeoverLayer.close(takeoverLayer.key);
+  }, [
+    browserHelps,
+    pane,
+    takeoverLayer.close,
+    takeoverLayer.key,
+    takeoverLayer.open,
+  ]);
   // RD-05: the desktop boxes waiting for this owner (plus routed task hand-offs).
   const desktopHandoffs = useDesktopHandoffs(client, selected?.id, {
     includeRoutedTasks: true,
@@ -501,7 +542,7 @@ export function ChatTab({
           c.botId === botId && c.kind === "main" && c.archivedAt === undefined,
       );
       if (main !== undefined && nav?.state.conversationId === main.id) return;
-      setTraceRunId(undefined);
+      clearTraceBeforeNav();
       nav?.push({
         screen: "chats",
         botId,
@@ -510,7 +551,7 @@ export function ChatTab({
         page: undefined,
       });
     },
-    [conversations, nav],
+    [clearTraceBeforeNav, conversations, nav],
   );
 
   // AA-02: native's `open` and the fragment deep links both land here. A bot with
@@ -529,7 +570,7 @@ export function ChatTab({
     handledOpen.current = openRequest.nonce;
     if (openRequest.conversationId !== undefined) {
       // The bridge and `fragmentDeepLink` validated the design doc's id shape.
-      setTraceRunId(undefined);
+      clearTraceBeforeNav();
       nav?.push({
         screen: "chats",
         overlay: undefined,
@@ -541,7 +582,15 @@ export function ChatTab({
     }
     if (openRequest.botId !== undefined)
       openBot(openRequest.botId as Bot["id"]);
-  }, [botsLoaded, connection, nav, openBot, openedHere, openRequest]);
+  }, [
+    botsLoaded,
+    clearTraceBeforeNav,
+    connection,
+    nav,
+    openBot,
+    openedHere,
+    openRequest,
+  ]);
 
   // OB-78d: a "Set up…" entry in Settings asked Boss. Once the bot list is here, open the
   // primary bot's main chat (a bot with no history opens the new-chat draft) and let App
@@ -1040,7 +1089,7 @@ export function ChatTab({
         // beneath it, so Back shows the list again; the header's back goes back instead of
         // pushing a second list.
         onSelect={(id) => {
-          setTraceRunId(undefined);
+          clearTraceBeforeNav();
           if (id === undefined) {
             onClosePane?.();
             return;
@@ -1088,7 +1137,7 @@ export function ChatTab({
         busyApprovalId={busyApprovalId}
         approvalError={approvalError}
         browserHelps={browserHelps}
-        onTakeOver={setTakeover}
+        onTakeOver={openTakeover}
         desktopHelps={desktopHandoffs.helps}
         onDesktopOpen={desktopHandoffs.open}
         onDesktopDone={(help) => desktopHandoffs.finish(help, "done")}
@@ -1116,7 +1165,7 @@ export function ChatTab({
             ? { runId: traceRunId, run: traceRun, steps: traceSteps }
             : undefined
         }
-        onOpenTrace={setTraceRunId}
+        onOpenTrace={handleTrace}
         onStopRun={stopRun}
         stoppingRunId={stoppingRunId}
         stopError={
@@ -1132,7 +1181,7 @@ export function ChatTab({
             botId,
             ...input,
           });
-          setTraceRunId(undefined);
+          clearTraceBeforeNav();
           nav?.push({
             screen: "chats" as const,
             conversationId: openedHere(created.conversation.id as string),
@@ -1154,13 +1203,14 @@ export function ChatTab({
           await client.conversationDelete(conversationId);
           clearDraft(conversationId, (clock ?? Date.now)());
           if (openId !== conversationId) return;
-          setTraceRunId(undefined);
+          clearTraceBeforeNav();
           nav?.replace({
             screen: "chats",
             overlay: undefined,
             conversationId: undefined,
             botId: gone?.botId,
             page: undefined,
+            layers: undefined,
           });
         }}
         onRestart={(conversationId) =>

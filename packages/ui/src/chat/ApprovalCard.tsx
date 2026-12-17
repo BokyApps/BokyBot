@@ -584,7 +584,7 @@ export function ApprovalCard({
               Sending your decision…
             </p>
           ) : (
-            <p className="mt-2 hidden text-[11px] text-muted md:block">
+            <p className="kbd-hint mt-2 hidden text-[11px] text-muted md:block">
               Shortcuts: <kbd className="font-mono">Y</kbd> approve
               {canAlways(approval) || canScreenSession(approval) ? (
                 <>

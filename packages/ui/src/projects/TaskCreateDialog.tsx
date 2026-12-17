@@ -7,6 +7,7 @@ import {
 import { useEffect, useId, useRef, useState } from "react";
 import { brainLabel } from "../chat/brain-label.ts";
 import { visible } from "../shared/text.ts";
+import { useBackDismiss } from "../shell/nav-layer.ts";
 
 const INPUT_CLASS =
   "min-h-11 min-w-0 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
@@ -92,6 +93,8 @@ export function TaskCreateDialog({
     setLocalError(undefined);
     promptRef.current?.focus();
   }, [open, defaultBotId, clock]);
+
+  useBackDismiss(open, onClose, "task-create");
 
   if (!open) return null;
 

@@ -7,6 +7,7 @@ import {
   type ResultOf,
 } from "@bokybot/protocol";
 import { useEffect, useId, useRef, useState } from "react";
+import { useBackDismiss } from "../shell/nav-layer.ts";
 
 const button =
   "min-h-11 rounded-card border border-border px-3 py-2 text-sm disabled:opacity-60";
@@ -51,6 +52,7 @@ export function FolderPicker({
   const [rootInfo, setRootInfo] =
     useState<ResultOf<typeof ClientToHub, "fs.listDirs">["rootInfo"]>();
   const generation = useRef(0);
+  useBackDismiss(true, onClose, "folder-picker");
 
   const load = async (
     next: string,

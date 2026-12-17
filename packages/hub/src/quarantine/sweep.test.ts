@@ -191,9 +191,9 @@ describe("H-65: the stored-secrets sweep", () => {
 
     const after = h.everything();
     for (const v of VALUES) expect(after).not.toContain(v);
-    expect(after).toContain("[secret held: OpenAI-style key, q_");
+    expect(after).toContain("[secret held: OpenAI-style key (sk-••••), q_");
     expect(after).toContain("[secret held: PEM private key, q_");
-    expect(after).toContain("[secret held: password, q_");
+    expect(after).toContain("[secret held: DB password, q_");
     // Stored JSON is still JSON, with the placeholder inside the string it replaced.
     const detail = h.storage.db
       .query<{ detail: string }, []>("SELECT detail FROM audit_log")

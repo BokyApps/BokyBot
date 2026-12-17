@@ -20,6 +20,7 @@ import {
 } from "react";
 import type { FlagStorage } from "../onboarding/onboarding";
 import { QrCode } from "../shared/QrCode";
+import { useBackDismiss } from "../shell/nav-layer.ts";
 import {
   type AuthApi,
   type AuthResult,
@@ -446,6 +447,7 @@ export function Reauth({
     setCode("");
     void onDone(false);
   };
+  useBackDismiss(true, cancel, "reauth");
   useEffect(() => {
     closed.current = false;
     const previous = document.activeElement;
