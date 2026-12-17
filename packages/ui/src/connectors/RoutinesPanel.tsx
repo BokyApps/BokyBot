@@ -384,7 +384,7 @@ export function RoutinesPanel({
                   {routine.title}
                 </h2>
                 {routine.enabled ? null : (
-                  <span className="rounded-card bg-surface-2 px-2 py-0.5 text-xs text-muted">
+                  <span className="shrink-0 whitespace-nowrap rounded-card bg-surface-2 px-2 py-0.5 text-xs text-muted">
                     Paused
                   </span>
                 )}
@@ -524,9 +524,15 @@ export function History({
         const took = duration(run);
         return (
           <li key={run.id} className="flex flex-wrap gap-x-2">
-            <span className="text-fg">{RUN_STATUS[run.status]}</span>
-            <span>{formatAt(run.startedAt, timeZone, AT)}</span>
-            {took ? <span>took {took}</span> : null}
+            <span className="whitespace-nowrap text-fg">
+              {RUN_STATUS[run.status]}
+            </span>
+            <span className="whitespace-nowrap">
+              {formatAt(run.startedAt, timeZone, AT)}
+            </span>
+            {took ? (
+              <span className="whitespace-nowrap">took {took}</span>
+            ) : null}
           </li>
         );
       })}
@@ -852,7 +858,7 @@ function RoutineForm({
                 return (
                   <label
                     key={d.value}
-                    className={`flex min-h-10 cursor-pointer items-center gap-1.5 rounded-card border px-2.5 py-1 text-xs font-medium ${
+                    className={`flex min-h-11 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-card border px-2.5 py-1 text-xs font-medium md:min-h-10 ${
                       checked
                         ? "border-accent bg-accent/15 text-accent"
                         : "border-border bg-bg text-fg"

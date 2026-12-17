@@ -36,6 +36,10 @@ import {
   hubNoticeFor,
   screenTab,
 } from "./shell/hub-notice.tsx";
+import {
+  ImmersivePaneProvider,
+  useImmersivePaneActive,
+} from "./shell/immersive-pane.tsx";
 import { MobileTabBar } from "./shell/MobileTabBar.tsx";
 import { shellMoves } from "./shell/moves.ts";
 import {
@@ -146,7 +150,15 @@ export interface AppProps {
   firstRun?: boolean;
 }
 
-export function App({
+export function App(props: AppProps = {}) {
+  return (
+    <ImmersivePaneProvider>
+      <AppInner {...props} />
+    </ImmersivePaneProvider>
+  );
+}
+
+function AppInner({
   client,
   hubReason,
   initialTab,
@@ -416,6 +428,15 @@ export function App({
       onOpenTasks={() => show("tasks")}
       onOpenTask={(taskId) => {
         setOpenTaskId(taskId);
+        if (!desktop) {
+          nav.push({
+            screen: "tasks",
+            taskId,
+            overlay: undefined,
+            page: undefined,
+          });
+          return;
+        }
         show("tasks");
       }}
       onOpenWiki={() => show("wiki")}
@@ -427,7 +448,9 @@ export function App({
   // OB-77: Settings is a dialog over the app. The chat below stays mounted (so closing lands
   // on the same conversation) but is inert while the dialog is up.
   const settingsOpen = client !== undefined && nav.state.overlay === "settings";
-  // Mobile overhaul: a phone conversation has its own header; the brand line steps aside.
+  // Mobile overhaul: a phone conversation or immersive detail pane has its own
+  // header; the brand line steps aside so the thread gets the height.
+  const immersive = useImmersivePaneActive();
   const conversationForeground =
     client !== undefined &&
     screen === "chats" &&
@@ -447,7 +470,7 @@ export function App({
       settingsOpen={settingsOpen}
       {...(settings === undefined ? {} : { settings })}
       settingsFooter={nav.state.section === undefined ? mobileNav : undefined}
-      hideBrandHeader={conversationForeground}
+      hideBrandHeader={conversationForeground || immersive}
       onCloseSettings={closeSettings}
     />
   );

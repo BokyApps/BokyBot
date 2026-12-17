@@ -16,6 +16,7 @@ import {
   useColumnWidth,
   useIsDesktop,
 } from "../shared/ResizableColumn.tsx";
+import { useImmersivePaneActive } from "../shell/immersive-pane.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import { usePowerUser } from "../shell/power-user-context.tsx";
 import { avatarState, dominantState } from "./activity.ts";
@@ -255,13 +256,21 @@ export function ChatView({
     avatarState(activity[id], typing && selected?.id === id);
   const draftKey = selected?.id ?? (draft ? `new:${draft.id}` : undefined);
   // Mobile overhaul: the bottom tab bar belongs to the root screens (the list, the drawer,
-  // the panes). A conversation keeps the whole height, its composer on the bottom edge.
+  // the panes). A conversation or immersive detail pane keeps the whole height, its composer
+  // on the bottom edge.
+  const immersivePane = useImmersivePaneActive();
   const conversationOnScreen = open && !chatsOpen && pane === undefined;
   const showMobileNav =
-    mobileNav !== undefined && !desktop && !conversationOnScreen;
+    mobileNav !== undefined &&
+    !desktop &&
+    !conversationOnScreen &&
+    !immersivePane;
   // Wiki and Tasks are tabs of their own on a phone; only Routines (no tab) keeps "‹ Chats".
+  // Do not gate on `showMobileNav`, so hiding the tab bar for an immersive detail pane does
+  // not bring back the fallback "Back to chats" bar.
   const paneHasTab =
-    showMobileNav &&
+    mobileNav !== undefined &&
+    !desktop &&
     (nav?.state.screen === "wiki" || nav?.state.screen === "tasks");
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
@@ -515,7 +524,11 @@ export function ChatView({
                 </button>
               </div>
             ) : null}
-            <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-3 md:p-4">
+            <div
+              className={`min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto ${
+                immersivePane ? "p-0" : "p-3"
+              } md:p-4`}
+            >
               {pane}
             </div>
           </>

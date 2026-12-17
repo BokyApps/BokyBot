@@ -1185,15 +1185,17 @@ test("mobile task selection gives the thread its own screen and a way back", () 
   const q = rtl.render(<Phone />);
   const list = q.getByLabelText("Tasks list");
   const back = q.getByRole("button", { name: "Back to tasks" });
-  const detail = back.parentElement?.parentElement;
+  const detail = q.getByTestId("task-detail");
+  expect(back.closest("header")).toBeTruthy();
+  expect(detail.contains(back)).toBe(true);
   expect(list.classList.contains("max-h-72")).toBe(false);
-  expect(detail?.classList.contains("hidden")).toBe(true);
+  expect(detail.classList.contains("hidden")).toBe(true);
   rtl.fireEvent.click(
     rtl.within(list).getByText("Configure Caddy reverse proxy"),
   );
   expect(list.classList.contains("hidden")).toBe(true);
-  expect(detail?.classList.contains("hidden")).toBe(false);
+  expect(detail.classList.contains("hidden")).toBe(false);
   rtl.fireEvent.click(back);
   expect(list.classList.contains("hidden")).toBe(false);
-  expect(detail?.classList.contains("hidden")).toBe(true);
+  expect(detail.classList.contains("hidden")).toBe(true);
 });
