@@ -931,6 +931,8 @@ body {
    reply arrow button, and jump-to-original bubble highlight. */
 .message-swipe-dragging {
   will-change: transform, opacity;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .message-swipe-snap {
   transition:
@@ -943,6 +945,7 @@ body {
 }
 .message-row-wrap {
   --row-accent: var(--accent);
+  touch-action: pan-y pinch-zoom;
 }
 .message-reply-btn {
   opacity: 0;

@@ -52,17 +52,57 @@ interface SentCall {
   replyToMessageId: Message["id"] | undefined;
 }
 
+interface TouchPoint {
+  clientX: number;
+  clientY: number;
+  identifier?: number;
+}
+
+interface TouchEventOptions {
+  targetTouches?: TouchPoint[];
+  changedTouches?: TouchPoint[];
+}
+
+function normalizeTouches(points: TouchPoint[]) {
+  return points.map((p, index) => ({
+    identifier: p.identifier ?? index,
+    clientX: p.clientX,
+    clientY: p.clientY,
+  }));
+}
+
 function makeTouchEvent(
   type: "touchstart" | "touchmove" | "touchend" | "touchcancel",
-  touches: { clientX: number; clientY: number }[],
+  touches: TouchPoint[],
   timeStamp?: number,
+  options?: TouchEventOptions,
 ) {
   const event = new window.Event(type, {
     bubbles: true,
     cancelable: type === "touchmove",
   });
+  const normalizedTouches = normalizeTouches(touches);
+  const normalizedTargetTouches = normalizeTouches(
+    options?.targetTouches ?? touches,
+  );
+  const normalizedChangedTouches = normalizeTouches(
+    options?.changedTouches ??
+      (type === "touchend" || type === "touchcancel"
+        ? touches.length > 0
+          ? touches
+          : [{ identifier: 0, clientX: 0, clientY: 0 }]
+        : touches),
+  );
   Object.defineProperty(event, "touches", {
-    value: touches,
+    value: normalizedTouches,
+    configurable: true,
+  });
+  Object.defineProperty(event, "targetTouches", {
+    value: normalizedTargetTouches,
+    configurable: true,
+  });
+  Object.defineProperty(event, "changedTouches", {
+    value: normalizedChangedTouches,
     configurable: true,
   });
   if (timeStamp !== undefined) {
@@ -456,7 +496,7 @@ describe("mobile swipe-to-reply gesture", () => {
         '[data-testid="message-swipe-content"]',
       ) as HTMLElement;
 
-      // 1. Right-edge Android Back / iOS Forward swipe (clientX within 24px of right edge).
+      // 1. Right-edge Android Back / iOS Forward swipe (clientX within 16px of right edge).
       await rtl.act(async () => {
         bubble.dispatchEvent(
           makeTouchEvent("touchstart", [{ clientX: 380, clientY: 100 }], 100),
@@ -472,7 +512,7 @@ describe("mobile swipe-to-reply gesture", () => {
         bubble.dispatchEvent(makeTouchEvent("touchend", [], 160));
       });
 
-      // 2. Stationary long-press (>300ms) followed by drag left yields to mobile text selection.
+      // 2. Stationary long-press (>500ms) followed by drag left yields to mobile text selection.
       await rtl.act(async () => {
         bubble.dispatchEvent(
           makeTouchEvent("touchstart", [{ clientX: 200, clientY: 100 }], 100),
@@ -480,17 +520,20 @@ describe("mobile swipe-to-reply gesture", () => {
         const lateMove = makeTouchEvent(
           "touchmove",
           [{ clientX: 120, clientY: 100 }],
-          520,
+          650,
         );
         bubble.dispatchEvent(lateMove);
         expect(lateMove.defaultPrevented).toBe(false);
         expect(content.style.transform).toBe("");
-        bubble.dispatchEvent(makeTouchEvent("touchend", [], 560));
+        bubble.dispatchEvent(makeTouchEvent("touchend", [], 680));
       });
 
-      // 3. Active non-collapsed text selection aborts swipe capture.
+      // 3. Active non-collapsed text selection inside THIS row aborts swipe capture.
       window.getSelection = (() => ({
         isCollapsed: false,
+        anchorNode: bubble,
+        focusNode: bubble,
+        containsNode: (node: Node) => node.contains(bubble),
       })) as unknown as typeof window.getSelection;
       await rtl.act(async () => {
         bubble.dispatchEvent(
@@ -515,6 +558,425 @@ describe("mobile swipe-to-reply gesture", () => {
       });
       window.getSelection = origGetSelection;
     }
+  });
+
+  test("works reliably across 3+ consecutive swipes on different messages and repeat swipe on the same message", async () => {
+    const msg3: Message = {
+      ...f.answer,
+      id: MessageId.parse("msg_third000001"),
+      text: "Third message in the conversation",
+      createdAt: f.answer.createdAt + 1000,
+    };
+    const s = renderChat({ messages: [f.userMessage, f.answer, msg3] });
+
+    const swipeMessage = async (
+      messageId: Message["id"],
+      expectedSender: string,
+      expectedSnippet: string,
+      baseTime: number,
+    ) => {
+      const row = s.view.container.querySelector(
+        `li[data-message-id="${messageId}"]`,
+      ) as HTMLLIElement;
+      const bubble = row.querySelector(".pixel-bubble") as HTMLElement;
+      const content = row.querySelector(
+        '[data-testid="message-swipe-content"]',
+      ) as HTMLElement;
+      const indicator = row.querySelector(
+        '[data-testid="swipe-reply-indicator"]',
+      ) as HTMLElement;
+
+      await rtl.act(async () => {
+        bubble.dispatchEvent(
+          makeTouchEvent(
+            "touchstart",
+            [{ clientX: 260, clientY: 120, identifier: 1 }],
+            baseTime,
+          ),
+        );
+        bubble.dispatchEvent(
+          makeTouchEvent(
+            "touchmove",
+            [{ clientX: 210, clientY: 121, identifier: 1 }],
+            baseTime + 20,
+          ),
+        );
+        bubble.dispatchEvent(
+          makeTouchEvent(
+            "touchmove",
+            [{ clientX: 170, clientY: 121, identifier: 1 }],
+            baseTime + 45,
+          ),
+        );
+        bubble.dispatchEvent(
+          makeTouchEvent("touchend", [], baseTime + 70, {
+            changedTouches: [{ clientX: 170, clientY: 121, identifier: 1 }],
+          }),
+        );
+      });
+
+      const bar = s.q.getByTestId("composer-reply-bar");
+      expect(bar.textContent).toContain(`Replying to ${expectedSender}`);
+      expect(bar.textContent).toContain(expectedSnippet);
+      expect(document.activeElement).toBe(s.box());
+
+      // Simulate snap-back transition finishing and verify no stale classes/styles remain.
+      await rtl.act(async () => {
+        content.dispatchEvent(new window.Event("transitionend"));
+        indicator.dispatchEvent(new window.Event("transitionend"));
+      });
+      expect(content.classList.contains("message-swipe-dragging")).toBe(false);
+      expect(content.classList.contains("message-swipe-snap")).toBe(false);
+      expect(indicator.classList.contains("message-swipe-dragging")).toBe(
+        false,
+      );
+      expect(indicator.classList.contains("message-swipe-snap")).toBe(false);
+      expect(content.style.transform).toBe("");
+      expect(indicator.style.transform).toBe("");
+      expect(indicator.style.opacity).toBe("");
+    };
+
+    // Swipe 1: user message
+    await swipeMessage(f.userMessage.id, "You", f.userMessage.text, 100);
+    // Swipe 2: first bot message
+    await swipeMessage(f.answer.id, "Boss", f.answer.text, 500);
+    // Swipe 3: third message
+    await swipeMessage(msg3.id, "Boss", msg3.text, 900);
+    // Swipe 4: repeat swipe on the same third message
+    await swipeMessage(msg3.id, "Boss", msg3.text, 1300);
+  });
+
+  test("re-focuses already-focused composer textarea via blur-then-focus and moves cursor to end", async () => {
+    const s = renderChat();
+    const box = s.box();
+    await s.type("draft text");
+    box.focus();
+    box.setSelectionRange(2, 2);
+    expect(document.activeElement).toBe(box);
+
+    const calls: string[] = [];
+    const origBlur = box.blur.bind(box);
+    const origFocus = box.focus.bind(box);
+    box.blur = () => {
+      calls.push("blur");
+      origBlur();
+    };
+    box.focus = (options?: FocusOptions) => {
+      calls.push(options?.preventScroll ? "focus:preventScroll" : "focus");
+      origFocus(options);
+    };
+
+    const swipeRow = async (messageId: Message["id"], t: number) => {
+      const bubble = s.view.container.querySelector(
+        `li[data-message-id="${messageId}"] .pixel-bubble`,
+      ) as HTMLElement;
+      await rtl.act(async () => {
+        bubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 240, clientY: 100 }], t),
+        );
+        bubble.dispatchEvent(
+          makeTouchEvent("touchmove", [{ clientX: 150, clientY: 100 }], t + 30),
+        );
+        bubble.dispatchEvent(makeTouchEvent("touchend", [], t + 50));
+      });
+    };
+
+    await swipeRow(f.answer.id, 100);
+    expect(calls).toEqual(["blur", "focus:preventScroll"]);
+    expect(document.activeElement).toBe(box);
+    expect(box.selectionStart).toBe("draft text".length);
+    expect(box.selectionEnd).toBe("draft text".length);
+
+    // A second swipe while still focused must blur and re-focus again.
+    calls.length = 0;
+    await swipeRow(f.userMessage.id, 300);
+    expect(calls).toEqual(["blur", "focus:preventScroll"]);
+    expect(document.activeElement).toBe(box);
+  });
+
+  test("expanded selection in another bubble or composer does not block swiping this row, while selection in this row does", async () => {
+    const origGetSelection = window.getSelection;
+    try {
+      const s = renderChat();
+      const userBubble = s.view.container.querySelector(
+        `li[data-message-id="${f.userMessage.id}"] .pixel-bubble`,
+      ) as HTMLElement;
+      const botBubble = s.view.container.querySelector(
+        `li[data-message-id="${f.answer.id}"] .pixel-bubble`,
+      ) as HTMLElement;
+      const botContent = s.view.container.querySelector(
+        `li[data-message-id="${f.answer.id}"] [data-testid="message-swipe-content"]`,
+      ) as HTMLElement;
+
+      // Selection lives inside the user bubble: swiping the bot bubble MUST still work.
+      window.getSelection = (() => ({
+        isCollapsed: false,
+        anchorNode: userBubble,
+        focusNode: userBubble,
+        containsNode: (node: Node) => node.contains(userBubble),
+      })) as unknown as typeof window.getSelection;
+
+      await rtl.act(async () => {
+        botBubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 240, clientY: 100 }], 100),
+        );
+        botBubble.dispatchEvent(
+          makeTouchEvent("touchmove", [{ clientX: 160, clientY: 100 }], 130),
+        );
+        botBubble.dispatchEvent(makeTouchEvent("touchend", [], 160));
+      });
+      expect(s.q.getByTestId("composer-reply-bar").textContent).toContain(
+        f.answer.text,
+      );
+
+      // Selection inside the composer input does NOT block swiping the user bubble either.
+      const composerBox = s.box();
+      window.getSelection = (() => ({
+        isCollapsed: false,
+        anchorNode: composerBox,
+        focusNode: composerBox,
+        containsNode: (node: Node) => node.contains(composerBox),
+      })) as unknown as typeof window.getSelection;
+
+      await rtl.act(async () => {
+        userBubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 240, clientY: 100 }], 200),
+        );
+        userBubble.dispatchEvent(
+          makeTouchEvent("touchmove", [{ clientX: 160, clientY: 100 }], 230),
+        );
+        userBubble.dispatchEvent(makeTouchEvent("touchend", [], 260));
+      });
+      expect(s.q.getByTestId("composer-reply-bar").textContent).toContain(
+        f.userMessage.text,
+      );
+
+      // Selection inside the bot bubble DOES block swiping the bot bubble.
+      window.getSelection = (() => ({
+        isCollapsed: false,
+        anchorNode: botBubble,
+        focusNode: botBubble,
+        containsNode: (node: Node) => node.contains(botBubble),
+      })) as unknown as typeof window.getSelection;
+
+      await rtl.act(async () => {
+        botBubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 240, clientY: 100 }], 300),
+        );
+        const blockedMove = makeTouchEvent(
+          "touchmove",
+          [{ clientX: 150, clientY: 100 }],
+          330,
+        );
+        botBubble.dispatchEvent(blockedMove);
+        expect(blockedMove.defaultPrevented).toBe(false);
+        expect(botContent.style.transform).toBe("");
+        botBubble.dispatchEvent(makeTouchEvent("touchend", [], 360));
+      });
+      // Reply bar remained on userMessage instead of switching to answer.
+      expect(s.q.getByTestId("composer-reply-bar").textContent).toContain(
+        f.userMessage.text,
+      );
+    } finally {
+      window.getSelection = origGetSelection;
+    }
+  });
+
+  test("tracks active touch by identifier so stray touches elsewhere on the page do not break the swipe", async () => {
+    const s = renderChat();
+    const row = s.view.container.querySelector(
+      `li[data-message-id="${f.answer.id}"]`,
+    ) as HTMLLIElement;
+    const bubble = row.querySelector(".pixel-bubble") as HTMLElement;
+    const content = row.querySelector(
+      '[data-testid="message-swipe-content"]',
+    ) as HTMLElement;
+
+    await rtl.act(async () => {
+      // Active swipe finger (id=7) touches down on row.
+      bubble.dispatchEvent(
+        makeTouchEvent(
+          "touchstart",
+          [{ identifier: 7, clientX: 250, clientY: 100 }],
+          100,
+        ),
+      );
+      // Stray finger (id=99) is resting elsewhere on the page (in touches, NOT targetTouches).
+      const move1 = makeTouchEvent(
+        "touchmove",
+        [
+          { identifier: 99, clientX: 20, clientY: 400 },
+          { identifier: 7, clientX: 210, clientY: 101 },
+        ],
+        125,
+        {
+          targetTouches: [{ identifier: 7, clientX: 210, clientY: 101 }],
+          changedTouches: [{ identifier: 7, clientX: 210, clientY: 101 }],
+        },
+      );
+      bubble.dispatchEvent(move1);
+      expect(move1.defaultPrevented).toBe(true);
+      expect(content.style.transform).toBe("translateX(-40px)");
+
+      // Stray finger (id=99) lifts: tracked swipe (id=7) stays active.
+      bubble.dispatchEvent(
+        makeTouchEvent(
+          "touchend",
+          [{ identifier: 7, clientX: 210, clientY: 101 }],
+          140,
+          {
+            targetTouches: [{ identifier: 7, clientX: 210, clientY: 101 }],
+            changedTouches: [{ identifier: 99, clientX: 20, clientY: 400 }],
+          },
+        ),
+      );
+      expect(s.q.queryByTestId("composer-reply-bar")).toBeNull();
+
+      // Tracked finger (id=7) continues past threshold and releases.
+      bubble.dispatchEvent(
+        makeTouchEvent(
+          "touchmove",
+          [{ identifier: 7, clientX: 180, clientY: 101 }],
+          160,
+          {
+            targetTouches: [{ identifier: 7, clientX: 180, clientY: 101 }],
+            changedTouches: [{ identifier: 7, clientX: 180, clientY: 101 }],
+          },
+        ),
+      );
+      bubble.dispatchEvent(
+        makeTouchEvent("touchend", [], 180, {
+          targetTouches: [],
+          changedTouches: [{ identifier: 7, clientX: 180, clientY: 101 }],
+        }),
+      );
+    });
+
+    expect(s.q.getByTestId("composer-reply-bar").textContent).toContain(
+      f.answer.text,
+    );
+  });
+
+  test("320ms pause before dragging still swipes, while contextmenu aborts cleanly", async () => {
+    const origWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      value: 390,
+      configurable: true,
+    });
+    try {
+      const s = renderChat();
+      const userBubble = s.view.container.querySelector(
+        `li[data-message-id="${f.userMessage.id}"] .pixel-bubble`,
+      ) as HTMLElement;
+      const botRow = s.view.container.querySelector(
+        `li[data-message-id="${f.answer.id}"]`,
+      ) as HTMLLIElement;
+      const botBubble = botRow.querySelector(".pixel-bubble") as HTMLElement;
+      const botContent = botRow.querySelector(
+        '[data-testid="message-swipe-content"]',
+      ) as HTMLElement;
+
+      // 320ms pause before drag (< 500ms threshold) and starting 25px from right edge (> 16px guard) succeeds.
+      await rtl.act(async () => {
+        userBubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 365, clientY: 100 }], 100),
+        );
+        const move = makeTouchEvent(
+          "touchmove",
+          [{ clientX: 290, clientY: 101 }],
+          420,
+        );
+        userBubble.dispatchEvent(move);
+        expect(move.defaultPrevented).toBe(true);
+        userBubble.dispatchEvent(makeTouchEvent("touchend", [], 450));
+      });
+      expect(s.q.getByTestId("composer-reply-bar").textContent).toContain(
+        f.userMessage.text,
+      );
+
+      // contextmenu mid-gesture aborts cleanly and prevents reply switch.
+      await rtl.act(async () => {
+        botBubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 240, clientY: 100 }], 500),
+        );
+        botBubble.dispatchEvent(
+          makeTouchEvent("touchmove", [{ clientX: 160, clientY: 100 }], 530),
+        );
+        expect(botContent.classList.contains("message-swipe-dragging")).toBe(
+          true,
+        );
+        botBubble.dispatchEvent(
+          new window.Event("contextmenu", { bubbles: true, cancelable: true }),
+        );
+        expect(botContent.classList.contains("message-swipe-dragging")).toBe(
+          false,
+        );
+        expect(botContent.style.transform).toBe("");
+        botBubble.dispatchEvent(makeTouchEvent("touchend", [], 560));
+      });
+      // Still replying to userMessage, not bot answer.
+      expect(s.q.getByTestId("composer-reply-bar").textContent).toContain(
+        f.userMessage.text,
+      );
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        value: origWidth,
+        configurable: true,
+      });
+    }
+  });
+
+  test("starting a new touch during snap-back cancels snap-back cleanly and triggers next swipe", async () => {
+    const s = renderChat();
+    const row = s.view.container.querySelector(
+      `li[data-message-id="${f.answer.id}"]`,
+    ) as HTMLLIElement;
+    const bubble = row.querySelector(".pixel-bubble") as HTMLElement;
+    const content = row.querySelector(
+      '[data-testid="message-swipe-content"]',
+    ) as HTMLElement;
+    const indicator = row.querySelector(
+      '[data-testid="swipe-reply-indicator"]',
+    ) as HTMLElement;
+
+    // First swipe enters snap-back (no transitionend yet).
+    await rtl.act(async () => {
+      bubble.dispatchEvent(
+        makeTouchEvent("touchstart", [{ clientX: 250, clientY: 100 }], 100),
+      );
+      bubble.dispatchEvent(
+        makeTouchEvent("touchmove", [{ clientX: 170, clientY: 100 }], 130),
+      );
+      bubble.dispatchEvent(makeTouchEvent("touchend", [], 150));
+    });
+    expect(content.classList.contains("message-swipe-snap")).toBe(true);
+    expect(indicator.classList.contains("message-swipe-snap")).toBe(true);
+
+    // Dismiss reply bar, then immediately touch again during snap-back.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(s.q.getByRole("button", { name: "Cancel reply" }));
+    });
+    expect(s.q.queryByTestId("composer-reply-bar")).toBeNull();
+
+    await rtl.act(async () => {
+      bubble.dispatchEvent(
+        makeTouchEvent("touchstart", [{ clientX: 250, clientY: 100 }], 200),
+      );
+      expect(content.classList.contains("message-swipe-snap")).toBe(false);
+      expect(content.classList.contains("message-swipe-dragging")).toBe(false);
+      expect(indicator.classList.contains("message-swipe-snap")).toBe(false);
+      expect(content.style.transform).toBe("");
+      expect(indicator.style.opacity).toBe("");
+
+      bubble.dispatchEvent(
+        makeTouchEvent("touchmove", [{ clientX: 165, clientY: 100 }], 230),
+      );
+      bubble.dispatchEvent(makeTouchEvent("touchend", [], 255));
+    });
+
+    expect(s.q.getByTestId("composer-reply-bar").textContent).toContain(
+      f.answer.text,
+    );
   });
 });
 
@@ -666,84 +1128,6 @@ describe("desktop reply button, composer reply bar, Escape precedence, and sendi
       <ChatView {...s.props} selected={otherConv} messages={[]} />,
     );
     expect(s.q.queryByTestId("composer-reply-bar")).toBeNull();
-  });
-
-  test("viewport right/left edge swipes, active text selections, and long-press holds do not hijack into swipe-to-reply", async () => {
-    const origWidth = window.innerWidth;
-    Object.defineProperty(window, "innerWidth", {
-      value: 390,
-      configurable: true,
-    });
-    const origGetSelection = window.getSelection;
-    try {
-      const s = renderChat();
-      const row = s.view.container.querySelector(
-        `li[data-message-id="${f.answer.id}"]`,
-      ) as HTMLLIElement;
-      const bubble = row.querySelector(".pixel-bubble") as HTMLElement;
-      const content = row.querySelector(
-        '[data-testid="message-swipe-content"]',
-      ) as HTMLElement;
-
-      // 1. Right-edge Android Back / iOS Forward swipe (clientX within 24px of right edge).
-      await rtl.act(async () => {
-        bubble.dispatchEvent(
-          makeTouchEvent("touchstart", [{ clientX: 380, clientY: 100 }], 100),
-        );
-        const move = makeTouchEvent(
-          "touchmove",
-          [{ clientX: 300, clientY: 100 }],
-          130,
-        );
-        bubble.dispatchEvent(move);
-        expect(move.defaultPrevented).toBe(false);
-        expect(content.style.transform).toBe("");
-        bubble.dispatchEvent(makeTouchEvent("touchend", [], 160));
-      });
-
-      // 2. Stationary long-press (>300ms) followed by drag left yields to mobile text selection.
-      await rtl.act(async () => {
-        bubble.dispatchEvent(
-          makeTouchEvent("touchstart", [{ clientX: 200, clientY: 100 }], 100),
-        );
-        const lateMove = makeTouchEvent(
-          "touchmove",
-          [{ clientX: 120, clientY: 100 }],
-          520,
-        );
-        bubble.dispatchEvent(lateMove);
-        expect(lateMove.defaultPrevented).toBe(false);
-        expect(content.style.transform).toBe("");
-        bubble.dispatchEvent(makeTouchEvent("touchend", [], 560));
-      });
-
-      // 3. Active non-collapsed text selection aborts swipe capture.
-      window.getSelection = (() => ({
-        isCollapsed: false,
-      })) as unknown as typeof window.getSelection;
-      await rtl.act(async () => {
-        bubble.dispatchEvent(
-          makeTouchEvent("touchstart", [{ clientX: 200, clientY: 100 }], 100),
-        );
-        const selMove = makeTouchEvent(
-          "touchmove",
-          [{ clientX: 120, clientY: 100 }],
-          130,
-        );
-        bubble.dispatchEvent(selMove);
-        expect(selMove.defaultPrevented).toBe(false);
-        expect(content.style.transform).toBe("");
-        bubble.dispatchEvent(makeTouchEvent("touchend", [], 160));
-      });
-
-      expect(s.q.queryByTestId("composer-reply-bar")).toBeNull();
-    } finally {
-      Object.defineProperty(window, "innerWidth", {
-        value: origWidth,
-        configurable: true,
-      });
-      window.getSelection = origGetSelection;
-    }
   });
 });
 

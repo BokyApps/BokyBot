@@ -580,7 +580,27 @@ export function Composer({
         id: replyTo.messageId,
         nonce: replyFocusNonce,
       };
-      box.current?.focus();
+      const el = box.current;
+      if (!el) return;
+      // On Android WebView/Chrome, dismissing the soft keyboard with Back keeps
+      // the textarea focused as document.activeElement; blur first so focus()
+      // reliably reopens the keyboard on consecutive swipes.
+      if (document.activeElement === el) {
+        el.blur();
+      }
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+      const len = el.value.length;
+      if (typeof el.setSelectionRange === "function") {
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          // Ignore environments where setSelectionRange is unavailable.
+        }
+      }
     }
   }, [replyTo, replyFocusNonce, dictating]);
   // The box is visible again once dictation ends: focus it with the cursor after the words.

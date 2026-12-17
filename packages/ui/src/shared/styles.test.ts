@@ -143,3 +143,18 @@ describe("chat message row containment for smooth keyboard resize", () => {
     expect(historyBlock).toContain("contain-intrinsic-block-size: auto 96px;");
   });
 });
+
+describe("swipe-to-reply touch-action and selection rules", () => {
+  test(".message-row-wrap declares touch-action: pan-y and .message-swipe-dragging disables user-select", () => {
+    const wrapAt = css.indexOf(".message-row-wrap {");
+    expect(wrapAt).toBeGreaterThan(-1);
+    const wrapBlock = css.slice(wrapAt, css.indexOf("}", wrapAt));
+    expect(wrapBlock).toMatch(/touch-action:\s*pan-y\b/);
+
+    const draggingAt = css.indexOf(".message-swipe-dragging {");
+    expect(draggingAt).toBeGreaterThan(-1);
+    const draggingBlock = css.slice(draggingAt, css.indexOf("}", draggingAt));
+    expect(draggingBlock).toContain("user-select: none;");
+    expect(draggingBlock).toContain("-webkit-user-select: none;");
+  });
+});
