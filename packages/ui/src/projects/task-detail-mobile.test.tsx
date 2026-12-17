@@ -129,6 +129,7 @@ describe("Mobile Task detail chrome & header", () => {
       expect(view.queryByRole("navigation", { name: "Primary" })).toBeTruthy();
       expect(view.queryByRole("button", { name: "Back to chats" })).toBeNull();
     } finally {
+      window.history.replaceState(null, "", "/");
       restore();
     }
   });

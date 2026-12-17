@@ -231,7 +231,7 @@ export function SplitSupervisionDrawer({
         </button>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      <div className="min-h-0 flex-1 overflow-y-auto p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
         {tab === "needs_you" ? (
           <NeedsYouInbox
             items={needsYouItems}
@@ -434,25 +434,17 @@ export function SplitSupervisionDrawer({
   );
 
   return (
-    <>
-      {/* Desktop (`lg+`) docked right-hand split pane */}
-      <div className="hidden min-h-0 w-[25rem] shrink-0 lg:flex xl:w-[28rem]">
+    <div className="fixed inset-0 z-40 flex justify-end lg:static lg:inset-auto lg:z-auto lg:min-h-0 lg:w-[25rem] lg:shrink-0 xl:w-[28rem]">
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="Close split pane backdrop"
+        onClick={onClose}
+        className="fixed inset-0 bg-black/40 lg:hidden"
+      />
+      <div className="relative z-10 flex h-full w-[min(26rem,92vw)] flex-col lg:static lg:z-auto lg:w-full">
         {paneContent}
       </div>
-
-      {/* Mobile / tablet (`< lg`) responsive slide-over drawer */}
-      <div className="fixed inset-0 z-40 flex justify-end lg:hidden">
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label="Close split pane backdrop"
-          onClick={onClose}
-          className="fixed inset-0 bg-black/40"
-        />
-        <div className="relative z-10 flex h-full w-[min(26rem,92vw)] flex-col">
-          {paneContent}
-        </div>
-      </div>
-    </>
+    </div>
   );
 }

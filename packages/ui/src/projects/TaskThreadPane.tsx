@@ -47,6 +47,7 @@ import {
 import { messageDayLabels } from "../chat/timestamp.ts";
 import type { ChatViewProps } from "../chat/types.ts";
 import { visible } from "../shared/text.ts";
+import { useBackDismiss } from "../shell/nav-layer.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
 import {
   formatScheduledTime,
@@ -234,6 +235,11 @@ export function TaskThreadPane({
   const activeBots = bots.filter((b) => b.archivedAt === undefined);
 
   const [moreOpen, setMoreOpen] = useState(false);
+  const closeMoreMenu = useCallback(() => setMoreOpen(false), []);
+  useBackDismiss(moreOpen, closeMoreMenu, "task-more");
+  useEffect(() => {
+    if (busy) setMoreOpen(false);
+  }, [busy]);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [handoffOpen, setHandoffOpen] = useState(false);
@@ -313,6 +319,10 @@ export function TaskThreadPane({
   }, [moreOpen, visibleMenuItems]);
 
   const onMoreMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Tab") {
+      setMoreOpen(false);
+      return;
+    }
     const items = visibleMenuItems();
     if (items.length === 0) return;
     if (event.key === "Home") {

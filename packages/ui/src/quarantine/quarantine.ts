@@ -28,6 +28,95 @@ export function quarantineKindText(kind: QuarantineKind): string {
   return KIND_TEXT[kind];
 }
 
+const BARE_INBOX_LABELS: Readonly<Record<string, string>> = {
+  token: "Held token",
+  secret: "Held secret",
+  password: "Held password",
+  "api key": "Held API key",
+  "private key": "Held private key",
+};
+
+/**
+ * Concise title for the "Needs You" inbox: bare generic labels ("token", "API key") become
+ * "Held token" / "Held API key", while specific static labels ("GitHub token (ghp_••••)",
+ * "DB_PASSWORD") are returned directly without redundant wrapping.
+ */
+export function quarantineInboxTitle(
+  quarantine: Pick<SecretQuarantine, "label" | "kind">,
+): string {
+  const trimmed = quarantine.label.trim();
+  if (trimmed === "") {
+    const kindText = KIND_TEXT[quarantine.kind];
+    return `Held ${quarantine.kind === "api_key" ? kindText : kindText.toLowerCase()}`;
+  }
+  return BARE_INBOX_LABELS[trimmed.toLowerCase()] ?? trimmed;
+}
+
+const INCLUDE_PARENT_FILENAME =
+  /^(?:credentials?|config(?:\.[a-z0-9]+)?|secrets?(?:\.[a-z0-9]+)?|auth(?:\.[a-z0-9]+)?|id_[a-z0-9_]+)$/i;
+
+function compactFilePath(path: string): string {
+  const normalized = path.replaceAll("\\", "/").replace(/\/+$/, "");
+  const parts = normalized.split("/").filter(Boolean);
+  const base = parts.at(-1);
+  if (!base) return visible(path);
+  const parent = parts.length >= 2 ? parts.at(-2) : undefined;
+  const needsParent =
+    base.startsWith(".") || INCLUDE_PARENT_FILENAME.test(base);
+  if (needsParent && parent && parent !== "." && parent !== "..") {
+    return visible(`${parent}/${base}`);
+  }
+  return visible(base);
+}
+
+function compactUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    const path = url.pathname === "/" ? "" : url.pathname;
+    return visible(`${url.host}${path}`);
+  } catch {
+    return visible(raw);
+  }
+}
+
+export interface CompactSourceOptions {
+  botName?: string | undefined;
+  deviceName?: string | undefined;
+}
+
+/**
+ * Compact one-line source text for triage cards: concise basename (or `parent/base` for
+ * dotfiles/`credentials`/`config`), compact tool name, `host + pathname` for URLs, or
+ * `"Chat message"`, optionally suffixed with `on <device>` and `· <bot>`.
+ */
+export function quarantineCompactSourceText(
+  source: SecretSource,
+  options?: CompactSourceOptions,
+): string {
+  let base: string;
+  switch (source.kind) {
+    case "file":
+      base = compactFilePath(source.path);
+      break;
+    case "url":
+      base = compactUrl(source.url);
+      break;
+    case "tool":
+      base = visible(source.tool);
+      break;
+    case "message":
+      base = "Chat message";
+      break;
+  }
+  const withDevice =
+    options?.deviceName && (source.kind === "file" || source.kind === "tool")
+      ? `${base} on ${visible(options.deviceName)}`
+      : base;
+  return options?.botName
+    ? `${withDevice} · ${visible(options.botName)}`
+    : withDevice;
+}
+
 /**
  * Where the value was found, as a phrase. The path, URL and tool name are untrusted text
  * the Hub has already scrubbed (P-09); hidden characters still show as escapes.

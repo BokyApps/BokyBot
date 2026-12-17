@@ -1132,7 +1132,7 @@ describe("OB-63 a message sent while the bot works waits for it", () => {
 
   test("a credential typed into a waiting message is held exactly as a normal send", async () => {
     const CANARY = `sk-CANARY${"a1B2c3D4".repeat(4)}`;
-    const HELD = "[secret held: OpenAI-style key, q_";
+    const HELD = "[secret held: OpenAI-style key (sk-••••), q_";
     const gate = gatedFirstTurn("first answer");
     const h = harness([gate.turn, reply({ text: "second answer" })], {
       quarantine: true,
@@ -2815,7 +2815,7 @@ describe("DA-06 built-in tools and the session's cost", () => {
 
 describe("H-64 a credential is held before it reaches the model, the trace or the chat", () => {
   const CANARY = `sk-CANARY${"a1B2c3D4".repeat(4)}`;
-  const HELD = "[secret held: OpenAI-style key, q_";
+  const HELD = "[secret held: OpenAI-style key (sk-••••), q_";
   const holds = (h: Harness) =>
     h.storage.db
       .query<{ user_id: string; exposed: number; source: string }, []>(

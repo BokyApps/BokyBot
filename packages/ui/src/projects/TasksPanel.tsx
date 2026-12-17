@@ -24,6 +24,7 @@ import type { TraceView } from "../chat/TracePanel.tsx";
 import type { ChatViewProps } from "../chat/types.ts";
 import { visible } from "../shared/text.ts";
 import { useImmersivePane } from "../shell/immersive-pane.tsx";
+import { useNav } from "../shell/nav-history.ts";
 import type { SecretAnswer } from "../vault/SecretCard.tsx";
 import { TaskCreateDialog, type TaskCreateInput } from "./TaskCreateDialog.tsx";
 import { TaskThreadPane } from "./TaskThreadPane.tsx";
@@ -326,6 +327,7 @@ export function TasksPanel({
   onBack,
 }: TasksPanelProps) {
   const now = (clock ?? Date.now)();
+  const nav = useNav();
   const masterDetail = detailOpen !== undefined;
   useImmersivePane(masterDetail && detailOpen === true);
   const [createOpen, setCreateOpen] = useState(false);
@@ -950,8 +952,13 @@ export function TasksPanel({
             if (res.ok) {
               setCreateOpen(false);
               if (res.value) {
-                onSelectRoutine?.(undefined);
-                onSelectTask(res.value.id);
+                const createdId = res.value.id;
+                const selectCreated = () => {
+                  onSelectRoutine?.(undefined);
+                  onSelectTask(createdId);
+                };
+                if (nav) nav.consumeLayer("dialog", selectCreated);
+                else selectCreated();
               }
             }
           }}

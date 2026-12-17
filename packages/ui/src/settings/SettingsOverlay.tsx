@@ -102,7 +102,9 @@ export function SettingsOverlay({
       if (owner !== null && owner !== dialog.current) return;
       // Sol's review of #492: a nested dialog can open without taking focus (the vault's
       // confirmations did), so the target alone can't tell. While any other modal dialog
-      // is up, its keys are its own and Settings stays open.
+      // (ARIA or native `<dialog open>` like FolderPicker / ProfileCard) is up, its keys
+      // are its own and Settings stays open.
+      if (document.querySelector("dialog[open]") !== null) return;
       const nested = Array.from(
         document.querySelectorAll('[role="dialog"][aria-modal="true"]'),
       ).some((d) => d !== dialog.current);

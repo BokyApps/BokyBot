@@ -22,26 +22,41 @@ import {
 /** The breakpoint the columns resize at: Tailwind's `md`, where the phone drawer ends. */
 export const DESKTOP_QUERY = "(min-width: 768px)";
 
+/** The breakpoint where the right-hand supervision / Needs You split column docks (`lg`). */
+export const DOCKED_SPLIT_QUERY = "(min-width: 1024px)";
+
+/**
+ * Tracks a CSS media query reactively. With no `matchMedia` (static proof render) it returns
+ * `true`, matching the desktop layout the static proofs render.
+ */
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(query).matches
+      : true,
+  );
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    )
+      return;
+    const mql = window.matchMedia(query);
+    const update = () => setMatches(mql.matches);
+    update();
+    mql.addEventListener?.("change", update);
+    return () => mql.removeEventListener?.("change", update);
+  }, [query]);
+  return matches;
+}
+
 /**
  * Whether the window is at desktop width. A saved rail width is a desktop choice: on a phone
  * the bot list and its foot keep their names, search and usage (Sol's review of #484). With
  * no `matchMedia` (static proof render) it says desktop, which is what the proof shows.
  */
 export function useIsDesktop(): boolean {
-  const [query] = useState(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia(DESKTOP_QUERY)
-      : null,
-  );
-  const [desktop, setDesktop] = useState(query ? query.matches : true);
-  useEffect(() => {
-    if (!query) return;
-    const update = () => setDesktop(query.matches);
-    update();
-    query.addEventListener?.("change", update);
-    return () => query.removeEventListener?.("change", update);
-  }, [query]);
-  return desktop;
+  return useMediaQuery(DESKTOP_QUERY);
 }
 
 /**

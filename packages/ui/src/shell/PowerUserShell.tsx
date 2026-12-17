@@ -31,6 +31,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
@@ -47,8 +48,13 @@ import {
 } from "../quarantine/QuarantinePanel.tsx";
 import { Reauth } from "../settings/AccountPanel.tsx";
 import { useFeature } from "../shared/features.tsx";
+import {
+  DOCKED_SPLIT_QUERY,
+  useMediaQuery,
+} from "../shared/ResizableColumn.tsx";
 import { useTheme } from "../theme.ts";
-import { useNav } from "./nav-history.ts";
+import { type NavLayer, useNav } from "./nav-history.ts";
+import { useNavLayer } from "./nav-layer.ts";
 import {
   PowerUserContext,
   type PowerUserController,
@@ -57,6 +63,25 @@ import {
 import { SplitSupervisionDrawer } from "./SplitSupervisionDrawer.tsx";
 import type { FragmentDeepLink } from "./tabs.ts";
 import type { ShellAuth } from "./types.ts";
+
+const SPLIT_LAYER_KINDS: readonly SplitPaneTab[] = [
+  "needs_you",
+  "supervision",
+  "worktree_diff",
+];
+
+function findSplitLayer(
+  layers: readonly NavLayer[] | undefined,
+): SplitPaneTab | undefined {
+  if (!layers) return undefined;
+  for (let i = layers.length - 1; i >= 0; i -= 1) {
+    const kind = layers[i]?.kind;
+    if (kind && (SPLIT_LAYER_KINDS as readonly string[]).includes(kind)) {
+      return kind as SplitPaneTab;
+    }
+  }
+  return undefined;
+}
 
 export function PowerUserShell({
   auth,
@@ -86,9 +111,44 @@ export function PowerUserShell({
   const { mode: uiMode, toggle: toggleUiMode } = useUiMode();
   const { theme, setTheme, scheme, setScheme } = useTheme();
 
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [splitOpen, setSplitOpen] = useState(false);
-  const [splitTab, setSplitTab] = useState<SplitPaneTab>("supervision");
+  const docked = useMediaQuery(DOCKED_SPLIT_QUERY);
+  const paletteLayer = useNavLayer("palette");
+  const paletteOpen = paletteLayer.open;
+  const [localSplitOpen, setLocalSplitOpen] = useState(false);
+  const [localSplitTab, setLocalSplitTab] =
+    useState<SplitPaneTab>("supervision");
+  const navSplitTab = findSplitLayer(nav?.state.layers);
+  const useNavSplit = !docked && nav !== undefined;
+  const splitOpen = useNavSplit ? navSplitTab !== undefined : localSplitOpen;
+  const splitTab: SplitPaneTab = useNavSplit
+    ? (navSplitTab ?? localSplitTab)
+    : localSplitTab;
+
+  // Reconcile drawer state when crossing the 1024px breakpoint so mobile split layers
+  // are never stranded in history on desktop and desktop localOpen never resurrects on mobile.
+  const prevDockedRef = useRef(docked);
+  useEffect(() => {
+    const wasDocked = prevDockedRef.current;
+    prevDockedRef.current = docked;
+    if (!nav) return;
+    if (docked) {
+      if (navSplitTab !== undefined) {
+        setLocalSplitTab(navSplitTab);
+        setLocalSplitOpen(true);
+        nav.closeLayer(navSplitTab);
+      }
+    } else if (wasDocked && localSplitOpen) {
+      setLocalSplitOpen(false);
+      if (navSplitTab === undefined) {
+        const cur = nav.state.layers;
+        if (cur && cur.length > 0) {
+          nav.replace({ layers: [{ kind: localSplitTab }, ...cur] });
+        } else {
+          nav.openLayer({ kind: localSplitTab });
+        }
+      }
+    }
+  }, [docked, localSplitOpen, localSplitTab, nav, navSplitTab]);
 
   const conversations = useConversations();
   const tasks = useTasks();
@@ -324,32 +384,98 @@ export function PowerUserShell({
     [client],
   );
 
+  const openSplitTab = useCallback(
+    (tab: SplitPaneTab) => {
+      setLocalSplitTab(tab);
+      if (!docked && nav) {
+        nav.openLayer({ kind: tab });
+      } else {
+        setLocalSplitOpen(true);
+      }
+    },
+    [docked, nav],
+  );
+
+  const changeSplitTab = useCallback(
+    (tab: SplitPaneTab) => {
+      setLocalSplitTab(tab);
+      if (!docked && nav && navSplitTab !== undefined) {
+        nav.replaceTopLayer({ kind: tab });
+      }
+    },
+    [docked, nav, navSplitTab],
+  );
+
+  const closeSplitPane = useCallback(() => {
+    if (!docked && nav) {
+      if (navSplitTab !== undefined) nav.closeLayer(navSplitTab);
+    } else {
+      setLocalSplitOpen(false);
+    }
+  }, [docked, nav, navSplitTab]);
+
+  const toggleSplitPane = useCallback(() => {
+    if (!docked && nav) {
+      if (navSplitTab !== undefined) nav.closeLayer(navSplitTab);
+      else nav.openLayer({ kind: localSplitTab });
+    } else {
+      setLocalSplitOpen((v) => !v);
+    }
+  }, [docked, localSplitTab, nav, navSplitTab]);
+
+  // Escape closes the mobile slide-over drawer through the same nav layer path as × and backdrop.
+  useEffect(() => {
+    if (!splitOpen || docked || paletteOpen || typeof document === "undefined")
+      return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
+        document.querySelector("dialog[open]") !== null
+      ) {
+        return;
+      }
+      event.preventDefault();
+      closeSplitPane();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [closeSplitPane, docked, paletteOpen, splitOpen]);
+
   const controller = useMemo<PowerUserController>(
     () => ({
       paletteOpen,
       splitOpen,
       splitTab,
       needsYouCount: needsYouItems.length,
-      openPalette: () => setPaletteOpen(true),
-      closePalette: () => setPaletteOpen(false),
+      openPalette: () => paletteLayer.show(),
+      closePalette: () => paletteLayer.close(),
       openNeedsYou: () => {
-        setSplitTab("needs_you");
-        setSplitOpen(true);
+        openSplitTab("needs_you");
         void refreshRoutines();
       },
       openSupervision: () => {
-        setSplitTab("supervision");
-        setSplitOpen(true);
+        openSplitTab("supervision");
       },
       openWorktreeDiff: () => {
-        setSplitTab("worktree_diff");
-        setSplitOpen(true);
+        openSplitTab("worktree_diff");
       },
-      toggleSplitPane: () => setSplitOpen((v) => !v),
-      closeSplitPane: () => setSplitOpen(false),
-      setSplitTab,
+      toggleSplitPane,
+      closeSplitPane,
+      setSplitTab: changeSplitTab,
     }),
-    [needsYouItems.length, paletteOpen, refreshRoutines, splitOpen, splitTab],
+    [
+      changeSplitTab,
+      closeSplitPane,
+      needsYouItems.length,
+      openSplitTab,
+      paletteLayer,
+      paletteOpen,
+      refreshRoutines,
+      splitOpen,
+      splitTab,
+      toggleSplitPane,
+    ],
   );
 
   const jumpToConversation = useCallback(
@@ -524,8 +650,8 @@ export function PowerUserShell({
     <SplitSupervisionDrawer
       client={client}
       tab={splitTab}
-      onTabChange={setSplitTab}
-      onClose={controller.closeSplitPane}
+      onTabChange={changeSplitTab}
+      onClose={closeSplitPane}
       activeBot={activeBot}
       isActiveBotOwned={canEditActiveBot}
       activeRun={activeRun}
@@ -569,7 +695,7 @@ export function PowerUserShell({
           : undefined
       }
       onOpenVault={() => {
-        controller.closeSplitPane();
+        if (docked || !nav) setLocalSplitOpen(false);
         nav?.push({ overlay: "settings", section: "vault" });
       }}
       onJumpToConversation={jumpToConversation}
@@ -593,7 +719,20 @@ export function PowerUserShell({
       {children({ splitPane: splitPaneNode })}
       <CommandPalette
         open={paletteOpen}
-        onOpenChange={setPaletteOpen}
+        onOpenChange={(next) => {
+          if (next) paletteLayer.show();
+          else paletteLayer.close();
+        }}
+        onExecute={(cmd) => {
+          if (nav) {
+            nav.consumeLayer("palette", () => {
+              void cmd.run();
+            });
+          } else {
+            paletteLayer.close();
+            void cmd.run();
+          }
+        }}
         commands={commands}
       />
     </PowerUserContext.Provider>

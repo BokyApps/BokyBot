@@ -19,8 +19,10 @@ import {
   matchPlaceholder,
   QUARANTINE_NOT_TAKEN,
   quarantineAgeText,
+  quarantineCompactSourceText,
   quarantineErrorText,
   quarantineExpiryText,
+  quarantineInboxTitle,
   quarantineKindText,
   quarantineOutcome,
   quarantineShownStatus,
@@ -116,6 +118,91 @@ describe("U-34: what the card calls a found secret", () => {
     expect(
       quarantineShownStatus({ ...q, status: "kept" }, q.expiresAt + 1),
     ).toBe("kept");
+  });
+
+  test("quarantineInboxTitle formats bare generic labels and keeps specific labels direct", () => {
+    expect(quarantineInboxTitle({ kind: "token", label: "token" })).toBe(
+      "Held token",
+    );
+    expect(quarantineInboxTitle({ kind: "api_key", label: "API key" })).toBe(
+      "Held API key",
+    );
+    expect(quarantineInboxTitle({ kind: "password", label: "password" })).toBe(
+      "Held password",
+    );
+    expect(quarantineInboxTitle({ kind: "token", label: "secret" })).toBe(
+      "Held secret",
+    );
+    expect(
+      quarantineInboxTitle({ kind: "private_key", label: "private key" }),
+    ).toBe("Held private key");
+    expect(
+      quarantineInboxTitle({
+        kind: "token",
+        label: "GitHub token (ghp_••••)",
+      }),
+    ).toBe("GitHub token (ghp_••••)");
+    expect(
+      quarantineInboxTitle({ kind: "password", label: "DB_PASSWORD" }),
+    ).toBe("DB_PASSWORD");
+  });
+
+  test("quarantineCompactSourceText formats concise basenames, parent/base for dotfiles/credentials/config, URLs, tools, and chat messages", () => {
+    expect(
+      quarantineCompactSourceText(
+        { kind: "file", deviceId: f.pc.id, path: "~/.aws/credentials" },
+        { botName: "Boss" },
+      ),
+    ).toBe(".aws/credentials · Boss");
+    expect(
+      quarantineCompactSourceText({
+        kind: "file",
+        deviceId: f.pc.id,
+        path: "/home/alice/myapp/.env.local",
+      }),
+    ).toBe("myapp/.env.local");
+    expect(
+      quarantineCompactSourceText({
+        kind: "file",
+        deviceId: f.pc.id,
+        path: "/etc/service/config.json",
+      }),
+    ).toBe("service/config.json");
+    expect(
+      quarantineCompactSourceText({
+        kind: "file",
+        deviceId: f.pc.id,
+        path: "/home/alice/scripts/deploy.sh",
+      }),
+    ).toBe("deploy.sh");
+    expect(
+      quarantineCompactSourceText(
+        { kind: "tool", tool: "shell", deviceId: f.pc.id },
+        { botName: "Boss" },
+      ),
+    ).toBe("shell · Boss");
+    expect(
+      quarantineCompactSourceText({
+        kind: "url",
+        url: "https://api.example.com/v1/setup",
+      }),
+    ).toBe("api.example.com/v1/setup");
+    expect(
+      quarantineCompactSourceText({
+        kind: "url",
+        url: "https://api.example.com/",
+      }),
+    ).toBe("api.example.com");
+    expect(
+      quarantineCompactSourceText({ kind: "message" }, { botName: "Boss" }),
+    ).toBe("Chat message · Boss");
+    const escaped = quarantineCompactSourceText({
+      kind: "file",
+      deviceId: f.pc.id,
+      path: "/home/alice/a\u202Eb.env",
+    });
+    expect(escaped).not.toContain("\u202E");
+    expect(escaped).toContain("\\u{202e}");
   });
 });
 

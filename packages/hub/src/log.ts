@@ -51,85 +51,120 @@ export interface CredentialRule {
 export const CREDENTIAL_RULES: readonly CredentialRule[] = [
   {
     kind: "api_key",
-    label: "Google OAuth client secret",
+    label: "Google OAuth secret (GOCSPX-••••)",
     pattern: /\bGOCSPX-[A-Za-z0-9_-]{28}\b/g,
   },
   // Anthropic, OpenAI and OpenAI-compatible `sk-` keys; Stripe `sk_`/`rk_`.
   {
     kind: "api_key",
-    label: "OpenAI-style key",
+    label: "OpenAI-style key (sk-••••)",
     pattern: /\bsk-[A-Za-z0-9_-]{32,}/g,
   },
   {
     kind: "api_key",
-    label: "Stripe key",
-    pattern: /\b[sr]k_(?:test|live|prod)_[A-Za-z0-9]{10,}/g,
+    label: "Stripe key (sk_••••)",
+    pattern: /\bsk_(?:test|live|prod)_[A-Za-z0-9]{10,}/g,
   },
   {
     kind: "api_key",
-    label: "xAI key",
+    label: "Stripe key (rk_••••)",
+    pattern: /\brk_(?:test|live|prod)_[A-Za-z0-9]{10,}/g,
+  },
+  {
+    kind: "api_key",
+    label: "xAI key (xai-••••)",
     pattern: /\bxai-[A-Za-z0-9_-]{32,}/g,
   },
   {
     kind: "api_key",
-    label: "Groq key",
+    label: "Groq key (gsk_••••)",
     pattern: /\bgsk_[A-Za-z0-9]{32,}/g,
   },
   {
     kind: "api_key",
-    label: "Tavily key",
+    label: "Tavily key (tvly-••••)",
     pattern: /\btvly-[A-Za-z0-9_-]{20,}/g,
   },
   // GitHub, GitLab, Hugging Face, npm, DigitalOcean.
   {
     kind: "token",
-    label: "GitHub token",
-    pattern: /\bgh[pousr]_[A-Za-z0-9]{36,}/g,
+    label: "GitHub token (ghp_••••)",
+    pattern: /\bghp_[A-Za-z0-9]{36,}/g,
   },
   {
     kind: "token",
-    label: "GitHub token",
+    label: "GitHub token (gho_••••)",
+    pattern: /\bgho_[A-Za-z0-9]{36,}/g,
+  },
+  {
+    kind: "token",
+    label: "GitHub token (ghu_••••)",
+    pattern: /\bghu_[A-Za-z0-9]{36,}/g,
+  },
+  {
+    kind: "token",
+    label: "GitHub token (ghs_••••)",
+    pattern: /\bghs_[A-Za-z0-9]{36,}/g,
+  },
+  {
+    kind: "token",
+    label: "GitHub token (ghr_••••)",
+    pattern: /\bghr_[A-Za-z0-9]{36,}/g,
+  },
+  {
+    kind: "token",
+    label: "GitHub token (github_pat_••••)",
     pattern: /\bgithub_pat_\w{22,}/g,
   },
   {
     kind: "token",
-    label: "GitLab token",
+    label: "GitLab token (glpat-••••)",
     pattern: /\bglpat-[\w-]{20,}/g,
   },
   {
     kind: "token",
-    label: "Hugging Face token",
+    label: "Hugging Face token (hf_••••)",
     pattern: /\bhf_[A-Za-z]{34,}/g,
   },
   {
     kind: "token",
-    label: "npm token",
+    label: "npm token (npm_••••)",
     pattern: /\bnpm_[A-Za-z0-9]{36,}/g,
   },
   {
     kind: "token",
-    label: "DigitalOcean token",
+    label: "DigitalOcean token (dop_v1_••••)",
     pattern: /\bdop_v1_[a-f0-9]{64}/g,
   },
   // AWS access key ids, Google API keys, Slack tokens, HashiCorp Vault / OpenBao tokens.
   {
     kind: "api_key",
-    label: "AWS access key id",
-    pattern: /\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b/g,
+    label: "AWS access key (AKIA••••)",
+    pattern: /\bAKIA[A-Z2-7]{16}\b/g,
   },
   {
     kind: "api_key",
-    label: "Google API key",
+    label: "AWS access key (ASIA••••)",
+    pattern: /\bASIA[A-Z2-7]{16}\b/g,
+  },
+  {
+    kind: "api_key",
+    label: "AWS access key",
+    pattern: /\b(?:A3T[A-Z0-9]|ABIA|ACCA)[A-Z2-7]{16}\b/g,
+  },
+  {
+    kind: "api_key",
+    label: "Google API key (AIza••••)",
     pattern: /\bAIza[\w-]{35}/g,
   },
   {
     kind: "token",
-    label: "Slack token",
+    label: "Slack token (xox-••••)",
     pattern: /\bxox[abposre]-[A-Za-z0-9-]{10,}/g,
   },
   {
     kind: "token",
-    label: "HashiCorp Vault token",
+    label: "HashiCorp Vault token (hv••••)",
     pattern: /\bhv[sbr]\.[\w-]{24,}/g,
   },
   // A JWT (OAuth access and ID tokens): three base64url parts, the first two JSON objects.
@@ -138,7 +173,7 @@ export const CREDENTIAL_RULES: readonly CredentialRule[] = [
   // re-review: 128 KB of `eyJ-` took 3 s).
   {
     kind: "token",
-    label: "JWT",
+    label: "JWT (eyJ••••)",
     pattern:
       /(?<![\w-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
   },
@@ -148,7 +183,7 @@ export const CREDENTIAL_RULES: readonly CredentialRule[] = [
   // output held the Hub for over 10 s (SEC-23 re-review).
   {
     kind: "token",
-    label: "bearer token",
+    label: "Bearer token",
     pattern: /\b([Bb]earer\s+)[A-Za-z0-9._~+/-]{20,}=*/g,
   },
   // The Hub's own LLM proxy tokens (H-18).
@@ -161,7 +196,7 @@ export const CREDENTIAL_RULES: readonly CredentialRule[] = [
   // "Bearer". The lookbehind keeps it from starting mid-word.
   {
     kind: "token",
-    label: "BokyBot bridge token",
+    label: "BokyBot bridge token (boky_ext_••••)",
     pattern: /(?<![A-Za-z0-9])boky_ext_[A-Za-z0-9_-]{20,}/g,
   },
 ];

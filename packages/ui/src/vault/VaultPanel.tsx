@@ -33,6 +33,7 @@ import { type ReactElement, useEffect, useId, useRef, useState } from "react";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
 import { visible } from "../shared/text.ts";
+import { useBackDismiss } from "../shell/nav-layer.ts";
 import {
   VaultAddForm,
   VaultEditForm,
@@ -455,6 +456,7 @@ function ConfirmDialog({
 }) {
   const heading = useId();
   const box = useConfirmFocus(onCancel);
+  useBackDismiss(true, onCancel, "vault-confirm");
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div
@@ -501,6 +503,7 @@ function PurgeDialog({
   const [word, setWord] = useState("");
   const [busy, setBusy] = useState(false);
   const box = useConfirmFocus(onCancel);
+  useBackDismiss(true, onCancel, "vault-purge");
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div

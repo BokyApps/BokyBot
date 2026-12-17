@@ -59,7 +59,7 @@ const KIND_BADGE: Readonly<
     className: "border-accent/50 bg-accent/12 text-accent",
   },
   quarantine: {
-    label: "Vault Hold",
+    label: "Held Secret",
     className: "border-warning/40 bg-warning/12 text-warning",
   },
   task: {
@@ -225,7 +225,9 @@ export function NeedsYouInbox({
 
     if (event.key === "Enter") {
       // Only handle Enter on the card container itself so focused inner buttons run their own click.
-      if (event.target instanceof HTMLButtonElement) return;
+      if ((event.target as { tagName?: string } | null)?.tagName === "BUTTON") {
+        return;
+      }
       event.preventDefault();
       jumpToItem(current);
       return;
@@ -317,21 +319,38 @@ export function NeedsYouInbox({
         </div>
       ) : (
         <>
-          {visibleQuarantineCount >= 2 && onDiscardAllQuarantines ? (
+          {visibleQuarantineCount >= 1 &&
+          (onOpenVault ||
+            (visibleQuarantineCount >= 2 && onDiscardAllQuarantines)) ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-warning/35 bg-warning/10 px-3 py-2">
               <span className="text-xs font-medium text-fg">
-                {visibleQuarantineCount} held secrets waiting
+                {visibleQuarantineCount === 1
+                  ? "1 held secret waiting"
+                  : `${visibleQuarantineCount} held secrets waiting`}
               </span>
-              <button
-                type="button"
-                disabled={
-                  discardingAllQuarantines || busyQuarantineId !== undefined
-                }
-                onClick={() => void onDiscardAllQuarantines()}
-                className="min-h-9 rounded-card border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50"
-              >
-                {discardingAllQuarantines ? "Dismissing…" : "Dismiss all"}
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onOpenVault ? (
+                  <button
+                    type="button"
+                    onClick={onOpenVault}
+                    className="min-h-9 rounded-card border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-accent hover:bg-surface-2"
+                  >
+                    Secret Vault →
+                  </button>
+                ) : null}
+                {visibleQuarantineCount >= 2 && onDiscardAllQuarantines ? (
+                  <button
+                    type="button"
+                    disabled={
+                      discardingAllQuarantines || busyQuarantineId !== undefined
+                    }
+                    onClick={() => void onDiscardAllQuarantines()}
+                    className="min-h-9 rounded-card border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50"
+                  >
+                    {discardingAllQuarantines ? "Dismissing…" : "Dismiss all"}
+                  </button>
+                ) : null}
+              </div>
             </div>
           ) : null}
           {quarantineBulkError ? (
@@ -339,7 +358,7 @@ export function NeedsYouInbox({
               {quarantineBulkError}
             </p>
           ) : null}
-          <p className="text-[11px] text-muted">
+          <p className="kbd-hint text-[11px] text-muted">
             Shortcuts: <kbd className="font-mono">↑↓</kbd> select ·{" "}
             <kbd className="font-mono">Y</kbd> approve ·{" "}
             <kbd className="font-mono">A</kbd> always ·{" "}
@@ -387,7 +406,9 @@ export function NeedsYouInbox({
                       setFocusedIndex(idx);
                     }
                   }}
-                  className={`flex flex-col gap-2 rounded-card border bg-surface p-3 transition-colors focus:outline-none ${
+                  className={`flex flex-col rounded-card border bg-surface transition-colors focus:outline-none ${
+                    quarantine ? "gap-1.5 p-2.5" : "gap-2 p-3"
+                  } ${
                     selected
                       ? "border-accent ring-1 ring-accent/35"
                       : "border-border hover:border-accent/40"
@@ -422,7 +443,11 @@ export function NeedsYouInbox({
                     <h3 className="truncate text-sm font-semibold text-fg">
                       {visible(item.title)}
                     </h3>
-                    <p className="mt-0.5 line-clamp-3 break-words text-xs text-muted">
+                    <p
+                      className={`mt-0.5 break-words text-xs text-muted ${
+                        quarantine ? "line-clamp-2" : "line-clamp-3"
+                      }`}
+                    >
                       {visible(item.summary)}
                     </p>
                   </div>
@@ -444,7 +469,11 @@ export function NeedsYouInbox({
                           }
                           className="rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
                         >
-                          Approve (Y)
+                          Approve
+                          <span aria-hidden="true" className="kbd-hint">
+                            {" "}
+                            (Y)
+                          </span>
                         </button>
                         {canAlways(approval) ? (
                           <button
@@ -459,7 +488,11 @@ export function NeedsYouInbox({
                             }
                             className="rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
                           >
-                            Always (A)
+                            Always
+                            <span aria-hidden="true" className="kbd-hint">
+                              {" "}
+                              (A)
+                            </span>
                           </button>
                         ) : canScreenSession(approval) ? (
                           <button
@@ -474,7 +507,11 @@ export function NeedsYouInbox({
                             }
                             className="rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
                           >
-                            Allow {SCREEN_SESSION_MINUTES}m (A)
+                            Allow {SCREEN_SESSION_MINUTES}m
+                            <span aria-hidden="true" className="kbd-hint">
+                              {" "}
+                              (A)
+                            </span>
                           </button>
                         ) : null}
                         <button
@@ -485,7 +522,11 @@ export function NeedsYouInbox({
                           }
                           className="rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
                         >
-                          Deny (D)
+                          Deny
+                          <span aria-hidden="true" className="kbd-hint">
+                            {" "}
+                            (D)
+                          </span>
                         </button>
                       </>
                     ) : null}
@@ -502,7 +543,7 @@ export function NeedsYouInbox({
                             }
                             className="min-h-9 rounded-card bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50"
                           >
-                            Save to Vault
+                            Save
                           </button>
                         ) : null}
                         {onDiscardQuarantine ? (
@@ -535,7 +576,6 @@ export function NeedsYouInbox({
 
                     {(item.taskId && onJumpToTask) ||
                     (item.conversationId && onJumpToConversation) ||
-                    (item.kind === "quarantine" && onOpenVault) ||
                     (item.kind === "routine" && onOpenRoutines) ? (
                       <button
                         type="button"
@@ -546,9 +586,7 @@ export function NeedsYouInbox({
                           ? "Jump to task →"
                           : item.conversationId
                             ? "Jump to thread →"
-                            : item.kind === "quarantine"
-                              ? "Secret Vault →"
-                              : "Open Routines →"}
+                            : "Open Routines →"}
                       </button>
                     ) : null}
                   </div>

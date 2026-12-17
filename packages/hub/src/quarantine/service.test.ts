@@ -32,7 +32,7 @@ import {
 const KEY = `sk-${"A1b2C3d4".repeat(5)}`;
 /** A distinct OpenAI-style key per `n`. */
 const keyN = (n: number) => `sk-${String(n).padStart(4, "0")}${"x".repeat(36)}`;
-const HELD = /\[secret held: OpenAI-style key, (q_[0-9a-z]+)\]/;
+const HELD = /\[secret held: OpenAI-style key \(sk-••••\), (q_[0-9a-z]+)\]/;
 
 function setup() {
   const storage = memoryStorage();
@@ -147,7 +147,7 @@ describe("H-64 a found credential is held in the vault and replaced by a placeho
     expect(event?.q).toMatchObject({
       id,
       kind: "api_key",
-      label: "OpenAI-style key",
+      label: "OpenAI-style key (sk-••••)",
       botId: h.alice.bot.id,
       status: "pending",
       expiresAt: T0 + QUARANTINE_TTL_MS,
@@ -563,7 +563,9 @@ describe("deduplication and bulk discardAll", () => {
   test("repeating an already-pending value across a fresh logger reuses the existing hold instead of spamming duplicates", () => {
     const h = setup();
     const first = h.q.hold("DB_PASSWORD=hunter2hunter2", h.found());
-    const id = first.match(/\[secret held: password, (q_[A-Za-z0-9]+)\]/)?.[1];
+    const id = first.match(
+      /\[secret held: DB password, (q_[A-Za-z0-9]+)\]/,
+    )?.[1];
     expect(id).toBeDefined();
     expect(h.rows()).toHaveLength(1);
 
@@ -618,5 +620,131 @@ describe("deduplication and bulk discardAll", () => {
           (e) => e.userId === h.alice.user.id && e.q.status === "discarded",
         ),
     ).toHaveLength(2);
+  });
+
+  test("already-saved Vault secrets (including 8–15 char passwords after simulated restart) redact with 0 duplicate holds", () => {
+    const h = setup();
+    const shortPw = "S3cur3Pass99"; // 12 chars (8-15 char password)
+    const savedApiKey = `sk-${"Z9y8X7w6".repeat(5)}`;
+    const savedUserSecret = "usrSec_9876543210abc";
+    const savedProviderKey = `gsk_${"P9q8R7s6".repeat(5)}`;
+
+    // Seed saved secrets directly in the owner's vault across all three saved kinds.
+    h.vault.put(
+      h.alice.user.id,
+      "vault_item",
+      JSON.stringify({
+        type: "login",
+        username: "alice",
+        password: shortPw,
+      }),
+    );
+    h.vault.put(
+      h.alice.user.id,
+      "vault_item",
+      JSON.stringify({ type: "api_key", key: savedApiKey }),
+    );
+    h.vault.put(h.alice.user.id, USER_SECRET_KIND, savedUserSecret);
+    h.vault.put(h.alice.user.id, "provider_api_key", savedProviderKey);
+
+    // Simulate a Hub restart with a brand-new logger that has not cached these values in memory.
+    const freshLogger = captureLogs().logger;
+    const restarted = createQuarantine({
+      db: h.storage.db,
+      vault: h.vault,
+      stream: h.stream,
+      logger: freshLogger,
+      now: () => T0 + 2000,
+    });
+
+    const out1 = restarted.hold(`DB_PASSWORD=${shortPw}`, h.found());
+    const out2 = restarted.hold(`key=${savedApiKey}`, h.found());
+    const out3 = restarted.hold(`SERVICE_TOKEN=${savedUserSecret}`, h.found());
+    const out4 = restarted.hold(`GROQ=${savedProviderKey}`, h.found());
+
+    expect(out1).toBe("DB_PASSWORD=[redacted]");
+    expect(out2).toBe("key=[redacted]");
+    expect(out3).toBe("SERVICE_TOKEN=[redacted]");
+    expect(out4).toBe("GROQ=[redacted]");
+    expect(h.rows()).toHaveLength(0);
+    expect(h.quarantined("secret.quarantined")).toHaveLength(0);
+
+    // Another user's vault must NOT deduplicate against Alice's saved secrets (tenant isolation).
+    const bobOut = restarted.hold(
+      `DB_PASSWORD=${shortPw}`,
+      h.found({
+        ownerId: h.bob.user.id,
+        botId: h.bob.bot.id,
+        runId: h.bob.run.id,
+      }),
+    );
+    expect(bobOut).toMatch(/^DB_PASSWORD=\[secret held: DB password, q_/);
+    expect(h.rows()).toHaveLength(1);
+    expect(h.rows()[0]?.user_id).toBe(h.bob.user.id);
+  });
+
+  test("MEDIUM 5: vault dedupe inspects only exact secret fields (never usernames/notes/trimmed variants) and scales past 100 entries", () => {
+    const h = setup();
+    // Seed 115 vault items; the 115th holds the target password so any LIMIT 100 would miss it.
+    for (let i = 0; i < 114; i++) {
+      h.vault.put(
+        h.alice.user.id,
+        "vault_item",
+        JSON.stringify({
+          type: "api_key",
+          key: `k_filler_${String(i).padStart(4, "0")}_xyz`,
+        }),
+      );
+    }
+    const targetPw = "PastLimit100Pw!";
+    h.vault.put(
+      h.alice.user.id,
+      "vault_item",
+      JSON.stringify({
+        type: "login",
+        username: "alice_login_9999",
+        password: targetPw,
+        note: "note_secret_value_8888",
+      }),
+    );
+    // Saved password with trailing space must NOT suppress a distinct trimmed value.
+    h.vault.put(
+      h.alice.user.id,
+      "vault_item",
+      JSON.stringify({
+        type: "login",
+        username: "padded_user",
+        password: "TrimCheck9999 ",
+      }),
+    );
+
+    const freshLogger = captureLogs().logger;
+    const restarted = createQuarantine({
+      db: h.storage.db,
+      vault: h.vault,
+      stream: h.stream,
+      logger: freshLogger,
+      now: () => T0 + 3000,
+    });
+
+    // Entry #115 is still deduped (no LIMIT 100 cutoff).
+    expect(restarted.hold(`DB_PASSWORD=${targetPw}`, h.found())).toBe(
+      "DB_PASSWORD=[redacted]",
+    );
+    expect(h.rows()).toHaveLength(0);
+
+    // Non-secret fields (`username`, `note`) must NEVER suppress holding a credential.
+    const userOut = restarted.hold("DB_PASSWORD=alice_login_9999", h.found());
+    expect(userOut).toMatch(/^DB_PASSWORD=\[secret held: DB password, q_/);
+    const noteOut = restarted.hold(
+      "DB_PASSWORD=note_secret_value_8888",
+      h.found(),
+    );
+    expect(noteOut).toMatch(/^DB_PASSWORD=\[secret held: DB password, q_/);
+
+    // Trimmed variant must NOT match a saved untrimmed password (`"TrimCheck9999 "`).
+    const trimOut = restarted.hold("DB_PASSWORD=TrimCheck9999", h.found());
+    expect(trimOut).toMatch(/^DB_PASSWORD=\[secret held: DB password, q_/);
+    expect(h.rows()).toHaveLength(3);
   });
 });

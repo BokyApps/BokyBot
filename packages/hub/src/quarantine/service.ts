@@ -39,6 +39,7 @@ import {
   SecretSource,
   type SecretSourceRecord,
   type UserId,
+  VaultValues,
 } from "@bokybot/protocol";
 import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
@@ -67,6 +68,87 @@ export const MAX_SOURCES_PER_RUN = 20;
 export const QUARANTINE_KIND = "quarantine";
 
 const REDACTED = "[redacted]";
+
+/**
+ * Exact credential field names inspected if a legacy `vault_item` JSON payload does not
+ * match the typed `VaultValues` schema. Never includes usernames, emails, URLs, notes,
+ * public keys, or cardholder names, and never derives `.trim()` variants.
+ */
+const VAULT_SECRET_FALLBACK_FIELDS = new Set([
+  "key",
+  "password",
+  "sudoPassword",
+  "value",
+  "secret",
+  "token",
+  "apiKey",
+  "privateKey",
+  "passphrase",
+  "totp",
+  "totpSecret",
+  "keyValue",
+  "cvv",
+  "code",
+  "number",
+  "pin",
+  "recoveryCodes",
+]);
+
+function addExactSecret(out: Set<string>, value: unknown): void {
+  if (typeof value === "string" && value.length > 0) {
+    out.add(value);
+  }
+}
+
+/** Collects only exact secret credential values from a decrypted `vault_item` JSON string. */
+function collectVaultItemSecrets(raw: string, out: Set<string>): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  const typed = VaultValues.safeParse(parsed);
+  if (typed.success) {
+    const v = typed.data;
+    switch (v.type) {
+      case "api_key":
+        addExactSecret(out, v.key);
+        return;
+      case "login":
+        addExactSecret(out, v.password);
+        addExactSecret(out, v.totp);
+        return;
+      case "card":
+        addExactSecret(out, v.number);
+        addExactSecret(out, v.code);
+        return;
+      case "sudo":
+        addExactSecret(out, v.password);
+        return;
+      case "ssh_key":
+        addExactSecret(out, v.privateKey);
+        addExactSecret(out, v.passphrase);
+        addExactSecret(out, v.password);
+        addExactSecret(out, v.sudoPassword);
+        return;
+      case "passkey":
+        addExactSecret(out, v.keyValue);
+        return;
+    }
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return;
+  }
+  for (const [k, field] of Object.entries(parsed)) {
+    if (!VAULT_SECRET_FALLBACK_FIELDS.has(k)) continue;
+    if (typeof field === "string") {
+      addExactSecret(out, field);
+    } else if (Array.isArray(field)) {
+      for (const entry of field) addExactSecret(out, entry);
+    }
+  }
+}
 
 /** Where a scan's text came from, and whose a find in it is. */
 export interface HoldContext {
@@ -434,6 +516,32 @@ export function createQuarantine(options: QuarantineOptions) {
         // Ignore corrupt/unreadable legacy rows; never fail redaction.
       }
     }
+    // Deduplicate against secrets already saved in this owner's Vault (vault_item,
+    // user_secret, provider_api_key) so saved secrets never spawn duplicate Held Secret
+    // cards after Hub restarts or for 8–15 char passwords that the logger has not cached.
+    const savedValues = new Set<string>();
+    if (hits.some((hit) => !existingByValue.has(hit.value))) {
+      const vaultRows = db
+        .query<{ id: string; kind: string }, [string]>(
+          `SELECT id, kind FROM vault_entries
+           WHERE user_id = ? AND kind IN ('vault_item', 'user_secret', 'provider_api_key')
+           ORDER BY id ASC`,
+        )
+        .all(ctx.ownerId);
+      for (const row of vaultRows) {
+        try {
+          const val = vault.get(ctx.ownerId, row.id);
+          if (val === null || val.length === 0) continue;
+          if (row.kind === "vault_item") {
+            collectVaultItemSecrets(val, savedValues);
+          } else {
+            savedValues.add(val);
+          }
+        } catch {
+          // Ignore corrupt/unreadable vault rows; never fail redaction.
+        }
+      }
+    }
     let forOwner = existingRows.length;
     let forRun = ctx.runId ? pending("run_id", ctx.runId) : 0;
     // One value seen twice in one text is one hold.
@@ -446,6 +554,10 @@ export function createQuarantine(options: QuarantineOptions) {
       if (existingPlaceholder !== undefined) {
         placed.set(hit.value, existingPlaceholder);
         return existingPlaceholder;
+      }
+      if (savedValues.has(hit.value)) {
+        placed.set(hit.value, REDACTED);
+        return REDACTED;
       }
       let put = REDACTED;
       if (forOwner < MAX_HOLDS_PER_USER && forRun < MAX_HOLDS_PER_RUN) {
