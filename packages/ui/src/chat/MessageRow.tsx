@@ -116,8 +116,11 @@ export function MessageRow({
     if (!canReply) return;
     const rowEl = rowRef.current;
     if (!rowEl) return;
+    const contentEl = contentRef.current;
+    const iconEl = iconRef.current;
 
     interface SwipeGesture {
+      touchId: number;
       startX: number;
       startY: number;
       startTime: number;
@@ -131,6 +134,18 @@ export function MessageRow({
 
     let gesture: SwipeGesture | null = null;
 
+    const findTouch = (
+      list: TouchList | undefined,
+      id: number,
+    ): Touch | undefined => {
+      if (!list) return undefined;
+      for (let i = 0; i < list.length; i += 1) {
+        const touch = list[i];
+        if (touch && touch.identifier === id) return touch;
+      }
+      return undefined;
+    };
+
     const hasExpandedSelection = (): boolean => {
       if (
         typeof window === "undefined" ||
@@ -139,31 +154,74 @@ export function MessageRow({
         return false;
       }
       const sel = window.getSelection();
-      return Boolean(sel && !sel.isCollapsed);
+      if (!sel || sel.isCollapsed) return false;
+      if (
+        (sel.anchorNode && rowEl.contains(sel.anchorNode)) ||
+        (sel.focusNode && rowEl.contains(sel.focusNode))
+      ) {
+        return true;
+      }
+      if (typeof sel.containsNode === "function") {
+        try {
+          return sel.containsNode(rowEl, true);
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+
+    const resetVisuals = () => {
+      const currentContent = contentRef.current;
+      const currentIcon = iconRef.current;
+      if (currentContent) {
+        currentContent.classList.remove("message-swipe-dragging");
+        currentContent.classList.remove("message-swipe-snap");
+        currentContent.style.transform = "";
+      }
+      if (currentIcon) {
+        currentIcon.classList.remove("message-swipe-dragging");
+        currentIcon.classList.remove("message-swipe-snap");
+        currentIcon.style.opacity = "";
+        currentIcon.style.transform = "";
+      }
     };
 
     const snapBack = () => {
-      const contentEl = contentRef.current;
-      const iconEl = iconRef.current;
-      if (contentEl) {
-        contentEl.classList.remove("message-swipe-dragging");
-        contentEl.classList.add("message-swipe-snap");
-        contentEl.style.transform = "";
+      const currentContent = contentRef.current;
+      const currentIcon = iconRef.current;
+      if (currentContent) {
+        currentContent.classList.remove("message-swipe-dragging");
+        currentContent.classList.add("message-swipe-snap");
+        currentContent.style.transform = "";
       }
-      if (iconEl) {
-        iconEl.classList.remove("message-swipe-dragging");
-        iconEl.classList.add("message-swipe-snap");
-        iconEl.style.opacity = "";
-        iconEl.style.transform = "";
+      if (currentIcon) {
+        currentIcon.classList.remove("message-swipe-dragging");
+        currentIcon.classList.add("message-swipe-snap");
+        currentIcon.style.opacity = "";
+        currentIcon.style.transform = "";
+      }
+    };
+
+    const abortGesture = (snap: boolean) => {
+      const g = gesture;
+      gesture = null;
+      if (!g) return;
+      if (snap && g.locked === "horizontal") {
+        snapBack();
+      } else {
+        resetVisuals();
       }
     };
 
     const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length !== 1) {
-        if (gesture?.locked === "horizontal") snapBack();
-        gesture = null;
+      const rowTouches = e.targetTouches ?? e.touches;
+      if (rowTouches.length !== 1) {
+        abortGesture(true);
         return;
       }
+      // Cancel any in-flight snap-back immediately so a new touch starts cleanly from zero.
+      resetVisuals();
       if (
         hasExpandedSelection() ||
         isInsideHorizontalScroller(e.target, rowEl)
@@ -171,8 +229,11 @@ export function MessageRow({
         gesture = null;
         return;
       }
-      const touch = e.touches[0];
-      if (!touch) return;
+      const touch = rowTouches[0] ?? e.changedTouches?.[0];
+      if (!touch) {
+        gesture = null;
+        return;
+      }
       // Reserve viewport left/right edges for OS back/forward gesture navigation.
       if (
         typeof window !== "undefined" &&
@@ -185,6 +246,7 @@ export function MessageRow({
       }
       const now = e.timeStamp || Date.now();
       gesture = {
+        touchId: touch.identifier ?? 0,
         startX: touch.clientX,
         startY: touch.clientY,
         startTime: now,
@@ -199,12 +261,12 @@ export function MessageRow({
 
     const onTouchMove = (e: TouchEvent) => {
       if (!gesture) return;
-      if (e.touches.length !== 1 || hasExpandedSelection()) {
-        if (gesture.locked === "horizontal") snapBack();
-        gesture = null;
+      const rowTouches = e.targetTouches ?? e.touches;
+      if (rowTouches.length > 1 || hasExpandedSelection()) {
+        abortGesture(true);
         return;
       }
-      const touch = e.touches[0];
+      const touch = findTouch(e.touches, gesture.touchId);
       if (!touch) return;
       const dx = touch.clientX - gesture.startX;
       const dy = touch.clientY - gesture.startY;
@@ -235,16 +297,16 @@ export function MessageRow({
       gesture.lastTime = now;
       gesture.offset = offset;
 
-      const contentEl = contentRef.current;
-      if (contentEl) {
-        contentEl.style.transform = `translateX(${offset}px)`;
+      const currentContent = contentRef.current;
+      if (currentContent) {
+        currentContent.style.transform = `translateX(${offset}px)`;
       }
       const progress = Math.min(1, -offset / SWIPE_TRIGGER_PX);
-      const iconEl = iconRef.current;
-      if (iconEl) {
-        iconEl.style.opacity = String(progress);
+      const currentIcon = iconRef.current;
+      if (currentIcon) {
+        currentIcon.style.opacity = String(progress);
         const scale = 0.6 + 0.4 * progress + (progress >= 1 ? 0.08 : 0);
-        iconEl.style.transform = `scale(${scale.toFixed(3)})`;
+        currentIcon.style.transform = `scale(${scale.toFixed(3)})`;
       }
       if (-offset >= SWIPE_TRIGGER_PX && !gesture.vibrated) {
         gesture.vibrated = true;
@@ -273,18 +335,69 @@ export function MessageRow({
       }
     };
 
-    const onTouchEnd = () => finish(false);
-    const onTouchCancel = () => finish(true);
+    const matchesTrackedTouch = (e: TouchEvent): boolean => {
+      if (!gesture) return false;
+      if (findTouch(e.changedTouches, gesture.touchId)) return true;
+      if (e.touches && e.touches.length === 0) return true;
+      return false;
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (!matchesTrackedTouch(e)) return;
+      finish(false);
+    };
+    const onTouchCancel = (e: TouchEvent) => {
+      if (!matchesTrackedTouch(e)) return;
+      finish(true);
+    };
+    const onContextMenu = () => {
+      abortGesture(true);
+    };
+    const onSelectionChange = () => {
+      if (gesture && hasExpandedSelection()) {
+        abortGesture(true);
+      }
+    };
+    const onWindowBlur = () => {
+      gesture = null;
+      resetVisuals();
+    };
+    const onContentTransitionEnd = (e: Event) => {
+      if (e.target !== contentEl) return;
+      if (gesture?.locked === "horizontal") return;
+      const prop = (e as Partial<TransitionEvent>).propertyName;
+      if (prop && prop !== "transform") return;
+      contentEl?.classList.remove("message-swipe-snap");
+    };
+    const onIconTransitionEnd = (e: Event) => {
+      if (e.target !== iconEl) return;
+      if (gesture?.locked === "horizontal") return;
+      const prop = (e as Partial<TransitionEvent>).propertyName;
+      if (prop && prop !== "transform") return;
+      iconEl?.classList.remove("message-swipe-snap");
+    };
 
     rowEl.addEventListener("touchstart", onTouchStart, { passive: true });
     rowEl.addEventListener("touchmove", onTouchMove, { passive: false });
     rowEl.addEventListener("touchend", onTouchEnd, { passive: true });
     rowEl.addEventListener("touchcancel", onTouchCancel, { passive: true });
+    rowEl.addEventListener("contextmenu", onContextMenu);
+    contentEl?.addEventListener("transitionend", onContentTransitionEnd);
+    iconEl?.addEventListener("transitionend", onIconTransitionEnd);
+    document.addEventListener("selectionchange", onSelectionChange);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       rowEl.removeEventListener("touchstart", onTouchStart);
       rowEl.removeEventListener("touchmove", onTouchMove);
       rowEl.removeEventListener("touchend", onTouchEnd);
       rowEl.removeEventListener("touchcancel", onTouchCancel);
+      rowEl.removeEventListener("contextmenu", onContextMenu);
+      contentEl?.removeEventListener("transitionend", onContentTransitionEnd);
+      iconEl?.removeEventListener("transitionend", onIconTransitionEnd);
+      document.removeEventListener("selectionchange", onSelectionChange);
+      window.removeEventListener("blur", onWindowBlur);
+      gesture = null;
+      resetVisuals();
     };
   }, [canReply]);
 

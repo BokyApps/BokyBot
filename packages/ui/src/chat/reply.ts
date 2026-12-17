@@ -29,9 +29,9 @@ export const SWIPE_FLICK_MIN_PX = 28;
 /** Leftward velocity threshold in px/ms for a quick flick to trigger reply. */
 export const SWIPE_FLICK_VELOCITY = -0.45;
 /** Viewport horizontal edge margin in px reserved for OS back/forward gestures. */
-export const SWIPE_EDGE_GUARD_PX = 24;
+export const SWIPE_EDGE_GUARD_PX = 16;
 /** Maximum hold duration in ms before axis lock so mobile long-press text selection wins. */
-export const SWIPE_LONG_PRESS_MS = 300;
+export const SWIPE_LONG_PRESS_MS = 500;
 
 export function replySenderLabel(
   role: MessageRole,
