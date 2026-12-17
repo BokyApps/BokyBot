@@ -194,6 +194,7 @@ export async function runJpegSubprocess(
   };
 
   const timer = setTimeout(() => {
+    if (killed) return;
     timedOut = true;
     killHard();
   }, req.timeoutMs);
@@ -420,6 +421,9 @@ export function createNativeJpegNormalizer(
               maxStderrBytes: STDERR_CAP_BYTES,
               discardStdout: true,
             });
+            if (strictRes.timedOut) {
+              return { status: "busy", reason: "jpeg strict check timed out" };
+            }
             if (isStrictOk(strictRes)) {
               if (candidate.byteLength <= maxOutputBytes) {
                 return info.trimmed
@@ -451,12 +455,13 @@ export function createNativeJpegNormalizer(
             maxStdoutBytes: maxScalePnmBytes,
             maxStderrBytes: STDERR_CAP_BYTES,
           });
+          if (refRes.timedOut) {
+            return { status: "busy", reason: "jpeg decode timed out" };
+          }
           if (!isTolerantOk(refRes)) {
             return {
               status: "rejected",
-              reason: refRes.timedOut
-                ? "jpeg decode timed out"
-                : "jpeg could not be decoded",
+              reason: "jpeg could not be decoded",
             };
           }
           const refPnm = parsePnm(refRes.stdout);
@@ -477,7 +482,13 @@ export function createNativeJpegNormalizer(
           const verifyRepaired = async (
             repaired: Uint8Array,
           ): Promise<
-            { ok: true } | { ok: false; reason: string; blank?: boolean }
+            | { ok: true }
+            | {
+                ok: false;
+                reason: string;
+                blank?: boolean;
+                timedOut?: boolean;
+              }
           > => {
             if (
               repaired.byteLength === 0 ||
@@ -501,12 +512,17 @@ export function createNativeJpegNormalizer(
               maxStdoutBytes: maxScalePnmBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
             });
+            if (checkRes.timedOut) {
+              return {
+                ok: false,
+                reason: "strict verification timed out",
+                timedOut: true,
+              };
+            }
             if (!isStrictOk(checkRes)) {
               return {
                 ok: false,
-                reason: checkRes.timedOut
-                  ? "strict verification timed out"
-                  : "repaired jpeg failed strict verification",
+                reason: "repaired jpeg failed strict verification",
               };
             }
             const repPnm = parsePnm(checkRes.stdout);
@@ -568,6 +584,12 @@ export function createNativeJpegNormalizer(
               maxStdoutBytes: maxJpegStdoutBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
             });
+            if (tranRes.timedOut) {
+              return {
+                status: "busy",
+                reason: "jpeg lossless repair timed out",
+              };
+            }
             if (isTolerantOk(tranRes) && tranRes.stdout.byteLength > 0) {
               if (tranRes.stdout.byteLength <= maxOutputBytes) {
                 const verified = await verifyRepaired(tranRes.stdout);
@@ -577,6 +599,9 @@ export function createNativeJpegNormalizer(
                     bytes: tranRes.stdout,
                     method: "jpegtran",
                   };
+                }
+                if (verified.timedOut) {
+                  return { status: "busy", reason: verified.reason };
                 }
                 if (verified.blank) {
                   return { status: "rejected", reason: verified.reason };
@@ -605,6 +630,12 @@ export function createNativeJpegNormalizer(
               maxStdoutBytes: maxFullPnmBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
             });
+            if (fullRes.timedOut) {
+              return {
+                status: "busy",
+                reason: "full-resolution jpeg decode timed out",
+              };
+            }
             const fullPnm = isTolerantOk(fullRes)
               ? parsePnm(fullRes.stdout)
               : null;
@@ -632,10 +663,14 @@ export function createNativeJpegNormalizer(
                   maxStdoutBytes: maxJpegStdoutBytes,
                   maxStderrBytes: STDERR_CAP_BYTES,
                 });
+                if (encRes.timedOut) {
+                  return {
+                    status: "busy",
+                    reason: "jpeg re-encode timed out",
+                  };
+                }
                 if (!isTolerantOk(encRes) || encRes.stdout.byteLength === 0) {
-                  lastReason = encRes.timedOut
-                    ? "jpeg re-encode timed out"
-                    : "jpeg re-encode failed";
+                  lastReason = "jpeg re-encode failed";
                   break;
                 }
                 const withMeta =
@@ -654,6 +689,9 @@ export function createNativeJpegNormalizer(
                     method: "reencode",
                   };
                 }
+                if (verified.timedOut) {
+                  return { status: "busy", reason: verified.reason };
+                }
                 if (verified.blank) {
                   return { status: "rejected", reason: verified.reason };
                 }
@@ -662,9 +700,7 @@ export function createNativeJpegNormalizer(
                 break;
               }
             } else {
-              lastReason = fullRes.timedOut
-                ? "full-resolution jpeg decode timed out"
-                : "full-resolution jpeg decode failed";
+              lastReason = "full-resolution jpeg decode failed";
             }
           }
 

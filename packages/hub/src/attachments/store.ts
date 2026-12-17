@@ -419,6 +419,11 @@ export interface AttachmentStoreOptions {
   jpeg?: JpegNormalizer;
 }
 
+/** Result of reading a stored attachment for model consumption (`readForModel`). */
+export type ModelAttachmentRead =
+  | { row: AttachmentRow; bytes: Uint8Array; rejected?: false }
+  | { row: AttachmentRow; bytes?: undefined; rejected: true; reason: string };
+
 export interface AttachmentStore {
   /** Hub adapters use the same validation, ownership and eviction path as node uploads. */
   save(
@@ -509,12 +514,13 @@ export interface AttachmentStore {
   /**
    * Reads an attachment for model consumption, normalizing/repairing already-stored malformed
    * JPEGs in memory (with a bounded LRU cache) so strict downstream vision decoders accept
-   * historical attachments without mutating files on disk.
+   * historical attachments without mutating files on disk. Returns `{ row, rejected: true, reason }`
+   * (without bytes) when a stored JPEG is unrepairable so no runtime receives corrupt bytes.
    */
   readForModel(
     userId: UserId,
     id: AttachmentId,
-  ): Promise<{ row: AttachmentRow; bytes: Uint8Array } | null>;
+  ): Promise<ModelAttachmentRead | null>;
 }
 
 export function createAttachmentStore(
@@ -535,7 +541,8 @@ export function createAttachmentStore(
   // so normal turns incur zero re-check subprocesses.
   type ModelJpegCacheEntry =
     | { kind: "valid" }
-    | { kind: "repaired"; bytes: Uint8Array };
+    | { kind: "repaired"; bytes: Uint8Array }
+    | { kind: "rejected"; reason: string };
   const MAX_MODEL_CACHE_ENTRIES = 128;
   const MAX_MODEL_CACHE_BYTES = 32 * 1024 * 1024;
   const modelJpegCache = new Map<string, ModelJpegCacheEntry>();
@@ -1102,9 +1109,13 @@ export function createAttachmentStore(
       const key = `${loaded.row.id}:${loaded.row.size}`;
       const cached = cacheGet(key);
       if (cached) {
-        return cached.kind === "repaired"
-          ? { row: loaded.row, bytes: cached.bytes }
-          : loaded;
+        if (cached.kind === "repaired") {
+          return { row: loaded.row, bytes: cached.bytes };
+        }
+        if (cached.kind === "rejected") {
+          return { row: loaded.row, rejected: true, reason: cached.reason };
+        }
+        return loaded;
       }
       const result = await jpeg.normalize(loaded.bytes, {
         maxOutputBytes: Math.max(
@@ -1114,12 +1125,25 @@ export function createAttachmentStore(
       });
       switch (result.status) {
         case "valid":
-        case "unverified":
-        case "rejected":
-          // Cache valid, unverified, and unrepairable attachments as pass-through so
-          // history replays do not re-run codec subprocesses on every turn.
           cacheSet(key, { kind: "valid" });
           return loaded;
+        case "unverified":
+          if (result.bytes.byteLength !== loaded.bytes.byteLength) {
+            cacheSet(key, { kind: "repaired", bytes: result.bytes });
+            return { row: loaded.row, bytes: result.bytes };
+          }
+          cacheSet(key, { kind: "valid" });
+          return loaded;
+        case "rejected":
+          log.warn("rejected unreadable stored jpeg attachment for model", {
+            userId,
+            attachmentId: loaded.row.id,
+            reason: result.reason,
+          });
+          // Cache unrepairable rejections so history replays do not repeatedly
+          // re-run failing codec subprocesses, while never forwarding corrupt bytes.
+          cacheSet(key, { kind: "rejected", reason: result.reason });
+          return { row: loaded.row, rejected: true, reason: result.reason };
         case "repaired":
           log.info("repaired stored jpeg attachment for model", {
             userId,
@@ -1131,6 +1155,13 @@ export function createAttachmentStore(
           cacheSet(key, { kind: "repaired", bytes: result.bytes });
           return { row: loaded.row, bytes: result.bytes };
         case "busy":
+          log.warn("jpeg normalizer busy during model read; skipping cache", {
+            userId,
+            attachmentId: loaded.row.id,
+            reason: result.reason,
+          });
+          // Never cache a transient busy/timeout result as pass-through or rejected;
+          // a subsequent turn can retry normalization once codec capacity frees up.
           return loaded;
       }
     },
