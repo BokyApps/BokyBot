@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
   type BotId,
   type ConversationId,
+  type RunId,
   Task,
   type TaskAuthor,
   type TaskId,
@@ -343,13 +344,50 @@ export function tasksRepo(db: Database) {
     },
 
     /**
-     * Cross-user: working tasks that have run, with no future schedule and no pending
-     * check-in, oldest `updated_at` first. The candidates for restart/orphan recovery; the
-     * caller decides from each task's last run whether it was interrupted by the Hub.
+     * Cross-user: working tasks for active users and non-archived bots that have run, with
+     * no future schedule and no pending check-in, oldest `updated_at` first. Only includes
+     * unfinished run statuses or runs cancelled by a Hub restart so user-stopped tasks,
+     * disabled users, and archived bots cannot starve live tasks under `LIMIT`.
      */
     workingUnscheduled(limit = 200): Task[] {
       return db
         .query<TaskRow, [number]>(
+          `SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id,
+                  t.title, t.prompt, t.state, t.scheduled_at, t.checkin_at, t.checkin_prompt,
+                  t.checkin_count, t.stall_recoveries, t.last_run_id, t.last_run_status,
+                  t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id,
+                  t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at
+           FROM tasks t
+           INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0
+           INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL
+           LEFT JOIN runs r ON r.id = t.last_run_id AND r.user_id = t.user_id
+           WHERE t.state = 'working'
+             AND t.scheduled_at IS NULL
+             AND t.checkin_at IS NULL
+             AND t.last_run_id IS NOT NULL
+             AND (
+               t.last_run_status IN ('queued', 'running', 'awaiting_approval')
+               OR (
+                 t.last_run_status = 'cancelled'
+                 AND json_extract(r.error, '$.code') = 'hub_restart'
+               )
+             )
+           ORDER BY t.updated_at ASC, t.created_at ASC, t.id ASC
+           LIMIT ?`,
+        )
+        .all(pageSize(limit, 200, 1000))
+        .map(rowToTask);
+    },
+
+    /**
+     * Cross-user: working tasks whose `last_run_status` is still unfinished (`queued`,
+     * `running`, or `awaiting_approval`), including tasks that already have a `checkin_at`
+     * armed. Used at startup to reconcile tasks whose run committed a terminal status just
+     * before the Hub crashed (before `onRunEvent` could update the task row).
+     */
+    workingWithUnfinishedStatus(): Task[] {
+      return db
+        .query<TaskRow, []>(
           `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
                   title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
                   checkin_count, stall_recoveries, last_run_id, last_run_status,
@@ -357,15 +395,84 @@ export function tasksRepo(db: Database) {
                   tainted, taint_sources, created_at, updated_at, settled_at
            FROM tasks
            WHERE state = 'working'
-             AND scheduled_at IS NULL
-             AND checkin_at IS NULL
              AND last_run_id IS NOT NULL
-             AND last_run_status IN ('queued', 'running', 'awaiting_approval', 'cancelled')
-           ORDER BY updated_at ASC, created_at ASC, id ASC
-           LIMIT ?`,
+             AND last_run_status IN ('queued', 'running', 'awaiting_approval')
+           ORDER BY updated_at ASC, created_at ASC, id ASC`,
         )
-        .all(pageSize(limit, 200, 1000))
+        .all()
         .map(rowToTask);
+    },
+
+    /**
+     * Cross-user: working tasks with a non-zero `stall_recoveries` streak, used on clean
+     * Hub shutdown to reset crash-loop backoff without scanning settled or zero-streak rows.
+     */
+    workingWithStallRecoveries(): Task[] {
+      return db
+        .query<TaskRow, []>(
+          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
+                  title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                  checkin_count, stall_recoveries, last_run_id, last_run_status,
+                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                  tainted, taint_sources, created_at, updated_at, settled_at
+           FROM tasks
+           WHERE state = 'working'
+             AND stall_recoveries > 0
+           ORDER BY updated_at ASC, created_at ASC, id ASC`,
+        )
+        .all()
+        .map(rowToTask);
+    },
+
+    /**
+     * Whether `runId` (or any direct child subagent run of it) recorded at least one
+     * completed `tool_result` trace step (i.e. status neither `cancelled` nor `denied`).
+     */
+    hasCompletedToolCall(userId: UserId, runId: RunId): boolean {
+      const row = db
+        .query<{ n: number }, [string, string]>(
+          `SELECT EXISTS (
+             SELECT 1 FROM trace_steps ts
+             WHERE ts.user_id = ?1
+               AND (
+                 ts.run_id = ?2
+                 OR ts.run_id IN (
+                   SELECT r.id FROM runs r
+                   WHERE r.user_id = ?1 AND r.parent_run_id = ?2
+                 )
+               )
+               AND ts.kind = 'tool_result'
+               AND COALESCE(json_extract(ts.data, '$.status'), '') NOT IN ('cancelled', 'denied')
+           ) AS n`,
+        )
+        .get(userId, runId);
+      return (row?.n ?? 0) === 1;
+    },
+
+    /**
+     * Error code of the most recent top-level (`task` or `user`) run in `conversationId`
+     * other than `excludeRunId`, or `null` when none exists or that run has no error code.
+     * Filters by `trigger IN ('task', 'user')` rather than `parent_run_id IS NULL` because
+     * bot-spawned initial task runs record their spawning chat's run in `parent_run_id`.
+     */
+    previousTopLevelRunErrorCode(
+      userId: UserId,
+      conversationId: ConversationId,
+      excludeRunId: RunId,
+    ): string | null {
+      const row = db
+        .query<{ code: string | null }, [string, string, string]>(
+          `SELECT json_extract(error, '$.code') AS code
+           FROM runs
+           WHERE user_id = ?
+             AND conversation_id = ?
+             AND id != ?
+             AND trigger_kind IN ('task', 'user')
+           ORDER BY started_at DESC, rowid DESC
+           LIMIT 1`,
+        )
+        .get(userId, conversationId, excludeRunId);
+      return typeof row?.code === "string" ? row.code : null;
     },
 
     /**

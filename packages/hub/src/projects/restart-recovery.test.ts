@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   type ConversationId,
+  ErrorCode,
   type ErrorInfo,
   MAX_TASK_CHECKINS,
+  MAX_TASK_STALL_RECOVERIES,
   newId,
+  RpcError,
   type Run,
   type RunId,
   type Task,
+  type ToolResultStatus,
+  type TraceStep,
   type UserId,
 } from "@bokybot/protocol";
 import {
@@ -24,14 +29,21 @@ import {
 } from "../stream/event-stream.ts";
 import { hasPendingInteractive, tasksRepo } from "./repo.ts";
 import {
+  CHECKIN_TRANSIENT_RETRY_DELAY_MS,
   createProjectService,
   MAX_CHECKINS_PER_TICK,
-  MAX_TASK_RESTART_RECOVERIES,
+  MAX_TASK_DISPATCH_RETRIES,
   ORPHAN_TASK_GRACE_MS,
   type ProjectService,
+  RESTART_CRASH_BACKOFF_MS,
+  RESTART_PROGRESS_MIN_RUNTIME_MS,
+  RESTART_RAPID_WINDOW_MS,
   RESTART_RECOVERY_PROMPT,
+  restartCrashBackoffMs,
+  STALL_RECOVERY_PROMPT,
   STARTUP_RECOVERY_BASE_DELAY_MS,
   STARTUP_RECOVERY_STAGGER_MS,
+  TASK_DISPATCH_RETRY_MAX_MS,
 } from "./service.ts";
 
 const BASE = 1_000;
@@ -84,7 +96,16 @@ function world() {
     },
   };
 
-  const boot = (opts: { hasActiveRun?: boolean } = {}): ProjectService => {
+  let nextSendError: (() => Error | null) | undefined;
+
+  const boot = (
+    opts: {
+      hasActiveRun?: boolean;
+      restartCrashBackoffMs?: readonly number[];
+      restartRapidWindowMs?: number;
+      restartProgressMinRuntimeMs?: number;
+    } = {},
+  ): ProjectService => {
     const service = createProjectService({
       db: storage.db,
       stream,
@@ -104,7 +125,18 @@ function world() {
       startupRecoveryBaseDelayMs: BASE,
       startupRecoveryStaggerMs: STAGGER,
       orphanGraceMs: GRACE,
+      ...(opts.restartCrashBackoffMs !== undefined
+        ? { restartCrashBackoffMs: opts.restartCrashBackoffMs }
+        : {}),
+      ...(opts.restartRapidWindowMs !== undefined
+        ? { restartRapidWindowMs: opts.restartRapidWindowMs }
+        : {}),
+      ...(opts.restartProgressMinRuntimeMs !== undefined
+        ? { restartProgressMinRuntimeMs: opts.restartProgressMinRuntimeMs }
+        : {}),
       send: async (userId, params, origin) => {
+        const injected = nextSendError?.();
+        if (injected) throw injected;
         sent.push({ userId, params, ...(origin ? { origin } : {}) });
         const convId = must(params.conversationId, "conversationId");
         const isTask = origin !== undefined && "task" in origin;
@@ -163,7 +195,7 @@ function world() {
     await service.close();
   };
 
-  /** A graceful restart: every running run ends cancelled with `hub_restart`. */
+  /** A graceful restart: every running run ends cancelled with `hub_restart`, then clean shutdown clears backoff. */
   const gracefulRestart = async (service: ProjectService) => {
     service.stop();
     for (const run of storage.runs.list(owner.user.id, {
@@ -171,7 +203,34 @@ function world() {
     })) {
       finishRun(service, run.id, "cancelled", HUB_RESTART_ERROR);
     }
+    service.onCleanShutdown();
     await service.close();
+  };
+
+  let traceStepIndex = 0;
+  const emitToolResult = (
+    service: ProjectService,
+    runId: RunId,
+    conversationId: ConversationId,
+    status: ToolResultStatus,
+    opts: { notifyLive?: boolean } = {},
+  ): TraceStep => {
+    const step = storage.traceSteps.put(owner.user.id, {
+      id: newId("traceStep"),
+      runId,
+      conversationId,
+      index: traceStepIndex++,
+      kind: "tool_result",
+      callId: newId("toolCall"),
+      status,
+      output: status === "ok" ? "ok" : status,
+      startedAt: nowMs,
+      endedAt: nowMs,
+    });
+    if (opts.notifyLive !== false) {
+      service.onTraceStep(step);
+    }
+    return step;
   };
 
   const createTask = async (
@@ -249,6 +308,10 @@ function world() {
     finishRun,
     crash,
     gracefulRestart,
+    emitToolResult,
+    setSendError: (fn?: () => Error | null) => {
+      nextSendError = fn;
+    },
     createTask,
     task,
     tasks,
@@ -281,14 +344,23 @@ describe("task recovery after a Hub restart", () => {
   test("exports the documented defaults", () => {
     expect(STARTUP_RECOVERY_BASE_DELAY_MS).toBe(10_000);
     expect(STARTUP_RECOVERY_STAGGER_MS).toBe(8_000);
-    expect(MAX_TASK_RESTART_RECOVERIES).toBe(3);
+    expect(RESTART_CRASH_BACKOFF_MS).toEqual([30_000, 120_000, 300_000]);
+    expect(RESTART_RAPID_WINDOW_MS).toBe(15 * 60_000);
+    expect(RESTART_PROGRESS_MIN_RUNTIME_MS).toBe(60_000);
+    expect(restartCrashBackoffMs(0)).toBe(0);
+    expect(restartCrashBackoffMs(1)).toBe(0);
+    expect(restartCrashBackoffMs(2)).toBe(30_000);
+    expect(restartCrashBackoffMs(3)).toBe(120_000);
+    expect(restartCrashBackoffMs(4)).toBe(300_000);
+    expect(restartCrashBackoffMs(9)).toBe(300_000);
+    expect(restartCrashBackoffMs(4, [])).toBe(0);
     expect(MAX_CHECKINS_PER_TICK).toBe(3);
     expect(ORPHAN_TASK_GRACE_MS).toBe(60_000);
     expect(RESTART_RECOVERY_PROMPT).toContain("[BokyBot restart recovery]");
     expect(HUB_RESTART_ERROR_CODE).toBe("hub_restart");
   });
 
-  test("a graceful restart mid-task schedules a staggered recovery and resumes with the recovery prompt", async () => {
+  test("a graceful restart mid-task schedules a staggered recovery and resumes with the recovery prompt without burning checkinCount or stallRecoveries", async () => {
     const w = make();
     const first = w.boot();
     const a = await w.createTask(first, "Task A");
@@ -312,7 +384,8 @@ describe("task recovery after a Hub restart", () => {
     expect(ta.checkinAt).toBe(restartAt + BASE);
     expect(tb.checkinAt).toBe(restartAt + BASE + STAGGER);
     expect(ta.checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
-    expect(ta.stallRecoveries).toBe(1);
+    expect(ta.stallRecoveries).toBeUndefined();
+    expect(ta.checkinCount).toBeUndefined();
     expect(ta.lastRunStatus).toBe("cancelled");
     expect(w.recoveryRuns()).toHaveLength(0);
 
@@ -326,10 +399,11 @@ describe("task recovery after a Hub restart", () => {
     expect(w.recoveryRuns().map((c) => c.params.conversationId)).toEqual([
       a.conversationId,
     ]);
+    expect(w.recoveryRuns()[0]?.params.text).toBe(RESTART_RECOVERY_PROMPT);
     const resumed = w.task(a.id);
     expect(resumed.lastRunStatus).toBe("running");
     expect(resumed.checkinAt).toBeUndefined();
-    expect(resumed.checkinCount).toBe(1);
+    expect(resumed.checkinCount).toBeUndefined();
 
     w.advance(STAGGER);
     second.tick();
@@ -339,13 +413,14 @@ describe("task recovery after a Hub restart", () => {
       b.conversationId,
     ]);
 
-    // A succeeded turn clears the restart counter.
+    // A succeeded turn settles cleanly.
     w.finishRun(
       second,
       must(w.task(a.id).lastRunId, "recovered run"),
       "succeeded",
     );
     expect(w.task(a.id).stallRecoveries).toBeUndefined();
+    expect(w.task(a.id).checkinCount).toBeUndefined();
   });
 
   test("a hard crash leaves runs unfinished; startup sweeps them and resumes their tasks", async () => {
@@ -547,63 +622,426 @@ describe("task recovery after a Hub restart", () => {
     expect(w.recoveryRuns()).toHaveLength(0);
   });
 
-  test("the circuit breaker stops a restart loop and posts exactly one notice", async () => {
+  test("5+ consecutive graceful restarts (SIGTERM deploy loop) with zero progress resume every time without backoff, pause, or checkinCount growth", async () => {
+    const w = make();
+    let svc = w.boot();
+    const a = await w.createTask(svc, "Deploy survivor A");
+    w.advance(10);
+    const b = await w.createTask(svc, "Deploy survivor B");
+
+    for (let i = 1; i <= 6; i += 1) {
+      await w.gracefulRestart(svc);
+      w.advance(500);
+      const restartAt = w.now();
+      svc = w.boot();
+      svc.start();
+
+      const ta = w.task(a.id);
+      const tb = w.task(b.id);
+      expect(ta.checkinAt).toBe(restartAt + BASE);
+      expect(tb.checkinAt).toBe(restartAt + BASE + STAGGER);
+      expect(ta.stallRecoveries).toBeUndefined();
+      expect(tb.stallRecoveries).toBeUndefined();
+      expect(ta.checkinCount).toBeUndefined();
+      expect(tb.checkinCount).toBeUndefined();
+      expect(w.notices(ta.lastRunId, a.conversationId)).toHaveLength(0);
+      expect(w.notices(tb.lastRunId, b.conversationId)).toHaveLength(0);
+
+      w.advance(BASE + STAGGER);
+      svc.tick();
+      await Bun.sleep(0);
+      expect(w.recoveryRuns()).toHaveLength(i * 2);
+      expect(w.task(a.id).lastRunStatus).toBe("running");
+      expect(w.task(b.id).lastRunStatus).toBe("running");
+      expect(w.task(a.id).checkinCount).toBeUndefined();
+      expect(w.task(b.id).checkinCount).toBeUndefined();
+    }
+    expect(
+      w.recoveryRuns().every((c) => c.params.text === RESTART_RECOVERY_PROMPT),
+    ).toBe(true);
+    expect(
+      w.warnings.filter((m) => m.includes("repeated Hub restarts")),
+    ).toHaveLength(0);
+  });
+
+  test("5+ consecutive rapid zero-progress hard crashes never pause and apply bounded backoff 0 -> 30s -> 2m -> 5m -> 5m", async () => {
     const w = make();
     let svc = w.boot();
     const task = await w.createTask(svc, "Crash looper");
-    for (let i = 1; i <= MAX_TASK_RESTART_RECOVERIES; i += 1) {
-      await w.gracefulRestart(svc);
+    const expectedBackoffs = [0, 30_000, 120_000, 300_000, 300_000, 300_000];
+
+    for (let i = 0; i < expectedBackoffs.length; i += 1) {
+      const expectedBackoff = must(expectedBackoffs[i], "backoff");
+      const streak = i + 1;
+      await w.crash(svc);
+      w.advance(1_000);
+      const restartAt = w.now();
       svc = w.boot();
       svc.start();
-      expect(w.task(task.id).stallRecoveries).toBe(i);
-      w.advance(BASE);
+
+      const cur = w.task(task.id);
+      expect(cur.state).toBe("working");
+      expect(cur.stallRecoveries).toBe(streak);
+      expect(cur.checkinCount).toBeUndefined();
+      expect(cur.checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
+      expect(cur.checkinAt).toBe(restartAt + BASE + expectedBackoff);
+      expect(w.notices(cur.lastRunId, task.conversationId)).toHaveLength(0);
+
+      // Just before due time: does not dispatch yet.
+      if (BASE + expectedBackoff > 1) {
+        w.advance(BASE + expectedBackoff - 1);
+        svc.tick();
+        await Bun.sleep(0);
+        expect(w.recoveryRuns()).toHaveLength(i);
+        w.advance(1);
+      } else {
+        w.advance(BASE + expectedBackoff);
+      }
       svc.tick();
       await Bun.sleep(0);
-      expect(w.recoveryRuns()).toHaveLength(i);
+      expect(w.recoveryRuns()).toHaveLength(streak);
+      expect(w.task(task.id).lastRunStatus).toBe("running");
+      expect(w.task(task.id).checkinCount).toBeUndefined();
     }
-    // One more interruption: the cap is reached.
-    await w.gracefulRestart(svc);
-    const pausedRunId = must(w.task(task.id).lastRunId, "last run");
-    const notices = () => w.notices(pausedRunId, task.conversationId);
-    const pauseWarnings = () =>
-      w.warnings.filter((m) => m.includes("repeated Hub restarts"));
 
-    for (let restart = 0; restart < 3; restart += 1) {
-      svc = w.boot();
-      svc.start();
-      // Many scheduler ticks past the grace period: the watchdog sees the paused task
-      // every time, and must neither re-announce nor re-log it.
-      for (let t = 0; t < 5; t += 1) {
-        w.advance(GRACE * 2);
-        svc.tick();
-      }
-      await Bun.sleep(0);
-      expect(pauseWarnings()).toHaveLength(1);
-      expect(w.task(task.id).checkinAt).toBeUndefined();
-      expect(w.recoveryRuns()).toHaveLength(MAX_TASK_RESTART_RECOVERIES);
-      expect(notices()).toHaveLength(1);
-      await svc.close();
-    }
-    const notice = must(notices()[0], "notice");
-    expect(notice.role).toBe("assistant");
-    expect(notice.text).toContain("Task paused");
-    expect(notice.text).toContain("Crash looper");
-    expect(w.task(task.id).state).toBe("working");
+    // A non-rapid crash (>= RESTART_RAPID_WINDOW_MS elapsed) resets the streak to 1 (+0ms backoff).
+    w.advance(RESTART_RAPID_WINDOW_MS);
+    await w.crash(svc);
+    const slowRestartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).checkinAt).toBe(slowRestartAt + BASE);
   });
 
-  test("the circuit breaker also respects the check-in cap", async () => {
+  test("checkinCount >= MAX_TASK_CHECKINS resumes across 5 mixed restarts, transient session-open failures, and unlimited transient dispatch errors without altering checkinCount", async () => {
     const w = make();
-    const first = w.boot();
-    const task = await w.createTask(first);
-    await w.gracefulRestart(first);
+    let svc = w.boot();
+    const task = await w.createTask(svc, "At check-in cap");
     w.tasks.update(w.owner.user.id, {
       ...w.task(task.id),
       checkinCount: MAX_TASK_CHECKINS,
     });
-    const second = w.boot();
-    second.start();
-    expect(w.task(task.id).checkinAt).toBeUndefined();
-    expect(w.notices(task.lastRunId, task.conversationId)).toHaveLength(1);
+
+    // 1) Graceful restart at cap -> resumes at +0ms, checkinCount stays 12.
+    await w.gracefulRestart(svc);
+    let restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
+    expect(w.task(task.id).checkinCount).toBe(MAX_TASK_CHECKINS);
+    w.advance(BASE);
+    svc.tick();
+    await Bun.sleep(0);
+    expect(w.recoveryRuns()).toHaveLength(1);
+    expect(w.task(task.id).checkinCount).toBe(MAX_TASK_CHECKINS);
+
+    // 2) Hard crash #1 at cap -> resumes at +0ms, checkinCount stays 12.
+    await w.crash(svc);
+    restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    w.advance(BASE);
+    svc.tick();
+    await Bun.sleep(0);
+    expect(w.recoveryRuns()).toHaveLength(2);
+    expect(w.task(task.id).checkinCount).toBe(MAX_TASK_CHECKINS);
+
+    // 3) Transient session-open failure on the restart-recovery run at cap -> defers with RESTART_RECOVERY_PROMPT!
+    const recoveryRunId = must(w.task(task.id).lastRunId, "recovery run");
+    const failedAt = w.now();
+    w.finishRun(svc, recoveryRunId, "failed", {
+      code: "runtime_error",
+      message: "codex did not start a session",
+    });
+    expect(w.task(task.id).checkinAt).toBe(
+      failedAt + CHECKIN_TRANSIENT_RETRY_DELAY_MS,
+    );
+    expect(w.task(task.id).checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
+    expect(w.task(task.id).checkinCount).toBe(MAX_TASK_CHECKINS);
+
+    // 4) Transient RateLimited dispatch errors exceeding MAX_TASK_DISPATCH_RETRIES -> never caps out into failed, never rolls back checkinCount!
+    let rateLimitedRemaining = MAX_TASK_DISPATCH_RETRIES + 2;
+    w.setSendError(() => {
+      if (rateLimitedRemaining > 0) {
+        rateLimitedRemaining -= 1;
+        return new RpcError(ErrorCode.RateLimited, "too many requests");
+      }
+      return null;
+    });
+    w.advance(CHECKIN_TRANSIENT_RETRY_DELAY_MS);
+    for (
+      let attempt = 0;
+      attempt < MAX_TASK_DISPATCH_RETRIES + 2;
+      attempt += 1
+    ) {
+      svc.tick();
+      await Bun.sleep(0);
+      const deferred = w.task(task.id);
+      expect(deferred.state).toBe("working");
+      expect(deferred.checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
+      expect(deferred.checkinCount).toBe(MAX_TASK_CHECKINS);
+      expect(deferred.checkinAt).toBeDefined();
+      const delay = must(deferred.checkinAt, "deferred checkinAt") - w.now();
+      expect(delay).toBeLessThanOrEqual(TASK_DISPATCH_RETRY_MAX_MS);
+      w.advance(delay);
+    }
+    // Next tick succeeds once RateLimited clears.
+    svc.tick();
+    await Bun.sleep(0);
+    expect(w.recoveryRuns()).toHaveLength(3);
+    expect(w.task(task.id).lastRunStatus).toBe("running");
+    expect(w.task(task.id).checkinCount).toBe(MAX_TASK_CHECKINS);
+    w.setSendError(undefined);
+
+    // 5) Three more consecutive mixed restarts (hard crash, graceful, hard crash) -> resumes every time.
+    for (const mode of ["crash", "graceful", "crash"] as const) {
+      if (mode === "crash") await w.crash(svc);
+      else await w.gracefulRestart(svc);
+      svc = w.boot();
+      svc.start();
+      const dueAt = must(w.task(task.id).checkinAt, "dueAt");
+      expect(w.task(task.id).checkinCount).toBe(MAX_TASK_CHECKINS);
+      w.advance(dueAt - w.now());
+      svc.tick();
+      await Bun.sleep(0);
+      expect(w.task(task.id).lastRunStatus).toBe("running");
+      expect(w.task(task.id).checkinCount).toBe(MAX_TASK_CHECKINS);
+    }
+    expect(w.recoveryRuns()).toHaveLength(6);
+  });
+
+  test("tool-call progress resets crash backoff only after RESTART_PROGRESS_MIN_RUNTIME_MS (ok/error/subagent) while fast crashes and cancelled/denied still back off", async () => {
+    const w = make();
+    let svc = w.boot();
+    const task = await w.createTask(svc, "Progress resetter");
+
+    // Drive to streak 4 (5m backoff).
+    for (let streak = 1; streak <= 4; streak += 1) {
+      await w.crash(svc);
+      svc = w.boot();
+      svc.start();
+      expect(w.task(task.id).stallRecoveries).toBe(streak);
+      const dueAt = must(w.task(task.id).checkinAt, "dueAt");
+      w.advance(dueAt - w.now());
+      svc.tick();
+      await Bun.sleep(0);
+    }
+    expect(w.task(task.id).stallRecoveries).toBe(4);
+    const runAfter4 = must(w.task(task.id).lastRunId, "run after 4");
+
+    // Cancelled and denied tool results must NOT reset crash backoff even after min runtime.
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
+    w.emitToolResult(svc, runAfter4, task.conversationId, "cancelled");
+    w.emitToolResult(svc, runAfter4, task.conversationId, "denied");
+    expect(w.task(task.id).stallRecoveries).toBe(4);
+
+    await w.crash(svc);
+    let restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(5);
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE + 300_000);
+    w.advance(BASE + 300_000);
+    svc.tick();
+    await Bun.sleep(0);
+
+    // Completed tool_result BEFORE RESTART_PROGRESS_MIN_RUNTIME_MS must NOT reset backoff
+    // (a mid-turn crash 5s after tool #1 still backs off!).
+    const run5 = must(w.task(task.id).lastRunId, "run 5");
+    w.advance(5_000);
+    w.emitToolResult(svc, run5, task.conversationId, "ok");
+    expect(w.task(task.id).stallRecoveries).toBe(5);
+    await w.crash(svc);
+    restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(6);
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE + 300_000);
+    w.advance(BASE + 300_000);
+    svc.tick();
+    await Bun.sleep(0);
+
+    // Completed tool_result ("ok") AFTER RESTART_PROGRESS_MIN_RUNTIME_MS resets live via onTraceStep.
+    const run6 = must(w.task(task.id).lastRunId, "run 6");
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
+    w.emitToolResult(svc, run6, task.conversationId, "ok");
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+
+    // Next crash starts fresh at streak 1 (+0ms backoff).
+    await w.crash(svc);
+    restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
+    w.advance(BASE);
+    svc.tick();
+    await Bun.sleep(0);
+
+    // Drive back up to streak 2, then test completed tool_result ("error") persisted in DB
+    // after >= RESTART_PROGRESS_MIN_RUNTIME_MS even if live onTraceStep was missed before crash.
+    await w.crash(svc);
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(2);
+    w.advance(BASE + 30_000);
+    svc.tick();
+    await Bun.sleep(0);
+    const run7 = must(w.task(task.id).lastRunId, "run 7");
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
+    w.emitToolResult(svc, run7, task.conversationId, "error", {
+      notifyLive: false,
+    });
+    expect(w.task(task.id).stallRecoveries).toBe(2);
+
+    await w.crash(svc);
+    restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
+    w.advance(BASE);
+    svc.tick();
+    await Bun.sleep(0);
+
+    // Child subagent tool_result after >= RESTART_PROGRESS_MIN_RUNTIME_MS also resets live via onTraceStep.
+    await w.crash(svc);
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(2);
+    w.advance(BASE + 30_000);
+    svc.tick();
+    await Bun.sleep(0);
+    const parentRun = must(w.task(task.id).lastRunId, "parent run");
+    const childRun = w.storage.runs.create(w.owner.user.id, {
+      id: newId("run"),
+      botId: w.owner.bot.id,
+      conversationId: task.conversationId,
+      parentRunId: parentRun,
+      trigger: "delegation",
+      status: "running",
+      startedAt: w.now(),
+    });
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
+    w.emitToolResult(svc, childRun.id, task.conversationId, "ok");
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+  });
+
+  test("clean Hub shutdown mid-crash-loop clears backoff streak while preserving armed check-in, and subsequent crashes start fresh", async () => {
+    const w = make();
+    let svc = w.boot();
+    const task = await w.createTask(svc, "Clean shutdown resetter");
+
+    // Drive to streak 4 (5m backoff) while waiting on backoff checkinAt.
+    for (let streak = 1; streak <= 4; streak += 1) {
+      await w.crash(svc);
+      svc = w.boot();
+      svc.start();
+      if (streak < 4) {
+        const dueAt = must(w.task(task.id).checkinAt, "dueAt");
+        w.advance(dueAt - w.now());
+        svc.tick();
+        await Bun.sleep(0);
+      }
+    }
+    const armedCheckinAt = must(w.task(task.id).checkinAt, "armed checkinAt");
+    expect(w.task(task.id).stallRecoveries).toBe(4);
+
+    // Clean shutdown while waiting on armed check-in clears stallRecoveries but keeps checkinAt/checkinPrompt.
+    await w.gracefulRestart(svc);
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+    expect(w.task(task.id).checkinAt).toBe(armedCheckinAt);
+    expect(w.task(task.id).checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
+
+    // Boot, fire the preserved check-in, then hard-crash twice: starts fresh (0 -> 30s).
+    svc = w.boot();
+    svc.start();
+    w.advance(armedCheckinAt - w.now());
+    svc.tick();
+    await Bun.sleep(0);
+    expect(w.task(task.id).lastRunStatus).toBe("running");
+
+    await w.crash(svc);
+    let restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
+    w.advance(BASE);
+    svc.tick();
+    await Bun.sleep(0);
+
+    await w.crash(svc);
+    restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(2);
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE + 30_000);
+    w.advance(BASE + 30_000);
+    svc.tick();
+    await Bun.sleep(0);
+
+    // Clean shutdown while actively running also clears streak so next restart resumes at +0ms.
+    await w.gracefulRestart(svc);
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+    restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
+  });
+
+  test("hub_restart crash backoff and silent stall_timeout recovery counters do not eat into each other", async () => {
+    const w = make();
+    let svc = w.boot();
+    const task = await w.createTask(svc, "Isolated counters");
+
+    // 4 rapid crashes -> stallRecoveries = 4.
+    for (let streak = 1; streak <= 4; streak += 1) {
+      await w.crash(svc);
+      svc = w.boot();
+      svc.start();
+      const dueAt = must(w.task(task.id).checkinAt, "dueAt");
+      w.advance(dueAt - w.now());
+      svc.tick();
+      await Bun.sleep(0);
+    }
+    expect(w.task(task.id).stallRecoveries).toBe(4);
+
+    // Now the resumed run fails with stall_timeout: must still recover with prevStall = 0 -> 1!
+    const runAfterCrash = must(w.task(task.id).lastRunId, "run after crash");
+    w.finishRun(svc, runAfterCrash, "failed", {
+      code: "stall_timeout",
+      message: "stalled",
+    });
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).checkinAt).toBeDefined();
+
+    // Advance and fire stall recovery, then fail with stall_timeout again -> reaches MAX_TASK_STALL_RECOVERIES (2).
+    w.advance(must(w.task(task.id).checkinAt, "stall checkinAt") - w.now());
+    svc.tick();
+    await Bun.sleep(0);
+    const stallRun2 = must(w.task(task.id).lastRunId, "stall run 2");
+    w.finishRun(svc, stallRun2, "failed", {
+      code: "stall_timeout",
+      message: "stalled again",
+    });
+    expect(w.task(task.id).stallRecoveries).toBe(MAX_TASK_STALL_RECOVERIES);
+    expect(w.task(task.id).checkinAt).toBeDefined();
+
+    // Fire the 2nd stall recovery run, then hard-crash it: crash streak must start at 1 (+0ms), not 3!
+    w.advance(must(w.task(task.id).checkinAt, "stall checkinAt 2") - w.now());
+    svc.tick();
+    await Bun.sleep(0);
+    await w.crash(svc);
+    const restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
   });
 
   test("the runtime watchdog recovers a working task whose run was lost, after the grace period", async () => {
@@ -687,30 +1125,57 @@ describe("task recovery after a Hub restart", () => {
     );
   });
 
-  test("crash after acknowledged Stop (user_stopped marker) never turns into restart recovery", async () => {
+  test("crash after acknowledged Stop (user_stopped marker) never turns into restart recovery and clears any armed check-in", async () => {
     const w = make();
     const first = w.boot();
     const task = await w.createTask(first, "Stopped before crash");
     const runId = must(task.lastRunId, "run");
-    // Simulate cancel() persisting explicit Stop intent right before the process died.
+    // Arm a check-in before explicit Stop, then simulate cancel() persisting explicit Stop
+    // intent right before the process died.
+    first.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: task.id, delayMs: 60_000, note: "stale checkin" },
+    );
+    expect(w.task(task.id).checkinAt).toBeDefined();
     w.storage.runs.update(w.owner.user.id, runId, {
       error: USER_STOPPED_ERROR,
     });
     w.active.clear();
     await first.close();
 
+    // Also test cancelTask / settled tasks never auto-resume across restarts.
     const second = w.boot();
     const res = second.recoverInterruptedTasks();
     expect(res.sweptRuns).toBe(1);
     expect(res.scheduled).toBe(0);
+    expect(res.paused).toBe(0);
     const ended = w.storage.runs.get(w.owner.user.id, runId);
     expect(ended?.status).toBe("cancelled");
     expect(ended?.error).toBeUndefined();
     expect(w.task(task.id).checkinAt).toBeUndefined();
-    // Watchdog past grace also leaves it alone.
-    w.advance(GRACE * 2);
-    second.tick();
+    expect(w.task(task.id).checkinPrompt).toBeUndefined();
+
+    const cancelledViaApi = await w.createTask(second, "Cancelled via API");
+    second.cancelTask(w.owner.user.id, { kind: "user" }, cancelledViaApi.id);
+    expect(w.task(cancelledViaApi.id).state).toBe("settled");
+
+    // Multiple restarts and watchdog ticks past grace leave both stopped & cancelled tasks alone.
+    let svc = second;
+    for (let r = 0; r < 3; r += 1) {
+      w.advance(GRACE * 2);
+      svc.tick();
+      await Bun.sleep(0);
+      await w.gracefulRestart(svc);
+      svc = w.boot();
+      svc.start();
+    }
+    w.advance(GRACE * 10);
+    svc.tick();
     await Bun.sleep(0);
+    expect(w.task(task.id).checkinAt).toBeUndefined();
+    expect(w.task(cancelledViaApi.id).state).toBe("settled");
+    expect(w.task(cancelledViaApi.id).checkinAt).toBeUndefined();
     expect(w.recoveryRuns()).toHaveLength(0);
   });
 
@@ -747,7 +1212,7 @@ describe("task recovery after a Hub restart", () => {
     const w = make();
     const first = w.boot();
     const task = await w.createTask(first, "Long healthy task");
-    await w.gracefulRestart(first);
+    await w.crash(first);
 
     const second = w.boot();
     second.start();
@@ -845,5 +1310,205 @@ describe("task recovery after a Hub restart", () => {
     ]);
     // Approval-blocked task still has its check-in armed waiting for the approval to resolve.
     expect(w.task(approvalTask.id).checkinAt).toBeDefined();
+  });
+
+  test("rejects spoofing internal recovery prompts in scheduleCheckin and drops them in captureRuntimeTimer", async () => {
+    const w = make();
+    const svc = w.boot();
+    const task = await w.createTask(svc, "Anti-spoof task");
+
+    for (const spoof of [
+      RESTART_RECOVERY_PROMPT,
+      `  ${RESTART_RECOVERY_PROMPT}  `,
+      STALL_RECOVERY_PROMPT,
+      ` ${STALL_RECOVERY_PROMPT}\n`,
+    ]) {
+      let caught: unknown;
+      try {
+        svc.scheduleCheckin(
+          w.owner.user.id,
+          { kind: "user" },
+          { taskId: task.id, delayMs: 60_000, note: spoof },
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(RpcError);
+      expect((caught as RpcError).code).toBe(ErrorCode.InvalidParams);
+      expect(w.task(task.id).checkinAt).toBeUndefined();
+      expect(w.task(task.id).checkinPrompt).toBeUndefined();
+    }
+
+    // Even at MAX_TASK_CHECKINS, spoofing RESTART_RECOVERY_PROMPT is rejected before check-in cap.
+    w.tasks.update(w.owner.user.id, {
+      ...w.task(task.id),
+      checkinCount: MAX_TASK_CHECKINS,
+    });
+    expect(() =>
+      svc.scheduleCheckin(
+        w.owner.user.id,
+        { kind: "user" },
+        { taskId: task.id, delayMs: 60_000, note: RESTART_RECOVERY_PROMPT },
+      ),
+    ).toThrow("internal Hub recovery prompt");
+
+    // captureRuntimeTimer drops spoofed internal prompt text (stores undefined note) and still counts toward checkinCount.
+    const timerTask = await w.createTask(svc, "Timer capture spoof");
+    const captured = svc.captureRuntimeTimer(w.owner.user.id, timerTask.id, {
+      delaySeconds: 60,
+      note: RESTART_RECOVERY_PROMPT,
+    });
+    expect(captured?.checkinAt).toBeDefined();
+    expect(captured?.checkinPrompt).toBeUndefined();
+
+    const stallTimerTask = await w.createTask(svc, "Stall timer capture spoof");
+    const capturedStall = svc.captureRuntimeTimer(
+      w.owner.user.id,
+      stallTimerTask.id,
+      {
+        delaySeconds: 60,
+        note: STALL_RECOVERY_PROMPT,
+      },
+    );
+    expect(capturedStall?.checkinAt).toBeDefined();
+    expect(capturedStall?.checkinPrompt).toBeUndefined();
+  });
+
+  test("startup reconciles tasks whose terminal run committed right before a crash so armed check-ins dispatch and explicit Stops clear them", async () => {
+    const w = make();
+    const first = w.boot();
+
+    // Case 1: Run committed `succeeded` right before crash (before `onRunEvent` updated task.lastRunStatus),
+    // while a legitimate check-in was already armed.
+    const succeededTask = await w.createTask(first, "Crash after succeed");
+    const succeededRunId = must(succeededTask.lastRunId, "succeeded run");
+    first.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: succeededTask.id, delayMs: 30_000, note: "check deploy" },
+    );
+    const dueSucceededAt = must(
+      w.task(succeededTask.id).checkinAt,
+      "succeeded checkinAt",
+    );
+    // Commit terminal run row directly WITHOUT calling `onRunEvent`.
+    w.storage.runs.update(w.owner.user.id, succeededRunId, {
+      status: "succeeded",
+      finishedAt: w.now(),
+    });
+    expect(w.task(succeededTask.id).lastRunStatus).toBe("running");
+
+    // Case 2: Run committed explicit user Stop (`cancelled` without `hub_restart`) right before crash,
+    // while a stale check-in was armed earlier in the turn.
+    const stoppedTask = await w.createTask(first, "Crash after user stop");
+    const stoppedRunId = must(stoppedTask.lastRunId, "stopped run");
+    first.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: stoppedTask.id, delayMs: 30_000, note: "stale checkin" },
+    );
+    w.storage.runs.update(w.owner.user.id, stoppedRunId, {
+      status: "cancelled",
+      finishedAt: w.now(),
+    });
+    expect(w.task(stoppedTask.id).lastRunStatus).toBe("running");
+    expect(w.task(stoppedTask.id).checkinAt).toBeDefined();
+
+    await w.crash(first);
+
+    // Boot after crash: startup must reconcile both tasks before `dueCheckins` runs!
+    const second = w.boot();
+    second.start();
+    expect(w.task(succeededTask.id).lastRunStatus).toBe("succeeded");
+    expect(w.task(succeededTask.id).checkinAt).toBe(dueSucceededAt);
+    expect(w.task(succeededTask.id).checkinPrompt).toBe("check deploy");
+
+    expect(w.task(stoppedTask.id).lastRunStatus).toBe("cancelled");
+    expect(w.task(stoppedTask.id).checkinAt).toBeUndefined();
+    expect(w.task(stoppedTask.id).checkinPrompt).toBeUndefined();
+
+    // Advance until due: only the succeeded task's check-in dispatches; stopped task stays idle.
+    const sentBefore = w.sent.length;
+    w.advance(dueSucceededAt - w.now());
+    second.tick();
+    await Bun.sleep(0);
+    const dispatched = w.sent.slice(sentBefore);
+    expect(dispatched.map((s) => s.params.conversationId)).toEqual([
+      succeededTask.conversationId,
+    ]);
+    expect(dispatched[0]?.params.text).toContain("check deploy");
+  });
+
+  test("skips legacy tasks already paused and announced by pre-upgrade code while normal restarted tasks resume", async () => {
+    const w = make();
+    const first = w.boot();
+    const legacyTask = await w.createTask(first, "Legacy paused task");
+    const normalTask = await w.createTask(first, "Normal restarted task");
+    await w.gracefulRestart(first);
+
+    // Simulate pre-upgrade Hub having posted a `"**Task paused..."` notice in the bot's main chat
+    // for `legacyTask.lastRunId`.
+    const legacyRunId = must(legacyTask.lastRunId, "legacy run");
+    const mainConv = w.storage.conversations.getOrCreateMain(w.owner.user.id, {
+      id: newId("conversation"),
+      botId: w.owner.bot.id,
+      title: w.owner.bot.name,
+      at: w.now(),
+    });
+    w.storage.messages.create(w.owner.user.id, {
+      id: newId("message"),
+      conversationId: mainConv.id,
+      role: "assistant",
+      text: "**Task paused:** Legacy paused task\n\nThis background task was interrupted by a Hub restart again...",
+      final: true,
+      runId: legacyRunId,
+      createdAt: w.now(),
+    });
+
+    const second = w.boot();
+    const res = second.recoverInterruptedTasks();
+    expect(res.scheduled).toBe(1);
+    expect(w.task(legacyTask.id).checkinAt).toBeUndefined();
+    expect(w.task(legacyTask.id).checkinPrompt).toBeUndefined();
+    expect(w.task(normalTask.id).checkinAt).toBeDefined();
+    expect(w.task(normalTask.id).checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
+
+    // Watchdog sweep past grace must also keep the legacy paused task skipped.
+    w.advance(GRACE * 5);
+    second.tick();
+    await Bun.sleep(0);
+    expect(w.task(legacyTask.id).checkinAt).toBeUndefined();
+    expect(w.recoveryRuns().map((c) => c.params.conversationId)).toEqual([
+      normalTask.conversationId,
+    ]);
+  });
+
+  test("onTraceStep and onCleanShutdown preserve stall_timeout recovery streaks", async () => {
+    const w = make();
+    const svc = w.boot();
+    const task = await w.createTask(svc, "Stall streak task");
+    const run1 = must(task.lastRunId, "run1");
+
+    // Fail run1 with stall_timeout -> stallRecoveries becomes 1 and arms stall recovery check-in.
+    w.finishRun(svc, run1, "failed", {
+      code: "stall_timeout",
+      message: "stalled",
+    });
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    const stallCheckinAt = must(w.task(task.id).checkinAt, "stall checkinAt");
+
+    // Clean shutdown while waiting on stall_timeout recovery must NOT clear stallRecoveries.
+    svc.onCleanShutdown();
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+
+    // Fire the stall recovery run and emit a completed tool call after >= RESTART_PROGRESS_MIN_RUNTIME_MS:
+    // because the previous top-level run was `stall_timeout`, onTraceStep must NOT reset stallRecoveries.
+    w.advance(stallCheckinAt - w.now());
+    svc.tick();
+    await Bun.sleep(0);
+    const run2 = must(w.task(task.id).lastRunId, "run2");
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
+    w.emitToolResult(svc, run2, task.conversationId, "ok");
+    expect(w.task(task.id).stallRecoveries).toBe(1);
   });
 });
