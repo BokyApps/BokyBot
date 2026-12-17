@@ -685,6 +685,90 @@ describe("tasksRepo", () => {
     ]);
   });
 
+  test("workingWithUnfinishedStatus returns working tasks with unfinished last_run_status including armed check-ins", () => {
+    const { storage, alice, repo, makeConv } = setup();
+    const makeRun = (convId: ReturnType<typeof makeConv>["id"]) =>
+      storage.runs.create(alice.user.id, {
+        id: newId("run"),
+        conversationId: convId,
+        botId: alice.bot.id,
+        status: "succeeded",
+        trigger: "task",
+        startedAt: T0 + 10,
+        finishedAt: T0 + 20,
+      });
+
+    const convArmed = makeConv();
+    const armedRunning = repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: convArmed.id,
+      title: "Armed running",
+      prompt: "work",
+      state: "working",
+      lastRunId: makeRun(convArmed.id).id,
+      lastRunStatus: "running",
+      checkinAt: T0 + 5_000,
+      checkinPrompt: "check later",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+    });
+    const convQueued = makeConv();
+    const queued = repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: convQueued.id,
+      title: "Queued",
+      prompt: "work",
+      state: "working",
+      lastRunId: makeRun(convQueued.id).id,
+      lastRunStatus: "queued",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 20,
+      updatedAt: T0 + 20,
+    });
+    const convDone = makeConv();
+    repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: convDone.id,
+      title: "Already terminal",
+      prompt: "work",
+      state: "working",
+      lastRunId: makeRun(convDone.id).id,
+      lastRunStatus: "succeeded",
+      checkinAt: T0 + 5_000,
+      createdBy: { kind: "user" },
+      createdAt: T0 + 30,
+      updatedAt: T0 + 30,
+    });
+    const convSettled = makeConv();
+    repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: convSettled.id,
+      title: "Settled",
+      prompt: "work",
+      state: "settled",
+      settledAt: T0 + 40,
+      lastRunId: makeRun(convSettled.id).id,
+      lastRunStatus: "running",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 40,
+      updatedAt: T0 + 40,
+    });
+
+    expect(repo.workingWithUnfinishedStatus().map((t) => t.id)).toEqual([
+      armedRunning.id,
+      queued.id,
+    ]);
+  });
+
   test("workingWithStallRecoveries returns only working tasks with positive stallRecoveries", () => {
     const { alice, repo, makeConv } = setup();
     const withStreak = repo.insert({
@@ -836,9 +920,21 @@ describe("tasksRepo", () => {
     expect(repo.hasCompletedToolCall(alice.user.id, run2.id)).toBe(true);
   });
 
-  test("previousTopLevelRunErrorCode returns the latest non-excluded top-level run error code and ignores child runs", () => {
+  test("previousTopLevelRunErrorCode returns the latest non-excluded task/user run error code (including bot-spawned runs with parentRunId) and ignores child delegation runs", () => {
     const { storage, alice, repo, makeConv } = setup();
     const conv = makeConv(alice.user.id, alice.bot.id, "Run history");
+    // Initial bot-spawned task run carries parentRunId from the spawning chat run.
+    const r0 = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      parentRunId: alice.run.id,
+      status: "failed",
+      trigger: "task",
+      error: { code: "stall_timeout", message: "stalled on bot-spawned run" },
+      startedAt: T0 + 50,
+      finishedAt: T0 + 60,
+    });
     const r1 = storage.runs.create(alice.user.id, {
       id: newId("run"),
       conversationId: conv.id,
@@ -872,6 +968,49 @@ describe("tasksRepo", () => {
       finishedAt: T0 + 155,
     });
 
+    // Excluding r1 and r2 should find r0 even though r0 has parentRunId set.
+    const botSpawnedConv = makeConv(
+      alice.user.id,
+      alice.bot.id,
+      "Bot spawned history",
+    );
+    const botSpawnedFirst = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: botSpawnedConv.id,
+      botId: alice.bot.id,
+      parentRunId: alice.run.id,
+      status: "failed",
+      trigger: "task",
+      error: { code: "stall_timeout", message: "bot-spawned stall" },
+      startedAt: T0 + 100,
+      finishedAt: T0 + 110,
+    });
+    const botSpawnedSecond = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: botSpawnedConv.id,
+      botId: alice.bot.id,
+      status: "running",
+      trigger: "task",
+      startedAt: T0 + 200,
+    });
+    expect(
+      repo.previousTopLevelRunErrorCode(
+        alice.user.id,
+        botSpawnedConv.id,
+        botSpawnedSecond.id,
+      ),
+    ).toBe("stall_timeout");
+    expect(
+      repo.previousTopLevelRunErrorCode(
+        alice.user.id,
+        botSpawnedConv.id,
+        botSpawnedFirst.id,
+      ),
+    ).toBeNull();
+
+    expect(
+      repo.previousTopLevelRunErrorCode(alice.user.id, conv.id, r0.id),
+    ).toBe("hub_restart");
     expect(
       repo.previousTopLevelRunErrorCode(alice.user.id, conv.id, r1.id),
     ).toBe("hub_restart");

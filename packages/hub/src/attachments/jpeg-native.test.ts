@@ -398,4 +398,67 @@ describe("native JPEG normalizer timeout handling (busy, never rejected)", () =>
     const res = await normalizer.normalize(noEoi);
     expect(res.status).toBe("busy");
   });
+
+  test("returns busy (not rejected) when a subprocess is killed by an external signal (exitCode === null, not stdoutOverflow), while stdoutOverflow stays rejected", async () => {
+    const noEoi = VALID_JPEG.subarray(0, VALID_JPEG.byteLength - 2);
+    const refPpm = makePpm(8, 6);
+    const fullPpm = makePpm(64, 48);
+    const signalKillResult = (): JpegSubprocessResult => ({
+      exitCode: null,
+      stdout: new Uint8Array(0),
+      stderr: "",
+      timedOut: false,
+      stdoutOverflow: false,
+    });
+    const overflowKillResult = (): JpegSubprocessResult => ({
+      exitCode: null,
+      stdout: new Uint8Array(0),
+      stderr: "",
+      timedOut: false,
+      stdoutOverflow: true,
+    });
+
+    // Signal kill during Step 2 strict check -> busy
+    const strictKilled = createNativeJpegNormalizer({
+      binaries: FAKE_BINS,
+      runner: async () => signalKillResult(),
+    });
+    expect((await strictKilled.normalize(VALID_JPEG)).status).toBe("busy");
+
+    // Signal kill during Step 3 reference decode -> busy
+    const refKilled = createNativeJpegNormalizer({
+      binaries: FAKE_BINS,
+      runner: async () => signalKillResult(),
+    });
+    expect((await refKilled.normalize(noEoi)).status).toBe("busy");
+
+    // Signal kill during Repair A jpegtran -> busy
+    const tranKilled = createNativeJpegNormalizer({
+      binaries: FAKE_BINS,
+      runner: async (req) =>
+        req.bin === FAKE_BINS.jpegtran ? signalKillResult() : okResult(refPpm),
+    });
+    expect((await tranKilled.normalize(noEoi)).status).toBe("busy");
+
+    // Signal kill during Repair B cjpeg -> busy
+    const encKilled = createNativeJpegNormalizer({
+      binaries: FAKE_BINS,
+      runner: async (req) => {
+        if (req.bin === FAKE_BINS.jpegtran) return failResult();
+        if (req.bin === FAKE_BINS.djpeg && req.args.includes("1/8")) {
+          return okResult(refPpm);
+        }
+        if (req.bin === FAKE_BINS.djpeg) return okResult(fullPpm);
+        return signalKillResult();
+      },
+    });
+    expect((await encKilled.normalize(noEoi)).status).toBe("busy");
+
+    // Stdout overflow kill (exitCode === null AND stdoutOverflow === true) -> rejected, NOT busy
+    const overflowKilled = createNativeJpegNormalizer({
+      binaries: FAKE_BINS,
+      runner: async () => overflowKillResult(),
+    });
+    expect((await overflowKilled.normalize(noEoi)).status).toBe("rejected");
+  });
 });

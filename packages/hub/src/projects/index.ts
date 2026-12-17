@@ -12,6 +12,7 @@ export {
   type ProjectService,
   type ProjectServiceOptions,
   RESTART_CRASH_BACKOFF_MS,
+  RESTART_PROGRESS_MIN_RUNTIME_MS,
   RESTART_RAPID_WINDOW_MS,
   RESTART_RECOVERY_PROMPT,
   type RunTaskNowInput,

@@ -952,7 +952,7 @@ describe("OB-47: a person's uploads", () => {
     expect(normalizeCalls).toBe(1);
   });
 
-  test("subprocess timeout returns busy (503/RateLimited), preserves valid device claim, and is NOT cached as pass-through in readForModel", async () => {
+  test("subprocess timeout returns busy (503/RateLimited), preserves valid device claim, and readForModel omits raw bytes without caching", async () => {
     const validJpeg = new Uint8Array(
       readFileSync(
         join(import.meta.dir, "__fixtures__", "sample-64x48-exif6.jpg"),
@@ -1017,10 +1017,12 @@ describe("OB-47: a person's uploads", () => {
     expect(claimed).toHaveLength(1);
     const callsAfterClaim = runnerCalls;
 
-    // 3. First readForModel hits timeout -> returns busy pass-through WITHOUT caching.
+    // 3. First readForModel hits timeout -> returns { rejected: false, busy: true, bytes: undefined }
+    //    WITHOUT forwarding raw unverified bytes and WITHOUT caching.
     const firstModelRead = await store.readForModel(user, put.id);
-    expect(firstModelRead?.rejected).toBeFalsy();
-    expect(firstModelRead?.bytes).toEqual(validJpeg);
+    expect(firstModelRead?.rejected).toBe(false);
+    expect(firstModelRead?.busy).toBe(true);
+    expect(firstModelRead?.bytes).toBeUndefined();
     expect(runnerCalls).toBeGreaterThan(callsAfterClaim);
     const callsAfterFirstRead = runnerCalls;
 
@@ -1029,6 +1031,7 @@ describe("OB-47: a person's uploads", () => {
     shouldTimeout = false;
     const secondModelRead = await store.readForModel(user, put.id);
     expect(secondModelRead?.rejected).toBeFalsy();
+    expect(secondModelRead?.busy).toBeFalsy();
     expect(secondModelRead?.bytes).toEqual(validJpeg);
     expect(runnerCalls).toBe(callsAfterFirstRead + 1);
 
@@ -1037,7 +1040,8 @@ describe("OB-47: a person's uploads", () => {
     expect(thirdModelRead?.bytes).toEqual(validJpeg);
     expect(runnerCalls).toBe(callsAfterFirstRead + 1);
 
-    // Also verify a malformed stored JPEG that hits busy on turn 1 is repaired on turn 2.
+    // Also verify a malformed stored JPEG that hits busy on turn 1 omits raw bytes (never
+    // sending corrupt bytes to the model) and is repaired cleanly on turn 2.
     let repairAttempt = 0;
     const retryStore = createAttachmentStore({
       dir,
@@ -1059,9 +1063,12 @@ describe("OB-47: a person's uploads", () => {
       },
     });
     const busyRead = await retryStore.readForModel(user, put.id);
-    expect(busyRead?.bytes).toEqual(validJpeg);
+    expect(busyRead?.busy).toBe(true);
+    expect(busyRead?.rejected).toBe(false);
+    expect(busyRead?.bytes).toBeUndefined();
     expect(repairAttempt).toBe(1);
     const recoveredRead = await retryStore.readForModel(user, put.id);
+    expect(recoveredRead?.busy).toBeFalsy();
     expect(recoveredRead?.bytes).toEqual(repairedBytes);
     expect(repairAttempt).toBe(2);
   });

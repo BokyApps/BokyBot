@@ -56,6 +56,7 @@ interface TouchPoint {
   clientX: number;
   clientY: number;
   identifier?: number;
+  target?: EventTarget;
 }
 
 interface TouchEventOptions {
@@ -68,6 +69,7 @@ function normalizeTouches(points: TouchPoint[]) {
     identifier: p.identifier ?? index,
     clientX: p.clientX,
     clientY: p.clientY,
+    ...(p.target !== undefined ? { target: p.target } : {}),
   }));
 }
 
@@ -977,6 +979,289 @@ describe("mobile swipe-to-reply gesture", () => {
     expect(s.q.getByTestId("composer-reply-bar").textContent).toContain(
       f.answer.text,
     );
+  });
+
+  test("multi-touch pinch across distinct descendants of the same row aborts swipe while a stray touch outside the row does not", async () => {
+    const s = renderChat();
+    const botRow = s.view.container.querySelector(
+      `li[data-message-id="${f.answer.id}"]`,
+    ) as HTMLLIElement;
+    const botBubble = botRow.querySelector(".pixel-bubble") as HTMLElement;
+    const botTimestamp = botRow.querySelector(
+      '[data-testid="message-timestamp"]',
+    ) as HTMLElement;
+    const botContent = botRow.querySelector(
+      '[data-testid="message-swipe-content"]',
+    ) as HTMLElement;
+    const userBubble = s.view.container.querySelector(
+      `li[data-message-id="${f.userMessage.id}"] .pixel-bubble`,
+    ) as HTMLElement;
+
+    // 1. Pinch across two different descendants of the same row: targetTouches has 1 touch
+    //    on botBubble, while e.touches has a second finger on botTimestamp inside the same row.
+    await rtl.act(async () => {
+      botBubble.dispatchEvent(
+        makeTouchEvent(
+          "touchstart",
+          [{ identifier: 1, clientX: 250, clientY: 100, target: botBubble }],
+          100,
+        ),
+      );
+      botBubble.dispatchEvent(
+        makeTouchEvent(
+          "touchmove",
+          [{ identifier: 1, clientX: 210, clientY: 100, target: botBubble }],
+          120,
+        ),
+      );
+      expect(botContent.classList.contains("message-swipe-dragging")).toBe(
+        true,
+      );
+
+      // Second finger lands on timestamp descendant of the same row -> pinch must abort cleanly!
+      botBubble.dispatchEvent(
+        makeTouchEvent(
+          "touchmove",
+          [
+            { identifier: 1, clientX: 160, clientY: 100, target: botBubble },
+            {
+              identifier: 2,
+              clientX: 220,
+              clientY: 115,
+              target: botTimestamp,
+            },
+          ],
+          140,
+          {
+            targetTouches: [
+              { identifier: 1, clientX: 160, clientY: 100, target: botBubble },
+            ],
+            changedTouches: [
+              { identifier: 1, clientX: 160, clientY: 100, target: botBubble },
+            ],
+          },
+        ),
+      );
+      expect(botContent.classList.contains("message-swipe-dragging")).toBe(
+        false,
+      );
+      expect(botContent.style.transform).toBe("");
+      botBubble.dispatchEvent(
+        makeTouchEvent("touchend", [], 160, {
+          changedTouches: [
+            { identifier: 1, clientX: 160, clientY: 100, target: botBubble },
+          ],
+        }),
+      );
+    });
+    expect(s.q.queryByTestId("composer-reply-bar")).toBeNull();
+
+    // 2. Stray finger resting on a different row (outside botRow) must NOT abort the swipe.
+    await rtl.act(async () => {
+      botBubble.dispatchEvent(
+        makeTouchEvent(
+          "touchstart",
+          [
+            { identifier: 99, clientX: 40, clientY: 40, target: userBubble },
+            { identifier: 3, clientX: 250, clientY: 100, target: botBubble },
+          ],
+          200,
+          {
+            targetTouches: [
+              { identifier: 3, clientX: 250, clientY: 100, target: botBubble },
+            ],
+            changedTouches: [
+              { identifier: 3, clientX: 250, clientY: 100, target: botBubble },
+            ],
+          },
+        ),
+      );
+      botBubble.dispatchEvent(
+        makeTouchEvent(
+          "touchmove",
+          [
+            { identifier: 99, clientX: 40, clientY: 40, target: userBubble },
+            { identifier: 3, clientX: 160, clientY: 100, target: botBubble },
+          ],
+          230,
+          {
+            targetTouches: [
+              { identifier: 3, clientX: 160, clientY: 100, target: botBubble },
+            ],
+            changedTouches: [
+              { identifier: 3, clientX: 160, clientY: 100, target: botBubble },
+            ],
+          },
+        ),
+      );
+      botBubble.dispatchEvent(
+        makeTouchEvent(
+          "touchend",
+          [{ identifier: 99, clientX: 40, clientY: 40, target: userBubble }],
+          250,
+          {
+            targetTouches: [],
+            changedTouches: [
+              { identifier: 3, clientX: 160, clientY: 100, target: botBubble },
+            ],
+          },
+        ),
+      );
+    });
+    expect(s.q.getByTestId("composer-reply-bar").textContent).toContain(
+      f.answer.text,
+    );
+  });
+
+  test("clears message-swipe-snap on transitioncancel and skips snap class under prefers-reduced-motion: reduce", async () => {
+    const s = renderChat();
+    const row = s.view.container.querySelector(
+      `li[data-message-id="${f.answer.id}"]`,
+    ) as HTMLLIElement;
+    const bubble = row.querySelector(".pixel-bubble") as HTMLElement;
+    const content = row.querySelector(
+      '[data-testid="message-swipe-content"]',
+    ) as HTMLElement;
+    const indicator = row.querySelector(
+      '[data-testid="swipe-reply-indicator"]',
+    ) as HTMLElement;
+
+    // 1. transitioncancel removes message-swipe-snap on both content and icon.
+    await rtl.act(async () => {
+      bubble.dispatchEvent(
+        makeTouchEvent("touchstart", [{ clientX: 250, clientY: 100 }], 100),
+      );
+      bubble.dispatchEvent(
+        makeTouchEvent("touchmove", [{ clientX: 170, clientY: 100 }], 130),
+      );
+      bubble.dispatchEvent(makeTouchEvent("touchend", [], 150));
+    });
+    expect(content.classList.contains("message-swipe-snap")).toBe(true);
+    expect(indicator.classList.contains("message-swipe-snap")).toBe(true);
+
+    await rtl.act(async () => {
+      content.dispatchEvent(new window.Event("transitioncancel"));
+      indicator.dispatchEvent(new window.Event("transitioncancel"));
+    });
+    expect(content.classList.contains("message-swipe-snap")).toBe(false);
+    expect(indicator.classList.contains("message-swipe-snap")).toBe(false);
+
+    // 2. prefers-reduced-motion: reduce clears swipe classes immediately without adding message-swipe-snap.
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      await rtl.act(async () => {
+        bubble.dispatchEvent(
+          makeTouchEvent("touchstart", [{ clientX: 250, clientY: 100 }], 300),
+        );
+        bubble.dispatchEvent(
+          makeTouchEvent("touchmove", [{ clientX: 170, clientY: 100 }], 330),
+        );
+        bubble.dispatchEvent(makeTouchEvent("touchend", [], 350));
+      });
+      expect(content.classList.contains("message-swipe-dragging")).toBe(false);
+      expect(content.classList.contains("message-swipe-snap")).toBe(false);
+      expect(indicator.classList.contains("message-swipe-dragging")).toBe(
+        false,
+      );
+      expect(indicator.classList.contains("message-swipe-snap")).toBe(false);
+      expect(content.style.transform).toBe("");
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
+
+  test("on iOS Safari, skips blur-before-focus when the soft keyboard is open, and blurs when closed", async () => {
+    const origUaDesc = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    const origInnerHeightDesc = Object.getOwnPropertyDescriptor(
+      window,
+      "innerHeight",
+    );
+    const origVisualViewportDesc = Object.getOwnPropertyDescriptor(
+      window,
+      "visualViewport",
+    );
+    let vvHeight = 500;
+    try {
+      Object.defineProperty(navigator, "userAgent", {
+        value:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        configurable: true,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        value: 844,
+        configurable: true,
+      });
+      Object.defineProperty(window, "visualViewport", {
+        get: () => ({ height: vvHeight }),
+        configurable: true,
+      });
+
+      const s = renderChat();
+      const box = s.box();
+      box.focus();
+      const calls: string[] = [];
+      const origBlur = box.blur.bind(box);
+      const origFocus = box.focus.bind(box);
+      box.blur = () => {
+        calls.push("blur");
+        origBlur();
+      };
+      box.focus = (options?: FocusOptions) => {
+        calls.push(options?.preventScroll ? "focus:preventScroll" : "focus");
+        origFocus(options);
+      };
+
+      const swipeRow = async (messageId: Message["id"], t: number) => {
+        const bubble = s.view.container.querySelector(
+          `li[data-message-id="${messageId}"] .pixel-bubble`,
+        ) as HTMLElement;
+        await rtl.act(async () => {
+          bubble.dispatchEvent(
+            makeTouchEvent("touchstart", [{ clientX: 240, clientY: 100 }], t),
+          );
+          bubble.dispatchEvent(
+            makeTouchEvent(
+              "touchmove",
+              [{ clientX: 150, clientY: 100 }],
+              t + 30,
+            ),
+          );
+          bubble.dispatchEvent(makeTouchEvent("touchend", [], t + 50));
+        });
+      };
+
+      // Keyboard open (844 - 500 = 344 > 100): must NOT blur on iOS Safari.
+      await swipeRow(f.answer.id, 100);
+      expect(calls).toEqual(["focus:preventScroll"]);
+
+      // Keyboard closed (844 - 844 = 0 <= 100): blurs then focuses cleanly.
+      calls.length = 0;
+      vvHeight = 844;
+      await swipeRow(f.userMessage.id, 300);
+      expect(calls).toEqual(["blur", "focus:preventScroll"]);
+    } finally {
+      if (origUaDesc) {
+        Object.defineProperty(navigator, "userAgent", origUaDesc);
+      }
+      if (origInnerHeightDesc) {
+        Object.defineProperty(window, "innerHeight", origInnerHeightDesc);
+      }
+      if (origVisualViewportDesc) {
+        Object.defineProperty(window, "visualViewport", origVisualViewportDesc);
+      } else {
+        delete (window as { visualViewport?: unknown }).visualViewport;
+      }
+    }
   });
 });
 

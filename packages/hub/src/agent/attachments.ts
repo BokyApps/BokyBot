@@ -35,12 +35,14 @@ import { cleanUntrusted, fenceUntrusted } from "./untrusted.ts";
 export interface LoadedAttachment {
   meta: Attachment;
   kind: "image" | "text" | "file";
-  /** Only for an image: the bytes as stored (omitted if unreadable or rejected). */
+  /** Only for an image: the bytes as stored (omitted if unreadable, busy, or rejected). */
   bytes?: Uint8Array;
   /** Only for text or JSON: the decoded, cleaned text. */
   text?: string;
   /** Set when an attached image was rejected as corrupt/unrepairable before reaching the model. */
   unreadableReason?: string;
+  /** Set when an attached image could not be verified this turn because image processing was busy. */
+  temporarilyUnavailable?: boolean;
 }
 
 /** The name a label may show: cleaned, quoted and newline characters replaced, bounded. */
@@ -97,6 +99,12 @@ export async function loadAttachments(
           kind: "image",
           unreadableReason: read.reason,
         });
+      } else if (read && "busy" in read && read.busy) {
+        out.push({
+          meta,
+          kind: "image",
+          temporarilyUnavailable: true,
+        });
       } else {
         out.push({
           meta,
@@ -146,6 +154,14 @@ export function attachmentSection(
           options.full
             ? `[An attached image "${name}" could not be decoded because the file appears malformed or corrupted. Let the user know so they can re-save or re-send it as PNG.]`
             : `Attached image "${name}" (could not be decoded; file appears malformed or corrupted).`,
+        );
+        continue;
+      }
+      if (one.temporarilyUnavailable) {
+        lines.push(
+          options.full
+            ? `[An attached image "${name}" is temporarily unavailable while image processing is busy. Let the user know they can retry shortly.]`
+            : `Attached image "${name}" (temporarily unavailable).`,
         );
         continue;
       }

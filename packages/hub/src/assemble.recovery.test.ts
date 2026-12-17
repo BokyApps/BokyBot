@@ -17,6 +17,7 @@ import { BOOTSTRAP_USER_ID } from "./auth.ts";
 import { silentLogger } from "./log.ts";
 import {
   RESTART_CRASH_BACKOFF_MS,
+  RESTART_PROGRESS_MIN_RUNTIME_MS,
   RESTART_RECOVERY_PROMPT,
   STARTUP_RECOVERY_BASE_DELAY_MS,
   tasksRepo,
@@ -137,13 +138,18 @@ test("assembled Hub applies bounded crash backoff across multiple crashes, reset
     return { llm, model: "scripted" };
   };
 
-  // Scripted model that completes one `think` tool call, then hangs on the follow-up turn.
-  const toolThenHangModel = (onToolTurnDone: () => void): ResolvedModel => {
+  // Scripted model that completes one `think` tool call after advancing past the
+  // minimum runtime gate, then hangs on the follow-up turn.
+  const toolThenHangModel = (
+    onBeforeTool: () => void,
+    onToolTurnDone: () => void,
+  ): ResolvedModel => {
     let calls = 0;
     const llm: ResolvedModel["llm"] = {
       async *stream(req) {
         calls += 1;
         if (calls === 1) {
+          onBeforeTool();
           yield {
             type: "tool_call" as const,
             callId: newId("toolCall"),
@@ -216,8 +222,10 @@ test("assembled Hub applies bounded crash backoff across multiple crashes, reset
     createdAt: nowMs,
     updatedAt: nowMs,
   });
-  // Simulate crash #1 by closing storage directly (without agent.close/onCleanShutdown).
-  init.storage.close();
+  // Simulate crash #1: stop Hub background timers without running agent.close()/onCleanShutdown()
+  // so `run1` stays `running` on disk and no test intervals leak against the closed DB.
+  init.agent.close = async () => {};
+  await init.close();
 
   // Boot #2 after crash #1: streak 1 (+0ms extra backoff).
   nowMs += 1_000;
@@ -241,9 +249,10 @@ test("assembled Hub applies bounded crash backoff across multiple crashes, reset
   const runningAfter1 = hub2.projects.repo.get(BOOTSTRAP_USER_ID, task.id);
   expect(runningAfter1?.lastRunStatus).toBe("running");
   expect(runningAfter1?.checkinCount).toBeUndefined();
-  hub2.projects.stop();
+  // Simulate crash #2: leave the live run `running` on disk while tearing down Hub timers.
+  hub2.agent.close = async () => {};
   hub2Closed = true;
-  hub2.storage.close();
+  await hub2.close();
 
   // Boot #3 after crash #2: streak 2 (+30s extra backoff).
   nowMs += 1_000;
@@ -254,7 +263,12 @@ test("assembled Hub applies bounded crash backoff across multiple crashes, reset
   const hub3 = await assembleHub(testConfig({ dataDir }), {
     logger: silentLogger,
     now: () => nowMs,
-    model: toolThenHangModel(() => toolCompleted?.()),
+    model: toolThenHangModel(
+      () => {
+        nowMs += RESTART_PROGRESS_MIN_RUNTIME_MS;
+      },
+      () => toolCompleted?.(),
+    ),
   });
   let hub3Closed = false;
   cleanups.push(() => (hub3Closed ? undefined : hub3.close()));

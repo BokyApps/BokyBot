@@ -253,4 +253,89 @@ describe("loadAttachments model-read JPEG defense-in-depth", () => {
     expect(replay[0]?.unreadableReason).toBe("jpeg could not be decoded");
     expect(corruptChecks).toBe(1);
   });
+
+  test("omits raw JPEG bytes and emits a clean temporarily unavailable note when readForModel returns busy, then retries on the next turn", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "boky-agent-att-busy-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const storage = openStorage({ dir, now: () => 3_000 });
+    cleanups.push(() => storage.close());
+    const user = newId("user");
+    storage.users.create({
+      id: user,
+      displayName: "Owner",
+      role: "owner",
+      createdAt: 1,
+    });
+
+    const malformedJpeg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9,
+    ]);
+    const repairedJpeg = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0x09, 0x08, 0x07, 0xff, 0xd9,
+    ]);
+    const legacyStore = createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      logger: silentLogger,
+      now: () => 3_000,
+      jpeg: structuralJpegNormalizer,
+    });
+    const jpgMeta = await legacyStore.saveUpload(user, {
+      bytes: malformedJpeg,
+      name: "busy-photo.jpg",
+    });
+
+    let attempt = 0;
+    const busyThenRepairedStore = createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      logger: silentLogger,
+      now: () => 3_000,
+      jpeg: {
+        async normalize() {
+          attempt++;
+          if (attempt === 1) {
+            return {
+              status: "busy",
+              reason: "djpeg internal timeout detail",
+            };
+          }
+          return {
+            status: "repaired",
+            bytes: repairedJpeg,
+            method: "jpegtran",
+          };
+        },
+      },
+    });
+
+    // Turn 1: busy -> omits raw bytes, emits clean Hub-authored note without codec internals.
+    const firstTurn = await loadAttachments(busyThenRepairedStore, user, [
+      jpgMeta,
+    ]);
+    expect(firstTurn).toHaveLength(1);
+    expect(firstTurn[0]?.kind).toBe("image");
+    expect(firstTurn[0]?.bytes).toBeUndefined();
+    expect(firstTurn[0]?.unreadableReason).toBeUndefined();
+    expect(firstTurn[0]?.temporarilyUnavailable).toBe(true);
+
+    const fullSection = attachmentSection(firstTurn, { full: true });
+    expect(fullSection).toContain("temporarily unavailable");
+    expect(fullSection).toContain("busy-photo.jpg");
+    expect(fullSection).not.toContain("djpeg");
+    expect(fullSection).not.toContain("internal timeout detail");
+
+    const historySection = attachmentSection(firstTurn, { full: false });
+    expect(historySection).toBe(
+      'Attached image "busy-photo.jpg" (temporarily unavailable).',
+    );
+
+    // Turn 2: busy was NOT cached -> retries normalization and delivers repaired bytes cleanly.
+    const secondTurn = await loadAttachments(busyThenRepairedStore, user, [
+      jpgMeta,
+    ]);
+    expect(secondTurn[0]?.bytes).toEqual(repairedJpeg);
+    expect(secondTurn[0]?.temporarilyUnavailable).toBeUndefined();
+    expect(attempt).toBe(2);
+  });
 });

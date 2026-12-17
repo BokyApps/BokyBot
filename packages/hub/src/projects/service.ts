@@ -53,6 +53,7 @@ import type { Emit, EventInput, EventStream } from "../stream/event-stream.ts";
 import { tasksRepo } from "./repo.ts";
 import {
   ensureTaskTargetConversation,
+  resolveTaskTargetConversation,
   type TaskTargetEnsurer,
 } from "./target-chat.ts";
 
@@ -89,6 +90,12 @@ export const RESTART_CRASH_BACKOFF_MS = [30_000, 120_000, 300_000] as const;
  * (15 minutes). A run that lasted at least this long before crashing resets the streak.
  */
 export const RESTART_RAPID_WINDOW_MS = 15 * 60_000;
+/**
+ * Minimum runtime (60 seconds) a run must survive alongside a completed tool call before
+ * resetting crash-loop backoff (`stallRecoveries`), so mid-turn crash loops that die shortly
+ * after their first tool call still apply bounded backoff.
+ */
+export const RESTART_PROGRESS_MIN_RUNTIME_MS = 60_000;
 /**
  * Returns the extra backoff delay in milliseconds for a rapid zero-progress crash streak:
  * `0` for `streak <= 1`, `steps[0]` (`30s`) for `2`, `steps[1]` (`2m`) for `3`, and
@@ -170,6 +177,8 @@ export interface TaskServiceOptions {
   restartCrashBackoffMs?: readonly number[] | undefined;
   /** Overrides `RESTART_RAPID_WINDOW_MS` (tests). */
   restartRapidWindowMs?: number | undefined;
+  /** Overrides `RESTART_PROGRESS_MIN_RUNTIME_MS` (tests). */
+  restartProgressMinRuntimeMs?: number | undefined;
   runtimeSessions: Pick<RuntimeSessionsRepo, "clear">;
   users: Pick<UsersRepo, "get">;
   runtimeSettings?: Pick<
@@ -482,6 +491,8 @@ export function createProjectService(options: TaskServiceOptions) {
     options.restartCrashBackoffMs ?? RESTART_CRASH_BACKOFF_MS;
   const restartRapidWindowMs =
     options.restartRapidWindowMs ?? RESTART_RAPID_WINDOW_MS;
+  const restartProgressMinRuntimeMs =
+    options.restartProgressMinRuntimeMs ?? RESTART_PROGRESS_MIN_RUNTIME_MS;
   const targetEnsurer: TaskTargetEnsurer = {
     getConversation: (u, id) => options.conversations.get(u, id),
     mainConversation: (u, botId) => options.conversations.main(u, botId),
@@ -1248,6 +1259,16 @@ export function createProjectService(options: TaskServiceOptions) {
       input.note !== undefined && input.note.trim() !== ""
         ? parseField(taskProse(TASK_NOTE_MAX), input.note, "check-in note")
         : undefined;
+    if (
+      noteText !== undefined &&
+      (noteText.trim() === RESTART_RECOVERY_PROMPT ||
+        noteText.trim() === STALL_RECOVERY_PROMPT)
+    ) {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        "Check-in note cannot match an internal Hub recovery prompt",
+      );
+    }
 
     return options.stream.commit((emit) => {
       const current = repo.get(userId, input.taskId);
@@ -1294,7 +1315,13 @@ export function createProjectService(options: TaskServiceOptions) {
     const parsedNote = rawNote
       ? taskProse(TASK_NOTE_MAX).safeParse(rawNote)
       : null;
-    const noteText = parsedNote?.success ? parsedNote.data : undefined;
+    const candidateNote = parsedNote?.success ? parsedNote.data : undefined;
+    const noteText =
+      candidateNote !== undefined &&
+      (candidateNote.trim() === RESTART_RECOVERY_PROMPT ||
+        candidateNote.trim() === STALL_RECOVERY_PROMPT)
+        ? undefined
+        : candidateNote;
 
     return options.stream.commit((emit) => {
       const current = repo.get(userId, taskId);
@@ -1685,8 +1712,9 @@ export function createProjectService(options: TaskServiceOptions) {
   };
 
   /**
-   * Resets any active crash-loop backoff streak as soon as the task's current run (or a
-   * direct child subagent run) completes a tool call (not `cancelled` or `denied`).
+   * Resets any active crash-loop backoff streak once the task's current run (or a direct
+   * child subagent run) completes a tool call (not `cancelled` or `denied`) after surviving
+   * at least `restartProgressMinRuntimeMs`, provided the streak is not from `stall_timeout`.
    */
   const onTraceStep = (step: TraceStep): void => {
     if (
@@ -1705,10 +1733,26 @@ export function createProjectService(options: TaskServiceOptions) {
     ) {
       return;
     }
+    const currentRun = options.runs?.get(step.userId, current.lastRunId);
+    if (!currentRun) {
+      return;
+    }
     if (
       step.runId !== current.lastRunId &&
       options.runs?.get(step.userId, step.runId)?.parentRunId !==
         current.lastRunId
+    ) {
+      return;
+    }
+    if (now() - currentRun.startedAt < restartProgressMinRuntimeMs) {
+      return;
+    }
+    if (
+      repo.previousTopLevelRunErrorCode(
+        step.userId,
+        current.conversationId,
+        current.lastRunId,
+      ) === "stall_timeout"
     ) {
       return;
     }
@@ -1735,8 +1779,9 @@ export function createProjectService(options: TaskServiceOptions) {
 
   /**
    * Clean Hub shutdown hook: clears crash-loop backoff (`stallRecoveries`) on all working
-   * tasks while leaving any armed `checkinAt` / `checkinPrompt` untouched. Kept separate
-   * from `close()` so test crashes calling `close()` preserve crash streaks.
+   * tasks (except those currently in a `stall_timeout` recovery streak) while leaving any
+   * armed `checkinAt` / `checkinPrompt` untouched. Kept separate from `close()` so test
+   * crashes calling `close()` preserve crash streaks.
    */
   const onCleanShutdown = (): void => {
     if (closed) return;
@@ -1750,6 +1795,15 @@ export function createProjectService(options: TaskServiceOptions) {
           (latest.stallRecoveries ?? 0) === 0
         ) {
           continue;
+        }
+        if (latest.lastRunId !== undefined && options.runs) {
+          const lastRun = options.runs.get(latest.userId, latest.lastRunId);
+          if (
+            lastRun?.status === "failed" &&
+            lastRun.error?.code === "stall_timeout"
+          ) {
+            continue;
+          }
         }
         const next: Task = {
           ...latest,
@@ -1952,12 +2006,33 @@ export function createProjectService(options: TaskServiceOptions) {
   };
 
   /**
+   * Returns true if pre-upgrade Hub code already paused this task and posted a
+   * `"**Task paused..."` notice in its target chat for `task.lastRunId`, so upgraded boot
+   * recovery does not unexpectedly fire old paused tasks.
+   */
+  const hasLegacyPauseNotice = (task: Task): boolean => {
+    if (task.lastRunId === undefined) return false;
+    const target = resolveTaskTargetConversation(
+      targetEnsurer,
+      task.userId,
+      task,
+    );
+    if (!target || target.id === task.conversationId) return false;
+    const notice = options.messages.finalForRun(
+      task.userId,
+      target.id,
+      task.lastRunId,
+    );
+    return Boolean(notice?.text.startsWith("**Task paused"));
+  };
+
+  /**
    * Resumes a working task whose last run a Hub restart or orphan crash interrupted by
    * scheduling a durable `RESTART_RECOVERY_PROMPT` check-in. Never permanently pauses the
    * task and never touches `checkinCount`. Clean restarts resume with `0ms` backoff and
    * clear `stallRecoveries`; rapid zero-progress crashes apply gentle bounded backoff
-   * (`30s -> 2m -> 5m` cap) that resets on tool-call progress, turn success, non-rapid
-   * crashes, or clean Hub shutdown.
+   * (`30s -> 2m -> 5m` cap) that resets on sustained tool-call progress, turn success,
+   * non-rapid crashes, or clean Hub shutdown.
    */
   const applyRestartRecovery = (
     task: Task,
@@ -1976,7 +2051,8 @@ export function createProjectService(options: TaskServiceOptions) {
         cur?.state !== "working" ||
         cur.scheduledAt !== undefined ||
         cur.checkinAt !== undefined ||
-        cur.lastRunId !== task.lastRunId
+        cur.lastRunId !== task.lastRunId ||
+        hasLegacyPauseNotice(cur)
       ) {
         return;
       }
@@ -1990,13 +2066,18 @@ export function createProjectService(options: TaskServiceOptions) {
       if (!wasCrashOrOrphan) {
         delete next.stallRecoveries;
       } else {
-        const madeProgress =
-          cur.lastRunId !== undefined &&
-          repo.hasCompletedToolCall(cur.userId, cur.lastRunId);
         const lastRun =
           cur.lastRunId !== undefined && options.runs
             ? options.runs.get(cur.userId, cur.lastRunId)
             : null;
+        const runDurationMs =
+          lastRun !== null && lastRun !== undefined
+            ? (lastRun.finishedAt ?? at) - lastRun.startedAt
+            : 0;
+        const madeProgress =
+          cur.lastRunId !== undefined &&
+          runDurationMs >= restartProgressMinRuntimeMs &&
+          repo.hasCompletedToolCall(cur.userId, cur.lastRunId);
         const notRapid =
           lastRun !== null &&
           lastRun !== undefined &&
@@ -2064,6 +2145,23 @@ export function createProjectService(options: TaskServiceOptions) {
       orphanRunSweepDone = true;
       sweptRunIds = sweepOrphanedRuns(at);
       result.sweptRuns = sweptRunIds.size;
+    }
+    // Reconcile any working task (including ones with an armed checkinAt) whose last run
+    // already committed a terminal status right before a crash (before `onRunEvent` ran),
+    // so `dueCheckins` and restart recovery see the accurate terminal status immediately.
+    if (options.runs) {
+      const staleTasks = repo.workingWithUnfinishedStatus();
+      if (staleTasks.length > 0) {
+        options.stream.commit((emit) => {
+          for (const task of staleTasks) {
+            if (task.lastRunId === undefined) continue;
+            const run = options.runs?.get(task.userId, task.lastRunId);
+            if (run && TERMINAL.has(run.status)) {
+              syncEndedRun(emit, run);
+            }
+          }
+        });
+      }
     }
     const handoffTasks = handoffPendingTasks();
     let slot = 0;

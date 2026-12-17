@@ -421,8 +421,21 @@ export interface AttachmentStoreOptions {
 
 /** Result of reading a stored attachment for model consumption (`readForModel`). */
 export type ModelAttachmentRead =
-  | { row: AttachmentRow; bytes: Uint8Array; rejected?: false }
-  | { row: AttachmentRow; bytes?: undefined; rejected: true; reason: string };
+  | { row: AttachmentRow; bytes: Uint8Array; rejected?: false; busy?: false }
+  | {
+      row: AttachmentRow;
+      bytes?: undefined;
+      rejected: true;
+      busy?: false;
+      reason: string;
+    }
+  | {
+      row: AttachmentRow;
+      bytes?: undefined;
+      rejected: false;
+      busy: true;
+      reason: string;
+    };
 
 export interface AttachmentStore {
   /** Hub adapters use the same validation, ownership and eviction path as node uploads. */
@@ -515,7 +528,8 @@ export interface AttachmentStore {
    * Reads an attachment for model consumption, normalizing/repairing already-stored malformed
    * JPEGs in memory (with a bounded LRU cache) so strict downstream vision decoders accept
    * historical attachments without mutating files on disk. Returns `{ row, rejected: true, reason }`
-   * (without bytes) when a stored JPEG is unrepairable so no runtime receives corrupt bytes.
+   * when a stored JPEG is unrepairable, or `{ row, rejected: false, busy: true, reason }` when
+   * codec workers are temporarily busy/timed out (without caching or forwarding raw bytes).
    */
   readForModel(
     userId: UserId,
@@ -1155,14 +1169,23 @@ export function createAttachmentStore(
           cacheSet(key, { kind: "repaired", bytes: result.bytes });
           return { row: loaded.row, bytes: result.bytes };
         case "busy":
-          log.warn("jpeg normalizer busy during model read; skipping cache", {
-            userId,
-            attachmentId: loaded.row.id,
+          log.warn(
+            "jpeg normalizer busy during model read; omitting image without caching",
+            {
+              userId,
+              attachmentId: loaded.row.id,
+              reason: result.reason,
+            },
+          );
+          // Never cache a transient busy/timeout result and never forward raw unverified
+          // JPEG bytes to any model; a subsequent turn can retry normalization cleanly.
+          return {
+            row: loaded.row,
+            bytes: undefined,
+            rejected: false,
+            busy: true,
             reason: result.reason,
-          });
-          // Never cache a transient busy/timeout result as pass-through or rejected;
-          // a subsequent turn can retry normalization once codec capacity frees up.
-          return loaded;
+          };
       }
     },
 

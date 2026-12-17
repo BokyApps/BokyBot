@@ -227,7 +227,7 @@ export async function runJpegSubprocess(
       proc.exited,
     ]);
     return {
-      exitCode,
+      exitCode: proc.signalCode ? null : exitCode,
       stdout: stdoutRes.bytes,
       stderr: new TextDecoder("utf-8", { fatal: false }).decode(
         stderrRes.bytes,
@@ -255,6 +255,15 @@ function isStrictOk(res: JpegSubprocessResult): boolean {
     res.exitCode === 0 &&
     res.stderr.trim() === ""
   );
+}
+
+/**
+ * Transient subprocess termination: either hit our wall-clock timeout or was killed by an
+ * external signal (e.g. host OOM SIGKILL, `exitCode === null` without `stdoutOverflow`).
+ * Classified as `"busy"` so transient host pressure never poisons the cache as `"rejected"`.
+ */
+function isTransientSubprocessFailure(res: JpegSubprocessResult): boolean {
+  return res.timedOut || (res.exitCode === null && !res.stdoutOverflow);
 }
 
 /**
@@ -421,8 +430,13 @@ export function createNativeJpegNormalizer(
               maxStderrBytes: STDERR_CAP_BYTES,
               discardStdout: true,
             });
-            if (strictRes.timedOut) {
-              return { status: "busy", reason: "jpeg strict check timed out" };
+            if (isTransientSubprocessFailure(strictRes)) {
+              return {
+                status: "busy",
+                reason: strictRes.timedOut
+                  ? "jpeg strict check timed out"
+                  : "jpeg strict check terminated by signal",
+              };
             }
             if (isStrictOk(strictRes)) {
               if (candidate.byteLength <= maxOutputBytes) {
@@ -455,8 +469,13 @@ export function createNativeJpegNormalizer(
             maxStdoutBytes: maxScalePnmBytes,
             maxStderrBytes: STDERR_CAP_BYTES,
           });
-          if (refRes.timedOut) {
-            return { status: "busy", reason: "jpeg decode timed out" };
+          if (isTransientSubprocessFailure(refRes)) {
+            return {
+              status: "busy",
+              reason: refRes.timedOut
+                ? "jpeg decode timed out"
+                : "jpeg decode terminated by signal",
+            };
           }
           if (!isTolerantOk(refRes)) {
             return {
@@ -487,7 +506,7 @@ export function createNativeJpegNormalizer(
                 ok: false;
                 reason: string;
                 blank?: boolean;
-                timedOut?: boolean;
+                busy?: boolean;
               }
           > => {
             if (
@@ -512,11 +531,13 @@ export function createNativeJpegNormalizer(
               maxStdoutBytes: maxScalePnmBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
             });
-            if (checkRes.timedOut) {
+            if (isTransientSubprocessFailure(checkRes)) {
               return {
                 ok: false,
-                reason: "strict verification timed out",
-                timedOut: true,
+                reason: checkRes.timedOut
+                  ? "strict verification timed out"
+                  : "strict verification terminated by signal",
+                busy: true,
               };
             }
             if (!isStrictOk(checkRes)) {
@@ -584,10 +605,12 @@ export function createNativeJpegNormalizer(
               maxStdoutBytes: maxJpegStdoutBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
             });
-            if (tranRes.timedOut) {
+            if (isTransientSubprocessFailure(tranRes)) {
               return {
                 status: "busy",
-                reason: "jpeg lossless repair timed out",
+                reason: tranRes.timedOut
+                  ? "jpeg lossless repair timed out"
+                  : "jpeg lossless repair terminated by signal",
               };
             }
             if (isTolerantOk(tranRes) && tranRes.stdout.byteLength > 0) {
@@ -600,7 +623,7 @@ export function createNativeJpegNormalizer(
                     method: "jpegtran",
                   };
                 }
-                if (verified.timedOut) {
+                if (verified.busy) {
                   return { status: "busy", reason: verified.reason };
                 }
                 if (verified.blank) {
@@ -630,10 +653,12 @@ export function createNativeJpegNormalizer(
               maxStdoutBytes: maxFullPnmBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
             });
-            if (fullRes.timedOut) {
+            if (isTransientSubprocessFailure(fullRes)) {
               return {
                 status: "busy",
-                reason: "full-resolution jpeg decode timed out",
+                reason: fullRes.timedOut
+                  ? "full-resolution jpeg decode timed out"
+                  : "full-resolution jpeg decode terminated by signal",
               };
             }
             const fullPnm = isTolerantOk(fullRes)
@@ -663,10 +688,12 @@ export function createNativeJpegNormalizer(
                   maxStdoutBytes: maxJpegStdoutBytes,
                   maxStderrBytes: STDERR_CAP_BYTES,
                 });
-                if (encRes.timedOut) {
+                if (isTransientSubprocessFailure(encRes)) {
                   return {
                     status: "busy",
-                    reason: "jpeg re-encode timed out",
+                    reason: encRes.timedOut
+                      ? "jpeg re-encode timed out"
+                      : "jpeg re-encode terminated by signal",
                   };
                 }
                 if (!isTolerantOk(encRes) || encRes.stdout.byteLength === 0) {
@@ -689,7 +716,7 @@ export function createNativeJpegNormalizer(
                     method: "reencode",
                   };
                 }
-                if (verified.timedOut) {
+                if (verified.busy) {
                   return { status: "busy", reason: verified.reason };
                 }
                 if (verified.blank) {

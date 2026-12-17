@@ -158,16 +158,20 @@ interface BubbleRect {
 async function getBubbleRect(
   page: Page,
   messageId: string,
+  bubbleSelector = ".pixel-bubble",
 ): Promise<BubbleRect> {
   const rect = await page.evaluate<BubbleRect | null>(
     `(() => {
-      const el = document.querySelector('li[data-message-id=${JSON.stringify(messageId)}] .pixel-bubble');
+      const el = document.querySelector('li[data-message-id=${JSON.stringify(messageId)}] ' + ${JSON.stringify(bubbleSelector)});
       if (!el) return null;
       const r = el.getBoundingClientRect();
       return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
     })()`,
   );
-  assert(rect !== null, `bubble not found for message ${messageId}`);
+  assert(
+    rect !== null,
+    `bubble (${bubbleSelector}) not found for message ${messageId}`,
+  );
   return rect;
 }
 
@@ -392,12 +396,20 @@ async function exerciseViewport(
       })()`,
     );
     await scrollMessageIntoView(page, MSG_USER_OWN.id);
-    const userRect = await getBubbleRect(page, MSG_USER_OWN.id);
-    const nearRightEdgeX = Math.min(viewport.width - 30, userRect.right - 8);
+    const userRect = await getBubbleRect(
+      page,
+      MSG_USER_OWN.id,
+      ".pixel-bubble-mine",
+    );
+    // Start inside the user's own right-aligned bubble near its right edge while staying
+    // clear of the 16px viewport edge guard (userAvatar sits to the right of the bubble).
+    const nearRightEdgeX = Math.min(viewport.width - 20, userRect.right - 8);
     assert(
-      viewport.width - nearRightEdgeX <= 45 &&
+      nearRightEdgeX > 16 &&
+        nearRightEdgeX < viewport.width - 16 &&
         nearRightEdgeX >= userRect.left &&
-        nearRightEdgeX <= userRect.right,
+        nearRightEdgeX <= userRect.right &&
+        userRect.right - nearRightEdgeX <= 24,
       `[${label}] user bubble rect unexpected for near-edge start: width=${viewport.width} startX=${nearRightEdgeX} rect=${JSON.stringify(userRect)}`,
     );
     await dispatchTouchSwipe(cdp, page, {
@@ -503,6 +515,7 @@ async function exerciseViewport(
     steps.push(`${label}: swipe 4 (slow-start 320ms hold)`);
 
     // 5. Repeat swipe on the same message while snap-back is still in flight
+    await page.evaluate("window.__swipeFocusEvents = [];");
     await dispatchTouchSwipe(cdp, page, {
       startX: slowStartX,
       startY: slowRect.top + slowRect.height / 2,
@@ -512,6 +525,9 @@ async function exerciseViewport(
     });
     await page.waitForTimeout(280);
     const s5 = await readSwipeState(page);
+    const s5FocusEvents = await page.evaluate<string[]>(
+      "window.__swipeFocusEvents ?? []",
+    );
     assert(
       s5.replyBarText?.includes(MSG_SLOW_START.text),
       `[${label}] swipe 5 (repeat during snap-back) lost reply bar: ${JSON.stringify(s5)}`,
@@ -519,6 +535,10 @@ async function exerciseViewport(
     assert(
       s5.textareaFocused,
       `[${label}] swipe 5 (repeat during snap-back) lost textarea focus`,
+    );
+    assert(
+      s5FocusEvents.includes("blur") && s5FocusEvents.includes("focus"),
+      `[${label}] swipe 5 (repeat during snap-back) did not run a fresh blur/focus cycle: ${JSON.stringify(s5FocusEvents)}`,
     );
     assert(
       s5.lingeringDragging === 0 && s5.lingeringSnap === 0,

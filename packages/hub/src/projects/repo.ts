@@ -380,6 +380,30 @@ export function tasksRepo(db: Database) {
     },
 
     /**
+     * Cross-user: working tasks whose `last_run_status` is still unfinished (`queued`,
+     * `running`, or `awaiting_approval`), including tasks that already have a `checkin_at`
+     * armed. Used at startup to reconcile tasks whose run committed a terminal status just
+     * before the Hub crashed (before `onRunEvent` could update the task row).
+     */
+    workingWithUnfinishedStatus(): Task[] {
+      return db
+        .query<TaskRow, []>(
+          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
+                  title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                  checkin_count, stall_recoveries, last_run_id, last_run_status,
+                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                  tainted, taint_sources, created_at, updated_at, settled_at
+           FROM tasks
+           WHERE state = 'working'
+             AND last_run_id IS NOT NULL
+             AND last_run_status IN ('queued', 'running', 'awaiting_approval')
+           ORDER BY updated_at ASC, created_at ASC, id ASC`,
+        )
+        .all()
+        .map(rowToTask);
+    },
+
+    /**
      * Cross-user: working tasks with a non-zero `stall_recoveries` streak, used on clean
      * Hub shutdown to reset crash-loop backoff without scanning settled or zero-streak rows.
      */
@@ -426,8 +450,10 @@ export function tasksRepo(db: Database) {
     },
 
     /**
-     * Error code of the most recent top-level run in `conversationId` other than
-     * `excludeRunId`, or `null` when none exists or that run has no error code.
+     * Error code of the most recent top-level (`task` or `user`) run in `conversationId`
+     * other than `excludeRunId`, or `null` when none exists or that run has no error code.
+     * Filters by `trigger IN ('task', 'user')` rather than `parent_run_id IS NULL` because
+     * bot-spawned initial task runs record their spawning chat's run in `parent_run_id`.
      */
     previousTopLevelRunErrorCode(
       userId: UserId,
@@ -441,7 +467,7 @@ export function tasksRepo(db: Database) {
            WHERE user_id = ?
              AND conversation_id = ?
              AND id != ?
-             AND parent_run_id IS NULL
+             AND trigger_kind IN ('task', 'user')
            ORDER BY started_at DESC, rowid DESC
            LIMIT 1`,
         )

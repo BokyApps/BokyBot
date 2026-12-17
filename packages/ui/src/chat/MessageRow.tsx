@@ -146,6 +146,56 @@ export function MessageRow({
       return undefined;
     };
 
+    const countTouchesInRow = (
+      touches: TouchList | undefined,
+      el: HTMLElement,
+    ): number => {
+      if (!touches) return 0;
+      let count = 0;
+      for (let i = 0; i < touches.length; i += 1) {
+        const t = touches[i];
+        if (t && t.target instanceof Node && el.contains(t.target)) {
+          count += 1;
+        }
+      }
+      return count;
+    };
+
+    const hasTouchTargets = (touches: TouchList | undefined): boolean => {
+      if (!touches) return false;
+      for (let i = 0; i < touches.length; i += 1) {
+        if (touches[i]?.target instanceof Node) return true;
+      }
+      return false;
+    };
+
+    const findTouchInRow = (
+      touches: TouchList | undefined,
+      el: HTMLElement,
+    ): Touch | undefined => {
+      if (!touches) return undefined;
+      for (let i = 0; i < touches.length; i += 1) {
+        const t = touches[i];
+        if (t && t.target instanceof Node && el.contains(t.target)) {
+          return t;
+        }
+      }
+      return undefined;
+    };
+
+    const activeRowTouchCount = (e: TouchEvent): number => {
+      const targetTouchCount = e.targetTouches?.length ?? 0;
+      if (hasTouchTargets(e.touches)) {
+        return Math.max(countTouchesInRow(e.touches, rowEl), targetTouchCount);
+      }
+      return (e.targetTouches ?? e.touches)?.length ?? 0;
+    };
+
+    const prefersReducedMotion = (): boolean =>
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
     const hasExpandedSelection = (): boolean => {
       if (
         typeof window === "undefined" ||
@@ -188,6 +238,10 @@ export function MessageRow({
     };
 
     const snapBack = () => {
+      if (prefersReducedMotion()) {
+        resetVisuals();
+        return;
+      }
       const currentContent = contentRef.current;
       const currentIcon = iconRef.current;
       if (currentContent) {
@@ -215,8 +269,7 @@ export function MessageRow({
     };
 
     const onTouchStart = (e: TouchEvent) => {
-      const rowTouches = e.targetTouches ?? e.touches;
-      if (rowTouches.length !== 1) {
+      if (activeRowTouchCount(e) !== 1) {
         abortGesture(true);
         return;
       }
@@ -229,7 +282,11 @@ export function MessageRow({
         gesture = null;
         return;
       }
-      const touch = rowTouches[0] ?? e.changedTouches?.[0];
+      const touch =
+        e.targetTouches?.[0] ??
+        findTouchInRow(e.touches, rowEl) ??
+        e.touches?.[0] ??
+        e.changedTouches?.[0];
       if (!touch) {
         gesture = null;
         return;
@@ -261,8 +318,7 @@ export function MessageRow({
 
     const onTouchMove = (e: TouchEvent) => {
       if (!gesture) return;
-      const rowTouches = e.targetTouches ?? e.touches;
-      if (rowTouches.length > 1 || hasExpandedSelection()) {
+      if (activeRowTouchCount(e) > 1 || hasExpandedSelection()) {
         abortGesture(true);
         return;
       }
@@ -383,7 +439,9 @@ export function MessageRow({
     rowEl.addEventListener("touchcancel", onTouchCancel, { passive: true });
     rowEl.addEventListener("contextmenu", onContextMenu);
     contentEl?.addEventListener("transitionend", onContentTransitionEnd);
+    contentEl?.addEventListener("transitioncancel", onContentTransitionEnd);
     iconEl?.addEventListener("transitionend", onIconTransitionEnd);
+    iconEl?.addEventListener("transitioncancel", onIconTransitionEnd);
     document.addEventListener("selectionchange", onSelectionChange);
     window.addEventListener("blur", onWindowBlur);
     return () => {
@@ -393,7 +451,12 @@ export function MessageRow({
       rowEl.removeEventListener("touchcancel", onTouchCancel);
       rowEl.removeEventListener("contextmenu", onContextMenu);
       contentEl?.removeEventListener("transitionend", onContentTransitionEnd);
+      contentEl?.removeEventListener(
+        "transitioncancel",
+        onContentTransitionEnd,
+      );
       iconEl?.removeEventListener("transitionend", onIconTransitionEnd);
+      iconEl?.removeEventListener("transitioncancel", onIconTransitionEnd);
       document.removeEventListener("selectionchange", onSelectionChange);
       window.removeEventListener("blur", onWindowBlur);
       gesture = null;

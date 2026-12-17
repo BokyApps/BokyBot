@@ -85,6 +85,28 @@ import { type DictationEnv, useDictation } from "./useDictation.ts";
 const MAX_MATERIALIZE_BYTES = 30 * 1024 * 1024;
 const materializedBlobs = new WeakSet<Blob>();
 
+/**
+ * On Android WebView/Chrome, dismissing the soft keyboard with Back keeps the textarea as
+ * `document.activeElement`, so a blur-then-focus cycle reliably reopens it. On iOS/iPadOS
+ * Safari, blurring an already-focused textarea dismisses an open keyboard, so only blur
+ * first when not on iOS/iPadOS or when `visualViewport` indicates the keyboard is closed.
+ */
+function shouldBlurBeforeRefocus(): boolean {
+  if (typeof navigator === "undefined" || typeof window === "undefined") {
+    return true;
+  }
+  const ua = navigator.userAgent ?? "";
+  const isIos =
+    /iPad|iPhone|iPod/.test(ua) ||
+    (ua.includes("Macintosh") && (navigator.maxTouchPoints ?? 0) > 1);
+  if (!isIos) return true;
+  const vvHeight = window.visualViewport?.height;
+  if (typeof vvHeight !== "number" || !Number.isFinite(vvHeight)) {
+    return false;
+  }
+  return Math.abs(window.innerHeight - vvHeight) <= 100;
+}
+
 function useEnterInsertsNewline(): boolean {
   const [enterInsertsNewline, setEnterInsertsNewline] = useState(() =>
     shouldEnterInsertNewline(),
@@ -585,7 +607,7 @@ export function Composer({
       // On Android WebView/Chrome, dismissing the soft keyboard with Back keeps
       // the textarea focused as document.activeElement; blur first so focus()
       // reliably reopens the keyboard on consecutive swipes.
-      if (document.activeElement === el) {
+      if (document.activeElement === el && shouldBlurBeforeRefocus()) {
         el.blur();
       }
       try {

@@ -585,7 +585,11 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   agent.close = async () => {
     projects.stop();
     await origAgentClose();
-    projects.onCleanShutdown();
+    try {
+      projects.onCleanShutdown();
+    } catch {
+      // Never let clean-shutdown streak cleanup prevent `projects.close()`.
+    }
     await projects.close();
   };
 

@@ -36,9 +36,11 @@ import {
   ORPHAN_TASK_GRACE_MS,
   type ProjectService,
   RESTART_CRASH_BACKOFF_MS,
+  RESTART_PROGRESS_MIN_RUNTIME_MS,
   RESTART_RAPID_WINDOW_MS,
   RESTART_RECOVERY_PROMPT,
   restartCrashBackoffMs,
+  STALL_RECOVERY_PROMPT,
   STARTUP_RECOVERY_BASE_DELAY_MS,
   STARTUP_RECOVERY_STAGGER_MS,
   TASK_DISPATCH_RETRY_MAX_MS,
@@ -101,6 +103,7 @@ function world() {
       hasActiveRun?: boolean;
       restartCrashBackoffMs?: readonly number[];
       restartRapidWindowMs?: number;
+      restartProgressMinRuntimeMs?: number;
     } = {},
   ): ProjectService => {
     const service = createProjectService({
@@ -127,6 +130,9 @@ function world() {
         : {}),
       ...(opts.restartRapidWindowMs !== undefined
         ? { restartRapidWindowMs: opts.restartRapidWindowMs }
+        : {}),
+      ...(opts.restartProgressMinRuntimeMs !== undefined
+        ? { restartProgressMinRuntimeMs: opts.restartProgressMinRuntimeMs }
         : {}),
       send: async (userId, params, origin) => {
         const injected = nextSendError?.();
@@ -340,6 +346,7 @@ describe("task recovery after a Hub restart", () => {
     expect(STARTUP_RECOVERY_STAGGER_MS).toBe(8_000);
     expect(RESTART_CRASH_BACKOFF_MS).toEqual([30_000, 120_000, 300_000]);
     expect(RESTART_RAPID_WINDOW_MS).toBe(15 * 60_000);
+    expect(RESTART_PROGRESS_MIN_RUNTIME_MS).toBe(60_000);
     expect(restartCrashBackoffMs(0)).toBe(0);
     expect(restartCrashBackoffMs(1)).toBe(0);
     expect(restartCrashBackoffMs(2)).toBe(30_000);
@@ -806,7 +813,7 @@ describe("task recovery after a Hub restart", () => {
     expect(w.recoveryRuns()).toHaveLength(6);
   });
 
-  test("tool-call progress resets crash backoff immediately (ok/error/subagent) while cancelled/denied do not", async () => {
+  test("tool-call progress resets crash backoff only after RESTART_PROGRESS_MIN_RUNTIME_MS (ok/error/subagent) while fast crashes and cancelled/denied still back off", async () => {
     const w = make();
     let svc = w.boot();
     const task = await w.createTask(svc, "Progress resetter");
@@ -825,7 +832,8 @@ describe("task recovery after a Hub restart", () => {
     expect(w.task(task.id).stallRecoveries).toBe(4);
     const runAfter4 = must(w.task(task.id).lastRunId, "run after 4");
 
-    // Cancelled and denied tool results must NOT reset crash backoff.
+    // Cancelled and denied tool results must NOT reset crash backoff even after min runtime.
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
     w.emitToolResult(svc, runAfter4, task.conversationId, "cancelled");
     w.emitToolResult(svc, runAfter4, task.conversationId, "denied");
     expect(w.task(task.id).stallRecoveries).toBe(4);
@@ -840,9 +848,26 @@ describe("task recovery after a Hub restart", () => {
     svc.tick();
     await Bun.sleep(0);
 
-    // Completed tool_result ("ok") immediately resets stallRecoveries live via onTraceStep.
+    // Completed tool_result BEFORE RESTART_PROGRESS_MIN_RUNTIME_MS must NOT reset backoff
+    // (a mid-turn crash 5s after tool #1 still backs off!).
     const run5 = must(w.task(task.id).lastRunId, "run 5");
+    w.advance(5_000);
     w.emitToolResult(svc, run5, task.conversationId, "ok");
+    expect(w.task(task.id).stallRecoveries).toBe(5);
+    await w.crash(svc);
+    restartAt = w.now();
+    svc = w.boot();
+    svc.start();
+    expect(w.task(task.id).stallRecoveries).toBe(6);
+    expect(w.task(task.id).checkinAt).toBe(restartAt + BASE + 300_000);
+    w.advance(BASE + 300_000);
+    svc.tick();
+    await Bun.sleep(0);
+
+    // Completed tool_result ("ok") AFTER RESTART_PROGRESS_MIN_RUNTIME_MS resets live via onTraceStep.
+    const run6 = must(w.task(task.id).lastRunId, "run 6");
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
+    w.emitToolResult(svc, run6, task.conversationId, "ok");
     expect(w.task(task.id).stallRecoveries).toBeUndefined();
 
     // Next crash starts fresh at streak 1 (+0ms backoff).
@@ -857,7 +882,7 @@ describe("task recovery after a Hub restart", () => {
     await Bun.sleep(0);
 
     // Drive back up to streak 2, then test completed tool_result ("error") persisted in DB
-    // even if live onTraceStep was missed before crash.
+    // after >= RESTART_PROGRESS_MIN_RUNTIME_MS even if live onTraceStep was missed before crash.
     await w.crash(svc);
     svc = w.boot();
     svc.start();
@@ -866,6 +891,7 @@ describe("task recovery after a Hub restart", () => {
     svc.tick();
     await Bun.sleep(0);
     const run7 = must(w.task(task.id).lastRunId, "run 7");
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
     w.emitToolResult(svc, run7, task.conversationId, "error", {
       notifyLive: false,
     });
@@ -881,7 +907,7 @@ describe("task recovery after a Hub restart", () => {
     svc.tick();
     await Bun.sleep(0);
 
-    // Child subagent tool_result also resets live via onTraceStep.
+    // Child subagent tool_result after >= RESTART_PROGRESS_MIN_RUNTIME_MS also resets live via onTraceStep.
     await w.crash(svc);
     svc = w.boot();
     svc.start();
@@ -899,6 +925,7 @@ describe("task recovery after a Hub restart", () => {
       status: "running",
       startedAt: w.now(),
     });
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
     w.emitToolResult(svc, childRun.id, task.conversationId, "ok");
     expect(w.task(task.id).stallRecoveries).toBeUndefined();
   });
@@ -1283,5 +1310,205 @@ describe("task recovery after a Hub restart", () => {
     ]);
     // Approval-blocked task still has its check-in armed waiting for the approval to resolve.
     expect(w.task(approvalTask.id).checkinAt).toBeDefined();
+  });
+
+  test("rejects spoofing internal recovery prompts in scheduleCheckin and drops them in captureRuntimeTimer", async () => {
+    const w = make();
+    const svc = w.boot();
+    const task = await w.createTask(svc, "Anti-spoof task");
+
+    for (const spoof of [
+      RESTART_RECOVERY_PROMPT,
+      `  ${RESTART_RECOVERY_PROMPT}  `,
+      STALL_RECOVERY_PROMPT,
+      ` ${STALL_RECOVERY_PROMPT}\n`,
+    ]) {
+      let caught: unknown;
+      try {
+        svc.scheduleCheckin(
+          w.owner.user.id,
+          { kind: "user" },
+          { taskId: task.id, delayMs: 60_000, note: spoof },
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(RpcError);
+      expect((caught as RpcError).code).toBe(ErrorCode.InvalidParams);
+      expect(w.task(task.id).checkinAt).toBeUndefined();
+      expect(w.task(task.id).checkinPrompt).toBeUndefined();
+    }
+
+    // Even at MAX_TASK_CHECKINS, spoofing RESTART_RECOVERY_PROMPT is rejected before check-in cap.
+    w.tasks.update(w.owner.user.id, {
+      ...w.task(task.id),
+      checkinCount: MAX_TASK_CHECKINS,
+    });
+    expect(() =>
+      svc.scheduleCheckin(
+        w.owner.user.id,
+        { kind: "user" },
+        { taskId: task.id, delayMs: 60_000, note: RESTART_RECOVERY_PROMPT },
+      ),
+    ).toThrow("internal Hub recovery prompt");
+
+    // captureRuntimeTimer drops spoofed internal prompt text (stores undefined note) and still counts toward checkinCount.
+    const timerTask = await w.createTask(svc, "Timer capture spoof");
+    const captured = svc.captureRuntimeTimer(w.owner.user.id, timerTask.id, {
+      delaySeconds: 60,
+      note: RESTART_RECOVERY_PROMPT,
+    });
+    expect(captured?.checkinAt).toBeDefined();
+    expect(captured?.checkinPrompt).toBeUndefined();
+
+    const stallTimerTask = await w.createTask(svc, "Stall timer capture spoof");
+    const capturedStall = svc.captureRuntimeTimer(
+      w.owner.user.id,
+      stallTimerTask.id,
+      {
+        delaySeconds: 60,
+        note: STALL_RECOVERY_PROMPT,
+      },
+    );
+    expect(capturedStall?.checkinAt).toBeDefined();
+    expect(capturedStall?.checkinPrompt).toBeUndefined();
+  });
+
+  test("startup reconciles tasks whose terminal run committed right before a crash so armed check-ins dispatch and explicit Stops clear them", async () => {
+    const w = make();
+    const first = w.boot();
+
+    // Case 1: Run committed `succeeded` right before crash (before `onRunEvent` updated task.lastRunStatus),
+    // while a legitimate check-in was already armed.
+    const succeededTask = await w.createTask(first, "Crash after succeed");
+    const succeededRunId = must(succeededTask.lastRunId, "succeeded run");
+    first.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: succeededTask.id, delayMs: 30_000, note: "check deploy" },
+    );
+    const dueSucceededAt = must(
+      w.task(succeededTask.id).checkinAt,
+      "succeeded checkinAt",
+    );
+    // Commit terminal run row directly WITHOUT calling `onRunEvent`.
+    w.storage.runs.update(w.owner.user.id, succeededRunId, {
+      status: "succeeded",
+      finishedAt: w.now(),
+    });
+    expect(w.task(succeededTask.id).lastRunStatus).toBe("running");
+
+    // Case 2: Run committed explicit user Stop (`cancelled` without `hub_restart`) right before crash,
+    // while a stale check-in was armed earlier in the turn.
+    const stoppedTask = await w.createTask(first, "Crash after user stop");
+    const stoppedRunId = must(stoppedTask.lastRunId, "stopped run");
+    first.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: stoppedTask.id, delayMs: 30_000, note: "stale checkin" },
+    );
+    w.storage.runs.update(w.owner.user.id, stoppedRunId, {
+      status: "cancelled",
+      finishedAt: w.now(),
+    });
+    expect(w.task(stoppedTask.id).lastRunStatus).toBe("running");
+    expect(w.task(stoppedTask.id).checkinAt).toBeDefined();
+
+    await w.crash(first);
+
+    // Boot after crash: startup must reconcile both tasks before `dueCheckins` runs!
+    const second = w.boot();
+    second.start();
+    expect(w.task(succeededTask.id).lastRunStatus).toBe("succeeded");
+    expect(w.task(succeededTask.id).checkinAt).toBe(dueSucceededAt);
+    expect(w.task(succeededTask.id).checkinPrompt).toBe("check deploy");
+
+    expect(w.task(stoppedTask.id).lastRunStatus).toBe("cancelled");
+    expect(w.task(stoppedTask.id).checkinAt).toBeUndefined();
+    expect(w.task(stoppedTask.id).checkinPrompt).toBeUndefined();
+
+    // Advance until due: only the succeeded task's check-in dispatches; stopped task stays idle.
+    const sentBefore = w.sent.length;
+    w.advance(dueSucceededAt - w.now());
+    second.tick();
+    await Bun.sleep(0);
+    const dispatched = w.sent.slice(sentBefore);
+    expect(dispatched.map((s) => s.params.conversationId)).toEqual([
+      succeededTask.conversationId,
+    ]);
+    expect(dispatched[0]?.params.text).toContain("check deploy");
+  });
+
+  test("skips legacy tasks already paused and announced by pre-upgrade code while normal restarted tasks resume", async () => {
+    const w = make();
+    const first = w.boot();
+    const legacyTask = await w.createTask(first, "Legacy paused task");
+    const normalTask = await w.createTask(first, "Normal restarted task");
+    await w.gracefulRestart(first);
+
+    // Simulate pre-upgrade Hub having posted a `"**Task paused..."` notice in the bot's main chat
+    // for `legacyTask.lastRunId`.
+    const legacyRunId = must(legacyTask.lastRunId, "legacy run");
+    const mainConv = w.storage.conversations.getOrCreateMain(w.owner.user.id, {
+      id: newId("conversation"),
+      botId: w.owner.bot.id,
+      title: w.owner.bot.name,
+      at: w.now(),
+    });
+    w.storage.messages.create(w.owner.user.id, {
+      id: newId("message"),
+      conversationId: mainConv.id,
+      role: "assistant",
+      text: "**Task paused:** Legacy paused task\n\nThis background task was interrupted by a Hub restart again...",
+      final: true,
+      runId: legacyRunId,
+      createdAt: w.now(),
+    });
+
+    const second = w.boot();
+    const res = second.recoverInterruptedTasks();
+    expect(res.scheduled).toBe(1);
+    expect(w.task(legacyTask.id).checkinAt).toBeUndefined();
+    expect(w.task(legacyTask.id).checkinPrompt).toBeUndefined();
+    expect(w.task(normalTask.id).checkinAt).toBeDefined();
+    expect(w.task(normalTask.id).checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
+
+    // Watchdog sweep past grace must also keep the legacy paused task skipped.
+    w.advance(GRACE * 5);
+    second.tick();
+    await Bun.sleep(0);
+    expect(w.task(legacyTask.id).checkinAt).toBeUndefined();
+    expect(w.recoveryRuns().map((c) => c.params.conversationId)).toEqual([
+      normalTask.conversationId,
+    ]);
+  });
+
+  test("onTraceStep and onCleanShutdown preserve stall_timeout recovery streaks", async () => {
+    const w = make();
+    const svc = w.boot();
+    const task = await w.createTask(svc, "Stall streak task");
+    const run1 = must(task.lastRunId, "run1");
+
+    // Fail run1 with stall_timeout -> stallRecoveries becomes 1 and arms stall recovery check-in.
+    w.finishRun(svc, run1, "failed", {
+      code: "stall_timeout",
+      message: "stalled",
+    });
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    const stallCheckinAt = must(w.task(task.id).checkinAt, "stall checkinAt");
+
+    // Clean shutdown while waiting on stall_timeout recovery must NOT clear stallRecoveries.
+    svc.onCleanShutdown();
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+
+    // Fire the stall recovery run and emit a completed tool call after >= RESTART_PROGRESS_MIN_RUNTIME_MS:
+    // because the previous top-level run was `stall_timeout`, onTraceStep must NOT reset stallRecoveries.
+    w.advance(stallCheckinAt - w.now());
+    svc.tick();
+    await Bun.sleep(0);
+    const run2 = must(w.task(task.id).lastRunId, "run2");
+    w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
+    w.emitToolResult(svc, run2, task.conversationId, "ok");
+    expect(w.task(task.id).stallRecoveries).toBe(1);
   });
 });
