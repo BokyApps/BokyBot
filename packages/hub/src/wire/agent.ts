@@ -241,6 +241,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       event.type === "run.finished"
     ) {
       projects.onRunEvent(event);
+    } else if (event.type === "trace.step") {
+      projects.onTraceStep(event.data.step);
     } else if (event.type === "hub.settings.changed") {
       const next = event.data.settings.features.projects;
       if (next !== projectsEnabled) {
@@ -578,11 +580,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   agentLoop = agent;
   const origAgentClose = agent.close.bind(agent);
   // Shutdown order matters for task recovery: no scheduler tick starts a run while runs
-  // are being stopped, and `projects` still sees every run's `run.finished` (tagged
-  // `hub_restart` by the loop) before it closes.
+  // are being stopped, `projects` still sees every run's `run.finished` (tagged
+  // `hub_restart` by the loop), and clean shutdown resets crash-loop backoff before close.
   agent.close = async () => {
     projects.stop();
     await origAgentClose();
+    projects.onCleanShutdown();
     await projects.close();
   };
 
