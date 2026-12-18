@@ -13,6 +13,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "@bokybot/hub";
+import { commandcodeSupported } from "../../packages/hub/src/runtimes/commandcode.ts";
 
 const root = join(import.meta.dir, "..", "..");
 const dockerfile = readFileSync(join(root, "deploy", "Dockerfile"), "utf8");
@@ -127,6 +128,15 @@ describe("the Dockerfile", () => {
     expect(runtime).toContain("AGY_CLI_DISABLE_AUTO_UPDATE=1");
     expect(runtime).toContain("DISABLE_AUTOUPDATER=1");
     expect(runtime).toContain("COMMANDCODE_SKIP_UPDATES=1");
+  });
+
+  test("pins Command Code to an exact supported version with --ignore-scripts", () => {
+    const match =
+      /npm install -g --ignore-scripts command-code@(\d+\.\d+\.\d+)\b/.exec(
+        runtime,
+      );
+    expect(match?.[1]).toBeDefined();
+    expect(commandcodeSupported(match?.[1])).toBe(true);
   });
 
   test("copies only workspace package.json manifests before bun install so native/Android edits do not bust the install cache", () => {

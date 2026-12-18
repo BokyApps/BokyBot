@@ -416,7 +416,7 @@ test("Command Code guided sign-in passes BROWSER=false, relays studio URL + past
     `#!/bin/sh
 state="$HOME/.commandcode/auth.json"
 case "$1" in
---version) echo "1.95.0";;
+--version) echo "1.100.0";;
 status)
   if [ -s "$state" ]; then echo "✔ Authenticated as studio-user"; else echo "Not logged in"; exit 1; fi;;
 logout)
@@ -479,7 +479,7 @@ const state = join(dir, "auth.json");
 const cmd = process.argv[2];
 
 if (cmd === "--version") {
-  console.log("1.95.0");
+  console.log("1.100.0");
   process.exit(0);
 }
 if (cmd === "status") {

@@ -125,7 +125,7 @@ LABEL org.bokybot.preflight="1"
 # `libjpeg-turbo-utils`: provides `djpeg`, `jpegtran`, and `cjpeg` for strict JPEG validation and lossless/tolerant auto-repair.
 RUN apk upgrade --no-cache \
  && apk add --no-cache tini nodejs npm bubblewrap socat bash git curl jq openssh-client libjpeg-turbo-utils \
- && npm install -g --ignore-scripts command-code@1.95.0 \
+ && npm install -g --ignore-scripts command-code@1.100.0 \
  && npm cache clean --force \
  && mkdir -p /data && chown bun:bun /data
 

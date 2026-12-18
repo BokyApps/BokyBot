@@ -26,6 +26,7 @@ import {
   codexSignIn,
   codexSupported,
 } from "./codex.ts";
+import { commandcodeSupported } from "./commandcode.ts";
 
 const HARNESSES: readonly {
   id: HarnessId;
@@ -389,7 +390,8 @@ export function harnessScanner(options: HarnessScanOptions) {
       !!v &&
       ((id === "claude-code" && !claudeSupported(v)) ||
         (id === "codex" && !codexSupported(v)) ||
-        (id === "antigravity" && !antigravitySupported(v)));
+        (id === "antigravity" && !antigravitySupported(v)) ||
+        (id === "commandcode" && !commandcodeSupported(v)));
     const view: HarnessView = {
       id,
       found: copy ? "managed" : "system",
@@ -415,6 +417,7 @@ export function harnessScanner(options: HarnessScanOptions) {
     }
     // OB-29: `commandcode status` prints `✔ Authenticated as <name>`, or `✔ Authenticated` without a username for API keys.
     if (id === "commandcode") {
+      if (tooOld) return view;
       await mkdir(dirs.home, { recursive: true, mode: 0o700 });
       const out = await run(
         [path, "status"],
@@ -505,7 +508,9 @@ export function harnessScanner(options: HarnessScanOptions) {
               status.found === "none"
                 ? "Not installed"
                 : status.tooOld
-                  ? "Too old: update it in Settings"
+                  ? id === "commandcode"
+                    ? "Too old: update the Hub image or Command Code CLI"
+                    : "Too old: update it in Settings"
                   : status.signIn === "refused"
                     ? "This account can't be used here"
                     : status.signIn !== "signed-in"

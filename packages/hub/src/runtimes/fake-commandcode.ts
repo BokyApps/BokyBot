@@ -7,7 +7,9 @@
  * `FAKE_CC_TOOLS`: JSON `[{name, input}]` to attempt. `FAKE_CC_ARGV`: a file the argv and
  * the prompt are written to. `FAKE_CC_FAIL=1`: exit 1 with no result. `FAKE_CC_HANG=1`:
  * never finish (for cancel). `FAKE_CC_LOST_RESUME=1`: a `--resume` run fails before it
- * starts, as one from another project does (OB-98).
+ * starts, as one from another project does (OB-98). `FAKE_CC_API_ERROR=<code>`: after
+ * `run_start`, emits hostile `run_error` and error `result` (including optional
+ * `FAKE_CC_API_ERROR_TEXT`) and exits with `<code>`.
  */
 import { join } from "node:path";
 
@@ -47,6 +49,19 @@ const resume = args.indexOf("--resume");
 const sessionId =
   resume >= 0 ? args[resume + 1] : "11111111-2222-3333-4444-555555555555";
 event({ type: "run_start", sessionId });
+if (process.env.FAKE_CC_API_ERROR) {
+  const code = Number(process.env.FAKE_CC_API_ERROR);
+  const hostile = [
+    process.env.FAKE_CC_API_ERROR_TEXT ?? "Forbidden",
+    "tok=untrusted-secret-value-42",
+    "https://internal.example.invalid/v1/debug",
+    "/var/lib/secret/path",
+    "\x1b[31mANSI-ESCAPE\x1b[0m",
+  ].join("\n");
+  event({ type: "run_error", error: { message: hostile } });
+  out({ type: "result", subtype: "error", sessionId, error: hostile });
+  process.exit(Number.isFinite(code) ? code : 1);
+}
 
 const settings = await Bun.file(
   join(process.env.HOME ?? "", ".commandcode", "settings.json"),
