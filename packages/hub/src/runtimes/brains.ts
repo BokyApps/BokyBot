@@ -69,7 +69,10 @@ export interface BrainHandlerOptions {
 /** Why a harness can't be picked now, in the card's words (DF-50); undefined when ready. */
 export function harnessNotReady(h: HarnessView): string | undefined {
   if (h.found === "none") return "Not installed";
-  if (h.tooOld) return "Too old: update it in Settings";
+  if (h.tooOld)
+    return h.id === "commandcode"
+      ? "Too old: update the Hub image or Command Code CLI"
+      : "Too old: update it in Settings";
   if (h.signIn === "refused") return "This account can't be used here";
   if (h.signIn !== "signed-in") return "Not signed in";
   return undefined;

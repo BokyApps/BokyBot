@@ -5,9 +5,11 @@ import { join } from "node:path";
 import type { BotId, ConversationId } from "@bokybot/protocol";
 import { accountDirs } from "./account-home.ts";
 import {
+  COMMANDCODE_MIN_VERSION,
   type CommandcodeSpawn,
   commandcodeCall,
   commandcodeRuntime,
+  commandcodeSupported,
   commandcodeWindows,
   hookPolicy,
   parseCommandcodeModels,
@@ -400,6 +402,255 @@ describe("OB-29 Command Code adapter", () => {
       "/data/runtimes/commandcode/home",
     );
   });
+
+  test("commandcodeSupported uses numeric semver against COMMANDCODE_MIN_VERSION", () => {
+    expect(COMMANDCODE_MIN_VERSION).toBe("1.96.0");
+    expect(commandcodeSupported("1.100.0")).toBe(true);
+    expect(commandcodeSupported("1.96.0")).toBe(true);
+    expect(commandcodeSupported("1.95.0")).toBe(false);
+    expect(commandcodeSupported("1.65.2")).toBe(false);
+    expect(commandcodeSupported(undefined)).toBe(false);
+    expect(commandcodeSupported(null)).toBe(false);
+  });
+
+  test("openSession refuses too-old installs, accepts 1.100.0, and allows missing version", async () => {
+    const old = await setup(
+      {},
+      {
+        detect: async () => ({
+          status: "system",
+          path: "/opt/cc/bin/commandcode",
+          version: "1.95.0",
+        }),
+      },
+    );
+    await expect(old.adapter.openSession(old.spec())).rejects.toThrow(
+      "Command Code is too old (1.96.0 or newer is required); update the Command Code CLI or Hub image",
+    );
+
+    const current = await setup(
+      {},
+      {
+        detect: async () => ({
+          status: "system",
+          path: "/opt/cc/bin/commandcode",
+          version: "1.100.0",
+        }),
+      },
+    );
+    const sCurrent = await current.adapter.openSession(current.spec());
+    await sCurrent.close();
+
+    const unknownVersion = await setup(
+      {},
+      {
+        detect: async () => ({
+          status: "system",
+          path: "/opt/cc/bin/commandcode",
+        }),
+      },
+    );
+    const sUnknown = await unknownVersion.adapter.openSession(
+      unknownVersion.spec(),
+    );
+    await sUnknown.close();
+  });
+
+  test("resumed exit 4 with upgrade-required message does not retry, preserves resumeId, and leaks no untrusted text", async () => {
+    const warnings: {
+      msg: string;
+      fields?: Record<string, unknown> | undefined;
+    }[] = [];
+    const existingResumeId = "99999999-2222-3333-4444-555555555555";
+    const { adapter, spec, launched } = await setup(
+      {
+        FAKE_CC_API_ERROR: "4",
+        FAKE_CC_API_ERROR_TEXT:
+          "CLI version 1.95.0 is no longer supported. Please upgrade to the latest version.",
+      },
+      {
+        logger: {
+          warn: (msg, fields) => {
+            warnings.push({ msg, fields });
+          },
+        },
+      },
+    );
+    const session = await adapter.openSession(
+      spec(undefined, { resumeId: existingResumeId }),
+    );
+    const events = await collect(
+      session.turn({ text: "hello" }, new AbortController().signal),
+    );
+    expect(launched).toHaveLength(1);
+    expect(session.resumeId).toBe(existingResumeId);
+    expect(events).toEqual([
+      {
+        type: "error",
+        message:
+          "Command Code CLI is too old (1.96.0 or newer is required). Update the Command Code CLI or Hub image.",
+      },
+    ]);
+    expect(warnings).toEqual([
+      {
+        msg: "command code turn failed",
+        fields: {
+          runtimeId: "commandcode",
+          botId: "bot_1",
+          exitCode: 4,
+          kind: "upgrade_required",
+        },
+      },
+    ]);
+    const serialized = JSON.stringify({ events, warnings });
+    for (const leaked of [
+      "untrusted-secret-value-42",
+      "internal.example.invalid",
+      "/var/lib/secret/path",
+      "ANSI-ESCAPE",
+      "\u001b",
+      "no longer supported",
+    ]) {
+      expect(serialized).not.toContain(leaked);
+    }
+    await session.close();
+  });
+
+  test("resumed API/account exit codes do not retry, preserve resumeId, and return fixed Hub-authored messages", async () => {
+    const cases: {
+      code: number;
+      kind: string;
+      message: string;
+    }[] = [
+      {
+        code: 3,
+        kind: "auth",
+        message: "Command Code sign-in is invalid or expired. Sign in again.",
+      },
+      {
+        code: 4,
+        kind: "permission_denied",
+        message:
+          "Command Code refused this request. Check your Command Code plan or account permissions.",
+      },
+      {
+        code: 5,
+        kind: "rate_limited",
+        message: "Command Code rate limit reached. Try again shortly.",
+      },
+      {
+        code: 6,
+        kind: "connection",
+        message: "Command Code could not reach its server. Try again shortly.",
+      },
+      {
+        code: 7,
+        kind: "server",
+        message: "Command Code reported a server error. Try again shortly.",
+      },
+      {
+        code: 8,
+        kind: "max_turns",
+        message:
+          "Command Code reached its maximum turn limit for this request.",
+      },
+      {
+        code: 9,
+        kind: "no_response",
+        message: "Command Code stopped without an answer",
+      },
+      {
+        code: 10,
+        kind: "insufficient_credits",
+        message: "Command Code credits are exhausted for this plan or window.",
+      },
+      {
+        code: 11,
+        kind: "upgrade_required",
+        message:
+          "Command Code CLI is too old (1.96.0 or newer is required). Update the Command Code CLI or Hub image.",
+      },
+      {
+        code: 130,
+        kind: "interrupted",
+        message: "Command Code was interrupted.",
+      },
+    ];
+    const existingResumeId = "88888888-2222-3333-4444-555555555555";
+    for (const c of cases) {
+      const warnings: {
+        msg: string;
+        fields?: Record<string, unknown> | undefined;
+      }[] = [];
+      const { adapter, spec, launched } = await setup(
+        { FAKE_CC_API_ERROR: String(c.code) },
+        {
+          logger: {
+            warn: (msg, fields) => {
+              warnings.push({ msg, fields });
+            },
+          },
+        },
+      );
+      const session = await adapter.openSession(
+        spec(undefined, { resumeId: existingResumeId }),
+      );
+      const events = await collect(
+        session.turn({ text: "hello" }, new AbortController().signal),
+      );
+      expect(launched).toHaveLength(1);
+      expect(session.resumeId).toBe(existingResumeId);
+      expect(events).toEqual([{ type: "error", message: c.message }]);
+      expect(warnings).toEqual([
+        {
+          msg: "command code turn failed",
+          fields: {
+            runtimeId: "commandcode",
+            botId: "bot_1",
+            exitCode: c.code,
+            kind: c.kind,
+          },
+        },
+      ]);
+      const serialized = JSON.stringify({ events, warnings });
+      expect(serialized).not.toContain("untrusted-secret-value-42");
+      expect(serialized).not.toContain("internal.example.invalid");
+      expect(serialized).not.toContain("/var/lib/secret/path");
+      await session.close();
+    }
+  });
+
+  test("a brand-new session that fails before emitting output clears resumeId and preserves handoff for the next turn", async () => {
+    const fakeEnv: Record<string, string> = { FAKE_CC_API_ERROR: "7" };
+    const { adapter, spec, argv, launched } = await setup(fakeEnv);
+    const session = await adapter.openSession(
+      spec(undefined, { handoff: "user: hi\nassistant: hello" }),
+    );
+    const first = await collect(
+      session.turn({ text: "try 1" }, new AbortController().signal),
+    );
+    expect(first).toEqual([
+      {
+        type: "error",
+        message: "Command Code reported a server error. Try again shortly.",
+      },
+    ]);
+    expect(session.resumeId).toBeUndefined();
+    expect(launched).toHaveLength(1);
+
+    delete fakeEnv.FAKE_CC_API_ERROR;
+    const second = await collect(
+      session.turn({ text: "try 2" }, new AbortController().signal),
+    );
+    expect(second.at(-1)).toEqual({ type: "done" });
+    expect(launched).toHaveLength(2);
+    expect(launched[1]).not.toContain("--resume");
+    const run2 = await argv();
+    expect(run2.prompt).toContain(HANDOFF_LEAD);
+    expect(run2.prompt.endsWith("try 2")).toBe(true);
+    expect(session.resumeId).toBe("11111111-2222-3333-4444-555555555555");
+    await session.close();
+  });
 });
 
 describe("OB-29 fix round (Sol, #408)", () => {
@@ -513,24 +764,112 @@ describe("OB-29 fix round (Sol, #408)", () => {
 });
 
 describe("OB-29 Command Code parsing", () => {
-  test("models are read from --list-models up to its footer", () => {
+  test("models are read from --list-models including bare Anthropic/OpenAI IDs and ANSI stripping up to its footer", () => {
     const out = [
-      "Available models  ·  81 models",
+      "\x1b[1mAvailable models\x1b[0m  ·  114 models",
       "",
       "Open Source",
       "",
-      "deepseek/deepseek-v4-flash             fast hybrid-attention reasoning (default)",
+      "\x1b[36mdeepseek/deepseek-v4.1-flash\x1b[0m           fast hybrid-attention reasoning (default)",
+      "stealth/glyph-cluster:free             free stealth model",
       "moonshotai/kimi-k3                     long-horizon coding",
       "",
+      "Anthropic",
+      "",
+      "\x1b[1mclaude-sonnet-5-5\x1b[0m                      balanced coding model",
+      "",
+      "OpenAI",
+      "",
+      "gpt-6.3-astra                          latest flagship",
+      "",
+      "Docs:  https://commandcode.ai/docs/models",
+      "should-not/be-parsed                   after docs footer",
       'Pass the full id, or just the short name after the last "/":',
       "cmd --model moonshotai/kimi-k2.5",
       "Decision models (headless only)",
       "typesafe/jev  typed questions in",
     ].join("\n");
-    expect(parseCommandcodeModels(out).map((m) => m.id)).toEqual([
-      "deepseek/deepseek-v4-flash",
+    const parsed = parseCommandcodeModels(out);
+    expect(parsed.map((m) => m.id)).toEqual([
+      "deepseek/deepseek-v4.1-flash",
+      "stealth/glyph-cluster:free",
       "moonshotai/kimi-k3",
+      "claude-sonnet-5-5",
+      "gpt-6.3-astra",
     ]);
+    expect(parsed[0]?.label).toBe(
+      "deepseek/deepseek-v4.1-flash — fast hybrid-attention reasoning (default)",
+    );
+    expect(parsed[3]?.label).toBe("claude-sonnet-5-5 — balanced coding model");
+    for (const m of parsed) {
+      expect(m.id).not.toContain("\u001b");
+      expect(m.label ?? "").not.toContain("\u001b");
+    }
+  });
+
+  test("usage() queries /v1/billing/credits and /v1/billing/subscriptions with redirect error", async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const { adapter, dataDir } = await setup(
+      {},
+      {
+        fetch: async (url, init) => {
+          calls.push({ url, init });
+          if (url.endsWith("/v1/billing/credits")) {
+            return new Response(
+              JSON.stringify({
+                credits: { monthlyCredits: 7.5 },
+                windowLimits: {
+                  fiveHour: { used: 0.75, cap: 3, resetAt: 1_793_956_106_902 },
+                  weekly: { used: 3, cap: 6, resetAt: 1_794_542_906_902 },
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.endsWith("/v1/billing/subscriptions")) {
+            return new Response(
+              JSON.stringify({
+                data: {
+                  status: "active",
+                  planId: "individual-go-v1",
+                  currentPeriodEnd: "2026-12-06T02:55:59.000Z",
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("not found", { status: 404 });
+        },
+      },
+    );
+    const ccDir = join(
+      accountDirs(dataDir, "commandcode").home,
+      ".commandcode",
+    );
+    await mkdir(ccDir, { recursive: true });
+    await writeFile(
+      join(ccDir, "auth.json"),
+      JSON.stringify({ apiKey: "cc_test_key_1234567890" }),
+    );
+    const usage = await adapter.usage?.();
+    expect(calls.map((c) => c.url).sort()).toEqual([
+      "https://api.commandcode.ai/v1/billing/credits",
+      "https://api.commandcode.ai/v1/billing/subscriptions",
+    ]);
+    for (const c of calls) {
+      expect(c.init.redirect).toBe("error");
+    }
+    expect(usage).toEqual({
+      windows: [
+        { name: "5-hour", usedPercent: 25, resetsAt: 1_793_956_106_902 },
+        { name: "Weekly", usedPercent: 50, resetsAt: 1_794_542_906_902 },
+        {
+          name: "Monthly",
+          usedPercent: 25,
+          resetsAt: Date.parse("2026-12-06T02:55:59.000Z"),
+        },
+      ],
+    });
   });
 
   test("its plan's 5-hour, weekly and monthly limits become three windows", () => {
@@ -618,5 +957,52 @@ describe("OB-29 Command Code parsing", () => {
       stdout: "\nRun cmd login to authenticate.\n\n",
     };
     expect(await adapter.authStatus()).toEqual({ status: "signed-out" });
+  });
+
+  test("success result with error: null still completes cleanly, and resumed exit 1 after run_start does not retry", async () => {
+    const ok = await setup({ FAKE_CC_NULL_ERROR: "1" });
+    const s1 = await ok.adapter.openSession(ok.spec());
+    const ev1 = await collect(
+      s1.turn({ text: "ping" }, new AbortController().signal),
+    );
+    expect(ev1.at(-1)).toEqual({ type: "done" });
+    await s1.close();
+
+    const fail = await setup({ FAKE_CC_API_ERROR: "1" });
+    const s2 = await fail.adapter.openSession(
+      fail.spec(undefined, {
+        resumeId: "11111111-2222-3333-4444-555555555555",
+      }),
+    );
+    const ev2 = await collect(
+      s2.turn({ text: "continue" }, new AbortController().signal),
+    );
+    expect(fail.launched).toHaveLength(1);
+    expect(s2.resumeId).toBe("11111111-2222-3333-4444-555555555555");
+    expect(ev2).toEqual([
+      { type: "error", message: "Command Code stopped without an answer" },
+    ]);
+    await s2.close();
+  });
+
+  test("parseCommandcodeModels rejects generic hyphenated words, flags, and strips leftover control characters", () => {
+    const out = [
+      "high-quality   wrapped description that is not a model",
+      "-flag-name   not a model",
+      "claude-sonnet-5-5   best \x1bxcombo\x07 of speed",
+      "gpt-6.3-astra   flagship model",
+    ].join("\n");
+    expect(parseCommandcodeModels(out)).toEqual([
+      {
+        id: "claude-sonnet-5-5",
+        label: "claude-sonnet-5-5 — best xcombo of speed",
+        reasoning: [],
+      },
+      {
+        id: "gpt-6.3-astra",
+        label: "gpt-6.3-astra — flagship model",
+        reasoning: [],
+      },
+    ]);
   });
 });

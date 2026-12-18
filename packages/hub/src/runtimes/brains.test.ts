@@ -15,7 +15,7 @@ import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
 import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { brainHandler } from "./brains.ts";
+import { brainHandler, harnessNotReady } from "./brains.ts";
 
 const ready = (
   id: HarnessView["id"],
@@ -737,4 +737,13 @@ test("brain.swarm.set: an active session may widen or narrow without a recent si
       "sign in again",
     );
   }
+});
+
+test("harnessNotReady tells Command Code users to update the Hub image or CLI when too old", () => {
+  expect(harnessNotReady(ready("commandcode", { tooOld: true }))).toBe(
+    "Too old: update the Hub image or Command Code CLI",
+  );
+  expect(harnessNotReady(ready("claude-code", { tooOld: true }))).toBe(
+    "Too old: update it in Settings",
+  );
 });

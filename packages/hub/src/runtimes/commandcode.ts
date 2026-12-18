@@ -45,6 +45,38 @@ import {
 const MAX_LINE = 1024 * 1024;
 const MAX_TOOL_OUTPUT = 16 * 1024;
 const API = "https://api.commandcode.ai";
+const MIN_VERSION = [1, 96, 0] as const;
+/** Oldest Command Code CLI supported by the current API plan and exit codes. */
+export const COMMANDCODE_MIN_VERSION = MIN_VERSION.join(".");
+
+function parseSemver(
+  version: string | null | undefined,
+): readonly [number, number, number] | undefined {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version?.trim() ?? "");
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;
+}
+
+/** True when `version` is at least Command Code 1.96.0 (numeric semver comparison). */
+export function commandcodeSupported(
+  version: string | null | undefined,
+): boolean {
+  const parsed = parseSemver(version);
+  if (!parsed) return false;
+  for (let i = 0; i < 3; i++) {
+    const diff = (parsed[i] ?? 0) - (MIN_VERSION[i] ?? 0);
+    if (diff !== 0) return diff > 0;
+  }
+  return true;
+}
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping ANSI OSC sequences from CLI output
+const ANSI_OSC = /\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping ANSI CSI sequences from CLI output
+const ANSI_CSI = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping 2-byte ANSI ESC sequences from CLI output
+const ANSI_ESC = /\x1b[@-_]/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping leftover control characters from CLI output
+const CTRL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
 export type CommandcodeSpawn = (
   argv: string[],
@@ -74,21 +106,30 @@ export interface CommandcodeRuntimeOptions {
   hookScript?: string;
 }
 
-/** `--list-models`: `provider/model   description` rows, until the footer. */
+/** `--list-models`: `provider/model   description` and bare `claude-*`/`gpt-*` rows, until the footer. */
 export function parseCommandcodeModels(stdout: string): RuntimeModel[] {
   const models: RuntimeModel[] = [];
-  for (const line of stdout.split("\n").slice(0, 2000)) {
-    if (/^(Pass the full id|Decision models)/.test(line.trim())) break;
+  for (const rawLine of stdout.split("\n").slice(0, 2000)) {
+    const line = rawLine
+      .replace(ANSI_OSC, "")
+      .replace(ANSI_CSI, "")
+      .replace(ANSI_ESC, "")
+      .replace(CTRL_CHARS, "")
+      .trim();
+    if (/^(Pass the full id|Decision models|Docs:)/.test(line)) break;
     const m =
-      /^([a-z0-9][a-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127})\s{2,}(.{0,200})$/.exec(
-        line.trim(),
+      /^((?:[a-z0-9][a-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}|(?:claude|gpt)-[a-z0-9][a-z0-9._:-]{0,127}))\s{2,}(.{0,200})$/.exec(
+        line,
       );
-    if (m?.[1])
+    const id = m?.[1];
+    if (id) {
+      const desc = m?.[2]?.trim();
       models.push({
-        id: m[1],
-        ...(m[2] ? { label: `${m[1]} — ${m[2].trim()}` } : {}),
+        id,
+        ...(desc ? { label: `${id} — ${desc}` } : {}),
         reasoning: [],
       });
+    }
   }
   return models;
 }
@@ -223,10 +264,98 @@ const Line = z.object({
   event: z.record(z.string(), z.unknown()).optional(),
   subtype: z.string().max(64).optional(),
   sessionId: z.string().max(128).optional(),
+  error: z.unknown().optional(),
 });
 const SESSION_ID = /^[A-Za-z0-9-]{8,128}$/;
 const SESSION_FILE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.checkpoints)?\.(jsonl|meta\.json)$/;
+
+type CommandcodeErrorKind =
+  | "upgrade_required"
+  | "auth"
+  | "permission_denied"
+  | "rate_limited"
+  | "connection"
+  | "server"
+  | "max_turns"
+  | "no_response"
+  | "insufficient_credits"
+  | "interrupted"
+  | "unknown";
+
+/**
+ * INV-07: map Command Code exit codes (and narrow legacy exit-4 upgrade text) to fixed
+ * Hub-authored messages. Untrusted CLI error text is never returned or logged.
+ */
+function classifyCommandcodeFailure(
+  code: number,
+  rawError?: string,
+): { kind: CommandcodeErrorKind; message: string } {
+  if (
+    code === 11 ||
+    (code === 4 &&
+      /no longer supported|upgrade to the latest/i.test(rawError ?? ""))
+  ) {
+    return {
+      kind: "upgrade_required",
+      message: `Command Code CLI is too old (${COMMANDCODE_MIN_VERSION} or newer is required). Update the Command Code CLI or Hub image.`,
+    };
+  }
+  switch (code) {
+    case 3:
+      return {
+        kind: "auth",
+        message: "Command Code sign-in is invalid or expired. Sign in again.",
+      };
+    case 4:
+      return {
+        kind: "permission_denied",
+        message:
+          "Command Code refused this request. Check your Command Code plan or account permissions.",
+      };
+    case 5:
+      return {
+        kind: "rate_limited",
+        message: "Command Code rate limit reached. Try again shortly.",
+      };
+    case 6:
+      return {
+        kind: "connection",
+        message: "Command Code could not reach its server. Try again shortly.",
+      };
+    case 7:
+      return {
+        kind: "server",
+        message: "Command Code reported a server error. Try again shortly.",
+      };
+    case 8:
+      return {
+        kind: "max_turns",
+        message:
+          "Command Code reached its maximum turn limit for this request.",
+      };
+    case 9:
+      return {
+        kind: "no_response",
+        message: "Command Code stopped without an answer",
+      };
+    case 10:
+      return {
+        kind: "insufficient_credits",
+        message: "Command Code credits are exhausted for this plan or window.",
+      };
+    case 130:
+      return {
+        kind: "interrupted",
+        message: "Command Code was interrupted.",
+      };
+    default:
+      return {
+        kind: "unknown",
+        message: "Command Code stopped without an answer",
+      };
+  }
+}
 
 /**
  * Sol (#408): the account's `~/.commandcode` holds one session's MCP bridge at a time, so
@@ -315,7 +444,7 @@ const pct = (used: unknown, cap: unknown) =>
     ? Math.min(100, Math.max(0, (used / cap) * 100))
     : null;
 
-/** `/alpha/billing/credits` and `/alpha/billing/subscriptions`: 5-hour, weekly, monthly. */
+/** `/v1/billing/credits` and `/v1/billing/subscriptions`: 5-hour, weekly, monthly. */
 export function commandcodeWindows(
   credits: unknown,
   subscription: unknown,
@@ -410,6 +539,10 @@ export function commandcodeRuntime(
     const install = await options.detect();
     if (!install.path)
       throw new RuntimeRefused("Command Code is not installed on this Hub");
+    if (install.version && !commandcodeSupported(install.version))
+      throw new RuntimeRefused(
+        `Command Code is too old (${COMMANDCODE_MIN_VERSION} or newer is required); update the Command Code CLI or Hub image`,
+      );
     const accountHome = home(accountId);
     await mkdir(accountHome, { recursive: true, mode: 0o700 });
 
@@ -421,6 +554,11 @@ export function commandcodeRuntime(
     let reasoning = spec.reasoning;
     /** DF-39: a new native session's first turn has carried the handoff. */
     let handedOff = false;
+    let lastRun: {
+      sawRunStart: boolean;
+      exitCode: number | undefined;
+      emittedOutput: boolean;
+    } = { sawRunStart: false, exitCode: undefined, emittedOutput: false };
 
     async function* turn(
       input: TurnInput,
@@ -429,14 +567,18 @@ export function commandcodeRuntime(
       const release = await lockAccount(accountHome);
       try {
         // OB-98: a session from before the rules folder lives under another project, so its
-        // `--resume` fails before the model is asked anything. That turn is run again as a
-        // new session, with the handoff; one that did anything first is a real failure.
+        // `--resume` fails before the model is asked anything (exit 1 before `run_start`).
+        // That turn is run again as a new session, with the handoff; any other failure
+        // (API/auth/plan/upgrade error or anything after `run_start`) is reported directly.
         const resumed = resumeId;
+        const prevHandedOff = handedOff;
         let started = false;
         for await (const event of runTurn(input, signal)) {
           if (
             resumed &&
             !started &&
+            !lastRun.sawRunStart &&
+            lastRun.exitCode === 1 &&
             event.type === "error" &&
             !signal.aborted
           ) {
@@ -446,10 +588,26 @@ export function commandcodeRuntime(
             );
             resumeId = undefined;
             handedOff = false;
-            yield* runTurn(input, signal);
+            for await (const retryEvent of runTurn(input, signal)) {
+              if (retryEvent.type === "error" && !lastRun.emittedOutput) {
+                resumeId = undefined;
+                handedOff = false;
+              }
+              yield retryEvent;
+            }
             return;
           }
-          if (event.type !== "usage") started = true;
+          if (!resumed && event.type === "error" && !lastRun.emittedOutput) {
+            resumeId = undefined;
+            handedOff = prevHandedOff;
+          }
+          if (
+            event.type !== "usage" &&
+            event.type !== "error" &&
+            event.type !== "done"
+          ) {
+            started = true;
+          }
           yield event;
         }
       } finally {
@@ -461,6 +619,11 @@ export function commandcodeRuntime(
       input: TurnInput,
       signal: AbortSignal,
     ): AsyncGenerator<RuntimeEvent> {
+      lastRun = {
+        sawRunStart: false,
+        exitCode: undefined,
+        emittedOutput: false,
+      };
       if (signal.aborted) {
         yield { type: "error", message: "cancelled" };
         return;
@@ -510,6 +673,16 @@ export function commandcodeRuntime(
       void new Response(child.stderr).text().catch(() => "");
       const calls = new Set<string>();
       let finished: "done" | "error" | undefined;
+      let sawRunStart = false;
+      let emittedOutput = false;
+      let rawError: string | undefined;
+      const rememberError = (value: string | undefined) => {
+        if (!value) return;
+        const bounded = value.slice(0, 4096);
+        rawError = rawError
+          ? `${rawError}\n${bounded}`.slice(0, 8192)
+          : bounded;
+      };
       try {
         for await (const raw of lines(child.stdout)) {
           let parsed: z.infer<typeof Line>;
@@ -521,27 +694,46 @@ export function commandcodeRuntime(
           if (parsed.type === "result") {
             if (parsed.sessionId && SESSION_ID.test(parsed.sessionId))
               resumeId = parsed.sessionId;
-            finished = parsed.subtype === "success" ? "done" : "error";
+            if (parsed.subtype === "success") {
+              finished = "done";
+            } else {
+              finished = "error";
+              rememberError(
+                str(parsed.error) ?? str(record(parsed.error).message),
+              );
+            }
             continue;
           }
           const e = parsed.event;
           if (parsed.type !== "event" || !e) continue;
           const type = str(e.type);
           if (type === "run_start") {
+            sawRunStart = true;
             const id = str(e.sessionId);
             if (id && SESSION_ID.test(id)) resumeId = id;
+          } else if (type === "run_error") {
+            rememberError(
+              str(record(e.error).message) ?? str(e.error) ?? str(e.message),
+            );
           } else if (type === "text_delta") {
             const text = str(e.delta);
-            if (text) yield { type: "text", text };
+            if (text) {
+              emittedOutput = true;
+              yield { type: "text", text };
+            }
           } else if (type === "thinking_delta") {
             const text = str(e.delta);
-            if (text) yield { type: "reasoning", text };
+            if (text) {
+              emittedOutput = true;
+              yield { type: "reasoning", text };
+            }
           } else if (type === "tool_queued") {
             const id = str(e.toolCallId)?.slice(0, 128);
             const name = str(e.toolName)?.slice(0, 128);
             if (!id || !name || calls.has(id)) continue;
             calls.add(id);
             const call = commandcodeCall(name, e.input);
+            emittedOutput = true;
             yield {
               type: "tool_call",
               id,
@@ -562,6 +754,7 @@ export function commandcodeRuntime(
               type === "tool_completed" && Array.isArray(e.result)
                 ? e.result.map((r) => str(record(r).text) ?? "").join("\n")
                 : (str(e.hookOutput) ?? str(e.error) ?? "");
+            emittedOutput = true;
             yield {
               type: "tool_result",
               id,
@@ -588,13 +781,21 @@ export function commandcodeRuntime(
           }
         }
         const code = await child.exited;
-        if (signal.aborted) yield { type: "error", message: "cancelled" };
-        else if (finished === "done" && code === 0) yield { type: "done" };
-        else
-          yield {
-            type: "error",
-            message: "Command Code stopped without an answer",
-          };
+        lastRun = { sawRunStart, exitCode: code, emittedOutput };
+        if (signal.aborted) {
+          yield { type: "error", message: "cancelled" };
+        } else if (finished === "done" && code === 0) {
+          yield { type: "done" };
+        } else {
+          const { kind, message } = classifyCommandcodeFailure(code, rawError);
+          options.logger.warn("command code turn failed", {
+            runtimeId: "commandcode",
+            botId: spec.botId,
+            exitCode: code,
+            kind,
+          });
+          yield { type: "error", message };
+        }
       } finally {
         signal.removeEventListener("abort", stop);
         // A turn left early (the loop stopped reading) ends its run too, and the account
@@ -677,8 +878,8 @@ export function commandcodeRuntime(
       };
       try {
         const [credits, subscription] = await Promise.all([
-          get("/alpha/billing/credits"),
-          get("/alpha/billing/subscriptions"),
+          get("/v1/billing/credits"),
+          get("/v1/billing/subscriptions"),
         ]);
         const windows = commandcodeWindows(credits, subscription);
         return windows.length ? { windows } : null;
