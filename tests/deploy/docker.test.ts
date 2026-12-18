@@ -132,7 +132,7 @@ describe("the Dockerfile", () => {
 
   test("pins Command Code to an exact supported version with --ignore-scripts", () => {
     const match =
-      /npm install -g --ignore-scripts command-code@(\d+\.\d+\.\d+)\b/.exec(
+      /npm install -g --ignore-scripts command-code@(\d+\.\d+\.\d+)(?=\s)/.exec(
         runtime,
       );
     expect(match?.[1]).toBeDefined();

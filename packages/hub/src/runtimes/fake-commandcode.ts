@@ -140,4 +140,10 @@ event({
   type: "model_request_end",
   usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 4 },
 });
-out({ type: "result", subtype: "success", sessionId, finalText: "pong" });
+out({
+  type: "result",
+  subtype: "success",
+  sessionId,
+  finalText: "pong",
+  ...(process.env.FAKE_CC_NULL_ERROR ? { error: null } : {}),
+});

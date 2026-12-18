@@ -75,6 +75,8 @@ const ANSI_OSC = /\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?/g;
 const ANSI_CSI = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping 2-byte ANSI ESC sequences from CLI output
 const ANSI_ESC = /\x1b[@-_]/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping leftover control characters from CLI output
+const CTRL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
 export type CommandcodeSpawn = (
   argv: string[],
@@ -112,14 +114,15 @@ export function parseCommandcodeModels(stdout: string): RuntimeModel[] {
       .replace(ANSI_OSC, "")
       .replace(ANSI_CSI, "")
       .replace(ANSI_ESC, "")
+      .replace(CTRL_CHARS, "")
       .trim();
     if (/^(Pass the full id|Decision models|Docs:)/.test(line)) break;
     const m =
-      /^([a-z0-9][a-z0-9._-]{0,63}(?:\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127})?)\s{2,}(.{0,200})$/.exec(
+      /^((?:[a-z0-9][a-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}|(?:claude|gpt)-[a-z0-9][a-z0-9._:-]{0,127}))\s{2,}(.{0,200})$/.exec(
         line,
       );
     const id = m?.[1];
-    if (id && (id.includes("/") || id.includes("-"))) {
+    if (id) {
       const desc = m?.[2]?.trim();
       models.push({
         id,
@@ -261,7 +264,7 @@ const Line = z.object({
   event: z.record(z.string(), z.unknown()).optional(),
   subtype: z.string().max(64).optional(),
   sessionId: z.string().max(128).optional(),
-  error: z.string().max(4096).optional(),
+  error: z.unknown().optional(),
 });
 const SESSION_ID = /^[A-Za-z0-9-]{8,128}$/;
 const SESSION_FILE =
@@ -675,7 +678,10 @@ export function commandcodeRuntime(
       let rawError: string | undefined;
       const rememberError = (value: string | undefined) => {
         if (!value) return;
-        rawError = rawError ? `${rawError}\n${value}`.slice(0, 8192) : value;
+        const bounded = value.slice(0, 4096);
+        rawError = rawError
+          ? `${rawError}\n${bounded}`.slice(0, 8192)
+          : bounded;
       };
       try {
         for await (const raw of lines(child.stdout)) {
@@ -692,7 +698,9 @@ export function commandcodeRuntime(
               finished = "done";
             } else {
               finished = "error";
-              rememberError(parsed.error);
+              rememberError(
+                str(parsed.error) ?? str(record(parsed.error).message),
+              );
             }
             continue;
           }

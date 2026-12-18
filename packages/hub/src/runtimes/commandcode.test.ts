@@ -958,4 +958,51 @@ describe("OB-29 Command Code parsing", () => {
     };
     expect(await adapter.authStatus()).toEqual({ status: "signed-out" });
   });
+
+  test("success result with error: null still completes cleanly, and resumed exit 1 after run_start does not retry", async () => {
+    const ok = await setup({ FAKE_CC_NULL_ERROR: "1" });
+    const s1 = await ok.adapter.openSession(ok.spec());
+    const ev1 = await collect(
+      s1.turn({ text: "ping" }, new AbortController().signal),
+    );
+    expect(ev1.at(-1)).toEqual({ type: "done" });
+    await s1.close();
+
+    const fail = await setup({ FAKE_CC_API_ERROR: "1" });
+    const s2 = await fail.adapter.openSession(
+      fail.spec(undefined, {
+        resumeId: "11111111-2222-3333-4444-555555555555",
+      }),
+    );
+    const ev2 = await collect(
+      s2.turn({ text: "continue" }, new AbortController().signal),
+    );
+    expect(fail.launched).toHaveLength(1);
+    expect(s2.resumeId).toBe("11111111-2222-3333-4444-555555555555");
+    expect(ev2).toEqual([
+      { type: "error", message: "Command Code stopped without an answer" },
+    ]);
+    await s2.close();
+  });
+
+  test("parseCommandcodeModels rejects generic hyphenated words, flags, and strips leftover control characters", () => {
+    const out = [
+      "high-quality   wrapped description that is not a model",
+      "-flag-name   not a model",
+      "claude-sonnet-5-5   best \x1bxcombo\x07 of speed",
+      "gpt-6.3-astra   flagship model",
+    ].join("\n");
+    expect(parseCommandcodeModels(out)).toEqual([
+      {
+        id: "claude-sonnet-5-5",
+        label: "claude-sonnet-5-5 — best xcombo of speed",
+        reasoning: [],
+      },
+      {
+        id: "gpt-6.3-astra",
+        label: "gpt-6.3-astra — flagship model",
+        reasoning: [],
+      },
+    ]);
+  });
 });
