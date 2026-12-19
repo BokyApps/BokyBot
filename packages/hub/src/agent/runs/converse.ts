@@ -488,7 +488,7 @@ export async function executeApiConversation(
       }
       if (o.depth === 0) {
         recordEffort(reportedEffort ?? llm.reasoningEffort);
-        if (resolved.providerId) {
+        if (resolved?.providerId) {
           recordModel({ providerId: resolved.providerId, model: llm.model });
         }
       }

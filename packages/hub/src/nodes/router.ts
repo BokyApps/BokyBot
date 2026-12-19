@@ -23,6 +23,8 @@ import { type Logger, silentLogger } from "../log.ts";
 import type { DevicesRepo } from "../storage/devices.ts";
 import type { DisconnectReason, LiveNode, NodeRegistry } from "./registry.ts";
 
+export type ToolRewrite = DispatchRewrite;
+
 export interface ToolCallRequest {
   userId: UserId;
   deviceId?: DeviceId | undefined;

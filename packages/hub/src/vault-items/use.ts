@@ -206,6 +206,7 @@ export function createVaultUses(options: VaultUsesOptions) {
               "shell cannot run in this bot's sandbox; give the bot full access to use it",
             );
           }
+          if (mode === "host") return;
           return sandboxDispatch({
             tool: "shell",
             args: sendArgs,

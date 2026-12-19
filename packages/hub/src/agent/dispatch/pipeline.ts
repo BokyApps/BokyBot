@@ -807,6 +807,7 @@ export function createToolExecutionPipeline(
                   `${spec.name} cannot run in this bot's sandbox; give the bot full access (its Access setting) to use it`,
                 );
               }
+              if (sandbox.mode === "host") return;
               registerHelp(info);
               return sandboxDispatch({
                 tool: spec.name,

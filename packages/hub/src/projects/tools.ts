@@ -223,7 +223,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
       ? stripInvisible(raw.trim())
       : "";
 
-  return [
+  const tools: HubTool[] = [
     {
       ...writeBase,
       def: taskSpawnDef,
@@ -508,7 +508,8 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
             taskStateOutput(service.cancelTask(ctx.userId, actor, args.taskId)),
         ),
     },
-  ].map((tool) => featureTool(tool, "projects", isFeatureEnabled));
+  ];
+  return tools.map((tool) => featureTool(tool, "projects", isFeatureEnabled));
 }
 
 export { createProjectTools as createTaskTools };

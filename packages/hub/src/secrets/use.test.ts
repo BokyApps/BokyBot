@@ -124,18 +124,21 @@ function setup(
     over: {
       userId?: UserId;
       unattended?: boolean;
-      allowedDevices?: "all" | readonly DeviceId[];
+      allowedDevices?: "all" | DeviceId[];
     } = {},
   ) =>
     (byName.get(name) as HubTool).run(args, {
-      userId: alice.user.id,
+      userId: over.userId ?? alice.user.id,
       bot,
       runId: alice.run.id,
       callId: newId("toolCall"),
       conversationId: alice.conversation.id,
       tainted: false,
       signal: new AbortController().signal,
-      ...over,
+      ...(over.unattended !== undefined ? { unattended: over.unattended } : {}),
+      ...(over.allowedDevices !== undefined
+        ? { allowedDevices: over.allowedDevices }
+        : {}),
     });
   return {
     storage,

@@ -65,7 +65,10 @@ export const SkillMetaSchema = z.object({
 
 export type SkillMeta = z.infer<typeof SkillMetaSchema>;
 
-const err = (error: string): Step<never> => ({ ok: false, error });
+const err = (error: string): { ok: false; error: string } => ({
+  ok: false,
+  error,
+});
 const isIgnorable = (line: string) =>
   line.trim() === "" || line.trimStart().startsWith("#");
 const isControlCode = (code: number) =>

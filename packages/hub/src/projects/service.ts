@@ -1705,7 +1705,7 @@ export function createProjectService(options: TaskServiceOptions) {
     slot: number,
     wasCrashOrOrphan: boolean,
   ): "scheduled" | "skipped" => {
-    let outcome: "scheduled" | "skipped" = "skipped";
+    let outcome = "skipped" as "scheduled" | "skipped";
     let scheduledAt = 0;
     let appliedBackoffMs = 0;
     commitTask(task.userId, task.id, (cur) => {

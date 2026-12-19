@@ -318,8 +318,11 @@ const VaultKeyString = z.string().refine((value) => {
   return key !== null;
 }, VAULT_KEY_MESSAGE);
 
-const intEnv = (regex: RegExp, msg: string, schema: z.ZodType<number>) =>
-  z.string().regex(regex, msg).transform(Number).pipe(schema);
+const intEnv = (
+  regex: RegExp,
+  msg: string,
+  schema: z.ZodType<number, number>,
+) => z.string().regex(regex, msg).transform(Number).pipe(schema);
 
 const MemoryUrlString = z
   .string()
@@ -409,18 +412,42 @@ const OriginList = z.string().transform((raw, ctx) => {
 
 // ── Single declarative config registry (RF-14) ─────────────────────────────────
 
-const boot = <const E extends string>(
-  env: E,
-  envSchema: z.ZodType = NonEmpty,
-  extra?: { secret?: true; url?: true },
-) => ({ env, layer: "bootstrap" as const, envSchema, ...extra });
+interface ConfigFieldDef {
+  readonly env: string;
+  readonly layer: "bootstrap" | "runtime";
+  readonly envSchema: z.ZodType;
+  readonly settingSchema?: z.ZodType;
+  readonly secret?: true;
+  readonly url?: true;
+}
 
-const rt = <const E extends string>(
+const boot = <
+  const E extends string,
+  S extends z.ZodType = typeof NonEmpty,
+  const X extends { secret?: true; url?: true } = Record<never, never>,
+>(
   env: E,
-  settingSchema: z.ZodType,
-  envSchema: z.ZodType = settingSchema,
-  extra?: { url?: true },
-) => ({ env, layer: "runtime" as const, envSchema, settingSchema, ...extra });
+  envSchema: S = NonEmpty as unknown as S,
+  extra?: X,
+) => ({ env, layer: "bootstrap" as const, envSchema, ...(extra as X) });
+
+const rt = <
+  const E extends string,
+  SS extends z.ZodType,
+  ES extends z.ZodType = SS,
+  const X extends { url?: true } = Record<never, never>,
+>(
+  env: E,
+  settingSchema: SS,
+  envSchema: ES = settingSchema as unknown as ES,
+  extra?: X,
+) => ({
+  env,
+  layer: "runtime" as const,
+  envSchema,
+  settingSchema,
+  ...(extra as X),
+});
 
 const CONFIG_FIELDS = {
   host: boot(
@@ -1249,12 +1276,14 @@ export function resolveConfig(input: ResolveConfigInput = {}): ResolvedConfig {
   return buildConfigAndProvenance(bootstrap, envRuntime, dbRuntime);
 }
 
-function compactObj<T extends Record<string, unknown>>(obj: T): Partial<T> {
+function compactObj<T extends Record<string, unknown>>(
+  obj: T,
+): { [K in keyof T]?: Exclude<T[K], undefined> } {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
     if (v !== undefined) out[k] = v;
   }
-  return out as Partial<T>;
+  return out as { [K in keyof T]?: Exclude<T[K], undefined> };
 }
 
 function bootstrapFromConfig(

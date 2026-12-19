@@ -89,8 +89,8 @@ export function createHelpBroker<
   router: Pick<ToolRouter, "isPendingCall">;
   registry: Pick<NodeRegistry, "get">;
   logger: Logger;
-  now?: () => number;
-  ttlMs?: number;
+  now?: (() => number) | undefined;
+  ttlMs?: number | undefined;
   validateOpen?: (call: TCall) => void;
   buildHelp: (
     id: THelp["id"],
@@ -310,13 +310,13 @@ export function createHelpBroker<
     handler: {
       node: {
         onClose: (c) => dropDevice(c.identity.deviceId),
-        methods: nodeMethods,
+        ...(nodeMethods ? { methods: nodeMethods } : {}),
       } satisfies PeerHandler<typeof NodeToHub, NodeConnection>,
       client: {
         ...(config.onClientClose
           ? { onClose: (c) => config.onClientClose?.(c, ctx) }
           : {}),
-        methods: clientMethods,
+        ...(clientMethods ? { methods: clientMethods } : {}),
       } satisfies PeerHandler<typeof ClientToHub, ClientConnection>,
     },
     registerCall(call: TCall) {

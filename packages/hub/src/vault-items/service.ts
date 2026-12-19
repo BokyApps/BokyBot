@@ -406,7 +406,7 @@ function fieldsForKeyEdit(
     hosts: patch.hosts ?? (keep ? current.hosts : undefined),
     envName: patch.envName ?? (keep ? current.envName : undefined),
     useFor: patch.useFor ?? (keep ? current.useFor : undefined),
-  });
+  }) as unknown as PlainFields;
 }
 
 function buildItem(raw: Record<string, unknown>): VaultItem {
@@ -867,7 +867,7 @@ export function createVaultItems(options: VaultItemsOptions) {
       sshItem: nextSshItem,
       sshUsername: pickNullable("sshUsername"),
       sudoUsesSshPassword: pickNullable("sudoUsesSshPassword"),
-    }) as PlainFields;
+    }) as unknown as PlainFields;
 
     const values =
       preparedValues === undefined

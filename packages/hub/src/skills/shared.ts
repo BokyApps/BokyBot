@@ -64,9 +64,9 @@ export const compareNames = (a: string, b: string): number =>
 export const statOrNull = (path: string): Promise<Stats | null> =>
   lstat(path).catch(() => null);
 
-export const rpcErr = (code: ErrorCode, msg: string): never => {
+export function rpcErr(code: ErrorCode, msg: string): never {
   throw new RpcError(code, msg);
-};
+}
 
 export function parseJson<T>(raw: string, fallback: T): T {
   try {

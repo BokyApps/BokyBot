@@ -42,9 +42,9 @@ export interface RegistryServiceOptions {
   now?: (() => number) | undefined;
 }
 
-const rpc = (code: ErrorCode, msg: string): never => {
+function rpc(code: ErrorCode, msg: string): never {
   throw new RpcError(code, msg);
-};
+}
 
 export async function createRegistryService(options: RegistryServiceOptions) {
   const now = options.now ?? Date.now;

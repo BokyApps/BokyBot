@@ -219,7 +219,7 @@ export function gitRepoTools(deps: GitToolsDeps): HubTool[] {
       egress: true,
     }),
     source: "web",
-    offeredTo: opts.offeredTo,
+    ...(opts.offeredTo !== undefined ? { offeredTo: opts.offeredTo } : {}),
     ...(opts.summarize ? { summarize: opts.summarize } : {}),
     async run(args, ctx) {
       const denied = ensureOwner(ctx);
@@ -494,8 +494,9 @@ export function gitRepoTools(deps: GitToolsDeps): HubTool[] {
           `Push local commits to ${s(args.repo) ?? "repository"}${s(args.branch) ? ` (${s(args.branch)})` : ""}`,
       },
       async ({ repo }, args, ctx) => {
+        const branch = s(args.branch);
         const res = await pushRepo(ctx, repo, {
-          ...(s(args.branch) ? { branch: s(args.branch) } : {}),
+          ...(branch ? { branch } : {}),
           ...(args.force === true ? { force: true } : {}),
         });
         return okResult(
@@ -518,6 +519,7 @@ export function gitRepoTools(deps: GitToolsDeps): HubTool[] {
           `Create issue in ${s(args.repo) ?? "repository"}: "${(s(args.title) ?? "").slice(0, 60)}"`,
       },
       async ({ repo, account, token }, args) => {
+        const body = s(args.body);
         const created = await api.createIssue(
           account,
           token,
@@ -525,7 +527,7 @@ export function gitRepoTools(deps: GitToolsDeps): HubTool[] {
           repo.name,
           {
             title: String(args.title ?? ""),
-            ...(s(args.body) !== undefined ? { body: s(args.body) } : {}),
+            ...(body !== undefined ? { body } : {}),
           },
         );
         return okResult(
@@ -550,6 +552,7 @@ export function gitRepoTools(deps: GitToolsDeps): HubTool[] {
           `Open PR from ${s(args.head) ?? ""} in ${s(args.repo) ?? "repository"}`,
       },
       async ({ repo, account, token }, args) => {
+        const body = s(args.body);
         const created = await api.createPr(
           account,
           token,
@@ -559,7 +562,7 @@ export function gitRepoTools(deps: GitToolsDeps): HubTool[] {
             title: String(args.title ?? ""),
             head: String(args.head ?? ""),
             base: s(args.base)?.trim() || repo.defaultBranch || "main",
-            ...(s(args.body) !== undefined ? { body: s(args.body) } : {}),
+            ...(body !== undefined ? { body } : {}),
           },
         );
         return okResult(

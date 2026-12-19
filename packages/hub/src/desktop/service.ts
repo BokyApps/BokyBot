@@ -226,7 +226,7 @@ export function createDesktop(options: DesktopServiceOptions): DesktopService {
   const forget = (t: HubTunnel) => {
     t.done = true;
     if (t.timer !== undefined) clearTimeout(t.timer);
-    t.timer = undefined;
+    delete t.timer;
     tunnels.delete(t.id);
   };
 
@@ -802,7 +802,7 @@ export function createDesktop(options: DesktopServiceOptions): DesktopService {
         )
         .then(() => {
           if (t.timer !== undefined) clearTimeout(t.timer);
-          t.timer = undefined;
+          delete t.timer;
           for (const frame of t.queue)
             sendData(
               t,

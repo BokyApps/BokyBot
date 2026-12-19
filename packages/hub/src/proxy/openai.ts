@@ -83,7 +83,7 @@ export function toLlm(req: ChatRequest): MappedRequest {
         callId: m.tool_call_id,
         content: textOf(m.content),
       });
-    } else {
+    } else if (m.role === "assistant") {
       const toolCalls: LlmToolCall[] = [];
       for (const c of m.tool_calls ?? []) {
         const parsed = parseArgsObject(c.function.arguments, "tool_calls");

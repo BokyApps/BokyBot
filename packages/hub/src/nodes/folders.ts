@@ -167,13 +167,18 @@ export function folderHandler(options: {
       const res = (await node.conn.request(method, signed as never, {
         timeoutMs: 15_000,
       })) as T;
-      return method === "fs.listDirs" && root && hub
-        ? {
-            ...res,
-            root,
-            rootInfo: { roots: hub.storage.folderRoots.get(), home, user },
-          }
-        : res;
+      return (
+        method === "fs.listDirs" && root && hub
+          ? {
+              ...res,
+              root,
+              rootInfo: { roots: hub.storage.folderRoots.get(), home, user },
+            }
+          : res
+      ) as T & {
+        root?: string;
+        rootInfo?: { roots: string[]; home: string; user: string };
+      };
     } catch (error) {
       throw root ? enrich(error) : error;
     }

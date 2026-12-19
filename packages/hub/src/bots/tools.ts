@@ -325,7 +325,7 @@ export function botTools(options: BotToolsOptions): HubTool[] {
       throw e;
     }
   };
-  const ownChange = (ctx: HubToolContext) =>
+  const ownChange = (ctx: Pick<HubToolContext, "userId" | "bot">) =>
     options.isOwner(ctx.userId) && ctx.bot.userId === ctx.userId;
 
   return [

@@ -247,7 +247,10 @@ export function prepareRunTools(params: {
   const enabledNames = new Set<string>();
   const offeredBy = (name: string, map: ReadonlyMap<string, HubTool>) =>
     map.get(name)?.offeredTo?.(userId, bot) ?? true;
-  const addSpec = (spec: ToolSpec | undefined, map = runHubTools) => {
+  const addSpec = (
+    spec: ToolSpec | undefined,
+    map: ReadonlyMap<string, HubTool> = runHubTools,
+  ) => {
     if (!spec || enabledNames.has(spec.name)) return;
     if (!permitted(spec.name) || !offeredBy(spec.name, map)) return;
     enabledNames.add(spec.name);

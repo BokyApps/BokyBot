@@ -397,11 +397,18 @@ export function createProfileMemory(
             "memory_update: more than one note contains that text; use a longer `match`",
           );
         }
+        const hit = hits[0];
+        if (!hit) {
+          return toolError(
+            "not_found",
+            "memory_update: no note contains that text",
+          );
+        }
         change = {
           target,
           action,
-          note: hits[0],
-          ...(action === "replace" ? { text } : {}),
+          note: hit,
+          ...(action === "replace" && text !== undefined ? { text } : {}),
         };
       } else {
         return toolError("invalid_args", "memory_update: unknown action");
@@ -495,8 +502,8 @@ export function createProfileMemory(
             const change: Change = {
               target: staged.target,
               action: staged.action,
-              text: staged.text,
-              note,
+              ...(staged.text !== undefined ? { text: staged.text } : {}),
+              ...(note !== undefined ? { note } : {}),
             };
             if (
               staged.action !== "add" ||

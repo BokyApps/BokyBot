@@ -552,7 +552,7 @@ export function createAttachmentStore(
       mediaType: up.mediaType,
       name: up.name ?? null,
       claimedAt: now(),
-      jpegResult,
+      ...(jpegResult !== undefined ? { jpegResult } : {}),
     });
   }
 
@@ -795,7 +795,7 @@ export function createAttachmentStore(
         mediaType,
         name: sanitizeUploadName(upload.name),
         claimedAt: null,
-        jpegResult,
+        ...(jpegResult !== undefined ? { jpegResult } : {}),
       });
     },
 

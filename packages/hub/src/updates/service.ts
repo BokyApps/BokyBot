@@ -772,11 +772,11 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     handler: {
       client: {
         methods: {
-          "hub.update.status": async (conn) => {
+          "hub.update.status": async (conn, _params) => {
             assertOwner(conn);
             return status();
           },
-          "hub.update.check": async (conn) => {
+          "hub.update.check": async (conn, _params) => {
             assertOwner(conn);
             return check();
           },
