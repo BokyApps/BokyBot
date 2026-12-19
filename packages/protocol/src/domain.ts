@@ -16,6 +16,7 @@ import {
   Usage,
   untrustedText,
 } from "./common.ts";
+import { MessageDesktops } from "./desktop.ts";
 import { BotRepoAccess } from "./git.ts";
 import {
   ApprovalId,
@@ -1108,6 +1109,11 @@ export const Message = z.object({
    * The bytes stay on the Hub; a client fetches them by id.
    */
   attachments: Attachments.optional(),
+  /**
+   * Direct one-tap Open Desktop links for desktop boxes started or opened during the run
+   * (also carried onto delivered background task completion reports).
+   */
+  desktops: MessageDesktops.optional(),
   /** DF-15: another bot asked for this answer, in this chat. */
   requestedBy: MessageRequester.optional(),
   /**

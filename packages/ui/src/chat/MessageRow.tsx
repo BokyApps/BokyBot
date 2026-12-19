@@ -17,6 +17,7 @@ import { Markdown } from "../shared/markdown.tsx";
 import { AttachmentList } from "./AttachmentList.tsx";
 import { touchedDeviceIds } from "./activity.ts";
 import { SpeakMessage } from "./ChatVoice.tsx";
+import { DesktopLinkList } from "./DesktopLinkList.tsx";
 import {
   dampSwipeOffset,
   isInsideHorizontalScroller,
@@ -664,6 +665,14 @@ export function MessageRow({
                 <AttachmentList
                   attachments={message.attachments}
                   onOpenImage={showAttachment}
+                />
+              </div>
+            ) : null}
+            {message.desktops && message.desktops.length > 0 ? (
+              <div className="mt-2">
+                <DesktopLinkList
+                  desktops={message.desktops}
+                  devices={devices}
                 />
               </div>
             ) : null}

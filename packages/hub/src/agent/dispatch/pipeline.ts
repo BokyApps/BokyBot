@@ -22,6 +22,7 @@ import {
   type ToolCallId,
   type ToolSpec,
   type TraceStep,
+  UntrustedLabel,
   type UserId,
   validateArgs,
 } from "@bokybot/protocol";
@@ -58,6 +59,7 @@ import {
 } from "../sandbox.ts";
 import { SUBAGENT_TOOL } from "../subagent.ts";
 import { cleanUntrusted, safeErrorCode } from "../untrusted.ts";
+import { extractRunningDesktopBoxIds } from "./desktop-links.ts";
 import {
   declassify,
   type FencedToolContent,
@@ -107,7 +109,7 @@ export interface ToolPipelineContext {
   run: Run;
   state: TurnState;
   signal: AbortSignal;
-  storage: Pick<Storage, "audit" | "bots">;
+  storage: Pick<Storage, "audit" | "bots"> & Partial<Pick<Storage, "devices">>;
   logger: Logger;
   now: () => number;
   authorize: AgentLoopOptions["authorize"];
@@ -965,6 +967,25 @@ export function createToolExecutionPipeline(
       });
     }
     if (result.attachments) state.attachments.push(...result.attachments);
+    if (spec.name === "desktop" && result.status === "ok" && !confined) {
+      const ownedDevice = storage.devices?.get(userId, result.deviceId);
+      if (ownedDevice && ownedDevice.revokedAt === undefined) {
+        const boxIds = extractRunningDesktopBoxIds(
+          valid.args.action,
+          cleaned,
+          valid.args.boxId,
+        );
+        const parsedName = UntrustedLabel.min(1).safeParse(ownedDevice.name);
+        const deviceName = parsedName.success ? parsedName.data : undefined;
+        for (const boxId of boxIds) {
+          state.addDesktop({
+            deviceId: result.deviceId,
+            boxId,
+            ...(deviceName !== undefined ? { deviceName } : {}),
+          });
+        }
+      }
+    }
     ctx.putStep({
       id: newId("traceStep"),
       index: state.nextStepIndex(),

@@ -32,6 +32,7 @@ interface MessageRow {
   run_id: string | null;
   device_id: string | null;
   attachments: string | null;
+  desktops: string | null;
   requested_by: string | null;
   boundary: string | null;
   email: string | null;
@@ -45,9 +46,9 @@ export type NewMessage = Omit<Input<typeof Message>, "id" | "userId"> & {
 };
 export type MessagePatch = Patch<
   Message,
-  "text" | "final" | "runId" | "attachments" | "email"
+  "text" | "final" | "runId" | "attachments" | "desktops" | "email"
 >;
-const MUTABLE = ["text", "final", "runId", "attachments", "email"];
+const MUTABLE = ["text", "final", "runId", "attachments", "desktops", "email"];
 
 export function messagesRepo(db: Database) {
   const fromRow = rowMapper<MessageRow, Message>(
@@ -64,6 +65,7 @@ export function messagesRepo(db: Database) {
       runId: r.run_id,
       deviceId: r.device_id,
       attachments: j("attachments", r.attachments),
+      desktops: j("desktops", r.desktops),
       requestedBy: j("requestedBy", r.requested_by),
       boundary: j("boundary", r.boundary),
       replyToMessageId: r.reply_to_message_id,
@@ -74,7 +76,7 @@ export function messagesRepo(db: Database) {
   );
 
   const qGet = db.query<MessageRow, [string, string]>(
-    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM messages WHERE id = ? AND user_id = ?`,
+    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, desktops, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM messages WHERE id = ? AND user_id = ?`,
   );
   const qRestartAnchor = db.query<{ rid: number }, [string, string]>(
     `SELECT rowid AS rid FROM messages
@@ -84,37 +86,37 @@ export function messagesRepo(db: Database) {
   const qInsert = db.query<void, Bind[]>(
     `INSERT INTO messages
        (id, user_id, conversation_id, role, device_id, requested_by, boundary, boundary_kind, created_at, reply_to_message_id, reply_to,
-        text, is_final, run_id, attachments, email)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        text, is_final, run_id, attachments, desktops, email)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const qHasFinal = db.query<{ one: number }, [string, string, string]>(
     `SELECT 1 AS one FROM messages
      WHERE user_id = ? AND conversation_id = ? AND run_id = ? AND role = 'assistant' AND is_final = 1 LIMIT 1`,
   );
   const qFinalForRun = db.query<MessageRow, [string, string, string]>(
-    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM messages
+    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, desktops, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM messages
      WHERE user_id = ? AND conversation_id = ? AND run_id = ? AND role = 'assistant' AND is_final = 1
      ORDER BY created_at DESC, rowid DESC LIMIT 1`,
   );
   const qListByConv = db.query<MessageRow, [string, string, number]>(
-    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM (
+    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, desktops, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM (
        SELECT rowid AS rid, * FROM messages WHERE user_id = ? AND conversation_id = ?
        ORDER BY created_at DESC, rowid DESC LIMIT ?
      ) ORDER BY created_at, rid`,
   );
   const qLatest = db.query<MessageRow, [string, string]>(
-    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM messages WHERE user_id = ? AND conversation_id = ?
+    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, desktops, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM messages WHERE user_id = ? AND conversation_id = ?
      ORDER BY created_at DESC, rowid DESC LIMIT 1`,
   );
   const qHistorySince = db.query<MessageRow, [string, string, number, number]>(
-    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM (
+    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, desktops, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM (
        SELECT rowid AS rid, * FROM messages
        WHERE user_id = ? AND conversation_id = ? AND rowid > ? AND boundary_kind IS NULL
        ORDER BY created_at DESC, rowid DESC LIMIT ?
      ) ORDER BY created_at, rid`,
   );
   const qHistoryGet = db.query<MessageRow, [string, string, string, number]>(
-    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM messages
+    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, desktops, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM messages
      WHERE id = ? AND user_id = ? AND conversation_id = ? AND boundary_kind IS NULL AND rowid > ?`,
   );
   const qAnchor = db.query<
@@ -124,7 +126,7 @@ export function messagesRepo(db: Database) {
     "SELECT created_at, rowid AS rid FROM messages WHERE id = ? AND user_id = ? AND conversation_id = ?",
   );
   const qRecentBefore = db.query<MessageRow, Bind[]>(
-    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM (
+    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, desktops, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM (
        SELECT rowid AS rid, * FROM messages
        WHERE user_id = ? AND conversation_id = ?
          AND (created_at < ? OR (created_at = ? AND rowid < ?))
@@ -133,7 +135,7 @@ export function messagesRepo(db: Database) {
      ) ORDER BY created_at, rid`,
   );
   const qPageBeforeAnchor = db.query<MessageRow, Bind[]>(
-    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM (
+    `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, desktops, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM (
        SELECT rowid AS rid, * FROM messages
        WHERE user_id = ? AND conversation_id = ?
          AND (created_at < ? OR (created_at = ? AND rowid < ?))
@@ -152,7 +154,7 @@ export function messagesRepo(db: Database) {
        AND EXISTS (SELECT 1 FROM json_each(attachments) WHERE json_extract(value, '$.id') = ?)`,
   );
   const qUpdate = db.query<void, Bind[]>(
-    "UPDATE messages SET text = ?, is_final = ?, run_id = ?, attachments = ?, email = ? WHERE id = ? AND user_id = ?",
+    "UPDATE messages SET text = ?, is_final = ?, run_id = ?, attachments = ?, desktops = ?, email = ? WHERE id = ? AND user_id = ?",
   );
   const qSetExtApp = db.query<void, Bind[]>(
     `INSERT INTO external_app_messages (message_id, user_id, app_id, app_name, app_slug, created_at)
@@ -175,6 +177,7 @@ export function messagesRepo(db: Database) {
     bit(m.final),
     m.runId ?? null,
     jsonOrNull(m.attachments),
+    jsonOrNull(m.desktops),
     jsonOrNull(m.email),
   ];
 

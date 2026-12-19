@@ -366,4 +366,42 @@ describe("RD-02: the /desktop route is the owner's, and only for one box", () =>
     expect(allowed.status).toBe(302);
     expect(allowed.headers.location).toBe(`/desktop/${rig.boxes.id}/login`);
   });
+
+  test("returns 409 desktop_stopped or device_offline for the owner, while non-owners still get 404", async () => {
+    const rig = await startRig();
+    // Stop the box on the node so live state reports stopped.
+    rig.node.desktopBoxes = rig.node.desktopBoxes.map((b) => ({
+      ...b,
+      state: "stopped",
+    }));
+
+    const stopped = await mint(rig, { cookie: "boky_session=session-owner" });
+    expect(stopped.status).toBe(409);
+    expect(await stopped.json()).toEqual({ error: "desktop_stopped" });
+
+    // Non-owner must still receive 404 (never learning box state).
+    const memberStopped = await mint(rig, {
+      cookie: "boky_session=session-member",
+    });
+    expect(memberStopped.status).toBe(404);
+
+    // Bring box back to running, then disconnect node to simulate offline device.
+    rig.node.desktopBoxes = rig.node.desktopBoxes.map((b) => ({
+      ...b,
+      state: "running",
+    }));
+    await rig.node.disconnect();
+    // Brief yield so the Hub processes the node disconnect.
+    await new Promise((r) => setTimeout(r, 50));
+
+    const offline = await mint(rig, { cookie: "boky_session=session-owner" });
+    expect(offline.status).toBe(409);
+    expect(await offline.json()).toEqual({ error: "device_offline" });
+
+    // Non-owner still receives 404 even when the device is offline.
+    const memberOffline = await mint(rig, {
+      cookie: "boky_session=session-member",
+    });
+    expect(memberOffline.status).toBe(404);
+  });
 });

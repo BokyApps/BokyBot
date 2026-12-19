@@ -891,14 +891,20 @@ async function fakeDesktop(
         ? boxes.map((b) => (b.id === box.id ? box : b))
         : [...boxes, box];
       return {
-        output: `The desktop box is running (${box.id}). The user can open it themselves, or you can work it with screenshot, click, type, key and scroll.\n`,
+        output: `The desktop box is running (${box.id}). An Open desktop button is shown to the user right in chat, or you can work it with screenshot, click, type, key and scroll.\n`,
       };
     }
-    case "open":
+    case "open": {
+      const running = ctx.node.desktopBoxes.find(
+        (b) =>
+          b.state === "running" &&
+          (args.boxId === undefined || b.id === args.boxId),
+      );
+      const idText = running ? ` (${running.id})` : "";
       return {
-        output:
-          "The desktop is running. To let the person finish something themselves (a CAPTCHA, a 2FA code, a sign-in), call ask_person with a one-line reason: the chat shows them an Open desktop card, the run waits, and returns when they are done.\n",
+        output: `The desktop is running${idText}. An Open desktop button is shown to the user right in chat. To pause and wait while the person finishes something themselves (a CAPTCHA, a 2FA code, a sign-in), call ask_person with a one-line reason.\n`,
       };
+    }
     case "ask_person":
       return fakeDesktopAskPerson(args, ctx);
     case "screenshot":

@@ -606,9 +606,17 @@ export function createDesktop(options: DesktopServiceOptions): DesktopService {
     async mint(userId, deviceId, rawBoxId) {
       ownDevice(userId, deviceId);
       const boxId = boxIdOf(rawBoxId);
-      const known = cached.get(deviceId) ?? (await state(userId, deviceId));
-      if (!known.boxes.some((b) => b.id === boxId))
-        throw new RpcError(ErrorCode.NotFound, "no such desktop");
+      if (!live(deviceId))
+        throw new RpcError(ErrorCode.Conflict, "device_offline");
+      let known = cached.get(deviceId);
+      let box = known?.boxes.find((b) => b.id === boxId);
+      if (box?.state !== "running") {
+        known = await state(userId, deviceId);
+        box = known.boxes.find((b) => b.id === boxId);
+      }
+      if (!box) throw new RpcError(ErrorCode.NotFound, "no such desktop");
+      if (box.state !== "running")
+        throw new RpcError(ErrorCode.Conflict, "desktop_stopped");
       const payload = `${boxId}.${userId}.${deviceId}.${now() + cookieTtlMs}`;
       return {
         cookie: `${payload}.${hmac(secret, payload)}`,

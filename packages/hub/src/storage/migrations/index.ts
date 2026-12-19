@@ -35,6 +35,7 @@ import { v131TaskCancelTool } from "./v131_task_cancel_tool.ts";
 import { v132MessageReplies } from "./v132_message_replies.ts";
 import { v133McpOauthStaticClientAndGooglePresets } from "./v133_mcp_oauth_static_client_and_google_presets.ts";
 import { v134QuarantineContext } from "./v134_quarantine_context.ts";
+import { v135MessageDesktops } from "./v135_message_desktops.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -75,6 +76,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v132MessageReplies,
   v133McpOauthStaticClientAndGooglePresets,
   v134QuarantineContext,
+  v135MessageDesktops,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [
