@@ -9,18 +9,26 @@
  *   (`secret.forgetSource`); it never keeps or discards a value.
  */
 import type { HubClient } from "@bokybot/client";
-import { useDevices, useQuarantines } from "@bokybot/client/react";
+import {
+  useDevices,
+  useHubSelector,
+  useQuarantines,
+} from "@bokybot/client/react";
 import {
   type Bot,
+  type Conversation,
   type Device,
   ErrorCode,
   type SecretQuarantine,
   type SecretSourceRecord,
   type SecretUse,
+  type Task,
+  type TaskId,
 } from "@bokybot/protocol";
 import { type ReactElement, useEffect, useState } from "react";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
+import { useNav } from "../shell/nav-history.ts";
 import { QuarantineCard } from "./QuarantineCard.tsx";
 import {
   isPending,
@@ -188,6 +196,13 @@ export interface QuarantinePanelProps {
   devices?: readonly Device[] | undefined;
   /** The user's bots, so a card can name the one whose run found the hold. */
   bots?: readonly Bot[] | undefined;
+  /** Optional conversations & tasks so cards can show source titles and open them directly. */
+  conversations?: Readonly<Record<string, Conversation>> | undefined;
+  tasks?: Readonly<Record<string, Task>> | undefined;
+  onJumpToConversation?:
+    | ((conversationId: string, botId?: string) => void)
+    | undefined;
+  onJumpToTask?: ((taskId: TaskId) => void) | undefined;
   /** The clock the cards and places read their age against. */
   now?: number | undefined;
   /** The held secret whose Keep or Discard is in flight. */
@@ -222,6 +237,8 @@ export function QuarantinePanel({
   sources,
   devices = [],
   bots = [],
+  conversations,
+  tasks,
   now = Date.now(),
   busyId,
   discardingAll = false,
@@ -234,21 +251,36 @@ export function QuarantinePanel({
   onDiscard,
   onDiscardAll,
   onAllowAgain,
+  onJumpToConversation,
+  onJumpToTask,
 }: QuarantinePanelProps): ReactElement {
   // U-34 review #3: Settings is actionable, so it lists only the holds still waiting. A
   // kept, discarded or expired one is history, and its outcome line can't say which secret
   // it was about; the chat keeps that history, this list does not.
   const held = quarantines.filter((q) => isPending(q, now));
+  const taskByConv = new Map<string, Task>();
+  if (tasks) {
+    for (const t of Object.values(tasks)) {
+      taskByConv.set(t.conversationId, t);
+    }
+  }
   return (
     <section aria-label="Held secrets" className="flex flex-col gap-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
-          <h2 className="text-base font-semibold">Held secrets</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-base font-semibold">Held secrets</h2>
+            {held.length > 0 ? (
+              <span className="rounded-full border border-warning/40 bg-warning/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-warning">
+                {held.length}
+              </span>
+            ) : null}
+          </div>
           <p className="mt-1 text-xs text-muted">
-            When a run comes across a key or a password, it is held here and the
-            bot gets a placeholder instead. You decide whether to keep it.
-            Detection is a set of patterns, so an empty list is not a promise
-            that nothing got through.
+            When a run spots a credential in output, it is held here and the bot
+            gets a placeholder instead. Save real credentials to Vault, or
+            dismiss test values. Detection uses patterns, so an empty list is
+            not a promise that nothing got through.
           </p>
         </div>
         {held.length >= 2 && onDiscardAll ? (
@@ -258,7 +290,7 @@ export function QuarantinePanel({
             onClick={() => {
               if (!discardingAll) onDiscardAll();
             }}
-            className="min-h-11 shrink-0 rounded-card border border-border bg-surface px-3 text-sm font-medium text-fg hover:bg-surface-2 disabled:opacity-50"
+            className="min-h-10 shrink-0 rounded-card border border-border bg-surface px-3 text-sm font-medium text-fg hover:bg-surface-2 disabled:opacity-50"
           >
             {discardingAll ? "Dismissing…" : `Dismiss all (${held.length})`}
           </button>
@@ -274,22 +306,42 @@ export function QuarantinePanel({
       {held.length === 0 ? (
         <p className="text-sm text-muted">Nothing is held right now.</p>
       ) : (
-        <ul className="flex flex-col gap-2">
-          {held.map((quarantine) => (
-            <li key={quarantine.id} className="min-w-0">
-              <QuarantineCard
-                quarantine={quarantine}
-                botName={bots.find((b) => b.id === quarantine.botId)?.name}
-                devices={devices}
-                now={now}
-                busy={discardingAll || quarantine.id === busyId}
-                error={error?.id === quarantine.id ? error.message : undefined}
-                onKeep={onKeep}
-                onSaveToVault={onSaveToVault}
-                onDiscard={onDiscard}
-              />
-            </li>
-          ))}
+        <ul className="flex flex-col gap-2.5">
+          {held.map((quarantine) => {
+            const convId = quarantine.conversationId;
+            const task = convId ? taskByConv.get(convId) : undefined;
+            const conv =
+              convId && conversations ? conversations[convId] : undefined;
+            const contextTitle =
+              quarantine.contextTitle ?? task?.title ?? conv?.title;
+            const isTaskContext = task !== undefined;
+            const onOpenSource =
+              task && onJumpToTask
+                ? () => onJumpToTask(task.id)
+                : convId && onJumpToConversation
+                  ? () => onJumpToConversation(convId, quarantine.botId)
+                  : undefined;
+            return (
+              <li key={quarantine.id} className="min-w-0">
+                <QuarantineCard
+                  quarantine={quarantine}
+                  botName={bots.find((b) => b.id === quarantine.botId)?.name}
+                  contextTitle={contextTitle}
+                  isTaskContext={isTaskContext}
+                  onOpenSource={onOpenSource}
+                  devices={devices}
+                  now={now}
+                  busy={discardingAll || quarantine.id === busyId}
+                  error={
+                    error?.id === quarantine.id ? error.message : undefined
+                  }
+                  onKeep={onKeep}
+                  onSaveToVault={onSaveToVault}
+                  onDiscard={onDiscard}
+                />
+              </li>
+            );
+          })}
         </ul>
       )}
 
@@ -359,6 +411,8 @@ export function QuarantineSection({
   initialSources,
   initialBots,
   now,
+  onJumpToConversation,
+  onJumpToTask,
 }: {
   client: QuarantineClient;
   api?: AuthApi | undefined;
@@ -368,9 +422,39 @@ export function QuarantineSection({
   /** The bots to name a hold's finder, when the caller already has them. */
   initialBots?: readonly Bot[];
   now?: number;
+  onJumpToConversation?:
+    | ((conversationId: string, botId?: string) => void)
+    | undefined;
+  onJumpToTask?: ((taskId: TaskId) => void) | undefined;
 }): ReactElement {
   const quarantines = useQuarantines();
   const devices = useDevices();
+  const conversations = useHubSelector((s) => s.conversations);
+  const tasks = useHubSelector((s) => s.tasks);
+  const nav = useNav();
+  const jumpConversation =
+    onJumpToConversation ??
+    (nav
+      ? (conversationId: string) =>
+          nav.push({
+            screen: "chats",
+            conversationId,
+            botId: undefined,
+            overlay: undefined,
+            page: undefined,
+          })
+      : undefined);
+  const jumpTask =
+    onJumpToTask ??
+    (nav
+      ? (taskId: TaskId) =>
+          nav.push({
+            screen: "tasks",
+            taskId,
+            overlay: undefined,
+            page: undefined,
+          })
+      : undefined);
   // A fixed `now` (the proof, a test) is the clock the Keep guard reads too; otherwise
   // each press reads the wall clock (AGENTS §4).
   const actions = useQuarantineActions(
@@ -453,6 +537,8 @@ export function QuarantineSection({
       sources={sources}
       devices={devices}
       bots={bots}
+      conversations={conversations}
+      tasks={tasks}
       {...(now !== undefined ? { now } : {})}
       busyId={actions.busyId}
       discardingAll={actions.discardingAll}
@@ -465,6 +551,8 @@ export function QuarantineSection({
       onDiscard={actions.discard}
       onDiscardAll={client.secretDiscardAll ? actions.discardAll : undefined}
       onAllowAgain={allowAgain}
+      onJumpToConversation={jumpConversation}
+      onJumpToTask={jumpTask}
     />
   );
 }

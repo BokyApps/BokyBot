@@ -362,15 +362,24 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const { id: runId, conversationId } = run;
     const foundIn = (
       source: HoldContext["source"],
-      more: { ownerId?: UserId; exposed?: boolean } = {},
-    ): HoldContext => ({
-      ownerId: more.ownerId ?? userId,
-      runId,
-      // Omit botId on another owner's device hold so it cannot channel back (INV-04).
-      ...(more.ownerId && more.ownerId !== userId ? {} : { botId: bot.id }),
-      source,
-      ...(more.exposed ? { exposed: true } : {}),
-    });
+      more: { ownerId?: UserId; exposed?: boolean; sourceDetail?: string } = {},
+    ): HoldContext => {
+      const sameOwner = !more.ownerId || more.ownerId === userId;
+      return {
+        ownerId: more.ownerId ?? userId,
+        runId,
+        // Omit botId, conversationId, and sourceDetail on another owner's device hold (INV-04).
+        ...(sameOwner
+          ? {
+              botId: bot.id,
+              conversationId,
+              ...(more.sourceDetail ? { sourceDetail: more.sourceDetail } : {}),
+            }
+          : {}),
+        source,
+        ...(more.exposed ? { exposed: true } : {}),
+      };
+    };
 
     const helperTurns = delegation?.turns ?? { used: 0 };
     const unattended =

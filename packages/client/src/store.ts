@@ -1384,10 +1384,11 @@ export function selectConversationQuarantines(
     ].reverse();
     for (const q of oldestFirst) {
       const run = q.runId ? own(state.runs, q.runId) : undefined;
-      if (!run) continue;
-      const list = byConversation.get(run.conversationId);
+      const convId = q.conversationId ?? run?.conversationId;
+      if (!convId) continue;
+      const list = byConversation.get(convId);
       if (list) list.push(q);
-      else byConversation.set(run.conversationId, [q]);
+      else byConversation.set(convId, [q]);
     }
     byRuns.set(state.runs, byConversation);
   }

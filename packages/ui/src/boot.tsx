@@ -498,8 +498,7 @@ function Root() {
                   registry: phase.client ? (
                     <RegistryTab auth={{ api, totp: phase.totp }} />
                   ) : null,
-                  // SV-03: the Secret Vault replaces Safety, and today's held secrets move
-                  // in below it as "Found in chats". `#settings/safety` lands here too.
+                  // SV-03: the Secret Vault and any held secrets waiting for review.
                   vault: phase.client ? (
                     <div className="flex min-w-0 flex-col gap-6">
                       <VaultSection
@@ -507,23 +506,11 @@ function Root() {
                         api={api}
                         totp={phase.totp}
                       />
-                      <section
-                        aria-label="Found in chats"
-                        className="flex min-w-0 flex-col gap-2"
-                      >
-                        <h2 className="text-base font-semibold">
-                          Found in chats
-                        </h2>
-                        <p className="text-xs text-muted">
-                          When a run comes across a key or a password, it is
-                          held here. You decide whether to keep it.
-                        </p>
-                        <QuarantineSection
-                          client={phase.client}
-                          api={api}
-                          totp={phase.totp}
-                        />
-                      </section>
+                      <QuarantineSection
+                        client={phase.client}
+                        api={api}
+                        totp={phase.totp}
+                      />
                     </div>
                   ) : null,
                   people: (

@@ -149,7 +149,7 @@ describe("a held secret is an open ask only while pending (U-34)", () => {
       clock: () => NOW,
       quarantines: [{ ...f.quarantine, expiresAt: NOW + 60_000 }],
     });
-    expect(pending).toContain("held back a secret");
+    expect(pending).toContain("Spotted in output and scrubbed from chat");
     expect(pending).not.toContain("No messages yet.");
 
     const expired = view({

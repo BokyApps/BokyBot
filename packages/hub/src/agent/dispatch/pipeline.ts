@@ -31,7 +31,11 @@ import type { Logger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
 import { type ToolResult, ToolRouteError } from "../../nodes/router.ts";
 import type { LlmToolCall } from "../../providers/index.ts";
-import { callSources, type HoldContext } from "../../quarantine/index.ts";
+import {
+  callSources,
+  type HoldContext,
+  safeCommandHint,
+} from "../../quarantine/index.ts";
 import {
   MAX_SUDO_AUTO_ENTRIES_PER_RUN,
   type SudoDropReason,
@@ -126,7 +130,7 @@ export interface ToolPipelineContext {
   note: (level: "info" | "warn" | "error", text: string) => void;
   foundIn: (
     source: HoldContext["source"],
-    more?: { ownerId?: UserId; exposed?: boolean },
+    more?: { ownerId?: UserId; exposed?: boolean; sourceDetail?: string },
   ) => HoldContext;
   untrustedText: (text: string, found: HoldContext) => string;
   untrustedError: (e: ErrorInfo, found: HoldContext) => ErrorInfo;
@@ -913,9 +917,14 @@ export function createToolExecutionPipeline(
       spec.name === "shell"
         ? []
         : callSources(spec.name, valid.args, result.deviceId);
+    const sourceDetail =
+      spec.name === "shell" ? safeCommandHint(valid.args.command) : undefined;
     const found = ctx.foundIn(
       place ?? { kind: "tool", tool: spec.name, deviceId: result.deviceId },
-      deviceOwner ? { ownerId: deviceOwner } : {},
+      {
+        ...(deviceOwner ? { ownerId: deviceOwner } : {}),
+        ...(sourceDetail ? { sourceDetail } : {}),
+      },
     );
     const masked = (text: string): string => {
       let out = text;

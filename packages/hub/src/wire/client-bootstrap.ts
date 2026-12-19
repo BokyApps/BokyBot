@@ -78,6 +78,9 @@ interface QuarantineBootstrapRow {
   kind: string;
   label: string;
   source: string;
+  conversation_id: string | null;
+  context_title: string | null;
+  source_detail: string | null;
   status: QuarantineStatus;
   created_at: number;
   expires_at: number;
@@ -266,7 +269,8 @@ export function buildClientBootstrap(
     const pendingSecrets = secrets.listPendingRequests(userId, 200);
     const quarantineRows = storage.db
       .query<QuarantineBootstrapRow, [string]>(
-        `SELECT id, user_id, bot_id, kind, label, source, status, created_at, expires_at, resolved_at
+        `SELECT id, user_id, bot_id, kind, label, source, conversation_id, context_title,
+                source_detail, status, created_at, expires_at, resolved_at
          FROM secret_quarantines
          WHERE user_id = ? AND status = 'pending'
          ORDER BY created_at DESC
@@ -285,6 +289,9 @@ export function buildClientBootstrap(
           kind: r.kind,
           label: r.label,
           source: readJson(r.source, "secret quarantine", r.id, "source"),
+          conversationId: r.conversation_id,
+          contextTitle: r.context_title,
+          sourceDetail: r.source_detail,
           placeholder: quarantinePlaceholder(r.label, r.id),
           status: r.status,
           createdAt: r.created_at,
