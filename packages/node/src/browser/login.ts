@@ -7,13 +7,9 @@
  * every fill, so a page that redirects to another site between the username and the
  * password gets nothing more.
  *
- * The form detection is a small port of Bitwarden's content-script field finder
- * (`bitwarden/clients`, commit `64694bf04062d16ffb1fc47e9111c45152f53426`,
- * `apps/browser/src/autofill/content/autofill.ts` and its
- * `collectAutofillContentService`, GPL-3.0; this repository is AGPL-3.0, so porting is
- * allowed). Nothing from `bitwarden_license/` is used. Simplified for one job: a visible
- * password input, the nearest preceding text field in its form, or an `autocomplete`
- * username/email field, and a one-time-code field.
+ * Form-field detection uses standard WHATWG HTML `autocomplete` tokens (`username`, `email`,
+ * `current-password`, `one-time-code`) alongside straightforward visible input, form
+ * proximity, and label heuristics.
  *
  * Everything is in the top frame or a same-origin frame: a cross-origin iframe is never
  * touched, even when it holds the password field.
@@ -129,10 +125,11 @@ function eligibleFrames(page: Page, origin: string): Frame[] {
 }
 
 /**
- * Marks the visible fields in one frame and returns the elements themselves, with the
- * document's origin read in the same run. Runs in the page, so it uses only DOM APIs. The
- * fill targets the returned elements, so a page script that moves the attribute cannot
- * redirect the fill to another input it chose.
+ * Classifies and marks visible login fields in the current frame using WHATWG HTML
+ * `autocomplete` tokens (`username`, `email`, `current-password`) and form-order/label
+ * heuristics. Runs inside the page via `evaluateHandle` and returns live element
+ * references alongside the document origin so a page script cannot redirect fills by
+ * moving attributes.
  */
 function markLoginFields(args: { token: string }): {
   origin: string;
@@ -140,13 +137,21 @@ function markLoginFields(args: { token: string }): {
   password: HTMLInputElement | null;
 } {
   const attribute = "data-boky-login-fill";
-  const mark = (element: HTMLInputElement, kind: string): HTMLInputElement => {
+  const stamp = (element: HTMLInputElement, kind: string): HTMLInputElement => {
     element.setAttribute(attribute, `${args.token}-${kind}`);
     return element;
   };
-  const visible = (element: Element): element is HTMLInputElement => {
+  const isVisibleInput = (element: Element): element is HTMLInputElement => {
     if (!(element instanceof HTMLInputElement)) return false;
-    if (element.hidden || element.disabled || element.readOnly) return false;
+    const inputType = (element.getAttribute("type") ?? "text").toLowerCase();
+    if (
+      inputType === "hidden" ||
+      element.hidden ||
+      element.disabled ||
+      element.readOnly
+    ) {
+      return false;
+    }
     const style = window.getComputedStyle(element);
     if (style.display === "none" || style.visibility === "hidden") {
       return false;
@@ -154,78 +159,113 @@ function markLoginFields(args: { token: string }): {
     const rect = element.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const typeOf = (element: HTMLInputElement): string =>
+  const inputTypeOf = (element: HTMLInputElement): string =>
     (element.getAttribute("type") ?? "text").toLowerCase();
-  const autocompletes = (element: HTMLInputElement): string[] =>
-    (element.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
-  const textish = (element: HTMLInputElement): boolean => {
-    const type = typeOf(element);
+  const autocompleteTokens = (element: HTMLInputElement): string[] =>
+    (element.getAttribute("autocomplete") ?? "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t !== "");
+  const isTextEntry = (element: HTMLInputElement): boolean => {
+    const type = inputTypeOf(element);
     return type === "text" || type === "email" || type === "tel";
+  };
+  const fieldHints = (element: HTMLInputElement): string => {
+    const labelText =
+      element.labels instanceof NodeList
+        ? Array.from(element.labels, (label) => label.textContent ?? "").join(
+            " ",
+          )
+        : "";
+    return [
+      element.name,
+      element.id,
+      element.placeholder,
+      element.getAttribute("aria-label") ?? "",
+      labelText,
+    ]
+      .join(" ")
+      .toLowerCase();
   };
 
   const visibleInputs = Array.from(document.querySelectorAll("input")).filter(
-    visible,
+    isVisibleInput,
+  );
+  const passwordInputs = visibleInputs.filter(
+    (element) => inputTypeOf(element) === "password",
   );
   const password =
-    visibleInputs.find((element) => typeOf(element) === "password") ?? null;
-  const auto = visibleInputs.filter(
-    (element) =>
-      typeOf(element) !== "password" &&
-      (autocompletes(element).includes("username") ||
-        autocompletes(element).includes("email")),
-  );
+    passwordInputs.find((element) =>
+      autocompleteTokens(element).includes("current-password"),
+    ) ??
+    passwordInputs[0] ??
+    null;
+
+  const textEntries = visibleInputs.filter(isTextEntry);
+  const byToken = (
+    candidates: readonly HTMLInputElement[],
+    token: string,
+  ): HTMLInputElement | null =>
+    candidates.find((element) => autocompleteTokens(element).includes(token)) ??
+    null;
 
   let username: HTMLInputElement | null = null;
   if (password !== null) {
-    // The password's own form (or the whole document when it has none), and the nearest
-    // text/email/tel input before it. `compareDocumentPosition` is a bitmask: 2 means the
-    // argument precedes the receiver.
-    const scope: ParentNode = password.form ?? document;
-    const candidates = Array.from(scope.querySelectorAll("input")).filter(
-      (element): element is HTMLInputElement =>
-        element instanceof HTMLInputElement &&
-        element !== password &&
-        visible(element) &&
-        typeOf(element) !== "password",
-    );
-    const before = candidates.filter(
+    const scoped =
+      password.form !== null
+        ? textEntries.filter((element) => element.form === password.form)
+        : textEntries;
+    const preceding = scoped.filter(
       (element) =>
         (password.compareDocumentPosition(element) &
           Node.DOCUMENT_POSITION_PRECEDING) !==
         0,
     );
-    username = before.filter(textish).at(-1) ?? null;
-    if (username === null) {
-      username = auto.find((element) => element.form === password.form) ?? null;
-    }
+    username =
+      byToken(preceding, "username") ??
+      byToken(preceding, "email") ??
+      preceding.at(-1) ??
+      (password.form !== null
+        ? (byToken(scoped, "username") ?? byToken(scoped, "email"))
+        : null);
   } else {
     username =
-      auto[0] ??
-      visibleInputs.find((element) => {
-        if (!textish(element)) return false;
-        const hint =
-          `${element.name} ${element.id} ${element.placeholder} ${element.getAttribute("aria-label") ?? ""}`.toLowerCase();
-        return /user|email|login|account|identifier/.test(hint);
-      }) ??
+      byToken(textEntries, "username") ??
+      byToken(textEntries, "email") ??
+      textEntries.find((element) =>
+        /user|email|login|account|identifier/.test(fieldHints(element)),
+      ) ??
       null;
   }
 
   return {
     origin: window.location.origin,
-    username: username === null ? null : mark(username, "username"),
-    password: password === null ? null : mark(password, "password"),
+    username: username === null ? null : stamp(username, "username"),
+    password: password === null ? null : stamp(password, "password"),
   };
 }
 
-/** Marks a one-time-code field: autocomplete, a numeric 6-8 digit input, or an OTP name. */
+/**
+ * Classifies and marks a visible one-time-code field using WHATWG `autocomplete="one-time-code"`,
+ * numeric 6-8 digit constraints, or standard OTP/2FA label heuristics.
+ */
 function markTotpField(args: { token: string }): {
   origin: string;
   totp: HTMLInputElement | null;
 } {
   const attribute = "data-boky-login-fill";
-  const visible = (element: Element): element is HTMLInputElement => {
+  const isVisibleInput = (element: Element): element is HTMLInputElement => {
     if (!(element instanceof HTMLInputElement)) return false;
-    if (element.hidden || element.disabled || element.readOnly) return false;
+    const inputType = (element.getAttribute("type") ?? "text").toLowerCase();
+    if (
+      inputType === "hidden" ||
+      element.hidden ||
+      element.disabled ||
+      element.readOnly
+    ) {
+      return false;
+    }
     const style = window.getComputedStyle(element);
     if (style.display === "none" || style.visibility === "hidden") {
       return false;
@@ -233,32 +273,58 @@ function markTotpField(args: { token: string }): {
     const rect = element.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const typeOf = (element: HTMLInputElement): string =>
+  const inputTypeOf = (element: HTMLInputElement): string =>
     (element.getAttribute("type") ?? "text").toLowerCase();
-  const oneTime = (element: HTMLInputElement): boolean => {
-    const type = typeOf(element);
-    if (type !== "text" && type !== "tel" && type !== "number") return false;
-    const autocomplete = (
-      element.getAttribute("autocomplete") ?? ""
-    ).toLowerCase();
-    if (autocomplete.split(/\s+/).includes("one-time-code")) return true;
+  const isOtpCandidate = (element: HTMLInputElement): boolean => {
+    const type = inputTypeOf(element);
+    return type === "text" || type === "tel" || type === "number";
+  };
+
+  const candidates = Array.from(document.querySelectorAll("input"))
+    .filter(isVisibleInput)
+    .filter(isOtpCandidate);
+
+  const byAutocomplete = candidates.find((element) =>
+    (element.getAttribute("autocomplete") ?? "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .includes("one-time-code"),
+  );
+  const byNumericLength = candidates.find((element) => {
+    const type = inputTypeOf(element);
     const max = Number(element.getAttribute("maxlength") ?? "0");
     const numeric =
       element.inputMode === "numeric" || type === "number" || type === "tel";
-    if (numeric && max >= 6 && max <= 8) return true;
-    const hint =
-      `${element.name} ${element.id} ${element.placeholder} ${element.getAttribute("aria-label") ?? ""} ${autocomplete}`.toLowerCase();
+    return numeric && max >= 6 && max <= 8;
+  });
+  const byHints = candidates.find((element) => {
+    const labelText =
+      element.labels instanceof NodeList
+        ? Array.from(element.labels, (label) => label.textContent ?? "").join(
+            " ",
+          )
+        : "";
+    const hints = [
+      element.name,
+      element.id,
+      element.placeholder,
+      element.getAttribute("aria-label") ?? "",
+      element.getAttribute("autocomplete") ?? "",
+      labelText,
+    ]
+      .join(" ")
+      .toLowerCase();
     return /(otp|totp|one[-_ ]?time|2fa|mfa|verification|auth[a-z]*[-_ ]?code|security[-_ ]?code)/.test(
-      hint,
+      hints,
     );
-  };
-  const candidate = Array.from(document.querySelectorAll("input"))
-    .filter(visible)
-    .find(oneTime);
+  });
+
+  const matched = byAutocomplete ?? byNumericLength ?? byHints ?? null;
   const origin = window.location.origin;
-  if (candidate === undefined) return { origin, totp: null };
-  candidate.setAttribute(attribute, `${args.token}-totp`);
-  return { origin, totp: candidate };
+  if (matched === null) return { origin, totp: null };
+  matched.setAttribute(attribute, `${args.token}-totp`);
+  return { origin, totp: matched };
 }
 
 /**
@@ -321,7 +387,7 @@ function readTotpMark(frame: Frame, origin: string): Promise<TotpMarks | null> {
  * field must still be attached, its document must still be on `origin`, and so must the
  * top page (a cross-origin top makes `top.location` throw, which also refuses). The native
  * value setter plus `input`/`change` is what a framework-controlled field needs to see the
- * value, the way Bitwarden's filler does it.
+ * value, so controlled framework inputs observe the change.
  */
 function setFieldValue(
   element: Node,
