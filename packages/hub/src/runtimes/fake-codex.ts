@@ -1,23 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import type { CodexSpawn } from "./codex.ts";
+import { createEventQueue } from "./stdio-rpc.ts";
 
-/**
- * One scripted step of a fake Codex turn: a notification, a request Codex asks the Hub
- * (its reply is recorded), or `hang` until `turn/interrupt`. `threadId` and `turnId` are
- * filled into every step's params. `native` is a command the model runs itself: the fake
- * applies the session's real approval policy and sandbox to it, as Codex would.
- *
- * A native step may ask for more than the profile, as the model can (DF-44 2):
- * `escalate` is `sandbox_permissions: "require_escalated"`, `additionalPermissions` is
- * `with_additional_permissions`, `network` a blocked host. Codex grants them once accepted.
- *
- * `mcp` (DF-64) calls a tool of the thread's `mcp_servers.hub` as Codex does: it spawns that
- * server's command with only its configured env and speaks MCP JSON lines to it. As Codex
- * 0.163 does, it first sends `mcpServer/elicitation/request` (an `mcp_tool_call` approval)
- * unless the server's `default_tools_approval_mode` is `approve`; anything but an accept
- * fails the call with "user rejected MCP tool call" and the server is never reached.
- */
 export type FakeCodexStep =
   | { notify: string; params?: Record<string, unknown> }
   | { request: string; params?: Record<string, unknown> }
@@ -36,7 +21,6 @@ export type FakeCodexStep =
   | { mcp: { id: string; name: string; args: Record<string, unknown> } }
   | { hang: true };
 
-/** DF-64: one MCP stdio server, as Codex runs one: its own process, env from the config. */
 function mcpServer(server: {
   command: string;
   args: string[];
@@ -98,161 +82,71 @@ const within = (path: string, root: string) => {
   const diff = relative(root, path);
   return diff === "" || (!diff.startsWith("..") && !isAbsolute(diff));
 };
-// Codex's own exec policy runs a few read-only commands without asking.
 const knownSafe = (command: string) => /^(cat|ls|head|wc) /.test(command);
 
-/**
- * The pinned app-server's request shapes (`codex app-server generate-json-schema`, 0.164.0):
- * a parameter outside these is a protocol error, as is a retired or unknown value.
- */
-const PARAMS: Record<string, readonly string[]> = {
-  initialize: ["clientInfo", "capabilities"],
-  "thread/start": [
-    "approvalPolicy",
-    "approvalsReviewer",
-    "baseInstructions",
-    "config",
-    "cwd",
-    "developerInstructions",
-    "ephemeral",
-    "model",
-    "modelProvider",
-    "personality",
-    "sandbox",
-    "serviceName",
-    "serviceTier",
-    "sessionStartSource",
-    "threadSource",
-  ],
-  "thread/resume": [
-    "approvalPolicy",
-    "approvalsReviewer",
-    "baseInstructions",
-    "config",
-    "cwd",
-    "developerInstructions",
-    "excludeTurns",
-    "model",
-    "modelProvider",
-    "personality",
-    "sandbox",
-    "serviceTier",
-    "threadId",
-  ],
-  "turn/start": [
-    "approvalPolicy",
-    "approvalsReviewer",
-    "clientUserMessageId",
-    "cwd",
-    "disabledPluginIds",
-    "effort",
-    "input",
-    "model",
-    "outputSchema",
-    "parentTurnId",
-    "personality",
-    "rootTurnId",
-    "sandboxPolicy",
-    "serviceTier",
-    "serviceTierForTurn",
-    "summary",
-    "threadId",
-    "toolOutput",
-    "turnTrigger",
-  ],
-  "turn/interrupt": ["threadId", "turnId"],
-  "command/exec": [
-    "command",
-    "cwd",
-    "disableOutputCap",
-    "disableTimeout",
-    "env",
-    "outputBytesCap",
-    "permissionProfile",
-    "processId",
-    "sandboxPolicy",
-    "size",
-    "streamStdin",
-    "streamStdoutStderr",
-    "timeoutMs",
-    "tty",
-  ],
-  "account/read": ["refreshToken"],
-  "account/rateLimits/read": [],
-  "model/list": ["cursor", "limit", "includeHidden"],
-};
+const PARAMS: Record<string, readonly string[]> = Object.fromEntries(
+  Object.entries({
+    initialize: "clientInfo capabilities",
+    "thread/start":
+      "approvalPolicy approvalsReviewer baseInstructions config cwd developerInstructions ephemeral model modelProvider personality sandbox serviceName serviceTier sessionStartSource threadSource",
+    "thread/resume":
+      "approvalPolicy approvalsReviewer baseInstructions config cwd developerInstructions excludeTurns model modelProvider personality sandbox serviceTier threadId",
+    "turn/start":
+      "approvalPolicy approvalsReviewer clientUserMessageId cwd disabledPluginIds effort input model outputSchema parentTurnId personality rootTurnId sandboxPolicy serviceTier serviceTierForTurn summary threadId toolOutput turnTrigger",
+    "turn/interrupt": "threadId turnId",
+    "command/exec":
+      "command cwd disableOutputCap disableTimeout env outputBytesCap permissionProfile processId sandboxPolicy size streamStdin streamStdoutStderr timeoutMs tty",
+    "account/read": "refreshToken",
+    "account/rateLimits/read": "",
+    "model/list": "cursor limit includeHidden",
+  }).map(([k, v]) => [k, v ? v.split(" ") : []]),
+);
 const RETIRED =
   'failed to load configuration: approval_policy = "untrusted" is no longer supported; remove this setting';
-/** `AskForApproval` without the retired `untrusted`, as 0.164 accepts it. */
-const policyOk = (value: unknown) =>
-  value === "on-request" ||
-  value === "never" ||
-  (typeof value === "object" &&
-    value !== null &&
-    "granular" in value &&
-    Object.keys(value).length === 1);
+const policyOk = (v: unknown) =>
+  v === "on-request" ||
+  v === "never" ||
+  (typeof v === "object" &&
+    v !== null &&
+    "granular" in v &&
+    Object.keys(v).length === 1);
 const SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
 const DECISIONS = new Set(["accept", "acceptForSession", "decline", "cancel"]);
 const decisionOk = (method: string, reply: unknown) => {
   const d = (reply as { result?: { decision?: unknown } }).result?.decision;
-  if (typeof d === "string") return DECISIONS.has(d);
-  // The object decisions exist only for commands.
-  return (
-    method === "item/commandExecution/requestApproval" &&
-    typeof d === "object" &&
-    d !== null &&
-    ("acceptWithExecpolicyAmendment" in d || "applyNetworkPolicyAmendment" in d)
-  );
+  return typeof d === "string"
+    ? DECISIONS.has(d)
+    : method === "item/commandExecution/requestApproval" &&
+        typeof d === "object" &&
+        d !== null &&
+        ("acceptWithExecpolicyAmendment" in d ||
+          "applyNetworkPolicyAmendment" in d);
 };
 
-/** `-c key=value` overrides into one config object, values parsed as TOML. */
 function parseOverrides(argv: string[]) {
   const config: Record<string, unknown> = {};
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] !== "-c") continue;
     const pair = argv[++i] ?? "";
     const eq = pair.indexOf("=");
-    const value = Bun.TOML.parse(`v = ${pair.slice(eq + 1)}`) as {
-      v: unknown;
-    };
-    config[pair.slice(0, eq)] = value.v;
+    config[pair.slice(0, eq)] = (
+      Bun.TOML.parse(`v = ${pair.slice(eq + 1)}`) as { v: unknown }
+    ).v;
   }
   return config;
 }
 
-/**
- * DF-36: a `codex app-server` for tests only, speaking its JSON-RPC lines in process.
- * Threads outlive a child, as Codex's own `CODEX_HOME` keeps them, so a second adapter
- * (a Hub restart) can resume one.
- *
- * Its policy follows codex-rs 0.164: no explicit policy plus an untrusted project is
- * `untrusted` (ask before every command and edit), otherwise `on-request` (run inside the
- * sandbox unasked). The profile's deepest entry wins, ties to `deny`; nothing listed is no
- * access. An approved escalation runs unsandboxed when the profile has no denied read,
- * else with root write minus the denies, unless `/` itself is denied; under `untrusted` a
- * sandbox denial after an approval retries unsandboxed unasked when no read is denied.
- */
+/** DF-36: in-process fake `codex app-server` for tests. */
 export function fakeCodex(
   options: {
     account?: { type: string; email?: string } | null;
     turns?: FakeCodexStep[][];
     models?: { data: unknown[]; nextCursor: string | null }[];
     rateLimits?: unknown;
-    /** `unavailable`: the sandbox can't start; `unconfined`: commands run bare; `readable`:
-     * writes are confined but every read is let through. */
     sandbox?: "ok" | "unavailable" | "unconfined" | "readable";
     execStderr?: string;
-    /**
-     * OB-98: folders a command can write whatever the profile says, to model a Codex that
-     * made its cwd writable on its own (the Hub's probe must then refuse the session).
-     */
     alsoWritable?: string[];
-    /** What `thread/start` reports, to model a Codex that ignored the Hub's settings. */
     report?: Record<string, unknown>;
-    /**
-     * HA-01: what Codex's own `auto_review` reviewer answers an escalation (default: it
-     * approves). With that reviewer the client is never asked.
-     */
     autoReview?: boolean;
   } = {},
 ) {
@@ -265,22 +159,18 @@ export function fakeCodex(
     config: Record<string, unknown>;
   }[] = [];
   const received: { method: string; params: unknown }[] = [];
-  /** OB-47: every `turn/start` input item, flat, so a test can assert what reached Codex. */
   const turnInputs: Record<string, unknown>[] = [];
-  /** Protocol violations the real app-server would have refused. */
   const rejected: { method: string; reason: string }[] = [];
-  /** What `native` steps actually did to the filesystem or network. */
   const effects: string[] = [];
   const replies: { method: string; reply: unknown }[] = [];
-  /** What each `mcp` step got back, as the MCP server returned it. */
   const mcpResults: unknown[] = [];
   let killed = 0;
   let issued = 0;
+
   const spawn: CodexSpawn = (argv, { env, cwd }) => {
     const config = parseOverrides(argv);
     spawned.push({ argv, env, cwd, config });
-    const out: string[] = [];
-    let wake: (() => void) | undefined;
+    const out = createEventQueue<string>();
     let closed = false;
     let nextId = 1000;
     let experimental = false;
@@ -288,7 +178,6 @@ export function fakeCodex(
     let interrupt: (() => void) | undefined;
     let approvalPolicy: unknown = "on-request";
     let approvalsReviewer: unknown = "user";
-    /** DF-65: the thread's `sandbox` param; `danger-full-access` runs commands bare. */
     let fullAccess = false;
     let threadCwd = cwd;
     let hubServer:
@@ -304,15 +193,12 @@ export function fakeCodex(
           | undefined)
       : undefined;
     const emit = (message: unknown) => {
-      if (closed) return;
-      out.push(JSON.stringify(message));
-      wake?.();
+      if (!closed) out.push(JSON.stringify(message));
     };
-    /** A `:minimal` entry stands for the system paths, so it never matches a test path. */
     const entries = (fs: Record<string, string>) =>
       Object.entries(fs).filter(([p]) => !p.startsWith(":"));
     const resolveAccess = (fs: Record<string, string>, path: string) => {
-      const order = { read: 0, write: 1, deny: 2 } as Record<string, number>;
+      const order: Record<string, number> = { read: 0, write: 1, deny: 2 };
       const hits = entries(fs)
         .filter(([p]) => within(path, p))
         .sort(
@@ -320,19 +206,13 @@ export function fakeCodex(
             b.length - a.length || (order[y] ?? 0) - (order[x] ?? 0),
         );
       const found = hits[0]?.[1] ?? "deny";
-      // OB-98 (Sol, #565, seen on codex 0.171): an explicit deny above a path (other than
-      // `/`'s) masks a deeper `read`, so a rules folder under the denied data dir reads as
-      // denied unless nothing above it is denied by name.
-      if (
-        found === "read" &&
+      return found === "read" &&
         hits.some(([p, a]) => a === "deny" && p !== "/" && p !== hits[0]?.[0])
-      )
-        return "deny";
-      return found;
+        ? "deny"
+        : found;
     };
     const deniesRead = (fs: Record<string, string>) =>
       entries(fs).some(([, a]) => a === "deny");
-    /** Mode `none` is unsandboxed; otherwise the filesystem map in force. */
     const allowed = (
       fs: Record<string, string> | "none",
       path: string,
@@ -343,7 +223,6 @@ export function fakeCodex(
       const access = resolveAccess(fs, path);
       return access === "write" || (!write && access === "read");
     };
-    /** `for_approved_command`: root write keeping the denies, unless `/` is denied. */
     const approvedProfile = (fs: Record<string, string>) =>
       fs["/"] === "deny"
         ? fs
@@ -355,11 +234,7 @@ export function fakeCodex(
       const id = ++nextId;
       const reply = (await new Promise<unknown>((resolve) => {
         waiting.set(id, resolve);
-        emit({
-          id,
-          method: "item/commandExecution/requestApproval",
-          params,
-        });
+        emit({ id, method: "item/commandExecution/requestApproval", params });
       })) as { result?: { decision?: unknown }; error?: unknown };
       replies.push({ method: "item/commandExecution/requestApproval", reply });
       if (
@@ -373,6 +248,7 @@ export function fakeCodex(
       const d = reply.result?.decision;
       return d !== undefined && d !== "decline" && d !== "cancel";
     };
+
     async function play(threadId: string, turnId: string) {
       let completed = false;
       for (const step of turns.shift() ?? []) {
@@ -381,11 +257,10 @@ export function fakeCodex(
           await new Promise<void>((resolve) => {
             interrupt = resolve;
           });
-          emit({
+          return emit({
             method: "turn/completed",
             params: { threadId, turn: { id: turnId, status: "interrupted" } },
           });
-          return;
         }
         if ("native" in step) {
           await native(threadId, turnId, step.native);
@@ -440,13 +315,14 @@ export function fakeCodex(
             }
           }
           hub ??= hubServer ? mcpServer(hubServer) : undefined;
-          const reply = hub
-            ? await hub.call("tool_call", {
-                name: step.mcp.name,
-                args: step.mcp.args,
-              })
-            : { error: "no hub mcp server" };
-          mcpResults.push(reply);
+          mcpResults.push(
+            hub
+              ? await hub.call("tool_call", {
+                  name: step.mcp.name,
+                  args: step.mcp.args,
+                })
+              : { error: "no hub mcp server" },
+          );
           emit({
             method: "item/completed",
             params: {
@@ -463,11 +339,13 @@ export function fakeCodex(
           emit({ method: step.notify, params });
         } else {
           const id = ++nextId;
-          const reply = await new Promise<unknown>((resolve) => {
-            waiting.set(id, resolve);
-            emit({ id, method: step.request, params });
+          replies.push({
+            method: step.request,
+            reply: await new Promise<unknown>((resolve) => {
+              waiting.set(id, resolve);
+              emit({ id, method: step.request, params });
+            }),
           });
-          replies.push({ method: step.request, reply });
         }
       }
       if (!completed)
@@ -476,6 +354,7 @@ export function fakeCodex(
           params: { threadId, turn: { id: turnId, status: "completed" } },
         });
     }
+
     async function native(
       threadId: string,
       turnId: string,
@@ -511,13 +390,12 @@ export function fakeCodex(
       });
       const fs = profile ?? {};
       const wantsMore = !!(step.escalate || step.additionalPermissions);
-      // `on-request` runs anything the sandbox allows without asking; `untrusted` asks.
       const mustAsk =
         approvalPolicy === "untrusted"
           ? !knownSafe(step.command) || wantsMore
           : wantsMore;
       let approved = false;
-      const request = {
+      const req = {
         threadId,
         turnId,
         itemId: step.id,
@@ -526,7 +404,6 @@ export function fakeCodex(
         command: step.command,
         cwd: threadCwd,
         ...(step.justification ? { reason: step.justification } : {}),
-        // Experimental: sent only to a client that opted in, granted either way.
         ...(step.additionalPermissions && experimental
           ? {
               additionalPermissions: {
@@ -536,14 +413,12 @@ export function fakeCodex(
           : {}),
       };
       if (mustAsk) {
-        // HA-01: `never` asks nobody (the call just fails); `auto_review` asks Codex's own
-        // reviewer, never the client.
         approved =
           approvalPolicy === "never"
             ? false
             : approvalsReviewer === "auto_review"
               ? (options.autoReview ?? true)
-              : await ask(request);
+              : await ask(req);
         if (!approved) return finish("declined", false);
       }
       let effective: Record<string, string> | "none" = fullAccess ? "none" : fs;
@@ -557,9 +432,8 @@ export function fakeCodex(
           ),
         };
       if (step.network) {
-        // A blocked host asks, with its context, before the retry.
         const ok = await ask({
-          ...request,
+          ...req,
           command: null,
           cwd: null,
           networkApprovalContext: { host: step.network, protocol: "https" },
@@ -570,8 +444,6 @@ export function fakeCodex(
       let ok =
         (!step.reads || allowed(effective, step.reads, false)) &&
         (!step.writes || allowed(effective, step.writes, true));
-      // Codex retries a sandbox denial outside the sandbox, unasked once approved, when
-      // no read is denied (orchestrator.rs, `should_bypass_approval`).
       if (
         !ok &&
         approvalPolicy === "untrusted" &&
@@ -587,7 +459,7 @@ export function fakeCodex(
         );
       finish(ok ? "completed" : "failed", ok);
     }
-    /** Codex's project trust: the deepest configured project over `path`. */
+
     const trust = (path: string, projects: unknown) => {
       const table = (projects ?? {}) as Record<
         string,
@@ -598,6 +470,7 @@ export function fakeCodex(
         .sort((a, b) => b.length - a.length)[0];
       return hit ? table[hit]?.trust_level : undefined;
     };
+
     const answer = (id: unknown, method: string, params: unknown) => {
       const ok = (result: unknown) => emit({ id, result });
       const fail = (message = "nope", code = -1) =>
@@ -607,8 +480,9 @@ export function fakeCodex(
         fail(message, -32600);
       };
       const p = (params ?? {}) as Record<string, unknown>;
-      const known = PARAMS[method];
-      const extra = known && Object.keys(p).filter((k) => !known.includes(k));
+      const extra =
+        PARAMS[method] &&
+        Object.keys(p).filter((k) => !PARAMS[method]?.includes(k));
       if (extra?.length) return reject(`unknown params ${extra.join(",")}`);
       if (method === "initialize") {
         experimental =
@@ -675,7 +549,6 @@ export function fakeCodex(
           modelProvider: "openai",
           approvalPolicy,
           approvalsReviewer,
-          // As codex 0.163 reports it (DF-65): full access, and no active profile.
           sandbox: fullAccess
             ? { type: "dangerFullAccess" }
             : profile
@@ -692,25 +565,21 @@ export function fakeCodex(
         });
       }
       if (method === "turn/start") {
-        // OB-47: the pinned protocol's `UserInput` is a tagged union. A text item carries
-        // `text`; an image carries a URL, which the Hub sends inline as a `data:` URL. A
-        // `localImage` (a path the Hub wrote) is refused outright: the Hub never hands Codex
-        // a file for an attachment (Sol's OB-47 fix round).
         const items = p.input;
         if (!Array.isArray(items) || items.length === 0)
           return reject("empty input");
         for (const raw of items) {
           const item = (raw ?? {}) as Record<string, unknown>;
-          if (item.type === "text") {
-            if (typeof item.text !== "string")
-              return reject("invalid text input");
-          } else if (item.type === "image") {
-            if (
-              typeof item.url !== "string" ||
-              !item.url.startsWith("data:image/")
-            )
-              return reject("invalid image input");
-          } else return reject("unknown input type");
+          if (item.type === "text" && typeof item.text !== "string")
+            return reject("invalid text input");
+          if (
+            item.type === "image" &&
+            (typeof item.url !== "string" ||
+              !item.url.startsWith("data:image/"))
+          )
+            return reject("invalid image input");
+          if (item.type !== "text" && item.type !== "image")
+            return reject("unknown input type");
           turnInputs.push(item);
         }
         if (p.approvalPolicy) approvalPolicy = p.approvalPolicy;
@@ -736,8 +605,6 @@ export function fakeCodex(
               options.execStderr ??
               "bwrap: setting up uid map: Permission denied",
           });
-        // OB-105: the real sandbox mounts its own `/dev` unless the profile names one; a
-        // `/dev` deny takes `/dev/null` away, so any command writing to it fails.
         if (
           argv.some((arg) => arg.includes("/dev/null")) &&
           profile?.["/dev"] === "deny"
@@ -747,7 +614,6 @@ export function fakeCodex(
             stdout: "",
             stderr: "sh: 1: cannot create /dev/null: Permission denied",
           });
-        // The Hub's probes: `exit 0`, `: > "$1"` and `cat -- "$1"` with the path last.
         if (argv[2] === ': > "$1"') {
           const target = argv[4] ?? "";
           const can =
@@ -758,18 +624,24 @@ export function fakeCodex(
           if (can) writeFileSync(target, "");
           return ok({ exitCode: can ? 0 : 1, stdout: "", stderr });
         }
-        // OB-98: the rules-read probe runs in the cwd and reads its AGENTS.md.
         if (argv[2]?.startsWith('test "$(pwd -P)" = "$1"')) {
-          const cwd = String(p.cwd ?? "");
-          const can =
-            cwd === argv[4] &&
-            allowed(profile ?? {}, join(cwd, "AGENTS.md"), false);
-          return ok({ exitCode: can ? 0 : 1, stdout: "", stderr });
+          const cwdStr = String(p.cwd ?? "");
+          return ok({
+            exitCode:
+              cwdStr === argv[4] &&
+              allowed(profile ?? {}, join(cwdStr, "AGENTS.md"), false)
+                ? 0
+                : 1,
+            stdout: "",
+            stderr,
+          });
         }
-        if (argv[2] === 'cat -- "$1"') {
-          const can = allowed(profile ?? {}, argv[4] ?? "", false);
-          return ok({ exitCode: can ? 0 : 1, stdout: "", stderr });
-        }
+        if (argv[2] === 'cat -- "$1"')
+          return ok({
+            exitCode: allowed(profile ?? {}, argv[4] ?? "", false) ? 0 : 1,
+            stdout: "",
+            stderr,
+          });
         return ok({ exitCode: 0, stdout: "", stderr });
       }
       if (method === "model/list") {
@@ -782,32 +654,25 @@ export function fakeCodex(
           : fail();
       fail();
     };
+
     return {
       write(line) {
-        const message = JSON.parse(line) as {
+        const msg = JSON.parse(line) as {
           id?: number;
           method?: string;
           params?: unknown;
         };
-        if (message.method === undefined) {
-          waiting.get(message.id ?? -1)?.(message);
-          return;
-        }
-        received.push({ method: message.method, params: message.params });
-        if (message.id !== undefined)
-          answer(message.id, message.method, message.params);
+        if (msg.method === undefined)
+          return void waiting.get(msg.id ?? -1)?.(msg);
+        received.push({ method: msg.method, params: msg.params });
+        if (msg.id !== undefined) answer(msg.id, msg.method, msg.params);
       },
       lines: (async function* () {
         for (;;) {
           const line = out.shift();
-          if (line !== undefined) {
-            yield line;
-            continue;
-          }
-          if (closed) return;
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
+          if (line !== undefined) yield line;
+          else if (closed) return;
+          else await out.wait();
         }
       })(),
       kill() {
@@ -816,10 +681,11 @@ export function fakeCodex(
         killed++;
         hub?.kill();
         interrupt?.();
-        wake?.();
+        out.wake();
       },
     };
   };
+
   return {
     spawn,
     spawned,

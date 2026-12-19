@@ -1,4 +1,4 @@
-/** DF-58: account ids are names, never paths. No credential contents pass this seam. */
+/** DF-58: symlink-safe per-account home directory management (INV-07). */
 import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { BrainAccountId, ManagedRuntimeId } from "@bokybot/protocol";
@@ -16,7 +16,6 @@ export function accountDirs(
   return { home: join(root, "home"), shellHome: join(root, "shell") };
 }
 
-/** Refuse aliases before launching a CLI or deleting anything (INV-07). */
 export async function checkedAccountHome(
   dataDir: string,
   runtimeId: string,
@@ -26,14 +25,13 @@ export async function checkedAccountHome(
   if (accountId === "default") return home;
   const base = resolve(dataDir, "runtimes", runtimeId, "accounts");
   const expected = resolve(home);
-  // Checking every component also refuses a parent symlink into another account.
-  for (const path of [
+  for (const p of [
     base,
     resolve(base, accountId),
     expected,
     ...(runtimeId === "claude-code" ? [resolve(shellHome)] : []),
   ]) {
-    if ((await lstat(path)).isSymbolicLink() || (await realpath(path)) !== path)
+    if ((await lstat(p)).isSymbolicLink() || (await realpath(p)) !== p)
       throw new Error("account home is not contained");
   }
   return expected;
@@ -57,19 +55,13 @@ export async function createAccountHome(
   await checkedAccountHome(dataDir, runtimeId, accountId);
 }
 
-/** The account's folders, made when missing, then checked as `checkedAccountHome` does. */
 export async function ensureAccountHome(
   dataDir: string,
   runtimeId: string,
   accountId: string,
 ) {
-  if (accountId === "default")
-    return checkedAccountHome(dataDir, runtimeId, accountId);
-  try {
-    await createAccountHome(dataDir, runtimeId, accountId);
-  } catch {
-    // Already there, or a component that `checkedAccountHome` refuses below.
-  }
+  if (accountId !== "default")
+    await createAccountHome(dataDir, runtimeId, accountId).catch(() => {});
   return checkedAccountHome(dataDir, runtimeId, accountId);
 }
 
@@ -80,7 +72,7 @@ export async function deleteAccountHome(
 ) {
   if (accountId === "default")
     throw new Error("default account cannot be removed");
-  const home = await checkedAccountHome(dataDir, runtimeId, accountId);
-  // Deliberately leave the parent and shell dir; only the confirmed home is removed.
-  await rm(home, { recursive: true });
+  await rm(await checkedAccountHome(dataDir, runtimeId, accountId), {
+    recursive: true,
+  });
 }

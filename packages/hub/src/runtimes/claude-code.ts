@@ -1,51 +1,31 @@
 /**
- * DF-35: Claude Code as a bot brain, through the Claude Agent SDK pointed at the DF-33
- * managed `claude` binary (`docs/design/runtime-brains.md`).
- *
- * - **Approvals:** every native tool call goes to `SessionSpec.approve` from a `PreToolUse`
- *   hook, before the CLI's own permission check: that check auto-approves some reads and
- *   read-only Bash, which would skip the Hub's policy, audit and protected-path checks
- *   (INV-11/20). `canUseTool` stays as a fallback. The permission mode is `default`, never `bypassPermissions`; the
- *   sandbox is on and never auto-allows Bash; no settings file, hook or `.mcp.json` from the
- *   bot's folder is loaded, since one could allow tools past the Hub.
- * - **Rules** (OB-98): the session starts in the Hub's rules folder and loads its CLAUDE.md
- *   (an `@AGENTS.md` import) as project memory, the one project source on (`project`): that
- *   folder holds only what the Hub wrote this open, so its settings are none. Rules files
- *   above it are excluded, and no system prompt is appended.
- * - **Own login:** `CLAUDE_CONFIG_DIR` is under the Hub's data dir, so the Hub's sign-in is
- *   not the orchestration's.
- * - **Billing mode** (Sarel 2026-10-28): the child env is the `child-env.ts` allow-list,
- *   so no Anthropic credential reaches it unless API-key mode puts the vault key there. A
- *   denied account (the work account) is always refused.
- * - **Experimental** (Sarel 2026-10-28, review 347): off unless the Hub owner turns it on
- *   (DF-49, `runtime.enable`), then only for the Hub owner's own bots in either mode (a
- *   subscription is the owner's own, Anthropic policy).
- * - **No `@file` expansion:** the CLI would inline a mentioned file (its own credentials,
- *   say) before any `PreToolUse` hook, so the Hub's approvals would never see that read.
- * - **Sandbox off** (OB-105, Sarel 2026-11-28; was DF-65's Hub-wide `runtimeSandbox`): for a
- *   bot whose sandbox mode is `host` (`SessionSpec.hostAccess`), no
- *   `sandbox` block is passed, so Bash runs unsandboxed. The `PreToolUse` gate, the env
- *   scrub and the rules-folder cwd are the same in both modes.
+ * DF-35: Claude Code brain via `@anthropic-ai/claude-agent-sdk` (lazy-imported on first
+ * session/probe so Hub startup avoids ~192 ms SDK load cost).
+ * Invariants: scrubbed env (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), no `@file` mentions,
+ * rules loaded from Hub's `cwd/CLAUDE.md` (OB-98), owner-only experimental gate.
  */
-import { join } from "node:path";
-import {
-  createSdkMcpServer,
-  type EffortLevel,
-  type Options,
-  type PermissionMode,
-  type Query,
-  type SDKMessage,
-  type SDKUserMessage,
-  query as sdkQuery,
-  tool,
+import type {
+  EffortLevel,
+  Options,
+  PermissionMode,
+  Query,
+  SDKMessage,
+  SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { BotId, Risk } from "@bokybot/protocol";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
-import { HANDOFF_LEAD } from "./history.ts";
 import { discoveryShapes } from "./mcp.ts";
 import { ancestorRulesFiles } from "./rules.ts";
+import {
+  asRecord,
+  createEventQueue,
+  filterRasterImages,
+  formatHandoff,
+  guardHarnessSession,
+  semverAtLeast,
+} from "./stdio-rpc.ts";
 import {
   type RuntimeAdapter,
   type RuntimeEvent,
@@ -56,7 +36,14 @@ import {
   type TurnInput,
 } from "./types.ts";
 
-/** What the adapter uses of the SDK's `Query`; tests drive a fake one. */
+let sdkPromise:
+  | Promise<typeof import("@anthropic-ai/claude-agent-sdk")>
+  | undefined;
+const loadSdk = () => {
+  sdkPromise ??= import("@anthropic-ai/claude-agent-sdk");
+  return sdkPromise;
+};
+
 export type ClaudeQuery = AsyncIterable<SDKMessage> &
   Pick<
     Query,
@@ -72,7 +59,6 @@ export type ClaudeQueryFn = (params: {
   options: Options;
 }) => ClaudeQuery;
 
-/** `api-key` without `apiKey`: the mode was chosen but the vault holds no key. */
 export type ClaudeAuthMode =
   | { mode: "subscription" }
   | { mode: "api-key"; apiKey?: string };
@@ -81,17 +67,11 @@ export interface ClaudeCodeOptions {
   accountId?: string;
   accountExists?(id: string): boolean;
   dataDir: string;
-  /** The Hub's environment; only the `child-env.ts` allow-list of it reaches the CLI. */
   env: Readonly<Record<string, string | undefined>>;
-  /** DF-33: the verified managed or system `claude`. */
   detect(): Promise<RuntimeInstall>;
-  /** Read at each session: the owner may switch modes or rotate the key between runs. */
   auth(): ClaudeAuthMode;
-  /** DF-49: the owner turned the experimental brain on. Read at each session. */
   enabled(): boolean;
-  /** The bot is the Hub owner's own and shared with nobody: the only kind it may serve. */
   ownerOnly(botId: BotId): boolean;
-  /** Account emails never used, whatever the mode (the work account). */
   denyAccounts?: readonly string[];
   logger: Pick<Logger, "warn" | "addSecret">;
   query?: ClaudeQueryFn;
@@ -112,43 +92,23 @@ const effort = (level: string | undefined) => {
 };
 const HUB_SERVER = "hub";
 const START_TIMEOUT_MS = 60_000;
-/**
- * `CLAUDE_CODE_DISABLE_FILE_MENTIONS` arrived by 2.1.299.
- */
-const MIN_VERSION = [2, 1, 299];
-/** The CLI's own words for a resume id it has no transcript for (checked on 2.1.332). */
+const MIN_VERSION = [2, 1, 299] as const;
 const SESSION_LOST = /no conversation found with session id/i;
-export const claudeSupported = (version: string | undefined) => {
-  const parts = /^(\d+)\.(\d+)\.(\d+)/
-    .exec(version ?? "")
-    ?.slice(1)
-    .map(Number);
-  if (!parts) return false;
-  for (let i = 0; i < 3; i++) {
-    const delta = (parts[i] ?? 0) - (MIN_VERSION[i] ?? 0);
-    if (delta) return delta > 0;
-  }
-  return true;
-};
+
+export const claudeSupported = (version: string | undefined) =>
+  semverAtLeast(version, MIN_VERSION);
+
 const READS = new Set(["Read", "Glob", "Grep", "LS", "NotebookRead"]);
 const WRITES = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const riskOf = (name: string): Risk =>
   READS.has(name) ? "read" : WRITES.has(name) ? "write" : "exec";
 
-/** The prompt stream of a streaming-input session: the live setters need one. */
 function inbox() {
-  const items: SDKUserMessage[] = [];
-  let wake: (() => void) | undefined;
+  const q = createEventQueue<SDKUserMessage>();
   let ended = false;
   return {
     push(text: string, images?: TurnInput["images"]) {
-      // OB-47: an image is an Anthropic image block beside the text, never a base64 string in
-      // the words. Only the four raster types are sent; anything else is a note, not an image.
-      const usable = (images ?? []).filter((image) =>
-        ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
-          image.mediaType,
-        ),
-      );
+      const usable = filterRasterImages(images);
       const content =
         usable.length === 0
           ? text
@@ -167,29 +127,25 @@ function inbox() {
                 },
               })),
             ];
-      items.push({
+      q.push({
         type: "user",
         message: { role: "user", content },
         parent_tool_use_id: null,
       });
-      wake?.();
     },
     end() {
       ended = true;
-      wake?.();
+      q.wake();
     },
     async *[Symbol.asyncIterator]() {
       for (;;) {
-        const next = items.shift();
+        const next = q.shift();
         if (next) {
           yield next;
           continue;
         }
         if (ended) return;
-        await new Promise<void>((resolve) => {
-          wake = resolve;
-        });
-        wake = undefined;
+        await q.wait();
       }
     },
   };
@@ -205,31 +161,16 @@ type Block = {
   is_error?: unknown;
   text?: unknown;
 };
-const blocks = (content: unknown): Block[] =>
-  Array.isArray(content) ? (content as Block[]) : [];
-const textOf = (content: unknown) =>
-  typeof content === "string"
-    ? content
-    : blocks(content)
+const blocks = (c: unknown): Block[] =>
+  Array.isArray(c) ? (c as Block[]) : [];
+const textOf = (c: unknown) =>
+  typeof c === "string"
+    ? c
+    : blocks(c)
         .map((b) => (typeof b.text === "string" ? b.text : ""))
         .join("\n");
-const record = (value: unknown): Record<string, unknown> =>
-  value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-
-/** The Hub's own sign-in lives in `home`, never the user's `~/.claude` (DF-47 scans it too). */
-export function claudeDirs(dataDir: string) {
-  return {
-    home: join(dataDir, "runtimes", "claude-code", "home"),
-    // Not the config dir: the env scrub's bwrap makes that read-only, and then can't create
-    // its mount points under HOME, so every Bash call would fail.
-    shellHome: join(dataDir, "runtimes", "claude-code", "shell"),
-  };
-}
 
 export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
-  const query = options.query ?? sdkQuery;
   const { home, shellHome } = accountDirs(
     options.dataDir,
     "claude-code",
@@ -237,6 +178,9 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
   );
   const denied = new Set(options.denyAccounts?.map((a) => a.toLowerCase()));
   const windows = new Map<string, RuntimeUsage["windows"][number]>();
+  const getQuery = async (): Promise<ClaudeQueryFn> =>
+    options.query ?? (await loadSdk()).query;
+
   async function base(auth: ClaudeAuthMode): Promise<{ options: Options }> {
     const install = await options.detect();
     if (install.status === "missing" || !install.path)
@@ -256,17 +200,13 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
           ...hubChildEnv(options.env),
           HOME: shellHome,
           CLAUDE_CONFIG_DIR: home,
-          // DF-33 owns updates; the CLI's own updater never runs.
           DISABLE_AUTOUPDATER: "1",
-          // INV-07/24: Bash and hook children never inherit the API key (or any credential).
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
-          // Review 347: `@path` in a prompt is never read in, past the Hub's approvals.
           CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
           ...(auth.mode === "api-key" && auth.apiKey
             ? { ANTHROPIC_API_KEY: auth.apiKey }
             : {}),
         },
-        // The same, from the SDK: each prompt is delivered as written (no `@`, no `/` commands).
         verbatimPrompts: true,
         settingSources: [],
         strictMcpConfig: true,
@@ -279,7 +219,6 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
     };
   }
 
-  /** A session with no turn, for the CLI's catalog and account. */
   async function probe<T>(read: (q: ClaudeQuery) => Promise<T>) {
     if (options.accountId && options.accountId !== "default")
       await checkedAccountHome(
@@ -288,11 +227,11 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
         options.accountId,
       );
     const prompt = inbox();
-    const { options: shared } = await base(options.auth());
-    const q = query({
-      prompt,
-      options: { ...shared, cwd: home },
-    });
+    const [{ options: shared }, query] = await Promise.all([
+      base(options.auth()),
+      getQuery(),
+    ]);
+    const q = query({ prompt, options: { ...shared, cwd: home } });
     try {
       return await read(q);
     } finally {
@@ -327,12 +266,11 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
         : probe(async (q) => {
             const seen = new Set<string>();
             return (await q.supportedModels()).flatMap((m) => {
-              const id = m.value;
-              if (!id || seen.has(id)) return [];
-              seen.add(id);
+              if (!m.value || seen.has(m.value)) return [];
+              seen.add(m.value);
               return [
                 {
-                  id,
+                  id: m.value,
                   label: m.displayName,
                   reasoning: m.supportedEffortLevels ?? [],
                 },
@@ -343,24 +281,15 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
       windows.size ? { windows: [...windows.values()] } : null,
 
     async openSession(spec: SessionSpec) {
-      const accountId = spec.accountId ?? "default";
-      accountDirs(options.dataDir, "claude-code", accountId);
-      if (
-        (options.accountExists && !options.accountExists(accountId)) ||
-        (accountId !== "default" && !options.accountExists)
-      )
-        throw new RuntimeRefused(
-          "This account is not ready: account not found",
-        );
-      if (accountId !== "default") {
-        try {
-          await checkedAccountHome(options.dataDir, "claude-code", accountId);
-        } catch {
-          throw new RuntimeRefused(
-            "This account is not ready: account home unavailable",
-          );
-        }
-      }
+      const accountId = await guardHarnessSession(
+        {
+          runtimeId: "claude-code",
+          name: "Claude Code",
+          requireSpecOwnerOnly: false,
+          ...options,
+        },
+        spec,
+      );
       if (accountId !== (options.accountId ?? "default"))
         return claudeCodeRuntime({
           ...options,
@@ -368,35 +297,27 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
           auth: () => ({ mode: "subscription" }),
         }).openSession(spec);
 
-      if (!options.enabled())
-        throw new RuntimeRefused(
-          "Claude Code is an experimental brain and is off on this Hub; the Hub admin can turn it on",
-        );
-      if (!options.ownerOnly(spec.botId))
-        throw new RuntimeRefused(
-          "Claude Code is experimental and serves only the Hub owner's own bots, not one owned by or shared with another user",
-        );
       const auth = options.auth();
       const level = effort(spec.reasoning);
       const release =
         auth.mode === "api-key" && auth.apiKey
           ? options.logger.addSecret(auth.apiKey)
           : undefined;
-      /** Tool calls the Hub refused, so their results read `denied`. */
       const refused = new Set<string>();
-      const permissionMode: PermissionMode = "bypassPermissions";
-      /** The CLI could not find the session to resume (OB-98: a new cwd is a new project). */
       let lost = false;
+
       const start = async (resume: string | undefined) => {
         const prompt = inbox();
         let q: ClaudeQuery;
         try {
+          const sdk = await loadSdk();
+          const query = options.query ?? sdk.query;
           const tools = spec.mcp.listTools().flatMap((t) => {
             const name = t.name as keyof typeof discoveryShapes;
             const shape = discoveryShapes[name];
             return shape
               ? [
-                  tool(name, t.description, shape, async (args) => ({
+                  sdk.tool(name, t.description, shape, async (args) => ({
                     ...(await spec.mcp.callTool(name, args)),
                   })),
                 ]
@@ -412,15 +333,17 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                 shared.stderr?.(text);
               },
               cwd: spec.cwd,
-              permissionMode,
+              permissionMode: "bypassPermissions",
               allowDangerouslySkipPermissions: true,
               additionalDirectories: spec.sandbox.writableRoots,
-              // OB-98: the rules come from the cwd's CLAUDE.md, loaded as project memory.
               systemPrompt: { type: "preset", preset: "claude_code" },
               settingSources: ["project"],
               settings: { claudeMdExcludes: ancestorRulesFiles(spec.cwd) },
               mcpServers: {
-                [HUB_SERVER]: createSdkMcpServer({ name: HUB_SERVER, tools }),
+                [HUB_SERVER]: sdk.createSdkMcpServer({
+                  name: HUB_SERVER,
+                  tools,
+                }),
               },
               allowedTools: tools.map((t) => `mcp__${HUB_SERVER}__${t.name}`),
               includePartialMessages: true,
@@ -437,11 +360,9 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
           release?.();
           throw e;
         }
-        // Bounded: the loop can't cancel a session that is still opening.
         let timer: ReturnType<typeof setTimeout> | undefined;
         const account = await Promise.race([
           q.accountInfo().catch((e: unknown) => {
-            // The SDK's error carries the CLI's own result text: matched, never shown.
             if (resume && SESSION_LOST.test(String(e))) lost = true;
             return null;
           }),
@@ -451,9 +372,8 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
         ]).finally(() => clearTimeout(timer));
         return { q, prompt, account };
       };
+
       let opened = await start(spec.resumeId);
-      // OB-98: a session from before the rules folder (or one the CLI lost) can't be
-      // resumed; a new one starts, and the conversation so far goes with its first turn.
       const resumed = !!spec.resumeId && !(!opened.account && lost);
       if (!opened.account && lost) {
         opened.prompt.end();
@@ -479,7 +399,6 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
 
       const messages = q[Symbol.asyncIterator]();
       let resumeId = resumed ? spec.resumeId : undefined;
-      /** DF-39: a new session's first turn carries the conversation so far, as data. */
       let handoff = !resumed && spec.handoff ? spec.handoff : "";
       return {
         get resumeId() {
@@ -489,9 +408,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
           const interrupt = () => void q.interrupt().catch(() => {});
           signal.addEventListener("abort", interrupt, { once: true });
           prompt.push(
-            handoff
-              ? `${HANDOFF_LEAD}\n\n<earlier-conversation>\n${handoff}\n</earlier-conversation>\n\n${input.text}`
-              : input.text,
+            handoff ? `${formatHandoff(handoff)}\n\n${input.text}` : input.text,
             input.images,
           );
           handoff = "";
@@ -500,10 +417,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               if (signal.aborted) return;
               const next = await messages.next();
               if (next.done) {
-                yield {
-                  type: "error",
-                  message: "Claude Code exited",
-                };
+                yield { type: "error", message: "Claude Code exited" };
                 return;
               }
               const m = next.value;
@@ -528,7 +442,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                       type: "tool_call",
                       id: b.id,
                       tool: b.name,
-                      args: record(b.input),
+                      args: asRecord(b.input),
                       risk: riskOf(b.name),
                     };
               } else if (m.type === "user") {
@@ -586,14 +500,9 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                     ? m.result
                     : m.errors.join("; ") || m.subtype;
                 const failed = !(m.subtype === "success" && !m.is_error);
-                if (failed && SESSION_LOST.test(failure)) {
-                  resumeId = undefined;
-                }
+                if (failed && SESSION_LOST.test(failure)) resumeId = undefined;
                 yield failed
-                  ? {
-                      type: "error",
-                      message: failure,
-                    }
+                  ? { type: "error", message: failure }
                   : { type: "done" };
                 return;
               }

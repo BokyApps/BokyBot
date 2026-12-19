@@ -7,10 +7,6 @@ import type {
   TurnInput,
 } from "./types.ts";
 
-/**
- * One scripted step of a fake turn: an event as is, `ask` (the runtime asks the Hub before a
- * tool call, then reports the call and its result) or `hang` (it waits until interrupted).
- */
 export type FakeStep =
   | RuntimeEvent
   | { type: "ask"; id: string; approval: RuntimeApproval; output: string }
@@ -22,16 +18,11 @@ export type FakeStep =
     }
   | { type: "hang" };
 
-/**
- * DF-32: a runtime for tests only, never registered by the Hub. Each turn plays the next
- * script; a session opened with a `resumeId` it issued resumes that session, any other id
- * starts a new one, as a real runtime's lost session would.
- */
+/** DF-32: in-process fake runtime for tests only. */
 export function fakeRuntime(turns: FakeStep[][], id: RuntimeId = "fake") {
   const known = new Set<string>();
   const opened: SessionSpec[] = [];
   const inputs: string[] = [];
-  /** OB-47: every turn's input whole, so a test can assert what images reached the runtime. */
   const turnInputs: { text: string; images?: TurnInput["images"] }[] = [];
   const decisions: ("allow" | "deny")[] = [];
   const hubResults: string[] = [];
@@ -77,16 +68,11 @@ export function fakeRuntime(turns: FakeStep[][], id: RuntimeId = "fake") {
               return;
             }
             if (step.type === "hub") {
-              const result = await spec.mcp.callTool(
+              const res = await spec.mcp.callTool(
                 step.method ?? "tool_call",
-                step.method
-                  ? step.args
-                  : {
-                      name: step.name,
-                      args: step.args,
-                    },
+                step.method ? step.args : { name: step.name, args: step.args },
               );
-              hubResults.push(result.content.map((c) => c.text).join("\n"));
+              hubResults.push(res.content.map((c) => c.text).join("\n"));
               continue;
             }
             if (step.type !== "ask") {
