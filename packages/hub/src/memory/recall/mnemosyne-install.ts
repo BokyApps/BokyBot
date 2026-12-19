@@ -1,21 +1,4 @@
-/**
- * OB-20: the bundled Mnemosyne, installed into the Hub's own data directory.
- *
- * - **Pinned and hash-checked**: `mnemosyne.requirements.txt` (generated with
- *   `uv pip compile --universal --generate-hashes --python-version 3.12`) names every
- *   package and its sha256; `uv pip install --require-hashes --no-deps` installs nothing
- *   else. Python 3.12 is uv's own build, so the host's Python never matters.
- * - **Once**: a marker records the requirements file's hash; a changed file reinstalls.
- * - **Its embedding model is fetched at install**, into the same directory, so recall later
- *   needs no network.
- * - An operator who ships Mnemosyne another way (a container image) sets
- *   `BOKY_MNEMOSYNE_BIN`; nothing is installed then.
- *
- * Until an install has finished, `mnemosyneCommand` answers null and recall says memory is
- * unavailable: nothing is ever installed on a recall path, only by `installMnemosyne`,
- * which the Hub's `main.ts` starts in the background.
- */
-
+/** OB-20: bundled Mnemosyne installation, binary resolution, and SQLite recall import. */
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -41,7 +24,6 @@ export const mnemosyneHome = (dataDir: string): MnemosyneHome => {
   };
 };
 
-/** The environment Mnemosyne runs in: its own data, home and model cache, nothing else. */
 export function mnemosyneEnv(
   dataDir: string,
   env: Readonly<Record<string, string | undefined>>,
@@ -54,18 +36,19 @@ export function mnemosyneEnv(
     MNEMOSYNE_DEFAULT_SCOPE: "global",
     HF_HOME: join(dir, "hf"),
     FASTEMBED_CACHE_PATH: join(dir, "fastembed"),
-    // No telemetry from the libraries it loads.
     HF_HUB_DISABLE_TELEMETRY: "1",
     DO_NOT_TRACK: "1",
   };
 }
 
-const requirementsHash = async () =>
-  createHash("sha256")
-    .update(await readFile(REQUIREMENTS))
-    .digest("hex");
+let cachedReqHash: Promise<string> | undefined;
+const requirementsHash = () =>
+  (cachedReqHash ??= readFile(REQUIREMENTS).then((buf) =>
+    createHash("sha256").update(buf).digest("hex"),
+  ));
 
-/** The ready server, or null: an operator's binary, or a finished bundled install. */
+const readyBins = new Map<string, string>();
+
 export async function mnemosyneCommand(options: {
   dataDir: string;
   env: Readonly<Record<string, string | undefined>>;
@@ -74,6 +57,8 @@ export async function mnemosyneCommand(options: {
   const env = mnemosyneEnv(options.dataDir, options.env);
   if (options.bin) return { path: options.bin, env };
   const home = mnemosyneHome(options.dataDir);
+  const cached = readyBins.get(home.marker);
+  if (cached) return { path: cached, env };
   try {
     const marker = JSON.parse(await readFile(home.marker, "utf8")) as {
       requirements?: string;
@@ -82,6 +67,7 @@ export async function mnemosyneCommand(options: {
   } catch {
     return null;
   }
+  readyBins.set(home.marker, home.bin);
   return { path: home.bin, env };
 }
 
@@ -103,19 +89,13 @@ export type InstallOutcome =
   | { ok: true; installed: boolean }
   | { ok: false; reason: string };
 
-/**
- * Installs the bundled Mnemosyne if it isn't already, then fetches its embedding model.
- * Idempotent and safe to call on every start.
- */
 export interface InstallOptions {
   dataDir: string;
   env: Readonly<Record<string, string | undefined>>;
-  /** Where uv is; found on PATH, `~/.local/bin` or the system dirs when absent. */
   uv?: string;
   run?: typeof run;
 }
 
-/** Installs running in this process, by data dir: a second caller waits on the first. */
 const running = new Map<string, Promise<InstallOutcome>>();
 
 export function installMnemosyne(
@@ -134,15 +114,10 @@ const alive = (pid: number) => {
     process.kill(pid, 0);
     return true;
   } catch (e) {
-    // EPERM: it exists, it just isn't ours.
     return (e as { code?: string }).code === "EPERM";
   }
 };
 
-/**
- * Another process's install (a second Hub on the same data dir) is kept out by a lock file
- * holding the installer's pid; a lock whose process is gone is stale and taken over.
- */
 async function takeLock(path: string): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -168,7 +143,6 @@ async function installLocked(options: InstallOptions): Promise<InstallOutcome> {
   if (!(await takeLock(lock)))
     return { ok: false, reason: "another Mnemosyne install is running" };
   try {
-    // Re-checked under the lock: the holder before us may have just finished.
     if (await mnemosyneCommand(options)) return { ok: true, installed: false };
     return await install(options, home);
   } finally {
@@ -191,6 +165,7 @@ async function install(
     UV_PYTHON_INSTALL_DIR: join(home.dir, "python"),
     UV_NO_CONFIG: "1",
   };
+  readyBins.delete(home.marker);
   await rm(venv, { recursive: true, force: true });
   await rm(home.marker, { force: true });
   if (
@@ -199,8 +174,9 @@ async function install(
       uvEnv,
       10 * 60_000,
     ))
-  )
+  ) {
     return { ok: false, reason: "could not create Mnemosyne's Python" };
+  }
   const requirements = join(home.dir, "requirements.txt");
   await writeFile(requirements, await readFile(REQUIREMENTS));
   if (
@@ -220,36 +196,32 @@ async function install(
       uvEnv,
       20 * 60_000,
     ))
-  )
+  ) {
     return { ok: false, reason: "could not install Mnemosyne" };
-  // Fetch the embedding model now, so recall later works offline.
+  }
   const env = mnemosyneEnv(options.dataDir, options.env);
   await mkdir(env.MNEMOSYNE_DATA_DIR as string, {
     recursive: true,
     mode: 0o700,
   });
-  // Not ready without its model: a failed fetch leaves no marker, so the next start retries.
   if (
     !(await exec(
       [home.bin, "recall", "warm up the embedding model", "1"],
       env,
       10 * 60_000,
     ))
-  )
+  ) {
     return { ok: false, reason: "could not fetch Mnemosyne's embedding model" };
+  }
   await writeFile(
     home.marker,
     JSON.stringify({ requirements: await requirementsHash() }),
     { mode: 0o600 },
   );
+  readyBins.set(home.marker, home.bin);
   return { ok: true, installed: true };
 }
 
-/**
- * Carries what the earlier SQLite provider (M-05) remembered into Mnemosyne, once: the same
- * bank, content and time, so switching the default loses nothing. A marker keeps it from
- * running twice; a row that fails is logged by the caller and the rest still move.
- */
 export async function importSqliteRecall(options: {
   dataDir: string;
   db: Database;
@@ -287,7 +259,7 @@ export async function importSqliteRecall(options: {
         if (Array.isArray(parsed))
           tags = parsed.filter((t): t is string => typeof t === "string");
       } catch {
-        /* No tags then. */
+        // No tags.
       }
       try {
         await options.provider.retain(row.bank, {
