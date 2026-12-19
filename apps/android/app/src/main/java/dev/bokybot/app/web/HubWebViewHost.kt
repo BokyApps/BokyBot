@@ -79,6 +79,8 @@ class HubWebViewHost(
 
     fun startCustomTabSignIn(hub: Hub)
 
+    fun startCustomTabReauth(hub: Hub)
+
     fun handleAuthCallback(hub: Hub, callbackUrl: String)
 
     fun openExternal(url: String)
@@ -630,6 +632,7 @@ class HubWebViewHost(
         flushPendingOpen(proxy)
       }
       BridgeMessage.Signin -> callbacks.startCustomTabSignIn(target)
+      BridgeMessage.Reauth -> callbacks.startCustomTabReauth(target)
       is BridgeMessage.PushRegister ->
         callbacks.registerPush(target, parsed.vapidKey) { reply ->
           main.post {
@@ -652,6 +655,16 @@ class HubWebViewHost(
       is BridgeMessage.ThemeChanged ->
         main.post { callbacks.onThemeChanged(parsed.bgHex, parsed.surfaceHex, parsed.isDark) }
       BridgeMessage.Unknown, BridgeMessage.Invalid -> Unit
+    }
+  }
+
+  /** Delivers the outcome of a Custom Tab step-up passkey check back to the active Hub page. */
+  fun deliverReauthResult(hubId: String, ok: Boolean, reason: String? = null) {
+    main.post {
+      val current = replyProxy
+      if (hub?.id == hubId && current != null) {
+        post(current, Bridge.reauthResult(ok, reason))
+      }
     }
   }
 

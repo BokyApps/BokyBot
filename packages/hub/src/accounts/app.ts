@@ -340,7 +340,16 @@ async function signInWithPasskey() {
   say("waiting for your passkey…");
   const options = await post("/api/auth/passkey/login/options", {});
   if (!options.ok) {
-    say("this Hub has no passkeys here (" + options.status + ")");
+    const code = options.payload?.error;
+    if (code === "no_passkeys") {
+      say("Passkeys need the Hub's domain name (not an IP address).");
+    } else if (code === "rate_limited") {
+      say("Too many tries. Wait a few minutes, then try again.");
+    } else if (options.status >= 500 || code === "internal_error") {
+      say("The Hub ran into a server error starting passkey sign-in. Try again.");
+    } else {
+      say("Couldn't start passkey sign-in (" + options.status + ").");
+    }
     return;
   }
   const ceremony = options.payload?.ceremony;
@@ -360,12 +369,19 @@ async function signInWithPasskey() {
   let credential;
   try {
     credential = await navigator.credentials.get({ publicKey });
-  } catch {
-    say("the passkey was cancelled");
+  } catch (err) {
+    const name = err && typeof err === "object" ? String(err.name ?? "") : "";
+    if (name === "NotSupportedError") {
+      say("This browser can't use passkeys here.");
+    } else if (name === "SecurityError") {
+      say("Passkeys aren't allowed on this address.");
+    } else {
+      say("the passkey was cancelled");
+    }
     return;
   }
   if (!credential) {
-    say("the passkey was cancelled");
+    say("No passkey was selected. Try again.");
     return;
   }
   const response = {

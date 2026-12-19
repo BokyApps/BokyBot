@@ -13,7 +13,17 @@ import type {
 } from "@simplewebauthn/server";
 
 let webauthnMod: Promise<typeof import("@simplewebauthn/server")> | undefined;
-const webauthn = () => (webauthnMod ??= import("@simplewebauthn/server"));
+const webauthn = () =>
+  (webauthnMod ??= (async () => {
+    // Load reflect-metadata before @simplewebauthn/server -> @peculiar/x509 -> tsyringe.
+    // Bun's single-file bundler otherwise hoists ESM x509/tsyringe init ahead of CJS
+    // reflect-metadata inside the lazy chunk.
+    await import("reflect-metadata");
+    return import("@simplewebauthn/server");
+  })().catch((err) => {
+    webauthnMod = undefined;
+    throw err;
+  }));
 
 const CHALLENGE_TTL_MS = 5 * 60_000;
 const MAX_PENDING = 1000;

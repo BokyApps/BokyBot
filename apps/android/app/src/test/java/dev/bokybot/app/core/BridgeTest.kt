@@ -36,7 +36,7 @@ class BridgeTest {
     assertEquals(1, reply.getInt("version"))
     val features = reply.getJSONArray("features")
     assertEquals(
-      listOf("push", "signin", "open", "widget", "share", "phoneControls"),
+      listOf("push", "signin", "reauth", "open", "widget", "share", "phoneControls"),
       (0 until features.length()).map { features.getString(it) },
     )
   }
@@ -332,5 +332,24 @@ class BridgeTest {
       BridgeMessage.Invalid,
       Bridge.parse("""{"type":"theme.changed","bg":"#1e1e2e"}"""),
     )
+  }
+
+  @Test
+  fun `reauth message parses and reauthResult normalizes error reasons`() {
+    assertTrue(Bridge.FEATURES.contains("reauth"))
+    assertEquals(BridgeMessage.Reauth, Bridge.parse("""{"type":"reauth"}"""))
+
+    val ok = JSONObject(Bridge.reauthResult(true))
+    assertEquals("reauth.result", ok.getString("type"))
+    assertEquals(true, ok.getBoolean("ok"))
+    assertFalse(ok.has("reason"))
+
+    val cancelled = JSONObject(Bridge.reauthResult(false, "cancelled"))
+    assertEquals("reauth.result", cancelled.getString("type"))
+    assertEquals(false, cancelled.getBoolean("ok"))
+    assertEquals("cancelled", cancelled.getString("reason"))
+
+    val normalized = JSONObject(Bridge.reauthResult(false, "unexpected_reason"))
+    assertEquals("failed", normalized.getString("reason"))
   }
 }

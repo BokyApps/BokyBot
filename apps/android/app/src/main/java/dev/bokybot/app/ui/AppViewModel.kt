@@ -24,6 +24,7 @@ import dev.bokybot.app.push.PushRegistry
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.ui.theme.ThemeMode
 import dev.bokybot.app.update.AppUpdateState
+import dev.bokybot.app.web.AndroidCookieJar
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -172,33 +173,51 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     hub: Hub,
     launchCustomTab: (String) -> Boolean,
     pairingUserCode: String? = null,
-  ) {
+    stepUp: Boolean = false,
+  ): Boolean {
     // A newer attempt replaces an abandoned one; only the latest state/verifier can complete.
     val pending = PendingSignIn(container.appContext)
     val state = Login.newState()
     val verifier = Login.newVerifier()
+    val isReauth = pairingUserCode != null || stepUp
     val url =
-      Login.loginUrl(hub.origin, state, Login.challenge(verifier), BuildConfig.DEBUG, reauth = pairingUserCode != null)
+      Login.loginUrl(hub.origin, state, Login.challenge(verifier), BuildConfig.DEBUG, reauth = isReauth)
     if (url == null) {
       showMessage(container.appContext.getString(R.string.hub_address_error))
-      return
+      return false
     }
-    pending.save(hub.id, state, verifier, pairingUserCode = pairingUserCode)
+    pending.save(hub.id, state, verifier, pairingUserCode = pairingUserCode, stepUp = stepUp)
     if (!launchCustomTab(url)) {
       pending.clear()
       showMessage(container.appContext.getString(R.string.signin_unavailable))
+      return false
     }
+    return true
+  }
+
+  /**
+   * Cancels an abandoned step-up Custom Tab attempt when the user returns to the app without
+   * completing passkey verification. Returns the Hub ID if a pending step-up was cleared.
+   */
+  fun cancelPendingStepUp(hubId: String): Boolean {
+    val pending = PendingSignIn(container.appContext)
+    val attempt = pending.read(hubId) ?: return false
+    if (!attempt.stepUp) return false
+    pending.clear()
+    return true
   }
 
   /**
    * Finishes a PKCE sign-in from `bokybot://auth`. A new session is stored natively and handed
    * to [onSessionReady] so the activity can put the same token into the WebView cookie jar
-   * and reload (sign in once, never twice).
+   * and reload (sign in once, never twice). For WebView step-up re-auth (`attempt.stepUp`),
+   * [onStepUpResult] delivers the result back to the page without reloading.
    */
   fun handleAuthCallback(
     hubId: String,
     callbackUri: String,
     onSessionReady: (hub: Hub, token: String) -> Unit,
+    onStepUpResult: (hubId: String, ok: Boolean, reason: String?) -> Unit = { _, _, _ -> },
   ) {
     val ctx = container.appContext
     val pending = PendingSignIn(ctx)
@@ -206,20 +225,34 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val hub =
       container.hubStore.list().firstOrNull { it.id == hubId } ?: run {
         pending.clear()
+        if (attempt.stepUp) onStepUpResult(hubId, false, "failed")
         return
       }
     when (val parsed = Login.parseCallback(callbackUri, attempt.state)) {
       Login.CallbackResult.Ignored -> Unit
       is Login.CallbackResult.HubError -> {
         pending.clear()
-        showMessage(ctx.getString(R.string.signin_failed, parsed.code.ifEmpty { "refused" }))
+        if (attempt.stepUp) {
+          onStepUpResult(hub.id, false, "invalid")
+        } else {
+          showMessage(ctx.getString(R.string.signin_failed, parsed.code.ifEmpty { "refused" }))
+        }
       }
       is Login.CallbackResult.Code -> {
         pending.clear()
         viewModelScope.launch {
-          val reauthToken = if (attempt.isReauth) container.secretStore.getSessionToken(hub.id) else null
+          val reauthToken =
+            if (attempt.isReauth) {
+              container.secretStore.getSessionToken(hub.id) ?: AndroidCookieJar.sessionToken(hub.origin)
+            } else {
+              null
+            }
           if (attempt.isReauth && reauthToken == null) {
-            showMessage(ctx.getString(R.string.signin_refused))
+            if (attempt.stepUp) {
+              onStepUpResult(hub.id, false, "invalid")
+            } else {
+              showMessage(ctx.getString(R.string.signin_refused))
+            }
             return@launch
           }
           when (
@@ -234,6 +267,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     container.deviceAccess.onPairingReauthenticated(hub.id, pairingCode)
                   }
                 }
+                attempt.stepUp -> onStepUpResult(hub.id, true, null)
                 attempt.isReauth -> showMessage(ctx.getString(R.string.signed_in))
                 container.secretStore.setSessionToken(hub.id, exchanged.token) -> {
                   container.onTokenSaved(hub.id)
@@ -244,9 +278,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 else -> showMessage(ctx.getString(R.string.signin_store_failed))
               }
             }
-            AuthHttpClient.ExchangeResult.Invalid -> showMessage(ctx.getString(R.string.signin_refused))
-            is AuthHttpClient.ExchangeResult.Network ->
-              showMessage(ctx.getString(R.string.signin_failed, exchanged.message ?: "network"))
+            AuthHttpClient.ExchangeResult.Invalid -> {
+              if (attempt.stepUp) {
+                onStepUpResult(hub.id, false, "invalid")
+              } else {
+                showMessage(ctx.getString(R.string.signin_refused))
+              }
+            }
+            is AuthHttpClient.ExchangeResult.Network -> {
+              if (attempt.stepUp) {
+                onStepUpResult(hub.id, false, "network")
+              } else {
+                showMessage(ctx.getString(R.string.signin_failed, exchanged.message ?: "network"))
+              }
+            }
           }
         }
       }

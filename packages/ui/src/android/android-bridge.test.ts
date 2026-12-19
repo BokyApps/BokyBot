@@ -364,4 +364,31 @@ describe("Phone Controls & Notifications (mobile overhaul, phase G)", () => {
     if (!shimmed) throw new Error("no bridge");
     expect(canOpenPhoneControls(handleOf(shimmed), m.win)).toBe(true);
   });
+
+  test("reauth posts {type:'reauth'}, resolves ok/error reasons, and times out cleanly", async () => {
+    const n = nativeWindow();
+    const t = fakeTimer();
+    const bridge = detectAndroidBridge(n.win, t.timer);
+    if (!bridge) throw new Error("bridge missing");
+    n.reply({ type: "hello", version: 1, features: ["signin", "reauth"] });
+    expect((await bridge.hello())?.features).toContain("reauth");
+    n.posted.length = 0;
+
+    const okPromise = bridge.reauth();
+    expect(n.posted).toEqual([{ type: "reauth" }]);
+    n.reply({ type: "reauth.result", ok: true });
+    expect(await okPromise).toEqual({ ok: true });
+
+    const errPromise = bridge.reauth();
+    n.reply({ type: "reauth.result", ok: false, reason: "cancelled" });
+    expect(await errPromise).toEqual({ ok: false, reason: "cancelled" });
+
+    const unknownPromise = bridge.reauth();
+    n.reply({ type: "reauth.result", ok: false, reason: "weird_code" });
+    expect(await unknownPromise).toEqual({ ok: false, reason: "failed" });
+
+    const timeoutPromise = bridge.reauth();
+    t.advance(120_000);
+    expect(await timeoutPromise).toBeNull();
+  });
 });
