@@ -37,56 +37,37 @@ export interface Repos {
   uiPreferences: ReturnType<typeof uiPreferencesRepo>;
   devices: ReturnType<typeof devicesRepo>;
   providers: ReturnType<typeof providersRepo>;
-  /** DA-02: named models, reusable across bots. */
   modelPresets: ReturnType<typeof modelPresetsRepo>;
-  /** OB-78c: the capability recipes Boss built, with their version history. */
   recipes: ReturnType<typeof recipesRepo>;
   bots: ReturnType<typeof botsRepo>;
   conversations: ReturnType<typeof conversationsRepo>;
   messages: ReturnType<typeof messagesRepo>;
   runs: ReturnType<typeof runsRepo>;
   traceSteps: ReturnType<typeof traceStepsRepo>;
-  /** DF-32: a conversation's native session id per runtime, for resume. */
   runtimeSessions: ReturnType<typeof runtimeSessionsRepo>;
-  /** DF-49: the owner's per-runtime on/off switch. */
   runtimeSettings: ReturnType<typeof runtimeSettingsRepo>;
-  /** DF-65: the owner's feature switches and `runtimeSandbox`. */
   hubSettings: ReturnType<typeof hubSettingsRepo>;
-  /** RF-14: DB-backed Layer 2 runtime policy configuration. */
   hubConfigSettings: ReturnType<typeof hubConfigSettingsRepo>;
-  /** U-23: images a tool produced, as references the client fetches by id. */
   attachments: ReturnType<typeof attachmentsRepo>;
   approvals: ReturnType<typeof approvalsRepo>;
-  /** Security and Approvals: per-user, per-bot, per-device approval modes (v127). */
   botDeviceApprovalModes: ReturnType<typeof botDeviceApprovalModesRepo>;
-  /** H-14: the append-only audit log (INV-20). No delete, no general update. */
   audit: ReturnType<typeof auditRepo>;
   events: ReturnType<typeof eventsRepo>;
-  /** H-85: the Hub's own liveness, one row a minute. */
   heartbeats: ReturnType<typeof heartbeatsRepo>;
-  /** M-01's store; M-02 and M-04 read and write through it. */
   memories: ReturnType<typeof memoriesRepo>;
-  /** OB-59: which users' profile memory has moved into their wiki, once each. */
   profileMigrations: ReturnType<typeof profileMigrationsRepo>;
 }
 
 export interface RepoOptions {
   folderHome?: string;
-  /** "Now" in epoch ms, for the few writes the data layer stamps itself (`updatedAt`). */
   now?: Clock;
-  /** The Hub's data directory: needed so user deletion also removes attachment files. */
   dir?: string;
-  /**
-   * DF-65: whether a bot shared with another user is visible to them. Unset, it always is:
-   * the storage layer sets no policy of its own. The assembled Hub passes the owner's
-   * `sharing` switch, so with it off a shared bot is its owner's alone, stored as it was.
-   */
   sharing?: () => boolean;
 }
 
-/** The typed repositories over an open, migrated database. */
 export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
   const now = opts.now ?? Date.now;
+  const sharing = opts.sharing ?? (() => true);
   return {
     folderRoots: folderRootsRepo(db, opts.folderHome ?? homedir()),
     users: usersRepo(db, opts.dir),
@@ -95,8 +76,8 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
     providers: providersRepo(db),
     modelPresets: modelPresetsRepo(db),
     recipes: recipesRepo(db, now),
-    bots: botsRepo(db, now, opts.sharing ?? (() => true)),
-    conversations: conversationsRepo(db, now, opts.sharing ?? (() => true)),
+    bots: botsRepo(db, now, sharing),
+    conversations: conversationsRepo(db, now, sharing),
     messages: messagesRepo(db),
     runs: runsRepo(db),
     traceSteps: traceStepsRepo(db),
@@ -117,24 +98,25 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
 }
 
 export type Storage = Repos & {
-  /** The underlying handle: for `db.transaction(...)` across repositories, and shutdown. */
   readonly db: Database;
   close(): void;
 };
 
-/** Opens (and migrates) the database and returns the repositories with it. */
 export function openStorage(opts: OpenDbOptions & RepoOptions = {}): Storage {
   const db = openDb(opts);
   const accounts = runtimeAccountsRepo(db);
-  if (opts.dir)
+  const now = opts.now ?? Date.now;
+  if (opts.dir) {
     for (const id of ["claude-code", "codex"] as const) {
-      if (existsSync(join(opts.dir, "runtimes", id, "home")))
-        accounts.ensureDefault(id, (opts.now ?? Date.now)());
+      if (existsSync(join(opts.dir, "runtimes", id, "home"))) {
+        accounts.ensureDefault(id, now());
+      }
     }
+  }
   return {
     ...createRepos(db, {
       ...(opts.folderHome ? { folderHome: opts.folderHome } : {}),
-      now: opts.now ?? Date.now,
+      now,
       ...(opts.dir !== undefined ? { dir: opts.dir } : {}),
       ...(opts.sharing ? { sharing: opts.sharing } : {}),
     }),

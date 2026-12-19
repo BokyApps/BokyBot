@@ -1,11 +1,3 @@
-/**
- * Hub storage (H-02): SQLite via `bun:sqlite`, embedded migrations, and one thin typed
- * repository per entity. Every repository call takes the `userId` explicitly and scopes by
- * it, and everything read back is parsed through the protocol's zod schemas.
- *
- *   const storage = openStorage();            // BOKY_DATA_DIR, or openStorage({ dir })
- *   storage.devices.get(userId, deviceId);    // null for someone else's device
- */
 export type { ApprovalsRepo, NewApproval, Resolution } from "./approvals.ts";
 export type {
   AuditFilter,

@@ -12,8 +12,8 @@ import {
 } from "@bokybot/protocol";
 import { StorageError } from "./errors.ts";
 import {
-  applyPatch,
   atomically,
+  type Bind,
   bit,
   compact,
   type Input,
@@ -22,8 +22,8 @@ import {
   type Patch,
   pageSize,
   parseInput,
-  parseStored,
-  readJson,
+  patchEntity,
+  rowMapper,
 } from "./util.ts";
 
 interface RunRow {
@@ -73,93 +73,115 @@ const MUTABLE = [
   "waiting",
 ];
 
-/**
- * Runs. The conversation must belong to the same user (composite foreign key) and the bot
- * must be visible to them (trigger). A new run is untainted, trigger `user`, with no taint
- * sources, because the protocol schema says so.
- *
- * Two rules from the protocol are enforced on `update`, so no caller can break them:
- *  - taint is sticky (INV-10): `tainted` never goes back to false and `taintSources` never
- *    loses an entry;
- *  - a finished run stays finished: once the status is terminal it can't change.
- */
 export function runsRepo(db: Database) {
-  const fromRow = (r: RunRow): Run =>
-    parseStored(
-      Run,
-      "run",
-      r.id,
-      compact({
-        id: r.id,
-        userId: r.user_id,
-        conversationId: r.conversation_id,
-        botId: r.bot_id,
-        triggerMessageId: r.trigger_message_id,
-        status: r.status,
-        model: readJson(r.model, "run", r.id, "model"),
-        trigger: r.trigger_kind,
-        parentRunId: r.parent_run_id,
-        routineId: r.routine_id,
-        originDeviceId: r.origin_device_id,
-        tainted: r.tainted === 1,
-        taintSources: readJson(r.taint_sources, "run", r.id, "taint_sources"),
-        usage: readJson(r.usage, "run", r.id, "usage"),
-        reasoningEffort: r.reasoning_effort,
-        error: readJson(r.error, "run", r.id, "error"),
-        waiting: readJson(r.waiting, "run", r.id, "waiting"),
-        startedAt: r.started_at,
-        finishedAt: r.finished_at,
-      }),
-    );
+  const fromRow = rowMapper<RunRow, Run>(
+    Run,
+    "run",
+    (r) => r.id,
+    (r, j) => ({
+      id: r.id,
+      userId: r.user_id,
+      conversationId: r.conversation_id,
+      botId: r.bot_id,
+      triggerMessageId: r.trigger_message_id,
+      status: r.status,
+      model: j("model", r.model),
+      trigger: r.trigger_kind,
+      parentRunId: r.parent_run_id,
+      routineId: r.routine_id,
+      originDeviceId: r.origin_device_id,
+      tainted: r.tainted === 1,
+      taintSources: j("taint_sources", r.taint_sources),
+      usage: j("usage", r.usage),
+      reasoningEffort: r.reasoning_effort,
+      error: j("error", r.error),
+      waiting: j("waiting", r.waiting),
+      startedAt: r.started_at,
+      finishedAt: r.finished_at,
+    }),
+  );
+
+  const qGet = db.query<RunRow, [string, string]>(
+    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs WHERE id = ? AND user_id = ?`,
+  );
+  const qInsert = db.query<void, Bind[]>(
+    `INSERT INTO runs
+       (id, user_id, conversation_id, bot_id, trigger_message_id, trigger_kind, parent_run_id, routine_id, origin_device_id, started_at,
+        status, model, usage, reasoning_effort, error, finished_at, tainted, taint_sources, waiting)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const qList = db.query<RunRow, Bind[]>(
+    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs
+     WHERE user_id = ?
+       AND (? IS NULL OR conversation_id = ?)
+       AND (? IS NULL OR routine_id = ?)
+       AND (? IS NULL OR status IN (SELECT value FROM json_each(?)))
+     ORDER BY started_at DESC, rowid DESC LIMIT ?`,
+  );
+  const qUpdate = db.query<void, Bind[]>(
+    `UPDATE runs SET status = ?, model = ?, usage = ?, reasoning_effort = ?, error = ?,
+       finished_at = ?, tainted = ?, taint_sources = ?, waiting = ?
+     WHERE id = ? AND user_id = ?`,
+  );
+  const qListUnfinished = db.query<RunRow, [number]>(
+    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs
+     WHERE status IN ('queued', 'running', 'awaiting_approval')
+     ORDER BY started_at ASC, rowid ASC LIMIT ?`,
+  );
+  const qListAllUnfinished = db.query<RunRow, []>(
+    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs
+     WHERE status IN ('queued', 'running', 'awaiting_approval')
+     ORDER BY started_at ASC, rowid ASC`,
+  );
+  const qAbort = db.query<void, [string | null, number, string, string]>(
+    `UPDATE runs SET status = 'cancelled', error = ?, finished_at = ?, waiting = NULL
+     WHERE id = ? AND user_id = ? AND status IN ('queued', 'running', 'awaiting_approval')`,
+  );
+  const qDelete = db.query<void, [string, string]>(
+    "DELETE FROM runs WHERE id = ? AND user_id = ?",
+  );
+  const qDeleteForBot = db.query<void, [string]>(
+    "DELETE FROM runs WHERE bot_id = ?",
+  );
+
+  const runArgs = (r: Run): Bind[] => [
+    r.status,
+    jsonOrNull(r.model),
+    jsonOrNull(r.usage),
+    r.reasoningEffort ?? null,
+    jsonOrNull(r.error),
+    r.finishedAt ?? null,
+    bit(r.tainted),
+    json(r.taintSources),
+    jsonOrNull(r.waiting),
+  ];
 
   const get = (userId: UserId, id: RunId): Run | null => {
-    const row = db
-      .query<RunRow, [string, string]>(
-        `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model,
-                trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources,
-                usage, reasoning_effort, error, waiting, started_at, finished_at
-         FROM runs WHERE id = ? AND user_id = ?`,
-      )
-      .get(id, userId);
+    const row = qGet.get(id, userId);
     return row ? fromRow(row) : null;
   };
 
   return {
     create(userId: UserId, input: NewRun): Run {
       const r = parseInput(Run, "run", { ...input, userId });
-      db.query(
-        `INSERT INTO runs
-           (id, user_id, conversation_id, bot_id, trigger_message_id, status, model, trigger_kind,
-            parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage,
-            reasoning_effort, error, waiting, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
+      qInsert.run(
         r.id,
         r.userId,
         r.conversationId,
         r.botId,
         r.triggerMessageId ?? null,
-        r.status,
-        jsonOrNull(r.model),
         r.trigger,
         r.parentRunId ?? null,
         r.routineId ?? null,
         r.originDeviceId ?? null,
-        bit(r.tainted),
-        json(r.taintSources),
-        jsonOrNull(r.usage),
-        r.reasoningEffort ?? null,
-        jsonOrNull(r.error),
-        jsonOrNull(r.waiting),
         r.startedAt,
-        r.finishedAt ?? null,
+        ...runArgs(r),
       );
-      return get(userId, r.id) as Run;
+      return r;
     },
 
     get,
 
-    /** The user's runs, newest first, optionally of one conversation and/or some statuses. */
     list(
       userId: UserId,
       opts: {
@@ -172,31 +194,7 @@ export function runsRepo(db: Database) {
       const conversationId = opts.conversationId ?? null;
       const routineId = opts.routineId ?? null;
       const statuses = opts.statuses ? json(opts.statuses) : null;
-      return db
-        .query<
-          RunRow,
-          [
-            string,
-            string | null,
-            string | null,
-            string | null,
-            string | null,
-            string | null,
-            string | null,
-            number,
-          ]
-        >(
-          `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model,
-                  trigger_kind, parent_run_id, routine_id, origin_device_id, tainted,
-                  taint_sources, usage, reasoning_effort, error, waiting, started_at,
-                  finished_at
-           FROM runs
-           WHERE user_id = ?
-             AND (? IS NULL OR conversation_id = ?)
-             AND (? IS NULL OR routine_id = ?)
-             AND (? IS NULL OR status IN (SELECT value FROM json_each(?)))
-           ORDER BY started_at DESC, rowid DESC LIMIT ?`,
-        )
+      return qList
         .all(
           userId,
           conversationId,
@@ -212,12 +210,8 @@ export function runsRepo(db: Database) {
 
     update(userId: UserId, id: RunId, patch: RunPatch): Run | null {
       const current = get(userId, id);
-      if (!current) return null;
-      const next = parseInput(
-        Run,
-        "run",
-        applyPatch("run", current, patch, MUTABLE),
-      );
+      const next = patchEntity("run", Run, current, patch, MUTABLE);
+      if (!current || !next) return null;
       if (current.tainted && !next.tainted) {
         throw new StorageError(
           "invariant",
@@ -242,51 +236,14 @@ export function runsRepo(db: Database) {
           `run ${id}: a ${current.status} run can't change status`,
         );
       }
-      db.query(
-        `UPDATE runs SET status = ?, model = ?, usage = ?, reasoning_effort = ?, error = ?,
-           finished_at = ?, tainted = ?, taint_sources = ?, waiting = ?
-         WHERE id = ? AND user_id = ?`,
-      ).run(
-        next.status,
-        jsonOrNull(next.model),
-        jsonOrNull(next.usage),
-        next.reasoningEffort ?? null,
-        jsonOrNull(next.error),
-        next.finishedAt ?? null,
-        bit(next.tainted),
-        json(next.taintSources),
-        jsonOrNull(next.waiting),
-        id,
-        userId,
-      );
-      return get(userId, id);
+      qUpdate.run(...runArgs(next), id, userId);
+      return next;
     },
 
-    /**
-     * Every user's runs not yet finished (`queued`, `running`, `awaiting_approval`), oldest
-     * first. Cross-user, for the Hub's own startup sweep of runs the last process left.
-     */
     listUnfinished(limit = 500): Run[] {
-      return db
-        .query<RunRow, [number]>(
-          `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model,
-                  trigger_kind, parent_run_id, routine_id, origin_device_id, tainted,
-                  taint_sources, usage, reasoning_effort, error, waiting, started_at,
-                  finished_at
-           FROM runs
-           WHERE status IN ('queued', 'running', 'awaiting_approval')
-           ORDER BY started_at ASC, rowid ASC LIMIT ?`,
-        )
-        .all(pageSize(limit, 500, 5000))
-        .map(fromRow);
+      return qListUnfinished.all(pageSize(limit, 500, 5000)).map(fromRow);
     },
 
-    /**
-     * Ends every unfinished run (`queued`, `running`, `awaiting_approval`) matching
-     * `shouldAbort` inside one transaction (a hard crash or OOM kill). Runs that already
-     * recorded explicit `user_stopped` intent are closed cleanly without `error` so an
-     * acknowledged Stop never turns into a restart recovery. Returns the runs it ended.
-     */
     abortOrphaned(
       at: number,
       error: ErrorInfo,
@@ -294,56 +251,42 @@ export function runsRepo(db: Database) {
       userStoppedErrorCode = "user_stopped",
     ): Run[] {
       const errorJson = json(error);
-      const end = db.query(
-        `UPDATE runs SET status = 'cancelled', error = ?, finished_at = ?, waiting = NULL
-         WHERE id = ? AND user_id = ? AND status IN ('queued', 'running', 'awaiting_approval')`,
-      );
       const ended: Run[] = [];
       atomically(db, () => {
-        const rows = db
-          .query<RunRow, []>(
-            `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model,
-                    trigger_kind, parent_run_id, routine_id, origin_device_id, tainted,
-                    taint_sources, usage, reasoning_effort, error, waiting, started_at,
-                    finished_at
-             FROM runs
-             WHERE status IN ('queued', 'running', 'awaiting_approval')
-             ORDER BY started_at ASC, rowid ASC`,
-          )
-          .all();
-        for (const r of rows) {
+        for (const r of qListAllUnfinished.all()) {
           const parsed = fromRow(r);
           if (shouldAbort && !shouldAbort(parsed)) continue;
-          const nextErrorJson =
-            parsed.error?.code === userStoppedErrorCode ? null : errorJson;
+          const keepClean = parsed.error?.code === userStoppedErrorCode;
           if (
-            end.run(nextErrorJson, at, parsed.id, parsed.userId).changes === 0
+            qAbort.run(
+              keepClean ? null : errorJson,
+              at,
+              parsed.id,
+              parsed.userId,
+            ).changes === 0
           ) {
             continue;
           }
-          const run = get(parsed.userId, parsed.id);
-          if (run) ended.push(run);
+          ended.push(
+            compact({
+              ...parsed,
+              status: "cancelled",
+              error: keepClean ? undefined : error,
+              finishedAt: at,
+              waiting: undefined,
+            }) as Run,
+          );
         }
       });
       return ended;
     },
 
     delete(userId: UserId, id: RunId): boolean {
-      return (
-        db
-          .query("DELETE FROM runs WHERE id = ? AND user_id = ?")
-          .run(id, userId).changes > 0
-      );
+      return qDelete.run(id, userId).changes > 0;
     },
 
-    /**
-     * OB-66: every run `botId` made anywhere, whoever's conversation it was in, and its trace
-     * steps and approvals with it (their foreign keys cascade). The one write here that
-     * crosses users: it is for the bot's owner deleting the bot, so the caller checks the bot
-     * is theirs first. A run in one of the bot's own chats is already gone with that chat.
-     */
     deleteForBot(botId: BotId): number {
-      return db.query("DELETE FROM runs WHERE bot_id = ?").run(botId).changes;
+      return qDeleteForBot.run(botId).changes;
     },
   };
 }
