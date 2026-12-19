@@ -16,5 +16,5 @@ What you can do from the phone:
 This is the FOSS build. It uses UnifiedPush for notifications and ships no
 Google or proprietary libraries.
 
-BokyBot is free software under the AGPL-3.0-or-later licence. The Hub and the
+BokyBot is free software under the MIT licence. The Hub and the
 node agent are open source too, and self-hosting is the whole point.

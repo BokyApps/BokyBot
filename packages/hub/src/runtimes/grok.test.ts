@@ -12,8 +12,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotId, ConversationId } from "@bokybot/protocol";
+import { fakeAcpAgent } from "../../testing/runtimes/acp.fake.ts";
 import { createAccountHome } from "./account-home.ts";
-import { fakeAcpAgent } from "./acp.fake.ts";
 import {
   GROK_ASK_ALL,
   GROK_NO_CREDITS,

@@ -20,23 +20,23 @@ import { FakeNode, type FakeNodeOptions } from "@bokybot/protocol/testing";
 import {
   type AttachmentStore,
   createAttachmentStore,
-} from "../attachments/store.ts";
-import type { NodeIdentity } from "../auth.ts";
-import type { Logger } from "../log.ts";
-import type { HubServer } from "../server.ts";
-import type { NewEvent } from "../storage/events.ts";
-import type { Storage } from "../storage/index.ts";
+} from "../../src/attachments/store.ts";
+import type { NodeIdentity } from "../../src/auth.ts";
+import type { Logger } from "../../src/log.ts";
+import {
+  createNodeService,
+  type NodeService,
+  type NodeServiceOptions,
+} from "../../src/nodes/index.ts";
+import type { HubServer } from "../../src/server.ts";
+import type { NewEvent } from "../../src/storage/events.ts";
+import type { Storage } from "../../src/storage/index.ts";
 import {
   captureLogs,
   memoryStorage,
   startTestHub,
   staticAuthenticator,
 } from "../testing.ts";
-import {
-  createNodeService,
-  type NodeService,
-  type NodeServiceOptions,
-} from "./index.ts";
 
 export const ALICE = UserId.parse("usr_alice000000");
 export const BOB = UserId.parse("usr_bob00000000");

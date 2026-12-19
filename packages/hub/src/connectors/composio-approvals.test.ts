@@ -17,6 +17,12 @@ import {
   type TraceStep,
   type UserId,
 } from "@bokybot/protocol";
+import { fakeComposio } from "../../testing/connectors/fake-composio.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import {
   createToolExecutionPipeline,
   type StepInput,
@@ -30,12 +36,10 @@ import { createLogger } from "../log.ts";
 import type { DeviceDirectory } from "../nodes/index.ts";
 import type { HoldContext } from "../quarantine/index.ts";
 import { createQuarantine } from "../quarantine/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { openVault } from "../vault/index.ts";
 import { createVaultItems } from "../vault-items/index.ts";
 import { composioRepo, createComposio } from "./composio.ts";
-import { fakeComposio } from "./fake-composio.ts";
 
 const KEY = "ak_test_0123456789abcdef";
 const CONSUMER_KEY = "ck_test_0123456789abcdef";

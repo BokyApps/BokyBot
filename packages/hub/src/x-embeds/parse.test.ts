@@ -5,7 +5,7 @@
  * what the card may hold, what is dropped, and that HTML in a post stays a string.
  */
 import { describe, expect, test } from "bun:test";
-import { syndicationFixture as fixture } from "./fixtures.ts";
+import { syndicationFixture as fixture } from "../../testing/x-embeds/fixtures.ts";
 import { oEmbedText, parseOEmbed, parseSyndication } from "./parse.ts";
 import { syndicationUrl, xPostToken } from "./url.ts";
 

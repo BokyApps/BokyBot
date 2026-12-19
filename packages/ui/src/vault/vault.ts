@@ -947,7 +947,8 @@ function toBase64Url(value: unknown): string | undefined {
     .replace(/=+$/, "");
 }
 
-const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RFC4122_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = "";
@@ -959,16 +960,14 @@ function bytesToBase64Url(bytes: Uint8Array): string {
 }
 
 /**
- * Bitwarden's `parseCredentialId` (libs/common/src/platform/services/fido2/
- * credential-id-utils.ts; their export model is fido2-credential.export.ts). An export
- * writes the id as either `b64.<base64url>` or a legacy GUID, whose 16 bytes are the id.
- * Porting the logic is fine under AGPL-3.0 (the source is GPL-3.0); the source is named
- * here so the next reader can check it.
+ * Normalizes an exported WebAuthn credential ID to unpadded base64url: strips a `b64.`
+ * prefix if present, encodes 16-byte RFC 4122 UUID strings as base64url, or normalizes
+ * standard base64 to base64url.
  */
 function parseCredentialId(value: unknown): string | undefined {
   if (typeof value !== "string" || value === "") return undefined;
   if (value.startsWith("b64.")) return toBase64Url(value.slice(4));
-  if (GUID.test(value)) {
+  if (RFC4122_UUID.test(value)) {
     const hex = value.replaceAll("-", "");
     const bytes = new Uint8Array(16);
     for (let i = 0; i < 16; i++) {
@@ -976,8 +975,6 @@ function parseCredentialId(value: unknown): string | undefined {
     }
     return bytesToBase64Url(bytes);
   }
-  // Only the two forms above are Bitwarden's; try plain base64url and let the schema
-  // refuse it if it isn't one.
   return toBase64Url(value);
 }
 

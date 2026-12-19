@@ -8,22 +8,22 @@ import {
   newId,
   type UserId,
 } from "@bokybot/protocol";
-import { createLogger } from "../log.ts";
-import type { PinnedFetch } from "../net/egress.ts";
-import { createQuarantine } from "../quarantine/index.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
-import { createEventStream } from "../stream/index.ts";
-import type { HubToolContext } from "../tools/types.ts";
-import { openVault } from "../vault/index.ts";
-import { createVaultItems } from "../vault-items/index.ts";
-import { createAgentMail } from "./agentmail.ts";
-import { createFakeAgentMail } from "./fake-agentmail.ts";
+import { createFakeAgentMail } from "../../testing/connectors/fake-agentmail.ts";
 import {
   buildRawEmail,
   createFakeImap,
   createFakePop3Server,
   createFakeSmtp,
-} from "./fake-purelymail.ts";
+} from "../../testing/connectors/fake-purelymail.ts";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { createLogger } from "../log.ts";
+import type { PinnedFetch } from "../net/egress.ts";
+import { createQuarantine } from "../quarantine/index.ts";
+import { createEventStream } from "../stream/index.ts";
+import type { HubToolContext } from "../tools/types.ts";
+import { openVault } from "../vault/index.ts";
+import { createVaultItems } from "../vault-items/index.ts";
+import { createAgentMail } from "./agentmail.ts";
 import { createPurelymail } from "./purelymail.ts";
 import { presetForDomain, presetForMx } from "./settings.ts";
 

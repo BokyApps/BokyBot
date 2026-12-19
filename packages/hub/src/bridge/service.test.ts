@@ -19,10 +19,14 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { z } from "zod";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createLogger, scrubCredentials } from "../log.ts";
 import type { Storage } from "../storage/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import type { HubToolContext } from "../tools/types.ts";
 import { openVault } from "../vault/index.ts";

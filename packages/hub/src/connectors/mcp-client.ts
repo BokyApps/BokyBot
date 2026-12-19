@@ -1,50 +1,37 @@
 /**
- * CN-01a: the Hub's MCP client over Streamable HTTP (the "left" item of H-45).
- *
- * The Hub talks to a remote MCP server the way the spec's Streamable HTTP transport
- * describes: `POST` one JSON-RPC message, accept `application/json` or `text/event-stream`,
- * keep an `Mcp-Session-Id` when the server hands one out, and send `MCP-Protocol-Version`
- * once both ends agree. No SDK: the four methods this needs (`initialize`, `ping`,
- * `tools/list`, `tools/call`) are a few hundred lines, and the official package would be a
- * dependency paid for by the Hub, the node binary and the UI (AGENTS §4).
- *
- * Everything about the far end is hostile:
- *
- * - **HTTPS only**, no user or password in the URL, no query or fragment. An address that
- *   resolves privately, to link-local, metadata or multicast is refused by the egress
- *   policy before a socket opens, and the socket connects to the address that was checked
- *   (DNS rebinding, `net/egress.ts`). A redirect is never followed: the token must not
- *   reach another host because the server said so.
- * - **The token** is a bearer header on exactly that one host, held in the vault and
- *   passed in here for one call. It is never put in an error, a log line or a result; a
- *   failure is one of the fixed sentences below.
- * - **Answers are capped** by bytes and time, and the SSE reader takes only the response
- *   matching the request id. Unknown protocol revisions and malformed JSON-RPC are refused
- *   rather than guessed at.
+ * CN-01a: Streamable HTTP MCP client (`initialize`, `tools/list`, `tools/call`).
+ * Pinned HTTPS egress, no redirects, capped JSON/SSE responses, fixed-sentence errors.
  */
 import type { McpCatalogueId } from "@bokybot/protocol";
 import { z } from "zod";
-import type { PinnedFetch } from "../net/egress.ts";
-import { egressPolicy, pinnedFetch } from "../net/egress.ts";
-import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
+import { type PinnedFetch, pinnedFetch } from "../net/egress.ts";
+import { defaultLookup, type Lookup } from "../providers/hosts.ts";
 import { MCP_MAX_TOOLS } from "../tools/mcp-schema.ts";
+import {
+  bareHost,
+  cancelBody,
+  hasCtrl,
+  httpsUrlStrict,
+  isRecord,
+  pinnedSend,
+  RE_CTRL_RANGE,
+  readStreamText,
+  resolveChecked,
+  withTimeout,
+} from "./shared.ts";
 
-/** Revisions this client offers and accepts, newest first. */
 export const MCP_PROTOCOL_VERSIONS = [
   "2025-11-25",
   "2025-06-18",
   "2025-03-26",
 ] as const;
 export type McpProtocolVersion = (typeof MCP_PROTOCOL_VERSIONS)[number];
-/** What `initialize` offers. */
 export const MCP_OFFERED_VERSION: McpProtocolVersion = MCP_PROTOCOL_VERSIONS[0];
 
-/** The most of one response the client will read. */
 export const MAX_MCP_BODY = 4 * 1024 * 1024;
-/** The most pages `tools/list` is followed through. */
 const MAX_TOOL_PAGES = 32;
-/** The most text one `tools/call` answer may carry before the service clips it. */
 export const MAX_MCP_RESULT = 512 * 1024;
+export const MAX_SSE_EVENTS = 1_000;
 
 export type McpClientErrorKind =
   | "auth"
@@ -73,7 +60,6 @@ const MESSAGES: Record<McpClientErrorKind, string> = {
   http: "The MCP server answered with an error.",
 };
 
-/** A remote failure as one fixed sentence. The kind, never a body, is the detail. */
 export class McpClientError extends Error {
   constructor(
     readonly kind: McpClientErrorKind,
@@ -84,7 +70,6 @@ export class McpClientError extends Error {
   }
 }
 
-/** One tool as the server listed it. Every field is untrusted text. */
 export interface McpRemoteTool {
   name: string;
   title: string;
@@ -103,38 +88,29 @@ export interface McpCallResult {
 }
 
 export interface McpSession {
-  /** The endpoint as it was checked and called. */
   url: string;
   protocolVersion: McpProtocolVersion;
   serverName: string;
   instructions: string;
   tools: McpRemoteTool[];
-  /** Calls one of `tools` on this session; the name is the server's own. */
   call(name: string, args: Record<string, unknown>): Promise<McpCallResult>;
 }
 
 export interface McpClientOptions {
   fetch?: PinnedFetch;
   lookup?: Lookup;
-  /** One request's budget. `connect` makes two, so its total is about double. */
   timeoutMs?: number;
-  /**
-   * HTTP header that carries the credential. Defaults to `authorization` (`Bearer <token>`);
-   * any other header name (for example `x-consumer-api-key`) sends the token verbatim.
-   */
   authHeader?: string;
 }
 
+export interface McpAuthProbe {
+  status: "ok" | "auth";
+  resourceMetadata: string | null;
+}
+
 export interface McpClient {
-  /** `initialize` + `tools/list`, for adding or refreshing a server. */
   connect(url: string, token?: string): Promise<McpSession>;
-  /**
-   * CN-01b: one unauthenticated `initialize`, to ask whether a server wants a sign-in and
-   * which protected-resource document says how. Throws the same fixed-sentence errors as
-   * `connect`; `auth` is the answer a sign-in can start from.
-   */
   probeAuth(url: string): Promise<McpAuthProbe>;
-  /** `initialize` + one `tools/call`, for running a saved tool. */
   callTool(
     url: string,
     token: string | undefined,
@@ -143,44 +119,20 @@ export interface McpClient {
   ): Promise<McpCallResult>;
 }
 
-/** What an unauthenticated probe found. */
-export interface McpAuthProbe {
-  /** `ok` when the server answered without a token, `auth` when it wants one. */
-  status: "ok" | "auth";
-  /** The `resource_metadata` URL a 401 named, when it named one (https only). */
-  resourceMetadata: string | null;
-}
+const RE_RESOURCE_METADATA =
+  /(?:^|[\s,])resource_metadata\s*=\s*("([^"]*)"|([^\s,]+))/i;
+const RE_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+const RE_AUTH_HEADER = /^[a-z0-9-]{1,64}$/;
+const RE_LINE_SPLIT = /\r?\n/;
 
-/**
- * The URL a `WWW-Authenticate` header names for its resource metadata, or null. The header
- * is the server's text: only a quoted https URL without a query, fragment or credentials is
- * read, so a hostile value can't point the Hub at `file:` or a lookalike with a userinfo.
- */
 export function resourceMetadataOf(header: string | null): string | null {
   if (header === null || header.length > 4096) return null;
-  const match =
-    /(?:^|[\s,])resource_metadata\s*=\s*("([^"]*)"|([^\s,]+))/i.exec(header);
+  const match = RE_RESOURCE_METADATA.exec(header);
   const value = match?.[2] ?? match?.[3];
-  if (!value || value.length > 2048) return null;
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return null;
-  }
-  if (
-    url.protocol !== "https:" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    url.search !== "" ||
-    url.hash !== ""
-  ) {
-    return null;
-  }
-  return url.href;
+  if (!value) return null;
+  return httpsUrlStrict(value, { maxLen: 2048 })?.href ?? null;
 }
 
-/** A server address as the Hub will call it: `https:` only, no credentials or query. */
 export function normalizeMcpUrl(
   raw: string,
   _catalogue: McpCatalogueId,
@@ -189,8 +141,7 @@ export function normalizeMcpUrl(
   if (text === "" || text.length > 2048) {
     return { error: "that address is empty or too long" };
   }
-  // People type "todo.example.com"; the Hub knows it means https.
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = `https://${text}`;
+  if (!RE_SCHEME.test(text)) text = `https://${text}`;
   let url: URL;
   try {
     url = new URL(text);
@@ -209,15 +160,11 @@ export function normalizeMcpUrl(
   if (!url.hostname || url.hostname.length > 253) {
     return { error: "that address has no server" };
   }
-  let path = url.pathname;
-  if (path === "" || path === "/") path = "/mcp";
-  else if (path.length > 2000) {
+  if (url.pathname === "" || url.pathname === "/") url.pathname = "/mcp";
+  else if (url.pathname.length > 2000) {
     return { error: "that address is too long" };
   }
-  url.pathname = path;
-  // Node keeps an IPv6 literal's brackets; the vault host and DNS both want it bare.
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return { url: url.href, host, origin: url.origin };
+  return { url: url.href, host: bareHost(url.hostname), origin: url.origin };
 }
 
 const Annotations = z
@@ -227,7 +174,6 @@ const Annotations = z
     idempotentHint: z.boolean().optional(),
   })
   .passthrough();
-
 const RemoteTool = z.object({
   name: z.string().min(1).max(128),
   title: z.string().max(2_000).optional(),
@@ -235,12 +181,10 @@ const RemoteTool = z.object({
   inputSchema: z.record(z.string(), z.unknown()).optional(),
   annotations: Annotations.optional(),
 });
-
 const ListResult = z.object({
   tools: z.array(z.unknown()).max(1000),
   nextCursor: z.string().max(2000).nullish(),
 });
-
 const InitializeResult = z.object({
   protocolVersion: z.string().max(32),
   serverInfo: z
@@ -252,52 +196,21 @@ const InitializeResult = z.object({
     .optional(),
   instructions: z.string().max(20_000).optional(),
 });
-
 const CallResult = z.object({
   content: z.array(z.unknown()).max(500).optional(),
   structuredContent: z.unknown().optional(),
   isError: z.boolean().optional(),
 });
-
 const TextPart = z.object({
   type: z.literal("text"),
   text: z.string().max(MAX_MCP_RESULT),
 });
 
-/** Reads a response body up to the cap; a larger one is refused, not buffered whole. */
-async function readCapped(
-  response: Response,
-  max: number,
-  signal: AbortSignal,
-): Promise<string> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (signal.aborted) throw new McpClientError("timeout");
-      total += value.byteLength;
-      if (total > max) {
-        await reader.cancel().catch(() => {});
-        throw new McpClientError("too_large");
-      }
-      chunks.push(value);
-    }
-  } catch (error) {
-    if (error instanceof McpClientError) throw error;
-    throw new McpClientError("unreachable");
-  }
-  const bytes = new Uint8Array(total);
-  let at = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, at);
-    at += chunk.byteLength;
-  }
-  return new TextDecoder().decode(bytes);
-}
+const STREAM_ERRORS = {
+  timeout: () => new McpClientError("timeout"),
+  tooLarge: () => new McpClientError("too_large"),
+  unreachable: () => new McpClientError("unreachable"),
+};
 
 interface JsonRpcAnswer {
   id: number | string | null;
@@ -305,32 +218,24 @@ interface JsonRpcAnswer {
   error?: { code?: unknown; message?: unknown };
 }
 
-/** One JSON-RPC answer object, or null if the value isn't one. */
 function asAnswer(value: unknown): JsonRpcAnswer | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    return null;
-  const v = value as Record<string, unknown>;
-  if (v.jsonrpc !== "2.0") return null;
+  if (!isRecord(value) || value.jsonrpc !== "2.0") return null;
   const id =
-    typeof v.id === "number" || typeof v.id === "string" || v.id === null
-      ? v.id
+    typeof value.id === "number" ||
+    typeof value.id === "string" ||
+    value.id === null
+      ? value.id
       : null;
-  const error =
-    typeof v.error === "object" && v.error !== null
-      ? (v.error as { code?: unknown; message?: unknown })
-      : undefined;
+  const error = isRecord(value.error)
+    ? (value.error as { code?: unknown; message?: unknown })
+    : undefined;
   return {
     id,
-    ...(v.result !== undefined ? { result: v.result } : {}),
+    ...(value.result !== undefined ? { result: value.result } : {}),
     ...(error !== undefined ? { error } : {}),
   };
 }
 
-/**
- * The answer for `id` in an SSE body: `data:` lines of each event are joined, blank lines
- * end an event, and an answer for another request (or a notification) is skipped.
- */
-/** The JSON-RPC answer with `id` in one SSE event's data, or undefined. */
 function answerIn(event: string, id: number): unknown {
   let parsed: unknown;
   try {
@@ -345,16 +250,7 @@ function answerIn(event: string, id: number): unknown {
   return undefined;
 }
 
-/** SSE events read before a stream that never answers is given up on. */
-export const MAX_SSE_EVENTS = 1_000;
-
-/**
- * CN-01a (Sol's review of #504): reads an SSE answer as it arrives and returns at the first
- * complete event carrying the answer to `id`, cancelling the rest of the stream. A server may
- * keep the stream open after answering (or send notifications first), so waiting for the end
- * would time out on a working server. The byte cap, an event cap and the caller's timeout
- * still bound a stream that never answers.
- */
+/** Streams an SSE answer and cancels the rest of the stream upon finding `id`. */
 async function readSseAnswer(
   response: Response,
   max: number,
@@ -368,16 +264,16 @@ async function readSseAnswer(
   let events = 0;
   let pending = "";
   let data: string[] = [];
+
   const finishEvent = (): unknown => {
     if (data.length === 0) return undefined;
     const event = data.join("\n");
     data = [];
-    events += 1;
-    if (events > MAX_SSE_EVENTS) throw new McpClientError("too_large");
+    if (++events > MAX_SSE_EVENTS) throw new McpClientError("too_large");
     return answerIn(event, id);
   };
   const takeLines = (final: boolean): unknown => {
-    const lines = pending.split(/\r?\n/);
+    const lines = pending.split(RE_LINE_SPLIT);
     pending = final ? "" : (lines.pop() ?? "");
     for (const line of lines) {
       if (line === "") {
@@ -407,39 +303,30 @@ async function readSseAnswer(
     }
   } catch (error) {
     if (error instanceof McpClientError) throw error;
-    if (signal.aborted) throw new McpClientError("timeout");
-    throw new McpClientError("unreachable");
+    throw new McpClientError(signal.aborted ? "timeout" : "unreachable");
   } finally {
-    await reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
   }
 }
 
 export function sseAnswer(text: string, id: number): unknown {
   let data: string[] = [];
-  const events: string[] = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    if (rawLine === "") {
-      if (data.length > 0) events.push(data.join("\n"));
-      data = [];
-      continue;
-    }
-    if (rawLine.startsWith("data:")) {
-      data.push(rawLine.slice(5).replace(/^ /, ""));
-    }
-  }
-  if (data.length > 0) events.push(data.join("\n"));
-  for (const event of events) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(event) as unknown;
-    } catch {
-      continue;
-    }
-    for (const candidate of Array.isArray(parsed) ? parsed : [parsed]) {
-      const answer = asAnswer(candidate);
-      if (answer !== null && answer.id === id) return candidate;
+  const finish = (): unknown => {
+    if (data.length === 0) return undefined;
+    const event = data.join("\n");
+    data = [];
+    return answerIn(event, id);
+  };
+  for (const line of text.split(RE_LINE_SPLIT)) {
+    if (line === "") {
+      const answer = finish();
+      if (answer !== undefined) return answer;
+    } else if (line.startsWith("data:")) {
+      data.push(line.slice(5).replace(/^ /, ""));
     }
   }
+  const answer = finish();
+  if (answer !== undefined) return answer;
   throw new McpClientError("invalid");
 }
 
@@ -452,126 +339,97 @@ interface State {
   nextId: number;
 }
 
+const INIT_PARAMS = {
+  protocolVersion: MCP_OFFERED_VERSION,
+  capabilities: {},
+  clientInfo: { name: "BokyBot", version: "0.1" },
+};
+
+function throwHttpStatus(status: number): never {
+  if (status >= 300 && status < 400) {
+    throw new McpClientError("redirect", status);
+  }
+  if (status === 401 || status === 403) {
+    throw new McpClientError("auth", status);
+  }
+  if (status === 429) throw new McpClientError("rate_limited", status);
+  if (status >= 500) throw new McpClientError("server", status);
+  throw new McpClientError("http", status);
+}
+
 export function createMcpClient(options: McpClientOptions = {}): McpClient {
   const fetchFn = options.fetch ?? pinnedFetch;
   const lookup = options.lookup ?? defaultLookup;
   const timeoutMs = options.timeoutMs ?? 15_000;
   const rawAuthHeader = options.authHeader?.trim().toLowerCase();
-  if (rawAuthHeader !== undefined && !/^[a-z0-9-]{1,64}$/.test(rawAuthHeader)) {
+  if (rawAuthHeader !== undefined && !RE_AUTH_HEADER.test(rawAuthHeader)) {
     throw new Error("mcp-client: invalid authHeader");
   }
   const authHeader = rawAuthHeader ?? "authorization";
 
-  /** The checked addresses to connect to, or the fixed sentence that refuses the call. */
   async function reachable(url: string, host: string): Promise<string[]> {
     const target = new URL(url);
-    const targetHost = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    if (target.protocol !== "https:" || targetHost !== host) {
+    if (target.protocol !== "https:" || bareHost(target.hostname) !== host) {
       throw new McpClientError("invalid");
     }
-    let addresses: string[] | null;
-    try {
-      addresses = await resolveHost(host, lookup);
-    } catch {
-      addresses = null;
-    }
-    if (addresses === null) throw new McpClientError("unreachable");
-    if (egressPolicy().check(addresses) !== "ok") {
-      throw new McpClientError("private");
-    }
-    return addresses;
+    const resolved = await resolveChecked(host, lookup);
+    if (resolved.status !== "ok") throw new McpClientError(resolved.status);
+    return resolved.addresses;
   }
 
-  /** CN-01b: one tokenless `initialize`; a 401's header is the sign-in entry point. */
+  async function postRpc(
+    url: string,
+    host: string,
+    headers: Record<string, string>,
+    body: unknown,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    const addresses = await reachable(url, host);
+    try {
+      return await pinnedSend(
+        url,
+        {
+          method: "POST",
+          headers: {
+            accept: "application/json, text/event-stream",
+            "content-type": "application/json",
+            "user-agent": "BokyBot/0.1 (mcp)",
+            ...headers,
+          },
+          body: JSON.stringify(body),
+          signal,
+        },
+        addresses,
+        fetchFn,
+      );
+    } catch {
+      throw new McpClientError(signal.aborted ? "timeout" : "unreachable");
+    }
+  }
+
   async function probeAuth(url: string): Promise<McpAuthProbe> {
     const target = new URL(url);
-    const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    const addresses = await reachable(target.href, host);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      let response: Response;
-      try {
-        response = await fetchFn(
-          target.href,
-          {
-            method: "POST",
-            headers: {
-              accept: "application/json, text/event-stream",
-              "content-type": "application/json",
-              "user-agent": "BokyBot/0.1 (mcp)",
-            },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "initialize",
-              params: {
-                protocolVersion: MCP_OFFERED_VERSION,
-                capabilities: {},
-                clientInfo: { name: "BokyBot", version: "0.1" },
-              },
-            }),
-            redirect: "manual",
-            signal: controller.signal,
-          },
-          addresses,
-        );
-      } catch {
-        if (controller.signal.aborted) throw new McpClientError("timeout");
-        throw new McpClientError("unreachable");
-      }
-      if (response.status >= 300 && response.status < 400) {
-        void response.body?.cancel().catch(() => {});
-        throw new McpClientError("redirect");
-      }
+    const host = bareHost(target.hostname);
+    return withTimeout(timeoutMs, async (signal) => {
+      const response = await postRpc(
+        target.href,
+        host,
+        {},
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: INIT_PARAMS },
+        signal,
+      );
       if (response.status === 401 || response.status === 403) {
         const header = response.headers.get("www-authenticate");
-        void response.body?.cancel().catch(() => {});
+        cancelBody(response);
         return { status: "auth", resourceMetadata: resourceMetadataOf(header) };
       }
-      if (response.status === 429) {
-        void response.body?.cancel().catch(() => {});
-        throw new McpClientError("rate_limited");
+      if (!response.ok || (response.status >= 300 && response.status < 400)) {
+        cancelBody(response);
+        throwHttpStatus(response.status);
       }
-      if (response.status >= 500) {
-        void response.body?.cancel().catch(() => {});
-        throw new McpClientError("server");
-      }
-      if (!response.ok) {
-        void response.body?.cancel().catch(() => {});
-        throw new McpClientError("http");
-      }
-      void response.body?.cancel().catch(() => {});
+      cancelBody(response);
       return { status: "ok", resourceMetadata: null };
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /** One JSON-RPC request; the answer's `result`, or a fixed-sentence failure. */
-  async function request<T>(
-    state: State,
-    method: string,
-    params: Record<string, unknown>,
-    parse: (result: unknown) => T,
-  ): Promise<T> {
-    const id = state.nextId;
-    state.nextId += 1;
-    return send(state, id, method, params, parse, true);
-  }
-
-  /** A notification: no id, and the server may answer 202 with no body. */
-  async function notify(
-    state: State,
-    method: string,
-    params: Record<string, unknown>,
-  ): Promise<void> {
-    await send(state, null, method, params, () => undefined, false).catch(
-      () => {
-        // The spec lets a server ignore notifications, and BokyDo answers 202; a failed
-        // `initialized` doesn't make an otherwise working session unusable.
-      },
-    );
+    });
   }
 
   async function send<T>(
@@ -582,14 +440,8 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
     parse: (result: unknown) => T,
     expectsAnswer: boolean,
   ): Promise<T> {
-    const addresses = await reachable(state.url, state.host);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
+    return withTimeout(timeoutMs, async (signal) => {
       const headers: Record<string, string> = {
-        accept: "application/json, text/event-stream",
-        "content-type": "application/json",
-        "user-agent": "BokyBot/0.1 (mcp)",
         ...(state.token !== undefined
           ? authHeader === "authorization"
             ? { authorization: `Bearer ${state.token}` }
@@ -602,55 +454,27 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
           ? { "mcp-protocol-version": state.protocolVersion }
           : {}),
       };
-      let response: Response;
-      try {
-        response = await fetchFn(
-          state.url,
-          {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              ...(id !== null ? { id } : {}),
-              method,
-              params,
-            }),
-            redirect: "manual",
-            signal: controller.signal,
-          },
-          addresses,
-        );
-      } catch {
-        if (controller.signal.aborted) throw new McpClientError("timeout");
-        throw new McpClientError("unreachable");
+      const response = await postRpc(
+        state.url,
+        state.host,
+        headers,
+        { jsonrpc: "2.0", ...(id !== null ? { id } : {}), method, params },
+        signal,
+      );
+      if (response.status === 202 && !expectsAnswer) {
+        cancelBody(response);
+        return parse(undefined);
       }
-      if (response.status >= 300 && response.status < 400) {
-        void response.body?.cancel().catch(() => {});
-        throw new McpClientError("redirect", response.status);
-      }
-      if (response.status === 401 || response.status === 403) {
-        void response.body?.cancel().catch(() => {});
-        throw new McpClientError("auth", response.status);
-      }
-      if (response.status === 429) {
-        void response.body?.cancel().catch(() => {});
-        throw new McpClientError("rate_limited", response.status);
-      }
-      if (response.status >= 500) {
-        void response.body?.cancel().catch(() => {});
-        throw new McpClientError("server", response.status);
-      }
-      if (response.status === 202 && !expectsAnswer) return parse(undefined);
-      if (!response.ok) {
-        void response.body?.cancel().catch(() => {});
-        throw new McpClientError("http", response.status);
+      if (!response.ok || (response.status >= 300 && response.status < 400)) {
+        cancelBody(response);
+        throwHttpStatus(response.status);
       }
       const returnedSession = response.headers.get("mcp-session-id");
-      if (returnedSession !== null && returnedSession !== "") {
+      if (returnedSession && !hasCtrl(returnedSession)) {
         state.sessionId = returnedSession.slice(0, 200);
       }
       if (!expectsAnswer) {
-        void response.body?.cancel().catch(() => {});
+        cancelBody(response);
         return parse(undefined);
       }
       const type = (response.headers.get("content-type") ?? "")
@@ -660,14 +484,9 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       const cap = method === "tools/call" ? MAX_MCP_RESULT : MAX_MCP_BODY;
       let answer: unknown;
       if (type === "text/event-stream") {
-        answer = await readSseAnswer(
-          response,
-          cap,
-          controller.signal,
-          id as number,
-        );
+        answer = await readSseAnswer(response, cap, signal, id as number);
       } else {
-        const text = await readCapped(response, cap, controller.signal);
+        const text = await readStreamText(response, cap, signal, STREAM_ERRORS);
         let parsed: unknown;
         try {
           parsed = JSON.parse(text) as unknown;
@@ -682,34 +501,37 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       if (message === null) throw new McpClientError("invalid");
       if (message.error !== undefined) throw new McpClientError("server");
       return parse(message.result);
-    } finally {
-      clearTimeout(timer);
-    }
+    });
   }
+
+  const request = <T>(
+    state: State,
+    method: string,
+    params: Record<string, unknown>,
+    parse: (result: unknown) => T,
+  ) => send(state, state.nextId++, method, params, parse, true);
 
   async function initialize(
     state: State,
   ): Promise<{ serverName: string; instructions: string }> {
-    const result = await request(
-      state,
-      "initialize",
-      {
-        protocolVersion: MCP_OFFERED_VERSION,
-        capabilities: {},
-        clientInfo: { name: "BokyBot", version: "0.1" },
-      },
-      (value) => {
-        const parsed = InitializeResult.safeParse(value);
-        if (!parsed.success) throw new McpClientError("invalid");
-        return parsed.data;
-      },
-    );
+    const result = await request(state, "initialize", INIT_PARAMS, (value) => {
+      const parsed = InitializeResult.safeParse(value);
+      if (!parsed.success) throw new McpClientError("invalid");
+      return parsed.data;
+    });
     const chosen = MCP_PROTOCOL_VERSIONS.find(
-      (version) => version === result.protocolVersion,
+      (v) => v === result.protocolVersion,
     );
-    if (chosen === undefined) throw new McpClientError("protocol");
+    if (!chosen) throw new McpClientError("protocol");
     state.protocolVersion = chosen;
-    await notify(state, "notifications/initialized", {});
+    await send(
+      state,
+      null,
+      "notifications/initialized",
+      {},
+      () => undefined,
+      false,
+    ).catch(() => {});
     return {
       serverName: result.serverInfo?.name ?? new URL(state.url).hostname,
       instructions: result.instructions ?? "",
@@ -736,9 +558,7 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
         const parsed = RemoteTool.safeParse(raw);
         if (!parsed.success) continue;
         const tool = parsed.data;
-        // biome-ignore lint/suspicious/noControlCharactersInRegex: a control character in a tool name is refused.
-        if (/[\u0000-\u001f\u007f]/.test(tool.name)) continue;
-        if (seen.has(tool.name)) continue;
+        if (RE_CTRL_RANGE.test(tool.name) || seen.has(tool.name)) continue;
         seen.add(tool.name);
         out.push({
           name: tool.name,
@@ -758,49 +578,35 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
           },
         });
       }
-      const next = result.nextCursor;
-      if (out.length >= MCP_MAX_TOOLS || next === null || next === undefined) {
-        break;
-      }
-      cursor = next;
+      if (out.length >= MCP_MAX_TOOLS || !result.nextCursor) break;
+      cursor = result.nextCursor;
     }
     return out;
   }
 
-  const open = async (
-    normalized: { url: string; host: string },
-    token: string | undefined,
-  ): Promise<State> => {
-    const state: State = {
-      url: normalized.url,
-      host: normalized.host,
+  function openState(url: string, token: string | undefined): State {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") throw new McpClientError("invalid");
+    return {
+      url: parsed.href,
+      host: bareHost(parsed.hostname),
       token,
       sessionId: undefined,
       protocolVersion: undefined,
       nextId: 1,
     };
-    if (new URL(state.url).protocol !== "https:") {
-      throw new McpClientError("invalid");
-    }
-    return state;
-  };
+  }
 
   async function callOn(
     state: State,
     name: string,
     args: Record<string, unknown>,
   ): Promise<McpCallResult> {
-    if (
-      name === "" ||
-      name.length > 128 ||
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: a control character in a tool name is refused.
-      /[\u0000-\u001f\u007f]/.test(name)
-    ) {
+    if (name === "" || name.length > 128 || RE_CTRL_RANGE.test(name)) {
       throw new McpClientError("invalid");
     }
-    const answer = await send<z.infer<typeof CallResult>>(
+    const answer = await request(
       state,
-      state.nextId++,
       "tools/call",
       { name, arguments: args },
       (value) => {
@@ -808,39 +614,33 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
         if (!parsed.success) throw new McpClientError("invalid");
         return parsed.data;
       },
-      true,
     );
     const parts: string[] = [];
+    let totalLen = 0;
     for (const raw of answer.content ?? []) {
       const part = TextPart.safeParse(raw);
-      if (part.success) parts.push(part.data.text);
-      if (parts.join("\n").length >= MAX_MCP_RESULT) break;
+      if (!part.success) continue;
+      parts.push(part.data.text);
+      totalLen += part.data.text.length + (parts.length > 1 ? 1 : 0);
+      if (totalLen >= MAX_MCP_RESULT) break;
     }
     if (parts.length === 0 && answer.structuredContent !== undefined) {
       try {
         parts.push(JSON.stringify(answer.structuredContent));
       } catch {
-        // A value JSON can't hold has no text form; the empty answer says so below.
+        // Unserializable structuredContent falls back to empty text.
       }
     }
-    const text = parts.join("\n").slice(0, MAX_MCP_RESULT);
-    return { isError: answer.isError === true, text };
+    return {
+      isError: answer.isError === true,
+      text: parts.join("\n").slice(0, MAX_MCP_RESULT),
+    };
   }
 
   return {
     probeAuth,
     async connect(url, token) {
-      const normalized = new URL(url);
-      if (normalized.protocol !== "https:") {
-        throw new McpClientError("invalid");
-      }
-      const state = await open(
-        {
-          url: normalized.href,
-          host: normalized.hostname.toLowerCase().replace(/^\[|\]$/g, ""),
-        },
-        token,
-      );
+      const state = openState(url, token);
       const initialized = await initialize(state);
       const tools = await listTools(state);
       return {
@@ -849,21 +649,11 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
         serverName: initialized.serverName,
         instructions: initialized.instructions,
         tools,
-        async call(name, args) {
-          return callOn(state, name, args);
-        },
+        call: (name, args) => callOn(state, name, args),
       };
     },
-
     async callTool(url, token, name, args) {
-      const normalized = new URL(url);
-      const state = await open(
-        {
-          url: normalized.href,
-          host: normalized.hostname.toLowerCase().replace(/^\[|\]$/g, ""),
-        },
-        token,
-      );
+      const state = openState(url, token);
       await initialize(state);
       return callOn(state, name, args);
     },

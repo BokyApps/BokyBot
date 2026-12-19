@@ -19,71 +19,43 @@ export interface TaskTargetLookup {
 export interface TaskTargetEnsurer extends TaskTargetLookup {
   getOrCreateMain(
     userId: UserId,
-    input: {
-      id: ConversationId;
-      botId: BotId;
-      title: string;
-      at: number;
-    },
+    input: { id: ConversationId; botId: BotId; title: string; at: number },
   ): Conversation;
 }
 
-function resolveLiveSourceConversation(
+function resolveLiveSource(
   lookup: TaskTargetLookup,
   userId: UserId,
   task: Task,
 ): Conversation | null {
   if (
     task.sourceConversationId === undefined ||
-    task.sourceConversationId === task.conversationId
-  ) {
-    return null;
-  }
-  if (
+    task.sourceConversationId === task.conversationId ||
     lookup.getTaskByConversation(userId, task.sourceConversationId) !== null
   ) {
     return null;
   }
   const source = lookup.getConversation(userId, task.sourceConversationId);
-  if (source === null || source.archivedAt !== undefined) {
-    return null;
-  }
-  return source;
+  return source && source.archivedAt === undefined ? source : null;
 }
 
-/**
- * Resolves the user-facing target chat for a background task without mutating state:
- * 1. Live, unarchived, non-task `sourceConversationId` if present.
- * 2. Otherwise the currently assigned bot's active `main` conversation.
- */
 export function resolveTaskTargetConversation(
   lookup: TaskTargetLookup,
   userId: UserId,
   task: Task,
 ): Conversation | null {
-  const source = resolveLiveSourceConversation(lookup, userId, task);
-  if (source !== null) {
-    return source;
-  }
-  const assignedBot = lookup.getBot(userId, task.botId);
-  if (!assignedBot || assignedBot.archivedAt !== undefined) {
-    return null;
-  }
-  const main = lookup.mainConversation(userId, assignedBot.id);
-  if (
-    main !== null &&
+  const source = resolveLiveSource(lookup, userId, task);
+  if (source) return source;
+  const bot = lookup.getBot(userId, task.botId);
+  if (!bot || bot.archivedAt !== undefined) return null;
+  const main = lookup.mainConversation(userId, bot.id);
+  return main &&
     main.id !== task.conversationId &&
     main.archivedAt === undefined
-  ) {
-    return main;
-  }
-  return null;
+    ? main
+    : null;
 }
 
-/**
- * Resolves the target chat for a background task, creating and announcing the assigned
- * bot's `main` conversation if no live source chat or existing main chat exists.
- */
 export function ensureTaskTargetConversation(
   ensurer: TaskTargetEnsurer,
   emit: Emit,
@@ -91,38 +63,32 @@ export function ensureTaskTargetConversation(
   task: Task,
   at: number,
 ): { conversation: Conversation; created: boolean } | null {
-  const source = resolveLiveSourceConversation(ensurer, userId, task);
-  if (source !== null) {
-    return { conversation: source, created: false };
-  }
-  const assignedBot = ensurer.getBot(userId, task.botId);
-  if (!assignedBot || assignedBot.archivedAt !== undefined) {
-    return null;
-  }
-  const existingMain = ensurer.mainConversation(userId, assignedBot.id);
+  const source = resolveLiveSource(ensurer, userId, task);
+  if (source) return { conversation: source, created: false };
+  const bot = ensurer.getBot(userId, task.botId);
+  if (!bot || bot.archivedAt !== undefined) return null;
+  const existing = ensurer.mainConversation(userId, bot.id);
   if (
-    existingMain !== null &&
-    existingMain.id !== task.conversationId &&
-    existingMain.archivedAt === undefined
+    existing &&
+    existing.id !== task.conversationId &&
+    existing.archivedAt === undefined
   ) {
-    return { conversation: existingMain, created: false };
+    return { conversation: existing, created: false };
   }
   const createdId = newId("conversation");
-  const targetConv = ensurer.getOrCreateMain(userId, {
+  const target = ensurer.getOrCreateMain(userId, {
     id: createdId,
-    botId: assignedBot.id,
-    title: assignedBot.name,
+    botId: bot.id,
+    title: bot.name,
     at,
   });
-  if (targetConv.id === task.conversationId) {
-    return null;
-  }
-  const created = targetConv.id === createdId;
+  if (target.id === task.conversationId) return null;
+  const created = target.id === createdId;
   if (created) {
     emit(userId, {
       type: "conversation.created",
-      data: { conversation: targetConv },
+      data: { conversation: target },
     });
   }
-  return { conversation: targetConv, created };
+  return { conversation: target, created };
 }

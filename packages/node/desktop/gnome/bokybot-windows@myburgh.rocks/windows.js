@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: MIT
 // BokyBot — Copyright (c) 2026 Sarel Myburgh
 /**
  * The pure half of the BokyBot GNOME Shell extension (RA-11b): shape what the Shell's

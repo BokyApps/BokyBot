@@ -19,11 +19,11 @@ import {
   sign,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { listBundled } from "../skills/install.ts";
 import { loadSkills } from "../skills/loader.ts";
 import { readLock, treeHash } from "../skills/lock.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import {
   canonicalize,
   loadRegistryIndex,

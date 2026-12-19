@@ -1,53 +1,32 @@
-/**
- * Hindsight (M-04): the default recall provider. Open source (MIT, vectorize-io/hindsight),
- * self-hosted beside the Hub in `deploy/docker-compose.yml`, or Hindsight Cloud.
- *
- * Its HTTP API (0.10, `hindsight-docs/static/openapi.json`):
- *
- *   PUT  /v1/default/banks/{bank}                    create the bank (idempotent)
- *   POST /v1/default/banks/{bank}/memories           retain: { items: [...], async }
- *   POST /v1/default/banks/{bank}/memories/recall    recall: { query, budget, max_tokens }
- *
- * Auth is an optional `Authorization: Bearer <key>` (Hindsight's tenant extension checks it
- * when the operator turned it on). Hindsight does its own fact extraction with its own LLM,
- * configured on the Hindsight server; the Hub sends it finished exchanges and nothing else.
- *
- * Everything that comes back is untrusted: bodies are capped, redirects refused, results
- * cut to a fixed count and length with control characters stripped, and an error names the
- * HTTP status, never the body.
- */
-
+/** Hindsight recall provider (M-04): HTTP API with capped responses and bank recovery. */
 import type { FetchLike } from "../../providers/types.ts";
 import { stripControls } from "../../tools/types.ts";
-import { RecallError, type RecallHit, type RecallProvider } from "./types.ts";
+import {
+  RecallError,
+  type RecallHit,
+  type RecallProvider,
+  readCapped,
+} from "./types.ts";
 
 export interface HindsightOptions {
-  /** `http://hindsight:8888` on the compose network, or Hindsight Cloud's URL. */
   baseUrl: string;
   apiKey?: string | undefined;
   fetch?: FetchLike | undefined;
-  /** Per request. Default 30 s: a synchronous recall runs retrieval and reranking. */
   timeoutMs?: number | undefined;
 }
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_HITS = 20;
 const MAX_HIT_CHARS = 2000;
-/** A bank name the Hub derives: letters, digits, `_` and `-` only. */
 const BANK = /^[A-Za-z0-9_-]{1,128}$/;
+
+class BankMissing extends Error {}
 
 export function hindsightProvider(options: HindsightOptions): RecallProvider {
   const base = options.baseUrl.replace(/\/+$/, "");
   const fetchFn: FetchLike = options.fetch ?? ((url, init) => fetch(url, init));
   const timeoutMs = options.timeoutMs ?? 30_000;
-  /** Banks already created by this process: creating is idempotent, but costs a call. */
   const ready = new Set<string>();
-
-  const headers = (): Record<string, string> => ({
-    "content-type": "application/json",
-    accept: "application/json",
-    ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
-  });
 
   async function call(
     method: "PUT" | "POST",
@@ -60,7 +39,13 @@ export function hindsightProvider(options: HindsightOptions): RecallProvider {
     try {
       response = await fetchFn(`${base}${path}`, {
         method,
-        headers: headers(),
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          ...(options.apiKey
+            ? { authorization: `Bearer ${options.apiKey}` }
+            : {}),
+        },
         body: JSON.stringify(body),
         redirect: "error",
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -87,7 +72,7 @@ export function hindsightProvider(options: HindsightOptions): RecallProvider {
       );
     }
     try {
-      return JSON.parse(await readCapped(response));
+      return JSON.parse(await readCapped(response, MAX_BODY_BYTES));
     } catch {
       throw new RecallError(
         "bad_response",
@@ -107,18 +92,13 @@ export function hindsightProvider(options: HindsightOptions): RecallProvider {
     try {
       await call("PUT", bankPath(bank), {}, signal);
     } catch (e) {
-      if (e instanceof BankMissing) {
+      if (e instanceof BankMissing)
         throw new RecallError("http_error", "Hindsight answered HTTP 404");
-      }
       throw e;
     }
     ready.add(bank);
   }
 
-  /**
-   * Runs `work` on a bank this process believes exists. A 404 means Hindsight lost it (its
-   * volume was reset): create it again and retry once, rather than failing until a restart.
-   */
   async function onBank<T>(
     bank: string,
     signal: AbortSignal | undefined,
@@ -160,7 +140,6 @@ export function hindsightProvider(options: HindsightOptions): RecallProvider {
                 tags: [...item.tags],
               },
             ],
-            // Extraction runs an LLM; the run that produced this is already over.
             async: true,
           },
           signal,
@@ -187,7 +166,7 @@ export function hindsightProvider(options: HindsightOptions): RecallProvider {
       const hits: RecallHit[] = [];
       for (const r of results.slice(0, MAX_HITS)) {
         const text = (r as { text?: unknown })?.text;
-        if (typeof text !== "string" || text.trim() === "") continue;
+        if (typeof text !== "string" || !text.trim()) continue;
         const when =
           (r as { occurred_start?: unknown; mentioned_at?: unknown })
             .occurred_start ?? (r as { mentioned_at?: unknown }).mentioned_at;
@@ -201,26 +180,4 @@ export function hindsightProvider(options: HindsightOptions): RecallProvider {
       return hits;
     },
   };
-}
-
-/** Hindsight answered 404 for a bank: internal, turned into a `RecallError` above. */
-class BankMissing extends Error {}
-
-async function readCapped(response: Response): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) return "";
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_BODY_BYTES) throw new Error("too large");
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
 }

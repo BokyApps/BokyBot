@@ -1,9 +1,4 @@
-/**
- * The `order` tool (DF-15): the model asks another of the user's bots to act in that bot's
- * own chat with the user, and the answer lands there marked with who asked. Unlike
- * `delegate` (H-41), the target gets a separate run and conversation rather than a child
- * run in this one.
- */
+/** `order` tool definition and prompt (DF-15). */
 import { defineTool } from "@bokybot/protocol";
 import { z } from "zod";
 
@@ -22,7 +17,6 @@ export const orderDef = defineTool({
   risk: "read",
 });
 
-/** Appended to the ordered bot's system prompt. */
 export const ORDER_PROMPT = [
   "## Another bot asked you to do this",
   "",

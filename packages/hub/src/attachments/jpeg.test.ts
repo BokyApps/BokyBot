@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { captureLogs } from "../testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import {
   computePsnr,
   detectDegeneratePixels,

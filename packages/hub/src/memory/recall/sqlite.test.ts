@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { newId, type Run } from "@bokybot/protocol";
-import { memoryStorage, seedTenant } from "../../storage/testing.ts";
-import { captureLogs } from "../../testing.ts";
+import { memoryStorage, seedTenant } from "../../../testing/storage/testing.ts";
+import { captureLogs } from "../../../testing/testing.ts";
 import { recallProvider } from "./select.ts";
 import { bankFor, createRecall } from "./service.ts";
 import { sqliteProvider } from "./sqlite.ts";

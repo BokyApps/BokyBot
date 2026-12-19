@@ -11,10 +11,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Bot, ClientToHub, newId, type UserId } from "@bokybot/protocol";
 import type { z } from "zod";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createLogger } from "../log.ts";
 import { createQuarantine } from "../quarantine/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import type { HubToolContext as HubRunCtx } from "../tools/types.ts";
 import { openVault } from "../vault/index.ts";

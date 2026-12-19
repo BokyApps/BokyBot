@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createVerify, generateKeyPairSync } from "node:crypto";
 import { fromBase64Url, toBase64Url } from "@bokybot/protocol";
-import { decryptPushBody, newPushTestSubscription } from "./testing.ts";
+import {
+  decryptPushBody,
+  newPushTestSubscription,
+} from "../../testing/push/testing.ts";
 import { buildPushBody, encryptPushMessage, vapidJwt } from "./webpush.ts";
 
 const dec = (s: string): Uint8Array => {

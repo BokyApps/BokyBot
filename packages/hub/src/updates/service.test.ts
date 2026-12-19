@@ -18,9 +18,9 @@ import {
   type ReleaseManifest,
   signRelease,
 } from "../../../../scripts/release.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { captureLogs } from "../testing.ts";
 import {
   createHubUpdates,
   type HubUpdatesOptions,

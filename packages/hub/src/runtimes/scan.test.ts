@@ -11,9 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HarnessView } from "@bokybot/protocol";
+import { fakeCodex } from "../../testing/runtimes/fake-codex.ts";
 import type { ClaudeAuthMode } from "./claude-code.ts";
 import { codexHome } from "./codex.ts";
-import { fakeCodex } from "./fake-codex.ts";
 import { createRuntimeManager, unlockTree } from "./manager.ts";
 import {
   type HarnessScanOptions,

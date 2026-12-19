@@ -1,18 +1,7 @@
 /**
- * `web_fetch` (H-22): fetch a public web page on the Hub and hand the model its text as
- * markdown.
- *
- * The URL comes from the model, which may be steered by anything it has read, so this is
- * the Hub's most exposed egress (INV-19, T4.06):
- * - every hop, redirects included, must resolve only to public addresses: link-local
- *   and metadata ranges are always refused, loopback and private ones unless the operator
- *   allow-listed them, and the connection goes to the checked address and no other, so a
- *   second DNS answer can't swap it (SEC-28, `net/egress.ts`);
- * - no credentials ride along: no cookies, no auth header, no user or password in the URL;
- * - redirects are followed by hand (at most 5), each re-checked;
- * - the body is read up to a byte cap and cut, never buffered whole; only text types are read;
- * - the result is untrusted text (INV-10): the loop taints the run with it.
- * Errors name the rule, not the URL or the page.
+ * `web_fetch` (H-22): pinned public-egress fetch (INV-19, T4.06, SEC-28).
+ * Every hop resolves to allowed public addresses only, no credentials/cookies,
+ * manual redirects capped, streaming body capped, untrusted output (INV-10).
  */
 import { defineTool } from "@bokybot/protocol";
 import { z } from "zod";
@@ -39,28 +28,18 @@ export const webFetchDef = defineTool({
   name: "web_fetch",
   description:
     "Fetch a public web page (http or https) and return its main text as markdown. Runs on the Hub, not on a device. Pages on private networks can't be fetched.",
-  params: z.object({
-    url: z.url({ protocol: /^https?$/ }).max(2048),
-  }),
+  params: z.object({ url: z.url({ protocol: /^https?$/ }).max(2048) }),
   targetable: false,
   risk: "read",
   egress: true,
 });
 
 export interface WebFetchOptions {
-  /** Connects to the given addresses only. Default `pinnedFetch`; tests inject their own. */
   fetch?: PinnedFetch;
   lookup?: Lookup;
-  /**
-   * Private ranges the operator lets `web_fetch` reach (`192.168.1.0/24`, `fd00::/8`, an
-   * address). Empty by default. Metadata and link-local ranges can't be allowed.
-   */
   allow?: readonly string[];
-  /** Bytes of body read at most. Default 2 MiB. */
   maxBytes?: number;
-  /** Characters returned at most. Default 60 000. */
   maxChars?: number;
-  /** The whole fetch, redirects included. Default 20 s. */
   timeoutMs?: number;
   maxRedirects?: number;
 }
@@ -77,6 +56,12 @@ const TEXT_TYPES = new Set([
   "application/rss+xml",
   "application/atom+xml",
 ]);
+const CHARSET_RE = /charset\s*=\s*"?([\w-]{1,40})/i;
+const FETCH_HEADERS = {
+  accept:
+    "text/html,application/xhtml+xml,text/plain,text/markdown,application/json;q=0.9,*/*;q=0.1",
+  "user-agent": "BokyBot/0.1 (web_fetch)",
+} as const;
 
 export function webFetchTool(options: WebFetchOptions = {}): HubTool {
   const fetchFn = options.fetch ?? pinnedFetch;
@@ -112,15 +97,10 @@ export function webFetchTool(options: WebFetchOptions = {}): HubTool {
             "web_fetch: a URL with a user or password is refused",
           );
         }
-        let addresses: string[] | null;
-        try {
-          addresses = await withAbort(
-            resolveHost(url.hostname, lookup),
-            controller.signal,
-          );
-        } catch {
-          addresses = null;
-        }
+        const addresses = await withAbort(
+          resolveHost(url.hostname, lookup),
+          controller.signal,
+        ).catch(() => null);
         if (addresses === null || policy.check(addresses) !== "ok") {
           return toolError(
             "blocked_address",
@@ -133,11 +113,7 @@ export function webFetchTool(options: WebFetchOptions = {}): HubTool {
             url.href,
             {
               method: "GET",
-              headers: {
-                accept:
-                  "text/html,application/xhtml+xml,text/plain,text/markdown,application/json;q=0.9,*/*;q=0.1",
-                "user-agent": "BokyBot/0.1 (web_fetch)",
-              },
+              headers: FETCH_HEADERS,
               redirect: "manual",
               signal: controller.signal,
             },
@@ -181,7 +157,6 @@ export function webFetchTool(options: WebFetchOptions = {}): HubTool {
             `web_fetch: the page answered HTTP ${response.status}`,
           );
         }
-
         const contentType = response.headers.get("content-type") ?? "";
         const mime = (contentType.split(";")[0] ?? "").trim().toLowerCase();
         const isHtml = HTML_TYPES.has(mime) || mime === "";
@@ -252,7 +227,6 @@ export function withAbort<T>(
   });
 }
 
-/** Reads at most `max` bytes, then stops reading (the rest is never downloaded). */
 export async function readUpTo(
   response: Response,
   max: number,
@@ -265,7 +239,6 @@ export async function readUpTo(
   let cut = false;
   try {
     for (;;) {
-      // A timeout mid-body is a cut page, not a complete one (SEC-28 review L-4).
       if (signal.aborted) {
         cut = true;
         break;
@@ -283,8 +256,6 @@ export async function readUpTo(
       total += value.byteLength;
     }
   } catch {
-    // A body that fails part way (an abort included) is read as far as it got, and said
-    // to be cut: it is not the whole page (SEC-28 review L-4).
     cut = true;
   } finally {
     await reader.cancel().catch(() => {});
@@ -299,7 +270,7 @@ export async function readUpTo(
 }
 
 function decode(bytes: Uint8Array, contentType: string): string {
-  const label = /charset\s*=\s*"?([\w-]{1,40})/i.exec(contentType)?.[1];
+  const label = CHARSET_RE.exec(contentType)?.[1];
   try {
     return new TextDecoder(label ?? "utf-8").decode(bytes);
   } catch {

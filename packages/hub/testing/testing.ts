@@ -26,21 +26,38 @@ import {
   type RequestMethods,
   type RpcId,
 } from "@bokybot/protocol";
-import type { Authenticator, Identity } from "./auth.ts";
+import type { Authenticator, Identity } from "../src/auth.ts";
 import {
   type HubConfig,
   loadConfig,
   registerTestConfigOrigin,
   type WsConfig,
-} from "./config.ts";
-import { createLogger, type Logger } from "./log.ts";
-import { startHub } from "./server.ts";
+} from "../src/config.ts";
+import { createLogger, type Logger } from "../src/log.ts";
+import { startHub } from "../src/server.ts";
 
 export {
   type JpegNormalizeResult,
   type JpegNormalizer,
   structuralJpegNormalizer,
-} from "./attachments/jpeg.ts";
+} from "../src/attachments/jpeg.ts";
+// OB-59: the one-time profile-memory move, for its own abuse cases in tests/security.
+export { migrateProfileMemory } from "../src/memory/wiki/profile-migration.ts";
+// OB-64: staged wiki writes and the surface that decides them.
+export {
+  createWikiStaging,
+  MAX_WIKI_PENDING,
+  WIKI_PREVIEW,
+} from "../src/memory/wiki/staging.ts";
+// OB-21: the wiki's store and bot tools, for its abuse cases in tests/security.
+export {
+  createWikiStore,
+  DEFAULT_SCHEMA as WIKI_DEFAULT_SCHEMA,
+  PLATFORM_DIR,
+  PLATFORM_PREFIX,
+  WIKI_LIMITS,
+} from "../src/memory/wiki/store.ts";
+export { wikiTools } from "../src/memory/wiki/tools.ts";
 export {
   type FakeComposio,
   type FakeComposioAccountSeed,
@@ -71,23 +88,6 @@ export {
   type FakeHindsightRequest,
   fakeHindsight,
 } from "./memory/recall/fake-hindsight.ts";
-// OB-59: the one-time profile-memory move, for its own abuse cases in tests/security.
-export { migrateProfileMemory } from "./memory/wiki/profile-migration.ts";
-// OB-64: staged wiki writes and the surface that decides them.
-export {
-  createWikiStaging,
-  MAX_WIKI_PENDING,
-  WIKI_PREVIEW,
-} from "./memory/wiki/staging.ts";
-// OB-21: the wiki's store and bot tools, for its abuse cases in tests/security.
-export {
-  createWikiStore,
-  DEFAULT_SCHEMA as WIKI_DEFAULT_SCHEMA,
-  PLATFORM_DIR,
-  PLATFORM_PREFIX,
-  WIKI_LIMITS,
-} from "./memory/wiki/store.ts";
-export { wikiTools } from "./memory/wiki/tools.ts";
 export {
   type FakeChatGptOptions,
   type FakeSubscriptionOptions,

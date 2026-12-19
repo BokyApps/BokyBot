@@ -13,14 +13,14 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { testConfig } from "../../testing/testing.ts";
 import { assembleHub } from "../assemble.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
 import { createRepos, migrate } from "../storage/index.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { testConfig } from "../testing.ts";
 import { botManager } from "./manage.ts";
 
 const close: (() => void | Promise<void>)[] = [];

@@ -17,11 +17,11 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm, tools as sampleTools } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
 import type { DeviceDirectory } from "../nodes/index.ts";
 import type { ToolCallRequest, ToolResult } from "../nodes/router.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { DEFAULT_MAX_HANDOFFS } from "./handoff.ts";
 import {

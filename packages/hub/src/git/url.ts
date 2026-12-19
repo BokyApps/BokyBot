@@ -1,5 +1,7 @@
+import { isIP } from "node:net";
 import { resolve, sep } from "node:path";
 import { GIT_REPO_SEGMENT, type GitProviderKind } from "@bokybot/protocol";
+import { classifyAddress } from "../providers/hosts.ts";
 
 export interface NormalizedGitBase {
   baseUrl: string;
@@ -15,33 +17,22 @@ const DEFAULT_GITHUB: NormalizedGitBase = {
   vaultHosts: ["github.com", "api.github.com"],
 };
 
-function isIpv4PrivateOrLoopback(host: string): boolean {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!m) return false;
-  const [a, b] = [Number(m[1]), Number(m[2])];
-  if (a === 127 || a === 10) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale / CGNAT
-  return false;
-}
+const stripBrackets = (hostname: string) =>
+  hostname.toLowerCase().replace(/^\[|\]$/g, "");
 
-function isLocalOrPrivateHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "localhost" || host === "::1" || host.endsWith(".local")) {
-    return true;
-  }
-  if (host.startsWith("fd") || host.startsWith("fc")) return true;
-  return isIpv4PrivateOrLoopback(host);
-}
-
-function isMetadataHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+function isLocalHostname(host: string): boolean {
   return (
-    host === "169.254.169.254" ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local")
+  );
+}
+
+function isMetadataHostname(host: string): boolean {
+  return (
     host === "metadata.google.internal" ||
-    host.startsWith("169.254.") ||
-    host.startsWith("fe80:")
+    host === "metadata" ||
+    host.endsWith(".internal")
   );
 }
 
@@ -53,19 +44,13 @@ function hasControlChars(text: string): boolean {
   return false;
 }
 
-/**
- * Normalizes a GitHub or Forgejo server address into canonical web base URL, API base URL,
- * and Vault host list. Public hosts require HTTPS; private/loopback self-hosted instances
- * may use HTTP; cloud metadata endpoints and inline credentials are always rejected.
- */
 export function normalizeGitBaseUrl(
   provider: GitProviderKind,
   raw?: string,
+  opts: { allowPrivate?: boolean } = {},
 ): NormalizedGitBase | { error: string } {
   const trimmed = raw?.trim() ?? "";
-  if (provider === "github" && !trimmed) {
-    return DEFAULT_GITHUB;
-  }
+  if (provider === "github" && !trimmed) return DEFAULT_GITHUB;
   if (!trimmed) {
     return {
       error: "enter the Forgejo server address (e.g. https://git.example.com)",
@@ -102,13 +87,38 @@ export function normalizeGitBaseUrl(
   if (!url.hostname || url.hostname.length > 253) {
     return { error: "that server address has no hostname" };
   }
-  if (isMetadataHost(url.hostname)) {
-    return { error: "that server address is not allowed" };
+
+  const host = stripBrackets(url.hostname);
+  const ipFamily = isIP(host);
+  const allowPrivate = opts.allowPrivate ?? true;
+  if (ipFamily !== 0) {
+    const cls = classifyAddress(host);
+    if (cls === "forbidden") {
+      return { error: "that server address is not allowed" };
+    }
+    if (!allowPrivate && cls !== "public") {
+      return { error: "that server address is not allowed" };
+    }
+    if (url.protocol === "http:" && cls !== "private") {
+      return { error: "public Git servers must use https://" };
+    }
+  } else {
+    if (isMetadataHostname(host)) {
+      return { error: "that server address is not allowed" };
+    }
+    const local = isLocalHostname(host);
+    if (!allowPrivate && (local || url.protocol === "http:")) {
+      return {
+        error: local
+          ? "that server address is not allowed"
+          : "public Git servers must use https://",
+      };
+    }
+    if (url.protocol === "http:" && !local) {
+      return { error: "public Git servers must use https://" };
+    }
   }
-  if (url.protocol === "http:" && !isLocalOrPrivateHost(url.hostname)) {
-    return { error: "public Git servers must use https://" };
-  }
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+
   if (
     provider === "github" &&
     (host === "github.com" || host === "api.github.com")
@@ -119,12 +129,7 @@ export function normalizeGitBaseUrl(
   const baseUrl = `${url.protocol}//${url.host}${cleanPath}`;
   const apiBase =
     provider === "github" ? `${baseUrl}/api/v3` : `${baseUrl}/api/v1`;
-  return {
-    baseUrl,
-    apiBase,
-    host,
-    vaultHosts: [host],
-  };
+  return { baseUrl, apiBase, host, vaultHosts: [host] };
 }
 
 export interface ParsedRepoRef {
@@ -133,10 +138,9 @@ export interface ParsedRepoRef {
   name: string;
 }
 
-/**
- * Parses `owner/repo` or a full repository URL (`https://host/owner/repo(.git)`).
- * Returns null if the input is malformed or attempts path traversal.
- */
+const validSegment = (v: string) =>
+  v !== "." && v !== ".." && GIT_REPO_SEGMENT.test(v);
+
 export function parseRepoRef(raw: string): ParsedRepoRef | null {
   const trimmed = raw.trim();
   if (!trimmed || hasControlChars(trimmed)) return null;
@@ -150,28 +154,18 @@ export function parseRepoRef(raw: string): ParsedRepoRef | null {
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts.length !== 2) return null;
     const owner = decodeURIComponent(parts[0] ?? "");
-    const rawName = decodeURIComponent(parts[1] ?? "").replace(/\.git$/i, "");
-    if (!validSegment(owner) || !validSegment(rawName)) return null;
-    return {
-      host: url.hostname.toLowerCase().replace(/^\[|\]$/g, ""),
-      owner,
-      name: rawName,
-    };
+    const name = decodeURIComponent(parts[1] ?? "").replace(/\.git$/i, "");
+    return validSegment(owner) && validSegment(name)
+      ? { host: stripBrackets(url.hostname), owner, name }
+      : null;
   }
-  const clean = trimmed.replace(/^\/+|\/+$/g, "");
-  const parts = clean.split("/");
+  const parts = trimmed.replace(/^\/+|\/+$/g, "").split("/");
   if (parts.length !== 2) return null;
   const owner = parts[0] ?? "";
-  const rawName = (parts[1] ?? "").replace(/\.git$/i, "");
-  if (!validSegment(owner) || !validSegment(rawName)) return null;
-  return { owner, name: rawName };
+  const name = (parts[1] ?? "").replace(/\.git$/i, "");
+  return validSegment(owner) && validSegment(name) ? { owner, name } : null;
 }
 
-function validSegment(value: string): boolean {
-  return value !== "." && value !== ".." && GIT_REPO_SEGMENT.test(value);
-}
-
-/** Token-free HTTPS/HTTP clone URL for a repository. */
 export function cloneUrlOf(
   baseUrl: string,
   owner: string,
@@ -180,11 +174,9 @@ export function cloneUrlOf(
   if (!validSegment(owner) || !validSegment(name)) {
     throw new Error("invalid repository owner or name");
   }
-  const cleanBase = baseUrl.replace(/\/+$/, "");
-  return `${cleanBase}/${encodeURIComponent(owner)}/${encodeURIComponent(name)}.git`;
+  return `${baseUrl.replace(/\/+$/, "")}/${encodeURIComponent(owner)}/${encodeURIComponent(name)}.git`;
 }
 
-/** Safe deterministic clone directory inside a bot or project workspace. */
 export function repoLocalDir(
   workspaceDir: string,
   baseUrl: string,
@@ -197,12 +189,8 @@ export function repoLocalDir(
   let hostSlug = "git";
   try {
     const parsed = new URL(baseUrl);
-    const host = parsed.hostname
-      .toLowerCase()
-      .replace(/^\[|\]$/g, "")
-      .replace(/[^a-z0-9._-]+/g, "_");
-    const port = parsed.port ? `_${parsed.port}` : "";
-    hostSlug = `${host || "git"}${port}`;
+    const host = stripBrackets(parsed.hostname).replace(/[^a-z0-9._-]+/g, "_");
+    hostSlug = `${host || "git"}${parsed.port ? `_${parsed.port}` : ""}`;
   } catch {
     hostSlug = "git";
   }

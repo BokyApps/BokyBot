@@ -1,36 +1,18 @@
-/**
- * `POST /api/voice/transcribe` (U-21): the Hub turns a recorded voice note into text.
- *
- * The app records a clip and posts the bytes here; the Hub transcribes them with the
- * user's own provider (the same key and the same address rule as every other provider
- * call) and answers with the text. The app then sends that text as an ordinary chat
- * message, so a voice note needs no new wire message and no new attachment type.
- *
- * The app authenticates with its **session token** in an `Authorization: Bearer` header,
- * because it has no cookie jar; the web UI's session cookie works here too.
- *
- * The audio is capped at {@link MAX_TRANSCRIBE_BYTES}. The Hub's own request limit is
- * `BOKY_MAX_BODY_BYTES` (1 MiB by default), which is what the server enforces before the
- * route runs; the cap here is lower, so an oversized clip gets an answer instead of a
- * bare 413.
- */
+// POST /api/voice/transcribe (U-21): transcribes a recorded voice clip via the user's provider.
 import type { UserId } from "@bokybot/protocol";
-import type { Context } from "hono";
 import type { Accounts } from "../accounts/service.ts";
 import { authenticateSession } from "../accounts/session-auth.ts";
 import { audioFilenameForMime } from "../attachments/store.ts";
-import type { HubApp, HubEnv } from "../http.ts";
+import type { HubApp } from "../http.ts";
 import type { Logger } from "../log.ts";
 import { OpenAiTranscriber } from "./voice.ts";
 
 const NO_STORE = { "cache-control": "no-store" };
 
-/** The longest clip the Hub transcribes. */
 export const MAX_TRANSCRIBE_BYTES = 512 * 1024;
 
 export interface VoiceRoutesOptions {
   accounts: Accounts;
-  /** The user's provider for a voice call: the base URL, the key and a guarded fetch. */
   providers: {
     resolveVoice(userId: UserId): {
       baseUrl: string;
@@ -41,21 +23,16 @@ export interface VoiceRoutesOptions {
   logger: Logger;
 }
 
-/** `/api/voice/*`. Mount with `startHub(config, { routes })`. */
 export function voiceRoutes(options: VoiceRoutesOptions) {
   const { accounts, logger } = options;
 
-  /** The signed-in user of a request: the app's bearer token, or the session cookie. */
-  const userOf = (c: Context<HubEnv>): UserId | null =>
-    authenticateSession(
-      c.req.header("authorization"),
-      c.req.header("cookie"),
-      (token) => (token ? accounts.sessionUser(token) : null),
-    ).userId;
-
   return (app: HubApp) => {
     app.post("/api/voice/transcribe", async (c) => {
-      const userId = userOf(c);
+      const { userId } = authenticateSession(
+        c.req.header("authorization"),
+        c.req.header("cookie"),
+        (token) => (token ? accounts.sessionUser(token) : null),
+      );
       if (!userId) return c.json({ error: "signed_out" }, 401, NO_STORE);
       const contentType = c.req.header("content-type") ?? "";
       if (!contentType.startsWith("audio/"))

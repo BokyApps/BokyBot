@@ -18,9 +18,9 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import {
   createCurator,
   curatorProposalHash,

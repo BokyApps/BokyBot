@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { newId, type Task } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { HUB_RESTART_ERROR } from "../agent/runs/shared.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { tasksRepo } from "./repo.ts";
 
 describe("tasksRepo", () => {

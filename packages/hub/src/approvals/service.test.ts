@@ -17,11 +17,15 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { tools } from "@bokybot/protocol/testing";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { sourceOf } from "../agent/dispatch/util.ts";
 import type { CallToAuthorize } from "../agent/loop.ts";
 import type { ClientConnection } from "../connection.ts";
 import { type Logger, silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { VAULT_FILL_CARD_TOOL } from "../vault-items/names.ts";
 import type { Judge } from "./judge.ts";

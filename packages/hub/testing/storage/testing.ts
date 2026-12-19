@@ -16,7 +16,7 @@ import {
   type User,
   type UserId,
 } from "@bokybot/protocol";
-import { openStorage, type Storage } from "./repos.ts";
+import { openStorage, type Storage } from "../../src/storage/repos.ts";
 
 /** A fixed instant (2026-10-03) so test data is deterministic. */
 export const T0 = 1_791_000_000_000;

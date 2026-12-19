@@ -18,11 +18,11 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { tools } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { CallToAuthorize } from "../agent/loop.ts";
 import { emailDescended } from "../agent/provenance.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import {
   HUB_CONFIG_CHANGE_TOOLS,
@@ -246,6 +246,10 @@ describe("resolveEffectiveApprovalMode", () => {
     expect(modeFor("read_settings")).toBe("yolo");
     expect(modeFor("wiki_write")).toBe("yolo");
     expect(modeFor("shell", h.alice.device.id)).toBe("yolo");
+    // vault_ssh leaves the local sandbox to remote hosts, so it follows the user's mode.
+    expect(modeFor("vault_ssh")).toBe("paranoid");
+    h.storage.users.update(u, { approvalMode: "auto" });
+    expect(modeFor("vault_ssh")).toBe("auto");
     h.storage.close();
   });
 });

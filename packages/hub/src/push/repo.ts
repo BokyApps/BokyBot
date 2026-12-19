@@ -1,8 +1,3 @@
-/**
- * Push subscriptions in SQLite (H-31). Every statement is scoped by `user_id`; the only
- * cross-user query is `removeBySessions`, which the account service drives when a session
- * is revoked (INV-17), and `removeByUser` for a disabled user.
- */
 import type { Database } from "bun:sqlite";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
@@ -16,17 +11,14 @@ import {
 export interface PushSubscription {
   id: PushSubscriptionId;
   userId: UserId;
-  /** The session digest the client registered through (INV-17). */
   session: string;
   endpoint: string;
   p256dh: string;
   auth: string;
-  /** `"none"` (the default) sends today's content-free wake-up; `"summary"` sends metadata; `"preview"` sends v1 preview. */
   content: PushContent;
   failures: number;
 }
 
-/** How much a subscription's wake-up may say (AA-03). */
 export type PushContent = "none" | "summary" | "preview";
 
 interface Row {
@@ -58,7 +50,6 @@ const fromRow = (r: Row): PushSubscription => ({
   endpoint: r.endpoint,
   p256dh: r.p256dh,
   auth: r.auth,
-  // Migration 82 backfilled every existing row with "none"; migration 116 added "summary".
   content:
     r.content === "preview"
       ? "preview"
@@ -70,11 +61,10 @@ const fromRow = (r: Row): PushSubscription => ({
 
 export function pushRepo(db: Database, now: () => number) {
   return {
-    /** Registers an endpoint, or replaces the keys and content mode of the caller's own. */
     upsert(
       userId: UserId,
       session: string,
-      subscription: {
+      sub: {
         endpoint: string;
         p256dh: string;
         auth: string;
@@ -91,8 +81,6 @@ export function pushRepo(db: Database, now: () => number) {
            ON CONFLICT (user_id, endpoint) DO UPDATE SET
              session = excluded.session, p256dh = excluded.p256dh,
              auth = excluded.auth, content = excluded.content,
-             -- Re-registering the same keys is not a fresh start: keep the back-off so a
-             -- failing endpoint can't reset its strikes by subscribing again (H-31 review).
              failures = CASE
                WHEN push_subscriptions.p256dh = excluded.p256dh
                 AND push_subscriptions.auth = excluded.auth
@@ -103,41 +91,26 @@ export function pushRepo(db: Database, now: () => number) {
           newId("pushSubscription"),
           userId,
           session,
-          subscription.endpoint,
-          subscription.p256dh,
-          subscription.auth,
-          subscription.content,
+          sub.endpoint,
+          sub.p256dh,
+          sub.auth,
+          sub.content,
           now(),
         );
       return fromRow(row as Row);
     },
-
-    /** How many endpoints this user has registered. */
-    count(userId: UserId): number {
-      const row = db
+    count: (userId: UserId) =>
+      db
         .query<{ n: number }, [string]>(
           "SELECT count(*) AS n FROM push_subscriptions WHERE user_id = ?",
         )
-        .get(userId);
-      return row?.n ?? 0;
-    },
-
-    hasEndpoint(userId: UserId, endpoint: string): boolean {
-      return (
-        db
-          .query<{ one: number }, [string, string]>(
-            "SELECT 1 AS one FROM push_subscriptions WHERE user_id = ? AND endpoint = ?",
-          )
-          .get(userId, endpoint) !== null
-      );
-    },
-
-    /**
-     * Drops the caller's rows that will never be tried again: ones at the failure cap, and
-     * ones whose session is gone (INV-17, fail closed at send time). `list` and `subscribe`
-     * both call it, so a user at the cap isn't blocked by dead rows that `notify` alone
-     * would have pruned (H-31 review).
-     */
+        .get(userId)?.n ?? 0,
+    hasEndpoint: (userId: UserId, endpoint: string) =>
+      db
+        .query<{ one: number }, [string, string]>(
+          "SELECT 1 AS one FROM push_subscriptions WHERE user_id = ? AND endpoint = ?",
+        )
+        .get(userId, endpoint) !== null,
     prune(userId: UserId, maxFailures: number): void {
       db.query(
         `DELETE FROM push_subscriptions
@@ -146,8 +119,6 @@ export function pushRepo(db: Database, now: () => number) {
                 OR session NOT IN (SELECT digest FROM sessions WHERE expires_at > ?))`,
       ).run(userId, maxFailures, now());
     },
-
-    /** The caller's subscriptions that are still worth trying. */
     list(userId: UserId, maxFailures: number): PushSubscription[] {
       this.prune(userId, maxFailures);
       return db
@@ -158,52 +129,38 @@ export function pushRepo(db: Database, now: () => number) {
         .all(userId, maxFailures)
         .map(fromRow);
     },
-
-    recordFailure(id: PushSubscriptionId): void {
+    recordFailure: (id: PushSubscriptionId) => {
       db.query(
         "UPDATE push_subscriptions SET failures = failures + 1 WHERE id = ?",
       ).run(id);
     },
-
-    recordSuccess(id: PushSubscriptionId): void {
+    recordSuccess: (id: PushSubscriptionId) => {
       db.query(
         "UPDATE push_subscriptions SET failures = 0 WHERE id = ? AND failures <> 0",
       ).run(id);
     },
-
-    delete(id: PushSubscriptionId): void {
+    delete: (id: PushSubscriptionId) => {
       db.query("DELETE FROM push_subscriptions WHERE id = ?").run(id);
     },
-
-    removeByEndpoint(userId: UserId, endpoint: string): boolean {
-      return (
-        db
-          .query(
-            "DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?",
-          )
-          .run(userId, endpoint).changes > 0
-      );
-    },
-
-    /** A session was revoked: its subscriptions go (INV-17). */
+    removeByEndpoint: (userId: UserId, endpoint: string) =>
+      db
+        .query(
+          "DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?",
+        )
+        .run(userId, endpoint).changes > 0,
     removeBySessions(sessions: readonly string[]): void {
       const del = db.query("DELETE FROM push_subscriptions WHERE session = ?");
       db.transaction(() => {
         for (const session of sessions) del.run(session);
       })();
     },
-
-    removeByUser(userId: UserId): void {
+    removeByUser: (userId: UserId) => {
       db.query("DELETE FROM push_subscriptions WHERE user_id = ?").run(userId);
     },
-
-    /** Reads the user's notification category preferences, defaulting when no row exists. */
     getPreferences(userId: UserId): NotificationPreferences {
       const row = db
         .query<PreferencesRow, [string]>(
-          `SELECT messages, approvals, errors, routines, tasks
-           FROM user_notification_preferences
-           WHERE user_id = ?`,
+          "SELECT messages, approvals, errors, routines, tasks FROM user_notification_preferences WHERE user_id = ?",
         )
         .get(userId);
       if (!row) return { ...DEFAULT_NOTIFICATION_PREFERENCES };
@@ -215,8 +172,6 @@ export function pushRepo(db: Database, now: () => number) {
         tasks: row.tasks === 1,
       };
     },
-
-    /** Merges a preference patch into the user's current row and returns full preferences. */
     setPreferences(
       userId: UserId,
       patch: NotificationPreferencesPatch,

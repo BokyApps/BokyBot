@@ -1,16 +1,3 @@
-/**
- * RF-14: owner-only diagnostics (`hub.config.get`) and step-up-gated runtime policy
- * mutations (`hub.config.set`).
- *
- * - `hub.config.get`: owner-only; returns redacted resolved config with provenance
- *   (`env | settings | default`) and layer (`bootstrap | runtime`). Never returns raw
- *   secrets.
- * - `hub.config.set`: owner-only + step-up (`INV-08`, both via `STEP_UP_METHODS` and
- *   direct `stepUp(conn)` defense-in-depth). Rejects bootstrap/unknown keys fail-closed,
- *   validates against the full resolved config, persists to `hub_config_settings`, and
- *   records an append-only redacted `audit_log` entry (`INV-20`) in one transaction.
- */
-
 import {
   type ConfigSettingValue,
   ErrorCode,
@@ -35,16 +22,9 @@ const MAX_AUDIT_VALUE_CHARS = 1024;
 
 export interface HubConfigHandlerOptions {
   storage: Pick<Storage, "db" | "users" | "audit" | "hubConfigSettings">;
-  /** Produces the current redacted diagnostics view comparing boot-active config vs pending DB rows. */
   resolveDiagnostics: () => HubConfigDiagnostics;
-  /** Formats diagnostics comparing boot-active provenance against a candidate pending provenance. */
   formatDiagnostics?: (pending: ConfigProvenance) => HubConfigDiagnostics;
-  /**
-   * Validates a full candidate DB runtime settings map against the active bootstrap/env
-   * configuration (including cross-field rules such as `webSearch` + `webSearchUrl`).
-   */
   validateSettings: (nextSettings: Record<string, unknown>) => ResolvedConfig;
-  /** Recent-auth check (T1.02 / INV-08). */
   stepUp: (conn: ClientConnection) => void;
   now?: () => number;
 }
@@ -55,9 +35,7 @@ function auditValueFor(
   raw: unknown,
   redactedDisplay: unknown,
 ): unknown {
-  if (secret) {
-    return redactedDisplay !== null ? REDACTED_VALUE : null;
-  }
+  if (secret) return redactedDisplay !== null ? REDACTED_VALUE : null;
   if (raw === null) return null;
   const sanitized = sanitizeConfigValueForDisplay(
     key,
@@ -65,8 +43,7 @@ function auditValueFor(
   );
   const serialized = JSON.stringify(sanitized);
   if (serialized === undefined) return null;
-  if (serialized.length > MAX_AUDIT_VALUE_CHARS) return "[truncated]";
-  return sanitized;
+  return serialized.length > MAX_AUDIT_VALUE_CHARS ? "[truncated]" : sanitized;
 }
 
 export function hubConfigHandler(
@@ -105,9 +82,9 @@ export function hubConfigHandler(
             );
           }
           const runtimeKey = parsedKey.data;
-
           const nextSettings = storage.hubConfigSettings.all();
           let normalized: unknown = null;
+
           if (value === null) {
             delete nextSettings[runtimeKey];
           } else {

@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId } from "@bokybot/protocol";
+import { testConfig } from "../testing/testing.ts";
 import type { ResolvedModel } from "./agent/loop.ts";
 import { HUB_RESTART_ERROR_CODE } from "./agent/runs/shared.ts";
 import { assembleHub } from "./assemble.ts";
@@ -23,7 +24,6 @@ import {
   tasksRepo,
 } from "./projects/index.ts";
 import { openStorage } from "./storage/index.ts";
-import { testConfig } from "./testing.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {

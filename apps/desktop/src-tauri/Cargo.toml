@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "BokyBot desktop app (U-20): wraps the UI and bundles the node as a sidecar"
 edition = "2021"
 rust-version = "1.77"
-license = "AGPL-3.0-only"
+license = "MIT"
 
 [lib]
 name = "bokybot_desktop_lib"

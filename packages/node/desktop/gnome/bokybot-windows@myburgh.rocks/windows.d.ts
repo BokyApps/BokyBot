@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: MIT
 // BokyBot — Copyright (c) 2026 Sarel Myburgh
 /**
  * The type side of `windows.js`, which GNOME Shell loads as plain ESM JavaScript. The

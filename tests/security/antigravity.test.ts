@@ -53,23 +53,23 @@ import {
 import { antigravitySignedIn } from "../../packages/hub/src/runtimes/antigravity-paths.ts";
 import { antigravityPlanUsage } from "../../packages/hub/src/runtimes/antigravity-usage.ts";
 import { brainHandler } from "../../packages/hub/src/runtimes/brains.ts";
-import {
-  type FakeStep,
-  fakeRuntime,
-} from "../../packages/hub/src/runtimes/fake.ts";
 import { runtimeRegistry } from "../../packages/hub/src/runtimes/index.ts";
 import { runtimeLogin } from "../../packages/hub/src/runtimes/login.ts";
 import type {
   RuntimeAdapter,
   SessionSpec,
 } from "../../packages/hub/src/runtimes/types.ts";
+import { createEventStream } from "../../packages/hub/src/stream/index.ts";
+import {
+  type FakeStep,
+  fakeRuntime,
+} from "../../packages/hub/testing/runtimes/fake.ts";
 import {
   memoryStorage,
   seedTenant,
   T0,
-} from "../../packages/hub/src/storage/testing.ts";
-import { createEventStream } from "../../packages/hub/src/stream/index.ts";
-import { enableAllFeatures } from "../../packages/hub/src/testing.ts";
+} from "../../packages/hub/testing/storage/testing.ts";
+import { enableAllFeatures } from "../../packages/hub/testing/testing.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {

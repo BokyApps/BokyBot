@@ -11,10 +11,10 @@ import type {
   HarnessView,
   ManagedRuntimeId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createProviderService } from "../providers/manage.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
-import { captureLogs } from "../testing.ts";
 import { runtimeAccountHandler } from "./accounts.ts";
 import { brainHandler } from "./brains.ts";
 import { runtimeHandler } from "./handler.ts";

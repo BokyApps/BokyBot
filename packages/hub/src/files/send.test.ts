@@ -187,4 +187,44 @@ describe("OB-31 send_file", () => {
       "site/s.txt",
     );
   });
+
+  test("zipping opens files lazily one by one and rejects a TOCTOU symlink swap mid-zip", async () => {
+    const b = await bot();
+    const outside = await scratch();
+    const secretFile = join(outside, "secret.txt");
+    await writeFile(secretFile, "top-secret");
+    const many: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      await writeFile(join(b.work, `item-${i}.txt`), `row-${i}`);
+      many.push(`item-${i}.txt`);
+    }
+
+    const saved: unknown[] = [];
+    let swapped = false;
+    const tool = sendFileTool({
+      folders: async () => b.folders,
+      maxBytes: 1024 * 1024,
+      beforeOpen: async (p) => {
+        if (!swapped && p.endsWith("item-19.txt")) {
+          swapped = true;
+          await rm(p);
+          await symlink(secretFile, p);
+        }
+      },
+      attachments: {
+        async saveFile(_u, _c, file) {
+          saved.push(file.name);
+          return {
+            id: "att_1" as never,
+            mediaType: "application/octet-stream",
+            size: file.size,
+            name: file.name,
+          };
+        },
+      },
+    });
+    const out = await tool.run({ paths: many }, ctx());
+    expect(out.status).toBe("error");
+    expect(saved).toEqual([]);
+  });
 });

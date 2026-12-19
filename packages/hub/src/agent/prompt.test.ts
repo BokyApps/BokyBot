@@ -12,6 +12,11 @@ import {
   shellTool,
 } from "@bokybot/node/tools";
 import { newId } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { sendFileDef } from "../files/send.ts";
 import { deviceFactsTool } from "../memory/device-facts.ts";
 import { memorySearchDef } from "../memory/recall/service.ts";
@@ -32,7 +37,6 @@ import {
 } from "../projects/tools.ts";
 import { listBundled } from "../skills/install.ts";
 import { skillReadDef } from "../skills/tool.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { thinkDef } from "../tools/think.ts";
 import { todoDef } from "../tools/todo.ts";
 import { webFetchDef } from "../tools/web/fetch.ts";

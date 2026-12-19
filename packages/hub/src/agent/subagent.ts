@@ -1,30 +1,22 @@
-/**
- * The `subagent` tool (H-40): the model hands one self-contained task to a fresh
- * conversation and gets back only its final answer. Run inside the agent loop (it needs the
- * run's model, tools and policy), so it has no `HubTool` implementation of its own.
- */
+/** `subagent` tool definition and prompt (H-40, DA-03). */
 import { defineTool, type ToolDef } from "@bokybot/protocol";
 import { z } from "zod";
 import { type Specialist, specialistList } from "./specialists.ts";
 
 export const SUBAGENT_TOOL = "subagent";
 
-/**
- * The `subagent` tool (H-40). With DA-03 specialists configured, an optional `agent`
- * names one: the child runs with that specialist's instructions and tool subset. The
- * schema carries the names, so an unknown one is refused before it runs.
- */
 export function subagentDef(specialists: readonly Specialist[] = []): ToolDef {
   const names = specialists.map((s) => s.name);
+  const base =
+    "Hand one self-contained task to a helper that starts with a clean context, uses the same tools and devices, and reports back only its final answer. Several subagent calls in one turn run in parallel. Use it for independent pieces of a bigger job (checking several machines, reading several files); give it everything it needs to know in the task.";
   return defineTool({
     name: SUBAGENT_TOOL,
     description:
       names.length > 0
-        ? `Hand one self-contained task to a helper that starts with a clean context, uses the same tools and devices, and reports back only its final answer. Several subagent calls in one turn run in parallel. Use it for independent pieces of a bigger job (checking several machines, reading several files); give it everything it needs to know in the task. Name a \`agent\` to hand the work to a specialist: ${specialistList(specialists)}.`
-        : "Hand one self-contained task to a helper that starts with a clean context, uses the same tools and devices, and reports back only its final answer. Several subagent calls in one turn run in parallel. Use it for independent pieces of a bigger job (checking several machines, reading several files); give it everything it needs to know in the task.",
+        ? `${base} Name a \`agent\` to hand the work to a specialist: ${specialistList(specialists)}.`
+        : base,
     params: z.object({
       task: z.string().min(1).max(8000),
-      /** A short name for the trace ("disk on vm"). */
       label: z.string().max(80).optional(),
       ...(names.length > 0
         ? { agent: z.enum(names as [string, ...string[]]).optional() }
@@ -35,7 +27,6 @@ export function subagentDef(specialists: readonly Specialist[] = []): ToolDef {
   });
 }
 
-/** Appended to the subagent's system prompt. */
 export const SUBAGENT_PROMPT = [
   "## You are a subagent",
   "",
@@ -45,6 +36,5 @@ export const SUBAGENT_PROMPT = [
 ].join("\n");
 
 export const DEFAULT_SUBAGENTS_PER_TURN = 4;
-/** Across a whole run, so injected text can't multiply the cost turn after turn (review 3). */
 export const DEFAULT_SUBAGENTS_PER_RUN = 8;
 export const DEFAULT_SUBAGENT_STEPS = 8;

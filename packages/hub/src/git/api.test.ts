@@ -250,4 +250,62 @@ describe("git/api", () => {
     expect((err as Error).message).not.toContain(secret);
     expect((err as Error).message).toContain("[secret]");
   });
+
+  test("enforces SSRF egress policy with resolveHost + pinnedFetch for non-owners and rejects IMDS unconditionally", async () => {
+    const pinnedCalls: { url: string; addresses: readonly string[] }[] = [];
+    const api = createGitApi({
+      lookup: async (host) => {
+        if (host === "rebind.example.com") return ["10.0.0.5"];
+        if (host === "imds-v6.example.com") return ["fd00:ec2::254"];
+        if (host === "imds-mapped.example.com")
+          return ["::ffff:169.254.169.254"];
+        return ["93.184.216.34"];
+      },
+      pinnedFetch: async (url, _init, addresses) => {
+        pinnedCalls.push({ url, addresses });
+        return Response.json({ username: "ok" });
+      },
+    });
+
+    // Public IP succeeds
+    const ok = await api.whoami(
+      { ...FJ, baseUrl: "https://pub.example.com", allowPrivate: false },
+      "tok",
+    );
+    expect(ok.username).toBe("ok");
+    expect(pinnedCalls.at(-1)?.addresses).toEqual(["93.184.216.34"]);
+
+    // Non-owner blocked from private/loopback resolution
+    await expect(
+      api.whoami(
+        { ...FJ, baseUrl: "https://rebind.example.com", allowPrivate: false },
+        "tok",
+      ),
+    ).rejects.toThrow(GitApiError);
+
+    // Owner allowed to reach private LAN Forgejo
+    const privOk = await api.whoami(
+      { ...FJ, baseUrl: "https://rebind.example.com", allowPrivate: true },
+      "tok",
+    );
+    expect(privOk.username).toBe("ok");
+
+    // AWS IMDS IPv6 & IPv4-mapped IMDS unconditionally rejected even for owners
+    await expect(
+      api.whoami(
+        { ...FJ, baseUrl: "https://imds-v6.example.com", allowPrivate: true },
+        "tok",
+      ),
+    ).rejects.toThrow(GitApiError);
+    await expect(
+      api.whoami(
+        {
+          ...FJ,
+          baseUrl: "https://imds-mapped.example.com",
+          allowPrivate: true,
+        },
+        "tok",
+      ),
+    ).rejects.toThrow(GitApiError);
+  });
 });

@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import type { Run, UserId } from "@bokybot/protocol";
 import { mockLlm, tools as sampleTools } from "@bokybot/protocol/testing";
+import { fakeHindsight } from "../../../testing/memory/recall/fake-hindsight.ts";
+import { memoryStorage, seedTenant } from "../../../testing/storage/testing.ts";
+import { captureLogs } from "../../../testing/testing.ts";
 import { createAgentLoop } from "../../agent/loop.ts";
 import { checkMemoryUrl } from "../../config.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
-import { memoryStorage, seedTenant } from "../../storage/testing.ts";
 import { createEventStream } from "../../stream/index.ts";
-import { captureLogs } from "../../testing.ts";
-import { fakeHindsight } from "./fake-hindsight.ts";
 import { hindsightProvider } from "./hindsight.ts";
 import { bankFor, createRecall, sharedBankFor } from "./service.ts";
 import { RecallError } from "./types.ts";

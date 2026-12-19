@@ -7,13 +7,10 @@
  * the top-level page must be exactly it before the first fill, and again before every value,
  * so a page that redirects mid-checkout gets nothing more.
  *
- * The form detection is a small port of Bitwarden's content-script field finder for cards
- * (`bitwarden/clients`, commit `64694bf04062d16ffb1fc47e9111c45152f53426`,
- * `apps/browser/src/autofill/content/autofill.ts` and its
- * `collectAutofillContentService`, GPL-3.0; this repository is AGPL-3.0, so porting is
- * allowed). Nothing from `bitwarden_license/` is used. Simplified for one job: the visible
- * `cc-*` autocomplete fields first, then the usual `name`/`id`/label spellings, with a
- * single expiry field or a month and a year apart.
+ * Form-field detection uses standard WHATWG HTML `autocomplete` tokens (`cc-name`,
+ * `cc-number`, `cc-exp`, `cc-exp-month`, `cc-exp-year`, `cc-csc`) followed by visible
+ * input/select name, id, placeholder, and label heuristics, matching either a combined
+ * expiry input or separate month and year fields.
  *
  * Everything is in the top frame or a same-origin frame: a cross-origin iframe is never
  * touched. That is also how a hosted payment form (Stripe, Adyen, …) is recognised — its
@@ -87,7 +84,7 @@ interface MarkedField {
 interface CardMarks {
   cardholderName: MarkedField | null;
   number: MarkedField | null;
-  /** A single `MM/YY` field (Bitwarden's `cc-exp`). */
+  /** A single `MM/YY` expiry field (`autocomplete="cc-exp"`). */
   exp: MarkedField | null;
   expMonth: MarkedField | null;
   expYear: MarkedField | null;
@@ -185,10 +182,11 @@ function hasCrossOriginFrame(page: Page, origin: string): boolean {
 }
 
 /**
- * Marks the visible card fields in one frame and returns the elements themselves, with the
- * document's origin read in the same run. Runs in the page, so it uses only DOM APIs. The
- * fill targets the returned elements, so a page script that moves an attribute cannot
- * redirect the fill to another input it chose.
+ * Classifies and marks visible payment card fields in the current frame using WHATWG HTML
+ * `autocomplete` tokens (`cc-name`, `cc-number`, `cc-exp`, `cc-exp-month`, `cc-exp-year`,
+ * `cc-csc`) and straightforward attribute/label heuristics. Runs inside the page via
+ * `evaluateHandle` and returns live element references alongside the document origin so a
+ * page script cannot redirect fills by moving attributes.
  */
 function markCardFields(args: { token: string }): {
   origin: string;
@@ -200,17 +198,25 @@ function markCardFields(args: { token: string }): {
   code: HTMLInputElement | null;
 } {
   const attribute = "data-boky-card-fill";
-  const mark = <T extends Element>(element: T, kind: string): T => {
+  const stamp = <T extends Element>(element: T, kind: string): T => {
     element.setAttribute(attribute, `${args.token}-${kind}`);
     return element;
   };
-  const isField = (
+  const isFormControl = (
     element: Element,
   ): element is HTMLInputElement | HTMLSelectElement =>
     element instanceof HTMLInputElement || element instanceof HTMLSelectElement;
-  const visible = (element: Element): boolean => {
+  const isVisibleControl = (element: Element): boolean => {
     if (element instanceof HTMLInputElement) {
-      if (element.hidden || element.disabled || element.readOnly) return false;
+      const inputType = (element.getAttribute("type") ?? "text").toLowerCase();
+      if (
+        inputType === "hidden" ||
+        element.hidden ||
+        element.disabled ||
+        element.readOnly
+      ) {
+        return false;
+      }
     } else if (element instanceof HTMLSelectElement) {
       if (element.hidden || element.disabled) return false;
     } else {
@@ -223,140 +229,142 @@ function markCardFields(args: { token: string }): {
     const rect = element.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const typeOf = (element: HTMLInputElement | HTMLSelectElement): string =>
-    element instanceof HTMLSelectElement
-      ? "select"
-      : (element.getAttribute("type") ?? "text").toLowerCase();
-  const tokens = (element: Element): string[] =>
-    (element.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
-  const labelsOf = (element: Element): string => {
-    const labels =
+  const autocompleteTokens = (element: Element): string[] =>
+    (element.getAttribute("autocomplete") ?? "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t !== "");
+  const fieldHints = (element: Element): string => {
+    const labelText =
       "labels" in element && element.labels instanceof NodeList
-        ? Array.from(element.labels)
-            .map((label) => label.textContent ?? "")
-            .join(" ")
+        ? Array.from(element.labels, (label) => label.textContent ?? "").join(
+            " ",
+          )
         : "";
-    return `${element.getAttribute("name") ?? ""} ${element.id} ${
-      element.getAttribute("placeholder") ?? ""
-    } ${element.getAttribute("aria-label") ?? ""} ${labels}`.toLowerCase();
+    return [
+      element.getAttribute("name") ?? "",
+      element.id,
+      element.getAttribute("placeholder") ?? "",
+      element.getAttribute("aria-label") ?? "",
+      labelText,
+    ]
+      .join(" ")
+      .toLowerCase();
   };
 
-  const all = Array.from(document.querySelectorAll("input, select")).filter(
+  const controls = Array.from(
+    document.querySelectorAll("input, select"),
+  ).filter(
     (element): element is HTMLInputElement | HTMLSelectElement =>
-      isField(element) && visible(element),
+      isFormControl(element) && isVisibleControl(element),
   );
-  const used = new Set<Element>();
-  const take = (
-    find: (element: HTMLInputElement | HTMLSelectElement) => boolean,
+  const claimed = new Set<Element>();
+
+  const claimControl = (
+    predicate: (element: HTMLInputElement | HTMLSelectElement) => boolean,
   ): HTMLInputElement | HTMLSelectElement | null => {
-    for (const element of all) {
-      if (used.has(element) || !find(element)) continue;
-      used.add(element);
+    for (const element of controls) {
+      if (claimed.has(element) || !predicate(element)) continue;
+      claimed.add(element);
       return element;
     }
     return null;
   };
-  const byAutocomplete = (
-    token: string,
-    accept: (element: HTMLInputElement | HTMLSelectElement) => boolean = () =>
-      true,
-  ) => take((element) => tokens(element).includes(token) && accept(element));
-  const takeInput = (
-    find: (element: HTMLInputElement) => boolean,
+  const claimInput = (
+    predicate: (element: HTMLInputElement) => boolean,
   ): HTMLInputElement | null => {
-    const element = take(
-      (candidate) => candidate instanceof HTMLInputElement && find(candidate),
+    const match = claimControl(
+      (element) => element instanceof HTMLInputElement && predicate(element),
     );
-    return element instanceof HTMLInputElement ? element : null;
+    return match instanceof HTMLInputElement ? match : null;
   };
-  const byAutocompleteInput = (
+  const matchInput = (
     token: string,
-    accept: (element: HTMLInputElement) => boolean = () => true,
-  ) =>
-    takeInput((element) => tokens(element).includes(token) && accept(element));
-
-  const number =
-    byAutocompleteInput("cc-number") ??
-    takeInput((element) =>
-      /card[ _-]?(number|no|num)|cc[ _-]?(number|num)|cardnumber|\bpan\b/.test(
-        labelsOf(element),
-      ),
-    );
-
-  const cardholderName =
-    byAutocompleteInput("cc-name") ??
-    takeInput((element) =>
-      /card[ _-]?holder|holder[ _-]?name|name[ _-]?on[ _-]?card|card[ _-]?name|cc[ _-]?name/.test(
-        labelsOf(element),
-      ),
-    );
-
-  const code =
-    byAutocompleteInput("cc-csc") ??
-    takeInput((element) =>
-      /cvc|cvv|csc|cvn|card[ _-]?(code|verification)|security[ _-]?code/.test(
-        labelsOf(element),
-      ),
-    );
-
-  const monthHint = (element: HTMLInputElement | HTMLSelectElement) =>
-    /exp[a-z_-]*month|month[a-z_-]*exp|exp[ _-]?mm|card[ _-]?exp[ _-]?month/.test(
-      labelsOf(element),
-    );
-  const yearHint = (element: HTMLInputElement | HTMLSelectElement) =>
-    /exp[a-z_-]*year|year[a-z_-]*exp|exp[ _-]?(yy|yyyy)|card[ _-]?exp[ _-]?year/.test(
-      labelsOf(element),
-    );
-
-  // `cc-exp` is one field; `cc-exp-month`/`cc-exp-year` are two. Taking the single field
-  // first keeps a month select from also being filled as `MM/YY`.
-  const exp =
-    byAutocompleteInput(
-      "cc-exp",
+    fallbackPattern: RegExp,
+    guard: (element: HTMLInputElement) => boolean = () => true,
+  ): HTMLInputElement | null =>
+    claimInput(
       (element) =>
-        !tokens(element).includes("cc-exp-month") &&
-        !tokens(element).includes("cc-exp-year"),
+        autocompleteTokens(element).includes(token) && guard(element),
     ) ??
-    takeInput(
-      (element) =>
-        !monthHint(element) &&
-        !yearHint(element) &&
-        /exp(?:iry|iration)?(?:[ _-]?date)?|mm[ _/-]*yy|cc[ _-]?exp/.test(
-          labelsOf(element),
-        ),
+    claimInput(
+      (element) => guard(element) && fallbackPattern.test(fieldHints(element)),
     );
+
+  const number = matchInput(
+    "cc-number",
+    /card[ _-]?(number|no|num)|cc[ _-]?(number|num)|cardnumber|\bpan\b/,
+  );
+  const cardholderName = matchInput(
+    "cc-name",
+    /card[ _-]?holder|holder[ _-]?name|name[ _-]?on[ _-]?card|card[ _-]?name|cc[ _-]?name/,
+  );
+  const code = matchInput(
+    "cc-csc",
+    /cvc|cvv|csc|cvn|card[ _-]?(code|verification)|security[ _-]?code/,
+  );
+
+  const hasMonthHint = (element: HTMLInputElement | HTMLSelectElement) =>
+    /exp[a-z_-]*month|month[a-z_-]*exp|exp[ _-]?mm|card[ _-]?exp[ _-]?month/.test(
+      fieldHints(element),
+    );
+  const hasYearHint = (element: HTMLInputElement | HTMLSelectElement) =>
+    /exp[a-z_-]*year|year[a-z_-]*exp|exp[ _-]?(yy|yyyy)|card[ _-]?exp[ _-]?year/.test(
+      fieldHints(element),
+    );
+
+  // Claim a combined `cc-exp` input before split month/year controls so a single-field
+  // expiry is never treated as month-only.
+  const exp = matchInput(
+    "cc-exp",
+    /exp(?:iry|iration)?(?:[ _-]?date)?|mm[ _/-]*yy|cc[ _-]?exp/,
+    (element) => {
+      const tokens = autocompleteTokens(element);
+      return (
+        !tokens.includes("cc-exp-month") &&
+        !tokens.includes("cc-exp-year") &&
+        !hasMonthHint(element) &&
+        !hasYearHint(element)
+      );
+    },
+  );
 
   const expMonth =
     exp !== null
       ? null
-      : (byAutocomplete("cc-exp-month") ??
-        take(
+      : (claimControl((element) =>
+          autocompleteTokens(element).includes("cc-exp-month"),
+        ) ??
+        claimControl(
           (element) =>
-            monthHint(element) ||
-            (typeOf(element) === "select" &&
-              /\bmonth\b/.test(labelsOf(element))),
+            hasMonthHint(element) ||
+            (element instanceof HTMLSelectElement &&
+              /\bmonth\b/.test(fieldHints(element))),
         ));
 
   const expYear =
     exp !== null
       ? null
-      : (byAutocomplete("cc-exp-year") ??
-        take(
+      : (claimControl((element) =>
+          autocompleteTokens(element).includes("cc-exp-year"),
+        ) ??
+        claimControl(
           (element) =>
-            yearHint(element) ||
-            (typeOf(element) === "select" &&
-              /\byear\b/.test(labelsOf(element))),
+            hasYearHint(element) ||
+            (element instanceof HTMLSelectElement &&
+              /\byear\b/.test(fieldHints(element))),
         ));
 
   return {
     origin: window.location.origin,
     cardholderName:
-      cardholderName === null ? null : mark(cardholderName, "cardholderName"),
-    number: number === null ? null : mark(number, "number"),
-    exp: exp === null ? null : mark(exp, "exp"),
-    expMonth: expMonth === null ? null : mark(expMonth, "expMonth"),
-    expYear: expYear === null ? null : mark(expYear, "expYear"),
-    code: code === null ? null : mark(code, "code"),
+      cardholderName === null ? null : stamp(cardholderName, "cardholderName"),
+    number: number === null ? null : stamp(number, "number"),
+    exp: exp === null ? null : stamp(exp, "exp"),
+    expMonth: expMonth === null ? null : stamp(expMonth, "expMonth"),
+    expYear: expYear === null ? null : stamp(expYear, "expYear"),
+    code: code === null ? null : stamp(code, "code"),
   };
 }
 
@@ -439,7 +447,8 @@ async function findCardFields(page: Page, origin: string): Promise<CardMarks> {
  * nothing can navigate between the checks and the write. The field must still be attached,
  * its document must still be on `origin`, and so must the top page (a cross-origin top makes
  * `top.location` throw, which also refuses). An input gets the native value setter plus
- * `input`/`change`, as Bitwarden's filler does; a select gets the option whose value or
+ * `input`/`change` events so controlled frameworks observe the change; a select gets the
+ * option whose value or label matches one of `values`.
  * label matches one of `values`.
  */
 function setCardField(

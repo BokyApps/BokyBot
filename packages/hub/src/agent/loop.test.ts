@@ -24,6 +24,7 @@ import {
   tools as sampleTools,
 } from "@bokybot/protocol/testing";
 import { z } from "zod";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createLogger, silentLogger } from "../log.ts";
 import { memoryUpdateDef } from "../memory/profile.ts";
@@ -38,7 +39,6 @@ import {
 import type { LlmProvider } from "../providers/index.ts";
 import { createQuarantine } from "../quarantine/index.ts";
 import { skillReadTool } from "../skills/index.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream, type EventInput } from "../stream/index.ts";
 import { thinkTool } from "../tools/think.ts";
 import { todoTool } from "../tools/todo.ts";

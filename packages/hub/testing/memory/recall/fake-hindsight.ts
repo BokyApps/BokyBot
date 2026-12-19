@@ -5,7 +5,7 @@
  *
  * Exported through `@bokybot/hub/testing`; nothing here ships in the Hub's runtime path.
  */
-import type { FetchLike } from "../../providers/types.ts";
+import type { FetchLike } from "../../../src/providers/types.ts";
 
 export interface FakeHindsightMemory {
   content: string;

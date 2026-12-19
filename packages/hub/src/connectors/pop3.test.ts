@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createFakePop3Server } from "./fake-purelymail.ts";
+import { createFakePop3Server } from "../../testing/connectors/fake-purelymail.ts";
 import { createPop3Client, Pop3Error, verifyPop3 } from "./pop3.ts";
 
 describe("Purelymail POP3-over-TLS client", () => {

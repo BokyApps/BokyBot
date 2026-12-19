@@ -29,6 +29,7 @@ import {
   type ToolCallId,
   type UserId,
 } from "@bokybot/protocol";
+import { testConfig } from "../../testing/testing.ts";
 import { SESSION_ONLY_METHODS, STEP_UP_METHODS } from "../accounts/index.ts";
 import type { CallToAuthorize } from "../agent/loop.ts";
 import { ensureDefaultBot } from "../agent/prompt.ts";
@@ -36,7 +37,6 @@ import { assembleHub } from "../assemble.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { testConfig } from "../testing.ts";
 import type { HubTool, HubToolContext } from "../tools/types.ts";
 import {
   BOSS_CONFIG_TOOLS,

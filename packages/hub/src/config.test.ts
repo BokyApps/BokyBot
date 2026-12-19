@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { UserId } from "@bokybot/protocol";
+import { TEST_DEVICE, TEST_TOKEN, testConfig } from "../testing/testing.ts";
 import {
   BOOTSTRAP_USER_ID,
   constantTimeEqual,
@@ -24,7 +25,6 @@ import {
 } from "./config.ts";
 import { createLogger } from "./log.ts";
 import { startHub } from "./server.ts";
-import { TEST_DEVICE, TEST_TOKEN, testConfig } from "./testing.ts";
 
 describe("config: defaults", () => {
   test("binds loopback only, on 8080, and generates a token", () => {

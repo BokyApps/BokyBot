@@ -8,9 +8,9 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { z } from "zod";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { createBotManager, MAX_BOTS } from "./manage.ts";
 

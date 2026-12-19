@@ -3,12 +3,13 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { User, type UserId } from "@bokybot/protocol";
 import {
-  applyPatch,
+  type Bind,
   bit,
   type Input,
   type Patch,
   parseInput,
-  parseStored,
+  patchEntity,
+  rowMapper,
 } from "./util.ts";
 
 interface UserRow {
@@ -28,113 +29,77 @@ export type UserPatch = Patch<
 >;
 const MUTABLE = ["displayName", "role", "disabled", "approvalMode", "avatar"];
 
-/**
- * Users. `User` is the one entity that isn't user-owned: its id IS the user id, so `get`,
- * `update` and `delete` act on "the user with this id" (the caller's session user, or, for
- * an owner managing members in H-11, the member they named: that authorization is the
- * caller's job, not this layer's).
- */
 export function usersRepo(db: Database, dataDir?: string) {
-  const fromRow = (r: UserRow): User =>
-    parseStored(User, "user", r.id, {
+  const fromRow = rowMapper<UserRow, User>(
+    User,
+    "user",
+    (r) => r.id,
+    (r) => ({
       id: r.id,
       displayName: r.display_name,
-      ...(r.avatar !== null ? { avatar: r.avatar } : {}),
+      avatar: r.avatar,
       role: r.role,
       createdAt: r.created_at,
       disabled: r.disabled === 1,
-      ...(r.approval_mode !== null ? { approvalMode: r.approval_mode } : {}),
-    });
+      approvalMode: r.approval_mode,
+    }),
+  );
 
-  const byId = (id: string): UserRow | null =>
-    db
-      .query<UserRow, [string]>(
-        "SELECT id, display_name, role, created_at, disabled, approval_mode, avatar FROM users WHERE id = ?",
-      )
-      .get(id);
+  const qById = db.query<UserRow, [string]>(
+    `SELECT id, display_name, role, created_at, disabled, approval_mode, avatar FROM users WHERE id = ?`,
+  );
+  const qInsert = db.query<void, Bind[]>(
+    "INSERT INTO users (id, created_at, display_name, role, disabled, approval_mode, avatar) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  );
+  const qAll = db.query<UserRow, []>(
+    `SELECT id, display_name, role, created_at, disabled, approval_mode, avatar FROM users ORDER BY created_at, id`,
+  );
+  const qUpdate = db.query<void, Bind[]>(
+    "UPDATE users SET display_name = ?, role = ?, disabled = ?, approval_mode = ?, avatar = ? WHERE id = ?",
+  );
+  const qAttachmentIds = db.query<{ id: string }, [string]>(
+    "SELECT id FROM attachments WHERE user_id = ?",
+  );
+  const qDelete = db.query<void, [string]>("DELETE FROM users WHERE id = ?");
+
+  const mutableArgs = (u: User): Bind[] => [
+    u.displayName,
+    u.role,
+    bit(u.disabled),
+    u.approvalMode ?? null,
+    u.avatar ?? null,
+  ];
 
   const get = (userId: UserId): User | null => {
-    const row = byId(userId);
+    const row = qById.get(userId);
     return row ? fromRow(row) : null;
   };
 
   return {
     create(input: NewUser): User {
       const u = parseInput(User, "user", input);
-      db.query(
-        "INSERT INTO users (id, display_name, role, created_at, disabled, approval_mode, avatar) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      ).run(
-        u.id,
-        u.displayName,
-        u.role,
-        u.createdAt,
-        bit(u.disabled),
-        u.approvalMode ?? null,
-        u.avatar ?? null,
-      );
-      return get(u.id) as User;
+      qInsert.run(u.id, u.createdAt, ...mutableArgs(u));
+      return u;
     },
 
     get,
 
-    /**
-     * Users visible to `actingUserId`: everyone if they're an owner, otherwise only
-     * themselves. An unknown id sees nobody.
-     */
     list(actingUserId: UserId): User[] {
-      const actor = byId(actingUserId);
+      const actor = qById.get(actingUserId);
       if (!actor) return [];
-      const rows =
-        actor.role === "owner"
-          ? db
-              .query<UserRow, []>(
-                "SELECT id, display_name, role, created_at, disabled, approval_mode, avatar FROM users ORDER BY created_at, id",
-              )
-              .all()
-          : [actor];
-      return rows.map(fromRow);
+      return (actor.role === "owner" ? qAll.all() : [actor]).map(fromRow);
     },
 
     update(userId: UserId, patch: UserPatch): User | null {
-      const current = get(userId);
-      if (!current) return null;
-      const next = parseInput(
-        User,
-        "user",
-        applyPatch("user", current, patch, MUTABLE),
-      );
-      db.query(
-        "UPDATE users SET display_name = ?, role = ?, disabled = ?, approval_mode = ?, avatar = ? WHERE id = ?",
-      ).run(
-        next.displayName,
-        next.role,
-        bit(next.disabled),
-        next.approvalMode ?? null,
-        next.avatar ?? null,
-        userId,
-      );
-      return get(userId);
+      const next = patchEntity("user", User, get(userId), patch, MUTABLE);
+      if (!next) return null;
+      qUpdate.run(...mutableArgs(next), userId);
+      return next;
     },
 
-    /**
-     * Deletes the user and, by cascade, everything they own. Fails (a constraint error)
-     * if they have audit history, or if other users' conversations use their shared bots:
-     * disable the user instead.
-     */
     delete(userId: UserId): boolean {
-      // Rows go by cascade, but their bytes on disk do not: drop them first, so an
-      // evicted user's images don't outlive the account's deletion (U-23 review 2).
-      const ids = dataDir
-        ? db
-            .query<{ id: string }, [string]>(
-              "SELECT id FROM attachments WHERE user_id = ?",
-            )
-            .all(userId)
-            .map((r) => r.id)
-        : [];
-      const changed = db
-        .query("DELETE FROM users WHERE id = ?")
-        .run(userId).changes;
+      const ids = dataDir ? qAttachmentIds.all(userId).map((r) => r.id) : [];
+      const changed = qDelete.run(userId).changes;
       if (changed > 0 && dataDir) {
         for (const id of ids) {
           try {

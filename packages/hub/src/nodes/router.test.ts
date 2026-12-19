@@ -12,9 +12,6 @@ import {
   type ToolCallId,
   type UserId,
 } from "@bokybot/protocol";
-import type { AttachmentStore } from "../attachments/store.ts";
-import type { NodeConnection } from "../connection.ts";
-import { type ToolProgress, ToolRouteError } from "./index.ts";
 import {
   ALICE,
   BOB,
@@ -26,7 +23,10 @@ import {
   startTestbed,
   type Testbed,
   TOKENS,
-} from "./testbed.ts";
+} from "../../testing/nodes/testbed.ts";
+import type { AttachmentStore } from "../attachments/store.ts";
+import type { NodeConnection } from "../connection.ts";
+import { type ToolProgress, ToolRouteError } from "./index.ts";
 
 const beds: Testbed[] = [];
 afterEach(async () => {

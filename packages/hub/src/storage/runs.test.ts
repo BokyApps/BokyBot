@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { newId, type Run, type RunStatus } from "@bokybot/protocol";
-import { memoryStorage, seedTenant, T0 } from "./testing.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 
 const ERROR = { code: "hub_restart", message: "interrupted by hub restart" };
 

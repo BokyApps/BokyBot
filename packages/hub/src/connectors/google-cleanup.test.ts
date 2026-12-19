@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { newId } from "@bokybot/protocol";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import {
   GOOGLE_DISCONNECT_TOMBSTONE,
   isGoogleComposioToolkit,

@@ -4,7 +4,7 @@
  * an error or a log line.
  */
 import { expect, test } from "bun:test";
-import { captureLogs } from "../testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import { createSecretStore } from "./store.ts";
 
 const VALUE = "canary-H63-2b9f1a4c7e0d3f68-secret";

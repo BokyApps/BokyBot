@@ -8,11 +8,15 @@ import {
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
 import { z } from "zod";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import { createAgentLoop } from "../agent/loop.ts";
 import type { ClientConnection } from "../connection.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { captureLogs } from "../testing.ts";
 import type { HubTool, HubToolContext } from "../tools/types.ts";
 import {
   createProactiveService,
@@ -574,6 +578,70 @@ describe("proactive scheduler", () => {
     ).toHaveLength(1); // Only the initial seeded non-proactive run exists on disabledTenant
 
     releaseSlow();
+    await h.proactive.close();
+    await h.agent.close();
+  });
+
+  test("fires scheduled reminders on shared bots and skips them after sharing is revoked", async () => {
+    const h = setup([reply({ text: "Shared bot reminder fired!" })]);
+    const member = seedTenant(h.storage, "Member", "member");
+    const sharedBot = h.storage.bots.create(h.owner.user.id, {
+      id: newId("bot"),
+      name: "SharedHelper",
+      avatar: "preset:default",
+      instructions: "Help the household",
+      visibility: "shared",
+      sharedWith: [member.user.id],
+      allowedDevices: [],
+      proactive: { mode: "follow_ups" },
+      createdAt: NOON_UTC,
+      updatedAt: NOON_UTC,
+    });
+    const memberConv = h.storage.conversations.create(member.user.id, {
+      id: newId("conversation"),
+      botId: sharedBot.id,
+      title: "Shared chat",
+      createdAt: NOON_UTC,
+      updatedAt: NOON_UTC,
+    });
+    const f1 = h.proactive.repo.createFollowup(member.user.id, {
+      id: newId("followup"),
+      botId: sharedBot.id,
+      conversationId: memberConv.id,
+      title: "Take out bins",
+      prompt: "Remind member about bins",
+      runAt: NOON_UTC + 5 * 60_000,
+      tools: [],
+      createdAt: NOON_UTC,
+      updatedAt: NOON_UTC,
+    });
+    h.setClock(NOON_UTC + 6 * 60_000);
+    await h.proactive.tick();
+    expect(h.proactive.repo.getFollowup(member.user.id, f1.id)?.status).toBe(
+      "fired",
+    );
+
+    // Revoking sharing skips subsequent reminders on that shared bot.
+    const f2 = h.proactive.repo.createFollowup(member.user.id, {
+      id: newId("followup"),
+      botId: sharedBot.id,
+      conversationId: memberConv.id,
+      title: "After revoke",
+      prompt: "Should be skipped",
+      runAt: NOON_UTC + 10 * 60_000,
+      tools: [],
+      createdAt: NOON_UTC,
+      updatedAt: NOON_UTC,
+    });
+    h.storage.bots.update(h.owner.user.id, sharedBot.id, {
+      visibility: "personal",
+      sharedWith: [],
+    });
+    h.setClock(NOON_UTC + 11 * 60_000);
+    await h.proactive.tick();
+    expect(h.proactive.repo.getFollowup(member.user.id, f2.id)?.status).toBe(
+      "skipped",
+    );
     await h.proactive.close();
     await h.agent.close();
   });

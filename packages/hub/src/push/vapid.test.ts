@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createPrivateKey, createPublicKey, createVerify } from "node:crypto";
 import { fromBase64Url, type UserId } from "@bokybot/protocol";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { loadVapid } from "./vapid.ts";
 
 /** The vault seam `loadVapid` uses: `put` seals a value, `get` reads it back. */

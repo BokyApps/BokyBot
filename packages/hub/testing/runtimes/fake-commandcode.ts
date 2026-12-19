@@ -1,16 +1,5 @@
-/**
- * OB-29: a stand-in for `commandcode -p --output-format json` in tests. It prints the same
- * NDJSON events, and before each scripted tool call it runs the `PreToolUse` hook from
- * `$HOME/.commandcode/settings.json` exactly as the CLI does (JSON on stdin; exit 2 blocks,
- * a `deny` decision blocks, anything else lets the tool run).
- *
- * `FAKE_CC_TOOLS`: JSON `[{name, input}]` to attempt. `FAKE_CC_ARGV`: a file the argv and
- * the prompt are written to. `FAKE_CC_FAIL=1`: exit 1 with no result. `FAKE_CC_HANG=1`:
- * never finish (for cancel). `FAKE_CC_LOST_RESUME=1`: a `--resume` run fails before it
- * starts, as one from another project does (OB-98). `FAKE_CC_API_ERROR=<code>`: after
- * `run_start`, emits hostile `run_error` and error `result` (including optional
- * `FAKE_CC_API_ERROR_TEXT`) and exits with `<code>`.
- */
+/** OB-29: test stand-in for `commandcode -p --output-format json`. */
+import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const args = process.argv.slice(2);
@@ -28,8 +17,6 @@ if (process.env.FAKE_CC_LOST_RESUME && args.includes("--resume")) {
   process.stderr.write("No conversation found with that session ID\n");
   process.exit(1);
 }
-// `FAKE_CC_LOG`: the MCP ticket this run loaded, then again after `FAKE_CC_DELAY_MS`, so a
-// test can see whether another run's config replaced it mid-run.
 const mcpTicket = async () =>
   (
     await Bun.file(join(process.env.HOME ?? "", ".commandcode", "mcp.json"))
@@ -39,7 +26,6 @@ const mcpTicket = async () =>
 if (process.env.FAKE_CC_LOG) {
   const first = await mcpTicket();
   await Bun.sleep(Number(process.env.FAKE_CC_DELAY_MS ?? 0));
-  const { appendFile } = await import("node:fs/promises");
   await appendFile(
     process.env.FAKE_CC_LOG,
     `${JSON.stringify({ prompt, first, last: await mcpTicket() })}\n`,
@@ -70,7 +56,6 @@ const settings = await Bun.file(
   .catch(() => ({}));
 const hook: string | undefined =
   settings?.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command;
-
 const tools = JSON.parse(process.env.FAKE_CC_TOOLS ?? "[]") as {
   name: string;
   input: Record<string, unknown>;
@@ -98,7 +83,6 @@ for (const t of tools) {
       ]),
       stdout: "pipe",
       stderr: "pipe",
-      // Like the real CLI (1.65.2): variables named like secrets never reach a hook.
       env: Object.fromEntries(
         Object.entries(process.env).filter(
           ([name]) => !/TOKEN|SECRET|KEY/i.test(name),
@@ -132,7 +116,6 @@ for (const t of tools) {
       result: [{ type: "text", text: `ran ${t.name}` }],
     });
 }
-
 if (process.env.FAKE_CC_HANG) await new Promise(() => {});
 event({ type: "thinking_delta", delta: "thinking" });
 event({ type: "text_delta", delta: "pong" });

@@ -10,8 +10,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotId, UserId } from "@bokybot/protocol";
-import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
-import { captureLogs } from "../../testing.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../../testing/storage/testing.ts";
+import { captureLogs } from "../../../testing/testing.ts";
 import { migrateProfileMemory } from "./profile-migration.ts";
 import { createWikiStore } from "./store.ts";
 

@@ -1,37 +1,26 @@
-import type { AcpSpawn } from "./acp.ts";
+import type { AcpSpawn } from "../../src/runtimes/acp.ts";
+import { createEventQueue } from "../../src/runtimes/stdio-rpc.ts";
 
-/** One scripted step of a fake ACP prompt turn. */
 export type FakeAcpStep =
   | { update: Record<string, unknown> }
   | {
       ask: Record<string, unknown>;
       options?: { optionId: string; kind: string }[];
-      /** Asks as if from another session. */
       sessionId?: string;
     }
   | { request: string }
-  | {
-      /** OB-73: answers `session/prompt` with a JSON-RPC error, as an agent does when it fails. */
-      fail: { code: number; message: string; data?: unknown };
-    }
+  | { fail: { code: number; message: string; data?: unknown } }
   | { hang: true };
 
-/**
- * DF-39: an in-process ACP agent for tests. It speaks the agent side of the protocol over
- * the transport `spawn` returns and records every frame the Hub sends it.
- */
+/** DF-39: in-process fake ACP agent for tests. */
 export function fakeAcpAgent(options: {
   turns?: (FakeAcpStep[] | { stopReason: string; steps: FakeAcpStep[] })[];
   loadSession?: boolean;
   needsAuth?: boolean;
-  /** `authenticate` answers `{}` without logging in, as OpenCode 1.19 does. */
   authNoop?: boolean;
   models?: string[];
-  /** Offers the models as an ACP `configOptions` select, as OpenCode does. */
   configModels?: string[];
-  /** OB-47: advertises `promptCapabilities.image`, as an agent that takes pictures does. */
   images?: boolean;
-  /** OB-98: advertises `sessionCapabilities.additionalDirectories`, as OpenCode 2.4 does. */
   additionalDirectories?: boolean;
   usage?: { inputTokens: number; outputTokens: number };
 }) {
@@ -46,21 +35,18 @@ export function fakeAcpAgent(options: {
   }[] = [];
   const answers = new Map<string, (result: unknown) => void>();
   const spawned: Parameters<AcpSpawn>[0][] = [];
-  /** OB-47: every `session/prompt` sent, so tests can assert text and image blocks. */
   const prompts: { sessionId: string; prompt: unknown[] }[] = [];
   let authed = !options.needsAuth;
   let issued = 0;
   let closed = 0;
   let cancel: (() => void) | undefined;
+
   const spawn: AcpSpawn = (command) => {
     spawned.push(command);
-    const out: string[] = [];
-    let wake: (() => void) | undefined;
+    const out = createEventQueue<string>();
     let ended = false;
-    const emit = (frame: object) => {
+    const emit = (frame: object) =>
       out.push(JSON.stringify({ jsonrpc: "2.0", ...frame }));
-      wake?.();
-    };
     const ask = (method: string, params: unknown) =>
       new Promise<unknown>((resolve) => {
         const id = `agent-${++issued}`;
@@ -197,7 +183,6 @@ export function fakeAcpAgent(options: {
           emit({ id, result: { sessionId, ...models, ...config() } });
         } else if (method === "session/load") {
           if (sessions.has(String(params?.sessionId))) {
-            // A real agent replays the conversation before answering.
             emit({
               method: "session/update",
               params: {
@@ -213,7 +198,6 @@ export function fakeAcpAgent(options: {
             emit({ id, error: { code: -32002, message: "Session not found" } });
         } else if (method === "session/set_model") emit({ id, result: {} });
         else if (method === "session/set_config_option") {
-          // Like an agent that keeps only values it knows.
           if (options.configModels?.includes(String(params?.value)))
             current = String(params?.value);
           emit({ id, result: config() });
@@ -234,16 +218,13 @@ export function fakeAcpAgent(options: {
           const line = out.shift();
           if (line !== undefined) yield line;
           else if (ended) return;
-          else
-            await new Promise<void>((resolve) => {
-              wake = resolve;
-            });
+          else await out.wait();
         }
       })(),
       close() {
         closed++;
         ended = true;
-        wake?.();
+        out.wake();
       },
     };
   };
@@ -251,7 +232,6 @@ export function fakeAcpAgent(options: {
     spawn,
     spawned,
     received,
-    /** What the Hub answered each of the agent's own requests. */
     answers: () =>
       received.filter((f) => f.method === undefined && f.id !== undefined),
     sent: (method: string) => received.filter((f) => f.method === method),

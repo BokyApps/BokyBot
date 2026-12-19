@@ -7,8 +7,8 @@ import {
   newNonce,
   sign,
 } from "@bokybot/protocol";
+import { memoryStorage } from "../../testing/storage/testing.ts";
 import { addressGroup, clientAddress } from "../net/client-address.ts";
-import { memoryStorage } from "../storage/testing.ts";
 import { createPairing } from "./service.ts";
 
 async function setup(maxPending: number) {

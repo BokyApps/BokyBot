@@ -5,9 +5,9 @@
 import { describe, expect, test } from "bun:test";
 import { ClientToHub, type UserId } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { ClientConnection } from "../connection.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
-import { captureLogs } from "../testing.ts";
 import { createProviderService } from "./manage.ts";
 import { codexHeaders, PRESETS } from "./subscription.ts";
 import type { FetchLike } from "./types.ts";

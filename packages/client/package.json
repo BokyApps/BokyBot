@@ -2,7 +2,7 @@
   "name": "@bokybot/client",
   "version": "0.0.0",
   "private": true,
-  "license": "Apache-2.0",
+  "license": "MIT",
   "type": "module",
   "sideEffects": false,
   "main": "src/index.ts",

@@ -475,6 +475,13 @@ describe("H-64 the detector's assignment rule", () => {
     expect(elapsedMs).toBeLessThan(50);
   });
 
+  test("CODE_CALL ReDoS regression: unclosed paren with long identifier completes in < 50ms", () => {
+    const started = performance.now();
+    expect(detectSecrets(`token=f(${"a".repeat(60)}`)).toEqual([]);
+    expect(detectSecrets(`token=f(1${"a".repeat(60)}`)).toHaveLength(1);
+    expect(performance.now() - started).toBeLessThan(50);
+  });
+
   test("offset calculation stays exact even when value appears inside the key name", () => {
     const text = 'my_password_key="password_key_1234"';
     const hit = only(text);

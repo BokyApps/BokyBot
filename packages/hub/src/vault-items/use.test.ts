@@ -6,12 +6,16 @@
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { type BotId, type DeviceId, newId } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createLogger } from "../log.ts";
 import type { ToolCallRequest } from "../nodes/router.ts";
 import { createQuarantine } from "../quarantine/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { openVault } from "../vault/index.ts";
 import { createVaultItems } from "./service.ts";

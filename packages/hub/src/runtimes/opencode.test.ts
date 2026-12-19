@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotId, ConversationId } from "@bokybot/protocol";
-import { fakeAcpAgent } from "./acp.fake.ts";
+import { fakeAcpAgent } from "../../testing/runtimes/acp.fake.ts";
 import {
   type OpencodeRuntimeOptions,
   opencodeRuntime,

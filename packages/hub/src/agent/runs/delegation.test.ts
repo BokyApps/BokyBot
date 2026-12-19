@@ -11,8 +11,12 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { z } from "zod";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../../testing/storage/testing.ts";
 import { silentLogger } from "../../log.ts";
-import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
 import { createEventStream } from "../../stream/index.ts";
 import { createCostAccounting } from "../cost/tracker.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";

@@ -51,8 +51,8 @@ import {
   newId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
-import { fakeRuntime } from "../../packages/hub/src/runtimes/fake.ts";
 import { runtimeRegistry } from "../../packages/hub/src/runtimes/index.ts";
+import { fakeRuntime } from "../../packages/hub/testing/runtimes/fake.ts";
 import { LogAuditProbe } from "./harness/audit.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];

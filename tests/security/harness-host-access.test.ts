@@ -24,11 +24,11 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
+import { runtimeRegistry } from "../../packages/hub/src/runtimes/index.ts";
 import {
   type FakeStep,
   fakeRuntime,
-} from "../../packages/hub/src/runtimes/fake.ts";
-import { runtimeRegistry } from "../../packages/hub/src/runtimes/index.ts";
+} from "../../packages/hub/testing/runtimes/fake.ts";
 
 const scratch: string[] = [];
 afterAll(() => {

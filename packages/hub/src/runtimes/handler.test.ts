@@ -4,10 +4,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId, type RuntimeLogin } from "@bokybot/protocol";
+import { testConfig } from "../../testing/testing.ts";
 import { assembleHub } from "../assemble.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createLogger } from "../log.ts";
-import { testConfig } from "../testing.ts";
 import { runtimeHandler } from "./handler.ts";
 import type { RuntimeLoginService } from "./login.ts";
 import {

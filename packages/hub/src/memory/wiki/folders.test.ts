@@ -16,12 +16,7 @@ import {
   WikiFolder,
 } from "@bokybot/protocol";
 import type { HubToolContext } from "../../tools/types.ts";
-import {
-  createWikiStore,
-  DEFAULT_SCHEMA,
-  PREVIOUS_DEFAULT_SCHEMAS,
-  wikiRevision,
-} from "./store.ts";
+import { createWikiStore, DEFAULT_SCHEMA, wikiRevision } from "./store.ts";
 import { wikiTools } from "./tools.ts";
 
 const dirs: string[] = [];
@@ -179,7 +174,100 @@ describe("OB-54: a page's folder is a frontmatter label", () => {
   test("an untouched previous default schema upgrades to the folder guide", async () => {
     const w = await setup();
     await w.store.list("usr_a");
-    const previous = PREVIOUS_DEFAULT_SCHEMAS[1];
+    const previous = `# Wiki guide
+
+How this wiki is kept. The Hub keeps this file, and every bot reads it (\`wiki_read schema\`)
+before it changes anything. Follow it so pages stay consistent and easy to find.
+
+## Frontmatter
+
+Every page starts with frontmatter, then a \`# Title\` line, then the body:
+
+\`\`\`
+---
+title: "Home network"
+summary: "The router, the server and who has which address"
+updated: "2026-11-11"
+sources: []
+---
+# Home network
+\`\`\`
+
+- \`title\`, \`summary\`, \`updated\` and \`sources\` are required. \`summary\` is one line for the
+  index, at most 200 characters.
+- \`updated\` is an absolute date, \`YYYY-MM-DD\`. Never write "today", "yesterday" or "last
+  week"; a reader may open the page months later.
+- \`sources\` lists the ingested sources the page draws on, as \`raw/<id>\`. Use \`[]\` when the
+  page comes from the user or from a bot's own work. The Hub sets \`updated\` when a page is
+  saved, so it always means the last real change.
+- Start the body with \`# Title\`, matching \`title\`.
+
+## Page names
+
+- A name is lowercase letters, digits and dashes, at most 80 characters, and starts and ends
+  with a letter or digit: \`home-network\`, \`sarel-laptop\`, \`project-bokybot\`.
+- Name the subject, not the event: \`sarel-laptop\`, not \`laptop-broke-again\`.
+- One page per subject. Search and read the index before making a page. If two pages cover
+  the same subject, merge the facts into the better name and tell the user which name won.
+- \`index\` and \`log\` are the Hub's. \`schema\` starts as the Hub's guide and becomes yours if
+  you edit it; the standard guide stays on the read-only \`bokybot-wiki-guide\` page. Every
+  name beginning with \`bokybot-\` is reserved for the Hub's read-only pages. Never write any
+  of them.
+
+## Page kinds and sections
+
+Use the nearest kind. These are the required sections; add any others the subject needs.
+
+| Kind | Use for | Required sections |
+|---|---|---|
+| person | someone the user knows | \`# Name\`, \`## Summary\`, \`## Relationship\`, \`## Notes\` |
+| place | a home, room, site or network | \`# Name\`, \`## Summary\`, \`## Where\`, \`## Notes\` |
+| device | a computer, phone, server or appliance | \`# Name\`, \`## Summary\`, \`## Access\`, \`## Notes\` |
+| project | ongoing work, a repository or a goal | \`# Name\`, \`## Summary\`, \`## State\`, \`## Decisions\` |
+| topic | a subject the user keeps asking about | \`# Name\`, \`## Summary\`, \`## Facts\`, \`## Open questions\` |
+| how-to | a repeatable procedure | \`# Name\`, \`## When\`, \`## Steps\`, \`## Verify\` |
+| decision | a choice and its reason | \`# Name\`, \`## Decision\`, \`## Why\`, \`## Date\` |
+| incident | one thing that went wrong | \`# Name\`, \`## What happened\`, \`## Cause\`, \`## Fix\`, \`## Date\` |
+
+Keep each page short: a reader should get the point in under a minute. Split a page that
+grows past a few screens into linked pages rather than letting it become a dumping ground.
+
+## Links and sources
+
+- Link related pages with \`[[page-name]]\`, once where the reader first needs the link, not
+  around every word.
+- Say where a fact came from: \`[[raw/<id>]]\` for an ingested source, "the user said,
+  2026-11-11" for something they told you, or the full URL for a web page.
+- If a new source contradicts a page, keep both claims, say which source says what, and put
+  the disagreement under \`## Open questions\`. Never quietly drop the older claim.
+- Never store passwords, API keys, private keys, tokens, recovery codes or other secrets in
+  a page or a source. If a source contains one, leave it out and tell the user.
+
+## Creating and updating
+
+- Before answering from memory or making a page, run \`wiki_search\`; read \`index\` when you
+  need the whole map.
+- Update an existing page instead of making a near-duplicate. Rewrite the page as a whole:
+  keep what is still true, fix what changed, and remove what is stale. Do not append a new
+  diary entry to the bottom of an old page; the Hub keeps the page's \`updated\` date and the
+  log for history.
+- Create a page when the subject has no page and is worth remembering: a person, place,
+  device, project, durable topic, procedure, decision or incident. Do not make a page for a
+  passing question, a one-off command or anything already covered.
+- To fold in an article or document, keep it first with \`wiki_ingest\`, then update every page
+  it touches and cite it in \`sources\`. Don't paste a whole source into a page body.
+- After a change, tell the user what you added or corrected, in one line.
+
+## Housekeeping
+
+- \`index.md\` and \`log.md\` are kept by the Hub: the index lists every page with its summary,
+  and the log records what changed and when. Don't edit them.
+- The Hub's \`bokybot-*\` pages describe BokyBot itself. They are read-only and trusted; use
+  them to answer questions about the platform, and put what you learn about the user or
+  their work in ordinary pages.
+- Now and then check for contradictions, stale claims, pages nothing links to and links to
+  pages that don't exist; fix or merge them as you go.
+`;
     if (!previous) throw new Error("expected the previous default");
     // OB-54 appended the guide that shipped before folders; a wiki nobody customized gets
     // the new one, and a customized one is still left alone (OB-51).

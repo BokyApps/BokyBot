@@ -1,11 +1,4 @@
-/**
- * RF-12: the Hub's capability wiring, extracted verbatim from `assemble.ts`, in two steps:
- * `wireProviders` opens the provider service (with its OB-58 harness invalidation hook);
- * `wireCapabilities` builds memory and the wiki (M-04/M-05, OB-59, OB-64), the skill
- * learner and curator and the signed registry (H-42, K-03, H-52), Boss's recipes (OB-78),
- * the capability service and its tools (OB-69).
- */
-
+/** RF-12: provider, memory, wiki, skill learner/curator, registry, recipes, and capability wiring. */
 import type { Bot, UserId } from "@bokybot/protocol";
 import type { Approvals } from "../approvals/service.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
@@ -48,13 +41,11 @@ import type { WireStorage } from "./storage.ts";
 
 export interface WireProvidersDeps extends WireContext {
   boot: WireStorage;
-  /** OB-58: API-key harness readiness comes from these providers; the scanner wires later. */
   onHarnessChange: () => void;
 }
 
 export interface WireProviders {
   providers: ProviderService;
-  /** Providers pointing at OpenBao are kept fresh (H-19); cleared on close. */
   refreshTimer: ReturnType<typeof setInterval> | undefined;
 }
 
@@ -63,21 +54,16 @@ export async function wireProviders(
 ): Promise<WireProviders> {
   const { config, logger } = deps;
   const { storage, stream, vault, external } = deps.boot;
-  // OB-58: the provider service is built before the harness scanner, so its change
-  // callbacks reach it through this, wired by `assembleHub` once the runtimes exist.
   const providers = createProviderService({
     storage,
     stream,
     vault,
     logger,
     ...(config.subscriptions ? { subscriptions: config.subscriptions } : {}),
-    // The owner is the claimed bootstrap user (H-10); members never are (H-11).
     isOwner: (userId: UserId) => userId === BOOTSTRAP_USER_ID,
     ...(external ? { external } : {}),
-    // OB-58: API-key harness readiness comes from these providers (`claudeAuth`).
     onChange: deps.onHarnessChange,
   });
-  // Providers already pointing at OpenBao: fetch their keys now, then keep them fresh.
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
   if (external) {
     for (const p of storage.providers.list(BOOTSTRAP_USER_ID)) {
@@ -100,22 +86,17 @@ export async function wireProviders(
 
 export interface WireCapabilitiesDeps extends WireContext {
   boot: WireStorage;
-  /** The scripted capability adapters a test passes in place of the real ones. */
   capabilityAdapters?: readonly CapabilityAdapter[];
-  /** H-13: the run user's own model, for the learner and the curator. */
   modelFor: ModelFor;
   providers: ProviderService;
-  /** H-42: a drafted skill is held like any other credential a run found. */
   quarantine: WireApprovals["quarantine"];
   approvals: Approvals;
   vaultItems: VaultItems;
-  /** OB-69: the managed runtimes wire after this; every source closure reads them lazily. */
   runtimes: () => WireRuntimes;
 }
 
 export interface WireCapabilities {
   memory: ReturnType<typeof createProfileMemory>;
-  /** M-06: Hindsight's own extraction model, when the provider is Hindsight. */
   extraction: { provider: string; model: string } | undefined;
   wiki: ReturnType<typeof createWikiStore>;
   wikiStaging: ReturnType<typeof createWikiStaging>;
@@ -136,29 +117,18 @@ export async function wireCapabilities(
     deps;
   const { storage, stream, skillsDir, skills, reloadSkills, attachments } =
     deps.boot;
+  const isOwner = (userId: UserId) => userId === BOOTSTRAP_USER_ID;
   const memory = createProfileMemory(storage, {
     nameOf: (userId) => storage.users.get(userId)?.displayName ?? "",
     ...(config.memoryWriteApproval ? { writeApproval: true } : {}),
     now,
   });
-  // M-06: Hindsight's own extraction model, disclosed in the log and in the memory screen.
   const extraction =
     config.memory?.provider === "hindsight"
-      ? {
-          provider: config.memory.llmProvider,
-          model: config.memory.llmModel,
-        }
+      ? { provider: config.memory.llmProvider, model: config.memory.llmModel }
       : undefined;
-  // M-04/M-05: recall through the configured memory provider (Hindsight by default, or
-  // the local SQLite one for a Hub with no extra service).
-  // OB-21/OB-30: one wiki store, for the bots' tools and the Memory screen alike, so its
-  // per-user write queue covers both.
   const wiki = createWikiStore({ dataDir: config.dataDir });
-  // OB-64: a wiki change from a tainted or unattended run waits for its user here, beside
-  // the store whose pages it will write once they approve it.
   const wikiStaging = createWikiStaging({ db: storage.db, wiki, now });
-  // OB-59: profile memory moved into the wiki. Once per user; the memory rows stay for
-  // rollback and a second start writes nothing. A failure is logged and retried next start.
   await migrateProfileMemory({
     storage,
     wiki,
@@ -166,10 +136,11 @@ export async function wireCapabilities(
     ownerId: BOOTSTRAP_USER_ID,
     now,
   });
+  const env = config.runtimeEnv ?? {};
   const memoryProvider = config.memory
     ? recallProvider(config.memory, storage.db, {
         dataDir: config.dataDir,
-        env: config.runtimeEnv ?? {},
+        env,
       })
     : null;
   const recall = memoryProvider
@@ -184,58 +155,39 @@ export async function wireCapabilities(
   if (config.memory?.provider === "hindsight" && config.memory.apiKey) {
     logger.addSecret(config.memory.apiKey);
   }
-
-  // H-42: the owner's complex runs draft skills, installed only once approved.
+  const skillBase = {
+    storage,
+    provider: modelFor,
+    skillsDir,
+    skills,
+    reload: reloadSkills,
+    isOwner,
+    logger,
+    now,
+  };
   const learner = createLearner({
-    storage,
+    ...skillBase,
     stream,
-    provider: modelFor,
-    skillsDir,
-    skills,
-    reload: reloadSkills,
-    isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
-    logger,
     hold: quarantine.hold,
-    now,
   });
-
-  // K-03: the curator counts skill use, disables what goes stale, and drafts the merges and
-  // removals that keep the library from growing without bound. It is the owner's library.
   const curator = createCurator({
-    storage,
-    skillsDir,
-    skills,
-    reload: reloadSkills,
-    provider: modelFor,
-    isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
+    ...skillBase,
     ownerUserId: BOOTSTRAP_USER_ID,
-    logger,
-    now,
   });
-
-  // H-52: the signed skill and plugin registry. An unusable bundled index fails
-  // startup loudly rather than offering unsigned entries.
   const registry = await createRegistryService({
     storage,
     skillsDir,
     skills,
     reload: reloadSkills,
-    isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
+    isOwner,
   });
   logger.info("the registry index verified", {
     entries: registry.entries().length,
   });
-
-  // OB-78b: the recipes the repository ships, read once and validated. A bad file is
-  // skipped here (a test is what keeps a release clean), so it never takes the Hub down.
   const builtinRecipes = loadBuiltinRecipes();
-  for (const bad of builtinRecipes.errors)
+  for (const bad of builtinRecipes.errors) {
     logger.warn("a built-in recipe did not load", { file: bad.file });
-  // OB-78c: Boss builds capability recipes on the fly. The tools are the owner's own
-  // primary bot's (the loop offers them there and nowhere else), write the per-user table,
-  // and reuse the vault's first-use card and the OB-64 staging rule rather than inventing a
-  // second consent flow. A status change is an event so the screen and the owner's phone
-  // hear about a recipe that stopped working.
+  }
   const bossRecipes = createRecipeTools({
     recipes: storage.recipes,
     ownerId: BOOTSTRAP_USER_ID,
@@ -260,32 +212,25 @@ export async function wireCapabilities(
       }),
     ],
     attachments,
-    // OB-69: the other three sources. Each closure runs after this object is built; the
-    // harness scan and the Grok adapter are declared further down.
     sources: {
       brains: async () =>
         (await deps.runtimes().brains.summary(BOOTSTRAP_USER_ID)).brains,
       grokRun: grokCapabilityRun({
         dataDir: config.dataDir,
-        env: config.runtimeEnv ?? {},
+        env,
         detect: () => deps.runtimes().grok.detect(),
       }),
-      // OB-69c: Grok's own image tool, in the same account home.
       grokMediaRun: grokMediaRun({
         dataDir: config.dataDir,
-        env: config.runtimeEnv ?? {},
+        env,
         detect: () => deps.runtimes().grok.detect(),
       }),
-      // OB-69b: Claude Code's own WebSearch, in the account's own home. `claudeCode` is
-      // wired after this; this closure runs only after the whole assembly is built.
       claudeRun: claudeCapabilityRun({
         dataDir: config.dataDir,
-        env: config.runtimeEnv ?? {},
+        env,
         detect: () => deps.runtimes().claudeCode.detect(),
       }),
       vaultItems,
-      // OB-78c: the built-ins plus the owner's saved recipes; a function so a save is
-      // offered without a restart. A pending or draft recipe is never in this list.
       recipes: () => [
         ...builtinRecipes.recipes,
         ...bossRecipes.entries(BOOTSTRAP_USER_ID),
@@ -296,19 +241,13 @@ export async function wireCapabilities(
       now,
     },
   });
-  // H-22: the operator's search backend, if one is configured (config.ts).
   const search = searchBackendFor(config.webSearch);
-  // SV-05: with no operator backend, `web_search` takes the run user's own Tavily, Brave
-  // or Exa key from the Secret Vault, resolved per call (the item's bots apply).
   const vaultSearch = vaultWebSearchTool({ items: vaultItems, logger });
   const capabilityTools = capabilities.tools.map((tool) => {
     if (tool.def.spec.name !== "web_search") return tool;
     const legacy = search ? webSearchTool(search) : vaultSearch;
     const selected = (bot?: Bot) =>
       effectiveCapability("web_search", capabilities.selections(), bot);
-    // H-22: keep the existing query schema and backend until a slot is selected. Without
-    // an operator backend the same slot is the Vault's, and a bot that enables
-    // `web_search` still sees it when no key is there: the tool says how to add one (SV-05).
     return {
       ...tool,
       def: legacy.def,

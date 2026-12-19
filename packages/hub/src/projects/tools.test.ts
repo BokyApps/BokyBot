@@ -9,9 +9,13 @@ import {
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { RunOrigin, SendParams } from "../agent/runs/types.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream, type EventStream } from "../stream/event-stream.ts";
 import type { HubToolContext } from "../tools/types.ts";
 import { createProjectService } from "./service.ts";
