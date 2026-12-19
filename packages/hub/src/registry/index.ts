@@ -1,19 +1,6 @@
 /**
- * The plugin and skill registry's signed index (H-52).
- *
- * Installing a skill runs its words as instructions, and installing a plugin will run
- * its code in the Hub process (threat model T9.06): the only artifacts the registry
- * trusts are the ones the project's index names, and the index itself is only trusted
- * with a valid Ed25519 signature from the project key pinned below. Anything else —
- * an unreadable file, a wrong key, a bad signature, a duplicate name — fails closed:
- * the Hub refuses to start rather than offering unsigned entries.
- *
- * The envelope signs the canonical JSON of the payload (`canonicalize`), so the file on
- * disk stays human-readable while the signature stays byte-exact. `scripts/sign-registry.ts`
- * builds and signs the bundled index; rotating the key is a code change plus a re-sign,
- * owned by the release process (D-12).
+ * Signed plugin & skill registry index (H-52): canonical JSON signing + Ed25519 verification.
  */
-
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
@@ -25,24 +12,13 @@ import {
 } from "@bokybot/protocol";
 import { z } from "zod";
 
-/** Where the signed index shipped with the Hub lives in the repository. */
 export const BUNDLED_REGISTRY_FILE = resolve(
   import.meta.dir,
   "../../registry/index.json",
 );
-
-/**
- * The project key the bundled index must be signed with. Pinned here, not configured,
- * so a compromised data directory cannot swap in its own index: an attacker who can
- * change this line can change anything. Fingerprint
- * `sha256:0d21e4d032e28a4047a85aa685bafcd748e78924ed14ba427a3028625ca1fea4`.
- */
 export const TRUSTED_REGISTRY_KEY =
   "F_4sg-3whl2zsXrYHInJK_CEHxRnxbIz4nvKOZ1slVU";
-
-/** The index on disk is small: names, descriptions and pins, never content. */
 export const MAX_INDEX_BYTES = 256 * 1024;
-/** Bounds the `registry.list` answer long before the frame limit matters. */
 export const MAX_INDEX_ENTRIES = 256;
 
 export const RegistryIndexSource = z.discriminatedUnion("kind", [
@@ -61,14 +37,11 @@ export const RegistryIndexEntry = z
     kind: z.enum(["skill", "plugin"]),
     version: z.string().max(32).optional(),
     source: RegistryIndexSource,
-    /** `sha256:` of the exact tree that must land. Absent for bundled entries. */
     hash: z
       .string()
       .regex(/^sha256:[0-9a-f]{64}$/)
       .optional(),
   })
-  // A git tree is fetched at install time and could change under the index: without a
-  // pin there is nothing to check it against, so unpinned git entries are refused.
   .refine(
     (entry) => entry.source.kind === "bundled" || entry.hash !== undefined,
     "a git entry must pin the tree hash",
@@ -90,46 +63,30 @@ export const RegistryEnvelope = z.object({
 });
 export type RegistryEnvelope = z.infer<typeof RegistryEnvelope>;
 
-/**
- * Deterministic JSON: object keys sorted, no whitespace, arrays in order. The signer and
- * the verifier must produce byte-identical input, so anything that has no canonical form
- * (non-finite numbers, bigint, undefined, functions) is refused instead of guessed at.
- */
 export function canonicalize(value: unknown): string {
   if (value === null) return "null";
-  switch (typeof value) {
-    case "string":
-      return JSON.stringify(value);
-    case "boolean":
-      return value ? "true" : "false";
-    case "number": {
-      if (!Number.isFinite(value)) throw new Error("cannot canonicalize");
-      return JSON.stringify(value);
-    }
-    case "object": {
-      if (Array.isArray(value)) {
-        return `[${value.map((v) => canonicalize(v)).join(",")}]`;
-      }
-      const record = value as Record<string, unknown>;
-      const keys = Object.keys(record).sort();
-      return `{${keys
-        .map((k) => `${JSON.stringify(k)}:${canonicalize(record[k])}`)
-        .join(",")}}`;
-    }
-    default:
-      throw new Error("cannot canonicalize");
+  if (typeof value === "string" || typeof value === "boolean") {
+    return JSON.stringify(value);
   }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("cannot canonicalize");
+    return JSON.stringify(value);
+  }
+  if (typeof value === "object") {
+    if (Array.isArray(value)) return `[${value.map(canonicalize).join(",")}]`;
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalize(record[k])}`)
+      .join(",")}}`;
+  }
+  throw new Error("cannot canonicalize");
 }
 
 export type RegistryLoad =
   | { ok: true; index: RegistryIndex }
   | { ok: false; error: string };
 
-/**
- * Parses and verifies an envelope against the project key. Every failure names only the
- * rule, never the content: the index is project text, but the caller may be verifying a
- * file an attacker just replaced.
- */
 export async function verifyRegistryEnvelope(
   raw: unknown,
   publicKey: string = TRUSTED_REGISTRY_KEY,
@@ -159,7 +116,6 @@ export async function verifyRegistryEnvelope(
   return { ok: true, index: parsed.data.index };
 }
 
-/** Reads the index file and verifies it. Fails closed: any problem is an error. */
 export async function loadRegistryIndex(
   file: string = BUNDLED_REGISTRY_FILE,
   publicKey: string = TRUSTED_REGISTRY_KEY,
@@ -173,11 +129,12 @@ export async function loadRegistryIndex(
   if (bytes.length > MAX_INDEX_BYTES) {
     return { ok: false, error: "the registry index is over the size limit" };
   }
-  let raw: unknown;
   try {
-    raw = JSON.parse(new TextDecoder().decode(bytes));
+    return verifyRegistryEnvelope(
+      JSON.parse(new TextDecoder().decode(bytes)),
+      publicKey,
+    );
   } catch {
     return { ok: false, error: "the registry index does not parse" };
   }
-  return verifyRegistryEnvelope(raw, publicKey);
 }

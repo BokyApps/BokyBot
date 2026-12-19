@@ -1,19 +1,6 @@
 /**
- * The memory store (M-01): read and write entries, always inside one user's rows.
- *
- * Every statement is scoped by `user_id`, like every other repository here, so a caller cannot
- * read or write somebody else's memory by passing a different key. The table itself refuses a
- * row naming a bot the user cannot see, or a device they do not own.
- *
- * `bot` and `bot_user` both concern one bot and differ in audience, and that difference is
- * enforced: a `bot` entry is the bot's own shared memory and only its owner may write it, while
- * a `bot_user` entry is one user's private memory and anyone who can see the bot may write
- * theirs (migration 3). Which rows a *run* may read — the owner's shared entries as well as the
- * run user's own, for a shared bot — is still the audience question M-02 and M-04 answer.
- *
- * Each query is a literal, with no fragment composed from variables: that is the rule this
- * package's `schema.test.ts` enforces over every SQL-owning module, and it is why the column
- * list repeats.
+ * Memory store (M-01): user-scoped `memories` and `memory_pending` repositories.
+ * Note: all SQL queries are static literals to satisfy `schema.test.ts`.
  */
 import type { Database } from "bun:sqlite";
 import {
@@ -60,7 +47,6 @@ interface MemoryRow {
   approved_at: number | null;
 }
 
-/** Which entry to address: the scope plus the reference that scope requires. */
 export interface MemoryRef {
   scope: MemoryScope;
   key: string;
@@ -69,17 +55,14 @@ export interface MemoryRef {
 }
 
 export interface ListOptions {
-  /** Only this scope. Absent lists every scope. */
   scope?: MemoryScope;
   botId?: BotId;
   deviceId?: DeviceId;
   limit?: number;
 }
 
-/** A staged write as the store keeps it: the wire shape plus the note and audience it pins. */
 const StagedWriteSchema = PendingMemoryWrite.extend({
   entryKey: z.string().max(MAX_KEY).optional(),
-  /** The document's scope and whose rows hold it, as fixed at staging (SEC-25 review). */
   scope: MemoryScopeSchema,
   holder: UserId,
 });
@@ -147,21 +130,13 @@ export function memoriesRepo(db: Database, now: Clock) {
       }),
     );
 
-  /**
-   * One place that decides what a key is, so `get` and `delete` address what `write` stored.
-   * A key is trimmed on the way in (the schema does it) and therefore has to be trimmed on the
-   * way in to an address too, or `" x "` would write `x` and then never find it.
-   */
-  const keyOf = (key: string): string => key.trim();
-
-  /** Addresses exactly one entry: `bot_id IS ?` makes the NULL cases match as well. */
   const address = (
     userId: UserId,
     ref: MemoryRef,
   ): [string, string, string, string | null, string | null] => [
     userId,
     ref.scope,
-    keyOf(ref.key),
+    ref.key.trim(),
     ref.botId ?? null,
     ref.deviceId ?? null,
   ];
@@ -179,11 +154,6 @@ export function memoriesRepo(db: Database, now: Clock) {
   };
 
   return {
-    /**
-     * Writes an entry, replacing the content of one already stored under the same scope and
-     * key. Identity (user, scope, key, references) is the table's to fix, so this is an upsert
-     * by identity and never a move.
-     */
     write(userId: UserId, input: NewMemoryEntry): MemoryEntry {
       const candidate = parseInput(NewMemoryEntrySchema, "memory entry", {
         ...input,
@@ -205,7 +175,6 @@ export function memoriesRepo(db: Database, now: Clock) {
           : {}),
       };
       const stamp = now();
-      // Provenance is the latest writer's, whole: an edit doesn't inherit an older run's.
       const provenance = [
         candidate.runId ?? null,
         candidate.viaBotId ?? null,
@@ -250,15 +219,7 @@ export function memoriesRepo(db: Database, now: Clock) {
 
     get,
 
-    /**
-     * The user's entries, in scope then key order, so a prompt built from them is stable.
-     * Optional filters are null-guarded inside one literal statement, the way
-     * `conversations.list` handles `includeArchived`, rather than composed from fragments.
-     */
     list(userId: UserId, opts: ListOptions = {}): MemoryEntry[] {
-      const all = opts.scope === undefined ? 1 : 0;
-      const anyBot = opts.botId === undefined ? 1 : 0;
-      const anyDevice = opts.deviceId === undefined ? 1 : 0;
       return db
         .query<MemoryRow, (string | number | null)[]>(
           `SELECT user_id, scope, entry_key, bot_id, device_id, content, source, created_at, updated_at,
@@ -276,26 +237,19 @@ export function memoriesRepo(db: Database, now: Clock) {
         )
         .all(
           userId,
-          all,
+          opts.scope === undefined ? 1 : 0,
           opts.scope ?? null,
-          anyBot,
+          opts.botId === undefined ? 1 : 0,
           opts.botId ?? null,
-          anyDevice,
+          opts.deviceId === undefined ? 1 : 0,
           opts.deviceId ?? null,
           pageSize(opts.limit),
         )
         .map(fromRow);
     },
 
-    /**
-     * Every entry this user has for that bot — their `bot` rows and their `bot_user` rows.
-     *
-     * Not "the bot's memory": a row records who wrote it, so another user's entries for the same
-     * bot are not here. Which of those a *run* may read for a shared bot is the audience question
-     * M-02 and M-04 answer; this is the caller's own view.
-     */
-    listForBot(userId: UserId, botId: BotId): MemoryEntry[] {
-      return db
+    listForBot: (userId: UserId, botId: BotId): MemoryEntry[] =>
+      db
         .query<MemoryRow, [string, string]>(
           `SELECT user_id, scope, entry_key, bot_id, device_id, content, source, created_at, updated_at,
                   run_id, via_bot_id, taint_sources, approved_at
@@ -304,15 +258,10 @@ export function memoriesRepo(db: Database, now: Clock) {
            ORDER BY scope, entry_key`,
         )
         .all(userId, botId)
-        .map(fromRow);
-    },
+        .map(fromRow),
 
-    /**
-     * OB-59: the bots this user has profile notes on, in id order. The migration walks these
-     * instead of a capped page of rows, so no bot's notes are left behind past a read limit.
-     */
-    botIdsWithNotes(userId: UserId): BotId[] {
-      return db
+    botIdsWithNotes: (userId: UserId): BotId[] =>
+      db
         .query<{ bot_id: string }, [string]>(
           `SELECT DISTINCT bot_id
            FROM memories
@@ -320,32 +269,19 @@ export function memoriesRepo(db: Database, now: Clock) {
            ORDER BY bot_id`,
         )
         .all(userId)
-        .map((r) => BotId.parse(r.bot_id));
-    },
+        .map((r) => BotId.parse(r.bot_id)),
 
-    delete(userId: UserId, ref: MemoryRef): boolean {
-      return (
-        db
-          .query(
-            `DELETE FROM memories
-             WHERE user_id = ? AND scope = ? AND entry_key = ? AND bot_id IS ? AND device_id IS ?`,
-          )
-          .run(...address(userId, ref)).changes > 0
-      );
-    },
+    delete: (userId: UserId, ref: MemoryRef): boolean =>
+      db
+        .query(
+          `DELETE FROM memories
+           WHERE user_id = ? AND scope = ? AND entry_key = ? AND bot_id IS ? AND device_id IS ?`,
+        )
+        .run(...address(userId, ref)).changes > 0,
 
-    /**
-     * OB-66: every memory entry written about `botId`, including other users' `bot_user`
-     * notes on a shared bot. They name a bot that no longer exists; the entry has no value
-     * without it. Crosses users like the other `deleteForBot`s: the caller checks the bot is
-     * the owner's first.
-     */
-    deleteForBot(botId: BotId): number {
-      return db.query("DELETE FROM memories WHERE bot_id = ?").run(botId)
-        .changes;
-    },
+    deleteForBot: (botId: BotId): number =>
+      db.query("DELETE FROM memories WHERE bot_id = ?").run(botId).changes,
 
-    /** Stages a write for its user's approval (SEC-25); nothing in `memories` changes. */
     stage(
       userId: UserId,
       w: Omit<StagedWrite, "id" | "createdAt">,
@@ -379,9 +315,8 @@ export function memoriesRepo(db: Database, now: Clock) {
       return staged;
     },
 
-    /** The user's pending writes, oldest first. */
-    pending(userId: UserId, limit?: number): StagedWrite[] {
-      return db
+    pending: (userId: UserId, limit?: number): StagedWrite[] =>
+      db
         .query<PendingRow, [string, number]>(
           `SELECT id, bot_id, run_id, target, scope, holder, action, text, entry_key, entry_text,
                   reason, taint_sources, created_at
@@ -389,18 +324,14 @@ export function memoriesRepo(db: Database, now: Clock) {
            ORDER BY created_at, id LIMIT ?`,
         )
         .all(userId, pageSize(limit))
-        .map(fromPending);
-    },
+        .map(fromPending),
 
-    pendingCount(userId: UserId): number {
-      return (
-        db
-          .query<{ n: number }, [string]>(
-            "SELECT count(*) AS n FROM memory_pending WHERE user_id = ?",
-          )
-          .get(userId)?.n ?? 0
-      );
-    },
+    pendingCount: (userId: UserId): number =>
+      db
+        .query<{ n: number }, [string]>(
+          "SELECT count(*) AS n FROM memory_pending WHERE user_id = ?",
+        )
+        .get(userId)?.n ?? 0,
 
     getPending(userId: UserId, id: MemoryWriteId): StagedWrite | null {
       const row = db
@@ -413,13 +344,10 @@ export function memoriesRepo(db: Database, now: Clock) {
       return row ? fromPending(row) : null;
     },
 
-    dropPending(userId: UserId, id: MemoryWriteId): boolean {
-      return (
-        db
-          .query("DELETE FROM memory_pending WHERE id = ? AND user_id = ?")
-          .run(id, userId).changes > 0
-      );
-    },
+    dropPending: (userId: UserId, id: MemoryWriteId): boolean =>
+      db
+        .query("DELETE FROM memory_pending WHERE id = ? AND user_id = ?")
+        .run(id, userId).changes > 0,
   };
 }
 
