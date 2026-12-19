@@ -1227,4 +1227,31 @@ describe("the external secret store (H-63)", () => {
     expect(asked.status).toBe("error");
     expect(asked.output).toContain("isn't configured");
   });
+
+  test("secret_request(file) enforces narrowed ctx.allowedDevices over bot defaults (INV-12, INV-16)", async () => {
+    const h = setup([]);
+    const out = await h.secrets.tool.run(
+      {
+        label: "Deploy token",
+        purpose: "write config",
+        use: "file",
+        deviceName: h.alice.device.name,
+        path: "/tmp/deploy.token",
+      },
+      {
+        ...ctxOf(
+          h.alice.user.id,
+          h.alice.bot,
+          h.alice.run.id,
+          h.alice.conversation.id,
+          newId("toolCall"),
+        ),
+        allowedDevices: [],
+      },
+    );
+    expect(out.status).toBe("error");
+    expect(out.error?.code).toBe("unknown_device");
+    h.secrets.close();
+    await h.agent.close();
+  });
 });
