@@ -1,37 +1,31 @@
 /**
- * CN-04a: the mailbox transport behind the email tools.
- *
- * `imapflow` speaks IMAP, `nodemailer` sends over SMTP and `postal-mime` turns a raw message
- * into text and attachments. Each was chosen because it is maintained, widely used and
- * small on dependencies: imapflow brings its own IMAP parser, nodemailer has no runtime
- * dependency, postal-mime is one package. They run under Bun as ordinary Node libraries.
- *
- * What this module guarantees to the rest of the Hub:
- * - TLS only, with certificate checks on: IMAP 993 is implicit TLS, SMTP 465 implicit TLS
- *   or 587 STARTTLS. There is no plaintext option (`settings.ts` has no representation for
- *   one), so a downgrade is impossible rather than merely discouraged.
- * - A password is used once per connection and never formatted into an error: every
- *   failure becomes one of four fixed sentences.
- * - A message is read up to a byte cap; a message too big for it says so in `truncated`.
- * - HTML never leaves as HTML: a body with only `text/html` is converted to markdown text.
+ * CN-04a: TLS-only IMAP/SMTP mailbox transport (`imapflow`, `nodemailer`, `postal-mime`).
+ * DNS-pinned via `pinnedMailAddress`, credentials never leak into errors, HTML converted to markdown.
  */
-
 import { randomUUID } from "node:crypto";
 import { ImapFlow } from "imapflow";
 import { createTransport, type Transporter } from "nodemailer";
 import PostalMime from "postal-mime";
-import { egressPolicy } from "../net/egress.ts";
-import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
+import { defaultLookup, type Lookup } from "../providers/hosts.ts";
 import { stripInvisible } from "../tools/types.ts";
-import { htmlToMarkdown } from "../tools/web/html.ts";
 import type { EmailSettings } from "./settings.ts";
+import {
+  emailBodyText,
+  isAuthLikeError,
+  mimeContentBytes,
+  mimeContentSize,
+  RE_CRLF,
+  RE_DIGITS_12,
+  RE_WHITESPACE_G,
+  resolveChecked,
+} from "./shared.ts";
 
-/** Largest message the Hub reads whole; a bigger one is cut and marked `truncated`. */
+export { emailBodyText };
+
 export const MAX_MESSAGE_BYTES = 1024 * 1024;
-/** Bytes of a message fetched for a search result's snippet. */
 const SNIPPET_BYTES = 8192;
-/** Most search results one call asks for. */
 export const MAX_SEARCH_RESULTS = 25;
+const RE_WRAP_76 = /.{1,76}/g;
 
 export type EmailTransportErrorKind =
   | "auth"
@@ -41,7 +35,6 @@ export type EmailTransportErrorKind =
   | "invalid"
   | "failed";
 
-/** A failure with a fixed sentence; the underlying error is never exposed or logged. */
 export class EmailTransportError extends Error {
   constructor(
     readonly kind: EmailTransportErrorKind,
@@ -53,7 +46,6 @@ export class EmailTransportError extends Error {
 }
 
 export interface EmailSummary {
-  /** The IMAP UID in INBOX, as the number `email_read` takes. */
   id: string;
   from: string;
   subject: string;
@@ -63,7 +55,6 @@ export interface EmailSummary {
 }
 
 export interface EmailAttachmentInfo {
-  /** 1-based, as `email_read`'s `attachment` takes it. */
   index: number;
   name: string;
   mediaType: string;
@@ -96,7 +87,6 @@ export interface MailToSend {
 export type MarkAction = "read" | "unread" | "archive" | "move";
 
 export interface EmailTransport {
-  /** Logs in to IMAP and SMTP, without sending. */
   verify(): Promise<void>;
   search(query: string, limit: number): Promise<EmailSummary[]>;
   read(id: string): Promise<EmailMessage>;
@@ -115,32 +105,18 @@ export type EmailTransportFactory = (
   password: string,
 ) => EmailTransport;
 
-function isAuthError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const e = error as { code?: unknown; authenticationFailed?: unknown };
-  return (
-    e.authenticationFailed === true ||
-    e.code === "EAUTH" ||
-    e.code === "EMISSINGCREDENTIALS"
-  );
-}
+const UNREACHABLE_MSG =
+  "The mail server could not be reached. Check the connection or the server settings.";
 
 function failure(error: unknown): EmailTransportError {
   if (error instanceof EmailTransportError) return error;
-  if (isAuthError(error)) {
+  if (isAuthLikeError(error)) {
     return new EmailTransportError(
       "auth",
       "The mail server refused the app password. Check that it is an app password, not your normal password.",
     );
   }
-  return new EmailTransportError(
-    "unreachable",
-    "The mail server could not be reached. Check the connection or the server settings.",
-  );
-}
-
-function headerSafe(value: string): boolean {
-  return !/[\r\n]/.test(value);
+  return new EmailTransportError("unreachable", UNREACHABLE_MSG);
 }
 
 function addressText(
@@ -151,40 +127,26 @@ function addressText(
   if (!address) return "";
   const name = stripInvisible(address.name ?? "").trim();
   const email = address.address ?? "";
-  if (name !== "" && email !== "") return `${name} <${email}>`;
-  return email || name;
-}
-
-export function emailBodyText(message: {
-  text?: string | undefined;
-  html?: string | undefined;
-}): string {
-  if (message.text !== undefined && message.text.trim() !== "") {
-    return message.text;
-  }
-  if (message.html !== undefined) {
-    return htmlToMarkdown(message.html, "").markdown;
-  }
-  return "";
+  return name && email ? `${name} <${email}>` : email || name;
 }
 
 function snippetOf(text: string): string {
-  const oneLine = stripInvisible(text).replace(/\s+/g, " ").trim();
+  const oneLine = stripInvisible(text).replace(RE_WHITESPACE_G, " ").trim();
   return oneLine.length > 180 ? `${oneLine.slice(0, 180)}…` : oneLine;
 }
 
-/** A raw MIME message for a draft. Headers are checked so a newline can't add one. */
 function buildRawMail(settings: EmailSettings, mail: MailToSend): string {
-  for (const value of [mail.to, mail.subject]) {
-    if (!headerSafe(value)) {
-      throw new EmailTransportError(
-        "invalid",
-        "a subject or address can't contain a line break",
-      );
-    }
+  if (RE_CRLF.test(mail.to) || RE_CRLF.test(mail.subject)) {
+    throw new EmailTransportError(
+      "invalid",
+      "a subject or address can't contain a line break",
+    );
   }
-  const body = Buffer.from(mail.text, "utf8").toString("base64");
-  const wrapped = body.match(/.{1,76}/g)?.join("\r\n") ?? "";
+  const wrapped =
+    Buffer.from(mail.text, "utf8")
+      .toString("base64")
+      .match(RE_WRAP_76)
+      ?.join("\r\n") ?? "";
   const headers = [
     `From: ${settings.username}`,
     `To: ${mail.to}`,
@@ -200,58 +162,14 @@ function buildRawMail(settings: EmailSettings, mail: MailToSend): string {
   return `${headers.join("\r\n")}\r\n\r\n${wrapped}\r\n`;
 }
 
-async function contentBytes(
-  content: ArrayBuffer | Uint8Array | string,
-  encoding: "base64" | "utf8" | undefined,
-): Promise<Uint8Array> {
-  if (typeof content === "string") {
-    return encoding === "base64"
-      ? new Uint8Array(Buffer.from(content, "base64"))
-      : new Uint8Array(Buffer.from(content, "utf8"));
-  }
-  return content instanceof Uint8Array
-    ? new Uint8Array(content)
-    : new Uint8Array(content);
-}
-
-function attachmentSize(
-  content: ArrayBuffer | Uint8Array | string,
-  encoding: "base64" | "utf8" | undefined,
-): number {
-  if (typeof content === "string") {
-    return encoding === "base64"
-      ? Math.floor((content.length * 3) / 4)
-      : Buffer.byteLength(content, "utf8");
-  }
-  return content.byteLength;
-}
-
-/**
- * Sol's review of #494: resolve the mail host now, refuse it unless every address is
- * public, and connect to that exact address (TLS still checks the name). Connecting by
- * name would let the library resolve again, so a host that was public when checked could
- * answer with a private address at connect time (DNS rebinding).
- */
+/** Resolves `host` and pins the connection to its first public IP to prevent DNS rebinding. */
 export async function pinnedMailAddress(
   host: string,
   lookup: Lookup = defaultLookup,
 ): Promise<string> {
-  let addresses: string[] | null;
-  try {
-    addresses = await resolveHost(host, lookup);
-  } catch {
-    addresses = null;
-  }
-  const first = addresses?.[0];
-  if (
-    !addresses ||
-    first === undefined ||
-    egressPolicy().check(addresses) !== "ok"
-  )
-    throw new EmailTransportError(
-      "unreachable",
-      "The mail server could not be reached. Check the connection or the server settings.",
-    );
+  const resolved = await resolveChecked(host, lookup);
+  const first = resolved.status === "ok" ? resolved.addresses[0] : undefined;
+  if (!first) throw new EmailTransportError("unreachable", UNREACHABLE_MSG);
   return first;
 }
 
@@ -281,11 +199,7 @@ export function createImapTransport(
     try {
       await next.connect();
     } catch (error) {
-      try {
-        await next.logout();
-      } catch {
-        // The connection never came up; there is nothing to close.
-      }
+      await next.logout().catch(() => {});
       throw failure(error);
     }
     client = next;
@@ -313,10 +227,10 @@ export function createImapTransport(
     const imap = await connection();
     try {
       await imap.mailboxOpen("INBOX");
+      return imap;
     } catch (error) {
       throw failure(error);
     }
-    return imap;
   };
 
   const specialMailbox = async (
@@ -330,27 +244,62 @@ export function createImapTransport(
     } catch {
       return fallbackName;
     }
-    const found =
-      list.find((box) => box.specialUse === specialUse) ??
-      list.find((box) => box.name.toLowerCase() === fallbackName.toLowerCase());
-    return found?.path ?? null;
+    return (
+      (
+        list.find((b) => b.specialUse === specialUse) ??
+        list.find((b) => b.name.toLowerCase() === fallbackName.toLowerCase())
+      )?.path ?? null
+    );
   };
 
   const uid = (id: string): string => {
-    if (!/^[0-9]{1,12}$/.test(id)) {
+    if (!RE_DIGITS_12.test(id)) {
       throw new EmailTransportError("invalid", "that isn't a message id");
     }
     return id;
   };
 
+  const fetchParsed = async (id: string, withMeta: boolean) => {
+    const imap = await openInbox();
+    let message: Awaited<ReturnType<ImapFlow["fetchOne"]>>;
+    try {
+      message = await imap.fetchOne(
+        uid(id),
+        withMeta
+          ? {
+              uid: true,
+              envelope: true,
+              flags: true,
+              size: true,
+              source: { maxLength: MAX_MESSAGE_BYTES },
+            }
+          : { uid: true, source: { maxLength: MAX_MESSAGE_BYTES } },
+        { uid: true },
+      );
+    } catch (error) {
+      throw failure(error);
+    }
+    if (message === false || !message.source) {
+      throw new EmailTransportError("not_found", "no message by that id");
+    }
+    try {
+      return {
+        parsed: await PostalMime.parse(message.source),
+        size: message.size ?? 0,
+      };
+    } catch {
+      throw new EmailTransportError(
+        "failed",
+        withMeta
+          ? "that message couldn't be read (it may not be an email)"
+          : "that message couldn't be read",
+      );
+    }
+  };
+
   return {
     async verify() {
-      const imap = await connection();
-      try {
-        await imap.mailboxOpen("INBOX");
-      } catch (error) {
-        throw failure(error);
-      }
+      await openInbox();
       try {
         await (await smtpTransport()).verify();
       } catch (error) {
@@ -359,8 +308,8 @@ export function createImapTransport(
     },
 
     async search(query, limit) {
-      const text = stripInvisible(query).replace(/\s+/g, " ").trim();
-      if (text === "") {
+      const text = stripInvisible(query).replace(RE_WHITESPACE_G, " ").trim();
+      if (!text) {
         throw new EmailTransportError(
           "invalid",
           "give me something to search for",
@@ -392,10 +341,11 @@ export function createImapTransport(
           let snippet = "";
           if (message.source) {
             try {
-              const parsed = await PostalMime.parse(message.source);
-              snippet = snippetOf(emailBodyText(parsed));
+              snippet = snippetOf(
+                emailBodyText(await PostalMime.parse(message.source)),
+              );
             } catch {
-              // A truncated multipart source is not always parseable; the summary still is.
+              // Truncated multipart source may be unparseable; keep summary.
             }
           }
           out.push({
@@ -420,49 +370,12 @@ export function createImapTransport(
     },
 
     async read(id) {
-      const imap = await openInbox();
-      let message: Awaited<ReturnType<ImapFlow["fetchOne"]>>;
-      try {
-        message = await imap.fetchOne(
-          uid(id),
-          {
-            uid: true,
-            envelope: true,
-            flags: true,
-            size: true,
-            source: { maxLength: MAX_MESSAGE_BYTES },
-          },
-          { uid: true },
-        );
-      } catch (error) {
-        throw failure(error);
-      }
-      if (message === false || !message.source) {
-        throw new EmailTransportError("not_found", "no message by that id");
-      }
-      let parsed: Awaited<ReturnType<typeof PostalMime.parse>>;
-      try {
-        parsed = await PostalMime.parse(message.source);
-      } catch {
-        throw new EmailTransportError(
-          "failed",
-          "that message couldn't be read (it may not be an email)",
-        );
-      }
-      const attachments: EmailAttachmentInfo[] = parsed.attachments.map(
-        (part, index) => ({
-          index: index + 1,
-          name: stripInvisible(part.filename ?? `attachment ${index + 1}`),
-          mediaType: part.mimeType || "application/octet-stream",
-          size: attachmentSize(part.content, part.encoding),
-        }),
-      );
-      const to = (parsed.to ?? []).map(addressText).join(", ");
+      const { parsed, size } = await fetchParsed(id, true);
       const cc = (parsed.cc ?? []).map(addressText).join(", ");
       return {
         id,
         from: addressText(parsed.from) || "(unknown sender)",
-        to,
+        to: (parsed.to ?? []).map(addressText).join(", "),
         ...(cc !== "" ? { cc } : {}),
         subject: stripInvisible(parsed.subject ?? "(no subject)"),
         date: parsed.date ?? "",
@@ -476,35 +389,18 @@ export function createImapTransport(
           ? { references: parsed.references }
           : {}),
         text: emailBodyText(parsed),
-        attachments,
-        truncated: (message.size ?? 0) > MAX_MESSAGE_BYTES,
+        attachments: parsed.attachments.map((part, index) => ({
+          index: index + 1,
+          name: stripInvisible(part.filename ?? `attachment ${index + 1}`),
+          mediaType: part.mimeType || "application/octet-stream",
+          size: mimeContentSize(part.content, part.encoding),
+        })),
+        truncated: size > MAX_MESSAGE_BYTES,
       };
     },
 
     async attachment(id, index) {
-      const imap = await openInbox();
-      let message: Awaited<ReturnType<ImapFlow["fetchOne"]>>;
-      try {
-        message = await imap.fetchOne(
-          uid(id),
-          { uid: true, source: { maxLength: MAX_MESSAGE_BYTES } },
-          { uid: true },
-        );
-      } catch (error) {
-        throw failure(error);
-      }
-      if (message === false || !message.source) {
-        throw new EmailTransportError("not_found", "no message by that id");
-      }
-      let parsed: Awaited<ReturnType<typeof PostalMime.parse>>;
-      try {
-        parsed = await PostalMime.parse(message.source);
-      } catch {
-        throw new EmailTransportError(
-          "failed",
-          "that message couldn't be read",
-        );
-      }
+      const { parsed } = await fetchParsed(id, false);
       const part = parsed.attachments[index - 1];
       if (!part) {
         throw new EmailTransportError(
@@ -513,14 +409,14 @@ export function createImapTransport(
         );
       }
       return {
-        bytes: await contentBytes(part.content, part.encoding),
+        bytes: mimeContentBytes(part.content, part.encoding),
         mediaType: part.mimeType || "application/octet-stream",
         name: part.filename ?? `attachment-${index}`,
       };
     },
 
     async send(mail) {
-      if (!headerSafe(mail.to) || !headerSafe(mail.subject)) {
+      if (RE_CRLF.test(mail.to) || RE_CRLF.test(mail.subject)) {
         throw new EmailTransportError(
           "invalid",
           "an address or subject can't contain a line break",
@@ -550,9 +446,7 @@ export function createImapTransport(
       }
       const raw = buildRawMail(settings, mail);
       try {
-        const imap = await connection();
-        const appended = await imap.append(drafts, raw, ["\\Draft"]);
-        if (!appended) {
+        if (!(await (await connection()).append(drafts, raw, ["\\Draft"]))) {
           throw new EmailTransportError(
             "failed",
             "the draft couldn't be saved",
@@ -614,13 +508,7 @@ export function createImapTransport(
     async close() {
       const current = client;
       client = null;
-      if (current) {
-        try {
-          await current.logout();
-        } catch {
-          // The server may have dropped the connection already.
-        }
-      }
+      if (current) await current.logout().catch(() => {});
       const transport = smtp;
       smtp = null;
       transport?.close();
@@ -628,6 +516,5 @@ export function createImapTransport(
   };
 }
 
-/** The default factory; tests replace it with a fake that never touches a socket. */
 export const imapTransportFactory: EmailTransportFactory = (settings, pass) =>
   createImapTransport(settings, pass);

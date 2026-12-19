@@ -1,23 +1,10 @@
 /**
- * CN-04a: works out a mailbox's IMAP and SMTP servers, so the form asks for only an address
- * and an app password.
- *
- * The order is the one the design names:
- *   1. the provider preset (`email-presets.json`);
- *   2. Mozilla's ISPDB (`autoconfig.thunderbird.net/v1.1/<domain>`), which is what
- *      Thunderbird itself uses for a domain we don't know;
- *   3. the domain's MX record: a workspace hosted at Google uses Gmail's servers.
- * If none answers, the caller shows "Advanced" and the person types the servers.
- *
- * Every host that inference accepts is resolved and checked first (`net/egress.ts`): a
- * forged or compromised autoconfig answer must not point the app password at loopback, a
- * LAN address or a cloud metadata service. TLS is checked too (`settings.ts`), so a
- * discovered answer can't downgrade to plaintext.
+ * CN-04a: infers IMAP/SMTP settings (presets → Mozilla ISPDB → MX).
+ * Every accepted host is resolved and checked against `egressPolicy()` and TLS rules.
  */
 import { resolveMx } from "node:dns/promises";
-import type { PinnedFetch } from "../net/egress.ts";
-import { egressPolicy, pinnedFetch } from "../net/egress.ts";
-import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
+import { type PinnedFetch, pinnedFetch } from "../net/egress.ts";
+import { defaultLookup, type Lookup } from "../providers/hosts.ts";
 import {
   EMAIL_PRESETS,
   type EmailPreset,
@@ -28,19 +15,21 @@ import {
   providerHelp,
   secureSettings,
 } from "./settings.ts";
+import {
+  cancelBody,
+  httpsUrlStrict,
+  pinnedSend,
+  readStreamText,
+  resolveChecked,
+  withTimeout,
+} from "./shared.ts";
 
-/** The host Mozilla's Thunderbird asks for a domain's client settings. */
 export const ISPDB_BASE = "https://autoconfig.thunderbird.net/v1.1";
+const MAX_ISPDB_BYTES = 256 * 1024;
 
-/** What the form shows when the Hub has to ask for servers itself. */
 export interface AdvancedHint {
   reason: string;
-  provider?: {
-    id: string;
-    name: string;
-    help?: string;
-    helpUrl?: string;
-  };
+  provider?: { id: string; name: string; help?: string; helpUrl?: string };
 }
 
 export type InferOutcome =
@@ -56,16 +45,22 @@ export interface InferOptions {
   fetch?: PinnedFetch;
   mx?: MxResolver;
   ispdbBase?: string;
-  /** The ISPDB fetch, resolved and read, all in. Default 8 s. */
   timeoutMs?: number;
 }
 
-const MAX_ISPDB_BYTES = 256 * 1024;
+const RE_DOMAIN =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const RE_BAD_LOCAL = /[\s<>()[\],;:"\\]/;
+const RE_SERVER_BLOCK =
+  /<(incomingServer|outgoingServer)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+const RE_TYPE_ATTR = /\btype\s*=\s*"([^"]+)"/i;
+const TAG_REGEXES = new Map<string, RegExp>([
+  ["type", /<type\b[^>]*>([\s\S]*?)<\/type>/i],
+  ["hostname", /<hostname\b[^>]*>([\s\S]*?)<\/hostname>/i],
+  ["port", /<port\b[^>]*>([\s\S]*?)<\/port>/i],
+  ["socketType", /<socketType\b[^>]*>([\s\S]*?)<\/socketType>/i],
+]);
 
-/**
- * An address as typed, and the domain inference uses. The local part may be case-sensitive,
- * so it is kept; the domain is compared case-insensitively.
- */
 export function splitAddress(
   address: string,
 ): { address: string; domain: string } | null {
@@ -73,63 +68,41 @@ export function splitAddress(
   const at = value.lastIndexOf("@");
   if (at < 1 || at === value.length - 1 || value.length > 320) return null;
   const domain = value.slice(at + 1).toLowerCase();
-  if (
-    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
-      domain,
-    )
-  ) {
+  if (!RE_DOMAIN.test(domain) || RE_BAD_LOCAL.test(value.slice(0, at))) {
     return null;
   }
-  if (/[\s<>()[\],;:"\\]/.test(value.slice(0, at))) return null;
   return { address: value, domain };
 }
 
-/** Whether every address `host` resolves to is public. Unknown names fail closed. */
 async function publicHost(host: string, lookup: Lookup): Promise<boolean> {
-  const addresses = await resolveHost(host, lookup);
-  if (addresses === null) return false;
-  return egressPolicy().check(addresses) === "ok";
+  return (await resolveChecked(host, lookup)).status === "ok";
 }
 
 function tag(block: string, name: string): string | undefined {
-  const m = new RegExp(`<${name}\\b[^>]*>([\\s\\S]*?)</${name}>`, "i").exec(
-    block,
-  );
-  const value = m?.[1]?.trim();
-  return value === undefined || value === "" ? undefined : value;
+  const re = TAG_REGEXES.get(name);
+  const value = re?.exec(block)?.[1]?.trim();
+  return value ? value : undefined;
 }
 
-/** The first server block of `type`, from an ISPDB document. */
 function serverBlock(xml: string, type: "imap" | "smtp"): string | undefined {
-  const all = xml.matchAll(
-    /<(incomingServer|outgoingServer)\b([^>]*)>([\s\S]*?)<\/\1>/gi,
-  );
-  for (const m of all) {
-    const attrs = m[2] ?? "";
-    const body = m[3] ?? "";
+  RE_SERVER_BLOCK.lastIndex = 0;
+  for (const m of xml.matchAll(RE_SERVER_BLOCK)) {
     const declared =
-      tag(body, "type") ?? /\btype\s*=\s*"([^"]+)"/i.exec(attrs)?.[1];
-    if ((declared ?? "").toLowerCase() !== type) continue;
-    return body;
+      tag(m[3] ?? "", "type") ?? RE_TYPE_ATTR.exec(m[2] ?? "")?.[1];
+    if ((declared ?? "").toLowerCase() === type) return m[3] ?? "";
   }
   return undefined;
-}
-
-interface DiscoveredServer {
-  host: string;
-  port: number;
-  security: "ssl" | "starttls";
 }
 
 function discovered(
   block: string | undefined,
   fallbackPort: number,
-): DiscoveredServer | { error: string } {
-  if (!block) return { error: "no server in the discovered settings" };
+): { host: string; port: number; security: "ssl" | "starttls" } | null {
+  if (!block) return null;
   const host = tag(block, "hostname")?.toLowerCase();
   const rawPort = tag(block, "port");
   const socket = (tag(block, "socketType") ?? "").toUpperCase();
-  if (!host) return { error: "no host in the discovered settings" };
+  if (!host) return null;
   const port = rawPort === undefined ? fallbackPort : Number(rawPort);
   const security =
     socket === "SSL" || socket === "SSL/TLS"
@@ -137,13 +110,9 @@ function discovered(
       : socket === "STARTTLS"
         ? "starttls"
         : undefined;
-  if (security === undefined || !Number.isInteger(port)) {
-    return { error: "the discovered settings are not encrypted" };
-  }
-  return { host, port, security };
+  return security && Number.isInteger(port) ? { host, port, security } : null;
 }
 
-/** Reads one ISPDB document into settings, refusing anything that breaks the rules. */
 async function fromIspdb(
   xml: string,
   address: string,
@@ -151,7 +120,7 @@ async function fromIspdb(
 ): Promise<EmailSettings | null> {
   const incoming = discovered(serverBlock(xml, "imap"), 993);
   const outgoing = discovered(serverBlock(xml, "smtp"), 465);
-  if ("error" in incoming || "error" in outgoing) return null;
+  if (!incoming || !outgoing) return null;
   const secure = secureSettings(incoming, outgoing);
   if ("error" in secure) return null;
   if (
@@ -160,8 +129,6 @@ async function fromIspdb(
   ) {
     return null;
   }
-  // ISPDB knows the servers, not the provider's name or its app-password page; the caller
-  // labels it from the IMAP host when a preset recognises one.
   return {
     ...secure,
     username: address,
@@ -169,96 +136,67 @@ async function fromIspdb(
   };
 }
 
+const STREAM_ERR = () => new Error("ispdb_failed");
+const STREAM_ERRORS = {
+  timeout: STREAM_ERR,
+  tooLarge: STREAM_ERR,
+  unreachable: STREAM_ERR,
+};
+
 async function fetchIspdb(
   domain: string,
   options: InferOptions,
   lookup: Lookup,
 ): Promise<string | null> {
-  const base = options.ispdbBase ?? ISPDB_BASE;
-  let url: URL;
-  try {
-    url = new URL(`${base.replace(/\/$/, "")}/${encodeURIComponent(domain)}`);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:") return null;
-  let addresses: string[] | null;
-  try {
-    addresses = await resolveHost(url.hostname, lookup);
-  } catch {
-    return null;
-  }
-  if (addresses === null || egressPolicy().check(addresses) !== "ok")
-    return null;
-  const controller = new AbortController();
-  const timer = setTimeout(
-    () => controller.abort(),
-    options.timeoutMs ?? 8_000,
-  );
-  try {
-    const response = await (options.fetch ?? pinnedFetch)(
-      url.href,
-      {
-        method: "GET",
-        headers: {
-          accept: "application/xml,text/xml,text/plain;q=0.5",
-          "user-agent": "BokyBot/0.1 (connectors)",
+  const base = (options.ispdbBase ?? ISPDB_BASE).replace(/\/$/, "");
+  const url = httpsUrlStrict(`${base}/${encodeURIComponent(domain)}`, {
+    allowQuery: true,
+    allowHash: true,
+  });
+  if (!url) return null;
+  const resolved = await resolveChecked(url.hostname, lookup);
+  if (resolved.status !== "ok") return null;
+  return withTimeout(options.timeoutMs ?? 8_000, async (signal) => {
+    try {
+      const response = await pinnedSend(
+        url.href,
+        {
+          method: "GET",
+          headers: {
+            accept: "application/xml,text/xml,text/plain;q=0.5",
+            "user-agent": "BokyBot/0.1 (connectors)",
+          },
+          signal,
         },
-        redirect: "manual",
-        signal: controller.signal,
-      },
-      addresses,
-    );
-    if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
-      return null;
-    }
-    const declared = Number(response.headers.get("content-length") ?? "0");
-    if (Number.isFinite(declared) && declared > MAX_ISPDB_BYTES) {
-      void response.body?.cancel().catch(() => {});
-      return null;
-    }
-    const text = await readCapped(response, MAX_ISPDB_BYTES, controller.signal);
-    return text;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function readCapped(
-  response: Response,
-  max: number,
-  signal: AbortSignal,
-): Promise<string | null> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (signal.aborted) return null;
-      total += value.byteLength;
-      if (total > max) {
-        await reader.cancel().catch(() => {});
+        resolved.addresses,
+        options.fetch ?? pinnedFetch,
+      );
+      if (!response.ok) {
+        cancelBody(response);
         return null;
       }
-      chunks.push(value);
+      const declared = Number(response.headers.get("content-length") ?? "0");
+      if (Number.isFinite(declared) && declared > MAX_ISPDB_BYTES) {
+        cancelBody(response);
+        return null;
+      }
+      return await readStreamText(
+        response,
+        MAX_ISPDB_BYTES,
+        signal,
+        STREAM_ERRORS,
+      );
+    } catch {
+      return null;
     }
-  } catch {
-    return null;
-  }
-  const bytes = new Uint8Array(total);
-  let at = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, at);
-    at += chunk.byteLength;
-  }
-  return new TextDecoder().decode(bytes);
+  });
 }
+
+const defaultMx: MxResolver = async (domain) =>
+  (await resolveMx(domain)).map((r) => ({
+    exchange: r.exchange,
+    priority: r.priority,
+  }));
 
 async function fromMx(
   domain: string,
@@ -273,9 +211,8 @@ async function fromMx(
     return null;
   }
   const preset = presetForMx(records.map((r) => r.exchange));
-  if (!preset) return null;
-  const base = presetSettings(preset);
-  if (!base || !preset.imap || !preset.smtp) return null;
+  const base = preset ? presetSettings(preset) : undefined;
+  if (!preset || !base || !preset.imap || !preset.smtp) return null;
   if (
     !(await publicHost(preset.imap.host, lookup)) ||
     !(await publicHost(preset.smtp.host, lookup))
@@ -285,29 +222,18 @@ async function fromMx(
   return { preset, settings: { ...base, username: address } };
 }
 
-const defaultMx: MxResolver = async (domain) =>
-  (await resolveMx(domain)).map((r) => ({
-    exchange: r.exchange,
-    priority: r.priority,
-  }));
-
-/**
- * Infers a mailbox's servers, or says why the form must ask. `provider` on the hint is the
- * one its domain names, so the UI can still show that provider's app-password help.
- */
 export async function inferEmail(
   address: string,
   options: InferOptions = {},
 ): Promise<InferOutcome> {
   const lookup = options.lookup ?? defaultLookup;
   const split = splitAddress(address);
-  if (split === null) {
+  if (!split) {
     return {
       ok: false,
       hint: { reason: "That doesn't look like an email address." },
     };
   }
-
   const preset = presetForDomain(split.domain);
   if (preset?.unavailable !== undefined) {
     return {
@@ -344,7 +270,6 @@ export async function inferEmail(
       };
     }
   }
-
   const xml = await fetchIspdb(split.domain, options, lookup);
   if (xml) {
     const found = await fromIspdb(xml, split.address, lookup);
@@ -360,10 +285,8 @@ export async function inferEmail(
       };
     }
   }
-
   const mx = await fromMx(split.domain, split.address, options, lookup);
   if (mx) return { ok: true, settings: mx.settings, provider: mx.preset };
-
   return {
     ok: false,
     hint: {
@@ -373,11 +296,6 @@ export async function inferEmail(
   };
 }
 
-/**
- * Whether an advanced pair is acceptable for this address: the hosts must be public (the
- * same rule inference follows), and the TLS rules hold. Returns settings or a plain-words
- * refusal; never the host it refused.
- */
 export async function advanceEmail(
   address: string,
   advanced: {
@@ -390,9 +308,7 @@ export async function advanceEmail(
 ): Promise<EmailSettings | { error: string }> {
   const lookup = options.lookup ?? defaultLookup;
   const split = splitAddress(address);
-  if (split === null) {
-    return { error: "That doesn't look like an email address." };
-  }
+  if (!split) return { error: "That doesn't look like an email address." };
   const secure = secureSettings(
     { host: advanced.imapHost, port: advanced.imapPort, security: "ssl" },
     {
@@ -414,5 +330,4 @@ export async function advanceEmail(
   return { ...secure, username: split.address };
 }
 
-/** Re-exported for tests that pin the catalogue against the preset data. */
 export const PRESETS = EMAIL_PRESETS;

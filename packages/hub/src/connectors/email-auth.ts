@@ -1,20 +1,12 @@
 /**
- * Purelymail inbound RFC 5322 header inspection, RFC 8601 `Authentication-Results`
- * verification, recipient routing extraction, and canonical Message-ID normalization.
- *
- * Security (fail-closed):
- * - Headers are extracted strictly top-to-bottom from the raw RFC 5322 header section
- *   before the first blank line (`\r\n\r\n` or `\n\n`), preserving server-prepended order.
- * - `Authentication-Results` is trusted ONLY when:
- *   1. It appears ABOVE any external `Received` hop (i.e. any hop not strictly internal
- *      to the trusted receiving mail domain, such as `purelymail.com`), and
- *   2. Its `authserv-id` belongs to the trusted receiving mail domain.
- * - Anything at or below an external `Received` hop is untrusted sender-controlled data
- *   and is strictly ignored so forged `Authentication-Results` headers fail closed.
+ * RFC 5322 header inspection and fail-closed RFC 8601 `Authentication-Results` parsing.
+ * Only `Authentication-Results` headers strictly ABOVE any external `Received` hop and
+ * whose `authserv-id` matches `trustedAuthDomain(inboundHost)` are trusted.
  */
 import type { EmailAuthVerdict } from "@bokybot/protocol";
 import { authenticatedSender, parseMailbox } from "./agentmail.ts";
 import type { AgentMailAuthResults } from "./agentmail-api.ts";
+import { addressDomain, RE_CRLF, sameOrganisation } from "./shared.ts";
 
 export interface RawHeader {
   name: string;
@@ -23,7 +15,6 @@ export interface RawHeader {
 
 export interface ParsedAuthResults {
   auth: AgentMailAuthResults | undefined;
-  /** True when the authoritative SPF clause carried an explicit `smtp.mailfrom` domain. */
   spfDomainPresent: boolean;
 }
 
@@ -37,31 +28,35 @@ const VALID_VERDICTS = new Set<EmailAuthVerdict>([
   "permerror",
 ]);
 
+const RE_PREFIX = /^(pop3|pop|imap|mail|mx|smtp)\./;
+const RE_BY = /\bby\s+([^\s;]+)/i;
+const RE_FROM = /\bfrom\s+([^\s;]+)/i;
+const RE_DOMAIN_TOKEN = /^[a-z0-9.-]{1,253}$/;
+const RE_METHOD =
+  /^([a-z0-9-]+)(?:\/[0-9.]+)?\s*=\s*([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i;
+const RE_PROP_HEADER_FROM =
+  /(?:^|\s)header\.from\s*=\s*("[^"]*"|<[^>]*>|[^\s;]+)/i;
+const RE_PROP_SMTP_MAILFROM =
+  /(?:^|\s)smtp\.mailfrom\s*=\s*("[^"]*"|<[^>]*>|[^\s;]+)/i;
+const RE_PROP_HEADER_D = /(?:^|\s)header\.d\s*=\s*("[^"]*"|<[^>]*>|[^\s;]+)/i;
+const RE_MSGID_BRACKET = /<([^<>\s]{1,280})>/;
+const RE_MSGID_BRACKET_G = /<[^<>\s]{1,280}>/g;
+
 function matchesDomain(host: string, trustedDomain: string): boolean {
   const h = host.trim().toLowerCase().replace(/\.$/, "");
   const td = trustedDomain.trim().toLowerCase().replace(/\.$/, "");
-  if (h === "" || td === "") return false;
-  return h === td || h.endsWith(`.${td}`);
+  return h !== "" && td !== "" && (h === td || h.endsWith(`.${td}`));
 }
 
-/**
- * Derives the authoritative `authserv-id` / trusted mail domain from the configured
- * inbound host (e.g. `pop3.purelymail.com` -> `purelymail.com`, `imap.example.org` ->
- * `example.org`).
- */
 export function trustedAuthDomain(inboundHost: string): string {
   const host = inboundHost.trim().toLowerCase().replace(/\.$/, "");
   if (host === "purelymail.com" || host.endsWith(".purelymail.com")) {
     return "purelymail.com";
   }
-  const stripped = host.replace(/^(pop3|pop|imap|mail|mx|smtp)\./, "");
+  const stripped = host.replace(RE_PREFIX, "");
   return stripped.includes(".") ? stripped : host;
 }
 
-/**
- * Extracts raw RFC 5322 headers in exact top-to-bottom order, unfolding continuation
- * lines per RFC 5322 §2.2.3. Stops at the blank line separating headers from body.
- */
 export function extractRawHeaders(
   raw: Buffer | Uint8Array | string,
 ): RawHeader[] {
@@ -73,9 +68,8 @@ export function extractRawHeaders(
     blankIdx === -1 ? normalized : normalized.slice(0, blankIdx);
   if (headerBlock.trim() === "") return [];
 
-  const rawLines = headerBlock.split("\n");
   const unfolded: string[] = [];
-  for (const line of rawLines) {
+  for (const line of headerBlock.split("\n")) {
     if (line === "") break;
     if (
       (line.startsWith(" ") || line.startsWith("\t")) &&
@@ -93,16 +87,12 @@ export function extractRawHeaders(
     const colon = line.indexOf(":");
     if (colon <= 0) continue;
     const name = line.slice(0, colon).trim().toLowerCase();
-    const value = line.slice(colon + 1).trim();
-    if (name !== "") out.push({ name, value });
+    if (name !== "") out.push({ name, value: line.slice(colon + 1).trim() });
   }
   return out;
 }
 
-/**
- * Strips RFC 5322 CFWS comments `( ... )` in linear time, respecting nested parens and
- * quoted strings so comment tokens cannot spoof `Authentication-Results` or `Received`.
- */
+/** Strips RFC 5322 CFWS comments `( ... )` respecting nesting and quoted strings. */
 function stripComments(input: string): string {
   let out = "";
   let depth = 0;
@@ -142,7 +132,6 @@ function stripComments(input: string): string {
   return out;
 }
 
-/** Splits a header value on `;` outside double quotes. */
 function splitSemicolons(input: string): string[] {
   const parts: string[] = [];
   let current = "";
@@ -153,49 +142,29 @@ function splitSemicolons(input: string): string[] {
     if (escaped) {
       current += ch;
       escaped = false;
-      continue;
-    }
-    if (ch === "\\" && inQuote) {
+    } else if (ch === "\\" && inQuote) {
       current += ch;
       escaped = true;
-      continue;
-    }
-    if (ch === '"') {
+    } else if (ch === '"') {
       inQuote = !inQuote;
       current += ch;
-      continue;
-    }
-    if (ch === ";" && !inQuote) {
+    } else if (ch === ";" && !inQuote) {
       parts.push(current.trim());
       current = "";
-      continue;
+    } else {
+      current += ch;
     }
-    current += ch;
   }
   if (current.trim() !== "") parts.push(current.trim());
   return parts;
 }
 
-/**
- * Checks whether a `Received` header represents an internal hop inside `trustedDomain`.
- * Returns false (external / untrusted boundary) unless `by` matches `trustedDomain` AND
- * `from` (when present) also matches `trustedDomain`.
- */
 function isInternalReceived(value: string, trustedDomain: string): boolean {
   const clean = stripComments(value).replace(/\s+/g, " ").trim();
-  const byMatch = /\bby\s+([^\s;]+)/i.exec(clean);
-  const byHost = byMatch?.[1]?.replace(/^\[|\]$/g, "");
-  if (!byHost || !matchesDomain(byHost, trustedDomain)) {
-    return false;
-  }
-  const fromMatch = /\bfrom\s+([^\s;]+)/i.exec(clean);
-  if (fromMatch?.[1]) {
-    const fromHost = fromMatch[1].replace(/^\[|\]$/g, "");
-    if (!matchesDomain(fromHost, trustedDomain)) {
-      return false;
-    }
-  }
-  return true;
+  const byHost = RE_BY.exec(clean)?.[1]?.replace(/^\[|\]$/g, "");
+  if (!byHost || !matchesDomain(byHost, trustedDomain)) return false;
+  const fromHost = RE_FROM.exec(clean)?.[1]?.replace(/^\[|\]$/g, "");
+  return !fromHost || matchesDomain(fromHost, trustedDomain);
 }
 
 function normalizeVerdict(raw: string): EmailAuthVerdict | undefined {
@@ -206,31 +175,15 @@ function normalizeVerdict(raw: string): EmailAuthVerdict | undefined {
     : undefined;
 }
 
-function cleanDomainToken(raw: string): string | undefined {
+function cleanDomainToken(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
   let token = raw.trim().replace(/^["'<]+|["'>;]+$/g, "");
   const at = token.lastIndexOf("@");
   if (at !== -1) token = token.slice(at + 1);
   token = token.replace(/\.$/, "").toLowerCase();
-  return token !== "" && /^[a-z0-9.-]{1,253}$/.test(token) ? token : undefined;
+  return RE_DOMAIN_TOKEN.test(token) ? token : undefined;
 }
 
-function addressDomain(address: string): string {
-  const at = address.lastIndexOf("@");
-  return at === -1 ? "" : address.slice(at + 1).toLowerCase();
-}
-
-function sameOrganisation(a: string, b: string): boolean {
-  const left = a.toLowerCase();
-  const right = b.toLowerCase();
-  return (
-    left === right || left.endsWith(`.${right}`) || right.endsWith(`.${left}`)
-  );
-}
-
-/**
- * Parses the topmost authoritative `Authentication-Results` header(s) stamped above any
- * external `Received` hop. Fails closed on missing/untrusted headers.
- */
 export function parseAuthoritativeAuthResults(
   rawOrHeaders: Buffer | Uint8Array | string | readonly RawHeader[],
   inboundHost: string,
@@ -240,9 +193,7 @@ export function parseAuthoritativeAuthResults(
     ? (rawOrHeaders as readonly RawHeader[])
     : extractRawHeaders(rawOrHeaders as Buffer | Uint8Array | string);
   const trustedDomain = trustedAuthDomain(inboundHost);
-  if (trustedDomain === "") {
-    return { auth: undefined, spfDomainPresent: false };
-  }
+  if (trustedDomain === "") return { auth: undefined, spfDomainPresent: false };
 
   let dmarc: EmailAuthVerdict | undefined;
   let dmarcDomain: string | undefined;
@@ -252,22 +203,16 @@ export function parseAuthoritativeAuthResults(
   let dkim: EmailAuthVerdict | undefined;
   let dkimDomain: string | undefined;
   let foundAny = false;
-
   const fromDomain = addressDomain(fromAddress);
 
   for (const h of headers) {
     if (h.name === "received") {
-      if (!isInternalReceived(h.value, trustedDomain)) {
-        break;
-      }
+      if (!isInternalReceived(h.value, trustedDomain)) break;
       continue;
     }
     if (h.name !== "authentication-results") continue;
-
-    const uncommented = stripComments(h.value);
-    const segments = splitSemicolons(uncommented);
+    const segments = splitSemicolons(stripComments(h.value));
     if (segments.length < 2) continue;
-
     const authservToken = (segments[0] ?? "")
       .trim()
       .split(/\s+/)[0]
@@ -276,8 +221,6 @@ export function parseAuthoritativeAuthResults(
       continue;
     }
 
-    // Track DKIM signatures in this header separately so aligned passing DKIM wins when
-    // multiple DKIM signatures exist in the same header.
     let headerDkimFirst:
       | { verdict: EmailAuthVerdict; domain?: string }
       | undefined;
@@ -287,44 +230,29 @@ export function parseAuthoritativeAuthResults(
 
     for (const seg of segments.slice(1)) {
       if (seg === "" || /^none$/i.test(seg)) continue;
-      const methodMatch =
-        /^([a-z0-9-]+)(?:\/[0-9.]+)?\s*=\s*([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(
-          seg,
-        );
-      if (!methodMatch) continue;
-      const method = (methodMatch[1] ?? "").toLowerCase();
-      const verdict = normalizeVerdict(methodMatch[2] ?? "");
+      const m = RE_METHOD.exec(seg);
+      if (!m) continue;
+      const method = (m[1] ?? "").toLowerCase();
+      const verdict = normalizeVerdict(m[2] ?? "");
       if (!verdict) continue;
-      const rest = methodMatch[3] ?? "";
-
-      const propValue = (ptype: string, prop: string): string | undefined => {
-        const re = new RegExp(
-          `(?:^|\\s)${ptype}\\.${prop}\\s*=\\s*("[^"]*"|<[^>]*>|[^\\s;]+)`,
-          "i",
-        );
-        const m = re.exec(rest);
-        return m?.[1];
-      };
+      const rest = m[3] ?? "";
 
       if (method === "dmarc" && dmarc === undefined) {
         dmarc = verdict;
-        const dom = propValue("header", "from");
-        if (dom) dmarcDomain = cleanDomainToken(dom);
+        dmarcDomain = cleanDomainToken(RE_PROP_HEADER_FROM.exec(rest)?.[1]);
         foundAny = true;
       } else if (method === "spf" && spf === undefined) {
         spf = verdict;
-        const mailfrom = propValue("smtp", "mailfrom");
-        if (mailfrom) {
-          const parsedDom = cleanDomainToken(mailfrom);
-          if (parsedDom) {
-            spfDomain = parsedDom;
-            spfDomainPresent = true;
-          }
+        const parsedDom = cleanDomainToken(
+          RE_PROP_SMTP_MAILFROM.exec(rest)?.[1],
+        );
+        if (parsedDom) {
+          spfDomain = parsedDom;
+          spfDomainPresent = true;
         }
         foundAny = true;
       } else if (method === "dkim" && dkim === undefined) {
-        const dVal = propValue("header", "d");
-        const dom = dVal ? cleanDomainToken(dVal) : undefined;
+        const dom = cleanDomainToken(RE_PROP_HEADER_D.exec(rest)?.[1]);
         if (!headerDkimFirst) {
           headerDkimFirst = { verdict, ...(dom ? { domain: dom } : {}) };
         }
@@ -363,15 +291,12 @@ export function parseAuthoritativeAuthResults(
   };
 }
 
-/**
- * Runs AgentMail's exact `authenticatedSender` rule while ensuring SPF alignment fails
- * closed if the authoritative `Authentication-Results` header omitted `smtp.mailfrom`.
- */
 export function authenticatedPurelymailSender(
   parsed: ParsedAuthResults,
   fromAddress: string,
 ): boolean {
   if (!parsed.auth) return false;
+  // Fail closed when an SPF pass omitted `smtp.mailfrom`.
   const effective: AgentMailAuthResults =
     parsed.auth.spf === "pass" && !parsed.spfDomainPresent
       ? { ...parsed.auth, spfDomain: "unaligned.invalid" }
@@ -379,7 +304,6 @@ export function authenticatedPurelymailSender(
   return authenticatedSender(effective, fromAddress);
 }
 
-/** Extracts normalized lowercase recipient addresses from envelope + address headers. */
 export function extractRecipientAddresses(
   headers: readonly RawHeader[],
   parsedTo: readonly { address?: string | undefined }[] | undefined,
@@ -387,70 +311,59 @@ export function extractRecipientAddresses(
 ): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  const pushAddress = (raw: string | undefined) => {
+  const push = (raw: string | undefined) => {
     if (!raw) return;
     const parsed = parseMailbox(raw);
     if (!parsed || seen.has(parsed.address)) return;
     seen.add(parsed.address);
     out.push(parsed.address);
   };
-
-  for (const name of ["delivered-to", "x-original-to", "envelope-to"]) {
-    for (const h of headers) {
-      if (h.name !== name) continue;
-      for (const part of h.value.split(",")) {
-        pushAddress(part);
-      }
+  for (const h of headers) {
+    if (
+      h.name === "delivered-to" ||
+      h.name === "x-original-to" ||
+      h.name === "envelope-to"
+    ) {
+      for (const part of h.value.split(",")) push(part);
     }
   }
   for (const list of [parsedTo, parsedCc]) {
-    for (const entry of list ?? []) {
-      pushAddress(entry.address);
-    }
+    for (const entry of list ?? []) push(entry.address);
   }
   return out;
 }
 
-/** Normalizes a single RFC 5322 Message-ID (`<...>`), stripping angle-bracket trivia & whitespace. */
 export function normalizeRfcMessageId(
   value: string | undefined,
 ): string | null {
   if (!value) return null;
-  const cleaned = value.replace(/[\r\n]/g, " ").trim();
+  const cleaned = value.replace(RE_CRLF, " ").trim();
   if (cleaned === "") return null;
-  const bracketed = /<([^<>\s]{1,280})>/.exec(cleaned);
-  if (bracketed?.[1]) {
-    return `<${bracketed[1].toLowerCase()}>`;
-  }
+  const bracketed = RE_MSGID_BRACKET.exec(cleaned);
+  if (bracketed?.[1]) return `<${bracketed[1].toLowerCase()}>`;
   const bare = cleaned.split(/\s+/)[0]?.trim();
   if (!bare || bare.length > 280) return null;
   return `<${bare.replace(/^<|>$/g, "").toLowerCase()}>`;
 }
 
-/** Extracts an ordered, deduplicated list of RFC 5322 Message-IDs (e.g. from `References`). */
 export function parseRfcMessageIds(value: string | undefined): string[] {
   if (!value) return [];
-  const cleaned = value.replace(/[\r\n]/g, " ").trim();
+  const cleaned = value.replace(RE_CRLF, " ").trim();
   if (cleaned === "") return [];
   const out: string[] = [];
   const seen = new Set<string>();
-  const matches = cleaned.match(/<[^<>\s]{1,280}>/g);
-  if (matches && matches.length > 0) {
-    for (const m of matches) {
-      const id = `<${m.slice(1, -1).toLowerCase()}>`;
-      if (!seen.has(id)) {
-        seen.add(id);
-        out.push(id);
-      }
-    }
-    return out;
-  }
-  for (const token of cleaned.split(/[\s,]+/)) {
-    const id = normalizeRfcMessageId(token);
+  const add = (id: string | null) => {
     if (id && !seen.has(id)) {
       seen.add(id);
       out.push(id);
     }
+  };
+  const matches = cleaned.match(RE_MSGID_BRACKET_G);
+  if (matches && matches.length > 0) {
+    for (const m of matches) add(`<${m.slice(1, -1).toLowerCase()}>`);
+    return out;
   }
+  for (const token of cleaned.split(/[\s,]+/))
+    add(normalizeRfcMessageId(token));
   return out;
 }
