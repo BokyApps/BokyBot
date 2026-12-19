@@ -17,6 +17,7 @@ export type JudgeSource =
   | "requester-backup"
   | "owner-harness"
   | "user-api";
+
 export type JudgeSlot = { source: JudgeSource } & (
   | { kind: "harness"; candidate: JudgeCandidate }
   | {
@@ -39,7 +40,7 @@ interface ChainDeps {
   }) => void;
 }
 
-const accountFailures = new Set<JudgeFailReason>([
+const ACCOUNT_FAILURES = new Set<JudgeFailReason>([
   "auth",
   "not-ready",
   "account-missing",
@@ -49,21 +50,20 @@ const accountFailures = new Set<JudgeFailReason>([
   "cooldown",
 ]);
 
-function key(slot: JudgeSlot): string {
-  if (slot.kind === "api") return `api:${slot.provider}:${slot.model}`;
-  const { id, accountId, model } = slot.candidate;
-  return `h:${id}:${accountId}:${model}`;
-}
+const slotKey = (slot: JudgeSlot): string =>
+  slot.kind === "api"
+    ? `api:${slot.provider}:${slot.model}`
+    : `h:${slot.candidate.id}:${slot.candidate.accountId}:${slot.candidate.model}`;
 
-/** One judgement, one deadline. Only an infrastructure failure before an answer
- * can hand the same request to another brain (Sol #512). */
+/** Fallback chain across approval brains; only pre-answer infrastructure failures advance. */
 export function judgeChain(
   slots: readonly JudgeSlot[],
   deps: ChainDeps,
 ): ResolvedModel | null {
   const unique = new Map<string, JudgeSlot>();
-  for (const slot of slots)
-    if (!unique.has(key(slot))) unique.set(key(slot), slot);
+  for (const slot of slots) {
+    if (!unique.has(slotKey(slot))) unique.set(slotKey(slot), slot);
+  }
   const first = slots[0];
   if (!first) return null;
   return {
@@ -80,7 +80,7 @@ export function judgeChain(
         );
         for (const slot of ordered) {
           if (signal.aborted) break;
-          const tag = { source: slot.source, slot: key(slot) };
+          const tag = { source: slot.source, slot: slotKey(slot) };
           if (slot.kind === "harness") {
             const { id, accountId } = slot.candidate;
             const account = `${id}:${accountId}`;
@@ -104,7 +104,7 @@ export function judgeChain(
                   }),
             });
             if (result.kind === "failed") {
-              if (accountFailures.has(result.reason)) skipped.add(account);
+              if (ACCOUNT_FAILURES.has(result.reason)) skipped.add(account);
               continue;
             }
             if (result.kind === "spoiled") {

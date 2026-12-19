@@ -1,18 +1,5 @@
 /**
- * Accounts and sessions (H-10). Sign-in is **password + optional TOTP** (decided 2026-10-08),
- * or a passkey (`passkeys.ts`). Rules that hold throughout:
- *
- * - **First admin (W-01).** On a Hub whose owner has no login, the first visitor creates it
- *   (`setupAdmin`): one compare-and-set insert, so two racing visitors make exactly one owner.
- *   There is no claim code; a new Hub stays private until set up (threat model T1.01). The
- *   owner is M1's bootstrap user, so its data carries over.
- * - **Secrets at rest.** The password only as an argon2id verifier (`Bun.password`), the TOTP
- *   seed only in the vault, a session only as the SHA-256 digest of its token.
- * - **Sessions** are 256-bit random tokens, expire (absolute and idle), and are revoked one by
- *   one or all at once; `onRevoke` closes their live connections (INV-17).
- * - **Guessing** is slowed per address and per login name, and a wrong login name costs the
- *   same password hash as a right one, so timing doesn't tell which names exist.
- * - Errors name the outcome, never the value.
+ * Accounts, sessions, invites, and argon2id throttling (H-10, H-11, OB-94).
  */
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
@@ -23,31 +10,21 @@ import type { Vault } from "../vault/index.ts";
 import { newTotpSecret, totpUri, verifyTotp } from "./totp.ts";
 
 export const SESSION_TTL_MS = 30 * 24 * 3600_000;
-/** OB-94 (Sarel 2026-11-05): a browser left unused for 3 days signs in again. */
 export const SESSION_IDLE_MS = 3 * 24 * 3600_000;
 export const MIN_PASSWORD = 12;
 export const MAX_PASSWORD = 1024;
-/** How long an invite link works (H-11). */
 export const INVITE_TTL_MS = 7 * 24 * 3600_000;
-/** Open invites one owner may have at once. */
-const MAX_OPEN_INVITES = 20;
-/**
- * How long a sign-in or re-authentication counts for the changes that give someone a lasting
- * way in or send the user's data somewhere new (step-up, T1.02; OB-94 `STRICT_STEP_UP`).
- */
 export const REAUTH_MS = 10 * 60_000;
+
+const MAX_OPEN_INVITES = 20;
 const LOGIN_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-/** Wrong invite links (or taken names probed through one) one address gets. */
 const INVITE_TRIES = 10;
-/** Entries kept per throttle map; past it the oldest goes, never the whole map. */
 const MAX_TRACKED = 10_000;
-/** argon2id costs ~64 MiB and real CPU: at most this many at once, this many queued. */
 const MAX_HASHING = 4;
 const MAX_HASH_QUEUE = 64;
 const LOCK_AFTER = 5;
 const LOCK_MS = 15 * 60_000;
 const PER_IP_PER_MIN = 20;
-/** Spent on an unknown login name, so it takes as long as a wrong password. */
 const DUMMY_VERIFIER = await Bun.password.hash("bokybot-dummy-password", {
   algorithm: "argon2id",
 });
@@ -70,21 +47,12 @@ export interface AccountsOptions {
   db: Database;
   vault: Pick<Vault, "put" | "get" | "delete">;
   logger: Logger;
-  /** The user the first admin's login is for: M1's bootstrap owner. */
   ownerId: UserId;
   now?: () => number;
-  /** The first admin was just created: close token-signed-in connections (R11). */
   onClaimed?: () => void;
-  /** A member account was created from an invite (H-11): give them their defaults. */
   onMemberCreated?: (userId: UserId) => void;
-  /** A user was disabled: cut off what isn't a session (their devices' connections). */
   onUserDisabled?: (userId: UserId) => void;
-  /** Close live connections of these session digests (INV-17). */
   onRevoke?: (digests: readonly string[]) => void;
-  /**
-   * OB-94: digests with currently open WebSocket connections, so `sweepSessions` can also
-   * close any socket whose session row was already removed.
-   */
   liveSessionDigests?: () => Iterable<string>;
 }
 
@@ -101,21 +69,15 @@ export function createAccounts(options: AccountsOptions) {
   const accountByUser = db.query<AccountRow, [string]>(
     "SELECT user_id, login_name, login_verifier, totp_vault_ref, totp_enabled, totp_last_step FROM accounts WHERE user_id = ?",
   );
-
-  // ── Claim ─────────────────────────────────────────────────────────────────────
-  // Claimed means the owner has a login, not that anyone does: with members present, owner
-  // recovery must still reopen the claim (H-11 review MEDIUM 2).
   const ownerAccount = db.query<{ n: number }, [string]>(
     "SELECT count(*) AS n FROM accounts WHERE user_id = ?",
   );
   const claimed = () => (ownerAccount.get(ownerId)?.n ?? 0) > 0;
 
-  // ── Throttling ────────────────────────────────────────────────────────────────
-  // Locks are per (login name, address), so a stranger guessing elsewhere can't lock the owner
-  // out (review F2). Maps evict their oldest entry, so a flood can't reset a lock by filling one.
   const failures = new Map<string, { n: number; until: number }>();
   const perIp = new Map<string, { n: number; windowStart: number }>();
   const inviteFailures = new Map<string, { n: number; until: number }>();
+
   function keep<V>(m: Map<string, V>, key: string, value: V): void {
     m.delete(key);
     m.set(key, value);
@@ -124,12 +86,7 @@ export function createAccounts(options: AccountsOptions) {
       if (oldest !== undefined) m.delete(oldest);
     }
   }
-  /**
-   * The throttles' key for an address: an IPv6 caller by its /64 (one host holds a whole
-   * prefix), an IPv4 one as is. Done here, once, so every caller (the web sign-in and a
-   * device's `device.enroll`, RA-02) shares the same counters whatever form it passes
-   * (Sol's review of #418).
-   */
+
   const ipKey = (ip: string) => addressGroup(ip);
   function ipAllowed(address: string): boolean {
     const ip = ipKey(address);
@@ -142,37 +99,37 @@ export function createAccounts(options: AccountsOptions) {
     w.n++;
     return w.n <= PER_IP_PER_MIN;
   }
+
   const lockKey = (loginName: string, ip: string) =>
     `${loginName}\u0000${ipKey(ip)}`;
-  function isLocked(
+  const isLocked = (
     m: Map<string, { n: number; until: number }>,
     key: string,
     after: number,
-  ): boolean {
+  ) => {
     const f = m.get(key);
     return f !== undefined && f.n >= after && now() < f.until;
-  }
-  function countFailure(
+  };
+  const countFailure = (
     m: Map<string, { n: number; until: number }>,
     key: string,
-  ): void {
+  ) => {
     const f = m.get(key);
-    const n = f && now() < f.until ? f.n + 1 : 1;
-    keep(m, key, { n, until: now() + LOCK_MS });
-  }
+    keep(m, key, {
+      n: f && now() < f.until ? f.n + 1 : 1,
+      until: now() + LOCK_MS,
+    });
+  };
   const locked = (loginName: string, ip: string) =>
     isLocked(failures, lockKey(loginName, ip), LOCK_AFTER);
   const failed = (loginName: string, ip: string) =>
     countFailure(failures, lockKey(loginName, ip));
 
-  // Unauthenticated requests can each start an argon2id hash: bound how many run at once,
-  // and refuse (as rate limited) past a short queue, so a flood costs time, not memory.
   let hashing = 0;
   const hashQueue: (() => void)[] = [];
   async function withHashSlot<T>(work: () => Promise<T>): Promise<T | null> {
     if (hashing >= MAX_HASHING) {
       if (hashQueue.length >= MAX_HASH_QUEUE) return null;
-      // The slot is handed over by the finishing hash, so the count never overshoots.
       await new Promise<void>((resolve) => hashQueue.push(resolve));
     } else {
       hashing++;
@@ -186,7 +143,6 @@ export function createAccounts(options: AccountsOptions) {
     }
   }
 
-  // ── Sessions ──────────────────────────────────────────────────────────────────
   function startSession(
     userId: UserId,
     userAgent: string | null,
@@ -208,28 +164,20 @@ export function createAccounts(options: AccountsOptions) {
     return token;
   }
 
-  /** OB-94: one liveness rule across HTTP, WebSocket and sweep (3d idle, 30d absolute). */
   const isAlive = (
     row: { last_seen_at: number; expires_at: number },
     t: number,
   ): boolean => t < row.expires_at && t - row.last_seen_at < SESSION_IDLE_MS;
 
-  /**
-   * Deletes an expired session row and notifies `onRevoke` so every live socket for that
-   * session is closed and push subscriptions are removed immediately (INV-17, OB-94).
-   */
   function expireSession(digest: string): void {
     db.query("DELETE FROM sessions WHERE digest = ?").run(digest);
     options.onRevoke?.([digest]);
   }
 
-  /**
-   * The user a session token belongs to, or null (unknown, expired or idle too long).
-   * HTTP-time idle or absolute expiry closes the session's live sockets too (OB-94).
-   */
-  function sessionUser(token: string): UserId | null {
-    if (token.length < 20 || token.length > 256) return null;
-    const digest = digestOf(token);
+  function lookupSession(
+    digest: string,
+    touch: boolean,
+  ): { userId: UserId } | null {
     const row = db
       .query<
         { user_id: string; last_seen_at: number; expires_at: number },
@@ -244,50 +192,28 @@ export function createAccounts(options: AccountsOptions) {
       expireSession(digest);
       return null;
     }
-    if (t - row.last_seen_at > 60_000) {
+    if (touch && t - row.last_seen_at > 60_000) {
       db.query("UPDATE sessions SET last_seen_at = ? WHERE digest = ?").run(
         t,
         digest,
       );
     }
-    return row.user_id as UserId;
+    return { userId: row.user_id as UserId };
   }
 
-  /**
-   * OB-94: checks whether a session digest is still alive (within both `SESSION_IDLE_MS`
-   * and `SESSION_TTL_MS`). If it has expired, deletes the row and closes its live sockets
-   * immediately. When `touch` is true (user-originated requests — never heartbeats/pings
-   * or background polls), refreshes `last_seen_at` with the same 60-second write throttle
-   * as `sessionUser`.
-   */
+  function sessionUser(token: string): UserId | null {
+    if (token.length < 20 || token.length > 256) return null;
+    return lookupSession(digestOf(token), true)?.userId ?? null;
+  }
+
   function checkSession(digest: string, opts?: { touch?: boolean }): boolean {
-    const row = db
-      .query<{ last_seen_at: number; expires_at: number }, [string]>(
-        "SELECT last_seen_at, expires_at FROM sessions WHERE digest = ?",
-      )
-      .get(digest);
-    if (!row) return false;
-    const t = now();
-    if (!isAlive(row, t)) {
-      expireSession(digest);
-      return false;
-    }
-    if (opts?.touch && t - row.last_seen_at > 60_000) {
-      db.query("UPDATE sessions SET last_seen_at = ? WHERE digest = ?").run(
-        t,
-        digest,
-      );
-    }
-    return true;
+    return lookupSession(digest, opts?.touch === true) !== null;
   }
 
   function endSession(token: string): void {
-    const digest = digestOf(token);
-    db.query("DELETE FROM sessions WHERE digest = ?").run(digest);
-    options.onRevoke?.([digest]);
+    expireSession(digestOf(token));
   }
 
-  /** Every session of a user, for "sign out everywhere" and a password change. */
   function endAllSessions(userId: UserId): void {
     const rows = db
       .query<{ digest: string }, [string]>(
@@ -298,11 +224,6 @@ export function createAccounts(options: AccountsOptions) {
     options.onRevoke?.(rows.map((r) => r.digest));
   }
 
-  /**
-   * Password, then TOTP when it is on. A missing account costs the same hash as a wrong
-   * password, so timing doesn't tell which names exist. A TOTP step is spent by
-   * compare-and-set, so a code can't be used twice even by two racing requests.
-   */
   async function checkFactors(
     row: AccountRow | null | undefined,
     password: string,
@@ -340,12 +261,6 @@ export function createAccounts(options: AccountsOptions) {
       )
       .get(userId)?.disabled !== 0;
 
-  /** The session proved who it is within `REAUTH_MS` (at sign-in or by `reauth`). */
-  function recentAuth(digest: string): boolean {
-    const authAt = sessionAuthTime(digest);
-    return authAt !== null && now() - authAt < REAUTH_MS;
-  }
-
   function sessionAuthTime(digest: string): number | null {
     const row = db
       .query<
@@ -364,29 +279,21 @@ export function createAccounts(options: AccountsOptions) {
     return row.auth_at ?? row.created_at;
   }
 
-  /**
-   * OB-94: a live session (within both `SESSION_IDLE_MS` and `SESSION_TTL_MS`) is a trusted
-   * browser for everyday / narrowing step-up changes. An idle or expired session is ended
-   * and its live sockets closed immediately.
-   */
+  function recentAuth(digest: string): boolean {
+    const authAt = sessionAuthTime(digest);
+    return authAt !== null && now() - authAt < REAUTH_MS;
+  }
+
   function trustedSession(digest: string): boolean {
     return checkSession(digest, { touch: false });
   }
 
-  /** Only after the session's user proved who they are again (password or passkey). */
   function markRecent(digest: string, authAt = now()): void {
     db.query(
       "UPDATE sessions SET auth_at = MAX(COALESCE(auth_at, created_at), ?) WHERE digest = ?",
     ).run(authAt, digest);
   }
 
-  /**
-   * OB-94: ends every session past its absolute expiry (`SESSION_TTL_MS`) or idle for
-   * `SESSION_IDLE_MS`, and closes its live sockets (review F4, INV-17). An open socket that
-   * only answers heartbeats is NOT exempt: user-originated HTTP and WebSocket requests refresh
-   * `last_seen_at` via `sessionUser` / `checkSession`, while pings/heartbeats do not. Also
-   * closes any live socket whose session row is already missing.
-   */
   function sweepSessions(): void {
     const t = now();
     const rows = db
@@ -429,7 +336,6 @@ export function createAccounts(options: AccountsOptions) {
       return { ok: false, code: r === "ok" ? "invalid" : r };
     }
     failures.delete(lockKey(loginName, input.ip));
-    // A disabled member's right password still signs nobody in (H-11).
     if (isDisabled(row.user_id)) return { ok: false, code: "invalid" };
     return { ok: true, userId: row.user_id as UserId };
   }
@@ -443,15 +349,12 @@ export function createAccounts(options: AccountsOptions) {
   }
 
   return {
-    passkeySetupSkipped(userId: UserId): boolean {
-      return (
-        db
-          .query<{ skipped: number }, [string]>(
-            "SELECT passkey_setup_skipped AS skipped FROM accounts WHERE user_id = ?",
-          )
-          .get(userId)?.skipped === 1
-      );
-    },
+    passkeySetupSkipped: (userId: UserId): boolean =>
+      db
+        .query<{ skipped: number }, [string]>(
+          "SELECT passkey_setup_skipped AS skipped FROM accounts WHERE user_id = ?",
+        )
+        .get(userId)?.skipped === 1,
 
     skipPasskeySetup(userId: UserId): void {
       db.query(
@@ -461,19 +364,12 @@ export function createAccounts(options: AccountsOptions) {
 
     claimed,
     digestOf,
-    /** Only after a credential was verified for `userId` (the passkey routes). */
     startSession,
     sessionAuthTime,
     sessionUser,
     endSession,
     endAllSessions,
 
-    /**
-     * W-01: the first visitor to an unclaimed Hub creates the owner's login and is signed in.
-     * Throttled like a login. The insert is a compare-and-set on "the owner has no login" in
-     * an immediate transaction, so of two racing visitors (or two Hub processes) exactly one
-     * becomes the owner and the other gets `claimed`.
-     */
     async setupAdmin(input: {
       loginName: string;
       password: string;
@@ -516,7 +412,6 @@ export function createAccounts(options: AccountsOptions) {
       const t = now();
       const outcome = db
         .transaction(() => {
-          // After owner recovery, members keep their names (H-11).
           if (accountByLogin.get(loginName)) return "taken" as const;
           const inserted = db
             .query(
@@ -539,8 +434,6 @@ export function createAccounts(options: AccountsOptions) {
         };
       }
       logger.info("the first admin was created", { loginName });
-      // Token connections opened before the claim were the owner during setup; the token is
-      // no owner now (R11), so they go too (review F1).
       options.onClaimed?.();
       return {
         ok: true,
@@ -557,24 +450,17 @@ export function createAccounts(options: AccountsOptions) {
       userAgent: string | null;
     }): Promise<LoginResult> {
       const r = await verifyLogin(input);
-      if (!r.ok) return r;
-      return {
-        ok: true,
-        token: startSession(r.userId, input.userAgent),
-        userId: r.userId,
-      };
+      return r.ok
+        ? {
+            ok: true,
+            token: startSession(r.userId, input.userAgent),
+            userId: r.userId,
+          }
+        : r;
     },
 
-    /**
-     * The sign-in check without a session (RA-02: a device joining with the account's
-     * password). Same throttle, lockout and answers as `login`, so it is no softer a target.
-     */
     verifyLogin,
 
-    /**
-     * Step-up (T1.02): the signed-in user proves it again with their password (and TOTP),
-     * which makes the session `recentAuth` for `REAUTH_MS`. Throttled like a login.
-     */
     async reauth(input: {
       token: string;
       password: string;
@@ -601,11 +487,9 @@ export function createAccounts(options: AccountsOptions) {
     trustedSession,
     checkSession,
     markRecent,
-    /** Counts one unauthenticated attempt from `ip` (passkey sign-in starts share the budget). */
     attemptAllowed: ipAllowed,
     sweepSessions,
 
-    /** What the account page shows. Never a secret. */
     profile(
       userId: UserId,
     ): { loginName: string; totp: boolean; avatar?: string } | null {
@@ -623,7 +507,6 @@ export function createAccounts(options: AccountsOptions) {
       };
     },
 
-    /** Starts TOTP enrolment: a new seed, not yet required until `enableTotp` confirms it. */
     beginTotp(userId: UserId): { secret: string; uri: string } | null {
       const row = accountByUser.get(userId);
       if (!row) return null;
@@ -636,10 +519,8 @@ export function createAccounts(options: AccountsOptions) {
       return { secret, uri: totpUri(secret, row.login_name) };
     },
 
-    /** Turns TOTP on once the user shows a code from the new seed. */
     enableTotp(userId: UserId, code: string): boolean {
       const row = accountByUser.get(userId);
-      // Once on, re-confirming would reset the replay guard (review F7): begin again instead.
       if (!row?.totp_vault_ref || row.totp_enabled === 1) return false;
       const seed = vault.get(userId, row.totp_vault_ref);
       const step = seed ? verifyTotp(seed, code, now(), null) : null;
@@ -650,7 +531,6 @@ export function createAccounts(options: AccountsOptions) {
       return true;
     },
 
-    /** Changes the password and signs out every session, this one included. */
     async changePassword(
       userId: UserId,
       current: string,
@@ -664,8 +544,6 @@ export function createAccounts(options: AccountsOptions) {
       if (!row) {
         return { ok: false, code: "invalid", message: "no such account" };
       }
-      // A stolen session must not get a free password oracle (review F3): throttled and
-      // locked like a login.
       if (!ipAllowed(ip) || locked(row.login_name, ip)) {
         return { ok: false, code: "rate_limited", message: "too many tries" };
       }
@@ -702,15 +580,11 @@ export function createAccounts(options: AccountsOptions) {
       return { ok: true };
     },
 
-    // ── Invites and members (H-11) ──────────────────────────────────────────────
-
-    /** A new single-use invite. The token is shown once, to the owner; only its digest stays. */
-    createInvite(ownerId: UserId):
+    createInvite(
+      ownerId: UserId,
+    ):
       | { ok: true; token: string; inviteId: string; expiresAt: number }
-      | {
-          ok: false;
-          message: string;
-        } {
+      | { ok: false; message: string } {
       const t = now();
       const open = db
         .query<{ n: number }, [string, number]>(
@@ -729,7 +603,6 @@ export function createAccounts(options: AccountsOptions) {
       return { ok: true, token, inviteId, expiresAt: t + INVITE_TTL_MS };
     },
 
-    /** This owner's invites, newest first. Never the token (only its digest exists). */
     listInvites(ownerId: UserId) {
       const t = now();
       return db
@@ -765,21 +638,13 @@ export function createAccounts(options: AccountsOptions) {
         }));
     },
 
-    revokeInvite(ownerId: UserId, inviteId: string): boolean {
-      return (
-        db
-          .query(
-            "UPDATE invites SET revoked_at = ? WHERE invite_id = ? AND user_id = ? AND used_at IS NULL AND revoked_at IS NULL",
-          )
-          .run(now(), inviteId, ownerId).changes === 1
-      );
-    },
+    revokeInvite: (ownerId: UserId, inviteId: string): boolean =>
+      db
+        .query(
+          "UPDATE invites SET revoked_at = ? WHERE invite_id = ? AND user_id = ? AND used_at IS NULL AND revoked_at IS NULL",
+        )
+        .run(now(), inviteId, ownerId).changes === 1,
 
-    /**
-     * Creates a member from an invite and signs them in. The invite is spent in the same
-     * transaction that creates the account, so it works once even under races, and a
-     * refused account (a taken name) leaves it usable. Wrong tokens are throttled per address.
-     */
     async acceptInvite(input: {
       token: string;
       loginName: string;
@@ -802,12 +667,11 @@ export function createAccounts(options: AccountsOptions) {
         };
       }
       const digest = digestOf(input.token);
-      const t = now();
       const live = db
         .query<{ invite_id: string }, [string, number]>(
           "SELECT invite_id FROM invites WHERE digest = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
         )
-        .get(digest, t);
+        .get(digest, now());
       if (!live || input.token.length > 128) {
         countFailure(inviteFailures, `invite:${ipKey(input.ip)}`);
         return {
@@ -827,8 +691,6 @@ export function createAccounts(options: AccountsOptions) {
       const weak = checkPassword(input.password);
       if (weak) return { ok: false, code: "invalid", message: weak };
       if (accountByLogin.get(loginName)) {
-        // Counted like a wrong token: an invite link must not list who has an account
-        // (H-11 review LOW 2).
         countFailure(inviteFailures, `invite:${ipKey(input.ip)}`);
         return { ok: false, code: "taken", message: "that name is taken" };
       }
@@ -882,7 +744,6 @@ export function createAccounts(options: AccountsOptions) {
       };
     },
 
-    /** Everyone with an account, for the owner's People page. */
     listMembers() {
       return db
         .query<
@@ -910,10 +771,6 @@ export function createAccounts(options: AccountsOptions) {
         }));
     },
 
-    /**
-     * Disables or re-enables a member. Disabling ends every session and live connection of
-     * theirs at once (INV-17). The owner can't be disabled: recovery is `BOKY_RECOVER_OWNER`.
-     */
     setDisabled(userId: UserId, disabled: boolean): boolean {
       if (userId === ownerId) return false;
       const changed =
@@ -930,7 +787,6 @@ export function createAccounts(options: AccountsOptions) {
       return changed;
     },
 
-    /** The role of a signed-in user, for owner-only routes. */
     roleOf(userId: UserId): "owner" | "member" | null {
       const row = db
         .query<{ role: string; disabled: number }, [string]>(
@@ -941,12 +797,6 @@ export function createAccounts(options: AccountsOptions) {
       return row.role === "owner" ? "owner" : "member";
     },
 
-    /**
-     * Owner recovery (OQ-11): drops the owner's login, so the Hub is open for setup again and
-     * the next visitor becomes its admin (W-01). Only someone who can restart the Hub with
-     * `BOKY_RECOVER_OWNER=1` can do this, which makes "can restart the Hub" equal "is owner":
-     * written down in the threat model.
-     */
     resetOwner(): void {
       const row = accountByUser.get(ownerId);
       if (row?.totp_vault_ref) vault.delete(ownerId, row.totp_vault_ref);

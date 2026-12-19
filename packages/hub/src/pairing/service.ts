@@ -1,21 +1,5 @@
 /**
- * Joining a device by signing in (H-12; protocol in `@bokybot/protocol`'s pairing.ts).
- *
- * - **register** (pre-auth, node): the node proves it holds a new key, for this connection's
- *   nonce and this Hub's key, and gets a short user code. Nothing is trusted yet: the code
- *   only points at a pending request.
- * - **lookup / approve / deny** (signed-in user): the user sees the device's name and key
- *   fingerprint, and approves with the device's check code (carried in the link's fragment
- *   from the device in OB-104, or typed manually for older nodes), which the Hub still never
- *   sends (P-07 review M3). Approval needs a recent sign-in (step-up) and binds the device to
- *   the approving user's account, with a certificate signed by the Hub key.
- * - **poll** (pre-auth, node): the node collects its certificate once, then authenticates
- *   with `node.auth { method: "device-sig" }` (see `deviceSigAuthenticator`).
- * - **revoke** (user): the key stops working at once and the live connection closes.
- *
- * Abuse limits (T1.03): pending requests are capped per address (IPv6 per /64, behind a proxy
- * the client's address) and Hub-wide, where the oldest request nobody opened makes room;
- * they expire, and polling is paced. A wrong check code counts against the request; five end it.
+ * Device pairing and enrollment (H-12, RA-02).
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { NodeToHub } from "@bokybot/protocol";
@@ -71,7 +55,6 @@ type PollResult = ResultOf<typeof NodeToHub, "device.poll">;
 type EnrollParams = ParamsOf<typeof NodeToHub, "device.enroll">;
 type EnrollResult = ResultOf<typeof NodeToHub, "device.enroll">;
 
-/** The sign-in check `device.enroll` uses: the accounts service's `verifyLogin` (RA-02). */
 export type VerifyLogin = (input: {
   loginName: string;
   password: string;
@@ -82,16 +65,11 @@ export type VerifyLogin = (input: {
   | { ok: false; code: "invalid" | "totp_required" | "rate_limited" }
 >;
 
-/** What the connection layer knows about a pre-auth node connection. */
 export interface JoinContext {
-  /** This connection's `node.hello` nonce. */
   nonce: string;
   remoteAddress: string;
-  /** What the node said about itself in `node.hello`. Untrusted. */
   device?: DeviceInfo | undefined;
-  /** The request this connection registered, for a poll without proof. */
   joining?: UserCode | undefined;
-  /** RA-02: this connection's `device.enrollKey`, whose private half never leaves it. */
   seal?: { privateKey: CryptoKey; sealKey: string } | undefined;
 }
 
@@ -107,7 +85,6 @@ interface Join {
   expiresAt: number;
   lastPollAt: number | undefined;
   checkTries: number;
-  /** A signed-in user opened it: an honest request someone is acting on. */
   lookedUp: boolean;
   status: "pending" | "approved" | "denied";
   approved?: Extract<PollResult, { status: "approved" }>;
@@ -116,30 +93,21 @@ interface Join {
 export interface PairingOptions {
   devices: DevicesRepo;
   hubKey: HubKey;
-  /** Shown on the node next to the Hub's fingerprint. */
   hubName: string;
-  /** Where the approval page is: `<origin>/device`. */
   pageOrigin: () => string;
   events?: DeviceEventSink;
-  /** Ends a revoked or deleted device's live connection. */
   disconnect: (deviceId: DeviceId) => void;
-  /** Runs after a device row is deleted from storage. */
   onDelete?: (device: Device, ts: number) => void;
   logger?: Logger;
   now?: () => number;
-  /** Pending requests Hub-wide. Default 500. */
   maxPending?: number;
-  /** The policy a new device starts with: its user's approval mode (H-13). */
   newDevicePolicy?: (userId: UserId) => DevicePolicy;
-  /** Checks a password sign-in for `device.enroll` (RA-02). Unset: enrolling is refused. */
   verifyLogin?: VerifyLogin;
 }
 
 const unauthenticated = () =>
   new RpcError(ErrorCode.Unauthenticated, "invalid signature");
 const notFound = () => new RpcError(ErrorCode.NotFound, "no such join request");
-
-/** Constant time, so a wrong check code doesn't leak how much of it was right. */
 const sameCode = (a: string, b: string) =>
   a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
@@ -152,14 +120,19 @@ export function createPairing(options: PairingOptions) {
   const purge = () => {
     const t = now();
     for (const [code, j] of joins) {
-      // Approved and denied requests wait for one more poll, but no longer than they'd live.
       if (t > j.expiresAt) joins.delete(code);
     }
   };
+
+  const replaceByKey = (publicKey: string) => {
+    for (const [code, j] of joins) {
+      if (j.publicKey === publicKey) joins.delete(code);
+    }
+  };
+
   const newUserCode = (): UserCode => {
     for (;;) {
-      const bytes = randomBytes(8);
-      const chars = [...bytes].map(
+      const chars = [...randomBytes(8)].map(
         (b) => USER_CODE_ALPHABET[b % USER_CODE_ALPHABET.length],
       );
       const code =
@@ -167,12 +140,61 @@ export function createPairing(options: PairingOptions) {
       if (!joins.has(code)) return code;
     }
   };
-  /** A request a signed-in user may act on: pending and not expired. */
+
   const pendingJoin = (code: UserCode): Join | undefined => {
     purge();
     const j = joins.get(code);
-    return j && j.status === "pending" ? j : undefined;
+    return j?.status === "pending" ? j : undefined;
   };
+
+  async function issue(
+    userId: UserId,
+    d: { publicKey: string; name: string; info: DeviceInfo | undefined },
+  ): Promise<Omit<Extract<PollResult, { status: "approved" }>, "status">> {
+    const issuedAt = now();
+    const deviceId = newId("device") as DeviceId;
+    const serial = randomBytes(16).toString("hex");
+    const unsigned = {
+      v: 0 as const,
+      serial,
+      deviceId,
+      userId,
+      publicKey: d.publicKey,
+      hubKeyId: hubKey.keyId,
+      issuedAt,
+    };
+    try {
+      const sig = await hubKey.sign(deviceCertificateSigningInput(unsigned));
+      const device = devices.create(userId, {
+        id: deviceId,
+        name: d.name.trim() || "New device",
+        kind: d.info ? kindFor(d.info) : "desktop",
+        ...(d.info ? { info: d.info } : {}),
+        status: "offline",
+        createdAt: issuedAt,
+        publicKey: d.publicKey,
+        certSerial: serial,
+        ...(options.newDevicePolicy
+          ? { policy: options.newDevicePolicy(userId) }
+          : {}),
+      });
+      options.events?.publish(userId, {
+        ts: issuedAt,
+        type: "device.updated",
+        data: { device },
+      });
+      log.info("a device joined", { deviceId, userId });
+      return {
+        deviceId,
+        userId,
+        deviceName: device.name,
+        certificate: { ...unsigned, sig },
+      };
+    } catch (err) {
+      log.warn("approving a device failed", { err });
+      throw new RpcError(ErrorCode.Conflict, "this device can't be added");
+    }
+  }
 
   async function register(
     ctx: JoinContext,
@@ -198,10 +220,7 @@ export function createPairing(options: PairingOptions) {
       throw new RpcError(ErrorCode.InvalidParams, "unusable public key");
     }
     purge();
-    // One request per key: registering again replaces the earlier one.
-    for (const [code, j] of joins) {
-      if (j.publicKey === p.publicKey) joins.delete(code);
-    }
+    replaceByKey(p.publicKey);
     const pending = [...joins.values()].filter((j) => j.status === "pending");
     const group = addressGroup(ctx.remoteAddress);
     if (
@@ -211,8 +230,6 @@ export function createPairing(options: PairingOptions) {
       throw new RpcError(ErrorCode.RateLimited, "too many devices are joining");
     }
     if (pending.length >= (options.maxPending ?? MAX_PENDING)) {
-      // Full: strangers must not be able to wall off joining (review M1). The oldest request
-      // nobody has opened goes; one a user is looking at stays.
       const idle = pending.find((j) => !j.lookedUp);
       if (!idle) {
         throw new RpcError(
@@ -259,7 +276,6 @@ export function createPairing(options: PairingOptions) {
   async function poll(ctx: JoinContext, p: PollParams): Promise<PollResult> {
     let join: Join | undefined;
     if (p.proof) {
-      // From a new connection: proof of the registered key, for this connection's nonce.
       const { proof } = p;
       const valid = await verify(
         proof.publicKey,
@@ -286,7 +302,6 @@ export function createPairing(options: PairingOptions) {
     }
     join.lastPollAt = t;
     if (join.status === "approved" && join.approved) {
-      // Handed over once.
       joins.delete(join.userCode);
       return join.approved;
     }
@@ -314,7 +329,6 @@ export function createPairing(options: PairingOptions) {
     if (!sameCode(p.checkCode, join.checkCode)) {
       join.checkTries++;
       if (join.checkTries >= MAX_CHECK_TRIES) {
-        // Five wrong check codes: someone is guessing. The device has to ask again.
         join.status = "denied";
         log.warn("a join request was refused after wrong check codes", {
           fingerprint: join.fingerprint,
@@ -325,7 +339,6 @@ export function createPairing(options: PairingOptions) {
         "the check code doesn't match the device",
       );
     }
-    // Claim it first, so two approvals racing can't both register the device.
     join.status = "approved";
     try {
       const issued = await issue(userId, {
@@ -336,67 +349,11 @@ export function createPairing(options: PairingOptions) {
       join.approved = { status: "approved", ...issued };
       return issued.deviceId;
     } catch (err) {
-      // A clash (the same key already registered) or a storage failure: nothing was granted.
       join.status = "denied";
       throw err;
     }
   }
 
-  /** Makes the device and its certificate: the one place a device key is granted. */
-  async function issue(
-    userId: UserId,
-    d: { publicKey: string; name: string; info: DeviceInfo | undefined },
-  ): Promise<Omit<Extract<PollResult, { status: "approved" }>, "status">> {
-    const issuedAt = now();
-    const deviceId = newId("device") as DeviceId;
-    const serial = randomBytes(16).toString("hex");
-    const unsigned = {
-      v: 0 as const,
-      serial,
-      deviceId,
-      userId,
-      publicKey: d.publicKey,
-      hubKeyId: hubKey.keyId,
-      issuedAt,
-    };
-    try {
-      const sig = await hubKey.sign(deviceCertificateSigningInput(unsigned));
-      const name = d.name.trim() || "New device";
-      const device = devices.create(userId, {
-        id: deviceId,
-        name,
-        kind: d.info ? kindFor(d.info) : "desktop",
-        ...(d.info ? { info: d.info } : {}),
-        status: "offline",
-        createdAt: issuedAt,
-        publicKey: d.publicKey,
-        certSerial: serial,
-        ...(options.newDevicePolicy
-          ? { policy: options.newDevicePolicy(userId) }
-          : {}),
-      });
-      options.events?.publish(userId, {
-        ts: issuedAt,
-        type: "device.updated",
-        data: { device },
-      });
-      log.info("a device joined", { deviceId, userId });
-      return {
-        deviceId,
-        userId,
-        deviceName: device.name,
-        certificate: { ...unsigned, sig },
-      };
-    } catch (err) {
-      log.warn("approving a device failed", { err });
-      throw new RpcError(ErrorCode.Conflict, "this device can't be added");
-    }
-  }
-
-  /**
-   * RA-02: this connection's sealing key for `device.enroll`, fresh, signed with the Hub
-   * key so the node can tell it from an impostor's. The caller keeps the private half.
-   */
   async function enrollKey(ctx: JoinContext): Promise<{
     result: ResultOf<typeof NodeToHub, "device.enrollKey">;
     privateKey: CryptoKey;
@@ -415,12 +372,6 @@ export function createPairing(options: PairingOptions) {
     };
   }
 
-  /**
-   * RA-02: joining by signing in on the device. The proof is checked before the password,
-   * so a request that can't even sign costs no password hash; the password then goes
-   * through the same check as a web sign-in, with this connection's address for the
-   * throttle. The password is never kept, logged or put in an error.
-   */
   async function enroll(
     ctx: JoinContext,
     p: EnrollParams,
@@ -444,8 +395,6 @@ export function createPairing(options: PairingOptions) {
       p.sig,
     );
     if (!valid) throw unauthenticated();
-    // The credentials were sealed to this connection's key for this very enrolment; any
-    // other key, field or byte opens nothing (Sol's review of #418).
     if (!ctx.seal) {
       throw new RpcError(
         ErrorCode.InvalidRequest,
@@ -470,14 +419,12 @@ export function createPairing(options: PairingOptions) {
       loginName: p.loginName,
       password: creds.password,
       totp: creds.totp,
-      // The raw address: the accounts service keys its throttles (by /64 for IPv6) itself.
       ip: ctx.remoteAddress,
     });
     if (!login.ok) {
       if (login.code === "rate_limited") {
         throw new RpcError(ErrorCode.RateLimited, "too many sign-in attempts");
       }
-      // One answer for a wrong name and a wrong password (as `/api/auth/login`).
       throw new RpcError(
         ErrorCode.Unauthenticated,
         login.code === "totp_required"
@@ -486,11 +433,8 @@ export function createPairing(options: PairingOptions) {
         { reason: login.code },
       );
     }
-    // A browser request for the same key is superseded: this one is decided.
     purge();
-    for (const [code, j] of joins) {
-      if (j.publicKey === p.publicKey) joins.delete(code);
-    }
+    replaceByKey(p.publicKey);
     const issued = await issue(login.userId, {
       publicKey: p.publicKey,
       name: p.name,
@@ -513,8 +457,7 @@ export function createPairing(options: PairingOptions) {
   const handler: ConnectionHandler = {
     client: {
       methods: {
-        "device.lookup": (conn: ClientConnection, p) => {
-          void conn;
+        "device.lookup": (_conn: ClientConnection, p) => {
           const join = pendingJoin(p.userCode);
           if (!join) throw notFound();
           join.lookedUp = true;
@@ -530,8 +473,7 @@ export function createPairing(options: PairingOptions) {
         "device.approve": async (conn: ClientConnection, p) => ({
           deviceId: await approve(conn.identity.userId, p),
         }),
-        "device.deny": (conn: ClientConnection, p) => {
-          void conn;
+        "device.deny": (_conn: ClientConnection, p) => {
           const join = pendingJoin(p.userCode);
           if (!join) return { denied: false };
           join.status = "denied";
@@ -562,17 +504,10 @@ export function createPairing(options: PairingOptions) {
         "device.delete": (conn: ClientConnection, p) => {
           const { userId } = conn.identity;
           const device = devices.get(userId, p.deviceId);
-          if (!device) {
-            return { deleted: false };
-          }
+          if (!device) return { deleted: false };
           const ts = now();
-          // Capture audience before `devices.delete` cascades `device_shares`.
           const audience = audienceOf(device);
-          if (!devices.delete(userId, p.deviceId)) {
-            return { deleted: false };
-          }
-          // Disconnect after delete so `nodes.registry.close` sees the device is gone and
-          // emits no trailing `device.status`, and any immediate reconnect sees no authRecord.
+          if (!devices.delete(userId, p.deviceId)) return { deleted: false };
           options.disconnect(p.deviceId);
           options.onDelete?.(device, ts);
           for (const recipient of audience) {
@@ -595,7 +530,6 @@ export function createPairing(options: PairingOptions) {
     enroll,
     enrollKey,
     handler,
-    /** For tests and the console: requests waiting for a decision. */
     pendingCount: () => {
       purge();
       return [...joins.values()].filter((j) => j.status === "pending").length;

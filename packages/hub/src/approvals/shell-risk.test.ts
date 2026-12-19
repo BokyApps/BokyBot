@@ -626,6 +626,33 @@ describe("effectiveCommandRisk (OB-90)", () => {
     ).toBe("exec");
   });
 
+  test("classifies vault_ssh command argument same as shell", () => {
+    expect(
+      effectiveCommandRisk(
+        {
+          tool: "vault_ssh",
+          args: { host: "prod", command: "rm -rf /var/www" },
+        },
+        "exec",
+      ),
+    ).toBe("destructive");
+    expect(
+      effectiveCommandRisk(
+        {
+          tool: "vault_ssh",
+          args: { host: "prod", command: "ls -la /var/log" },
+        },
+        "exec",
+      ),
+    ).toBe("exec");
+    expect(
+      effectiveCommandRisk(
+        { tool: "vault_ssh", args: { host: "prod" } },
+        "exec",
+      ),
+    ).toBe("destructive");
+  });
+
   test("multi-flag node/bun -e inspects every eval argument (does not short-circuit on first safe -e)", () => {
     expect(
       classifyShellCommand(
