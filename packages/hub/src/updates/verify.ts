@@ -1,26 +1,13 @@
-/**
- * Ed25519 signature + downgrade verification for signed BokyBot releases (SEC-26, INV-22).
- *
- * Kept self-contained inside `@bokybot/hub` and aligned field-for-field with
- * `deploy/verify-release.ts` so container builds never depend on files outside `packages/`.
- */
+import { z } from "zod";
 
 export const RELEASE_FORMAT = "bokybot-release/1";
-
-const RELEASE_TARGETS = new Set([
-  "bun-linux-x64",
-  "bun-linux-arm64",
-  "bun-windows-x64",
-  "bun-windows-arm64",
-  "bun-darwin-arm64",
-]);
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const VERSION_RE = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const KEY_RE = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const SIG_RE = /^[A-Za-z0-9_-]{85}[AQgw]$/;
-const REPOSITORY_RE =
+const REPO_RE =
   /^[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+$/;
 
 export type ReleaseVerdict =
@@ -28,34 +15,58 @@ export type ReleaseVerdict =
   | { kind: "installed"; version: string; createdAt: number }
   | { kind: "refused"; error: string };
 
-interface ReleaseManifest {
-  version: string;
-  createdAt: number;
-  images: { ref: string; digest: string }[];
-  artifacts: { target: string; filename: string; sha256: string }[];
-  installer?: { filename: string; sha256: string };
-}
+const assetNameSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine((v) => !v.includes("/") && !v.includes("\\") && !v.includes(".."));
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+const ManifestSchema = z.object({
+  version: z.string().regex(VERSION_RE),
+  createdAt: z.number().int().nonnegative(),
+  images: z.array(
+    z.object({
+      ref: z.string().min(1).max(512),
+      digest: z.string().regex(DIGEST_RE),
+    }),
+  ),
+  artifacts: z
+    .array(
+      z.object({
+        target: z.enum([
+          "bun-linux-x64",
+          "bun-linux-arm64",
+          "bun-windows-x64",
+          "bun-windows-arm64",
+          "bun-darwin-arm64",
+        ]),
+        filename: assetNameSchema,
+        sha256: z.string().regex(SHA256_RE),
+      }),
+    )
+    .min(1)
+    .refine((list) => new Set(list.map((a) => a.target)).size === list.length),
+  installer: z
+    .object({ filename: assetNameSchema, sha256: z.string().regex(SHA256_RE) })
+    .optional(),
+});
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
 
 function fromBase64Url(s: string): Uint8Array | null {
   if (!/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) return null;
-  const bin = atob(s.replaceAll("-", "+").replaceAll("_", "/"));
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
-}
-
-function hex(bytes: Uint8Array): string {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function sha256(bytes: Uint8Array): Promise<string> {
-  return hex(
-    new Uint8Array(
-      await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>),
-    ),
+  return Uint8Array.from(
+    atob(s.replaceAll("-", "+").replaceAll("_", "/")),
+    (c) => c.charCodeAt(0),
   );
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const d = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>),
+  );
+  return Array.from(d, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function canonicalJson(value: unknown): string {
@@ -65,134 +76,60 @@ function canonicalJson(value: unknown): string {
     return s;
   }
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const record = value as Record<string, unknown>;
-  const entries = Object.keys(record)
-    .filter((k) => record[k] !== undefined)
+  const rec = value as Record<string, unknown>;
+  return `{${Object.keys(rec)
+    .filter((k) => rec[k] !== undefined)
     .sort()
-    .map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`);
-  return `{${entries.join(",")}}`;
-}
-
-const isAssetName = (value: unknown): value is string =>
-  typeof value === "string" &&
-  value.length > 0 &&
-  value.length <= 256 &&
-  !value.includes("/") &&
-  !value.includes("\\") &&
-  !value.includes("..");
-
-function parseManifest(raw: unknown): ReleaseManifest | null {
-  if (!isRecord(raw)) return null;
-  const { version, createdAt, images, artifacts, installer } = raw;
-  if (typeof version !== "string" || !VERSION_RE.test(version)) return null;
-  if (
-    typeof createdAt !== "number" ||
-    !Number.isInteger(createdAt) ||
-    createdAt < 0
-  ) {
-    return null;
-  }
-  if (!Array.isArray(images) || !Array.isArray(artifacts)) return null;
-  if (artifacts.length === 0) return null;
-  const outImages: ReleaseManifest["images"] = [];
-  for (const img of images) {
-    if (!isRecord(img)) return null;
-    const { ref, digest } = img;
-    if (typeof ref !== "string" || ref.length === 0 || ref.length > 512) {
-      return null;
-    }
-    if (typeof digest !== "string" || !DIGEST_RE.test(digest)) return null;
-    outImages.push({ ref, digest });
-  }
-  const seen = new Set<string>();
-  const outArtifacts: ReleaseManifest["artifacts"] = [];
-  for (const art of artifacts) {
-    if (!isRecord(art)) return null;
-    const { target, filename, sha256: sum } = art;
-    if (typeof target !== "string" || !RELEASE_TARGETS.has(target)) return null;
-    if (!isAssetName(filename)) return null;
-    if (typeof sum !== "string" || !SHA256_RE.test(sum)) return null;
-    if (seen.has(target)) return null;
-    seen.add(target);
-    outArtifacts.push({ target, filename, sha256: sum });
-  }
-  const out: ReleaseManifest = {
-    version,
-    createdAt,
-    images: outImages,
-    artifacts: outArtifacts,
-  };
-  if (installer !== undefined) {
-    if (!isRecord(installer)) return null;
-    const { filename, sha256: sum } = installer;
-    if (!isAssetName(filename)) return null;
-    if (typeof sum !== "string" || !SHA256_RE.test(sum)) return null;
-    out.installer = { filename, sha256: sum };
-  }
-  return out;
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`)
+    .join(",")}}`;
 }
 
 function repositoryOf(ref: string): string | null {
   if (ref.includes("@")) return null;
-  const slash = ref.lastIndexOf("/");
-  const colon = ref.indexOf(":", slash + 1);
+  const colon = ref.indexOf(":", ref.lastIndexOf("/") + 1);
   const repo = colon === -1 ? ref : ref.slice(0, colon);
-  return REPOSITORY_RE.test(repo) ? repo : null;
+  return REPO_RE.test(repo) ? repo : null;
 }
 
-type Precedence = { core: [bigint, bigint, bigint]; pre: string[] };
-
-function precedence(version: string): Precedence | null {
-  if (!VERSION_RE.test(version)) return null;
-  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:([-+])([0-9A-Za-z.-]+))?$/.exec(version);
+function precedence(v: string) {
+  const m =
+    VERSION_RE.test(v) &&
+    /^v?(\d+)\.(\d+)\.(\d+)(?:([-+])([0-9A-Za-z.-]+))?$/.exec(v);
   if (!m) return null;
-  const pre = m[4] === "-" && m[5] !== undefined ? m[5].split(".") : [];
   return {
-    core: [BigInt(m[1] ?? 0), BigInt(m[2] ?? 0), BigInt(m[3] ?? 0)],
-    pre,
+    core: [BigInt(m[1] ?? 0), BigInt(m[2] ?? 0), BigInt(m[3] ?? 0)] as const,
+    pre: m[4] === "-" && m[5] !== undefined ? m[5].split(".") : [],
   };
 }
 
-/** SemVer ordering: negative when `a` is older than `b`, null if either isn't SemVer. */
 export function compareVersions(a: string, b: string): number | null {
   const pa = precedence(a);
   const pb = precedence(b);
   if (!pa || !pb) return null;
   for (let i = 0; i < 3; i++) {
-    const x = pa.core[i] as bigint;
-    const y = pb.core[i] as bigint;
-    if (x !== y) return x < y ? -1 : 1;
+    const d = (pa.core[i] as bigint) - (pb.core[i] as bigint);
+    if (d !== 0n) return d < 0n ? -1 : 1;
   }
-  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
-  if (pa.pre.length === 0) return 1;
-  if (pb.pre.length === 0) return -1;
+  if (!pa.pre.length && !pb.pre.length) return 0;
+  if (!pa.pre.length) return 1;
+  if (!pb.pre.length) return -1;
   for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i++) {
     const x = pa.pre[i];
     const y = pb.pre[i];
-    if (x === undefined) return -1;
-    if (y === undefined) return 1;
+    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
     const xn = /^\d+$/.test(x);
     const yn = /^\d+$/.test(y);
     if (xn && yn) {
       const d = BigInt(x) - BigInt(y);
       if (d !== 0n) return d < 0n ? -1 : 1;
-    } else if (xn !== yn) {
-      return xn ? -1 : 1;
-    } else if (x !== y) {
-      return x < y ? -1 : 1;
-    }
+    } else if (xn !== yn) return xn ? -1 : 1;
+    else if (x !== y) return x < y ? -1 : 1;
   }
   return 0;
 }
 
-export function isValidSemVer(version: string): boolean {
-  return VERSION_RE.test(version);
-}
+export const isValidSemVer = (version: string) => VERSION_RE.test(version);
 
-/**
- * Verifies a signed release envelope against the pinned Ed25519 key and installed version.
- * Refuses tampered manifests, key mismatches, and downgrades; error messages never echo payload data.
- */
 export async function checkSignedRelease(
   raw: unknown,
   pinnedKey: string,
@@ -210,18 +147,19 @@ export async function checkSignedRelease(
   if (!isRecord(raw) || raw.format !== RELEASE_FORMAT) {
     return refuse("the signed release does not parse");
   }
-  if (raw.keyId !== `sha256:${await sha256(keyBytes)}`) {
+  if (raw.keyId !== `sha256:${await sha256Hex(keyBytes)}`) {
     return refuse("the release is not signed by the pinned key");
   }
   if (typeof raw.signature !== "string" || !SIG_RE.test(raw.signature)) {
     return refuse("the signature is malformed");
   }
-  const manifest = parseManifest(raw.manifest);
-  if (manifest === null) return refuse("the manifest does not parse");
+  const parsed = ManifestSchema.safeParse(raw.manifest);
+  if (!parsed.success) return refuse("the manifest does not parse");
+  const manifest = parsed.data;
   const sig = fromBase64Url(raw.signature);
   let ok = false;
   try {
-    const publicKey = await crypto.subtle.importKey(
+    const pub = await crypto.subtle.importKey(
       "raw",
       keyBytes as Uint8Array<ArrayBuffer>,
       { name: "Ed25519" },
@@ -230,7 +168,7 @@ export async function checkSignedRelease(
     );
     ok = await crypto.subtle.verify(
       { name: "Ed25519" },
-      publicKey,
+      pub,
       sig as Uint8Array<ArrayBuffer>,
       new TextEncoder().encode(canonicalJson(manifest)),
     );
@@ -240,7 +178,7 @@ export async function checkSignedRelease(
   if (!ok) return refuse("the signature does not verify");
 
   const [image, ...more] = manifest.images;
-  if (image === undefined || more.length > 0) {
+  if (!image || more.length > 0) {
     return refuse("the release must name exactly one Hub image");
   }
   const repo = repositoryOf(image.ref);

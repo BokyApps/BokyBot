@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { access, readdir, rm } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import {
   type Bot,
@@ -56,7 +56,7 @@ interface GitAccountRow {
 }
 
 export interface GitServiceOptions {
-  storage: Pick<Storage, "db" | "bots">;
+  storage: Pick<Storage, "db" | "bots"> & Partial<Pick<Storage, "users">>;
   stream: Pick<EventStream, "commit">;
   items: Pick<
     VaultItems,
@@ -73,7 +73,6 @@ export interface GitServiceOptions {
 }
 
 const SYNC_FRESH_MS = 60_000;
-
 const PERM_LABEL: Record<BotRepoPermission, string> = {
   read: "read-only (clone, read files/issues/PRs; no push or mutations)",
   branch_pr:
@@ -81,114 +80,109 @@ const PERM_LABEL: Record<BotRepoPermission, string> = {
   write: "full write (push any branch, create/comment/merge issues & PRs)",
 };
 
-function toView(row: GitAccountRow): GitAccountView {
+const pathExists = (p: string) =>
+  access(p).then(
+    () => true,
+    () => false,
+  );
+const repoSyncKey = (
+  botId: BotId,
+  r: Pick<BotRepoAccess, "accountId" | "owner" | "name">,
+) => `${botId}:${r.accountId}:${r.owner.toLowerCase()}/${r.name.toLowerCase()}`;
+
+function toView(r: GitAccountRow): GitAccountView {
   return {
-    id: row.id,
-    provider: row.provider,
-    label: row.label,
-    baseUrl: row.base_url,
-    ...(row.username ? { username: row.username } : {}),
-    ...(row.email ? { email: row.email } : {}),
-    status: row.status,
-    ...(row.last_error ? { lastError: row.last_error } : {}),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    ...(row.last_used_at !== null ? { lastUsedAt: row.last_used_at } : {}),
+    id: r.id,
+    provider: r.provider,
+    label: r.label,
+    baseUrl: r.base_url,
+    ...(r.username ? { username: r.username } : {}),
+    ...(r.email ? { email: r.email } : {}),
+    status: r.status,
+    ...(r.last_error ? { lastError: r.last_error } : {}),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    ...(r.last_used_at !== null ? { lastUsedAt: r.last_used_at } : {}),
   };
 }
 
-function repoSyncKey(
-  botId: BotId,
-  r: Pick<BotRepoAccess, "accountId" | "owner" | "name">,
-): string {
-  return `${botId}:${r.accountId}:${r.owner.toLowerCase()}/${r.name.toLowerCase()}`;
-}
-
 function createGitAccountsRepo(db: Database) {
-  const cols = `id, user_id, provider, label, base_url, username, email, vault_ref, status, last_error, created_at, updated_at, last_used_at`;
+  const cols =
+    "id, user_id, provider, label, base_url, username, email, vault_ref, status, last_error, created_at, updated_at, last_used_at";
+  const get = (userId: UserId, id: GitAccountId) =>
+    db
+      .query<GitAccountRow, [string, string]>(
+        `SELECT ${cols} FROM git_accounts WHERE id = ? AND user_id = ?`,
+      )
+      .get(id, userId) ?? null;
 
   return {
-    list(userId: UserId): GitAccountRow[] {
-      return db
+    list: (userId: UserId) =>
+      db
         .query<GitAccountRow, [string]>(
           `SELECT ${cols} FROM git_accounts WHERE user_id = ? ORDER BY created_at, id`,
         )
-        .all(userId);
-    },
-    get(userId: UserId, id: GitAccountId): GitAccountRow | null {
-      return (
-        db
-          .query<GitAccountRow, [string, string]>(
-            `SELECT ${cols} FROM git_accounts WHERE id = ? AND user_id = ?`,
-          )
-          .get(id, userId) ?? null
-      );
-    },
-    insert(row: GitAccountRow): void {
-      db.query(
-        `INSERT INTO git_accounts (${cols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        row.id,
-        row.user_id,
-        row.provider,
-        row.label,
-        row.base_url,
-        row.username,
-        row.email,
-        row.vault_ref,
-        row.status,
-        row.last_error,
-        row.created_at,
-        row.updated_at,
-        row.last_used_at,
-      );
-    },
+        .all(userId),
+    get,
+    insert: (r: GitAccountRow) =>
+      db
+        .query(
+          `INSERT INTO git_accounts (${cols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          r.id,
+          r.user_id,
+          r.provider,
+          r.label,
+          r.base_url,
+          r.username,
+          r.email,
+          r.vault_ref,
+          r.status,
+          r.last_error,
+          r.created_at,
+          r.updated_at,
+          r.last_used_at,
+        ),
     update(
       userId: UserId,
       id: GitAccountId,
-      patch: Partial<{
-        label: string;
-        username: string | null;
-        email: string | null;
-        vault_ref: string;
-        status: "connected" | "unverified" | "error";
-        last_error: string | null;
-        updated_at: number;
-        last_used_at: number | null;
-      }>,
-    ): GitAccountRow | null {
-      const existing = this.get(userId, id);
+      patch: Partial<
+        Omit<
+          GitAccountRow,
+          "id" | "user_id" | "provider" | "base_url" | "created_at"
+        >
+      >,
+    ) {
+      const existing = get(userId, id);
       if (!existing) return null;
-      const next: GitAccountRow = { ...existing, ...patch };
+      const n = { ...existing, ...patch };
       db.query(
-        `UPDATE git_accounts
-         SET label = ?, username = ?, email = ?, vault_ref = ?, status = ?, last_error = ?, updated_at = ?, last_used_at = ?
-         WHERE id = ? AND user_id = ?`,
+        "UPDATE git_accounts SET label = ?, username = ?, email = ?, vault_ref = ?, status = ?, last_error = ?, updated_at = ?, last_used_at = ? WHERE id = ? AND user_id = ?",
       ).run(
-        next.label,
-        next.username,
-        next.email,
-        next.vault_ref,
-        next.status,
-        next.last_error,
-        next.updated_at,
-        next.last_used_at,
+        n.label,
+        n.username,
+        n.email,
+        n.vault_ref,
+        n.status,
+        n.last_error,
+        n.updated_at,
+        n.last_used_at,
         id,
         userId,
       );
-      return next;
+      return n;
     },
-    touchUse(userId: UserId, id: GitAccountId, at: number): void {
-      db.query(
-        `UPDATE git_accounts SET last_used_at = ? WHERE id = ? AND user_id = ?`,
-      ).run(at, id, userId);
-    },
-    remove(userId: UserId, id: GitAccountId): boolean {
-      const info = db
-        .query(`DELETE FROM git_accounts WHERE id = ? AND user_id = ?`)
-        .run(id, userId);
-      return info.changes > 0;
-    },
+    touchUse: (userId: UserId, id: GitAccountId, at: number) =>
+      db
+        .query(
+          "UPDATE git_accounts SET last_used_at = ? WHERE id = ? AND user_id = ?",
+        )
+        .run(at, id, userId),
+    remove: (userId: UserId, id: GitAccountId) =>
+      db
+        .query("DELETE FROM git_accounts WHERE id = ? AND user_id = ?")
+        .run(id, userId).changes > 0,
   };
 }
 
@@ -202,30 +196,64 @@ export function createGitService(options: GitServiceOptions) {
   const repo = createGitAccountsRepo(storage.db);
   const lastSyncedAt = new Map<string, number>();
 
-  const localPathOf = (botId: BotId, access: BotRepoAccess): string =>
-    repoLocalDir(
-      botWorkspace(dataDir, botId),
-      access.baseUrl,
-      access.owner,
-      access.name,
-    );
+  const isOwnerUser = (userId: UserId) =>
+    storage.users
+      ? storage.users.get(userId)?.role === "owner"
+      : storage.db
+          .query<{ role: string }, [string]>(
+            "SELECT role FROM users WHERE id = ?",
+          )
+          .get(userId)?.role === "owner";
+
+  const creds = (
+    row: Pick<GitAccountRow, "id" | "provider" | "base_url">,
+    allowPrivate: boolean,
+  ) => ({
+    id: row.id,
+    provider: row.provider,
+    baseUrl: row.base_url,
+    allowPrivate,
+  });
+
+  const withSecret = async <T>(
+    token: string,
+    fallback: string,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const release = logger.addSecret(token);
+    try {
+      return await fn();
+    } catch (err) {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        scrubValues(
+          logger,
+          err instanceof Error ? err.message : fallback,
+          token,
+        ),
+      );
+    } finally {
+      release();
+    }
+  };
+
+  const localPathOf = (botId: BotId, a: BotRepoAccess) =>
+    repoLocalDir(botWorkspace(dataDir, botId), a.baseUrl, a.owner, a.name);
 
   const resolveAccountForOwner = (
     userId: UserId,
     id: GitAccountId,
     tool: string,
-  ): { row: GitAccountRow; token: string } => {
+  ) => {
     const row = repo.get(userId, id);
-    if (!row) {
+    if (!row)
       throw new RpcError(ErrorCode.NotFound, "no Git account by that id");
-    }
     const found = items.resolveForOwner(userId, row.vault_ref, {
       type: "api_key",
       tool,
     });
-    if ("error" in found) {
+    if ("error" in found)
       throw new RpcError(ErrorCode.InvalidParams, found.error);
-    }
     return { row, token: found.values.key };
   };
 
@@ -233,44 +261,25 @@ export function createGitService(options: GitServiceOptions) {
     ctx: Pick<HubToolContext, "userId" | "bot">,
     id: GitAccountId,
     tool: string,
-  ):
-    | {
-        row: GitAccountRow;
-        account: {
-          id: GitAccountId;
-          provider: GitProviderKind;
-          baseUrl: string;
-          username?: string;
-          email?: string;
-          label: string;
-        };
-        token: string;
-      }
-    | { error: string } => {
-    if (ctx.bot.userId !== ctx.userId) {
+  ) => {
+    if (ctx.bot.userId !== ctx.userId)
       return {
         error:
           "this bot belongs to another user, so it cannot use your Git accounts",
       };
-    }
     const row = repo.get(ctx.userId, id);
-    if (!row) {
+    if (!row)
       return { error: "the configured Git account is no longer connected" };
-    }
     const found = items.resolveForBot(
       { userId: ctx.userId, bot: { id: ctx.bot.id, userId: ctx.bot.userId } },
       row.vault_ref,
       { type: "api_key", tool },
     );
-    if ("error" in found) {
-      return { error: found.error };
-    }
+    if ("error" in found) return { error: found.error };
     return {
       row,
       account: {
-        id: row.id,
-        provider: row.provider,
-        baseUrl: row.base_url,
+        ...creds(row, isOwnerUser(ctx.userId)),
         label: row.label,
         ...(row.username ? { username: row.username } : {}),
         ...(row.email ? { email: row.email } : {}),
@@ -279,83 +288,94 @@ export function createGitService(options: GitServiceOptions) {
     };
   };
 
+  const runSync = async (
+    userId: UserId,
+    botId: BotId,
+    row: GitAccountRow,
+    token: string,
+    entry: BotRepoAccess,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ) => {
+    const res = await syncClone({
+      targetDir: localPathOf(botId, entry),
+      cloneUrl: cloneUrlOf(row.base_url, entry.owner, entry.name),
+      ...(row.username ? { username: row.username } : {}),
+      token,
+      gitName: row.username ?? row.label,
+      ...(row.email ? { gitEmail: row.email } : {}),
+      ...(entry.defaultBranch ? { defaultBranch: entry.defaultBranch } : {}),
+      allowPrivate: isOwnerUser(userId),
+      timeoutMs,
+      ...(signal ? { signal } : {}),
+      logger,
+    });
+    const at = now();
+    lastSyncedAt.set(repoSyncKey(botId, entry), at);
+    repo.touchUse(userId, row.id, at);
+    return res;
+  };
+
   const syncSingleRepo = async (
     userId: UserId,
     bot: Bot,
-    access: BotRepoAccess,
+    entry: BotRepoAccess,
     opts: { force: boolean; signal?: AbortSignal; useBotAuth: boolean },
   ): Promise<GitRepoSyncEntry> => {
-    const targetDir = localPathOf(bot.id, access);
-    const key = repoSyncKey(bot.id, access);
+    const targetDir = localPathOf(bot.id, entry);
     let token = "";
-    let accountRow: GitAccountRow;
+    let row: GitAccountRow;
     if (opts.useBotAuth) {
-      const resolved = resolveAccountForBot(
+      const r = resolveAccountForBot(
         { userId, bot },
-        access.accountId,
+        entry.accountId,
         "git.bot.sync",
       );
-      if ("error" in resolved) {
+      if ("error" in r)
         return {
-          accountId: access.accountId,
-          owner: access.owner,
-          name: access.name,
+          accountId: entry.accountId,
+          owner: entry.owner,
+          name: entry.name,
           ok: false,
-          error: resolved.error,
+          error: r.error,
         };
-      }
-      accountRow = resolved.row;
-      token = resolved.token;
+      row = r.row;
+      token = r.token;
     } else {
-      const resolved = resolveAccountForOwner(
-        userId,
-        access.accountId,
-        "git.bot.sync",
-      );
-      accountRow = resolved.row;
-      token = resolved.token;
+      const r = resolveAccountForOwner(userId, entry.accountId, "git.bot.sync");
+      row = r.row;
+      token = r.token;
     }
-
     if (
       !opts.force &&
-      existsSync(join(targetDir, ".git")) &&
-      now() - (lastSyncedAt.get(key) ?? 0) < SYNC_FRESH_MS
+      (await pathExists(join(targetDir, ".git"))) &&
+      now() - (lastSyncedAt.get(repoSyncKey(bot.id, entry)) ?? 0) <
+        SYNC_FRESH_MS
     ) {
       return {
-        accountId: access.accountId,
-        owner: access.owner,
-        name: access.name,
+        accountId: entry.accountId,
+        owner: entry.owner,
+        name: entry.name,
         ok: true,
         status: "clean",
-        ...(access.defaultBranch
-          ? { defaultBranch: access.defaultBranch }
-          : {}),
+        ...(entry.defaultBranch ? { defaultBranch: entry.defaultBranch } : {}),
         localPath: targetDir,
       };
     }
-
     try {
-      const res = await syncClone({
-        targetDir,
-        cloneUrl: cloneUrlOf(accountRow.base_url, access.owner, access.name),
-        ...(accountRow.username ? { username: accountRow.username } : {}),
+      const res = await runSync(
+        userId,
+        bot.id,
+        row,
         token,
-        gitName: accountRow.username ?? accountRow.label,
-        ...(accountRow.email ? { gitEmail: accountRow.email } : {}),
-        ...(access.defaultBranch
-          ? { defaultBranch: access.defaultBranch }
-          : {}),
-        timeoutMs: opts.force ? 60_000 : 25_000,
-        ...(opts.signal ? { signal: opts.signal } : {}),
-        logger,
-      });
-      const at = now();
-      lastSyncedAt.set(key, at);
-      repo.touchUse(userId, accountRow.id, at);
+        entry,
+        opts.force ? 60_000 : 25_000,
+        opts.signal,
+      );
       return {
-        accountId: access.accountId,
-        owner: access.owner,
-        name: access.name,
+        accountId: entry.accountId,
+        owner: entry.owner,
+        name: entry.name,
         ok: true,
         status: res.status,
         branch: res.branch,
@@ -364,13 +384,16 @@ export function createGitService(options: GitServiceOptions) {
         localPath: res.localPath,
       };
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : "sync failed";
       return {
-        accountId: access.accountId,
-        owner: access.owner,
-        name: access.name,
+        accountId: entry.accountId,
+        owner: entry.owner,
+        name: entry.name,
         ok: false,
-        error: scrubValues(logger, rawMsg, token).slice(0, 500),
+        error: scrubValues(
+          logger,
+          err instanceof Error ? err.message : "sync failed",
+          token,
+        ).slice(0, 500),
       };
     }
   };
@@ -389,26 +412,21 @@ export function createGitService(options: GitServiceOptions) {
     } = {},
   ): Promise<GitRepoSyncEntry[]> => {
     const bot = opts.forBot ?? storage.bots.get(userId, botId);
-    if (!bot) {
-      throw new RpcError(ErrorCode.NotFound, "no bot by that id");
-    }
-    const entries = (bot.repos ?? []).filter((r) => {
-      if (opts.accountId && r.accountId !== opts.accountId) return false;
-      if (opts.owner && r.owner.toLowerCase() !== opts.owner.toLowerCase()) {
-        return false;
-      }
-      if (opts.name && r.name.toLowerCase() !== opts.name.toLowerCase()) {
-        return false;
-      }
-      return true;
-    });
+    if (!bot) throw new RpcError(ErrorCode.NotFound, "no bot by that id");
+    const entries = (bot.repos ?? []).filter(
+      (r) =>
+        (!opts.accountId || r.accountId === opts.accountId) &&
+        (!opts.owner || r.owner.toLowerCase() === opts.owner.toLowerCase()) &&
+        (!opts.name || r.name.toLowerCase() === opts.name.toLowerCase()),
+    );
     const results: GitRepoSyncEntry[] = [];
     for (const r of entries) {
       if (opts.signal?.aborted) break;
-      if (opts.skipUnverified) {
-        const acc = repo.get(userId, r.accountId);
-        if (acc?.status === "unverified") continue;
-      }
+      if (
+        opts.skipUnverified &&
+        repo.get(userId, r.accountId)?.status === "unverified"
+      )
+        continue;
       results.push(
         await syncSingleRepo(userId, bot, r, {
           force: opts.force === true,
@@ -420,25 +438,25 @@ export function createGitService(options: GitServiceOptions) {
     return results;
   };
 
-  const cleanupRemovedRepos = (
+  const cleanupRemovedRepos = async (
     botId: BotId,
     removed: readonly BotRepoAccess[],
-  ): void => {
+  ) => {
     const reposRoot = resolve(botWorkspace(dataDir, botId), "repos");
     for (const r of removed) {
       lastSyncedAt.delete(repoSyncKey(botId, r));
       try {
         const targetDir = localPathOf(botId, r);
         if (!targetDir.startsWith(reposRoot + sep)) continue;
-        if (existsSync(targetDir)) {
-          rmSync(targetDir, { recursive: true, force: true });
-        }
-        // Prune empty owner and host parent folders up to `repos/`.
-        let cur = dirname(targetDir);
-        while (cur.startsWith(reposRoot + sep) && existsSync(cur)) {
-          if (readdirSync(cur).length > 0) break;
-          rmSync(cur, { recursive: true, force: true });
-          cur = dirname(cur);
+        if (await pathExists(targetDir))
+          await rm(targetDir, { recursive: true, force: true });
+        for (
+          let cur = dirname(targetDir);
+          cur.startsWith(reposRoot + sep) && (await pathExists(cur));
+          cur = dirname(cur)
+        ) {
+          if ((await readdir(cur)).length > 0) break;
+          await rm(cur, { recursive: true, force: true });
         }
       } catch (err) {
         logger.warn("failed removing cloned repository directory", {
@@ -450,60 +468,64 @@ export function createGitService(options: GitServiceOptions) {
     }
   };
 
+  const saveVaultToken = (
+    userId: UserId,
+    label: string,
+    hosts: string[],
+    token: string,
+  ) =>
+    items.add(userId, {
+      type: "api_key",
+      fields: {
+        name: `Git: ${label}`.slice(0, 128),
+        service: "custom",
+        hosts,
+        bots: "all",
+      },
+      values: { type: "api_key", key: token },
+      source: "settings",
+    }).id;
+
   const tools: HubTool[] = gitRepoTools({
     api,
     logger,
     localPathOf,
     resolveAccountForBot: (ctx, id, tool) => {
-      const resolved = resolveAccountForBot(ctx, id, tool);
-      if ("error" in resolved) return resolved;
-      return { account: resolved.account, token: resolved.token };
+      const r = resolveAccountForBot(ctx, id, tool);
+      return "error" in r ? r : { account: r.account, token: r.token };
     },
-    syncRepo: async (ctx, access) => {
-      const resolved = resolveAccountForBot(ctx, access.accountId, "repo_sync");
-      if ("error" in resolved) throw new GitPermissionError(resolved.error);
-      const targetDir = localPathOf(ctx.bot.id, access);
-      const res = await syncClone({
-        targetDir,
-        cloneUrl: cloneUrlOf(resolved.row.base_url, access.owner, access.name),
-        ...(resolved.row.username ? { username: resolved.row.username } : {}),
-        token: resolved.token,
-        gitName: resolved.row.username ?? resolved.row.label,
-        ...(resolved.row.email ? { gitEmail: resolved.row.email } : {}),
-        ...(access.defaultBranch
-          ? { defaultBranch: access.defaultBranch }
-          : {}),
-        timeoutMs: 60_000,
-        signal: ctx.signal,
-        logger,
-      });
-      const at = now();
-      lastSyncedAt.set(repoSyncKey(ctx.bot.id, access), at);
-      repo.touchUse(ctx.userId, resolved.row.id, at);
-      return res;
+    syncRepo: async (ctx, entry) => {
+      const r = resolveAccountForBot(ctx, entry.accountId, "repo_sync");
+      if ("error" in r) throw new GitPermissionError(r.error);
+      return runSync(
+        ctx.userId,
+        ctx.bot.id,
+        r.row,
+        r.token,
+        entry,
+        60_000,
+        ctx.signal,
+      );
     },
-    pushRepo: async (ctx, access, opts) => {
-      const resolved = resolveAccountForBot(ctx, access.accountId, "repo_push");
-      if ("error" in resolved) throw new GitPermissionError(resolved.error);
+    pushRepo: async (ctx, entry, opts) => {
+      const r = resolveAccountForBot(ctx, entry.accountId, "repo_push");
+      if ("error" in r) throw new GitPermissionError(r.error);
       return pushClone({
-        targetDir: localPathOf(ctx.bot.id, access),
-        cloneUrl: cloneUrlOf(resolved.row.base_url, access.owner, access.name),
-        ...(resolved.row.username ? { username: resolved.row.username } : {}),
-        token: resolved.token,
-        permission: access.permission,
-        ...(access.defaultBranch
-          ? { defaultBranch: access.defaultBranch }
-          : {}),
+        targetDir: localPathOf(ctx.bot.id, entry),
+        cloneUrl: cloneUrlOf(r.row.base_url, entry.owner, entry.name),
+        ...(r.row.username ? { username: r.row.username } : {}),
+        token: r.token,
+        permission: entry.permission,
+        ...(entry.defaultBranch ? { defaultBranch: entry.defaultBranch } : {}),
         ...(opts.branch ? { branch: opts.branch } : {}),
         ...(opts.force ? { force: true } : {}),
+        allowPrivate: isOwnerUser(ctx.userId),
         timeoutMs: 60_000,
         signal: ctx.signal,
         logger,
       });
     },
-    markUsed: (userId, id) => {
-      repo.touchUse(userId, id, now());
-    },
+    markUsed: (userId, id) => repo.touchUse(userId, id, now()),
   });
 
   const methods: NonNullable<
@@ -515,48 +537,36 @@ export function createGitService(options: GitServiceOptions) {
 
     "git.account.add": async (conn, params) => {
       const userId = conn.identity.userId;
-      const norm = normalizeGitBaseUrl(params.provider, params.baseUrl);
-      if ("error" in norm) {
-        throw new RpcError(ErrorCode.InvalidParams, norm.error);
-      }
-      const id = newId("gitAccount");
-      const shouldVerify = params.verify !== false;
-      const explicitUsername = params.username?.trim() || undefined;
-      let whoami: { username: string; email?: string } | undefined;
-      if (shouldVerify) {
-        const release = logger.addSecret(params.token);
-        try {
-          whoami = await api.whoami(
-            { id, provider: params.provider, baseUrl: norm.baseUrl },
-            params.token,
-          );
-        } catch (err) {
-          release();
-          const msg =
-            err instanceof Error ? err.message : "verification failed";
-          throw new RpcError(
-            ErrorCode.InvalidParams,
-            scrubValues(logger, msg, params.token),
-          );
-        }
-        release();
-      }
-
-      const label = params.label.trim();
-      const rawUsername = explicitUsername ?? whoami?.username ?? null;
-      const email = params.email?.trim() || whoami?.email || null;
-      const item = items.add(userId, {
-        type: "api_key",
-        fields: {
-          name: `Git: ${label}`.slice(0, 128),
-          service: "custom",
-          hosts: norm.vaultHosts,
-          bots: "all",
-        },
-        values: { type: "api_key", key: params.token },
-        source: "settings",
+      const allowPrivate = isOwnerUser(userId);
+      const norm = normalizeGitBaseUrl(params.provider, params.baseUrl, {
+        allowPrivate,
       });
-
+      if ("error" in norm)
+        throw new RpcError(ErrorCode.InvalidParams, norm.error);
+      const id = newId("gitAccount");
+      const verify = params.verify !== false;
+      const whoami = verify
+        ? await withSecret(params.token, "verification failed", () =>
+            api.whoami(
+              {
+                id,
+                provider: params.provider,
+                baseUrl: norm.baseUrl,
+                allowPrivate,
+              },
+              params.token,
+            ),
+          )
+        : undefined;
+      const label = params.label.trim();
+      const rawUser = params.username?.trim() || whoami?.username || null;
+      const email = params.email?.trim() || whoami?.email || null;
+      const vaultRef = saveVaultToken(
+        userId,
+        label,
+        norm.vaultHosts,
+        params.token,
+      );
       const at = now();
       const row: GitAccountRow = {
         id,
@@ -564,19 +574,19 @@ export function createGitService(options: GitServiceOptions) {
         provider: params.provider,
         label,
         base_url: norm.baseUrl,
-        username: rawUsername ? cleanUntrusted(rawUsername) : null,
+        username: rawUser ? cleanUntrusted(rawUser) : null,
         email: email ? cleanUntrusted(email) : null,
-        vault_ref: item.id,
-        status: shouldVerify ? "connected" : "unverified",
+        vault_ref: vaultRef,
+        status: verify ? "connected" : "unverified",
         last_error: null,
         created_at: at,
         updated_at: at,
-        last_used_at: shouldVerify ? at : null,
+        last_used_at: verify ? at : null,
       };
       try {
         repo.insert(row);
       } catch (err) {
-        items.removeOwned(userId, item.id);
+        items.removeOwned(userId, vaultRef);
         throw err;
       }
       options.onChange?.();
@@ -586,73 +596,48 @@ export function createGitService(options: GitServiceOptions) {
     "git.account.update": async (conn, params) => {
       const userId = conn.identity.userId;
       const existing = repo.get(userId, params.id);
-      if (!existing) {
+      if (!existing)
         throw new RpcError(ErrorCode.NotFound, "no Git account by that id");
-      }
       const at = now();
-      let nextVaultRef = existing.vault_ref;
-      let nextUsername = existing.username;
-      let nextStatus = existing.status;
-      let nextLastError = existing.last_error;
-      let nextLastUsedAt = existing.last_used_at;
-
-      if (params.username !== undefined) {
-        const trimmedUsername =
-          params.username === null ? "" : params.username.trim();
-        nextUsername = trimmedUsername ? cleanUntrusted(trimmedUsername) : null;
-      }
+      const allowPrivate = isOwnerUser(userId);
+      let vault_ref = existing.vault_ref;
+      let username =
+        params.username !== undefined
+          ? (params.username ?? "").trim()
+            ? cleanUntrusted((params.username ?? "").trim())
+            : null
+          : existing.username;
+      let status = existing.status;
+      let last_error = existing.last_error;
+      let last_used_at = existing.last_used_at;
 
       if (params.token !== undefined) {
-        const norm = normalizeGitBaseUrl(existing.provider, existing.base_url);
-        if ("error" in norm) {
-          throw new RpcError(ErrorCode.InvalidParams, norm.error);
-        }
-        const shouldVerify = params.verify !== false;
-        if (shouldVerify) {
-          const release = logger.addSecret(params.token);
-          try {
-            const whoami = await api.whoami(
-              {
-                id: existing.id,
-                provider: existing.provider,
-                baseUrl: existing.base_url,
-              },
-              params.token,
-            );
-            if (params.username === undefined) {
-              nextUsername = cleanUntrusted(whoami.username);
-            }
-            nextStatus = "connected";
-            nextLastError = null;
-            nextLastUsedAt = at;
-          } catch (err) {
-            release();
-            const msg =
-              err instanceof Error ? err.message : "verification failed";
-            throw new RpcError(
-              ErrorCode.InvalidParams,
-              scrubValues(logger, msg, params.token),
-            );
-          }
-          release();
-        } else {
-          nextStatus = "unverified";
-          nextLastError = null;
-        }
-
-        const nextLabel = params.label?.trim() || existing.label;
-        const item = items.add(userId, {
-          type: "api_key",
-          fields: {
-            name: `Git: ${nextLabel}`.slice(0, 128),
-            service: "custom",
-            hosts: norm.vaultHosts,
-            bots: "all",
-          },
-          values: { type: "api_key", key: params.token },
-          source: "settings",
+        const norm = normalizeGitBaseUrl(existing.provider, existing.base_url, {
+          allowPrivate,
         });
-        nextVaultRef = item.id;
+        if ("error" in norm)
+          throw new RpcError(ErrorCode.InvalidParams, norm.error);
+        if (params.verify !== false) {
+          const whoami = await withSecret(
+            params.token,
+            "verification failed",
+            () =>
+              api.whoami(creds(existing, allowPrivate), params.token as string),
+          );
+          if (params.username === undefined)
+            username = cleanUntrusted(whoami.username);
+          status = "connected";
+          last_used_at = at;
+        } else {
+          status = "unverified";
+        }
+        last_error = null;
+        vault_ref = saveVaultToken(
+          userId,
+          params.label?.trim() || existing.label,
+          norm.vaultHosts,
+          params.token,
+        );
       }
 
       const updated = repo.update(userId, params.id, {
@@ -662,58 +647,46 @@ export function createGitService(options: GitServiceOptions) {
               email: params.email === null ? null : params.email.trim() || null,
             }
           : {}),
-        vault_ref: nextVaultRef,
-        username: nextUsername,
-        status: nextStatus,
-        last_error: nextLastError,
+        vault_ref,
+        username,
+        status,
+        last_error,
         updated_at: at,
-        last_used_at: nextLastUsedAt,
+        last_used_at,
       });
       if (!updated) {
-        if (nextVaultRef !== existing.vault_ref) {
-          items.removeOwned(userId, nextVaultRef);
-        }
+        if (vault_ref !== existing.vault_ref)
+          items.removeOwned(userId, vault_ref);
         throw new RpcError(ErrorCode.NotFound, "no Git account by that id");
       }
-      if (nextVaultRef !== existing.vault_ref) {
+      if (vault_ref !== existing.vault_ref) {
         try {
           items.removeOwned(userId, existing.vault_ref);
-        } catch {
-          // best effort
-        }
+        } catch {}
       }
       options.onChange?.();
       return { account: toView(updated) };
     },
 
-    "git.account.remove": (conn, params) => {
+    "git.account.remove": async (conn, params) => {
       const userId = conn.identity.userId;
       const existing = repo.get(userId, params.id);
-      if (!existing) return { removed: false };
-      const removed = repo.remove(userId, params.id);
-      if (!removed) return { removed: false };
+      if (!existing || !repo.remove(userId, params.id))
+        return { removed: false };
       try {
         items.removeOwned(userId, existing.vault_ref);
-      } catch {
-        // best effort
-      }
-
+      } catch {}
       for (const bot of storage.bots.list(userId)) {
         if (!bot.repos?.some((r) => r.accountId === params.id)) continue;
         const stripped = bot.repos.filter((r) => r.accountId === params.id);
-        const remaining = bot.repos.filter((r) => r.accountId !== params.id);
         const updatedBot = storage.bots.update(userId, bot.id, {
-          repos: remaining,
+          repos: bot.repos.filter((r) => r.accountId !== params.id),
         });
-        if (updatedBot) {
-          stream.commit((emit) => {
-            emit(userId, {
-              type: "bot.changed",
-              data: { bot: updatedBot },
-            });
-          });
-        }
-        cleanupRemovedRepos(bot.id, stripped);
+        if (updatedBot)
+          stream.commit((emit) =>
+            emit(userId, { type: "bot.changed", data: { bot: updatedBot } }),
+          );
+        await cleanupRemovedRepos(bot.id, stripped);
       }
       options.onChange?.();
       return { removed: true };
@@ -722,53 +695,59 @@ export function createGitService(options: GitServiceOptions) {
     "git.account.test": async (conn, params) => {
       const userId = conn.identity.userId;
       const existing = repo.get(userId, params.id);
-      if (!existing) {
+      if (!existing)
         throw new RpcError(ErrorCode.NotFound, "no Git account by that id");
-      }
       const at = now();
       const found = items.resolveForOwner(userId, existing.vault_ref, {
         type: "api_key",
         tool: "git.account.test",
       });
       if ("error" in found) {
-        const updated = repo.update(userId, params.id, {
-          status: "error",
-          last_error: found.error,
-          updated_at: at,
-        });
-        return { account: toView(updated ?? existing) };
+        return {
+          account: toView(
+            repo.update(userId, params.id, {
+              status: "error",
+              last_error: found.error,
+              updated_at: at,
+            }) ?? existing,
+          ),
+        };
       }
       const token = found.values.key;
       const release = logger.addSecret(token);
       try {
         const whoami = await api.whoami(
-          {
-            id: existing.id,
-            provider: existing.provider,
-            baseUrl: existing.base_url,
-          },
+          creds(existing, isOwnerUser(userId)),
           token,
         );
-        const updated = repo.update(userId, params.id, {
-          username: cleanUntrusted(whoami.username),
-          status: "connected",
-          last_error: null,
-          last_used_at: at,
-          updated_at: at,
-        });
-        return { account: toView(updated ?? existing) };
+        return {
+          account: toView(
+            repo.update(userId, params.id, {
+              username: cleanUntrusted(whoami.username),
+              status: "connected",
+              last_error: null,
+              last_used_at: at,
+              updated_at: at,
+            }) ?? existing,
+          ),
+        };
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "verification failed";
-        const safeMsg = cleanUntrusted(scrubValues(logger, msg, token)).slice(
-          0,
-          500,
-        );
-        const updated = repo.update(userId, params.id, {
-          status: "error",
-          last_error: safeMsg,
-          updated_at: at,
-        });
-        return { account: toView(updated ?? existing) };
+        const safe = cleanUntrusted(
+          scrubValues(
+            logger,
+            err instanceof Error ? err.message : "verification failed",
+            token,
+          ),
+        ).slice(0, 500);
+        return {
+          account: toView(
+            repo.update(userId, params.id, {
+              status: "error",
+              last_error: safe,
+              updated_at: at,
+            }) ?? existing,
+          ),
+        };
       } finally {
         release();
       }
@@ -784,14 +763,9 @@ export function createGitService(options: GitServiceOptions) {
         params.accountId,
         "git.repos",
       );
-      const release = logger.addSecret(token);
-      try {
+      return withSecret(token, "failed listing repositories", async () => {
         const res = await api.listRepos(
-          {
-            id: row.id,
-            provider: row.provider,
-            baseUrl: row.base_url,
-          },
+          creds(row, isOwnerUser(userId)),
           token,
           {
             ...(params.query !== undefined ? { query: params.query } : {}),
@@ -801,98 +775,88 @@ export function createGitService(options: GitServiceOptions) {
         );
         repo.touchUse(userId, row.id, now());
         return res;
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : "failed listing repositories";
-        throw new RpcError(
-          ErrorCode.InvalidParams,
-          scrubValues(logger, msg, token),
-        );
-      } finally {
-        release();
-      }
+      });
     },
 
-    "git.bot.sync": async (conn, params) => {
-      const results = await syncBotRepos(conn.identity.userId, params.botId, {
+    "git.bot.sync": async (conn, params) => ({
+      results: await syncBotRepos(conn.identity.userId, params.botId, {
         ...(params.accountId ? { accountId: params.accountId } : {}),
         ...(params.owner ? { owner: params.owner } : {}),
         ...(params.name ? { name: params.name } : {}),
         force: true,
-      });
-      return { results };
-    },
+      }),
+    }),
 
     "git.workspace.diff": async (conn, params) => {
-      const userId = conn.identity.userId;
-      const bot = storage.bots.get(userId, params.botId);
-      if (!bot) {
-        throw new RpcError(ErrorCode.NotFound, "no bot by that id");
-      }
+      const bot = storage.bots.get(conn.identity.userId, params.botId);
+      if (!bot) throw new RpcError(ErrorCode.NotFound, "no bot by that id");
       const wsRoot = resolve(botWorkspace(dataDir, bot.id));
-      const seenDirs = new Set<string>();
+      const seen = new Set<string>();
       const targets: {
         dir: string;
         label: string;
         owner?: string;
         name?: string;
       }[] = [];
+      const ownerF = params.owner?.trim().toLowerCase();
+      const nameF = params.name?.trim().toLowerCase();
 
-      const ownerFilter = params.owner?.trim().toLowerCase();
-      const nameFilter = params.name?.trim().toLowerCase();
-
-      for (const access of bot.repos ?? []) {
-        if (ownerFilter && access.owner.toLowerCase() !== ownerFilter) continue;
-        if (nameFilter && access.name.toLowerCase() !== nameFilter) continue;
-        const dir = resolve(localPathOf(bot.id, access));
-        if (!dir.startsWith(`${wsRoot}${sep}`) && dir !== wsRoot) continue;
-        if (seenDirs.has(dir)) continue;
-        seenDirs.add(dir);
+      for (const a of bot.repos ?? []) {
+        if (
+          (ownerF && a.owner.toLowerCase() !== ownerF) ||
+          (nameF && a.name.toLowerCase() !== nameF)
+        )
+          continue;
+        const dir = resolve(localPathOf(bot.id, a));
+        if (
+          (!dir.startsWith(`${wsRoot}${sep}`) && dir !== wsRoot) ||
+          seen.has(dir)
+        )
+          continue;
+        seen.add(dir);
         targets.push({
           dir,
-          label: `${access.owner}/${access.name}`,
-          owner: access.owner,
-          name: access.name,
+          label: `${a.owner}/${a.name}`,
+          owner: a.owner,
+          name: a.name,
         });
       }
 
-      if (!ownerFilter && !nameFilter) {
-        if (!seenDirs.has(wsRoot) && existsSync(join(wsRoot, ".git"))) {
-          seenDirs.add(wsRoot);
+      if (!ownerF && !nameF) {
+        if (!seen.has(wsRoot) && (await pathExists(join(wsRoot, ".git")))) {
+          seen.add(wsRoot);
           targets.push({ dir: wsRoot, label: `${bot.name} workspace` });
         }
         try {
-          for (const dirent of readdirSync(wsRoot, { withFileTypes: true })) {
+          for (const d of await readdir(wsRoot, { withFileTypes: true })) {
             if (
-              !dirent.isDirectory() ||
-              dirent.isSymbolicLink() ||
-              dirent.name === "repos" ||
-              dirent.name.startsWith(".")
+              !d.isDirectory() ||
+              d.isSymbolicLink() ||
+              d.name === "repos" ||
+              d.name.startsWith(".")
+            )
+              continue;
+            const sub = resolve(wsRoot, d.name);
+            if (
+              sub.startsWith(`${wsRoot}${sep}`) &&
+              !seen.has(sub) &&
+              (await pathExists(join(sub, ".git")))
             ) {
-              continue;
-            }
-            const sub = resolve(wsRoot, dirent.name);
-            if (!sub.startsWith(`${wsRoot}${sep}`) || seenDirs.has(sub)) {
-              continue;
-            }
-            if (existsSync(join(sub, ".git"))) {
-              seenDirs.add(sub);
-              targets.push({ dir: sub, label: dirent.name });
+              seen.add(sub);
+              targets.push({ dir: sub, label: d.name });
             }
           }
-        } catch {
-          // workspace unreadable or empty
-        }
+        } catch {}
       }
 
       const entries: GitWorkspaceDiffEntry[] = [];
-      for (const target of targets.slice(0, LIMITS.list)) {
-        const res = await diffClone({ targetDir: target.dir, logger });
+      for (const t of targets.slice(0, LIMITS.list)) {
+        const res = await diffClone({ targetDir: t.dir, logger });
         if (!res) continue;
         entries.push({
-          label: cleanUntrusted(target.label).slice(0, 260) || "workspace",
-          ...(target.owner ? { owner: target.owner } : {}),
-          ...(target.name ? { name: target.name } : {}),
+          label: cleanUntrusted(t.label).slice(0, 260) || "workspace",
+          ...(t.owner ? { owner: t.owner } : {}),
+          ...(t.name ? { name: t.name } : {}),
           branch: cleanUntrusted(res.branch).slice(0, 256),
           headSha: cleanUntrusted(res.headSha).slice(0, 64),
           dirty: res.dirty,
@@ -908,12 +872,8 @@ export function createGitService(options: GitServiceOptions) {
     },
   };
 
-  const handler: ConnectionHandler = {
-    client: { methods },
-  };
-
   return {
-    handler,
+    handler: { client: { methods } } satisfies ConnectionHandler,
     tools,
     getAccount(
       userId: UserId,
@@ -925,11 +885,7 @@ export function createGitService(options: GitServiceOptions) {
     localPathOf,
     syncBotRepos,
     cleanupRemovedRepos,
-    async prepareBotRepos(
-      userId: UserId,
-      bot: Bot,
-      signal?: AbortSignal,
-    ): Promise<void> {
+    async prepareBotRepos(userId: UserId, bot: Bot, signal?: AbortSignal) {
       if (bot.userId !== userId || !bot.repos?.length) return;
       try {
         await syncBotRepos(userId, bot.id, {
@@ -950,8 +906,8 @@ export function createGitService(options: GitServiceOptions) {
       botId: BotId,
       current: readonly BotRepoAccess[],
       removed: readonly BotRepoAccess[],
-    ): void {
-      cleanupRemovedRepos(botId, removed);
+    ) {
+      void cleanupRemovedRepos(botId, removed).catch(() => {});
       if (current.length > 0) {
         void syncBotRepos(userId, botId, {
           force: false,
@@ -964,16 +920,15 @@ export function createGitService(options: GitServiceOptions) {
         });
       }
     },
-    promptContext(userId: UserId, bot: Bot): string {
+    promptContext(userId: UserId, bot: Bot) {
       if (bot.userId !== userId || !bot.repos?.length) return "";
       const entries = bot.repos.map((r) => {
-        const dir = localPathOf(bot.id, r);
         const acc = repo.get(userId, r.accountId);
         return [
           `- ${r.owner}/${r.name} (${r.provider} @ ${r.baseUrl})`,
           `  default branch: ${r.defaultBranch ?? "main"}`,
           `  permission: ${PERM_LABEL[r.permission]}`,
-          `  local clone path: ${dir}`,
+          `  local clone path: ${localPathOf(bot.id, r)}`,
           ...(acc?.status === "unverified"
             ? [
                 "  note: account saved without Hub verification (may only be reachable via a paired Node)",

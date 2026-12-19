@@ -317,4 +317,45 @@ describe("RD-02: the /desktop route is the owner's, and only for one box", () =>
       rig.desktop.verify(`bokybot_desktop=${cookie}`, "dsb_otherbox000001"),
     ).toBeNull();
   });
+
+  test("filters dangerous response headers from the desktop node while allowing safe headers and same-box redirects", async () => {
+    const rig = await startRig();
+    const minted = await mint(rig, { cookie: "boky_session=session-owner" });
+    const cookie = setCookie(minted);
+    const port = Number(new URL(rig.url).port);
+
+    rig.node.desktopHttp = () => ({
+      status: 302,
+      headers: [
+        ["content-type", "text/plain"],
+        ["etag", '"v1"'],
+        ["set-cookie", "boky_session=evil; Path=/"],
+        ["set-cookie2", "evil=1"],
+        ["service-worker-allowed", "/"],
+        ["clear-site-data", '"*"'],
+        ["x-injected", "bad"],
+        ["location", "https://evil.example/phish"],
+      ],
+      bodyBase64: "",
+    });
+    const blocked = await rawGet(port, `/desktop/${rig.boxes.id}/`, { cookie });
+    expect(blocked.status).toBe(302);
+    expect(blocked.headers["content-type"]).toBe("text/plain");
+    expect(blocked.headers.etag).toBe('"v1"');
+    expect(blocked.headers["set-cookie"]).toBeUndefined();
+    expect(blocked.headers["set-cookie2"]).toBeUndefined();
+    expect(blocked.headers["service-worker-allowed"]).toBeUndefined();
+    expect(blocked.headers["clear-site-data"]).toBeUndefined();
+    expect(blocked.headers["x-injected"]).toBeUndefined();
+    expect(blocked.headers.location).toBeUndefined();
+
+    rig.node.desktopHttp = () => ({
+      status: 302,
+      headers: [["location", `/desktop/${rig.boxes.id}/login`]],
+      bodyBase64: "",
+    });
+    const allowed = await rawGet(port, `/desktop/${rig.boxes.id}/`, { cookie });
+    expect(allowed.status).toBe(302);
+    expect(allowed.headers.location).toBe(`/desktop/${rig.boxes.id}/login`);
+  });
 });
