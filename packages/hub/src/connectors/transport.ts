@@ -3,6 +3,7 @@
  * DNS-pinned via `pinnedMailAddress`, credentials never leak into errors, HTML converted to markdown.
  */
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { ImapFlow } from "imapflow";
 import { createTransport, type Transporter } from "nodemailer";
 import PostalMime from "postal-mime";
@@ -189,7 +190,12 @@ export function createImapTransport(
       port: settings.imap.port,
       secure: true,
       auth: { user: settings.username, pass: password },
-      tls: { rejectUnauthorized: true, servername: settings.imap.host },
+      tls: {
+        rejectUnauthorized: true,
+        ...(isIP(settings.imap.host) === 0
+          ? { servername: settings.imap.host }
+          : {}),
+      },
       logger: false,
       disableAutoIdle: true,
       connectionTimeout: 12_000,
@@ -215,7 +221,12 @@ export function createImapTransport(
       secure: settings.smtp.security === "ssl",
       requireTLS: settings.smtp.security === "starttls",
       auth: { user: settings.username, pass: password },
-      tls: { rejectUnauthorized: true, servername: settings.smtp.host },
+      tls: {
+        rejectUnauthorized: true,
+        ...(isIP(settings.smtp.host) === 0
+          ? { servername: settings.smtp.host }
+          : {}),
+      },
       connectionTimeout: 12_000,
       greetingTimeout: 12_000,
       socketTimeout: 25_000,

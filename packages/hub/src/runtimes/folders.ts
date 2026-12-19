@@ -61,11 +61,7 @@ export function hubRuntimeFolders(
     }
     return null;
   }
-  if (
-    hub.ceiling?.(device.id) === "sandboxed" ||
-    !deviceAllowed(bot, allowedDevices, device.id)
-  )
-    return null;
+  if (!deviceAllowed(bot, allowedDevices, device.id)) return null;
   const roots =
     bot.sandbox.mode === "scoped"
       ? bot.sandbox.paths
