@@ -252,7 +252,7 @@ describe("the check refuses a doctored input", () => {
 
   test("a recipe with no license is refused", () => {
     const root = fixture((r) => {
-      replaceIn(join(r, RECIPE_REL), "License: AGPL-3.0-only\n", "");
+      replaceIn(join(r, RECIPE_REL), "License: MIT\n", "");
     });
     expect(codes(root)).toContain("recipe.license");
   });

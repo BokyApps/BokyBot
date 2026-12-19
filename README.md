@@ -32,5 +32,4 @@ More options are in [`deploy/README.md`](deploy/README.md).
 
 ## Licence
 
-AGPL-3.0 (see [`LICENSE`](LICENSE)); `packages/protocol` and `packages/client`
-are Apache-2.0.
+MIT (see [`LICENSE`](LICENSE)).
