@@ -280,7 +280,16 @@ export function antigravityLoginResponse(
 }
 
 // Masked turn outcome inspection (step_type = 17 in SQLite conversation log)
+const PLANNER_RESPONSE_STEP_TYPE = 15;
 const ERROR_STEP_TYPE = 17;
+const TOOL_CALL_STEP_TYPE = 132;
+const STEP_STATUS_CANCELLED = 6;
+const STEP_STATUS_ERROR = 7;
+const NORMAL_STOP_REASONS = new Set([
+  "end_turn",
+  "max_tokens",
+  "max_turn_requests",
+]);
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 const MAX_ATTEMPT_TEXT_BYTES = 4_096;
 const KNOWN_STATUS_NAMES = [
@@ -354,7 +363,7 @@ const MCP_STARTUP_ERROR =
 const TRANSIENT_TIMEOUT =
   /\b(?:context deadline exceeded|TLS handshake timeout|ETIMEDOUT|i\/o timeout)\b/i;
 const TRANSIENT_NETWORK =
-  /\b(?:connection reset(?: by peer)?|unexpected EOF|broken pipe|ECONNRESET|ECONNREFUSED|connection refused|socket hang up|client transport closed|dial tcp|lookup\b[^\n]{1,120}\bon|no such host|temporary failure in name resolution|server misbehaving|network is unreachable|There was a network issue connecting to the server)\b/i;
+  /(?:stream reading error|connection reset(?: by peer)?|unexpected EOF|broken pipe|ECONNRESET|ECONNREFUSED|connection refused|socket hang up|client transport closed|dial tcp|\blookup\b[^\n]{1,120}\bon\b|no such host|temporary failure in name resolution|server misbehaving|network is unreachable|There was a network issue connecting to the server)/i;
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
 const NON_RETRYABLE_ERROR_HTTP = new Set(["401", "403", "404", "413", "422"]);
@@ -630,15 +639,114 @@ function readSqliteSteps<T>(
   }
 }
 
+function isPrintableProtoString(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (
+      code === 0xfffd ||
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function extractProtoStrings(bytes: Uint8Array, depth = 0): string[] {
+  if (depth > 8) return [];
+  const out: string[] = [];
+  let i = 0;
+  while (i < bytes.length) {
+    let tag = 0;
+    let shift = 0;
+    while (i < bytes.length && shift < 35) {
+      const b = bytes[i++] ?? 0;
+      tag |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) break;
+      shift += 7;
+    }
+    const wire = tag & 7;
+    const field = tag >>> 3;
+    if (field === 0) return [];
+    if (wire === 0) {
+      while (i < bytes.length && ((bytes[i++] ?? 0) & 0x80) !== 0) {}
+    } else if (wire === 1) {
+      i += 8;
+    } else if (wire === 2) {
+      let len = 0;
+      let s = 0;
+      while (i < bytes.length && s < 35) {
+        const b = bytes[i++] ?? 0;
+        len |= (b & 0x7f) << s;
+        if ((b & 0x80) === 0) break;
+        s += 7;
+      }
+      if (len < 0 || i + len > bytes.length) return [];
+      const slice = bytes.subarray(i, i + len);
+      i += len;
+      const nested = extractProtoStrings(slice, depth + 1);
+      if (nested.length > 0) out.push(...nested);
+      else if (slice.length > 0) {
+        const txt = new TextDecoder("utf-8", { fatal: false }).decode(slice);
+        if (isPrintableProtoString(txt)) out.push(txt);
+      }
+    } else if (wire === 5) {
+      i += 4;
+    } else {
+      return [];
+    }
+  }
+  return i === bytes.length ? out : [];
+}
+
+function decodeAntigravityErrorPayload(payload: unknown): string {
+  if (payload instanceof Uint8Array) {
+    if (
+      payload.length >= 2 &&
+      payload[0] === 0x08 &&
+      payload[1] === ERROR_STEP_TYPE
+    ) {
+      const extracted = extractProtoStrings(payload);
+      if (extracted.length > 0) return extracted.join("\n");
+    }
+    return new TextDecoder().decode(payload);
+  }
+  return typeof payload === "string" ? payload : "";
+}
+
+function isCompletedPlannerStep(head: unknown): boolean {
+  if (
+    head instanceof Uint8Array &&
+    head.length >= 4 &&
+    head[0] === 0x08 &&
+    head[1] === PLANNER_RESPONSE_STEP_TYPE &&
+    head[2] === 0x20
+  ) {
+    const status = head[3];
+    return status !== STEP_STATUS_CANCELLED && status !== STEP_STATUS_ERROR;
+  }
+  return true;
+}
+
+export interface AntigravityTurnOutcomeOptions {
+  /** True when the turn emitted real assistant text (not an error chunk). Defaults to true when omitted. */
+  hasAssistantResponse?: boolean;
+}
+
 export async function watchAntigravityTurnOutcome(
   profileDirectory: string,
   sessionId: string,
   now: () => number = Date.now,
 ): Promise<
-  (stopReason: string) => Promise<AntigravityTurnFailure | undefined>
+  (
+    stopReason: string,
+    outcomeOpts?: AntigravityTurnOutcomeOptions,
+  ) => Promise<AntigravityTurnFailure | undefined>
 > {
-  const typedOnly = async (stopReason: string) =>
-    parseAntigravityErrorStep(stopReason, undefined, now());
+  const typedOnly = async (
+    stopReason: string,
+    _outcomeOpts?: AntigravityTurnOutcomeOptions,
+  ) => parseAntigravityErrorStep(stopReason, undefined, now());
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
   const segments = [...CONVERSATION_SEGMENTS, `${sessionId}.db`];
   const root = await antigravityProfileRoot(profileDirectory);
@@ -671,7 +779,10 @@ export async function watchAntigravityTurnOutcome(
     return typedOnly;
   }
 
-  return async (stopReason: string) => {
+  return async (
+    stopReason: string,
+    outcomeOpts?: AntigravityTurnOutcomeOptions,
+  ) => {
     const after = await antigravityManagedPath(root, segments, "file");
     const sameFile =
       after !== undefined &&
@@ -679,24 +790,43 @@ export async function watchAntigravityTurnOutcome(
         (after.info.dev === beforeId.dev && after.info.ino === beforeId.ino));
     let errorStepText: string | undefined;
     if (sameFile) {
+      const allowRecovery =
+        NORMAL_STOP_REASONS.has(stopReason) &&
+        outcomeOpts?.hasAssistantResponse !== false;
       const step = readSqliteSteps(after.path, (db) => {
         const row = db
           .query(
-            `SELECT step_type AS type, substr(step_payload, 1, ?) AS payload
+            `SELECT idx, step_type AS type, substr(step_payload, 1, ?) AS payload
              FROM steps WHERE idx > ? AND step_type = ? ORDER BY idx DESC LIMIT 1`,
           )
           .get(MAX_ERROR_PAYLOAD_BYTES, startIndex, ERROR_STEP_TYPE) as {
+          idx?: unknown;
           type?: unknown;
           payload?: unknown;
         } | null;
-        if (typeof row?.type !== "number") return undefined;
-        const payload =
-          row.payload instanceof Uint8Array
-            ? new TextDecoder().decode(row.payload)
-            : typeof row.payload === "string"
-              ? row.payload
-              : "";
-        return { type: row.type, payload };
+        if (typeof row?.type !== "number" || typeof row.idx !== "number")
+          return undefined;
+        if (allowRecovery) {
+          const later = db
+            .query(
+              `SELECT step_type AS type, substr(step_payload, 1, 16) AS head
+               FROM steps WHERE idx > ? AND step_type IN (?, ?) ORDER BY idx DESC LIMIT 1`,
+            )
+            .get(row.idx, PLANNER_RESPONSE_STEP_TYPE, TOOL_CALL_STEP_TYPE) as {
+            type?: unknown;
+            head?: unknown;
+          } | null;
+          if (
+            later?.type === PLANNER_RESPONSE_STEP_TYPE &&
+            isCompletedPlannerStep(later.head)
+          ) {
+            return undefined;
+          }
+        }
+        return {
+          type: row.type,
+          payload: decodeAntigravityErrorPayload(row.payload),
+        };
       });
       if (step?.type === ERROR_STEP_TYPE) errorStepText = step.payload;
     }
@@ -2029,12 +2159,14 @@ export function antigravityRuntime(
                     : {}),
                 });
               const stopReason = done.data.stopReason;
-              const failure = await checkOutcome(stopReason);
+              const emittedRealText =
+                activeTurn.emittedText ||
+                hasRealAssistantText(activeTurn.attemptText);
+              const failure = await checkOutcome(stopReason, {
+                hasAssistantResponse: emittedRealText,
+              });
               if (signal.aborted || turn !== activeTurn) return;
               if (failure) {
-                const emittedRealText =
-                  activeTurn.emittedText ||
-                  hasRealAssistantText(activeTurn.attemptText);
                 const canRetry = !signal.aborted && !emittedRealText;
                 const canRetryEarlyError =
                   failure.kind === "error" &&
