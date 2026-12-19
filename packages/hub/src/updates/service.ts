@@ -23,77 +23,58 @@ import {
   isValidSemVer,
 } from "./verify.ts";
 
-/** Background update check cadence: once per hour. */
 export const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
-/** Minimum configured poll interval in production. */
 export const MIN_UPDATE_CHECK_INTERVAL_MS = 60_000;
-/** Delay after startup before running the first background scan. */
 export const INITIAL_UPDATE_CHECK_DELAY_MS = 30_000;
-/** Poll interval for reading host updater progress while applying. */
 export const HOST_POLL_INTERVAL_MS = 1_500;
-/** Maximum duration to actively poll host progress before timing out cleanly. */
 export const MAX_HOST_POLL_MS = 10 * 60 * 1000;
-/** Maximum age before an unattended "applying" state in host.json is treated as stale. */
 const ACTIVE_APPLY_TTL_MS = 15 * 60 * 1000;
-/** Maximum age of an already-applied/failed host status without active local request. */
 const RECENT_HOST_RESULT_TTL_MS = 10 * 60 * 1000;
-/** Maximum duration to keep showing the active "updated" banner before returning to idle. */
 const UPDATED_RESULT_TTL_MS = 60_000;
-/** Maximum JSON file size read from `<dataDir>/updates`. */
 const MAX_LOCAL_JSON_BYTES = 64 * 1024;
-/** Maximum HTTP payload size accepted from GitHub / release endpoints. */
 const MAX_REMOTE_JSON_BYTES = 1024 * 1024;
-/** Remote fetch timeout. */
 const FETCH_TIMEOUT_MS = 15_000;
-
 const DEFAULT_REPO = "BokyApps/BokyBot";
 const DEFAULT_BRANCH = "main";
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const BRANCH_RE = /^[A-Za-z0-9._/-]{1,100}$/;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SPOOF_SRC =
+  "\\p{Cf}|[\\u{E0100}-\\u{E01EF}]|[\\uFE00-\\uFE0D]|[\\uFE0E\\uFE0F]{2,}";
+const SPOOF_RE = new RegExp(SPOOF_SRC, "gu");
+const SPOOF_TEST = new RegExp(SPOOF_SRC, "u");
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization
+const CTRL_RUN_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization
+const CTRL_TEST = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/;
 
-const SPOOFING_RE =
-  /\p{Cf}|[\u{E0100}-\u{E01EF}]|[\uFE00-\uFE0D]|[\uFE0E\uFE0F]{2,}/gu;
-const SPOOFING_TEST_RE =
-  /\p{Cf}|[\u{E0100}-\u{E01EF}]|[\uFE00-\uFE0D]|[\uFE0E\uFE0F]{2,}/u;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization of untrusted text
-const CONTROL_RUN_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization of untrusted text
-const CONTROL_TEST_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/;
-
-/**
- * Strips C0/C1 control chars, newlines, and bidi/invisible spoofing chars from
- * untrusted external text (GitHub responses, stderr, host status) before persisting
- * or emitting over the protocol.
- */
 export function sanitizeUpdateText(
   raw: string | null | undefined,
   max: number,
 ): string | null {
   if (typeof raw !== "string") return null;
   const cleaned = raw
-    .replace(SPOOFING_RE, "")
-    .replace(CONTROL_RUN_RE, " ")
+    .replace(SPOOF_RE, "")
+    .replace(CTRL_RUN_RE, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (cleaned.length === 0) return null;
-  return cleaned.slice(0, max).trim() || null;
+  return cleaned ? cleaned.slice(0, max).trim() || null : null;
 }
 
 export function sanitizeHttpsUrl(raw: unknown): string | null {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > 512) {
+  if (
+    typeof raw !== "string" ||
+    !raw ||
+    raw.length > 512 ||
+    CTRL_TEST.test(raw) ||
+    SPOOF_TEST.test(raw)
+  ) {
     return null;
   }
-  if (CONTROL_TEST_RE.test(raw) || SPOOFING_TEST_RE.test(raw)) return null;
   try {
     const parsed = new URL(raw);
-    if (
-      parsed.protocol !== "https:" ||
-      parsed.username !== "" ||
-      parsed.password !== ""
-    ) {
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password)
       return null;
-    }
     const out = parsed.toString();
     return out.length <= 512 ? out : null;
   } catch {
@@ -126,24 +107,15 @@ const DismissedJsonSchema = z.object({
   at: z.number().int().nonnegative(),
 });
 
-async function readSafeJson(
+export async function readSafeJson(
   path: string,
   maxBytes = MAX_LOCAL_JSON_BYTES,
 ): Promise<unknown> {
-  let st: Awaited<ReturnType<typeof lstat>>;
   try {
-    st = await lstat(path);
-  } catch {
-    return null;
-  }
-  // Never follow symlinks or read non-regular / oversized files from the shared update dir.
-  if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) {
-    return null;
-  }
-  try {
+    const st = await lstat(path);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) return null;
     const text = await readFile(path, "utf8");
-    if (text.length > maxBytes) return null;
-    return JSON.parse(text) as unknown;
+    return text.length <= maxBytes ? (JSON.parse(text) as unknown) : null;
   } catch {
     return null;
   }
@@ -163,7 +135,7 @@ async function writeSafeJson(
   await rename(tmp, join(dir, filename));
 }
 
-function commitsMatch(a: string | null, b: string | null): boolean {
+export function commitsMatch(a: string | null, b: string | null): boolean {
   if (!a || !b) return false;
   const na = a.trim().toLowerCase();
   const nb = b.trim().toLowerCase();
@@ -173,27 +145,30 @@ function commitsMatch(a: string | null, b: string | null): boolean {
 
 function versionsMatch(a: string | null, b: string | null): boolean {
   if (!a || !b) return false;
-  if (isValidSemVer(a) && isValidSemVer(b)) {
-    return compareVersions(a, b) === 0;
-  }
-  return a === b;
+  return isValidSemVer(a) && isValidSemVer(b)
+    ? compareVersions(a, b) === 0
+    : a === b;
 }
+
+const parsePubMs = (raw: unknown): number | null => {
+  const ms = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
+};
 
 async function readJsonResponse(
   res: Response,
   maxBytes = MAX_REMOTE_JSON_BYTES,
 ): Promise<unknown> {
   const lenHeader = res.headers.get("content-length");
-  if (lenHeader) {
-    const parsedLen = Number(lenHeader);
-    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
-      throw new Error("Response too large");
-    }
-  }
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength > maxBytes) {
+  if (
+    lenHeader &&
+    Number.isFinite(Number(lenHeader)) &&
+    Number(lenHeader) > maxBytes
+  ) {
     throw new Error("Response too large");
   }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > maxBytes) throw new Error("Response too large");
   return JSON.parse(new TextDecoder().decode(buf)) as unknown;
 }
 
@@ -221,37 +196,38 @@ export function createHubUpdates(options: HubUpdatesOptions) {
   const { storage, stream, logger } = options;
   const env = options.env ?? process.env;
   const now = options.now ?? Date.now;
-  const fetchFn: (
-    input: string | URL | Request,
-    init?: RequestInit,
-  ) => Promise<Response> =
-    options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const fetchFn =
+    options.fetch ??
+    ((input: string | URL | Request, init?: RequestInit) =>
+      globalThis.fetch(input, init));
   const ownerId = options.ownerId ?? BOOTSTRAP_USER_ID;
-
   const updatesDir = join(options.dataDir, "updates");
   const hostJsonPath = join(updatesDir, "host.json");
   const dismissedJsonPath = join(updatesDir, "dismissed.json");
 
-  const currentVersion =
+  const currentVersion = sanitizeUpdateText(
     options.currentVersion !== undefined
-      ? sanitizeUpdateText(options.currentVersion, 128)
-      : sanitizeUpdateText(env.BOKY_VERSION, 128);
-  const currentCommit =
+      ? options.currentVersion
+      : env.BOKY_VERSION,
+    128,
+  );
+  const currentCommit = sanitizeUpdateText(
     options.currentCommit !== undefined
-      ? sanitizeUpdateText(options.currentCommit, 64)
-      : sanitizeUpdateText(env.BOKY_COMMIT, 64);
-
-  const envCheckInterval = Number(env.BOKY_UPDATE_CHECK_INTERVAL_MS);
+      ? options.currentCommit
+      : env.BOKY_COMMIT,
+    64,
+  );
+  const envInterval = Number(env.BOKY_UPDATE_CHECK_INTERVAL_MS);
   const checkIntervalMs =
     options.checkIntervalMs !== undefined
       ? Math.max(10, options.checkIntervalMs)
-      : Number.isFinite(envCheckInterval) && envCheckInterval > 0
-        ? Math.max(MIN_UPDATE_CHECK_INTERVAL_MS, Math.floor(envCheckInterval))
+      : Number.isFinite(envInterval) && envInterval > 0
+        ? Math.max(MIN_UPDATE_CHECK_INTERVAL_MS, Math.floor(envInterval))
         : DEFAULT_UPDATE_CHECK_INTERVAL_MS;
-  const initialDelayMs =
-    options.initialDelayMs !== undefined
-      ? Math.max(0, options.initialDelayMs)
-      : INITIAL_UPDATE_CHECK_DELAY_MS;
+  const initialDelayMs = Math.max(
+    0,
+    options.initialDelayMs ?? INITIAL_UPDATE_CHECK_DELAY_MS,
+  );
   const hostPollIntervalMs = Math.max(
     10,
     options.hostPollIntervalMs ?? HOST_POLL_INTERVAL_MS,
@@ -268,7 +244,6 @@ export function createHubUpdates(options: HubUpdatesOptions) {
   let publishedAt: number | null = null;
   let remoteAvailable = false;
   let remoteError: string | null = null;
-
   let activeRequestId: string | null = null;
   let applyStartedAt: number | null = null;
   let hostState:
@@ -281,7 +256,6 @@ export function createHubUpdates(options: HubUpdatesOptions) {
   let hostProgress: string | null = null;
   let hostError: string | null = null;
   let clearedHostUpdatedAt: number | null = null;
-
   let inflightCheck: Promise<HubUpdateStatus> | null = null;
   let initialTimer: ReturnType<typeof setTimeout> | undefined;
   let checkTimer: ReturnType<typeof setInterval> | undefined;
@@ -289,55 +263,38 @@ export function createHubUpdates(options: HubUpdatesOptions) {
   let closed = false;
   let lastEmittedJson = "";
 
-  function resolvedMode(): HubUpdateMode {
-    return host?.mode ?? "unsupported";
-  }
-
-  function resolvedChannel(): HubUpdateChannel {
-    const envChannel = env.BOKY_UPDATE_CHANNEL?.trim();
-    if (envChannel === "branch" || envChannel === "release") {
-      return envChannel;
-    }
-    if (host?.channel === "branch" || host?.channel === "release") {
-      return host.channel;
-    }
-    return "release";
-  }
-
-  function resolvedRepo(): string {
-    const candidate = env.BOKY_UPDATE_REPO?.trim();
-    if (candidate && REPO_RE.test(candidate)) return candidate;
-    return DEFAULT_REPO;
-  }
-
-  function resolvedBranch(): string {
-    const candidate = env.BOKY_UPDATE_BRANCH?.trim() || host?.branch;
-    if (candidate && BRANCH_RE.test(candidate)) return candidate;
-    return DEFAULT_BRANCH;
-  }
-
-  function resolvedReleaseUrlRaw(): string | undefined {
-    const raw = (options.releaseUrl ?? env.BOKY_UPDATE_URL)?.trim();
-    return raw ? raw : undefined;
-  }
+  const clearHost = () => {
+    hostState = hostProgress = hostError = null;
+  };
+  const resolvedMode = (): HubUpdateMode => host?.mode ?? "unsupported";
+  const resolvedChannel = (): HubUpdateChannel => {
+    const ch = env.BOKY_UPDATE_CHANNEL?.trim() || host?.channel;
+    return ch === "branch" || ch === "release" ? ch : "release";
+  };
+  const resolvedRepo = () => {
+    const c = env.BOKY_UPDATE_REPO?.trim();
+    return c && REPO_RE.test(c) ? c : DEFAULT_REPO;
+  };
+  const resolvedBranch = () => {
+    const c = env.BOKY_UPDATE_BRANCH?.trim() || host?.branch;
+    return c && BRANCH_RE.test(c) ? c : DEFAULT_BRANCH;
+  };
 
   async function resolveReleaseKey(): Promise<string | null> {
     const direct = (options.releaseKey ?? env.BOKY_UPDATE_KEY)?.trim();
     if (direct) return direct;
-    const candidates = [
+    for (const file of [
       join(updatesDir, "release-key.pub"),
       "/app/deploy/release-key.pub",
       join(process.cwd(), "deploy", "release-key.pub"),
-    ];
-    for (const file of candidates) {
+    ]) {
       try {
         const st = await lstat(file);
-        if (st.isSymbolicLink() || !st.isFile() || st.size > 4096) continue;
-        const text = (await readFile(file, "utf8")).trim();
-        if (text) return text;
-      } catch {
-        // Not present at this path.
-      }
+        if (!st.isSymbolicLink() && st.isFile() && st.size <= 4096) {
+          const text = (await readFile(file, "utf8")).trim();
+          if (text) return text;
+        }
+      } catch {}
     }
     return null;
   }
@@ -350,53 +307,41 @@ export function createHubUpdates(options: HubUpdatesOptions) {
   }
 
   async function syncLocalState(): Promise<void> {
-    const rawHost = await readSafeJson(hostJsonPath);
+    const [rawHost, rawDismissed] = await Promise.all([
+      readSafeJson(hostJsonPath),
+      readSafeJson(dismissedJsonPath),
+    ]);
     const parsedHost = HostJsonSchema.safeParse(rawHost);
-    host = parsedHost.success ? parsedHost.data : null;
-
-    const rawDismissed = await readSafeJson(dismissedJsonPath);
     const parsedDismissed = DismissedJsonSchema.safeParse(rawDismissed);
+    host = parsedHost.success ? parsedHost.data : null;
     dismissedVersion = parsedDismissed.success
       ? sanitizeUpdateText(parsedDismissed.data.version, 128)
       : null;
 
     const ts = now();
+    const withinApply =
+      applyStartedAt !== null && ts - applyStartedAt <= ACTIVE_APPLY_TTL_MS;
     if (!host) {
-      if (
-        activeRequestId &&
-        applyStartedAt !== null &&
-        ts - applyStartedAt <= ACTIVE_APPLY_TTL_MS
-      ) {
-        return;
-      }
-      hostState = null;
-      hostProgress = null;
-      hostError = null;
+      if (!(activeRequestId && withinApply)) clearHost();
       return;
     }
-
     const hReq = sanitizeUpdateText(host.requestId, 64);
     const matchesActive =
       activeRequestId !== null && hReq !== null && hReq === activeRequestId;
     const updatedAt = host.updatedAt ?? 0;
-
     if (
       activeRequestId !== null &&
       !matchesActive &&
       applyStartedAt !== null &&
       updatedAt < applyStartedAt
-    ) {
-      // Wait cleanly while host updater finishes picking up the new request.json.
+    )
       return;
-    }
 
     if (host.status === "applying" || host.status === "restarting") {
       if (
         updatedAt > 0
           ? ts - updatedAt <= ACTIVE_APPLY_TTL_MS
-          : matchesActive &&
-            applyStartedAt !== null &&
-            ts - applyStartedAt <= ACTIVE_APPLY_TTL_MS
+          : matchesActive && withinApply
       ) {
         hostState = host.status;
         hostProgress = sanitizeUpdateText(host.progressMessage, 200);
@@ -411,26 +356,21 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       return;
     }
 
+    const clearedOld =
+      clearedHostUpdatedAt !== null &&
+      updatedAt <= clearedHostUpdatedAt &&
+      !matchesActive;
     if (host.status === "failed") {
       if (
-        clearedHostUpdatedAt !== null &&
-        updatedAt <= clearedHostUpdatedAt &&
-        !matchesActive
+        !clearedOld &&
+        (matchesActive || ts - updatedAt <= RECENT_HOST_RESULT_TTL_MS)
       ) {
-        hostState = null;
-        hostProgress = null;
-        hostError = null;
-        return;
-      }
-      if (matchesActive || ts - updatedAt <= RECENT_HOST_RESULT_TTL_MS) {
         hostState = "failed";
         hostProgress = null;
         hostError = sanitizeUpdateText(host.error, 500) ?? "Update failed.";
         if (matchesActive) stopPolling();
       } else {
-        hostState = null;
-        hostProgress = null;
-        hostError = null;
+        clearHost();
       }
       return;
     }
@@ -441,7 +381,7 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       const sameBuild =
         (appliedSha !== null && commitsMatch(appliedSha, currentCommit)) ||
         (appliedVer !== null && versionsMatch(appliedVer, currentVersion));
-      const matchesLatestRemote =
+      const matchesRemote =
         (appliedSha !== null &&
           latestCommit !== null &&
           commitsMatch(appliedSha, latestCommit)) ||
@@ -449,91 +389,64 @@ export function createHubUpdates(options: HubUpdatesOptions) {
           latestVersion !== null &&
           versionsMatch(appliedVer, latestVersion)) ||
         (latestCommit === null && latestVersion === null);
-      if (
-        clearedHostUpdatedAt !== null &&
-        updatedAt <= clearedHostUpdatedAt &&
-        !matchesActive
-      ) {
-        hostState = null;
-        hostProgress = null;
-        hostError = null;
-        if (sameBuild && matchesLatestRemote) remoteAvailable = false;
-        return;
-      }
-      if (matchesActive) {
+      const clearRemoteIfSynced = () => {
+        if (sameBuild && matchesRemote) remoteAvailable = false;
+      };
+      if (clearedOld) {
+        clearHost();
+        clearRemoteIfSynced();
+      } else if (matchesActive) {
         if (updatedAt > 0 && ts - updatedAt > UPDATED_RESULT_TTL_MS) {
           activeRequestId = null;
-          hostState = null;
-          hostProgress = null;
-          hostError = null;
-          stopPolling();
-          if (sameBuild && matchesLatestRemote) remoteAvailable = false;
+          clearHost();
         } else {
           hostState = "updated";
           hostProgress =
             sanitizeUpdateText(host.progressMessage, 200) ?? "Update applied.";
           hostError = null;
-          stopPolling();
-          if (sameBuild && matchesLatestRemote) {
-            remoteAvailable = false;
-          }
         }
-      } else if (!sameBuild && ts - updatedAt <= RECENT_HOST_RESULT_TTL_MS) {
-        // Container restarted onto a newer build or same-commit update finished while client paused.
-        hostState = null;
-        hostProgress = null;
-        hostError = null;
+        stopPolling();
+        clearRemoteIfSynced();
       } else {
-        // Already running the build host applied -> idle.
-        hostState = null;
-        hostProgress = null;
-        hostError = null;
-        if (sameBuild && matchesLatestRemote) remoteAvailable = false;
+        clearHost();
+        if (sameBuild || ts - updatedAt > RECENT_HOST_RESULT_TTL_MS)
+          clearRemoteIfSynced();
       }
       return;
     }
 
-    if (host.status === "idle") {
-      if (
+    if (
+      host.status === "idle" &&
+      !(
         activeRequestId !== null &&
         applyStartedAt !== null &&
         ts - applyStartedAt <= 120_000 &&
         hostState === "applying"
-      ) {
-        // Request written recently and host.json still shows prior idle state.
-        return;
-      }
-      hostState = null;
-      hostProgress = null;
-      hostError = null;
+      )
+    ) {
+      clearHost();
     }
   }
 
   function snapshotStatus(): HubUpdateStatus {
     const mode = resolvedMode();
-    const channel = resolvedChannel();
-    const canApply = Boolean(
-      host?.canApply && host?.updaterReady && mode !== "unsupported",
-    );
-
     let state: HubUpdateStatus["state"] = "idle";
-    if (hostState === "applying" || hostState === "restarting") {
+    if (
+      hostState === "applying" ||
+      hostState === "restarting" ||
+      hostState === "updated"
+    )
       state = hostState;
-    } else if (hostState === "updated") {
-      state = "updated";
-    } else if (hostError || remoteError) {
-      state = "failed";
-    } else if (remoteAvailable) {
-      state = "available";
-    } else if (checking) {
-      state = "checking";
-    }
-
+    else if (hostError || remoteError) state = "failed";
+    else if (remoteAvailable) state = "available";
+    else if (checking) state = "checking";
     return HubUpdateStatus.parse({
       state,
       mode,
-      channel,
-      canApply,
+      channel: resolvedChannel(),
+      canApply: Boolean(
+        host?.canApply && host?.updaterReady && mode !== "unsupported",
+      ),
       currentVersion,
       currentCommit,
       latestVersion,
@@ -570,25 +483,17 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     if (pollTimer || closed) return;
     const started = now();
     pollTimer = setInterval(() => {
-      if (closed) {
-        stopPolling();
-        return;
-      }
-      if (now() - started > MAX_HOST_POLL_MS) {
-        stopPolling();
-        return;
-      }
+      if (closed || now() - started > MAX_HOST_POLL_MS) return stopPolling();
       void (async () => {
         await syncLocalState();
-        const status = snapshotStatus();
-        emitIfChanged(status);
+        const s = snapshotStatus();
+        emitIfChanged(s);
         if (
-          status.state !== "applying" &&
-          status.state !== "restarting" &&
-          status.state !== "checking"
-        ) {
+          s.state !== "applying" &&
+          s.state !== "restarting" &&
+          s.state !== "checking"
+        )
           stopPolling();
-        }
       })();
     }, hostPollIntervalMs);
     pollTimer.unref?.();
@@ -596,10 +501,26 @@ export function createHubUpdates(options: HubUpdatesOptions) {
 
   async function performRemoteCheck(): Promise<void> {
     const channel = resolvedChannel();
-    const rawReleaseUrl = resolvedReleaseUrlRaw();
+    const rawReleaseUrl = (options.releaseUrl ?? env.BOKY_UPDATE_URL)?.trim();
     const ts = now();
+    const failRemote = (err: string | null = null) => {
+      remoteAvailable = false;
+      remoteError = err;
+      checkedAt = ts;
+    };
+    const fetchJson = async (url: string, accept: string, allow404 = false) => {
+      const res = await fetchFn(url, {
+        headers: { Accept: accept, "User-Agent": "BokyBot-Hub" },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (allow404 && res.status === 404) return { status404: true as const };
+      if (!res.ok) {
+        failRemote(`Update check failed (HTTP ${res.status})`);
+        return null;
+      }
+      return { status404: false as const, body: await readJsonResponse(res) };
+    };
 
-    // Clear stale host errors or completed-update banners on an explicit check so owners can retry cleanly.
     remoteError = null;
     if (host && (host.status === "failed" || host.status === "updated")) {
       clearedHostUpdatedAt = Math.max(
@@ -608,63 +529,37 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       );
     }
     if (hostState === "failed" || hostState === "updated") {
-      hostState = null;
-      hostError = null;
-      hostProgress = null;
+      clearHost();
       activeRequestId = null;
     }
 
     try {
-      if (channel === "release" && rawReleaseUrl !== undefined) {
+      if (channel === "release" && rawReleaseUrl) {
         const baseUrl = sanitizeHttpsUrl(rawReleaseUrl);
-        if (!baseUrl) {
-          remoteAvailable = false;
-          remoteError = "Update release URL must use https://";
-          checkedAt = ts;
-          return;
-        }
+        if (!baseUrl) return failRemote("Update release URL must use https://");
         const key = await resolveReleaseKey();
-        if (!key) {
-          remoteAvailable = false;
-          remoteError = "No release signing key configured on this Hub";
-          checkedAt = ts;
-          return;
-        }
-        const target = `${baseUrl.replace(/\/+$/, "")}/SIGNED-RELEASE.json`;
-        const res = await fetchFn(target, {
-          headers: { Accept: "application/json", "User-Agent": "BokyBot-Hub" },
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
-        if (!res.ok) {
-          remoteAvailable = false;
-          remoteError = `Update check failed (HTTP ${res.status})`;
-          checkedAt = ts;
-          return;
-        }
-        const rawManifest = await readJsonResponse(res);
+        if (!key)
+          return failRemote("No release signing key configured on this Hub");
+        const res = await fetchJson(
+          `${baseUrl.replace(/\/+$/, "")}/SIGNED-RELEASE.json`,
+          "application/json",
+        );
+        if (!res || res.status404) return;
         const verdict = await checkSignedRelease(
-          rawManifest,
+          res.body,
           key,
           currentVersion ?? undefined,
         );
         checkedAt = ts;
-        if (verdict.kind === "newer") {
-          remoteAvailable = true;
+        if (verdict.kind === "newer" || verdict.kind === "installed") {
+          remoteAvailable = verdict.kind === "newer";
           latestVersion = sanitizeUpdateText(verdict.version, 128);
-          latestCommit = null;
-          releaseNotes = null;
-          releaseUrl = sanitizeHttpsUrl(baseUrl);
-          publishedAt = verdict.createdAt;
-        } else if (verdict.kind === "installed") {
-          remoteAvailable = false;
-          latestVersion = sanitizeUpdateText(verdict.version, 128);
-          latestCommit = currentCommit;
+          latestCommit = verdict.kind === "installed" ? currentCommit : null;
           releaseNotes = null;
           releaseUrl = sanitizeHttpsUrl(baseUrl);
           publishedAt = verdict.createdAt;
         } else {
-          remoteAvailable = false;
-          remoteError = sanitizeUpdateText(verdict.error, 500);
+          failRemote(sanitizeUpdateText(verdict.error, 500));
         }
         return;
       }
@@ -672,26 +567,14 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       const repo = resolvedRepo();
       if (channel === "branch") {
         const branch = resolvedBranch();
-        const url = `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`;
-        const res = await fetchFn(url, {
-          headers: {
-            Accept: "application/vnd.github+json",
-            "User-Agent": "BokyBot-Hub",
-          },
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
-        if (res.status === 404) {
-          remoteAvailable = false;
-          checkedAt = ts;
-          return;
-        }
-        if (!res.ok) {
-          remoteAvailable = false;
-          remoteError = `Update check failed (HTTP ${res.status})`;
-          checkedAt = ts;
-          return;
-        }
-        const payload = (await readJsonResponse(res)) as {
+        const res = await fetchJson(
+          `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`,
+          "application/vnd.github+json",
+          true,
+        );
+        if (!res || res.status404)
+          return res?.status404 ? failRemote() : undefined;
+        const payload = res.body as {
           sha?: unknown;
           html_url?: unknown;
           commit?: { message?: unknown; committer?: { date?: unknown } };
@@ -700,73 +583,43 @@ export function createHubUpdates(options: HubUpdatesOptions) {
           typeof payload.sha === "string" && SHA_RE.test(payload.sha.trim())
             ? payload.sha.trim().toLowerCase()
             : null;
-        if (!sha) {
-          remoteAvailable = false;
-          remoteError = "Invalid commit response from GitHub";
-          checkedAt = ts;
-          return;
-        }
-        const shortSha = sha.slice(0, 7);
-        const rawMessage =
-          typeof payload.commit?.message === "string"
-            ? (payload.commit.message.split(/\r?\n/, 1)[0] ?? "")
-            : null;
-        const pubMs =
-          typeof payload.commit?.committer?.date === "string"
-            ? Date.parse(payload.commit.committer.date)
-            : Number.NaN;
+        if (!sha) return failRemote("Invalid commit response from GitHub");
         checkedAt = ts;
         latestCommit = sha.slice(0, 12);
-        latestVersion = sanitizeUpdateText(`${branch}@${shortSha}`, 128);
-        releaseNotes = sanitizeUpdateText(rawMessage, 2000);
+        latestVersion = sanitizeUpdateText(`${branch}@${sha.slice(0, 7)}`, 128);
+        releaseNotes = sanitizeUpdateText(
+          typeof payload.commit?.message === "string"
+            ? (payload.commit.message.split(/\r?\n/, 1)[0] ?? "")
+            : null,
+          2000,
+        );
         releaseUrl = sanitizeHttpsUrl(payload.html_url);
-        publishedAt = Number.isFinite(pubMs) && pubMs >= 0 ? pubMs : null;
-
-        const effectiveCommit =
+        publishedAt = parsePubMs(payload.commit?.committer?.date);
+        const effCommit =
           currentCommit ??
           /^dev-([0-9a-f]{7,40})$/i.exec(currentVersion ?? "")?.[1] ??
-          null;
-        if (effectiveCommit) {
-          remoteAvailable = !commitsMatch(effectiveCommit, sha);
-        } else {
-          const appliedSha =
-            host?.status === "updated"
-              ? sanitizeUpdateText(host.appliedCommit, 64)
-              : null;
-          remoteAvailable = !(
-            appliedSha !== null && commitsMatch(appliedSha, sha)
-          );
-        }
+          (host?.status === "updated"
+            ? sanitizeUpdateText(host.appliedCommit, 64)
+            : null);
+        remoteAvailable = effCommit ? !commitsMatch(effCommit, sha) : true;
         return;
       }
 
-      // Default: public GitHub Releases on `BokyApps/BokyBot`.
-      const url = `https://api.github.com/repos/${repo}/releases/latest`;
-      const res = await fetchFn(url, {
-        headers: {
-          Accept: "application/vnd.github+json",
-          "User-Agent": "BokyBot-Hub",
-        },
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (res.status === 404) {
-        // No releases published yet: idle cleanly without an error banner.
+      const res = await fetchJson(
+        `https://api.github.com/repos/${repo}/releases/latest`,
+        "application/vnd.github+json",
+        true,
+      );
+      if (!res) return;
+      if (res.status404) {
         remoteAvailable = false;
         latestVersion = currentVersion;
         latestCommit = currentCommit;
-        releaseNotes = null;
-        releaseUrl = null;
-        publishedAt = null;
+        releaseNotes = releaseUrl = publishedAt = null;
         checkedAt = ts;
         return;
       }
-      if (!res.ok) {
-        remoteAvailable = false;
-        remoteError = `Update check failed (HTTP ${res.status})`;
-        checkedAt = ts;
-        return;
-      }
-      const payload = (await readJsonResponse(res)) as {
+      const payload = res.body as {
         tag_name?: unknown;
         body?: unknown;
         html_url?: unknown;
@@ -776,15 +629,7 @@ export function createHubUpdates(options: HubUpdatesOptions) {
         typeof payload.tag_name === "string" ? payload.tag_name : null,
         128,
       );
-      if (!tag) {
-        remoteAvailable = false;
-        checkedAt = ts;
-        return;
-      }
-      const pubMs =
-        typeof payload.published_at === "string"
-          ? Date.parse(payload.published_at)
-          : Number.NaN;
+      if (!tag) return failRemote();
       checkedAt = ts;
       latestVersion = tag;
       latestCommit = null;
@@ -793,37 +638,32 @@ export function createHubUpdates(options: HubUpdatesOptions) {
         2000,
       );
       releaseUrl = sanitizeHttpsUrl(payload.html_url);
-      publishedAt = Number.isFinite(pubMs) && pubMs >= 0 ? pubMs : null;
-
-      if (currentVersion && isValidSemVer(currentVersion)) {
-        const cmp = compareVersions(tag, currentVersion);
-        remoteAvailable = cmp !== null && cmp > 0;
-      } else {
-        remoteAvailable = isValidSemVer(tag);
-      }
+      publishedAt = parsePubMs(payload.published_at);
+      remoteAvailable =
+        currentVersion && isValidSemVer(currentVersion)
+          ? (compareVersions(tag, currentVersion) ?? 0) > 0
+          : isValidSemVer(tag);
     } catch (err) {
-      remoteAvailable = false;
-      remoteError =
+      failRemote(
         sanitizeUpdateText(
           err instanceof Error ? err.message : "Update check failed",
           500,
-        ) ?? "Update check failed";
-      checkedAt = ts;
+        ) ?? "Update check failed",
+      );
     }
   }
 
-  async function status(): Promise<HubUpdateStatus> {
+  const status = async (): Promise<HubUpdateStatus> => {
     await syncLocalState();
     return snapshotStatus();
-  }
+  };
 
   async function check(): Promise<HubUpdateStatus> {
     if (inflightCheck) return inflightCheck;
     inflightCheck = (async () => {
       await syncLocalState();
-      if (hostState === "applying" || hostState === "restarting") {
+      if (hostState === "applying" || hostState === "restarting")
         return snapshotStatus();
-      }
       checking = true;
       await performRemoteCheck();
       checking = false;
@@ -843,32 +683,27 @@ export function createHubUpdates(options: HubUpdatesOptions) {
   ): Promise<HubUpdateStatus> {
     await syncLocalState();
     const current = snapshotStatus();
-    if (current.state === "applying" || current.state === "restarting") {
+    if (current.state === "applying" || current.state === "restarting")
       return current;
-    }
-    if (!current.canApply) {
+    if (!current.canApply)
       throw new RpcError(
         ErrorCode.Conflict,
         "In-app updates are not enabled on this host.",
       );
-    }
-
     const requestId = randomUUID();
     const ts = now();
-    const resolvedTarget =
+    const target =
       sanitizeUpdateText(targetVersion, 128) ??
       current.latestVersion ??
       current.latestCommit ??
       null;
-
-    // Audit every owner-initiated update trigger before writing request.json.
     const auditId = storage.audit.open({
       userId: requestedBy,
       ts,
       kind: "hub.update.apply",
       detail: {
         requestId,
-        targetVersion: resolvedTarget,
+        targetVersion: target,
         mode: current.mode,
         channel: current.channel,
       },
@@ -877,7 +712,7 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       await writeSafeJson(updatesDir, "request.json", {
         id: requestId,
         requestedAt: ts,
-        targetVersion: resolvedTarget,
+        targetVersion: target,
       });
       storage.audit.close(requestedBy, auditId, {
         status: "finished",
@@ -896,16 +731,12 @@ export function createHubUpdates(options: HubUpdatesOptions) {
         ) ?? "Failed to queue update request",
       );
     }
-
     activeRequestId = requestId;
     applyStartedAt = ts;
-    clearedHostUpdatedAt = null;
+    clearedHostUpdatedAt = hostError = remoteError = null;
     hostState = "applying";
     hostProgress = "Starting update...";
-    hostError = null;
-    remoteError = null;
     startPolling();
-
     const next = snapshotStatus();
     emitIfChanged(next, true);
     return next;
@@ -915,14 +746,15 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     await syncLocalState();
     const target =
       sanitizeUpdateText(version, 128) ?? latestVersion ?? latestCommit ?? null;
-    if (!target) {
+    if (!target)
       throw new RpcError(
         ErrorCode.InvalidParams,
         "No update version to dismiss",
       );
-    }
-    const at = now();
-    await writeSafeJson(updatesDir, "dismissed.json", { version: target, at });
+    await writeSafeJson(updatesDir, "dismissed.json", {
+      version: target,
+      at: now(),
+    });
     dismissedVersion = target;
     const next = snapshotStatus();
     emitIfChanged(next, true);
@@ -931,35 +763,32 @@ export function createHubUpdates(options: HubUpdatesOptions) {
 
   function assertOwner(conn: ClientConnection): UserId {
     const user = storage.users.get(conn.identity.userId);
-    if (user?.role !== "owner" || user.disabled) {
+    if (user?.role !== "owner" || user.disabled)
       throw new RpcError(ErrorCode.Forbidden, "not allowed");
-    }
     return user.id;
   }
 
-  const handler: PeerHandler<typeof ClientToHub, ClientConnection> = {
-    methods: {
-      "hub.update.status": async (conn) => {
-        assertOwner(conn);
-        return status();
-      },
-      "hub.update.check": async (conn) => {
-        assertOwner(conn);
-        return check();
-      },
-      "hub.update.apply": async (conn, { version }) => {
-        const userId = assertOwner(conn);
-        return apply(userId, version);
-      },
-      "hub.update.dismiss": async (conn, { version }) => {
-        assertOwner(conn);
-        return dismiss(version);
-      },
-    },
-  };
-
   return {
-    handler: { client: handler },
+    handler: {
+      client: {
+        methods: {
+          "hub.update.status": async (conn) => {
+            assertOwner(conn);
+            return status();
+          },
+          "hub.update.check": async (conn) => {
+            assertOwner(conn);
+            return check();
+          },
+          "hub.update.apply": async (conn, { version }) =>
+            apply(assertOwner(conn), version),
+          "hub.update.dismiss": async (conn, { version }) => {
+            assertOwner(conn);
+            return dismiss(version);
+          },
+        },
+      } satisfies PeerHandler<typeof ClientToHub, ClientConnection>,
+    },
     status,
     check,
     apply,
@@ -968,9 +797,7 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       if (closed || initialTimer || checkTimer) return;
       void syncLocalState().then(() => {
         const s = snapshotStatus();
-        if (s.state === "applying" || s.state === "restarting") {
-          startPolling();
-        }
+        if (s.state === "applying" || s.state === "restarting") startPolling();
       });
       initialTimer = setTimeout(() => {
         initialTimer = undefined;
@@ -986,8 +813,7 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       closed = true;
       if (initialTimer) clearTimeout(initialTimer);
       if (checkTimer) clearInterval(checkTimer);
-      initialTimer = undefined;
-      checkTimer = undefined;
+      initialTimer = checkTimer = undefined;
       stopPolling();
     },
   };

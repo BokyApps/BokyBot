@@ -254,4 +254,46 @@ describe("git/workspace", () => {
       release();
     }
   });
+
+  test("rejects dangerous .git/config directives and ignores tampered local refs/remotes/origin/HEAD", async () => {
+    const cloneDir = join(root, "bot-ws/repos/sec-test");
+    await syncRepoClone({
+      targetDir: cloneDir,
+      cloneUrl: bareDir,
+      defaultBranch: "main",
+      logger: silentLogger,
+    });
+
+    // Tamper local refs/remotes/origin/HEAD; pushRepoClone without defaultBranch must still block main via ls-remote
+    writeFileSync(
+      join(cloneDir, ".git/refs/remotes/origin/HEAD"),
+      "ref: refs/remotes/origin/bogus\n",
+    );
+    writeFileSync(join(cloneDir, "c.txt"), "x\n");
+    runCmd(["git", "add", "c.txt"], cloneDir);
+    runCmd(["git", "commit", "-m", "on main"], cloneDir);
+    await expect(
+      pushRepoClone({
+        targetDir: cloneDir,
+        cloneUrl: bareDir,
+        permission: "branch_pr",
+        logger: silentLogger,
+      }),
+    ).rejects.toThrow(GitPermissionError);
+
+    // Poison .git/config with core.sshCommand / filter / diff / alias
+    const origConfig = readFileSync(join(cloneDir, ".git/config"), "utf8");
+    for (const bad of [
+      `${origConfig}\n[core]\n\tsshCommand = touch /tmp/pwn\n`,
+      `${origConfig}\n[filter "evil"]\n\tclean = touch /tmp/pwn\n`,
+      `${origConfig}\n[diff "evil"]\n\ttextconv = touch /tmp/pwn\n`,
+      `${origConfig}\n[alias]\n\tst = !touch /tmp/pwn\n`,
+      `${origConfig}\n[remote "origin"]\n\tuploadpack = touch /tmp/pwn\n`,
+    ]) {
+      writeFileSync(join(cloneDir, ".git/config"), bad);
+      await expect(
+        diffRepoClone({ targetDir: cloneDir, logger: silentLogger }),
+      ).rejects.toThrow(GitWorkspaceError);
+    }
+  });
 });

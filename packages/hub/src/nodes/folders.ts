@@ -18,7 +18,6 @@ import type { Storage } from "../storage/repos.ts";
 import { HUB_NODE_HOME } from "./hub-device.ts";
 import type { NodeRegistry } from "./registry.ts";
 
-/** DF-22: only the device owner's authenticated session may browse or create folders. */
 export function folderHandler(options: {
   devices: DevicesRepo;
   nodes: NodeRegistry;
@@ -42,11 +41,22 @@ export function folderHandler(options: {
     pid: process.pid,
     protectedPaths: hub ? [hub.dataDir, join(hub.dataDir, HUB_NODE_HOME)] : [],
   };
+
   const owner = (conn: ClientConnection) => {
     const actor = hub?.storage.users.get(conn.identity.userId);
     if (!hub || actor?.role !== "owner" || actor.disabled)
       throw new RpcError(ErrorCode.Forbidden, "not allowed");
     return hub;
+  };
+  const enrich = (error: unknown) => {
+    const e = folderError(error);
+    return new RpcError(
+      e.code,
+      e.message,
+      hub
+        ? { rootInfo: { roots: hub.storage.folderRoots.get(), home, user } }
+        : undefined,
+    );
   };
   const settings = async (): Promise<
     ResultOf<typeof ClientToHub, "folder.roots.get">
@@ -73,7 +83,6 @@ export function folderHandler(options: {
     root?: string,
   ) => {
     if (!hub || deviceId !== hub.deviceId()) {
-      // Only the built-in Hub device accepts a Hub-configured browse root.
       if (root) throw new RpcError(ErrorCode.Forbidden, "not allowed");
       return undefined;
     }
@@ -82,8 +91,8 @@ export function folderHandler(options: {
     const lookup = path.startsWith("~/")
       ? join(home, path.slice(2))
       : resolve(home, path);
-    const under = (path: string, root: string) => {
-      const rel = relative(root, path);
+    const under = (p: string, r: string) => {
+      const rel = relative(r, p);
       return (
         rel === "" ||
         (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel))
@@ -99,16 +108,6 @@ export function folderHandler(options: {
     if (!selected || !roots.includes(selected))
       throw enrich(new RpcError(ErrorCode.Forbidden, "not allowed"));
     return selected;
-  };
-  const enrich = (error: unknown) => {
-    const e = folderError(error);
-    return new RpcError(
-      e.code,
-      e.message,
-      hub
-        ? { rootInfo: { roots: hub.storage.folderRoots.get(), home, user } }
-        : undefined,
-    );
   };
   const target = (
     userId: UserId,
@@ -129,17 +128,57 @@ export function folderHandler(options: {
       throw new RpcError(ErrorCode.NotFound, "device is offline");
     return node;
   };
-  const proof = async (method: string, params: object, sessionId: string) => {
+  const runFolderOp = async <T>(
+    conn: ClientConnection,
+    risk: "read" | "write",
+    deviceId: DeviceId,
+    pathArg: string,
+    rootArg: string | undefined,
+    method: "fs.listDirs" | "fs.mkdir",
+    params: Record<string, unknown>,
+  ): Promise<
+    T & {
+      root?: string;
+      rootInfo?: { roots: string[]; home: string; user: string };
+    }
+  > => {
+    const node = target(conn.identity.userId, deviceId, risk);
+    const root = rootFor(conn, deviceId, pathArg, rootArg);
+    if (root) {
+      try {
+        await validateFolderRoot(root, ctx);
+      } catch (error) {
+        throw enrich(error);
+      }
+    }
     const unsigned = {
       ...params,
+      ...(root ? { root } : {}),
       nonce: newNonce(),
       expiresAt: now() + 30_000,
     };
-    return {
+    const signed = {
       ...unsigned,
-      sig: await options.sign(folderSigningInput(method, unsigned, sessionId)),
+      sig: await options.sign(
+        folderSigningInput(method, unsigned, node.conn.sessionId as string),
+      ),
     };
+    try {
+      const res = (await node.conn.request(method, signed as never, {
+        timeoutMs: 15_000,
+      })) as T;
+      return method === "fs.listDirs" && root && hub
+        ? {
+            ...res,
+            root,
+            rootInfo: { roots: hub.storage.folderRoots.get(), home, user },
+          }
+        : res;
+    } catch (error) {
+      throw root ? enrich(error) : error;
+    }
   };
+
   return {
     client: {
       methods: {
@@ -149,11 +188,15 @@ export function folderHandler(options: {
         },
         "folder.roots.set": async (conn, params) => {
           const h = owner(conn);
-          const checked = await Promise.all(
-            params.roots.map((r) => validateFolderRoot(r, ctx, true)),
-          );
-          const roots = [...new Set(checked.map((r) => r.path))];
-          // Read after validation so concurrent human edits audit the actual delta.
+          const roots = [
+            ...new Set(
+              (
+                await Promise.all(
+                  params.roots.map((r) => validateFolderRoot(r, ctx, true)),
+                )
+              ).map((r) => r.path),
+            ),
+          ];
           h.storage.db.transaction(() => {
             const before = h.storage.folderRoots.get();
             h.storage.folderRoots.set(roots);
@@ -172,75 +215,26 @@ export function folderHandler(options: {
           })();
           return settings();
         },
-        "fs.listDirs": async (conn, params) => {
-          const node = target(conn.identity.userId, params.deviceId, "read");
-          const root = rootFor(conn, params.deviceId, params.path, params.root);
-          if (root) {
-            try {
-              await validateFolderRoot(root, ctx);
-            } catch (error) {
-              throw enrich(error);
-            }
-          }
-          const request = { ...params, ...(root ? { root } : {}) };
-          const signed = await proof(
-            "fs.listDirs",
-            request,
-            node.conn.sessionId as string,
-          );
-          try {
-            const listing = await node.conn.request(
-              "fs.listDirs",
-              { ...request, ...signed },
-              { timeoutMs: 15_000 },
-            );
-            return root && hub
-              ? {
-                  ...listing,
-                  root,
-                  rootInfo: {
-                    roots: hub.storage.folderRoots.get(),
-                    home,
-                    user,
-                  },
-                }
-              : listing;
-          } catch (error) {
-            throw root ? enrich(error) : error;
-          }
-        },
-        "fs.mkdir": async (conn, params) => {
-          // This explicit human request is the approval for an `ask` write; deny still wins.
-          const node = target(conn.identity.userId, params.deviceId, "write");
-          const root = rootFor(
+        "fs.listDirs": (conn, params) =>
+          runFolderOp(
             conn,
+            "read",
+            params.deviceId,
+            params.path,
+            params.root,
+            "fs.listDirs",
+            params,
+          ),
+        "fs.mkdir": (conn, params) =>
+          runFolderOp(
+            conn,
+            "write",
             params.deviceId,
             params.parent,
             params.root,
-          );
-          if (root) {
-            try {
-              await validateFolderRoot(root, ctx);
-            } catch (error) {
-              throw enrich(error);
-            }
-          }
-          const request = { ...params, ...(root ? { root } : {}) };
-          const signed = await proof(
             "fs.mkdir",
-            request,
-            node.conn.sessionId as string,
-          );
-          try {
-            return await node.conn.request(
-              "fs.mkdir",
-              { ...request, ...signed },
-              { timeoutMs: 15_000 },
-            );
-          } catch (error) {
-            throw root ? enrich(error) : error;
-          }
-        },
+            params,
+          ),
       },
     },
   };

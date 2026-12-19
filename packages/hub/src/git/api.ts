@@ -5,6 +5,13 @@ import type {
 } from "@bokybot/protocol";
 import { cleanUntrusted } from "../agent/untrusted.ts";
 import { silentLogger } from "../log.ts";
+import {
+  pinnedFetch as defaultPinnedFetch,
+  egressPolicy,
+  type PinnedFetch,
+  type PinnedInit,
+} from "../net/egress.ts";
+import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
 import { scrubValues } from "../secrets/redact.ts";
 import { cloneUrlOf, normalizeGitBaseUrl } from "./url.ts";
 
@@ -12,6 +19,7 @@ export interface GitAccountCredentials {
   id: GitAccountId;
   provider: GitProviderKind;
   baseUrl: string;
+  allowPrivate?: boolean;
 }
 
 export class GitApiError extends Error {
@@ -24,15 +32,15 @@ export class GitApiError extends Error {
 
 export interface GitApiOptions {
   fetch?: typeof globalThis.fetch;
+  pinnedFetch?: PinnedFetch;
+  lookup?: Lookup;
   timeoutMs?: number;
 }
-
 export interface GitWhoami {
   username: string;
   email?: string;
   name?: string;
 }
-
 export interface GitPathResult {
   kind: "file" | "dir";
   path: string;
@@ -42,7 +50,6 @@ export interface GitPathResult {
   truncated?: boolean;
   entries?: { name: string; path: string; type: string; size?: number }[];
 }
-
 export interface GitIssueSummary {
   number: number;
   title: string;
@@ -52,7 +59,6 @@ export interface GitIssueSummary {
   url: string;
   updatedAt?: string;
 }
-
 export interface GitIssueDetail extends GitIssueSummary {
   body: string;
   comments: {
@@ -62,13 +68,11 @@ export interface GitIssueDetail extends GitIssueSummary {
     createdAt?: string;
   }[];
 }
-
 export interface GitPrSummary extends GitIssueSummary {
   head: string;
   base: string;
   draft: boolean;
 }
-
 export interface GitPrDetail extends GitPrSummary {
   body: string;
   merged?: boolean;
@@ -88,6 +92,28 @@ export interface GitPrDetail extends GitPrSummary {
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_FILE_CHARS = 80_000;
+const PUBLIC_ONLY_POLICY = egressPolicy();
+const PRIVATE_ALLOWED_POLICY = egressPolicy([
+  "127.0.0.0/8",
+  "::1",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "100.64.0.0/10",
+  "fc00::/7",
+]);
+
+const asObj = (v: unknown): Record<string, unknown> =>
+  v && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : {};
+const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+const num = (v: unknown) =>
+  typeof v === "number" && Number.isFinite(v) ? v : undefined;
+const authorOf = (o: Record<string, unknown>) => {
+  const u = asObj(o.user);
+  return str(u.login) ?? str(u.username);
+};
 
 async function readTextCapped(
   res: Response,
@@ -112,30 +138,19 @@ async function readTextCapped(
   return text.slice(0, maxBytes);
 }
 
-function asObj(v: unknown): Record<string, unknown> {
-  return v && typeof v === "object" && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : {};
-}
-
-function str(v: unknown): string | undefined {
-  return typeof v === "string" ? v : undefined;
-}
-
-function num(v: unknown): number | undefined {
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-}
-
-function bool(v: unknown): boolean {
-  return v === true;
-}
-
-function decodeBase64Content(b64: string): { text: string; binary: boolean } {
-  const cleaned = b64.replace(/\s+/g, "");
-  const buf = Buffer.from(cleaned, "base64");
-  if (buf.includes(0)) return { text: "", binary: true };
-  return { text: buf.toString("utf8"), binary: false };
-}
+const mapComments = (raw: unknown) =>
+  (Array.isArray(raw) ? raw : []).slice(0, 20).map((c) => {
+    const o = asObj(c);
+    const author = authorOf(o);
+    const id = num(o.id);
+    const createdAt = str(o.created_at);
+    return {
+      ...(id !== undefined ? { id } : {}),
+      ...(author ? { author: cleanUntrusted(author) } : {}),
+      body: cleanUntrusted(str(o.body) ?? "").slice(0, 10_000),
+      ...(createdAt ? { createdAt } : {}),
+    };
+  });
 
 function mapRepo(
   account: GitAccountCredentials,
@@ -148,12 +163,7 @@ function mapRepo(
   const owner =
     str(ownerObj.login) ?? str(ownerObj.username) ?? fullName.split("/")[0];
   if (!owner || !name) return null;
-  const defaultBranch = str(r.default_branch) || "main";
-  const htmlUrl =
-    str(r.html_url) ??
-    `${account.baseUrl.replace(/\/+$/, "")}/${owner}/${name}`;
-  const cloneUrl = str(r.clone_url) ?? cloneUrlOf(account.baseUrl, owner, name);
-  const description = str(r.description);
+  const desc = str(r.description);
   const updatedAt = str(r.updated_at);
   return {
     accountId: account.id,
@@ -161,23 +171,53 @@ function mapRepo(
     owner,
     name,
     fullName: fullName || `${owner}/${name}`,
-    ...(description
-      ? { description: cleanUntrusted(description).slice(0, 1000) }
-      : {}),
-    defaultBranch,
-    private: bool(r.private),
-    htmlUrl,
-    cloneUrl,
+    ...(desc ? { description: cleanUntrusted(desc).slice(0, 1000) } : {}),
+    defaultBranch: str(r.default_branch) || "main",
+    private: r.private === true,
+    htmlUrl:
+      str(r.html_url) ??
+      `${account.baseUrl.replace(/\/+$/, "")}/${owner}/${name}`,
+    cloneUrl: str(r.clone_url) ?? cloneUrlOf(account.baseUrl, owner, name),
     ...(updatedAt ? { updatedAt } : {}),
   };
 }
 
-function authHeader(provider: GitProviderKind, token: string): string {
-  return provider === "github" ? `Bearer ${token}` : `token ${token}`;
+function mapIssueBase(raw: unknown): GitIssueSummary {
+  const i = asObj(raw);
+  const author = authorOf(i);
+  const updatedAt = str(i.updated_at);
+  const labels = Array.isArray(i.labels)
+    ? i.labels
+        .map((l) => cleanUntrusted(str(asObj(l).name) ?? ""))
+        .filter(Boolean)
+    : [];
+  return {
+    number: num(i.number) ?? 0,
+    title: cleanUntrusted(str(i.title) ?? ""),
+    state: str(i.state) ?? "open",
+    ...(author ? { author: cleanUntrusted(author) } : {}),
+    labels,
+    url: str(i.html_url) ?? "",
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function mapPrBase(raw: unknown): GitPrSummary {
+  const p = asObj(raw);
+  const h = asObj(p.head);
+  const b = asObj(p.base);
+  return {
+    ...mapIssueBase(raw),
+    head: cleanUntrusted(str(h.ref) ?? str(h.label) ?? ""),
+    base: cleanUntrusted(str(b.ref) ?? str(b.label) ?? ""),
+    draft: p.draft === true,
+  };
 }
 
 export function createGitApi(options: GitApiOptions = {}) {
-  const http = options.fetch ?? globalThis.fetch;
+  const customFetch = options.fetch;
+  const pinnedHttp = options.pinnedFetch ?? defaultPinnedFetch;
+  const lookup = options.lookup ?? defaultLookup;
   const timeoutMs = options.timeoutMs ?? 10_000;
 
   async function requestJson(
@@ -187,31 +227,55 @@ export function createGitApi(options: GitApiOptions = {}) {
     path: string,
     body?: unknown,
   ): Promise<{ status: number; data: unknown }> {
-    const norm = normalizeGitBaseUrl(account.provider, account.baseUrl);
+    const norm = normalizeGitBaseUrl(account.provider, account.baseUrl, {
+      allowPrivate: account.allowPrivate ?? true,
+    });
     if ("error" in norm) throw new GitApiError(norm.error);
     const url = `${norm.apiBase}${path.startsWith("/") ? path : `/${path}`}`;
+    const isGh = account.provider === "github";
     const headers: Record<string, string> = {
-      authorization: authHeader(account.provider, token),
-      accept:
-        account.provider === "github"
-          ? "application/vnd.github+json"
-          : "application/json",
+      authorization: isGh ? `Bearer ${token}` : `token ${token}`,
+      accept: isGh ? "application/vnd.github+json" : "application/json",
       "user-agent": "BokyBot",
-      ...(account.provider === "github"
-        ? { "x-github-api-version": "2022-11-28" }
-        : {}),
+      ...(isGh ? { "x-github-api-version": "2022-11-28" } : {}),
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
     };
+    const bodyStr = body !== undefined ? JSON.stringify(body) : undefined;
     let res: Response;
     try {
-      res = await http(url, {
-        method,
-        headers,
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      if (customFetch && !options.lookup) {
+        res = await customFetch(url, {
+          method,
+          headers,
+          ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } else {
+        const addresses = await resolveHost(new URL(url).hostname, lookup);
+        if (!addresses) throw new Error("DNS resolution failed");
+        const policy =
+          account.allowPrivate === false
+            ? PUBLIC_ONLY_POLICY
+            : PRIVATE_ALLOWED_POLICY;
+        if (policy.check(addresses) !== "ok")
+          throw new GitApiError(
+            "Git server address is blocked by Hub egress policy",
+          );
+        res = await pinnedHttp(
+          url,
+          {
+            method: method as PinnedInit["method"],
+            headers,
+            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+            redirect: "manual",
+            signal: AbortSignal.timeout(timeoutMs),
+          },
+          addresses,
+        );
+      }
     } catch (err) {
+      if (err instanceof GitApiError) throw err;
       const msg = err instanceof Error ? err.message : "network error";
       throw new GitApiError(
         `Couldn't reach ${account.provider} (${scrubValues(silentLogger, msg, token)})`,
@@ -228,35 +292,45 @@ export function createGitApi(options: GitApiOptions = {}) {
       }
     }
     if (!res.ok) {
-      const errObj = asObj(parsed);
+      const e = asObj(parsed);
       const apiMsg =
-        str(errObj.message) ??
-        str(errObj.error) ??
+        str(e.message) ??
+        str(e.error) ??
         (typeof parsed === "string"
           ? parsed.slice(0, 200)
           : `HTTP ${res.status}`);
-      const safeMsg = cleanUntrusted(
+      const safe = cleanUntrusted(
         scrubValues(silentLogger, apiMsg, token),
       ).slice(0, 300);
       if (res.status === 401 || res.status === 403) {
         throw new GitApiError(
-          `Authentication failed (${res.status}): ${safeMsg || "token rejected or missing scope"}`,
+          `Authentication failed (${res.status}): ${safe || "token rejected or missing scope"}`,
           res.status,
         );
       }
       if (res.status === 404) {
         throw new GitApiError(
-          `Not found (404): ${safeMsg || "repository or resource not accessible"}`,
+          `Not found (404): ${safe || "repository or resource not accessible"}`,
           404,
         );
       }
       throw new GitApiError(
-        `Git API error (${res.status}): ${safeMsg}`,
+        `Git API error (${res.status}): ${safe}`,
         res.status,
       );
     }
     return { status: res.status, data: parsed };
   }
+
+  const repoPath = (owner: string, name: string) =>
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+  const clamped = (opts: {
+    state?: "open" | "closed" | "all";
+    limit?: number;
+  }) => ({
+    state: opts.state ?? "open",
+    limit: Math.min(50, Math.max(1, opts.limit ?? 20)),
+  });
 
   return {
     async whoami(
@@ -266,9 +340,8 @@ export function createGitApi(options: GitApiOptions = {}) {
       const { data } = await requestJson(account, token, "GET", "/user");
       const u = asObj(data);
       const username = str(u.login) ?? str(u.username) ?? "";
-      if (!username) {
+      if (!username)
         throw new GitApiError("Unexpected /user response from Git server");
-      }
       const email = str(u.email);
       const name = str(u.full_name) ?? str(u.name);
       return {
@@ -295,22 +368,18 @@ export function createGitApi(options: GitApiOptions = {}) {
       const mapped = arr
         .map((item) => mapRepo(account, item))
         .filter((r): r is GitRepoSummary => r !== null);
-      if (account.provider === "forgejo") {
+      if (account.provider === "forgejo")
         mapped.sort((a, b) =>
           (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""),
         );
-      }
-      const filtered = q
+      const repos = q
         ? mapped.filter(
             (r) =>
               r.fullName.toLowerCase().includes(q) ||
               (r.description?.toLowerCase().includes(q) ?? false),
           )
         : mapped;
-      return {
-        repos: filtered,
-        hasMore: arr.length >= perPage,
-      };
+      return { repos, hasMore: arr.length >= perPage };
     },
 
     async getRepo(
@@ -323,7 +392,7 @@ export function createGitApi(options: GitApiOptions = {}) {
         account,
         token,
         "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
+        repoPath(owner, name),
       );
       const repo = mapRepo(account, data);
       if (!repo) throw new GitApiError("Unexpected repository response");
@@ -345,8 +414,12 @@ export function createGitApi(options: GitApiOptions = {}) {
         .map(encodeURIComponent)
         .join("/");
       const qs = ref ? `?ref=${encodeURIComponent(ref)}` : "";
-      const urlPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/contents${encoded ? `/${encoded}` : ""}${qs}`;
-      const { data } = await requestJson(account, token, "GET", urlPath);
+      const { data } = await requestJson(
+        account,
+        token,
+        "GET",
+        `${repoPath(owner, name)}/contents${encoded ? `/${encoded}` : ""}${qs}`,
+      );
       if (Array.isArray(data)) {
         return {
           kind: "dir",
@@ -364,39 +437,28 @@ export function createGitApi(options: GitApiOptions = {}) {
         };
       }
       const f = asObj(data);
-      const encoding = str(f.encoding);
-      const b64 = str(f.content);
       const sha = str(f.sha);
       const size = num(f.size);
-      if (encoding === "base64" && b64 !== undefined) {
-        const decoded = decodeBase64Content(b64);
-        if (decoded.binary) {
-          return {
-            kind: "file",
-            path: cleanPath,
-            content: `[binary file (${size ?? "unknown"} bytes)]`,
-            ...(size !== undefined ? { size } : {}),
-            ...(sha ? { sha } : {}),
-            truncated: false,
-          };
+      const b64 = str(f.content);
+      let content = cleanUntrusted(b64 ?? "");
+      let truncated = false;
+      if (str(f.encoding) === "base64" && b64 !== undefined) {
+        const buf = Buffer.from(b64.replace(/\s+/g, ""), "base64");
+        if (buf.includes(0))
+          content = `[binary file (${size ?? "unknown"} bytes)]`;
+        else {
+          const text = buf.toString("utf8");
+          content = cleanUntrusted(text.slice(0, MAX_FILE_CHARS));
+          truncated = text.length > MAX_FILE_CHARS;
         }
-        const truncated = decoded.text.length > MAX_FILE_CHARS;
-        return {
-          kind: "file",
-          path: cleanPath,
-          content: cleanUntrusted(decoded.text.slice(0, MAX_FILE_CHARS)),
-          ...(size !== undefined ? { size } : {}),
-          ...(sha ? { sha } : {}),
-          truncated,
-        };
       }
       return {
         kind: "file",
         path: cleanPath,
-        content: cleanUntrusted(str(f.content) ?? ""),
+        content,
         ...(size !== undefined ? { size } : {}),
         ...(sha ? { sha } : {}),
-        truncated: false,
+        truncated,
       };
     },
 
@@ -407,48 +469,23 @@ export function createGitApi(options: GitApiOptions = {}) {
       name: string,
       opts: { state?: "open" | "closed" | "all"; limit?: number } = {},
     ): Promise<GitIssueSummary[]> {
-      const state = opts.state ?? "open";
-      const limit = Math.min(50, Math.max(1, opts.limit ?? 20));
-      const typeParam = account.provider === "forgejo" ? "&type=issues" : "";
+      const { state, limit } = clamped(opts);
+      const extra = account.provider === "forgejo" ? "&type=issues" : "";
       const { data } = await requestJson(
         account,
         token,
         "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues?state=${state}${typeParam}&per_page=${limit}&limit=${limit}`,
+        `${repoPath(owner, name)}/issues?state=${state}${extra}&per_page=${limit}&limit=${limit}`,
       );
-      const arr = Array.isArray(data) ? data : [];
-      const out: GitIssueSummary[] = [];
-      for (const raw of arr) {
-        const i = asObj(raw);
-        // GitHub includes PRs in `/issues`; skip them so issues vs PRs stay clean.
-        if (
-          "pull_request" in i &&
-          i.pull_request !== null &&
-          i.pull_request !== undefined
-        ) {
-          continue;
-        }
-        const number = num(i.number);
-        if (number === undefined) continue;
-        const user = asObj(i.user);
-        const author = str(user.login) ?? str(user.username);
-        const labels = Array.isArray(i.labels)
-          ? i.labels
-              .map((l) => cleanUntrusted(str(asObj(l).name) ?? ""))
-              .filter(Boolean)
-          : [];
-        const updatedAt = str(i.updated_at);
-        out.push({
-          number,
-          title: cleanUntrusted(str(i.title) ?? ""),
-          state: str(i.state) ?? "open",
-          ...(author ? { author: cleanUntrusted(author) } : {}),
-          labels,
-          url: str(i.html_url) ?? "",
-          ...(updatedAt ? { updatedAt } : {}),
-        });
-      }
-      return out.slice(0, limit);
+      return (Array.isArray(data) ? data : [])
+        .filter(
+          (raw) =>
+            !(
+              "pull_request" in asObj(raw) && asObj(raw).pull_request != null
+            ) && num(asObj(raw).number) !== undefined,
+        )
+        .slice(0, limit)
+        .map(mapIssueBase);
     },
 
     async getIssue(
@@ -458,7 +495,7 @@ export function createGitApi(options: GitApiOptions = {}) {
       name: string,
       number: number,
     ): Promise<GitIssueDetail> {
-      const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues/${number}`;
+      const base = `${repoPath(owner, name)}/issues/${number}`;
       const [{ data }, commentsRes] = await Promise.all([
         requestJson(account, token, "GET", base),
         requestJson(
@@ -468,40 +505,12 @@ export function createGitApi(options: GitApiOptions = {}) {
           `${base}/comments?per_page=20&limit=20`,
         ).catch(() => ({ data: [] as unknown[] })),
       ]);
-      const i = asObj(data);
-      const user = asObj(i.user);
-      const author = str(user.login) ?? str(user.username);
-      const labels = Array.isArray(i.labels)
-        ? i.labels
-            .map((l) => cleanUntrusted(str(asObj(l).name) ?? ""))
-            .filter(Boolean)
-        : [];
-      const commentsRaw = Array.isArray(commentsRes.data)
-        ? commentsRes.data
-        : [];
-      const updatedAt = str(i.updated_at);
+      const baseView = mapIssueBase(data);
       return {
-        number: num(i.number) ?? number,
-        title: cleanUntrusted(str(i.title) ?? ""),
-        state: str(i.state) ?? "open",
-        ...(author ? { author: cleanUntrusted(author) } : {}),
-        labels,
-        url: str(i.html_url) ?? "",
-        ...(updatedAt ? { updatedAt } : {}),
-        body: cleanUntrusted(str(i.body) ?? "").slice(0, 30_000),
-        comments: commentsRaw.slice(0, 20).map((c) => {
-          const obj = asObj(c);
-          const cu = asObj(obj.user);
-          const cAuthor = str(cu.login) ?? str(cu.username);
-          const id = num(obj.id);
-          const createdAt = str(obj.created_at);
-          return {
-            ...(id !== undefined ? { id } : {}),
-            ...(cAuthor ? { author: cleanUntrusted(cAuthor) } : {}),
-            body: cleanUntrusted(str(obj.body) ?? "").slice(0, 10_000),
-            ...(createdAt ? { createdAt } : {}),
-          };
-        }),
+        ...baseView,
+        number: baseView.number || number,
+        body: cleanUntrusted(str(asObj(data).body) ?? "").slice(0, 30_000),
+        comments: mapComments(commentsRes.data),
       };
     },
 
@@ -516,7 +525,7 @@ export function createGitApi(options: GitApiOptions = {}) {
         account,
         token,
         "POST",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues`,
+        `${repoPath(owner, name)}/issues`,
         {
           title: input.title,
           ...(input.body !== undefined ? { body: input.body } : {}),
@@ -537,40 +546,14 @@ export function createGitApi(options: GitApiOptions = {}) {
       name: string,
       opts: { state?: "open" | "closed" | "all"; limit?: number } = {},
     ): Promise<GitPrSummary[]> {
-      const state = opts.state ?? "open";
-      const limit = Math.min(50, Math.max(1, opts.limit ?? 20));
+      const { state, limit } = clamped(opts);
       const { data } = await requestJson(
         account,
         token,
         "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls?state=${state}&per_page=${limit}&limit=${limit}`,
+        `${repoPath(owner, name)}/pulls?state=${state}&per_page=${limit}&limit=${limit}`,
       );
-      const arr = Array.isArray(data) ? data : [];
-      return arr.slice(0, limit).map((raw) => {
-        const p = asObj(raw);
-        const user = asObj(p.user);
-        const author = str(user.login) ?? str(user.username);
-        const headObj = asObj(p.head);
-        const baseObj = asObj(p.base);
-        const labels = Array.isArray(p.labels)
-          ? p.labels
-              .map((l) => cleanUntrusted(str(asObj(l).name) ?? ""))
-              .filter(Boolean)
-          : [];
-        const updatedAt = str(p.updated_at);
-        return {
-          number: num(p.number) ?? 0,
-          title: cleanUntrusted(str(p.title) ?? ""),
-          state: str(p.state) ?? "open",
-          head: cleanUntrusted(str(headObj.ref) ?? str(headObj.label) ?? ""),
-          base: cleanUntrusted(str(baseObj.ref) ?? str(baseObj.label) ?? ""),
-          draft: bool(p.draft),
-          ...(author ? { author: cleanUntrusted(author) } : {}),
-          labels,
-          url: str(p.html_url) ?? "",
-          ...(updatedAt ? { updatedAt } : {}),
-        };
-      });
+      return (Array.isArray(data) ? data : []).slice(0, limit).map(mapPrBase);
     },
 
     async getPr(
@@ -580,74 +563,43 @@ export function createGitApi(options: GitApiOptions = {}) {
       name: string,
       number: number,
     ): Promise<GitPrDetail> {
-      const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+      const base = repoPath(owner, name);
       const [{ data }, filesRes, commentsRes] = await Promise.all([
-        requestJson(account, token, "GET", `${repoPath}/pulls/${number}`),
+        requestJson(account, token, "GET", `${base}/pulls/${number}`),
         requestJson(
           account,
           token,
           "GET",
-          `${repoPath}/pulls/${number}/files?per_page=50&limit=50`,
+          `${base}/pulls/${number}/files?per_page=50&limit=50`,
         ).catch(() => ({ data: [] as unknown[] })),
         requestJson(
           account,
           token,
           "GET",
-          `${repoPath}/issues/${number}/comments?per_page=20&limit=20`,
+          `${base}/issues/${number}/comments?per_page=20&limit=20`,
         ).catch(() => ({ data: [] as unknown[] })),
       ]);
       const p = asObj(data);
-      const user = asObj(p.user);
-      const author = str(user.login) ?? str(user.username);
-      const headObj = asObj(p.head);
-      const baseObj = asObj(p.base);
-      const labels = Array.isArray(p.labels)
-        ? p.labels
-            .map((l) => cleanUntrusted(str(asObj(l).name) ?? ""))
-            .filter(Boolean)
-        : [];
-      const filesRaw = Array.isArray(filesRes.data) ? filesRes.data : [];
-      const commentsRaw = Array.isArray(commentsRes.data)
-        ? commentsRes.data
-        : [];
-      const updatedAt = str(p.updated_at);
+      const baseView = mapPrBase(data);
       return {
-        number: num(p.number) ?? number,
-        title: cleanUntrusted(str(p.title) ?? ""),
-        state: str(p.state) ?? "open",
-        head: cleanUntrusted(str(headObj.ref) ?? str(headObj.label) ?? ""),
-        base: cleanUntrusted(str(baseObj.ref) ?? str(baseObj.label) ?? ""),
-        draft: bool(p.draft),
+        ...baseView,
+        number: baseView.number || number,
         ...(typeof p.merged === "boolean" ? { merged: p.merged } : {}),
-        ...(author ? { author: cleanUntrusted(author) } : {}),
-        labels,
-        url: str(p.html_url) ?? "",
-        ...(updatedAt ? { updatedAt } : {}),
         body: cleanUntrusted(str(p.body) ?? "").slice(0, 30_000),
-        files: filesRaw.slice(0, 50).map((fRaw) => {
-          const f = asObj(fRaw);
-          const additions = num(f.additions);
-          const deletions = num(f.deletions);
-          return {
-            filename: cleanUntrusted(str(f.filename) ?? ""),
-            status: str(f.status) ?? "modified",
-            ...(additions !== undefined ? { additions } : {}),
-            ...(deletions !== undefined ? { deletions } : {}),
-          };
-        }),
-        comments: commentsRaw.slice(0, 20).map((c) => {
-          const obj = asObj(c);
-          const cu = asObj(obj.user);
-          const cAuthor = str(cu.login) ?? str(cu.username);
-          const id = num(obj.id);
-          const createdAt = str(obj.created_at);
-          return {
-            ...(id !== undefined ? { id } : {}),
-            ...(cAuthor ? { author: cleanUntrusted(cAuthor) } : {}),
-            body: cleanUntrusted(str(obj.body) ?? "").slice(0, 10_000),
-            ...(createdAt ? { createdAt } : {}),
-          };
-        }),
+        files: (Array.isArray(filesRes.data) ? filesRes.data : [])
+          .slice(0, 50)
+          .map((fRaw) => {
+            const f = asObj(fRaw);
+            const additions = num(f.additions);
+            const deletions = num(f.deletions);
+            return {
+              filename: cleanUntrusted(str(f.filename) ?? ""),
+              status: str(f.status) ?? "modified",
+              ...(additions !== undefined ? { additions } : {}),
+              ...(deletions !== undefined ? { deletions } : {}),
+            };
+          }),
+        comments: mapComments(commentsRes.data),
       };
     },
 
@@ -668,7 +620,7 @@ export function createGitApi(options: GitApiOptions = {}) {
         account,
         token,
         "POST",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls`,
+        `${repoPath(owner, name)}/pulls`,
         {
           title: input.title,
           head: input.head,
@@ -698,7 +650,7 @@ export function createGitApi(options: GitApiOptions = {}) {
         account,
         token,
         "POST",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues/${number}/comments`,
+        `${repoPath(owner, name)}/issues/${number}/comments`,
         { body },
       );
       const o = asObj(data);
@@ -717,29 +669,19 @@ export function createGitApi(options: GitApiOptions = {}) {
       number: number,
       method: "merge" | "squash" | "rebase" = "merge",
     ): Promise<{ merged: boolean; sha?: string; message?: string }> {
-      const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${number}/merge`;
-      if (account.provider === "github") {
-        const { data } = await requestJson(account, token, "PUT", path, {
-          merge_method: method,
-        });
-        const o = asObj(data);
-        const sha = str(o.sha);
-        const message = str(o.message);
-        return {
-          merged: o.merged !== false,
-          ...(sha ? { sha } : {}),
-          ...(message ? { message: cleanUntrusted(message) } : {}),
-        };
-      }
-      // Forgejo: POST with `{ Do: "merge" | "squash" | "rebase" }`; 200 or 204 empty body on success.
-      const { status, data } = await requestJson(account, token, "POST", path, {
-        Do: method,
-      });
+      const isGh = account.provider === "github";
+      const { status, data } = await requestJson(
+        account,
+        token,
+        isGh ? "PUT" : "POST",
+        `${repoPath(owner, name)}/pulls/${number}/merge`,
+        isGh ? { merge_method: method } : { Do: method },
+      );
       const o = asObj(data);
       const sha = str(o.sha);
       const message = str(o.message);
       return {
-        merged: status >= 200 && status < 300,
+        merged: isGh ? o.merged !== false : status >= 200 && status < 300,
         ...(sha ? { sha } : {}),
         ...(message ? { message: cleanUntrusted(message) } : {}),
       };
