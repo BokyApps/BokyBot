@@ -1,38 +1,23 @@
-/**
- * OB-69b: a Claude Code web search through the `claude` CLI the brain already uses.
- *
- * The CLI is the client (`docs/design/capability-sources.md`): it runs in the account's
- * own home, with the Hub's child-env allow-list, a private empty cwd, and only Claude's
- * own `WebSearch` tool. The query is the one positional argument after `--`, so a query
- * that starts with a dash can never become a flag. Its answer is untrusted model text,
- * not the provider's structured hit list: the adapter asks for a JSON array of results and
- * parses it defensively, and anything else becomes one plain text result.
- *
- * A subscription login belongs to the Hub owner (DF-35/36); the capability service refuses
- * another user's or a shared bot's run before this module is reached. The CLI signs in with
- * the account's own login, in that account's own home.
- */
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
+// OB-69b: Claude Code headless WebSearch capability runner and adapter.
 import { LIMITS } from "@bokybot/protocol";
 import { claudeSupported } from "../runtimes/claude-code.ts";
-import { harnessEnv, run } from "../runtimes/scan.ts";
+import type { run } from "../runtimes/scan.ts";
 import type { RuntimeInstall } from "../runtimes/types.ts";
-import { clipOutput, stripInvisible, toolError } from "../tools/types.ts";
+import { clipOutput, stripInvisible } from "../tools/types.ts";
 import {
+  formatSearchHits,
+  isPublicHttpUrl,
+  parseCliJsonAnswer,
+  runHarnessCli,
+} from "./http.ts";
+import {
+  brainSourceAdapter,
   type CapabilitySourceAdapter,
   CapabilitySourceError,
   CLAUDE_DEFAULT_MODEL,
   type ClaudeRunInput,
-  parseBrainId,
 } from "./sources.ts";
 
-/**
- * Tools a search run must never get: everything that reads, writes, fetches a page or
- * runs a command. `--tools WebSearch` already limits the built-in set; this denylist is
- * the second lock, and `--strict-mcp-config` plus `--setting-sources ""` remove MCP
- * servers and settings files that could add tools back.
- */
 const DENIED = [
   "Bash",
   "BashOutput",
@@ -58,10 +43,6 @@ const DENIED = [
   "ReadMcpResourceTool",
 ].join(",");
 
-/**
- * What the model is told in the system prompt, never in the query: a query that tries to
- * change the output shape still cannot change the tool policy (that is argv).
- */
 export const CLAUDE_SEARCH_INSTRUCTIONS = [
   "You are a web search tool. Use the WebSearch tool for the user's query.",
   "Reply with only a JSON array of at most 8 results, each an object with string fields",
@@ -69,111 +50,50 @@ export const CLAUDE_SEARCH_INSTRUCTIONS = [
   "No prose before or after the array, and no code fence.",
 ].join(" ");
 
-/** At most this many hits are shown; the rest of a long answer is dropped. */
 const MAX_HITS = 8;
-const MAX_TITLE = 300;
-const MAX_SNIPPET = 2_000;
-const MAX_URL = 4_000;
 
 export interface ClaudeCapabilityOptions {
   dataDir: string;
   env: Readonly<Record<string, string | undefined>>;
-  /** The Claude Code runtime's detect, so this uses the same installed binary. */
   detect(): Promise<RuntimeInstall>;
-  /** Tests inject a fake CLI. */
   run?: typeof run;
   timeoutMs?: number;
 }
-
-/** A result Claude's prose was asked to carry; validated before anything shows it. */
 export interface ClaudeSearchHit {
   title: string;
   url: string;
   snippet: string;
 }
 
-/** `claude -p --output-format json` prints one object; take the answer, never raw output. */
-export function parseClaudeAnswer(stdout: string): string | null {
-  const parsed = (text: string): unknown => {
-    try {
-      return JSON.parse(text);
-    } catch {
-      return null;
-    }
-  };
-  const whole = parsed(stdout.trim());
-  const candidates = [whole];
-  if (!whole) {
-    for (const line of stdout.split("\n")) {
-      const value = parsed(line.trim());
-      if (value) candidates.push(value);
-    }
-  }
-  for (const value of candidates) {
-    if (typeof value !== "object" || value === null) continue;
-    const row = value as {
-      is_error?: unknown;
-      result?: unknown;
-      text?: unknown;
-    };
-    if (row.is_error === true) continue;
-    const answer =
-      typeof row.result === "string"
-        ? row.result
-        : typeof row.text === "string"
-          ? row.text
-          : "";
-    if (answer.trim() !== "") return answer;
-  }
-  return null;
-}
+export const parseClaudeAnswer = parseCliJsonAnswer;
+export const formatClaudeHits = formatSearchHits;
+export const safeSearchUrl = (value: unknown): string | null =>
+  typeof value === "string" ? isPublicHttpUrl(value.trim()) : null;
 
-/** One clean line: no hidden characters, no control characters, at most `max` chars. */
 function cleanLine(value: unknown, max: number): string | null {
   if (typeof value !== "string") return null;
   const cleaned = stripInvisible(value).replace(/\s+/g, " ").trim();
   return cleaned === "" ? null : cleaned.slice(0, max);
 }
 
-/**
- * A hit's URL must be a plain http(s) address: no other scheme (which a chat could turn
- * into an action), no credentials in the authority, and short enough to show.
- */
-export function safeSearchUrl(value: unknown): string | null {
-  if (typeof value !== "string" || value.length > MAX_URL) return null;
-  try {
-    const url = new URL(value.trim());
-    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-    if (url.username || url.password) return null;
-    return url.href;
-  } catch {
-    return null;
-  }
-}
-
 function parsedArray(text: string): unknown[] | null {
-  try {
-    const value: unknown = JSON.parse(text);
-    if (Array.isArray(value)) return value;
-  } catch {
-    /* Prose or a fence around the array; try the outermost brackets below. */
-  }
+  const tryParse = (s: string) => {
+    try {
+      const v: unknown = JSON.parse(s);
+      return Array.isArray(v) ? v : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryParse(text);
+  if (direct) return direct;
   const start = text.indexOf("[");
   const end = text.lastIndexOf("]");
-  if (start < 0 || end <= start) return null;
-  try {
-    const value: unknown = JSON.parse(text.slice(start, end + 1));
-    return Array.isArray(value) ? value : null;
-  } catch {
-    return null;
-  }
+  return start >= 0 && end > start
+    ? tryParse(text.slice(start, end + 1))
+    : null;
 }
 
-/**
- * Claude's answer as a hit list, defensively (`docs/design/capability-sources.md`): the
- * model was asked for one, but it returns prose. A row without a usable http(s) URL is
- * dropped; a title falls back to the URL; the count and every field are capped.
- */
 export function parseClaudeSearchHits(answer: string): ClaudeSearchHit[] {
   const rows = parsedArray(answer.trim());
   if (!rows) return [];
@@ -187,181 +107,112 @@ export function parseClaudeSearchHits(answer: string): ClaudeSearchHit[] {
     };
     const href = safeSearchUrl(url);
     if (!href) continue;
-    const name = cleanLine(title, MAX_TITLE) ?? href;
     hits.push({
-      title: name,
+      title: cleanLine(title, 300) ?? href,
       url: href,
-      snippet: cleanLine(snippet, MAX_SNIPPET) ?? "",
+      snippet: cleanLine(snippet, 2_000) ?? "",
     });
     if (hits.length >= MAX_HITS) break;
   }
   return hits;
 }
 
-/** The hit list as the one-line-per-result shape the vault backends use. */
-export function formatClaudeHits(hits: readonly ClaudeSearchHit[]): string {
-  return hits
-    .map(
-      (hit, index) =>
-        `${index + 1}. [${hit.title.replace(/[[\]]/g, "")}](${hit.url})${
-          hit.snippet ? `\n   ${hit.snippet}` : ""
-        }`,
-    )
-    .join("\n");
-}
-
 export function claudeCapabilityRun(options: ClaudeCapabilityOptions) {
-  const runCli = options.run ?? run;
-  const timeoutMs = options.timeoutMs ?? 60_000;
-  return async (input: ClaudeRunInput): Promise<string> => {
-    const install = await options.detect();
-    if (!install.path)
-      throw new CapabilitySourceError(
-        "capability_unavailable",
-        "Claude Code is not installed on this Hub",
-      );
-    if (!claudeSupported(install.version))
-      throw new CapabilitySourceError(
-        "capability_unavailable",
-        "this Claude Code version is too old; update it in Settings",
-      );
-    const root = join(options.dataDir, "capability-runs");
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    const cwd = await mkdtemp(join(root, "claude-"));
-    const args = [
-      install.path,
-      "-p",
-      "--output-format",
-      "json",
-      // Search-only in three layers: the available set, the pre-approved set, and a
-      // denylist for everything else. MCP servers and settings files cannot add a tool.
-      "--tools",
-      "WebSearch",
-      "--allowedTools",
-      "WebSearch",
-      "--disallowedTools",
-      DENIED,
-      "--permission-mode",
-      "dontAsk",
-      "--strict-mcp-config",
-      "--setting-sources",
-      "",
-      "--no-session-persistence",
-      // A search is a tool call or two and an answer; a loop that keeps thinking is a failure.
-      "--max-turns",
-      "3",
-      "--append-system-prompt",
-      CLAUDE_SEARCH_INSTRUCTIONS,
-      // End of options: the query stays a positional argument, even if it starts with "-".
-      "--",
-      input.query,
-    ];
-    try {
-      const out = await runCli(
-        args,
-        {
-          ...harnessEnv(
-            options.dataDir,
-            options.env,
-            "claude-code",
-            input.accountId,
-          ),
-          // The account's own runs set these (runtimes/claude-code.ts): an `@file` in the
-          // query must not be inlined before any tool check, and a child must never inherit
-          // a credential.
-          CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
-        },
-        timeoutMs,
-        { cwd, signal: input.signal },
-      );
-      if (!out) {
-        if (input.signal.aborted)
+  return (input: ClaudeRunInput): Promise<string> =>
+    runHarnessCli({
+      dataDir: options.dataDir,
+      env: options.env,
+      runtimeId: "claude-code",
+      runtimeLabel: "Claude Code",
+      accountId: input.accountId,
+      prefix: "claude-",
+      detect: options.detect,
+      checkInstall(install) {
+        if (!claudeSupported(install.version))
           throw new CapabilitySourceError(
-            "cancelled",
-            "The Claude search was cancelled.",
+            "capability_unavailable",
+            "this Claude Code version is too old; update it in Settings",
           );
-        throw new CapabilitySourceError(
-          "timeout",
-          "Claude did not answer in time",
-        );
-      }
-      if (out.code !== 0)
-        throw new CapabilitySourceError(
-          "capability_failed",
-          "Claude Code could not answer; sign in to Claude Code again",
-        );
-      const answer = parseClaudeAnswer(out.stdout);
-      if (!answer)
-        throw new CapabilitySourceError(
-          "capability_failed",
-          "Claude returned an answer this Hub could not read",
-        );
-      return answer;
-    } finally {
-      await rm(cwd, { recursive: true, force: true }).catch(() => {});
-    }
-  };
+      },
+      ...(options.run && { runCli: options.run }),
+      timeoutMs: options.timeoutMs ?? 60_000,
+      signal: input.signal,
+      extraEnv: {
+        CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+        CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
+      },
+      buildArgs: (path) => [
+        path,
+        "-p",
+        "--output-format",
+        "json",
+        "--tools",
+        "WebSearch",
+        "--allowedTools",
+        "WebSearch",
+        "--disallowedTools",
+        DENIED,
+        "--permission-mode",
+        "dontAsk",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--no-session-persistence",
+        "--max-turns",
+        "3",
+        "--append-system-prompt",
+        CLAUDE_SEARCH_INSTRUCTIONS,
+        "--",
+        input.query,
+      ],
+      onCancel: () =>
+        new CapabilitySourceError(
+          "cancelled",
+          "The Claude search was cancelled.",
+        ),
+      onTimeout: () =>
+        new CapabilitySourceError("timeout", "Claude did not answer in time"),
+      onOutput(out) {
+        if (out.code !== 0)
+          throw new CapabilitySourceError(
+            "capability_failed",
+            "Claude Code could not answer; sign in to Claude Code again",
+          );
+        const answer = parseCliJsonAnswer(out.stdout);
+        if (!answer)
+          throw new CapabilitySourceError(
+            "capability_failed",
+            "Claude returned an answer this Hub could not read",
+          );
+        return answer;
+      },
+    });
 }
 
-/**
- * Claude's `WebSearch` as a `web_search` source. The model answers in text, so a valid
- * JSON hit list is shown as one line per result; anything else is the answer as a single
- * plain result. Both paths are untrusted, cleaned and clipped, never raw CLI output.
- */
 export function claudeSearchAdapter(options: {
   run: (input: ClaudeRunInput) => Promise<string>;
   timeoutMs?: number;
 }): CapabilitySourceAdapter {
-  return {
+  return brainSourceAdapter({
     slot: "web_search",
-    models: () => [CLAUDE_DEFAULT_MODEL],
-    async run(input, ctx) {
-      const query = typeof input.text === "string" ? input.text.trim() : "";
-      if (!query) return toolError("invalid_input", "text is required");
-      if (ctx.source.kind !== "brain")
-        return toolError(
-          "capability_unavailable",
-          "the selected source is not a brain",
+    model: CLAUDE_DEFAULT_MODEL,
+    timeoutMs: options.timeoutMs ?? 60_000,
+    runtimeId: "claude-code",
+    skipOnAbort: true,
+    cancelMsg: "The Claude search was cancelled.",
+    timeoutMsg: "The Claude search timed out.",
+    failMsg: "The Claude search failed",
+    async execute(query, accountId, signal) {
+      const answer = await options.run({ accountId, query, signal });
+      if (answer.trim() === "")
+        throw new CapabilitySourceError(
+          "capability_failed",
+          "Claude returned no answer",
         );
-      const brain = parseBrainId(ctx.source.brainId);
-      if (brain?.runtimeId !== "claude-code")
-        return toolError(
-          "capability_unavailable",
-          "the selected brain could not be read",
-        );
-      const signal = AbortSignal.any([
-        ctx.signal,
-        AbortSignal.timeout(options.timeoutMs ?? 60_000),
-      ]);
-      // A cancelled run must not start a child. The runner would see an aborted signal,
-      // but the CLI's own flags never need to be built for a dead call.
-      if (ctx.signal.aborted)
-        return toolError("cancelled", "The Claude search was cancelled.");
-      try {
-        const answer = await options.run({
-          accountId: brain.accountId,
-          query,
-          signal,
-        });
-        if (answer.trim() === "")
-          throw new CapabilitySourceError(
-            "capability_failed",
-            "Claude returned no answer",
-          );
-        const hits = parseClaudeSearchHits(answer);
-        const text =
-          hits.length > 0 ? formatClaudeHits(hits) : stripInvisible(answer);
-        return { status: "ok", ...clipOutput(text, LIMITS.toolOutput) };
-      } catch (e) {
-        if (e instanceof CapabilitySourceError)
-          return toolError(e.code, e.message);
-        if (ctx.signal.aborted)
-          return toolError("cancelled", "The Claude search was cancelled.");
-        if (signal.aborted)
-          return toolError("timeout", "The Claude search timed out.");
-        return toolError("capability_failed", "The Claude search failed");
-      }
+      const hits = parseClaudeSearchHits(answer);
+      const text =
+        hits.length > 0 ? formatClaudeHits(hits) : stripInvisible(answer);
+      return { status: "ok", ...clipOutput(text, LIMITS.toolOutput) };
     },
-  };
+  });
 }
