@@ -9,17 +9,19 @@ import {
 } from "@bokybot/protocol";
 import { StorageError } from "./errors.ts";
 import {
-  applyPatch,
   atomically,
+  type Bind,
   type Clock,
   compact,
+  flagBit,
+  fromFlagBit,
   type Input,
   json,
   jsonOrNull,
   type Patch,
   parseInput,
-  parseStored,
-  readJson,
+  patchEntity,
+  rowMapper,
 } from "./util.ts";
 
 interface BotRow {
@@ -111,12 +113,6 @@ const MUTABLE = [
   "proactive",
 ];
 
-/**
- * DF-32: the brain as stored. A `harness` brain is kept as set (DF-57: a DF-32 `runtime` one
- * becomes the `harness` brain it names; DF-60's migration gave each stored one an account);
- * anything else is the `api` brain,
- * always rebuilt from `model` and `reasoningEffort` so the two can never disagree.
- */
 const legacyBrain = (stored: unknown): unknown =>
   stored &&
   typeof stored === "object" &&
@@ -135,209 +131,189 @@ const brainOf = (b: Bot): BotBrain =>
         ...(b.reasoningEffort ? { reasoning: b.reasoningEffort } : {}),
       };
 
-/**
- * Bots. `get`, `list`, `update` and `delete` touch only the user's own bots.
- * `getVisible` and `listVisible` are the read-only view for chatting: the user's own
- * bots plus those explicitly shared with them (D-06), never archived. Bots are `personal` unless the protocol
- * default is overridden (it's the schema that decides, not this layer).
- *
- * `delete` alone would be refused by the foreign keys while a conversation, run, memory or
- * participant row names the bot: `bot.delete` (OB-66) removes those first, and the caller
- * checks the bot is theirs. `update` stamps `updatedAt` unless the patch sets it. A user's
- * `primary` bot (Boss, D-03) is set at `create` only and can't be archived.
- */
+const normalizeStoredBot = (b: Bot): Bot =>
+  compact({
+    ...b,
+    personality: b.personality ? b.personality : undefined,
+    repos: b.repos && b.repos.length > 0 ? b.repos : undefined,
+    sharedMemory: b.sharedMemory ? true : undefined,
+    sandboxMigrated: b.sandboxMigrated ? true : undefined,
+    primary: b.primary ? true : undefined,
+    sharedWith: b.sharedWith ?? [],
+    brain: brainOf(b),
+  }) as Bot;
+
 export function botsRepo(
   db: Database,
   now: Clock,
-  /** DF-65: the owner's `sharing` switch; off, a shared bot is its owner's alone. */
   sharing: () => boolean = () => true,
 ) {
-  const fromRow = (r: BotRow): Bot =>
-    parseStored(
-      Bot,
-      "bot",
-      r.id,
-      compact({
-        id: r.id,
-        userId: r.user_id,
-        name: r.name,
-        avatar: r.avatar,
-        instructions: r.instructions,
-        personality:
-          r.personality === null || r.personality === ""
-            ? undefined
-            : r.personality,
-        model: readJson(r.model, "bot", r.id, "model"),
-        modelPresetId: r.model_preset_id,
-        reasoningEffort: r.reasoning_effort,
-        capabilities: readJson(r.capabilities, "bot", r.id, "capabilities"),
-        tools: readJson(r.tools, "bot", r.id, "tools"),
-        skills: readJson(r.skills, "bot", r.id, "skills"),
-        allowedDevices: readJson(
-          r.allowed_devices,
-          "bot",
-          r.id,
-          "allowed_devices",
-        ),
-        repos: readJson(r.repos, "bot", r.id, "repos"),
-        visibility: r.visibility,
-        sharedWith: readJson(r.shared_with, "bot", r.id, "shared_with") ?? [],
-        createdAt: r.created_at,
-        updatedAt: r.updated_at,
-        archivedAt: r.archived_at,
-        ownerReadSince: r.owner_read_since,
-        sharedMemory: r.shared_memory === 1 ? true : undefined,
-        safetyPreset: r.safety_preset ?? undefined,
-        sandbox: readJson(r.sandbox, "bot", r.id, "sandbox"),
-        sandboxMigrated: r.sandbox_migrated === 1 ? true : undefined,
-        untrustedModelAck: r.untrusted_model_ack ?? undefined,
-        primary: r.is_primary === 1 ? true : undefined,
-        // DF-57: a row from before the migration still reads as a `harness` brain.
-        brain: legacyBrain(readJson(r.brain, "bot", r.id, "brain")),
-        backupBrain: readJson(r.backup_brain, "bot", r.id, "backup_brain"),
-        proactive: readJson(r.proactive, "bot", r.id, "proactive"),
-      }),
-    );
+  const fromRow = rowMapper<BotRow, Bot>(
+    Bot,
+    "bot",
+    (r) => r.id,
+    (r, j) => ({
+      id: r.id,
+      userId: r.user_id,
+      name: r.name,
+      avatar: r.avatar,
+      instructions: r.instructions,
+      personality:
+        r.personality === null || r.personality === ""
+          ? undefined
+          : r.personality,
+      model: j("model", r.model),
+      modelPresetId: r.model_preset_id,
+      reasoningEffort: r.reasoning_effort,
+      capabilities: j("capabilities", r.capabilities),
+      tools: j("tools", r.tools),
+      skills: j("skills", r.skills),
+      allowedDevices: j("allowed_devices", r.allowed_devices),
+      repos: j("repos", r.repos),
+      visibility: r.visibility,
+      sharedWith: j("shared_with", r.shared_with) ?? [],
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      archivedAt: r.archived_at,
+      ownerReadSince: r.owner_read_since,
+      sharedMemory: fromFlagBit(r.shared_memory),
+      safetyPreset: r.safety_preset ?? undefined,
+      sandbox: j("sandbox", r.sandbox),
+      sandboxMigrated: fromFlagBit(r.sandbox_migrated),
+      untrustedModelAck: r.untrusted_model_ack ?? undefined,
+      primary: fromFlagBit(r.is_primary),
+      brain: legacyBrain(j("brain", r.brain)),
+      backupBrain: j("backup_brain", r.backup_brain),
+      proactive: j("proactive", r.proactive),
+    }),
+  );
+
+  const qGet = db.query<BotRow, [string, string]>(
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive FROM bots WHERE id = ? AND user_id = ?`,
+  );
+  const qUpdate = db.query<void, Bind[]>(
+    `UPDATE bots SET name = ?, avatar = ?, instructions = ?, personality = ?, model = ?,
+       model_preset_id = ?, tools = ?, skills = ?, allowed_devices = ?, repos = ?,
+       visibility = ?, shared_with = ?, updated_at = ?, archived_at = ?, owner_read_since = ?,
+       shared_memory = ?, safety_preset = ?, sandbox = ?, sandbox_migrated = ?,
+       untrusted_model_ack = ?, reasoning_effort = ?, capabilities = ?, brain = ?,
+       backup_brain = ?, proactive = ?
+     WHERE id = ? AND user_id = ?`,
+  );
+  const qInsert = db.query<void, Bind[]>(
+    `INSERT INTO bots (id, user_id, created_at, is_primary, name, avatar, instructions, personality, model, model_preset_id,
+       tools, skills, allowed_devices, repos, visibility, shared_with, updated_at, archived_at, owner_read_since,
+       shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, reasoning_effort, capabilities,
+       brain, backup_brain, proactive)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const qList = db.query<BotRow, [string, number]>(
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive FROM bots WHERE user_id = ? AND (? = 1 OR archived_at IS NULL) ORDER BY created_at, id`,
+  );
+  const qWithDevice = db.query<BotRow, [string, string]>(
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive FROM bots WHERE instr(allowed_devices, ?) > 0 OR instr(sandbox, ?) > 0`,
+  );
+  const qDelete = db.query<void, [string, string]>(
+    "DELETE FROM bots WHERE id = ? AND user_id = ?",
+  );
+  const qOrder = db.query<{ bot_id: string }, [string]>(
+    "SELECT bot_id FROM bot_order WHERE user_id = ? ORDER BY position",
+  );
+  const qClearOrder = db.query<void, [string]>(
+    "DELETE FROM bot_order WHERE user_id = ?",
+  );
+  const qInsertOrder = db.query<void, [string, string, number]>(
+    "INSERT INTO bot_order (user_id, bot_id, position) VALUES (?, ?, ?)",
+  );
+  const qGetVisible = db.query<BotRow, [string, string, number, string]>(
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive FROM bots
+     WHERE id = ? AND archived_at IS NULL AND (user_id = ? OR (? = 1 AND visibility = 'shared'
+       AND EXISTS (SELECT 1 FROM users u WHERE u.id = bots.user_id AND u.disabled = 0)
+       AND EXISTS (SELECT 1 FROM json_each(bots.shared_with) WHERE value = ?)))`,
+  );
+  const qListVisible = db.query<BotRow, [string, number, string]>(
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive FROM bots
+     WHERE archived_at IS NULL AND (user_id = ? OR (? = 1 AND visibility = 'shared'
+       AND EXISTS (SELECT 1 FROM users u WHERE u.id = bots.user_id AND u.disabled = 0)
+       AND EXISTS (SELECT 1 FROM json_each(bots.shared_with) WHERE value = ?)))
+     ORDER BY created_at, id`,
+  );
+
+  const botArgs = (b: Bot): Bind[] => [
+    b.name,
+    b.avatar,
+    b.instructions,
+    b.personality ?? "",
+    jsonOrNull(b.model),
+    b.modelPresetId ?? null,
+    json(b.tools),
+    json(b.skills),
+    json(b.allowedDevices),
+    jsonOrNull(b.repos),
+    b.visibility,
+    json(b.sharedWith ?? []),
+    b.updatedAt,
+    b.archivedAt ?? null,
+    b.ownerReadSince ?? null,
+    flagBit(b.sharedMemory),
+    b.safetyPreset ?? null,
+    json(b.sandbox),
+    flagBit(b.sandboxMigrated),
+    b.untrustedModelAck ?? null,
+    b.reasoningEffort ?? null,
+    jsonOrNull(b.capabilities),
+    json(b.brain),
+    jsonOrNull(b.backupBrain),
+    jsonOrNull(b.proactive),
+  ];
 
   const get = (userId: UserId, id: BotId): Bot | null => {
-    const row = db
-      .query<BotRow, [string, string]>(
-        `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
-                visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
-         FROM bots WHERE id = ? AND user_id = ?`,
-      )
-      .get(id, userId);
+    const row = qGet.get(id, userId);
     return row ? fromRow(row) : null;
   };
 
   const update = (userId: UserId, id: BotId, patch: BotPatch): Bot | null => {
     const current = get(userId, id);
     if (!current) return null;
-    // D-03: Boss is required. `primary` itself isn't in MUTABLE, so nothing unsets it.
     if (current.primary && patch.archivedAt != null) {
       throw new StorageError("invalid_input", "bot.primary can't be archived");
     }
-    const merged = applyPatch("bot", current, patch, MUTABLE);
-    if (!("updatedAt" in patch)) merged.updatedAt = now();
-    const next = parseInput(Bot, "bot", merged);
-    db.query(
-      `UPDATE bots SET name = ?, avatar = ?,
-         instructions = ?, personality = ?, model = ?, model_preset_id = ?,
-         tools = ?, skills = ?,
-         allowed_devices = ?, repos = ?, visibility = ?, shared_with = ?, updated_at = ?, archived_at = ?, owner_read_since = ?,
-         shared_memory = ?, safety_preset = ?, sandbox = ?, sandbox_migrated = ?,
-         untrusted_model_ack = ?, reasoning_effort = ?, capabilities = ?, brain = ?, backup_brain = ?, proactive = ?
-       WHERE id = ? AND user_id = ?`,
-    ).run(
-      next.name,
-      next.avatar,
-      next.instructions,
-      next.personality ?? "",
-      jsonOrNull(next.model),
-      next.modelPresetId ?? null,
-      json(next.tools),
-      json(next.skills),
-      json(next.allowedDevices),
-      jsonOrNull(next.repos && next.repos.length > 0 ? next.repos : undefined),
-      next.visibility,
-      json(next.sharedWith ?? []),
-      next.updatedAt,
-      next.archivedAt ?? null,
-      next.ownerReadSince ?? null,
-      next.sharedMemory ? 1 : null,
-      next.safetyPreset ?? null,
-      json(next.sandbox),
-      next.sandboxMigrated ? 1 : null,
-      next.untrustedModelAck ?? null,
-      next.reasoningEffort ?? null,
-      jsonOrNull(next.capabilities),
-      json(brainOf(next)),
-      jsonOrNull(next.backupBrain),
-      jsonOrNull(next.proactive),
-      id,
-      userId,
-    );
-    return get(userId, id);
+    const next = patchEntity("bot", Bot, current, patch, MUTABLE, (merged) => {
+      if (!("updatedAt" in patch)) merged.updatedAt = now();
+    });
+    if (!next) return null;
+    const norm = normalizeStoredBot(next);
+    qUpdate.run(...botArgs(norm), id, userId);
+    return norm;
   };
 
   return {
     create(userId: UserId, input: NewBot): Bot {
-      const b = parseInput(Bot, "bot", { ...input, userId });
-      db.query(
-        `INSERT INTO bots (id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
-                           visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                           sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
+      const b = normalizeStoredBot(
+        parseInput(Bot, "bot", { ...input, userId }),
+      );
+      qInsert.run(
         b.id,
         b.userId,
-        b.name,
-        b.avatar,
-        b.instructions,
-        b.personality ?? "",
-        jsonOrNull(b.model),
-        b.modelPresetId ?? null,
-        json(b.tools),
-        json(b.skills),
-        json(b.allowedDevices),
-        jsonOrNull(b.repos && b.repos.length > 0 ? b.repos : undefined),
-        b.visibility,
-        json(b.sharedWith ?? []),
         b.createdAt,
-        b.updatedAt,
-        b.archivedAt ?? null,
-        b.ownerReadSince ?? null,
-        b.sharedMemory ? 1 : null,
-        b.safetyPreset ?? null,
-        json(b.sandbox),
-        b.sandboxMigrated ? 1 : null,
-        b.untrustedModelAck ?? null,
-        b.primary ? 1 : null,
-        b.reasoningEffort ?? null,
-        jsonOrNull(b.capabilities),
-        json(brainOf(b)),
-        jsonOrNull(b.backupBrain),
-        jsonOrNull(b.proactive),
+        flagBit(b.primary),
+        ...botArgs(b),
       );
-      return get(userId, b.id) as Bot;
+      return b;
     },
 
     get,
 
-    /** The user's own bots, oldest first. Archived ones only with `includeArchived`. */
     list(userId: UserId, opts: { includeArchived?: boolean } = {}): Bot[] {
-      return db
-        .query<BotRow, [string, number]>(
-          `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
-                  visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                  sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
-           FROM bots WHERE user_id = ? AND (? = 1 OR archived_at IS NULL)
-           ORDER BY created_at, id`,
-        )
-        .all(userId, opts.includeArchived ? 1 : 0)
-        .map(fromRow);
+      return qList.all(userId, opts.includeArchived ? 1 : 0).map(fromRow);
     },
 
     update,
 
-    /**
-     * Removes a deleted device id from every bot's explicit `allowedDevices` list and
-     * scoped `sandbox.paths`, returning the updated bots. Never widens `"all"` or `"host"`.
-     */
     removeDevice(deviceId: DeviceId): Bot[] {
       return atomically(db, () => {
-        const rows = db
-          .query<BotRow, [string, string]>(
-            `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
-                    visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                    sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
-             FROM bots
-             WHERE instr(allowed_devices, ?) > 0 OR instr(sandbox, ?) > 0`,
-          )
-          .all(deviceId, deviceId);
         const updated: Bot[] = [];
-        for (const row of rows) {
+        for (const row of qWithDevice.all(deviceId, deviceId)) {
           const bot = fromRow(row);
           const patch: BotPatch = {};
           let changed = false;
@@ -370,69 +346,29 @@ export function botsRepo(
     },
 
     delete(userId: UserId, id: BotId): boolean {
-      return (
-        db
-          .query("DELETE FROM bots WHERE id = ? AND user_id = ?")
-          .run(id, userId).changes > 0
-      );
+      return qDelete.run(id, userId).changes > 0;
     },
 
-    /**
-     * OB-86: the user's own order for their bot list, top first. Per user, not per bot: a
-     * shared bot sits wherever each person put it. A deleted bot's row goes with it.
-     */
     order(userId: UserId): BotId[] {
-      return db
-        .query<{ bot_id: string }, [string]>(
-          "SELECT bot_id FROM bot_order WHERE user_id = ? ORDER BY position",
-        )
-        .all(userId)
-        .map((r) => r.bot_id as BotId);
+      return qOrder.all(userId).map((r) => r.bot_id as BotId);
     },
 
-    /** OB-86: replaces the user's order. The caller has checked every id is visible. */
     setOrder(userId: UserId, botIds: readonly BotId[]): void {
       atomically(db, () => {
-        db.query("DELETE FROM bot_order WHERE user_id = ?").run(userId);
-        const insert = db.query(
-          "INSERT INTO bot_order (user_id, bot_id, position) VALUES (?, ?, ?)",
-        );
+        qClearOrder.run(userId);
         botIds.forEach((id, position) => {
-          insert.run(userId, id, position);
+          qInsertOrder.run(userId, id, position);
         });
       });
     },
 
-    /** A bot the user may chat with: their own or a shared one, and not archived. */
     getVisible(userId: UserId, id: BotId): Bot | null {
-      const row = db
-        .query<BotRow, [string, string, number, string]>(
-          `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
-                  visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                  sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
-           FROM bots
-           WHERE id = ? AND archived_at IS NULL AND (user_id = ? OR (? = 1 AND visibility = 'shared'
-             AND EXISTS (SELECT 1 FROM users u WHERE u.id = bots.user_id AND u.disabled = 0)
-             AND EXISTS (SELECT 1 FROM json_each(bots.shared_with) WHERE value = ?)))`,
-        )
-        .get(id, userId, sharing() ? 1 : 0, userId);
+      const row = qGetVisible.get(id, userId, sharing() ? 1 : 0, userId);
       return row ? fromRow(row) : null;
     },
 
     listVisible(userId: UserId): Bot[] {
-      return db
-        .query<BotRow, [string, number, string]>(
-          `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
-                  visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                  sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
-           FROM bots
-           WHERE archived_at IS NULL AND (user_id = ? OR (? = 1 AND visibility = 'shared'
-             AND EXISTS (SELECT 1 FROM users u WHERE u.id = bots.user_id AND u.disabled = 0)
-             AND EXISTS (SELECT 1 FROM json_each(bots.shared_with) WHERE value = ?)))
-           ORDER BY created_at, id`,
-        )
-        .all(userId, sharing() ? 1 : 0, userId)
-        .map(fromRow);
+      return qListVisible.all(userId, sharing() ? 1 : 0, userId).map(fromRow);
     },
   };
 }
