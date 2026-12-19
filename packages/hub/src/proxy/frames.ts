@@ -1,28 +1,23 @@
 /**
- * The pieces the H-18b client dialects share (H-18b): the LLM proxy answers three APIs —
- * OpenAI chat-completions (H-18), the OpenAI Responses API (Codex) and the Anthropic
- * Messages API (Claude Code) — and the only differences are how a request is read and how
- * an answer is written. Auth, metering, budgets, caps and auditing are shared, so a dialect
- * cannot forget one of them.
- *
- * A dialect turns the Hub's `LlmEvent` stream into SSE frames. A frame is one `event:`/
- * `data:` pair; `data` may be the string `"[DONE]"` (the OpenAI sentinel). Nothing from a
- * provider ever becomes a frame: the writer only writes what the loop produced.
+ * Shared dialect contract and codec helpers for the H-18/H-18b LLM proxy.
+ * Every inbound dialect parses into Hub `LlmMessage`/`LlmToolDef` (never forwarding raw
+ * bytes, T6.06) and formats `LlmEvent` streams into SSE frames.
  */
+import { z } from "zod";
 import type {
   LlmEvent,
   LlmFinishReason,
+  LlmMessage,
   LlmToolCall,
+  LlmToolDef,
 } from "../providers/types.ts";
 import type { Usage } from "./openai.ts";
 
-/** One SSE frame: an optional `event:` name and a JSON body (or `[DONE]`). */
 export interface Frame {
   event?: string;
   data: unknown;
 }
 
-/** The whole, non-streamed answer, in the shape the client's API uses. */
 export interface Answer {
   id: string;
   created: number;
@@ -34,29 +29,75 @@ export interface Answer {
   usage: Usage;
 }
 
-/** A stateful formatter for one streamed answer. */
 export interface Writer {
-  /** Frames sent before the first event (role/message_start/response.created). */
   open(): Frame[];
-  /** Frames for one event. */
   event(e: LlmEvent): Frame[];
-  /** Frames for a budget stop, emitted just before `end`. */
   budgeted(): Frame[];
-  /** The frame for a provider failure mid-stream. */
   error(message: string, code: string): Frame;
-  /**
-   * Final frames: usage and the terminator. `status` is the call's outcome (`"ok"`, a
-   * provider error code, `"budget"`, `"cancelled"`…), so a failed or cut-off stream
-   * never ends as if it completed (H-18b review).
-   */
   end(usage: Usage, status: string): Frame[];
 }
 
 export interface Dialect {
-  /** The response id prefix, e.g. `chatcmpl-`, `resp_`, `msg_`. */
   readonly idPrefix: string;
-  /** The whole answer for a request without `stream`. */
   complete(answer: Answer): object;
-  /** A formatter for a streamed answer. */
   writer(base: { id: string; created: number; model: string }): Writer;
+}
+
+export type MappedRequest =
+  | { ok: true; messages: LlmMessage[]; tools: LlmToolDef[] }
+  | { ok: false; error: string };
+
+export const ProxyText = z.string().max(1_000_000);
+export const ProxyCallId = z.string().min(1).max(200);
+export const ProxyName = z.string().min(1).max(128);
+export const EMPTY_PARAMS: Record<string, unknown> = {
+  type: "object",
+  properties: {},
+};
+
+export function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Parses a JSON tool-arguments string into a plain object, or returns an error string. */
+export function parseArgsObject(
+  raw: unknown,
+  label: string,
+): { ok: true; args: Record<string, unknown> } | { ok: false; error: string } {
+  if (raw !== undefined && typeof raw !== "string") {
+    return { ok: false, error: `${label}: arguments must be a string` };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse((raw as string | undefined) || "{}");
+  } catch {
+    return { ok: false, error: `${label}: arguments must be JSON` };
+  }
+  if (!isPlainObject(parsed)) {
+    return { ok: false, error: `${label}: arguments must be an object` };
+  }
+  return { ok: true, args: parsed };
+}
+
+export function buildToolDef(
+  name: string,
+  description: unknown,
+  parameters: unknown,
+): LlmToolDef {
+  return {
+    name: name.slice(0, 128),
+    description:
+      typeof description === "string" ? description.slice(0, 8192) : "",
+    parameters:
+      typeof parameters === "object" && parameters !== null
+        ? (parameters as Record<string, unknown>)
+        : EMPTY_PARAMS,
+  };
+}
+
+export function encodeSseFrame(encoder: TextEncoder, f: Frame): Uint8Array {
+  const data = typeof f.data === "string" ? f.data : JSON.stringify(f.data);
+  return encoder.encode(
+    `${f.event ? `event: ${f.event}\n` : ""}data: ${data}\n\n`,
+  );
 }

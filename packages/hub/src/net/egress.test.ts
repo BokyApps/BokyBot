@@ -36,10 +36,19 @@ describe("egressPolicy", () => {
   });
 
   test("metadata and link-local addresses can't be allow-listed", () => {
-    const p = egressPolicy(["0.0.0.0/0", "::/0", "169.254.0.0/16"]);
+    const p = egressPolicy([
+      "0.0.0.0/0",
+      "::/0",
+      "fd00::/8",
+      "fd00:ec2::254/128",
+      "169.254.0.0/16",
+    ]);
     for (const a of [
       "169.254.169.254",
       "fd00:ec2::254",
+      "FD00:0EC2:0000:0000:0000:0000:0000:0254",
+      "fd00:ec2::254%eth0",
+      "fd20:ce::254",
       "fe80::1",
       "0.0.0.0",
     ]) {
