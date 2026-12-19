@@ -1,10 +1,4 @@
-/**
- * RF-11: per-run and per-conversation cost & token budget accounting (DA-06, DA-07).
- *
- * Extracted from `packages/hub/src/agent/loop.ts` so session totals, delegated spend
- * sharing (H-41 review 1), approximate dollar pricing, budget enforcement and the
- * closing cost trace note live in one focused, unit-testable module.
- */
+/** Per-run and per-conversation token & dollar cost accounting (DA-06, DA-07). */
 
 import {
   type ConversationId,
@@ -26,16 +20,11 @@ import {
 import { errorName } from "../dispatch/util.ts";
 import { moneyOf, type PriceTable, priceOf } from "../prices.ts";
 
-/**
- * H-41 review 1: shared spend handle between a parent run and its delegated children so
- * both count against the same DA-06 conversation budget.
- */
 export interface SpendHandle {
   parent: () => number;
   children: number;
 }
 
-/** DA-07: a run's model paired with its conversation's token breakdown for pricing. */
 export interface PricedSession {
   model: string;
   session: Usage;
@@ -50,59 +39,28 @@ export interface CostAccountingOptions {
   prices: PriceTable | undefined;
 }
 
-/** Live token & budget tracker for a single run (and any delegated children it starts). */
 export interface RunCostTracker {
-  /** Live token usage accumulated by this run's model turns. */
   readonly usage: Usage;
-  /** Shared spend handle passed to delegated child runs (H-41 review 1). */
   readonly spend: SpendHandle;
-  /** Adds one model turn's token counts to this run's live usage. */
   addUsage(
     inputTokens: number,
     outputTokens: number,
     cachedInputTokens?: number,
   ): void;
-  /** Folds a finished delegated child's spend into the parent's shared total. */
   recordChildUsage(childUsage: Usage | undefined): void;
-  /**
-   * DA-07: the conversation's tokens, this run included, for pricing in the note. It does
-   * not fold in delegated/subagent spend (that is tracked as one token total); the note's
-   * money is the run and the runs of this conversation, always marked approximate.
-   */
   sessionUsage(): Usage;
-  /**
-   * Tokens this conversation has spent, this run included. A delegated run adds its own
-   * usage to its parent's live total; a top-level run adds what its children have spent.
-   */
   sessionTokens(): number;
-  /** DA-07: this run's model and its conversation's tokens, for pricing the cost note. */
   pricedFor(model: string): PricedSession;
-  /**
-   * DA-06: returns the budget-exhausted error when the conversation has reached its token
-   * budget, or `null` when under budget or no budget is configured.
-   */
   checkBudget(): { code: string; message: string } | null;
 }
 
 export interface CostAccounting {
   readonly sessionBudget: number;
-  /**
-   * DA-07: prices a run's usage and its conversation's, at the run's model. `session` is the
-   * conversation's tokens priced at that model (earlier runs may have used another, and a
-   * run does not record which, so the reader sees `~`); the budget is priced at the same
-   * blended rate when the conversation has spent anything to derive one from.
-   */
   costMoney(
     priced: PricedSession | undefined,
     usage: Usage,
     spent: number,
   ): CostMoney | undefined;
-  /**
-   * DA-06: the note that closes a run's trace — what the run spent, and what its
-   * conversation has spent over `COST_RUNS` runs (`spent`, the run's own running total).
-   * Written before the run is finished, so a client replaying the log sees it ahead of
-   * `run.finished`.
-   */
   noteCost(
     userId: UserId,
     runId: RunId,
@@ -110,7 +68,6 @@ export interface CostAccounting {
     spent: number,
     priced?: PricedSession,
   ): void;
-  /** Starts tracking live usage and conversation totals for one run. */
   createRunTracker(
     userId: UserId,
     conversationId: ConversationId,
@@ -185,28 +142,22 @@ export function createCostAccounting(
     inheritedSpend?: SpendHandle,
   ): RunCostTracker {
     const usage: Usage = { inputTokens: 0, outputTokens: 0 };
-    // DA-06: what this conversation spent in its earlier runs, taken once. This run's own
-    // usage starts at zero and grows, so the two together are the session's total. DA-07
-    // keeps the input/output split too, so the total can be priced.
     const earlier = storage.runs
       .list(userId, { conversationId, limit: COST_RUNS })
       .reduce(
         (acc, r) => {
           const c = costOf(r.usage);
-          return {
-            inputTokens: acc.inputTokens + c.inputTokens,
-            outputTokens: acc.outputTokens + c.outputTokens,
-            cachedInputTokens:
-              acc.cachedInputTokens + (r.usage?.cachedInputTokens ?? 0),
-          };
+          acc.inputTokens += c.inputTokens;
+          acc.outputTokens += c.outputTokens;
+          acc.cachedInputTokens += r.usage?.cachedInputTokens ?? 0;
+          return acc;
         },
         { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 },
       );
     const earlierTokens = earlier.inputTokens + earlier.outputTokens;
     const delegated = inheritedSpend !== undefined;
-
     const spend: SpendHandle = inheritedSpend ?? {
-      parent: (): number => sessionTokens(),
+      parent: () => sessionTokens(),
       children: 0,
     };
 
@@ -218,7 +169,6 @@ export function createCostAccounting(
         ...(cached > 0 ? { cachedInputTokens: cached } : {}),
       };
     };
-
     const sessionTokens = (): number =>
       delegated
         ? spend.parent() + costOf(usage).total
@@ -240,22 +190,13 @@ export function createCostAccounting(
       },
       sessionUsage,
       sessionTokens,
-      pricedFor(model) {
-        return { model, session: sessionUsage() };
-      },
-      checkBudget() {
-        if (sessionBudget > 0 && sessionTokens() >= sessionBudget) {
-          return budgetExhausted(sessionBudget);
-        }
-        return null;
-      },
+      pricedFor: (model) => ({ model, session: sessionUsage() }),
+      checkBudget: () =>
+        sessionBudget > 0 && sessionTokens() >= sessionBudget
+          ? budgetExhausted(sessionBudget)
+          : null,
     };
   }
 
-  return {
-    sessionBudget,
-    costMoney,
-    noteCost,
-    createRunTracker,
-  };
+  return { sessionBudget, costMoney, noteCost, createRunTracker };
 }

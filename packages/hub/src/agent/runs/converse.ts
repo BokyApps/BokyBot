@@ -1,21 +1,13 @@
-/**
- * RF-11: API-brain model conversation driver (H-05, H-23, F2, SB-09, H-67, DA-03).
- *
- * Resolves the run's model, wraps fallbacks (F2), fits context with optional summarization (H-23), streams model
- * turns, dispatches tool calls strictly through `ToolExecutionPipeline` (INV-11), handles
- * group/specialist handoffs, and finishes the run with cost notes and `afterRun`.
- */
+/** API-brain model conversation driver (H-05, H-23, F2, SB-09, H-67, DA-03). */
 
 import {
   type Bot,
   MAX_ATTACHMENTS,
   type ModelRef,
-  newId,
   type ReasoningEffort,
   type Run,
   type ToolSpec,
   type TraceStep,
-  type TraceStepId,
   type UserId,
   validateArgs,
 } from "@bokybot/protocol";
@@ -53,12 +45,13 @@ import { SUBAGENT_TOOL } from "../subagent.ts";
 import type { ConverseFn, DelegationHandlers } from "./delegation.ts";
 import type { HandoffCoordinator } from "./handoff.ts";
 import {
+  createReasoningFlusher,
   createReplyStreamer,
+  finalizeRunAnswer,
   isSilentReply,
-  MESSAGE_TEXT,
   notFound,
+  raceAbort,
   type TextSanitizers,
-  TRACE_TEXT,
 } from "./shared.ts";
 import {
   type AgentLoopOptions,
@@ -171,64 +164,52 @@ export async function executeApiConversation(
   } = limits;
   const { id: runId, conversationId } = run;
 
-  // DF-12: the run records the effort its answering model ran at, the provider's word
-  // first, so the chat shows the level actually used (a fallback may differ).
+  const patchRun = (patch: Parameters<typeof storage.runs.update>[2]) => {
+    stream.commit((emit) => {
+      const updated = storage.runs.update(userId, runId, patch);
+      if (updated)
+        emit(userId, { type: "run.updated", data: { run: updated } });
+    });
+  };
   let recordedEffort: ReasoningEffort | undefined;
+  let recordedModel: string | undefined;
   const recordEffort = (effort: ReasoningEffort | undefined) => {
     if (effort === recordedEffort) return;
     recordedEffort = effort;
-    stream.commit((emit) => {
-      const updated = storage.runs.update(userId, runId, {
-        reasoningEffort: effort ?? null,
-      });
-      if (updated) {
-        emit(userId, { type: "run.updated", data: { run: updated } });
-      }
-    });
+    patchRun({ reasoningEffort: effort ?? null });
   };
-  let recordedModel: string | undefined;
   const recordModel = (model: ModelRef) => {
     if (model.model === recordedModel) return;
     recordedModel = model.model;
-    stream.commit((emit) => {
-      const updated = storage.runs.update(userId, runId, { model });
-      if (updated) {
-        emit(userId, { type: "run.updated", data: { run: updated } });
-      }
-    });
+    patchRun({ model });
   };
 
-  const found = options.provider(bot, userId);
-  if (!found) {
-    // BUG-02: a misconfigured bot must not fail silently. The run's error carries the
-    // code; this line puts the same fact in the Hub log.
+  const resolved: ResolvedModel | null = options.provider(bot, userId);
+  if (!resolved) {
     logger.warn("a run was refused: its bot has no model", {
       runId,
       botId: bot.id,
     });
     return finish(userId, runId, "failed", {
       code: "no_model",
-      // OB-89: with no Hub default, a brainless bot (often reached by a routine or a
-      // hand-off) needs its own brain picked, even when a usable one is connected.
       message: "this bot has no brain; pick one for it in Settings → Bots",
     });
   }
-  const resolved: ResolvedModel = found;
 
-  // A bot deleted mid-run moves to no fallback (OB-96 removed SB-11's model trust: any model
-  // the owner added is trusted, so this is the only check left).
-  const mayUse = (_m: ResolvedModel): Promise<boolean> =>
+  // Stop fallback/turns if the bot is deleted mid-run.
+  const mayUse = (): Promise<boolean> =>
     Promise.resolve(!!storage.bots.getVisible(userId, bot.id));
-  const primaryAllowed = await mayUse(resolved).catch((e: unknown) => {
+  const primaryAllowed = await mayUse().catch((e: unknown) => {
     if (signal.aborted) return false;
     throw e;
   });
+  const timeoutError = () => ({
+    code: "timeout",
+    message: `the run took longer than ${maxRunMs} ms`,
+  });
   if (signal.aborted) {
     return timedOut()
-      ? finish(userId, runId, "failed", {
-          code: "timeout",
-          message: `the run took longer than ${maxRunMs} ms`,
-        })
+      ? finish(userId, runId, "failed", timeoutError())
       : finish(userId, runId, "cancelled");
   }
   if (!primaryAllowed) {
@@ -242,11 +223,7 @@ export async function executeApiConversation(
     typeof options.contextTokens === "function"
       ? options.contextTokens(model)
       : (options.contextTokens ?? DEFAULT_CONTEXT_TOKENS);
-  // The run fits its context to the primary's window (H-23), once.
   const budgetTokens = contextOf(resolved.model);
-  // F2: a model that fails before any output hands the request to another configured one,
-  // and the trace says so. A smaller window than the one the context was fitted to would
-  // overflow, so such a model is never a fallback.
   const llm = withFallback(
     resolved,
     () =>
@@ -268,10 +245,28 @@ export async function executeApiConversation(
         .join("\n\n"),
   );
   setModelInUse(() => llm.model);
-  const priced = () => costTracker.pricedFor(llm.model);
+  const endRun = (
+    status: Run["status"],
+    error?: { code: string; message: string },
+    answer?: {
+      text: string;
+      conversationId: typeof conversationId;
+      attachments?: TurnState["attachments"];
+    },
+  ) =>
+    finish(
+      userId,
+      runId,
+      status,
+      error,
+      costTracker.usage,
+      answer,
+      costTracker.sessionTokens(),
+      costTracker.pricedFor(llm.model),
+    );
+  const stopped = (): Run =>
+    timedOut() ? endRun("failed", timeoutError()) : endRun("cancelled");
 
-  // SB-09: the prompt names what this bot may really reach, per device, so the model
-  // stops guessing. The mode is the effective one (SB-03), the same the dispatch uses.
   const access = accessSection({
     bot,
     userId,
@@ -283,7 +278,6 @@ export async function executeApiConversation(
     })),
     ceiling: options.sandboxCeiling,
   });
-  // OB-51: the primary bot's name for a non-primary bot's settings rule.
   const primaryBotName = options.primaryBotName?.(userId)?.trim() ?? "";
   const system = (options.systemPrompt ?? buildSystemPrompt)({
     bot,
@@ -313,85 +307,42 @@ export async function executeApiConversation(
     },
     ...pastMessages,
   ];
-  // This run starts at the user's message that triggered it: the last one in history. It
-  // and everything after it are never left out (H-23).
   const runStart = Math.max(
     1,
     messages.findLastIndex((m) => m.role === "user"),
   );
 
-  // One summary per distinct cut, not one per step, and never past the run's own deadline
-  // or cancel: a summarizer that hangs must not hold the conversation (H-23 review H2).
   let summarized: { dropped: number; text: Promise<string | null> } | undefined;
   const summaryFor = (dropped: LlmMessage[]): Promise<string | null> => {
     const summarize = options.summarize;
     if (!summarize) return Promise.resolve(null);
     if (summarized?.dropped !== dropped.length) {
       const text = new Promise<string | null>((resolve) => {
-        if (signal.aborted) return resolve(null);
-        signal.addEventListener("abort", () => resolve(null), { once: true });
-        summarize(conversationId, dropped, signal).then(resolve, () =>
-          resolve(null),
-        );
+        const abortRace = raceAbort(signal);
+        void abortRace.aborted.then(() => resolve(null));
+        summarize(conversationId, dropped, signal)
+          .then(resolve, () => resolve(null))
+          .finally(() => abortRace.dispose());
       });
       summarized = { dropped: dropped.length, text };
     }
     return summarized.text;
   };
 
-  const stopped = (): Run =>
-    timedOut()
-      ? finish(
-          userId,
-          runId,
-          "failed",
-          {
-            code: "timeout",
-            message: `the run took longer than ${maxRunMs} ms`,
-          },
-          costTracker.usage,
-          undefined,
-          costTracker.sessionTokens(),
-          priced(),
-        )
-      : finish(
-          userId,
-          runId,
-          "cancelled",
-          undefined,
-          costTracker.usage,
-          undefined,
-          costTracker.sessionTokens(),
-          priced(),
-        );
-
-  /**
-   * Model turns and tool calls until an answer: the run's own conversation (`depth` 0), or a
-   * subagent's fresh one (`depth` 1, H-40). Both share the run's signal, deadline, policy,
-   * audit, trace and taint, so a subagent can do nothing its parent couldn't.
-   */
   async function converse(
     msgs: LlmMessage[],
     tools: LlmToolDef[],
     allowed: readonly ToolSpec[],
     o: { maxTurns: number; runStart: number; depth: number },
   ): Promise<Outcome> {
-    // Per conversation: a subagent's trimmed context must not hide the run's own note.
     let trimNoted = false;
-    // DA-03: set when a `handoff` call produced the run's final answer.
     let handoffAnswer: string | undefined;
     for (let turn = 0; turn < o.maxTurns; turn++) {
       if (signal.aborted) return { kind: "stopped" };
-      // OB-63: a message the user sent while this run was going becomes a user turn
-      // before the next model call, after the previous turn's tool results are in.
       if (o.depth === 0) await takeSteering(msgs);
       if (signal.aborted) return { kind: "stopped" };
-      // T4.09: count this run's own model turns, so a handoff passes on what is left.
-      // `depth` is the subagent depth, not the handoff hop: every hop converses at 0, and
-      // a subagent's turns are capped by `helperTurns` instead.
       if (o.depth === 0) state.countTurn();
-      // DA-06: a conversation past its token budget stops here, before it asks the model
-      // for anything else. It covers a subagent's turns too, which spend the same budget.
+
       const budgetError = costTracker.checkBudget();
       if (budgetError) {
         note(
@@ -400,7 +351,6 @@ export async function executeApiConversation(
         );
         return { kind: "failed", error: budgetError };
       }
-      // One budget for every subagent of the run together (H-40 review M1).
       if (o.depth > 0 && helperTurns.used++ >= subagentTurnsPerRun) {
         note(
           "warn",
@@ -415,45 +365,9 @@ export async function executeApiConversation(
         };
       }
 
-      // ── One model turn ──
-      let text = "";
-      const calls: LlmToolCall[] = [];
-      /**
-       * OB-92 (Sol's final review of #556): the model that emitted each call, read off the
-       * event itself. `llm.model` is shared with this run's parallel subagents, whose
-       * fallback can move it while a call (a secure card) waits.
-       */
-      const emittedBy = new WeakMap<LlmToolCall, string>();
-      let reportedEffort: ReasoningEffort | undefined;
-      let reasoning:
-        | {
-            id: TraceStepId;
-            index: number;
-            text: string;
-            startedAt: number;
-            sent: number;
-          }
-        | undefined;
-      const flushReasoning = (end: boolean) => {
-        if (!reasoning) return;
-        if (!end && now() - reasoning.sent < flushMs) return;
-        reasoning.sent = now();
-        putStep({
-          id: reasoning.id,
-          index: reasoning.index,
-          kind: "reasoning",
-          text: clip(reasoning.text, TRACE_TEXT),
-          startedAt: reasoning.startedAt,
-          ...(end ? { endedAt: now() } : {}),
-        });
-      };
-
-      let terminal: LlmEvent | undefined;
-      let broken = false;
       const fitted = await fitContext(msgs, {
         budgetTokens,
         runStart: o.runStart,
-        // Only the run's own conversation has earlier history to summarize.
         summarize: options.summarize && o.depth === 0 ? summaryFor : undefined,
       });
       if (!trimNoted && (fitted.dropped > 0 || fitted.elided > 0)) {
@@ -464,93 +378,92 @@ export async function executeApiConversation(
         );
       }
       if (!storage.bots.getVisible(userId, bot.id)) throw notFound();
+
+      let text = "";
+      const calls: LlmToolCall[] = [];
+      // OB-92: pin the emitting model per call before parallel subagents can trigger fallback.
+      const emittedBy = new WeakMap<LlmToolCall, string>();
+      let reportedEffort: ReasoningEffort | undefined;
+      const reasoning = createReasoningFlusher({
+        putStep,
+        state,
+        now,
+        flushMs,
+      });
+      let terminal: LlmEvent | undefined;
+      let broken = false;
+
       const iterator = llm
         .stream({
           model: llm.model,
           messages: fitted.messages,
           ...(tools.length > 0 ? { tools } : {}),
-          // The answering model's temperature and thinking budget: `withFallback` sets them.
           signal,
         })
         [Symbol.asyncIterator]();
-      // Raced against the abort, so a provider that ignores `signal` can't hold the run
-      // (and its conversation) open past a cancel or the wall-clock limit (review L1).
-      const aborted = new Promise<"aborted">((resolve) => {
-        if (signal.aborted) resolve("aborted");
-        signal.addEventListener("abort", () => resolve("aborted"), {
-          once: true,
-        });
-      });
+      const abortRace = raceAbort(signal);
       const replyStreamer =
         o.depth === 0 && !delegation
           ? createReplyStreamer({
               stream: options.stream,
-              scrub: sanitizers.scrub,
+              scrub,
               now,
               userId,
               runId,
               conversationId,
             })
           : undefined;
-      for (;;) {
-        let next: IteratorResult<LlmEvent> | "aborted";
-        try {
-          next = await Promise.race([iterator.next(), aborted]);
-        } catch {
-          // The contract says `stream()` never throws; a provider that does is broken.
-          broken = true;
-          break;
-        }
-        if (next === "aborted" || next.done) break;
-        const event = next.value;
-        if (event.type === "reasoning") {
-          if (!reasoning) {
-            reasoning = {
-              id: newId("traceStep"),
-              index: state.nextStepIndex(),
-              text: "",
-              startedAt: now(),
-              sent: 0,
-            };
+      try {
+        for (;;) {
+          let next: IteratorResult<LlmEvent> | "aborted";
+          try {
+            next = await Promise.race([iterator.next(), abortRace.aborted]);
+          } catch {
+            broken = true;
+            break;
           }
-          reasoning.text += event.text;
-          flushReasoning(false);
-        } else if (event.type === "text") {
-          text += event.text;
-          replyStreamer?.append(event.text);
-        } else if (event.type === "tool_call") {
-          replyStreamer?.reset();
-          const model = llm.modelOf(event);
-          if (model !== undefined) emittedBy.set(event, model);
-          calls.push(event);
-        } else if (event.type === "usage") {
-          costTracker.addUsage(
-            event.inputTokens,
-            event.outputTokens,
-            event.cachedInputTokens,
-          );
-          reportedEffort = event.reasoningEffort;
-        } else {
-          terminal = event;
-          break;
+          if (next === "aborted" || next.done) break;
+          const event = next.value;
+          if (event.type === "reasoning") {
+            reasoning.append(event.text);
+          } else if (event.type === "text") {
+            text += event.text;
+            replyStreamer?.append(event.text);
+          } else if (event.type === "tool_call") {
+            replyStreamer?.reset();
+            const model = llm.modelOf(event);
+            if (model !== undefined) emittedBy.set(event, model);
+            calls.push(event);
+          } else if (event.type === "usage") {
+            costTracker.addUsage(
+              event.inputTokens,
+              event.outputTokens,
+              event.cachedInputTokens,
+            );
+            reportedEffort = event.reasoningEffort;
+          } else {
+            terminal = event;
+            break;
+          }
         }
-      }
-      void Promise.resolve(iterator.return?.()).catch(() => {});
-      flushReasoning(true);
-      if (
-        calls.length > 0 ||
-        signal.aborted ||
-        broken ||
-        terminal?.type === "error"
-      ) {
-        replyStreamer?.reset();
-      } else {
-        replyStreamer?.flush();
+      } finally {
+        abortRace.dispose();
+        void Promise.resolve(iterator.return?.()).catch(() => {});
+        reasoning.flush(true);
+        if (
+          calls.length > 0 ||
+          signal.aborted ||
+          broken ||
+          terminal?.type === "error"
+        ) {
+          replyStreamer?.reset();
+        } else {
+          replyStreamer?.flush();
+        }
       }
 
       if (signal.aborted) return { kind: "stopped" };
       if (!terminal || broken) {
-        // Ended without `done` or `error`, or threw: a provider failure, not a cancel (L2).
         note("error", "the model's stream ended without finishing");
         return {
           kind: "failed",
@@ -575,13 +488,11 @@ export async function executeApiConversation(
       }
       if (o.depth === 0) {
         recordEffort(reportedEffort ?? llm.reasoningEffort);
-        // OB-57: and the model that answered (a fallback's, after one), so the chat
-        // header names it beside the level it ran at.
-        if (resolved.providerId)
+        if (resolved.providerId) {
           recordModel({ providerId: resolved.providerId, model: llm.model });
+        }
       }
 
-      // ── No tool calls: this is the answer ──
       if (calls.length === 0) {
         const answer = text.trim();
         if (
@@ -590,7 +501,7 @@ export async function executeApiConversation(
         ) {
           return { kind: "answer", text: "" };
         }
-        if (answer === "") {
+        if (!answer) {
           return {
             kind: "failed",
             error: {
@@ -605,22 +516,19 @@ export async function executeApiConversation(
         return { kind: "answer", text: answer };
       }
 
-      // ── Tool calls: narration goes to the trace, never the conversation ──
-      if (text.trim() !== "") note("info", text.trim());
-      // DA-03: a handoff starts from the conversation before this turn, so the specialist
-      // sees the history and not a dangling tool call of its own.
+      if (text.trim()) note("info", text.trim());
       const beforeTurn = msgs.slice();
       msgs.push({ role: "assistant", content: text, toolCalls: calls });
 
-      // Calls run one after another, in order, except subagents (H-40): those start at
-      // once and run side by side, and every result goes back in the order asked.
       const results: (FencedToolContent | Promise<FencedToolContent>)[] = [];
       let subagents = 0;
       for (const [i, call] of calls.entries()) {
         if (signal.aborted) break;
         if (i >= maxCallsPerTurn) {
           results.push(tooMany(call.name));
-        } else if (
+          continue;
+        }
+        if (
           (call.name === SUBAGENT_TOOL || call.name === DELEGATE_TOOL) &&
           o.depth === 0
         ) {
@@ -630,35 +538,30 @@ export async function executeApiConversation(
           ) {
             results.push(tooManySubagents());
             pipeline.refusedRow("too_many_calls", call.name);
-          } else {
-            state.startSubagent();
-            // Handled from the start: a child that fails while the parent awaits a later
-            // call must not become an unhandled rejection (H-40 review 2).
-            results.push(
-              pipeline
-                .dispatchCall(call, allowed, o.depth, emittedBy.get(call))
-                .catch((e) => {
-                  logger.error("a subagent failed", {
-                    runId,
-                    error: errorName(e),
-                  });
-                  return refusal("subagent_failed", "the subagent failed");
-                }),
-            );
+            continue;
           }
-        } else if (call.name === HANDOFF_TOOL && o.depth === 0) {
+          state.startSubagent();
+          results.push(
+            pipeline
+              .dispatchCall(call, allowed, o.depth, emittedBy.get(call))
+              .catch((e) => {
+                logger.error("a subagent failed", {
+                  runId,
+                  error: errorName(e),
+                });
+                return refusal("subagent_failed", "the subagent failed");
+              }),
+          );
+          continue;
+        }
+        if (call.name === HANDOFF_TOOL && o.depth === 0) {
           const spec = allowed.find((s) => s.name === HANDOFF_TOOL);
           const valid = spec ? validateArgs(spec, call.args) : undefined;
-          // H-51: in a group, `handoff` names a participant bot; otherwise it names a
-          // specialist (DA-03). The schema is built for whichever applies this run.
           const specialist =
             !groupHandoff && valid?.ok
               ? findSpecialist(specialists, valid.args.agent)
               : undefined;
-          const ok = valid?.ok && (groupHandoff || specialist);
-          if (!spec || !ok) {
-            // The schema refuses an unknown name; this is the belt-and-braces path, with
-            // a closed audit row and no echo of the value (INV-20).
+          if (!spec || !valid?.ok || (!groupHandoff && !specialist)) {
             pipeline.refusedRow("invalid_args", HANDOFF_TOOL);
             results.push(
               refusal(
@@ -668,9 +571,9 @@ export async function executeApiConversation(
                   : "no such specialist",
               ),
             );
-          } else if (state.handoffStarted) {
-            // One handoff per run: the conversation is handed over once, so a turn with
-            // several `handoff` calls starts only one, not one per call.
+            continue;
+          }
+          if (state.handoffStarted) {
             pipeline.refusedRow("too_many_calls", HANDOFF_TOOL);
             note(
               "warn",
@@ -682,23 +585,24 @@ export async function executeApiConversation(
                 "the conversation was already handed off",
               ),
             );
-          } else if (groupHandoff) {
-            state.startHandoff();
-            const output = await executeGroupHandoff(valid.args, {
-              userId,
-              botId: bot.id,
-              runId,
-              tool: HANDOFF_TOOL,
-            });
-            // Ends the run now, rather than returning a tool result the model could act on.
+            continue;
+          }
+          state.startHandoff();
+          const auditBase: AuditBase = {
+            userId,
+            botId: bot.id,
+            runId,
+            tool: HANDOFF_TOOL,
+          };
+          if (groupHandoff) {
+            const output = await executeGroupHandoff(valid.args, auditBase);
             if (handoffs.hasQueued(runId)) throw new HandoffInitiated(output);
             results.push(output);
           } else if (specialist) {
-            state.startHandoff();
             const child = await delegationHandlers.executeChildConversation({
               tool: HANDOFF_TOOL,
               args: valid.args,
-              auditBase: { userId, botId: bot.id, runId, tool: HANDOFF_TOOL },
+              auditBase,
               specialist,
               messages: [
                 {
@@ -713,16 +617,16 @@ export async function executeApiConversation(
             results.push(child.text);
             if (child.answer !== undefined) handoffAnswer = child.answer;
           }
-        } else {
-          results.push(
-            await pipeline.dispatchCall(
-              call,
-              allowed,
-              o.depth,
-              emittedBy.get(call),
-            ),
-          );
+          continue;
         }
+        results.push(
+          await pipeline.dispatchCall(
+            call,
+            allowed,
+            o.depth,
+            emittedBy.get(call),
+          ),
+        );
       }
       const settled = await Promise.all(results);
       if (signal.aborted) return { kind: "stopped" };
@@ -730,7 +634,6 @@ export async function executeApiConversation(
         scrub,
         missing: (call) => tooMany(call.name),
       });
-      // DA-03: the specialist's answer is the run's answer; the parent doesn't continue.
       if (handoffAnswer !== undefined) {
         return { kind: "answer", text: handoffAnswer };
       }
@@ -748,7 +651,6 @@ export async function executeApiConversation(
 
   bindApiContext({ system, converse });
 
-  // A delegated run is a helper of its parent: depth 1, like a subagent.
   let outcome: Outcome;
   try {
     outcome = await converse(messages, llmTools, enabled, {
@@ -758,98 +660,25 @@ export async function executeApiConversation(
     });
   } catch (e) {
     if (signal.aborted) return stopped();
-    // H-51 review 1: a handoff ends this run at once, so the model can neither make
-    // more tool calls nor write an answer after handing the conversation over. The
-    // peer's run (already queued in `handoffs`) is what answers the user.
     if (!(e instanceof HandoffInitiated)) throw e;
-    return finish(
-      userId,
-      runId,
-      "succeeded",
-      undefined,
-      costTracker.usage,
-      undefined,
-      costTracker.sessionTokens(),
-      priced(),
-    );
+    return endRun("succeeded");
   }
   if (outcome.kind === "stopped") return stopped();
-  if (outcome.kind === "failed") {
-    return finish(
-      userId,
-      runId,
-      "failed",
-      outcome.error,
-      costTracker.usage,
-      undefined,
-      costTracker.sessionTokens(),
-      priced(),
-    );
-  }
-  // H-64: the answer has already reached the provider; holding a credential in it keeps it
-  // out of the chat and the history (it limits retention, not exposure).
-  if (
-    !delegation &&
-    (run.trigger === "proactive" || run.trigger === "routine") &&
-    isSilentReply(outcome.text)
-  ) {
-    return finish(
-      userId,
-      runId,
-      "succeeded",
-      undefined,
-      costTracker.usage,
-      undefined,
-      costTracker.sessionTokens(),
-      priced(),
-    );
-  }
-  const heldText = held(
-    outcome.text,
-    foundIn({ kind: "message" }, { exposed: true }),
-  );
-  const finalText = clip(heldText, MESSAGE_TEXT);
-  if (delegation) {
-    // The report goes to the parent run, never into the chat as a reply (INV-06).
-    delegation.report = finalText;
-    return finish(
-      userId,
-      runId,
-      "succeeded",
-      undefined,
-      costTracker.usage,
-      undefined,
-      costTracker.sessionTokens(),
-      priced(),
-    );
-  }
-  // A message carries at most `MAX_ATTACHMENTS` (protocol), so a long run that screenshots
-  // more than that keeps its newest answer images rather than failing on the insert
-  // (U-23 review 1).
-  const answerImages = state.attachments.slice(-MAX_ATTACHMENTS);
-  const ended = finish(
+  if (outcome.kind === "failed") return endRun("failed", outcome.error);
+
+  return finalizeRunAnswer({
+    rawAnswer: outcome.text,
     userId,
-    runId,
-    "succeeded",
-    undefined,
-    costTracker.usage,
-    {
-      text: finalText,
-      conversationId,
-      ...(answerImages.length > 0 ? { attachments: answerImages } : {}),
-    },
-    costTracker.sessionTokens(),
-    priced(),
-  );
-  if (ended.status === "succeeded" && options.afterRun) {
-    try {
-      options.afterRun(userId, bot, ended, finalText);
-    } catch (e) {
-      logger.warn("an after-run hook failed", {
-        runId,
-        error: errorName(e),
-      });
-    }
-  }
-  return ended;
+    bot,
+    run,
+    delegation,
+    held,
+    foundIn,
+    state,
+    maxAttachments: MAX_ATTACHMENTS,
+    finishOk: (answer) => endRun("succeeded", undefined, answer),
+    logger,
+    afterRun: options.afterRun,
+    sliceFromEnd: true,
+  });
 }

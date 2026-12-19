@@ -1,12 +1,4 @@
-/**
- * `web_search` (H-22): one tool, pluggable backends (Brave, SearXNG, Tavily). The operator
- * picks the backend and supplies its key; the model only ever sends a query.
- *
- * The query leaves the Hub for a third party, so the tool is `egress`; no egress gate yet,
- * see threat-model G3. Results are untrusted text: titles and snippets are stripped of
- * control characters and capped, links are kept only when they are absolute http(s). A
- * backend's error never echoes its response body or the key (INV-07).
- */
+/** `web_search` (H-22): pluggable backends (Brave, SearXNG, Tavily, Exa) with untrusted result cleaning. */
 import { defineTool } from "@bokybot/protocol";
 import { z } from "zod";
 import type { FetchLike } from "../../providers/types.ts";
@@ -58,6 +50,11 @@ export interface SearchBackend {
 }
 
 const MAX_BODY = 1024 * 1024;
+const HTML_TAG_RE = /<[^>]{0,200}>/g;
+const WS_RE = /\s+/g;
+const TRAILING_SLASH_RE = /\/+$/;
+const BRACKET_RE = /[[\]]/g;
+const defaultFetch: FetchLike = (u, i) => fetch(u, i);
 
 async function getJson(
   fetchFn: FetchLike,
@@ -78,30 +75,29 @@ async function getJson(
   }
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
-    throw new SearchError(
+    const code =
       response.status === 401 || response.status === 403
         ? "bad_key"
         : response.status === 429
           ? "rate_limited"
-          : "http_error",
+          : "http_error";
+    throw new SearchError(
+      code,
       `the search service answered HTTP ${response.status}`,
     );
   }
-  // Read to the cap and stop: neither a missing content-length nor a chunked body can
-  // make the Hub buffer more (review L-1).
   const body = await readUpTo(response, MAX_BODY, signal);
   if (body.cut) {
     throw new SearchError("bad_response", "the search answer was too large");
   }
-  const text = new TextDecoder().decode(body.bytes);
   try {
-    return JSON.parse(text);
+    return JSON.parse(new TextDecoder().decode(body.bytes));
   } catch {
     throw new SearchError("bad_response", "the search answer was not JSON");
   }
 }
 
-function list(data: unknown, ...path: string[]): unknown[] {
+function listAt(data: unknown, ...path: string[]): unknown[] {
   let at: unknown = data;
   for (const key of path) {
     at =
@@ -112,15 +108,20 @@ function list(data: unknown, ...path: string[]): unknown[] {
   return Array.isArray(at) ? at : [];
 }
 
-function field(item: unknown, key: string): string {
+const field = (item: unknown, key: string): string => {
   const v =
     typeof item === "object" && item !== null
       ? (item as Record<string, unknown>)[key]
       : undefined;
   return typeof v === "string" ? v : "";
-}
+};
 
-/** A hit fit to show the model, or null. */
+const cleanText = (s: string, max: number) =>
+  stripControls(s.replace(HTML_TAG_RE, ""))
+    .replace(WS_RE, " ")
+    .trim()
+    .slice(0, max);
+
 export function cleanHit(
   title: string,
   url: string,
@@ -136,176 +137,158 @@ export function cleanHit(
   } catch {
     return null;
   }
-  const one = (s: string, max: number) =>
-    stripControls(s.replace(/<[^>]{0,200}>/g, ""))
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, max);
   return {
-    title: one(title, 200) || href,
+    title: cleanText(title, 200) || href,
     url: href,
-    snippet: one(snippet, 500),
+    snippet: cleanText(snippet, 500),
   };
 }
 
-/** Brave Search API: `GET /res/v1/web/search`, key in `X-Subscription-Token`. */
-export function braveSearch(options: {
+function createBackend(
+  name: string,
+  fetchFn: FetchLike,
+  buildReq: (
+    query: string,
+    count: number,
+  ) => { url: string; init: RequestInit },
+  resultsPath: readonly string[],
+  toHit: (r: unknown) => SearchHit | null,
+  capResults = true,
+): SearchBackend {
+  return {
+    name,
+    async search(query, count, signal) {
+      const { url, init } = buildReq(query, count);
+      const data = await getJson(fetchFn, url, init, signal);
+      const hits = listAt(data, ...resultsPath)
+        .map(toHit)
+        .filter((h): h is SearchHit => h !== null);
+      return capResults ? hits.slice(0, count) : hits;
+    },
+  };
+}
+
+export const braveSearch = (o: {
   apiKey: string;
   fetch?: FetchLike;
-}): SearchBackend {
-  const fetchFn: FetchLike = options.fetch ?? ((u, i) => fetch(u, i));
-  return {
-    name: "brave",
-    async search(query, count, signal) {
+}): SearchBackend =>
+  createBackend(
+    "brave",
+    o.fetch ?? defaultFetch,
+    (q, count) => {
       const url = new URL("https://api.search.brave.com/res/v1/web/search");
-      url.searchParams.set("q", query);
+      url.searchParams.set("q", q);
       url.searchParams.set("count", String(count));
-      const data = await getJson(
-        fetchFn,
-        url.href,
-        {
+      return {
+        url: url.href,
+        init: {
           method: "GET",
           headers: {
             accept: "application/json",
-            "x-subscription-token": options.apiKey,
+            "x-subscription-token": o.apiKey,
           },
         },
-        signal,
-      );
-      return list(data, "web", "results")
-        .map((r) =>
-          cleanHit(field(r, "title"), field(r, "url"), field(r, "description")),
-        )
-        .filter((h): h is SearchHit => h !== null);
+      };
     },
-  };
-}
+    ["web", "results"],
+    (r) =>
+      cleanHit(field(r, "title"), field(r, "url"), field(r, "description")),
+    false,
+  );
 
-/** A SearXNG instance with the JSON format enabled: `GET {base}/search?format=json`. */
-export function searxngSearch(options: {
+export const searxngSearch = (o: {
   baseUrl: string;
   fetch?: FetchLike;
-}): SearchBackend {
-  const fetchFn: FetchLike = options.fetch ?? ((u, i) => fetch(u, i));
-  return {
-    name: "searxng",
-    async search(query, count, signal) {
-      const url = new URL(`${options.baseUrl.replace(/\/+$/, "")}/search`);
-      url.searchParams.set("q", query);
+}): SearchBackend => {
+  const endpoint = `${o.baseUrl.replace(TRAILING_SLASH_RE, "")}/search`;
+  return createBackend(
+    "searxng",
+    o.fetch ?? defaultFetch,
+    (q) => {
+      const url = new URL(endpoint);
+      url.searchParams.set("q", q);
       url.searchParams.set("format", "json");
-      const data = await getJson(
-        fetchFn,
-        url.href,
-        { method: "GET", headers: { accept: "application/json" } },
-        signal,
-      );
-      return list(data, "results")
-        .map((r) =>
-          cleanHit(field(r, "title"), field(r, "url"), field(r, "content")),
-        )
-        .filter((h): h is SearchHit => h !== null)
-        .slice(0, count);
+      return {
+        url: url.href,
+        init: { method: "GET", headers: { accept: "application/json" } },
+      };
     },
-  };
-}
+    ["results"],
+    (r) => cleanHit(field(r, "title"), field(r, "url"), field(r, "content")),
+  );
+};
 
-/** Tavily: `POST /search` with a bearer key. */
-export function tavilySearch(options: {
+export const tavilySearch = (o: {
   apiKey: string;
   fetch?: FetchLike;
-}): SearchBackend {
-  const fetchFn: FetchLike = options.fetch ?? ((u, i) => fetch(u, i));
-  return {
-    name: "tavily",
-    async search(query, count, signal) {
-      const data = await getJson(
-        fetchFn,
-        "https://api.tavily.com/search",
-        {
-          method: "POST",
-          headers: {
-            accept: "application/json",
-            "content-type": "application/json",
-            authorization: `Bearer ${options.apiKey}`,
-          },
-          body: JSON.stringify({ query, max_results: count }),
+}): SearchBackend =>
+  createBackend(
+    "tavily",
+    o.fetch ?? defaultFetch,
+    (query, max_results) => ({
+      url: "https://api.tavily.com/search",
+      init: {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          authorization: `Bearer ${o.apiKey}`,
         },
-        signal,
-      );
-      return list(data, "results")
-        .map((r) =>
-          cleanHit(field(r, "title"), field(r, "url"), field(r, "content")),
-        )
-        .filter((h): h is SearchHit => h !== null)
-        .slice(0, count);
-    },
-  };
-}
+        body: JSON.stringify({ query, max_results }),
+      },
+    }),
+    ["results"],
+    (r) => cleanHit(field(r, "title"), field(r, "url"), field(r, "content")),
+  );
 
-/**
- * Exa (SV-05): `POST /search` with the key in `x-api-key`. Each result has a title, a url
- * and either the extracted text or a snippet; both are as untrusted as any other result.
- */
-export function exaSearch(options: {
+export const exaSearch = (o: {
   apiKey: string;
   fetch?: FetchLike;
-}): SearchBackend {
-  const fetchFn: FetchLike = options.fetch ?? ((u, i) => fetch(u, i));
-  return {
-    name: "exa",
-    async search(query, count, signal) {
-      const data = await getJson(
-        fetchFn,
-        "https://api.exa.ai/search",
-        {
-          method: "POST",
-          headers: {
-            accept: "application/json",
-            "content-type": "application/json",
-            "x-api-key": options.apiKey,
-          },
-          body: JSON.stringify({ query, numResults: count }),
+}): SearchBackend =>
+  createBackend(
+    "exa",
+    o.fetch ?? defaultFetch,
+    (query, numResults) => ({
+      url: "https://api.exa.ai/search",
+      init: {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          "x-api-key": o.apiKey,
         },
-        signal,
+        body: JSON.stringify({ query, numResults }),
+      },
+    }),
+    ["results"],
+    (r) => {
+      const text = field(r, "text");
+      return cleanHit(
+        field(r, "title"),
+        field(r, "url"),
+        text || field(r, "snippet"),
       );
-      return list(data, "results")
-        .map((r) => {
-          const text = field(r, "text");
-          return cleanHit(
-            field(r, "title"),
-            field(r, "url"),
-            text !== "" ? text : field(r, "snippet"),
-          );
-        })
-        .filter((h): h is SearchHit => h !== null)
-        .slice(0, count);
     },
-  };
-}
+  );
 
-/**
- * A backend for one Secret Vault API key (SV-05), or null for a service web search can't
- * use. The vault item's service decides which endpoint its key goes to, never the model.
- */
+const VAULT_BACKENDS = {
+  tavily: tavilySearch,
+  brave: braveSearch,
+  exa: exaSearch,
+} as const;
+
 export function vaultSearchBackend(
   service: string | undefined,
   apiKey: string,
   fetch?: FetchLike,
 ): SearchBackend | null {
-  const f = fetch ? { fetch } : {};
-  switch (service) {
-    case "tavily":
-      return tavilySearch({ apiKey, ...f });
-    case "brave":
-      return braveSearch({ apiKey, ...f });
-    case "exa":
-      return exaSearch({ apiKey, ...f });
-    default:
-      return null;
-  }
+  const factory =
+    service && Object.hasOwn(VAULT_BACKENDS, service)
+      ? VAULT_BACKENDS[service as keyof typeof VAULT_BACKENDS]
+      : undefined;
+  return factory ? factory(fetch ? { apiKey, fetch } : { apiKey }) : null;
 }
 
-/** The backend the operator configured (`BOKY_WEB_SEARCH`, config.ts), or null for none. */
 export function searchBackendFor(
   config:
     | { provider: "brave" | "tavily"; apiKey: string }
@@ -333,8 +316,7 @@ export function webSearchTool(
     source: "web",
     async run(args, ctx): Promise<HubToolResult> {
       const query = String(args.query ?? "").trim();
-      if (query === "")
-        return toolError("invalid_args", "web_search: empty query");
+      if (!query) return toolError("invalid_args", "web_search: empty query");
       const count = typeof args.count === "number" ? args.count : 5;
       const controller = new AbortController();
       const onAbort = () => controller.abort();
@@ -342,17 +324,16 @@ export function webSearchTool(
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const hits = await backend.search(query, count, controller.signal);
-        if (hits.length === 0) {
+        if (!hits.length) {
           return { status: "ok", output: "No results.", truncated: false };
         }
         const text = hits
           .map(
             (h, i) =>
-              `${i + 1}. [${h.title.replace(/[[\]]/g, "")}](${h.url})${h.snippet ? `\n   ${h.snippet}` : ""}`,
+              `${i + 1}. [${h.title.replace(BRACKET_RE, "")}](${h.url})${h.snippet ? `\n   ${h.snippet}` : ""}`,
           )
           .join("\n");
-        const clipped = clipOutput(text, maxChars);
-        return { status: "ok", ...clipped };
+        return { status: "ok", ...clipOutput(text, maxChars) };
       } catch (e) {
         if (e instanceof SearchError)
           return toolError(e.code, `web_search: ${e.message}`);
