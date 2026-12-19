@@ -624,6 +624,7 @@ export function TasksPanel({
 
   const thread = (
     <TaskThreadPane
+      paneVisible={!masterDetail || Boolean(detailOpen)}
       task={selectedTask}
       routine={selectedRoutine}
       bots={bots}

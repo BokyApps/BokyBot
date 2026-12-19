@@ -68,16 +68,17 @@ import {
 } from "./header-parts.tsx";
 import { useHistoryLightbox } from "./history-lightbox.ts";
 import { ImageLightbox } from "./ImageLightbox.tsx";
+import { JumpToLatestButton } from "./JumpToLatestButton.tsx";
 import { LiveSupervisionBar } from "./LiveSupervisionBar.tsx";
 import { MessageRow } from "./MessageRow.tsx";
 import { visibleMessages } from "./messages.ts";
 import { type ReplyTarget, toReplyTarget } from "./reply.ts";
-import { shouldKeepScrollPinnedOnShrink } from "./scroll-pin.ts";
 import { isBubbleRun, ThoughtBubble } from "./ThoughtBubble.tsx";
 import { TracePanel, type TraceView } from "./TracePanel.tsx";
 import { messageDayLabels } from "./timestamp.ts";
 import { DEFAULT_TOPIC_DAYS, topicExpiryDays, topicTitle } from "./topics.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
+import { useChatScroll } from "./use-chat-scroll.ts";
 
 const WELCOME_STARTERS = [
   "What can you help me with?",
@@ -164,6 +165,7 @@ export function ConversationPane({
   taskByConversation,
   runs,
   onOpenTask,
+  visible = true,
 }: {
   providers: ChatViewProps["providers"];
   /** OB-61: opens the "New topical chat" form for the bot in view. */
@@ -277,6 +279,8 @@ export function ConversationPane({
   headerExtras?: ReactNode | undefined;
   /** Optional accessory rendered inside the composer toolbar (extension slot). */
   composerAccessory?: ReactNode | undefined;
+  /** Whether this pane is currently visible (handles mobile `hidden -> flex` drawer transitions). */
+  visible?: boolean | undefined;
 }) {
   // OB-81: the header menu and an image both open as history entries, so Back closes them
   // before it leaves the chat. Undefined outside the app (a bare `ChatView` in a test).
@@ -299,7 +303,6 @@ export function ConversationPane({
   });
   // OB-62: a divider at the end of the transcript is not the bot's latest reply.
   const lastReply = shown.findLastIndex((m) => m.role === "assistant");
-  const scroller = useRef<HTMLDivElement>(null);
   const bubble = isBubbleRun(activeRun);
   // F1: a failed run sits under the message that started it; one whose message isn't
   // shown (a routine's, or one not synced yet) goes after the last message instead.
@@ -630,70 +633,6 @@ export function ConversationPane({
     [bot?.name],
   );
   const clearReply = useCallback(() => setReplyTarget(undefined), []);
-  const handleJumpToMessage = useCallback((messageId: Message["id"]) => {
-    const container = scroller.current;
-    if (!container) return;
-    const escaped =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(messageId)
-        : messageId.replace(/["\\]/g, "\\$&");
-    const target = container.querySelector<HTMLElement>(
-      `[data-message-id="${escaped}"]`,
-    );
-    if (!target) return;
-    const reduced =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    target.scrollIntoView?.({
-      behavior: reduced ? "auto" : "smooth",
-      block: "center",
-    });
-    if (highlightTimer.current !== undefined) {
-      clearTimeout(highlightTimer.current);
-    }
-    setHighlightedMessageId(messageId);
-    highlightTimer.current = setTimeout(() => {
-      setHighlightedMessageId((cur) => (cur === messageId ? undefined : cur));
-      highlightTimer.current = undefined;
-    }, 1400);
-  }, []);
-  // OB-32: `/new` and `/restart` in the box act here; they are never sent to the bot, even
-  // where they have nothing to do (a new chat has no session to restart yet) (Sol, #426).
-  const send = async (
-    text: string,
-    attachmentIds?: readonly Attachment["id"][],
-    clientMessageId?: string,
-    replyToMessageId?: Message["id"],
-  ) => {
-    const command = text.trim().toLowerCase();
-    if (command === "/new") {
-      // OB-61: a one-off chat is a topic now, so `/new` opens its form (title and expiry).
-      if (onNewTopic && bot) onNewTopic();
-      return;
-    }
-    if (command === "/restart") {
-      if (selected && onRestart) askRestart();
-      else setRestart({ state: "fresh" });
-      return;
-    }
-    if (replyToMessageId !== undefined) {
-      await onSend(text, attachmentIds, clientMessageId, replyToMessageId);
-    } else {
-      await onSend(text, attachmentIds, clientMessageId);
-    }
-  };
-  // BUG-02: a missing model is said up front rather than after a send that fails the run.
-  // DF-57: a bot on a harness brain has something to think with. OB-89: one with no brain of
-  // its own has nothing, whatever other bots use; there is no Hub default to borrow.
-  const missingModel =
-    bot !== undefined &&
-    bot.model === undefined &&
-    bot.modelPresetId === undefined &&
-    (bot.brain === undefined || bot.brain.kind === "api");
-  const headerFor = bot ?? headerBot;
-  const modelMeta =
-    brainLabel(selected ? lastRun : undefined, headerFor, { providers }) ?? "";
   const liveScreenSessions = screenSessions.filter(
     (s) => screenSessionMinutesLeft(s.expiresAt, now) > 0,
   );
@@ -713,6 +652,90 @@ export function ConversationPane({
     // U-34 review #2: an expired hold is not an open ask any more, even before the Hub
     // sends its resolve event.
     quarantines.filter((q) => isPending(q, now)).length;
+  const liveLen = liveText?.length ?? 0;
+  const hasLiveText = Boolean(bubble && activeRun && liveLen > 0);
+  const lastShown = shown.at(-1);
+  const lastShownKey = lastShown
+    ? `${lastShown.id}:${lastShown.text.length}:${lastShown.attachments?.length ?? 0}:${lastShown.desktops?.length ?? 0}:${lastShown.final ? 1 : 0}`
+    : undefined;
+  const scroll = useChatScroll({
+    resetKey: conversationSwitchKey,
+    visible,
+    itemCount: shown.length,
+    firstItemKey: shown[0]?.id,
+    lastItemKey: lastShownKey,
+    contentSignal: `${bubble ? 1 : 0}:${asking}:${liveLen}:${failedRuns.length}:${liveScreenSessions.length}`,
+  });
+  const scroller = scroll.scrollerRef;
+  const handleJumpToMessage = useCallback(
+    (messageId: Message["id"]) => {
+      const container = scroller.current;
+      if (!container) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(messageId)
+          : messageId.replace(/["\\]/g, "\\$&");
+      const target = container.querySelector<HTMLElement>(
+        `[data-message-id="${escaped}"]`,
+      );
+      if (!target) return;
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      scroll.unpin();
+      target.scrollIntoView?.({
+        behavior: reduced ? "auto" : "smooth",
+        block: "center",
+      });
+      if (highlightTimer.current !== undefined) {
+        clearTimeout(highlightTimer.current);
+      }
+      setHighlightedMessageId(messageId);
+      highlightTimer.current = setTimeout(() => {
+        setHighlightedMessageId((cur) => (cur === messageId ? undefined : cur));
+        highlightTimer.current = undefined;
+      }, 1400);
+    },
+    [scroll.unpin, scroller],
+  );
+  // OB-32: `/new` and `/restart` in the box act here; they are never sent to the bot, even
+  // where they have nothing to do (a new chat has no session to restart yet) (Sol, #426).
+  const send = async (
+    text: string,
+    attachmentIds?: readonly Attachment["id"][],
+    clientMessageId?: string,
+    replyToMessageId?: Message["id"],
+  ) => {
+    const command = text.trim().toLowerCase();
+    if (command === "/new") {
+      // OB-61: a one-off chat is a topic now, so `/new` opens its form (title and expiry).
+      if (onNewTopic && bot) onNewTopic();
+      return;
+    }
+    if (command === "/restart") {
+      if (selected && onRestart) askRestart();
+      else setRestart({ state: "fresh" });
+      return;
+    }
+    scroll.pinToLatest();
+    if (replyToMessageId !== undefined) {
+      await onSend(text, attachmentIds, clientMessageId, replyToMessageId);
+    } else {
+      await onSend(text, attachmentIds, clientMessageId);
+    }
+  };
+  // BUG-02: a missing model is said up front rather than after a send that fails the run.
+  // DF-57: a bot on a harness brain has something to think with. OB-89: one with no brain of
+  // its own has nothing, whatever other bots use; there is no Hub default to borrow.
+  const missingModel =
+    bot !== undefined &&
+    bot.model === undefined &&
+    bot.modelPresetId === undefined &&
+    (bot.brain === undefined || bot.brain.kind === "api");
+  const headerFor = bot ?? headerBot;
+  const modelMeta =
+    brainLabel(selected ? lastRun : undefined, headerFor, { providers }) ?? "";
   const hasFlowCards = asking > 0 || liveScreenSessions.length > 0;
   const flowCardsNode = (
     <FlowCards
@@ -754,59 +777,6 @@ export function ConversationPane({
       onOpenTask={onOpenTask}
     />
   );
-
-  const liveLen = liveText?.length ?? 0;
-  const hasLiveText = Boolean(bubble && activeRun && liveLen > 0);
-
-  // Start at the newest message, and follow new ones when the count grows, streaming text
-  // arrives (while near the bottom), or the bubble appears.
-  const counted = useRef(0);
-  useEffect(() => {
-    if (
-      shown.length === counted.current &&
-      !bubble &&
-      asking === 0 &&
-      liveLen === 0
-    ) {
-      return;
-    }
-    const countChanged = shown.length !== counted.current;
-    counted.current = shown.length;
-    const el = scroller.current;
-    if (!el) return;
-    if (
-      countChanged ||
-      !hasLiveText ||
-      el.scrollHeight - el.scrollTop - el.clientHeight < 160
-    ) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [shown.length, bubble, asking, hasLiveText, liveLen]);
-
-  // Keep the latest message visible above the composer when the viewport shrinks (for example
-  // when the mobile soft keyboard opens or the composer expands vertically), without yanking
-  // readers who scrolled up into older history.
-  useEffect(() => {
-    const el = scroller.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let prevHeight = el.clientHeight;
-    const observer = new ResizeObserver(() => {
-      const nextHeight = el.clientHeight;
-      if (
-        shouldKeepScrollPinnedOnShrink({
-          scrollHeight: el.scrollHeight,
-          scrollTop: el.scrollTop,
-          prevClientHeight: prevHeight,
-          nextClientHeight: nextHeight,
-        })
-      ) {
-        el.scrollTop = el.scrollHeight;
-      }
-      prevHeight = nextHeight;
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
 
   return (
     <>
@@ -1175,155 +1145,170 @@ export function ConversationPane({
             : " Your memory stays private."}
         </p>
       ) : null}
-      <div
-        ref={scroller}
-        className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 md:p-4"
-      >
-        {!selected && starting ? (
-          <div className="flex flex-col gap-3">
-            <p className="text-sm text-muted wrap-anywhere" dir="auto">
-              No messages with {starting.name} yet. Send one below to start.
-            </p>
-            {!missingModel ? (
-              <div className="flex flex-wrap gap-2">
-                {WELCOME_STARTERS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    onClick={() => void send(prompt)}
-                    className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          ref={scroller}
+          style={scroll.pinned ? { overflowAnchor: "none" } : undefined}
+          className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 md:p-4"
+        >
+          <div ref={scroll.contentRef}>
+            {!selected && starting ? (
+              <div className="flex flex-col gap-3">
+                <p className="text-sm text-muted wrap-anywhere" dir="auto">
+                  No messages with {starting.name} yet. Send one below to start.
+                </p>
+                {!missingModel ? (
+                  <div className="flex flex-wrap gap-2">
+                    {WELCOME_STARTERS.map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        onClick={() => void send(prompt)}
+                        className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {hasFlowCards ? (
+                  <ul
+                    aria-label="Messages"
+                    className="mt-2 flex flex-col gap-3"
                   >
-                    {prompt}
-                  </button>
-                ))}
+                    {flowCardsNode}
+                  </ul>
+                ) : null}
               </div>
-            ) : null}
-            {hasFlowCards ? (
-              <ul aria-label="Messages" className="mt-2 flex flex-col gap-3">
+            ) : !selected ? (
+              <p className="m-auto max-w-sm text-center text-sm text-muted">
+                Choose a conversation to read it.
+              </p>
+            ) : shown.length === 0 &&
+              !bubble &&
+              !hasFlowCards &&
+              failedRuns.length === 0 ? (
+              <div className="flex flex-col gap-3">
+                <p className="text-sm text-muted">
+                  No messages yet. Send one below.
+                </p>
+                {!missingModel ? (
+                  <div className="flex flex-wrap gap-2">
+                    {WELCOME_STARTERS.map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        onClick={() => void send(prompt)}
+                        className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <ul aria-label="Messages" className="flex flex-col gap-3">
+                {shown.map((message, i) => {
+                  if (message.boundary)
+                    return (
+                      <ContextDivider
+                        key={message.id}
+                        boundary={message.boundary}
+                        at={message.createdAt}
+                      />
+                    );
+                  return [
+                    <MessageRow
+                      key={message.id}
+                      message={message}
+                      last={i === lastReply && !bubble}
+                      live={live}
+                      bot={bot}
+                      userAvatar={userAvatar}
+                      devices={devices}
+                      stepsByRun={stepsByRun}
+                      voiceTts={voice?.tts === true}
+                      xPosts={xPostEmbeds}
+                      doneAnimationRunId={doneAnimationRunId}
+                      onDone={onDoneAnimationComplete}
+                      onOpenTrace={onOpenTrace}
+                      showAttachment={showAttachment}
+                      dayDivider={dayDividers.get(message.id)}
+                      messagesById={shownById}
+                      onReply={handleReply}
+                      onJumpToMessage={handleJumpToMessage}
+                      highlighted={highlightedMessageId === message.id}
+                    />,
+                    ...failuresAt(message.id),
+                  ];
+                })}
+                {failuresAt(undefined)}
+                {bubble && activeRun ? (
+                  hasLiveText && liveText ? (
+                    <li
+                      data-testid="live-streaming-reply"
+                      className="flex min-w-0 items-end gap-2 justify-start"
+                    >
+                      {bot ? (
+                        <BotAvatar
+                          avatar={bot.avatar}
+                          state={live}
+                          {...(doneAnimationRunId
+                            ? {
+                                doneRunId: doneAnimationRunId,
+                                onDone: onDoneAnimationComplete,
+                              }
+                            : {})}
+                        />
+                      ) : null}
+                      <div className="pixel-bubble pixel-bubble-bot min-w-0 max-w-[calc(100%-4rem)] px-3.5 py-2.5 md:max-w-[72%]">
+                        <span className="sr-only">Assistant: </span>
+                        <div
+                          dir="auto"
+                          className="min-w-0 break-words text-sm leading-relaxed"
+                        >
+                          <Markdown text={liveText} />
+                          <span
+                            aria-hidden="true"
+                            className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-current align-middle opacity-60"
+                          />
+                        </div>
+                      </div>
+                    </li>
+                  ) : (
+                    // U-12: the bot is at work, so its avatar is in the run's state.
+                    <li className="flex items-center gap-2">
+                      {bot ? (
+                        <BotAvatar
+                          avatar={bot.avatar}
+                          state={live}
+                          {...(doneAnimationRunId
+                            ? {
+                                doneRunId: doneAnimationRunId,
+                                onDone: onDoneAnimationComplete,
+                              }
+                            : {})}
+                        />
+                      ) : null}
+                      <ThoughtBubble
+                        onOpen={() => onOpenTrace?.(activeRun.id)}
+                      />
+                    </li>
+                  )
+                ) : null}
+                {/* The cards that ask in the flow (U-14, RD-01, RA-25, U-33, U-34, U-36),
+                oldest first, after the messages and the thought bubble. */}
                 {flowCardsNode}
               </ul>
-            ) : null}
+            )}
           </div>
-        ) : !selected ? (
-          <p className="m-auto max-w-sm text-center text-sm text-muted">
-            Choose a conversation to read it.
-          </p>
-        ) : shown.length === 0 &&
-          !bubble &&
-          !hasFlowCards &&
-          failedRuns.length === 0 ? (
-          <div className="flex flex-col gap-3">
-            <p className="text-sm text-muted">
-              No messages yet. Send one below.
-            </p>
-            {!missingModel ? (
-              <div className="flex flex-wrap gap-2">
-                {WELCOME_STARTERS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    onClick={() => void send(prompt)}
-                    className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
-                  >
-                    {prompt}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <ul aria-label="Messages" className="flex flex-col gap-3">
-            {shown.map((message, i) => {
-              if (message.boundary)
-                return (
-                  <ContextDivider
-                    key={message.id}
-                    boundary={message.boundary}
-                    at={message.createdAt}
-                  />
-                );
-              return [
-                <MessageRow
-                  key={message.id}
-                  message={message}
-                  last={i === lastReply && !bubble}
-                  live={live}
-                  bot={bot}
-                  userAvatar={userAvatar}
-                  devices={devices}
-                  stepsByRun={stepsByRun}
-                  voiceTts={voice?.tts === true}
-                  xPosts={xPostEmbeds}
-                  doneAnimationRunId={doneAnimationRunId}
-                  onDone={onDoneAnimationComplete}
-                  onOpenTrace={onOpenTrace}
-                  showAttachment={showAttachment}
-                  dayDivider={dayDividers.get(message.id)}
-                  messagesById={shownById}
-                  onReply={handleReply}
-                  onJumpToMessage={handleJumpToMessage}
-                  highlighted={highlightedMessageId === message.id}
-                />,
-                ...failuresAt(message.id),
-              ];
-            })}
-            {failuresAt(undefined)}
-            {bubble && activeRun ? (
-              hasLiveText && liveText ? (
-                <li
-                  data-testid="live-streaming-reply"
-                  className="flex min-w-0 items-end gap-2 justify-start"
-                >
-                  {bot ? (
-                    <BotAvatar
-                      avatar={bot.avatar}
-                      state={live}
-                      {...(doneAnimationRunId
-                        ? {
-                            doneRunId: doneAnimationRunId,
-                            onDone: onDoneAnimationComplete,
-                          }
-                        : {})}
-                    />
-                  ) : null}
-                  <div className="pixel-bubble pixel-bubble-bot min-w-0 max-w-[calc(100%-4rem)] px-3.5 py-2.5 md:max-w-[72%]">
-                    <span className="sr-only">Assistant: </span>
-                    <div
-                      dir="auto"
-                      className="min-w-0 break-words text-sm leading-relaxed"
-                    >
-                      <Markdown text={liveText} />
-                      <span
-                        aria-hidden="true"
-                        className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-current align-middle opacity-60"
-                      />
-                    </div>
-                  </div>
-                </li>
-              ) : (
-                // U-12: the bot is at work, so its avatar is in the run's state.
-                <li className="flex items-center gap-2">
-                  {bot ? (
-                    <BotAvatar
-                      avatar={bot.avatar}
-                      state={live}
-                      {...(doneAnimationRunId
-                        ? {
-                            doneRunId: doneAnimationRunId,
-                            onDone: onDoneAnimationComplete,
-                          }
-                        : {})}
-                    />
-                  ) : null}
-                  <ThoughtBubble onOpen={() => onOpenTrace?.(activeRun.id)} />
-                </li>
-              )
-            ) : null}
-            {/* The cards that ask in the flow (U-14, RD-01, RA-25, U-33, U-34, U-36),
-                oldest first, after the messages and the thought bubble. */}
-            {flowCardsNode}
-          </ul>
-        )}
+        </div>
+        <JumpToLatestButton
+          visible={scroll.showJumpToLatest}
+          unseenCount={scroll.unseenCount}
+          onClick={scroll.jumpToLatest}
+        />
       </div>
 
       {bubble && activeRun ? (

@@ -78,6 +78,17 @@ import "./styles.css";
 applyStoredTheme();
 applyStoredChatFontSize();
 
+// The SPA manages its own scroll containers (and resets chats to the latest message on
+// navigation); prevent the browser / Android WebView from restoring stale scroll positions
+// across `popstate` transitions.
+try {
+  if ("scrollRestoration" in history) {
+    history.scrollRestoration = "manual";
+  }
+} catch {
+  // Opaque origin or sandboxed environment.
+}
+
 // Reading `sessionStorage` itself can throw (blocked cookies, an opaque origin, a sandboxed
 // iframe), not just calling it. `safeStorage` degrades to memory, so such a browser still gets
 // the app and an explanation instead of a blank page.

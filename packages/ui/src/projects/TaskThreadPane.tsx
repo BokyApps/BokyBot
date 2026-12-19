@@ -36,6 +36,7 @@ import { ContextDivider } from "../chat/ContextDivider.tsx";
 import { FlowCards } from "../chat/FlowCards.tsx";
 import { MenuItem, RunErrorRow } from "../chat/header-parts.tsx";
 import { ImageLightbox } from "../chat/ImageLightbox.tsx";
+import { JumpToLatestButton } from "../chat/JumpToLatestButton.tsx";
 import { MessageRow } from "../chat/MessageRow.tsx";
 import { isBoundaryMessage, visibleMessages } from "../chat/messages.ts";
 import { isBubbleRun, ThoughtBubble } from "../chat/ThoughtBubble.tsx";
@@ -46,6 +47,7 @@ import {
 } from "../chat/TracePanel.tsx";
 import { messageDayLabels } from "../chat/timestamp.ts";
 import type { ChatViewProps } from "../chat/types.ts";
+import { useChatScroll } from "../chat/use-chat-scroll.ts";
 import { visible } from "../shared/text.ts";
 import { useBackDismiss } from "../shell/nav-layer.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
@@ -163,6 +165,8 @@ export interface TaskThreadPaneProps {
   onSend?: ChatViewProps["onSend"] | undefined;
   /** Optional override for expanding inline activity by default in tests. */
   defaultActivityOpen?: boolean | undefined;
+  /** Whether the task thread pane is currently visible (handles mobile `hidden -> flex`). */
+  paneVisible?: boolean | undefined;
 }
 
 export function TaskThreadPane({
@@ -224,6 +228,7 @@ export function TaskThreadPane({
   onBack,
   onSend,
   defaultActivityOpen = false,
+  paneVisible = true,
 }: TaskThreadPaneProps) {
   const idBase = useId();
   const menuId = `${idBase}-more-menu`;
@@ -383,22 +388,18 @@ export function TaskThreadPane({
     false,
   );
 
-  const scrollerRef = useRef<HTMLDivElement>(null);
-  const prevShownLen = useRef(shown.length);
-  const prevStepLen = useRef(latestSteps.length);
-  useEffect(() => {
-    if (
-      shown.length === prevShownLen.current &&
-      latestSteps.length === prevStepLen.current &&
-      !running
-    ) {
-      return;
-    }
-    prevShownLen.current = shown.length;
-    prevStepLen.current = latestSteps.length;
-    const el = scrollerRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [shown.length, latestSteps.length, running]);
+  const lastShown = shown.at(-1);
+  const lastShownKey = lastShown
+    ? `${lastShown.id}:${lastShown.text.length}:${lastShown.attachments?.length ?? 0}:${lastShown.desktops?.length ?? 0}:${lastShown.final ? 1 : 0}`
+    : undefined;
+  const scroll = useChatScroll({
+    resetKey: task?.id ?? routine?.id,
+    visible: paneVisible,
+    itemCount: shown.length,
+    firstItemKey: shown[0]?.id,
+    lastItemKey: lastShownKey,
+    contentSignal: `${latestSteps.length}:${running ? 1 : 0}:${asking ? 1 : 0}:${failedRuns.length}`,
+  });
 
   if (!task && !routine) {
     return (
@@ -553,8 +554,24 @@ export function TaskThreadPane({
         />
       ));
 
-  const effectiveSend: ChatViewProps["onSend"] =
-    onSend ?? (async () => undefined);
+  const effectiveSend: ChatViewProps["onSend"] = async (
+    text,
+    attachmentIds,
+    clientMessageId,
+    replyToMessageId,
+  ) => {
+    scroll.pinToLatest();
+    if (!onSend) return undefined;
+    if (replyToMessageId !== undefined) {
+      return await onSend(
+        text,
+        attachmentIds,
+        clientMessageId,
+        replyToMessageId,
+      );
+    }
+    return await onSend(text, attachmentIds, clientMessageId);
+  };
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg">
@@ -1068,171 +1085,185 @@ export function TaskThreadPane({
       </header>
 
       {/* Scrollable Thread Transcript + Live Activity + FlowCards */}
-      <div ref={scrollerRef} className="min-h-0 flex-1 overflow-y-auto p-4">
-        <div className="mx-auto flex max-w-3xl flex-col gap-4">
-          {shown.length === 0 ? (
-            <div className="rounded-card border border-border bg-surface p-4 text-sm">
-              <p className="text-xs font-medium uppercase tracking-wide text-muted">
-                {task
-                  ? isPendingScheduled && task.scheduledAt !== undefined
-                    ? isOverdueScheduled(task.scheduledAt, now)
-                      ? `Overdue · scheduled for ${formatScheduledTime(task.scheduledAt)}`
-                      : `Scheduled for ${formatScheduledTime(task.scheduledAt)}`
-                    : "Task prompt"
-                  : "Routine prompt"}
-              </p>
-              <p
-                className="mt-2 whitespace-pre-wrap break-words text-fg"
-                dir="auto"
-              >
-                {visibleProse(task?.prompt ?? routine?.prompt ?? "")}
-              </p>
-            </div>
-          ) : (
-            <ol
-              aria-label="Task thread messages"
-              className="flex flex-col gap-3"
-            >
-              {shown.map((message, index) => (
-                <div key={message.id} className="contents">
-                  {isBoundaryMessage(message) ? (
-                    <ContextDivider
-                      boundary={
-                        message.boundary as NonNullable<Message["boundary"]>
-                      }
-                      at={message.createdAt}
-                    />
-                  ) : (
-                    <MessageRow
-                      message={message}
-                      last={index === lastReply}
-                      live={isBubbleRun(activeRun) ? "idle" : liveAvatarState}
-                      bot={bot}
-                      userAvatar={userAvatar}
-                      devices={devices}
-                      stepsByRun={stepsByRun}
-                      voiceTts={false}
-                      xPosts={undefined}
-                      doneAnimationRunId={undefined}
-                      onDone={undefined}
-                      onOpenTrace={onOpenTrace}
-                      showAttachment={showAttachment}
-                      dayDivider={dayDividers.get(message.id)}
-                    />
-                  )}
-                  {failuresAt(message.id)}
-                </div>
-              ))}
-              {failuresAt(undefined)}
-            </ol>
-          )}
-
-          {shown.length === 0 && failedRuns.length > 0 ? (
-            <ol aria-label="Run failures" className="flex flex-col gap-3">
-              {failuresAt(undefined)}
-            </ol>
-          ) : null}
-
-          {isBubbleRun(activeRun) ? (
-            <div className="flex justify-start">
-              <ThoughtBubble onOpen={() => onOpenTrace?.(activeRun.id)} />
-            </div>
-          ) : null}
-
-          {/* Inline Live Activity / Trace Stream */}
-          {latestRun || latestSteps.length > 0 ? (
-            <section
-              aria-label="Live activity"
-              className="rounded-card border border-border bg-surface p-3"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  {running ? (
-                    <span
-                      aria-hidden="true"
-                      className="size-2 rounded-full bg-accent animate-pulse motion-reduce:animate-none"
-                    />
-                  ) : null}
-                  <span className="text-xs font-semibold text-fg">
-                    {running
-                      ? "Live activity"
-                      : `Latest run activity (${latestSteps.length} step${latestSteps.length === 1 ? "" : "s"})`}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  {!running ? (
-                    <button
-                      type="button"
-                      aria-expanded={activityOpen}
-                      onClick={() => setActivityOpen((o) => !o)}
-                      className={COMPACT_BTN}
-                    >
-                      {activityOpen ? "Hide activity" : "Show activity"}
-                    </button>
-                  ) : null}
-                  {latestRunIdForTrace && onOpenTrace ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenTrace(latestRunIdForTrace)}
-                      className={COMPACT_BTN}
-                    >
-                      Full trace
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-              {showLiveActivity ? (
-                <div className="mt-3 text-sm">
-                  <TraceStepList
-                    steps={latestSteps}
-                    devices={devices}
-                    approvals={approvals}
-                  />
-                </div>
-              ) : null}
-            </section>
-          ) : null}
-
-          {/* Inline Approvals / Secrets / Browser & Desktop Help / Quarantine */}
-          <ul
-            aria-label="Task interactions"
-            className="flex flex-col gap-3 empty:hidden"
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          ref={scroll.scrollerRef}
+          style={scroll.pinned ? { overflowAnchor: "none" } : undefined}
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4"
+        >
+          <div
+            ref={scroll.contentRef}
+            className="mx-auto flex max-w-3xl flex-col gap-4"
           >
-            <FlowCards
-              approvals={approvals}
-              onApproval={onApproval}
-              busyApprovalId={busyApprovalId}
-              approvalError={approvalError}
-              devices={devices}
-              browserHelps={browserHelps}
-              onTakeOver={onTakeOver}
-              busyBrowserHelpId={busyBrowserHelpId}
-              browserHelpError={browserHelpError}
-              desktopHelps={desktopHelps}
-              onDesktopOpen={onDesktopOpen}
-              onDesktopDone={onDesktopDone}
-              openedDesktopHelpId={openedDesktopHelpId}
-              busyDesktopHelpId={busyDesktopHelpId}
-              desktopHelpError={desktopHelpError}
-              bots={bots}
-              now={now}
-              screenSessions={screenSessions}
-              onEndScreenSession={onEndScreenSession}
-              busyScreenSessionKey={busyScreenSessionKey}
-              screenSessionError={screenSessionError}
-              secretRequests={flowSecretRequests}
-              onSecretSubmit={onSecretSubmit}
-              onSecretCancel={onSecretCancel}
-              busySecretId={busySecretId}
-              secretError={secretError}
-              quarantines={quarantines}
-              onQuarantineKeep={onQuarantineKeep}
-              onQuarantineDiscard={onQuarantineDiscard}
-              busyQuarantineId={busyQuarantineId}
-              quarantineError={quarantineError}
-            />
-          </ul>
+            {shown.length === 0 ? (
+              <div className="rounded-card border border-border bg-surface p-4 text-sm">
+                <p className="text-xs font-medium uppercase tracking-wide text-muted">
+                  {task
+                    ? isPendingScheduled && task.scheduledAt !== undefined
+                      ? isOverdueScheduled(task.scheduledAt, now)
+                        ? `Overdue · scheduled for ${formatScheduledTime(task.scheduledAt)}`
+                        : `Scheduled for ${formatScheduledTime(task.scheduledAt)}`
+                      : "Task prompt"
+                    : "Routine prompt"}
+                </p>
+                <p
+                  className="mt-2 whitespace-pre-wrap break-words text-fg"
+                  dir="auto"
+                >
+                  {visibleProse(task?.prompt ?? routine?.prompt ?? "")}
+                </p>
+              </div>
+            ) : (
+              <ol
+                aria-label="Task thread messages"
+                className="flex flex-col gap-3"
+              >
+                {shown.map((message, index) => (
+                  <div key={message.id} className="contents">
+                    {isBoundaryMessage(message) ? (
+                      <ContextDivider
+                        boundary={
+                          message.boundary as NonNullable<Message["boundary"]>
+                        }
+                        at={message.createdAt}
+                      />
+                    ) : (
+                      <MessageRow
+                        message={message}
+                        last={index === lastReply}
+                        live={isBubbleRun(activeRun) ? "idle" : liveAvatarState}
+                        bot={bot}
+                        userAvatar={userAvatar}
+                        devices={devices}
+                        stepsByRun={stepsByRun}
+                        voiceTts={false}
+                        xPosts={undefined}
+                        doneAnimationRunId={undefined}
+                        onDone={undefined}
+                        onOpenTrace={onOpenTrace}
+                        showAttachment={showAttachment}
+                        dayDivider={dayDividers.get(message.id)}
+                      />
+                    )}
+                    {failuresAt(message.id)}
+                  </div>
+                ))}
+                {failuresAt(undefined)}
+              </ol>
+            )}
+
+            {shown.length === 0 && failedRuns.length > 0 ? (
+              <ol aria-label="Run failures" className="flex flex-col gap-3">
+                {failuresAt(undefined)}
+              </ol>
+            ) : null}
+
+            {isBubbleRun(activeRun) ? (
+              <div className="flex justify-start">
+                <ThoughtBubble onOpen={() => onOpenTrace?.(activeRun.id)} />
+              </div>
+            ) : null}
+
+            {/* Inline Live Activity / Trace Stream */}
+            {latestRun || latestSteps.length > 0 ? (
+              <section
+                aria-label="Live activity"
+                className="rounded-card border border-border bg-surface p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    {running ? (
+                      <span
+                        aria-hidden="true"
+                        className="size-2 rounded-full bg-accent animate-pulse motion-reduce:animate-none"
+                      />
+                    ) : null}
+                    <span className="text-xs font-semibold text-fg">
+                      {running
+                        ? "Live activity"
+                        : `Latest run activity (${latestSteps.length} step${latestSteps.length === 1 ? "" : "s"})`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {!running ? (
+                      <button
+                        type="button"
+                        aria-expanded={activityOpen}
+                        onClick={() => setActivityOpen((o) => !o)}
+                        className={COMPACT_BTN}
+                      >
+                        {activityOpen ? "Hide activity" : "Show activity"}
+                      </button>
+                    ) : null}
+                    {latestRunIdForTrace && onOpenTrace ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTrace(latestRunIdForTrace)}
+                        className={COMPACT_BTN}
+                      >
+                        Full trace
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+                {showLiveActivity ? (
+                  <div className="mt-3 text-sm">
+                    <TraceStepList
+                      steps={latestSteps}
+                      devices={devices}
+                      approvals={approvals}
+                    />
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+
+            {/* Inline Approvals / Secrets / Browser & Desktop Help / Quarantine */}
+            <ul
+              aria-label="Task interactions"
+              className="flex flex-col gap-3 empty:hidden"
+            >
+              <FlowCards
+                approvals={approvals}
+                onApproval={onApproval}
+                busyApprovalId={busyApprovalId}
+                approvalError={approvalError}
+                devices={devices}
+                browserHelps={browserHelps}
+                onTakeOver={onTakeOver}
+                busyBrowserHelpId={busyBrowserHelpId}
+                browserHelpError={browserHelpError}
+                desktopHelps={desktopHelps}
+                onDesktopOpen={onDesktopOpen}
+                onDesktopDone={onDesktopDone}
+                openedDesktopHelpId={openedDesktopHelpId}
+                busyDesktopHelpId={busyDesktopHelpId}
+                desktopHelpError={desktopHelpError}
+                bots={bots}
+                now={now}
+                screenSessions={screenSessions}
+                onEndScreenSession={onEndScreenSession}
+                busyScreenSessionKey={busyScreenSessionKey}
+                screenSessionError={screenSessionError}
+                secretRequests={flowSecretRequests}
+                onSecretSubmit={onSecretSubmit}
+                onSecretCancel={onSecretCancel}
+                busySecretId={busySecretId}
+                secretError={secretError}
+                quarantines={quarantines}
+                onQuarantineKeep={onQuarantineKeep}
+                onQuarantineDiscard={onQuarantineDiscard}
+                busyQuarantineId={busyQuarantineId}
+                quarantineError={quarantineError}
+              />
+            </ul>
+          </div>
         </div>
+        <JumpToLatestButton
+          visible={scroll.showJumpToLatest}
+          unseenCount={scroll.unseenCount}
+          onClick={scroll.jumpToLatest}
+        />
       </div>
 
       {/* Bottom Composer for mid-run steering & follow-ups */}
