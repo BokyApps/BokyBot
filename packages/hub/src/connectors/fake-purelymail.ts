@@ -1,23 +1,20 @@
 /**
- * In-memory test doubles for Purelymail (TLS POP3 server + fake IMAP/SMTP factories +
- * RFC 5322 email builder). Uses an ephemeral self-signed X.509 certificate generated in
- * a temporary directory via `openssl` so zero PEM private keys live in the repo.
+ * In-memory test doubles for Purelymail (TLS POP3 server, fake IMAP/SMTP, RFC 5322 builder).
  */
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls, { type Server as TlsServer } from "node:tls";
-import type {
-  PurelymailImapFactory,
-  PurelymailSmtpError,
-  PurelymailSmtpFactory,
-  PurelymailSmtpMail,
+import {
+  type PurelymailImapFactory,
+  type PurelymailSmtpFactory,
+  type PurelymailSmtpMail,
+  PurelymailSmtpError as SmtpErrorClass,
 } from "./purelymail.ts";
-import { PurelymailSmtpError as SmtpErrorClass } from "./purelymail.ts";
+import { hasCtrl } from "./shared.ts";
 
 let cachedTlsCreds: { key: string; cert: string } | undefined;
 
-/** Generates and caches a 127.0.0.1 / localhost self-signed cert for tests. */
 export function ephemeralLocalhostCert(): { key: string; cert: string } {
   if (cachedTlsCreds) return cachedTlsCreds;
   const dir = mkdtempSync(join(tmpdir(), "bokybot-pop3-cert-"));
@@ -61,14 +58,11 @@ export interface FakePop3Message {
   uidl: string;
   raw: Buffer;
 }
-
 export interface FakePop3ServerOptions {
   username?: string;
   password?: string;
-  /** Optional drip chunk size (in bytes) for testing split TCP reads. */
   chunkSize?: number;
 }
-
 export interface FakePop3Server {
   readonly port: number;
   readonly cert: string;
@@ -81,18 +75,12 @@ export interface FakePop3Server {
 }
 
 function dotStuffPop3(raw: Buffer): Buffer {
-  const text = raw.toString("latin1");
-  const normalized = text.replace(/\r?\n/g, "\r\n");
-  const lines = normalized.split("\r\n");
-  // Drop a single trailing empty element produced by a final CRLF so RETR reproduces the
-  // original lines cleanly; an explicit blank last line stays intact.
-  if (lines.length > 0 && lines[lines.length - 1] === "") {
-    lines.pop();
-  }
-  const stuffed = lines
-    .map((line) => (line.startsWith(".") ? `.${line}` : line))
-    .join("\r\n");
-  const body = lines.length === 0 ? "" : `${stuffed}\r\n`;
+  const lines = raw.toString("latin1").replace(/\r?\n/g, "\r\n").split("\r\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  const body =
+    lines.length === 0
+      ? ""
+      : `${lines.map((l) => (l.startsWith(".") ? `.${l}` : l)).join("\r\n")}\r\n`;
   return Buffer.from(`${body}.\r\n`, "latin1");
 }
 
@@ -104,59 +92,46 @@ export async function createFakePop3Server(
   const committedDeletes: string[] = [];
   const commands: string[] = [];
   let rejectAuth = false;
-
   const expectedUser = options.username ?? "boss@example.com";
   const expectedPass = options.password ?? "purely-app-pass";
 
   const sendBytes = (sock: tls.TLSSocket, buf: Buffer) => {
-    const chunkSize = options.chunkSize;
-    if (!chunkSize || chunkSize <= 0) {
+    const cs = options.chunkSize;
+    if (!cs || cs <= 0) {
       sock.write(buf);
       return;
     }
-    for (let i = 0; i < buf.length; i += chunkSize) {
-      sock.write(buf.subarray(i, i + chunkSize));
-    }
+    for (let i = 0; i < buf.length; i += cs)
+      sock.write(buf.subarray(i, i + cs));
   };
 
   const server: TlsServer = tls.createServer(
-    {
-      key: creds.key,
-      cert: creds.cert,
-      minVersion: "TLSv1.2",
-    },
+    { key: creds.key, cert: creds.cert, minVersion: "TLSv1.2" },
     (sock) => {
       let state: "auth" | "tx" | "closed" = "auth";
       let givenUser: string | null = null;
       let lineBuf = "";
-      const stagedDeleteIdx = new Set<number>();
-
-      const writeLine = (line: string) => {
+      const staged = new Set<number>();
+      const writeLine = (line: string) =>
         sendBytes(sock, Buffer.from(`${line}\r\n`, "utf8"));
-      };
-
       writeLine("+OK fake POP3 server ready");
 
       sock.on("data", (chunk: Buffer) => {
         lineBuf += chunk.toString("utf8");
-        while (true) {
+        for (;;) {
           const idx = lineBuf.indexOf("\r\n");
           if (idx === -1) break;
           const line = lineBuf.slice(0, idx);
           lineBuf = lineBuf.slice(idx + 2);
           if (state === "closed") continue;
-
-          const space = line.indexOf(" ");
-          const cmd = (
-            space === -1 ? line : line.slice(0, space)
-          ).toUpperCase();
-          const arg = space === -1 ? "" : line.slice(space + 1);
+          const sp = line.indexOf(" ");
+          const cmd = (sp === -1 ? line : line.slice(0, sp)).toUpperCase();
+          const arg = sp === -1 ? "" : line.slice(sp + 1);
           commands.push(cmd === "PASS" ? "PASS ***" : line);
 
           if (cmd === "QUIT") {
-            if (state === "tx" && stagedDeleteIdx.size > 0) {
-              const indices = [...stagedDeleteIdx].sort((a, b) => b - a);
-              for (const i of indices) {
+            if (state === "tx" && staged.size > 0) {
+              for (const i of [...staged].sort((a, b) => b - a)) {
                 const removed = messages.splice(i, 1)[0];
                 if (removed) committedDeletes.push(removed.uidl);
               }
@@ -164,10 +139,7 @@ export async function createFakePop3Server(
             state = "closed";
             writeLine("+OK bye");
             sock.end();
-            continue;
-          }
-
-          if (state === "auth") {
+          } else if (state === "auth") {
             if (cmd === "USER") {
               givenUser = arg;
               writeLine("+OK user accepted");
@@ -182,17 +154,12 @@ export async function createFakePop3Server(
                 state = "tx";
                 writeLine("+OK mailbox locked and ready");
               }
-            } else {
-              writeLine("-ERR auth first");
-            }
-            continue;
-          }
-
-          if (cmd === "STAT") {
+            } else writeLine("-ERR auth first");
+          } else if (cmd === "STAT") {
             let total = 0;
             let count = 0;
             for (let i = 0; i < messages.length; i += 1) {
-              if (stagedDeleteIdx.has(i)) continue;
+              if (staged.has(i)) continue;
               count += 1;
               total += messages[i]?.raw.length ?? 0;
             }
@@ -200,46 +167,30 @@ export async function createFakePop3Server(
           } else if (cmd === "UIDL") {
             writeLine("+OK");
             for (let i = 0; i < messages.length; i += 1) {
-              if (stagedDeleteIdx.has(i)) continue;
-              writeLine(`${i + 1} ${messages[i]?.uidl}`);
+              if (!staged.has(i)) writeLine(`${i + 1} ${messages[i]?.uidl}`);
             }
             writeLine(".");
-          } else if (cmd === "RETR") {
+          } else if (cmd === "RETR" || cmd === "DELE") {
             const num = Number.parseInt(arg, 10);
-            const idx = num - 1;
-            const msg = messages[idx];
-            if (!msg || stagedDeleteIdx.has(idx)) {
-              writeLine("-ERR no such message");
-            } else {
+            const msg = messages[num - 1];
+            if (!msg || staged.has(num - 1)) writeLine("-ERR no such message");
+            else if (cmd === "RETR") {
               writeLine(`+OK ${msg.raw.length} octets`);
               sendBytes(sock, dotStuffPop3(msg.raw));
-            }
-          } else if (cmd === "DELE") {
-            const num = Number.parseInt(arg, 10);
-            const idx = num - 1;
-            const msg = messages[idx];
-            if (!msg || stagedDeleteIdx.has(idx)) {
-              writeLine("-ERR no such message");
             } else {
-              stagedDeleteIdx.add(idx);
+              staged.add(num - 1);
               writeLine(`+OK marked ${num} deleted`);
             }
-          } else {
-            writeLine("-ERR unknown command");
-          }
+          } else writeLine("-ERR unknown command");
         }
       });
     },
   );
 
-  await new Promise<void>((resolve) => {
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const addr = server.address();
-  const port = typeof addr === "object" && addr ? addr.port : 0;
-
   return {
-    port,
+    port: typeof addr === "object" && addr ? addr.port : 0,
     cert: creds.cert,
     commands,
     committedDeletes,
@@ -256,14 +207,8 @@ export async function createFakePop3Server(
           typeof raw === "string" ? Buffer.from(raw, "utf8") : Buffer.from(raw),
       });
     },
-    listRemainingUidls() {
-      return messages.map((m) => m.uidl);
-    },
-    async close() {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-    },
+    listRemainingUidls: () => messages.map((m) => m.uidl),
+    close: () => new Promise<void>((r) => server.close(() => r())),
   };
 }
 
@@ -272,7 +217,6 @@ export interface FakeImapMessage {
   seen: boolean;
   raw: Buffer;
 }
-
 export interface FakeImapController {
   factory: PurelymailImapFactory;
   readonly seenUids: number[];
@@ -309,27 +253,28 @@ export function createFakeImap(
         throw err;
       }
     };
-
     return {
-      async verify() {
+      verify: async () => {
         assertReady();
         return { messageCount: messages.length };
       },
-      async listUids(deleteAfterFetch) {
+      listUids: async (deleteAfterFetch) => {
         assertReady();
-        const uids = messages
-          .filter((m) => deleteAfterFetch || !m.seen)
-          .map((m) => m.uid);
-        return { uidValidity: "101", uids };
+        return {
+          uidValidity: "101",
+          uids: messages
+            .filter((m) => deleteAfterFetch || !m.seen)
+            .map((m) => m.uid),
+        };
       },
-      async fetchRaw(uid, maxBytes) {
+      fetchRaw: async (uid, maxBytes) => {
         assertReady();
         const msg = messages.find((m) => m.uid === uid);
         if (!msg) throw new Error("not_found");
         if (msg.raw.byteLength > maxBytes) throw new Error("too_large");
         return Buffer.from(msg.raw);
       },
-      async markSeen(uid) {
+      markSeen: async (uid) => {
         assertReady();
         const msg = messages.find((m) => m.uid === uid);
         if (msg) {
@@ -337,7 +282,7 @@ export function createFakeImap(
           seenUids.push(uid);
         }
       },
-      async deleteMessage(uid) {
+      deleteMessage: async (uid) => {
         assertReady();
         const idx = messages.findIndex((m) => m.uid === uid);
         if (idx !== -1) {
@@ -345,7 +290,7 @@ export function createFakeImap(
           deletedUids.push(uid);
         }
       },
-      async close() {},
+      close: async () => {},
     };
   };
 
@@ -375,9 +320,7 @@ export function createFakeImap(
       });
       return uid;
     },
-    remainingUids() {
-      return messages.map((m) => m.uid);
-    },
+    remainingUids: () => messages.map((m) => m.uid),
   };
 }
 
@@ -397,61 +340,40 @@ export function createFakeSmtp(
   let verifyCalls = 0;
   let failAuth = false;
   let failUnreachable = false;
-
-  const factory: PurelymailSmtpFactory = (cfg) => ({
-    async verify() {
-      verifyCalls += 1;
-      if (failUnreachable) {
-        throw new SmtpErrorClass("unreachable", "Unreachable");
-      }
-      if (
-        failAuth ||
-        cfg.username !== expectedUsername ||
-        cfg.password !== expectedPassword
-      ) {
-        throw new SmtpErrorClass("auth", "Bad SMTP credentials");
-      }
-    },
-    async send(mail) {
-      const toCheck: (string | undefined)[] = [
-        mail.fromAddress,
-        mail.fromDisplayName,
-        mail.to,
-        mail.subject,
-        mail.messageId,
-        mail.inReplyTo,
-        mail.references,
-        ...(mail.headers ? Object.entries(mail.headers).flat() : []),
-        ...(mail.attachments ? mail.attachments.map((a) => a.filename) : []),
-      ];
-      for (const v of toCheck) {
-        if (v !== undefined && /[\r\n\0]/.test(v)) {
+  const checkCreds = (user: string, pass: string) => {
+    if (failUnreachable) throw new SmtpErrorClass("unreachable", "Unreachable");
+    if (failAuth || user !== expectedUsername || pass !== expectedPassword) {
+      throw new SmtpErrorClass("auth", "Bad SMTP credentials");
+    }
+  };
+  return {
+    factory: (cfg) => ({
+      verify: async () => {
+        verifyCalls += 1;
+        checkCreds(cfg.username, cfg.password);
+      },
+      send: async (mail) => {
+        const checked: (string | undefined)[] = [
+          mail.fromAddress,
+          mail.fromDisplayName,
+          mail.to,
+          mail.subject,
+          mail.messageId,
+          mail.inReplyTo,
+          mail.references,
+          ...(mail.headers ? Object.entries(mail.headers).flat() : []),
+          ...(mail.attachments ? mail.attachments.map((a) => a.filename) : []),
+        ];
+        if (checked.some((v) => v !== undefined && hasCtrl(v))) {
           throw new SmtpErrorClass(
             "invalid",
             "Email headers and filenames cannot contain line breaks.",
           );
         }
-      }
-      if (failUnreachable) {
-        throw new SmtpErrorClass("unreachable", "Unreachable");
-      }
-      if (
-        failAuth ||
-        cfg.username !== expectedUsername ||
-        cfg.password !== expectedPassword
-      ) {
-        const err: PurelymailSmtpError = new SmtpErrorClass(
-          "auth",
-          "Bad SMTP credentials",
-        );
-        throw err;
-      }
-      sent.push(mail);
-    },
-  });
-
-  return {
-    factory,
+        checkCreds(cfg.username, cfg.password);
+        sent.push(mail);
+      },
+    }),
     sent,
     get verifyCalls() {
       return verifyCalls;
@@ -472,7 +394,6 @@ export function createFakeSmtp(
 }
 
 export interface BuildRawEmailOptions {
-  /** Top-to-bottom extra headers prepended above standard headers (e.g. Received, Authentication-Results). */
   topHeaders?: Array<[string, string]>;
   from: string;
   to: string;
@@ -493,58 +414,50 @@ export interface BuildRawEmailOptions {
 }
 
 export function buildRawEmail(opts: BuildRawEmailOptions): Buffer {
-  const lines: string[] = [];
-  for (const [k, v] of opts.topHeaders ?? []) {
-    lines.push(`${k}: ${v}`);
-  }
-  lines.push(`From: ${opts.from}`);
-  lines.push(`To: ${opts.to}`);
-  if (opts.cc) lines.push(`Cc: ${opts.cc}`);
-  lines.push(`Subject: ${opts.subject}`);
-  if (opts.date) lines.push(`Date: ${opts.date}`);
-  if (opts.messageId) lines.push(`Message-ID: ${opts.messageId}`);
-  if (opts.inReplyTo) lines.push(`In-Reply-To: ${opts.inReplyTo}`);
-  if (opts.references) lines.push(`References: ${opts.references}`);
-  if (opts.autoSubmitted) lines.push(`Auto-Submitted: ${opts.autoSubmitted}`);
-  lines.push("MIME-Version: 1.0");
+  const lines = [
+    ...(opts.topHeaders ?? []).map(([k, v]) => `${k}: ${v}`),
+    `From: ${opts.from}`,
+    `To: ${opts.to}`,
+    ...(opts.cc ? [`Cc: ${opts.cc}`] : []),
+    `Subject: ${opts.subject}`,
+    ...(opts.date ? [`Date: ${opts.date}`] : []),
+    ...(opts.messageId ? [`Message-ID: ${opts.messageId}`] : []),
+    ...(opts.inReplyTo ? [`In-Reply-To: ${opts.inReplyTo}`] : []),
+    ...(opts.references ? [`References: ${opts.references}`] : []),
+    ...(opts.autoSubmitted ? [`Auto-Submitted: ${opts.autoSubmitted}`] : []),
+    "MIME-Version: 1.0",
+  ];
+  const isHtml = opts.html !== undefined && opts.text === undefined;
+  const bodyPart = isHtml
+    ? ['Content-Type: text/html; charset="utf-8"', "", opts.html ?? ""]
+    : ['Content-Type: text/plain; charset="utf-8"', "", opts.text ?? ""];
 
-  if (opts.attachments && opts.attachments.length > 0) {
-    const boundary = "----bokybot-test-boundary-01";
-    lines.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
-    lines.push("");
-    lines.push(`--${boundary}`);
-    if (opts.html !== undefined && opts.text === undefined) {
-      lines.push('Content-Type: text/html; charset="utf-8"');
-      lines.push("");
-      lines.push(opts.html);
-    } else {
-      lines.push('Content-Type: text/plain; charset="utf-8"');
-      lines.push("");
-      lines.push(opts.text ?? "");
-    }
+  if (opts.attachments?.length) {
+    const b = "----bokybot-test-boundary-01";
+    lines.push(
+      `Content-Type: multipart/mixed; boundary="${b}"`,
+      "",
+      `--${b}`,
+      ...bodyPart,
+    );
     for (const att of opts.attachments) {
       const b64 = (
         typeof att.content === "string"
           ? Buffer.from(att.content, "utf8")
           : att.content
       ).toString("base64");
-      lines.push(`--${boundary}`);
-      lines.push(`Content-Type: ${att.contentType}; name="${att.filename}"`);
-      lines.push(`Content-Disposition: attachment; filename="${att.filename}"`);
-      lines.push("Content-Transfer-Encoding: base64");
-      lines.push("");
-      lines.push(b64);
+      lines.push(
+        `--${b}`,
+        `Content-Type: ${att.contentType}; name="${att.filename}"`,
+        `Content-Disposition: attachment; filename="${att.filename}"`,
+        "Content-Transfer-Encoding: base64",
+        "",
+        b64,
+      );
     }
-    lines.push(`--${boundary}--`);
-  } else if (opts.html !== undefined && opts.text === undefined) {
-    lines.push('Content-Type: text/html; charset="utf-8"');
-    lines.push("");
-    lines.push(opts.html);
+    lines.push(`--${b}--`);
   } else {
-    lines.push('Content-Type: text/plain; charset="utf-8"');
-    lines.push("");
-    lines.push(opts.text ?? "");
+    lines.push(...bodyPart);
   }
-
   return Buffer.from(`${lines.join("\r\n")}\r\n`, "utf8");
 }

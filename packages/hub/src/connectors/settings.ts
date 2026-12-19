@@ -1,21 +1,11 @@
 /**
- * CN-04a: mail server settings and the preset data they are inferred from.
- *
- * The product rule is "the user types only what they know": an address and an app password.
- * Everything a mail client would otherwise ask for lives in `email-presets.json`, a data
- * file with one entry per provider, so a new provider is a data change and never code.
- * Inference (presets → Mozilla's ISPDB → the domain's MX) is in `infer.ts`.
- *
- * Security: these settings decide where an app password is sent, so they are validated
- * once at module load (`presets`) and again after inference (`secureSettings`). Only TLS
- * exists here: IMAP 993 and SMTP 465 are implicit TLS, SMTP 587 is STARTTLS; a plaintext
- * port or a downgrade has no representation.
+ * CN-04a: TLS-only mail server settings and preset data (`email-presets.json`).
+ * Validated at load and after inference so plaintext or downgraded ports have no representation.
  */
 import type { ConnectorCatalogueEntry } from "@bokybot/protocol";
 import { z } from "zod";
 import presetsFile from "./email-presets.json" with { type: "json" };
 
-/** How the server's TLS starts. There is no `none`: plaintext is not configurable. */
 export const MailSecurity = z.enum(["ssl", "starttls"]);
 export type MailSecurity = z.infer<typeof MailSecurity>;
 
@@ -26,32 +16,20 @@ export const MailServer = z.object({
 });
 export type MailServer = z.infer<typeof MailServer>;
 
-/**
- * A connected mailbox's non-secret settings, stored on the connector row. The password is
- * the vault item's; this object never holds it.
- */
 export const EmailSettings = z.object({
   username: z.string().min(3).max(320),
   imap: MailServer,
   smtp: MailServer,
   providerId: z.string().max(32).optional(),
   providerName: z.string().max(64).optional(),
-  /** Gmail's IMAP SEARCH accepts `X-GM-RAW`, so plain words become Gmail's own query syntax. */
   gmail: z.boolean().default(false),
 });
 export type EmailSettings = z.infer<typeof EmailSettings>;
 
 export const CalendarSettings = z.object({
-  /** The feed's host. Its path is the secret and stays in the vault. */
   host: z.string().min(1).max(253),
 });
 export type CalendarSettings = z.infer<typeof CalendarSettings>;
-
-const PresetServer = z.object({
-  host: z.string().min(1).max(253),
-  port: z.number().int().min(1).max(65_535),
-  security: MailSecurity,
-});
 
 const Preset = z.object({
   id: z.string().regex(/^[a-z0-9-]{1,32}$/),
@@ -62,8 +40,8 @@ const Preset = z.object({
   helpUrl: z.string().max(2048).optional(),
   notice: z.string().min(1).max(500).optional(),
   unavailable: z.string().min(1).max(400).optional(),
-  imap: PresetServer.optional(),
-  smtp: PresetServer.optional(),
+  imap: MailServer.optional(),
+  smtp: MailServer.optional(),
   gmail: z.boolean().optional(),
 });
 export type EmailPreset = z.infer<typeof Preset>;
@@ -73,10 +51,6 @@ const PresetsFile = z.object({
   providers: z.array(Preset).min(1).max(64),
 });
 
-/**
- * The parsed preset data. Parsed at load so a bad edit can't become a surprising runtime
- * default: the Hub refuses to start rather than send a password somewhere unexpected.
- */
 export const EMAIL_PRESETS: readonly EmailPreset[] = (() => {
   const parsed = PresetsFile.safeParse(presetsFile);
   if (!parsed.success) {
@@ -85,13 +59,17 @@ export const EMAIL_PRESETS: readonly EmailPreset[] = (() => {
   return parsed.data.providers;
 })();
 
-/** The provider whose domain list names `domain` exactly, if any. */
-export function presetForDomain(domain: string): EmailPreset | undefined {
-  const wanted = domain.trim().toLowerCase();
-  return EMAIL_PRESETS.find((p) => p.domains.includes(wanted));
+const DOMAIN_MAP = new Map<string, EmailPreset>();
+for (const preset of EMAIL_PRESETS) {
+  for (const domain of preset.domains) {
+    if (!DOMAIN_MAP.has(domain)) DOMAIN_MAP.set(domain, preset);
+  }
 }
 
-/** The provider whose MX suffix matches one of `exchanges`, if any. */
+export function presetForDomain(domain: string): EmailPreset | undefined {
+  return DOMAIN_MAP.get(domain.trim().toLowerCase());
+}
+
 export function presetForMx(
   exchanges: readonly string[],
 ): EmailPreset | undefined {
@@ -104,7 +82,6 @@ export function presetForMx(
   );
 }
 
-/** A provider's settings from its preset, when it has a complete pair. */
 export function presetSettings(preset: EmailPreset): EmailSettings | undefined {
   if (!preset.imap || !preset.smtp) return undefined;
   return {
@@ -117,7 +94,6 @@ export function presetSettings(preset: EmailPreset): EmailSettings | undefined {
   };
 }
 
-/** What a person reads under the password field, for the provider their address names. */
 export function providerHelp(preset: EmailPreset | undefined): {
   help?: string;
   helpUrl?: string;
@@ -135,10 +111,6 @@ export function providerHelp(preset: EmailPreset | undefined): {
   };
 }
 
-/**
- * The Settings tiles, and the provider help the email form shows. Built from the same data
- * file that inference uses, so a tile can never promise a provider the Hub can't reach.
- */
 export function connectorCatalogue(): ConnectorCatalogueEntry[] {
   return [
     {
@@ -167,10 +139,6 @@ export function connectorCatalogue(): ConnectorCatalogueEntry[] {
   ];
 }
 
-/**
- * Checks the TLS rules on a settings pair, after presets, ISPDB or advanced input. Returns
- * the pair or the rule it broke, and never echoes a host it refused as if it were fine.
- */
 export function secureSettings(
   imap: { host: string; port: number; security: string },
   smtp: { host: string; port: number; security: string },
@@ -188,11 +156,7 @@ export function secureSettings(
   }
   return {
     username: "",
-    imap: {
-      host: imap.host,
-      port: imap.port,
-      security: "ssl",
-    },
+    imap: { host: imap.host, port: imap.port, security: "ssl" },
     smtp: {
       host: smtp.host,
       port: smtp.port,
