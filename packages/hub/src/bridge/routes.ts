@@ -1,19 +1,4 @@
-/**
- * External Bot Bridge: the HTTP API an external app calls, under `/api/bridge/v1`.
- *
- *   GET  /bots                     the allow-listed bots
- *   POST /bots/:bot/messages       send a message (wait / async / SSE stream)
- *   GET  /bots/:bot/messages       the dedicated thread's recent messages
- *   GET  /runs/:runId              one of this app's runs
- *   GET  /inbox                    the outbox: replies and bot-initiated messages
- *   POST /inbox/ack                acknowledge outbox items
- *   GET  /events                   live outbox items over SSE (resumable)
- *   POST /mcp                      the same, as an MCP server (`mcp.ts`)
- *
- * The credential is the app's own bearer token (`Authorization: Bearer boky_ext_…`), never
- * a session cookie, so no browser page can ride on it and no CSRF check is needed. Every
- * response is `no-store`; a bot outside the allowlist is 404, the same as an unknown one.
- */
+/** External Bot Bridge HTTP API under `/api/bridge/v1` (Bearer token auth, SSE replay bounded). */
 import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { HubApp, HubEnv } from "../http.ts";
@@ -31,16 +16,9 @@ import {
 } from "./service.ts";
 
 export const BRIDGE_PREFIX = "/api/bridge/v1";
-/** A JSON body larger than this is refused before it is parsed. */
 export const BRIDGE_BODY_BYTES = BRIDGE_MAX_TEXT_CHARS * 4 + 16 * 1024;
-/** A comment line on every SSE stream this often, so proxies keep it open. */
 export const BRIDGE_HEARTBEAT_MS = 25_000;
-/** `/events` replays unacknowledged items in pages this size... */
 export const BRIDGE_REPLAY_PAGE = 200;
-/**
- * ...and at most this many per connection. Past it the stream sends `ready` with
- * `more: true` and ends, so the client reconnects (`Last-Event-ID`) for the next batch.
- */
 export const BRIDGE_REPLAY_MAX = 1_000;
 
 const NO_STORE = { "cache-control": "no-store" };
@@ -49,42 +27,52 @@ const SSE_HEADERS = {
   "cache-control": "no-store",
   "x-accel-buffering": "no",
 };
+const SSE_MAX_BACKPRESSURE_BYTES = -65_536;
+const STREAM_SCRUB_LOOKAHEAD = 128;
+const encoder = new TextEncoder();
+const REVOKED_PAYLOAD = {
+  ok: false,
+  error: { code: "revoked", message: "this app's access changed" },
+};
 
 export interface BridgeRoutesOptions {
   bridge: BridgeService;
   logger: Logger;
-  /** Test hook: the heartbeat interval. */
   heartbeatMs?: number;
 }
 
-function failure(c: Context<HubEnv>, e: BridgeError): Response {
-  return c.json(
+const failure = (c: Context<HubEnv>, e: BridgeError) =>
+  c.json(
     { ok: false, error: { code: e.code, message: e.message }, ...e.extra },
     e.status,
     NO_STORE,
   );
-}
-
-/** A non-negative integer query parameter, or the default. */
-function intParam(raw: string | undefined, fallback: number): number {
-  if (raw === undefined || raw === "") return fallback;
+const intParam = (raw: string | undefined, fallback: number) => {
+  if (!raw) return fallback;
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
-}
-
-function boolParam(raw: string | undefined, fallback: boolean): boolean {
-  if (raw === undefined || raw === "") return fallback;
-  return raw === "true" || raw === "1";
-}
-
-const encoder = new TextEncoder();
-function sseFrame(event: string, data: unknown, id?: number): Uint8Array {
-  return encoder.encode(
+};
+const boolParam = (raw: string | undefined, fallback: boolean) =>
+  raw ? raw === "true" || raw === "1" : fallback;
+const sseFrame = (event: string, data: unknown, id?: number) =>
+  encoder.encode(
     `${id !== undefined ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
   );
-}
+const closeCtrl = (
+  ctrl: ReadableStreamDefaultController<Uint8Array> | undefined,
+) => {
+  try {
+    ctrl?.close();
+  } catch {
+    // Already cancelled or closed.
+  }
+};
+const clampSurrogateBoundary = (text: string, idx: number) => {
+  if (idx <= 0 || idx >= text.length) return idx;
+  const prev = text.charCodeAt(idx - 1);
+  return prev >= 0xd800 && prev <= 0xdbff ? idx - 1 : idx;
+};
 
-/** Reads a JSON object body; a malformed or non-object body is a 400. */
 async function jsonBody(c: Context<HubEnv>): Promise<Record<string, unknown>> {
   let body: unknown;
   try {
@@ -98,25 +86,6 @@ async function jsonBody(c: Context<HubEnv>): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
-/** Backpressure ceiling (64 KiB) before dropping a stalled SSE consumer. */
-const SSE_MAX_BACKPRESSURE_BYTES = -65_536;
-/** Holdback window so secrets split across chunk boundaries are scrubbed before emitting deltas. */
-const STREAM_SCRUB_LOOKAHEAD = 128;
-
-function clampSurrogateBoundary(text: string, idx: number): number {
-  if (idx <= 0 || idx >= text.length) return idx;
-  const prev = text.charCodeAt(idx - 1);
-  return prev >= 0xd800 && prev <= 0xdbff ? idx - 1 : idx;
-}
-
-/**
- * A run's answer as an SSE stream: `start`, then `delta`s as the answer grows, then `done`
- * (or `error` when the run failed). A stream that outlasts `timeoutMs` ends with `done` and
- * status `running`; the app reads the rest from `/runs/:runId` or its inbox.
- *
- * B4: the stream ends with `error` (`revoked`) the moment the app's access changes, and
- * every listener is detached when the client goes away (`requestSignal`).
- */
 export function streamRun(
   bridge: Pick<BridgeService, "watchRun"> &
     Partial<Pick<BridgeService, "scrub">>,
@@ -139,53 +108,51 @@ export function streamRun(
   };
   const body = new ReadableStream<Uint8Array>({
     start(ctrl) {
-      try {
-        const push = (chunk: Uint8Array) => {
-          if (closed) return;
-          try {
-            ctrl.enqueue(chunk);
-          } catch {
-            close();
-          }
-        };
-        const growTo = (rawText: string, isFinal = false) => {
-          const scrubbed = scrub(rawText);
-          if (!scrubbed.startsWith(sentText)) return;
-          const targetLen = isFinal
-            ? scrubbed.length
-            : clampSurrogateBoundary(
-                scrubbed,
-                Math.max(
-                  sentText.length,
-                  scrubbed.length - STREAM_SCRUB_LOOKAHEAD,
-                ),
-              );
-          if (targetLen > sentText.length) {
-            const nextPrefix = scrubbed.slice(0, targetLen);
-            push(
-              sseFrame("delta", { text: nextPrefix.slice(sentText.length) }),
-            );
-            sentText = nextPrefix;
-          }
-        };
-        const finish = (rawView: BridgeRunView) => {
-          if (closed) return;
-          const view: BridgeRunView = {
-            ...rawView,
-            reply: rawView.reply !== null ? scrub(rawView.reply) : null,
-            ...(rawView.error !== undefined
-              ? { error: scrub(rawView.error) }
-              : {}),
-          };
-          if (view.reply !== null) growTo(view.reply, true);
-          push(sseFrame(view.status === "failed" ? "error" : "done", view));
+      const push = (chunk: Uint8Array) => {
+        if (closed) return;
+        try {
+          ctrl.enqueue(chunk);
+        } catch {
           close();
-          try {
-            ctrl.close();
-          } catch {
-            // Already cancelled by the client.
-          }
+        }
+      };
+      const end = (event?: string, payload?: unknown) => {
+        if (closed) return;
+        if (event !== undefined) push(sseFrame(event, payload));
+        close();
+        closeCtrl(ctrl);
+      };
+      const growTo = (rawText: string, isFinal = false) => {
+        const scrubbed = scrub(rawText);
+        if (!scrubbed.startsWith(sentText)) return;
+        const targetLen = isFinal
+          ? scrubbed.length
+          : clampSurrogateBoundary(
+              scrubbed,
+              Math.max(
+                sentText.length,
+                scrubbed.length - STREAM_SCRUB_LOOKAHEAD,
+              ),
+            );
+        if (targetLen > sentText.length) {
+          const next = scrubbed.slice(0, targetLen);
+          push(sseFrame("delta", { text: next.slice(sentText.length) }));
+          sentText = next;
+        }
+      };
+      const finish = (rawView: BridgeRunView) => {
+        if (closed) return;
+        const view: BridgeRunView = {
+          ...rawView,
+          reply: rawView.reply !== null ? scrub(rawView.reply) : null,
+          ...(rawView.error !== undefined
+            ? { error: scrub(rawView.error) }
+            : {}),
         };
+        if (view.reply !== null) growTo(view.reply, true);
+        end(view.status === "failed" ? "error" : "done", view);
+      };
+      try {
         push(
           sseFrame("start", {
             conversationId: sent.conversationId,
@@ -194,26 +161,17 @@ export function streamRun(
           }),
         );
         cleanups.push(
-          bridge.watchRun(sent.runId, (message) => growTo(message.text, false)),
+          bridge.watchRun(sent.runId, (m) => growTo(m.text, false)),
         );
         const beat = setInterval(() => {
           if (closed) return;
-          if ((ctrl.desiredSize ?? 0) < SSE_MAX_BACKPRESSURE_BYTES) {
-            close();
-            try {
-              ctrl.close();
-            } catch {
-              // Already closed.
-            }
-            return;
-          }
-          push(encoder.encode(": keep-alive\n\n"));
+          if ((ctrl.desiredSize ?? 0) < SSE_MAX_BACKPRESSURE_BYTES) end();
+          else push(encoder.encode(": keep-alive\n\n"));
         }, heartbeatMs);
         cleanups.push(() => clearInterval(beat));
         const timer = setTimeout(() => {
-          const view = current();
           finish(
-            view ?? {
+            current() ?? {
               ok: true,
               status: "running",
               conversationId: sent.conversationId,
@@ -225,30 +183,16 @@ export function streamRun(
           );
         }, timeoutMs);
         cleanups.push(() => clearTimeout(timer));
-        const onRevoked = () => {
-          if (closed) return;
-          push(
-            sseFrame("error", {
-              ok: false,
-              error: { code: "revoked", message: "this app's access changed" },
-            }),
-          );
-          close();
-          try {
-            ctrl.close();
-          } catch {
-            // Already cancelled by the client.
-          }
-        };
+        const onRevoked = () => end("error", REVOKED_PAYLOAD);
         const onGone = () => close();
         signals.revoked.addEventListener("abort", onRevoked, { once: true });
         cleanups.push(() =>
           signals.revoked.removeEventListener("abort", onRevoked),
         );
         if (signals.request) {
-          const request = signals.request;
-          request.addEventListener("abort", onGone, { once: true });
-          cleanups.push(() => request.removeEventListener("abort", onGone));
+          const req = signals.request;
+          req.addEventListener("abort", onGone, { once: true });
+          cleanups.push(() => req.removeEventListener("abort", onGone));
         }
         if (signals.revoked.aborted) onRevoked();
         else if (signals.request?.aborted) onGone();
@@ -265,17 +209,10 @@ export function streamRun(
           }),
         );
       } catch {
-        close();
-        try {
-          ctrl.close();
-        } catch {
-          // Ignore.
-        }
+        end();
       }
     },
-    cancel() {
-      close();
-    },
+    cancel: close,
   });
   return new Response(body, { status: 200, headers: SSE_HEADERS });
 }
@@ -295,7 +232,6 @@ export function bridgeRoutes(
       ),
   });
 
-  /** Runs `fn` as the authenticated app, mapping refusals to their status. */
   const asApp =
     (
       fn: (c: Context<HubEnv>, app: AuthedApp) => Promise<Response> | Response,
@@ -348,14 +284,12 @@ export function bridgeRoutes(
         if (body.stream !== undefined && typeof body.stream !== "boolean") {
           throw new BridgeError(400, "invalid", "stream must be a boolean");
         }
-        const wait = body.wait !== false;
-        const stream = body.stream === true;
         const timeoutMs = clampTimeout(body.timeoutMs);
         const sent = await bridge.sendMessage(app, bot, {
           text: body.text,
           metadata: body.metadata,
         });
-        if (stream) {
+        if (body.stream === true) {
           return streamRun(
             bridge,
             sent,
@@ -374,7 +308,7 @@ export function bridgeRoutes(
             },
           );
         }
-        if (!wait) {
+        if (body.wait === false) {
           return c.json(
             {
               ok: true,
@@ -411,13 +345,11 @@ export function bridgeRoutes(
           200,
           Math.max(1, intParam(c.req.query("limit"), 30)),
         );
-        const read = bridge.readMessages(app, bot, n);
         return c.json(
           {
             ok: true,
             bot: { id: bot.id, name: bot.name },
-            conversationId: read.conversationId,
-            messages: read.messages,
+            ...bridge.readMessages(app, bot, n),
           },
           200,
           NO_STORE,
@@ -437,17 +369,14 @@ export function bridgeRoutes(
     hub.get(
       `${BRIDGE_PREFIX}/inbox`,
       asApp((c, app) => {
+        const since = intParam(c.req.query("since"), 0);
         const items = bridge.inbox(app, {
-          since: intParam(c.req.query("since"), 0),
+          since,
           limit: Math.min(500, Math.max(1, intParam(c.req.query("limit"), 50))),
           unackedOnly: boolParam(c.req.query("unackedOnly"), true),
         });
         return c.json(
-          {
-            ok: true,
-            items,
-            nextSince: items.at(-1)?.seq ?? intParam(c.req.query("since"), 0),
-          },
+          { ok: true, items, nextSince: items.at(-1)?.seq ?? since },
           200,
           NO_STORE,
         );
@@ -459,8 +388,14 @@ export function bridgeRoutes(
       limit,
       asApp(async (c, app) => {
         const body = await jsonBody(c);
-        const acked = bridge.ack(app, { upToSeq: body.upToSeq, ids: body.ids });
-        return c.json({ ok: true, acked }, 200, NO_STORE);
+        return c.json(
+          {
+            ok: true,
+            acked: bridge.ack(app, { upToSeq: body.upToSeq, ids: body.ids }),
+          },
+          200,
+          NO_STORE,
+        );
       }),
     );
 
@@ -469,20 +404,16 @@ export function bridgeRoutes(
       asApp((c, app) => {
         const lastEventId = c.req.header("last-event-id");
         const since = intParam(
-          lastEventId !== undefined && lastEventId !== ""
-            ? lastEventId
-            : c.req.query("since"),
+          lastEventId ? lastEventId : c.req.query("since"),
           -1,
         );
         let beat: ReturnType<typeof setInterval> | undefined;
         let closed = false;
         let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
         let last = since;
-        // Subscribe first (and before the response, so a refusal such as too many streams
-        // is a plain error), then replay, so nothing committed in between is lost; anything
-        // replayed is skipped when it also arrives live.
-        const queued: OutboxItemView[] = [];
         let replaying = true;
+        let overflowed = false;
+        const queued: OutboxItemView[] = [];
         const push = (chunk: Uint8Array) => {
           if (closed || !ctrl) return;
           try {
@@ -493,24 +424,7 @@ export function bridgeRoutes(
         };
         const send = (item: OutboxItemView) =>
           push(sseFrame("message", item, item.seq));
-        const unsubscribe = bridge.subscribe(app, {
-          push(item) {
-            if (replaying) queued.push(item);
-            else if (item.seq > last) {
-              last = item.seq;
-              send(item);
-            }
-          },
-          close() {
-            close();
-            try {
-              ctrl?.close();
-            } catch {
-              // Already closed.
-            }
-          },
-        });
-        function close() {
+        const close = () => {
           if (closed) return;
           closed = true;
           c.req.raw.signal.removeEventListener("abort", close);
@@ -519,36 +433,44 @@ export function bridgeRoutes(
             clearInterval(beat);
             beat = undefined;
           }
-        }
+        };
+        const unsubscribe = bridge.subscribe(app, {
+          push(item) {
+            if (replaying) {
+              // Bound replay queue allocation; client resumes cleanly via Last-Event-ID.
+              if (queued.length < BRIDGE_REPLAY_PAGE) queued.push(item);
+              else overflowed = true;
+            } else if (item.seq > last) {
+              last = item.seq;
+              send(item);
+            }
+          },
+          close() {
+            close();
+            closeCtrl(ctrl);
+          },
+        });
         c.req.raw.signal.addEventListener("abort", close, { once: true });
-        if (c.req.raw.signal.aborted) {
-          close();
-        }
+        if (c.req.raw.signal.aborted) close();
+
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             try {
               ctrl = controller;
-              if (closed) {
-                try {
-                  controller.close();
-                } catch {
-                  // Ignore.
-                }
-                return;
-              }
+              if (closed) return closeCtrl(controller);
               push(encoder.encode("retry: 3000\n\n"));
               let more = false;
               if (since >= 0) {
-                // Everything after `since` the app hasn't acknowledged, in pages, up to a
-                // bound. Without `since` or `Last-Event-ID` the stream is live only.
                 for (let sent = 0; ; ) {
-                  if (sent >= BRIDGE_REPLAY_MAX) {
+                  const remaining = BRIDGE_REPLAY_MAX - sent;
+                  if (remaining <= 0) {
                     more = true;
                     break;
                   }
+                  const pageSize = Math.min(BRIDGE_REPLAY_PAGE, remaining);
                   const page = bridge.inbox(app, {
-                    since: last < 0 ? 0 : last,
-                    limit: BRIDGE_REPLAY_PAGE,
+                    since: Math.max(0, last),
+                    limit: pageSize,
                     unackedOnly: true,
                   });
                   for (const item of page) {
@@ -558,21 +480,15 @@ export function bridgeRoutes(
                       sent++;
                     }
                   }
-                  if (page.length < BRIDGE_REPLAY_PAGE) break;
+                  if (page.length < pageSize) break;
                 }
               } else {
                 last = bridge.latestSeq(app);
               }
-              if (more) {
-                // Live items would skip what is left, so this connection ends here instead.
+              if (more || overflowed) {
                 push(sseFrame("ready", { since: last, more: true }));
                 close();
-                try {
-                  controller.close();
-                } catch {
-                  // Ignore.
-                }
-                return;
+                return closeCtrl(controller);
               }
               replaying = false;
               for (const item of queued.splice(0)) {
@@ -589,54 +505,29 @@ export function bridgeRoutes(
                   (controller.desiredSize ?? 0) < SSE_MAX_BACKPRESSURE_BYTES
                 ) {
                   close();
-                  try {
-                    controller.close();
-                  } catch {
-                    // Ignore.
-                  }
-                  return;
+                  return closeCtrl(controller);
                 }
                 try {
                   bridge.recheck(app);
                 } catch {
-                  push(
-                    sseFrame("error", {
-                      ok: false,
-                      error: {
-                        code: "revoked",
-                        message: "this app's access changed",
-                      },
-                    }),
-                  );
+                  push(sseFrame("error", REVOKED_PAYLOAD));
                   close();
-                  try {
-                    controller.close();
-                  } catch {
-                    // Ignore.
-                  }
-                  return;
+                  return closeCtrl(controller);
                 }
                 push(encoder.encode(": keep-alive\n\n"));
               }, heartbeatMs);
             } catch (err) {
               close();
-              try {
-                controller.close();
-              } catch {
-                // Ignore.
-              }
+              closeCtrl(controller);
               throw err;
             }
           },
-          cancel() {
-            close();
-          },
+          cancel: close,
         });
         return new Response(body, { status: 200, headers: SSE_HEADERS });
       }),
     );
 
-    // MCP (Streamable HTTP): JSON-RPC over POST. No server-initiated stream is offered.
     hub.post(
       `${BRIDGE_PREFIX}/mcp`,
       limit,

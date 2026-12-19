@@ -1,10 +1,4 @@
-/**
- * External Bot Bridge: the same API as an MCP server (Streamable HTTP, JSON responses), so
- * an MCP-capable agent — Hermes, OpenClaw, Claude Code — can add BokyBot as a tool server
- * with just a URL and its bridge token. Stateless: no session id, no server-initiated
- * stream. The bearer token is checked by the route before this runs, and every tool keeps
- * to the app's allowlist exactly as the REST API does.
- */
+/** External Bot Bridge MCP server (stateless Streamable HTTP, JSON-RPC 2.0). */
 import type { Context } from "hono";
 import type { HubEnv } from "../http.ts";
 import {
@@ -16,13 +10,10 @@ import {
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 export const MCP_SERVER_INFO = { name: "bokybot-bridge", version: "1.0.0" };
-/** At most this many requests in one JSON-RPC batch. */
 const MAX_BATCH = 16;
-
 const NO_STORE = { "cache-control": "no-store" };
 
 type JsonRpcId = string | number | null;
-
 interface JsonRpcResponse {
   jsonrpc: "2.0";
   id: JsonRpcId;
@@ -30,11 +21,17 @@ interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
-const PARSE_ERROR = -32700;
-const INVALID_REQUEST = -32600;
-const METHOD_NOT_FOUND = -32601;
-const INVALID_PARAMS = -32602;
-const INTERNAL_ERROR = -32603;
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const rpcErr = (
+  id: JsonRpcId,
+  code: number,
+  message: string,
+): JsonRpcResponse => ({
+  jsonrpc: "2.0",
+  id,
+  error: { code, message },
+});
 
 export const MCP_TOOLS = [
   {
@@ -112,12 +109,11 @@ class ToolArgError extends Error {}
 
 function str(args: Record<string, unknown>, key: string): string {
   const v = args[key];
-  if (typeof v !== "string" || v.trim() === "") {
+  if (typeof v !== "string" || !v.trim()) {
     throw new ToolArgError(`${key} must be a non-empty string`);
   }
   return v;
 }
-
 function optInt(
   args: Record<string, unknown>,
   key: string,
@@ -132,7 +128,6 @@ function optInt(
   }
   return Math.min(max, Math.max(min, Math.floor(v)));
 }
-
 function optBool(
   args: Record<string, unknown>,
   key: string,
@@ -161,62 +156,57 @@ async function callTool(
     if (!found) throw new BridgeError(404, "bot_not_found", "no such bot");
     return found;
   };
-  switch (name) {
-    case "list_bots":
-      return toolResult({ bots: bridge.listBots(app) });
-    case "send_message": {
-      const target = bot(str(args, "bot"));
-      const wait = optBool(args, "wait", true);
-      const timeoutMs = clampTimeout(args.timeoutMs);
-      const sent = await bridge.sendMessage(app, target, { text: args.text });
-      if (!wait) {
-        return toolResult({
-          status: "queued",
-          conversationId: sent.conversationId,
-          runId: sent.runId,
-        });
-      }
-      const view = await bridge.waitFor(app, sent, timeoutMs);
-      return toolResult(
-        {
-          status: view.status,
-          conversationId: view.conversationId,
-          runId: view.runId,
-          messageId: view.replyMessageId ?? sent.messageId,
-          reply: view.reply,
-          ...(view.error !== undefined ? { error: view.error } : {}),
-        },
-        view.status === "failed",
-      );
-    }
-    case "read_messages": {
-      const target = bot(str(args, "bot"));
-      const limit = optInt(args, "limit", 20, 1, 200);
+  if (name === "list_bots") return toolResult({ bots: bridge.listBots(app) });
+  if (name === "send_message") {
+    const target = bot(str(args, "bot"));
+    const sent = await bridge.sendMessage(app, target, { text: args.text });
+    if (!optBool(args, "wait", true)) {
       return toolResult({
-        bot: { id: target.id, name: target.name },
-        ...bridge.readMessages(app, target, limit),
+        status: "queued",
+        conversationId: sent.conversationId,
+        runId: sent.runId,
       });
     }
-    case "check_inbox": {
-      const since = optInt(args, "since", 0, 0, Number.MAX_SAFE_INTEGER);
-      const limit = optInt(args, "limit", 50, 1, 500);
-      const ack = optBool(args, "ack", false);
-      const items = bridge.inbox(app, { since, limit, unackedOnly: true });
-      const last = items.at(-1)?.seq;
-      const acked =
-        ack && last !== undefined
-          ? bridge.ack(app, { ids: items.map((i) => i.id) })
-          : 0;
-      return toolResult({ items, nextSince: last ?? since, acked });
-    }
-    case "get_run": {
-      const view = bridge.getRun(app, str(args, "runId"));
-      if (!view) throw new BridgeError(404, "run_not_found", "no such run");
-      return toolResult(view);
-    }
-    default:
-      return null;
+    const view = await bridge.waitFor(app, sent, clampTimeout(args.timeoutMs));
+    return toolResult(
+      {
+        status: view.status,
+        conversationId: view.conversationId,
+        runId: view.runId,
+        messageId: view.replyMessageId ?? sent.messageId,
+        reply: view.reply,
+        ...(view.error !== undefined ? { error: view.error } : {}),
+      },
+      view.status === "failed",
+    );
   }
+  if (name === "read_messages") {
+    const target = bot(str(args, "bot"));
+    return toolResult({
+      bot: { id: target.id, name: target.name },
+      ...bridge.readMessages(app, target, optInt(args, "limit", 20, 1, 200)),
+    });
+  }
+  if (name === "check_inbox") {
+    const since = optInt(args, "since", 0, 0, Number.MAX_SAFE_INTEGER);
+    const items = bridge.inbox(app, {
+      since,
+      limit: optInt(args, "limit", 50, 1, 500),
+      unackedOnly: true,
+    });
+    const last = items.at(-1)?.seq;
+    const acked =
+      optBool(args, "ack", false) && last !== undefined
+        ? bridge.ack(app, { ids: items.map((i) => i.id) })
+        : 0;
+    return toolResult({ items, nextSince: last ?? since, acked });
+  }
+  if (name === "get_run") {
+    const view = bridge.getRun(app, str(args, "runId"));
+    if (!view) throw new BridgeError(404, "run_not_found", "no such run");
+    return toolResult(view);
+  }
+  return null;
 }
 
 async function handleOne(
@@ -224,45 +214,24 @@ async function handleOne(
   app: AuthedApp,
   message: unknown,
 ): Promise<JsonRpcResponse | null> {
-  if (
-    typeof message !== "object" ||
-    message === null ||
-    Array.isArray(message) ||
-    (message as { jsonrpc?: unknown }).jsonrpc !== "2.0" ||
-    typeof (message as { method?: unknown }).method !== "string"
-  ) {
-    const rawId = (message as { id?: unknown } | null)?.id;
-    const id =
-      typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
-    return {
-      jsonrpc: "2.0",
-      id,
-      error: { code: INVALID_REQUEST, message: "invalid request" },
-    };
-  }
-  const req = message as {
-    id?: unknown;
-    method: string;
-    params?: unknown;
-  };
-  // A notification (no id) gets no response.
-  const isNotification = !("id" in req);
+  const rawId = isObj(message) ? message.id : undefined;
   const id: JsonRpcId =
-    typeof req.id === "string" || typeof req.id === "number" ? req.id : null;
-  const params =
-    typeof req.params === "object" &&
-    req.params !== null &&
-    !Array.isArray(req.params)
-      ? (req.params as Record<string, unknown>)
-      : {};
-  const reply = (result: unknown): JsonRpcResponse | null =>
-    isNotification ? null : { jsonrpc: "2.0", id, result };
-  const fail = (code: number, msg: string): JsonRpcResponse | null =>
-    isNotification
-      ? null
-      : { jsonrpc: "2.0", id, error: { code, message: msg } };
+    typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+  if (
+    !isObj(message) ||
+    message.jsonrpc !== "2.0" ||
+    typeof message.method !== "string"
+  ) {
+    return rpcErr(id, -32600, "invalid request");
+  }
+  const isNotification = !("id" in message);
+  const params = isObj(message.params) ? message.params : {};
+  const reply = (result: unknown) =>
+    isNotification ? null : { jsonrpc: "2.0" as const, id, result };
+  const fail = (code: number, msg: string) =>
+    isNotification ? null : rpcErr(id, code, msg);
 
-  switch (req.method) {
+  switch (message.method) {
     case "initialize":
       return reply({
         protocolVersion: MCP_PROTOCOL_VERSION,
@@ -281,21 +250,19 @@ async function handleOne(
     case "tools/call": {
       const name = params.name;
       const args =
-        typeof params.arguments === "object" &&
-        params.arguments !== null &&
-        !Array.isArray(params.arguments)
-          ? (params.arguments as Record<string, unknown>)
-          : params.arguments === undefined
-            ? {}
+        params.arguments === undefined
+          ? {}
+          : isObj(params.arguments)
+            ? params.arguments
             : null;
       if (typeof name !== "string" || args === null) {
-        return fail(INVALID_PARAMS, "tools/call needs a name and arguments");
+        return fail(-32602, "tools/call needs a name and arguments");
       }
       try {
         const result = await callTool(bridge, app, name, args);
-        if (result === null)
-          return fail(INVALID_PARAMS, `unknown tool: ${name}`);
-        return reply(result);
+        return result === null
+          ? fail(-32602, `unknown tool: ${name}`)
+          : reply(result);
       } catch (e) {
         if (e instanceof ToolArgError) {
           return reply(toolResult({ error: e.message }, true));
@@ -308,15 +275,14 @@ async function handleOne(
             ),
           );
         }
-        return fail(INTERNAL_ERROR, "internal error");
+        return fail(-32603, "internal error");
       }
     }
     default:
-      return fail(METHOD_NOT_FOUND, `method not found: ${req.method}`);
+      return fail(-32601, `method not found: ${message.method}`);
   }
 }
 
-/** Answers one POST to `/api/bridge/v1/mcp`, already authenticated as `app`. */
 export async function mcpHandler(
   bridge: BridgeService,
   c: Context<HubEnv>,
@@ -326,46 +292,24 @@ export async function mcpHandler(
   try {
     body = await c.req.json();
   } catch {
-    return c.json(
-      {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: PARSE_ERROR, message: "parse error" },
-      },
-      400,
-      NO_STORE,
-    );
+    return c.json(rpcErr(null, -32700, "parse error"), 400, NO_STORE);
   }
-  const headers = {
-    ...NO_STORE,
-    "mcp-protocol-version": MCP_PROTOCOL_VERSION,
-  };
+  const headers = { ...NO_STORE, "mcp-protocol-version": MCP_PROTOCOL_VERSION };
   if (Array.isArray(body)) {
     if (body.length === 0 || body.length > MAX_BATCH) {
-      return c.json(
-        {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: INVALID_REQUEST, message: "invalid batch" },
-        },
-        400,
-        NO_STORE,
-      );
+      return c.json(rpcErr(null, -32600, "invalid batch"), 400, NO_STORE);
     }
     const out: JsonRpcResponse[] = [];
     for (const m of body) {
-      // B4: each item runs only while the app's access stands; a change mid-batch ends it
-      // (the route answers 401/403 for the whole request).
       bridge.recheck(app);
       const r = await handleOne(bridge, app, m);
       if (r) out.push(r);
     }
-    if (out.length === 0) return c.body(null, 202, headers);
-    return c.json(out, 200, headers);
+    return out.length === 0
+      ? c.body(null, 202, headers)
+      : c.json(out, 200, headers);
   }
-  // B4: the body took time to arrive; the token may have been rotated meanwhile.
   bridge.recheck(app);
   const r = await handleOne(bridge, app, body);
-  if (!r) return c.body(null, 202, headers);
-  return c.json(r, 200, headers);
+  return r ? c.json(r, 200, headers) : c.body(null, 202, headers);
 }

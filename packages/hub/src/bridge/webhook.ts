@@ -1,19 +1,7 @@
-/**
- * External Bot Bridge webhook delivery: the Hub POSTs to a URL its owner typed, so the URL
- * is an SSRF channel and gets the same treatment as a push endpoint (SEC-28, INV-19):
- *
- * - `http:` or `https:` only, no user or password in the URL;
- * - the host is resolved once and every address checked: public only, unless the owner
- *   opted this app into private hosts (`allowPrivateWebhook`, for a Tailscale or LAN bot),
- *   which then admits private, unique-local and loopback ranges. Link-local, cloud
- *   metadata, multicast and unspecified addresses are refused whatever the opt-in says;
- * - the connection is pinned to the checked addresses (no DNS rebinding), no redirect is
- *   followed, the timeout is short, and the response body is never read.
- */
+/** SSRF-checked, DNS-pinned outbound webhook delivery for External Bot Bridge (SEC-28/INV-19). */
 import { egressPolicy, type PinnedFetch, pinnedFetch } from "../net/egress.ts";
 import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
 
-/** Ranges an owner's `allowPrivateWebhook` opens: RFC 1918, CGNAT (Tailscale), ULA, loopback. */
 export const PRIVATE_WEBHOOK_RANGES: readonly string[] = [
   "10.0.0.0/8",
   "172.16.0.0/12",
@@ -28,11 +16,8 @@ export interface WebhookDelivery {
   ok: boolean;
   status?: number;
   latencyMs: number;
-  /** Plain words, never the response body. */
   error?: string;
-  /** Whether a background retry should be scheduled for this failure. */
   retryable?: boolean;
-  /** Optional Retry-After hint in milliseconds (clamped to 10 minutes). */
   retryAfterMs?: number;
 }
 
@@ -42,33 +27,25 @@ export function parseRetryAfterMs(
   raw: string | null | undefined,
   nowMs: number,
 ): number | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (trimmed === "") return undefined;
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
   if (/^\d+$/.test(trimmed)) {
     const secs = Number(trimmed);
-    if (Number.isFinite(secs)) {
-      return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, secs * 1000));
-    }
+    return Number.isFinite(secs)
+      ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, secs * 1000))
+      : undefined;
   }
   const parsed = Date.parse(trimmed);
-  if (Number.isFinite(parsed)) {
-    return Math.min(
-      MAX_RETRY_AFTER_MS,
-      Math.max(0, Math.round(parsed - nowMs)),
-    );
-  }
-  return undefined;
+  return Number.isFinite(parsed)
+    ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(parsed - nowMs)))
+    : undefined;
 }
 
-export function isRetryableWebhookStatus(status: number): boolean {
-  return (
-    status === 408 ||
-    status === 425 ||
-    status === 429 ||
-    (status >= 500 && status <= 599)
-  );
-}
+export const isRetryableWebhookStatus = (status: number) =>
+  status === 408 ||
+  status === 425 ||
+  status === 429 ||
+  (status >= 500 && status <= 599);
 
 export interface WebhookSenderOptions {
   fetch?: PinnedFetch;
@@ -84,20 +61,18 @@ export type WebhookSender = (request: {
   body: string;
 }) => Promise<WebhookDelivery>;
 
-/** Whether `raw` is a URL a webhook may name at all (scheme and credentials only). */
 export function webhookUrlShapeOk(raw: string): boolean {
-  let url: URL;
   try {
-    url = new URL(raw);
+    const u = new URL(raw);
+    return (
+      (u.protocol === "https:" || u.protocol === "http:") &&
+      u.username === "" &&
+      u.password === "" &&
+      u.hostname !== ""
+    );
   } catch {
     return false;
   }
-  return (
-    (url.protocol === "https:" || url.protocol === "http:") &&
-    url.username === "" &&
-    url.password === "" &&
-    url.hostname !== ""
-  );
 }
 
 export function createWebhookSender(
@@ -112,10 +87,8 @@ export function createWebhookSender(
 
   return async ({ url: raw, allowPrivate, headers, body }) => {
     const started = now();
-    const done = (
-      result: Omit<WebhookDelivery, "latencyMs">,
-    ): WebhookDelivery => ({
-      ...result,
+    const done = (r: Omit<WebhookDelivery, "latencyMs">): WebhookDelivery => ({
+      ...r,
       latencyMs: Math.max(0, Math.round(now() - started)),
     });
     if (!webhookUrlShapeOk(raw)) {
@@ -137,8 +110,7 @@ export function createWebhookSender(
           error: "the webhook host did not resolve",
         });
       }
-      const policy = allowPrivate ? withPrivate : publicOnly;
-      if (policy.check(addresses) !== "ok") {
+      if ((allowPrivate ? withPrivate : publicOnly).check(addresses) !== "ok") {
         return done({
           ok: false,
           retryable: false,
@@ -148,7 +120,7 @@ export function createWebhookSender(
         });
       }
       const bytes = new TextEncoder().encode(body);
-      const response = await fetchFn(
+      const res = await fetchFn(
         url.href,
         {
           method: "POST",
@@ -165,21 +137,20 @@ export function createWebhookSender(
         addresses,
       );
       const retryAfterMs = parseRetryAfterMs(
-        response.headers.get("retry-after"),
+        res.headers.get("retry-after"),
         now(),
       );
-      // The status is all that matters; never buffer the receiver's answer.
-      void response.body?.cancel().catch(() => {});
-      if (response.status >= 200 && response.status < 300) {
-        return done({ ok: true, status: response.status });
+      void res.body?.cancel().catch(() => {});
+      if (res.status >= 200 && res.status < 300) {
+        return done({ ok: true, status: res.status });
       }
-      const retryable = isRetryableWebhookStatus(response.status);
+      const retryable = isRetryableWebhookStatus(res.status);
       return done({
         ok: false,
-        status: response.status,
+        status: res.status,
         retryable,
         ...(retryable && retryAfterMs !== undefined ? { retryAfterMs } : {}),
-        error: `the webhook answered ${response.status}`,
+        error: `the webhook answered ${res.status}`,
       });
     } catch {
       return done({
