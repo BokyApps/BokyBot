@@ -40,6 +40,7 @@ import {
   VAULT_PASSKEY_SIGN_IN_TOOL,
   VAULT_RUN_TOOL,
   VAULT_SIGN_IN_TOOL,
+  VAULT_SSH_TOOL,
 } from "../vault-items/names.ts";
 import {
   isOwnerRequest,
@@ -64,7 +65,12 @@ import {
   stricterVerdict,
   type Verdict,
 } from "./policy.ts";
-import { isPrivilegedCall, privilegedSummary } from "./privileged.ts";
+import {
+  formatVaultSshTarget,
+  isPrivilegedCall,
+  privilegedSummary,
+  vaultSshSummary,
+} from "./privileged.ts";
 import { effectiveCommandRisk } from "./shell-risk.ts";
 import { createTerminalLines } from "./terminal-lines.ts";
 
@@ -268,7 +274,11 @@ export function createApprovals(options: ApprovalsOptions) {
       approval.deviceId === undefined
         ? null
         : storage.devices.getAccessible(deciderId, approval.deviceId);
-    const where = device ? ` on ${device.name}` : "";
+    const where = device
+      ? ` on ${device.name}`
+      : approval.tool === VAULT_SSH_TOOL
+        ? ` over SSH on ${formatVaultSshTarget(approval.args)}`
+        : "";
     const botId = storage.runs.get(approval.userId, approval.runId)?.botId;
     for (const userId of new Set([deciderId, approval.userId])) {
       writeAudit(userId, {
@@ -306,7 +316,13 @@ export function createApprovals(options: ApprovalsOptions) {
         by === "model"
           ? "The Approval brain approved a privileged command"
           : "A privileged command ran unasked"
-      }${device ? ` on ${device.name}` : ""}`,
+      }${
+        device
+          ? ` on ${device.name}`
+          : call.tool.name === VAULT_SSH_TOOL
+            ? ` over SSH on ${formatVaultSshTarget(call.args)}`
+            : ""
+      }`,
     });
   };
 
@@ -833,7 +849,11 @@ export function createApprovals(options: ApprovalsOptions) {
         ...(origin ? { originRequest: origin } : {}),
         tool: call.tool.name,
         risk,
-        deviceName: device?.name ?? "the Hub",
+        deviceName:
+          device?.name ??
+          (call.tool.name === VAULT_SSH_TOOL
+            ? `SSH (${formatVaultSshTarget(call.args)})`
+            : "the Hub"),
         args:
           call.tool.name === "terminal_send" &&
           terminal?.submitted &&
@@ -989,12 +1009,15 @@ export function createApprovals(options: ApprovalsOptions) {
         ? ` — this place held a secret on ${isoDate(sourceAt)}`
         : "";
     const where = device ? device.name : "the Hub";
-    const baseSummary = privileged
-      ? privilegedSummary(call.args, where, call.tool.name, terminalLine)
-      : (call.summary ??
-        (call.tool.name === "terminal_send" && terminalLine !== undefined
-          ? `${call.tool.name} (${call.risk}) on ${where}: ${terminalLine}`
-          : `${call.tool.name} (${call.risk}) on ${where}`));
+    const baseSummary =
+      call.tool.name === VAULT_SSH_TOOL
+        ? (call.summary ?? vaultSshSummary(call.args, undefined, privileged))
+        : privileged
+          ? privilegedSummary(call.args, where, call.tool.name, terminalLine)
+          : (call.summary ??
+            (call.tool.name === "terminal_send" && terminalLine !== undefined
+              ? `${call.tool.name} (${call.risk}) on ${where}: ${terminalLine}`
+              : `${call.tool.name} (${call.risk}) on ${where}`));
     const rawSummary = `${baseSummary}${held}`;
     const summary =
       rawSummary.length > 2000 ? `${rawSummary.slice(0, 1999)}…` : rawSummary;

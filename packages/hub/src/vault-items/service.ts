@@ -1339,6 +1339,8 @@ export function createVaultItems(options: VaultItemsOptions) {
     },
     sweep,
     list: listItems,
+    peek: (userId: UserId, id: string): VaultItem | null =>
+      repo.peek(userId, id),
     resolveForBot,
     sudoForBot,
     sshSudoForBot,

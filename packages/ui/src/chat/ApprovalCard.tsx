@@ -129,12 +129,157 @@ export function argLines(args: Record<string, unknown>): ArgLine[] {
   return lines;
 }
 
-const RISK_LABEL: Record<Approval["risk"], string> = {
-  read: "Read",
-  write: "Change",
-  exec: "Run",
-  destructive: "Permanent action",
-};
+export type ApprovalRiskKind =
+  | "read"
+  | "write"
+  | "exec"
+  | "privileged"
+  | "review"
+  | "destructive";
+
+export interface ApprovalRiskBadge {
+  kind: ApprovalRiskKind;
+  label: string;
+  toneClass: string;
+  pillClass: string;
+}
+
+const VAULT_SSH_TOOL = "vault_ssh";
+
+function isCommandTool(tool: string): boolean {
+  const lower = tool.toLowerCase();
+  return (
+    lower === "shell" ||
+    lower === VAULT_SSH_TOOL ||
+    lower === "terminal_open" ||
+    lower === "terminal_send" ||
+    lower === "app_open" ||
+    lower.endsWith("_shell") ||
+    lower.includes("bash")
+  );
+}
+
+function commandTextOf(approval: Approval): string | null {
+  const lower = approval.tool.toLowerCase();
+  if (lower === "terminal_send") {
+    if (typeof approval.args.line === "string") return approval.args.line;
+    return typeof approval.args.text === "string" ? approval.args.text : null;
+  }
+  if (lower === "app_open") {
+    const argv = approval.args.command;
+    return Array.isArray(argv) && argv.every((a) => typeof a === "string")
+      ? argv.join(" ")
+      : null;
+  }
+  if (isCommandTool(approval.tool)) {
+    return typeof approval.args.command === "string"
+      ? approval.args.command
+      : null;
+  }
+  return null;
+}
+
+const DESTRUCTIVE_COMMAND_PATTERNS: readonly RegExp[] = [
+  // Direct delete / wipe / format / overwrite binaries in command position (excludes flags like `--rm`).
+  /(?:^|[;&|({\n\s'"])(?:\/[\w./-]*\/)?(?:rm|rmdir|unlink|shred|srm|wipe|dd|mkfs(?:\.[\w-]+)?|mke2fs|mkswap|wipefs|blkdiscard|fdisk|sfdisk|parted|gdisk|sgdisk|truncate|trash|trash-put|remove-item|del|erase|rd|clear-content|clc|set-content|out-file|clear-item|format|diskpart|xcopy|robocopy|mv|cp|install|tee|shutdown|reboot|poweroff|halt)(?=$|[\s;&|)'"])/i,
+  // Destructive git operations (hard reset, clean, force push, branch delete, checkout/restore overwrite, stash drop).
+  /\bgit\b[^;&|\n]*\b(?:reset\s+(?:--hard|--merge)|clean\b|rm\b|push\b[^;&|\n]*(?:--force(?:-with-lease)?|-f\b)|branch\s+-D\b|checkout\s+(?:--|-f\b|--force\b)|restore\b(?!.*--staged)|stash\s+(?:drop|clear))\b/i,
+  // In-place / deleting flags on standard utilities.
+  /\bg?sed\b[^;&|\n]*(?:\s-[a-zA-Z]*i|\s--in-place)/,
+  /\brsync\b[^;&|\n]*(?:--delete|--remove-source-files)/,
+  /\bfind\b[^;&|\n]*\s-delete\b/,
+  /\bgio\s+(?:trash|remove)\b/,
+  /\bln\b[^;&|\n]*(?:\s-[a-zA-Z]*f|\s--force)/,
+  /\bsystemctl\b[^;&|\n]*\b(?:poweroff|reboot|halt)\b/,
+  /\b(?:drop\s+(?:table|database|schema)|truncate\s+table)\b/i,
+  // Truncating file overwrite redirects (ignores `>>`, fd dups like `2>&1`, arrows, and `/dev/null`).
+  /(?<![>&=-])(?:^|[^0-9>&=-])(?:[012]?>(?!>|&|=)|[012]?>\||&>(?!>))\s*(?!\/dev\/(?:null|stdout|stderr|fd\/[12])(?=$|[\s;&|)'"]))(?!nul\b|\$null\b)\S/i,
+];
+
+/**
+ * True when a command string visibly performs a genuinely destructive / irreversible
+ * operation (deletes, wipes, overwrites, hard resets, etc.) rather than merely being
+ * privileged (`su`/`sudo`) or opaque/unverifiable (`eval`, `watch`, nested scripts).
+ */
+export function isGenuinelyDestructiveCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (trimmed === "") return false;
+  return DESTRUCTIVE_COMMAND_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+/**
+ * Semantic display classification for an approval card and Needs You badge:
+ * reserves `"destructive"` ("Permanent action") for genuinely destructive operations,
+ * using `"privileged"` for elevated/admin commands and `"review"` for opaque/unverifiable ones.
+ */
+export function approvalRiskKind(approval: Approval): ApprovalRiskKind {
+  const cmd = commandTextOf(approval);
+  const commandTool = isCommandTool(approval.tool);
+  const destructive =
+    approval.risk === "destructive" &&
+    (!commandTool || (cmd !== null && isGenuinelyDestructiveCommand(cmd)));
+  if (destructive) return "destructive";
+  if (approval.privileged === true) return "privileged";
+  if (
+    approval.risk === "destructive" ||
+    bossWarning(approval)?.kind === "needs-check"
+  ) {
+    return "review";
+  }
+  return approval.risk;
+}
+
+/** Plain-English risk badge label and styling shared by chat cards and Needs You inbox. */
+export function approvalRiskBadge(approval: Approval): ApprovalRiskBadge {
+  const kind = approvalRiskKind(approval);
+  switch (kind) {
+    case "read":
+      return {
+        kind,
+        label: "Read",
+        toneClass: "text-muted",
+        pillClass: "border-border bg-surface-2 text-muted",
+      };
+    case "write":
+      return {
+        kind,
+        label: "Change",
+        toneClass: "text-fg",
+        pillClass: "border-border bg-surface-2 text-fg",
+      };
+    case "exec":
+      return {
+        kind,
+        label: "Run",
+        toneClass: "text-fg",
+        pillClass: "border-border bg-surface-2 text-fg",
+      };
+    case "privileged":
+      return {
+        kind,
+        label:
+          approval.tool === "device_diagnostics"
+            ? "Admin access"
+            : "Admin command",
+        toneClass: "text-warning",
+        pillClass: "border-warning/40 bg-warning/12 text-warning",
+      };
+    case "review":
+      return {
+        kind,
+        label: "Needs your review",
+        toneClass: "text-warning",
+        pillClass: "border-warning/40 bg-warning/12 text-warning",
+      };
+    case "destructive":
+      return {
+        kind,
+        label: "Permanent action",
+        toneClass: "text-danger",
+        pillClass: "border-danger/40 bg-danger/10 text-danger",
+      };
+  }
+}
 
 /**
  * Plain-English heading for an approval card so non-technical users understand what the
@@ -154,19 +299,22 @@ export function approvalHeadline(approval: Approval): string {
   if (tool.includes("files_edit") || tool.includes("edit_file")) {
     return "Edit a file?";
   }
-  if (tool === "shell" || tool.endsWith("_shell") || tool.includes("bash")) {
-    const cmd =
-      typeof approval.args.command === "string"
-        ? approval.args.command.trim()
-        : "";
-    if (/\brm\b/.test(cmd) || approval.risk === "destructive") {
-      return "Run a permanent command?";
-    }
+  const riskKind = approvalRiskKind(approval);
+  if (tool === "device_diagnostics" && riskKind === "privileged") {
+    return "Allow admin diagnostics?";
+  }
+  if (isCommandTool(approval.tool)) {
+    if (riskKind === "destructive") return "Run a permanent command?";
+    if (riskKind === "privileged") return "Allow admin command?";
+    if (riskKind === "review") return "Review this command?";
+    if (tool === VAULT_SSH_TOOL) return "Run an SSH command?";
     return "Run a command?";
   }
-  if (approval.risk === "destructive") return "Allow permanent action?";
-  if (approval.risk === "write") return "Allow this change?";
-  if (approval.risk === "exec") return "Run this action?";
+  if (riskKind === "destructive") return "Allow permanent action?";
+  if (riskKind === "privileged") return "Allow admin action?";
+  if (riskKind === "review") return "Review this action?";
+  if (riskKind === "write") return "Allow this change?";
+  if (riskKind === "exec") return "Run this action?";
   return "Allow access?";
 }
 
@@ -243,6 +391,29 @@ export function approvalReason(approval: Approval): string {
     return named.length > 0
       ? `The bot worked from untrusted content: ${named.join(", ")}.`
       : "The bot worked from untrusted content.";
+  }
+  const riskKind = approvalRiskKind(approval);
+  if (approval.tool.toLowerCase() === VAULT_SSH_TOOL) {
+    if (riskKind === "privileged") {
+      return "SSH commands that ask for elevated access always ask first.";
+    }
+    if (riskKind === "destructive") {
+      return "Permanent SSH commands always ask first.";
+    }
+    if (riskKind === "review") {
+      return "This SSH command needs your review before running.";
+    }
+    return "Remote SSH commands ask before running.";
+  }
+  if (riskKind === "privileged") {
+    return approval.deviceId !== undefined
+      ? "This device asks before every elevated command."
+      : "Commands that ask for elevated access always ask first.";
+  }
+  if (riskKind === "review") {
+    return approval.deviceId !== undefined
+      ? "This device asks you to review commands it cannot verify."
+      : "Commands that cannot be fully verified ask for your review.";
   }
   return `This device asks before every ${approval.risk} call.`;
 }
@@ -386,13 +557,6 @@ export interface ApprovalCardProps {
     | undefined;
 }
 
-const RISK_TONE: Record<Approval["risk"], string> = {
-  read: "text-muted",
-  write: "text-fg",
-  exec: "text-fg",
-  destructive: "text-danger",
-};
-
 export function ApprovalCard({
   approval,
   deviceName,
@@ -415,6 +579,7 @@ export function ApprovalCard({
 
   const args = argLines(approval.args);
   const headline = approvalHeadline(approval);
+  const badge = approvalRiskBadge(approval);
   const review = bossWarning(approval);
   const deny = review?.kind === "deny";
 
@@ -437,8 +602,8 @@ export function ApprovalCard({
     >
       <header className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">{headline}</h2>
-        <span className={`text-xs font-medium ${RISK_TONE[approval.risk]}`}>
-          {RISK_LABEL[approval.risk]}
+        <span className={`text-xs font-medium ${badge.toneClass}`}>
+          {badge.label}
         </span>
       </header>
 

@@ -435,4 +435,79 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     expect(view.getAllByTestId("split-supervision-drawer")).toHaveLength(1);
     expect(view.getAllByTestId("needs-you-inbox")).toHaveLength(1);
   });
+
+  test("<NeedsYouInbox /> shows consistent Admin command / Needs your review / Permanent action wording for approvals", () => {
+    const adminSsh: Approval = {
+      ...f.approval,
+      id: ApprovalId.parse("apr_sshadmin0001"),
+      tool: "vault_ssh",
+      deviceId: undefined,
+      risk: "destructive",
+      privileged: true,
+      status: "pending",
+      summary:
+        "This command asks for root over SSH on Devbox (root@166.0.104.211): uptime; su - sarel -c 'systemctl --user status bokybot-node.service' 2>&1 || true",
+      args: {
+        item: "vlt_devbox01",
+        host: "166.0.104.211",
+        command:
+          "uptime; su - sarel -c 'systemctl --user status bokybot-node.service' 2>&1 || true",
+      },
+      createdAt: NOW - 3_000,
+      expiresAt: NOW + 60_000,
+    };
+    const opaqueCmd: Approval = {
+      ...f.approval,
+      id: ApprovalId.parse("apr_opaque000001"),
+      tool: "shell",
+      risk: "destructive",
+      status: "pending",
+      summary: 'shell (destructive) on Devbox: eval "$CMD"',
+      args: { command: 'eval "$CMD"' },
+      createdAt: NOW - 2_000,
+      expiresAt: NOW + 60_000,
+    };
+    const destructiveCmd: Approval = {
+      ...f.approval,
+      id: ApprovalId.parse("apr_destroy00001"),
+      tool: "shell",
+      risk: "destructive",
+      status: "pending",
+      summary: "shell (destructive) on Devbox: rm -rf /tmp/old",
+      args: { command: "rm -rf /tmp/old" },
+      createdAt: NOW - 1_000,
+      expiresAt: NOW + 60_000,
+    };
+
+    const items = selectNeedsYouItems({
+      approvals: [adminSsh, opaqueCmd, destructiveCmd],
+      bots: [f.boss],
+      devices: [f.pc],
+      now: NOW,
+    });
+
+    const view = rtl.render(<NeedsYouInbox items={items} now={NOW} />);
+    const cards = view.getAllByTestId("needs-you-item-approval");
+    expect(cards).toHaveLength(3);
+
+    const adminCard = cards.find((c) =>
+      c.textContent?.includes("Devbox (root@166.0.104.211)"),
+    );
+    expect(adminCard?.textContent).toContain("Allow admin command?");
+    expect(adminCard?.textContent).toContain("Admin command");
+    expect(adminCard?.textContent).not.toContain("Permanent action");
+
+    const opaqueCard = cards.find((c) =>
+      c.textContent?.includes('eval "$CMD"'),
+    );
+    expect(opaqueCard?.textContent).toContain("Review this command?");
+    expect(opaqueCard?.textContent).toContain("Needs your review");
+    expect(opaqueCard?.textContent).not.toContain("Permanent action");
+
+    const destroyCard = cards.find((c) =>
+      c.textContent?.includes("rm -rf /tmp/old"),
+    );
+    expect(destroyCard?.textContent).toContain("Run a permanent command?");
+    expect(destroyCard?.textContent).toContain("Permanent action");
+  });
 });

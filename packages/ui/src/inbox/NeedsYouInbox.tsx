@@ -24,6 +24,7 @@ import {
 } from "react";
 import {
   type ApprovalDecision,
+  approvalRiskBadge,
   canAlways,
   canScreenSession,
   SCREEN_SESSION_MINUTES,
@@ -356,6 +357,9 @@ export function NeedsYouInbox({
               const badge = KIND_BADGE[item.kind];
               const remaining = formatTimeRemaining(item.expiresAt, now);
               const approval = item.approval;
+              const riskBadge = approval
+                ? approvalRiskBadge(approval)
+                : undefined;
               const busy =
                 approval !== undefined && busyApprovalId === approval.id;
               const err =
@@ -390,6 +394,16 @@ export function NeedsYouInbox({
                       >
                         {badge.label}
                       </span>
+                      {riskBadge &&
+                      (riskBadge.kind === "destructive" ||
+                        riskBadge.kind === "privileged" ||
+                        riskBadge.kind === "review") ? (
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${riskBadge.pillClass}`}
+                        >
+                          {riskBadge.label}
+                        </span>
+                      ) : null}
                       {item.botName ? (
                         <span className="rounded-full border border-border bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg">
                           {visible(item.botName)}
