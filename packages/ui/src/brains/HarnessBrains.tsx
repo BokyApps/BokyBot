@@ -9,6 +9,7 @@
  */
 import {
   type BotBrain,
+  brainId,
   ErrorCode,
   type HarnessView,
   type ManagedRuntimeId,
@@ -84,6 +85,80 @@ export function accountsOf(
       refused: state === "refused",
     },
   ];
+}
+
+/**
+ * Whether a harness account should be displayed in Settings -> AI Accounts (Brains).
+ * Harnesses that are neither installed nor configured (and have no bots assigned) stay
+ * hidden from the main list and remain available under "Add a brain".
+ */
+export function shouldShowHarnessAccount({
+  runtimeId,
+  harness,
+  account,
+  runtime,
+  settings,
+  installing = false,
+  signingIn = false,
+  restarting = false,
+  revealed = false,
+}: {
+  runtimeId: ManagedRuntimeId;
+  harness: HarnessView;
+  account: RuntimeAccountView;
+  runtime: RuntimeView | undefined;
+  settings: BrainSettings;
+  installing?: boolean;
+  signingIn?: boolean;
+  restarting?: boolean;
+  revealed?: boolean;
+}): boolean {
+  if (harness.found !== "none") return true;
+  if (revealed || installing || signingIn || restarting) return true;
+  if (runtime?.progress || runtime?.error || runtime?.enabled === true) {
+    return true;
+  }
+  if (account.id !== "default") return true;
+  if (
+    account.label !== "" &&
+    account.label !== "default" &&
+    account.label !== HARNESS_NAMES[runtimeId]
+  ) {
+    return true;
+  }
+  if (
+    account.email ||
+    account.ready ||
+    account.refused ||
+    account.signIn === "signed-in" ||
+    account.signIn === "refused" ||
+    harness.mode === "api-key" ||
+    account.allowSwarm === true
+  ) {
+    return true;
+  }
+  const key = `harness:${runtimeId}:${account.id}`;
+  const approval = settings.approval;
+  if (
+    approval?.kind === "harness" &&
+    approval.runtimeId === runtimeId &&
+    approval.accountId === account.id
+  ) {
+    return true;
+  }
+  if (brainUsers(key, settings.bots, settings.presets).length > 0) return true;
+  if (
+    settings.bots.some(
+      (b) =>
+        b.backupBrain &&
+        b.backupBrain.kind !== "api" &&
+        brainId(b.backupBrain) === key,
+    )
+  ) {
+    return true;
+  }
+  if ((runtime?.bots.length ?? 0) > 0) return true;
+  return false;
 }
 
 /** OB-79: the short state a card's chip shows, and the longer line its panel adds. */

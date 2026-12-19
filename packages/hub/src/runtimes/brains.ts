@@ -36,6 +36,7 @@ export interface BrainHandlerOptions {
     Storage,
     | "db"
     | "users"
+    | "bots"
     | "audit"
     | "modelPresets"
     | "providers"
@@ -159,7 +160,27 @@ export function createBrains(options: BrainHandlerOptions): {
     return startFetch();
   };
 
-  const harnessBrains = async (includeModels = true): Promise<BrainView[]> => {
+  const assignedHarnessBrains = (userId: UserId): Set<string> => {
+    const used = new Set<string>();
+    const add = (brain: BotBrain | null | undefined) => {
+      if (!brain || brain.kind === "api") return;
+      const n = normalizeBrain(brain);
+      if (n.kind === "harness")
+        used.add(`harness:${n.runtimeId}:${n.accountId}`);
+    };
+    add(storage.runtimeSettings.approvalBrainRef());
+    for (const bot of storage.bots.list(userId, { includeArchived: true })) {
+      add(bot.brain);
+      add(bot.backupBrain);
+    }
+    return used;
+  };
+
+  const harnessBrains = async (
+    userId: UserId,
+    includeModels = true,
+  ): Promise<BrainView[]> => {
+    const used = assignedHarnessBrains(userId);
     const pending: {
       brain: Omit<BrainView, "models">;
       id: ManagedRuntimeId;
@@ -169,17 +190,39 @@ export function createBrains(options: BrainHandlerOptions): {
     for (const h of await scan()) {
       const id = ManagedRuntimeId.safeParse(h.id);
       if (!id.success || h.adapter !== "ready") continue;
+      const enabled = storage.runtimeSettings.enabled(id.data);
       const accounts = h.accounts ?? [
         {
           id: "default",
           label: "",
-          email: h.account,
+          email: h.account ?? null,
+          signIn: h.signIn,
+          ready: harnessNotReady(h) === undefined,
+          refused: h.signIn === "refused",
           reason: harnessNotReady(h),
         },
       ];
       for (const a of accounts) {
         const idKey = `harness:${id.data}:${a.id}`;
         const allowSwarm = storage.runtimeSettings.allowSwarm(idKey);
+        const hasCustomLabel =
+          Boolean(a.label) &&
+          a.label !== "default" &&
+          a.label !== NAMES[id.data];
+        const configuredOrUsed =
+          h.found !== "none" ||
+          a.id !== "default" ||
+          hasCustomLabel ||
+          Boolean(a.email) ||
+          a.ready === true ||
+          a.refused === true ||
+          a.signIn === "signed-in" ||
+          a.signIn === "refused" ||
+          h.mode === "api-key" ||
+          enabled ||
+          allowSwarm ||
+          used.has(idKey);
+        if (!configuredOrUsed) continue;
         pending.push({
           id: id.data,
           accountId: a.id,
@@ -252,7 +295,7 @@ export function createBrains(options: BrainHandlerOptions): {
     includeModels: boolean,
   ): Promise<BrainList> => {
     const [harnesses, apis] = await Promise.all([
-      harnessBrains(includeModels),
+      harnessBrains(userId, includeModels),
       options.apiBrains(userId),
     ]);
     return { brains: [...harnesses, ...apis].slice(0, 64) };
