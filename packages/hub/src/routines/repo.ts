@@ -1,8 +1,4 @@
-/**
- * Routines in SQLite (H-30). Every statement is scoped by `user_id`, except `due`, which is
- * the scheduler's own sweep across users and returns only what it needs to look each one up
- * again by its owner.
- */
+/** Routines in SQLite (H-30). User-scoped except batched scheduler sweeps. */
 import type { Database } from "bun:sqlite";
 import {
   Routine,
@@ -115,8 +111,7 @@ export function routinesRepo(db: Database, now: () => number) {
         updatedAt: input.createdAt,
       });
       db.query(
-        `INSERT INTO routines (${COLUMNS})
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO routines (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         r.id,
         r.userId,
@@ -138,10 +133,7 @@ export function routinesRepo(db: Database, now: () => number) {
       );
       return get(userId, r.id) as Routine;
     },
-
     get,
-
-    /** Soonest next run first; paused ones last, newest first. */
     list(userId: UserId): Routine[] {
       return db
         .query<RoutineRow, [string]>(
@@ -151,7 +143,6 @@ export function routinesRepo(db: Database, now: () => number) {
         .all(userId)
         .map(fromRow);
     },
-
     count(userId: UserId): number {
       return (
         db
@@ -161,20 +152,15 @@ export function routinesRepo(db: Database, now: () => number) {
           .get(userId)?.n ?? 0
       );
     },
-
-    /** The zone of the user's latest routine: the tool's default when the model names none. */
     lastTimezone(userId: UserId): string | null {
       return (
         db
           .query<{ timezone: string }, [string]>(
-            `SELECT timezone FROM routines WHERE user_id = ?
-             ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+            "SELECT timezone FROM routines WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
           )
           .get(userId)?.timezone ?? null
       );
     },
-
-    /** Every enabled routine whose next run is at or before `at`, soonest first. */
     due(at: number, limit = 100): { id: RoutineId; userId: UserId }[] {
       return db
         .query<{ id: string; user_id: string }, [number, number]>(
@@ -185,7 +171,27 @@ export function routinesRepo(db: Database, now: () => number) {
         .all(at, limit)
         .map((r) => ({ id: r.id as RoutineId, userId: r.user_id as UserId }));
     },
-
+    /** Single batched query for the scheduler tick (avoids per-routine SELECT + users.get N+1). */
+    dueBatch(
+      at: number,
+      limit = 100,
+    ): { routine: Routine; userActive: boolean }[] {
+      return db
+        .query<RoutineRow & { user_disabled: number | null }, [number, number]>(
+          `SELECT r.id, r.user_id, r.bot_id, r.conversation_id, r.title, r.prompt, r.cron, r.timezone,
+                  r.enabled, r.next_run_at, r.last_run_at, r.last_run_id, r.last_status,
+                  r.created_in_run_id, r.tools, r.created_at, r.updated_at, u.disabled AS user_disabled
+           FROM routines r
+           LEFT JOIN users u ON u.id = r.user_id
+           WHERE r.next_run_at IS NOT NULL AND r.next_run_at <= ?
+           ORDER BY r.next_run_at LIMIT ?`,
+        )
+        .all(at, limit)
+        .map((r) => ({
+          routine: fromRow(r),
+          userActive: r.user_disabled === 0,
+        }));
+    },
     update(userId: UserId, id: RoutineId, patch: RoutinePatch): Routine | null {
       const current = get(userId, id);
       if (!current) return null;
@@ -213,8 +219,6 @@ export function routinesRepo(db: Database, now: () => number) {
       );
       return get(userId, id);
     },
-
-    /** Records how a run ended, unless a later run has started since. */
     recordResult(
       userId: UserId,
       id: RoutineId,
@@ -222,11 +226,9 @@ export function routinesRepo(db: Database, now: () => number) {
       status: RoutineRunStatus,
     ): void {
       db.query(
-        `UPDATE routines SET last_status = ?
-         WHERE id = ? AND user_id = ? AND last_run_id = ?`,
+        "UPDATE routines SET last_status = ? WHERE id = ? AND user_id = ? AND last_run_id = ?",
       ).run(status, id, userId, runId);
     },
-
     delete(userId: UserId, id: RoutineId): boolean {
       return (
         db

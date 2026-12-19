@@ -3738,4 +3738,28 @@ describe("createProjectService", () => {
 
     await s.service.close();
   });
+
+  test("preserves protocol TrustSource values (skill, memory, other_user, hub) and drops invalid ones", async () => {
+    const s = setup();
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { title: "Taint check", prompt: "Check sources", botId: s.owner.bot.id },
+      {
+        tainted: true,
+        taintSources: [
+          "skill",
+          "memory",
+          "other_user",
+          "hub",
+          "owner" as unknown as TrustSource,
+          "external" as unknown as TrustSource,
+          "bogus" as unknown as TrustSource,
+        ],
+      },
+    );
+    expect(task.tainted).toBe(true);
+    expect(task.taintSources).toEqual(["skill", "memory", "other_user", "hub"]);
+    await s.service.close();
+  });
 });

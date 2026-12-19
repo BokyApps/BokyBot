@@ -1,9 +1,4 @@
-/**
- * External Bot Bridge: the two tools a bot uses to reach the external apps its owner linked
- * it to. Offered only to a run of the bot's own owner, and only while some enabled app has
- * the bot on its allowlist; each call checks both again (fail closed), so an app disabled or
- * a bot removed from its allowlist mid-run is refused at once.
- */
+/** External Bot Bridge bot tools (`external_apps_list`, `external_app_send`). */
 import { defineTool, LIMITS } from "@bokybot/protocol";
 import { z } from "zod";
 import {
@@ -25,7 +20,7 @@ export const EXTERNAL_APP_SEND_TOOL = "external_app_send";
 const listDef = defineTool({
   name: EXTERNAL_APPS_LIST_TOOL,
   description:
-    "List the external apps (other bots and programs your owner connected, such as GrokBot or Hermes) you can message with external_app_send: each app's id, name, slug and whether it has a webhook.",
+    "List connected external apps (id, name, slug, hasWebhook) you can message with external_app_send.",
   params: z.object({}),
   targetable: false,
   risk: "read",
@@ -35,7 +30,7 @@ const listDef = defineTool({
 const sendDef = defineTool({
   name: EXTERNAL_APP_SEND_TOOL,
   description:
-    "Send a message to a connected external app. The message is shown in your dedicated thread with that app, queued in its inbox, and pushed to its webhook when it has one. Name the app by slug, name or id.",
+    "Send a message to a connected external app (by slug, name or id). Queued in its inbox and pushed to its webhook when set.",
   params: z.object({
     app: z.string().trim().min(1).max(200),
     text: z.string().min(1).max(BRIDGE_MAX_TEXT_CHARS),
@@ -46,73 +41,65 @@ const sendDef = defineTool({
   egress: true,
 });
 
-function ok(value: unknown): HubToolResult {
-  const clipped = clipOutput(
+const ok = (value: unknown): HubToolResult => ({
+  status: "ok",
+  ...clipOutput(
     stripInvisible(JSON.stringify(value, null, 2)),
     LIMITS.toolOutput,
-  );
-  return { status: "ok", ...clipped };
-}
+  ),
+});
 
 export function bridgeTools(
   bridge: Pick<BridgeService, "appsForBot" | "sendOutbound">,
 ): HubTool[] {
-  const offered = (
-    userId: Parameters<NonNullable<HubTool["offeredTo"]>>[0],
-    bot?: Parameters<NonNullable<HubTool["offeredTo"]>>[1],
-  ): boolean =>
+  const offered: NonNullable<HubTool["offeredTo"]> = (userId, bot) =>
     bot !== undefined &&
     bot.userId === userId &&
     bridge.appsForBot(userId, bot).length > 0;
+  const base = { source: "hub", taints: false, offeredTo: offered } as const;
 
   return [
     {
+      ...base,
       def: listDef,
-      // The owner's own configuration: names they typed, read through the Hub.
-      source: "hub",
-      taints: false,
-      offeredTo: offered,
       async run(_args, ctx) {
         if (ctx.bot.userId !== ctx.userId) {
           return toolError("forbidden", "This bot belongs to another user.");
         }
-        const apps = bridge.appsForBot(ctx.userId, ctx.bot).map((a) => ({
-          id: a.id,
-          name: a.name,
-          slug: a.slug,
-          hasWebhook: a.webhook_url !== null,
-        }));
-        return ok({ apps });
+        return ok({
+          apps: bridge.appsForBot(ctx.userId, ctx.bot).map((a) => ({
+            id: a.id,
+            name: a.name,
+            slug: a.slug,
+            hasWebhook: a.webhook_url !== null,
+          })),
+        });
       },
     },
     {
+      ...base,
       def: sendDef,
-      source: "hub",
-      // The output is the Hub's own delivery report, never the app's response body.
-      taints: false,
-      offeredTo: offered,
       summarize(args) {
-        const app = typeof args.app === "string" ? args.app : "?";
         const text = typeof args.text === "string" ? args.text : "";
-        const preview = text.length > 200 ? `${text.slice(0, 200)}…` : text;
-        return `Send a message to the external app "${app}": ${preview}`;
+        return `Send a message to the external app "${typeof args.app === "string" ? args.app : "?"}": ${text.length > 200 ? `${text.slice(0, 200)}…` : text}`;
       },
       async run(args, ctx) {
         if (ctx.bot.userId !== ctx.userId) {
           return toolError("forbidden", "This bot belongs to another user.");
         }
         try {
-          const result = await bridge.sendOutbound(
-            { userId: ctx.userId, bot: ctx.bot },
-            {
-              app: String(args.app),
-              text: String(args.text),
-              ...(args.metadata !== undefined
-                ? { metadata: args.metadata }
-                : {}),
-            },
+          return ok(
+            await bridge.sendOutbound(
+              { userId: ctx.userId, bot: ctx.bot },
+              {
+                app: String(args.app),
+                text: String(args.text),
+                ...(args.metadata !== undefined
+                  ? { metadata: args.metadata }
+                  : {}),
+              },
+            ),
           );
-          return ok(result);
         } catch (e) {
           if (e instanceof BridgeError) {
             return toolError(
