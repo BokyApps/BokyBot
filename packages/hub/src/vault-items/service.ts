@@ -1,22 +1,10 @@
 /**
- * The Secret Vault's items (SV-02, docs/design/secret-vault.md): `vault.*` methods, the
- * expiry sweep, and the `vault_list` tool a model uses to find a handle.
+ * Secret Vault items (SV-02, SV-04, SV-05, SV-11, SV-12): `vault.*` RPC methods, expiry
+ * sweep, `vault_list` tool, and bot/owner resolution paths.
  *
- * - **One row of metadata, one sealed blob.** An item's values are one JSON blob in
- *   `vault_entries` under the item's own id (`kind: "vault_item"`), so `id` is the one
- *   `vlt_…` handle the UI and a model ever hold. Nothing here is a value: events, audit
- *   rows and the tool carry the handle and the name, and never a field of the blob.
- * - **Step-up on show and edit.** `vault.reveal` and `vault.update` are in
- *   `STEP_UP_METHODS` (accounts/index.ts): a left-open session can't open a value or
- *   change one. Deleting and revoking don't need it; they can't leak anything.
- * - **Expiry on every read.** `expires_at <= now` is "gone" in the repository, so a late
- *   sweep can't let an expired item be listed, revealed or used; {@link sweep} then
- *   deletes the row and the vault entry and announces `vault.removed`.
- * - **Revoked** keeps the item (its owner can still reveal it in Settings) but no bot
- *   lists or uses it; `vault_list` and future use paths filter on `status: "active"`.
- * - **H-61 `user_secrets`** are listed as `source: "legacy"` `api_key` items, so nothing a
- *   person saved disappears. Their binding is read-only (`Conflict` on update), and Purge
- *   removes them with everything else.
+ * One metadata row + one sealed `vault_entries` JSON blob under the same `vlt_…` id.
+ * Events, audit rows, and `vault_list` never expose secret values (INV-07). SSH private
+ * keys are inspected/generated asynchronously via `ssh.ts` before entering SQLite commits.
  */
 import type { Database } from "bun:sqlite";
 import {
@@ -63,88 +51,58 @@ import {
   fingerprintOfPublicKey,
   generateSshKeypair,
   inspectSshPrivateKey,
+  normalizeSshPrivateKey,
   sshHostAllowed,
 } from "./ssh.ts";
 import { totpAt } from "./totp.ts";
 
-/** What a use path tells `resolveForBot` about why it wants the item (SV-05). */
 export interface VaultUseContext {
-  /** The run's user: the only identity a use acts for (INV-03). */
   userId: UserId;
-  /** The run's bot: it must be the user's own, and on the item's list (SV-01). */
   bot: { id: BotId; userId: UserId };
 }
 
 export interface VaultUseOptions<T extends VaultItemType = VaultItemType> {
-  /** The only item type this use takes. A login handle opens nothing for an API key. */
   type: T;
-  /** The Hub tool or path that used it, for the `vault.used` audit row. */
   tool: string;
-  /**
-   * Whether this resolves a use: `lastUsedAt` and a `vault.used` audit row. Default true.
-   * A path that asks a person first calls with `false` to authorize, and again with `true`
-   * only once the use is certain (SV-05's `vault_run`).
-   */
   record?: boolean;
 }
 
-/** The values of one item type, so a caller that asks for `api_key` gets a `key`. */
 export type VaultValuesOf<T extends VaultItemType> = Extract<
   VaultValues,
   { type: T }
 >;
 
-/**
- * A resolved use, or the fixed sentence naming the rule that refused it. Never a value,
- * and never which of "unknown", "someone else's" or "expired" it was: they are one answer,
- * so a handle can't probe for what exists (PR-29's rule, applied to the Vault).
- */
 export type VaultUse<T extends VaultItemType = VaultItemType> =
   | { item: VaultItem; values: VaultValuesOf<T> }
   | { error: string };
 
-/** The vault `kind` an item's values are sealed under. */
 export const VAULT_ITEM_KIND = "vault_item";
-/** How often the Hub deletes what has expired (assemble.ts). */
 export const VAULT_SWEEP_MS = 60_000;
-/** The API-key services `web_search` can take a key from (SV-05). */
 export const SEARCH_SERVICES: ReadonlySet<string> = new Set([
   "tavily",
   "brave",
   "exa",
 ]);
 
-/**
- * SV-12: whether `deviceId` is a device `userId` owns (not one shared with them). A sudo
- * item names one; absent in a test or a Hub with no devices means no sudo item can be saved.
- */
 export type OwnsDevice = (userId: UserId, deviceId: DeviceId) => boolean;
 
-/** "an api_key" / "an ssh_key" or "a login", for a refusal that names the type it wanted. */
-function article(type: VaultItemType): "an" | "a" {
-  return type === "api_key" || type === "ssh_key" ? "an" : "a";
-}
+const article = (type: VaultItemType): "an" | "a" =>
+  type === "api_key" || type === "ssh_key" ? "an" : "a";
 
 export interface VaultItemsOptions {
   db: Database;
-  /** `replace` re-seals an item's values under its own handle (see vault.ts). */
   vault: Pick<Vault, "put" | "get" | "delete" | "replace">;
   stream: Pick<EventStream, "commit">;
   audit: Pick<AuditRepo, "open" | "close">;
-  /** Held quarantines, for Emergency Purge and one-tap Save to Vault. */
   quarantine: Pick<Quarantine, "discardAll"> &
     Partial<Pick<Quarantine, "keepInVault">>;
-  /** The Hub's logger. The values are registered with it by `vault.put`/`get` (SEC-23). */
   logger: Logger;
-  /** SV-12: the devices a sudo item may name. */
   ownsDevice?: OwnsDevice | undefined;
   now?: () => number;
 }
 
-/** The plain part of an item, as a new item's row and the protocol's `VaultItem` want it. */
 interface PlainFields {
   name: string;
-  /** Absent on `vault.add` means every bot (`resolveFields`). */
   bots?: "all" | BotId[] | undefined;
   service?: string | undefined;
   hosts?: string[] | undefined;
@@ -157,7 +115,6 @@ interface PlainFields {
   sudoUsesSshPassword?: boolean | undefined;
 }
 
-/** What the values say about an item, stored once so lists never decrypt. */
 interface Derived {
   hasUsername: boolean;
   hasPassword: boolean;
@@ -175,12 +132,19 @@ interface Derived {
 }
 
 const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
-
-/** Invalid params naming the field or the rule, never the value (AGENTS.md §4). */
 const invalid = (field: string, why: string) =>
   new RpcError(ErrorCode.InvalidParams, `${field}: ${why}`);
 
-/** A card brand from its leading digits: the four the protocol names, else `card`. */
+function zodFields(
+  issues: readonly { path: PropertyKey[] }[],
+  fallback: string,
+) {
+  return (
+    [...new Set(issues.map((i) => i.path.join(".")))].join(", ") || fallback
+  );
+}
+
+/** Card brand inferred from leading digits (`visa`, `amex`, `discover`, `mastercard`, `card`). */
 export function cardBrand(digits: string): string {
   if (digits.startsWith("4")) return "visa";
   if (digits.startsWith("34") || digits.startsWith("37")) return "amex";
@@ -194,22 +158,41 @@ export function cardBrand(digits: string): string {
 
 const digitsOnly = (number: string): string => number.replace(/[ -]/g, "");
 
-/** Normalize stored values (card digits; OpenSSH/PEM private key & verified public key). */
+/** Asynchronously inspect SSH private keys so sync commits never block on `ssh-keygen`. */
+async function prepareSshValues(
+  values: VaultValues,
+  logger?: Logger,
+): Promise<VaultValues> {
+  if (values.type !== "ssh_key" || values.privateKey === undefined) {
+    return values;
+  }
+  const inspected = await inspectSshPrivateKey(
+    values.privateKey,
+    values.passphrase,
+    undefined,
+    logger,
+  );
+  return {
+    ...values,
+    privateKey: inspected.privateKey,
+    publicKey: inspected.publicKey,
+  };
+}
+
 function normalizeValues(values: VaultValues, logger?: Logger): VaultValues {
   if (values.type === "card") {
     return { ...values, number: digitsOnly(values.number) };
   }
   if (values.type === "ssh_key" && values.privateKey !== undefined) {
-    const inspected = inspectSshPrivateKey(
-      values.privateKey,
-      values.passphrase,
-      undefined,
-      logger,
-    );
+    if (!values.publicKey) {
+      throw invalid(
+        "values.publicKey",
+        "SSH private keys must be inspected before storage",
+      );
+    }
     return {
       ...values,
-      privateKey: inspected.privateKey,
-      publicKey: inspected.publicKey,
+      privateKey: normalizeSshPrivateKey(values.privateKey, logger),
     };
   }
   return values;
@@ -232,12 +215,13 @@ function derive(
           }
         : values.privateKey !== undefined
           ? (() => {
-              const info = values.publicKey
-                ? fingerprintOfPublicKey(values.publicKey)
-                : inspectSshPrivateKey(
-                    values.privateKey as string,
-                    values.passphrase,
-                  );
+              if (!values.publicKey) {
+                throw invalid(
+                  "values.publicKey",
+                  "SSH private keys must be inspected before storage",
+                );
+              }
+              const info = fingerprintOfPublicKey(values.publicKey);
               return {
                 sshAuth: "key" as const,
                 publicKey: info.publicKey,
@@ -268,28 +252,13 @@ function derive(
   };
 }
 
-/**
- * The item's plain fields, with the hosts and env name an API key takes from its service
- * (SV-11). A known service brings both (a chat card's model-supplied ones are dropped
- * before it gets here, so a bot can't widen where the key goes); with no service, the key's
- * own prefix or the item's name is the signal, and an unknown key is `custom` with no hosts
- * until a first use binds one. `passkeyRpId` is the new values' `rpId` when they were
- * replaced, so a passkey's site follows its key.
- */
 interface ResolveOptions {
-  /** The new key, for detecting its service. */
   key?: string | undefined;
-  /** The env names the user's other active API keys hold, for uniqueness. */
   takenEnvNames?: readonly string[] | undefined;
-  /** A replaced passkey's `rpId`. */
   passkeyRpId?: string | undefined;
-  /** The auth kind for an `ssh_key` item (`password` requires `fields.sshUsername`). */
   sshAuth?: "key" | "password" | undefined;
-  /** SV-12: whether the user owns the device a sudo item names. */
   ownsDevice?: ((deviceId: DeviceId) => boolean) | undefined;
-  /** Whether the user owns an active `ssh_key` item named by `sudo.fields.sshItem`. */
   ownsSshItem?: ((id: SecretHandle) => boolean) | undefined;
-  /** True when a `sudo` password contains `\r` or `\n` (disallowed for SSH-enabled items). */
   sudoPasswordMultiline?: boolean | undefined;
 }
 
@@ -305,8 +274,6 @@ function resolveFields(
   };
   switch (type) {
     case "api_key": {
-      // An explicit service is the caller's call: a known one fixes hosts and env name,
-      // and `custom` keeps the hosts it gives (SV-11 keeps both accepted, never required).
       const explicit =
         fields.service === undefined ? undefined : vaultService(fields.service);
       const detected =
@@ -323,16 +290,12 @@ function resolveFields(
               ? fields.hosts
               : [...known.hosts],
           envName: fields.envName ?? known.env,
-          // SV-11: a recognised service turns on every power it can for this key; the
-          // person no longer ticks boxes, and "Use for" is gone from the form.
           useFor: fields.useFor ?? [...known.powers],
         };
       }
       return {
         ...base,
         service: "custom",
-        // An unknown key has no hosts yet: the first `secret_http_request` that names one
-        // asks a person, and only a yes binds it (SV-11).
         ...(fields.hosts !== undefined && fields.hosts.length > 0
           ? { hosts: fields.hosts }
           : {}),
@@ -359,8 +322,6 @@ function resolveFields(
     case "card":
       return base;
     case "sudo": {
-      // SV-12: when naming a device, the Hub only types into one the user owns; when
-      // targeting SSH, validate sshItem ownership and forbid multiline passwords.
       if (
         fields.device !== undefined &&
         options.ownsDevice?.(fields.device) !== true
@@ -427,18 +388,6 @@ function resolveFields(
   }
 }
 
-/**
- * The plain fields an `api_key` update starts from (SV-11 review). The value is the only
- * part that says where a key may go, so an edit compares the new key with the stored one:
- *
- * - a name-only edit, or a rotation of the same provider's key, keeps what the item has,
- *   including the hosts a person approved later;
- * - a different provider's key takes the new detection's service, hosts, env name and
- *   powers, and an unknown key takes no hosts at all, so its first use asks again. Old
- *   host permissions never follow a different credential.
- *
- * An explicit `service`, `hosts`, `envName` or `useFor` from an API caller still wins.
- */
 function fieldsForKeyEdit(
   current: VaultItem,
   patch: Partial<PlainFields>,
@@ -450,37 +399,27 @@ function fieldsForKeyEdit(
   const sameKey = previousKey !== undefined && previousKey === key;
   const detected = sameKey ? undefined : detectService(key, name);
   const keep = sameKey || detected?.id === current.service;
-  return {
+  return compact({
     name,
     bots: patch.bots ?? current.bots,
-    ...(keep && current.service !== undefined
-      ? { service: current.service }
-      : {}),
-    ...(keep && current.hosts !== undefined ? { hosts: current.hosts } : {}),
-    ...(keep && current.envName !== undefined
-      ? { envName: current.envName }
-      : {}),
-    ...(keep && current.useFor !== undefined ? { useFor: current.useFor } : {}),
-    ...(patch.service !== undefined ? { service: patch.service } : {}),
-    ...(patch.hosts !== undefined ? { hosts: patch.hosts } : {}),
-    ...(patch.envName !== undefined ? { envName: patch.envName } : {}),
-    ...(patch.useFor !== undefined ? { useFor: patch.useFor } : {}),
-  };
+    service: patch.service ?? (keep ? current.service : undefined),
+    hosts: patch.hosts ?? (keep ? current.hosts : undefined),
+    envName: patch.envName ?? (keep ? current.envName : undefined),
+    useFor: patch.useFor ?? (keep ? current.useFor : undefined),
+  });
 }
 
-/** One item, validated; a broken one names its fields and never their values. */
 function buildItem(raw: Record<string, unknown>): VaultItem {
   const parsed = VaultItem.safeParse(raw);
   if (!parsed.success) {
-    const where = [
-      ...new Set(parsed.error.issues.map((i) => i.path.join("."))),
-    ].join(", ");
-    throw invalid(where || "(item)", "the item can't be stored");
+    throw invalid(
+      zodFields(parsed.error.issues, "(item)"),
+      "the item can't be stored",
+    );
   }
   return parsed.data;
 }
 
-/** One audit row: the handle and the name, never a value (SV-02). */
 function auditRow(
   audit: Pick<AuditRepo, "open" | "close">,
   userId: UserId,
@@ -492,10 +431,6 @@ function auditRow(
   audit.close(userId, id, { status: "done", closedAt: at });
 }
 
-/**
- * `vault.removed` in events of at most `LIMITS.list` ids each: the event schema caps the
- * list, and one oversized event would roll back a whole purge or sweep (Sol, #456).
- */
 function emitRemoved(
   emit: (
     userId: UserId,
@@ -512,7 +447,6 @@ function emitRemoved(
   }
 }
 
-/** An add's values, validated and checked against the item's type. */
 function valuesForAdd(
   type: VaultItemType,
   raw: unknown,
@@ -520,10 +454,10 @@ function valuesForAdd(
 ): VaultValues {
   const parsed = VaultValues.safeParse(raw);
   if (!parsed.success) {
-    const where = [
-      ...new Set(parsed.error.issues.map((i) => i.path.join("."))),
-    ].join(", ");
-    throw invalid(where || "values", "the values can't be stored");
+    throw invalid(
+      zodFields(parsed.error.issues, "values"),
+      "the values can't be stored",
+    );
   }
   if (parsed.data.type !== type) {
     throw invalid("values.type", `must be ${type}`);
@@ -531,16 +465,32 @@ function valuesForAdd(
   return normalizeValues(parsed.data, logger);
 }
 
-/** What a caller of {@link createVaultAdd} asks for, already in the protocol's shapes. */
+function readStoredValues(
+  vault: Pick<Vault, "get">,
+  userId: UserId,
+  id: string,
+): VaultValues | undefined {
+  try {
+    const blob = vault.get(userId, id);
+    return blob === null
+      ? undefined
+      : parseStored(
+          VaultValues,
+          "vault item",
+          id,
+          readJson(blob, "vault item", id, "values"),
+        );
+  } catch {
+    return undefined;
+  }
+}
+
 export interface VaultAddInput {
   type: VaultItemType;
   fields: VaultItemFields;
   values: VaultValues;
-  /** Seconds from now; absent keeps it until deleted. */
   expiresIn?: number | undefined;
-  /** `settings` for `vault.add`, `chat` for a card a bot raised (SV-04), `quarantine` for a held secret. */
   source: "settings" | "chat" | "quarantine";
-  /** The bot the card belonged to, for `source: "chat"`. */
   botId?: BotId | undefined;
 }
 
@@ -549,25 +499,27 @@ export interface VaultAddOptions {
   vault: Pick<Vault, "put">;
   stream: Pick<EventStream, "commit">;
   audit: Pick<AuditRepo, "open" | "close">;
-  /** Safe enum-only warning logger (never receives secret values). */
   logger?: Logger | undefined;
-  /** SV-12: the devices a sudo item may name. */
   ownsDevice?: OwnsDevice | undefined;
   now?: () => number;
 }
 
-/**
- * SV-04: the one path that turns typed values into an item. `vault.add` (Settings) and
- * `secret.submit` (a chat card) both build, validate, seal and announce it here, so a
- * chat-added item is exactly a Settings-added one apart from `source` and `botId`.
- *
- * `add` runs in a commit of its own; `inCommit` writes inside a commit the caller already
- * owns, for `secret.submit`, where the request and the item must land together or not at
- * all (the stream refuses a nested commit).
- */
+/** Shared item creation path used by `vault.add`, `secret.submit`, and `secret.saveToVault`. */
 export function createVaultAdd(options: VaultAddOptions) {
   const repo = vaultItemsRepo(options.db);
   const now = options.now ?? Date.now;
+
+  const takenEnvs = (userId: UserId, at: number, excludeId?: string) =>
+    repo
+      .list(userId, at, LIMITS.list)
+      .filter(
+        (item) =>
+          item.id !== excludeId &&
+          item.type === "api_key" &&
+          item.status === "active" &&
+          item.envName !== undefined,
+      )
+      .map((item) => item.envName as string);
 
   const inCommit = (
     emit: Emit,
@@ -576,20 +528,6 @@ export function createVaultAdd(options: VaultAddOptions) {
   ): VaultItem => {
     const at = now();
     const values = valuesForAdd(input.type, input.values, options.logger);
-    /**
-     * The env names the user's other active keys hold, so a derived one can be made
-     * unique (SV-11). Two keys may share a known service's conventional name; only a
-     * derived name is disambiguated, as the card specifies.
-     */
-    const takenEnvNames = repo
-      .list(userId, at, LIMITS.list)
-      .filter(
-        (item) =>
-          item.type === "api_key" &&
-          item.status === "active" &&
-          item.envName !== undefined,
-      )
-      .map((item) => item.envName as string);
     const fields = resolveFields(input.type, input.fields, {
       ...(values.type === "api_key" ? { key: values.key } : {}),
       ...(values.type === "passkey" ? { passkeyRpId: values.rpId } : {}),
@@ -604,7 +542,7 @@ export function createVaultAdd(options: VaultAddOptions) {
                 : ("key" as const),
           }
         : {}),
-      takenEnvNames,
+      takenEnvNames: takenEnvs(userId, at),
       ownsDevice: (deviceId) => options.ownsDevice?.(userId, deviceId) === true,
       ownsSshItem: (sshItemId) => {
         const target = repo.get(userId, sshItemId, at);
@@ -614,8 +552,6 @@ export function createVaultAdd(options: VaultAddOptions) {
     const derived = derive(values, fields);
     const expiresAt =
       input.expiresIn === undefined ? undefined : at + input.expiresIn * 1000;
-    // The vault itself registers every field of the JSON blob for redaction
-    // (SEC-23, `redactable` in vault.ts): 16+ characters, no spaces.
     let id: string;
     try {
       id = options.vault.put(userId, VAULT_ITEM_KIND, JSON.stringify(values));
@@ -650,11 +586,9 @@ export function createVaultAdd(options: VaultAddOptions) {
   };
 
   return {
-    /** Adds an item in a commit of its own. */
     add(userId: UserId, input: VaultAddInput): VaultItem {
       return options.stream.commit((emit) => inCommit(emit, userId, input));
     },
-    /** Adds an item inside a commit the caller already owns. */
     inCommit,
   };
 }
@@ -682,35 +616,6 @@ export function createVaultItems(options: VaultItemsOptions) {
     at: number,
   ): void => auditRow(options.audit, userId, kind, detail, at);
 
-  /**
-   * An item's sealed values, or undefined when the blob is gone or unreadable. An edit
-   * uses it to tell a rename from a replacement and to keep a note the form never shows
-   * (SV-11 review); it is never logged or returned.
-   */
-  const storedValuesOf = (
-    userId: UserId,
-    id: string,
-  ): VaultValues | undefined => {
-    try {
-      const blob = vault.get(userId, id);
-      return blob === null
-        ? undefined
-        : parseStored(
-            VaultValues,
-            "vault item",
-            id,
-            readJson(blob, "vault item", id, "values"),
-          );
-    } catch {
-      return undefined;
-    }
-  };
-
-  /**
-   * An H-61 secret as the Vault lists it (SV-02): an `api_key` whose hosts are the ones
-   * its use is bound to. Its handle is the item's id, so the UI and a bot treat it like
-   * any other item; only deleting it works (its binding is read-only).
-   */
   const legacyItem = (secret: UserSecret): VaultItem => {
     const hosts =
       secret.use.kind === "http"
@@ -740,7 +645,6 @@ export function createVaultItems(options: VaultItemsOptions) {
     );
   };
 
-  /** The user's items, newest first: their own plus the H-61 secrets, capped by the list. */
   const listItems = (userId: UserId): VaultItem[] => {
     const at = now();
     const own = repo.list(userId, at, LIMITS.list);
@@ -750,98 +654,20 @@ export function createVaultItems(options: VaultItemsOptions) {
       .slice(0, LIMITS.list);
   };
 
-  /**
-   * Resolves one item for a bot's use (SV-05). The rules are all refusals before a value
-   * is even opened: a shared bot acting for someone else, an item that is unknown, someone
-   * else's or expired (one answer, so a handle probes for nothing), revoked, of another
-   * type, or not shared with this bot. Only then is the sealed blob opened, and only the
-   * asked-for type is handed back.
-   *
-   * A recorded use writes `last_used_at` and one `vault.used` audit row with the handle,
-   * the name, the bot and the tool, never a value. `record: false` authorizes without
-   * recording, for a path that asks a person before it uses anything.
-   */
-  const resolveForBot = <T extends VaultItemType>(
-    ctx: VaultUseContext,
+  /** Unified lookup+authorization+optional recording for bot and owner item uses. */
+  const resolveItem = <T extends VaultItemType>(
+    userId: UserId,
     id: string,
     opts: VaultUseOptions<T>,
+    bot?: { id: BotId; userId: UserId },
   ): VaultUse<T> => {
     const at = now();
-    // Design: "no shared bot acting for someone else ever sees them" (INV-03).
-    if (ctx.bot.userId !== ctx.userId) {
+    if (bot && bot.userId !== userId) {
       return {
         error:
           "this bot belongs to another user, so it can't use your vault items",
       };
     }
-    let item: VaultItem | null;
-    try {
-      item = repo.get(ctx.userId, id, at);
-    } catch {
-      // A row that no longer parses (a hand-edited database) is refused, not thrown: the
-      // model gets a sentence, not a stack trace.
-      return { error: "that vault item could not be read" };
-    }
-    if (!item) return { error: "no vault item by that handle" };
-    if (item.status !== "active")
-      return { error: "that vault item is revoked" };
-    if (item.type !== opts.type) {
-      return {
-        error: `that vault item is not ${article(opts.type)} ${opts.type} item`,
-      };
-    }
-    if (item.bots !== "all" && !item.bots.includes(ctx.bot.id)) {
-      return { error: "this bot is not on that vault item's list" };
-    }
-    let values: VaultValues;
-    try {
-      const blob = vault.get(ctx.userId, item.id);
-      if (blob === null) return { error: "no vault item by that handle" };
-      values = parseStored(
-        VaultValues,
-        "vault item",
-        item.id,
-        readJson(blob, "vault item", item.id, "values"),
-      );
-    } catch {
-      return { error: "that vault item's values could not be read" };
-    }
-    if (values.type !== opts.type) {
-      return {
-        error: `that vault item is not ${article(opts.type)} ${opts.type} item`,
-      };
-    }
-    // The check above narrows the runtime type; the compiler keeps the union, so the
-    // caller gets the type it named.
-    const typed = values as VaultValuesOf<T>;
-    if (opts.record === false) return { item, values: typed };
-    // `repo.get` and this write are two statements: an item that expired between them is
-    // refused like an unknown handle, never reported as used.
-    if (!repo.touchUse(ctx.userId, item.id, at)) {
-      return { error: "no vault item by that handle" };
-    }
-    audit(
-      ctx.userId,
-      "vault.used",
-      { handle: item.id, name: item.name, botId: ctx.bot.id, tool: opts.tool },
-      at,
-    );
-    return { item: { ...item, lastUsedAt: at }, values: typed };
-  };
-
-  /**
-   * OB-69: an owner's own action (Settings' capability test, or a Hub-level capability
-   * whose bot list does not apply) reads an API key by handle. It is scoped to the owner,
-   * checks status and type, and records a use exactly like `resolveForBot`; only the
-   * item's bot list is skipped, because no bot is acting. A bot run always goes through
-   * `resolveForBot`, so the item's bots still apply there.
-   */
-  const resolveForOwner = <T extends VaultItemType>(
-    userId: UserId,
-    id: string,
-    opts: VaultUseOptions<T>,
-  ): VaultUse<T> => {
-    const at = now();
     let item: VaultItem | null;
     try {
       item = repo.get(userId, id, at);
@@ -856,18 +682,17 @@ export function createVaultItems(options: VaultItemsOptions) {
         error: `that vault item is not ${article(opts.type)} ${opts.type} item`,
       };
     }
-    let values: VaultValues;
-    try {
-      const blob = vault.get(userId, item.id);
-      if (blob === null) return { error: "no vault item by that handle" };
-      values = parseStored(
-        VaultValues,
-        "vault item",
-        item.id,
-        readJson(blob, "vault item", item.id, "values"),
-      );
-    } catch {
-      return { error: "that vault item's values could not be read" };
+    if (bot && item.bots !== "all" && !item.bots.includes(bot.id)) {
+      return { error: "this bot is not on that vault item's list" };
+    }
+    const values = readStoredValues(vault, userId, item.id);
+    if (values === undefined) {
+      return {
+        error:
+          vault.get(userId, item.id) === null
+            ? "no vault item by that handle"
+            : "that vault item's values could not be read",
+      };
     }
     if (values.type !== opts.type) {
       return {
@@ -882,20 +707,32 @@ export function createVaultItems(options: VaultItemsOptions) {
     audit(
       userId,
       "vault.used",
-      { handle: item.id, name: item.name, tool: opts.tool },
+      {
+        handle: item.id,
+        name: item.name,
+        ...(bot ? { botId: bot.id } : {}),
+        tool: opts.tool,
+      },
       at,
     );
     return { item: { ...item, lastUsedAt: at }, values: typed };
   };
-  /**
-   * The items `web_search` may take a key from (SV-05): the user's own active API keys for
-   * a search service, newest first, which the user turned on for web search. Whether a bot
-   * may use one is `resolveForBot`'s answer, not this filter's.
-   */
-  const webSearchItems = (userId: UserId): VaultItem[] => {
-    const at = now();
-    return repo
-      .list(userId, at, LIMITS.list)
+
+  const resolveForBot = <T extends VaultItemType>(
+    ctx: VaultUseContext,
+    id: string,
+    opts: VaultUseOptions<T>,
+  ): VaultUse<T> => resolveItem(ctx.userId, id, opts, ctx.bot);
+
+  const resolveForOwner = <T extends VaultItemType>(
+    userId: UserId,
+    id: string,
+    opts: VaultUseOptions<T>,
+  ): VaultUse<T> => resolveItem(userId, id, opts);
+
+  const webSearchItems = (userId: UserId): VaultItem[] =>
+    repo
+      .list(userId, now(), LIMITS.list)
       .filter(
         (item) =>
           item.type === "api_key" &&
@@ -903,31 +740,27 @@ export function createVaultItems(options: VaultItemsOptions) {
           SEARCH_SERVICES.has(item.service ?? "") &&
           (item.useFor ?? []).includes("web_search"),
       );
-  };
 
-  /**
-   * SV-12: the saved sudo password for `deviceId` that this bot may use, newest first, as
-   * `resolveForBot` answers it (so the bot list, status, expiry and type all apply, and a
-   * use is recorded), or null when there is none. The caller has already checked that the
-   * run may hold a sudo password there; this only finds the value.
-   */
+  const activeBotSudoCandidates = (ctx: VaultUseContext): VaultItem[] =>
+    ctx.bot.userId !== ctx.userId
+      ? []
+      : repo
+          .list(ctx.userId, now(), LIMITS.list)
+          .filter(
+            (item) =>
+              item.type === "sudo" &&
+              item.status === "active" &&
+              (item.bots === "all" || item.bots.includes(ctx.bot.id)),
+          )
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+
   const sudoForBot = (
     ctx: VaultUseContext,
     deviceId: DeviceId,
   ): { item: VaultItem; password: string } | null => {
-    if (ctx.bot.userId !== ctx.userId) return null;
-    const at = now();
-    const candidates = repo
-      .list(ctx.userId, at, LIMITS.list)
-      .filter(
-        (item) =>
-          item.type === "sudo" &&
-          item.status === "active" &&
-          item.device === deviceId &&
-          (item.bots === "all" || item.bots.includes(ctx.bot.id)),
-      )
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-    for (const candidate of candidates) {
+    for (const candidate of activeBotSudoCandidates(ctx).filter(
+      (i) => i.device === deviceId,
+    )) {
       const resolved = resolveForBot(ctx, candidate.id, {
         type: "sudo",
         tool: "secret_request",
@@ -939,25 +772,11 @@ export function createVaultItems(options: VaultItemsOptions) {
     return null;
   };
 
-  /**
-   * SV-12 + SSH: the saved SSH-enabled sudo password matching `sshItemId` and/or `(hostname,
-   * port)` that this bot may use, newest first. Never returns a device-only sudo item.
-   */
   const sshSudoForBot = (
     ctx: VaultUseContext,
     target: { sshItemId?: string | undefined; hostname: string; port: number },
   ): { item: VaultItem; password: string } | null => {
-    if (ctx.bot.userId !== ctx.userId) return null;
-    const at = now();
-    const candidates = repo
-      .list(ctx.userId, at, LIMITS.list)
-      .filter(
-        (item) =>
-          item.type === "sudo" &&
-          item.status === "active" &&
-          (item.bots === "all" || item.bots.includes(ctx.bot.id)),
-      )
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const candidates = activeBotSudoCandidates(ctx);
     const linked =
       target.sshItemId !== undefined
         ? candidates.filter(
@@ -995,6 +814,202 @@ export function createVaultItems(options: VaultItemsOptions) {
     return null;
   };
 
+  const applyUpdate = (
+    userId: UserId,
+    p: {
+      id: string;
+      fields?: Record<string, unknown> | undefined;
+      values?: unknown;
+      expiresIn?: number | null | undefined;
+    },
+    preparedValues: VaultValues | undefined,
+  ): { item: VaultItem } => {
+    const at = now();
+    const current = repo.get(userId, p.id, at);
+    if (!current) {
+      if (secrets.getSecret(userId, p.id)) {
+        throw new RpcError(
+          ErrorCode.Conflict,
+          "a legacy secret's binding can't change; delete it and add a vault item",
+        );
+      }
+      throw notFound();
+    }
+    const rawPatch = (p.fields ?? {}) as {
+      [K in keyof PlainFields]?: PlainFields[K] | null | undefined;
+    };
+    const pickNullable = <K extends keyof PlainFields>(k: K) =>
+      rawPatch[k] === null ? undefined : (rawPatch[k] ?? current[k]);
+    const patch = compact({
+      name: rawPatch.name ?? undefined,
+      bots: rawPatch.bots ?? undefined,
+      service: rawPatch.service ?? undefined,
+      hosts: rawPatch.hosts ?? undefined,
+      envName: rawPatch.envName ?? undefined,
+      sites: rawPatch.sites ?? undefined,
+      useFor: rawPatch.useFor ?? undefined,
+      device: rawPatch.device ?? undefined,
+      sshItem: rawPatch.sshItem ?? undefined,
+      sshUsername: rawPatch.sshUsername ?? undefined,
+      sudoUsesSshPassword: rawPatch.sudoUsesSshPassword ?? undefined,
+    }) as Partial<PlainFields>;
+    const nextHosts = pickNullable("hosts");
+    const nextSshItem = pickNullable("sshItem");
+    const merged = compact({
+      name: patch.name ?? current.name,
+      bots: patch.bots ?? current.bots,
+      service: patch.service ?? current.service,
+      hosts: nextHosts,
+      envName: patch.envName ?? current.envName,
+      sites: patch.sites ?? current.sites,
+      useFor: patch.useFor ?? current.useFor,
+      device: pickNullable("device"),
+      sshItem: nextSshItem,
+      sshUsername: pickNullable("sshUsername"),
+      sudoUsesSshPassword: pickNullable("sudoUsesSshPassword"),
+    }) as PlainFields;
+
+    const values =
+      preparedValues === undefined
+        ? undefined
+        : valuesForAdd(current.type, preparedValues, options.logger);
+    const needStored =
+      values !== undefined
+        ? current.type === "api_key"
+        : (current.type === "sudo" &&
+            (nextSshItem !== undefined ||
+              (nextHosts !== undefined && nextHosts.length > 0))) ||
+          (current.type === "ssh_key" &&
+            rawPatch.sudoUsesSshPassword !== undefined);
+    const stored = needStored
+      ? readStoredValues(vault, userId, current.id)
+      : undefined;
+    let nextValues = values;
+    if (
+      values?.type === "api_key" &&
+      values.note === undefined &&
+      stored?.type === "api_key" &&
+      stored.note !== undefined
+    ) {
+      nextValues = { ...values, note: stored.note };
+    }
+    const keyUpdate = nextValues?.type === "api_key" ? nextValues : undefined;
+    const takenEnvNames = repo
+      .list(userId, at, LIMITS.list)
+      .filter(
+        (item) =>
+          item.id !== current.id &&
+          item.type === "api_key" &&
+          item.status === "active" &&
+          item.envName !== undefined,
+      )
+      .map((item) => item.envName as string);
+    const plain =
+      keyUpdate === undefined
+        ? merged
+        : fieldsForKeyEdit(current, patch, merged.name, keyUpdate.key, stored);
+    const sudoPwForCheck =
+      current.type === "sudo"
+        ? nextValues?.type === "sudo"
+          ? nextValues.password
+          : stored?.type === "sudo"
+            ? stored.password
+            : undefined
+        : undefined;
+    const fields = resolveFields(current.type, plain, {
+      ...(nextValues?.type === "passkey"
+        ? { passkeyRpId: nextValues.rpId }
+        : {}),
+      ...(sudoPwForCheck !== undefined
+        ? { sudoPasswordMultiline: /[\r\n]/.test(sudoPwForCheck) }
+        : {}),
+      ...(current.type === "ssh_key"
+        ? {
+            sshAuth:
+              nextValues?.type === "ssh_key"
+                ? nextValues.password !== undefined
+                  ? ("password" as const)
+                  : ("key" as const)
+                : (current.sshAuth ??
+                  (current.hasPassword
+                    ? ("password" as const)
+                    : ("key" as const))),
+          }
+        : {}),
+      ...(keyUpdate === undefined ? {} : { key: keyUpdate.key, takenEnvNames }),
+      ownsDevice: (deviceId) => options.ownsDevice?.(userId, deviceId) === true,
+      ownsSshItem: (sshItemId) => {
+        const target = repo.get(userId, sshItemId, at);
+        return target !== null && target.type === "ssh_key";
+      },
+    });
+    const derived =
+      nextValues === undefined ? undefined : derive(nextValues, fields);
+    let expiresAt = current.expiresAt;
+    if (p.expiresIn === null) expiresAt = undefined;
+    else if (p.expiresIn !== undefined) expiresAt = at + p.expiresIn * 1000;
+
+    const item = stream.commit((emit) => {
+      if (nextValues !== undefined) {
+        if (
+          !vault.replace(
+            userId,
+            current.id,
+            VAULT_ITEM_KIND,
+            JSON.stringify(nextValues),
+          )
+        ) {
+          throw notFound();
+        }
+      }
+      const updated = buildItem(
+        compact({
+          ...fields,
+          ...(derived ?? {
+            hasUsername: current.hasUsername ?? false,
+            hasPassword: current.hasPassword ?? false,
+            hasTotp: current.hasTotp ?? false,
+            hasNote: current.hasNote ?? false,
+            rpId: current.rpId,
+            brand: current.brand,
+            last4: current.last4,
+            sshAuth: current.sshAuth,
+            publicKey: current.publicKey,
+            fingerprint: current.fingerprint,
+            keyType: current.keyType,
+            hasPassphrase: current.hasPassphrase,
+            hasSudoPassword:
+              current.type === "ssh_key" &&
+              rawPatch.sudoUsesSshPassword !== undefined
+                ? (stored?.type === "ssh_key" &&
+                    stored.sudoPassword !== undefined) ||
+                  fields.sudoUsesSshPassword === true
+                : current.hasSudoPassword,
+          }),
+          id: current.id,
+          type: current.type,
+          status: current.status,
+          source: current.source,
+          botId: current.botId,
+          createdAt: current.createdAt,
+          updatedAt: at,
+          expiresAt,
+          lastUsedAt: current.lastUsedAt,
+        }),
+      );
+      repo.update(userId, updated);
+      audit(
+        userId,
+        "vault.updated",
+        { handle: updated.id, name: updated.name },
+        at,
+      );
+      emit(userId, { type: "vault.changed", data: { item: updated } });
+      return updated;
+    });
+    return { item };
+  };
+
   const toolDef = defineTool({
     name: "vault_list",
     description: [
@@ -1022,11 +1037,9 @@ export function createVaultItems(options: VaultItemsOptions) {
       })
       .strict(),
     targetable: false,
-    // Reading the user's own metadata changes nothing and carries no outside content.
     risk: "read",
   });
 
-  /** The metadata `vault_list` shows: nothing derived from a value. */
   const viewOf = (item: VaultItem): Record<string, unknown> =>
     compact({
       id: item.id,
@@ -1078,8 +1091,6 @@ export function createVaultItems(options: VaultItemsOptions) {
       if (!parsed.success) {
         return toolError("invalid_args", "vault_list: invalid arguments");
       }
-      // A shared bot acting for someone else never sees their vault (design: "no shared
-      // bot acting for someone else ever sees them", INV-03); only the user's own bots do.
       if (ctx.bot.userId !== ctx.userId) {
         return {
           status: "ok",
@@ -1108,277 +1119,34 @@ export function createVaultItems(options: VaultItemsOptions) {
     },
   };
 
-  /** The caller's own handlers; the step-up wrapper is added in accounts/index.ts. */
   const methods: NonNullable<
     PeerHandler<typeof ClientToHub, ClientConnection>["methods"]
   > = {
     "vault.list": (conn) => ({ items: listItems(conn.identity.userId) }),
 
-    "vault.add": (conn, p) => ({
-      item: vaultAdd.add(conn.identity.userId, {
-        type: p.type,
-        fields: p.fields,
-        values: p.values,
-        source: "settings",
-        ...(p.expiresIn !== undefined ? { expiresIn: p.expiresIn } : {}),
-      }),
-    }),
+    "vault.add": (conn, p) => {
+      const addSync = (values: VaultValues) => ({
+        item: vaultAdd.add(conn.identity.userId, {
+          type: p.type,
+          fields: p.fields,
+          values,
+          source: "settings",
+          ...(p.expiresIn !== undefined ? { expiresIn: p.expiresIn } : {}),
+        }),
+      });
+      if (p.values.type === "ssh_key" && p.values.privateKey !== undefined) {
+        return prepareSshValues(p.values, options.logger).then(addSync);
+      }
+      return addSync(p.values);
+    },
 
     "vault.update": (conn, p) => {
-      const userId = conn.identity.userId;
-      const at = now();
-      const current = repo.get(userId, p.id, at);
-      if (!current) {
-        // A listed H-61 secret exists but its binding is the card's, so it can't change
-        // (SV-02): it can be deleted and added again as a vault item.
-        if (secrets.getSecret(userId, p.id)) {
-          throw new RpcError(
-            ErrorCode.Conflict,
-            "a legacy secret's binding can't change; delete it and add a vault item",
-          );
-        }
-        throw notFound();
-      }
-      const rawPatch = p.fields ?? {};
-      const nextHosts =
-        rawPatch.hosts === null ? undefined : (rawPatch.hosts ?? current.hosts);
-      const nextDevice =
-        rawPatch.device === null
-          ? undefined
-          : (rawPatch.device ?? current.device);
-      const nextSshItem =
-        rawPatch.sshItem === null
-          ? undefined
-          : (rawPatch.sshItem ?? current.sshItem);
-      const nextSshUsername =
-        rawPatch.sshUsername === null
-          ? undefined
-          : (rawPatch.sshUsername ?? current.sshUsername);
-      const nextSudoUsesSshPassword =
-        rawPatch.sudoUsesSshPassword === null
-          ? undefined
-          : (rawPatch.sudoUsesSshPassword ?? current.sudoUsesSshPassword);
-      const patch: Partial<PlainFields> = {
-        ...(rawPatch.name !== undefined ? { name: rawPatch.name } : {}),
-        ...(rawPatch.bots !== undefined ? { bots: rawPatch.bots } : {}),
-        ...(rawPatch.service !== undefined
-          ? { service: rawPatch.service }
-          : {}),
-        ...(rawPatch.hosts !== undefined && rawPatch.hosts !== null
-          ? { hosts: rawPatch.hosts }
-          : {}),
-        ...(rawPatch.envName !== undefined
-          ? { envName: rawPatch.envName }
-          : {}),
-        ...(rawPatch.sites !== undefined ? { sites: rawPatch.sites } : {}),
-        ...(rawPatch.useFor !== undefined ? { useFor: rawPatch.useFor } : {}),
-        ...(rawPatch.device !== undefined && rawPatch.device !== null
-          ? { device: rawPatch.device }
-          : {}),
-        ...(rawPatch.sshItem !== undefined && rawPatch.sshItem !== null
-          ? { sshItem: rawPatch.sshItem }
-          : {}),
-        ...(rawPatch.sshUsername !== undefined && rawPatch.sshUsername !== null
-          ? { sshUsername: rawPatch.sshUsername }
-          : {}),
-        ...(rawPatch.sudoUsesSshPassword !== undefined &&
-        rawPatch.sudoUsesSshPassword !== null
-          ? { sudoUsesSshPassword: rawPatch.sudoUsesSshPassword }
-          : {}),
-      };
-      // `fields.bots` has no default (SV-01, #452): absent leaves the item's bots alone,
-      // `"all"` or a list replaces them.
-      const merged: PlainFields = {
-        name: patch.name ?? current.name,
-        bots: patch.bots ?? current.bots,
-        ...((patch.service ?? current.service)
-          ? { service: patch.service ?? current.service }
-          : {}),
-        ...(nextHosts !== undefined ? { hosts: nextHosts } : {}),
-        ...((patch.envName ?? current.envName)
-          ? { envName: patch.envName ?? current.envName }
-          : {}),
-        ...((patch.sites ?? current.sites)
-          ? { sites: patch.sites ?? current.sites }
-          : {}),
-        ...((patch.useFor ?? current.useFor)
-          ? { useFor: patch.useFor ?? current.useFor }
-          : {}),
-        ...(nextDevice !== undefined ? { device: nextDevice } : {}),
-        ...(nextSshItem !== undefined ? { sshItem: nextSshItem } : {}),
-        ...(nextSshUsername !== undefined
-          ? { sshUsername: nextSshUsername }
-          : {}),
-        ...(nextSudoUsesSshPassword !== undefined
-          ? { sudoUsesSshPassword: nextSudoUsesSshPassword }
-          : {}),
-      };
-
-      const values =
-        p.values === undefined
-          ? undefined
-          : valuesForAdd(current.type, p.values, options.logger);
-      const needStored =
-        values !== undefined
-          ? current.type === "api_key"
-          : (current.type === "sudo" &&
-              (nextSshItem !== undefined ||
-                (nextHosts !== undefined && nextHosts.length > 0))) ||
-            (current.type === "ssh_key" &&
-              rawPatch.sudoUsesSshPassword !== undefined);
-      const stored = needStored
-        ? storedValuesOf(userId, current.id)
-        : undefined;
-      let nextValues = values;
-      if (
-        values?.type === "api_key" &&
-        values.note === undefined &&
-        stored?.type === "api_key" &&
-        stored.note !== undefined
-      ) {
-        // SV-11 review: the simplified form sends only `{type, key}`. A rename must not
-        // delete a note the form never showed, and a key change keeps it too.
-        nextValues = { ...values, note: stored.note };
-      }
-      const keyUpdate = nextValues?.type === "api_key" ? nextValues : undefined;
-      // The env names the user's other active keys hold, this item excluded, so a
-      // re-derived name stays unique (SV-11).
-      const takenEnvNames = repo
-        .list(userId, at, LIMITS.list)
-        .filter(
-          (item) =>
-            item.id !== current.id &&
-            item.type === "api_key" &&
-            item.status === "active" &&
-            item.envName !== undefined,
-        )
-        .map((item) => item.envName as string);
-      const plain =
-        keyUpdate === undefined
-          ? merged
-          : fieldsForKeyEdit(
-              current,
-              patch,
-              merged.name,
-              keyUpdate.key,
-              stored,
-            );
-      const sudoPwForCheck =
-        current.type === "sudo"
-          ? nextValues?.type === "sudo"
-            ? nextValues.password
-            : stored?.type === "sudo"
-              ? stored.password
-              : undefined
-          : undefined;
-      const fields = resolveFields(current.type, plain, {
-        ...(nextValues?.type === "passkey"
-          ? { passkeyRpId: nextValues.rpId }
-          : {}),
-        ...(sudoPwForCheck !== undefined
-          ? { sudoPasswordMultiline: /[\r\n]/.test(sudoPwForCheck) }
-          : {}),
-        ...(current.type === "ssh_key"
-          ? {
-              sshAuth:
-                nextValues?.type === "ssh_key"
-                  ? nextValues.password !== undefined
-                    ? ("password" as const)
-                    : ("key" as const)
-                  : (current.sshAuth ??
-                    (current.hasPassword
-                      ? ("password" as const)
-                      : ("key" as const))),
-            }
-          : {}),
-        ...(keyUpdate === undefined
-          ? {}
-          : { key: keyUpdate.key, takenEnvNames }),
-        ownsDevice: (deviceId) =>
-          options.ownsDevice?.(userId, deviceId) === true,
-        ownsSshItem: (sshItemId) => {
-          const target = repo.get(userId, sshItemId, at);
-          return target !== null && target.type === "ssh_key";
-        },
-      });
-      const derived =
-        nextValues === undefined ? undefined : derive(nextValues, fields);
-      let expiresAt = current.expiresAt;
-      if (p.expiresIn === null) expiresAt = undefined;
-      else if (p.expiresIn !== undefined) expiresAt = at + p.expiresIn * 1000;
-
-      const item = stream.commit((emit) => {
-        if (nextValues !== undefined) {
-          const sealed = JSON.stringify(nextValues);
-          const replaced = vault.replace(
-            userId,
-            current.id,
-            VAULT_ITEM_KIND,
-            sealed,
-          );
-          if (!replaced) throw notFound();
-        }
-        const updated = buildItem({
-          ...fields,
-          ...(derived ?? {
-            hasUsername: current.hasUsername ?? false,
-            hasPassword: current.hasPassword ?? false,
-            hasTotp: current.hasTotp ?? false,
-            hasNote: current.hasNote ?? false,
-            ...(current.rpId !== undefined ? { rpId: current.rpId } : {}),
-            ...(current.brand !== undefined ? { brand: current.brand } : {}),
-            ...(current.last4 !== undefined ? { last4: current.last4 } : {}),
-            ...(current.sshAuth !== undefined
-              ? { sshAuth: current.sshAuth }
-              : {}),
-            ...(current.publicKey !== undefined
-              ? { publicKey: current.publicKey }
-              : {}),
-            ...(current.fingerprint !== undefined
-              ? { fingerprint: current.fingerprint }
-              : {}),
-            ...(current.keyType !== undefined
-              ? { keyType: current.keyType }
-              : {}),
-            ...(current.hasPassphrase !== undefined
-              ? { hasPassphrase: current.hasPassphrase }
-              : {}),
-            ...(current.type === "ssh_key"
-              ? {
-                  hasSudoPassword:
-                    rawPatch.sudoUsesSshPassword !== undefined
-                      ? (stored?.type === "ssh_key" &&
-                          stored.sudoPassword !== undefined) ||
-                        fields.sudoUsesSshPassword === true
-                      : current.hasSudoPassword,
-                }
-              : current.hasSudoPassword !== undefined
-                ? { hasSudoPassword: current.hasSudoPassword }
-                : {}),
-          }),
-          id: current.id,
-          type: current.type,
-          status: current.status,
-          source: current.source,
-          ...(current.botId !== undefined ? { botId: current.botId } : {}),
-          createdAt: current.createdAt,
-          updatedAt: at,
-          ...(expiresAt !== undefined ? { expiresAt } : {}),
-          ...(current.lastUsedAt !== undefined
-            ? { lastUsedAt: current.lastUsedAt }
-            : {}),
-        });
-        repo.update(userId, updated);
-        audit(
-          userId,
-          "vault.updated",
-          { handle: updated.id, name: updated.name },
-          at,
+      if (p.values?.type === "ssh_key" && p.values.privateKey !== undefined) {
+        return prepareSshValues(p.values, options.logger).then((prepared) =>
+          applyUpdate(conn.identity.userId, p, prepared),
         );
-        emit(userId, { type: "vault.changed", data: { item: updated } });
-        return updated;
-      });
-      return { item };
+      }
+      return applyUpdate(conn.identity.userId, p, p.values);
     },
 
     "vault.reveal": (conn, p) => {
@@ -1386,14 +1154,8 @@ export function createVaultItems(options: VaultItemsOptions) {
       const at = now();
       const item = repo.get(userId, p.id, at);
       if (!item) throw notFound();
-      const blob = vault.get(userId, item.id);
-      if (blob === null) throw notFound();
-      const values = parseStored(
-        VaultValues,
-        "vault item",
-        item.id,
-        readJson(blob, "vault item", item.id, "values"),
-      );
+      const values = readStoredValues(vault, userId, item.id);
+      if (values === undefined) throw notFound();
       audit(userId, "vault.revealed", { handle: item.id, name: item.name }, at);
       const totp =
         values.type === "login" && values.totp !== undefined
@@ -1421,8 +1183,6 @@ export function createVaultItems(options: VaultItemsOptions) {
             gone.push(id);
             continue;
           }
-          // An H-61 secret listed as a legacy item: its vault entry owns the row
-          // (`user_secrets.id` cascades from `vault_entries`), so one delete removes both.
           const secret = secrets.getSecret(userId, id);
           if (secret && vault.delete(userId, id)) {
             audit(
@@ -1475,9 +1235,6 @@ export function createVaultItems(options: VaultItemsOptions) {
             0,
             128,
           );
-          // SV-11: when the caller did not supply a custom name, detect only from the
-          // credential prefix (`""` name) so heuristic detector labels like
-          // "OpenAI-style key" never mis-bind ambiguous bare `sk-…` keys to OpenAI.
           const detectedService = explicitName
             ? undefined
             : (detectService(value, "")?.id ?? "custom");
@@ -1508,11 +1265,10 @@ export function createVaultItems(options: VaultItemsOptions) {
         const legacy = secrets.listAllSecrets(userId);
         for (const item of items) vault.delete(userId, item.id);
         for (const secret of legacy) vault.delete(userId, secret.handle);
-        const ids = [
+        emitRemoved(emit, userId, [
           ...items.map((item) => item.id),
           ...legacy.map((secret) => secret.handle),
-        ];
-        emitRemoved(emit, userId, ids);
+        ]);
         audit(
           userId,
           "vault.purged",
@@ -1521,24 +1277,21 @@ export function createVaultItems(options: VaultItemsOptions) {
         );
         return { items, legacy };
       });
-      // Their own path, so each discard is a `secret.quarantineResolved` event as well.
       const quarantines = options.quarantine.discardAll(userId);
       return { deleted: items.length + legacy.length + quarantines };
     },
 
-    "vault.ssh.generate": (conn, p) => {
-      const generated = generateSshKeypair(p.name);
+    "vault.ssh.generate": async (conn, p) => {
+      const generated = await generateSshKeypair(p.name);
       return {
         item: vaultAdd.add(conn.identity.userId, {
           type: "ssh_key",
-          fields: {
+          fields: compact({
             name: p.name,
-            ...(p.sshUsername !== undefined
-              ? { sshUsername: p.sshUsername }
-              : {}),
-            ...(p.hosts !== undefined ? { hosts: p.hosts } : {}),
-            ...(p.bots !== undefined ? { bots: p.bots } : {}),
-          },
+            sshUsername: p.sshUsername,
+            hosts: p.hosts,
+            bots: p.bots,
+          }) as VaultItemFields,
           values: {
             type: "ssh_key",
             privateKey: generated.privateKey,
@@ -1555,10 +1308,6 @@ export function createVaultItems(options: VaultItemsOptions) {
     },
   };
 
-  /**
-   * Deletes everything past its expiry, row and vault entry, and tells its owner. Called
-   * every {@link VAULT_SWEEP_MS} from assemble.ts, and by tests directly.
-   */
   function sweep(): number {
     const at = now();
     const byUser = new Map<UserId, string[]>();
@@ -1589,21 +1338,12 @@ export function createVaultItems(options: VaultItemsOptions) {
       client: PeerHandler<typeof ClientToHub, ClientConnection>;
     },
     sweep,
-    /** The caller's items as the list and the tool see them (tests, later use paths). */
     list: listItems,
-    /** SV-05: the one way a bot uses an item, by handle, with every rule applied. */
     resolveForBot,
     sudoForBot,
     sshSudoForBot,
-    /** OB-69: the owner's own key use, without a bot (capability test and Hub-level use). */
     resolveForOwner,
-    /** SV-05: the API keys `web_search` can use, newest first. */
     webSearchItems,
-    /**
-     * SV-11: remembers a host a person approved for a key, on the first use that named it.
-     * Appends it, touches `updatedAt`, and audits the binding (the name and the host, never
-     * a value). False when the item is gone, revoked, not an API key, or already full.
-     */
     bindHost(userId: UserId, id: string, host: string, at: number): boolean {
       const parsedHost = SecretHost.safeParse(host);
       if (!parsedHost.success) return false;
@@ -1612,7 +1352,6 @@ export function createVaultItems(options: VaultItemsOptions) {
         return false;
       const hosts = item.hosts ?? [];
       if (hosts.includes(parsedHost.data)) return true;
-      // `VaultItemFields.hosts` is capped at 16; a 17th binding is refused, not stored.
       if (hosts.length >= 16) return false;
       return stream.commit((emit) => {
         const updated = buildItem({
@@ -1631,18 +1370,8 @@ export function createVaultItems(options: VaultItemsOptions) {
         return true;
       });
     },
-    /**
-     * SV-08: adds an item through the same path as `vault.add`, for a bot-created passkey.
-     * Internal to the Hub (no client method), so a browser may store the credential it
-     * just made without a person typing it into a card.
-     */
     add: (userId: UserId, input: VaultAddInput): VaultItem =>
       vaultAdd.add(userId, input),
-    /**
-     * CN-04a: deletes one item a Hub subsystem owns (a connector's mailbox password or
-     * calendar URL) through the same path as `vault.delete`: the row, the sealed values,
-     * the audit row and the event. False for an unknown item or someone else's (alike).
-     */
     removeOwned(userId: UserId, id: string): boolean {
       const at = now();
       return stream.commit((emit) => {
@@ -1659,11 +1388,6 @@ export function createVaultItems(options: VaultItemsOptions) {
         return true;
       });
     },
-    /**
-     * SV-08: records a passkey's new signature counter after an assertion. Narrow on
-     * purpose: only an active passkey's sealed values change, never its metadata or handle,
-     * and no client RPC reaches it.
-     */
     recordPasskeyCounter(
       userId: UserId,
       id: string,
@@ -1678,22 +1402,8 @@ export function createVaultItems(options: VaultItemsOptions) {
       }
       if (item === null || item.type !== "passkey" || item.status !== "active")
         return false;
-      let values: VaultValues;
-      try {
-        const blob = vault.get(userId, item.id);
-        if (blob === null) return false;
-        values = parseStored(
-          VaultValues,
-          "vault item",
-          item.id,
-          readJson(blob, "vault item", item.id, "values"),
-        );
-      } catch {
-        return false;
-      }
-      if (values.type !== "passkey") return false;
-      // A counter that went backwards is a sign of a cloned or hostile node; keep the
-      // stored one rather than rewinding the record.
+      const values = readStoredValues(vault, userId, item.id);
+      if (values?.type !== "passkey") return false;
       if (
         !Number.isInteger(signCount) ||
         signCount < values.counter ||
@@ -1709,8 +1419,6 @@ export function createVaultItems(options: VaultItemsOptions) {
           JSON.stringify({ ...values, counter: signCount }),
         );
       } catch {
-        // The sign-in happened even if the counter could not be re-sealed; the tool still
-        // reports it rather than turning a success into an error.
         return false;
       }
     },
