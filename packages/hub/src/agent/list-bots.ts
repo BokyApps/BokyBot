@@ -1,8 +1,4 @@
-/**
- * The `list_bots` tool (DF-64): which of the user's bots this run can reach, so a bot (a
- * harness one above all, whose roster is not in a tool description) can answer "what other
- * bots do we have" and pick one for `delegate` or `order`. Read-only and Hub-side.
- */
+/** `list_bots` Hub tool (DF-64, RA-16). */
 import {
   type Bot,
   type BotId,
@@ -13,10 +9,7 @@ import { z } from "zod";
 import type { HubTool } from "../tools/types.ts";
 
 export const LIST_BOTS_TOOL = "list_bots";
-
-/** Bounds the output: a family Hub has a handful, never this many (PLAN.md, "End goal"). */
 export const MAX_LISTED_BOTS = 100;
-/** RA-16: a bot's device handles, bounded the same way (a family Hub has a handful). */
 const MAX_LISTED_DEVICES = 32;
 
 export const listBotsDef = defineTool({
@@ -28,27 +21,15 @@ export const listBotsDef = defineTool({
   risk: "read",
 });
 
-/** One reachable bot: display metadata only, never its instructions, model keys or owner. */
 export interface RosterEntry {
   id: BotId;
   name: string;
-  /** `api`, or the harness runtime it thinks with (DF-57). */
   brain: string;
-  /** The bot this run is. */
   you?: true;
-  /** Another user's bot, shared with this one (D-06). */
   shared?: true;
-  /**
-   * RA-16: the handles of the devices it can act on (in its device set, with a device tool
-   * enabled), so a bot can hand a device request to one that reaches it. Absent: none.
-   */
   devices?: string[];
 }
 
-/**
- * The roster, from `visible`: the run's user's `listVisible`, the very set `delegate` and
- * `order` resolve a name or id against, so nothing is listed that they would refuse.
- */
 export function botRoster(
   visible: readonly Bot[],
   o: {
@@ -90,7 +71,7 @@ export function listBotsTool(
             : {}),
         }),
         truncated: all.length > bots.length,
-        // A shared bot's name was written by another user (INV-10): it taints like one.
+        // Shared bot names are written by another user (INV-10).
         ...(bots.some((b) => b.shared) ? { taintSources: ["other_user"] } : {}),
       };
     },

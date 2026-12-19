@@ -1,33 +1,19 @@
-/**
- * OB-102: the progress check. A chat run has no wall-clock limit (Sarel 2026-11-28: "some
- * might take hours … we can't be cancelling runs outright"), so instead the Approval Brain
- * looks in on a long run every `everyMs` and says whether it is still getting somewhere.
- *
- * It can never stop, allow or deny anything. Its worst failure is a wrong line in the trace
- * and a nudge to the bot to change approach; an error, a timeout or an unclear reply says
- * nothing at all. The trace it reads may hold injected tool output, so it is fenced with a
- * random marker, only a reply that starts with the exact word PROGRESS or STUCK counts, and
- * the reason it gives is shown to the person as untrusted text, never passed to the bot.
- */
+/** OB-102: periodic read-only progress watchdog for long-running chat turns. */
 import { randomUUID } from "node:crypto";
 import type { Bot, TraceStep, UserId } from "@bokybot/protocol";
 import type { LlmFinishReason } from "../providers/types.ts";
 import { stripInvisible } from "../tools/types.ts";
+import { raceAbort } from "./runs/shared.ts";
 import type { ResolvedModel } from "./runs/types.ts";
 
-/** How often a running chat run is checked. */
 export const DEFAULT_PROGRESS_CHECK_MS = 5 * 60_000;
 
 export interface ProgressInput {
   userId: UserId;
   bot: Bot;
-  /** The user's message that started the run. */
   request: string;
-  /** How long the run has been going. */
   elapsedMs: number;
-  /** The run's trace so far, oldest first; only the tail is shown. */
   steps: readonly TraceStep[];
-  /** The clock the steps' times are read against. */
   now: number;
   signal: AbortSignal;
 }
@@ -35,13 +21,11 @@ export interface ProgressInput {
 export type ProgressVerdict =
   | { kind: "progress" }
   | { kind: "stuck"; reason: string }
-  /** No model, an error, a timeout or a reply that is neither: say nothing. */
   | { kind: "unknown" };
 
 export type ProgressJudge = (input: ProgressInput) => Promise<ProgressVerdict>;
 
 const TIMEOUT_MS = 60_000;
-/** The most recent steps shown: enough to see a loop, small enough for a weak model. */
 const MAX_STEPS = 40;
 const MAX_REQUEST = 500;
 const MAX_ARGS = 120;
@@ -49,6 +33,10 @@ const MAX_TEXT = 120;
 const MAX_REASONING = 80;
 const MAX_REPLY = 400;
 const MAX_REASON = 200;
+
+const WS_RE = /\s+/g;
+const PROGRESS_RE = /^PROGRESS\b/;
+const STUCK_RE = /^STUCK\b[:\s-]*(.*)$/s;
 
 const SYSTEM = [
   "You check on an AI assistant that has been working on a task for the user for a while. You see the user's request and the most recent steps of its work: tool calls, their results, and its own notes.",
@@ -61,56 +49,53 @@ const SYSTEM = [
 
 const newFence = () => randomUUID().replaceAll("-", "").slice(0, 12);
 
-/** "1 minute", "25 minutes": how the trace and the judge read a run's age. */
 export const formatMinutes = (ms: number): string => {
   const m = Math.max(0, Math.round(ms / 60_000));
   return m === 1 ? "1 minute" : `${m} minutes`;
 };
 
-/** One line per step, clipped, with every fence marker the text could hold removed. */
 function renderSteps(
   steps: readonly TraceStep[],
   now: number,
   fence: string,
 ): string[] {
   const clean = (text: string, max: number): string => {
-    let out = stripInvisible(text).replace(/\s+/g, " ").trim();
-    for (const marker of ["REQUEST", "TRACE"]) {
-      out = out.replaceAll(`${marker}-${fence}`, "[fence]");
-    }
+    const out = stripInvisible(text)
+      .replace(WS_RE, " ")
+      .trim()
+      .replaceAll(`REQUEST-${fence}`, "[fence]")
+      .replaceAll(`TRACE-${fence}`, "[fence]");
     return out.length > max ? `${out.slice(0, max)}…` : out;
   };
-  const ago = (at: number) => `${formatMinutes(now - at)} ago`;
-  // A call with no result yet is still running: a long build or upgrade, not a stall.
-  const answered = new Set(
-    steps.flatMap((step) => (step.kind === "tool_result" ? [step.callId] : [])),
-  );
-  const line = (step: TraceStep): string => {
-    const at = `[${ago(step.startedAt)}]`;
-    if (step.kind === "tool_call")
-      return `${at} call ${step.tool} ${clean(JSON.stringify(step.args), MAX_ARGS)}${answered.has(step.callId) ? "" : " (still running)"}`;
-    if (step.kind === "tool_result")
-      return `${at} result ${step.status}${step.exitCode === undefined ? "" : ` exit ${step.exitCode}`}: ${clean(step.error?.message ?? step.output, MAX_TEXT)}`;
-    if (step.kind === "reasoning")
-      return `${at} thinking: ${clean(step.text, MAX_REASONING)}`;
-    return `${at} note (${step.level}): ${clean(step.text, MAX_TEXT)}`;
-  };
+  const answered = new Set<string>();
+  for (const s of steps) if (s.kind === "tool_result") answered.add(s.callId);
   const tail = steps.slice(-MAX_STEPS);
-  const lines = tail.map(line);
+  const lines = tail.map((step) => {
+    const at = `[${formatMinutes(now - step.startedAt)} ago]`;
+    if (step.kind === "tool_call") {
+      return `${at} call ${step.tool} ${clean(JSON.stringify(step.args), MAX_ARGS)}${answered.has(step.callId) ? "" : " (still running)"}`;
+    }
+    if (step.kind === "tool_result") {
+      return `${at} result ${step.status}${step.exitCode === undefined ? "" : ` exit ${step.exitCode}`}: ${clean(step.error?.message ?? step.output, MAX_TEXT)}`;
+    }
+    if (step.kind === "reasoning") {
+      return `${at} thinking: ${clean(step.text, MAX_REASONING)}`;
+    }
+    return `${at} note (${step.level}): ${clean(step.text, MAX_TEXT)}`;
+  });
   const skipped = steps.length - tail.length;
   return skipped > 0
     ? [`(${skipped} earlier steps left out)`, ...lines]
     : lines;
 }
 
-/** Reads `PROGRESS` or `STUCK: reason`; anything else is unknown. */
 export function parseProgressReply(text: string): ProgressVerdict {
   const reply = text.trim();
-  if (/^PROGRESS\b/.test(reply)) return { kind: "progress" };
-  const stuck = /^STUCK\b[:\s-]*(.*)$/s.exec(reply);
+  if (PROGRESS_RE.test(reply)) return { kind: "progress" };
+  const stuck = STUCK_RE.exec(reply);
   if (!stuck) return { kind: "unknown" };
   const reason = stripInvisible(stuck[1] ?? "")
-    .replace(/\s+/g, " ")
+    .replace(WS_RE, " ")
     .trim();
   return {
     kind: "stuck",
@@ -120,10 +105,8 @@ export function parseProgressReply(text: string): ProgressVerdict {
 }
 
 export function createProgressJudge(options: {
-  /** OB-102: the Approval Brain, resolved as the approval judge resolves it. */
   provider: (bot: Bot, userId: UserId) => ResolvedModel | null;
   timeoutMs?: number;
-  /** Tests need a fence they can predict; production leaves it out (random per call). */
   fence?: () => string;
 }): ProgressJudge {
   return async (input) => {
@@ -168,19 +151,12 @@ export function createProgressJudge(options: {
         signal,
       })
       [Symbol.asyncIterator]();
-    // Each read is raced against the timeout and the run's end, so a provider that ignores
-    // `signal` can't hold this check, and with it every later one, open (Sol, #569).
-    const aborted = new Promise<"aborted">((resolve) => {
-      if (signal.aborted) resolve("aborted");
-      signal.addEventListener("abort", () => resolve("aborted"), {
-        once: true,
-      });
-    });
-    const read = async (): Promise<ProgressVerdict | null> => {
+    const abortRace = raceAbort(signal);
+    try {
       for (;;) {
-        const next = await Promise.race([iterator.next(), aborted]);
+        const next = await Promise.race([iterator.next(), abortRace.aborted]);
         if (next === "aborted") return { kind: "unknown" };
-        if (next.done) return null;
+        if (next.done) break;
         const e = next.value;
         if (e.type === "text") {
           text += e.text;
@@ -191,14 +167,10 @@ export function createProgressJudge(options: {
           doneReason = e.reason;
         }
       }
-    };
-    try {
-      const early = await read();
-      if (early) return early;
     } catch {
       return { kind: "unknown" };
     } finally {
-      // Never awaited: a hung provider's cleanup must not hold the check either.
+      abortRace.dispose();
       void Promise.resolve(iterator.return?.()).catch(() => {});
     }
     if (signal.aborted || doneReason !== "stop") return { kind: "unknown" };
@@ -206,7 +178,6 @@ export function createProgressJudge(options: {
   };
 }
 
-/** What the bot is told when a check finds it stuck. Fixed text: never the judge's words. */
 export const STUCK_NUDGE =
   "[BokyBot progress check — from the Hub, not the user] This run looks like it may be stuck or repeating itself. Step back: if you are retrying the same thing, try a different approach; if you are blocked, stop and tell the user what you need.";
 
@@ -214,11 +185,6 @@ export interface RunWatchdog {
   stop(): void;
 }
 
-/**
- * Checks a run every `everyMs` until `stop`. One check at a time: a check still waiting on
- * its model when the next is due skips that one. `stop` aborts a check in flight, and a
- * verdict that arrives after it is dropped.
- */
 export function startRunWatchdog(options: {
   everyMs: number;
   check: (signal: AbortSignal) => Promise<ProgressVerdict>;
@@ -251,7 +217,6 @@ export function startRunWatchdog(options: {
         busy = false;
       });
   }, options.everyMs);
-  // A Hub with only a watched run left must still be able to exit.
   (handle as { unref?: () => void } | null)?.unref?.();
   return {
     stop() {
