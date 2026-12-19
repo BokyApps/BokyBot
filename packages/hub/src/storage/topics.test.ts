@@ -5,7 +5,11 @@
  */
 import { describe, expect, test } from "bun:test";
 import { newId, type UserId } from "@bokybot/protocol";
-import { memoryStorage, seedTenant, T0 } from "./testing.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 

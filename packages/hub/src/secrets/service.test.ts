@@ -12,11 +12,15 @@ import {
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
 import { z } from "zod";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import { createAgentLoop } from "../agent/loop.ts";
 import type { ClientConnection } from "../connection.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { captureLogs } from "../testing.ts";
 import type { HubTool, HubToolContext } from "../tools/types.ts";
 import { openVault } from "../vault/index.ts";
 import { vaultItemsRepo } from "../vault-items/repo.ts";

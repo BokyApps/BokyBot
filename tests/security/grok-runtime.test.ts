@@ -11,13 +11,13 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotId, ConversationId } from "@bokybot/protocol";
-import { fakeAcpAgent } from "../../packages/hub/src/runtimes/acp.fake.ts";
 import {
   GROK_ASK_ALL,
   type GrokRuntimeOptions,
   grokRuntime,
 } from "../../packages/hub/src/runtimes/grok.ts";
 import type { SessionSpec } from "../../packages/hub/src/runtimes/types.ts";
+import { fakeAcpAgent } from "../../packages/hub/testing/runtimes/acp.fake.ts";
 
 const dirs: string[] = [];
 afterEach(async () => {

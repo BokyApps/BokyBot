@@ -8,9 +8,9 @@ import {
   type RuntimeId,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { ClientConnection } from "../connection.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
-import { captureLogs } from "../testing.ts";
 import { AnthropicProvider, DEFAULT_ANTHROPIC_VERSION } from "./anthropic.ts";
 import type { Lookup } from "./hosts.ts";
 import { createProviderService, MAX_FALLBACK_MODELS } from "./manage.ts";

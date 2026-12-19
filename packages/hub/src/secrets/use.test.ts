@@ -9,11 +9,11 @@ import {
   type SecretUse,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
 import type { PinnedInit } from "../net/egress.ts";
 import { type ToolCallRequest, ToolRouteError } from "../nodes/router.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
-import { captureLogs } from "../testing.ts";
 import type { HubTool } from "../tools/types.ts";
 import {
   createSecretUses,

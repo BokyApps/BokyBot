@@ -23,9 +23,12 @@ import {
 } from "@bokybot/hub";
 import { memoryStorage, seedTenant } from "@bokybot/hub/testing";
 import { type BotId, newId, type UserId } from "@bokybot/protocol";
+import {
+  createFakeAgentMail,
+  type FakeAgentMail,
+} from "../../testing/connectors/fake-agentmail.ts";
 import type { RunOrigin, SendParams } from "../agent/loop.ts";
 import type { HubToolContext } from "../tools/types.ts";
-import { createFakeAgentMail, type FakeAgentMail } from "./fake-agentmail.ts";
 
 const KEY = "am_test_0123456789abcdef";
 const OWNER = "sarel@example.com";

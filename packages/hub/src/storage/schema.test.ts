@@ -3,9 +3,14 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { newId } from "@bokybot/protocol";
+import {
+  ARGS_HASH,
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { isConstraintError } from "./errors.ts";
 import { MIGRATIONS } from "./migrations.ts";
-import { ARGS_HASH, memoryStorage, seedTenant, T0 } from "./testing.ts";
 
 const OWN_TABLES = [
   "users",

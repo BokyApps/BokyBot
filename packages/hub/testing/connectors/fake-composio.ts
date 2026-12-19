@@ -1,7 +1,7 @@
 /**
  * In-process fake of Composio REST v3.1 & Consumer MCP API for tests.
  */
-import type { PinnedFetch, PinnedInit } from "../net/egress.ts";
+import type { PinnedFetch, PinnedInit } from "../../src/net/egress.ts";
 
 export interface FakeComposioTool {
   slug: string;

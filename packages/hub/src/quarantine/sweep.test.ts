@@ -2,11 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { ErrorCode, newId, RpcError, type UserId } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createProfileMemory } from "../memory/profile.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { captureLogs } from "../testing.ts";
 import { openVault } from "../vault/index.ts";
 import {
   createQuarantine,

@@ -2,7 +2,7 @@
  * In-process fakes for remote MCP servers (`fakeMcpServer`, `fakeBokydo`, `fakeBokydoOAuth`).
  */
 import { createHash } from "node:crypto";
-import type { PinnedFetch, PinnedInit } from "../net/egress.ts";
+import type { PinnedFetch, PinnedInit } from "../../src/net/egress.ts";
 
 export interface FakeMcpTool {
   name: string;

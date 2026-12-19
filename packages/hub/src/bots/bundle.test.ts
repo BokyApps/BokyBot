@@ -6,8 +6,8 @@ import {
   RpcError,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { defaultBotInputs } from "../agent/prompt.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import {
   BOT_BUNDLE_API_VERSION,
   type BotBundleImportEnv,

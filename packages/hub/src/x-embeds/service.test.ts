@@ -12,11 +12,18 @@ import {
   ErrorCode,
   RpcError,
 } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import {
+  PNG_BYTES,
+  syndicationFixture,
+} from "../../testing/x-embeds/fixtures.ts";
 import { createAttachmentStore } from "../attachments/store.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { PinnedFetch } from "../net/egress.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
-import { PNG_BYTES, syndicationFixture } from "./fixtures.ts";
 import {
   createXEmbeds,
   X_POST_IMAGE_MAX,

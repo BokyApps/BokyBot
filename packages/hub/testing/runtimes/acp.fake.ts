@@ -1,5 +1,5 @@
-import type { AcpSpawn } from "./acp.ts";
-import { createEventQueue } from "./stdio-rpc.ts";
+import type { AcpSpawn } from "../../src/runtimes/acp.ts";
+import { createEventQueue } from "../../src/runtimes/stdio-rpc.ts";
 
 export type FakeAcpStep =
   | { update: Record<string, unknown> }

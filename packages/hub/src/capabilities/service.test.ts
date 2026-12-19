@@ -11,11 +11,11 @@ import {
   newId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { type AgentLoopOptions, createAgentLoop } from "../agent/loop.ts";
 import { createAttachmentStore } from "../attachments/store.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { openAiCapabilityAdapters } from "./openai-compatible.ts";
 import {

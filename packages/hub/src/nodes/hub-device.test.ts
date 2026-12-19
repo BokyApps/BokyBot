@@ -14,8 +14,8 @@ import {
   sign,
   verify,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { createLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import {
   createHubNode,
   ensureHubDevice,

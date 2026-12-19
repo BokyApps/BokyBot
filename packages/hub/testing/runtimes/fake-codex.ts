@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
-import type { CodexSpawn } from "./codex.ts";
-import { createEventQueue } from "./stdio-rpc.ts";
+import type { CodexSpawn } from "../../src/runtimes/codex.ts";
+import { createEventQueue } from "../../src/runtimes/stdio-rpc.ts";
 
 export type FakeCodexStep =
   | { notify: string; params?: Record<string, unknown> }

@@ -23,6 +23,11 @@ import {
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { RunOrigin, SendParams } from "../agent/runs/types.ts";
 import type { ClientConnection } from "../connection.ts";
 import { type Logger, silentLogger } from "../log.ts";
@@ -32,7 +37,6 @@ import {
   ANTIGRAVITY_AUTH_TRANSIENT,
   ANTIGRAVITY_SIGN_IN_REQUIRED,
 } from "../runtimes/antigravity.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import {
   createEventStream,
   type EventInput,

@@ -10,16 +10,20 @@ import {
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { z } from "zod";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
-import { captureLogs } from "../testing.ts";
-import { createEventStream } from "./event-stream.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import {
   drainEvents,
   nextEvents,
   type StreamHub,
   startStreamHub,
   subscribe,
-} from "./testing.ts";
+} from "../../testing/stream/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
+import { createEventStream } from "./event-stream.ts";
 
 let hub: StreamHub | undefined;
 afterEach(async () => {

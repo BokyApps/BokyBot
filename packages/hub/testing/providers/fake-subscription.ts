@@ -1,6 +1,6 @@
 // H-17 test doubles: fake xAI and ChatGPT subscription servers behind FetchLike.
-import { PRESETS } from "./subscription.ts";
-import type { FetchLike } from "./types.ts";
+import { PRESETS } from "../../src/providers/subscription.ts";
+import type { FetchLike } from "../../src/providers/types.ts";
 
 export interface FakeSubscriptionRequest {
   url: string;

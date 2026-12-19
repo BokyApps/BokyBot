@@ -16,11 +16,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
+import { rawGet, startTestHub, testConfig } from "../../testing/testing.ts";
 import { assembleHub } from "../assemble.ts";
 import { resolveConfig } from "../config/resolve.ts";
 import { createLogger } from "../log.ts";
 import { startHub } from "../server.ts";
-import { rawGet, startTestHub, testConfig } from "../testing.ts";
 import { ANDROID_APPS, androidRoutes, UNIFIED_ANDROID_APK } from "./android.ts";
 import { installRoutes } from "./routes.ts";
 

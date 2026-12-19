@@ -5,15 +5,15 @@ import {
   type TraceStep,
   type UserId,
 } from "@bokybot/protocol";
-import { isConstraintError, StorageError } from "./errors.ts";
-import { openStorage } from "./repos.ts";
 import {
   ARGS_HASH,
   memoryStorage,
   seedTenant,
   T0,
   type Tenant,
-} from "./testing.ts";
+} from "../../testing/storage/testing.ts";
+import { isConstraintError, StorageError } from "./errors.ts";
+import { openStorage } from "./repos.ts";
 
 const RUN_STATUSES = [
   "queued",

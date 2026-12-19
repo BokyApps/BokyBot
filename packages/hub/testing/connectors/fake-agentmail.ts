@@ -3,7 +3,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { compactObj } from "./shared.ts";
+import { compactObj } from "../../src/connectors/shared.ts";
 
 export interface FakeMail {
   inboxId: string;

@@ -3,13 +3,16 @@
  * `tests/security` suites. Not imported by production code.
  */
 import { ClientToHub, type Event, type User } from "@bokybot/protocol";
-import type { Authenticator } from "../auth.ts";
-import type { ConnectionHandler } from "../handler.ts";
-import { composeHandlers } from "../handler.ts";
-import type { Storage } from "../storage/repos.ts";
+import type { Authenticator } from "../../src/auth.ts";
+import type { ConnectionHandler } from "../../src/handler.ts";
+import { composeHandlers } from "../../src/handler.ts";
+import type { Storage } from "../../src/storage/repos.ts";
+import {
+  createEventStream,
+  type EventStream,
+} from "../../src/stream/event-stream.ts";
 import { memoryStorage, seedTenant, type Tenant } from "../storage/testing.ts";
 import { captureLogs, startTestHub, TestSocket } from "../testing.ts";
-import { createEventStream, type EventStream } from "./event-stream.ts";
 
 export interface StreamHub {
   storage: Storage;

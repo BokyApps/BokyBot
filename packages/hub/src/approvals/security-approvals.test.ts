@@ -18,11 +18,11 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { tools } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { CallToAuthorize } from "../agent/loop.ts";
 import { emailDescended } from "../agent/provenance.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import {
   HUB_CONFIG_CHANGE_TOOLS,

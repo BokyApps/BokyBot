@@ -52,8 +52,8 @@ import {
   openStorage,
 } from "../../packages/hub/src/storage/index.ts";
 import { runtimeSessionsRepo } from "../../packages/hub/src/storage/runtime-sessions.ts";
-import { seedTenant, T0 } from "../../packages/hub/src/storage/testing.ts";
 import { createEventStream } from "../../packages/hub/src/stream/index.ts";
+import { seedTenant, T0 } from "../../packages/hub/testing/storage/testing.ts";
 
 const cleanup: (() => Promise<unknown> | unknown)[] = [];
 afterEach(async () => {

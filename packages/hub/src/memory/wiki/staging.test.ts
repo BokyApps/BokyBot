@@ -9,7 +9,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ErrorCode } from "@bokybot/protocol";
-import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../../testing/storage/testing.ts";
 import type { HubToolContext } from "../../tools/types.ts";
 import {
   createWikiStaging,

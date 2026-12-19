@@ -32,12 +32,12 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
+import { fakeRuntime } from "../../testing/runtimes/fake.ts";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { createAttachmentStore } from "../attachments/store.ts";
 import { silentLogger } from "../log.ts";
 import { createQuarantine } from "../quarantine/index.ts";
-import { fakeRuntime } from "../runtimes/fake.ts";
 import { runtimeRegistry } from "../runtimes/index.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { openVault } from "../vault/index.ts";
 import { type CallToAuthorize, createAgentLoop } from "./loop.ts";

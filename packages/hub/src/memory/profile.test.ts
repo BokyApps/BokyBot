@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type Bot, newId } from "@bokybot/protocol";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { createProfileMemory, PROFILE_LIMITS } from "./profile.ts";
 
 function setup() {

@@ -1,10 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import {
+  rawGet,
+  startTestHub,
+  staticAuthenticator,
+} from "../../testing/testing.ts";
 import type { Identity } from "../auth.ts";
 import { composeHandlers } from "../handler.ts";
 import { createNodeService } from "../nodes/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
-import { rawGet, startTestHub, staticAuthenticator } from "../testing.ts";
 import { createDesktop, desktopRoutes, desktopSockets } from "./index.ts";
 
 const ORIGIN = "http://desk.test";

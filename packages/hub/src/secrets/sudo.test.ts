@@ -12,12 +12,16 @@ import {
   type ToolCallId,
   type UserId,
 } from "@bokybot/protocol";
+import {
+  captureLogs,
+  memoryStorage,
+  seedTenant,
+} from "../../testing/testing.ts";
 import type { CallToAuthorize } from "../agent/runs/types.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { DeviceDirectory } from "../nodes/index.ts";
 import { createTerminalSessions } from "../nodes/terminal-sessions.ts";
 import { createEventStream } from "../stream/index.ts";
-import { captureLogs, memoryStorage, seedTenant } from "../testing.ts";
 import type { HubToolContext } from "../tools/types.ts";
 import { openVault } from "../vault/vault.ts";
 import { createVaultItems } from "../vault-items/service.ts";

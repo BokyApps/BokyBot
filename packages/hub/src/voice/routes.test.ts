@@ -9,10 +9,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClientToHub } from "@bokybot/protocol";
+import { TestSocket, testConfig } from "../../testing/testing.ts";
 import { assembleHub } from "../assemble.ts";
 import { createLogger } from "../log.ts";
 import { startHub } from "../server.ts";
-import { TestSocket, testConfig } from "../testing.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {

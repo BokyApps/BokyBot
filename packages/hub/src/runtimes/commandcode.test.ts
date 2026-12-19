@@ -18,7 +18,10 @@ import {
 import { HANDOFF_LEAD } from "./history.ts";
 import type { RuntimeApproval, RuntimeEvent, SessionSpec } from "./types.ts";
 
-const FAKE = new URL("./fake-commandcode.ts", import.meta.url).pathname;
+const FAKE = new URL(
+  "../../testing/runtimes/fake-commandcode.ts",
+  import.meta.url,
+).pathname;
 const HOOK = new URL("./commandcode-hook.ts", import.meta.url).pathname;
 
 let dirs: string[] = [];

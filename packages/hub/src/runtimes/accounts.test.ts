@@ -7,9 +7,9 @@ import {
   type HarnessView,
   type ManagedRuntimeId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createAccountHome } from "./account-home.ts";
 import { runtimeAccountHandler } from "./accounts.ts";
 import { runtimeLogin } from "./login.ts";

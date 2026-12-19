@@ -10,6 +10,11 @@ import {
 } from "@bokybot/protocol";
 import { tools as sampleTools } from "@bokybot/protocol/testing";
 import { z } from "zod";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../../testing/storage/testing.ts";
 import { silentLogger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
 import {
@@ -19,7 +24,6 @@ import {
 } from "../../nodes/router.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
 import type { NewAuditEntry } from "../../storage/audit.ts";
-import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
 import type { HubTool } from "../../tools/types.ts";
 import type { Authorization, CallToAuthorize } from "../loop.ts";
 import { cleanUntrusted } from "../untrusted.ts";

@@ -15,6 +15,11 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { tools } from "@bokybot/protocol/testing";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../../testing/storage/testing.ts";
 import { createApprovals } from "../../approvals/service.ts";
 import type { ClientConnection } from "../../connection.ts";
 import { silentLogger } from "../../log.ts";
@@ -24,7 +29,6 @@ import {
 } from "../../projects/service.ts";
 import { createProjectTools } from "../../projects/tools.ts";
 import type { LlmMessage } from "../../providers/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
 import { createEventStream } from "../../stream/index.ts";
 import { buildClientBootstrap } from "../../wire/client-bootstrap.ts";
 import { createCostAccounting } from "../cost/tracker.ts";

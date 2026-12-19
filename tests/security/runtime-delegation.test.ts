@@ -26,12 +26,12 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
+import { runtimeRegistry } from "../../packages/hub/src/runtimes/index.ts";
+import type { HubTool } from "../../packages/hub/src/tools/types.ts";
 import {
   type FakeStep,
   fakeRuntime,
-} from "../../packages/hub/src/runtimes/fake.ts";
-import { runtimeRegistry } from "../../packages/hub/src/runtimes/index.ts";
-import type { HubTool } from "../../packages/hub/src/tools/types.ts";
+} from "../../packages/hub/testing/runtimes/fake.ts";
 
 // OB-98: each run writes its rules folder under the data dir, so it must be a real one.
 const HUB_DATA = mkdtempSync(

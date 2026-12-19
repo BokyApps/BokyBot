@@ -21,13 +21,13 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm, tools as sampleTools } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { CallToAuthorize } from "../agent/loop.ts";
 import { createAgentLoop } from "../agent/loop.ts";
 import type { Judge } from "../approvals/judge.ts";
 import { createApprovals } from "../approvals/service.ts";
 import { silentLogger } from "../log.ts";
 import type { BotPatch } from "../storage/bots.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { webFetchTool } from "../tools/web/fetch.ts";
 import {

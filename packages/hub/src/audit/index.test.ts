@@ -4,8 +4,12 @@
  */
 import { describe, expect, test } from "bun:test";
 import { ClientToHub, type UserId } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createAuditService } from "./index.ts";
 
 function setup() {

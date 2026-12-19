@@ -11,13 +11,17 @@ import {
   newId,
   type VaultItem,
 } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { createAttachmentStore } from "../attachments/store.ts";
 import { createLogger } from "../log.ts";
 import type { PinnedFetch } from "../net/egress.ts";
 import { createQuarantine } from "../quarantine/index.ts";
 import { GROK_NO_CREDITS } from "../runtimes/grok.ts";
 import type { run } from "../runtimes/scan.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { openVault } from "../vault/index.ts";
 import { createVaultItems } from "../vault-items/index.ts";

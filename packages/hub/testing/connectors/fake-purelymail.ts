@@ -10,8 +10,8 @@ import {
   type PurelymailSmtpFactory,
   type PurelymailSmtpMail,
   PurelymailSmtpError as SmtpErrorClass,
-} from "./purelymail.ts";
-import { hasCtrl } from "./shared.ts";
+} from "../../src/connectors/purelymail.ts";
+import { hasCtrl } from "../../src/connectors/shared.ts";
 
 let cachedTlsCreds: { key: string; cert: string } | undefined;
 

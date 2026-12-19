@@ -22,12 +22,6 @@ import {
   parseResult,
   RpcError,
 } from "@bokybot/protocol";
-import { ConfigError, loadConfig } from "./config.ts";
-import type { NodeConnection } from "./connection.ts";
-import { type ConnectionHandler, composeHandlers } from "./handler.ts";
-import { createLogger } from "./log.ts";
-import { type HubServer, startHub } from "./server.ts";
-import { createUiServer } from "./static.ts";
 import {
   type ConfigOverrides,
   errorCode,
@@ -42,7 +36,13 @@ import {
   type TestUi,
   testConfig,
   UI_INDEX,
-} from "./testing.ts";
+} from "../testing/testing.ts";
+import { ConfigError, loadConfig } from "./config.ts";
+import type { NodeConnection } from "./connection.ts";
+import { type ConnectionHandler, composeHandlers } from "./handler.ts";
+import { createLogger } from "./log.ts";
+import { type HubServer, startHub } from "./server.ts";
+import { createUiServer } from "./static.ts";
 
 let ui: TestUi;
 beforeAll(() => {

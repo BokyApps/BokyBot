@@ -1,7 +1,11 @@
 import { expect, test } from "bun:test";
 import { newId } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { restartBoundary } from "../agent/boundary.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import type { HubToolContext } from "../tools/types.ts";
 import { runtimeHistoryTools } from "./history.ts";
 

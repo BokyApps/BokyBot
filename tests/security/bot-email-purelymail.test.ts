@@ -34,12 +34,12 @@ import {
   authenticatedPurelymailSender,
   parseAuthoritativeAuthResults,
 } from "../../packages/hub/src/connectors/email-auth.ts";
+import type { HubToolContext } from "../../packages/hub/src/tools/types.ts";
 import {
   buildRawEmail,
   createFakeImap,
   createFakeSmtp,
-} from "../../packages/hub/src/connectors/fake-purelymail.ts";
-import type { HubToolContext } from "../../packages/hub/src/tools/types.ts";
+} from "../../packages/hub/testing/connectors/fake-purelymail.ts";
 
 const PASS = "pm_secret_app_pw_98765";
 const OWNER = "sarel@example.com";

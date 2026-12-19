@@ -18,13 +18,13 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm, tools } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { CallToAuthorize, ResolvedModel } from "../agent/loop.ts";
 import type {
   HarnessJudgeOptions,
   HarnessRun,
 } from "../approvals/harness-judge.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { approvalModelUsable, wireApprovals } from "./security.ts";
 

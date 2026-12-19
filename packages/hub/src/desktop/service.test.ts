@@ -6,9 +6,13 @@ import {
   ErrorCode,
   RpcError,
 } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { ClientConnection, NodeConnection } from "../connection.ts";
 import type { LiveNode } from "../nodes/registry.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createDesktop, type DesktopSocket } from "./service.ts";
 
 const BOX = "dsb_desk0000001";

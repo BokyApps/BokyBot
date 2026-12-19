@@ -1,16 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { DeviceId, DeviceInfo, UserId } from "@bokybot/protocol";
 import { FakeNode } from "@bokybot/protocol/testing";
-import { BOOTSTRAP_USER_ID, createTokenAuthenticator } from "../auth.ts";
-import { createLogger } from "../log.ts";
-import { deviceFactsRepo } from "../memory/device-facts.ts";
-import {
-  memoryStorage,
-  startTestHub,
-  TEST_DEVICE,
-  TEST_TOKEN,
-} from "../testing.ts";
-import { createNodeService } from "./index.ts";
 import {
   ALICE,
   BOB,
@@ -23,7 +13,17 @@ import {
   startTestbed,
   type Testbed,
   TOKENS,
-} from "./testbed.ts";
+} from "../../testing/nodes/testbed.ts";
+import {
+  memoryStorage,
+  startTestHub,
+  TEST_DEVICE,
+  TEST_TOKEN,
+} from "../../testing/testing.ts";
+import { BOOTSTRAP_USER_ID, createTokenAuthenticator } from "../auth.ts";
+import { createLogger } from "../log.ts";
+import { deviceFactsRepo } from "../memory/device-facts.ts";
+import { createNodeService } from "./index.ts";
 
 const beds: Testbed[] = [];
 afterEach(async () => {

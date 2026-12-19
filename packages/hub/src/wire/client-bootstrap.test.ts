@@ -7,10 +7,14 @@ import {
   type Task,
 } from "@bokybot/protocol";
 import { Hono } from "hono";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { turnedOff } from "../features.ts";
 import type { HubEnv } from "../http.ts";
 import { secretsRepo } from "../secrets/repo.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import {
   type ClientBootstrapPayload,
   clientBootstrapRoutes,

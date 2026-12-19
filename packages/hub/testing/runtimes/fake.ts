@@ -5,7 +5,7 @@ import type {
   RuntimeEvent,
   SessionSpec,
   TurnInput,
-} from "./types.ts";
+} from "../../src/runtimes/types.ts";
 
 export type FakeStep =
   | RuntimeEvent

@@ -24,11 +24,11 @@ import {
   verify,
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
+import { eventually } from "../../testing/nodes/testbed.ts";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { NodeConnection } from "../connection.ts";
 import { createNodeCatalog } from "../install/catalog.ts";
 import { createNodeRegistry } from "../nodes/registry.ts";
-import { eventually } from "../nodes/testbed.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createNodeUpdates } from "./nodes.ts";
 
 const cleanup: Array<() => void> = [];

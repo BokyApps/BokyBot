@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { memoryStorage, seedTenant } from "../../storage/testing.ts";
+import { memoryStorage, seedTenant } from "../../../testing/storage/testing.ts";
 import type { HubToolContext } from "../../tools/types.ts";
 import { createWikiStore } from "./store.ts";
 import { wikiTools } from "./tools.ts";

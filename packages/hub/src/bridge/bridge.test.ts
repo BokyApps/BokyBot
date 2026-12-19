@@ -16,13 +16,13 @@ import {
   type RunId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
+import { TestSocket, testConfig } from "../../testing/testing.ts";
 import type { ResolvedModel } from "../agent/loop.ts";
 import { ensureDefaultBot } from "../agent/prompt.ts";
 import { assembleHub } from "../assemble.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import { silentLogger } from "../log.ts";
 import { startHub } from "../server.ts";
-import { TestSocket, testConfig } from "../testing.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {

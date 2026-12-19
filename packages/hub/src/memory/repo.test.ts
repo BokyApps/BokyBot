@@ -10,8 +10,12 @@
  */
 import { describe, expect, test } from "bun:test";
 import { newId } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { isConstraintError } from "../storage/errors.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { type NewMemoryEntry, scopeProblem } from "./schema.ts";
 
 const T = T0 + 1_000_000;
