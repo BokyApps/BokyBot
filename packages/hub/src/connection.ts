@@ -1,3 +1,8 @@
+/**
+ * WebSocket connection lifecycle: `new -> hello -> auth -> authed`.
+ * Enforces pre-auth frame cap (16 KiB), strike limits, auth timeout, rate limiting,
+ * and identity binding (INV-03, PR-01, PR-06, PR-07, PR-12, PR-21).
+ */
 import { randomBytes } from "node:crypto";
 import {
   ClientToHub,
@@ -40,24 +45,6 @@ import type { ConnectionHandler } from "./handler.ts";
 import type { Logger } from "./log.ts";
 import type { JoinContext } from "./pairing/service.ts";
 
-/*
- * One WebSocket connection, from upgrade to close. It implements the lifecycle in
- * docs/protocol.md:
- *
- *   new ──hello──► hello ──auth──► authed
- *
- * - Before `authed`, frames are capped at LIMITS.preAuthFrameBytes, only PRE_AUTH_METHODS
- *   are accepted (anything else: Unauthenticated, then close), and the connection is
- *   closed if it hasn't authenticated within `ws.authTimeoutMs`.
- * - Every inbound frame goes through decodeFrame then parseInbound. A frame that fails
- *   either is an invalid frame: it gets an error reply (never for a notification) and a
- *   strike. `ws.maxInvalidFrames` strikes close the connection. An oversized frame closes
- *   it at once.
- * - After auth the connection is bound to an identity. Methods other than hello, auth and
- *   ping go to the ConnectionHandler.
- */
-
-/** Close codes (RFC 6455). */
 export const CLOSE = {
   normal: 1000,
   goingAway: 1001,
@@ -67,61 +54,39 @@ export const CLOSE = {
 } as const;
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const JOIN_METHODS = new Set([
+  "device.register",
+  "device.poll",
+  "device.enrollKey",
+  "device.enroll",
+]);
 
 export type ClientHello = ParamsOf<typeof ClientToHub, "client.hello">;
 export type NodeHello = ParamsOf<typeof NodeToHub, "node.hello">;
 
-/**
- * What a handler can do with an authenticated connection. `Out` is the table of methods
- * the Hub may send to this kind of peer (`HubToClient`, `HubToNode`).
- */
 export interface PeerConnection<
   Out extends MethodTable,
   I extends Identity,
   H,
 > {
-  /** Unique per connection within this Hub run. For logs and registries, not for authorization. */
   readonly id: number;
-  /** Who the connection authenticated as. Fixed for its whole life. */
   readonly identity: I;
-  /** What the peer said in its hello. Untrusted. */
   readonly hello: H;
   readonly remoteAddress: string;
   readonly closed: boolean;
-  /**
-   * Set for a node that authenticated by signature (H-12): what each signed `tool.call` is
-   * bound to (PR-12). Undefined for a token-authenticated node and for clients.
-   */
   readonly sessionId: string | undefined;
-  /** Sends a notification. False if the connection is closed (or the frame was dropped). */
   notify<M extends NotificationMethods<Out>>(
     method: M,
     params: ParamsIn<Out, M>,
   ): boolean;
-  /**
-   * Sends a request and resolves with its validated result. Rejects with the peer's
-   * `RpcError`, on timeout, or when the connection closes first.
-   */
   request<M extends RequestMethods<Out>>(
     method: M,
     params: ParamsIn<Out, M>,
     options?: { timeoutMs?: number },
   ): Promise<ResultOf<Out, M>>;
-  /** Sends a frame built with the protocol's `encode*` functions (for fan-out: encode once). */
   sendEncoded(frame: string): boolean;
-  /**
-   * True while the socket's send buffer is over the soft limit. A bulk sender (a replay)
-   * should stop and `await drained()` before sending more: Bun closes a connection whose
-   * buffer reaches the hard limit.
-   */
   backpressured(): boolean;
-  /** Resolves once the send buffer is back under the soft limit, or the connection closed. */
   drained(): Promise<void>;
-  /**
-   * Resolves `true` once the `*.auth` reply has gone out (every handler's `onOpen` accepted
-   * the peer), or `false` if the connection closes first. For work that must not happen
-   * while the peer could still be refused, e.g. H-06 replacing a device's live connection.
-   */
   whenReady(): Promise<boolean>;
   close(code?: number, reason?: string): void;
 }
@@ -137,42 +102,28 @@ export type NodeConnection = PeerConnection<
   NodeHello
 >;
 
-/** What Bun keeps with the socket. */
-/**
- * RD-02: a desktop viewer's socket carries the box it was opened for. It is never a
- * `Connection`: the browser speaks the box's own protocol, not BokyBot's JSON-RPC.
- */
 export interface DesktopSocketData {
   tunnelId: string;
   boxId: DesktopBoxId;
   deviceId: DeviceId;
   userId: UserId;
-  /** The path inside the box (its WebSocket path), already stripped of the prefix. */
   path: string;
 }
 
 export interface WsData {
   role: ConnectionRole | "desktop";
   remoteAddress: string;
-  /** The `HttpOnly` session cookie the upgrade carried (H-10); used by `session` auth only. */
   sessionCookie?: string;
-  /** RD-02: present only on a `/desktop/<boxId>/` upgrade. */
   desktop?: DesktopSocketData;
   conn?: Connection;
 }
 
-/** The slice of Bun's ServerWebSocket this class uses. */
 export interface Socket {
   send(data: string): number;
   close(code?: number, reason?: string): void;
-  /** Bytes queued but not yet written. Bun's ServerWebSocket has it; test doubles may not. */
   getBufferedAmount?(): number;
 }
 
-/**
- * Above this many queued bytes a bulk sender pauses (see `backpressured`). Well under the
- * server's hard `backpressureLimit`, so a paced sender never trips it.
- */
 export const SOFT_BACKPRESSURE_BYTES = 1024 * 1024;
 
 export interface ConnectionDeps {
@@ -182,17 +133,10 @@ export interface ConnectionDeps {
   logger: Logger;
   hubVersion: string;
   onClosed(conn: Connection): void;
-  /** For the rate limit's clock. Default `Date.now`. */
   now?: () => number;
-  /**
-   * Joining by sign-in (H-12): serves the pre-auth `device.register` and `device.poll`, and
-   * puts the Hub key's fingerprint in the hello of a node and of a client. Without it the
-   * join is refused, and a client is told no key.
-   */
   pairing?: PreAuthPairing;
 }
 
-/** The slice of the pairing service the connection layer calls before auth. */
 export interface PreAuthPairing {
   hubKeyId: string;
   register(
@@ -206,12 +150,10 @@ export interface PreAuthPairing {
     ctx: JoinContext,
     params: ParamsOf<typeof NodeToHub, "device.poll">,
   ): Promise<ResultOf<typeof NodeToHub, "device.poll">>;
-  /** RA-02: this connection's sealing key for `device.enroll`, and its private half. */
   enrollKey?(ctx: JoinContext): Promise<{
     result: ResultOf<typeof NodeToHub, "device.enrollKey">;
     privateKey: CryptoKey;
   }>;
-  /** RA-02: joining by signing in on the device. Optional: a Hub without it refuses. */
   enroll?(
     ctx: JoinContext,
     params: ParamsOf<typeof NodeToHub, "device.enroll">,
@@ -226,7 +168,6 @@ interface Pending {
 }
 
 type Stage = "new" | "hello" | "authing" | "authed";
-
 type RequestMsg = {
   kind: "request";
   id: RpcId;
@@ -239,46 +180,36 @@ type NotificationMsg = {
   params: unknown;
 };
 type Handler = (conn: never, params: unknown) => unknown;
+type AuditKind =
+  | "preauth.rejected"
+  | "frame.rejected"
+  | "connection.closed"
+  | "auth.denied"
+  | "auth.error"
+  | "join.refused";
 
 let nextConnectionId = 1;
-
-function versionError(): RpcError {
-  return new RpcError(
-    ErrorCode.UnsupportedVersion,
-    `unsupported protocol version (this hub speaks ${PROTOCOL_VERSION})`,
-  );
-}
 
 export class Connection {
   readonly id = nextConnectionId++;
   readonly role: ConnectionRole;
   readonly remoteAddress: string;
   private readonly sessionCookie: string | undefined;
-  // Set during the handshake, before any handler can see the connection.
   identity!: Identity;
   hello: unknown;
   closed = false;
-  /**
-   * For a node that authenticated by signature (H-12): binds each signed `tool.call` to
-   * this connection (PR-12, T2.04). Undefined for a token-authenticated node.
-   */
   sessionId: string | undefined;
-  /** The join request this pre-auth connection registered (H-12), for a poll without proof. */
   private joining: string | undefined;
-  /** RA-02: this connection's `device.enrollKey` (its private half stays here). */
   private seal:
     | { privateKey: CryptoKey; sealKey: string }
     | "pending"
     | undefined;
-
   private stage: Stage = "new";
   private nonce = "";
   private strikes = 0;
   private framesBeforeAuth = 0;
-  /** SEC-05 token bucket: frames this connection may still send right now. */
   private allowance: number | undefined;
   private refilledAt = 0;
-  /** Frames refused in a row; another burst's worth of them closes the connection. */
   private overLimit = 0;
   private lastSentAt = Date.now();
   private nextRequestId = 1;
@@ -293,7 +224,6 @@ export class Connection {
   private readonly ready = new Promise<boolean>((resolve) => {
     this.settleReady = resolve;
   });
-
   private readonly inTable: MethodTable;
   private readonly outTable: MethodTable;
   private readonly helloMethod: string;
@@ -314,7 +244,6 @@ export class Connection {
     this.outTable = client ? HubToClient : HubToNode;
     this.helloMethod = client ? "client.hello" : "node.hello";
     this.authMethod = client ? "client.auth" : "node.auth";
-
     this.authTimer = setTimeout(() => {
       if (this.stage !== "authed") {
         this.audit("connection.closed", "auth timeout");
@@ -328,20 +257,8 @@ export class Connection {
     return this.deps.logger;
   }
 
-  /**
-   * Records a refusal where a production Hub keeps it (warn, not debug), tagged with an
-   * `audit` kind (INV-03, PR-04). Until H-14's audit table exists this log line *is* the
-   * audit record; tests/security reads it through the harness's AuditProbe. One line per
-   * refusal, and strikes close the connection quickly, so a peer can't flood the log.
-   */
   private audit(
-    kind:
-      | "preauth.rejected"
-      | "frame.rejected"
-      | "connection.closed"
-      | "auth.denied"
-      | "auth.error"
-      | "join.refused",
+    kind: AuditKind,
     reason: string,
     extra: Record<string, unknown> = {},
   ): void {
@@ -365,13 +282,10 @@ export class Connection {
     });
   }
 
-  // ── Sending ───────────────────────────────────────────────────────────────────
-
   sendEncoded(frame: string): boolean {
     if (this.closed) return false;
     this.lastSentAt = Date.now();
     try {
-      // 0 means the socket dropped it; -1 means it is queued behind backpressure.
       return this.socket.send(frame) !== 0;
     } catch {
       return false;
@@ -391,10 +305,8 @@ export class Connection {
     return new Promise((resolve) => this.drainWaiters.push(resolve));
   }
 
-  /** The socket flushed some of its buffer (Bun's `drain` callback). */
   onDrain(): void {
-    if (this.backpressured()) return;
-    this.releaseDrainWaiters();
+    if (!this.backpressured()) this.releaseDrainWaiters();
   }
 
   private releaseDrainWaiters(): void {
@@ -436,12 +348,7 @@ export class Connection {
         this.pending.delete(id);
         reject(new RpcError(ErrorCode.Internal, `${method} timed out`));
       }, options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
-      this.pending.set(id, {
-        method,
-        timer,
-        resolve,
-        reject,
-      });
+      this.pending.set(id, { method, timer, resolve, reject });
       this.sendEncoded(frame);
     });
   }
@@ -456,8 +363,6 @@ export class Connection {
     );
   }
 
-  // ── Closing ───────────────────────────────────────────────────────────────────
-
   close(code: number = CLOSE.normal, reason = ""): void {
     if (!this.closed) {
       this.closed = true;
@@ -470,7 +375,6 @@ export class Connection {
     this.cleanup();
   }
 
-  /** Runs once, from `close()` or from the socket's close event, whichever comes first. */
   cleanup(): void {
     if (this.cleaned) return;
     this.cleaned = true;
@@ -497,22 +401,15 @@ export class Connection {
       : ws.clientFramesPerSecond;
   }
 
-  private burst(): number {
-    return this.rate() * 2;
-  }
-
-  /** Takes one frame from the bucket; false if it is empty. */
   private withinRate(): boolean {
     const now = (this.deps.now ?? Date.now)();
+    const burst = this.rate() * 2;
     if (this.allowance === undefined) {
-      this.allowance = this.burst();
+      this.allowance = burst;
       this.refilledAt = now;
     }
     const elapsed = Math.max(0, now - this.refilledAt) / 1000;
-    this.allowance = Math.min(
-      this.burst(),
-      this.allowance + elapsed * this.rate(),
-    );
+    this.allowance = Math.min(burst, this.allowance + elapsed * this.rate());
     this.refilledAt = now;
     if (this.allowance < 1) return false;
     this.allowance -= 1;
@@ -528,15 +425,11 @@ export class Connection {
     }
   }
 
-  /** Sends the error and ends the connection (a failed hello or auth). */
   private refuse(id: RpcId, error: RpcError, reason: string): void {
     this.reply(id, error);
     this.close(CLOSE.policy, reason);
   }
 
-  // ── Inbound ───────────────────────────────────────────────────────────────────
-
-  /** Entry point for every frame the peer sends. Never throws. */
   onFrame(data: string | Buffer): void {
     try {
       this.handleFrame(data);
@@ -549,6 +442,7 @@ export class Connection {
   private handleFrame(data: string | Buffer): void {
     if (this.closed) return;
     const authed = this.stage === "authed";
+    const limit = authed ? LIMITS.frameBytes : LIMITS.preAuthFrameBytes;
     if (
       !authed &&
       ++this.framesBeforeAuth > this.deps.config.ws.maxPreAuthFrames
@@ -557,17 +451,14 @@ export class Connection {
       this.close(CLOSE.policy, "too many frames before auth");
       return;
     }
-
     if (authed && !this.withinRate()) {
       this.overLimit++;
-      if (this.overLimit > this.burst()) {
+      if (this.overLimit > this.rate() * 2) {
         this.audit("connection.closed", "rate limit");
         this.close(CLOSE.policy, "rate limit");
         return;
       }
       if (this.overLimit === 1) this.audit("frame.rejected", "rate limit");
-      // A request gets an answer it can back off on; a notification is dropped silently,
-      // as JSON-RPC requires. Nothing past the id is parsed: refusing must stay cheap.
       const id = typeof data === "string" ? requestIdOf(data) : undefined;
       if (id !== undefined) {
         this.reply(id, new RpcError(ErrorCode.RateLimited, "rate limit"));
@@ -576,34 +467,25 @@ export class Connection {
     }
     if (authed) this.overLimit = 0;
 
-    // One JSON-RPC message per *text* frame. An oversized binary frame is still oversized:
-    // treat it like a text one (PR-01), or the transport's limit becomes the real cap.
-    if (
-      typeof data !== "string" &&
-      data.byteLength > (authed ? LIMITS.frameBytes : LIMITS.preAuthFrameBytes)
-    ) {
-      this.reply(
-        null,
-        new RpcError(ErrorCode.PayloadTooLarge, "frame too large"),
-      );
-      this.audit("connection.closed", "frame too large", { binary: true });
-      this.close(CLOSE.tooBig, "frame too large");
-      return;
-    }
     if (typeof data !== "string") {
-      this.reply(
-        null,
-        new RpcError(ErrorCode.ParseError, "binary frames are not supported"),
-      );
-      this.strike("binary frame");
+      if (data.byteLength > limit) {
+        this.reply(
+          null,
+          new RpcError(ErrorCode.PayloadTooLarge, "frame too large"),
+        );
+        this.audit("connection.closed", "frame too large", { binary: true });
+        this.close(CLOSE.tooBig, "frame too large");
+      } else {
+        this.reply(
+          null,
+          new RpcError(ErrorCode.ParseError, "binary frames are not supported"),
+        );
+        this.strike("binary frame");
+      }
       return;
     }
 
-    const frame = decodeFrame(
-      data,
-      authed ? LIMITS.frameBytes : LIMITS.preAuthFrameBytes,
-    );
-
+    const frame = decodeFrame(data, limit);
     if (frame.kind === "invalid") {
       this.reply(frame.id, frame.error);
       if (frame.error.code === ErrorCode.PayloadTooLarge) {
@@ -614,14 +496,12 @@ export class Connection {
       }
       return;
     }
-
     if (frame.kind === "result" || frame.kind === "error") {
       if (authed) this.onResponse(frame);
       else this.strike("response before auth");
       return;
     }
 
-    // Before auth only the lifecycle methods are allowed, whatever else the frame says.
     const preAuth: readonly string[] = PRE_AUTH_METHODS[this.role];
     if (!authed && !preAuth.includes(frame.method)) {
       if (frame.kind === "request") {
@@ -639,7 +519,6 @@ export class Connection {
 
     const parsed = parseInbound(this.inTable, frame);
     if (!parsed.ok) {
-      // Never reply to a notification, not even with an error.
       if (frame.kind === "request") this.reply(parsed.id, parsed.error);
       this.strike(parsed.error.message);
       return;
@@ -654,37 +533,31 @@ export class Connection {
     }
 
     if (msg.kind === "request") {
-      switch (msg.method) {
-        case this.helloMethod:
-          this.onHello(msg);
-          return;
-        case this.authMethod:
-          this.onAuth(msg).catch((err) => {
-            // E.g. an identity that doesn't fit the auth reply: fail closed.
-            this.log.error("authentication crashed", { conn: this.id, err });
-            this.close(CLOSE.internal, "internal error");
-          });
-          return;
-        case "ping":
-          this.respond(msg.id, "ping", {
-            t: (msg.params as { t?: number }).t ?? Date.now(),
-          });
-          return;
-        case "device.register":
-        case "device.poll":
-        case "device.enrollKey":
-        case "device.enroll":
-          if (this.role === "node" && !authed) {
-            this.onJoin(msg).catch((err) => {
-              this.log.error("joining crashed", { conn: this.id, err });
-              this.close(CLOSE.internal, "internal error");
-            });
-            return;
-          }
+      if (msg.method === this.helloMethod) {
+        this.onHello(msg);
+        return;
+      }
+      if (msg.method === this.authMethod) {
+        this.onAuth(msg).catch((err) => {
+          this.log.error("authentication crashed", { conn: this.id, err });
+          this.close(CLOSE.internal, "internal error");
+        });
+        return;
+      }
+      if (msg.method === "ping") {
+        this.respond(msg.id, "ping", {
+          t: (msg.params as { t?: number }).t ?? Date.now(),
+        });
+        return;
+      }
+      if (this.role === "node" && !authed && JOIN_METHODS.has(msg.method)) {
+        this.onJoin(msg).catch((err) => {
+          this.log.error("joining crashed", { conn: this.id, err });
+          this.close(CLOSE.internal, "internal error");
+        });
+        return;
       }
     }
-    // Handlers assume an authenticated identity (INV-03). A pre-auth method this class
-    // doesn't serve itself (`pair.*` until H-12) must never reach one without it.
     if (!authed) {
       if (msg.kind === "request") {
         this.reply(
@@ -700,44 +573,31 @@ export class Connection {
     this.dispatch(msg);
   }
 
-  /** hello exactly once, then auth exactly once. */
   private lifecycleError(method: string): RpcError | undefined {
+    const err = (msg: string) => new RpcError(ErrorCode.InvalidRequest, msg);
     if (method === this.helloMethod && this.stage !== "new") {
-      return new RpcError(ErrorCode.InvalidRequest, "already said hello");
+      return err("already said hello");
     }
-    if (
-      method === "device.register" ||
-      method === "device.poll" ||
-      method === "device.enrollKey" ||
-      method === "device.enroll"
-    ) {
-      if (this.stage === "new") {
-        return new RpcError(ErrorCode.InvalidRequest, "send hello first");
-      }
-      if (this.stage !== "hello") {
-        return new RpcError(ErrorCode.InvalidRequest, "already authenticated");
-      }
+    if (JOIN_METHODS.has(method)) {
+      if (this.stage === "new") return err("send hello first");
+      if (this.stage !== "hello") return err("already authenticated");
       if (
         (method === "device.register" || method === "device.enroll") &&
         this.joining !== undefined
       ) {
-        return new RpcError(ErrorCode.InvalidRequest, "already registered");
+        return err("already registered");
       }
-      // One sealing key per connection, asked for before the enrolment it is for.
       if (
         method === "device.enrollKey" &&
         (this.seal !== undefined || this.joining !== undefined)
       ) {
-        return new RpcError(ErrorCode.InvalidRequest, "already asked");
+        return err("already asked");
       }
     }
     if (method === this.authMethod) {
-      if (this.stage === "new") {
-        return new RpcError(ErrorCode.InvalidRequest, "send hello first");
-      }
+      if (this.stage === "new") return err("send hello first");
       if (this.stage !== "hello") {
-        return new RpcError(
-          ErrorCode.InvalidRequest,
+        return err(
           this.stage === "authed"
             ? "already authenticated"
             : "authentication in progress",
@@ -750,7 +610,14 @@ export class Connection {
   private onHello(msg: RequestMsg): void {
     const params = msg.params as { protocolVersion: number };
     if (params.protocolVersion !== PROTOCOL_VERSION) {
-      this.refuse(msg.id, versionError(), "unsupported version");
+      this.refuse(
+        msg.id,
+        new RpcError(
+          ErrorCode.UnsupportedVersion,
+          `unsupported protocol version (this hub speaks ${PROTOCOL_VERSION})`,
+        ),
+        "unsupported version",
+      );
       return;
     }
     this.hello = msg.params;
@@ -762,22 +629,18 @@ export class Connection {
       nonce: this.nonce,
       heartbeatMs: this.deps.config.ws.heartbeatMs,
       maxFrameBytes: LIMITS.frameBytes,
-      // The Hub names its key to every connection: a node pins it when it joins, an app
-      // pins it when it signs in (SEC-30, INV-18).
       ...(this.deps.pairing ? { hubKeyId: this.deps.pairing.hubKeyId } : {}),
     });
   }
 
-  /** `device.register` / `device.poll` (H-12): served here, never by a handler (INV-03). */
   private async onJoin(msg: RequestMsg): Promise<void> {
     const pairing = this.deps.pairing;
-    if (!pairing) {
+    const unimplemented = () =>
       this.reply(
         msg.id,
         new RpcError(ErrorCode.MethodNotFound, "not implemented"),
       );
-      return;
-    }
+    if (!pairing) return unimplemented();
     const ctx: JoinContext = {
       nonce: this.nonce,
       remoteAddress: this.remoteAddress,
@@ -787,7 +650,6 @@ export class Connection {
     };
     try {
       if (msg.method === "device.register") {
-        // Claimed before the await, so a second register on this connection is refused.
         this.joining = "";
         const r = await pairing.register(
           ctx,
@@ -796,27 +658,13 @@ export class Connection {
         this.joining = r.userCode;
         if (!this.closed) this.respond(msg.id, "device.register", r.result);
       } else if (msg.method === "device.enrollKey") {
-        if (!pairing.enrollKey) {
-          this.reply(
-            msg.id,
-            new RpcError(ErrorCode.MethodNotFound, "not implemented"),
-          );
-          return;
-        }
-        // Claimed before the await, so a second ask on this connection is refused.
+        if (!pairing.enrollKey) return unimplemented();
         this.seal = "pending";
         const r = await pairing.enrollKey(ctx);
         this.seal = { privateKey: r.privateKey, sealKey: r.result.sealKey };
         if (!this.closed) this.respond(msg.id, "device.enrollKey", r.result);
       } else if (msg.method === "device.enroll") {
-        if (!pairing.enroll) {
-          this.reply(
-            msg.id,
-            new RpcError(ErrorCode.MethodNotFound, "not implemented"),
-          );
-          return;
-        }
-        // One try per connection, like a register: a guesser has to reconnect each time.
+        if (!pairing.enroll) return unimplemented();
         this.joining = "";
         const r = await pairing.enroll(
           ctx,
@@ -855,7 +703,6 @@ export class Connection {
       nodeNonce?: string;
       sig?: string;
     };
-    // A session comes as a param (apps) or as the cookie the upgrade carried (browsers).
     if (
       params.method === "session" &&
       this.role === "client" &&
@@ -864,7 +711,6 @@ export class Connection {
     ) {
       params.token = this.sessionCookie;
     }
-    // A paired node signs over this connection's nonce (H-12): no token, a signature.
     const deviceSig =
       params.method === "device-sig" &&
       this.role === "node" &&
@@ -892,19 +738,21 @@ export class Connection {
       );
       return;
     }
-    const { token } = params;
     const device =
       this.role === "node" ? (this.hello as NodeHello).device : undefined;
-
     let identity: Identity | null;
     try {
-      identity = await this.deps.authenticator.authenticate(this.role, token, {
-        method: params.method as "token" | "session" | "device-sig",
-        ...(deviceSig ? { deviceSig } : {}),
-        nonce: this.nonce,
-        remoteAddress: this.remoteAddress,
-        ...(device ? { device } : {}),
-      });
+      identity = await this.deps.authenticator.authenticate(
+        this.role,
+        params.token,
+        {
+          method: params.method as "token" | "session" | "device-sig",
+          ...(deviceSig ? { deviceSig } : {}),
+          nonce: this.nonce,
+          remoteAddress: this.remoteAddress,
+          ...(device ? { device } : {}),
+        },
+      );
     } catch (err) {
       this.log.error("authenticator failed", { conn: this.id, err });
       this.audit("auth.error", "authenticator failed");
@@ -918,8 +766,6 @@ export class Connection {
       return;
     }
     if (this.closed) return;
-
-    // A different role than the endpoint's would let a node token act as a client.
     if (!identity || identity.role !== this.role) {
       this.audit("auth.denied", identity ? "wrong role" : "invalid credential");
       this.refuse(
@@ -934,13 +780,10 @@ export class Connection {
       this.sessionId = await deriveSessionId(this.nonce, deviceSig.nodeNonce);
       if (this.closed) return;
     }
-
     this.opened = true;
     try {
       await this.peerHandler()?.onOpen?.(this as never);
     } catch (err) {
-      // A handler may refuse deliberately with an RpcError (e.g. Forbidden for a revoked
-      // device), so the peer knows not to retry. Anything else is an internal failure.
       const refusal =
         err instanceof RpcError
           ? err
@@ -955,7 +798,6 @@ export class Connection {
       return;
     }
     if (this.closed) return;
-
     this.stage = "authed";
     clearTimeout(this.authTimer);
     this.startHeartbeat();
@@ -970,7 +812,6 @@ export class Connection {
             deviceName: identity.deviceName,
           },
     );
-    // Settling twice is a no-op, so a close later can't flip it back.
     this.settleReady(true);
     this.log.info("connection authenticated", {
       conn: this.id,
@@ -981,7 +822,6 @@ export class Connection {
     });
   }
 
-  /** Either side pings after `heartbeatMs` of silence. A peer that never answers is dropped. */
   private startHeartbeat(): void {
     const { heartbeatMs } = this.deps.config.ws;
     this.heartbeatTimer = setInterval(
@@ -1000,7 +840,6 @@ export class Connection {
     this.heartbeatTimer.unref?.();
   }
 
-  /** The reply to a request the Hub sent (a ping, a `tool.call`...). */
   private onResponse(
     frame:
       | { kind: "result"; id: RpcId; result: unknown }
@@ -1012,12 +851,10 @@ export class Connection {
   ): void {
     if (frame.id === null) return;
     const pending = this.pending.get(frame.id);
-    // Late, duplicate or unsolicited: nothing is waiting for it.
     if (!pending) return;
     this.pending.delete(frame.id);
     clearTimeout(pending.timer);
     if (frame.kind === "error") {
-      // The peer's `data` is untrusted and dropped.
       pending.reject(new RpcError(frame.error.code, frame.error.message));
       return;
     }
@@ -1026,15 +863,12 @@ export class Connection {
       pending.method as never,
       frame.result,
     );
-    if (result.ok) {
-      pending.resolve(result.result);
-    } else {
+    if (result.ok) pending.resolve(result.result);
+    else {
       pending.reject(result.error);
       this.strike("invalid result");
     }
   }
-
-  // ── Handlers ──────────────────────────────────────────────────────────────────
 
   private peerHandler() {
     const h = this.deps.handler;
@@ -1049,13 +883,10 @@ export class Connection {
       methods && Object.hasOwn(methods, msg.method)
         ? methods[msg.method]
         : undefined;
-
     if (msg.kind === "notification") {
       if (fn) this.guard(msg.method, () => fn(this as never, msg.params));
       return;
     }
-
-    // PR-07: a request id that is still being handled can't be reused.
     if (this.inflight.has(msg.id)) {
       this.reply(
         msg.id,
@@ -1101,7 +932,6 @@ export class Connection {
         this.reply(msg.id, err);
         return;
       }
-      // Details go to the log. PR-06: nothing about the failure goes to the peer.
       this.log.error("handler failed", {
         conn: this.id,
         method: msg.method,
@@ -1111,7 +941,6 @@ export class Connection {
     }
   }
 
-  /** Runs `fn` where a throw or a rejection is only logged. */
   private guard(what: string, fn: () => unknown): void {
     try {
       const out = fn();
@@ -1126,10 +955,6 @@ export class Connection {
   }
 }
 
-/**
- * The id of a request frame, read cheaply for a rate-limit refusal: a short prefix is
- * parsed only if the frame is small, and anything unexpected means "no id" (no reply).
- */
 function requestIdOf(data: string): RpcId | undefined {
   if (data.length > 4096) return undefined;
   try {

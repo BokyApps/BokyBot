@@ -1,30 +1,23 @@
 /**
- * Lean gzipped client bootstrap (`GET /api/client/bootstrap`): gives mobile and fresh clients
- * a point-in-time consistent state snapshot in one HTTP request, bounded to recent messages
- * per conversation and completely excluding historical `trace_steps` (which are loaded on
- * demand via `run.traceSteps`).
- *
- * Security (INV-04, INV-05, PR-27):
- * - Authenticates via `Authorization: Bearer <token>` or `boky_session` cookie (fail-closed;
- *   a Bearer header never falls back to a cookie).
- * - Every query is scoped to the authenticated `userId`.
- * - Shared bots and shared devices have `sharedWith` redacted for non-owners.
- * - Response carries `Cache-Control: no-store` and `Vary: Accept-Encoding`.
+ * Lean gzipped client bootstrap (`GET /api/client/bootstrap`): single consistent SQLite
+ * snapshot with batched message/run queries and async gzip compression.
+ * Security (INV-04, INV-05, PR-27): Bearer or cookie auth (fail-closed), scoped to `userId`,
+ * `sharedWith` redacted for non-owners, `Cache-Control: no-store`, `Vary: Accept-Encoding`.
  */
-
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import {
   type Approval,
   type Bot,
   type BotId,
   type Conversation,
-  type ConversationId,
   type Device,
   ErrorCode,
-  type Message,
+  Message,
   type QuarantineStatus,
   quarantinePlaceholder,
   RpcError,
-  type Run,
+  Run,
   type RunId,
   type RunStatus,
   SecretQuarantine,
@@ -40,7 +33,9 @@ import type { HubApp, HubEnv } from "../http.ts";
 import type { ProjectService } from "../projects/index.ts";
 import { secretsRepo } from "../secrets/repo.ts";
 import type { Storage } from "../storage/repos.ts";
-import { compact, parseStored, readJson } from "../storage/util.ts";
+import { compact, parseStored, readJson, rowMapper } from "../storage/util.ts";
+
+const gzipAsync = promisify(gzip);
 
 const NO_STORE = {
   "cache-control": "no-store",
@@ -89,20 +84,115 @@ interface QuarantineBootstrapRow {
   resolved_at: number | null;
 }
 
+interface BootstrapMessageRow {
+  id: string;
+  user_id: string;
+  conversation_id: string;
+  role: string;
+  text: string;
+  is_final: number;
+  run_id: string | null;
+  device_id: string | null;
+  attachments: string | null;
+  requested_by: string | null;
+  boundary: string | null;
+  email: string | null;
+  reply_to_message_id: string | null;
+  reply_to: string | null;
+  created_at: number;
+}
+
+interface BootstrapRunRow {
+  id: string;
+  user_id: string;
+  conversation_id: string;
+  bot_id: string;
+  trigger_message_id: string | null;
+  status: string;
+  model: string | null;
+  trigger_kind: string;
+  parent_run_id: string | null;
+  routine_id: string | null;
+  origin_device_id: string | null;
+  tainted: number;
+  taint_sources: string;
+  usage: string | null;
+  reasoning_effort: string | null;
+  error: string | null;
+  waiting: string | null;
+  started_at: number;
+  finished_at: number | null;
+}
+
+const messageFromRow = rowMapper<BootstrapMessageRow, Message>(
+  Message,
+  "message",
+  (r) => r.id,
+  (r, j) => ({
+    id: r.id,
+    userId: r.user_id,
+    conversationId: r.conversation_id,
+    role: r.role,
+    text: r.text,
+    final: r.is_final === 1,
+    runId: r.run_id,
+    deviceId: r.device_id,
+    attachments: j("attachments", r.attachments),
+    requestedBy: j("requestedBy", r.requested_by),
+    boundary: j("boundary", r.boundary),
+    replyToMessageId: r.reply_to_message_id,
+    replyTo: j("replyTo", r.reply_to),
+    email: j("email", r.email),
+    createdAt: r.created_at,
+  }),
+);
+
+const runFromRow = rowMapper<BootstrapRunRow, Run>(
+  Run,
+  "run",
+  (r) => r.id,
+  (r, j) => ({
+    id: r.id,
+    userId: r.user_id,
+    conversationId: r.conversation_id,
+    botId: r.bot_id,
+    triggerMessageId: r.trigger_message_id,
+    status: r.status,
+    model: j("model", r.model),
+    trigger: r.trigger_kind,
+    parentRunId: r.parent_run_id,
+    routineId: r.routine_id,
+    originDeviceId: r.origin_device_id,
+    tainted: r.tainted === 1,
+    taintSources: j("taint_sources", r.taint_sources),
+    usage: j("usage", r.usage),
+    reasoningEffort: r.reasoning_effort,
+    error: j("error", r.error),
+    waiting: j("waiting", r.waiting),
+    startedAt: r.started_at,
+    finishedAt: r.finished_at,
+  }),
+);
+
 export interface ClientBootstrapRoutesOptions {
   sessionUser: (token: string | undefined) => UserId | null;
   storage: Storage;
   projects: Pick<ProjectService, "listTasks">;
 }
 
+function clampMessagesLimit(value: number): number {
+  return Math.max(
+    MIN_MESSAGES_PER_CONVERSATION,
+    Math.min(MAX_MESSAGES_PER_CONVERSATION, Math.trunc(value)),
+  );
+}
+
 function parseMessagesLimit(raw: string | undefined): number {
   if (!raw) return DEFAULT_MESSAGES_PER_CONVERSATION;
   const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n)) return DEFAULT_MESSAGES_PER_CONVERSATION;
-  return Math.max(
-    MIN_MESSAGES_PER_CONVERSATION,
-    Math.min(MAX_MESSAGES_PER_CONVERSATION, n),
-  );
+  return Number.isFinite(n)
+    ? clampMessagesLimit(n)
+    : DEFAULT_MESSAGES_PER_CONVERSATION;
 }
 
 function listOrderedBots(
@@ -130,12 +220,11 @@ function listOrderedBots(
 
 function listVisibleDevices(storage: Storage, userId: UserId): Device[] {
   const byId = new Map<string, Device>();
-  for (const d of storage.devices.list(userId)) {
-    byId.set(d.id, d);
-  }
+  for (const d of storage.devices.list(userId)) byId.set(d.id, d);
   for (const d of storage.devices.listAccessible(userId)) {
-    if (byId.has(d.id)) continue;
-    byId.set(d.id, d.userId === userId ? d : { ...d, sharedWith: [] });
+    if (!byId.has(d.id)) {
+      byId.set(d.id, d.userId === userId ? d : { ...d, sharedWith: [] });
+    }
   }
   return [...byId.values()];
 }
@@ -147,22 +236,12 @@ export function buildClientBootstrap(
   messagesPerConversation = DEFAULT_MESSAGES_PER_CONVERSATION,
 ): ClientBootstrapPayload | null {
   const secrets = secretsRepo(storage.db);
-  const limit = Math.max(
-    MIN_MESSAGES_PER_CONVERSATION,
-    Math.min(
-      MAX_MESSAGES_PER_CONVERSATION,
-      Math.trunc(messagesPerConversation),
-    ),
-  );
+  const limit = clampMessagesLimit(messagesPerConversation);
 
-  // Single SQLite read transaction guarantees `headSeq` and every entity row belong to the
-  // exact same committed point in time, so `client.subscribe(cursor = headSeq)` never misses
-  // a concurrent commit or duplicates already-applied rows.
   return storage.db.transaction((): ClientBootstrapPayload | null => {
     const user = storage.users.get(userId);
     if (!user || user.disabled) return null;
     const uiPreferences = storage.uiPreferences.get(userId);
-
     const headSeq = storage.events.headSeq(userId);
     const { bots, primaryBotId } = listOrderedBots(storage, userId);
     const devices = listVisibleDevices(storage, userId);
@@ -186,14 +265,14 @@ export function buildClientBootstrap(
     );
     const pendingSecrets = secrets.listPendingRequests(userId, 200);
     const quarantineRows = storage.db
-      .query(
+      .query<QuarantineBootstrapRow, [string]>(
         `SELECT id, user_id, bot_id, kind, label, source, status, created_at, expires_at, resolved_at
          FROM secret_quarantines
          WHERE user_id = ? AND status = 'pending'
          ORDER BY created_at DESC
          LIMIT 200`,
       )
-      .all(userId) as QuarantineBootstrapRow[];
+      .all(userId);
     const pendingQuarantines = quarantineRows.map((r) =>
       parseStored(
         SecretQuarantine,
@@ -224,30 +303,68 @@ export function buildClientBootstrap(
     const activeRunIds = new Set<string>(activeRuns.map((r) => r.id));
     const referencedRunIds = new Set<RunId>();
 
-    for (const conv of conversations) {
-      const page = storage.messages.pageBefore(
-        userId,
-        conv.id as ConversationId,
-        { limit },
-      );
-      if (page.messages.length > 0) {
-        recentMessages[conv.id] = page.messages;
-        for (const msg of page.messages) {
-          if (msg.runId && !activeRunIds.has(msg.runId)) {
-            referencedRunIds.add(msg.runId);
+    if (conversations.length > 0) {
+      const convIdsJson = JSON.stringify(conversations.map((c) => c.id));
+      const rows = storage.db
+        .query<BootstrapMessageRow, [string, string, number]>(
+          `WITH ranked AS (
+             SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id,
+                    attachments, requested_by, boundary, email, reply_to_message_id, reply_to,
+                    created_at, rowid AS rid,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY conversation_id
+                      ORDER BY created_at DESC, rowid DESC
+                    ) AS rn
+             FROM messages
+             WHERE user_id = ? AND conversation_id IN (SELECT value FROM json_each(?))
+           )
+           SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id,
+                  attachments, requested_by, boundary, email, reply_to_message_id, reply_to,
+                  created_at
+           FROM ranked
+           WHERE rn <= ?
+           ORDER BY conversation_id, created_at ASC, rid ASC`,
+        )
+        .all(userId, convIdsJson, limit + 1);
+
+      const byConv = new Map<string, Message[]>();
+      for (const row of rows) {
+        const msg = messageFromRow(row);
+        let list = byConv.get(row.conversation_id);
+        if (!list) {
+          list = [];
+          byConv.set(row.conversation_id, list);
+        }
+        list.push(msg);
+      }
+      for (const [convId, list] of byConv) {
+        const hasMore = list.length > limit;
+        const page = hasMore ? list.slice(list.length - limit) : list;
+        if (page.length > 0) {
+          recentMessages[convId] = page;
+          for (const msg of page) {
+            if (msg.runId && !activeRunIds.has(msg.runId)) {
+              referencedRunIds.add(msg.runId);
+            }
           }
         }
-      }
-      if (page.hasMore) {
-        hasMoreMessages[conv.id] = true;
+        if (hasMore) hasMoreMessages[convId] = true;
       }
     }
 
-    const recentRuns: Run[] = [];
-    for (const runId of referencedRunIds) {
-      const run = storage.runs.get(userId, runId);
-      if (run) recentRuns.push(run);
-    }
+    const recentRuns =
+      referencedRunIds.size === 0
+        ? []
+        : storage.db
+            .query<BootstrapRunRow, [string, string]>(
+              `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model,
+                      trigger_kind, parent_run_id, routine_id, origin_device_id, tainted,
+                      taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at
+               FROM runs
+               WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))`,
+            )
+            .all(userId, JSON.stringify([...referencedRunIds]))
+            .map(runFromRow);
 
     return {
       headSeq,
@@ -271,15 +388,13 @@ export function buildClientBootstrap(
 
 export function clientBootstrapRoutes(options: ClientBootstrapRoutesOptions) {
   return (app: HubApp): void => {
-    app.get("/api/client/bootstrap", (c: Context<HubEnv>) => {
+    app.get("/api/client/bootstrap", async (c: Context<HubEnv>) => {
       const auth = authenticateSession(
         c.req.header("authorization"),
         c.req.header("cookie"),
         options.sessionUser,
       );
-      if (!auth.ok) {
-        return c.json({ error: "signed_out" }, 401, NO_STORE);
-      }
+      if (!auth.ok) return c.json({ error: "signed_out" }, 401, NO_STORE);
       const limit = parseMessagesLimit(c.req.query("messagesPerConversation"));
       const payload = buildClientBootstrap(
         options.storage,
@@ -287,13 +402,11 @@ export function clientBootstrapRoutes(options: ClientBootstrapRoutesOptions) {
         auth.userId,
         limit,
       );
-      if (!payload) {
-        return c.json({ error: "signed_out" }, 401, NO_STORE);
-      }
+      if (!payload) return c.json({ error: "signed_out" }, 401, NO_STORE);
       const jsonBytes = Buffer.from(JSON.stringify(payload), "utf8");
       const acceptEncoding = c.req.header("accept-encoding") ?? "";
       if (/\bgzip\b/i.test(acceptEncoding)) {
-        const gzipped = Bun.gzipSync(jsonBytes);
+        const gzipped = await gzipAsync(jsonBytes);
         return new Response(gzipped, {
           status: 200,
           headers: {

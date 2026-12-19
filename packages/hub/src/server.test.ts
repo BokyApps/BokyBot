@@ -1684,4 +1684,34 @@ describe("connection handlers", () => {
     expect(JSON.stringify(auth)).not.toContain("token store");
     await socket.closed();
   });
+
+  test("onListening reports the live bound port for ephemeral port 0 and allows all loopback origins", async () => {
+    let reported: number | undefined;
+    const hub = await start(
+      { port: 0 },
+      {
+        onListening: (port) => {
+          reported = port;
+        },
+      },
+    );
+    expect(reported).toBe(hub.port);
+    expect(hub.port).toBeGreaterThan(0);
+    for (const origin of [
+      `http://localhost:${hub.port}`,
+      `http://127.0.0.1:${hub.port}`,
+      `http://[::1]:${hub.port}`,
+    ]) {
+      const ws = new WebSocket(wsUrl(hub, "client"), {
+        headers: { origin },
+      } as unknown as string[]);
+      const opened = await new Promise<boolean>((resolve) => {
+        ws.onopen = () => resolve(true);
+        ws.onerror = () => resolve(false);
+        ws.onclose = () => resolve(false);
+      });
+      expect(opened).toBe(true);
+      ws.close();
+    }
+  });
 });

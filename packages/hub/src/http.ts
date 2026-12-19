@@ -4,15 +4,6 @@ import type { WsData } from "./connection.ts";
 import type { Logger } from "./log.ts";
 import type { UiServer } from "./static.ts";
 
-/**
- * Headers on every HTTP response. The CSP (SEC-11) keeps the UI to its own origin: no inline
- * script, no inline style, no framing, no `<base>`, no form posts elsewhere. Message text is
- * rendered as text (INV-21), so this is the second line of defence if a renderer ever slips.
- * `connect-src 'self'` also admits the same-origin WebSocket. HSTS is the TLS terminator's job.
- * `img-src blob:` lets the chat box preview a pasted or picked image from the browser's own copy
- * (OB-48). A `blob:` URL resolves only for the origin that created it, and nothing but this
- * origin's own script runs here, so it admits no outside image source.
- */
 export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
@@ -20,63 +11,43 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   "referrer-policy": "no-referrer",
   "cross-origin-opener-policy": "same-origin",
-  // Everything the UI loads is same-origin, so it can isolate itself fully; a page elsewhere
-  // can't embed the Hub's responses either.
   "cross-origin-embedder-policy": "require-corp",
   "cross-origin-resource-policy": "same-origin",
-  // Powerful features off, except the microphone for voice input (H-32), and only here.
-  // Keep strictly to standard cross-browser directives so browsers don't log unrecognized
-  // Permissions-Policy feature warnings (like `bluetooth` / `serial` / `usb`) on first load.
   "permissions-policy":
     "camera=(), geolocation=(), microphone=(self), payment=(), display-capture=()",
 };
 
-/**
- * RD-02: the policy for `/desktop/…` only. A box serves its own single-page app from the
- * Hub's origin (Selkies needs inline scripts, a wasm script policy and workers), so the
- * UI's strict policy would stop it loading. `frame-ancestors 'self'` keeps the box to this
- * Hub's own tab; nothing else in SECURITY_HEADERS is relaxed.
- */
+/** Relaxed CSP scoped strictly to `/desktop/…` so Selkies can load inline/wasm/worker assets. */
 export const DESKTOP_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "content-security-policy":
     "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
   "x-frame-options": "SAMEORIGIN",
 };
 
+const SECURITY_HEADER_ENTRIES = Object.entries(SECURITY_HEADERS);
+const DESKTOP_HEADER_ENTRIES = Object.entries(DESKTOP_SECURITY_HEADERS);
+
 export type HubEnv = { Bindings: { server: Bun.Server<WsData> } };
 export type HubApp = Hono<HubEnv>;
 
-/** Who may talk to the Hub, resolved once the port is known. */
 export interface AccessPolicy {
-  /** Canonical origins a browser may open a WebSocket from. */
   origins: ReadonlySet<string>;
-  /**
-   * Host names the Hub answers to, or null for any. Set when bound to loopback, so a page
-   * on a hostile name that is re-pointed (DNS rebinding) at 127.0.0.1 can't use the Hub.
-   */
   hosts: ReadonlySet<string> | null;
 }
 
 export interface AppOptions {
   logger: Logger;
   ui: UiServer;
-  /**
-   * U-21: the mobile app's web build, served at `/app/`. Same origin as the Hub, so the
-   * browser build of the phone app can sign in with the Hub's session cookie.
-   */
   mobile?: UiServer | undefined;
   policy(): AccessPolicy;
-  /** Hands the socket to the WebSocket layer. False if the request isn't a valid upgrade. */
   upgrade(
     role: ConnectionRole,
     req: Request,
     server: Bun.Server<WsData>,
   ): boolean;
-  /** Mounts more routes (the API, from H-10 on) ahead of the static fallback. */
   routes?: (app: HubApp) => void;
 }
 
-/** The host name in a `Host` header (`name`, `name:port`, `[::1]:port`), lowercase, or null. */
 export function hostnameOf(header: string): string | null {
   if (!/^[A-Za-z0-9.\-_[\]:]+$/.test(header)) return null;
   try {
@@ -86,65 +57,51 @@ export function hostnameOf(header: string): string | null {
   }
 }
 
-/** The path as the client sent it: still percent-encoded, no query string. */
-function rawPath(c: Context): string {
-  const url = c.req.url;
-  const start = url.indexOf("/", url.indexOf("://") + 3);
+/** Percent-encoded pathname without query or fragment, avoiding `new URL()`. */
+export function rawPathOf(url: string): string {
+  const scheme = url.indexOf("://");
+  const start = url.indexOf("/", scheme >= 0 ? scheme + 3 : 0);
   if (start < 0) return "/";
-  const end = url.search(/[?#]/);
-  return url.slice(start, end < 0 ? undefined : end);
+  let end = url.length;
+  const q = url.indexOf("?", start);
+  const h = url.indexOf("#", start);
+  if (q >= 0 && q < end) end = q;
+  if (h >= 0 && h < end) end = h;
+  return url.slice(start, end);
 }
 
-/** The path inside the mobile app's own directory: `/app/main.js` is `/main.js`. */
-function appPath(path: string): string {
-  const rest = path.slice("/app".length);
-  return rest === "" ? "/" : rest;
-}
-
+const appPath = (path: string) => path.slice("/app".length) || "/";
 const notFound = (c: Context) => c.json({ error: "not_found" }, 404);
 
 export function createApp(options: AppOptions): HubApp {
   const { logger, ui } = options;
   const app = new Hono<HubEnv>();
 
-  // Security headers go on everything, including errors and 404s.
   app.use("*", async (c, next) => {
+    const started = performance.now();
+    const path = rawPathOf(c.req.url);
     await next();
-    // The one exception is static.ts's SVG policy, which is stricter (a sandbox). Nothing
-    // else may replace a header here, so a route can't quietly loosen the CSP (SEC-11
-    // review L-4).
-    // OB-31: so is a download's (`attachments/routes.ts`): a sandbox, so a file a bot sent
-    // never runs as a page here even if a browser ignores `attachment`.
+    const headers = c.res.headers;
     const stricter =
-      (c.res.headers.get("content-type")?.startsWith("image/svg+xml") ??
-        false) ||
-      (c.res.headers.get("content-disposition")?.startsWith("attachment") ??
-        false);
-    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      (headers.get("content-type")?.startsWith("image/svg+xml") ?? false) ||
+      (headers.get("content-disposition")?.startsWith("attachment") ?? false);
+    for (const [name, value] of SECURITY_HEADER_ENTRIES) {
       if (
         stricter &&
         name === "content-security-policy" &&
-        c.res.headers.get(name)?.startsWith("sandbox")
+        headers.get(name)?.startsWith("sandbox")
       )
         continue;
-      c.res.headers.set(name, value);
+      headers.set(name, value);
     }
-    // RD-02: a desktop box's own page needs a policy that lets its app load; it stays on
-    // this origin and may only be framed by this Hub.
-    if (rawPath(c).startsWith("/desktop/")) {
-      for (const [name, value] of Object.entries(DESKTOP_SECURITY_HEADERS)) {
-        c.res.headers.set(name, value);
+    if (path.startsWith("/desktop/")) {
+      for (const [name, value] of DESKTOP_HEADER_ENTRIES) {
+        headers.set(name, value);
       }
     }
-  });
-
-  app.use("*", async (c, next) => {
-    const started = performance.now();
-    await next();
-    // The path only: query strings can carry credentials.
     logger.debug("http", {
       method: c.req.method,
-      path: rawPath(c).slice(0, 200),
+      path: path.slice(0, 200),
       status: c.res.status,
       ms: Math.round(performance.now() - started),
     });
@@ -175,7 +132,6 @@ export function createApp(options: AppOptions): HubApp {
   });
   app.notFound(notFound);
 
-  // Deliberately minimal: no version, no uptime, nothing an attacker can fingerprint.
   app.get("/healthz", (c) =>
     c.json({ status: "ok" }, 200, { "cache-control": "no-store" }),
   );
@@ -186,9 +142,6 @@ export function createApp(options: AppOptions): HubApp {
         upgrade: "websocket",
       });
     }
-    // Browsers always send Origin on a WebSocket handshake; non-browser peers (nodes,
-    // scripts) send none. A present Origin must be on the list: this is what stops a
-    // hostile page from opening a socket as the user (cross-site WebSocket hijacking).
     const origin = c.req.header("origin");
     if (origin !== undefined && !options.policy().origins.has(origin)) {
       logger.warn("rejected websocket origin", {
@@ -200,7 +153,6 @@ export function createApp(options: AppOptions): HubApp {
     if (!options.upgrade(role, c.req.raw, c.env.server)) {
       return c.text("websocket upgrade failed", 400);
     }
-    // Bun owns the socket now and ignores this response.
     return new Response(null);
   };
   app.get("/ws/client", socketRoute("client"));
@@ -208,22 +160,18 @@ export function createApp(options: AppOptions): HubApp {
 
   options.routes?.(app);
 
-  // U-21: the phone app's own web build, served under `/app/`. It is mounted after the
-  // routes above, so the app's sign-in page (`/app/login`) wins over the static
-  // fallback: a static route cannot answer for it, and the app could not sign in.
   if (options.mobile) {
     const mobile = options.mobile;
     app.get("/app", (c) => c.redirect("/app/", 302));
-    app.get("/app/*", (c) => mobile.serve(appPath(rawPath(c))));
+    app.get("/app/*", (c) => mobile.serve(appPath(rawPathOf(c.req.url))));
   }
 
-  // Reserved: an unknown API or socket path is a 404, never the single-page app.
   app.all("/api", notFound);
   app.all("/api/*", notFound);
   app.all("/ws", notFound);
   app.all("/ws/*", notFound);
 
-  app.get("*", (c) => ui.serve(rawPath(c)));
+  app.get("*", (c) => ui.serve(rawPathOf(c.req.url)));
   app.all("*", (c) =>
     c.text("method not allowed", 405, { allow: "GET, HEAD" }),
   );

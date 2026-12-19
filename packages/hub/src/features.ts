@@ -1,12 +1,4 @@
-/**
- * DF-65, the scope cut (Sarel 2026-10-30): "turn off the following: bot sharing, bot
- * sandboxing, routines, the project page, devices. Let's get the CHAT working flawlessly
- * first." Each area is behind an owner switch, off until the owner turns it on. Nothing is
- * deleted: a switched-off area's methods are refused here, its loops idle, and its rows stay
- * as they were, so turning it back on finds everything where it was.
- *
- * Refusals all come from `turnedOff`, so every one reads "<Area> turned off for now".
- */
+/** DF-65: owner feature switches gating sharing, routines, projects, and devices. */
 import {
   type BotId,
   type DeviceId,
@@ -30,15 +22,9 @@ const AREA: Record<HubFeature, string> = {
   devices: "Devices are",
 };
 
-/** The one refusal of a switched-off area. */
-export function turnedOff(feature: HubFeature): RpcError {
-  return new RpcError(
-    ErrorCode.Forbidden,
-    `${AREA[feature]} turned off for now`,
-  );
-}
+export const turnedOff = (feature: HubFeature): RpcError =>
+  new RpcError(ErrorCode.Forbidden, `${AREA[feature]} turned off for now`);
 
-/** Throws `turnedOff` unless the switch is on. */
 export function assertFeature(
   on: (feature: HubFeature) => boolean,
   feature: HubFeature,
@@ -46,7 +32,6 @@ export function assertFeature(
   if (!on(feature)) throw turnedOff(feature);
 }
 
-/** A Hub tool offered, and run, only while its area is on. */
 export function featureTool(
   tool: HubTool,
   feature: HubFeature,
@@ -57,27 +42,19 @@ export function featureTool(
     offeredTo: (userId, bot) =>
       on(feature) && (tool.offeredTo?.(userId, bot) ?? true),
     run: async (args, ctx) =>
-      // Not offered while off; this holds even for a call the loop let through.
       on(feature)
         ? tool.run(args, ctx)
         : toolError("forbidden", turnedOff(feature).message),
   };
 }
 
-/** The Devices tab's methods (H-12, H-13, M-03, SB-05): devices off refuses them. */
 export interface FeatureGateOptions {
   on(feature: HubFeature): boolean;
-  /**
-   * DF-16: the Hub's own device. It stays usable with devices off: chat with an API-brain
-   * bot runs its tools there.
-   */
   hubDevice(): DeviceId | undefined;
-  /** The caller's own bot, not one shared with them. */
   ownsBot(userId: UserId, botId: BotId): boolean;
   logger: Pick<Logger, "info">;
 }
 
-/** The areas a client call needs, by method and, where it decides, by params. */
 function needs(
   method: string,
   params: unknown,
@@ -93,45 +70,33 @@ function needs(
   };
   const area = method.slice(0, method.indexOf("."));
   if (area === "routine") return ["routines"];
-  if (["project", "task"].includes(area)) return ["projects"];
+  if (area === "project" || area === "task") return ["projects"];
   const out: HubFeature[] = [];
   if (method.startsWith("device.")) out.push("devices");
-  if (method === "fs.listDirs" || method === "fs.mkdir") {
-    const own = options.hubDevice();
-    if (own === undefined || p.deviceId !== own) out.push("devices");
+  if (
+    (method === "fs.listDirs" || method === "fs.mkdir") &&
+    (options.hubDevice() === undefined || p.deviceId !== options.hubDevice())
+  ) {
+    out.push("devices");
   }
   if (
     method === "device.share" ||
     method === "bot.memberConversations" ||
-    method === "bot.readConversation"
-  )
+    method === "bot.readConversation" ||
+    ((method === "bot.create" || method === "bot.update") &&
+      ((p.visibility !== undefined && p.visibility !== "personal") ||
+        (p.sharedWith?.length ?? 0) > 0)) ||
+    (method === "conversation.setBots" &&
+      p.botIds?.some((id) => !options.ownsBot(userId, id))) ||
+    (method === "conversation.createTopic" &&
+      p.botId !== undefined &&
+      !options.ownsBot(userId, p.botId))
+  ) {
     out.push("sharing");
-  if (
-    (method === "bot.create" || method === "bot.update") &&
-    ((p.visibility !== undefined && p.visibility !== "personal") ||
-      (p.sharedWith?.length ?? 0) > 0)
-  )
-    out.push("sharing");
-  if (
-    method === "conversation.setBots" &&
-    p.botIds?.some((id) => !options.ownsBot(userId, id))
-  )
-    out.push("sharing");
-  // OB-61: a topical chat with a bot shared to the user is the same sharing surface.
-  if (
-    method === "conversation.createTopic" &&
-    p.botId !== undefined &&
-    !options.ownsBot(userId, p.botId)
-  )
-    out.push("sharing");
+  }
   return out;
 }
 
-/**
- * Wraps the composed handler: a client call into a switched-off area is refused before its
- * handler runs, and a node other than the Hub's own is refused at open while devices are
- * off (its device row stays; it connects again once they are on).
- */
 export function requireFeatures(
   handler: ConnectionHandler,
   options: FeatureGateOptions,
@@ -141,8 +106,14 @@ export function requireFeatures(
   for (const [name, inner] of Object.entries(methods ?? {})) {
     if (typeof inner !== "function") continue;
     gated[name] = (conn: ClientConnection, params: unknown) => {
-      for (const feature of needs(name, params, conn.identity.userId, options))
+      for (const feature of needs(
+        name,
+        params,
+        conn.identity.userId,
+        options,
+      )) {
         assertFeature(options.on, feature);
+      }
       return (inner as (c: ClientConnection, p: unknown) => unknown)(
         conn,
         params,
@@ -183,19 +154,12 @@ export function requireFeatures(
 
 export interface HubSettingsHandlerOptions {
   storage: Pick<Storage, "db" | "users" | "audit" | "hubSettings">;
-  /** After a change is stored: start or idle what the switch governs. */
   onChange?(key: HubSettingKey, value: boolean): void;
-  /** Optional hook invoked when `"projects"` (Tasks) is toggled. */
   onTasksToggle?(value: boolean): void;
   now?: () => number;
   stepUp(conn: ClientConnection, strict?: boolean): void;
 }
 
-/**
- * `hub.settings.get` for anyone signed in (the UI hides what is off); `hub.settings.set`
- * for the owner, behind the shared recent-auth check, with its audit row in the same
- * transaction, as `runtime.enable` writes its own.
- */
 export function hubSettingsHandler(
   options: HubSettingsHandlerOptions,
 ): ConnectionHandler {
@@ -207,8 +171,9 @@ export function hubSettingsHandler(
         "hub.settings.get": () => storage.hubSettings.all(),
         "hub.settings.set": (conn, { key, value }) => {
           const user = storage.users.get(conn.identity.userId);
-          if (user?.role !== "owner" || user.disabled)
+          if (user?.role !== "owner" || user.disabled) {
             throw new RpcError(ErrorCode.Forbidden, "not allowed");
+          }
           options.stepUp(conn, widensHubSetting(key, value));
           storage.db.transaction(() => {
             storage.hubSettings.set(key, value);
