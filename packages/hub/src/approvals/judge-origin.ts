@@ -9,17 +9,14 @@ export const isUserAuthoredMessage = (m: Message): boolean =>
   m.boundary === undefined &&
   m.runId === undefined;
 
-export function isTaskPrompt(run: Run, m: Message): boolean {
-  return (
-    (run.trigger === "task" ||
-      run.trigger === "routine" ||
-      run.trigger === "proactive") &&
-    m.requestedBy === undefined &&
-    m.email === undefined
-  );
-}
+export const isTaskPrompt = (run: Run, m: Message): boolean =>
+  (run.trigger === "task" ||
+    run.trigger === "routine" ||
+    run.trigger === "proactive") &&
+  m.requestedBy === undefined &&
+  m.email === undefined;
 
-/** Follow only this user's ancestry. A delegation is context, never user authorization. */
+/** Walks ancestor runs to find the originating user message or task prompt. */
 export function originRequest(
   storage: Pick<Storage, "runs" | "messages">,
   userId: UserId,
@@ -34,8 +31,9 @@ export function originRequest(
       ancestor.triggerMessageId &&
       storage.messages.get(userId, ancestor.triggerMessageId);
     if (!m) continue;
-    if (ancestor.trigger === "user" && isUserAuthoredMessage(m))
+    if (ancestor.trigger === "user" && isUserAuthoredMessage(m)) {
       return { source: "user", text: m.text };
+    }
     if (isTaskPrompt(ancestor, m)) return { source: "task", text: m.text };
   }
   return undefined;

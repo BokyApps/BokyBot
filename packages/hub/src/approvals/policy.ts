@@ -1,14 +1,5 @@
 /**
- * The policy decision for one call (H-13): what a device's policy says about a call of this
- * risk, on a run that is or isn't tainted. Pure, so every mode and every edge is a table test.
- *
- * - `deny` refuses; `ask` goes to a human, or first to Boss (the approval model) when the
- *   policy enables it (*Auto*, `judge: true`) for tainted calls and destructive actions, so
- *   work the user asked for proceeds without babysitting (decisions.md, 2026-12-16).
- * - Read runs whenever its mode is `auto`, tainted or not: INV-10 forces `ask` on write, exec
- *   and destructive only.
- * - Paranoid mode and the Cautious bot preset (`judge` absent) always ask a person directly.
- * - Yolo asks nobody (`approvalTier`), save an explicit `deny` its owner set by hand.
+ * Pure policy evaluation for a single tool call (H-13).
  */
 import {
   type ApprovalMode,
@@ -24,13 +15,7 @@ export type Verdict =
   | { decision: "deny"; reason: string }
   | { decision: "ask"; reason: "policy" | "tainted"; judge: boolean };
 
-/**
- * How a policy treats the Hub's extra approval rules (secret places, root commands, taint on
- * destructive or egress calls, always-ask tools): *yolo* is exactly the Yolo preset, so
- * nothing asks at all; *auto* enables Boss (`judge: true`), so what would ask goes to Boss
- * first; anything else, the Paranoid preset or a policy its owner set risk by risk without
- * Boss, is *paranoid* and asks a person directly.
- */
+/** Effective approval tier (`yolo`, `auto`, `paranoid`) for a `DevicePolicy`. */
 export function approvalTier(policy: DevicePolicy): ApprovalMode {
   if (policyMode(policy) === "yolo") return "yolo";
   return policy.judge === true ? "auto" : "paranoid";
@@ -59,21 +44,13 @@ export function decide(
   if (risk === "read" || !tainted || policy.autoWhenTainted.includes(risk)) {
     return { decision: "allow" };
   }
-  return {
-    decision: "ask",
-    reason: "tainted",
-    judge: policy.judge === true,
-  };
+  return { decision: "ask", reason: "tainted", judge: policy.judge === true };
 }
 
 const STRICTNESS = { auto: 0, ask: 1, deny: 2 } as const;
 const RISKS = ["read", "write", "exec", "destructive"] as const;
 
-/**
- * Security and Approvals (decisions.md 2026-12-16): a mode's policy with only the explicit
- * `deny`s an owner set on a device carried over. Every other risk-by-risk setting (a
- * leftover `ask`, say) is dropped, so it can never override Auto or Yolo.
- */
+/** Applies a mode preset while preserving only explicit `deny` settings from `policy`. */
 export function keepDenies(
   policy: DevicePolicy,
   preset: DevicePolicy,
@@ -88,11 +65,7 @@ export function keepDenies(
   return out;
 }
 
-/**
- * A mode change applied to a device its owner set risk by risk (H-13 review, 2026-10-10): each
- * risk moves to whichever is stricter, the device's own setting or the mode's, so choosing a
- * mode can tighten such a device but never loosens what its owner chose for it.
- */
+/** Tightens `policy` to at least `preset` for every risk and `autoWhenTainted`. */
 export function tighten(
   policy: DevicePolicy,
   preset: DevicePolicy,
@@ -109,14 +82,9 @@ export function tighten(
   out.autoWhenTainted = policy.autoWhenTainted.filter((r) =>
     preset.autoWhenTainted.includes(r),
   );
-  // A preset that asks a human directly on destructive without enabling the judge (Paranoid
-  // / Cautious) turns off Boss too, so a Cautious bot on an Auto device still asks a person
-  // directly.
   if (preset.destructive === "ask" && preset.judge !== true) {
     delete out.judge;
   } else if (preset.judge === true && tightened) {
-    // An Auto preset that tightened a looser (Yolo) policy brings Boss with it: the asks it
-    // added are Boss's to decide, as on an Auto device, not a person's.
     out.judge = true;
   }
   return out;
@@ -128,19 +96,7 @@ function verdictRank(v: Verdict): number {
   return 0;
 }
 
-/**
- * The stricter of two verdicts (OB-90): `deny > ask(human-only) > ask(judge-eligible) > allow`.
- * When a tool's effective risk is promoted above its declared risk (e.g. `shell` `exec` ->
- * `destructive`), evaluating both and taking the stricter verdict ensures promotion can
- * never weaken an owner's per-device policy (such as `exec: deny` + `destructive: auto`,
- * or a human-only `exec: ask`).
- */
-/**
- * OB-94: whether `after` loosens any authorization outcome compared to `before` — either by
- * adding a risk to `autoWhenTainted`, or by moving any `(risk, tainted)` pair to a looser
- * `verdictRank` (`deny > ask(human) > ask(judge) > allow`). Transitions like `yolo -> auto`
- * tighten every outcome and return false; `paranoid -> auto` or `auto -> yolo` return true.
- */
+/** Whether `after` loosens any authorization outcome compared to `before` (OB-94). */
 export function widensPolicy(
   before: DevicePolicy,
   after: DevicePolicy,
@@ -148,19 +104,16 @@ export function widensPolicy(
   if (after.autoWhenTainted.some((r) => !before.autoWhenTainted.includes(r))) {
     return true;
   }
-  for (const risk of RISKS) {
-    for (const tainted of [false, true]) {
-      if (
+  return RISKS.some((risk) =>
+    [false, true].some(
+      (tainted) =>
         verdictRank(decide(after, risk, tainted)) <
-        verdictRank(decide(before, risk, tainted))
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
+        verdictRank(decide(before, risk, tainted)),
+    ),
+  );
 }
 
+/** Stricter of two verdicts (`deny > ask(human) > ask(judge) > allow`, OB-90). */
 export function stricterVerdict(a: Verdict, b: Verdict): Verdict {
   const ra = verdictRank(a);
   const rb = verdictRank(b);
@@ -173,11 +126,7 @@ export function stricterVerdict(a: Verdict, b: Verdict): Verdict {
   return a;
 }
 
-/**
- * For a run nobody can answer an approval for (tests, and embedders without clients): Auto,
- * with every ask refused instead of waiting. Read runs; untainted write and exec run;
- * destructive and tainted calls are refused. It was M1's whole policy.
- */
+/** Unattended fallback policy: Auto with all asks denied. */
 export function unattendedPolicy(call: CallToAuthorize): Authorization {
   const auto = approvalPolicy("auto");
   const base = decide(auto, call.risk, call.tainted);

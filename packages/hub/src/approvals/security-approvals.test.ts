@@ -246,6 +246,10 @@ describe("resolveEffectiveApprovalMode", () => {
     expect(modeFor("read_settings")).toBe("yolo");
     expect(modeFor("wiki_write")).toBe("yolo");
     expect(modeFor("shell", h.alice.device.id)).toBe("yolo");
+    // vault_ssh leaves the local sandbox to remote hosts, so it follows the user's mode.
+    expect(modeFor("vault_ssh")).toBe("paranoid");
+    h.storage.users.update(u, { approvalMode: "auto" });
+    expect(modeFor("vault_ssh")).toBe("auto");
     h.storage.close();
   });
 });

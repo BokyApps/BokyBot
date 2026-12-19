@@ -105,10 +105,22 @@ describe("isPrivilegedCall", () => {
     ).toContain(": pkexec gparted —");
   });
 
-  test("among the rest, only the host-running tools carry a command line", () => {
+  test("among the rest, only the host-running tools (and vault_ssh) carry a command line", () => {
     expect(
       isPrivilegedCall({ tool: "shell", args: { command: "sudo ls" } }),
     ).toBe(true);
+    expect(
+      isPrivilegedCall({
+        tool: "vault_ssh",
+        args: { host: "prod", command: "sudo systemctl restart nginx" },
+      }),
+    ).toBe(true);
+    expect(
+      isPrivilegedCall({
+        tool: "vault_ssh",
+        args: { host: "prod", command: "systemctl status nginx" },
+      }),
+    ).toBe(false);
     expect(
       isPrivilegedCall({ tool: "sandbox", args: { command: "sudo ls" } }),
     ).toBe(false);
