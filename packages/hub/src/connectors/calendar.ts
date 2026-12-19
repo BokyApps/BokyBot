@@ -2,7 +2,19 @@
  * CN-04a: read-only iCal feed reader (secret URL stays in the vault, never logged or returned).
  * Pinned HTTPS egress, no redirects, capped body, LRU cache, bounded RRULE expansion.
  */
-import ICAL from "ical.js";
+import { createRequire } from "node:module";
+import type ICALNamespace from "ical.js";
+
+let icalMod: typeof ICALNamespace | undefined;
+function getIcal(): typeof ICALNamespace {
+  if (!icalMod) {
+    const req = createRequire(import.meta.url);
+    const loaded = req("ical.js");
+    icalMod = (loaded.default ?? loaded) as typeof ICALNamespace;
+  }
+  return icalMod;
+}
+
 import { type PinnedFetch, pinnedFetch } from "../net/egress.ts";
 import { defaultLookup, type Lookup } from "../providers/hosts.ts";
 import { stripInvisible } from "../tools/types.ts";
@@ -92,7 +104,8 @@ export function parseIcs(
   from: number,
   to: number,
 ): CalendarEvent[] | { error: string } {
-  let component: ICAL.Component;
+  const ICAL = getIcal();
+  let component: ICALNamespace.Component;
   try {
     component = new ICAL.Component(ICAL.parse(text));
   } catch {
@@ -120,7 +133,7 @@ export function parseIcs(
 
   const out: CalendarEvent[] = [];
   let steps = 0;
-  const push = (event: ICAL.Event, start: number, end: number) => {
+  const push = (event: ICALNamespace.Event, start: number, end: number) => {
     if (out.length >= MAX_EVENTS || end < from || start >= to) return;
     const location = clean(event.location, 300);
     const description = clean(event.description, 2_000);
@@ -149,7 +162,7 @@ export function parseIcs(
       continue;
     }
     const duration = Math.max(0, end - start);
-    let iterator: ICAL.RecurExpansion;
+    let iterator: ICALNamespace.RecurExpansion;
     try {
       iterator = event.iterator();
     } catch {

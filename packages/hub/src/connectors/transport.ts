@@ -4,9 +4,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
-import { ImapFlow } from "imapflow";
-import { createTransport, type Transporter } from "nodemailer";
-import PostalMime from "postal-mime";
+import type { ImapFlow } from "imapflow";
+import type { Transporter } from "nodemailer";
 import { defaultLookup, type Lookup } from "../providers/hosts.ts";
 import { stripInvisible } from "../tools/types.ts";
 import type { EmailSettings } from "./settings.ts";
@@ -185,7 +184,8 @@ export function createImapTransport(
   const connection = async (): Promise<ImapFlow> => {
     if (client) return client;
     const address = await pinnedMailAddress(settings.imap.host, lookup);
-    const next = new ImapFlow({
+    const { ImapFlow: ImapFlowCtor } = await import("imapflow");
+    const next = new ImapFlowCtor({
       host: address,
       port: settings.imap.port,
       secure: true,
@@ -215,6 +215,7 @@ export function createImapTransport(
   const smtpTransport = async (): Promise<Transporter> => {
     if (smtp) return smtp;
     const address = await pinnedMailAddress(settings.smtp.host, lookup);
+    const { createTransport } = await import("nodemailer");
     smtp = createTransport({
       host: address,
       port: settings.smtp.port,
@@ -294,8 +295,9 @@ export function createImapTransport(
       throw new EmailTransportError("not_found", "no message by that id");
     }
     try {
+      const { default: PostalMimeParser } = await import("postal-mime");
       return {
-        parsed: await PostalMime.parse(message.source),
+        parsed: await PostalMimeParser.parse(message.source),
         size: message.size ?? 0,
       };
     } catch {
@@ -352,8 +354,9 @@ export function createImapTransport(
           let snippet = "";
           if (message.source) {
             try {
+              const { default: PostalMimeParser } = await import("postal-mime");
               snippet = snippetOf(
-                emailBodyText(await PostalMime.parse(message.source)),
+                emailBodyText(await PostalMimeParser.parse(message.source)),
               );
             } catch {
               // Truncated multipart source may be unparseable; keep summary.

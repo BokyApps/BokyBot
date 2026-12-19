@@ -28,6 +28,7 @@ import { isXaiProvider } from "../capabilities/xai.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
+import { type PinnedInit, pinnedFetch } from "../net/egress.ts";
 import type { Storage } from "../storage/index.ts";
 import type { EventStream } from "../stream/event-stream.ts";
 import type { Vault } from "../vault/index.ts";
@@ -37,7 +38,14 @@ import {
   DEFAULT_ANTHROPIC_BASE_URL,
   DEFAULT_ANTHROPIC_VERSION,
 } from "./anthropic.ts";
-import { classifyHost, defaultLookup, type Lookup } from "./hosts.ts";
+import {
+  classifyAddress,
+  classifyHost,
+  defaultLookup,
+  type HostClass,
+  type Lookup,
+  resolveHost,
+} from "./hosts.ts";
 import { OAuthError } from "./oauth.ts";
 import {
   OpenAiCompatibleProvider,
@@ -362,18 +370,77 @@ export function createProviderService(options: ProviderServiceOptions) {
     return out;
   };
 
-  // Re-check host classification on every outbound request (DNS rebinding/SSRF defense).
+  // Re-check host classification and pin resolved IP on every outbound request (DNS rebinding/SSRF defense).
+  const hasHttpProxy = Boolean(
+    process.env.HTTPS_PROXY ||
+      process.env.HTTP_PROXY ||
+      process.env.https_proxy ||
+      process.env.http_proxy,
+  );
+  const severity: Record<HostClass, number> = {
+    public: 0,
+    proxy: 1,
+    private: 2,
+    forbidden: 3,
+  };
   const guardedFetch =
     (p: Provider): FetchLike =>
     async (url, init) => {
-      const cls = await classifyHost(new URL(String(url)).hostname, lookup);
+      const target = String(url);
+      const addresses = await resolveHost(new URL(target).hostname, lookup);
+      if (!addresses) throw new Error("the provider's address is not allowed");
+      let cls: HostClass = "public";
+      for (const addr of addresses) {
+        const c = classifyAddress(addr);
+        if (severity[c] > severity[cls]) cls = c;
+      }
       if (
         cls === "forbidden" ||
         (cls === "private" && !privateOk(p)) ||
         (cls === "proxy" && !isOwner(p.userId))
       )
         throw new Error("the provider's address is not allowed");
-      return fetchFn(url, init);
+      if (options.fetch || hasHttpProxy) return fetchFn(url, init);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (
+        method !== "GET" &&
+        method !== "POST" &&
+        method !== "PATCH" &&
+        method !== "DELETE"
+      ) {
+        return fetchFn(url, init);
+      }
+      const rawBody = init?.body;
+      const body =
+        typeof rawBody === "string"
+          ? rawBody
+          : rawBody instanceof Uint8Array
+            ? new Uint8Array(rawBody)
+            : rawBody instanceof ArrayBuffer
+              ? new Uint8Array(rawBody)
+              : undefined;
+      if (rawBody !== undefined && body === undefined) {
+        return fetchFn(url, init);
+      }
+      const headers = init?.headers
+        ? Object.fromEntries(new Headers(init.headers))
+        : {};
+      const res = await pinnedFetch(
+        target,
+        {
+          method: method as PinnedInit["method"],
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          redirect: "manual",
+          signal: init?.signal ?? new AbortController().signal,
+        },
+        addresses,
+      );
+      if (res.status >= 300 && res.status < 400 && init?.redirect === "error") {
+        await res.body?.cancel().catch(() => {});
+        throw new Error("provider redirect refused");
+      }
+      return res;
     };
 
   function adapter(p: Provider, apiKey: string | undefined): LlmProvider {

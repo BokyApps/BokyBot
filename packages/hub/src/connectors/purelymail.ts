@@ -30,9 +30,9 @@ import {
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
-import { ImapFlow } from "imapflow";
-import { createTransport } from "nodemailer";
-import PostalMime from "postal-mime";
+import type { ImapFlow } from "imapflow";
+import type { createTransport } from "nodemailer";
+import type PostalMime from "postal-mime";
 import type { EmailRunContext } from "../agent/loop.ts";
 import type { AttachmentStore } from "../attachments/store.ts";
 import type { ClientConnection } from "../connection.ts";
@@ -380,7 +380,8 @@ function createRealImapFactory(opts: {
           opts.lookup,
           opts.allowPrivate,
         );
-        const next = new ImapFlow({
+        const { ImapFlow: ImapFlowCtor } = await import("imapflow");
+        const next = new ImapFlowCtor({
           host: ip,
           port: config.port,
           secure: true,
@@ -500,7 +501,8 @@ function createRealSmtpFactory(opts: {
       ).catch((err) => {
         throw new PurelymailSmtpError("unreachable", safeErrorSentence(err));
       });
-      const transporter = createTransport({
+      const { createTransport: makeTransport } = await import("nodemailer");
+      const transporter = makeTransport({
         host: ip,
         port: config.port,
         secure: config.port !== 587,
@@ -1235,7 +1237,8 @@ export function createPurelymail(options: PurelymailOptions): Purelymail {
         }
         fetched += 1;
         const rawHeaders = extractRawHeaders(raw);
-        const parsed = await PostalMime.parse(raw);
+        const { default: PostalMimeParser } = await import("postal-mime");
+        const parsed = await PostalMimeParser.parse(raw);
         const targets = isSharedMailbox
           ? (() => {
               const recipients = extractRecipientAddresses(
