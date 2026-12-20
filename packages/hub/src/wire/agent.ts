@@ -466,7 +466,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     isOwner,
     toolCatalog,
     isToolValid: (userId, tool) =>
-      toolNamesFor(userId).has(tool) || MCP_NAME.test(tool),
+      toolNamesFor(userId).has(tool) ||
+      (MCP_NAME.test(tool) && !tool.startsWith("mcp_hub_")),
     listGitAccounts: (userId) => gitRepos.listAccounts(userId),
     onRemovedRepoGrants: (removed) =>
       gitRepos.cleanupRemovedRepoGrants(removed),

@@ -44,8 +44,30 @@ export const FORBIDDEN_JIT_TOOLS: ReadonlySet<string> = new Set([
   REQUEST_PERMISSION_TOOL,
 ]);
 
+const HARNESS_HUB_TOOL_ALIASES: Readonly<Record<string, string>> = {
+  remember: "memory_update",
+  forget: "memory_update",
+  search_memories: "memory_search",
+};
+
+/**
+ * Normalizes a requested tool name from either API mode (`web_fetch`) or managed
+ * harness mode (`mcp_hub_web_fetch`, `mcp_hub_remember`) to its canonical Hub/catalogue name.
+ */
+export function normalizeJitToolName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("mcp_hub_")) return trimmed;
+  const bare = trimmed.slice("mcp_hub_".length);
+  return HARNESS_HUB_TOOL_ALIASES[bare] ?? bare;
+}
+
 export function isForbiddenJitTool(tool: string): boolean {
-  return FORBIDDEN_JIT_TOOLS.has(tool);
+  const normalized = normalizeJitToolName(tool);
+  return (
+    tool.startsWith("mcp_hub_") ||
+    FORBIDDEN_JIT_TOOLS.has(tool) ||
+    FORBIDDEN_JIT_TOOLS.has(normalized)
+  );
 }
 
 const REPO_PERM_WORD: Readonly<Record<BotRepoPermission, string>> = {

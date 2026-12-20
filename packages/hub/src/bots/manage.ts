@@ -779,7 +779,12 @@ export function createBotManager(options: BotManagerOptions): {
     } else if (grant.kind === "tool") {
       if (isForbiddenJitTool(grant.tool)) return null;
       const known = options.toolNames(userId);
-      if (!known.has(grant.tool) && !MCP_NAME.test(grant.tool)) return null;
+      if (
+        !known.has(grant.tool) &&
+        (!MCP_NAME.test(grant.tool) || grant.tool.startsWith("mcp_hub_"))
+      ) {
+        return null;
+      }
       if (!current.tools.includes(grant.tool)) {
         if (current.tools.length >= LIMITS.list) return null;
         patch.tools = [...current.tools, grant.tool];

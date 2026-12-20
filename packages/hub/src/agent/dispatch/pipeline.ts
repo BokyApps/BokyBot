@@ -478,7 +478,10 @@ export function createToolExecutionPipeline(
     }
 
     const argsHash = await hashArgs(valid.args);
-    const effectiveDefaultDeviceId = run.originDeviceId ?? ctx.defaultDeviceId;
+    const liveDefaultDeviceId = ctx.access
+      ? ctx.access.prepared().defaultDeviceId
+      : ctx.defaultDeviceId;
+    const effectiveDefaultDeviceId = run.originDeviceId ?? liveDefaultDeviceId;
     // Hub tools never pass a device id so device-scoped policies cannot loosen them (SEC-14).
     const policyDeviceId = spec.targetable
       ? (deviceId ?? effectiveDefaultDeviceId)

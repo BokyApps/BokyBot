@@ -133,7 +133,8 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       botsManager?.grantPermission(emit, userId, botId, grant) ?? null,
     isToolValid: (userId, tool) =>
       toolNamesForRef
-        ? toolNamesForRef(userId).has(tool) || MCP_NAME.test(tool)
+        ? toolNamesForRef(userId).has(tool) ||
+          (MCP_NAME.test(tool) && !tool.startsWith("mcp_hub_"))
         : false,
     hasGitAccount: (userId, accountId) =>
       gitReposRef?.getAccount(userId, accountId) !== null &&
