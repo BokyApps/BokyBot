@@ -57,8 +57,17 @@ jobs:
       - name: Install Android SDK components
         run: |
           set -euo pipefail
-          (yes || true) | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platforms;android-36" "build-tools;35.0.0"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager_bin="$(command -v sdkmanager || find "$sdk" -maxdepth 4 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          if [ -z "$sdkmanager_bin" ]; then
+            echo "release: sdkmanager not found under $sdk" >&2
+            ls -la "$sdk" >&2 || true
+            exit 1
+          fi
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME_21_X64}"
+          export PATH="$JAVA_HOME/bin:$(dirname "$sdkmanager_bin"):$PATH"
+          (yes || true) | "$sdkmanager_bin" --sdk_root="$sdk" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager_bin" --sdk_root="$sdk" "platforms;android-36" "build-tools;35.0.0"
       - name: Build, verify, and sign the Android release APK
         env:
           VERSION: ${{ github.ref_name }}
@@ -66,7 +75,8 @@ jobs:
           set -euo pipefail
           export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME_21_X64}"
           export PATH="$JAVA_HOME/bin:$PATH"
-          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$sdk"
           build_tools="$sdk/build-tools/35.0.0"
 
           cd apps/android
@@ -244,13 +254,13 @@ jobs:
             ext: .exe
             bundles: nsis,msi
           - label: macos-arm64
-            os: macos-14
+            os: macos-latest
             rust_target: aarch64-apple-darwin
             bun_target: bun-darwin-arm64
             ext: ""
             bundles: dmg
           - label: macos-x64
-            os: macos-14
+            os: macos-latest
             rust_target: x86_64-apple-darwin
             bun_target: bun-darwin-x64
             ext: ""
@@ -271,7 +281,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
             librsvg2-dev \
             patchelf \
             libssl-dev \
