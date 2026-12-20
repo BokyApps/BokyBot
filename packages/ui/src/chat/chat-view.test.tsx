@@ -429,9 +429,9 @@ describe("U-11, U-12 the bots in the side column", () => {
     expect(html).not.toContain('aria-label="Conversations"');
   });
 
-  test("a preview is untrusted text: one line, cut short, and never markup", () => {
+  test("a preview is untrusted text: one line, cut short, strips markdown, and never markup", () => {
     expect(previewText("Hi\n\n**there**\u0007 <img src=x>")).toBe(
-      "Hi **there** <img src=x>",
+      "Hi there <img src=x>",
     );
     expect(previewText("x".repeat(500))?.length).toBe(160);
     expect(previewText(" \n ")).toBeUndefined();

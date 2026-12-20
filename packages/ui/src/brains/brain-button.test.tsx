@@ -289,7 +289,7 @@ describe("OB-50 the chat header's Brain button", () => {
     expect(rendered.queryByRole("button", { name: "Brain" })).toBeNull();
   });
 
-  test("the top-bar Brain button is the single brain switcher with the two-hemisphere icon and no ComposerBrainPill", () => {
+  test("the top-bar Brain button keeps the two-hemisphere icon alongside the inline ComposerBrainPill", () => {
     const rendered = view();
     const brainBtn = rendered.getByRole("button", { name: "Brain" });
     const svg = brainBtn.querySelector("svg");
@@ -298,6 +298,6 @@ describe("OB-50 the chat header's Brain button", () => {
       p.getAttribute("d"),
     );
     expect(paths).toContain("M8 3.9v9.6");
-    expect(rendered.queryByTestId("composer-brain-pill")).toBeNull();
+    expect(rendered.getByTestId("composer-brain-pill")).toBeTruthy();
   });
 });

@@ -147,6 +147,7 @@ export function Composer({
   steerTo,
   onStop,
   stopping = false,
+  composerModelSwitcher,
   composerAccessory,
   dictationEnv,
   replyTo,
@@ -176,6 +177,8 @@ export function Composer({
   onStop?: (() => void) | undefined;
   /** True while a stop request is in flight. */
   stopping?: boolean | undefined;
+  /** Inline model & reasoning effort switcher pill rendered inside the bottom toolbar. */
+  composerModelSwitcher?: ReactNode | undefined;
   /** Optional accessory slot in the composer toolbar (used by Branch 3). */
   composerAccessory?: ReactNode | undefined;
   /** Injectable microphone, recorder and fetch for the dictation tests. */
@@ -973,6 +976,7 @@ export function Composer({
               }
               if (event.key === "Escape") {
                 if (candidates.length > 0 && query !== undefined) {
+                  event.preventDefault();
                   setDismissed(query);
                   return;
                 }
@@ -1069,6 +1073,10 @@ export function Composer({
           </button>
           {dictating ? (
             <DictationStrip dictation={dictation} />
+          ) : composerModelSwitcher ? (
+            <div className="flex min-w-0 flex-1 items-center">
+              {composerModelSwitcher}
+            </div>
           ) : (
             <span aria-hidden="true" className="min-w-0 flex-1" />
           )}

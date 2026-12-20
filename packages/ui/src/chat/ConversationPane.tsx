@@ -55,6 +55,7 @@ import { brainLabel } from "./brain-label.ts";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import { Composer } from "./Composer.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
+import { ComposerBrainPill } from "./ComposerBrainPill.tsx";
 import { ContextDivider } from "./ContextDivider.tsx";
 import { ExternalAppBadge } from "./ExternalAppBadge.tsx";
 import { FlowCards } from "./FlowCards.tsx";
@@ -535,7 +536,9 @@ export function ConversationPane({
       if (brainOpen || moreOpen || topicEdit) return;
       if (
         document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
-        document.querySelector("dialog[open]") !== null
+        document.querySelector("dialog[open]") !== null ||
+        document.querySelector('[data-testid="composer-brain-popover"]') !==
+          null
       ) {
         return;
       }
@@ -1382,6 +1385,19 @@ export function ConversationPane({
             activeRun && onStopRun ? () => onStopRun(activeRun.id) : undefined
           }
           stopping={activeRun !== undefined && stoppingRunId === activeRun.id}
+          composerModelSwitcher={
+            canChangeBrain && editableBot && brainClient && onChangeBrain ? (
+              <ComposerBrainPill
+                bot={editableBot}
+                lastRun={selected ? lastRun : undefined}
+                client={brainClient}
+                providers={providers}
+                onChangeBrain={onChangeBrain}
+                onOpenFullPicker={openBrain}
+                disabled={selected === undefined && starting === undefined}
+              />
+            ) : undefined
+          }
           composerAccessory={composerAccessory}
           replyTo={replyTarget}
           onClearReply={clearReply}
