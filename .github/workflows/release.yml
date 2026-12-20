@@ -81,7 +81,8 @@ jobs:
 
           cd apps/android
           chmod +x gradlew
-          ./gradlew --no-daemon testDebugUnitTest guardFoss assembleRelease
+          ./gradlew --no-daemon guardFoss testDebugUnitTest
+          ./gradlew --no-daemon assembleRelease
 
           unsigned="app/build/outputs/apk/release/app-release-unsigned.apk"
           [ -f "$unsigned" ] || unsigned="app/build/outputs/apk/release/app-release.apk"

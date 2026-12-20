@@ -26,6 +26,10 @@ import type { Logger } from "../log.ts";
 import { botWorkspace } from "../runtimes/folders.ts";
 import { scrubValues } from "../secrets/redact.ts";
 import type { Storage } from "../storage/index.ts";
+import {
+  type RemovedRepoGrant,
+  repoTargetKey,
+} from "../storage/permission-grants.ts";
 import type { EventStream } from "../stream/index.ts";
 import type { HubTool, HubToolContext } from "../tools/types.ts";
 import type { VaultItems } from "../vault-items/index.ts";
@@ -56,7 +60,8 @@ interface GitAccountRow {
 }
 
 export interface GitServiceOptions {
-  storage: Pick<Storage, "db" | "bots"> & Partial<Pick<Storage, "users">>;
+  storage: Pick<Storage, "db" | "bots"> &
+    Partial<Pick<Storage, "users" | "permissionGrants">>;
   stream: Pick<EventStream, "commit">;
   items: Pick<
     VaultItems,
@@ -688,6 +693,19 @@ export function createGitService(options: GitServiceOptions) {
           );
         await cleanupRemovedRepos(bot.id, stripped);
       }
+      const removedGrants =
+        storage.permissionGrants?.deleteForGitAccount(userId, params.id) ?? [];
+      if (removedGrants.length > 0) {
+        const byBot = new Map<BotId, BotRepoAccess[]>();
+        for (const r of removedGrants) {
+          const list = byBot.get(r.botId) ?? [];
+          list.push(r.repo);
+          byBot.set(r.botId, list);
+        }
+        for (const [botId, repos] of byBot) {
+          await cleanupRemovedRepos(botId, repos);
+        }
+      }
       options.onChange?.();
       return { removed: true };
     },
@@ -872,9 +890,30 @@ export function createGitService(options: GitServiceOptions) {
     },
   };
 
+  const cleanupRemovedRepoGrants = (removed: readonly RemovedRepoGrant[]) => {
+    if (removed.length === 0) return;
+    const byBot = new Map<BotId, BotRepoAccess[]>();
+    for (const item of removed) {
+      const bot = storage.bots.get(item.userId, item.botId);
+      const permanentKeys = new Set(
+        (bot?.repos ?? []).map((r) => repoTargetKey(r)),
+      );
+      if (permanentKeys.has(repoTargetKey(item.repo))) continue;
+      const list = byBot.get(item.botId) ?? [];
+      list.push(item.repo);
+      byBot.set(item.botId, list);
+    }
+    for (const [botId, repos] of byBot) {
+      void cleanupRemovedRepos(botId, repos).catch(() => {});
+    }
+  };
+
   return {
     handler: { client: { methods } } satisfies ConnectionHandler,
     tools,
+    listAccounts(userId: UserId): GitAccountView[] {
+      return repo.list(userId).map(toView);
+    },
     getAccount(
       userId: UserId,
       id: GitAccountId,
@@ -885,6 +924,7 @@ export function createGitService(options: GitServiceOptions) {
     localPathOf,
     syncBotRepos,
     cleanupRemovedRepos,
+    cleanupRemovedRepoGrants,
     async prepareBotRepos(userId: UserId, bot: Bot, signal?: AbortSignal) {
       if (bot.userId !== userId || !bot.repos?.length) return;
       try {

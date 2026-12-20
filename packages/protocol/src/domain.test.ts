@@ -9,6 +9,7 @@ import {
   approvalPolicy,
   Bot,
   BotBrain,
+  BotPermissionGrant,
   brainId,
   Conversation,
   DEFAULT_APPROVAL_MODE,
@@ -542,6 +543,90 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
     expect(
       Approval.safeParse({ ...f.approval, bossReason: "x".repeat(1001) })
         .success,
+    ).toBe(false);
+  });
+
+  test("ApprovalScope includes permanent and task alongside existing scopes", () => {
+    expect(ApprovalScope.options).toEqual([
+      "once",
+      "always_device",
+      "screen_session",
+      "permanent",
+      "task",
+    ]);
+    for (const s of ApprovalScope.options) {
+      expect(ApprovalScope.parse(s)).toBe(s);
+    }
+    expect(ApprovalScope.safeParse("forever").success).toBe(false);
+  });
+
+  test("BotPermissionGrant round-trips all three variants and attaches to Approval", () => {
+    const taskId = newId("task");
+    const accountId = newId("gitAccount");
+    const variants: BotPermissionGrant[] = [
+      {
+        kind: "device",
+        botId: f.boss.id,
+        botName: f.boss.name,
+        taskId,
+        justification: "Check nginx logs on the server.",
+        deviceId: f.vm.id,
+        deviceName: f.vm.name,
+        forTool: "shell",
+        deviceOnline: true,
+      },
+      {
+        kind: "tool",
+        botId: f.boss.id,
+        botName: f.boss.name,
+        justification: "Need web search to verify docs.",
+        tool: "web_fetch",
+        toolSummary: "Fetch a web page by URL.",
+      },
+      {
+        kind: "repo",
+        botId: f.boss.id,
+        botName: f.boss.name,
+        taskId,
+        accountId,
+        provider: "github",
+        baseUrl: "https://github.com",
+        owner: "acme",
+        name: "webapp",
+        defaultBranch: "main",
+        permission: "branch_pr",
+        previousPermission: "read",
+      },
+    ];
+    for (const grant of variants) {
+      expect(roundTrip(BotPermissionGrant, grant)).toEqual(grant);
+      const { deviceId: _unused, ...baseApproval } = f.approval;
+      const approval = {
+        ...baseApproval,
+        permissionGrant: grant,
+        scope: "task" as const,
+      };
+      const parsed = roundTrip(Approval, approval);
+      expect(parsed.permissionGrant).toEqual(grant);
+      expect(parsed.deviceId).toBeUndefined();
+    }
+    expect(
+      BotPermissionGrant.safeParse({
+        ...variants[0],
+        justification: "x".repeat(301),
+      }).success,
+    ).toBe(false);
+    expect(
+      BotPermissionGrant.safeParse({
+        ...variants[1],
+        toolSummary: "x".repeat(241),
+      }).success,
+    ).toBe(false);
+    expect(
+      BotPermissionGrant.safeParse({
+        ...variants[2],
+        owner: "../etc",
+      }).success,
     ).toBe(false);
   });
 });

@@ -122,7 +122,11 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
       hubPageOrigin(config, livePort()) ?? `http://localhost:${livePort()}`,
     events: stream,
     disconnect: (deviceId) => nodes.registry.disconnect(deviceId, "revoked"),
+    onRevoke: (device) => {
+      storage.permissionGrants.deleteForDevice(device.id);
+    },
     onDelete: (device, ts) => {
+      storage.permissionGrants.deleteForDevice(device.id);
       desktop.forgetDevice(device.id);
       if (device.id === hubNode.deviceId()) hubNode.stop();
       for (const bot of storage.bots.removeDevice(device.id)) {

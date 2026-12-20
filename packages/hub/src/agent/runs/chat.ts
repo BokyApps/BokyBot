@@ -448,12 +448,13 @@ export function createChatCoordinator(
       );
     }
     if (steerRun === undefined) {
-      let mine = 0;
+      let count = 0;
       const limit = isTask ? maxActiveTasksPerUser : maxActivePerUser;
       for (const run of active.values()) {
-        if (run.userId === userId && Boolean(run.isTask) === isTask) mine++;
+        if (Boolean(run.isTask) === isTask && (isTask || run.userId === userId))
+          count++;
       }
-      if (mine >= limit) {
+      if (count >= limit) {
         throw new RpcError(
           ErrorCode.RateLimited,
           isTask
@@ -964,6 +965,20 @@ export function createChatCoordinator(
             userId,
             params.conversationId,
           );
+          const convTask = options.taskForConversation?.(
+            userId,
+            conversation.id,
+          );
+          if (convTask?.state !== "working") {
+            const removedRepos =
+              storage.permissionGrants?.deleteForConversation(
+                userId,
+                conversation.id,
+              ) ?? [];
+            if (removedRepos.length > 0) {
+              options.onRemovedRepoGrants?.(removedRepos);
+            }
+          }
           const botName =
             storage.bots.getVisible(userId, conversation.botId)?.name ??
             "The bot";

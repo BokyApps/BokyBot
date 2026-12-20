@@ -1,9 +1,28 @@
-import type { RunStatus, Task } from "@bokybot/protocol";
+import type { RunStatus, Task, TaskLane } from "@bokybot/protocol";
+
+/**
+ * True when a working task is waiting in the Hub-wide durable dispatch queue
+ * (as opposed to actively running or scheduled for a future time).
+ */
+export function isQueuedTask(task: Task, latestRunStatus?: RunStatus): boolean {
+  return (
+    task.state === "working" &&
+    task.queuedAt !== undefined &&
+    latestRunStatus !== "running" &&
+    latestRunStatus !== "awaiting_approval"
+  );
+}
+
+export function taskLaneLabel(lane?: TaskLane): string | undefined {
+  if (lane === "quick") return "Quick";
+  if (lane === "long") return "Long";
+  return undefined;
+}
 
 /**
  * Matches the Hub scheduler invariant (`packages/hub/src/projects/repo.ts` + `service.ts`):
  * a pending scheduled task is in `working` state with `scheduledAt` set and has not started
- * running yet (`lastRunId === undefined`, `lastRunStatus === undefined`, and no live run).
+ * running yet (`lastRunId === undefined`, `lastRunStatus === undefined`, not queued, and no live run).
  */
 export function isPendingScheduledTask(
   task: Task,
@@ -12,6 +31,7 @@ export function isPendingScheduledTask(
   return (
     task.state === "working" &&
     task.scheduledAt !== undefined &&
+    task.queuedAt === undefined &&
     task.lastRunId === undefined &&
     task.lastRunStatus === undefined &&
     latestRunStatus === undefined

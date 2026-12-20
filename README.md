@@ -24,15 +24,23 @@ More server and deployment options are in [`deploy/README.md`](deploy/README.md)
 | Client | Platforms | Status / Download |
 |---|---|---|
 | **Web app** | Any desktop or mobile browser | Built into every Hub — open `https://<your-hub>` |
-| **Desktop app** (Tauri 2) | Linux (`.deb`, `.AppImage`), Windows (`.exe`, `.msi`), macOS (`.dmg`) | Source ready in [`apps/desktop/`](apps/desktop/README.md); prebuilt installers will appear on [GitHub Releases](https://github.com/BokyApps/BokyBot/releases) once the first release is published |
-| **Android app** (native Kotlin) | Android 8.0+ (`bokybot.apk`) | Source ready in [`apps/android/`](apps/android/README.md); served by your Hub at `https://<your-hub>/install/android/bokybot.apk` when configured, and on [GitHub Releases](https://github.com/BokyApps/BokyBot/releases) once published |
+| **Desktop app** (Tauri 2) | Linux (`.deb`, `.AppImage`), Windows (`.exe`, `.msi`), macOS Apple Silicon & Intel (`.dmg`) | Download prebuilt installers from [GitHub Releases](https://github.com/BokyApps/BokyBot/releases/latest) (source in [`apps/desktop/`](apps/desktop/README.md)) |
+| **Android app** (native Kotlin) | Android 8.0+ (`.apk`) | Download `bokybot-android-*.apk` from [GitHub Releases](https://github.com/BokyApps/BokyBot/releases/latest), or install from your Hub at `https://<your-hub>/install/android/bokybot.apk` |
 | **Device node** (headless) | Linux (`x64`/`arm64`), macOS (`arm64`/`x64`), Windows (`x64`/`arm64`) | Served directly by your Hub (commands below) |
 
 ### Desktop App (Linux, Windows, macOS)
 
 The desktop app (`apps/desktop/`) is a native Tauri 2 multi-Hub client with system tray support and an optional 1-click installer for the local background control node (`systemd --user` on Linux, `launchd` on macOS, Scheduled Task on Windows).
 
-> **Releases status:** No prebuilt desktop installers have been published to [GitHub Releases](https://github.com/BokyApps/BokyBot/releases) yet. Once a release is published, grab the installer for your OS there; until then, you can build an unsigned local installer from source in a few commands below.
+#### Download prebuilt installers
+
+Grab the installer for your OS from [GitHub Releases](https://github.com/BokyApps/BokyBot/releases/latest) (verify with `sha256sum -c SHA256SUMS`):
+
+- **Linux (x64):** `.deb` (Debian/Ubuntu) or `.AppImage`
+- **Windows (x64):** `.exe` (NSIS setup) or `.msi`
+- **macOS:** `aarch64.dmg` (Apple Silicon) or `x64.dmg` (Intel)
+
+> **Note:** Prebuilt desktop installers are currently unsigned (no Apple Developer ID notarization or Windows Authenticode certificate yet), so macOS Gatekeeper and Windows SmartScreen may show an "unidentified developer" / "unknown publisher" warning on first launch.
 
 #### Build & install from source
 
@@ -87,8 +95,8 @@ For development (`bunx @tauri-apps/cli@2 dev`) and security details, see [`apps/
 
 The native Android app (`apps/android/`) wraps your Hub with built-in background notifications, optional UnifiedPush / embedded FCM wake-ups, full Device Access (Levels 1–4), and an in-app self-updater.
 
-- **Install from your Hub:** If your Hub has a built APK in its Android install directory, open `https://<your-hub>/install/android/bokybot.apk` on your phone, allow installing from that source if prompted, and install. Future updates can be installed from **About & Updates** inside the app.
-- **Prebuilt releases:** Check [GitHub Releases](https://github.com/BokyApps/BokyBot/releases) once the first release is published.
+- **Download from GitHub Releases:** Grab `bokybot-android-*.apk` from [GitHub Releases](https://github.com/BokyApps/BokyBot/releases/latest) on your phone, allow installing from that source if prompted, and install. (Release APKs are currently signed with an ephemeral keystore, so upgrading across releases may require uninstalling first until a permanent release keystore is configured.)
+- **Install from your Hub:** If your Hub has a built APK in its Android install directory (included in published Hub container images), open `https://<your-hub>/install/android/bokybot.apk` on your phone and install. Future updates can be installed from **About & Updates** inside the app.
 - **Build from source:** Requires JDK 17 and Android SDK platform 36 (`ANDROID_HOME` or `apps/android/local.properties`):
 
   ```sh

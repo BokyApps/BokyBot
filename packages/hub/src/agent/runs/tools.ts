@@ -185,6 +185,8 @@ export function prepareRunTools(params: {
   taskContext?: TaskExecutionContext | undefined;
   external?: boolean;
   externalReadScopes?: readonly BridgeReadScope[] | undefined;
+  jitEligible?: boolean;
+  permissionTool?: HubTool | undefined;
 }): PreparedRunTools {
   const {
     options,
@@ -204,6 +206,8 @@ export function prepareRunTools(params: {
     taskContext,
     external = false,
     externalReadScopes,
+    jitEligible = false,
+    permissionTool,
   } = params;
   const { storage } = options;
   const { hubTools, catalogue, presetTools, actsOn } = tools;
@@ -213,6 +217,9 @@ export function prepareRunTools(params: {
   const runHubTools = new Map(hubTools);
   for (const tool of dynamicHubTools) {
     runHubTools.set(tool.def.spec.name, tool);
+  }
+  if (jitEligible && permissionTool) {
+    runHubTools.set(permissionTool.def.spec.name, permissionTool);
   }
 
   const isPrimaryOwnerChat =
@@ -302,6 +309,9 @@ export function prepareRunTools(params: {
   if (taskContext !== undefined && !runtimeBrain) {
     addSpec(catalogue.get(SUBAGENT_TOOL));
   }
+  if (jitEligible && permissionTool) {
+    addSpec(permissionTool.def.spec, runHubTools);
+  }
 
   let mcpOffered = false;
   for (const spec of options.mcpTools?.(userId, directory, bot) ?? []) {
@@ -331,6 +341,18 @@ export function prepareRunTools(params: {
   const defaultDeviceId =
     originDeviceId ??
     (ownOnline.length === 1 ? ownOnline[0]?.device.id : undefined);
+  const ownedIds = jitEligible
+    ? new Set(
+        directory.handles
+          .filter(
+            (h) =>
+              !h.shared &&
+              h.device.userId === userId &&
+              h.device.revokedAt === undefined,
+          )
+          .map((h) => h.device.id),
+      )
+    : undefined;
   const reach = reachSection({
     handles: directory.handles,
     online: (id) => directory.online.some((h) => h.device.id === id),
@@ -341,6 +363,8 @@ export function prepareRunTools(params: {
       : storage.bots.listVisible(userId).filter((b) => b.userId === userId),
     canAct: (b, h) => actsOn(userId, directory, b as Bot, h),
     canOrder: enabledNames.has(ORDER_TOOL),
+    ...(jitEligible ? { canRequest: true } : {}),
+    ...(ownedIds ? { ownedIds } : {}),
   });
   const devicePrompt = renderDevicePrompt(ownOnline, {
     ...(defaultDeviceId ? { defaultDeviceId } : {}),

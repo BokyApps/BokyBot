@@ -18,6 +18,7 @@ import { hubConfigSettingsRepo } from "./hub-config-settings.ts";
 import { hubSettingsRepo } from "./hub-settings.ts";
 import { messagesRepo } from "./messages.ts";
 import { modelPresetsRepo } from "./model-presets.ts";
+import { permissionGrantsRepo } from "./permission-grants.ts";
 import { profileMigrationsRepo } from "./profile-migrations.ts";
 import { providersRepo } from "./providers.ts";
 import { recipesRepo } from "./recipes.ts";
@@ -50,6 +51,7 @@ export interface Repos {
   hubConfigSettings: ReturnType<typeof hubConfigSettingsRepo>;
   attachments: ReturnType<typeof attachmentsRepo>;
   approvals: ReturnType<typeof approvalsRepo>;
+  permissionGrants: ReturnType<typeof permissionGrantsRepo>;
   botDeviceApprovalModes: ReturnType<typeof botDeviceApprovalModesRepo>;
   audit: ReturnType<typeof auditRepo>;
   events: ReturnType<typeof eventsRepo>;
@@ -88,6 +90,7 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
     hubConfigSettings: hubConfigSettingsRepo(db, now),
     attachments: attachmentsRepo(db),
     approvals: approvalsRepo(db),
+    permissionGrants: permissionGrantsRepo(db),
     botDeviceApprovalModes: botDeviceApprovalModesRepo(db, now),
     audit: auditRepo(db),
     events: eventsRepo(db),

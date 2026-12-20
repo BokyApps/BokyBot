@@ -1199,3 +1199,51 @@ test("mobile task selection gives the thread its own screen and a way back", () 
   expect(list.classList.contains("hidden")).toBe(false);
   expect(detail.classList.contains("hidden")).toBe(true);
 });
+
+test("TasksPanel and TaskThreadPane render queued status, queue position, lane badges, and queued banner", () => {
+  const { working } = makeTasks();
+  const queuedQuick: Task = {
+    ...working,
+    id: TaskId.parse("tsk_0123456789abcdefghjkmnpqq1"),
+    conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpqq1"),
+    title: "Quick DNS check",
+    lane: "quick",
+    queuedAt: NOW - 5_000,
+    queuePosition: 1,
+    lastRunId: undefined,
+    lastRunStatus: "queued",
+  };
+  const queuedLong: Task = {
+    ...working,
+    id: TaskId.parse("tsk_0123456789abcdefghjkmnpqq2"),
+    conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpqq2"),
+    title: "Full Android release build",
+    lane: "long",
+    queuedAt: NOW - 10_000,
+    queuePosition: 2,
+    lastRunId: undefined,
+    lastRunStatus: "queued",
+  };
+
+  expect(taskStatusKind(queuedQuick, { now: NOW })).toBe("queued");
+
+  const view = rtl.render(
+    <TasksPanel
+      tasks={[queuedLong, queuedQuick]}
+      selectedTaskId={queuedQuick.id}
+      onSelectTask={() => {}}
+      bots={[fixtures.boss]}
+      clock={() => NOW}
+    />,
+  );
+  const q = rtl.within(view.container);
+  expect(q.getByTestId(`task-queued-badge-${queuedQuick.id}`).textContent).toBe(
+    "Queued #1",
+  );
+  expect(q.getByTestId(`task-queued-badge-${queuedLong.id}`).textContent).toBe(
+    "Queued #2",
+  );
+  expect(q.getByTestId("task-queued-banner").textContent).toContain(
+    "Waiting in the Hub queue (#1 · Quick lane)",
+  );
+});

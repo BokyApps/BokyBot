@@ -25,5 +25,9 @@ export function needsUserConfirmation(
   approval: Approval,
   decision: "approve" | "deny" | "self_entry",
 ): boolean {
-  return decision === "approve" && approval.risk === "destructive";
+  return (
+    decision === "approve" &&
+    approval.risk === "destructive" &&
+    approval.permissionGrant === undefined
+  );
 }

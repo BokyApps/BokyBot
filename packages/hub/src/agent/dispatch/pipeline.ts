@@ -5,6 +5,7 @@
  */
 import {
   type Bot,
+  type BotPermissionGrant,
   BROWSER_HELP_CALL_TIMEOUT_MS,
   DESKTOP_HELP_CALL_TIMEOUT_MS,
   DEVICE_ARG,
@@ -19,6 +20,7 @@ import {
   type Run,
   type SafetyPreset,
   splitDeviceArg,
+  type TaskId,
   type ToolCallId,
   type ToolSpec,
   type TraceStep,
@@ -49,6 +51,8 @@ import { clipForModel } from "../context.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AgentLoopOptions, Authorization } from "../loop.ts";
 import { ORDER_TOOL } from "../order.ts";
+import { reaches } from "../reach.ts";
+import type { RunAccess } from "../runs/access.ts";
 import {
   canRunConfined,
   isNoSandboxEngine,
@@ -113,6 +117,9 @@ export interface ToolPipelineContext {
   logger: Logger;
   now: () => number;
   authorize: AgentLoopOptions["authorize"];
+  requestPermission?: AgentLoopOptions["requestPermission"] | undefined;
+  access?: RunAccess | undefined;
+  taskId?: TaskId | undefined;
   router: AgentLoopOptions["router"];
   browserHelp: AgentLoopOptions["browserHelp"] | undefined;
   desktopHelp: AgentLoopOptions["desktopHelp"] | undefined;
@@ -186,9 +193,20 @@ export function createToolExecutionPipeline(
   const { userId, bot, run, state, signal, storage, logger, now } = ctx;
   const runId = run.id;
   const { provenance } = state;
-  const enabledNames = new Set(ctx.enabled.map((s) => s.name));
+  const staticEnabledNames = new Set(ctx.enabled.map((s) => s.name));
   const deviceToolSet = new Set(ctx.deviceToolNames);
-  const storedToolSet = new Set(bot.tools);
+  const staticStoredToolSet = new Set(bot.tools);
+  const liveBot = (): Bot => (ctx.access ? ctx.access.bot() : bot);
+  const liveAllowedDevices = (): Bot["allowedDevices"] =>
+    ctx.access ? ctx.access.allowedDevices() : ctx.allowedDevices;
+  const hasEnabledName = (name: string): boolean =>
+    ctx.access
+      ? ctx.access.enabled().some((s) => s.name === name)
+      : staticEnabledNames.has(name);
+  const liveStoredToolSet = (): ReadonlySet<string> =>
+    ctx.access ? ctx.access.storedTools() : staticStoredToolSet;
+  const liveRunTools = (): ReadonlyMap<string, HubTool> =>
+    ctx.access ? ctx.access.runTools() : ctx.runTools;
 
   function writeClosedAudit(
     fields: Omit<NewAuditEntry, "userId" | "ts" | "kind">,
@@ -211,10 +229,9 @@ export function createToolExecutionPipeline(
   }
 
   function refusedRow(code: string, tool?: string): void {
-    const known =
-      tool !== undefined && enabledNames.has(tool) ? tool : undefined;
+    const known = tool !== undefined && hasEnabledName(tool) ? tool : undefined;
     writeClosedAudit(
-      { botId: bot.id, runId, ...(known ? { tool: known } : {}) },
+      { botId: liveBot().id, runId, ...(known ? { tool: known } : {}) },
       code,
     );
   }
@@ -252,8 +269,8 @@ export function createToolExecutionPipeline(
       dispatched = taint(
         await tool.run(args, {
           userId,
-          bot,
-          allowedDevices: ctx.allowedDevices,
+          bot: liveBot(),
+          allowedDevices: liveAllowedDevices(),
           runId,
           callId,
           conversationId: run.conversationId,
@@ -394,7 +411,7 @@ export function createToolExecutionPipeline(
       return deny("unknown_tool", "that tool is not enabled for this bot");
     }
     // RA-24: re-check live preset for device tools not explicitly stored on the bot.
-    if (deviceToolSet.has(spec.name) && !storedToolSet.has(spec.name)) {
+    if (deviceToolSet.has(spec.name) && !liveStoredToolSet().has(spec.name)) {
       const current = storage.bots.getVisible(userId, bot.id);
       if (
         !current ||
@@ -421,11 +438,13 @@ export function createToolExecutionPipeline(
       return deny("invalid_args", `invalid arguments at: ${where}`);
     }
 
-    const hubTool = !spec.targetable ? ctx.runTools.get(spec.name) : undefined;
+    const hubTool = !spec.targetable
+      ? liveRunTools().get(spec.name)
+      : undefined;
     let declaredRisk: Risk = spec.risk;
     if (!spec.targetable && hubTool?.riskFor) {
       try {
-        declaredRisk = hubTool.riskFor(valid.args, { userId, bot });
+        declaredRisk = hubTool.riskFor(valid.args, { userId, bot: liveBot() });
       } catch {
         declaredRisk = spec.risk;
       }
@@ -474,6 +493,69 @@ export function createToolExecutionPipeline(
     }
 
     const callId = newId("toolCall");
+
+    // Stage 1 automatic JIT device-access intercept: when an owner-attended bot targets
+    // an owned, non-revoked device outside its allowedDevices, raise a Permission Card
+    // first, activate immediately on approval, and then continue into Stage 2 tool policy.
+    if (
+      depth === 0 &&
+      spec.targetable &&
+      policyDeviceId !== undefined &&
+      ctx.access?.jitEligible &&
+      ctx.requestPermission &&
+      !reaches(liveAllowedDevices(), policyDeviceId)
+    ) {
+      const targetDevice = storage.devices?.get(userId, policyDeviceId);
+      if (
+        targetDevice &&
+        targetDevice.userId === userId &&
+        targetDevice.revokedAt === undefined
+      ) {
+        const currentBot = liveBot();
+        const grant: BotPermissionGrant = {
+          kind: "device",
+          botId: currentBot.id,
+          botName: currentBot.name,
+          ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+          deviceId: targetDevice.id,
+          deviceName: targetDevice.name,
+          forTool: spec.name,
+          deviceOnline: ctx.directory.online.some(
+            (h) => h.device.id === targetDevice.id,
+          ),
+        };
+        const perm = await ctx.requestPermission({
+          userId,
+          bot: currentBot,
+          runId,
+          conversationId: run.conversationId,
+          callId,
+          grant,
+          tainted: state.tainted,
+          taintSources: state.taintSources,
+          signal,
+        });
+        if (perm.decision === "deny") {
+          return deny(
+            "denied",
+            `access to ${cleanUntrusted(targetDevice.name)} was not granted: ${clip(perm.reason, 160)}`,
+            {
+              kind: "tool.denied",
+              decision: "deny",
+              argsHash,
+              deviceId: targetDevice.id,
+              ...(perm.approvalId ? { approvalId: perm.approvalId } : {}),
+            },
+          );
+        }
+        ctx.access.apply(grant);
+        ctx.note(
+          "info",
+          `granted ${perm.scope === "permanent" ? "permanent " : ""}access to ${targetDevice.name}`,
+        );
+      }
+    }
+
     const askPerson =
       (spec.name === "browser" || spec.name === "desktop") &&
       valid.args.action === "ask_person";
@@ -536,7 +618,7 @@ export function createToolExecutionPipeline(
       try {
         decision = await ctx.authorize({
           userId,
-          bot,
+          bot: liveBot(),
           runId,
           tool: spec,
           args: valid.args,
@@ -742,7 +824,7 @@ export function createToolExecutionPipeline(
             ...(effectiveDefaultDeviceId
               ? { defaultDeviceId: effectiveDefaultDeviceId }
               : {}),
-            allowedDevices: ctx.allowedDevices,
+            allowedDevices: liveAllowedDevices(),
             tool: spec.name,
             args: valid.args,
             risk: spec.risk,

@@ -6,6 +6,7 @@ import {
   STARTER_BOT_PRESETS,
   type UserId,
 } from "@bokybot/protocol";
+import { REQUEST_PERMISSION_TOOL } from "../approvals/permission-policy.ts";
 import type { HubToolEntry } from "../runtimes/mcp.ts";
 import type { NewBot } from "../storage/bots.ts";
 import type { Storage } from "../storage/index.ts";
@@ -187,7 +188,7 @@ function tasksSection(
     const spawn = name("task_spawn");
     lines.push(
       "You are the fast conversational face in this chat — keep this main chat thread immediately free so the user never has to wait.",
-      `MUST OFFLOAD: For ANY request likely to take longer than ~10 seconds or more than 1–2 trivial checks — including read-only system or device audits, diagnostics, log/health inspections, troubleshooting, server or software setup and configuration, cleanups, deep research, multi-file edits, or builds — you MUST immediately spawn a background task thread with ${spawn} (params: { title, prompt, bot?, scheduledAt? }) instead of doing the work inline here.`,
+      `MUST OFFLOAD: For ANY request likely to take longer than ~10 seconds or more than 1–2 trivial checks — including read-only system or device audits, diagnostics, log/health inspections, troubleshooting, server or software setup and configuration, cleanups, deep research, multi-file edits, or builds — you MUST immediately spawn a background task thread with ${spawn} (params: { title, prompt, bot?, scheduledAt?, lane? }) instead of doing the work inline here. Use lane: "quick" for fast checks, merges, lookups, or small edits and lane: "long" for swarms, refactors, benchmarks, or full builds (omit to auto-classify); overflow tasks queue cleanly Hub-wide rather than failing.`,
       `ZERO PRE-INVESTIGATION IN MAIN CHAT: Do NOT run audits, shell commands, file reads, or wiki lookups in this chat first just to prepare the task. If your runtime enters a planning phase on a request that should run in the background, do NOT investigate read-only inline — exit planning immediately with a one-sentence plan to call ${spawn} with the user's goal and any context already in this conversation, so the background thread runs the full investigation and work itself.`,
       `BRIEF CONFIRMATION: As soon as ${spawn} succeeds, reply concisely in 1–2 short sentences of plain English: reassure the user naturally and conversationally that the task is being worked on (naming the bot if handed off) and give a quick summary of your plan — what you're going to check or do. Vary your phrasing naturally instead of repeating a canned or robotic opener (such as "On it, working in the background"). Do NOT include task or conversation IDs or boilerplate about the Tasks tab unless the user asks.`,
       "Only handle a request inline here when it is pure conversation, something you already know without running checks, or a single trivial lookup taking under ~10 seconds.",
@@ -219,6 +220,16 @@ function tasksSection(
     );
   }
   return lines.join("\n");
+}
+
+function permissionsSection(tools: KnowledgeTools): string {
+  if (!tools.has(REQUEST_PERMISSION_TOOL)) return "";
+  const ask = tools.name(REQUEST_PERMISSION_TOOL);
+  return [
+    "## Asking for permissions",
+    `When you need an owned device, a tool, or a connected Git repository that you do not yet have access to, call ${ask} once with a concise plain-English reason (1–2 sentences) instead of sending the user to Settings. For an owned device marked askable, you can either call ${ask} or call the device tool directly to ask for access.`,
+    "Never retry a permission request after the user denies it, and never ask for BokyBot settings, bot-authoring, recipe, or delegation tools.",
+  ].join("\n");
 }
 
 function settingsSection(
@@ -391,6 +402,7 @@ export function buildRuntimeInstructions(ctx: {
     tasksSection(runtimeTools, ctx.taskContext),
     knowledgeSection(runtimeTools),
     proactiveSection(ctx.bot, runtimeTools),
+    permissionsSection(runtimeTools),
     settingsSection(ctx.bot, ctx.primaryBotName, runtimeTools),
     hubToolsSection(ctx.tools ?? [], ctx.bots ?? []),
     `Runtime: ${JSON.stringify(cleanUntrusted(ctx.runtime))}\nModel: ${JSON.stringify(cleanUntrusted(ctx.model ?? "runtime default"))}\nReasoning: ${JSON.stringify(cleanUntrusted(ctx.reasoning ?? "runtime default"))}`,
@@ -439,6 +451,7 @@ export function buildSystemPrompt(ctx: {
     ctx.externalApps?.trim() ?? "",
     knowledgeSection(apiTools),
     proactiveSection(ctx.bot, apiTools),
+    permissionsSection(apiTools),
     settingsSection(ctx.bot, ctx.primaryBotName, apiTools),
     googleRetentionSection(
       ctx.tools !== undefined ? ctx.tools : ctx.bot.tools,

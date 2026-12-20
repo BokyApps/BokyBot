@@ -1,4 +1,35 @@
-export { hasPendingInteractive, type TasksRepo, tasksRepo } from "./repo.ts";
+export {
+  type ActiveSlotCounts,
+  canLaneStart,
+  classifyTaskLane,
+  compareQueuedTasks,
+  computeLaneCaps,
+  DEFAULT_MAX_CONCURRENT_TASKS,
+  effectiveQueuePriority,
+  effectiveTaskLane,
+  MAX_CONCURRENT_TASKS_LIMIT,
+  pickNextDispatchable,
+  type QueuedRankable,
+  queuePositions,
+  queueRetryBackoffMs,
+  rankQueuedTasks,
+  recordActiveLane,
+  resolveMaxConcurrentTasks,
+  TASK_QUEUE_AGING_POINTS_PER_STEP,
+  TASK_QUEUE_AGING_STEP_MS,
+  TASK_QUEUE_RETRY_BASE_MS,
+  TASK_QUEUE_RETRY_MAX_MS,
+  type TaskLaneCaps,
+} from "./queue.ts";
+export {
+  type EnqueueTaskInput,
+  hasPendingInteractive,
+  type QueuedTaskKind,
+  type QueuedTaskMeta,
+  type QueuedTaskRecord,
+  type TasksRepo,
+  tasksRepo,
+} from "./repo.ts";
 export {
   type CancelTaskResult,
   type CreateTaskInput,

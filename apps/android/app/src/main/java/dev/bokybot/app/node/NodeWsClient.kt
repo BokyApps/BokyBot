@@ -197,10 +197,10 @@ class NodeWsClient(
           reconnectWakeup = wake
           try {
             withTimeout(waitMs.coerceAtLeast(50L)) { wake.await() }
+          } catch (_: TimeoutCancellationException) {
+            // Backoff elapsed.
           } catch (_: CancellationException) {
             return
-          } catch (_: Exception) {
-            // Backoff elapsed.
           } finally {
             if (reconnectWakeup === wake) reconnectWakeup = null
           }
@@ -502,6 +502,8 @@ class NodeWsClient(
       } else {
         SessionOutcome.Retry(wasStable = false, message = e.message)
       }
+    } catch (e: TimeoutCancellationException) {
+      SessionOutcome.Retry(wasStable = false, message = e.message)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
