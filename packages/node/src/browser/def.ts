@@ -9,6 +9,7 @@ import {
   VaultSite,
 } from "@bokybot/protocol";
 import { z } from "zod";
+import { RefIdSchema, SnapshotIdSchema } from "../a11y/index.ts";
 
 export const BROWSER_ACTIONS = [
   "navigate",
@@ -16,6 +17,15 @@ export const BROWSER_ACTIONS = [
   "type",
   "extract",
   "screenshot",
+  "snapshot",
+  "select",
+  "hover",
+  "focus",
+  "press",
+  "scroll",
+  "wait",
+  "guide",
+  "batch",
   // SV-06: the Hub's login tools dispatch these with the item's values; a model calling
   // them itself has none, so they are only a slower `type`.
   "fill_login",
@@ -32,6 +42,36 @@ export const BROWSER_ACTIONS = [
   "ask_person",
 ] as const;
 export type BrowserAction = (typeof BROWSER_ACTIONS)[number];
+
+/**
+ * Actions permitted inside a guarded `batch` call. Vault credential fills (`fill_login`,
+ * `fill_totp`, `fill_card`, `passkey_*`) and `ask_person` are excluded at schema parse time.
+ */
+export const BROWSER_BATCH_ACTIONS = [
+  "navigate",
+  "click",
+  "type",
+  "select",
+  "hover",
+  "focus",
+  "press",
+  "scroll",
+  "wait",
+  "snapshot",
+  "screenshot",
+] as const;
+export type BrowserBatchAction = (typeof BROWSER_BATCH_ACTIONS)[number];
+
+export const SCROLL_DIRECTIONS = ["up", "down", "left", "right"] as const;
+export type ScrollDirection = (typeof SCROLL_DIRECTIONS)[number];
+
+export const MAX_BATCH_STEPS = 8;
+export const KEY_RE = /^[A-Za-z0-9+_-]{1,32}$/;
+export const MAX_SELECT_VALUE_CHARS = 512;
+export const MIN_WAIT_MS = 50;
+export const MAX_WAIT_MS = 10_000;
+export const MAX_SCROLL_AMOUNT = 20;
+export const MAX_SNAPSHOT_REFS = 500;
 
 export const BROWSER_CHOICES = ["auto", "chrome", "edge", "chromium"] as const;
 export type BrowserChoice = (typeof BROWSER_CHOICES)[number];
@@ -74,10 +114,36 @@ export const BrowserPasskey = z.object({
 });
 export type BrowserPasskey = z.infer<typeof BrowserPasskey>;
 
+const KeySchema = z.string().regex(KEY_RE);
+const SelectValueSchema = z.string().max(MAX_SELECT_VALUE_CHARS);
+const ScrollDirectionSchema = z.enum(SCROLL_DIRECTIONS);
+const ScrollAmountSchema = z.number().int().min(1).max(MAX_SCROLL_AMOUNT);
+const WaitMsSchema = z.number().int().min(MIN_WAIT_MS).max(MAX_WAIT_MS);
+const MaxRefsSchema = z.number().int().min(1).max(MAX_SNAPSHOT_REFS);
+
+export const BrowserBatchStepSchema = z.object({
+  action: z.enum(BROWSER_BATCH_ACTIONS),
+  url: z.string().min(1).max(MAX_URL_CHARS).optional(),
+  selector: z.string().min(1).max(MAX_SELECTOR_CHARS).optional(),
+  ref: RefIdSchema.optional(),
+  snapshotId: SnapshotIdSchema.optional(),
+  text: z.string().min(1).max(MAX_TYPE_CHARS).optional(),
+  submit: z.boolean().optional(),
+  key: KeySchema.optional(),
+  value: SelectValueSchema.optional(),
+  direction: ScrollDirectionSchema.optional(),
+  amount: ScrollAmountSchema.optional(),
+  waitMs: WaitMsSchema.optional(),
+  annotate: z.boolean().optional(),
+  interactiveOnly: z.boolean().optional(),
+  maxRefs: MaxRefsSchema.optional(),
+});
+export type BrowserBatchStep = z.infer<typeof BrowserBatchStepSchema>;
+
 export const browserTool = defineTool({
   name: "browser",
   description:
-    "Drive a web browser on the device (installed Chrome/Edge, headless by default): open pages, click, type, read rendered text, and screenshot. Each profile keeps its own logins and cookies, and every bot has its own profiles. When a page needs a person (a CAPTCHA, a 2FA code, a login), ask_person hands it to your owner for a few minutes and returns the page afterwards; it needs no approval of its own. With desktop: true it works in the desktop box's own browser instead, where the person can see and join in, your tab stays open between calls, and ask_person hands the desktop over (an Open desktop card) and returns when the person is done. That is the browser for an errand like finding and ordering something on a shop site.",
+    "Drive a web browser on the device (installed Chrome/Edge, headless by default): open pages, inspect accessibility snapshots with numbered element refs (e1..eN), click, type, select, hover, focus, press keys, scroll, wait, verify targets with read-only guide overlays, run guarded multi-step batches, read rendered text, and take raw or Set-of-Mark annotated screenshots. Each profile keeps its own logins and cookies, and every bot has its own profiles. When a page needs a person (a CAPTCHA, a 2FA code, a login), ask_person hands it to your owner for a few minutes and returns the page afterwards; it needs no approval of its own. With desktop: true it works in the desktop box's own browser instead, where the person can see and join in, your tab stays open between calls, and ask_person hands the desktop over (an Open desktop card) and returns when the person is done. That is the browser for an errand like finding and ordering something on a shop site.",
   params: z.object({
     action: z.enum(BROWSER_ACTIONS).describe("What to do in the page."),
     url: z
@@ -91,13 +157,59 @@ export const browserTool = defineTool({
       .min(1)
       .max(MAX_SELECTOR_CHARS)
       .optional()
-      .describe("CSS selector for click, type and extract."),
+      .describe(
+        "CSS selector for click, type, select, hover, focus, press, scroll, guide and extract.",
+      ),
+    ref: RefIdSchema.optional().describe(
+      "Element ref (e.g. e1) from a recent snapshot, as an alternative to selector.",
+    ),
+    snapshotId: SnapshotIdSchema.optional().describe(
+      "Optional strict snapshot epoch pin (e.g. s1) when acting on a ref.",
+    ),
     text: z
       .string()
       .min(1)
       .max(MAX_TYPE_CHARS)
       .optional()
       .describe("Text to type."),
+    key: KeySchema.optional().describe(
+      "Key or shortcut to press (e.g. Enter, Tab, Control+a).",
+    ),
+    value: SelectValueSchema.optional().describe(
+      "Option value or visible label to choose for select.",
+    ),
+    direction: ScrollDirectionSchema.optional().describe(
+      "Scroll direction (up, down, left, right).",
+    ),
+    amount: ScrollAmountSchema.optional().describe(
+      "Scroll notches (1-20) for scroll.",
+    ),
+    waitMs: WaitMsSchema.optional().describe(
+      "Wait duration in milliseconds (50-10000) for wait.",
+    ),
+    annotate: z
+      .boolean()
+      .optional()
+      .describe(
+        "On screenshot: overlay Set-of-Mark [1]..[N] badges from the live accessibility tree (or a 200px grid fallback).",
+      ),
+    interactiveOnly: z
+      .boolean()
+      .optional()
+      .describe(
+        "On snapshot: include only interactive controls (default true).",
+      ),
+    maxRefs: MaxRefsSchema.optional().describe(
+      "On snapshot: maximum number of element refs to return (1-500).",
+    ),
+    steps: z
+      .array(BrowserBatchStepSchema)
+      .min(1)
+      .max(MAX_BATCH_STEPS)
+      .optional()
+      .describe(
+        "On batch: 1 to 8 sequential actions to run with safety guards.",
+      ),
     /**
      * SV-06: the item's sites and values, sent by the Hub's login tools. A model has no
      * vault value to put here; the node still checks the live origin before every fill.
