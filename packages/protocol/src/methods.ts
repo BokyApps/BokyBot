@@ -229,6 +229,7 @@ import {
   TASK_PROMPT_MAX,
   TASK_TITLE_MAX,
   Task,
+  TaskLane,
   TaskState,
   taskProse,
 } from "./projects.ts";
@@ -3663,16 +3664,18 @@ export const ClientToHub = {
       botId: BotId,
       sourceConversationId: ConversationId.optional(),
       scheduledAt: Timestamp.optional(),
+      lane: TaskLane.optional(),
     }),
     z.object({ task: Task }),
   ),
-  /** Renames a task, marks it working/settled, or updates a pending scheduled timestamp. */
+  /** Renames a task, marks it working/settled, changes its lane, or updates a pending scheduled timestamp. */
   "task.update": request(
     z.object({
       taskId: TaskId,
       title: modelTextLine(TASK_TITLE_MAX).optional(),
       state: TaskState.optional(),
       scheduledAt: Timestamp.nullable().optional(),
+      lane: TaskLane.optional(),
     }),
     z.object({ task: Task }),
   ),

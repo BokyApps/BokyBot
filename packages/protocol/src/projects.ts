@@ -49,6 +49,15 @@ export const taskProse = (max: number) =>
 export const TaskState = z.enum(["working", "settled"]);
 export type TaskState = z.infer<typeof TaskState>;
 
+/**
+ * Scheduling lane for the Hub-wide task queue:
+ * - `quick`: fast-lane quick wins (checks, merges, small edits, lookups)
+ * - `normal`: standard background work
+ * - `long`: slow long-horizon jobs (swarms, refactors, benchmarks, full builds)
+ */
+export const TaskLane = z.enum(["quick", "normal", "long"]);
+export type TaskLane = z.infer<typeof TaskLane>;
+
 export const TaskAuthor = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("user") }),
   z.object({ kind: z.literal("bot"), botId: BotId }),
@@ -66,6 +75,9 @@ export const Task = z.object({
   title: modelTextLine(TASK_TITLE_MAX),
   prompt: taskProse(TASK_PROMPT_MAX),
   state: TaskState,
+  lane: TaskLane.optional(),
+  queuedAt: Timestamp.optional(),
+  queuePosition: z.number().int().positive().optional(),
   scheduledAt: Timestamp.optional(),
   checkinAt: Timestamp.optional(),
   checkinPrompt: taskProse(TASK_NOTE_MAX).optional(),

@@ -33,11 +33,14 @@ import {
   compareScheduled,
   formatScheduledTime,
   isPendingScheduledTask,
+  isQueuedTask,
+  taskLaneLabel,
 } from "./task-state.ts";
 
 export type TaskStatusKind =
   | "attention"
   | "running"
+  | "queued"
   | "scheduled"
   | "succeeded"
   | "failed"
@@ -71,6 +74,9 @@ export function taskStatusKind(
   if (options.needsAttention || runStatus === "awaiting_approval") {
     return "attention";
   }
+  if (isQueuedTask(task, options.latestRun?.status)) {
+    return "queued";
+  }
   if (runStatus === "running" || runStatus === "queued") {
     return "running";
   }
@@ -95,6 +101,16 @@ function StatusIndicator({ kind }: { kind: TaskStatusKind }) {
           title="Running"
           data-status="running"
           className="size-2 shrink-0 rounded-full bg-accent animate-pulse motion-reduce:animate-none"
+        />
+      );
+    case "queued":
+      return (
+        <span
+          role="img"
+          aria-label="Queued"
+          title="Queued in Hub scheduler"
+          data-status="queued"
+          className="size-2 shrink-0 rounded-full border border-warning bg-warning/25"
         />
       );
     case "attention":
@@ -396,15 +412,25 @@ export function TasksPanel({
       ) {
         return 0;
       }
+      if (isQueuedTask(t, latest?.status)) return 2;
       if (status === "running" || status === "queued") return 1;
-      return 2;
+      return 3;
     };
-    working.sort(
-      (a, b) =>
-        tier(a) - tier(b) ||
-        b.updatedAt - a.updatedAt ||
-        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-    );
+    working.sort((a, b) => {
+      const tierDiff = tier(a) - tier(b);
+      if (tierDiff !== 0) return tierDiff;
+      if (tier(a) === 2) {
+        const posDiff =
+          (a.queuePosition ?? Number.MAX_SAFE_INTEGER) -
+          (b.queuePosition ?? Number.MAX_SAFE_INTEGER);
+        if (posDiff !== 0) return posDiff;
+        const qDiff = (a.queuedAt ?? a.createdAt) - (b.queuedAt ?? b.createdAt);
+        if (qDiff !== 0) return qDiff;
+      }
+      return (
+        b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      );
+    });
     scheduled.sort(compareScheduled);
     settled.sort(
       (a, b) =>
@@ -475,6 +501,8 @@ export function TasksPanel({
     });
     const botLabel = visible(botNameOf(t.botId) ?? t.botId);
     const isSwarm = swarmByBot[t.botId] === true;
+    const isQueued = kind === "queued";
+    const laneLabel = taskLaneLabel(t.lane);
     const isScheduled = variant === "scheduled";
     const isWorking = t.state === "working";
     const rowTitle = visible(t.title);
@@ -528,6 +556,27 @@ export function TasksPanel({
               >
                 {isSwarm ? "Swarm" : "Single"}
               </span>
+              {isQueued ? (
+                <span
+                  data-testid={`task-queued-badge-${t.id}`}
+                  className="shrink-0 whitespace-nowrap rounded-full bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-warning"
+                >
+                  {t.queuePosition !== undefined
+                    ? `Queued #${t.queuePosition}`
+                    : "Queued"}
+                </span>
+              ) : null}
+              {laneLabel ? (
+                <span
+                  className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] leading-none ${
+                    t.lane === "quick"
+                      ? "bg-ok/15 text-ok"
+                      : "bg-surface-2 text-muted"
+                  }`}
+                >
+                  {laneLabel}
+                </span>
+              ) : null}
               {isScheduled && t.scheduledAt !== undefined ? (
                 <time
                   dateTime={scheduledIso}

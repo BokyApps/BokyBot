@@ -6,7 +6,9 @@ import {
   formatScheduledTime,
   isOverdueScheduled,
   isPendingScheduledTask,
+  isQueuedTask,
   SCHEDULED_OVERDUE_GRACE_MS,
+  taskLaneLabel,
 } from "./task-state.ts";
 
 function makeScheduledTask(overrides: Partial<Task> = {}): Task {
@@ -72,6 +74,22 @@ describe("isPendingScheduledTask", () => {
       checkinAt: fixtures.taskWorking.updatedAt + 300_000,
     };
     expect(isPendingScheduledTask(checkinTask)).toBe(false);
+  });
+
+  test("returns false for queued tasks and detects queued state cleanly", () => {
+    const queuedTask = makeScheduledTask({
+      scheduledAt: undefined,
+      queuedAt: Date.UTC(2026, 11, 20, 15, 0),
+      queuePosition: 2,
+      lane: "quick",
+      lastRunStatus: "queued",
+    });
+    expect(isPendingScheduledTask(queuedTask)).toBe(false);
+    expect(isQueuedTask(queuedTask)).toBe(true);
+    expect(isQueuedTask(queuedTask, "running")).toBe(false);
+    expect(taskLaneLabel("quick")).toBe("Quick");
+    expect(taskLaneLabel("long")).toBe("Long");
+    expect(taskLaneLabel("normal")).toBeUndefined();
   });
 });
 

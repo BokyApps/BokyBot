@@ -3,6 +3,7 @@ import {
   type BotId,
   TASK_PROMPT_MAX,
   TASK_TITLE_MAX,
+  type TaskLane,
 } from "@bokybot/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { brainLabel } from "../chat/brain-label.ts";
@@ -21,6 +22,7 @@ export interface TaskCreateInput {
   prompt: string;
   botId: BotId;
   scheduledAt?: number;
+  lane?: TaskLane;
 }
 
 export interface TaskCreateDialogProps {
@@ -62,6 +64,7 @@ export function TaskCreateDialog({
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [botId, setBotId] = useState<string>(defaultBotId);
+  const [lane, setLane] = useState<"" | TaskLane>("");
   const [scheduleMode, setScheduleMode] = useState<"now" | "later">("now");
   const [scheduledLocal, setScheduledLocal] = useState(() =>
     defaultDateTimeLocal((clock ?? Date.now)()),
@@ -88,6 +91,7 @@ export function TaskCreateDialog({
     setTitle("");
     setPrompt("");
     setBotId(defaultBotId);
+    setLane("");
     setScheduleMode("now");
     setScheduledLocal(defaultDateTimeLocal((clock ?? Date.now)()));
     setLocalError(undefined);
@@ -137,6 +141,7 @@ export function TaskCreateDialog({
       prompt: trimmedPrompt,
       botId: botId as BotId,
       ...(scheduledAt !== undefined ? { scheduledAt } : {}),
+      ...(lane !== "" ? { lane } : {}),
     });
   };
 
@@ -251,6 +256,27 @@ export function TaskCreateDialog({
               ) : null}
             </>
           )}
+        </div>
+
+        <div>
+          <label
+            htmlFor={`${idBase}-lane`}
+            className="mb-1 block text-xs font-medium text-muted"
+          >
+            Priority lane
+          </label>
+          <select
+            id={`${idBase}-lane`}
+            value={lane}
+            disabled={busy}
+            onChange={(e) => setLane(e.currentTarget.value as "" | TaskLane)}
+            className={INPUT_CLASS}
+          >
+            <option value="">Auto (detect quick wins vs long work)</option>
+            <option value="quick">Quick win (fast lane)</option>
+            <option value="normal">Normal</option>
+            <option value="long">Long horizon</option>
+          </select>
         </div>
 
         <fieldset className="flex flex-col gap-2 rounded-card border border-border bg-bg p-3">

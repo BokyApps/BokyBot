@@ -52,6 +52,7 @@ import {
   createProjectService,
   createProjectTools,
   type ProjectService,
+  resolveMaxConcurrentTasks,
 } from "../projects/index.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { servedBotRunner } from "../proxy/served.ts";
@@ -188,6 +189,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   ]);
   let agentLoop: ReturnType<typeof createAgentLoop> | undefined;
   const loop = () => wired(agentLoop, "the agent loop");
+  const maxConcurrentTasks = resolveMaxConcurrentTasks();
   const projects = createProjectService({
     db: storage.db,
     stream,
@@ -205,6 +207,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     stopConversation: (userId, conversationId, opts) =>
       loop().stopConversation(userId, conversationId, opts),
     hasActiveRun: (conversationId) => loop().hasActiveRun(conversationId),
+    activeTaskConversations: () => loop().activeTaskConversations(),
+    maxConcurrentTasks,
     isOwner,
     isFeatureEnabled: () => feature("projects"),
     logger,
@@ -477,6 +481,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       ? { sessionTokenBudget: config.sessionTokenBudget }
       : {}),
     ...(config.modelPrices ? { prices: config.modelPrices } : {}),
+    maxActiveTasksPerUser: maxConcurrentTasks,
     mcpTools: (userId, directory, bot) =>
       mcpToolsFor(nodes.registry, directory, bot, userId),
     runtimes: {

@@ -56,6 +56,8 @@ import {
   formatScheduledTime,
   isOverdueScheduled,
   isPendingScheduledTask,
+  isQueuedTask,
+  taskLaneLabel,
 } from "./task-state.ts";
 
 const PILL =
@@ -444,6 +446,8 @@ export function TaskThreadPane({
   const botDisplay = bot ? visible(bot.name) : (activeBotId ?? "Bot");
   const isPendingScheduled =
     task !== undefined && isPendingScheduledTask(task, latestRun?.status);
+  const isQueued = task !== undefined && isQueuedTask(task, latestRun?.status);
+  const laneLabel = task ? taskLaneLabel(task.lane) : undefined;
   const isCheckinFuture = task?.checkinAt !== undefined && task.checkinAt > now;
 
   const creatorBotId =
@@ -730,18 +734,24 @@ export function TaskThreadPane({
             {task ? (
               <li
                 className={`${PILL} font-medium ${
-                  isPendingScheduled
-                    ? "border border-border bg-surface-2 text-fg"
-                    : task.state === "working"
-                      ? "bg-accent/15 text-accent"
-                      : "bg-ok/15 text-ok"
+                  isQueued
+                    ? "bg-warning/15 text-warning"
+                    : isPendingScheduled
+                      ? "border border-border bg-surface-2 text-fg"
+                      : task.state === "working"
+                        ? "bg-accent/15 text-accent"
+                        : "bg-ok/15 text-ok"
                 }`}
               >
-                {isPendingScheduled
-                  ? "Scheduled"
-                  : task.state === "working"
-                    ? "Working"
-                    : "Settled"}
+                {isQueued
+                  ? task.queuePosition !== undefined
+                    ? `Queued #${task.queuePosition}`
+                    : "Queued"
+                  : isPendingScheduled
+                    ? "Scheduled"
+                    : task.state === "working"
+                      ? "Working"
+                      : "Settled"}
               </li>
             ) : routine ? (
               <li
@@ -771,6 +781,18 @@ export function TaskThreadPane({
             >
               {swarmEnabled ? "Swarm" : "Single agent"}
             </li>
+
+            {laneLabel ? (
+              <li
+                className={`${PILL} ${
+                  task?.lane === "quick"
+                    ? "bg-ok/15 text-ok"
+                    : "bg-surface-2 text-muted"
+                }`}
+              >
+                {laneLabel} lane
+              </li>
+            ) : null}
 
             {creatorLabel ? (
               <li
@@ -1096,15 +1118,39 @@ export function TaskThreadPane({
             ref={scroll.contentRef}
             className="mx-auto flex max-w-3xl flex-col gap-4"
           >
+            {isQueued && task ? (
+              <div
+                data-testid="task-queued-banner"
+                className="rounded-card border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-fg"
+              >
+                Waiting in the Hub queue
+                {task.queuePosition !== undefined
+                  ? ` (#${task.queuePosition}`
+                  : ""}
+                {task.queuePosition !== undefined
+                  ? laneLabel
+                    ? ` · ${laneLabel} lane)`
+                    : ")"
+                  : laneLabel
+                    ? ` (${laneLabel} lane)`
+                    : ""}{" "}
+                — will start automatically as soon as a slot opens.
+              </div>
+            ) : null}
+
             {shown.length === 0 ? (
               <div className="rounded-card border border-border bg-surface p-4 text-sm">
                 <p className="text-xs font-medium uppercase tracking-wide text-muted">
                   {task
-                    ? isPendingScheduled && task.scheduledAt !== undefined
-                      ? isOverdueScheduled(task.scheduledAt, now)
-                        ? `Overdue · scheduled for ${formatScheduledTime(task.scheduledAt)}`
-                        : `Scheduled for ${formatScheduledTime(task.scheduledAt)}`
-                      : "Task prompt"
+                    ? isQueued
+                      ? task.queuePosition !== undefined
+                        ? `Queued #${task.queuePosition} in Hub scheduler`
+                        : "Queued in Hub scheduler"
+                      : isPendingScheduled && task.scheduledAt !== undefined
+                        ? isOverdueScheduled(task.scheduledAt, now)
+                          ? `Overdue · scheduled for ${formatScheduledTime(task.scheduledAt)}`
+                          : `Scheduled for ${formatScheduledTime(task.scheduledAt)}`
+                        : "Task prompt"
                     : "Routine prompt"}
                 </p>
                 <p
