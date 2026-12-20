@@ -37,7 +37,7 @@ import { httpsLink } from "../onboarding/onboarding";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
 import type { PresetProviders } from "./BrainUsage";
-import { BrainLogo, harnessMark } from "./brain-logos.tsx";
+import { BrainLogo, BrainMarkGlyph, harnessMark } from "./brain-logos.tsx";
 import type { ProviderConnection } from "./useProviderRead";
 
 export type BrainClient = Pick<HubClient, "request" | "store"> &
@@ -118,6 +118,57 @@ export function cardState(h: HarnessView | undefined): CardState {
   if (h.signIn === "refused") return "refused";
   if (h.signIn === "signed-in") return "ready";
   return "signIn";
+}
+
+/**
+ * Whether a harness should appear in the main Onboarding Step 2 list.
+ * Matches Settings -> AI Accounts (`shouldShowHarnessAccount`) and Onboarding Step 3 (`brain.list`):
+ * uninstalled, unconfigured placeholder harnesses stay hidden behind "Add a brain", while
+ * installed, ready, configured, or active harnesses stay visible.
+ */
+export function shouldShowOnboardingHarness({
+  harness,
+  installing = false,
+  signingIn = false,
+  restarting = false,
+  chosen = false,
+  revealed = false,
+}: {
+  harness: HarnessView | undefined;
+  installing?: boolean;
+  signingIn?: boolean;
+  restarting?: boolean;
+  chosen?: boolean;
+  revealed?: boolean;
+}): boolean {
+  if (!harness) return true;
+  if (harness.adapter !== "ready") return false;
+  if (harness.found !== "none") return true;
+  if (revealed || installing || signingIn || restarting || chosen) return true;
+  if (
+    harness.mode === "api-key" ||
+    harness.signIn === "signed-in" ||
+    harness.signIn === "refused" ||
+    harness.account
+  ) {
+    return true;
+  }
+  if (harness.accounts && harness.accounts.length > 0) {
+    return harness.accounts.some(
+      (a) =>
+        a.id !== "default" ||
+        (a.label !== "" &&
+          a.label !== "default" &&
+          a.label !== HARNESS_NAMES[harness.id]) ||
+        Boolean(a.email) ||
+        a.ready ||
+        a.refused ||
+        a.signIn === "signed-in" ||
+        a.signIn === "refused" ||
+        a.allowSwarm === true,
+    );
+  }
+  return false;
 }
 
 /** DF-54: what an install is doing, shown from the click on. */
@@ -438,6 +489,10 @@ export function BrainCards({
     accountId?: string;
   }>();
   const [pending, setPending] = useState<() => Promise<void>>();
+  const [adding, setAdding] = useState(false);
+  const [revealed, setRevealed] = useState<ReadonlySet<HarnessId>>(
+    () => new Set(),
+  );
 
   /**
    * Runs one Hub call; a stale session asks to re-confirm, then retries it. A `failed`
@@ -662,6 +717,22 @@ export function BrainCards({
     return !(harnesses && h?.adapter !== "ready");
   });
 
+  const shownIds = harnesses
+    ? visibleIds.filter((id) =>
+        shouldShowOnboardingHarness({
+          harness: harnesses.find((x) => x.id === id),
+          installing: installing === id,
+          signingIn: signIn?.id === id,
+          restarting: restart?.id === id,
+          chosen: chosenRuntime === id,
+          revealed: revealed.has(id),
+        }),
+      )
+    : visibleIds;
+  const hiddenIds = harnesses
+    ? visibleIds.filter((id) => !shownIds.includes(id))
+    : [];
+
   const isHarnessReady = (id: HarnessId): boolean => {
     if (!harnesses) return false;
     const h = harnesses.find((x) => x.id === id);
@@ -672,9 +743,9 @@ export function BrainCards({
     return cardState(h) === "ready";
   };
 
-  const readyIds = harnesses ? visibleIds.filter(isHarnessReady) : [];
+  const readyIds = harnesses ? shownIds.filter(isHarnessReady) : [];
   const otherIds = harnesses
-    ? visibleIds.filter((id) => !isHarnessReady(id))
+    ? shownIds.filter((id) => !isHarnessReady(id))
     : visibleIds;
 
   const renderCard = (id: HarnessId) => {
@@ -886,6 +957,52 @@ export function BrainCards({
           <ul aria-label="Brains" className="flex min-w-0 flex-col gap-3">
             {otherIds.map(renderCard)}
           </ul>
+        </div>
+      ) : null}
+      {hiddenIds.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-2">
+          {readyIds.length === 0 && otherIds.length === 0 ? (
+            <p className="text-sm text-muted">
+              No installed AI tools found on this Hub yet. Install one below or
+              use an API key.
+            </p>
+          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className={button}
+              aria-expanded={adding}
+              onClick={() => setAdding((open) => !open)}
+            >
+              Add a brain
+            </button>
+          </div>
+          {adding ? (
+            <fieldset
+              aria-label="Add a brain"
+              className="flex min-w-0 flex-wrap gap-2 rounded-card border border-border p-3"
+            >
+              {hiddenIds.map((id) => {
+                const mark = harnessMark(id);
+                return (
+                  <button
+                    key={`add-${id}`}
+                    type="button"
+                    className={`${button} inline-flex items-center gap-2`}
+                    onClick={() => {
+                      setRevealed((prev) => new Set(prev).add(id));
+                      setAdding(false);
+                    }}
+                  >
+                    {mark.icon ? (
+                      <BrainMarkGlyph icon={mark.icon} size={16} />
+                    ) : null}
+                    Add {HARNESS_NAMES[id]}
+                  </button>
+                );
+              })}
+            </fieldset>
+          ) : null}
         </div>
       ) : null}
       {message ? (

@@ -29,6 +29,7 @@ import {
   type BrainClient,
   cardState,
   SCAN_TIMEOUT_MS,
+  shouldShowOnboardingHarness,
 } from "./BrainCards.tsx";
 
 withDom();
@@ -243,7 +244,7 @@ describe("each card has exactly one state and at most one button", () => {
     ).toBeTruthy();
   });
 
-  test("Grok and OpenCode offer Install when missing, Command Code shows its install snippet, and Antigravity/OpenCode hide Add account or Sign out", async () => {
+  test("uninstalled, unconfigured harnesses stay hidden behind Add a brain; revealing them shows Install or Command Code snippet, and Antigravity/OpenCode hide Add account or Sign out", async () => {
     const rows: HarnessView[] = [
       claude,
       {
@@ -259,6 +260,18 @@ describe("each card has exactly one state and at most one button", () => {
         tooOld: false,
         signIn: "unknown",
         adapter: "ready",
+        accounts: [
+          {
+            id: "default",
+            label: "default",
+            email: null,
+            createdAt: 1,
+            signIn: "unknown",
+            ready: false,
+            refused: false,
+            reason: "Not installed",
+          },
+        ],
       },
       {
         id: "commandcode",
@@ -298,12 +311,28 @@ describe("each card has exactly one state and at most one button", () => {
     } as unknown as BrainClient;
     const q = cards(customClient, { onChoose: () => {} });
     await settle();
+    // Installed/ready harnesses are visible; uninstalled unconfigured placeholders stay hidden.
+    expect(q.queryByRole("listitem", { name: "Claude Code" })).toBeTruthy();
+    expect(q.queryByRole("listitem", { name: "Antigravity" })).toBeTruthy();
+    expect(q.queryByRole("listitem", { name: "Grok" })).toBeNull();
+    expect(q.queryByRole("listitem", { name: "OpenCode" })).toBeNull();
+    expect(q.queryByRole("listitem", { name: "Command Code" })).toBeNull();
+
+    // Explicit "Add a brain" disclosure lets the owner reveal and install any hidden harness.
+    await click(q.getByRole("button", { name: "Add a brain" }));
+    await click(q.getByRole("button", { name: "Add Grok" }));
     expect(
       card(q, "Grok").getByRole("button", { name: "Install" }),
     ).toBeTruthy();
+
+    await click(q.getByRole("button", { name: "Add a brain" }));
+    await click(q.getByRole("button", { name: "Add OpenCode" }));
     expect(
       card(q, "OpenCode").getByRole("button", { name: "Install" }),
     ).toBeTruthy();
+
+    await click(q.getByRole("button", { name: "Add a brain" }));
+    await click(q.getByRole("button", { name: "Add Command Code" }));
     expect(
       card(q, "Command Code").getByText("npm install -g command-code"),
     ).toBeTruthy();
@@ -752,6 +781,12 @@ describe("each card has exactly one state and at most one button", () => {
     } as unknown as BrainClient;
     const q = cards(customClient, { onChoose: (b) => picked.push(b) });
     await settle();
+    expect(q.queryByRole("listitem", { name: "OpenCode" })).toBeNull();
+    expect(
+      q.getByText(/No installed AI tools found on this Hub yet/),
+    ).toBeTruthy();
+    await click(q.getByRole("button", { name: "Add a brain" }));
+    await click(q.getByRole("button", { name: "Add OpenCode" }));
     await click(card(q, "OpenCode").getByRole("button", { name: "Install" }));
     await rtl.waitFor(
       () =>
@@ -1541,4 +1576,45 @@ describe("a sign-in left running elsewhere, and a refused start", () => {
       await rtl.act(async () => rtl.cleanup());
     }
   });
+});
+
+test("shouldShowOnboardingHarness hides uninstalled unconfigured placeholders and keeps installed, configured, or chosen harnesses", () => {
+  const defaultAccount = {
+    id: "default",
+    label: "default",
+    email: null,
+    createdAt: 1,
+    signIn: "unknown" as const,
+    ready: false,
+    refused: false,
+    reason: "Not installed",
+  };
+  const placeholder: HarnessView = {
+    id: "opencode",
+    found: "none",
+    tooOld: false,
+    signIn: "unknown",
+    adapter: "ready",
+    accounts: [defaultAccount],
+  };
+  expect(shouldShowOnboardingHarness({ harness: placeholder })).toBe(false);
+  expect(
+    shouldShowOnboardingHarness({ harness: placeholder, revealed: true }),
+  ).toBe(true);
+  expect(
+    shouldShowOnboardingHarness({ harness: placeholder, chosen: true }),
+  ).toBe(true);
+  expect(
+    shouldShowOnboardingHarness({
+      harness: { ...placeholder, found: "system" },
+    }),
+  ).toBe(true);
+  expect(
+    shouldShowOnboardingHarness({
+      harness: {
+        ...placeholder,
+        accounts: [{ ...defaultAccount, label: "Personal" }],
+      },
+    }),
+  ).toBe(true);
 });
