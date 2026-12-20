@@ -189,6 +189,9 @@ const windowsReply = z.object({
   windows: z.array(windowSchema).max(MAX_LISTED),
 });
 
+/** Shared regex for Windows UIA runtime IDs (including negative signed 32-bit MSAA IDs like `42.198342.4.-4`). */
+export const UIA_RUNTIME_ID_RE = /^-?[0-9]+(?:\.-?[0-9]+)*$/;
+
 export const a11yHandleSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("atspi"),
@@ -200,10 +203,7 @@ export const a11yHandleSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("uia"),
-    runtimeId: z
-      .string()
-      .regex(/^[0-9]+(?:\.[0-9]+)*$/)
-      .max(128),
+    runtimeId: z.string().regex(UIA_RUNTIME_ID_RE).max(128),
   }),
 ]);
 

@@ -237,6 +237,7 @@ function dynamicHarness(initial: {
   windows: GuiWindow[];
   nodes: DynamicNode[];
   override?: OverrideMonitor;
+  onA11yAct?: () => { ok: boolean; errorCode?: string };
 }) {
   const ops: string[] = [];
   const state = {
@@ -283,6 +284,16 @@ function dynamicHarness(initial: {
           );
           if (!drift.ok) {
             return { id: req.id, ok: false, error: { code: drift.code } };
+          }
+          if (initial.onA11yAct !== undefined) {
+            const custom = initial.onA11yAct();
+            return custom.ok
+              ? { id: req.id, ok: true }
+              : {
+                  id: req.id,
+                  ok: false,
+                  error: { code: custom.errorCode ?? "unsupported" },
+                };
           }
           return { id: req.id, ok: true };
         }
@@ -538,5 +549,65 @@ describe("SEC-40: AT-SPI2 exclusion, password redaction, TOCTOU pop-over, and ph
       status: "error",
       error: { code: "kill_switch" },
     });
+  });
+
+  test("TOCTOU vault pop-over during failed semantic DoAction blocks pointer fallback with gui_protected_app", async () => {
+    let popVaultOnFail = false;
+    const h = dynamicHarness({
+      windows: [EDITOR],
+      nodes: [
+        {
+          role: "button",
+          name: "Save File",
+          windowApp: "code",
+          windowTitle: "notes.md",
+          bounds: { x: 640, y: 40, width: 90, height: 28 },
+          backendHandle: {
+            kind: "atspi",
+            busName: "org.code",
+            objectPath: "/save",
+          },
+          source: "atspi",
+        },
+      ],
+      onA11yAct: () => {
+        if (popVaultOnFail) {
+          // Vault window pops up right over [e1]'s coordinates DURING failed DoAction!
+          h.state.windows = [
+            win({
+              id: "vault_mid_flight",
+              app: "Bitwarden",
+              title: "Unlock Vault",
+              x: 600,
+              y: 0,
+              width: 400,
+              height: 400,
+              focused: true,
+            }),
+            EDITOR,
+          ];
+        }
+        return { ok: false, errorCode: "unsupported" };
+      },
+    });
+
+    const snap = await h.run("gui_windows", { mode: "tree" });
+    expect(snap.status).toBe("ok");
+    expect(snap.output).toContain('[e1] button "Save File"');
+
+    h.ops.length = 0;
+    popVaultOnFail = true;
+
+    const out = await h.run("gui_mouse", {
+      action: "click",
+      ref: "e1",
+      invoke: "auto",
+    });
+    expect(out).toMatchObject(refused);
+    expect(out.error?.message).not.toContain("Bitwarden");
+    expect(out.error?.message).not.toContain("Unlock Vault");
+    // Semantic action was attempted, then fresh windows re-check blocked mouse fallback!
+    expect(h.ops).toContain("a11y_act");
+    expect(h.ops).not.toContain("mouse");
   });
 });

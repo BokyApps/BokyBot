@@ -3,9 +3,10 @@
  *
  * Closes three physical-safety gaps when a model drives the user's own session:
  *
- * 1. **Pointer drift yield (`user_intervened`):** after the helper moves the pointer, if
- *    the physical cursor moves more than 24 px within 30 s, the user took the mouse back.
- *    Automation immediately yields instead of fighting the user for the cursor.
+ * 1. **Pointer drift yield (`user_intervened`):** after the helper moves the pointer on
+ *    X11, if the physical cursor moves more than 24 px within 30 s, the user took the
+ *    mouse back and automation yields immediately. (Wayland portals expose no physical
+ *    cursor query API, so Wayland relies on `Session.Closed` and `--panic` below.)
  * 2. **X11 double-Escape kill switch (`kill_switch`):** two Escape key events within
  *    <= 700 ms latch the kill switch for 60 s.
  * 3. **Wayland portal `Session.Closed` latch (`kill_switch`):** when the user clicks
@@ -215,9 +216,9 @@ export class OverrideMonitor {
     };
   }
 
-  private expireIfElapsed(): void {
+  private expireIfElapsed(now = this.now()): void {
     if (this.reason === undefined) return;
-    if (this.latchUntil !== undefined && this.now() >= this.latchUntil) {
+    if (this.latchUntil !== undefined && now >= this.latchUntil) {
       this.reason = undefined;
       this.trippedAt = undefined;
       this.latchUntil = undefined;
@@ -229,9 +230,26 @@ export class OverrideMonitor {
     durationMs: number | undefined,
     now: number,
   ): void {
-    this.reason = reason;
-    this.trippedAt = now;
-    this.latchUntil = durationMs !== undefined ? now + durationMs : undefined;
-    this.onTrip?.(reason);
+    this.expireIfElapsed(now);
+    const wasActive = this.reason !== undefined;
+    const nextUntil = durationMs !== undefined ? now + durationMs : undefined;
+    if (wasActive && this.latchUntil === undefined) {
+      // Preserve an open-ended latch (e.g. --panic); never shorten it to a finite timer.
+      if (this.reason !== "kill_switch") this.reason = reason;
+      this.trippedAt = now;
+    } else if (
+      wasActive &&
+      nextUntil !== undefined &&
+      this.latchUntil !== undefined
+    ) {
+      this.reason = this.reason === "kill_switch" ? "kill_switch" : reason;
+      this.trippedAt = now;
+      this.latchUntil = Math.max(this.latchUntil, nextUntil);
+    } else {
+      this.reason = reason;
+      this.trippedAt = now;
+      this.latchUntil = nextUntil;
+    }
+    this.onTrip?.(this.reason);
   }
 }

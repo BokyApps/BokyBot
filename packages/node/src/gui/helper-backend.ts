@@ -20,6 +20,7 @@
  */
 import type { A11yNode } from "../a11y/index.ts";
 import { AtspiClient } from "./atspi.ts";
+import { windowIsProtected } from "./guard.ts";
 import type { GuiDisplay, GuiRequest, GuiWindow } from "./helper.ts";
 import type { OverrideMonitor } from "./override.ts";
 import type { UiaProvider } from "./uia.ts";
@@ -71,6 +72,7 @@ export interface GuiBackend {
   /** Optional accessibility tree provider (AT-SPI2 on Linux, UIA on Windows). */
   a11yTree?(
     request: A11yTreeRequest,
+    denyApps?: readonly string[],
   ): Promise<{ available: boolean; nodes: A11yNode[] }>;
   /** Optional background semantic action executor (cursorless). */
   a11yAct?(request: A11yActRequest): Promise<void>;
@@ -126,6 +128,175 @@ function isMissing(error: unknown): boolean {
   );
 }
 
+/** Standard X11 keycode for the Escape key (`xinput test-xi2 --root`). */
+export const X11_ESCAPE_KEYCODE = 9;
+
+export interface KeyWatcherProcess {
+  readonly stdout: AsyncIterable<Uint8Array>;
+  kill(): void;
+}
+
+export type SpawnKeyWatcher = (
+  cmd: readonly string[],
+  options: { env: Record<string, string> },
+) => KeyWatcherProcess | null;
+
+/**
+ * Stateful line parser for `xinput test-xi2 --root` output. Emits `"Escape"` for
+ * keycode `9` (`RawKeyPress` / `KeyPress`) and `"key_<n>"` for other keys so an
+ * intervening non-Escape press resets the double-Escape detector. Deduplicates a
+ * paired `KeyPress` immediately following `RawKeyPress` for the same keycode.
+ */
+export function createXi2KeyParser(
+  onKey: (key: string) => void,
+): (chunk: string) => void {
+  let buffer = "";
+  let currentEvent: string | undefined;
+  let sawRawPressForKey: number | undefined;
+  const eventRe = /^EVENT\s+type\s+\d+\s+\((\w+)\)/;
+  const detailRe = /^\s*detail:\s*(\d+)/;
+
+  return (chunk: string) => {
+    buffer += chunk;
+    let nl = buffer.indexOf("\n");
+    while (nl >= 0) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      const ev = eventRe.exec(line);
+      if (ev !== null) {
+        currentEvent = ev[1];
+      } else if (currentEvent !== undefined) {
+        const det = detailRe.exec(line);
+        if (det !== null) {
+          const code = Number(det[1]);
+          const evName = currentEvent;
+          currentEvent = undefined;
+          if (evName === "RawKeyPress") {
+            sawRawPressForKey = code;
+            onKey(code === X11_ESCAPE_KEYCODE ? "Escape" : `key_${code}`);
+          } else if (evName === "KeyPress") {
+            if (sawRawPressForKey === code) {
+              sawRawPressForKey = undefined;
+            } else {
+              onKey(code === X11_ESCAPE_KEYCODE ? "Escape" : `key_${code}`);
+            }
+          } else if (evName === "RawKeyRelease" || evName === "KeyRelease") {
+            if (sawRawPressForKey === code) sawRawPressForKey = undefined;
+          }
+        }
+      }
+      nl = buffer.indexOf("\n");
+    }
+  };
+}
+
+function defaultSpawnKeyWatcher(
+  cmd: readonly string[],
+  options: { env: Record<string, string> },
+): KeyWatcherProcess | null {
+  try {
+    const proc = Bun.spawn({
+      cmd: [...cmd],
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+      env: { ...process.env, ...options.env },
+    });
+    return {
+      stdout: proc.stdout,
+      kill: () => {
+        try {
+          proc.kill();
+        } catch {
+          // Process already exited.
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface AtspiProviderOptions {
+  readonly client?: AtspiClient;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: OverrideMonitor;
+  readonly denyApps?: readonly string[];
+}
+
+function allowWindowByDenyApps(
+  denyApps: readonly string[],
+): (app: string, title: string) => boolean {
+  return (app, title) => {
+    if (app === "" && title === "") return true;
+    return !windowIsProtected({ app: app || "window", title }, denyApps);
+  };
+}
+
+/**
+ * Shared Linux AT-SPI2 provider wired into both `X11Backend` and `WaylandBackend`.
+ * Enforces `allowWindow` pre-query exclusion so `GetText` and `GetExtents` are never
+ * called on protected password-manager or banking windows.
+ */
+export function createAtspiA11yProvider(options: AtspiProviderOptions = {}): {
+  a11yTree(
+    request: A11yTreeRequest,
+    extraDenyApps?: readonly string[],
+  ): Promise<{ available: boolean; nodes: A11yNode[] }>;
+  a11yAct(request: A11yActRequest): Promise<void>;
+  close(): void;
+} {
+  const baseDeny = options.denyApps ?? [];
+  let client = options.client;
+  const ensureClient = (): AtspiClient => {
+    client ??= new AtspiClient({ env: options.env ?? process.env });
+    return client;
+  };
+  return {
+    async a11yTree(request, extraDenyApps) {
+      const deny =
+        extraDenyApps !== undefined && extraDenyApps.length > 0
+          ? [...baseDeny, ...extraDenyApps]
+          : baseDeny;
+      const res = await ensureClient().getTree({
+        ...(request.interactiveOnly !== undefined
+          ? { interactiveOnly: request.interactiveOnly }
+          : {}),
+        ...(request.maxNodes !== undefined
+          ? { maxNodes: request.maxNodes }
+          : {}),
+        allowWindow: allowWindowByDenyApps(deny),
+      });
+      return { available: res.available, nodes: res.nodes };
+    },
+    async a11yAct(request) {
+      const status = options.override?.check();
+      if (status !== undefined && !status.ok) {
+        throw new GuiBackendError(status.code, "override active");
+      }
+      if (request.handle.kind !== "atspi") {
+        throw new GuiBackendError("unsupported", "expected atspi handle");
+      }
+      const res = await ensureClient().performAction({
+        busName: request.handle.busName,
+        objectPath: request.handle.objectPath,
+        action: request.action,
+        ...(request.text !== undefined ? { text: request.text } : {}),
+        ...(request.childIndex !== undefined
+          ? { childIndex: request.childIndex }
+          : {}),
+      });
+      if (!res.ok) {
+        throw new GuiBackendError("unsupported", res.reason ?? "atspi_failed");
+      }
+    },
+    close() {
+      client?.close();
+      client = undefined;
+    },
+  };
+}
+
 export interface X11BackendOptions {
   /** The X display, e.g. ":0". Default: `$DISPLAY`. */
   display?: string | undefined;
@@ -137,6 +308,10 @@ export interface X11BackendOptions {
   override?: OverrideMonitor;
   /** Optional AT-SPI2 client. Created lazily on demand when omitted. */
   atspi?: AtspiClient;
+  /** Extra protected apps excluded before AT-SPI2 extents/text queries. */
+  denyApps?: readonly string[];
+  /** Injectable `xinput test-xi2 --root` spawner for tests. */
+  spawnKeyWatcher?: SpawnKeyWatcher;
 }
 
 /**
@@ -148,7 +323,11 @@ export class X11Backend implements GuiBackend {
   private readonly display: string | undefined;
   private readonly env: Record<string, string | undefined>;
   private readonly override: OverrideMonitor | undefined;
-  private atspi: AtspiClient | undefined;
+  private readonly atspiA11y: ReturnType<typeof createAtspiA11yProvider>;
+  private readonly spawnKeyWatcher: SpawnKeyWatcher;
+  private keyWatcher: KeyWatcherProcess | undefined;
+  private watcherStopped = false;
+  private injectingKeyboard = false;
 
   constructor(options: X11BackendOptions = {}) {
     this.run = options.run ?? bunRunner;
@@ -156,7 +335,63 @@ export class X11Backend implements GuiBackend {
       options.display ?? (options.env ?? process.env).DISPLAY ?? undefined;
     this.env = options.env ?? process.env;
     this.override = options.override;
-    this.atspi = options.atspi;
+    this.spawnKeyWatcher = options.spawnKeyWatcher ?? defaultSpawnKeyWatcher;
+    this.atspiA11y = createAtspiA11yProvider({
+      ...(options.atspi !== undefined ? { client: options.atspi } : {}),
+      env: this.env,
+      ...(this.override !== undefined ? { override: this.override } : {}),
+      ...(options.denyApps !== undefined ? { denyApps: options.denyApps } : {}),
+    });
+  }
+
+  /**
+   * Spawns an optional `xinput test-xi2 --root` Escape-key watcher to trigger the
+   * X11 double-Escape kill switch. Degrades silently with zero errors if `xinput` is
+   * absent; stopped cleanly by {@link stop}.
+   */
+  start(): void {
+    if (this.override === undefined || this.keyWatcher !== undefined) return;
+    this.watcherStopped = false;
+    const watcherEnv: Record<string, string> = {};
+    if (this.display !== undefined && this.display !== "") {
+      watcherEnv.DISPLAY = this.display;
+    }
+    const proc = this.spawnKeyWatcher(["xinput", "test-xi2", "--root"], {
+      env: watcherEnv,
+    });
+    if (proc === null) return;
+    this.keyWatcher = proc;
+    const override = this.override;
+    const parse = createXi2KeyParser((key) => {
+      if (this.watcherStopped || this.injectingKeyboard) return;
+      override.recordKeyEvent(key);
+    });
+    const streamDecoder = new TextDecoder();
+    void (async () => {
+      try {
+        for await (const chunk of proc.stdout) {
+          if (this.watcherStopped) break;
+          parse(streamDecoder.decode(chunk, { stream: true }));
+        }
+      } catch {
+        // Watcher exited or stdout closed: degrade silently.
+      } finally {
+        if (this.keyWatcher === proc) this.keyWatcher = undefined;
+      }
+    })();
+  }
+
+  /** Kills the `xinput` key watcher (if running) and closes the AT-SPI2 client. */
+  stop(): void {
+    this.watcherStopped = true;
+    const proc = this.keyWatcher;
+    this.keyWatcher = undefined;
+    try {
+      proc?.kill();
+    } catch {
+      // Already exited.
+    }
+    this.atspiA11y.close();
   }
 
   /**
@@ -361,32 +596,37 @@ export class X11Backend implements GuiBackend {
 
   async keyboard(request: KeyboardRequest): Promise<void> {
     this.checkOverride();
-    switch (request.action) {
-      case "type": {
-        // The text goes in on stdin, never in argv: it is the model's own words and
-        // may be a password.
-        await this.exec(
-          [
-            "xdotool",
-            "type",
-            "--clearmodifiers",
-            "--delay",
-            "12",
-            "--file",
-            "-",
-          ],
-          { stdin: request.text ?? "" },
-        );
-        break;
+    this.injectingKeyboard = true;
+    try {
+      switch (request.action) {
+        case "type": {
+          // The text goes in on stdin, never in argv: it is the model's own words and
+          // may be a password.
+          await this.exec(
+            [
+              "xdotool",
+              "type",
+              "--clearmodifiers",
+              "--delay",
+              "12",
+              "--file",
+              "-",
+            ],
+            { stdin: request.text ?? "" },
+          );
+          break;
+        }
+        case "press": {
+          await this.exec(["xdotool", "key", request.key ?? ""]);
+          break;
+        }
+        case "hotkey": {
+          await this.exec(["xdotool", "key", (request.keys ?? []).join("+")]);
+          break;
+        }
       }
-      case "press": {
-        await this.exec(["xdotool", "key", request.key ?? ""]);
-        break;
-      }
-      case "hotkey": {
-        await this.exec(["xdotool", "key", (request.keys ?? []).join("+")]);
-        break;
-      }
+    } finally {
+      this.injectingKeyboard = false;
     }
   }
 
@@ -449,40 +689,13 @@ export class X11Backend implements GuiBackend {
 
   async a11yTree(
     request: A11yTreeRequest,
+    denyApps?: readonly string[],
   ): Promise<{ available: boolean; nodes: A11yNode[] }> {
-    const client = this.ensureAtspi();
-    const res = await client.getTree({
-      ...(request.interactiveOnly !== undefined
-        ? { interactiveOnly: request.interactiveOnly }
-        : {}),
-      ...(request.maxNodes !== undefined ? { maxNodes: request.maxNodes } : {}),
-    });
-    return { available: res.available, nodes: res.nodes };
+    return this.atspiA11y.a11yTree(request, denyApps);
   }
 
   async a11yAct(request: A11yActRequest): Promise<void> {
-    this.checkOverride();
-    if (request.handle.kind !== "atspi") {
-      throw new GuiBackendError("unsupported", "expected atspi handle");
-    }
-    const client = this.ensureAtspi();
-    const res = await client.performAction({
-      busName: request.handle.busName,
-      objectPath: request.handle.objectPath,
-      action: request.action,
-      ...(request.text !== undefined ? { text: request.text } : {}),
-      ...(request.childIndex !== undefined
-        ? { childIndex: request.childIndex }
-        : {}),
-    });
-    if (!res.ok) {
-      throw new GuiBackendError("unsupported", res.reason ?? "atspi_failed");
-    }
-  }
-
-  private ensureAtspi(): AtspiClient {
-    this.atspi ??= new AtspiClient({ env: this.env });
-    return this.atspi;
+    return this.atspiA11y.a11yAct(request);
   }
 
   private checkOverride(): void {
@@ -611,7 +824,8 @@ export function withUiaProvider(
     ...(pointerPosition !== undefined
       ? { pointerPosition: () => pointerPosition.call(base) }
       : {}),
-    async a11yTree(request) {
+    async a11yTree(request, denyApps) {
+      const deny = denyApps ?? [];
       const res = await uia.getTree({
         ...(request.interactiveOnly !== undefined
           ? { interactiveOnly: request.interactiveOnly }
@@ -619,6 +833,7 @@ export function withUiaProvider(
         ...(request.maxNodes !== undefined
           ? { maxNodes: request.maxNodes }
           : {}),
+        allowWindow: allowWindowByDenyApps(deny),
       });
       return { available: res.available, nodes: res.nodes };
     },

@@ -7,10 +7,12 @@
  *
  * 1. Connects to the user's session bus and calls `org.a11y.Bus.GetAddress()` on
  *    `/org/a11y/bus` to discover the dedicated accessibility bus address.
- * 2. Connects to the accessibility bus and queries `org.a11y.atspi.Cache.GetItems`
- *    (falling back to walking `org.a11y.atspi.Accessible` from the desktop root).
- * 3. Immediately redacts `ATSPI_ROLE_PASSWORD_TEXT` (`roleId === 42`) and any password
- *    role BEFORE returning, never calling `Text.GetText` on password fields.
+ * 2. Connects to the accessibility bus, discovers application roots via
+ *    `Accessible.GetChildren` on `org.a11y.atspi.Registry`, and queries
+ *    `org.a11y.atspi.Cache.GetItems` on each application bus (falling back per app
+ *    to walking `org.a11y.atspi.Accessible` when an app's cache is empty or missing).
+ * 3. Immediately redacts `ATSPI_ROLE_PASSWORD_TEXT` (`roleId === 40`) and any password
+ *    role BEFORE returning, never calling `Text.GetText` on password or terminal fields.
  * 4. Executes background semantic actions without moving the user's cursor:
  *    `Action.DoAction`, `Component.GrabFocus`, `EditableText.SetTextContents`, and
  *    `Selection.SelectChild`.
@@ -20,10 +22,8 @@ import {
   type A11yActionKind,
   type A11yBounds,
   type A11yNode,
-  ATSPI_ROLE_PASSWORD_TEXT,
   cleanA11yText,
   isInteractiveRole,
-  isPasswordInput,
   MAX_DEPTH_DEFAULT,
   MAX_NAME_CHARS,
   MAX_REFS_DEFAULT,
@@ -62,62 +62,75 @@ const ATSPI_COORD_TYPE_SCREEN = 0;
 
 const DEFAULT_TIMEOUT_MS = 3_000;
 
-/** Subset of `AtspiRole` numeric constants relevant to desktop controls and containers. */
-const ATSPI_ROLE_NAMES: Readonly<Record<number, string>> = {
-  1: "alert",
-  4: "application",
-  9: "canvas",
-  10: "checkbox",
-  12: "combobox",
-  15: "dialog",
-  17: "textbox",
-  25: "frame",
-  30: "list",
-  31: "listbox",
-  32: "menuitem",
+/** Verified upstream `AtspiRole` constant (`ATSPI_ROLE_PASSWORD_TEXT = 40`). */
+export const ATSPI_ROLE_PASSWORD_TEXT = 40;
+
+/** Verified upstream `AtspiRole` values from GNOME `at-spi2-core` `atspi/atspi-constants.h`. */
+export const ATSPI_ROLE_NAMES: Readonly<Record<number, string>> = {
+  2: "alert",
+  7: "checkbox",
+  8: "menuitemcheckbox",
+  11: "combobox",
+  16: "dialog",
+  23: "frame",
+  29: "label",
+  31: "list",
+  32: "listitem",
   33: "menu",
-  36: "tab",
-  37: "tablist",
-  38: "panel",
+  34: "menubar",
+  35: "menuitem",
+  37: "tab",
+  38: "tablist",
+  39: "panel",
   [ATSPI_ROLE_PASSWORD_TEXT]: "password_text",
+  42: "progressbar",
   43: "button",
   44: "radio",
+  45: "menuitemradio",
   51: "slider",
   52: "spinbutton",
-  60: "textbox",
-  61: "toggle_button",
-  63: "toolbar",
-  65: "tree",
-  66: "treeitem",
+  60: "terminal",
+  61: "textbox",
+  62: "toggle_button",
   69: "window",
   75: "application",
-  80: "menuitemcheckbox",
-  81: "menuitemradio",
-  85: "link",
-  86: "document",
-  90: "text",
-  112: "searchbox",
-  129: "switch",
+  79: "textbox",
+  82: "document",
+  83: "heading",
+  88: "link",
+  91: "treeitem",
+  95: "document",
+  98: "listbox",
 };
 
+/** Window container roles: ALERT (2), DIALOG (16), FRAME (23), WINDOW (69). */
+const WINDOW_ROLE_IDS = new Set([2, 16, 23, 69]);
 const WINDOW_ROLES = new Set(["frame", "window", "dialog", "alert"]);
-const TEXT_VALUE_ROLES = new Set([
-  "textbox",
-  "searchbox",
-  "combobox",
-  "spinbutton",
-]);
 
-/** Bit positions in AT-SPI2's two-uint32 state bitset (`au`). */
-const STATE_CHECKED = 4;
-const STATE_ENABLED = 10;
-const STATE_EXPANDED = 12;
-const STATE_FOCUSED = 14;
-const STATE_SELECTED = 25;
-const STATE_SENSITIVE = 26;
-const STATE_SHOWING = 28;
-const STATE_VISIBLE = 30;
-const STATE_INDETERMINATE = 31;
+/**
+ * Only text-input roles whose value is safe to query via `Text.GetText`:
+ * SPIN_BUTTON (52), TEXT (61), ENTRY (79). TERMINAL (60) and PASSWORD_TEXT (40)
+ * are deliberately excluded so we NEVER read terminal buffers or passwords.
+ */
+const TEXT_VALUE_ROLE_IDS = new Set([52, 61, 79]);
+
+/** Verified upstream `AtspiStateType` bit indices in AT-SPI2's two-uint32 bitset (`au`). */
+export const ATSPI_STATE = {
+  CHECKED: 4,
+  DEFUNCT: 6,
+  EDITABLE: 7,
+  ENABLED: 8,
+  EXPANDED: 10,
+  FOCUSABLE: 11,
+  FOCUSED: 12,
+  SELECTABLE: 22,
+  SELECTED: 23,
+  SENSITIVE: 24,
+  SHOWING: 25,
+  VISIBLE: 30,
+  INDETERMINATE: 32,
+  READ_ONLY: 43,
+} as const;
 
 const PREFERRED_CLICK_ACTIONS = new Set([
   "click",
@@ -180,6 +193,7 @@ interface CacheItem {
   readonly name: string;
   readonly roleId: number;
   readonly role: string;
+  readonly isPassword?: boolean;
   readonly description: string;
   readonly states: readonly number[];
 }
@@ -216,8 +230,8 @@ function asNumberArray(value: DBusValue | undefined): number[] {
 
 function hasState(states: readonly number[], bit: number): boolean {
   const word = Math.floor(bit / 32);
-  const mask = 1 << (bit % 32);
-  return ((states[word] ?? 0) & mask) !== 0;
+  const mask = (1 << (bit % 32)) >>> 0;
+  return (((states[word] ?? 0) >>> 0) & mask) !== 0;
 }
 
 function roleFromId(roleId: number): string {
@@ -258,6 +272,7 @@ function parseCacheItem(raw: DBusValue): CacheItem | null {
     name: String(name),
     roleId,
     role: roleFromId(roleId),
+    ...(roleId === ATSPI_ROLE_PASSWORD_TEXT ? { isPassword: true } : {}),
     description: String(description),
     states,
   };
@@ -352,10 +367,12 @@ export class AtspiClient {
     );
     const maxDepth = options.maxDepth ?? this.defaultMaxDepth;
 
-    let items = await this.readCacheItems(bus);
-    if (items === null) {
-      items = await this.walkDesktopRoot(bus, maxDepth, maxNodes * 4);
-    }
+    const items = await this.readCacheItems(
+      bus,
+      maxDepth,
+      maxNodes * 4,
+      options.allowWindow,
+    );
     if (items === null) {
       this.close();
       return { available: false, nodes: [], reason: "atspi_query_failed" };
@@ -378,7 +395,12 @@ export class AtspiClient {
       const seen = new Set<string>();
       while (cursor !== undefined && depth < 32 && !seen.has(cursor.refKey)) {
         seen.add(cursor.refKey);
-        if (title === "" && WINDOW_ROLES.has(cursor.role) && cursor.name) {
+        if (
+          title === "" &&
+          (WINDOW_ROLE_IDS.has(cursor.roleId) ||
+            WINDOW_ROLES.has(cursor.role)) &&
+          cursor.name
+        ) {
           title = cursor.name;
         }
         if (app === "" && cursor.role === "application" && cursor.name) {
@@ -396,6 +418,7 @@ export class AtspiClient {
     const nodes: A11yNode[] = [];
     for (const item of items) {
       if (nodes.length >= maxNodes) break;
+      if (hasState(item.states, ATSPI_STATE.DEFUNCT)) continue;
 
       const meta = resolveWindowMeta(item);
       if (meta.depth > maxDepth) continue;
@@ -406,10 +429,10 @@ export class AtspiClient {
         continue;
       }
 
-      const password = isPasswordInput({
-        atspiRoleId: item.roleId,
-        role: item.role,
-      });
+      const password =
+        item.roleId === ATSPI_ROLE_PASSWORD_TEXT ||
+        item.isPassword === true ||
+        item.role === "password_text";
       const actions = actionsFromInterfaces(item.interfaces);
       const interactive =
         password ||
@@ -419,8 +442,8 @@ export class AtspiClient {
       if (interactiveOnly && !interactive) continue;
 
       if (item.states.length > 0) {
-        const visible = hasState(item.states, STATE_VISIBLE);
-        const showing = hasState(item.states, STATE_SHOWING);
+        const visible = hasState(item.states, ATSPI_STATE.VISIBLE);
+        const showing = hasState(item.states, ATSPI_STATE.SHOWING);
         if (!visible && !showing) continue;
       }
 
@@ -428,20 +451,20 @@ export class AtspiClient {
         ? await this.getExtents(bus, item.busName, item.objectPath)
         : undefined;
 
-      // Never read text contents from password controls.
+      // Never read text contents from password controls or terminal buffers.
       let value: string | undefined;
       if (
         !password &&
         item.interfaces.includes(ATSPI_TEXT_IFACE) &&
-        TEXT_VALUE_ROLES.has(item.role)
+        TEXT_VALUE_ROLE_IDS.has(item.roleId)
       ) {
         value = await this.getTextValue(bus, item.busName, item.objectPath);
       }
 
       const disabled =
         item.states.length > 0 &&
-        (!hasState(item.states, STATE_ENABLED) ||
-          !hasState(item.states, STATE_SENSITIVE));
+        (!hasState(item.states, ATSPI_STATE.ENABLED) ||
+          !hasState(item.states, ATSPI_STATE.SENSITIVE));
 
       const rawNode: A11yNode = {
         role: password ? "password_text" : item.role,
@@ -462,12 +485,18 @@ export class AtspiClient {
         ...(meta.app !== "" ? { windowApp: meta.app } : {}),
         ...(meta.title !== "" ? { windowTitle: meta.title } : {}),
         ...(disabled ? { disabled: true } : {}),
-        ...(hasState(item.states, STATE_FOCUSED) ? { focused: true } : {}),
-        ...(hasState(item.states, STATE_SELECTED) ? { selected: true } : {}),
-        ...(hasState(item.states, STATE_EXPANDED) ? { expanded: true } : {}),
-        ...(hasState(item.states, STATE_INDETERMINATE)
+        ...(hasState(item.states, ATSPI_STATE.FOCUSED)
+          ? { focused: true }
+          : {}),
+        ...(hasState(item.states, ATSPI_STATE.SELECTED)
+          ? { selected: true }
+          : {}),
+        ...(hasState(item.states, ATSPI_STATE.EXPANDED)
+          ? { expanded: true }
+          : {}),
+        ...(hasState(item.states, ATSPI_STATE.INDETERMINATE)
           ? { checked: "mixed" as const }
-          : hasState(item.states, STATE_CHECKED)
+          : hasState(item.states, ATSPI_STATE.CHECKED)
             ? { checked: true }
             : {}),
       };
@@ -479,6 +508,28 @@ export class AtspiClient {
     }
 
     return { available: true, nodes };
+  }
+
+  private callBus(
+    bus: DBusConnection,
+    destination: string,
+    path: string,
+    iface: string,
+    member: string,
+    signature?: string,
+    body?: DBusValue[],
+  ) {
+    return bus.call(
+      {
+        destination,
+        path,
+        interface: iface,
+        member,
+        ...(signature !== undefined ? { signature } : {}),
+        ...(body !== undefined ? { body } : {}),
+      },
+      { timeoutMs: this.timeoutMs },
+    );
   }
 
   /**
@@ -500,72 +551,49 @@ export class AtspiClient {
       return { ok: false, reason: "a11y_bus_unreachable" };
     }
 
+    const invoke = (
+      iface: string,
+      member: string,
+      sig?: string,
+      body?: DBusValue[],
+    ) =>
+      this.callBus(bus, req.busName, req.objectPath, iface, member, sig, body);
+
     try {
       switch (req.action) {
         case "click": {
-          const actionIndex = await this.selectClickActionIndex(
+          const idx = await this.selectClickActionIndex(
             bus,
             req.busName,
             req.objectPath,
           );
-          const reply = await bus.call(
-            {
-              destination: req.busName,
-              path: req.objectPath,
-              interface: ATSPI_ACTION_IFACE,
-              member: "DoAction",
-              signature: "i",
-              body: [actionIndex],
-            },
-            { timeoutMs: this.timeoutMs },
-          );
-          return reply.body[0] === true
+          const r = await invoke(ATSPI_ACTION_IFACE, "DoAction", "i", [idx]);
+          return r.body[0] === true
             ? { ok: true }
             : { ok: false, reason: "action_rejected" };
         }
         case "focus": {
-          const reply = await bus.call(
-            {
-              destination: req.busName,
-              path: req.objectPath,
-              interface: ATSPI_COMPONENT_IFACE,
-              member: "GrabFocus",
-            },
-            { timeoutMs: this.timeoutMs },
-          );
-          return reply.body[0] === true
+          const r = await invoke(ATSPI_COMPONENT_IFACE, "GrabFocus");
+          return r.body[0] === true
             ? { ok: true }
             : { ok: false, reason: "focus_rejected" };
         }
         case "type": {
-          const reply = await bus.call(
-            {
-              destination: req.busName,
-              path: req.objectPath,
-              interface: ATSPI_EDITABLE_TEXT_IFACE,
-              member: "SetTextContents",
-              signature: "s",
-              body: [req.text ?? ""],
-            },
-            { timeoutMs: this.timeoutMs },
+          const r = await invoke(
+            ATSPI_EDITABLE_TEXT_IFACE,
+            "SetTextContents",
+            "s",
+            [req.text ?? ""],
           );
-          return reply.body[0] === true
+          return r.body[0] === true
             ? { ok: true }
             : { ok: false, reason: "set_text_rejected" };
         }
         case "select": {
-          const reply = await bus.call(
-            {
-              destination: req.busName,
-              path: req.objectPath,
-              interface: ATSPI_SELECTION_IFACE,
-              member: "SelectChild",
-              signature: "i",
-              body: [req.childIndex ?? 0],
-            },
-            { timeoutMs: this.timeoutMs },
-          );
-          return reply.body[0] === true
+          const r = await invoke(ATSPI_SELECTION_IFACE, "SelectChild", "i", [
+            req.childIndex ?? 0,
+          ]);
+          return r.body[0] === true
             ? { ok: true }
             : { ok: false, reason: "select_rejected" };
         }
@@ -575,18 +603,81 @@ export class AtspiClient {
     }
   }
 
+  /**
+   * Lists applications from the desktop root (`org.a11y.atspi.Registry`), skips
+   * protected apps before querying their bus, and reads `Cache.GetItems` on each
+   * unique application bus name (falling back to walking that app's root on empty/error).
+   */
   private async readCacheItems(
     bus: DBusConnection,
+    maxDepth: number,
+    budget: number,
+    allowWindow?: (app: string, title: string) => boolean,
+  ): Promise<CacheItem[] | null> {
+    let rootChildren: [string, string][];
+    try {
+      rootChildren = await this.getChildren(
+        bus,
+        ATSPI_REGISTRY_BUS,
+        ATSPI_DESKTOP_PATH,
+      );
+    } catch {
+      return null;
+    }
+    if (rootChildren.length === 0) return [];
+
+    const appsByBus = new Map<string, string[]>();
+    for (const [appBus, appPath] of rootChildren) {
+      const existing = appsByBus.get(appBus);
+      if (existing !== undefined) {
+        if (!existing.includes(appPath)) existing.push(appPath);
+      } else {
+        appsByBus.set(appBus, [appPath]);
+      }
+    }
+
+    const items: CacheItem[] = [];
+    for (const [appBus, appPaths] of appsByBus) {
+      if (items.length >= budget) break;
+      const firstPath = appPaths[0];
+      if (allowWindow !== undefined && firstPath !== undefined) {
+        const appName = await this.getAccessibleName(bus, appBus, firstPath);
+        if (appName !== "" && !allowWindow(appName, "")) continue;
+      }
+
+      const cached = await this.readAppCacheItems(bus, appBus);
+      if (cached !== null && cached.length > 0) {
+        for (const item of cached) {
+          items.push(item);
+          if (items.length >= budget) break;
+        }
+        continue;
+      }
+
+      const walked = await this.walkAppRoots(
+        bus,
+        appBus,
+        appPaths,
+        maxDepth,
+        budget - items.length,
+        allowWindow,
+      );
+      for (const item of walked) items.push(item);
+    }
+    return items;
+  }
+
+  private async readAppCacheItems(
+    bus: DBusConnection,
+    appBus: string,
   ): Promise<CacheItem[] | null> {
     try {
-      const reply = await bus.call(
-        {
-          destination: ATSPI_REGISTRY_BUS,
-          path: ATSPI_CACHE_PATH,
-          interface: ATSPI_CACHE_IFACE,
-          member: "GetItems",
-        },
-        { timeoutMs: this.timeoutMs },
+      const reply = await this.callBus(
+        bus,
+        appBus,
+        ATSPI_CACHE_PATH,
+        ATSPI_CACHE_IFACE,
+        "GetItems",
       );
       const rawItems = reply.body[0];
       if (!Array.isArray(rawItems)) return [];
@@ -601,40 +692,45 @@ export class AtspiClient {
     }
   }
 
-  private async walkDesktopRoot(
+  private async getAccessibleName(
     bus: DBusConnection,
+    busName: string,
+    objectPath: string,
+  ): Promise<string> {
+    try {
+      const reply = await this.callBus(
+        bus,
+        busName,
+        objectPath,
+        DBUS_PROPS_IFACE,
+        "Get",
+        "ss",
+        [ATSPI_ACCESSIBLE_IFACE, "Name"],
+      );
+      const rawName = unwrapVariant(reply.body[0]);
+      return typeof rawName === "string" ? rawName.trim() : "";
+    } catch {
+      return "";
+    }
+  }
+
+  private async walkAppRoots(
+    bus: DBusConnection,
+    appBus: string,
+    appPaths: readonly string[],
     maxDepth: number,
     budget: number,
-  ): Promise<CacheItem[] | null> {
-    let rootChildren: [string, string][];
-    try {
-      rootChildren = await this.getChildren(
-        bus,
-        ATSPI_REGISTRY_BUS,
-        ATSPI_DESKTOP_PATH,
-      );
-    } catch {
-      return null;
-    }
-
+    allowWindow?: (app: string, title: string) => boolean,
+  ): Promise<CacheItem[]> {
     const items: CacheItem[] = [];
-    const queue: Array<{
-      busName: string;
-      objectPath: string;
-      appKey: string;
-      parentKey: string;
-      depth: number;
-    }> = [];
-
-    for (const [b, p] of rootChildren) {
-      queue.push({
-        busName: b,
-        objectPath: p,
-        appKey: refKey(b, p),
-        parentKey: "",
-        depth: 0,
-      });
-    }
+    const queue = appPaths.map((p) => ({
+      busName: appBus,
+      objectPath: p,
+      appKey: refKey(appBus, p),
+      appName: "",
+      parentKey: "",
+      depth: 0,
+    }));
 
     const visited = new Set<string>();
     while (queue.length > 0 && items.length < budget) {
@@ -652,6 +748,20 @@ export class AtspiClient {
         cur.parentKey,
       );
       if (inspected === null) continue;
+
+      const appName =
+        cur.appName || (inspected.role === "application" ? inspected.name : "");
+      if (
+        allowWindow !== undefined &&
+        (inspected.role === "application" ||
+          WINDOW_ROLE_IDS.has(inspected.roleId) ||
+          WINDOW_ROLES.has(inspected.role))
+      ) {
+        const title = inspected.role === "application" ? "" : inspected.name;
+        if ((appName !== "" || title !== "") && !allowWindow(appName, title)) {
+          continue;
+        }
+      }
       items.push(inspected);
 
       if (cur.depth >= maxDepth) continue;
@@ -665,6 +775,7 @@ export class AtspiClient {
           busName: cb,
           objectPath: cp,
           appKey: cur.appKey,
+          appName,
           parentKey: key,
           depth: cur.depth + 1,
         });
@@ -678,14 +789,12 @@ export class AtspiClient {
     busName: string,
     objectPath: string,
   ): Promise<[string, string][]> {
-    const reply = await bus.call(
-      {
-        destination: busName,
-        path: objectPath,
-        interface: ATSPI_ACCESSIBLE_IFACE,
-        member: "GetChildren",
-      },
-      { timeoutMs: this.timeoutMs },
+    const reply = await this.callBus(
+      bus,
+      busName,
+      objectPath,
+      ATSPI_ACCESSIBLE_IFACE,
+      "GetChildren",
     );
     const arr = reply.body[0];
     if (!Array.isArray(arr)) return [];
@@ -704,60 +813,36 @@ export class AtspiClient {
     appKey: string,
     parentKey: string,
   ): Promise<CacheItem | null> {
+    const get = (
+      iface: string,
+      member: string,
+      sig?: string,
+      body?: DBusValue[],
+    ) => this.callBus(bus, busName, objectPath, iface, member, sig, body);
+
     try {
-      const [nameReply, roleReply, stateReply, ifaceReply] = await Promise.all([
-        bus
-          .call(
-            {
-              destination: busName,
-              path: objectPath,
-              interface: DBUS_PROPS_IFACE,
-              member: "Get",
-              signature: "ss",
-              body: [ATSPI_ACCESSIBLE_IFACE, "Name"],
-            },
-            { timeoutMs: this.timeoutMs },
-          )
-          .catch(() => null),
-        bus.call(
-          {
-            destination: busName,
-            path: objectPath,
-            interface: ATSPI_ACCESSIBLE_IFACE,
-            member: "GetRole",
-          },
-          { timeoutMs: this.timeoutMs },
-        ),
-        bus
-          .call(
-            {
-              destination: busName,
-              path: objectPath,
-              interface: ATSPI_ACCESSIBLE_IFACE,
-              member: "GetState",
-            },
-            { timeoutMs: this.timeoutMs },
-          )
-          .catch(() => null),
-        bus
-          .call(
-            {
-              destination: busName,
-              path: objectPath,
-              interface: ATSPI_ACCESSIBLE_IFACE,
-              member: "GetInterfaces",
-            },
-            { timeoutMs: this.timeoutMs },
-          )
-          .catch(() => null),
-      ]);
+      const [nameReply, roleReply, roleNameReply, stateReply, ifaceReply] =
+        await Promise.all([
+          get(DBUS_PROPS_IFACE, "Get", "ss", [
+            ATSPI_ACCESSIBLE_IFACE,
+            "Name",
+          ]).catch(() => null),
+          get(ATSPI_ACCESSIBLE_IFACE, "GetRole"),
+          get(ATSPI_ACCESSIBLE_IFACE, "GetRoleName").catch(() => null),
+          get(ATSPI_ACCESSIBLE_IFACE, "GetState").catch(() => null),
+          get(ATSPI_ACCESSIBLE_IFACE, "GetInterfaces").catch(() => null),
+        ]);
 
       const rawName = unwrapVariant(nameReply?.body[0]);
       const name = typeof rawName === "string" ? rawName : "";
       const roleId =
         typeof roleReply.body[0] === "number" ? roleReply.body[0] : -1;
-      const states = asNumberArray(stateReply?.body[0]);
-      const interfaces = asStringArray(ifaceReply?.body[0]);
+      const roleName =
+        typeof roleNameReply?.body[0] === "string"
+          ? roleNameReply.body[0].trim().toLowerCase()
+          : "";
+      const isPassword =
+        roleId === ATSPI_ROLE_PASSWORD_TEXT || roleName === "password text";
 
       return {
         refKey: refKey(busName, objectPath),
@@ -765,12 +850,13 @@ export class AtspiClient {
         objectPath,
         appKey,
         parentKey,
-        interfaces,
+        interfaces: asStringArray(ifaceReply?.body[0]),
         name,
         roleId,
-        role: roleFromId(roleId),
+        role: isPassword ? "password_text" : roleFromId(roleId),
+        ...(isPassword ? { isPassword: true } : {}),
         description: "",
-        states,
+        states: asNumberArray(stateReply?.body[0]),
       };
     } catch {
       return null;
@@ -783,16 +869,14 @@ export class AtspiClient {
     objectPath: string,
   ): Promise<A11yBounds | undefined> {
     try {
-      const reply = await bus.call(
-        {
-          destination: busName,
-          path: objectPath,
-          interface: ATSPI_COMPONENT_IFACE,
-          member: "GetExtents",
-          signature: "u",
-          body: [ATSPI_COORD_TYPE_SCREEN],
-        },
-        { timeoutMs: this.timeoutMs },
+      const reply = await this.callBus(
+        bus,
+        busName,
+        objectPath,
+        ATSPI_COMPONENT_IFACE,
+        "GetExtents",
+        "u",
+        [ATSPI_COORD_TYPE_SCREEN],
       );
       const tuple = reply.body[0];
       if (!Array.isArray(tuple) || tuple.length < 4) return undefined;
@@ -817,16 +901,14 @@ export class AtspiClient {
     objectPath: string,
   ): Promise<string | undefined> {
     try {
-      const reply = await bus.call(
-        {
-          destination: busName,
-          path: objectPath,
-          interface: ATSPI_TEXT_IFACE,
-          member: "GetText",
-          signature: "ii",
-          body: [0, MAX_VALUE_CHARS],
-        },
-        { timeoutMs: this.timeoutMs },
+      const reply = await this.callBus(
+        bus,
+        busName,
+        objectPath,
+        ATSPI_TEXT_IFACE,
+        "GetText",
+        "ii",
+        [0, MAX_VALUE_CHARS],
       );
       return typeof reply.body[0] === "string" ? reply.body[0] : undefined;
     } catch {
@@ -839,34 +921,43 @@ export class AtspiClient {
     busName: string,
     objectPath: string,
   ): Promise<number> {
+    const call = (
+      iface: string,
+      member: string,
+      sig?: string,
+      body?: DBusValue[],
+    ) => this.callBus(bus, busName, objectPath, iface, member, sig, body);
+    // Prefer single round-trip Action.GetActions() -> a(sss).
     try {
-      const countReply = await bus.call(
-        {
-          destination: busName,
-          path: objectPath,
-          interface: ATSPI_ACTION_IFACE,
-          member: "GetNActions",
-        },
-        { timeoutMs: this.timeoutMs },
-      );
-      const count =
-        typeof countReply.body[0] === "number"
-          ? Math.min(countReply.body[0], 10)
-          : 0;
+      const actionsReply = await call(ATSPI_ACTION_IFACE, "GetActions");
+      const actions = actionsReply.body[0];
+      if (Array.isArray(actions) && actions.length > 0) {
+        const limit = Math.min(actions.length, 10);
+        for (let i = 0; i < limit; i++) {
+          const entry = actions[i];
+          const name =
+            Array.isArray(entry) && typeof entry[0] === "string"
+              ? entry[0].trim().toLowerCase()
+              : "";
+          if (PREFERRED_CLICK_ACTIONS.has(name)) return i;
+        }
+        return 0;
+      }
+    } catch {
+      // Fall back to Properties.Get("org.a11y.atspi.Action", "NActions") + GetName(i).
+    }
+
+    try {
+      const propReply = await call(DBUS_PROPS_IFACE, "Get", "ss", [
+        ATSPI_ACTION_IFACE,
+        "NActions",
+      ]);
+      const rawCount = unwrapVariant(propReply.body[0]);
+      const count = typeof rawCount === "number" ? Math.min(rawCount, 10) : 0;
       for (let i = 0; i < count; i++) {
-        const nameReply = await bus
-          .call(
-            {
-              destination: busName,
-              path: objectPath,
-              interface: ATSPI_ACTION_IFACE,
-              member: "GetName",
-              signature: "i",
-              body: [i],
-            },
-            { timeoutMs: this.timeoutMs },
-          )
-          .catch(() => null);
+        const nameReply = await call(ATSPI_ACTION_IFACE, "GetName", "i", [
+          i,
+        ]).catch(() => null);
         const name =
           typeof nameReply?.body[0] === "string"
             ? nameReply.body[0].trim().toLowerCase()

@@ -16,9 +16,10 @@ import {
   ATSPI_CACHE_IFACE,
   ATSPI_COMPONENT_IFACE,
   ATSPI_REGISTRY_BUS,
+  ATSPI_STATE,
   AtspiClient,
 } from "./atspi.ts";
-import { connectSessionBus, type DBusValue } from "./dbus.ts";
+import { connectSessionBus, type DBusValue, Variant } from "./dbus.ts";
 import { registerGuiTools } from "./gui.ts";
 import type { GuiWindow } from "./helper.ts";
 import type { GuiBackend } from "./helper-backend.ts";
@@ -197,12 +198,37 @@ describe("N-20 GUI control, end to end", () => {
         : undefined,
     );
 
-    const STATE_VISIBLE = (1 << 10) | (1 << 26) | (1 << 28) | (1 << 30);
+    const STATE_VISIBLE =
+      (1 << ATSPI_STATE.ENABLED) |
+      (1 << ATSPI_STATE.SENSITIVE) |
+      (1 << ATSPI_STATE.SHOWING) |
+      (1 << ATSPI_STATE.VISIBLE);
     const thunarBus = "org.bokybot.Thunar";
     const vaultBus = "org.bokybot.Bitwarden";
     const semanticClicks: string[] = [];
 
     a11yBus.serve(ATSPI_REGISTRY_BUS, (msg) => {
+      if (
+        msg.interface === ATSPI_ACCESSIBLE_IFACE &&
+        msg.member === "GetChildren"
+      ) {
+        return {
+          signature: "a(so)",
+          body: [
+            [
+              [thunarBus, "/app"],
+              [vaultBus, "/app"],
+            ],
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    a11yBus.serve(thunarBus, (msg) => {
+      if (msg.member === "Get" && msg.path === "/app") {
+        return { signature: "v", body: [new Variant("s", "Thunar")] };
+      }
       if (msg.interface === ATSPI_CACHE_IFACE && msg.member === "GetItems") {
         const items: DBusValue[] = [
           [
@@ -229,6 +255,27 @@ describe("N-20 GUI control, end to end", () => {
             "",
             [STATE_VISIBLE, 0],
           ],
+        ];
+        return { signature: "a((so)(so)(so)iiassusau)", body: [items] };
+      }
+      if (
+        msg.interface === ATSPI_COMPONENT_IFACE &&
+        msg.member === "GetExtents"
+      ) {
+        return { signature: "(iiii)", body: [[40, 40, 100, 30]] };
+      }
+      if (msg.interface === ATSPI_ACTION_IFACE && msg.member === "DoAction") {
+        semanticClicks.push(msg.path ?? "");
+        return { signature: "b", body: [true] };
+      }
+      return undefined;
+    });
+    a11yBus.serve(vaultBus, (msg) => {
+      if (msg.member === "Get" && msg.path === "/app") {
+        return { signature: "v", body: [new Variant("s", "Bitwarden")] };
+      }
+      if (msg.interface === ATSPI_CACHE_IFACE && msg.member === "GetItems") {
+        const items: DBusValue[] = [
           [
             [vaultBus, "/app"],
             [vaultBus, "/app"],
@@ -256,26 +303,8 @@ describe("N-20 GUI control, end to end", () => {
         ];
         return { signature: "a((so)(so)(so)iiassusau)", body: [items] };
       }
-      return undefined;
+      return { signature: "(iiii)", body: [[650, 40, 100, 30]] };
     });
-
-    a11yBus.serve(thunarBus, (msg) => {
-      if (
-        msg.interface === ATSPI_COMPONENT_IFACE &&
-        msg.member === "GetExtents"
-      ) {
-        return { signature: "(iiii)", body: [[40, 40, 100, 30]] };
-      }
-      if (msg.interface === ATSPI_ACTION_IFACE && msg.member === "DoAction") {
-        semanticClicks.push(msg.path ?? "");
-        return { signature: "b", body: [true] };
-      }
-      return undefined;
-    });
-    a11yBus.serve(vaultBus, () => ({
-      signature: "(iiii)",
-      body: [[650, 40, 100, 30]],
-    }));
 
     const atspi = new AtspiClient({
       connectSession: () =>

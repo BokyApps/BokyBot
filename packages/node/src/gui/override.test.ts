@@ -78,6 +78,46 @@ describe("Physical Override & Kill-Switch Monitor", () => {
     expect(monitor.check()).toEqual({ ok: true });
   });
 
+  test("open-ended panic() latch is never shortened by finite trips, and finite latches take Math.max", () => {
+    let now = 5_000;
+    const monitor = new OverrideMonitor({ now: () => now });
+
+    // Open-ended panic() sets latchUntil === undefined.
+    monitor.panic();
+    expect(monitor.state()).toMatchObject({
+      blocked: true,
+      reason: "kill_switch",
+    });
+    expect(monitor.state().latchUntil).toBeUndefined();
+
+    // Esc+Esc, portal close, or pointer drift must NOT shorten an open-ended panic to 60s!
+    monitor.recordBotPointer(100, 100);
+    monitor.recordKeyEvent("Escape");
+    monitor.recordKeyEvent("Escape");
+    monitor.onPortalSessionClosed();
+    monitor.checkPointerDrift(300, 300);
+    expect(monitor.state().latchUntil).toBeUndefined();
+    expect(monitor.state().reason).toBe("kill_switch");
+
+    now += DEFAULT_KILL_SWITCH_LATCH_MS * 10;
+    expect(monitor.check()).toEqual({ ok: false, code: "kill_switch" });
+
+    // Explicit resume clears it.
+    monitor.resume();
+    expect(monitor.check()).toEqual({ ok: true });
+
+    // Finite latch: longer latch (300s) is never shortened by a shorter 60s trip.
+    monitor.panic(300_000);
+    const longUntil = monitor.state().latchUntil;
+    now += 1_000;
+    monitor.onPortalSessionClosed();
+    expect(monitor.state().latchUntil).toBe(longUntil);
+    now += 298_999;
+    expect(monitor.check()).toEqual({ ok: false, code: "kill_switch" });
+    now += 1;
+    expect(monitor.check()).toEqual({ ok: true });
+  });
+
   test("Wayland portal Session.Closed trips kill_switch instead of silently re-opening", async () => {
     const dir = mkdtempSync(join(tmpdir(), "wayland-override-"));
     const fakeBus = await FakeBus.start(dir);

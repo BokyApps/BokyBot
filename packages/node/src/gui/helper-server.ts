@@ -18,9 +18,7 @@ import { z } from "zod";
 import {
   A11yBoundsSchema,
   type A11yNode,
-  isPasswordInput,
   MAX_REFS_HARD,
-  sanitizeNode,
 } from "../a11y/index.ts";
 import {
   GUI_BUTTONS,
@@ -37,7 +35,7 @@ import {
   MAX_PNG_BYTES,
   MAX_SCROLL,
 } from "./def.ts";
-import { windowIsProtected } from "./guard.ts";
+import { filterGuiA11yNodes, windowIsProtected } from "./guard.ts";
 import { a11yHandleSchema, type GuiWindow } from "./helper.ts";
 import type {
   A11yActRequest,
@@ -112,6 +110,7 @@ const requestSchema = z.discriminatedUnion("op", [
 export interface HelperA11yProvider {
   a11yTree(
     request: A11yTreeRequest,
+    denyApps?: readonly string[],
   ): Promise<{ available: boolean; nodes: A11yNode[] }>;
   a11yAct(request: A11yActRequest): Promise<void>;
 }
@@ -296,99 +295,6 @@ async function checkPointerOverride(
   }
 }
 
-function nodeMatchesWindow(node: A11yNode, target: GuiWindow): boolean {
-  if (node.windowId !== undefined) return node.windowId === target.id;
-  if (node.bounds !== undefined) {
-    const cx = node.bounds.x + node.bounds.width / 2;
-    const cy = node.bounds.y + node.bounds.height / 2;
-    if (
-      cx >= target.x &&
-      cx < target.x + target.width &&
-      cy >= target.y &&
-      cy < target.y + target.height
-    ) {
-      return true;
-    }
-  }
-  if (
-    node.windowApp !== undefined &&
-    node.windowApp.toLowerCase() === target.app.toLowerCase()
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function filterProtectedNodes(
-  rawNodes: readonly A11yNode[],
-  windows: readonly GuiWindow[],
-  denyApps: readonly string[],
-  interactiveOnly: boolean,
-  targetWindowId?: string,
-): A11yNode[] {
-  const visible = windows.filter((w) => !w.minimized);
-  const protectedIds = new Set(
-    windows.filter((w) => windowIsProtected(w, denyApps)).map((w) => w.id),
-  );
-  const targetWindow =
-    targetWindowId !== undefined
-      ? windows.find((w) => w.id === targetWindowId)
-      : undefined;
-  if (
-    targetWindowId !== undefined &&
-    (targetWindow === undefined || windowIsProtected(targetWindow, denyApps))
-  ) {
-    return [];
-  }
-
-  const out: A11yNode[] = [];
-  for (const raw of rawNodes) {
-    if (raw.windowId !== undefined && protectedIds.has(raw.windowId)) {
-      continue;
-    }
-    if (
-      raw.windowApp !== undefined &&
-      windowIsProtected(
-        { app: raw.windowApp, title: raw.windowTitle ?? "" },
-        denyApps,
-      )
-    ) {
-      continue;
-    }
-    if (
-      raw.windowApp === undefined &&
-      raw.windowTitle !== undefined &&
-      windowIsProtected({ app: "window", title: raw.windowTitle }, denyApps)
-    ) {
-      continue;
-    }
-    if (raw.bounds !== undefined) {
-      const cx = raw.bounds.x + raw.bounds.width / 2;
-      const cy = raw.bounds.y + raw.bounds.height / 2;
-      const top = topWindowAt(visible, cx, cy);
-      if (top !== undefined && windowIsProtected(top, denyApps)) {
-        continue;
-      }
-    }
-    if (targetWindow !== undefined && !nodeMatchesWindow(raw, targetWindow)) {
-      continue;
-    }
-    const sanitized = sanitizeNode(raw, { interactiveOnly });
-    if (sanitized === null) continue;
-    if (
-      sanitized.isPassword === true ||
-      isPasswordInput({ role: sanitized.role })
-    ) {
-      const { value: _drop, ...safe } = sanitized;
-      out.push({ ...safe, isPassword: true });
-    } else {
-      out.push(sanitized);
-    }
-    if (out.length >= MAX_REFS_HARD) break;
-  }
-  return out;
-}
-
 /** What the helper does with a request it understood. */
 async function dispatch(
   request: z.infer<typeof requestSchema>,
@@ -438,20 +344,24 @@ async function dispatch(
       const backendTree = backend.a11yTree;
       const treeFn =
         customA11y !== undefined
-          ? (r: A11yTreeRequest) => customA11y.a11yTree(r)
+          ? (r: A11yTreeRequest) => customA11y.a11yTree(r, denyApps)
           : backendTree !== undefined
-            ? (r: A11yTreeRequest) => backendTree.call(backend, r)
+            ? (r: A11yTreeRequest) => backendTree.call(backend, r, denyApps)
             : undefined;
       if (treeFn === undefined) {
         return { id: request.id, ok: true, available: false, nodes: [] };
       }
       const tree = await treeFn(request);
-      const filtered = filterProtectedNodes(
+      const filtered = filterGuiA11yNodes(
         tree.nodes,
         listed.windows,
         denyApps,
-        request.interactiveOnly ?? true,
-        request.window,
+        {
+          interactiveOnly: request.interactiveOnly ?? true,
+          ...(request.window !== undefined
+            ? { targetWindowId: request.window }
+            : {}),
+        },
       );
       return {
         id: request.id,

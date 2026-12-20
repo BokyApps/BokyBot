@@ -41,7 +41,9 @@ import {
 import { windowIsProtected } from "./guard.ts";
 import {
   annotateGuiScreenshot,
+  guiA11yScope,
   type HelperExchange,
+  runAnnotatedScreenshot,
   runKeyboardByRef,
   runMouseByRef,
   runMouseGuide,
@@ -345,7 +347,8 @@ export function registerGuiTools(
   const advertise = { advertise: deps.enabled && deps.present };
   node.registerTool(
     guiScreenshotTool,
-    (args, ctx) => screenshot(args, ctx, call, refStore),
+    (args, ctx) =>
+      screenshot(args, ctx, call, runSlot, refStore, deps.denyApps),
     advertise,
   );
   node.registerTool(
@@ -452,16 +455,30 @@ async function screenshot(
   args: ScreenshotArgs,
   ctx: ToolContext,
   call: ReturnType<typeof caller>,
+  runSlot: ReturnType<typeof slotRunner>,
   refStore: RefStore,
+  denyApps: readonly string[],
 ): Promise<ToolOutput> {
   ctx.progress("status", "capturing the screen");
+  const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
+  const scopeKey = guiA11yScope(ctx.bot);
+  if (args.annotate && args.guideRef === undefined) {
+    return runSlot(ctx, timeoutMs, (exchange) =>
+      runAnnotatedScreenshot(exchange, refStore, denyApps, {
+        scopeKey,
+        ...(args.display !== undefined ? { display: args.display } : {}),
+        savePng: (bytes) => saveCapture(ctx.callId, bytes),
+        cleanDisplay: (name) => clean(name, 64),
+      }),
+    );
+  }
   const r = await call(
     {
       op: "screenshot",
       ...(args.display !== undefined ? { display: args.display } : {}),
     },
     ctx,
-    args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS,
+    timeoutMs,
     screenshotGuard,
   );
   if (!r.ok)
@@ -471,7 +488,8 @@ async function screenshot(
   if (r.reply.kind !== "screenshot") return badReply();
   const { shot } = r.reply;
   const annotated = annotateGuiScreenshot(shot.bytes, refStore, {
-    annotate: args.annotate,
+    scopeKey,
+    annotate: false,
     ...(args.guideRef !== undefined ? { guideRef: args.guideRef } : {}),
   });
   if (!annotated.ok) return annotated.output;
@@ -535,9 +553,11 @@ async function mouse(
   denyApps: readonly string[],
 ): Promise<ToolOutput> {
   const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
+  const scopeKey = guiA11yScope(ctx.bot);
   if (args.action === "guide") {
     return runSlot(ctx, timeoutMs, (exchange) =>
       runMouseGuide(exchange, refStore, denyApps, {
+        scopeKey,
         ...(args.ref !== undefined ? { ref: args.ref } : {}),
         ...(args.snapshotId !== undefined
           ? { snapshotId: args.snapshotId }
@@ -553,6 +573,7 @@ async function mouse(
     const targetRef = args.ref;
     return runSlot(ctx, timeoutMs, (exchange) =>
       runMouseByRef(exchange, refStore, denyApps, {
+        scopeKey,
         action: injectAction,
         button: args.button,
         ...(args.durationMs !== undefined
@@ -635,8 +656,10 @@ async function keyboard(
   const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
   if (args.ref !== undefined) {
     const targetRef = args.ref;
+    const scopeKey = guiA11yScope(ctx.bot);
     return runSlot(ctx, timeoutMs, (exchange) =>
       runKeyboardByRef(exchange, refStore, denyApps, {
+        scopeKey,
         action: args.action,
         ...(args.text !== undefined ? { text: args.text } : {}),
         ...(args.key !== undefined ? { key: args.key } : {}),
@@ -683,8 +706,10 @@ async function windows(
 ): Promise<ToolOutput> {
   const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
   if (args.mode === "tree") {
+    const scopeKey = guiA11yScope(ctx.bot);
     return runSlot(ctx, timeoutMs, (exchange) =>
       runWindowsTree(exchange, refStore, denyApps, {
+        scopeKey,
         ...(args.window !== undefined ? { window: args.window } : {}),
         interactiveOnly: args.interactiveOnly,
       }),

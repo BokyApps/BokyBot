@@ -32,7 +32,6 @@ import {
   type RefId,
   type RefStore,
   type SnapshotId,
-  sanitizeNode,
 } from "../a11y/index.ts";
 import type { ToolOutput } from "../registry.ts";
 import {
@@ -41,7 +40,7 @@ import {
   type GuiMouseInjectAction,
   MAX_PNG_BYTES,
 } from "./def.ts";
-import { windowIsProtected } from "./guard.ts";
+import { filterGuiA11yNodes, windowIsProtected } from "./guard.ts";
 import {
   callHelper,
   type GuiA11yHandle,
@@ -50,7 +49,14 @@ import {
   type HelperTransport,
 } from "./helper.ts";
 
-export const GUI_A11Y_SCOPE = "gui:host";
+export { filterGuiA11yNodes } from "./guard.ts";
+
+export const GUI_A11Y_SCOPE = "gui:host:default";
+
+/** Per-bot `RefStore` scope key so distinct bots on the same node never share GUI refs. */
+export function guiA11yScope(botId?: string): string {
+  return `gui:host:${botId ?? "default"}`;
+}
 
 const ON_SCREEN_MSG =
   "gui: a password manager or banking app is on screen; minimize it first";
@@ -94,14 +100,20 @@ function boundsCenter(bounds: A11yBounds): { x: number; y: number } {
   };
 }
 
-function primaryViewport(
+/**
+ * Returns the single-monitor viewport for off-screen clipping, or `undefined` on
+ * multi-monitor setups (`displays.length > 1`) so accessible controls on secondary
+ * displays (`x >= 1920` or `x < 0`) are never dropped.
+ */
+function desktopViewport(
   displays: readonly GuiDisplay[],
 ): A11yViewport | undefined {
-  const primary = displays.find((d) => d.primary) ?? displays[0];
-  if (primary === undefined || primary.width <= 0 || primary.height <= 0) {
+  if (displays.length !== 1) return undefined;
+  const only = displays[0];
+  if (only === undefined || only.width <= 0 || only.height <= 0) {
     return undefined;
   }
-  return { width: primary.width, height: primary.height };
+  return { width: only.width, height: only.height };
 }
 
 function semanticHandleOf(node: A11yNode): GuiA11yHandle | undefined {
@@ -130,116 +142,14 @@ export function buildWindowHeaders(
   });
 }
 
-function matchWindowForNode(
-  node: A11yNode,
-  visible: readonly GuiWindow[],
-  all: readonly GuiWindow[],
-): GuiWindow | undefined {
-  if (node.windowId !== undefined) {
-    return all.find((w) => w.id === node.windowId);
-  }
-  if (node.bounds !== undefined) {
-    const c = boundsCenter(node.bounds);
-    const hit = windowAtLocal(visible, c.x, c.y);
-    if (hit !== undefined) return hit;
-  }
-  if (node.windowApp !== undefined) {
-    const appLower = node.windowApp.toLowerCase();
-    return all.find((w) => w.app.toLowerCase() === appLower);
-  }
-  return undefined;
-}
-
-/**
- * Node-side defense-in-depth filter: drops any node belonging to or covered by a
- * protected app, strips password values, and sanitizes all fields via `../a11y/index.ts`.
- */
-export function filterGuiA11yNodes(
-  rawNodes: readonly A11yNode[],
-  windows: readonly GuiWindow[],
-  denyApps: readonly string[],
-  options: {
-    interactiveOnly?: boolean;
-    viewport?: A11yViewport;
-    targetWindowId?: string;
-  } = {},
-): A11yNode[] {
-  const visible = windows.filter((w) => !w.minimized);
-  const protectedIds = new Set(
-    windows.filter((w) => windowIsProtected(w, denyApps)).map((w) => w.id),
-  );
-  const targetWindow =
-    options.targetWindowId !== undefined
-      ? windows.find((w) => w.id === options.targetWindowId)
-      : undefined;
-  if (
-    options.targetWindowId !== undefined &&
-    (targetWindow === undefined || windowIsProtected(targetWindow, denyApps))
-  ) {
-    return [];
-  }
-
-  const out: A11yNode[] = [];
-  for (const raw of rawNodes) {
-    if (raw.windowId !== undefined && protectedIds.has(raw.windowId)) continue;
-    if (
-      raw.windowApp !== undefined &&
-      windowIsProtected(
-        { app: raw.windowApp, title: raw.windowTitle ?? "" },
-        denyApps,
-      )
-    ) {
-      continue;
-    }
-    if (
-      raw.windowApp === undefined &&
-      raw.windowTitle !== undefined &&
-      windowIsProtected({ app: "window", title: raw.windowTitle }, denyApps)
-    ) {
-      continue;
-    }
-    if (raw.bounds !== undefined) {
-      const c = boundsCenter(raw.bounds);
-      const top = windowAtLocal(visible, c.x, c.y);
-      if (top !== undefined && windowIsProtected(top, denyApps)) continue;
-    }
-
-    const owner = matchWindowForNode(raw, visible, windows);
-    if (owner !== undefined && protectedIds.has(owner.id)) continue;
-    if (
-      targetWindow !== undefined &&
-      owner !== undefined &&
-      owner.id !== targetWindow.id
-    ) {
-      continue;
-    }
-    if (targetWindow !== undefined && owner === undefined) continue;
-
-    const withWin: A11yNode = {
-      ...raw,
-      ...(owner !== undefined && raw.windowId === undefined
-        ? { windowId: owner.id }
-        : {}),
-      ...(owner !== undefined && raw.windowApp === undefined
-        ? { windowApp: owner.app }
-        : {}),
-    };
-    const sanitized = sanitizeNode(withWin, {
-      interactiveOnly: options.interactiveOnly ?? true,
-      ...(options.viewport !== undefined ? { viewport: options.viewport } : {}),
-    });
-    if (sanitized !== null) out.push(sanitized);
-  }
-  return out;
-}
-
 /** Implements `gui_windows(mode="tree")`: fetches windows + a11y tree, populates `RefStore`. */
 export async function runWindowsTree(
   exchange: HelperExchange,
   refStore: RefStore,
   denyApps: readonly string[],
-  options: { window?: string; interactiveOnly: boolean },
+  options: { window?: string; interactiveOnly: boolean; scopeKey?: string },
 ): Promise<ToolOutput> {
+  const scopeKey = options.scopeKey ?? GUI_A11Y_SCOPE;
   const listed = await callHelper(
     { id: randomUUID(), op: "windows" },
     exchange,
@@ -262,7 +172,7 @@ export async function runWindowsTree(
     return fail("gui_bad_response", BAD_REPLY_MSG);
   }
 
-  const viewport = primaryViewport(listed.reply.displays);
+  const viewport = desktopViewport(listed.reply.displays);
   const headers = buildWindowHeaders(listed.reply.windows, denyApps);
   const nodes = filterGuiA11yNodes(
     tree.reply.nodes,
@@ -278,7 +188,7 @@ export async function runWindowsTree(
   );
 
   const record = refStore.putSnapshot({
-    scopeKey: GUI_A11Y_SCOPE,
+    scopeKey,
     ...(viewport !== undefined ? { viewport } : {}),
     windows: headers,
     nodes,
@@ -307,16 +217,94 @@ export async function runWindowsTree(
   };
 }
 
+/**
+ * `gui_screenshot(annotate=true)` inside one serialized slot: enforces `screenshotGuard`,
+ * captures a fresh `windows` + `a11y_tree` snapshot so SoM overlays never stamp stale refs,
+ * then captures and annotates the screenshot PNG.
+ */
+export async function runAnnotatedScreenshot(
+  exchange: HelperExchange,
+  refStore: RefStore,
+  denyApps: readonly string[],
+  options: {
+    scopeKey: string;
+    display?: string;
+    guideRef?: RefId;
+    savePng: (bytes: Uint8Array) => Promise<string>;
+    cleanDisplay: (name: string) => string;
+  },
+): Promise<ToolOutput> {
+  const listed = await callHelper(
+    { id: randomUUID(), op: "windows" },
+    exchange,
+  );
+  if (!listed.ok) return fail(listed.error.code, listed.error.message);
+  if (listed.reply.kind !== "windows") {
+    return fail("gui_bad_response", BAD_REPLY_MSG);
+  }
+  const visible = listed.reply.windows.filter((w) => !w.minimized);
+  if (visible.some((w) => windowIsProtected(w, denyApps))) {
+    return fail("gui_protected_app", ON_SCREEN_MSG);
+  }
+
+  const tree = await callHelper(
+    { id: randomUUID(), op: "a11y_tree", interactiveOnly: true },
+    exchange,
+  );
+  const viewport = desktopViewport(listed.reply.displays);
+  const headers = buildWindowHeaders(listed.reply.windows, denyApps);
+  const freshNodes =
+    tree.ok && tree.reply.kind === "a11y_tree"
+      ? filterGuiA11yNodes(tree.reply.nodes, listed.reply.windows, denyApps, {
+          interactiveOnly: true,
+          ...(viewport !== undefined ? { viewport } : {}),
+        })
+      : [];
+  refStore.putSnapshot({
+    scopeKey: options.scopeKey,
+    ...(viewport !== undefined ? { viewport } : {}),
+    windows: headers,
+    nodes: freshNodes,
+  });
+
+  const shotRes = await callHelper(
+    {
+      id: randomUUID(),
+      op: "screenshot",
+      ...(options.display !== undefined ? { display: options.display } : {}),
+    },
+    exchange,
+  );
+  if (!shotRes.ok) return fail(shotRes.error.code, shotRes.error.message);
+  if (shotRes.reply.kind !== "screenshot") {
+    return fail("gui_bad_response", BAD_REPLY_MSG);
+  }
+  const { shot } = shotRes.reply;
+  const annotated = annotateGuiScreenshot(shot.bytes, refStore, {
+    scopeKey: options.scopeKey,
+    annotate: true,
+    ...(options.guideRef !== undefined ? { guideRef: options.guideRef } : {}),
+  });
+  if (!annotated.ok) return annotated.output;
+  const file = await options.savePng(annotated.png);
+  return {
+    status: "ok",
+    output: `screenshot of ${options.cleanDisplay(shot.display ?? "") || "the primary display"} (${shot.width}×${shot.height})${annotated.note}, saved to ${file}`,
+    images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
+  };
+}
+
 /** Annotates screenshot PNG bytes with SoM boxes (or 200px grid fallback) or a Guide reticle. */
 export function annotateGuiScreenshot(
   png: Uint8Array,
   refStore: RefStore,
-  options: { annotate: boolean; guideRef?: RefId },
+  options: { annotate: boolean; guideRef?: RefId; scopeKey?: string },
 ):
   | { ok: true; png: Uint8Array; note: string }
   | { ok: false; output: ToolOutput } {
+  const scopeKey = options.scopeKey ?? GUI_A11Y_SCOPE;
   if (options.guideRef !== undefined) {
-    const resolved = refStore.resolveRef(GUI_A11Y_SCOPE, options.guideRef);
+    const resolved = refStore.resolveRef(scopeKey, options.guideRef);
     if (!resolved.ok) {
       return { ok: false, output: fail(resolved.code, resolved.message) };
     }
@@ -346,7 +334,7 @@ export function annotateGuiScreenshot(
   }
 
   if (options.annotate) {
-    const latest = refStore.getLatest(GUI_A11Y_SCOPE);
+    const latest = refStore.getLatest(scopeKey);
     const boxes: OverlayBox[] = [];
     if (latest !== undefined) {
       for (const entry of latest.entries) {
@@ -388,6 +376,29 @@ type VerifiedRefResult =
   | { ok: false; output: ToolOutput };
 
 /**
+ * Re-fetches the live visible window list right before pointer injection so a protected
+ * vault window that appeared during a failed semantic `DoAction` is always blocked.
+ */
+async function verifyFreshPointSafe(
+  exchange: HelperExchange,
+  denyApps: readonly string[],
+  x: number,
+  y: number,
+): Promise<ToolOutput | null> {
+  const fresh = await callHelper({ id: randomUUID(), op: "windows" }, exchange);
+  if (!fresh.ok) return fail(fresh.error.code, fresh.error.message);
+  if (fresh.reply.kind !== "windows") {
+    return fail("gui_bad_response", BAD_REPLY_MSG);
+  }
+  const freshVisible = fresh.reply.windows.filter((w) => !w.minimized);
+  const covering = windowAtLocal(freshVisible, x, y);
+  if (covering !== undefined && windowIsProtected(covering, denyApps)) {
+    return fail("gui_protected_app", PROTECTED_TARGET_MSG);
+  }
+  return null;
+}
+
+/**
  * Re-verifies a snapshotted ref against live windows AND live accessibility nodes inside
  * the active `serialize()` slot. Rejects TOCTOU protected-window pop-overs with
  * `gui_protected_app` before any semantic or pointer action can run.
@@ -396,11 +407,12 @@ async function resolveAndVerifyLiveRef(
   exchange: HelperExchange,
   refStore: RefStore,
   denyApps: readonly string[],
+  scopeKey: string,
   ref: RefId,
   snapshotId?: SnapshotId,
 ): Promise<VerifiedRefResult> {
   const resolved = refStore.resolveRef(
-    GUI_A11Y_SCOPE,
+    scopeKey,
     ref,
     snapshotId !== undefined ? { snapshotId } : undefined,
   );
@@ -477,7 +489,7 @@ async function resolveAndVerifyLiveRef(
     }
   }
 
-  const viewport = primaryViewport(listed.reply.displays);
+  const viewport = desktopViewport(listed.reply.displays);
   const liveNodes = filterGuiA11yNodes(
     tree.reply.nodes,
     listed.reply.windows,
@@ -514,6 +526,7 @@ export async function runMouseGuide(
   refStore: RefStore,
   denyApps: readonly string[],
   options: {
+    scopeKey?: string;
     ref?: RefId;
     snapshotId?: SnapshotId;
     x?: number;
@@ -521,6 +534,7 @@ export async function runMouseGuide(
     savePng: (bytes: Uint8Array) => Promise<string>;
   },
 ): Promise<ToolOutput> {
+  const scopeKey = options.scopeKey ?? GUI_A11Y_SCOPE;
   const listed = await callHelper(
     { id: randomUUID(), op: "windows" },
     exchange,
@@ -543,6 +557,7 @@ export async function runMouseGuide(
       exchange,
       refStore,
       denyApps,
+      scopeKey,
       options.ref,
       options.snapshotId,
     );
@@ -605,6 +620,7 @@ export async function runMouseByRef(
   refStore: RefStore,
   denyApps: readonly string[],
   options: {
+    scopeKey?: string;
     action: GuiMouseInjectAction;
     button: GuiButton;
     durationMs?: number;
@@ -624,12 +640,13 @@ export async function runMouseByRef(
     exchange,
     refStore,
     denyApps,
+    options.scopeKey ?? GUI_A11Y_SCOPE,
     options.ref,
     options.snapshotId,
   );
   if (!verified.ok) return verified.output;
 
-  const { entry, liveNode, visible } = verified;
+  const { entry, liveNode } = verified;
   const handle = semanticHandleOf(liveNode);
   const bounds = liveNode.bounds ?? entry.bounds;
 
@@ -683,10 +700,8 @@ export async function runMouseByRef(
     );
   }
   const c = boundsCenter(bounds);
-  const covering = windowAtLocal(visible, c.x, c.y);
-  if (covering !== undefined && windowIsProtected(covering, denyApps)) {
-    return fail("gui_protected_app", PROTECTED_TARGET_MSG);
-  }
+  const blocked = await verifyFreshPointSafe(exchange, denyApps, c.x, c.y);
+  if (blocked !== null) return blocked;
 
   const clicked = await callHelper(
     {
@@ -718,6 +733,7 @@ export async function runKeyboardByRef(
   refStore: RefStore,
   denyApps: readonly string[],
   options: {
+    scopeKey?: string;
     action: GuiKeyboardAction;
     text?: string;
     key?: string;
@@ -732,12 +748,13 @@ export async function runKeyboardByRef(
     exchange,
     refStore,
     denyApps,
+    options.scopeKey ?? GUI_A11Y_SCOPE,
     options.ref,
     options.snapshotId,
   );
   if (!verified.ok) return verified.output;
 
-  const { entry, liveNode, visible } = verified;
+  const { entry, liveNode } = verified;
   const handle = semanticHandleOf(liveNode);
   const bounds = liveNode.bounds ?? entry.bounds;
 
@@ -819,10 +836,8 @@ export async function runKeyboardByRef(
       );
     }
     const c = boundsCenter(bounds);
-    const covering = windowAtLocal(visible, c.x, c.y);
-    if (covering !== undefined && windowIsProtected(covering, denyApps)) {
-      return fail("gui_protected_app", PROTECTED_TARGET_MSG);
-    }
+    const blocked = await verifyFreshPointSafe(exchange, denyApps, c.x, c.y);
+    if (blocked !== null) return blocked;
     const clicked = await callHelper(
       {
         id: randomUUID(),

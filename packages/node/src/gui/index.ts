@@ -1,4 +1,7 @@
 export {
+  ATSPI_ROLE_NAMES,
+  ATSPI_ROLE_PASSWORD_TEXT,
+  ATSPI_STATE,
   type AtspiActionRequest,
   type AtspiActionResult,
   AtspiClient,
@@ -33,6 +36,7 @@ export {
 export {
   appIsDenied,
   DEFAULT_DENY_APPS,
+  type ProtectedWindowBox,
   windowIsProtected,
 } from "./guard.ts";
 export { type GuiToolOptions, registerGuiTools } from "./gui.ts";
@@ -41,6 +45,7 @@ export {
   buildWindowHeaders,
   filterGuiA11yNodes,
   GUI_A11Y_SCOPE,
+  guiA11yScope,
 } from "./gui-a11y.ts";
 export {
   callHelper,
@@ -58,15 +63,22 @@ export {
   type GuiWindow,
   type HelperTransport,
   socketTransport,
+  UIA_RUNTIME_ID_RE,
 } from "./helper.ts";
 export {
   type A11yActRequest,
   type A11yTreeRequest,
+  type AtspiProviderOptions,
   type BackendRefusal,
   type BackendScreenshot,
+  createAtspiA11yProvider,
+  createXi2KeyParser,
   type GuiBackend,
   GuiBackendError,
+  type KeyWatcherProcess,
+  type SpawnKeyWatcher,
   withUiaProvider,
+  X11_ESCAPE_KEYCODE,
   X11Backend,
   type X11BackendOptions,
 } from "./helper-backend.ts";
