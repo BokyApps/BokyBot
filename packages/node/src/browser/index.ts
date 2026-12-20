@@ -1,9 +1,18 @@
 export {
+  dispatchCdpKey,
+  type RunBatchOptions,
+  runBrowserBatch,
+} from "./batch.ts";
+export {
   adaptBoxBrowser,
   type BoxTab,
   BROWSER_ACTIONS,
+  BROWSER_BATCH_ACTIONS,
   BROWSER_CHOICES,
   type BrowserAction,
+  type BrowserBatchAction,
+  type BrowserBatchStep,
+  BrowserBatchStepSchema,
   type BrowserChoice,
   type BrowserContext,
   type BrowserLauncher,
@@ -17,14 +26,23 @@ export {
   type DesktopBoxHandoff,
   type DesktopBrowser,
   DesktopBrowserError,
+  KEY_RE,
   type LaunchOptions,
+  MAX_BATCH_STEPS,
   MAX_EXTRACT_CHARS,
   MAX_PROFILE_CHARS,
+  MAX_SCROLL_AMOUNT,
+  MAX_SELECT_VALUE_CHARS,
   MAX_SELECTOR_CHARS,
+  MAX_SNAPSHOT_REFS,
   MAX_TYPE_CHARS,
   MAX_URL_CHARS,
+  MAX_WAIT_MS,
+  MIN_WAIT_MS,
   PROFILE_RE,
   registerBrowserTool,
+  SCROLL_DIRECTIONS,
+  type ScrollDirection,
 } from "./browser.ts";
 export {
   type PasskeyError,
@@ -39,6 +57,17 @@ export {
   signInPasskey,
   usableRpId,
 } from "./passkey.ts";
+export {
+  adaptPageSnapshot,
+  type BrowserCdpSession,
+  type BrowserSnapshotCapabilities,
+  type CaptureSnapshotOptions,
+  type CaptureSnapshotResult,
+  captureBrowserSnapshot,
+  type LiveRefResult,
+  originOf,
+  resolveLiveRef,
+} from "./snapshot.ts";
 export {
   type CdpSession,
   createCdpTakeover,
