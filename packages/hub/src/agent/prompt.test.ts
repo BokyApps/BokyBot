@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   browserTool,
+  desktopTool,
   filesEdit,
   filesGlob,
   filesGrep,
@@ -380,6 +381,7 @@ const HUB_TOOLS = new Set([
     filesStat,
     sandboxTool,
     browserTool,
+    desktopTool,
   ].map((t) => t.spec.name),
   ...[
     webFetchDef,
@@ -643,6 +645,7 @@ describe("the default bots (H-21)", () => {
     expect(input.visibility).toBe("personal");
     expect(input.tools).toContain("shell");
     expect(input.tools).toContain("files_read");
+    expect(input.tools).toContain("desktop");
   });
 
   test("every tool a default bot names is one the Hub has: a typo would silently do nothing", () => {

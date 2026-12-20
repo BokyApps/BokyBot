@@ -602,3 +602,48 @@ test("starter setup enables the 4 default skills on matching presets while leavi
     expect(skills).not.toContain("emil-design-eng");
   }
 });
+
+test("bot.starters.create enables desktop tool on Boss out of the box without adding it to other starters", async () => {
+  const storage = memoryStorage();
+  close.push(() => storage.close());
+  const owner = storage.users.create({
+    id: newId("user"),
+    displayName: "Owner",
+    role: "owner",
+    createdAt: 1,
+  });
+  const provider = storage.providers.create(owner.id, {
+    ...f.provider,
+    id: newId("provider"),
+    models: ["first"],
+  });
+  const model = { providerId: provider.id, model: "first" };
+  const stream = createEventStream({ storage, logger: silentLogger });
+  const handler = botManager({
+    storage,
+    stream,
+    isOwner: (u) => u === owner.id,
+    toolNames: () => new Set(["todo", "shell", "desktop", "files_read"]),
+    skillNames: () => new Set(),
+  });
+  const fn = handler.client?.methods?.["bot.starters.create"];
+  if (!fn) throw new Error("missing handler");
+  const saved = ClientToHub["bot.starters.create"].result.parse(
+    await fn(
+      {
+        identity: { role: "client", userId: owner.id },
+      } as unknown as ClientConnection,
+      ClientToHub["bot.starters.create"].params.parse({
+        bots: [
+          { preset: "boss", model },
+          { preset: "coder", model },
+        ],
+      }),
+    ),
+  );
+  const boss = saved.bots.find((b) => b.name === "Boss");
+  const coder = saved.bots.find((b) => b.name === "Coder");
+  expect(boss?.primary).toBe(true);
+  expect(boss?.tools).toContain("desktop");
+  expect(coder?.tools).not.toContain("desktop");
+});
