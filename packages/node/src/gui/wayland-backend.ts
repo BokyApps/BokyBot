@@ -52,6 +52,7 @@ import {
   type MouseRequest,
 } from "./helper-backend.ts";
 import { renderKwinScript } from "./kwin-script.ts";
+import type { OverrideMonitor } from "./override.ts";
 import { parseWindowList } from "./window-list.ts";
 
 const PORTAL_BUS = "org.freedesktop.portal.Desktop";
@@ -194,6 +195,8 @@ export interface WaylandBackendOptions {
   /** One portal `handle_token`. Default: 32 hex characters. */
   randomToken?: () => string;
   timeouts?: WaylandTimeouts;
+  /** Physical-override & kill-switch monitor latched on portal `Session.Closed`. */
+  override?: OverrideMonitor;
 }
 
 interface PortalResponse {
@@ -559,6 +562,7 @@ export class WaylandBackend implements GuiBackend {
   private readonly nowImpl: () => number;
   private readonly randomToken: () => string;
   private readonly timeouts: Required<WaylandTimeouts>;
+  private readonly override: OverrideMonitor | undefined;
 
   private connectionPromise: Promise<DBusConnection> | undefined;
   private session: PortalSession | undefined;
@@ -602,6 +606,7 @@ export class WaylandBackend implements GuiBackend {
       windowListMs:
         options.timeouts?.windowListMs ?? DEFAULT_WINDOW_LIST_TIMEOUT_MS,
     };
+    this.override = options.override;
   }
 
   async screenshot(display?: string): Promise<BackendScreenshot> {
@@ -944,6 +949,10 @@ export class WaylandBackend implements GuiBackend {
   private async ensureSession(
     connection: DBusConnection,
   ): Promise<PortalSession> {
+    const ov = this.override?.check();
+    if (ov !== undefined && !ov.ok) {
+      throw new GuiBackendError(ov.code, "override active");
+    }
     if (this.session !== undefined) return this.session;
     this.session = await this.createSession(connection);
     return this.session;
@@ -1093,6 +1102,7 @@ export class WaylandBackend implements GuiBackend {
         },
         () => {
           if (this.session === session) this.session = undefined;
+          this.override?.onPortalSessionClosed();
           void session.unsubscribe();
         },
       );
@@ -1172,6 +1182,7 @@ export class WaylandBackend implements GuiBackend {
     );
     this.pointerX = x;
     this.pointerY = y;
+    this.override?.recordBotPointer(x, y);
   }
 
   private async notifyButton(
