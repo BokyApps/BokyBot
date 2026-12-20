@@ -155,6 +155,9 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
   private var micAskedBeforeLaunch = false
   private var pendingDownload: PendingDownload? = null
   private var notificationPermissionWait: ((Boolean) -> Unit)? = null
+  /** Hub ID with a Custom Tab step-up passkey prompt open; cancelled if user returns without callback. */
+  private var stepUpHubId: String? = null
+  private var stepUpLeftActivity = false
 
   /** The strong reference behind [PushBridge]'s weak one while the page's push.register waits. */
   private var pagePushCallback: ((PushRegistrationResult) -> Unit)? = null
@@ -325,9 +328,18 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     viewModel.refreshSignedIn()
     container.activeClient.value?.reconnectNow()
     host.onResume()
+    val pendingStepUp = stepUpHubId
+    if (pendingStepUp != null && stepUpLeftActivity) {
+      stepUpHubId = null
+      stepUpLeftActivity = false
+      if (viewModel.cancelPendingStepUp(pendingStepUp)) {
+        host.deliverReauthResult(pendingStepUp, ok = false, reason = "cancelled")
+      }
+    }
   }
 
   override fun onPause() {
+    if (stepUpHubId != null) stepUpLeftActivity = true
     host.onPause()
     super.onPause()
   }
@@ -575,8 +587,19 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     if (callback != null) {
       intent.removeExtra(EXTRA_CALLBACK)
       if (hubId != null) {
+        if (stepUpHubId == hubId) {
+          stepUpHubId = null
+          stepUpLeftActivity = false
+        }
         if (viewModel.activeHub.value?.id != hubId) viewModel.switchHub(hubId)
-        viewModel.handleAuthCallback(hubId, callback) { hub, token -> host.injectSessionAndReload(hub, token) }
+        viewModel.handleAuthCallback(
+          hubId,
+          callback,
+          onSessionReady = { hub, token -> host.injectSessionAndReload(hub, token) },
+          onStepUpResult = { targetHubId, ok, reason ->
+            host.deliverReauthResult(targetHubId, ok, reason)
+          },
+        )
       }
       return
     }
@@ -636,8 +659,30 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     viewModel.startSignIn(hub, ::launchAuthCustomTab)
   }
 
+  override fun startCustomTabReauth(hub: Hub) {
+    stepUpLeftActivity = false
+    val launched = viewModel.startSignIn(hub, ::launchAuthCustomTab, stepUp = true)
+    if (launched) {
+      stepUpHubId = hub.id
+    } else {
+      stepUpHubId = null
+      host.deliverReauthResult(hub.id, ok = false, reason = "unavailable")
+    }
+  }
+
   override fun handleAuthCallback(hub: Hub, callbackUrl: String) {
-    viewModel.handleAuthCallback(hub.id, callbackUrl) { signedIn, token -> host.injectSessionAndReload(signedIn, token) }
+    if (stepUpHubId == hub.id) {
+      stepUpHubId = null
+      stepUpLeftActivity = false
+    }
+    viewModel.handleAuthCallback(
+      hub.id,
+      callbackUrl,
+      onSessionReady = { signedIn, token -> host.injectSessionAndReload(signedIn, token) },
+      onStepUpResult = { targetHubId, ok, reason ->
+        host.deliverReauthResult(targetHubId, ok, reason)
+      },
+    )
   }
 
   override fun openExternal(url: String) {

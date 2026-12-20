@@ -113,7 +113,10 @@ const LAST_STATUS: Record<NonNullable<Routine["lastStatus"]>, string> = {
  * and `lastStatus` only when it ends, so no status means the outcome is not recorded — a run
  * still going, or one the Hub died in the middle of — and never a guess at "succeeded".
  */
-function lastOutcome(routine: Routine): string {
+function lastOutcome(routine: Routine, runningNow = false): string {
+  if (runningNow && routine.lastStatus === undefined) {
+    return "Running now…";
+  }
   if (routine.lastRunAt === undefined) return "Never run yet.";
   const at = formatAt(routine.lastRunAt, routine.timezone, AT);
   if (routine.lastStatus === undefined)
@@ -152,6 +155,9 @@ export function RoutinesPanel({
   const [bots, setBots] = useState<readonly Bot[]>([]);
   const [creating, setCreating] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<RoutineId>();
+  const [activeRuns, setActiveRuns] = useState<ReadonlySet<RoutineId>>(
+    () => new Set(),
+  );
   const editor = useInlineEditor<RoutineId>(initialEditing);
   const editing = editor.editing;
   /**
@@ -319,9 +325,21 @@ export function RoutinesPanel({
     setMessage(undefined);
     try {
       await client.routineRunNow(routine.id);
+      setActiveRuns((prev) => new Set(prev).add(routine.id));
       setMessage(`Started "${routine.title}". Check its chat for the answer.`);
       const refreshed = await client.routineList().catch(() => undefined);
-      if (refreshed) setRoutines(refreshed.routines);
+      if (refreshed) {
+        setRoutines(refreshed.routines);
+        const latest = refreshed.routines.find((r) => r.id === routine.id);
+        if (latest?.lastStatus !== undefined) {
+          setActiveRuns((prev) => {
+            if (!prev.has(routine.id)) return prev;
+            const next = new Set(prev);
+            next.delete(routine.id);
+            return next;
+          });
+        }
+      }
     } catch (e) {
       const code = codeOf(e);
       if (code === ErrorCode.Conflict || code === ErrorCode.RateLimited) {
@@ -412,7 +430,12 @@ export function RoutinesPanel({
                 )}
               </p>
 
-              <p className="text-xs text-muted">{lastOutcome(routine)}</p>
+              <p className="text-xs text-muted">
+                {lastOutcome(
+                  routine,
+                  busy === `run:${routine.id}` || activeRuns.has(routine.id),
+                )}
+              </p>
 
               <div className="flex flex-wrap gap-2">
                 {client.routineRunNow ? (

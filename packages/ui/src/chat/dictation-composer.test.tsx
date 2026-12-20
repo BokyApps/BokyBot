@@ -640,7 +640,7 @@ describe("never losing (or inventing) a dictation", () => {
   });
 
   test("a suspended AudioContext does not trigger a false silence verdict", async () => {
-    const env = fakeEnv({ amplitude: 0 });
+    const env = fakeEnv({ level: 0 });
     const baseGraph = env.env.createAudioGraph;
     env.env.createAudioGraph = (stream) => {
       const g = baseGraph?.(stream);

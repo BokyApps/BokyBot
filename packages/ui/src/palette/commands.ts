@@ -5,15 +5,16 @@
  * Pure and dependency-free so unit tests exercise scoring, filtering, and mode persistence
  * directly without a DOM.
  */
-import type {
-  Bot,
-  BotBrain,
-  BrainView,
-  Conversation,
-  ProviderView,
-  ReasoningEffort,
-  Routine,
-  Task,
+import {
+  type Bot,
+  type BotBrain,
+  type BrainView,
+  type Conversation,
+  enabledModels,
+  type ProviderView,
+  type ReasoningEffort,
+  type Routine,
+  type Task,
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useState } from "react";
 import { brainOfBot } from "../brains/BrainPicker.tsx";
@@ -319,7 +320,22 @@ export function buildQuickBrainOptions(
   }
   for (const p of providers) {
     if (!p.enabled) continue;
-    for (const modelId of p.models.slice(0, 12)) {
+    const available = enabledModels(p.models, p.modelFilter);
+    for (const modelId of available.slice(0, 12)) {
+      const modelEfforts =
+        p.reasoning && Object.hasOwn(p.reasoning, modelId)
+          ? (p.reasoning[modelId]?.levels ?? [])
+          : p.reasoning && Object.keys(p.reasoning).length > 0
+            ? []
+            : undefined;
+      const effort =
+        modelEfforts === undefined
+          ? currentEffort
+          : currentEffort && modelEfforts.includes(currentEffort)
+            ? currentEffort
+            : (modelEfforts[Math.floor(modelEfforts.length / 2)] as
+                | ReasoningEffort
+                | undefined);
       options.push({
         id: `api:${p.id}:${modelId}`,
         label: modelId,
@@ -328,7 +344,7 @@ export function buildQuickBrainOptions(
           kind: "api",
           providerId: p.id,
           model: modelId,
-          ...(currentEffort ? { reasoning: currentEffort } : {}),
+          ...(effort ? { reasoning: effort } : {}),
         },
       });
     }

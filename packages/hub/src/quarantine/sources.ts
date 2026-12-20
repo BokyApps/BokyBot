@@ -77,3 +77,40 @@ export function callSources(
   }
   return [];
 }
+
+const SAFE_ARG_TOKEN_RE = /^[A-Za-z0-9._/~-]{1,36}$/;
+
+/**
+ * Extracts a short, non-sensitive command head (e.g. `cat ~/.env`, `git grep`, `env`) for
+ * Held Secret source context. Never includes assignments, flags, or long token-like values.
+ */
+export function safeCommandHint(command: unknown): string | undefined {
+  if (typeof command !== "string") return undefined;
+  const firstSegment = command.split(/[|\n;&]/, 1)[0]?.trim();
+  if (!firstSegment) return undefined;
+  const tokens = firstSegment.split(/\s+/).filter(Boolean);
+  let i = 0;
+  // Skip leading inline env assignments (`FOO=bar cmd ...`) and `sudo` / `env` wrappers.
+  while (
+    i < tokens.length &&
+    /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i] ?? "")
+  ) {
+    i++;
+  }
+  const rawCmd = tokens[i];
+  if (!rawCmd) return undefined;
+  const cmd = rawCmd.replaceAll("\\", "/").split("/").at(-1) ?? rawCmd;
+  if (!/^[A-Za-z0-9._-]{1,32}$/.test(cmd)) return undefined;
+  const next = tokens[i + 1];
+  if (
+    next &&
+    !next.startsWith("-") &&
+    !next.includes("=") &&
+    !next.includes(":") &&
+    SAFE_ARG_TOKEN_RE.test(next) &&
+    !/^[A-Za-z0-9_-]{20,}$/.test(next)
+  ) {
+    return `${cmd} ${next}`.slice(0, 64);
+  }
+  return cmd;
+}

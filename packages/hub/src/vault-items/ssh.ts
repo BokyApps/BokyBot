@@ -23,6 +23,7 @@ import {
   type VaultItem,
 } from "@bokybot/protocol";
 import { z } from "zod";
+import { isPrivilegedCall, vaultSshSummary } from "../approvals/privileged.ts";
 import type { Logger } from "../log.ts";
 import {
   classifyAddress,
@@ -36,6 +37,7 @@ import {
   clipOutput,
   type HubTool,
   type HubToolResult,
+  stripInvisible,
   toolError,
 } from "../tools/types.ts";
 import { VAULT_SSH_TOOL } from "./names.ts";
@@ -591,7 +593,7 @@ function safeUserSegment(userId: UserId): string {
 
 export interface VaultSshOptions {
   items: Pick<VaultItems, "resolveForBot"> &
-    Partial<Pick<VaultItems, "sshSudoForBot">>;
+    Partial<Pick<VaultItems, "sshSudoForBot" | "peek" | "list">>;
   audit: Pick<AuditRepo, "open" | "close">;
   dataDir: string;
   knownHostsPath?: string | undefined;
@@ -643,6 +645,28 @@ export function createVaultSsh(options: VaultSshOptions) {
       egress: true,
     }),
     source: "shell",
+    summarize(args, userId) {
+      const handle = typeof args.item === "string" ? args.item : undefined;
+      const item =
+        handle !== undefined
+          ? (options.items.peek?.(userId, handle) ??
+            options.items.list?.(userId).find((i) => i.id === handle) ??
+            null)
+          : null;
+      const meta = item
+        ? {
+            name: stripInvisible(item.name),
+            ...(item.sshUsername !== undefined
+              ? { sshUsername: stripInvisible(item.sshUsername) }
+              : {}),
+          }
+        : null;
+      return vaultSshSummary(
+        args,
+        meta,
+        isPrivilegedCall({ tool: VAULT_SSH_TOOL, args }),
+      );
+    },
     async run(raw, ctx): Promise<HubToolResult> {
       const parsed = params.safeParse(raw);
       if (!parsed.success) {

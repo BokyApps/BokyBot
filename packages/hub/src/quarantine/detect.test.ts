@@ -704,4 +704,31 @@ describe("H-64 ordinary text and production source code do not false-positive", 
     walk(packagesDir);
     expect(findings).toEqual([]);
   }, 30_000);
+
+  test("JSON-escaped TypeScript schema/event declarations produce zero false-positive hits", () => {
+    const rawCode = [
+      'export const SecretRequested = event(\n  "secret.requested",\n  z.object({ request: SecretRequest }),\n);',
+      'export const SecretQuarantined = event(\n  "secret.quarantined",\n  z.object({ quarantine: SecretQuarantine }),\n);',
+      "export const UserSecret = z.object({\n  handle: SecretHandle,\n});",
+      'export const SecretUse = z.discriminatedUnion("kind", [\n  z.object({ kind: z.literal("vault") }),\n]);',
+    ].join("\n");
+    expect(detectSecrets(rawCode)).toEqual([]);
+    // Also verify when serialized inside a JSON tool-result envelope (literal \n and \").
+    const jsonEscaped = JSON.stringify({ status: "ok", output: rawCode });
+    expect(detectSecrets(jsonEscaped)).toEqual([]);
+  });
+
+  test("expanded canonical provider labels map statically without value leakage", () => {
+    const sample = [
+      "DEEPSEEK_API_KEY=ds_live_9a8b7c6d5e4f3a2b1c",
+      "CLOUDFLARE_API_TOKEN=cf_tok_9a8b7c6d5e4f3a2b1c",
+      "SUPABASE_SERVICE_ROLE_KEY=sb_srv_9a8b7c6d5e4f3a2b1c",
+    ].join("\n");
+    const hits = detectSecrets(sample);
+    expect(hits.map((h) => [h.label, h.sourceType])).toEqual([
+      ["DeepSeek API key", "canonical_assignment"],
+      ["Cloudflare API token", "canonical_assignment"],
+      ["Supabase service key", "canonical_assignment"],
+    ]);
+  });
 });

@@ -70,6 +70,7 @@ export const STARTER_BOT_PRESETS = [
     tools: [
       ...FILE_TOOLS,
       "shell",
+      "desktop",
       "subagent",
       "delegate",
       "order",

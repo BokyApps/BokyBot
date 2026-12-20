@@ -28,7 +28,7 @@ import {
 } from "./judge-chain.ts";
 
 export const CLAUDE_JUDGE_MODEL = "sonnet";
-export const CODEX_JUDGE_MODEL = "gpt-6-sol";
+export const CODEX_JUDGE_MODEL = "gpt-5.6-luna";
 export const GROK_JUDGE_MODEL = "grok-4.7";
 export const GROK_JUDGE_TESTED_VERSION = /^1\.0\.\d+$/;
 
@@ -327,6 +327,8 @@ const USAGE =
   /(usage limit|rate[- ]limit|quota|out of credits|\b429\b|\b402\b)/i;
 const TRANSIENT =
   /(ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|network error|socket hang up|service unavailable|bad gateway|gateway timeout|\b502\b|\b503\b|\b504\b)/i;
+const MODEL_UNAVAILABLE =
+  /(model_not_found|model_not_in_accessible_catalog|not supported when using Codex)/i;
 
 function infraFailure(
   stdout: string,
@@ -341,6 +343,7 @@ function infraFailure(
   const all = `${stdout}\n${stderr}`;
   if (AUTH.test(all)) return "auth";
   if (USAGE.test(all) || grokOutOfCredits(all)) return "usage-limit";
+  if (MODEL_UNAVAILABLE.test(all)) return "exit-nonzero";
   if (TRANSIENT.test(all)) return "exit-nonzero";
   return;
 }

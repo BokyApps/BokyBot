@@ -2,6 +2,8 @@ import {
   DESKTOP_REQUEST_BODY_MAX,
   DesktopBoxId,
   DeviceId,
+  ErrorCode,
+  RpcError,
   type UserId,
 } from "@bokybot/protocol";
 import type { Context } from "hono";
@@ -88,7 +90,15 @@ export function desktopRoutes(
           ...NO_STORE,
           "set-cookie": desktop.cookieLine(minted.cookie, parsed.data.boxId),
         });
-      } catch {
+      } catch (err) {
+        if (
+          err instanceof RpcError &&
+          err.code === ErrorCode.Conflict &&
+          (err.message === "device_offline" ||
+            err.message === "desktop_stopped")
+        ) {
+          return c.json({ error: err.message }, 409, NO_STORE);
+        }
         return notFound();
       }
     });

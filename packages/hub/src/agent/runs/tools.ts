@@ -136,6 +136,7 @@ export interface PreparedRunTools {
   directory: DeviceDirectory;
   handles: string[];
   ownOnline: DeviceHandle[];
+  defaultDeviceId?: DeviceHandle["device"]["id"] | undefined;
   reach: string;
   devicePrompt: string;
   enabled: ToolSpec[];
@@ -173,6 +174,7 @@ export function prepareRunTools(params: {
   bot: Bot;
   conversationId: ConversationId;
   allowedDevices: Bot["allowedDevices"];
+  originDeviceId?: DeviceHandle["device"]["id"] | undefined;
   unattended: boolean;
   fromRoutine: boolean;
   delegation: Delegation | undefined;
@@ -191,6 +193,7 @@ export function prepareRunTools(params: {
     bot,
     conversationId,
     allowedDevices,
+    originDeviceId,
     unattended,
     fromRoutine,
     delegation,
@@ -325,6 +328,9 @@ export function prepareRunTools(params: {
   const ownOnline = directory.online.filter((h) =>
     reaches(allowedDevices, h.device.id),
   );
+  const defaultDeviceId =
+    originDeviceId ??
+    (ownOnline.length === 1 ? ownOnline[0]?.device.id : undefined);
   const reach = reachSection({
     handles: directory.handles,
     online: (id) => directory.online.some((h) => h.device.id === id),
@@ -337,6 +343,7 @@ export function prepareRunTools(params: {
     canOrder: enabledNames.has(ORDER_TOOL),
   });
   const devicePrompt = renderDevicePrompt(ownOnline, {
+    ...(defaultDeviceId ? { defaultDeviceId } : {}),
     tools: enabledNames,
     reach: reach.trim() !== "",
   });
@@ -392,6 +399,7 @@ export function prepareRunTools(params: {
     directory,
     handles,
     ownOnline,
+    ...(defaultDeviceId ? { defaultDeviceId } : {}),
     reach,
     devicePrompt,
     enabled,

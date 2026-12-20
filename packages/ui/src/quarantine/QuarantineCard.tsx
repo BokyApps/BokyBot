@@ -23,6 +23,7 @@ import {
   EMPTY_USE,
   keepInput,
   quarantineAgeText,
+  quarantineDisplayTitle,
   quarantineExpiryText,
   quarantineKindText,
   quarantineOutcome,
@@ -35,6 +36,12 @@ export interface QuarantineCardProps {
   quarantine: SecretQuarantine;
   /** The bot whose run found it, by name, when it is known. */
   botName?: string | undefined;
+  /** Plain-English title of the chat or background task where it was spotted, when known. */
+  contextTitle?: string | undefined;
+  /** Whether the source thread is a background task (controls jump button wording). */
+  isTaskContext?: boolean | undefined;
+  /** Jump directly to the source chat or background task. */
+  onOpenSource?: (() => void) | undefined;
   /** The user's devices: names a `file` source, and the choices for a file use. */
   devices?: readonly Device[] | undefined;
   /** The clock the age and expiry are read against. Injected so a test is deterministic. */
@@ -69,6 +76,9 @@ const labelClass = "mt-2 block break-words text-xs text-muted";
 export function QuarantineCard({
   quarantine,
   botName,
+  contextTitle,
+  isTaskContext = false,
+  onOpenSource,
   devices = [],
   now = Date.now(),
   busy = false,
@@ -101,7 +111,9 @@ export function QuarantineCard({
       ? devices.find((d) => d.id === source.deviceId)?.name
       : undefined;
   const keepable = canKeep(quarantine);
-  const who = botName !== undefined ? `${visible(botName)}'s run` : "A run";
+  const title = quarantineDisplayTitle(quarantine);
+  const resolvedContext = contextTitle ?? quarantine.contextTitle;
+  const spottedBy = botName !== undefined ? visible(botName) : "a bot run";
   const set = (patch: Partial<UseDraft>) => {
     setUse((u) => ({ ...u, ...patch }));
     setFormError(undefined);
@@ -120,25 +132,68 @@ export function QuarantineCard({
     <section
       aria-label="Held secret"
       aria-busy={busy ? true : undefined}
-      className="min-w-0 rounded-card border border-accent bg-surface px-3 py-2"
+      className="min-w-0 rounded-card border border-border bg-surface px-3.5 py-3"
     >
-      <h2 className="text-sm font-semibold">{who} held back a secret</h2>
-      <p className="mt-1 break-words text-sm text-fg" dir="auto">
-        {quarantineKindText(quarantine.kind)}: {visible(quarantine.label)}
-      </p>
-      <p className="mt-1 break-words text-xs text-muted">
-        Found {quarantineSourceText(source, deviceName)}.{" "}
-        {quarantineAgeText(quarantine.createdAt, now)}.{" "}
-        {quarantineExpiryText(quarantine.expiresAt, now)}.
-      </p>
-      <p className="mt-1 text-xs text-muted">
-        The bot sees a placeholder instead. You are shown what was found and
-        where, never the value.
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="rounded-full border border-warning/40 bg-warning/12 px-2 py-0.5 text-[11px] font-medium text-warning">
+            {quarantineKindText(quarantine.kind)}
+          </span>
+          {botName ? (
+            <span className="rounded-full border border-border bg-surface-2 px-2 py-0.5 text-[11px] text-fg">
+              {visible(botName)}
+            </span>
+          ) : null}
+          {deviceName ? (
+            <span className="rounded-full border border-border bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
+              on {visible(deviceName)}
+            </span>
+          ) : null}
+        </div>
+        <span className="shrink-0 text-[11px] text-muted">
+          {quarantineExpiryText(quarantine.expiresAt, now)}
+        </span>
+      </div>
+
+      <h3 className="mt-2 break-words text-sm font-semibold text-fg" dir="auto">
+        {title}
+      </h3>
+
+      <dl className="mt-2 flex flex-col gap-1 text-xs">
+        <div className="flex flex-wrap gap-x-1.5 gap-y-0.5">
+          <dt className="font-medium text-muted">Where:</dt>
+          <dd className="min-w-0 break-words text-fg" dir="auto">
+            {quarantineSourceText(source, deviceName, quarantine.sourceDetail)}
+            {" · "}
+            {quarantineAgeText(quarantine.createdAt, now)}
+          </dd>
+        </div>
+        {resolvedContext ? (
+          <div className="flex flex-wrap gap-x-1.5 gap-y-0.5">
+            <dt className="font-medium text-muted">
+              {isTaskContext ? "Task:" : "Chat:"}
+            </dt>
+            <dd className="min-w-0 break-words text-fg" dir="auto">
+              {visible(resolvedContext)}
+            </dd>
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-x-1.5 gap-y-0.5">
+            <dt className="font-medium text-muted">Spotted by:</dt>
+            <dd className="min-w-0 break-words text-fg">{spottedBy}</dd>
+          </div>
+        )}
+      </dl>
+
+      <p className="mt-2 text-xs text-muted">
+        Spotted in output and scrubbed from chat so the bot only saw a
+        placeholder, never the value. Save to Vault to reuse safely, or dismiss
+        if it&apos;s a test value or already saved.
       </p>
       {keepable || onSaveToVault ? null : (
         <p className="mt-1 text-xs text-muted">
           No bot found this one, so there is nothing to keep it for: it can only
-          be discarded.
+          be dismissed.
         </p>
       )}
 
@@ -272,7 +327,7 @@ export function QuarantineCard({
         </p>
       ) : null}
 
-      <div className="mt-2 flex flex-wrap gap-2">
+      <div className="mt-3 flex flex-wrap gap-2">
         {onSaveToVault ? (
           <button
             type="button"
@@ -280,7 +335,7 @@ export function QuarantineCard({
             onClick={() => {
               if (!busy) onSaveToVault(quarantine);
             }}
-            className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
+            className="min-h-10 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
           >
             Save to Vault
           </button>
@@ -291,9 +346,9 @@ export function QuarantineCard({
           onClick={() => {
             if (!busy && onDiscard) onDiscard(quarantine);
           }}
-          className="min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
+          className="min-h-10 rounded-card border border-border bg-bg px-3 text-sm text-fg hover:bg-surface-2 disabled:opacity-50"
         >
-          Discard
+          Dismiss
         </button>
         {keepable ? (
           <button
@@ -302,11 +357,23 @@ export function QuarantineCard({
             onClick={naming ? keep : () => setNaming(true)}
             className={
               onSaveToVault
-                ? "min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
-                : "min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
+                ? "min-h-10 rounded-card border border-border bg-bg px-3 text-sm text-fg hover:bg-surface-2 disabled:opacity-50"
+                : "min-h-10 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
             }
           >
             {naming ? "Keep it" : "Keep…"}
+          </button>
+        ) : null}
+        {onOpenSource ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (!busy) onOpenSource();
+            }}
+            className="min-h-10 rounded-card border border-border bg-surface-2 px-3 text-sm text-accent hover:bg-bg disabled:opacity-50"
+          >
+            {isTaskContext ? "Open task →" : "Open chat →"}
           </button>
         ) : null}
       </div>

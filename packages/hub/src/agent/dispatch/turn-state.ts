@@ -1,9 +1,11 @@
 /** RF-10: per-run mutable state with sticky cumulative taint (INV-10, OB-68). */
-import type {
-  Attachment,
-  BridgeReadScope,
-  Run,
-  TrustSource,
+import {
+  type Attachment,
+  type BridgeReadScope,
+  MAX_MESSAGE_DESKTOPS,
+  type MessageDesktop,
+  type Run,
+  type TrustSource,
 } from "@bokybot/protocol";
 
 export interface TurnProvenance {
@@ -37,6 +39,7 @@ export interface TurnStateInit {
 export class TurnState {
   readonly provenance: TurnProvenance;
   readonly attachments: Attachment[] = [];
+  readonly desktops: MessageDesktop[] = [];
   readonly #taint: Set<TrustSource>;
   #outsideTaint: boolean;
   readonly #onTaint: ((sources: readonly TrustSource[]) => void) | undefined;
@@ -89,6 +92,18 @@ export class TurnState {
 
   markOutsideTaint(): void {
     this.#outsideTaint = true;
+  }
+
+  addDesktop(ref: MessageDesktop): void {
+    if (
+      this.desktops.some(
+        (d) => d.deviceId === ref.deviceId && d.boxId === ref.boxId,
+      )
+    ) {
+      return;
+    }
+    if (this.desktops.length >= MAX_MESSAGE_DESKTOPS) return;
+    this.desktops.push(ref);
   }
 
   nextStepIndex(): number {

@@ -86,10 +86,12 @@ keeps the volume.
 
 ## What to say when someone asks
 
-You can start a desktop in Settings, under Devices, and open it in a new tab; a bot can also work
-it for you, including browsing in its Chromium window, where you can watch or join in, and start it
-itself. The first start downloads about 3.8 GB, and it needs podman or Docker on that device.
-Only you can open it, and anything you sign in to inside it stays until you delete the desktop.
-When a bot asks you to finish something on the desktop, an **Open desktop** card appears in the
-chat: open it, do the step (a CAPTCHA, a code), and press **Done** or close the tab — the bot
-carries on from there, and nothing you typed inside the box is ever shown to it.
+You can ask a bot to start or open a desktop for you — BokyBot puts a direct **Open desktop**
+button right in the chat reply (including when a background task finishes) so you can open it in a
+new tab with one tap. You can also manage desktops in Settings, under Devices. A bot can work the
+desktop for you, including browsing in its Chromium window, where you can watch or join in. The
+first start downloads about 3.8 GB, and it needs podman or Docker on that device. Only you can open
+it, and anything you sign in to inside it stays until you delete the desktop. When a bot asks you to
+finish something on the desktop, an **Open desktop** card appears in the chat: open it, do the step
+(a CAPTCHA, a code), and press **Done** or close the tab — the bot carries on from there, and
+nothing you typed inside the box is ever shown to it.

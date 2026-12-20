@@ -496,7 +496,7 @@ function CapabilityRow({
         </p>
       ) : null}
       {reason ? <p className="text-sm text-muted">{reason}</p> : null}
-      {onTest && slot !== "stt" ? (
+      {onTest && slot !== "stt" && ready ? (
         showText ? (
           <label className="flex min-w-0 flex-col gap-1 text-sm">
             Test text

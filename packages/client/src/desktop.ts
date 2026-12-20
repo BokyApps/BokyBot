@@ -52,12 +52,39 @@ export async function openDesktop(
     throw new DesktopOpenError(0, "offline", "could not reach the Hub");
   }
   if (!response.ok) {
+    if (response.status === 409) {
+      let errCode: string | undefined;
+      try {
+        const errBody = (await response.json()) as { error?: unknown };
+        if (typeof errBody?.error === "string") errCode = errBody.error;
+      } catch {
+        // Fall through to generic refused error below.
+      }
+      if (errCode === "device_offline") {
+        throw new DesktopOpenError(
+          409,
+          "device_offline",
+          "That device is offline right now.",
+        );
+      }
+      if (errCode === "desktop_stopped") {
+        throw new DesktopOpenError(
+          409,
+          "desktop_stopped",
+          "That desktop is stopped. Start it again or ask a bot to start it.",
+        );
+      }
+    }
     throw new DesktopOpenError(
       response.status,
       response.status === 401 || response.status === 404
         ? "signed_out"
         : "refused",
-      `the Hub refused to open the desktop (${response.status})`,
+      response.status === 404
+        ? "That desktop is no longer available."
+        : response.status === 401
+          ? "Sign in again to open the desktop."
+          : `the Hub refused to open the desktop (${response.status})`,
     );
   }
   let body: unknown;

@@ -22,7 +22,7 @@ import { fixtures as f } from "@bokybot/protocol/testing";
 import { approvalShortcutAction } from "../chat/ApprovalCard.tsx";
 import { SplitSupervisionDrawer } from "../shell/SplitSupervisionDrawer.tsx";
 import { NeedsYouInbox } from "./NeedsYouInbox.tsx";
-import { selectNeedsYouItems } from "./needs-you.ts";
+import { selectNeedsYouItems, selectPendingQuarantines } from "./needs-you.ts";
 
 withDom();
 
@@ -253,7 +253,7 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     ]);
   });
 
-  test("<NeedsYouInbox /> renders streamlined Held Secret cards, single top-level Secret Vault →, Save/Dismiss/Dismiss all, and S/D/Enter shortcuts", () => {
+  test("held secrets are excluded from urgent Needs You items and rendered only as a single compact Secret Vault notice", () => {
     const q1 = {
       ...f.quarantine,
       id: "q_heldone001" as typeof f.quarantine.id,
@@ -269,46 +269,46 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     const q2 = {
       ...f.quarantine,
       id: "q_heldtwo002" as typeof f.quarantine.id,
-      label: "token",
+      label: "secret",
       kind: "token" as const,
-      source: { kind: "tool" as const, tool: "shell", deviceId: f.pc.id },
-      placeholder: "[secret held: token, q_heldtwo002]",
+      createdAt: q1.createdAt - 1_000,
+      source: {
+        kind: "tool" as const,
+        tool: "runtime_other",
+        deviceId: f.pc.id,
+      },
+      placeholder: "[secret held: secret, q_heldtwo002]",
     };
+    const expired = {
+      ...f.quarantine,
+      id: "q_expired003" as typeof f.quarantine.id,
+      expiresAt: q1.createdAt,
+      placeholder: "[secret held: OpenAI-style key, q_expired003]",
+    };
+
     const items = selectNeedsYouItems({
-      quarantines: [q1, q2],
+      quarantines: [q1, q2, expired],
       bots: [f.boss],
       devices: [f.pc],
       now: q1.createdAt + 1_000,
     });
+    // Held secrets must NOT flood urgent Needs You items or inflate the urgent badge count.
+    expect(items).toHaveLength(0);
 
-    expect(items).toHaveLength(2);
-    expect(items[0]?.deviceName).toBe(f.pc.name);
-    // Compact titles and compact summaries without redundant device name repetition.
-    expect(items.map((i) => i.title)).toEqual([
-      "GitHub token (ghp_••••)",
-      "Held token",
-    ]);
-    expect(items.map((i) => i.summary)).toEqual([
-      `.aws/credentials · ${f.boss.name}`,
-      `shell · ${f.boss.name}`,
-    ]);
-    expect(items[0]?.summary).not.toContain(f.pc.name);
+    const pending = selectPendingQuarantines(
+      [q1, q2, expired],
+      q1.createdAt + 1_000,
+    );
+    expect(pending.map((q) => q.id)).toEqual([q1.id, q2.id]);
 
-    const saved: string[] = [];
-    const dismissed: string[] = [];
     let dismissedAll = 0;
     let openedVault = 0;
 
     const view = rtl.render(
       <NeedsYouInbox
         items={items}
+        pendingQuarantinesCount={pending.length}
         now={q1.createdAt + 1_000}
-        onSaveQuarantineToVault={(q) => {
-          saved.push(q.id);
-        }}
-        onDiscardQuarantine={(q) => {
-          dismissed.push(q.id);
-        }}
         onDiscardAllQuarantines={() => {
           dismissedAll++;
         }}
@@ -319,78 +319,106 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     );
 
     const q = rtl.within(view.container);
-    expect(view.container.textContent).toContain("2 held secrets waiting");
-    expect(view.container.textContent).toContain("Held Secret");
-    expect(view.container.textContent).not.toContain("Vault Hold");
+    // Urgent state is All clear, with ONE compact non-urgent Vault notice and zero spam cards.
+    expect(view.container.textContent).toContain("All clear");
+    expect(view.container.textContent).toContain(
+      "2 detected credentials waiting in Secret Vault",
+    );
+    expect(view.container.textContent).not.toContain("runtime_other");
+    expect(view.container.textContent).not.toContain("Held Secret");
+    expect(q.queryAllByTestId("needs-you-item-quarantine")).toHaveLength(0);
+    expect(q.getAllByTestId("needs-you-vault-notice")).toHaveLength(1);
 
-    // Exactly ONE top-level Secret Vault → button, and 0 per-card Secret Vault → buttons.
-    const vaultButtons = q.getAllByRole("button", { name: "Secret Vault →" });
-    expect(vaultButtons).toHaveLength(1);
-    const cards = q.getAllByTestId("needs-you-item-quarantine");
-    for (const card of cards) {
-      expect(
-        rtl.within(card).queryByRole("button", { name: "Secret Vault →" }),
-      ).toBeNull();
-    }
-    rtl.fireEvent.click(vaultButtons[0] as HTMLElement);
+    const vaultBtn = q.getByRole("button", { name: "Secret Vault →" });
+    rtl.fireEvent.click(vaultBtn);
     expect(openedVault).toBe(1);
 
-    // One-tap Save & Dismiss buttons work directly on cards
-    const saveButtons = q.getAllByRole("button", { name: "Save" });
-    const dismissButtons = q.getAllByRole("button", { name: "Dismiss" });
-    expect(saveButtons).toHaveLength(2);
-    expect(dismissButtons).toHaveLength(2);
-
-    rtl.fireEvent.click(saveButtons[0] as HTMLElement);
-    rtl.fireEvent.click(dismissButtons[1] as HTMLElement);
     rtl.fireEvent.click(q.getByRole("button", { name: "Dismiss all" }));
-
-    // Keyboard shortcuts S (save), D (dismiss), and Enter (open Secret Vault) work on focused quarantine cards
-    rtl.fireEvent.focus(cards[0] as HTMLElement);
-    rtl.fireEvent.keyDown(cards[0] as HTMLElement, { key: "s" });
-    rtl.fireEvent.keyDown(cards[0] as HTMLElement, { key: "d" });
-    rtl.fireEvent.keyDown(cards[0] as HTMLElement, { key: "Enter" });
-
-    const q0Id = items[0]?.quarantine?.id ?? "";
-    const q1Id = items[1]?.quarantine?.id ?? "";
-    expect(q0Id).not.toBe("");
-    expect(q1Id).not.toBe("");
-    expect(saved).toEqual([q0Id, q0Id]);
-    expect(dismissed).toEqual([q1Id, q0Id]);
     expect(dismissedAll).toBe(1);
-    expect(openedVault).toBe(2);
   });
 
-  test("<NeedsYouInbox /> shows single-item Held Secrets header with Secret Vault → and no Dismiss all", () => {
+  test("<NeedsYouInbox /> shows rich What/Where/Why context for approvals (Boss flag, sudo, task) and secret/sudo prompts", () => {
+    const taskConvId = ConversationId.parse("cnv_ctxtask00000000000000001");
+    const task: Task = {
+      id: TaskId.parse("tsk_ctx0000000000000000000001"),
+      userId: f.owner.id,
+      botId: f.boss.id,
+      conversationId: taskConvId,
+      title: "Deploy production update",
+      prompt: "Deploy prod",
+      state: "working",
+      lastRunStatus: "awaiting_approval",
+      createdBy: { kind: "user" },
+      createdAt: NOW - 50_000,
+      updatedAt: NOW - 5_000,
+    };
+    const flaggedApproval: Approval = {
+      ...f.approval,
+      id: ApprovalId.parse("apr_bossflag001"),
+      conversationId: taskConvId,
+      tool: "shell",
+      summary: "Run `rm -rf /tmp/old-build` on Sarel's PC",
+      bossReason: "Command deletes files outside the project build folder.",
+      createdAt: NOW - 2_000,
+      expiresAt: NOW + 60_000,
+    };
+    const sudoRequest = {
+      ...f.secretRequest,
+      conversationId: f.conversation.id,
+      label: "Sudo password",
+      purpose: "Install system updates via apt",
+      use: { kind: "sudo" as const, deviceId: f.pc.id },
+      tainted: true,
+      createdAt: NOW - 1_000,
+      expiresAt: NOW + 90_000,
+    };
+
     const items = selectNeedsYouItems({
-      quarantines: [f.quarantine],
+      approvals: [flaggedApproval],
+      secretRequests: [sudoRequest],
+      tasks: [task],
+      conversations: [f.conversation],
       bots: [f.boss],
       devices: [f.pc],
-      now: f.quarantine.createdAt + 1_000,
+      now: NOW,
     });
+    expect(items).toHaveLength(2);
+    expect(items[0]?.title).toBe("Run a command?");
+    expect(items[0]?.contextLabel).toBe("Task: Deploy production update");
+    expect(items[0]?.warning).toContain(
+      "Boss flagged: Command deletes files outside the project build folder.",
+    );
+    expect(items[1]?.title).toBe(`Sudo password for ${f.pc.name}`);
+    expect(items[1]?.summary).toBe("Install system updates via apt");
+    expect(items[1]?.why).toContain("forgets it when the run ends");
+    expect(items[1]?.warning).toContain("read external content");
+
     const view = rtl.render(
       <NeedsYouInbox
         items={items}
-        now={f.quarantine.createdAt + 1_000}
+        pendingQuarantinesCount={1}
+        now={NOW}
         onOpenVault={() => {}}
         onDiscardAllQuarantines={() => {}}
+        onJumpToTask={() => {}}
+        onJumpToConversation={() => {}}
       />,
     );
-    const q = rtl.within(view.container);
-    expect(view.container.textContent).toContain("1 held secret waiting");
-    expect(q.getAllByRole("button", { name: "Secret Vault →" })).toHaveLength(
-      1,
+    const text = view.container.textContent ?? "";
+    expect(text).toContain("Run a command?");
+    expect(text).toContain("Task: Deploy production update");
+    expect(text).toContain(
+      "Boss flagged: Command deletes files outside the project build folder.",
     );
-    expect(q.queryByRole("button", { name: "Dismiss all" })).toBeNull();
+    expect(text).toContain(`Sudo password for ${f.pc.name}`);
+    expect(text).toContain("Install system updates via apt");
+    expect(text).toContain("1 detected credential waiting in Secret Vault");
+    expect(
+      rtl.within(view.container).getByRole("button", { name: "Dismiss" }),
+    ).toBeTruthy();
   });
 
   test("<SplitSupervisionDrawer /> mounts split-supervision-drawer and needs-you-inbox exactly once", () => {
-    const items = selectNeedsYouItems({
-      quarantines: [f.quarantine],
-      bots: [f.boss],
-      devices: [f.pc],
-      now: f.quarantine.createdAt + 1_000,
-    });
     const view = rtl.render(
       <SplitSupervisionDrawer
         client={{} as HubClient}
@@ -399,11 +427,130 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
         onClose={() => {}}
         stepsByRun={{}}
         devices={[f.pc]}
-        needsYouItems={items}
+        needsYouItems={[]}
+        pendingQuarantinesCount={1}
         now={f.quarantine.createdAt + 1_000}
       />,
     );
     expect(view.getAllByTestId("split-supervision-drawer")).toHaveLength(1);
     expect(view.getAllByTestId("needs-you-inbox")).toHaveLength(1);
+  });
+
+  test("<NeedsYouInbox /> shows consistent Admin command / Needs your review / Permanent action wording for approvals", () => {
+    const adminSsh: Approval = {
+      ...f.approval,
+      id: ApprovalId.parse("apr_sshadmin0001"),
+      tool: "vault_ssh",
+      deviceId: undefined,
+      risk: "destructive",
+      privileged: true,
+      status: "pending",
+      summary:
+        "This command asks for root over SSH on Devbox (root@166.0.104.211): uptime; su - sarel -c 'systemctl --user status bokybot-node.service' 2>&1 || true",
+      args: {
+        item: "vlt_devbox01",
+        host: "166.0.104.211",
+        command:
+          "uptime; su - sarel -c 'systemctl --user status bokybot-node.service' 2>&1 || true",
+      },
+      createdAt: NOW - 3_000,
+      expiresAt: NOW + 60_000,
+    };
+    const opaqueCmd: Approval = {
+      ...f.approval,
+      id: ApprovalId.parse("apr_opaque000001"),
+      tool: "shell",
+      risk: "destructive",
+      status: "pending",
+      summary: 'shell (destructive) on Devbox: eval "$CMD"',
+      args: { command: 'eval "$CMD"' },
+      createdAt: NOW - 2_000,
+      expiresAt: NOW + 60_000,
+    };
+    const destructiveCmd: Approval = {
+      ...f.approval,
+      id: ApprovalId.parse("apr_destroy00001"),
+      tool: "shell",
+      risk: "destructive",
+      status: "pending",
+      summary: "shell (destructive) on Devbox: rm -rf /tmp/old",
+      args: { command: "rm -rf /tmp/old" },
+      createdAt: NOW - 1_000,
+      expiresAt: NOW + 60_000,
+    };
+
+    const items = selectNeedsYouItems({
+      approvals: [adminSsh, opaqueCmd, destructiveCmd],
+      bots: [f.boss],
+      devices: [f.pc],
+      now: NOW,
+    });
+
+    const view = rtl.render(<NeedsYouInbox items={items} now={NOW} />);
+    const cards = view.getAllByTestId("needs-you-item-approval");
+    expect(cards).toHaveLength(3);
+
+    const adminCard = cards.find((c) =>
+      c.textContent?.includes("Devbox (root@166.0.104.211)"),
+    );
+    expect(adminCard?.textContent).toContain("Allow admin command?");
+    expect(adminCard?.textContent).toContain("Admin command");
+    expect(adminCard?.textContent).not.toContain("Permanent action");
+
+    const opaqueCard = cards.find((c) =>
+      c.textContent?.includes('eval "$CMD"'),
+    );
+    expect(opaqueCard?.textContent).toContain("Review this command?");
+    expect(opaqueCard?.textContent).toContain("Needs your review");
+    expect(opaqueCard?.textContent).not.toContain("Permanent action");
+
+    const destroyCard = cards.find((c) =>
+      c.textContent?.includes("rm -rf /tmp/old"),
+    );
+    expect(destroyCard?.textContent).toContain("Run a permanent command?");
+    expect(destroyCard?.textContent).toContain("Permanent action");
+  });
+
+  test("NeedsYouInbox renders shell command preview inline and auto-focuses first card for immediate D shortcut", async () => {
+    const approval: Approval = {
+      ...f.approval,
+      id: "apr_rm_inline" as Approval["id"],
+      runId: f.run.id,
+      conversationId: f.conversation.id,
+      deviceId: f.pc.id,
+      tool: "shell",
+      risk: "exec",
+      summary: "Run a shell command",
+      args: { command: "rm -f /tmp/alex/other-project/.env" },
+      status: "pending",
+      createdAt: NOW - 1000,
+      expiresAt: NOW + 60_000,
+    };
+    const items = selectNeedsYouItems({
+      approvals: [approval],
+      bots: [f.boss],
+      conversations: [f.conversation],
+      devices: [f.pc],
+      now: NOW,
+    });
+    const responses: Array<[string, string]> = [];
+    const view = rtl.render(
+      <NeedsYouInbox
+        items={items}
+        now={NOW}
+        onRespondApproval={async (a, decision) => {
+          responses.push([a.id, decision]);
+        }}
+      />,
+    );
+    expect(view.container.textContent).toContain(
+      "rm -f /tmp/alex/other-project/.env",
+    );
+    const firstCard = view.getByTestId("needs-you-item-approval");
+    expect(document.activeElement).toBe(firstCard);
+    rtl.fireEvent.keyDown(firstCard, { key: "d" });
+    await rtl.waitFor(() => {
+      expect(responses).toEqual([["apr_rm_inline", "deny"]]);
+    });
   });
 });

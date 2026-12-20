@@ -645,4 +645,49 @@ describe("proactive scheduler", () => {
     await h.proactive.close();
     await h.agent.close();
   });
+
+  test("remind_user honors explicit user approval on a tainted turn while still blocking unapproved tainted turns", async () => {
+    const h = setup();
+    const bot = h.storage.bots.get(h.owner.user.id, h.owner.bot.id);
+    if (!bot) throw new Error("expected bot");
+    const blocked = await h.proactive.tool.run(
+      {
+        action: "schedule",
+        title: "Call Smiths",
+        prompt: "Remind user to call Smiths",
+        delayMinutes: 1,
+      },
+      {
+        userId: h.owner.user.id,
+        bot,
+        conversationId: h.owner.conversation.id,
+        tainted: true,
+        taintSources: ["file"],
+        signal: new AbortController().signal,
+      },
+    );
+    expect(blocked.status).toBe("error");
+    expect(blocked.error?.code).toBe("refused_tainted");
+
+    const approved = await h.proactive.tool.run(
+      {
+        action: "schedule",
+        title: "Call Smiths",
+        prompt: "Remind user to call Smiths",
+        delayMinutes: 1,
+      },
+      {
+        userId: h.owner.user.id,
+        bot,
+        conversationId: h.owner.conversation.id,
+        tainted: true,
+        taintSources: ["file"],
+        approvedByUser: true,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(approved.status).toBe("ok");
+    await h.proactive.close();
+    await h.agent.close();
+  });
 });

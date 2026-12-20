@@ -1436,6 +1436,9 @@ export function createProjectService(options: TaskServiceOptions) {
             ...(finalMsg?.attachments?.length
               ? { attachments: finalMsg.attachments }
               : {}),
+            ...(finalMsg?.desktops?.length
+              ? { desktops: finalMsg.desktops }
+              : {}),
             createdAt: at,
           });
           emit(run.userId, {

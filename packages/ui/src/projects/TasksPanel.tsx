@@ -22,6 +22,7 @@ import { useMemo, useState } from "react";
 import type { Upload } from "../chat/ComposerAttachments.tsx";
 import type { TraceView } from "../chat/TracePanel.tsx";
 import type { ChatViewProps } from "../chat/types.ts";
+import { describeSchedule } from "../connectors/RoutinesPanel.tsx";
 import { visible } from "../shared/text.ts";
 import { useImmersivePane } from "../shell/immersive-pane.tsx";
 import { useNav } from "../shell/nav-history.ts";
@@ -624,6 +625,7 @@ export function TasksPanel({
 
   const thread = (
     <TaskThreadPane
+      paneVisible={!masterDetail || Boolean(detailOpen)}
       task={selectedTask}
       routine={selectedRoutine}
       bots={bots}
@@ -903,8 +905,11 @@ export function TasksPanel({
                           <div className="flex flex-wrap items-center gap-1.5 pl-4 text-[11px] text-muted">
                             <span className="min-w-0 truncate">{botLabel}</span>
                             <span aria-hidden="true">·</span>
-                            <span className="min-w-0 truncate">
-                              {visible(r.cron)}
+                            <span
+                              className="min-w-0 truncate"
+                              title={visible(r.cron)}
+                            >
+                              {describeSchedule(r.cron)}
                             </span>
                             {r.enabled && r.nextRunAt !== undefined ? (
                               <span className="ml-auto shrink-0 whitespace-nowrap">

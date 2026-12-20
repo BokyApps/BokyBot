@@ -252,6 +252,7 @@ export async function executeApiConversation(
       text: string;
       conversationId: typeof conversationId;
       attachments?: TurnState["attachments"];
+      desktops?: TurnState["desktops"];
     },
   ) =>
     finish(

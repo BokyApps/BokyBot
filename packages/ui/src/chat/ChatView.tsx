@@ -536,6 +536,7 @@ export function ChatView({
           <ConversationPane
             voice={voice}
             key={selected?.id ?? (draft ? `new:${draft.id}` : "none")}
+            visible={desktop || (open && !chatsOpen)}
             selected={selected}
             starting={draft}
             headerBot={bots?.find((b) => b.id === activeBotId)}

@@ -1,9 +1,13 @@
 /**
  * Unified "Needs You" Triage Inbox (`packages/ui/src/inbox/NeedsYouInbox.tsx`).
  *
- * Calm, scannable panel for resolving pending approvals, blocked tasks, external app
- * requests, and failed routines inline — with keyboard shortcuts (`Y` approve, `A` always,
- * `D` deny, `↑`/`↓` navigate, `Enter` jump to thread) and zero status-echo noise.
+ * Calm, scannable panel for resolving urgent blocking actions (approvals, secret/sudo prompts,
+ * browser/desktop handoffs, blocked tasks, external app requests, and failed routines) inline —
+ * with keyboard shortcuts (`Y` approve, `A` always, `D` deny, `↑`/`↓` navigate, `Enter` open)
+ * and rich What / Where / Why context on every card.
+ *
+ * Opportunistic Held Secrets live in Secret Vault, appearing here at most as ONE compact,
+ * non-urgent footer notice linking to Secret Vault (never individual spam cards).
  *
  * Pure React text nodes (INV-21: zero `dangerouslySetInnerHTML`, zero `<svg>`/`<img>`).
  */
@@ -11,16 +15,19 @@ import type {
   Approval,
   ApprovalScope,
   Routine,
-  SecretQuarantine,
   TaskId,
 } from "@bokybot/protocol";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
   type ApprovalDecision,
+  approvalCommandPreview,
+  approvalRiskBadge,
   canAlways,
   canScreenSession,
   SCREEN_SESSION_MINUTES,
@@ -47,31 +54,27 @@ const KIND_BADGE: Readonly<
     className: "border-accent/50 bg-accent/12 text-accent",
   },
   secret: {
-    label: "Secret",
+    label: "Secret needed",
     className: "border-accent/50 bg-accent/12 text-accent",
   },
   browser_help: {
-    label: "Browser",
+    label: "Browser handoff",
     className: "border-accent/50 bg-accent/12 text-accent",
   },
   desktop_help: {
-    label: "Desktop",
+    label: "Desktop handoff",
     className: "border-accent/50 bg-accent/12 text-accent",
   },
-  quarantine: {
-    label: "Held Secret",
-    className: "border-warning/40 bg-warning/12 text-warning",
-  },
   task: {
-    label: "Blocked Task",
+    label: "Blocked task",
     className: "border-warning/40 bg-warning/12 text-warning",
   },
   external_app: {
-    label: "External App",
+    label: "External app",
     className: "border-border bg-surface-2 text-fg",
   },
   routine: {
-    label: "Failed Routine",
+    label: "Failed routine",
     className: "border-danger/40 bg-danger/10 text-danger",
   },
 };
@@ -90,12 +93,12 @@ function formatTimeRemaining(
 
 export interface NeedsYouInboxProps {
   items: readonly NeedsYouItem[];
+  /** Non-urgent count of held credentials waiting in Secret Vault (optional compact notice). */
+  pendingQuarantinesCount?: number | undefined;
   now?: number | undefined;
   busyApprovalId?: Approval["id"] | undefined;
   approvalError?: { id: Approval["id"]; message: string } | undefined;
-  busyQuarantineId?: SecretQuarantine["id"] | undefined;
   discardingAllQuarantines?: boolean | undefined;
-  quarantineError?: { id: SecretQuarantine["id"]; message: string } | undefined;
   quarantineBulkError?: string | undefined;
   retryingRoutineId?: Routine["id"] | undefined;
   onRespondApproval?:
@@ -104,12 +107,6 @@ export interface NeedsYouInboxProps {
         decision: ApprovalDecision,
         scope: ApprovalScope,
       ) => void | Promise<void>)
-    | undefined;
-  onSaveQuarantineToVault?:
-    | ((quarantine: SecretQuarantine) => void | Promise<void>)
-    | undefined;
-  onDiscardQuarantine?:
-    | ((quarantine: SecretQuarantine) => void | Promise<void>)
     | undefined;
   onDiscardAllQuarantines?: (() => void | Promise<void>) | undefined;
   onOpenVault?: (() => void) | undefined;
@@ -123,17 +120,14 @@ export interface NeedsYouInboxProps {
 
 export function NeedsYouInbox({
   items,
+  pendingQuarantinesCount = 0,
   now = Date.now(),
   busyApprovalId,
   approvalError,
-  busyQuarantineId,
   discardingAllQuarantines = false,
-  quarantineError,
   quarantineBulkError,
   retryingRoutineId,
   onRespondApproval,
-  onSaveQuarantineToVault,
-  onDiscardQuarantine,
   onDiscardAllQuarantines,
   onOpenVault,
   onJumpToConversation,
@@ -143,6 +137,12 @@ export function NeedsYouInbox({
 }: NeedsYouInboxProps) {
   const [filter, setFilter] = useState<"all" | NeedsYouCategory>("all");
   const [focusedIndex, setFocusedIndex] = useState(0);
+  const firstCardRef = useRef<HTMLDivElement | null>(null);
+  const hasVisibleItems = items.length > 0;
+  useEffect(() => {
+    if (!hasVisibleItems) return;
+    firstCardRef.current?.focus({ preventScroll: true });
+  }, [hasVisibleItems]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<"all" | NeedsYouCategory, number> = {
@@ -174,11 +174,6 @@ export function NeedsYouInbox({
     [filter, items],
   );
 
-  const visibleQuarantineCount = useMemo(
-    () => visibleItems.filter((item) => item.kind === "quarantine").length,
-    [visibleItems],
-  );
-
   const clampedIndex =
     visibleItems.length === 0
       ? 0
@@ -191,10 +186,6 @@ export function NeedsYouInbox({
     }
     if (item.conversationId && onJumpToConversation) {
       onJumpToConversation(item.conversationId, item.botId);
-      return;
-    }
-    if (item.kind === "quarantine" && onOpenVault) {
-      onOpenVault();
       return;
     }
     if (item.kind === "routine" && onOpenRoutines) {
@@ -251,23 +242,58 @@ export function NeedsYouInbox({
         event.preventDefault();
         void onRespondApproval(current.approval, "deny", "once");
       }
-      return;
-    }
-
-    if (
-      current.quarantine &&
-      !discardingAllQuarantines &&
-      busyQuarantineId !== current.quarantine.id
-    ) {
-      if (key === "s" && onSaveQuarantineToVault) {
-        event.preventDefault();
-        void onSaveQuarantineToVault(current.quarantine);
-      } else if (key === "d" && onDiscardQuarantine) {
-        event.preventDefault();
-        void onDiscardQuarantine(current.quarantine);
-      }
     }
   };
+
+  const vaultNotice =
+    pendingQuarantinesCount > 0 && (onOpenVault || onDiscardAllQuarantines) ? (
+      <div
+        data-testid="needs-you-vault-notice"
+        className="flex flex-col gap-2 rounded-card border border-border bg-surface-2/70 px-3 py-2.5"
+      >
+        <div className="min-w-0">
+          <p className="text-xs font-medium text-fg">
+            {pendingQuarantinesCount === 1
+              ? "1 detected credential waiting in Secret Vault"
+              : `${pendingQuarantinesCount} detected credentials waiting in Secret Vault`}
+          </p>
+          <p className="mt-0.5 text-[11px] text-muted">
+            Not blocking any bot — outputs were scrubbed automatically. Review
+            to save to Vault, or dismiss.
+          </p>
+        </div>
+        {quarantineBulkError ? (
+          <p role="alert" className="text-xs text-danger">
+            {quarantineBulkError}
+          </p>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onOpenVault ? (
+            <button
+              type="button"
+              onClick={onOpenVault}
+              className="min-h-9 rounded-card border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-accent hover:bg-bg"
+            >
+              Secret Vault →
+            </button>
+          ) : null}
+          {onDiscardAllQuarantines ? (
+            <button
+              type="button"
+              disabled={discardingAllQuarantines}
+              onClick={() => void onDiscardAllQuarantines()}
+              className="min-h-9 rounded-card border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-bg disabled:opacity-50"
+            >
+              {discardingAllQuarantines
+                ? "Dismissing…"
+                : pendingQuarantinesCount === 1
+                  ? "Dismiss"
+                  : "Dismiss all"}
+            </button>
+          ) : null}
+        </div>
+      </div>
+    ) : null;
 
   return (
     <section
@@ -310,60 +336,31 @@ export function NeedsYouInbox({
       ) : null}
 
       {visibleItems.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-card border border-dashed border-border bg-surface/60 px-4 py-10 text-center">
-          <p className="text-sm font-medium text-fg">All clear</p>
-          <p className="mt-1 text-xs text-muted">
-            No pending approvals, blocked tasks, external app requests, or
-            failed routines.
-          </p>
-        </div>
+        <>
+          <div className="flex flex-col items-center justify-center rounded-card border border-dashed border-border bg-surface/60 px-4 py-10 text-center">
+            <p className="text-sm font-medium text-fg">All clear</p>
+            <p className="mt-1 text-xs text-muted">
+              No pending approvals, secret prompts, blocked tasks, external app
+              requests, or failed routines.
+            </p>
+          </div>
+          {vaultNotice}
+        </>
       ) : (
         <>
-          {visibleQuarantineCount >= 1 &&
-          (onOpenVault ||
-            (visibleQuarantineCount >= 2 && onDiscardAllQuarantines)) ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-warning/35 bg-warning/10 px-3 py-2">
-              <span className="text-xs font-medium text-fg">
-                {visibleQuarantineCount === 1
-                  ? "1 held secret waiting"
-                  : `${visibleQuarantineCount} held secrets waiting`}
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {onOpenVault ? (
-                  <button
-                    type="button"
-                    onClick={onOpenVault}
-                    className="min-h-9 rounded-card border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-accent hover:bg-surface-2"
-                  >
-                    Secret Vault →
-                  </button>
-                ) : null}
-                {visibleQuarantineCount >= 2 && onDiscardAllQuarantines ? (
-                  <button
-                    type="button"
-                    disabled={
-                      discardingAllQuarantines || busyQuarantineId !== undefined
-                    }
-                    onClick={() => void onDiscardAllQuarantines()}
-                    className="min-h-9 rounded-card border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50"
-                  >
-                    {discardingAllQuarantines ? "Dismissing…" : "Dismiss all"}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          ) : null}
-          {quarantineBulkError ? (
-            <p role="alert" className="text-xs text-danger">
-              {quarantineBulkError}
-            </p>
-          ) : null}
           <p className="kbd-hint text-[11px] text-muted">
             Shortcuts: <kbd className="font-mono">↑↓</kbd> select ·{" "}
             <kbd className="font-mono">Y</kbd> approve ·{" "}
-            <kbd className="font-mono">A</kbd> always ·{" "}
-            <kbd className="font-mono">S</kbd> save ·{" "}
-            <kbd className="font-mono">D</kbd> deny/dismiss ·{" "}
+            {visibleItems.some(
+              (i) =>
+                i.approval &&
+                (canAlways(i.approval) || canScreenSession(i.approval)),
+            ) ? (
+              <>
+                <kbd className="font-mono">A</kbd> always ·{" "}
+              </>
+            ) : null}
+            <kbd className="font-mono">D</kbd> deny ·{" "}
             <kbd className="font-mono">↵</kbd> open
           </p>
           <div
@@ -377,24 +374,23 @@ export function NeedsYouInbox({
               const badge = KIND_BADGE[item.kind];
               const remaining = formatTimeRemaining(item.expiresAt, now);
               const approval = item.approval;
-              const quarantine = item.quarantine;
+              const riskBadge = approval
+                ? approvalRiskBadge(approval)
+                : undefined;
+              const commandPreview = approval
+                ? approvalCommandPreview(approval)
+                : null;
               const busy =
                 approval !== undefined && busyApprovalId === approval.id;
-              const qBusy =
-                quarantine !== undefined &&
-                (discardingAllQuarantines ||
-                  busyQuarantineId === quarantine.id);
               const err =
                 approval !== undefined && approvalError?.id === approval.id
                   ? approvalError.message
-                  : quarantine !== undefined &&
-                      quarantineError?.id === quarantine.id
-                    ? quarantineError.message
-                    : undefined;
+                  : undefined;
 
               return (
                 <div
                   key={item.id}
+                  ref={idx === 0 ? firstCardRef : undefined}
                   role="option"
                   aria-selected={selected}
                   tabIndex={0}
@@ -406,9 +402,7 @@ export function NeedsYouInbox({
                       setFocusedIndex(idx);
                     }
                   }}
-                  className={`flex flex-col rounded-card border bg-surface transition-colors focus:outline-none ${
-                    quarantine ? "gap-1.5 p-2.5" : "gap-2 p-3"
-                  } ${
+                  className={`flex flex-col gap-2 rounded-card border bg-surface p-3 transition-colors focus:outline-none ${
                     selected
                       ? "border-accent ring-1 ring-accent/35"
                       : "border-border hover:border-accent/40"
@@ -421,6 +415,21 @@ export function NeedsYouInbox({
                       >
                         {badge.label}
                       </span>
+                      {riskBadge &&
+                      (riskBadge.kind === "destructive" ||
+                        riskBadge.kind === "privileged" ||
+                        riskBadge.kind === "review") ? (
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${riskBadge.pillClass}`}
+                        >
+                          {riskBadge.label}
+                        </span>
+                      ) : null}
+                      {item.botName ? (
+                        <span className="rounded-full border border-border bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg">
+                          {visible(item.botName)}
+                        </span>
+                      ) : null}
                       {item.externalAppName ? (
                         <span className="rounded-full border border-border bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
                           {visible(item.externalAppName)}
@@ -440,17 +449,50 @@ export function NeedsYouInbox({
                   </div>
 
                   <div className="min-w-0">
-                    <h3 className="truncate text-sm font-semibold text-fg">
+                    <h3
+                      className="break-words text-sm font-semibold text-fg"
+                      dir="auto"
+                    >
                       {visible(item.title)}
                     </h3>
                     <p
-                      className={`mt-0.5 break-words text-xs text-muted ${
-                        quarantine ? "line-clamp-2" : "line-clamp-3"
-                      }`}
+                      className="mt-0.5 line-clamp-3 break-words text-xs text-fg/90"
+                      dir="auto"
                     >
                       {visible(item.summary)}
                     </p>
+                    {commandPreview ? (
+                      <pre className="mt-1 overflow-x-auto rounded-card border border-border bg-bg px-2 py-1 font-mono text-[11px] text-fg">
+                        <code>{commandPreview}</code>
+                      </pre>
+                    ) : null}
+                    {item.contextLabel ? (
+                      <p
+                        className="mt-1 truncate text-[11px] text-muted"
+                        dir="auto"
+                      >
+                        {visible(item.contextLabel)}
+                      </p>
+                    ) : null}
                   </div>
+
+                  {item.warning ? (
+                    <p
+                      className="rounded-card border border-warning/35 bg-warning/10 px-2.5 py-1.5 text-xs text-fg"
+                      dir="auto"
+                    >
+                      {visible(item.warning)}
+                    </p>
+                  ) : null}
+
+                  {item.why ? (
+                    <p
+                      className="break-words text-[11px] text-muted"
+                      dir="auto"
+                    >
+                      {visible(item.why)}
+                    </p>
+                  ) : null}
 
                   {err ? (
                     <p role="alert" className="text-xs text-danger">
@@ -467,7 +509,7 @@ export function NeedsYouInbox({
                           onClick={() =>
                             void onRespondApproval(approval, "approve", "once")
                           }
-                          className="rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
+                          className="min-h-9 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
                         >
                           Approve
                           <span aria-hidden="true" className="kbd-hint">
@@ -486,7 +528,7 @@ export function NeedsYouInbox({
                                 "always_device",
                               )
                             }
-                            className="rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
+                            className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
                           >
                             Always
                             <span aria-hidden="true" className="kbd-hint">
@@ -505,7 +547,7 @@ export function NeedsYouInbox({
                                 "screen_session",
                               )
                             }
-                            className="rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
+                            className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
                           >
                             Allow {SCREEN_SESSION_MINUTES}m
                             <span aria-hidden="true" className="kbd-hint">
@@ -520,7 +562,7 @@ export function NeedsYouInbox({
                           onClick={() =>
                             void onRespondApproval(approval, "deny", "once")
                           }
-                          className="rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
+                          className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
                         >
                           Deny
                           <span aria-hidden="true" className="kbd-hint">
@@ -531,34 +573,6 @@ export function NeedsYouInbox({
                       </>
                     ) : null}
 
-                    {quarantine &&
-                    (onSaveQuarantineToVault || onDiscardQuarantine) ? (
-                      <>
-                        {onSaveQuarantineToVault ? (
-                          <button
-                            type="button"
-                            disabled={qBusy}
-                            onClick={() =>
-                              void onSaveQuarantineToVault(quarantine)
-                            }
-                            className="min-h-9 rounded-card bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50"
-                          >
-                            Save
-                          </button>
-                        ) : null}
-                        {onDiscardQuarantine ? (
-                          <button
-                            type="button"
-                            disabled={qBusy}
-                            onClick={() => void onDiscardQuarantine(quarantine)}
-                            className="min-h-9 rounded-card border border-border bg-bg px-3 py-1.5 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
-                          >
-                            Dismiss
-                          </button>
-                        ) : null}
-                      </>
-                    ) : null}
-
                     {item.routine && onRetryRoutine ? (
                       <button
                         type="button"
@@ -566,7 +580,7 @@ export function NeedsYouInbox({
                         onClick={() => {
                           if (item.routine) void onRetryRoutine(item.routine);
                         }}
-                        className="rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
+                        className="min-h-9 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
                       >
                         {retryingRoutineId === item.routine.id
                           ? "Retrying…"
@@ -594,6 +608,7 @@ export function NeedsYouInbox({
               );
             })}
           </div>
+          {vaultNotice}
         </>
       )}
     </section>

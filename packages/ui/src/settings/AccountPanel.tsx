@@ -18,6 +18,11 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  type AndroidReauthResult,
+  hasAndroidFeature,
+  useAndroidBridge,
+} from "../android/android-bridge.ts";
 import type { FlagStorage } from "../onboarding/onboarding";
 import { QrCode } from "../shared/QrCode";
 import { useBackDismiss } from "../shell/nav-layer.ts";
@@ -420,6 +425,25 @@ export function AccountPanel({
   );
 }
 
+function androidReauthToAuthResult(
+  res: AndroidReauthResult | null,
+): AuthResult {
+  if (res === null) return { ok: false, code: "reauth_timeout" };
+  if (res.ok) return { ok: true };
+  switch (res.reason) {
+    case "cancelled":
+      return { ok: false, code: "cancelled" };
+    case "invalid":
+      return { ok: false, code: "passkey_invalid" };
+    case "unavailable":
+      return { ok: false, code: "reauth_unavailable" };
+    case "network":
+      return { ok: false, code: "reauth_network" };
+    default:
+      return { ok: false, code: "passkey_failed" };
+  }
+}
+
 /** "Confirm it's you": the password (and TOTP), or a passkey. */
 export function Reauth({
   api,
@@ -433,11 +457,14 @@ export function Reauth({
   /** Why the Hub asks: the default fits the sign-in settings it was written for. */
   reason?: string;
 }) {
+  const android = useAndroidBridge();
+  const androidReauth = hasAndroidFeature(android, "reauth");
   const dialog = useRef<HTMLDivElement>(null);
   const headingId = useId();
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [error, setError] = useState<string>();
+  const [androidNote, setAndroidNote] = useState<string>();
   const [busy, setBusy] = useState(false);
   // Sol (OB-U2): once cancelled, a sign-in that answers late must not retry the action.
   const closed = useRef(false);
@@ -472,8 +499,35 @@ export function Reauth({
     } catch {
       if (!closed.current) setError("Couldn't reach the Hub. Try again.");
     } finally {
-      if (!closed.current) setBusy(false);
+      if (!closed.current) {
+        setBusy(false);
+        setAndroidNote(undefined);
+      }
     }
+  };
+  const attemptPasskey = () => {
+    if (androidReauth && android) {
+      setAndroidNote(
+        "Confirm with your passkey in your browser, then return to BokyBot.",
+      );
+      void attempt(async () =>
+        androidReauthToAuthResult(await android.bridge.reauth()),
+      );
+      return;
+    }
+    void attempt(async () => {
+      const r = await api.reauthWithPasskey();
+      if (
+        !r.ok &&
+        android !== null &&
+        (r.code === "webauthn_security" ||
+          r.code === "no_webauthn" ||
+          r.code === "passkey_failed")
+      ) {
+        return { ok: false, code: "android_reauth_update" };
+      }
+      return r;
+    });
   };
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
@@ -553,15 +607,24 @@ export function Reauth({
               Confirm
             </button>
           </form>
-          {api.passkeysAvailable ? (
-            <button
-              type="button"
-              className={button}
-              disabled={busy}
-              onClick={() => void attempt(api.reauthWithPasskey)}
-            >
-              Use a passkey instead
-            </button>
+          {api.passkeysAvailable || androidReauth ? (
+            <>
+              <button
+                type="button"
+                className={button}
+                disabled={busy}
+                onClick={attemptPasskey}
+              >
+                {androidReauth
+                  ? "Use a passkey instead (opens your browser)"
+                  : "Use a passkey instead"}
+              </button>
+              {androidNote ? (
+                <p role="status" className="text-sm text-muted">
+                  {androidNote}
+                </p>
+              ) : null}
+            </>
           ) : null}
           <button
             type="button"

@@ -194,7 +194,7 @@ describe("H-65 abuse cases: the sweep redacts what is already stored", () => {
 
     // The member's message now carries a placeholder, and the value is in nobody's text.
     const after = stored.read();
-    expect(after).toContain("[secret held: GitHub token, q_");
+    expect(after).toContain("[secret held: GitHub token (ghp_••••), q_");
     expect(after).not.toContain(CANARY);
 
     // The hold belongs to the member whose row held it, and it opened for nobody else.

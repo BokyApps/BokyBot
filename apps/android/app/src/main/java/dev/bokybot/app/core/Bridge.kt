@@ -19,6 +19,9 @@ sealed interface BridgeMessage {
 
   data object Signin : BridgeMessage
 
+  /** Step-up passkey re-auth via Custom Tab (`/app/login?reauth=1`) without reloading the WebView. */
+  data object Reauth : BridgeMessage
+
   data object PushUnregister : BridgeMessage
 
   /** The page's `push.register`: the Hub's VAPID public key, already validated (AA-04). */
@@ -62,10 +65,13 @@ object Bridge {
    * page wait for a reply that never comes. `phoneControls` tells the page it may offer a
    * "Phone controls" entry that calls `window.BokyAndroid.openPhoneControls()`.
    */
-  val FEATURES = listOf("push", "signin", "open", "widget", "share", "phoneControls")
+  val FEATURES = listOf("push", "signin", "reauth", "open", "widget", "share", "phoneControls")
 
   /** The `push.error` reasons the design allows. Anything else is reported as `failed`. */
   val PUSH_ERROR_REASONS = setOf("no_distributor", "permission_denied", "failed")
+
+  /** The `reauth.result` error reasons the page expects. Anything else is normalized to `failed`. */
+  val REAUTH_ERROR_REASONS = setOf("cancelled", "invalid", "unavailable", "network", "failed")
 
   /**
    * Injected at document start into the Hub's top frame only (pinned to the Hub origin by
@@ -122,6 +128,7 @@ object Bridge {
     return when (type) {
       "hello" -> BridgeMessage.Hello
       "signin" -> BridgeMessage.Signin
+      "reauth" -> BridgeMessage.Reauth
       "push.register" -> pushRegister(object0)
       "push.unregister" -> BridgeMessage.PushUnregister
       "share.ready" -> BridgeMessage.ShareReady
@@ -188,6 +195,15 @@ object Bridge {
   /** The reply to `widget.pin` (AA-05): was the pin request shown, or refused? */
   fun widgetResult(ok: Boolean): String =
     JSONObject().put("type", "widget.result").put("ok", ok).toString()
+
+  /** The reply to `reauth`: whether Custom Tab passkey step-up succeeded, or why it didn't. */
+  fun reauthResult(ok: Boolean, reason: String? = null): String {
+    val obj = JSONObject().put("type", "reauth.result").put("ok", ok)
+    if (!ok) {
+      obj.put("reason", if (reason != null && reason in REAUTH_ERROR_REASONS) reason else "failed")
+    }
+    return obj.toString()
+  }
 
   private fun pushRegister(message: JSONObject): BridgeMessage {
     val vapidKey = message.opt("vapidKey") as? String ?: return BridgeMessage.Invalid

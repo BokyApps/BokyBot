@@ -61,14 +61,14 @@ function hub(
           harnesses: [
             {
               id: "codex",
-              found: "none",
+              found: "system",
               tooOld: false,
               adapter: "ready",
               signIn: "signed-out",
             },
             {
               id: "claude-code",
-              found: "none",
+              found: "system",
               tooOld: false,
               adapter: "ready",
               signIn: "signed-out",

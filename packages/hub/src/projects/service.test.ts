@@ -5,7 +5,7 @@ import {
   type BotId,
   type BrowserHelp,
   type ConversationId,
-  type DesktopBoxId,
+  DesktopBoxId,
   type DesktopHelp,
   ErrorCode,
   type Event,
@@ -842,6 +842,82 @@ describe("createProjectService", () => {
     expect(
       s.storage.messages.listByConversation(s.owner.user.id, sourceConv.id),
     ).toHaveLength(1);
+  });
+
+  test("carries final message desktops onto delivered background task completion reports", async () => {
+    const s = setup();
+    const sourceConv = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Main chat",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+      kind: "main",
+    });
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Start desktop box on Hilda",
+        prompt: "Spin up a desktop on Hilda",
+        botId: s.owner.bot.id,
+        sourceConversationId: sourceConv.id,
+      },
+    );
+    const runId = must(task.lastRunId, "task.lastRunId");
+    const desktops = [
+      {
+        deviceId: s.owner.device.id,
+        boxId: DesktopBoxId.parse("dsb_hilda0001"),
+        deviceName: s.owner.device.name,
+      },
+    ];
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: task.conversationId,
+      role: "assistant",
+      text: "The desktop box on Hilda is ready.",
+      final: true,
+      runId,
+      desktops,
+      createdAt: T0 + 2_000,
+    });
+
+    const finishedRun: Run = {
+      id: runId,
+      userId: s.owner.user.id,
+      conversationId: task.conversationId,
+      botId: s.owner.bot.id,
+      status: "succeeded",
+      trigger: "task",
+      tainted: false,
+      taintSources: [],
+      startedAt: T0 + 1_000,
+      finishedAt: T0 + 3_000,
+    };
+
+    s.advance(3_000);
+    s.emitted.length = 0;
+    s.service.onRunEvent({ type: "run.finished", data: { run: finishedRun } });
+
+    const msgs = s.storage.messages.listByConversation(
+      s.owner.user.id,
+      sourceConv.id,
+    );
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]?.text).toBe(
+      "**Task completed:** Start desktop box on Hilda\n\nThe desktop box on Hilda is ready.",
+    );
+    expect(msgs[0]?.desktops).toEqual(desktops);
+    const created = s.emitted.find(
+      (e) =>
+        e.event.type === "message.created" &&
+        e.event.data.message.conversationId === sourceConv.id,
+    );
+    expect(created?.event.type).toBe("message.created");
+    if (created?.event.type === "message.created") {
+      expect(created.event.data.message.desktops).toEqual(desktops);
+    }
   });
 
   test("a completed background task, its main-chat report included, wakes nobody while tasks notifications are off", async () => {

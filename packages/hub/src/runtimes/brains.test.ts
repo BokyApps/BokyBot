@@ -747,3 +747,71 @@ test("harnessNotReady tells Command Code users to update the Hub image or CLI wh
     "Too old: update it in Settings",
   );
 });
+
+test("brain.list hides harnesses that are neither installed nor configured, while keeping installed, configured, or bot-assigned ones", async () => {
+  const uninstalled = (
+    id: HarnessView["id"],
+    over: Partial<HarnessView> = {},
+  ): HarnessView => ({
+    id,
+    found: "none",
+    tooOld: false,
+    signIn: "unknown",
+    adapter: "ready",
+    accounts: [
+      {
+        id: "default",
+        label: "default",
+        email: null,
+        createdAt: 1,
+        signIn: "unknown",
+        refused: false,
+        ready: false,
+        reason: "Not installed",
+      },
+    ],
+    ...over,
+  });
+
+  const h = setup([
+    ready("claude-code", { account: "me@example.com" }),
+    ready("codex", { signIn: "signed-out" }),
+    uninstalled("opencode"),
+    uninstalled("grok", {
+      accounts: [
+        {
+          id: "default",
+          label: "Personal",
+          email: null,
+          createdAt: 1,
+          signIn: "unknown",
+          refused: false,
+          ready: false,
+          reason: "Not installed",
+        },
+      ],
+    }),
+    uninstalled("commandcode"),
+    uninstalled("antigravity"),
+  ]);
+
+  // Assigned to a bot (primary or backup) or enabled keeps an uninstalled brain visible.
+  h.storage.bots.update(h.owner.user.id, h.owner.bot.id, {
+    backupBrain: {
+      kind: "harness",
+      runtimeId: "commandcode",
+      accountId: "default",
+    },
+  });
+  h.storage.runtimeSettings.setEnabled("antigravity", true);
+
+  const r = await h.call("brain.list", {});
+  expect(r.brains.map((b) => [b.id, b.ready, b.reason])).toEqual([
+    ["harness:claude-code:default", true, undefined],
+    ["harness:codex:default", false, "Not signed in"],
+    ["harness:grok:default", false, "Not installed"],
+    ["harness:commandcode:default", false, "Not installed"],
+    ["harness:antigravity:default", false, "Not installed"],
+    [`api:${h.provider.id}`, true, undefined],
+  ]);
+});

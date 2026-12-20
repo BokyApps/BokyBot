@@ -15,6 +15,7 @@ import type {
   DeviceId,
   ErrorInfo,
   FollowupId,
+  MessageDesktop,
   MessageEmail,
   MessageId,
   ProviderId,
@@ -428,6 +429,7 @@ export type FinishRunFn = (
     text: string;
     conversationId: ConversationId;
     attachments?: Attachment[];
+    desktops?: MessageDesktop[];
   },
   sessionTotal?: number,
   priced?: PricedSession,

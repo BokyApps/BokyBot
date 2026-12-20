@@ -22,7 +22,6 @@ import type {
   ConversationId,
   ProviderView,
   Routine,
-  SecretQuarantine,
   TaskId,
 } from "@bokybot/protocol";
 import { RunId } from "@bokybot/protocol";
@@ -39,7 +38,10 @@ import {
   useApprovalResponder,
 } from "../chat/approval-confirm.ts";
 import { DEFAULT_TOPIC_DAYS } from "../chat/topics.ts";
-import { selectNeedsYouItems } from "../inbox/needs-you.ts";
+import {
+  selectNeedsYouItems,
+  selectPendingQuarantines,
+} from "../inbox/needs-you.ts";
 import { CommandPalette } from "../palette/CommandPalette.tsx";
 import { buildPaletteCommands, useUiMode } from "../palette/commands.ts";
 import {
@@ -266,6 +268,11 @@ export function PowerUserShell({
 
   const now = clock?.() ?? Date.now();
 
+  const pendingQuarantines = useMemo(
+    () => selectPendingQuarantines(allQuarantines, now),
+    [allQuarantines, now],
+  );
+
   const needsYouItems = useMemo(
     () =>
       selectNeedsYouItems({
@@ -273,7 +280,6 @@ export function PowerUserShell({
         secretRequests: allSecretRequests,
         browserHelps: allBrowserHelps,
         desktopHelps: allDesktopHelps,
-        quarantines: allQuarantines,
         tasks: projectsOn && isOwner ? tasks : [],
         conversations,
         messages: allMessages,
@@ -290,7 +296,6 @@ export function PowerUserShell({
       allBrowserHelps,
       allDesktopHelps,
       allMessages,
-      allQuarantines,
       allSecretRequests,
       bots,
       conversations,
@@ -661,34 +666,14 @@ export function PowerUserShell({
       stoppingRunId={stoppingRunId}
       onStopRun={stopRun}
       needsYouItems={needsYouItems}
+      pendingQuarantinesCount={pendingQuarantines.length}
       now={now}
       busyApprovalId={busyApprovalId}
       approvalError={approvalError}
-      busyQuarantineId={
-        quarantineActions.busyId as SecretQuarantine["id"] | undefined
-      }
       discardingAllQuarantines={quarantineActions.discardingAll}
-      quarantineError={
-        quarantineActions.error
-          ? {
-              id: quarantineActions.error.id as SecretQuarantine["id"],
-              message: quarantineActions.error.message,
-            }
-          : undefined
-      }
       quarantineBulkError={quarantineActions.bulkError}
       retryingRoutineId={retryingRoutineId}
       onRespondApproval={(a, decision, scope) => respond(a, decision, scope)}
-      onSaveQuarantineToVault={
-        typeof client.secretSaveToVault === "function"
-          ? quarantineActions.saveToVault
-          : undefined
-      }
-      onDiscardQuarantine={
-        typeof client.secretDiscard === "function"
-          ? quarantineActions.discard
-          : undefined
-      }
       onDiscardAllQuarantines={
         typeof client.secretDiscardAll === "function"
           ? quarantineActions.discardAll

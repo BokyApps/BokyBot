@@ -1,15 +1,16 @@
 /**
  * Unified "Needs You" Inbox pure selector (`packages/ui/src/inbox/needs-you.ts`).
  *
- * Aggregates actionable items that genuinely require human input across:
- * 1. Pending approvals (`status === "pending"`) — chat, task, and shared-device waiting asks
- * 2. Interactive handoffs — pending secret requests, active browser/desktop takeovers, held secrets
+ * Aggregates ONLY urgent, blocking actions that genuinely require human input:
+ * 1. Pending approvals (`status === "pending"`) — chat, task, and shared-device asks
+ * 2. Interactive handoffs — pending secret/vault/sudo requests, active browser/desktop takeovers
  * 3. Blocked / waiting background tasks (`awaiting_approval`, `failed`, `waitingForInput`, `blocked`)
  * 4. External Bot Bridge requests awaiting owner attention or failed
  * 5. Failed routines (`lastStatus === "failed"`)
  *
- * Deliberately excludes normal status echoes (succeeded routines, running tasks, normal replies)
- * so the inbox stays zero-noise and high-signal.
+ * Opportunistic Held Secrets (detected credentials scrubbed into Secret Vault) are intentionally
+ * EXCLUDED from urgent Needs You items and badge counts; they live in Secret Vault and may show
+ * as a single compact non-urgent notice via {@link selectPendingQuarantines}.
  */
 import type { ConversationMessages } from "@bokybot/client";
 import type {
@@ -28,17 +29,16 @@ import type {
   UserId,
 } from "@bokybot/protocol";
 import { TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
-import {
-  quarantineCompactSourceText,
-  quarantineInboxTitle,
-} from "../quarantine/quarantine.ts";
+import { approvalHeadline, approvalReason } from "../chat/ApprovalCard.tsx";
+import { humanizeToolSource, isPending } from "../quarantine/quarantine.ts";
+import { secretUseText } from "../vault/SecretCard.tsx";
+import { VAULT_TYPE_TEXT } from "../vault/vault.ts";
 
 export type NeedsYouKind =
   | "approval"
   | "secret"
   | "browser_help"
   | "desktop_help"
-  | "quarantine"
   | "task"
   | "external_app"
   | "routine";
@@ -59,6 +59,12 @@ export interface NeedsYouItem {
   readonly expiresAt?: number | undefined;
   readonly title: string;
   readonly summary: string;
+  /** Plain-English context of where this came from (e.g. task or topic chat title). */
+  readonly contextLabel?: string | undefined;
+  /** Plain-English reason why it's asking or where the input will go. */
+  readonly why?: string | undefined;
+  /** Highlighted caution (Boss Auto-mode flag, sudo/admin access, or tainted run). */
+  readonly warning?: string | undefined;
   readonly botId?: Bot["id"] | undefined;
   readonly botName?: string | undefined;
   readonly deviceName?: string | undefined;
@@ -70,7 +76,6 @@ export interface NeedsYouItem {
   readonly secretRequest?: SecretRequest | undefined;
   readonly browserHelp?: BrowserHelp | undefined;
   readonly desktopHelp?: DesktopHelp | undefined;
-  readonly quarantine?: SecretQuarantine | undefined;
   readonly task?: Task | undefined;
   readonly routine?: Routine | undefined;
 }
@@ -92,6 +97,7 @@ export interface NeedsYouSelectorInput {
   readonly desktopHelps?:
     | Readonly<Record<string, DesktopHelp>>
     | readonly DesktopHelp[];
+  /** Retained for caller compatibility; held secrets are non-urgent and excluded from Needs You. */
   readonly quarantines?:
     | Readonly<Record<string, SecretQuarantine>>
     | readonly SecretQuarantine[];
@@ -127,6 +133,62 @@ function finalMessagesOf(
   if (!entry) return [];
   if (Array.isArray(entry)) return entry;
   return (entry as ConversationMessages).final;
+}
+
+function threadContextLabel(
+  task: Task | undefined,
+  conv: Conversation | undefined,
+  botName: string | undefined,
+): string | undefined {
+  if (task?.title?.trim()) return `Task: ${task.title.trim()}`;
+  const convTitle = conv?.title?.trim();
+  if (!convTitle) return undefined;
+  // Avoid repeating the bot's own name as a "Chat: Boss" label on the default main thread.
+  if (botName && convTitle.toLowerCase() === botName.toLowerCase()) {
+    return "Main chat";
+  }
+  return `Chat: ${convTitle}`;
+}
+
+function secretRequestDeviceId(req: SecretRequest): string | undefined {
+  const use = req.use;
+  if (use.kind === "sudo" || use.kind === "terminal" || use.kind === "file") {
+    return use.deviceId;
+  }
+  return undefined;
+}
+
+function secretRequestTitle(
+  req: SecretRequest,
+  deviceName: string | undefined,
+): string {
+  if (req.use.kind === "sudo" || req.use.kind === "terminal") {
+    return deviceName
+      ? `Sudo password for ${deviceName}`
+      : "Sudo password requested";
+  }
+  const label = req.label.trim();
+  if (req.item) {
+    const typeLabel = VAULT_TYPE_TEXT[req.item.type];
+    return label ? `${typeLabel}: ${label}` : `${typeLabel} requested`;
+  }
+  return label ? `Secret requested: ${label}` : "Secret requested";
+}
+
+/**
+ * Selects pending, unexpired Held Secrets for the non-urgent Secret Vault notice.
+ * Never counted in the urgent Needs You badge.
+ */
+export function selectPendingQuarantines(
+  quarantines:
+    | Readonly<Record<string, SecretQuarantine>>
+    | readonly SecretQuarantine[]
+    | undefined,
+  now = Date.now(),
+): SecretQuarantine[] {
+  return valuesOf(quarantines)
+    .filter((q) => isPending(q, now))
+    .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1));
 }
 
 export function selectNeedsYouItems(
@@ -173,6 +235,18 @@ export function selectNeedsYouItems(
       : undefined;
     conversationsWithInteractivePrompt.add(approval.conversationId);
 
+    const headline = approvalHeadline(approval);
+    const toolLabel = humanizeToolSource(approval.tool);
+    const summary = approval.summary.trim() || toolLabel;
+    const contextLabel = threadContextLabel(task, conv, bot?.name);
+    const bossFlag = approval.bossReason?.trim();
+    const warning = bossFlag
+      ? `Boss flagged: ${bossFlag}`
+      : approval.privileged
+        ? "Needs administrator (sudo) access — approved one at a time."
+        : undefined;
+    const why = approvalReason(approval);
+
     items.push({
       id: `approval:${approval.id}`,
       kind: "approval",
@@ -180,8 +254,11 @@ export function selectNeedsYouItems(
       urgency: 0,
       timestamp: approval.createdAt,
       expiresAt: approval.expiresAt,
-      title: `${approval.tool}${bot ? ` · ${bot.name}` : ""}`,
-      summary: approval.summary,
+      title: headline,
+      summary,
+      ...(contextLabel ? { contextLabel } : {}),
+      why,
+      ...(warning ? { warning } : {}),
       botId,
       botName: bot?.name,
       deviceName: device?.name,
@@ -192,7 +269,7 @@ export function selectNeedsYouItems(
     });
   }
 
-  // 2. Pending secret requests
+  // 2. Pending secret / vault / sudo requests
   for (const req of valuesOf(input.secretRequests)) {
     if (req.status !== "pending") continue;
     if (now !== undefined && req.expiresAt <= now) continue;
@@ -200,7 +277,15 @@ export function selectNeedsYouItems(
     const task = taskByConvId.get(req.conversationId);
     const botId = conv?.botId ?? task?.botId;
     const bot = botId ? botById.get(botId) : undefined;
+    const devId = secretRequestDeviceId(req);
+    const device = devId ? deviceById.get(devId) : undefined;
     conversationsWithInteractivePrompt.add(req.conversationId);
+
+    const contextLabel = threadContextLabel(task, conv, bot?.name);
+    const destination = secretUseText(req, device?.name);
+    const warning = req.tainted
+      ? "Caution: this run read external content before asking for this secret."
+      : undefined;
 
     items.push({
       id: `secret:${req.id}`,
@@ -209,10 +294,14 @@ export function selectNeedsYouItems(
       urgency: 0,
       timestamp: req.createdAt,
       expiresAt: req.expiresAt,
-      title: `${req.label}${bot ? ` · ${bot.name}` : ""}`,
+      title: secretRequestTitle(req, device?.name),
       summary: req.purpose,
+      ...(contextLabel ? { contextLabel } : {}),
+      why: destination,
+      ...(warning ? { warning } : {}),
       botId,
       botName: bot?.name,
+      ...(device?.name ? { deviceName: device.name } : {}),
       conversationId: req.conversationId,
       ...(task ? { taskId: task.id, task } : {}),
       secretRequest: req,
@@ -223,9 +312,11 @@ export function selectNeedsYouItems(
   for (const help of valuesOf(input.browserHelps)) {
     if (help.status !== "waiting" && help.status !== "watching") continue;
     if (now !== undefined && help.expiresAt <= now) continue;
+    const conv = convById.get(help.conversationId);
     const bot = botById.get(help.botId);
     const task = taskByConvId.get(help.conversationId);
     conversationsWithInteractivePrompt.add(help.conversationId);
+    const contextLabel = threadContextLabel(task, conv, bot?.name);
 
     items.push({
       id: `browser:${help.id}`,
@@ -234,8 +325,10 @@ export function selectNeedsYouItems(
       urgency: 0,
       timestamp: help.createdAt,
       expiresAt: help.expiresAt,
-      title: `Browser takeover (${help.host})${bot ? ` · ${bot.name}` : ""}`,
+      title: `Browser help needed on ${help.host}`,
       summary: help.reason,
+      ...(contextLabel ? { contextLabel } : {}),
+      why: "Paused waiting for you to complete this step in the browser.",
       botId: help.botId,
       botName: bot?.name,
       conversationId: help.conversationId,
@@ -247,9 +340,11 @@ export function selectNeedsYouItems(
   for (const help of valuesOf(input.desktopHelps)) {
     if (help.status !== "waiting") continue;
     if (now !== undefined && help.expiresAt <= now) continue;
+    const conv = convById.get(help.conversationId);
     const bot = botById.get(help.botId);
     const task = taskByConvId.get(help.conversationId);
     conversationsWithInteractivePrompt.add(help.conversationId);
+    const contextLabel = threadContextLabel(task, conv, bot?.name);
 
     items.push({
       id: `desktop:${help.id}`,
@@ -258,8 +353,10 @@ export function selectNeedsYouItems(
       urgency: 0,
       timestamp: help.createdAt,
       expiresAt: help.expiresAt,
-      title: `Desktop assistance needed${bot ? ` · ${bot.name}` : ""}`,
+      title: "Desktop help needed",
       summary: help.reason,
+      ...(contextLabel ? { contextLabel } : {}),
+      why: "Paused waiting for you to take over in the desktop box.",
       botId: help.botId,
       botName: bot?.name,
       conversationId: help.conversationId,
@@ -268,43 +365,7 @@ export function selectNeedsYouItems(
     });
   }
 
-  // 4. Held / quarantined secrets
-  for (const q of valuesOf(input.quarantines)) {
-    if (q.status !== "pending") continue;
-    if (now !== undefined && q.expiresAt <= now) continue;
-    const run = q.runId ? runs[q.runId] : undefined;
-    const convId = run?.conversationId;
-    const task = convId ? taskByConvId.get(convId) : undefined;
-    const botId = run?.botId ?? q.botId;
-    const bot = botId ? botById.get(botId) : undefined;
-    const device =
-      (q.source.kind === "file" || q.source.kind === "tool") &&
-      q.source.deviceId
-        ? deviceById.get(q.source.deviceId)
-        : undefined;
-    const summary = quarantineCompactSourceText(q.source, {
-      botName: bot?.name,
-    });
-
-    items.push({
-      id: `quarantine:${q.id}`,
-      kind: "quarantine",
-      category: "approvals",
-      urgency: 0,
-      timestamp: q.createdAt,
-      expiresAt: q.expiresAt,
-      title: quarantineInboxTitle(q),
-      summary,
-      botId,
-      botName: bot?.name,
-      ...(device?.name ? { deviceName: device.name } : {}),
-      conversationId: convId,
-      ...(task ? { taskId: task.id, task } : {}),
-      quarantine: q,
-    });
-  }
-
-  // 5. Blocked / waiting background tasks
+  // 4. Blocked / waiting background tasks
   for (const task of taskList) {
     if (task.state !== "working") continue;
     if (conversationsWithInteractivePrompt.has(task.conversationId)) continue;
@@ -346,7 +407,7 @@ export function selectNeedsYouItems(
     });
   }
 
-  // 6. External Bot Bridge requests awaiting owner attention
+  // 5. External Bot Bridge requests awaiting owner attention
   for (const conv of convList) {
     if (!conv.externalApp || conv.archivedAt !== undefined) continue;
     if (conversationsWithInteractivePrompt.has(conv.id)) continue;
@@ -391,7 +452,7 @@ export function selectNeedsYouItems(
     });
   }
 
-  // 7. Failed routines (strictly failures — zero status-echo spam!)
+  // 6. Failed routines (strictly failures — zero status-echo spam!)
   for (const routine of input.routines ?? []) {
     if (routine.lastStatus !== "failed") continue;
     const bot = botById.get(routine.botId);

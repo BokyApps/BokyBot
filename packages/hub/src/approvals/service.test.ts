@@ -1260,4 +1260,72 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       h.storage.close();
     });
   });
+
+  describe("vault_ssh approval card summaries", () => {
+    const sshToolSpec = {
+      name: "vault_ssh",
+      description: "Run remote command over SSH",
+      params: { type: "object" as const, properties: {} },
+      targetable: false,
+      risk: "exec" as const,
+      egress: true,
+    };
+
+    test("privileged vault_ssh uses provided SSH summary or falls back to remote host, never 'on the Hub'", async () => {
+      const h = setup();
+      const cmd =
+        "uptime; free -h; su - sarel -c 'systemctl --user status bokybot-node.service' 2>&1 || true";
+      const withSummary = h.approvals.authorize({
+        userId: h.alice.user.id,
+        bot: h.alice.bot,
+        runId: h.alice.run.id,
+        tool: sshToolSpec,
+        args: { item: "vlt_devbox01", host: "166.0.104.211", command: cmd },
+        deviceId: undefined,
+        risk: "exec",
+        tainted: false,
+        summary: `This command asks for root over SSH on Devbox (root@166.0.104.211): ${cmd}`,
+        callId: newId("toolCall") as ToolCallId,
+        signal: new AbortController().signal,
+      });
+      const card1 = await h.pending(h.alice.user.id);
+      expect(card1.privileged).toBe(true);
+      expect(card1.summary).toBe(
+        `This command asks for root over SSH on Devbox (root@166.0.104.211): ${cmd}`,
+      );
+      expect(card1.summary).not.toContain("on the Hub");
+      expect(card1.summary).not.toContain("home folder");
+      expect(card1.summary).not.toContain("extra environment");
+      await h.respond(h.alice.user.id, card1, "deny");
+      await withSummary;
+
+      const withoutSummary = h.approvals.authorize({
+        userId: h.alice.user.id,
+        bot: h.alice.bot,
+        runId: h.alice.run.id,
+        tool: sshToolSpec,
+        args: {
+          item: "vlt_devbox01",
+          host: "166.0.104.211",
+          user: "root",
+          command: cmd,
+        },
+        deviceId: undefined,
+        risk: "exec",
+        tainted: false,
+        callId: newId("toolCall") as ToolCallId,
+        signal: new AbortController().signal,
+      });
+      const card2 = await h.pending(h.alice.user.id);
+      expect(card2.summary).toBe(
+        `This command asks for root over SSH on root@166.0.104.211: ${cmd}`,
+      );
+      expect(card2.summary).not.toContain("on the Hub");
+      await h.respond(h.alice.user.id, card2, "deny");
+      await withoutSummary;
+
+      h.approvals.close();
+      h.storage.close();
+    });
+  });
 });

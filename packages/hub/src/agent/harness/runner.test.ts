@@ -2099,5 +2099,79 @@ describe("harness/runner: executeRuntime", () => {
         rmSync(dataDir, { recursive: true, force: true });
       }
     });
+
+    test("does not double-quarantine Hub MCP tool envelopes returned under ACP tool: other", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-mcp-q-"));
+      try {
+        const fakeKey = `sk-${"R1t2Y3u4".repeat(5)}`;
+        let heldCalls = 0;
+        const adapter = makeFakeAdapter(async () => ({
+          resumeId: "sess_mcp_q",
+          turn: async function* () {
+            yield {
+              type: "tool_call",
+              id: "call_hub_read",
+              tool: "other",
+              args: {
+                name: "mcp_hub_files_read",
+                args: { path: "/tmp/example.ts" },
+              },
+              risk: "read",
+            };
+            yield {
+              type: "tool_result",
+              id: "call_hub_read",
+              status: "ok",
+              output: JSON.stringify({
+                status: "ok",
+                trust: "untrusted",
+                output: `<<<UNTRUSTED-1234abcd source=file\nconst k = "${fakeKey}";\nUNTRUSTED-1234abcd>>>`,
+              }),
+            };
+            yield { type: "text", text: "done" };
+            yield { type: "done" };
+          },
+          setModel: async () => {},
+          close: async () => {},
+        }));
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        env.deps.sanitizers.untrustedText = (text) => {
+          heldCalls++;
+          return text;
+        };
+        const ended = await executeRuntime(
+          env.deps,
+          env.alice.user.id,
+          env.bot,
+          env.activeBrain,
+          env.alice.run,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: env.state,
+            specs: [],
+            call: async () => hubAuthored("ok"),
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+          },
+        );
+        expect(ended.status).toBe("succeeded");
+        // Hub MCP envelope must be scrubbed defensively without calling untrustedText/quarantine.hold under runtime_other.
+        expect(heldCalls).toBe(0);
+        const steps = env.storage.traceSteps.listForRun(
+          env.alice.user.id,
+          env.alice.run.id,
+        );
+        const toolResult = steps.find((s) => s.kind === "tool_result");
+        expect(
+          toolResult && "output" in toolResult ? toolResult.output : "",
+        ).not.toContain(fakeKey);
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
   });
 });

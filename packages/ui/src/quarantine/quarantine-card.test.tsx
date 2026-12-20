@@ -48,13 +48,22 @@ function render(
 
 describe("U-34: what the card shows", () => {
   test("the kind, the label, where, when and the expiry — and that the value is not here", () => {
-    const { view } = render();
+    const { view } = render(
+      {
+        contextTitle: "Set up Stripe webhook",
+        sourceDetail: "cat ~/.env",
+      },
+      { isTaskContext: true, onOpenSource: () => {} },
+    );
     const text = view.container.textContent ?? "";
-    expect(text).toContain("Boss's run held back a secret");
-    expect(text).toContain("API key: OpenAI-style key");
+    expect(text).toContain("API key");
+    expect(text).toContain("Boss");
+    expect(text).toContain("OpenAI-style key");
     expect(text).toContain("in ~/projects/app/.env on Sarel's PC");
     expect(text).toContain("Found 2 h ago");
     expect(text).toContain("Deleted in 22 h unless you keep it");
+    expect(text).toContain("Set up Stripe webhook");
+    expect(text).toContain("Open task →");
     expect(text).toContain("never the value");
     // The placeholder is a pointer for the chat, not something the card repeats.
     expect(text).not.toContain(f.quarantine.placeholder);
@@ -81,9 +90,9 @@ describe("U-34: what the card shows", () => {
 });
 
 describe("U-34: Keep or Discard", () => {
-  test("Discard sends the hold and nothing else", () => {
+  test("Dismiss sends the hold and nothing else", () => {
     const r = render();
-    r.click("Discard");
+    r.click("Dismiss");
     expect(r.discarded).toEqual([f.quarantine.id]);
     expect(r.kept).toEqual([]);
   });
@@ -124,7 +133,7 @@ describe("U-34: Keep or Discard", () => {
     });
   });
 
-  test("a hold with no bot offers Discard only, and says why (P-09)", () => {
+  test("a hold with no bot offers Dismiss only, and says why (P-09)", () => {
     const { botId: _, ...noBot } = f.quarantine;
     const r = rtl.render(
       <QuarantineCard
@@ -138,8 +147,8 @@ describe("U-34: Keep or Discard", () => {
     );
     const q = rtl.within(r.container);
     expect(q.queryByRole("button", { name: /Keep/ })).toBeNull();
-    expect(q.getByRole("button", { name: "Discard" })).toBeTruthy();
-    expect(r.container.textContent).toContain("it can only be discarded");
+    expect(q.getByRole("button", { name: "Dismiss" })).toBeTruthy();
+    expect(r.container.textContent).toContain("it can only be dismissed");
   });
 
   test("while busy every button waits, and the error shows as an alert", () => {
@@ -148,7 +157,7 @@ describe("U-34: Keep or Discard", () => {
       expect((b as HTMLButtonElement).disabled).toBe(true);
     }
     expect(r.q.getByRole("alert").textContent).toBe("That didn't go through.");
-    r.click("Discard");
+    r.click("Dismiss");
     expect(r.discarded).toEqual([]);
   });
 });

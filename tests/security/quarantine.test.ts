@@ -28,7 +28,7 @@ import { RawPeer } from "./harness/index.ts";
 const { MockLlm } = mockLlm;
 const PASSWORD = "correct horse battery staple";
 const CANARY = `sk-proj-CANARY${"q7W2e9R4".repeat(4)}`;
-const HELD = /\[secret held: OpenAI-style key, (q_[0-9a-z]+)\]/;
+const HELD = /\[secret held: OpenAI-style key \(sk-••••\), (q_[0-9a-z]+)\]/;
 const keyN = (n: number) => `sk-${String(n).padStart(4, "0")}${"k".repeat(36)}`;
 
 const cleanups: (() => Promise<void> | void)[] = [];

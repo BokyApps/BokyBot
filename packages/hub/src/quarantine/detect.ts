@@ -5,6 +5,12 @@
 import { ID_PREFIXES, type QuarantineKind } from "@bokybot/protocol";
 import { CREDENTIAL_RULES } from "../log.ts";
 
+export type SecretHitSourceType =
+  | "pem"
+  | "pattern"
+  | "canonical_assignment"
+  | "generic_assignment";
+
 export interface SecretHit {
   kind: QuarantineKind;
   /** Static rule/canonical label (INV-07: never derived from the value or key text). */
@@ -12,6 +18,8 @@ export interface SecretHit {
   value: string;
   start: number;
   end: number;
+  /** How this hit was detected, used to separate defensive redaction from user save prompts. */
+  sourceType?: SecretHitSourceType;
 }
 
 const wordSet = (words: string): Set<string> => new Set(words.split(" "));
@@ -201,14 +209,14 @@ const NON_SECRET_PREFIXES = wordSet(
   "use uses on is has have had can should no non without missing wrong invalid bad empty expected max min begin end silent",
 );
 const NON_SECRET_ANYWHERE = wordSet(
-  "uses feature features quarantine quarantines",
+  "uses feature features quarantine quarantines quarantined requested",
 );
 const CREDENTIAL_HEAD_WORDS = wordSet(
   "password passwd secret token apikey accesskey privatekey",
 );
 const CREDENTIAL_KEY_MODIFIERS = wordSet("api private access secret");
 const NON_SECRET_TRAILING = wordSet(
-  "request requests source sources item items record records row rows list map set index store repo service panel card chip form modal view screen tab section drawer notice delivery sweep mask redactor rule rules detector tool tools id ids ref refs handle handles name names label labels title kind kinds type types status state error errors code message msg reason summary hint help note description placeholder placeholders pattern regex prefix prefixes suffix chars length len size count total limit budget cost usage rate ttl timeout expiry expires age at time date ms sec seconds path paths file files dir dirs folder url urls uri endpoint endpoints host origin header headers query fragment field fields column hash hashes digest fingerprint alg algorithm method methods mode scope scopes policy option options place places env entered multiline required optional enabled disabled rejected expired revoked cancel anomaly",
+  "request requests requested source sources item items record records row rows list map set index store repo service panel card chip form modal view screen tab section drawer notice delivery sweep mask redactor rule rules detector tool tools id ids ref refs handle handles name names label labels title kind kinds type types status state error errors code message msg reason summary hint help note description placeholder placeholders pattern regex prefix prefixes suffix chars length len size count total limit budget cost usage rate ttl timeout expiry expires age at time date ms sec seconds path paths file files dir dirs folder url urls uri endpoint endpoints host origin header headers query fragment field fields column hash hashes digest fingerprint alg algorithm method methods mode scope scopes policy option options place places env entered multiline required optional enabled disabled rejected expired revoked cancel anomaly use used schema schemas event events handler handlers guard guards check checks validator parser context ctx action actions button dialog banner badge meta metadata info detail details props hook selector fixture fixtures mock mocks stub fake sample example",
 );
 
 function isSensitiveName(name: string): boolean {
@@ -217,6 +225,7 @@ function isSensitiveName(name: string): boolean {
   if (words.length === 0) return false;
   if (NON_SECRET_PREFIXES.has(words[0] ?? "")) return false;
   if (words.some((w) => NON_SECRET_ANYWHERE.has(w))) return false;
+  if (CANONICAL_ASSIGNMENT_LABELS.has(words.join("_"))) return true;
 
   let lastSensitiveEnd = -1;
   let lastSensitiveWord = "";
@@ -252,7 +261,7 @@ function isWebhookUrlName(name: string): boolean {
 const PLACEHOLDER =
   /^(?:\*+|[xX]+|\.{3,}|<[^>]*>|\$\{[^}]*\}|\$\([^)]*\)|changeme|change[-_]?me|your[-_](?:api[-_]?)?(?:key|token|secret|password)(?:[-_]here)?|example|placeholder|replace[-_]?me|redacted|\[redacted\]|some[-_]?value|todo|none|null|undefined|value|password|secret|token|api[-_]?key)$/i;
 const GENERIC_LABEL_ECHO =
-  /^(?:api|private|public|secret|access|refresh|auth|bearer|client|session|webhook|bot|user|sudo|ssh|db|current|new|held)[- _]?(?:key|token|secret|password)s?$/i;
+  /^(?:(?:detected|held|new|current)[- _]+)?(?:api|private|public|secret|access|refresh|auth|bearer|client|session|webhook|bot|user|sudo|ssh|db|current|new|held|detected)[- _]?(?:key|token|secret|password|credential)s?$/i;
 const REPEATED = /^(.)\1{7,}$/s;
 const ALREADY_SCRUBBED = /\[redacted\]|\[secret held: /i;
 const ALL_DIGITS = /^\d+$/;
@@ -404,36 +413,57 @@ const CODE_PURE_IDENT = /^[A-Za-z_$][A-Za-z_$]*$/;
 const HEX_ONLY_16 = /^[0-9a-f]{16,}$/i;
 const CODE_FOLLOWED_BY_OP =
   /^[ \t]*(?:[,;)|}]|\?\?|&&|\|\||===|!==|==|!=|<=|>=|\?|as\b)/;
+/** Unclosed function/method call token split by a quote or newline (e.g. `event(`, `z.object({`, `z.discriminatedUnion(`). */
+const CODE_OPEN_CALL = new RegExp(
+  `^${CODE_CALLEE_CHAIN}\\((?:[{[(]?|${CODE_CALLEE_CHAIN},?)$`,
+);
+const CODE_DECL_PREFIX =
+  /(?:^|[\n;{])\s*(?:export\s+)?(?:const|let|var|type|interface|readonly|static|public|private|protected)\s+$/;
+const JSON_TRAILING_ESCAPES = /(?:\\+[nrt"'\\])+$/;
 
 function isUnquotedCodeValue(
   value: string,
   textAfter: string,
   isTightEnvAssign: boolean,
+  isCodeDecl = false,
 ): boolean {
-  if (CODE_TEMPLATE_OR_REGEX.test(value) || CODE_CALL_WITH_REGEX.test(value)) {
+  const normalized = value
+    .replace(JSON_TRAILING_ESCAPES, "")
+    .replace(/\\+$/, "");
+  const normalizedAfter = textAfter.replace(/^\\+(?=["'])/, "");
+  const candidate = normalized.length > 0 ? normalized : value;
+  if (
+    CODE_TEMPLATE_OR_REGEX.test(candidate) ||
+    CODE_CALL_WITH_REGEX.test(candidate) ||
+    CODE_OPEN_CALL.test(candidate)
+  ) {
     return true;
   }
-  if (NON_CODE_SYMBOL.test(value)) return false;
+  if (isCodeDecl && /^[A-Za-z_$][A-Za-z0-9_$.]*[(<[{]/.test(candidate)) {
+    return true;
+  }
+  if (NON_CODE_SYMBOL.test(candidate)) return false;
   if (
-    CODE_CALL.test(value) ||
-    CODE_PAREN_OR_ARROW.test(value) ||
-    CODE_INDEX.test(value) ||
-    (CODE_INDEX_BEFORE_QUOTE.test(value) && /^["']/.test(textAfter)) ||
-    CODE_TYPE_SYNTAX.test(value) ||
-    CODE_GENERIC_TYPE.test(value) ||
-    CODE_PASCAL_PUNCT.test(value) ||
-    CODE_ENV_OR_META.test(value) ||
-    CODE_MEMBER_CHAIN.test(value) ||
-    CODE_TRAILING_PUNCT.test(value) ||
-    CODE_JSX_EXPR.test(value)
+    CODE_CALL.test(candidate) ||
+    CODE_PAREN_OR_ARROW.test(candidate) ||
+    CODE_INDEX.test(candidate) ||
+    (CODE_INDEX_BEFORE_QUOTE.test(candidate) &&
+      /^["']/.test(normalizedAfter)) ||
+    CODE_TYPE_SYNTAX.test(candidate) ||
+    CODE_GENERIC_TYPE.test(candidate) ||
+    CODE_PASCAL_PUNCT.test(candidate) ||
+    CODE_ENV_OR_META.test(candidate) ||
+    CODE_MEMBER_CHAIN.test(candidate) ||
+    CODE_TRAILING_PUNCT.test(candidate) ||
+    CODE_JSX_EXPR.test(candidate)
   ) {
     return true;
   }
   if (isTightEnvAssign) return false;
   return (
-    CODE_PURE_IDENT.test(value) &&
-    !HEX_ONLY_16.test(value) &&
-    CODE_FOLLOWED_BY_OP.test(textAfter)
+    CODE_PURE_IDENT.test(candidate) &&
+    !HEX_ONLY_16.test(candidate) &&
+    CODE_FOLLOWED_BY_OP.test(normalizedAfter)
   );
 }
 
@@ -472,6 +502,28 @@ const CANONICAL_ASSIGNMENT_LABELS = new Map<string, string>([
   ["groq_api_key", "Groq API key"],
   ["tavily_api_key", "Tavily API key"],
   ["openrouter_api_key", "OpenRouter API key"],
+  ["deepseek_api_key", "DeepSeek API key"],
+  ["mistral_api_key", "Mistral API key"],
+  ["cohere_api_key", "Cohere API key"],
+  ["perplexity_api_key", "Perplexity API key"],
+  ["brave_api_key", "Brave API key"],
+  ["exa_api_key", "Exa API key"],
+  ["resend_api_key", "Resend API key"],
+  ["sendgrid_api_key", "SendGrid API key"],
+  ["firebase_api_key", "Firebase API key"],
+  ["linear_api_key", "Linear API key"],
+  ["notion_api_key", "Notion API key"],
+  ["notion_token", "Notion token"],
+  ["cloudflare_api_token", "Cloudflare API token"],
+  ["cloudflare_api_key", "Cloudflare API key"],
+  ["cloudflare_tunnel_token", "Cloudflare tunnel token"],
+  ["vercel_token", "Vercel token"],
+  ["supabase_service_role_key", "Supabase service key"],
+  ["supabase_anon_key", "Supabase API key"],
+  ["twilio_auth_token", "Twilio auth token"],
+  ["tailscale_auth_key", "Tailscale auth key"],
+  ["digitalocean_token", "DigitalOcean token"],
+  ["sentry_auth_token", "Sentry auth token"],
   ["read_api_key", "Read API key"],
   ["github_token", "GitHub token"],
   ["gh_token", "GitHub token"],
@@ -527,7 +579,11 @@ const CANONICAL_ASSIGNMENT_LABELS = new Map<string, string>([
   ["ssl_private_key", "TLS private key"],
 ]);
 
-function assignmentKind(name: string): { kind: QuarantineKind; label: string } {
+function assignmentKind(name: string): {
+  kind: QuarantineKind;
+  label: string;
+  canonical: boolean;
+} {
   let kind: QuarantineKind = "token";
   let baseLabel = "token";
   if (/private[-_]?key/i.test(name)) {
@@ -543,7 +599,11 @@ function assignmentKind(name: string): { kind: QuarantineKind; label: string } {
     baseLabel = "secret";
   }
   const canonical = CANONICAL_ASSIGNMENT_LABELS.get(nameWords(name).join("_"));
-  return { kind, label: canonical ?? baseLabel };
+  return {
+    kind,
+    label: canonical ?? baseLabel,
+    canonical: canonical !== undefined,
+  };
 }
 
 function matchesAssignment(name: string, value: string): boolean {
@@ -559,8 +619,15 @@ function pushAssignment(
   quoteLen: number,
 ): void {
   const at = m.index + m[0].length - quoteLen - value.length;
-  const { kind, label } = assignmentKind(name);
-  hits.push({ kind, label, value, start: at, end: at + value.length });
+  const { kind, label, canonical } = assignmentKind(name);
+  hits.push({
+    kind,
+    label,
+    value,
+    start: at,
+    end: at + value.length,
+    sourceType: canonical ? "canonical_assignment" : "generic_assignment",
+  });
 }
 
 const QUOTED_PATTERNS: ReadonlyArray<{
@@ -586,6 +653,7 @@ export function detectSecrets(text: string): SecretHit[] {
       value: text.slice(range.start, range.end),
       start: range.start,
       end: range.end,
+      sourceType: "pem",
     });
   }
 
@@ -603,6 +671,7 @@ export function detectSecrets(text: string): SecretHit[] {
         value: m[0].slice(keep),
         start: m.index + keep,
         end: m.index + m[0].length,
+        sourceType: "pattern",
       });
     }
   }
@@ -637,11 +706,13 @@ export function detectSecrets(text: string): SecretHit[] {
       const value = (isEnv ? m[3] : m[2]) ?? "";
       if (!matchesAssignment(name, value)) continue;
       const after = m.index + m[0].length;
+      const before = text.slice(Math.max(0, m.index - 48), m.index + 1);
       if (
         isUnquotedCodeValue(
           value,
           text.slice(after, after + 32),
           isEnv && m[2] === "=",
+          isEnv && CODE_DECL_PREFIX.test(before),
         )
       ) {
         continue;

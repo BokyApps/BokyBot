@@ -5,10 +5,12 @@
  */
 import { describe, expect, test } from "bun:test";
 import {
+  formatVaultSshTarget,
   isPrivilegedCall,
   isPrivilegedDiagnostics,
   privilegedHelper,
   privilegedSummary,
+  vaultSshSummary,
 } from "./privileged.ts";
 
 describe("privilegedHelper", () => {
@@ -173,6 +175,50 @@ describe("privilegedSummary", () => {
       "d".repeat(500),
     );
     expect(summary.length).toBeLessThan(1_500);
+  });
+
+  test("vault_ssh shows remote SSH target and omits Hub / home folder / extra environment wording", () => {
+    const cmd =
+      "uptime; free -h; su - sarel -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user status bokybot-node.service --no-pager -n 15' 2>&1 || true";
+    const summary = privilegedSummary(
+      { item: "vlt_devbox01", host: "166.0.104.211", command: cmd },
+      "the Hub",
+      "vault_ssh",
+    );
+    expect(summary).toBe(
+      `This command asks for root over SSH on 166.0.104.211: ${cmd}`,
+    );
+    expect(summary).not.toContain("on the Hub");
+    expect(summary).not.toContain("home folder");
+    expect(summary).not.toContain("extra environment");
+
+    expect(
+      vaultSshSummary(
+        { host: "166.0.104.211", command: cmd },
+        { name: "Devbox", sshUsername: "root" },
+        true,
+      ),
+    ).toBe(
+      `This command asks for root over SSH on Devbox (root@166.0.104.211): ${cmd}`,
+    );
+
+    expect(
+      vaultSshSummary(
+        { host: "166.0.104.211", port: 2222, command: "uptime; free -h" },
+        { name: "Devbox", sshUsername: "sarel" },
+        false,
+      ),
+    ).toBe(
+      "Run over SSH on Devbox (sarel@166.0.104.211:2222): uptime; free -h",
+    );
+
+    expect(
+      formatVaultSshTarget(
+        { host: "devbox.example.com" },
+        { name: "devbox.example.com" },
+      ),
+    ).toBe("devbox.example.com");
+    expect(formatVaultSshTarget({})).toBe("a remote SSH host");
   });
 });
 

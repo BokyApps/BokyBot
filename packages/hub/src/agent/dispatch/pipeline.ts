@@ -22,6 +22,7 @@ import {
   type ToolCallId,
   type ToolSpec,
   type TraceStep,
+  UntrustedLabel,
   type UserId,
   validateArgs,
 } from "@bokybot/protocol";
@@ -31,7 +32,11 @@ import type { Logger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
 import { type ToolResult, ToolRouteError } from "../../nodes/router.ts";
 import type { LlmToolCall } from "../../providers/index.ts";
-import { callSources, type HoldContext } from "../../quarantine/index.ts";
+import {
+  callSources,
+  type HoldContext,
+  safeCommandHint,
+} from "../../quarantine/index.ts";
 import {
   MAX_SUDO_AUTO_ENTRIES_PER_RUN,
   type SudoDropReason,
@@ -54,6 +59,7 @@ import {
 } from "../sandbox.ts";
 import { SUBAGENT_TOOL } from "../subagent.ts";
 import { cleanUntrusted, safeErrorCode } from "../untrusted.ts";
+import { extractRunningDesktopBoxIds } from "./desktop-links.ts";
 import {
   declassify,
   type FencedToolContent,
@@ -103,7 +109,7 @@ export interface ToolPipelineContext {
   run: Run;
   state: TurnState;
   signal: AbortSignal;
-  storage: Pick<Storage, "audit" | "bots">;
+  storage: Pick<Storage, "audit" | "bots"> & Partial<Pick<Storage, "devices">>;
   logger: Logger;
   now: () => number;
   authorize: AgentLoopOptions["authorize"];
@@ -117,6 +123,7 @@ export interface ToolPipelineContext {
   ceiling: SafetyPreset | undefined;
   allowedDevices: Bot["allowedDevices"];
   directory: DeviceDirectory;
+  defaultDeviceId?: DeviceId | undefined;
   enabled: readonly ToolSpec[];
   runTools: ReadonlyMap<string, HubTool>;
   deviceToolNames: readonly string[];
@@ -126,7 +133,7 @@ export interface ToolPipelineContext {
   note: (level: "info" | "warn" | "error", text: string) => void;
   foundIn: (
     source: HoldContext["source"],
-    more?: { ownerId?: UserId; exposed?: boolean },
+    more?: { ownerId?: UserId; exposed?: boolean; sourceDetail?: string },
   ) => HoldContext;
   untrustedText: (text: string, found: HoldContext) => string;
   untrustedError: (e: ErrorInfo, found: HoldContext) => ErrorInfo;
@@ -219,6 +226,7 @@ export function createToolExecutionPipeline(
     callId: ToolCallId = newId("toolCall"),
     risk: Risk = tool.def.spec.risk,
     emittedBy?: string,
+    approvedByUser?: boolean,
   ): Promise<FencedToolContent> {
     // OB-92: pin the emitting model before parallel subagents can shift fallback.
     const model = emittedBy ?? ctx.modelInUse();
@@ -270,6 +278,7 @@ export function createToolExecutionPipeline(
           tainted: state.tainted,
           outsideTaint: state.outsideTaint,
           taintSources: state.taintSources,
+          ...(approvedByUser ? { approvedByUser: true } : {}),
         }),
         tool.source,
       );
@@ -450,9 +459,10 @@ export function createToolExecutionPipeline(
     }
 
     const argsHash = await hashArgs(valid.args);
+    const effectiveDefaultDeviceId = run.originDeviceId ?? ctx.defaultDeviceId;
     // Hub tools never pass a device id so device-scoped policies cannot loosen them (SEC-14).
     const policyDeviceId = spec.targetable
-      ? (deviceId ?? run.originDeviceId)
+      ? (deviceId ?? effectiveDefaultDeviceId)
       : undefined;
     let summary: string | undefined;
     if (!spec.targetable && hubTool?.summarize) {
@@ -649,7 +659,15 @@ export function createToolExecutionPipeline(
             ),
           )
         : valid.args;
-      return runHubTool(hubTool, args, auditBase, callId, risk, emittedBy);
+      return runHubTool(
+        hubTool,
+        args,
+        auditBase,
+        callId,
+        risk,
+        emittedBy,
+        decision.via === "approval",
+      );
     }
 
     let step: TraceStep | undefined;
@@ -721,8 +739,8 @@ export function createToolExecutionPipeline(
           await ctx.router.call({
             userId,
             ...(deviceId ? { deviceId } : {}),
-            ...(run.originDeviceId
-              ? { defaultDeviceId: run.originDeviceId }
+            ...(effectiveDefaultDeviceId
+              ? { defaultDeviceId: effectiveDefaultDeviceId }
               : {}),
             allowedDevices: ctx.allowedDevices,
             tool: spec.name,
@@ -913,9 +931,14 @@ export function createToolExecutionPipeline(
       spec.name === "shell"
         ? []
         : callSources(spec.name, valid.args, result.deviceId);
+    const sourceDetail =
+      spec.name === "shell" ? safeCommandHint(valid.args.command) : undefined;
     const found = ctx.foundIn(
       place ?? { kind: "tool", tool: spec.name, deviceId: result.deviceId },
-      deviceOwner ? { ownerId: deviceOwner } : {},
+      {
+        ...(deviceOwner ? { ownerId: deviceOwner } : {}),
+        ...(sourceDetail ? { sourceDetail } : {}),
+      },
     );
     const masked = (text: string): string => {
       let out = text;
@@ -956,6 +979,25 @@ export function createToolExecutionPipeline(
       });
     }
     if (result.attachments) state.attachments.push(...result.attachments);
+    if (spec.name === "desktop" && result.status === "ok" && !confined) {
+      const ownedDevice = storage.devices?.get(userId, result.deviceId);
+      if (ownedDevice && ownedDevice.revokedAt === undefined) {
+        const boxIds = extractRunningDesktopBoxIds(
+          valid.args.action,
+          cleaned,
+          valid.args.boxId,
+        );
+        const parsedName = UntrustedLabel.min(1).safeParse(ownedDevice.name);
+        const deviceName = parsedName.success ? parsedName.data : undefined;
+        for (const boxId of boxIds) {
+          state.addDesktop({
+            deviceId: result.deviceId,
+            boxId,
+            ...(deviceName !== undefined ? { deviceName } : {}),
+          });
+        }
+      }
+    }
     ctx.putStep({
       id: newId("traceStep"),
       index: state.nextStepIndex(),

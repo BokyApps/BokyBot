@@ -87,7 +87,12 @@ export function browserWebAuthn(): WebAuthn | undefined {
   ) {
     return undefined;
   }
-  const json = (c: unknown) => (c as { toJSON(): unknown }).toJSON();
+  const json = (c: unknown) => {
+    if (!c || typeof (c as { toJSON?: unknown }).toJSON !== "function") {
+      throw new DOMException("No passkey was selected.", "NotFoundError");
+    }
+    return (c as { toJSON(): unknown }).toJSON();
+  };
   return {
     create: async (o) =>
       json(
@@ -102,6 +107,34 @@ export function browserWebAuthn(): WebAuthn | undefined {
         }),
       ),
   };
+}
+
+function classifyWebAuthnError(err: unknown): string {
+  const name =
+    err && typeof err === "object" && "name" in err
+      ? String((err as { name?: unknown }).name ?? "")
+      : "";
+  const msg =
+    err && typeof err === "object" && "message" in err
+      ? String((err as { message?: unknown }).message ?? "")
+      : "";
+  if (name === "NotSupportedError") return "no_webauthn";
+  if (name === "SecurityError") return "webauthn_security";
+  if (name === "InvalidStateError") return "passkey_exists";
+  if (name === "NotFoundError") return "no_passkey";
+  if (name === "AbortError") return "cancelled";
+  if (name === "NotAllowedError") {
+    if (
+      /asset ?link|privileged|not configured|not supported|origin/i.test(msg)
+    ) {
+      return "webauthn_security";
+    }
+    if (/no (matching )?(credentials?|passkeys?)/i.test(msg)) {
+      return "no_passkey";
+    }
+    return "cancelled";
+  }
+  return "passkey_failed";
 }
 
 export function authApi(
@@ -143,13 +176,17 @@ export function authApi(
     let response: unknown;
     try {
       response = await run(o.options);
-    } catch {
-      // The person cancelled, or the authenticator refused: not an error worth details.
-      return { ok: false, code: "cancelled" };
+    } catch (err) {
+      return { ok: false, code: classifyWebAuthnError(err) };
     }
-    return result(
+    if (!response) return { ok: false, code: "no_passkey" };
+    const verified = await result(
       await post(verifyPath, { ceremony: o.ceremony, response, ...extra }),
     );
+    if (!verified.ok && verified.code === "invalid") {
+      return { ...verified, code: "passkey_invalid" };
+    }
+    return verified;
   }
 
   return {
@@ -329,6 +366,25 @@ export const AUTH_ERROR: Record<string, string> = {
   no_passkeys:
     "Passkeys need the Hub's name in the address bar (localhost or a domain), not an IP address.",
   no_webauthn: "This browser can't use passkeys here.",
+  webauthn_security:
+    "Passkeys aren't allowed in this view or address. Open BokyBot in your browser or use your password.",
+  no_passkey:
+    "No matching passkey was found on this device. Use your password instead.",
+  passkey_exists: "This passkey is already saved on this device.",
+  passkey_invalid:
+    "That passkey wasn't recognized for this account. Try another passkey or use your password.",
+  passkey_failed:
+    "Couldn't finish the passkey check. Try again or use your password.",
+  android_reauth_update:
+    "In-app passkey confirmation needs the latest BokyBot Android app. Update the app or use your password above.",
+  reauth_unavailable:
+    "Couldn't open your browser to confirm with a passkey. Use your password instead.",
+  reauth_timeout:
+    "Passkey confirmation timed out. Try again or use your password.",
+  reauth_network:
+    "Couldn't reach the Hub to finish confirming. Check your connection and try again.",
+  internal_error:
+    "The Hub ran into a server error. Try again, or use your password.",
   cancelled: "Cancelled.",
   limit: "You have the most passkeys allowed. Remove one first.",
   bad_invite: "This invite link doesn't work any more. Ask for a new one.",
@@ -337,11 +393,12 @@ export const AUTH_ERROR: Record<string, string> = {
   origin: "This request didn't come from the Hub's own page.",
 };
 
-export const authError = (r: { code: string; message?: string }): string =>
+export const authError = (r: { code: string; message?: string }): string => {
   // Only the rule-naming messages (password length, login name) are worth echoing.
-  r.code === "invalid" && r.message?.includes(":")
-    ? r.message
-    : (AUTH_ERROR[r.code] ?? "Something went wrong. Try again.");
+  if (r.code === "invalid" && r.message?.includes(":")) return r.message;
+  if (/^http_5\d\d$/.test(r.code)) return AUTH_ERROR.internal_error as string;
+  return AUTH_ERROR[r.code] ?? "Something went wrong. Try again.";
+};
 
 /** The invite token from `#token=…` on `/invite`, if it looks like one. */
 export function fragmentInviteToken(hash: string): string | undefined {

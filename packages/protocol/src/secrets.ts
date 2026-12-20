@@ -386,6 +386,20 @@ export const SecretQuarantine = z
     /** What the detector calls it ("OpenAI-style key"), from the rule that matched. */
     label: modelTextLine(64),
     source: SecretSource,
+    /**
+     * Conversation or background task thread where it was found. Populated ONLY when the
+     * hold's owner is the run's own user (never leaked across shared-device tenants, INV-04).
+     */
+    conversationId: ConversationId.optional(),
+    /**
+     * Plain-English title of the chat or background task where it was found (scrubbed, INV-07).
+     */
+    contextTitle: modelTextLine(120).optional(),
+    /**
+     * Safe, scrubbed summary of what was running when it was found (e.g. a command head like
+     * `cat .env` or MCP tool name; never raw secret values, INV-07).
+     */
+    sourceDetail: modelTextLine(120).optional(),
     /** Always `quarantinePlaceholder(label, id)`, so it can't carry anything else. */
     placeholder: z.string(),
     status: QuarantineStatus,

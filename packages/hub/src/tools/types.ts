@@ -29,6 +29,8 @@ export interface HubToolContext {
   /** OB-68: absent reads as `tainted` (fail closed). */
   outsideTaint?: boolean;
   taintSources?: readonly string[];
+  /** True when the user explicitly clicked Approve on this specific tool call. */
+  approvedByUser?: boolean;
   signal: AbortSignal;
   ceiling?: SafetyPreset;
   /** OB-92: emitting model fixed at dispatch time. */

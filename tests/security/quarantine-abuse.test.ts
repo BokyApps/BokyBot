@@ -56,7 +56,7 @@ const { MockLlm, reply } = mockLlm;
 const CANARY = `sk-test-CANARY${"q7W2e9R4".repeat(4)}`;
 /** A second key, for the cases whose canary is in the source rather than the output. */
 const OTHER = `sk-test-OTHER${"m3N8b5V1".repeat(4)}`;
-const HELD = /\[secret held: OpenAI-style key, q_[0-9a-z]+\]/;
+const HELD = /\[secret held: OpenAI-style key \(sk-••••\), q_[0-9a-z]+\]/;
 /** Far more keys in one page than the cap, so the cap does the work, not the page size. */
 const FAKE_KEY_COUNT = 300;
 

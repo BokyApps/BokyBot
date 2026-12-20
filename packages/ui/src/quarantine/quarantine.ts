@@ -28,28 +28,101 @@ export function quarantineKindText(kind: QuarantineKind): string {
   return KIND_TEXT[kind];
 }
 
-const BARE_INBOX_LABELS: Readonly<Record<string, string>> = {
-  token: "Held token",
-  secret: "Held secret",
-  password: "Held password",
-  "api key": "Held API key",
-  "private key": "Held private key",
+const GENERIC_DISPLAY_LABELS: Readonly<Record<string, string>> = {
+  token: "Detected access token",
+  secret: "Detected credential",
+  password: "Detected password",
+  "api key": "Detected API key",
+  "private key": "Detected private key",
+};
+
+const TOOL_LABELS: Readonly<Record<string, string>> = {
+  shell: "Terminal command",
+  files_read: "File read",
+  files_grep: "File search",
+  files_glob: "File search",
+  files_list: "Directory listing",
+  files_stat: "File inspection",
+  files_write: "File write",
+  files_edit: "File edit",
+  web_fetch: "Web fetch",
+  web_search: "Web search",
+  browser: "Browser session",
+  terminal_open: "Interactive terminal",
+  terminal_send: "Interactive terminal",
+  terminal_read: "Interactive terminal",
+  coding_cli: "Coding CLI",
+  sandbox: "Sandbox command",
+  runtime_bash: "Agent terminal",
+  runtime_shell: "Agent terminal",
+  runtime_execute: "Agent terminal",
+  runtime_read: "Agent file read",
+  runtime_glob: "Agent file search",
+  runtime_grep: "Agent file search",
+  runtime_fetch: "Agent web fetch",
+  runtime_webfetch: "Agent web fetch",
+  runtime_search: "Agent web search",
+  runtime_other: "Agent tool output",
+  redacted: "Tool output",
 };
 
 /**
- * Concise title for the "Needs You" inbox: bare generic labels ("token", "API key") become
- * "Held token" / "Held API key", while specific static labels ("GitHub token (ghp_••••)",
- * "DB_PASSWORD") are returned directly without redundant wrapping.
+ * Plain-English label for a tool name so internal identifiers like `runtime_other`,
+ * `shell`, or `mcp_hub_*` never appear raw in the UI.
  */
-export function quarantineInboxTitle(
+export function humanizeToolSource(tool: string): string {
+  const clean = visible(tool.trim());
+  const lower = clean.toLowerCase();
+  if (lower.startsWith("mcp_hub_")) {
+    return humanizeToolSource(clean.slice("mcp_hub_".length));
+  }
+  const direct = TOOL_LABELS[lower];
+  if (direct) return direct;
+  if (lower.startsWith("mcp_")) {
+    const rest = clean.slice(4);
+    const sep = rest.indexOf("_");
+    if (sep > 0 && sep < rest.length - 1) {
+      const server = rest.slice(0, sep).replaceAll("_", " ");
+      const action = rest.slice(sep + 1).replaceAll("_", " ");
+      const capServer = server.charAt(0).toUpperCase() + server.slice(1);
+      return `${capServer} tool (${action})`;
+    }
+    return `Connected tool (${rest.replaceAll("_", " ")})`;
+  }
+  if (lower.startsWith("runtime_")) {
+    const rest = clean.slice("runtime_".length).replaceAll("_", " ").trim();
+    if (!rest || rest.toLowerCase() === "other") return "Agent tool output";
+    return `Agent ${rest}`;
+  }
+  const words = clean.replaceAll("_", " ").trim();
+  if (!words) return "Tool output";
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/**
+ * Clear, plain-English title for a held secret. Generic fallback labels ("secret",
+ * "API key", "token") become descriptive phrases ("Detected credential", "Detected API key")
+ * instead of opaque "Held secret" / "API key: API key" text, while specific detected labels
+ * ("GitHub token (ghp_••••)", "OpenAI-style key (sk-••••)", "DB password") render directly.
+ */
+export function quarantineDisplayTitle(
   quarantine: Pick<SecretQuarantine, "label" | "kind">,
 ): string {
   const trimmed = quarantine.label.trim();
   if (trimmed === "") {
-    const kindText = KIND_TEXT[quarantine.kind];
-    return `Held ${quarantine.kind === "api_key" ? kindText : kindText.toLowerCase()}`;
+    return (
+      GENERIC_DISPLAY_LABELS[KIND_TEXT[quarantine.kind].toLowerCase()] ??
+      "Detected credential"
+    );
   }
-  return BARE_INBOX_LABELS[trimmed.toLowerCase()] ?? trimmed;
+  return GENERIC_DISPLAY_LABELS[trimmed.toLowerCase()] ?? visible(trimmed);
+}
+
+/** Backwards-compatible alias for {@link quarantineDisplayTitle}. */
+export function quarantineInboxTitle(
+  quarantine: Pick<SecretQuarantine, "label" | "kind">,
+): string {
+  return quarantineDisplayTitle(quarantine);
 }
 
 const INCLUDE_PARENT_FILENAME =
@@ -82,12 +155,14 @@ function compactUrl(raw: string): string {
 export interface CompactSourceOptions {
   botName?: string | undefined;
   deviceName?: string | undefined;
+  sourceDetail?: string | undefined;
 }
 
 /**
- * Compact one-line source text for triage cards: concise basename (or `parent/base` for
- * dotfiles/`credentials`/`config`), compact tool name, `host + pathname` for URLs, or
- * `"Chat message"`, optionally suffixed with `on <device>` and `· <bot>`.
+ * Compact one-line source text: concise basename (or `parent/base` for
+ * dotfiles/`credentials`/`config`), humanized tool name (never `runtime_other`),
+ * `host + pathname` for URLs, or `"Chat message"`, optionally suffixed with
+ * `on <device>` and `· <bot>`.
  */
 export function quarantineCompactSourceText(
   source: SecretSource,
@@ -101,9 +176,13 @@ export function quarantineCompactSourceText(
     case "url":
       base = compactUrl(source.url);
       break;
-    case "tool":
-      base = visible(source.tool);
+    case "tool": {
+      const toolLabel = humanizeToolSource(source.tool);
+      base = options?.sourceDetail
+        ? `${toolLabel} (${visible(options.sourceDetail)})`
+        : toolLabel;
       break;
+    }
     case "message":
       base = "Chat message";
       break;
@@ -118,12 +197,13 @@ export function quarantineCompactSourceText(
 }
 
 /**
- * Where the value was found, as a phrase. The path, URL and tool name are untrusted text
- * the Hub has already scrubbed (P-09); hidden characters still show as escapes.
+ * Where the value was found, as a plain-English phrase. The path, URL and tool name are
+ * untrusted text the Hub has already scrubbed (P-09); hidden characters still show as escapes.
  */
 export function quarantineSourceText(
   source: SecretSource,
   deviceName?: string,
+  sourceDetail?: string,
 ): string {
   const on = (deviceId: string) =>
     deviceName !== undefined ? visible(deviceName) : `device ${deviceId}`;
@@ -132,8 +212,11 @@ export function quarantineSourceText(
       return `in ${visible(source.path)} on ${on(source.deviceId)}`;
     case "url":
       return `at ${visible(source.url)}`;
-    case "tool":
-      return `in what ${visible(source.tool)} returned${source.deviceId ? ` on ${on(source.deviceId)}` : ""}`;
+    case "tool": {
+      const toolLabel = humanizeToolSource(source.tool);
+      const detail = sourceDetail ? ` (${visible(sourceDetail)})` : "";
+      return `in ${toolLabel}${detail}${source.deviceId ? ` on ${on(source.deviceId)}` : ""}`;
+    }
     case "message":
       return "in a chat message";
   }

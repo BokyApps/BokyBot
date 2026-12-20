@@ -7,6 +7,7 @@ import {
   ErrorCode,
   type ErrorInfo,
   LIMITS,
+  MAX_MESSAGE_DESKTOPS,
   newId,
   RpcError,
   type Run,
@@ -187,6 +188,7 @@ export function finalizeRunAnswer(params: {
     attachments?: Run["status"] extends string
       ? TurnState["attachments"]
       : never;
+    desktops?: Run["status"] extends string ? TurnState["desktops"] : never;
   }) => Run;
   logger: Logger;
   afterRun?:
@@ -227,10 +229,12 @@ export function finalizeRunAnswer(params: {
   const attachments = sliceFromEnd
     ? state.attachments.slice(-maxAttachments)
     : state.attachments.slice(0, maxAttachments);
+  const desktops = state.desktops.slice(0, MAX_MESSAGE_DESKTOPS);
   const ended = finishOk({
     text: finalText,
     conversationId: run.conversationId,
     ...(attachments.length > 0 ? { attachments } : {}),
+    ...(desktops.length > 0 ? { desktops } : {}),
   });
   runAfterHook(logger, afterRun, userId, bot, ended, finalText);
   return ended;
@@ -617,6 +621,7 @@ export function createRunFinisher(deps: {
           ...(answer.attachments?.length
             ? { attachments: answer.attachments }
             : {}),
+          ...(answer.desktops?.length ? { desktops: answer.desktops } : {}),
           ...(requester ? { requestedBy: requester } : {}),
           createdAt: answerAt,
         });

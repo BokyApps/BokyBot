@@ -126,10 +126,31 @@ export function touchedDeviceIds(steps: readonly TraceStep[]): string[] {
   }
   return ids;
 }
+/** Strip common inline/block Markdown tokens for single-line sidebar previews. */
+function stripMarkdownPreview(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " [code] ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*$/gm, " ")
+    .replace(/\s*\|\s*/g, " · ")
+    .replace(/(\*\*|__)(.*?)\1/g, "$2")
+    .replace(/(^|[\s(])(\*|_)([^*_]+)\2(?=[\s).,!?;:]|$)/g, "$1$3")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "");
+}
+
 /** A bot row's one-line preview: untrusted text, flattened to one line, kept short. */
 export function previewText(text: string | undefined): string | undefined {
-  const line = (text === undefined ? undefined : heldSecretsAsText(text))
+  const line = (
+    text === undefined
+      ? undefined
+      : stripMarkdownPreview(heldSecretsAsText(text))
+  )
     ?.replace(/[\s\p{Cc}]+/gu, " ")
+    .replace(/^(?:·\s*)+|(?:\s*·)+$/g, "")
     .trim()
     .slice(0, 160);
   return line === "" ? undefined : line;

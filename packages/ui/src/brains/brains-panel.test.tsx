@@ -501,14 +501,14 @@ test("Brains is one left-aligned column of logo cards ordered like with like, wi
   expect(list.className).toContain("max-w-[45rem]");
   expect(list.className).toContain("flex-col");
   expect(list.className).not.toContain("grid");
-  // Every Claude Code account together (sorted by name), then each runtime, then APIs.
+  // Every Claude Code account together (sorted by name), then each installed/configured runtime, then APIs.
+  // Codex is not installed and not configured (0 bots), so it stays hidden until added.
   expect(titles(q)).toEqual([
     "Claude Code – Broken",
     "Claude Code – Offline",
     "Claude Code – Personal",
     "Claude Code – Refused login",
     "Claude Code – Work",
-    "Codex – Codex",
     "Grok – default",
     "OpenCode – default",
     "Command Code – default",
@@ -527,7 +527,7 @@ test("Brains is one left-aligned column of logo cards ordered like with like, wi
   // The logos are decorative: the title carries the name.
   expect(q.queryAllByRole("img")).toHaveLength(0);
   expect(q.getAllByText("API", { exact: true })).toHaveLength(2);
-  expect(q.getAllByText("Subscription")).toHaveLength(9);
+  expect(q.getAllByText("Subscription")).toHaveLength(8);
 });
 
 test("a card's header is one button that opens its actions and closes them again, for a keyboard or screen reader", async () => {
@@ -678,12 +678,17 @@ test("a runtime with nothing to update shows its version as plain text, and Chec
   ).toBeTruthy();
 });
 
-test("a not-installed harness offers Install once, and an install that fails keeps its reason", async () => {
+test("a not-installed harness is reachable via Add a brain, offers Install once, and an install that fails keeps its reason", async () => {
   jest.useFakeTimers();
   try {
     const h = hub();
     const q = await h.open();
-    const codex = await open(row(q, "Codex – Codex"));
+    expect(
+      q.queryByRole("button", { name: /^Codex – Codex(?: |$)/ }),
+    ).toBeNull();
+    await click(q, "Add a brain");
+    await click(q, "Add Codex");
+    const codex = row(q, "Codex – Codex");
     expect(codex.getByText("Not installed")).toBeTruthy();
     expect(codex.queryByRole("button", { name: "Sign in" })).toBeNull();
     // A stand-in card has no account on the Hub to rename.
@@ -1240,6 +1245,8 @@ test("Antigravity explains the Terms of Service risk and never offers approval r
 
 test("Use for approvals is offered only on ready Claude Code, Grok and Codex accounts and enabled API brains", async () => {
   const h = hub();
+  // Enable Codex so the uninstalled card stays visible and we can verify it cannot judge.
+  (h.state.runtimes[1] as RuntimeView).enabled = true;
   const q = await h.open();
   for (const title of [
     "OpenCode – default",
@@ -1644,4 +1651,105 @@ test("adding a Settings account during another sign-in refreshes, surfaces the a
       ([method, params]) => method === "runtime.scan" && params.fresh === true,
     ),
   ).toBe(true);
+});
+
+test("hides brains that are neither installed nor configured (like OpenCode – default) while keeping installed, configured, or bot-assigned ones", async () => {
+  const h = hub();
+  const opencodeIndex = h.state.harnesses.findIndex((x) => x.id === "opencode");
+  const opencodeRuntimeIndex = h.state.runtimes.findIndex(
+    (x) => x.id === "opencode",
+  );
+  h.state.harnesses[opencodeIndex] = {
+    id: "opencode",
+    found: "none",
+    tooOld: false,
+    adapter: "ready",
+    signIn: "unknown",
+    mode: "subscription",
+    accounts: [
+      account("default", "default", {
+        ready: false,
+        signIn: "unknown",
+        reason: "Not installed",
+      }),
+    ],
+  };
+  h.state.runtimes[opencodeRuntimeIndex] = {
+    id: "opencode",
+    status: "missing",
+    enabled: false,
+    bots: [],
+  };
+
+  // Uninstalled + unconfigured OpenCode and Codex stay hidden from AI Accounts.
+  const q = await h.open();
+  expect(titles(q)).not.toContain("OpenCode – default");
+  expect(titles(q)).not.toContain("Codex – Codex");
+  expect(titles(q)).toContain("Grok – default");
+  expect(titles(q)).toContain("Command Code – default");
+  expect(titles(q)).toContain("DeepSeek");
+
+  // Opening Add a brain still lets the owner surface and install OpenCode.
+  await click(q, "Add a brain");
+  expect(q.getByRole("button", { name: "Add OpenCode" })).toBeTruthy();
+  expect(q.getByRole("button", { name: "Add Codex" })).toBeTruthy();
+  await click(q, "Add OpenCode");
+  const openCodeCard = row(q, "OpenCode – default");
+  expect(openCodeCard.getByText("Not installed")).toBeTruthy();
+  expect(openCodeCard.getByRole("button", { name: "Install" })).toBeTruthy();
+  await rtl.act(async () => rtl.cleanup());
+
+  // Keeping visibility when a bot is assigned to the uninstalled brain.
+  h.state.bots.push({
+    ...f.boss,
+    id: "bot_opencode001" as Bot["id"],
+    name: "OpenCode Bot",
+    brain: { kind: "harness", runtimeId: "opencode", accountId: "default" },
+    model: undefined,
+  });
+  const qBot = await h.open();
+  expect(titles(qBot)).toContain("OpenCode – default");
+  expect(titles(qBot)).not.toContain("Codex – Codex");
+  await rtl.act(async () => rtl.cleanup());
+
+  // Keeping visibility when the account was renamed/configured (even with 0 bots).
+  h.state.bots.pop();
+  h.state.harnesses[opencodeIndex] = {
+    ...(h.state.harnesses[opencodeIndex] as HarnessView),
+    accounts: [
+      account("default", "Personal", {
+        ready: false,
+        signIn: "unknown",
+        reason: "Not installed",
+      }),
+    ],
+  };
+  const qConfigured = await h.open();
+  expect(titles(qConfigured)).toContain("OpenCode – Personal");
+  await rtl.act(async () => rtl.cleanup());
+
+  // Keeping visibility when the runtime is enabled or has a backup bot assigned.
+  h.state.harnesses[opencodeIndex] = {
+    ...(h.state.harnesses[opencodeIndex] as HarnessView),
+    accounts: [
+      account("default", "default", {
+        ready: false,
+        signIn: "unknown",
+        reason: "Not installed",
+      }),
+    ],
+  };
+  h.state.bots.push({
+    ...f.boss,
+    id: "bot_backup00001" as Bot["id"],
+    name: "Backup Bot",
+    backupBrain: {
+      kind: "harness",
+      runtimeId: "opencode",
+      accountId: "default",
+    },
+    model: undefined,
+  });
+  const qBackup = await h.open();
+  expect(titles(qBackup)).toContain("OpenCode – default");
 });

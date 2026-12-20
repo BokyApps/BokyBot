@@ -27,6 +27,7 @@ import {
   resolveEffectiveApprovalMode,
 } from "../../approvals/effective-mode.ts";
 import { attachmentMediaType } from "../../attachments/store.ts";
+import { safeCommandHint } from "../../quarantine/index.ts";
 import {
   runtimeApprovalPolicy,
   runtimeSandbox,
@@ -82,6 +83,18 @@ const NATIVE_SUBAGENT_TOOLS = new Set([
   "subagent",
 ]);
 const WRITE_TOOL_RE = /^(write|edit|create|patch|multiedit)/i;
+const HUB_UNTRUSTED_FENCE_RE = /(?:<<<)?UNTRUSTED-[0-9a-f]{8,32}/i;
+
+function isHubMcpRuntimeCall(
+  tool: string,
+  args: Record<string, unknown> | undefined,
+): boolean {
+  if (tool.startsWith("mcp_hub_") || tool.startsWith("mcp_boky_")) return true;
+  return (
+    typeof args?.name === "string" &&
+    (args.name.startsWith("mcp_hub_") || args.name.startsWith("mcp_boky_"))
+  );
+}
 
 export const DEFAULT_TASK_SILENT_STALL_MS = 5 * 60_000;
 
@@ -551,7 +564,9 @@ export async function executeRuntime(
           !folders.deviceId)
       ) {
         outcome = "allow";
-        if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
+        if (!scope.ownFiles && !isHubMcpRuntimeCall(req.tool, req.args)) {
+          markTainted([runtimeSourceOf(req.tool)]);
+        }
         return "allow";
       }
       const verdict = await options.authorize({
@@ -589,7 +604,9 @@ export async function executeRuntime(
       approvalId = verdict.approvalId;
       if (verdict.decision !== "allow") return "deny";
       outcome = "allow";
-      if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
+      if (!scope.ownFiles && !isHubMcpRuntimeCall(req.tool, req.args)) {
+        markTainted([runtimeSourceOf(req.tool)]);
+      }
       return "allow";
     } catch (e) {
       if (!signal.aborted) {
@@ -758,7 +775,14 @@ export async function executeRuntime(
   });
   const calls = new Map<
     string,
-    { callId: ToolCallId; tool: string; source: TrustSource; ownFiles: boolean }
+    {
+      callId: ToolCallId;
+      tool: string;
+      source: TrustSource;
+      ownFiles: boolean;
+      isHubMcp: boolean;
+      sourceDetail?: string;
+    }
   >();
   const turnController = new AbortController();
   const turnSignal = AbortSignal.any([signal, turnController.signal]);
@@ -863,11 +887,15 @@ export async function executeRuntime(
             },
           )
         ).ownFiles;
+        const isHubMcp = isHubMcpRuntimeCall(event.tool, event.args);
+        const sourceDetail = safeCommandHint(event.args.command);
         calls.set(event.id, {
           callId,
           tool,
           source: runtimeSourceOf(event.tool),
           ownFiles,
+          isHubMcp,
+          ...(sourceDetail ? { sourceDetail } : {}),
         });
         put({
           id: newId("traceStep"),
@@ -885,15 +913,27 @@ export async function executeRuntime(
         const call = calls.get(event.id);
         if (!call) continue;
         // OB-23: denied calls never ran; own-file reads don't taint.
-        if (!call.ownFiles && event.status !== "denied")
+        // Hub MCP calls (tool_search, tool_describe, tool_call) manage their own exact
+        // taint inside the Hub tool pipeline; don't double-taint clean schema lookups.
+        if (!call.ownFiles && !call.isHubMcp && event.status !== "denied")
           markTainted([call.source]);
-        const output = untrustedText(event.output, {
-          ownerId: userId,
-          runId,
-          botId: bot.id,
-          source: { kind: "tool", tool: call.tool },
-          exposed: true,
-        });
+        // Hub MCP tools are already scanned & quarantined by the Hub MCP dispatcher under
+        // their real device/file/tool source; never double-quarantine their JSON-escaped
+        // envelope under `runtime_other`, while still defensively scrubbing every byte.
+        const output =
+          call.isHubMcp || HUB_UNTRUSTED_FENCE_RE.test(event.output)
+            ? scrub(cleanUntrusted(event.output))
+            : untrustedText(event.output, {
+                ownerId: userId,
+                runId,
+                botId: bot.id,
+                conversationId: run.conversationId,
+                ...(call.sourceDetail
+                  ? { sourceDetail: call.sourceDetail }
+                  : {}),
+                source: { kind: "tool", tool: call.tool },
+                exposed: true,
+              });
         put({
           id: newId("traceStep"),
           index: state.nextStepIndex(),
@@ -1025,6 +1065,7 @@ export async function executeRuntime(
       ownerId: more?.ownerId ?? userId,
       runId,
       botId: bot.id,
+      conversationId: run.conversationId,
       source,
       ...(more?.exposed ? { exposed: true } : {}),
     }),

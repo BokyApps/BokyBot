@@ -14,12 +14,14 @@ import { fixtures as f } from "@bokybot/protocol/testing";
 import {
   canKeep,
   EMPTY_USE,
+  humanizeToolSource,
   isPending,
   keepInput,
   matchPlaceholder,
   QUARANTINE_NOT_TAKEN,
   quarantineAgeText,
   quarantineCompactSourceText,
+  quarantineDisplayTitle,
   quarantineErrorText,
   quarantineExpiryText,
   quarantineInboxTitle,
@@ -56,8 +58,14 @@ describe("U-34: what the card calls a found secret", () => {
       quarantineSourceText(
         { kind: "tool", tool: "shell", deviceId: f.pc.id },
         "PC",
+        "cat ~/.env",
       ),
-    ).toBe("in what shell returned on PC");
+    ).toBe("in Terminal command (cat ~/.env) on PC");
+    expect(quarantineSourceText({ kind: "tool", tool: "runtime_other" })).toBe(
+      "in Agent tool output",
+    );
+    expect(humanizeToolSource("runtime_other")).toBe("Agent tool output");
+    expect(humanizeToolSource("mcp_hub_shell")).toBe("Terminal command");
     expect(quarantineSourceText({ kind: "message" })).toBe("in a chat message");
   });
 
@@ -120,22 +128,22 @@ describe("U-34: what the card calls a found secret", () => {
     ).toBe("kept");
   });
 
-  test("quarantineInboxTitle formats bare generic labels and keeps specific labels direct", () => {
-    expect(quarantineInboxTitle({ kind: "token", label: "token" })).toBe(
-      "Held token",
+  test("quarantineDisplayTitle formats bare generic labels cleanly and keeps specific labels direct", () => {
+    expect(quarantineDisplayTitle({ kind: "token", label: "token" })).toBe(
+      "Detected access token",
     );
-    expect(quarantineInboxTitle({ kind: "api_key", label: "API key" })).toBe(
-      "Held API key",
-    );
-    expect(quarantineInboxTitle({ kind: "password", label: "password" })).toBe(
-      "Held password",
-    );
-    expect(quarantineInboxTitle({ kind: "token", label: "secret" })).toBe(
-      "Held secret",
+    expect(quarantineDisplayTitle({ kind: "api_key", label: "API key" })).toBe(
+      "Detected API key",
     );
     expect(
-      quarantineInboxTitle({ kind: "private_key", label: "private key" }),
-    ).toBe("Held private key");
+      quarantineDisplayTitle({ kind: "password", label: "password" }),
+    ).toBe("Detected password");
+    expect(quarantineDisplayTitle({ kind: "token", label: "secret" })).toBe(
+      "Detected credential",
+    );
+    expect(
+      quarantineDisplayTitle({ kind: "private_key", label: "private key" }),
+    ).toBe("Detected private key");
     expect(
       quarantineInboxTitle({
         kind: "token",
@@ -143,11 +151,11 @@ describe("U-34: what the card calls a found secret", () => {
       }),
     ).toBe("GitHub token (ghp_••••)");
     expect(
-      quarantineInboxTitle({ kind: "password", label: "DB_PASSWORD" }),
+      quarantineDisplayTitle({ kind: "password", label: "DB_PASSWORD" }),
     ).toBe("DB_PASSWORD");
   });
 
-  test("quarantineCompactSourceText formats concise basenames, parent/base for dotfiles/credentials/config, URLs, tools, and chat messages", () => {
+  test("quarantineCompactSourceText formats concise basenames, parent/base for dotfiles/credentials/config, URLs, humanized tools, and chat messages", () => {
     expect(
       quarantineCompactSourceText(
         { kind: "file", deviceId: f.pc.id, path: "~/.aws/credentials" },
@@ -178,9 +186,15 @@ describe("U-34: what the card calls a found secret", () => {
     expect(
       quarantineCompactSourceText(
         { kind: "tool", tool: "shell", deviceId: f.pc.id },
-        { botName: "Boss" },
+        { botName: "Boss", sourceDetail: "env" },
       ),
-    ).toBe("shell · Boss");
+    ).toBe("Terminal command (env) · Boss");
+    expect(
+      quarantineCompactSourceText(
+        { kind: "tool", tool: "runtime_other" },
+        { botName: "Terry" },
+      ),
+    ).toBe("Agent tool output · Terry");
     expect(
       quarantineCompactSourceText({
         kind: "url",

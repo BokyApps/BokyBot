@@ -763,3 +763,29 @@ test("an unavailable configured Approval brain is labelled as falling back to Au
     ).toBeTruthy();
   });
 });
+
+test("SecurityApprovalsPanel preserves `this` binding when calling class-based client.request", async () => {
+  const h = hub();
+  class BoundClient {
+    private readonly tag = "bound-ok";
+    constructor() {
+      Object.assign(this, h.client);
+    }
+    async request(method: string) {
+      if (this?.tag !== "bound-ok") {
+        throw new TypeError(
+          "Cannot read properties of undefined (reading 'tag')",
+        );
+      }
+      if (method === "brain.approval.get") {
+        return { brain: null };
+      }
+      return { brains: [] };
+    }
+  }
+  h.client = new BoundClient() as unknown as typeof h.client;
+  const q = await mount(h);
+  await rtl.waitFor(() => {
+    expect(q.getByText(/Automatic/)).toBeTruthy();
+  });
+});

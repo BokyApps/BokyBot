@@ -397,7 +397,7 @@ export function SettingsPage({
       <div className="flex min-w-0 flex-col rounded-card border border-border md:flex-row">
         <nav
           aria-label="Settings sections"
-          className="flex w-48 shrink-0 flex-col gap-1 rounded-l-card border-r border-border bg-surface p-2"
+          className="flex w-56 shrink-0 flex-col gap-1 rounded-l-card border-r border-border bg-surface p-2"
         >
           {shown.map((s) => (
             <button

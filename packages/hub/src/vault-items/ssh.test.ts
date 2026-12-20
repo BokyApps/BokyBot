@@ -1305,4 +1305,42 @@ writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify(process.argv.slice(
       ).toMatchObject({ status: "ok" });
     }
   });
+
+  test("summarize shows vault item label and remote host for both privileged and routine SSH calls", async () => {
+    const h = setupSshTool("/bin/true");
+    const devbox = await h.generateKey(h.alice.user.id, {
+      name: "Devbox",
+      sshUsername: "root",
+      hosts: ["166.0.104.211"],
+      bots: [h.alice.bot.id],
+    });
+
+    const cmd =
+      "uptime; free -h; su - sarel -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user status bokybot-node.service --no-pager -n 15' 2>&1 || true";
+    const privSummary = h.tool.summarize?.(
+      { item: devbox.id, host: "166.0.104.211", command: cmd },
+      h.alice.user.id,
+    );
+    expect(privSummary).toBe(
+      `This command asks for root over SSH on Devbox (root@166.0.104.211): ${cmd}`,
+    );
+    expect(privSummary).not.toContain("on the Hub");
+    expect(privSummary).not.toContain("home folder");
+    expect(privSummary).not.toContain("extra environment");
+
+    const routineSummary = h.tool.summarize?.(
+      { item: devbox.id, host: "166.0.104.211", command: "uptime; free -h" },
+      h.alice.user.id,
+    );
+    expect(routineSummary).toBe(
+      "Run over SSH on Devbox (root@166.0.104.211): uptime; free -h",
+    );
+
+    // Unknown or another user's handle falls back cleanly to the host argument without leaking names.
+    const otherSummary = h.tool.summarize?.(
+      { item: devbox.id, host: "166.0.104.211", command: "uptime" },
+      h.bob.user.id,
+    );
+    expect(otherSummary).toBe("Run over SSH on 166.0.104.211: uptime");
+  });
 });

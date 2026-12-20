@@ -126,7 +126,7 @@ export function createProactiveService(options: ProactiveServiceOptions) {
 
   const toolDef = defineTool({
     name: "remind_user",
-    description: `Schedule a one-shot follow-up in the current chat. action "schedule" needs title, prompt, and delayMinutes (1..43200) or runAt; "list", "cancel". Reply ${SILENT_TOKEN} to suppress posting.`,
+    description: `Schedule, list, or cancel a one-shot follow-up in the current chat. Always pass "action" ("schedule" | "list" | "cancel"); for "schedule" also pass "title", "prompt", and either "delayMinutes" (1..43200) or "runAt" (ISO timestamp), e.g. {"action":"schedule","title":"Call Smiths","prompt":"Remind user to call Smiths about their quote","delayMinutes":1}. Reply ${SILENT_TOKEN} when firing if nothing needs interrupting.`,
     params: RemindUserArgs,
     targetable: false,
     risk: "write",
@@ -176,6 +176,7 @@ export function createProactiveService(options: ProactiveServiceOptions) {
       const sources = ctx.taintSources ?? [];
       if (
         ctx.tainted &&
+        ctx.approvedByUser !== true &&
         (sources.length === 0 || sources.some((s) => s !== "hub"))
       ) {
         return toolError(

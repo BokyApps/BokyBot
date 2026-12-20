@@ -753,10 +753,11 @@ describe("Unified overlay back-stack (Android Back)", () => {
         clock: () => now,
       });
 
-      // Open Needs You and click "Jump to thread →"
+      // Held secrets are non-urgent and do NOT inflate the Needs You badge count (1 approval -> Needs You (1)),
+      // while the single compact Vault notice inside Needs You still links directly to Secret Vault.
       await rtl.act(async () => {
         rtl.fireEvent.click(
-          view.getByRole("button", { name: "Needs You (2)" }),
+          view.getByRole("button", { name: "Needs You (1)" }),
         );
       });
       await rtl.act(async () => {
@@ -773,7 +774,7 @@ describe("Unified overlay back-stack (Android Back)", () => {
       // Open Needs You again and click "Secret Vault →"
       await rtl.act(async () => {
         rtl.fireEvent.click(
-          view.getByRole("button", { name: "Needs You (2)" }),
+          view.getByRole("button", { name: "Needs You (1)" }),
         );
       });
       await rtl.act(async () => {

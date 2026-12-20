@@ -85,6 +85,82 @@ export function isPrivilegedCall(
 const clip = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max)}…` : text;
 
+export interface VaultSshTargetMeta {
+  name?: string | undefined;
+  sshUsername?: string | undefined;
+}
+
+/** Plain-English remote SSH target label for `vault_ssh` (never "the Hub"). */
+export function formatVaultSshTarget(
+  args: Record<string, unknown>,
+  item?: VaultSshTargetMeta | null,
+): string {
+  const rawHost = typeof args.host === "string" ? args.host.trim() : "";
+  const rawPort =
+    typeof args.port === "number" &&
+    Number.isInteger(args.port) &&
+    args.port >= 1 &&
+    args.port <= 65_535
+      ? args.port
+      : undefined;
+  const hostHasPort = rawHost.startsWith("[")
+    ? rawHost.includes("]:")
+    : rawHost.includes(":");
+  const hostWithPort =
+    rawHost !== ""
+      ? rawPort !== undefined && rawPort !== 22 && !hostHasPort
+        ? `${rawHost}:${rawPort}`
+        : rawHost
+      : "";
+  const rawUser =
+    typeof args.user === "string" && args.user.trim() !== ""
+      ? args.user.trim()
+      : typeof item?.sshUsername === "string" && item.sshUsername.trim() !== ""
+        ? item.sshUsername.trim()
+        : "";
+  const endpoint =
+    hostWithPort !== ""
+      ? rawUser !== ""
+        ? `${rawUser}@${hostWithPort}`
+        : hostWithPort
+      : "";
+  const label = typeof item?.name === "string" ? item.name.trim() : "";
+
+  let target: string;
+  if (label !== "" && endpoint !== "") {
+    target =
+      label.toLowerCase() === rawHost.toLowerCase() ||
+      label.toLowerCase() === endpoint.toLowerCase()
+        ? endpoint
+        : `${label} (${endpoint})`;
+  } else if (endpoint !== "") {
+    target = endpoint;
+  } else if (label !== "") {
+    target = label;
+  } else {
+    target = "a remote SSH host";
+  }
+  return clip(target, 120);
+}
+
+/** Plain-English approval summary for a `vault_ssh` call (omits local cwd/env wording). */
+export function vaultSshSummary(
+  args: Record<string, unknown>,
+  item?: VaultSshTargetMeta | null,
+  privileged = false,
+): string {
+  const target = formatVaultSshTarget(args, item);
+  const command = typeof args.command === "string" ? args.command.trim() : "";
+  if (privileged) {
+    return command !== ""
+      ? `This command asks for root over SSH on ${target}: ${clip(command, 500)}`
+      : `This command asks for root over SSH on ${target}`;
+  }
+  return command !== ""
+    ? `Run over SSH on ${target}: ${clip(command, 500)}`
+    : `Run a command over SSH on ${target}`;
+}
+
 /** Headline summary for a privileged approval card (SB-05). */
 export function privilegedSummary(
   args: Record<string, unknown>,
@@ -92,6 +168,9 @@ export function privilegedSummary(
   tool = "shell",
   line?: string,
 ): string {
+  if (tool === "vault_ssh") {
+    return vaultSshSummary(args, undefined, true);
+  }
   if (tool === "device_diagnostics") {
     const parts: string[] = [];
     if (Array.isArray(args.sections)) {

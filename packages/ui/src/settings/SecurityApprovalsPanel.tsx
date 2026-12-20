@@ -117,15 +117,17 @@ function ApprovalBrainSetting({ client }: { client: SecurityClient }) {
 
   useEffect(() => {
     let current = true;
-    const req = client.request;
-    if (req) {
-      void req("brain.approval.get", {})
+    if (client.request) {
+      void client
+        .request("brain.approval.get", {})
         .then(async ({ brain }) => {
           if (!current) return;
           const base = brainSummary(brain);
           setSummary(base);
-          if (!brain) return;
-          const listed = await req("brain.list", {}).catch(() => undefined);
+          if (!brain || !client.request) return;
+          const listed = await client
+            .request("brain.list", {})
+            .catch(() => undefined);
           if (!current || !Array.isArray(listed?.brains)) return;
           const targetId =
             brain.kind === "api"
