@@ -61,14 +61,14 @@ function hub(
           harnesses: [
             {
               id: "codex",
-              found: "none",
+              found: "system",
               tooOld: false,
               adapter: "ready",
               signIn: "signed-out",
             },
             {
               id: "claude-code",
-              found: "none",
+              found: "system",
               tooOld: false,
               adapter: "ready",
               signIn: "signed-out",
@@ -143,9 +143,12 @@ test("the owner's feature toggles restore the bar icons and settings stream chan
   );
   await rtl.act(async () => {});
   const q = rtl.within(view.container);
+  // FeaturesPanel lives inside Settings → Features & labs, so it shows "Off" rather than
+  // pointing back to Settings → Advanced.
+  expect(q.getAllByText(/· Off/)).toHaveLength(4);
   expect(
-    q.getAllByText(new RegExp(SCOPE_CUT_NOTE.replace(/[()]/g, "\\$&"))),
-  ).toHaveLength(4);
+    q.queryByText(new RegExp(SCOPE_CUT_NOTE.replace(/[()]/g, "\\$&"))),
+  ).toBeNull();
   for (const name of ["Routines", "Tasks"]) {
     await rtl.act(async () =>
       rtl.fireEvent.click(
@@ -154,6 +157,8 @@ test("the owner's feature toggles restore the bar icons and settings stream chan
     );
     expect(q.getByRole("button", { name: new RegExp(name) })).toBeTruthy();
   }
+  // Once Tasks is enabled for the owner, Routines lives inside Tasks instead of duplicating in the sidebar.
+  expect(q.queryByRole("button", { name: /Routines/ })).toBeNull();
   await rtl.act(async () =>
     h.store.applyEvents([
       {

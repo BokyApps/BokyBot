@@ -1,6 +1,8 @@
 /** OB-08b: Settings in prototype (A)'s layout, with the working panels in its sections. */
 import { afterEach, expect, test } from "bun:test";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
+import { phoneViewport } from "../../testing/phone.ts";
+import { setUiMode } from "../shared/ui-mode.tsx";
 import { fragmentTab, TABS } from "../shell/tabs.ts";
 import {
   SETTINGS_SECTIONS,
@@ -11,6 +13,7 @@ import {
 withDom();
 afterEach(async () => {
   await rtl.act(async () => rtl.cleanup());
+  setUiMode("basic");
   window.location.hash = "";
 });
 
@@ -67,21 +70,56 @@ test("one section shows at a time, a tap switches it and the address says which"
     />,
   );
   const q = rtl.within(view.container);
-  expect(q.getByRole("region", { name: "Bots" }).textContent).toContain(
+  // Default Basic mode uses friendly consumer labels.
+  expect(q.getByRole("region", { name: "Assistants" }).textContent).toContain(
     "the bots panel",
   );
   expect(q.queryByText("the brains panel")).toBeNull();
   await rtl.act(async () => {
-    rtl.fireEvent.click(q.getByRole("button", { name: /Brains/ }));
+    rtl.fireEvent.click(q.getByRole("button", { name: /AI Accounts/ }));
   });
-  expect(q.getByRole("region", { name: "Brains" }).textContent).toContain(
+  expect(q.getByRole("region", { name: "AI Accounts" }).textContent).toContain(
     "the brains panel",
   );
   expect(q.queryByText("the bots panel")).toBeNull();
   expect(
-    q.getByRole("button", { name: /Brains/ }).getAttribute("aria-current"),
+    q.getByRole("button", { name: /AI Accounts/ }).getAttribute("aria-current"),
   ).toBe("page");
   expect(urls).toEqual(["#settings/brains"]);
+});
+
+test("Basic mode hides Registry and Features & labs until toggled to Advanced, and icons are unique", async () => {
+  const view = rtl.render(
+    <SettingsPage
+      sections={{
+        bots: <p>bots</p>,
+        registry: <p>registry</p>,
+        advanced: <p>advanced</p>,
+      }}
+      replaceUrl={() => {}}
+    />,
+  );
+  const q = rtl.within(view.container);
+  const nav = q.getByRole("navigation", { name: "Settings sections" });
+  expect(
+    rtl
+      .within(nav)
+      .getAllByRole("button")
+      .map((b) => b.textContent),
+  ).toEqual(["🤖Assistants"]);
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Advanced" }));
+  });
+  expect(
+    rtl
+      .within(nav)
+      .getAllByRole("button")
+      .map((b) => b.textContent),
+  ).toEqual(["🤖Bots", "🧩Registry", "⚙️Features & labs"]);
+  expect(SETTINGS_SECTIONS.find((s) => s.id === "registry")?.icon).not.toBe(
+    SETTINGS_SECTIONS.find((s) => s.id === "advanced")?.icon,
+  );
 });
 
 test("a section with nothing for this user isn't offered, and a link to it opens the first one instead", () => {
@@ -104,11 +142,11 @@ test("a section with nothing for this user isn't offered, and a link to it opens
       .within(nav)
       .getAllByRole("button")
       .map((b) => b.textContent),
-  ).toEqual(["🤖Bots", "👤You & people"]);
-  expect(q.getByRole("region", { name: "Bots" })).toBeTruthy();
+  ).toEqual(["🤖Assistants", "👤Account"]);
+  expect(q.getByRole("region", { name: "Assistants" })).toBeTruthy();
 });
 
-test("an old #settings/brains link lands on Brains, and following another section's link switches to it", async () => {
+test("an old #settings/brains link lands on AI Accounts / Brains, and following another section's link switches to it", async () => {
   window.location.hash = "#settings/brains";
   const view = rtl.render(
     <SettingsPage
@@ -117,12 +155,12 @@ test("an old #settings/brains link lands on Brains, and following another sectio
     />,
   );
   const q = rtl.within(view.container);
-  expect(q.getByRole("region", { name: "Brains" })).toBeTruthy();
+  expect(q.getByRole("region", { name: "AI Accounts" })).toBeTruthy();
   await rtl.act(async () => {
     window.location.hash = "#settings/bots";
     window.dispatchEvent(new window.Event("hashchange"));
   });
-  expect(q.getByRole("region", { name: "Bots" })).toBeTruthy();
+  expect(q.getByRole("region", { name: "Assistants" })).toBeTruthy();
 });
 
 test("SV-03: the old #settings/safety link opens the Secret Vault and rewrites the address", () => {
@@ -136,9 +174,9 @@ test("SV-03: the old #settings/safety link opens the Secret Vault and rewrites t
     />,
   );
   const q = rtl.within(view.container);
-  expect(q.getByRole("region", { name: "Secret Vault" }).textContent).toContain(
-    "the vault panel",
-  );
+  expect(
+    q.getByRole("region", { name: "Privacy & Vault" }).textContent,
+  ).toContain("the vault panel");
   expect(urls).toEqual(["#settings/vault"]);
   window.location.hash = "";
 });
@@ -166,5 +204,61 @@ test("SettingsPage outer container does not clip dropdown menus with overflow-hi
   const nav = q.getByRole("navigation", { name: "Settings sections" });
   const outer = nav.parentElement as HTMLElement;
   expect(outer.className).not.toContain("overflow-hidden");
-  expect(nav.className).toContain("rounded-t-card");
+  expect(nav.className).toContain("rounded-l-card");
+});
+
+test("Security and Approvals is a section in Basic and Advanced, and #settings/security opens it", () => {
+  const security = SETTINGS_SECTIONS.find((s) => s.id === "security");
+  expect(security).toMatchObject({ label: "Security and Approvals" });
+  expect(security?.advancedOnly).toBeUndefined();
+  expect(settingsSectionFromHash("#settings/security")).toBe("security");
+  window.location.hash = "#settings/security";
+  const view = rtl.render(
+    <SettingsPage
+      sections={{
+        devices: <p>devices panel</p>,
+        security: <p>approvals panel</p>,
+      }}
+      replaceUrl={() => {}}
+    />,
+  );
+  const q = rtl.within(view.container);
+  expect(
+    q.getByRole("region", { name: "Security and Approvals" }).textContent,
+  ).toContain("approvals panel");
+  window.location.hash = "";
+});
+
+test("the phone index describes each row and opens only the requested panel", () => {
+  const restore = phoneViewport();
+  try {
+    const urls: string[] = [];
+    const q = rtl.render(
+      <SettingsPage
+        sections={{
+          bots: "bots panel",
+          security: "approval panel",
+          registry: "registry panel",
+        }}
+        replaceUrl={(url) => urls.push(url)}
+      />,
+    );
+    expect(q.queryByText("bots panel")).toBeNull();
+    expect(q.queryByRole("button", { name: "Registry" })).toBeNull();
+    rtl.fireEvent.click(q.getByRole("button", { name: "Advanced" }));
+    expect(q.getByRole("button", { name: "Registry" })).toBeTruthy();
+    const row = q.getByRole("button", { name: "Security and Approvals" });
+    expect(row.className).toContain("min-h-14");
+    expect(
+      document.getElementById(row.getAttribute("aria-describedby") ?? "")
+        ?.textContent,
+    ).toContain("approval mode");
+    rtl.fireEvent.click(row);
+    expect(q.getByText("approval panel")).toBeTruthy();
+    expect(q.queryByRole("group", { name: "Settings mode" })).toBeNull();
+    rtl.fireEvent.click(q.getByRole("button", { name: "Back to Settings" }));
+    expect(urls).toEqual(["#settings/security", "#settings"]);
+  } finally {
+    restore();
+  }
 });

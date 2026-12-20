@@ -22,7 +22,6 @@ const Request = z.discriminatedUnion("method", [
 const Query = z.object({ query: z.string().max(200) }).strict();
 const Name = z.object({ name: z.string().max(64) }).strict();
 const Call = Name.extend({ args: z.record(z.string(), z.unknown()) }).strict();
-/** DF-35: the in-process SDK server registers the discovery tools with these zod shapes. */
 export const discoveryShapes = {
   tool_search: Query.shape,
   tool_describe: Name.shape,
@@ -39,22 +38,17 @@ export interface McpResult {
   isError?: boolean;
 }
 export interface HubMcpEndpoint {
-  /** The SDK adapter registers these handlers in its in-process MCP transport. */
   listTools(): McpTool[];
   callTool(name: string, args: unknown): Promise<McpResult>;
-  /** Only pass this configuration to the child; it must never enter instructions or logs. */
   stdio(): { command: string; args: string[]; env: Record<string, string> };
   close(): void;
 }
-
-/** DF-64: one tool as the bridge exposes it: its MCP name, its Hub name, a one-line summary. */
 export interface HubToolEntry {
   name: string;
   target: string;
   summary: string;
 }
 
-/** The first sentence of a Hub-written description, with no fence marker or hidden text. */
 function summarize(description: string): string {
   const line = stripInvisible(description.split("\n")[0] ?? "")
     .replaceAll("<<<", "‹‹‹")
@@ -64,13 +58,11 @@ function summarize(description: string): string {
   return sentence.length > 120 ? `${sentence.slice(0, 119)}…` : sentence;
 }
 
-/** Words that ask what there is rather than name a tool ("what can I do?"). */
 const BROWSE = new Set(
   "a all any are available can do does have help i list me my of show the there these to tool tools use what which with you your".split(
     " ",
   ),
 );
-
 const discovery: McpTool[] = [
   {
     name: "tool_search",
@@ -94,7 +86,7 @@ const result = (text: string, isError = false): McpResult => ({
   ...(isError ? { isError } : {}),
 });
 
-/** DF-34: identity, tool ceiling and lifetime are captured here, never supplied by a peer. */
+/** DF-34: scoped Hub MCP bridge over a private bearer-protected Unix socket. */
 export function createHubMcp(options: {
   specs: readonly ToolSpec[];
   devices?: readonly string[];
@@ -105,9 +97,7 @@ export function createHubMcp(options: {
   addSecret?: (value: string) => () => void;
   logger?: Pick<Logger, "warn">;
 }): HubMcpEndpoint & {
-  /** DF-64: the exposed tools, for the run's instructions. Names and summaries only. */
   catalog(): HubToolEntry[];
-  /** Updates the bridge expiration deadline (e.g. once session setup finishes). */
   setExpiresAt(at: number): void;
 } {
   const now = options.now ?? Date.now;
@@ -119,24 +109,21 @@ export function createHubMcp(options: {
       target: string;
       action: string | undefined;
     }
-  >((spec) => {
-    if (spec.name === "memory_update")
-      return [
-        { ...spec, name: "remember", action: "add", target: spec.name },
-        { ...spec, name: "forget", action: "remove", target: spec.name },
-      ];
-    return [
-      {
-        ...spec,
-        name: spec.name === "memory_search" ? "search_memories" : spec.name,
-        target: spec.name,
-        action: undefined,
-      },
-    ];
-  });
-  // Reuse the exact node schema allowlist and description fence, rather than a second sanitizer.
-  // DF-34: a Hub name may already be 64 chars (`mcp_<server>_<tool>`), so one that no longer fits
-  // after `mcp_hub_` is truncated with a stable hash; `original` is the dispatch map back.
+  >((spec) =>
+    spec.name === "memory_update"
+      ? [
+          { ...spec, name: "remember", action: "add", target: spec.name },
+          { ...spec, name: "forget", action: "remove", target: spec.name },
+        ]
+      : [
+          {
+            ...spec,
+            name: spec.name === "memory_search" ? "search_memories" : spec.name,
+            target: spec.name,
+            action: undefined,
+          },
+        ],
+  );
   const specs: ToolSpec[] = [];
   const original = new Map<string, (typeof aliases)[number]>();
   for (const s of aliases) {
@@ -158,10 +145,10 @@ export function createHubMcp(options: {
                     properties: Object.fromEntries(
                       Object.entries(
                         (s.params.properties ?? {}) as Record<string, unknown>,
-                      ).filter(([key]) => key !== "action"),
+                      ).filter(([k]) => k !== "action"),
                     ),
                     required: Array.isArray(s.params.required)
-                      ? s.params.required.filter((key) => key !== "action")
+                      ? s.params.required.filter((k) => k !== "action")
                       : [],
                   }
                 : s.params,
@@ -188,8 +175,6 @@ export function createHubMcp(options: {
       summary: summarize(from?.description ?? ""),
     };
   });
-  // DF-64: a query that names nothing ("", "what can I do") lists every tool, as does one
-  // that matches none, so a harness never concludes it has no tools.
   const search = (query: string) => {
     const q = query.toLowerCase().trim();
     const words = q.split(/[^a-z0-9_]+/).filter((w) => w && !BROWSE.has(w));

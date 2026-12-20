@@ -114,7 +114,7 @@ describe("task interactive cards in bot chat (Hub security & wiring)", () => {
       kind: "desktop",
       status: "offline",
       createdAt: T0,
-      policy: approvalPolicy("manual"),
+      policy: approvalPolicy("paranoid"),
     });
 
     const sub = newPushTestSubscription();

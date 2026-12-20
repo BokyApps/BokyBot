@@ -10,8 +10,10 @@ import {
   type AndroidAppAvailability,
   AndroidAppPanel,
 } from "../android/AndroidAppPanel.tsx";
+import { PhoneControlsEntry } from "../android/PhoneControlsEntry.tsx";
 import type { AuthApi } from "../settings/auth-api";
 import { WhenFeature } from "../shared/features.tsx";
+import { WhenAdvanced } from "../shared/ui-mode.tsx";
 import { DevicesTab } from "../shell/DevicesTab.tsx";
 import { FolderRootsPanel } from "./FolderRootsPanel.tsx";
 
@@ -34,6 +36,7 @@ export function DevicesSettingsSection({
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-6">
+      <PhoneControlsEntry variant="card" />
       <WhenFeature feature="devices">
         <DevicesTab auth={{ api, totp }} initialManageDeviceId={undefined} />
       </WhenFeature>
@@ -44,7 +47,9 @@ export function DevicesSettingsSection({
         {...(loadAndroid !== undefined ? { load: loadAndroid } : {})}
       />
       {owner ? (
-        <FolderRootsPanel client={client} api={api} totp={totp} />
+        <WhenAdvanced>
+          <FolderRootsPanel client={client} api={api} totp={totp} />
+        </WhenAdvanced>
       ) : null}
     </div>
   );

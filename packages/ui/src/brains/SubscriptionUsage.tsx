@@ -473,17 +473,10 @@ export function SubscriptionUsagePanel({
     if (variant !== "popover") return;
     const onResize = () => {
       if (!button.current) return;
-      setAbove(
-        opensAbove(button.current.getBoundingClientRect(), window.innerWidth),
-      );
+      const rect = button.current.getBoundingClientRect();
+      setAbove(opensAbove(rect, window.innerWidth));
       if (open)
-        setPlace(
-          popoverPlace(
-            button.current.getBoundingClientRect(),
-            window.innerHeight,
-            window.innerWidth,
-          ),
-        );
+        setPlace(popoverPlace(rect, window.innerHeight, window.innerWidth));
     };
     onResize();
     window.addEventListener("resize", onResize);
@@ -544,7 +537,7 @@ export function SubscriptionUsagePanel({
           style={variant === "popover" ? place : undefined}
           className={
             variant === "popover"
-              ? "z-50 w-max overflow-y-auto rounded-card border border-border bg-surface p-3 shadow-lg"
+              ? "z-50 w-max max-w-[calc(100vw-1rem)] overflow-y-auto rounded-card border border-border bg-surface p-3 shadow-lg"
               : "mt-2 rounded-card border border-border bg-surface p-3"
           }
         >

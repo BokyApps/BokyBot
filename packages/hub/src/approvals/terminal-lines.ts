@@ -1,31 +1,11 @@
 /**
- * SB-05 + OB-90 terminal line state tracker.
- *
- * Tracks the committed pending command line per `${deviceId}\0${session}` across
- * `terminal_send` chunks. Classification inspects state read-only (`inspect`) and only
- * mutates committed state once a send is actually allowed (`commit`), so denied sends
- * never corrupt the buffer and approvals stay bound to the committed state (`versionOf`).
- *
- * For OB-90, destructive command classification happens at submission (Enter/`\r`/`\n`),
- * never on mid-line chunks like a split `>`. Reconstructed lines without editing/history/
- * cursor control sequences, continuations, or truncation are marked `reliable: true` and
- * may go to Smart's Approval Brain with the complete line; ambiguous submissions stay
- * human-only. SB-05's privileged helper detection (including `tab` completion of a helper
- * prefix) continues to see the reconstructed line on every chunk.
+ * SB-05 + OB-90 terminal line state tracker per `${deviceId}\0${session}`.
  */
 import { HELPERS } from "./privileged.ts";
 
 const MAX_LINE_CHARS = 4096;
 const MAX_SESSIONS = 1024;
-
-/** Keys that cleanly terminate or clear a line without introducing unobservable terminal edits. */
 const CLEAN_KEYS: ReadonlySet<string> = new Set(["enter", "ctrl+c", "ctrl+u"]);
-
-/**
- * Control characters (other than CR/LF, which act as Enter in `terminal_send`), ESC/CSI
- * sequences, TAB, BS, DEL, or invisible bidi/zero-width characters make exact line
- * reconstruction unreliable.
- */
 const AMBIGUOUS_TEXT_CHARS =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional detection of terminal control chars
   /[\x00-\x09\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
@@ -36,61 +16,35 @@ interface SessionState {
 }
 
 export interface TerminalInspection {
-  /** Session key (`${deviceId}\0${session}`). */
   key: string;
-  /** Committed state version observed at inspection time (for approval binding). */
   version: number;
-  /** True when this send submits a line (`\r`, `\n`, or `enter` key). */
   submitted: boolean;
-  /** Full reconstructed text for this chunk (committed buffer + text, with SB-05 tab completion). */
   line: string;
-  /** Complete submitted command line(s) up to the final line terminator, normalized to `\n`. */
   submittedLine: string;
-  /**
-   * True iff the reconstructed line has no cursor-movement/editing/history keys, control/
-   * escape sequences, continuations, or truncation.
-   */
   reliable: boolean;
 }
 
 export interface TerminalLines {
-  /**
-   * Read-only inspection of a `terminal_send` against the session's committed line state.
-   * Returns `null` when the call is not a `terminal_send` with a string session id.
-   */
   inspect(
     call: { tool: string; args: Record<string, unknown> },
     deviceId: string | undefined,
   ): TerminalInspection | null;
-  /**
-   * Commits an allowed `terminal_send` or `terminal_close` to the session's line state.
-   * Must only be called when the call is actually allowed/dispatched.
-   */
   commit(
     call: { tool: string; args: Record<string, unknown> },
     deviceId: string | undefined,
   ): void;
-  /** Current monotonic committed version for the call's session (0 if never committed). */
   versionOf(
     call: { tool: string; args: Record<string, unknown> },
     deviceId: string | undefined,
   ): number;
-  /**
-   * Convenience inspect+commit returning the reconstructed line string (or `null`),
-   * preserving SB-05's single-call API for tests.
-   */
   classify(
     call: { tool: string; args: Record<string, unknown> },
     deviceId: string | undefined,
   ): string | null;
-  /** Sessions with an active buffered line, for the bound. */
   readonly size: number;
 }
 
-/**
- * True when a submitted shell line leaves the shell in a PS2 continuation prompt
- * (trailing unescaped `\`, unclosed quote or grouping, heredoc `<<`, or dangling binary op).
- */
+/** True when a submitted line leaves the shell at a PS2 continuation prompt. */
 export function hasLineContinuation(line: string): boolean {
   if (line === "") return false;
   let inSingle = false;
@@ -133,24 +87,15 @@ export function hasLineContinuation(line: string): boolean {
       while (i < line.length && line[i] !== "\n") i++;
       continue;
     }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === "(") parenDepth++;
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === "(") parenDepth++;
     else if (ch === ")" && parenDepth > 0) parenDepth--;
     else if (ch === "{") braceDepth++;
     else if (ch === "}" && braceDepth > 0) braceDepth--;
     else if (ch === "<" && line[i + 1] === "<") {
-      if (line[i + 2] === "<") {
-        i += 2;
-      } else {
-        return true;
-      }
+      if (line[i + 2] === "<") i += 2;
+      else return true;
     }
   }
 
@@ -163,7 +108,6 @@ export function hasLineContinuation(line: string): boolean {
   ) {
     return true;
   }
-
   const trimmed = line.trimEnd();
   return (
     trimmed.endsWith("&&") ||
@@ -172,8 +116,13 @@ export function hasLineContinuation(line: string): boolean {
   );
 }
 
-function normalizeBreaks(text: string): string {
-  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+const normalizeBreaks = (text: string): string =>
+  text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+function evictOldest<K, V>(map: Map<K, V>, max: number): void {
+  if (map.size < max) return;
+  const oldest = map.keys().next().value;
+  if (oldest !== undefined) map.delete(oldest);
 }
 
 export function createTerminalLines(
@@ -191,10 +140,7 @@ export function createTerminalLines(
   const bumpVersion = (key: string): number => {
     const next = ++seq;
     versions.delete(key);
-    if (versions.size >= maxSessions * 2) {
-      const oldest = versions.keys().next().value;
-      if (oldest !== undefined) versions.delete(oldest);
-    }
+    evictOldest(versions, maxSessions * 2);
     versions.set(key, next);
     return next;
   };
@@ -205,10 +151,7 @@ export function createTerminalLines(
     const kept = truncated ? buffer.slice(-maxChars) : buffer;
     const nextAmbiguous = ambiguous || truncated;
     if (kept === "" && !nextAmbiguous) return;
-    if (lines.size >= maxSessions) {
-      const oldest = lines.keys().next().value;
-      if (oldest !== undefined) lines.delete(oldest);
-    }
+    evictOldest(lines, maxSessions);
     lines.set(key, { buffer: kept, ambiguous: nextAmbiguous });
   };
 
@@ -216,10 +159,9 @@ export function createTerminalLines(
     call: { tool: string; args: Record<string, unknown> },
     deviceId: string | undefined,
   ) => {
-    if (call.tool !== "terminal_send") return null;
-    const session = call.args.session;
-    if (typeof session !== "string") return null;
-    const key = keyOf(deviceId, session);
+    if (call.tool !== "terminal_send" || typeof call.args.session !== "string")
+      return null;
+    const key = keyOf(deviceId, call.args.session);
     const prev = lines.get(key);
     const before = prev?.buffer ?? "";
     const prevAmbiguous = prev?.ambiguous ?? false;
@@ -228,7 +170,7 @@ export function createTerminalLines(
     const text = typeof call.args.text === "string" ? call.args.text : "";
     const rawKeys = Array.isArray(call.args.keys) ? call.args.keys : [];
     const keys = rawKeys.filter((k): k is string => typeof k === "string");
-    const hasKey = (k: string): boolean => keys.includes(k);
+    const hasKey = (k: string) => keys.includes(k);
     const hasUnrecognizedKey =
       rawKeys.length !== keys.length || keys.some((k) => !CLEAN_KEYS.has(k));
 
@@ -243,22 +185,21 @@ export function createTerminalLines(
         ? line
         : `${line.slice(0, line.length - current.length)}${completed}`;
 
-    let submittedLine = "";
-    if (submitted) {
-      const rawSubmitted = hasKey("enter")
-        ? effective
-        : effective.slice(0, before.length + lastBreak);
-      submittedLine = normalizeBreaks(rawSubmitted).replace(/\n+$/g, "");
-    }
+    const submittedLine = submitted
+      ? normalizeBreaks(
+          hasKey("enter")
+            ? effective
+            : effective.slice(0, before.length + lastBreak),
+        ).replace(/\n+$/g, "")
+      : "";
 
     const chunkTextAmbiguous = AMBIGUOUS_TEXT_CHARS.test(text);
     const continuation = submitted && hasLineContinuation(submittedLine);
-    const truncated = line.length > maxChars;
     const reliable =
       !prevAmbiguous &&
       !hasUnrecognizedKey &&
       !chunkTextAmbiguous &&
-      !truncated &&
+      line.length <= maxChars &&
       !continuation;
 
     return {
@@ -283,15 +224,12 @@ export function createTerminalLines(
   };
 
   return {
-    inspect(call, deviceId) {
-      return evaluate(call, deviceId)?.inspection ?? null;
-    },
+    inspect: (call, deviceId) => evaluate(call, deviceId)?.inspection ?? null,
 
     commit(call, deviceId) {
       if (call.tool === "terminal_close") {
-        const session = call.args.session;
-        if (typeof session === "string") {
-          const key = keyOf(deviceId, session);
+        if (typeof call.args.session === "string") {
+          const key = keyOf(deviceId, call.args.session);
           lines.delete(key);
           bumpVersion(key);
         }
@@ -304,38 +242,35 @@ export function createTerminalLines(
 
       if (ev.hasKey("ctrl+c") || ev.hasKey("ctrl+u")) {
         lines.delete(key);
-        return;
-      }
-      if (ev.hasKey("enter")) {
-        if (ev.continuation) {
-          remember(key, "", true);
-        } else {
-          lines.delete(key);
-        }
-        return;
-      }
-      if (ev.hasBreak) {
+      } else if (ev.hasKey("enter")) {
+        if (ev.continuation) remember(key, "", true);
+        else lines.delete(key);
+      } else if (ev.hasBreak) {
         const tail = ev.completed ?? ev.current;
-        const tailAmbiguous =
+        remember(
+          key,
+          tail,
           ev.continuation ||
-          ev.hasUnrecognizedKey ||
-          (tail.length > 0 && AMBIGUOUS_TEXT_CHARS.test(tail));
-        remember(key, tail, tailAmbiguous);
-        return;
+            ev.hasUnrecognizedKey ||
+            (tail.length > 0 && AMBIGUOUS_TEXT_CHARS.test(tail)),
+        );
+      } else {
+        remember(
+          key,
+          ev.completed ?? ev.line,
+          ev.prevAmbiguous || ev.hasUnrecognizedKey || ev.chunkTextAmbiguous,
+        );
       }
-      const nextBuf = ev.completed ?? ev.line;
-      const nextAmbiguous =
-        ev.prevAmbiguous || ev.hasUnrecognizedKey || ev.chunkTextAmbiguous;
-      remember(key, nextBuf, nextAmbiguous);
     },
 
     versionOf(call, deviceId) {
-      if (call.tool !== "terminal_send" && call.tool !== "terminal_close") {
+      if (
+        (call.tool !== "terminal_send" && call.tool !== "terminal_close") ||
+        typeof call.args.session !== "string"
+      ) {
         return 0;
       }
-      const session = call.args.session;
-      if (typeof session !== "string") return 0;
-      return versions.get(keyOf(deviceId, session)) ?? 0;
+      return versions.get(keyOf(deviceId, call.args.session)) ?? 0;
     },
 
     classify(call, deviceId) {
@@ -355,15 +290,13 @@ export function createTerminalLines(
   };
 }
 
-/** The line with its last word replaced by the helper it completes to, if any. */
 function completeHelper(line: string): string | undefined {
   const word = line.trim().split(/\s+/).at(-1);
   if (word === undefined || word.length < 2) return undefined;
   for (const helper of HELPERS) {
     if (!helper.startsWith(word)) continue;
     const at = line.lastIndexOf(word);
-    if (at === -1) return undefined;
-    return `${line.slice(0, at)}${helper} `;
+    if (at !== -1) return `${line.slice(0, at)}${helper} `;
   }
   return undefined;
 }

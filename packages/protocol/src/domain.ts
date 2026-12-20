@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ConversationExternalApp } from "./bridge.ts";
 import { CapabilitySelections } from "./capabilities.ts";
 import {
   ErrorInfo,
@@ -15,6 +16,7 @@ import {
   Usage,
   untrustedText,
 } from "./common.ts";
+import { MessageDesktops } from "./desktop.ts";
 import { BotRepoAccess } from "./git.ts";
 import {
   ApprovalId,
@@ -36,6 +38,12 @@ import {
   WikiWriteId,
 } from "./ids.ts";
 import { ModelFilter } from "./model-filter.ts";
+import {
+  NodeBinaryName,
+  NodeUpdateErrorCode,
+  NodeUpdateId,
+  Sha256Hex,
+} from "./node-update.ts";
 import { CertSerial } from "./pairing.ts";
 import { BotProactive } from "./proactive.ts";
 import { ReasoningEffort } from "./reasoning.ts";
@@ -55,13 +63,53 @@ export const Role = z.enum(["owner", "member"]);
 export type Role = z.infer<typeof Role>;
 
 /**
- * The three approval modes (decisions.md, 2026-10-08), as presets of a `DevicePolicy`.
- * *Manual*: every write, exec and destructive call asks. *Smart*: untainted write and exec
- * run; on a tainted run the approval model decides or asks; destructive always asks. *YOLO*:
- * everything runs. Read runs in every mode.
+ * The three approval modes (decisions.md, 2026-10-08; renamed 2026-12-16), as presets of a
+ * `DevicePolicy`:
+ * - *Paranoid*: every write, exec and destructive call asks a person directly (as do
+ *   tainted runs, secret places, root commands and always-ask tools).
+ * - *Auto* (the default): reads run; everything else that would ask goes to Boss (the
+ *   Approval brain, else the user's Boss bot), which approves it unless approving would
+ *   plainly be a bad idea, and then asks the person with a plain-English reason why.
+ * - *Yolo*: no approvals at all.
+ * Read runs in every mode.
  */
-export const ApprovalMode = z.enum(["manual", "smart", "yolo"]);
+export const ApprovalMode = z.enum(["paranoid", "auto", "yolo"]);
 export type ApprovalMode = z.infer<typeof ApprovalMode>;
+
+/**
+ * Older names for the three modes, still accepted on input so an older client keeps
+ * working: `manual` / `cautious` / `ask` were Paranoid, `smart` was Auto, `off` / `bypass`
+ * were Yolo.
+ */
+const LEGACY_APPROVAL_MODES: Readonly<Record<string, ApprovalMode>> = {
+  paranoid: "paranoid",
+  manual: "paranoid",
+  cautious: "paranoid",
+  ask: "paranoid",
+  auto: "auto",
+  smart: "auto",
+  yolo: "yolo",
+  off: "yolo",
+  bypass: "yolo",
+};
+
+/** The canonical mode for a current or legacy name (case and spaces ignored), else undefined. */
+export function normalizeApprovalMode(raw: string): ApprovalMode | undefined {
+  const key = raw.trim().toLowerCase();
+  return Object.hasOwn(LEGACY_APPROVAL_MODES, key)
+    ? LEGACY_APPROVAL_MODES[key]
+    : undefined;
+}
+
+/**
+ * An approval mode on input (RPC params, stored rows): a legacy name is read as its
+ * canonical mode before validation; anything else fails like the plain enum.
+ */
+export const ApprovalModeInput = z.preprocess(
+  (raw) =>
+    typeof raw === "string" ? (normalizeApprovalMode(raw) ?? raw) : raw,
+  ApprovalMode,
+);
 
 /** V1 avatars are local presets, including the pixel builder; never URLs. */
 export const Avatar = z.string().regex(/^preset:[a-z0-9-]{1,32}$/);
@@ -73,8 +121,8 @@ export const User = z.object({
   role: Role,
   createdAt: Timestamp,
   disabled: z.boolean().default(false),
-  /** The user's approval mode (H-13): new devices and the Hub's own tools follow it. Absent: Smart. */
-  approvalMode: ApprovalMode.optional(),
+  /** The user's approval mode (H-13): new devices and the Hub's own tools follow it. Absent: Auto. */
+  approvalMode: ApprovalModeInput.optional(),
 });
 export type User = z.infer<typeof User>;
 
@@ -120,8 +168,129 @@ export const DeviceInfo = z.object({
       name: UntrustedLabel.optional(),
     })
     .optional(),
+  /** NU-01: the commit the node binary was built from, when its build said one. */
+  nodeCommit: UntrustedLabel.optional(),
+  /**
+   * NU-01: the SHA-256 of the running node binary (a compiled `bokybot-node` only). The Hub
+   * compares it with the binary it serves to tell an up-to-date node from an outdated one.
+   */
+  nodeBinarySha256: Sha256Hex.optional(),
+  /** NU-01: whether this node can replace its own binary when the Hub asks. */
+  selfUpdate: z
+    .object({
+      supported: z.boolean(),
+      writable: z.boolean(),
+      reason: z
+        .enum(["ok", "not_compiled", "not_writable", "unsupported_os"])
+        .optional(),
+    })
+    .optional(),
 });
 export type DeviceInfo = z.infer<typeof DeviceInfo>;
+
+// ── Remote node updates (NU-01) ─────────────────────────────────────────────────
+
+/**
+ * Where one device's remote update is. `idle`: nothing running (the view's
+ * `updateAvailable` says whether one is due); `queued`: waiting for an offline device to
+ * come back; `pushing`: the Hub asked the node and waits for its first progress; then the
+ * node's own stages; `updated` and `failed` are the outcome of the last attempt.
+ */
+export const DeviceUpdateStage = z.enum([
+  "idle",
+  "queued",
+  "pushing",
+  "downloading",
+  "verifying",
+  "installing",
+  "restarting",
+  "updated",
+  "failed",
+]);
+export type DeviceUpdateStage = z.infer<typeof DeviceUpdateStage>;
+
+/** Why the Hub can't push an update to a device. A fixed list the UI words itself. */
+export const DeviceUpdateUnsupportedReason = z.enum([
+  /** The Hub's own device: it updates with the Hub's container. */
+  "hub_managed",
+  /** A phone or tablet: it updates through its app. */
+  "mobile_app",
+  /** A token-only device with no pinned Hub key: it can't check a signed update. */
+  "not_joined",
+  /** The Hub has no binary for this OS and CPU. */
+  "no_binary",
+  /** The node predates remote updates: it needs one update by the install command. */
+  "node_too_old",
+  /** The node runs from source (`bun run`), not as the compiled binary. */
+  "not_compiled",
+  /** The node's install folder isn't writable by the user it runs as. */
+  "not_writable",
+  /** The node runs on an OS or CPU remote updates don't cover. */
+  "unsupported_os",
+  /** The device never reported what it runs. */
+  "offline_unknown",
+]);
+export type DeviceUpdateUnsupportedReason = z.infer<
+  typeof DeviceUpdateUnsupportedReason
+>;
+
+/** Why the last update failed: the node's own codes plus the Hub's. */
+export const DeviceUpdateErrorCode = z.enum([
+  ...NodeUpdateErrorCode.options,
+  /** The node refused the request (a check failed on its side). */
+  "rejected",
+  /** Another update was already running on the node. */
+  "busy",
+  /** The node never got as far as restarting in time. */
+  "timeout",
+  /** The node didn't come back after restarting. */
+  "restart_timeout",
+  /** The node came back still running the old binary. */
+  "still_old",
+  /** The device can't take a remote update any more (it reported so on reconnect). */
+  "unsupported",
+]);
+export type DeviceUpdateErrorCode = z.infer<typeof DeviceUpdateErrorCode>;
+
+/** One owned device's update status, as `device.update.*` and the `device.update` event carry it. */
+export const DeviceUpdateView = z.object({
+  deviceId: DeviceId,
+  online: z.boolean(),
+  /** What the node last reported; untrusted (source `node_info`). */
+  nodeVersion: UntrustedLabel.nullable(),
+  nodeCommit: UntrustedLabel.nullable(),
+  /** The binary this device would get, when the Hub builds one for it. */
+  targetName: NodeBinaryName.nullable(),
+  updateAvailable: z.boolean(),
+  pushSupported: z.boolean(),
+  unsupportedReason: DeviceUpdateUnsupportedReason.optional(),
+  stage: DeviceUpdateStage,
+  progressPct: z.number().int().min(0).max(100).optional(),
+  errorCode: DeviceUpdateErrorCode.optional(),
+  updateId: NodeUpdateId.optional(),
+  queuedAt: Timestamp.optional(),
+  /** When `stage` last changed. */
+  changedAt: Timestamp.optional(),
+});
+export type DeviceUpdateView = z.infer<typeof DeviceUpdateView>;
+
+/** One binary the Hub serves, with its digest when it has one. */
+export const NodeUpdateTarget = z.object({
+  name: NodeBinaryName,
+  os: z.enum(["linux", "darwin", "windows"]),
+  arch: z.enum(["x64", "arm64"]),
+  available: z.boolean(),
+  sha256: Sha256Hex.optional(),
+});
+export type NodeUpdateTarget = z.infer<typeof NodeUpdateTarget>;
+
+/** What the Hub has to hand out: its own version and the binaries it serves. */
+export const NodeUpdateCatalog = z.object({
+  hubVersion: UntrustedLabel.nullable(),
+  hubCommit: untrustedText(64).nullable(),
+  targets: z.array(NodeUpdateTarget).max(16),
+});
+export type NodeUpdateCatalog = z.infer<typeof NodeUpdateCatalog>;
 
 /**
  * Per-device policy (H-13): what happens to a call at each risk level. `autoWhenTainted`
@@ -135,21 +304,21 @@ export const DevicePolicy = z.object({
   destructive: PolicyMode,
   autoWhenTainted: z.array(Risk).max(4).default([]),
   /**
-   * *Smart* (H-13): on a tainted run, a call that asks only because of the taint goes to the
-   * approval model first, which runs it or asks the human. Absent means false.
+   * *Auto* (H-13): a call that would ask goes to Boss (the approval model) first, which
+   * runs it or asks the human with a reason. Absent means false: a person is asked directly.
    */
   judge: z.boolean().optional(),
 });
 export type DevicePolicy = z.infer<typeof DevicePolicy>;
 
-/** A user who never chose a mode has Smart, the default Sarel approved (2026-10-08). */
-export const DEFAULT_APPROVAL_MODE: ApprovalMode = "smart";
+/** A user who never chose a mode has Auto, the default Sarel approved (2026-10-08, 2026-12-16). */
+export const DEFAULT_APPROVAL_MODE: ApprovalMode = "auto";
 
 export function approvalPolicy(mode: ApprovalMode): DevicePolicy {
   switch (mode) {
-    case "manual":
+    case "paranoid":
       return defaultDevicePolicy();
-    case "smart":
+    case "auto":
       return {
         read: "auto",
         write: "auto",
@@ -200,19 +369,33 @@ export function defaultDevicePolicy(): DevicePolicy {
  * A named tool-safety preset a bot may carry (DA-08), offered in the bot editor. It is a
  * named `DevicePolicy` and acts only as a ceiling: `tighten` folds it onto each device
  * policy a run touches, so it can add an ask but never remove one the device's owner set
- * by hand (H-13). *cautious* asks before every write, command and destructive call;
- * *balanced* leaves an untainted write or command to run and asks once the run is tainted
- * (of a person, or of Smart's approval model only where the device's own policy asks one);
- * *full access* adds no limit at all, leaving each device's own settings to decide.
+ * by hand (H-13). The wire names predate the mode names and are kept for compatibility:
+ * *cautious* is Paranoid (asks a person before every write, command and destructive call);
+ * *balanced* is Auto (Boss approves what would ask, and asks a person only with a reason);
+ * *full access* is Yolo (adds no limit at all, leaving each device's own settings to decide).
  */
 export const SafetyPreset = z.enum(["cautious", "balanced", "full_access"]);
 export type SafetyPreset = z.infer<typeof SafetyPreset>;
 
 const PRESET_MODE: Record<SafetyPreset, ApprovalMode> = {
-  cautious: "manual",
-  balanced: "smart",
+  cautious: "paranoid",
+  balanced: "auto",
   full_access: "yolo",
 };
+
+/** The approval mode a bot's tool-safety preset stands for (DA-08). */
+export function safetyPresetMode(preset: SafetyPreset): ApprovalMode {
+  return PRESET_MODE[preset];
+}
+
+/** The tool-safety preset that carries an approval mode (DA-08). */
+export function modeSafetyPreset(mode: ApprovalMode): SafetyPreset {
+  return mode === "paranoid"
+    ? "cautious"
+    : mode === "auto"
+      ? "balanced"
+      : "full_access";
+}
 
 export function safetyPresetPolicy(preset: SafetyPreset): DevicePolicy {
   return approvalPolicy(PRESET_MODE[preset]);
@@ -226,6 +409,11 @@ export const Device = z.object({
   /** The device's owner. Only the owner and `sharedWith` users can target it. */
   userId: UserId,
   name: Name,
+  /**
+   * Original default name captured before the owner gave the device a custom name.
+   * Preserved so the device's prompt handle stays stable and the user can reset to default.
+   */
+  defaultName: Name.optional(),
   kind: DeviceKind,
   /** Last report from the node. Absent for a paired device that never connected. */
   info: DeviceInfo.optional(),
@@ -670,6 +858,61 @@ export const Bot = z.object({
 });
 export type Bot = z.infer<typeof Bot>;
 
+// ── Security and Approvals ─────────────────────────────────────────────────────
+
+/**
+ * Security and Approvals (decisions.md 2026-12-16): the approval mode one user chose for one
+ * of their bots on one device. It applies only while the bot has full system access
+ * (`sandbox.mode === "host"`); scoped-folder and sandboxed bots always run in Yolo. Without
+ * an override the bot follows the user's default mode.
+ */
+export const BotDeviceApprovalOverride = z.object({
+  botId: BotId,
+  deviceId: DeviceId,
+  mode: ApprovalMode,
+  updatedAt: Timestamp,
+});
+export type BotDeviceApprovalOverride = z.infer<
+  typeof BotDeviceApprovalOverride
+>;
+
+/** A bot as Security and Approvals lists it: enough to draw a row, nothing more. */
+export const ApprovalSettingsBot = z.object({
+  id: BotId,
+  name: Name,
+  avatar: Avatar,
+  sandboxMode: SandboxMode,
+  allowedDevices: z.union([
+    z.literal("all"),
+    z.array(DeviceId).max(LIMITS.list),
+  ]),
+  primary: z.literal(true).optional(),
+});
+export type ApprovalSettingsBot = z.infer<typeof ApprovalSettingsBot>;
+
+/** A device as Security and Approvals lists it. */
+export const ApprovalSettingsDevice = z.object({
+  id: DeviceId,
+  name: Name,
+  status: DeviceStatus,
+});
+export type ApprovalSettingsDevice = z.infer<typeof ApprovalSettingsDevice>;
+
+/**
+ * The effective approval mode of one call (decisions.md 2026-12-16), as the Hub resolves it
+ * for the run's own user: a bot that isn't on full system access (`sandboxed`, `scoped`)
+ * is always Yolo; a full-access bot uses its (bot, device) override, else the user's
+ * default, else Auto.
+ */
+export function effectiveApprovalMode(input: {
+  sandboxMode: SandboxMode | undefined;
+  override?: ApprovalMode | null | undefined;
+  defaultMode?: ApprovalMode | null | undefined;
+}): ApprovalMode {
+  if ((input.sandboxMode ?? "sandboxed") !== "host") return "yolo";
+  return input.override ?? input.defaultMode ?? DEFAULT_APPROVAL_MODE;
+}
+
 // ── Attachments ────────────────────────────────────────────────────────────────
 
 /**
@@ -695,6 +938,7 @@ export const AttachmentMediaType = z.enum([
   "audio/wav",
   "audio/ogg",
   "audio/webm",
+  "audio/mp4",
   "video/mp4",
   "video/webm",
   "application/pdf",
@@ -760,6 +1004,12 @@ export const Conversation = z.object({
    * as the default (`DEFAULT_TOPIC_EXPIRY_DAYS`); a main chat has none.
    */
   expiryDays: z.number().int().positive().max(3650).nullable().optional(),
+  /**
+   * External Bot Bridge: this conversation is the dedicated thread between one external app
+   * and `botId`. Read from the Hub's own link, never from a client. Absent for every other
+   * conversation, so clients that don't know the bridge see an ordinary topical chat.
+   */
+  externalApp: ConversationExternalApp.optional(),
 });
 export type Conversation = z.infer<typeof Conversation>;
 
@@ -824,7 +1074,19 @@ export const MessageEmail = z.object({
 });
 export type MessageEmail = z.infer<typeof MessageEmail>;
 
+/** Compact, non-recursive excerpt built by the Hub from a visible message. */
+export const MAX_REPLY_TEXT = 240;
+export const MessageReply = z.object({
+  messageId: MessageId,
+  role: MessageRole,
+  text: z.string().max(MAX_REPLY_TEXT),
+  hasAttachments: z.boolean().optional(),
+});
+export type MessageReply = z.infer<typeof MessageReply>;
+
 export const Message = z.object({
+  replyToMessageId: MessageId.optional(),
+  replyTo: MessageReply.optional(),
   id: MessageId,
   /** Echoed on live user-message events to reconcile optimistic sends before the RPC ack. */
   clientMessageId: z
@@ -847,6 +1109,11 @@ export const Message = z.object({
    * The bytes stay on the Hub; a client fetches them by id.
    */
   attachments: Attachments.optional(),
+  /**
+   * Direct one-tap Open Desktop links for desktop boxes started or opened during the run
+   * (also carried onto delivered background task completion reports).
+   */
+  desktops: MessageDesktops.optional(),
   /** DF-15: another bot asked for this answer, in this chat. */
   requestedBy: MessageRequester.optional(),
   /**
@@ -1083,9 +1350,15 @@ export const Approval = z.object({
   /**
    * True when the call asks for root on the host (SB-05, T4.25): a `sudo`, `doas`, `pkexec`
    * or `su` in a run that reaches the device's own user. Such a call is approved one at a
-   * time: it never becomes an "always" and the approval model never decides it.
+   * time: it never becomes an "always".
    */
   privileged: z.literal(true).optional(),
+  /**
+   * *Auto* mode: Boss reviewed this call and thinks it should be denied, or could not review
+   * a high-impact call. Plain English, shown prominently above Deny / Allow. Absent when a
+   * person is asked directly (Paranoid) or Boss raised no concern.
+   */
+  bossReason: z.string().max(1000).optional(),
   /**
    * For `reason: "tainted"`, what tainted the run, so the card can say "the bot read a web
    * page" (PR-24). A copy of the run's `taintSources` when the approval was raised.

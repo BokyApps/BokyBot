@@ -1,21 +1,6 @@
 /**
- * The LLM proxy for nodes (H-18): an OpenAI-compatible endpoint at `/api/llm/v1`, so a
- * program on a device (a coding CLI) can use the models its user has without any key on the
- * device (T2.13). Credentials never leave the Hub.
- *
- *   OPENAI_BASE_URL=https://hub/api/llm/v1  OPENAI_API_KEY=<a token the device made>
- *
- * - **Who:** the token is `bkp1.<deviceId>.<expiresAt>.<sig>`, signed by the device's own key
- *   for this Hub and at most a day ahead (`proxyTokenSigningInput`). It is checked on every
- *   request against the device registry, so a revoked device or a disabled user stops at
- *   once (INV-17). Every failure is the same 401.
- * - **What:** `model` is `<providerId>/<model>` on a provider the device's user may use (their
- *   own or a shared one), resolved exactly as a run of theirs would be. No URL, header or key
- *   from the request reaches a provider (T6.06); the body is parsed, not forwarded.
- * - **How much:** each request is metered per user, device and UTC day, from the provider's
- *   usage or, when it reports none, an estimate; an owner-set daily budget refuses requests
- *   once spent (T5.06). Bodies, concurrency per device and duration are bounded.
- * - **Recorded:** one audit row per request (device, provider and model in its `detail`).
+ * Device-authenticated LLM proxy (H-18, H-18b, DA-05) serving OpenAI chat-completions,
+ * OpenAI Responses, and Anthropic Messages dialects at `/api/llm/v1`.
  */
 import {
   type DeviceId,
@@ -30,6 +15,7 @@ import {
   verify,
 } from "@bokybot/protocol";
 import type { Context } from "hono";
+import type { z } from "zod";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { HubApp, HubEnv } from "../http.ts";
@@ -49,7 +35,12 @@ import {
   anthropicErrorBody,
   toLlm as anthropicToLlm,
 } from "./anthropic.ts";
-import type { Dialect, Frame } from "./frames.ts";
+import {
+  type Dialect,
+  encodeSseFrame,
+  type Frame,
+  type MappedRequest,
+} from "./frames.ts";
 import {
   ChatRequest,
   completion,
@@ -68,34 +59,22 @@ import type { ServedBotResult, ServedBots } from "./served.ts";
 import { dayOf, type UsageRepo } from "./usage.ts";
 
 export const PROXY_BASE = "/api/llm/v1";
-/** DA-05: a bot the caller may use, addressed as a model: `bot/<botId>`. Not a provider id. */
 export const SERVED_BOT_PREFIX = "bot/";
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_PER_DEVICE = 4;
-/** Requests one user may have going at once, across all their devices (review M1). */
 const MAX_PER_USER = 8;
-/**
- * Output tokens reserved against a budget per request, and the most a budgeted request may
- * produce: the stream is stopped there, since the provider isn't told a limit (review M1).
- */
 const OUTPUT_ALLOWANCE = 32_000;
-/** After a failed usage write, how long requests are refused: unmetered is unbudgeted (L3). */
 const METERING_PAUSE_MS = 60_000;
 const TIMEOUT_MS = 10 * 60_000;
-/** Clock skew allowed for a token's expiry beyond the longest lifetime. */
 const SKEW_MS = 5 * 60_000;
+const NO_STORE = { "cache-control": "no-store" };
 
 export interface LlmProxyOptions {
   storage: Pick<Storage, "devices" | "users" | "providers" | "audit">;
   usage: UsageRepo;
-  /** A model on a provider this user may use (`providers.resolveRef`). */
   resolve: (userId: UserId, ref: ModelRef) => ResolvedProviderModel | null;
   hubKeyId: string;
   isOwner: (userId: UserId) => boolean;
-  /**
-   * DA-05: lets a device's user call a bot as a model (`bot/<botId>`) and runs it. Absent:
-   * only provider models are served.
-   */
   bots?: ServedBots;
   logger: Logger;
   now?: () => number;
@@ -110,19 +89,28 @@ interface Caller {
   deviceId: DeviceId;
 }
 
-const NO_STORE = { "cache-control": "no-store" };
+interface Call {
+  events: AsyncIterable<LlmEvent>;
+  signal: AbortSignal;
+  timeout: AbortSignal;
+  count(e: LlmEvent): boolean;
+  usageNow(): Usage;
+  status(): string;
+  settle(status?: string): void;
+  abort(): void;
+}
 
 export function createLlmProxy(options: LlmProxyOptions) {
   const { storage, usage, logger } = options;
   const now = options.now ?? Date.now;
   const maxBody = options.maxBodyBytes ?? MAX_BODY_BYTES;
   const maxPerDevice = options.maxPerDevice ?? MAX_PER_DEVICE;
-  const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
   const maxPerUser = options.maxPerUser ?? MAX_PER_USER;
+  const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
   const inFlight = new Map<string, number>();
-  /** Tokens set aside for requests still running, per user (review M1). */
   const reserved = new Map<UserId, number>();
   let meteringFailedAt = Number.NEGATIVE_INFINITY;
+
   const bump = <K>(m: Map<K, number>, k: K, by: number) => {
     const v = (m.get(k) ?? 0) + by;
     if (v > 0) m.set(k, v);
@@ -137,7 +125,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
     type?: string,
   ) =>
     c.json(
-      // Claude Code reads Anthropic's error shape, the others OpenAI's (H-18b review).
       c.req.path === `${PROXY_BASE}/messages`
         ? anthropicErrorBody(message, status)
         : errorBody(message, code, type),
@@ -146,6 +133,107 @@ export function createLlmProxy(options: LlmProxyOptions) {
     );
   const unauthorized = (c: Context<HubEnv>) =>
     fail(c, 401, "invalid token", "invalid_api_key", "authentication_error");
+
+  function beginReservation(
+    c: Context<HubEnv>,
+    caller: Caller,
+    rawLength: number,
+    detail: Record<string, string>,
+  ):
+    | {
+        refusal: Response;
+      }
+    | {
+        day: string;
+        inputEstimate: number;
+        allowance: number;
+        release: (status: string, inTokens: number, outTokens: number) => void;
+      } {
+    const { userId, deviceId } = caller;
+    if (now() - meteringFailedAt < METERING_PAUSE_MS) {
+      return {
+        refusal: fail(
+          c,
+          503,
+          "usage can't be recorded right now; try again shortly",
+          "unavailable",
+          "api_error",
+        ),
+      };
+    }
+    const day = dayOf(now());
+    const inputEstimate = Math.ceil(rawLength / 4);
+    const budget = usage.budget(userId);
+    let allowance = Number.POSITIVE_INFINITY;
+    if (budget !== null) {
+      const room =
+        budget -
+        usage.spent(userId, day) -
+        (reserved.get(userId) ?? 0) -
+        inputEstimate;
+      if (room <= 0) {
+        return {
+          refusal: fail(
+            c,
+            429,
+            "today's token budget is spent",
+            "insufficient_quota",
+            "insufficient_quota",
+          ),
+        };
+      }
+      allowance = Math.min(room, OUTPUT_ALLOWANCE);
+    }
+    if (
+      (inFlight.get(deviceId) ?? 0) >= maxPerDevice ||
+      (inFlight.get(userId) ?? 0) >= maxPerUser
+    ) {
+      return {
+        refusal: fail(
+          c,
+          429,
+          "too many requests at once",
+          "rate_limit_exceeded",
+        ),
+      };
+    }
+    const auditId = storage.audit.open({
+      userId,
+      ts: now(),
+      kind: "llm.proxy",
+      deviceId,
+      detail,
+    });
+    const hold = budget === null ? 0 : inputEstimate + allowance;
+    bump(inFlight, deviceId, 1);
+    bump(inFlight, userId, 1);
+    bump(reserved, userId, hold);
+    return {
+      day,
+      inputEstimate,
+      allowance,
+      release(status, inTokens, outTokens) {
+        bump(inFlight, deviceId, -1);
+        bump(inFlight, userId, -1);
+        bump(reserved, userId, -hold);
+        try {
+          usage.add(userId, deviceId, day, inTokens, outTokens);
+        } catch (e) {
+          meteringFailedAt = now();
+          logger.error("recording proxy usage failed", {
+            error: e instanceof Error ? e.name : "unknown",
+          });
+        }
+        try {
+          storage.audit.close(userId, auditId, { status, closedAt: now() });
+        } catch (e) {
+          logger.error("closing a proxy audit row failed", {
+            error: e instanceof Error ? e.name : "unknown",
+          });
+        }
+      },
+    };
+  }
 
   async function authenticate(c: Context<HubEnv>): Promise<Caller | null> {
     const header = c.req.header("authorization") ?? "";
@@ -163,7 +251,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
     }
     const deviceId = token.deviceId as DeviceId;
     const record = storage.devices.authRecord(deviceId);
-    // Unknown, never paired (no key) or revoked: all alike.
     if (!record?.publicKey || record.revoked) return null;
     const valid = await verify(
       record.publicKey,
@@ -176,7 +263,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
       token.sig,
     );
     if (!valid) return null;
-    // Re-read: revoked, tokens ended, or the user disabled meanwhile still loses.
     const again = storage.devices.authRecord(deviceId);
     if (!again || again.revoked) return null;
     if (
@@ -189,7 +275,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
     return { userId: again.userId, deviceId };
   }
 
-  /** The body as text, or null if it is larger than allowed. */
   async function readBody(req: Request): Promise<string | null> {
     const declared = Number(req.headers.get("content-length") ?? "0");
     if (declared > maxBody) return null;
@@ -210,21 +295,14 @@ export function createLlmProxy(options: LlmProxyOptions) {
     return new TextDecoder().decode(Buffer.concat(parts));
   }
 
-  /** `<providerId>/<model>`: the provider id is everything before the first slash. */
   function refOf(model: string): ModelRef | null {
     const slash = model.indexOf("/");
     if (slash < 0) return null;
     const providerId = ProviderId.safeParse(model.slice(0, slash));
     const name = model.slice(slash + 1);
-    if (!providerId.success || name === "") return null;
-    return { providerId: providerId.data, model: name };
-  }
-
-  /** The bot id behind a `bot/<id>` model, or null: `bot` is not a provider-id prefix. */
-  function servedBotId(model: string): string | null {
-    if (!model.startsWith(SERVED_BOT_PREFIX)) return null;
-    const id = model.slice(SERVED_BOT_PREFIX.length);
-    return id === "" ? null : id;
+    return providerId.success && name !== ""
+      ? { providerId: providerId.data, model: name }
+      : null;
   }
 
   function listModels(userId: UserId) {
@@ -240,7 +318,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
         });
       }
     }
-    // DA-05: the user's own and shared bots, each callable as a model of its own.
     for (const b of options.bots?.list(userId) ?? []) {
       data.push({
         id: `${SERVED_BOT_PREFIX}${b.id}`,
@@ -253,25 +330,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
     return { object: "list", data };
   }
 
-  /** One provider request's accounting (H-18 review M1): the shared, dialect-neutral part. */
-  interface Call {
-    events: AsyncIterable<LlmEvent>;
-    signal: AbortSignal;
-    timeout: AbortSignal;
-    /** Counts an event; false once a budgeted request has produced its allowance. */
-    count(e: LlmEvent): boolean;
-    usageNow(): Usage;
-    status(): string;
-    settle(status?: string): void;
-    abort(): void;
-  }
-
-  /**
-   * The shared provider path every client API runs through (H-18b): resolve the model,
-   * check the budget and the concurrency caps, open the audit row and the reservation, and
-   * hand back the event stream plus the accounting closures. A dialect only reads a body
-   * and writes an answer, so it cannot skip metering, a cap or the audit.
-   */
   async function serveProvider(
     c: Context<HubEnv>,
     caller: Caller,
@@ -284,12 +342,11 @@ export function createLlmProxy(options: LlmProxyOptions) {
       dialect: Dialect;
     },
   ): Promise<Response> {
-    const { userId, deviceId } = caller;
+    const { userId } = caller;
     const ref = refOf(p.model);
     const provider = ref
       ? storage.providers.getUsable(userId, ref.providerId)
       : null;
-    // A tested provider knows its models; another user's private provider is just "not found".
     if (
       !ref ||
       !provider ||
@@ -302,44 +359,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
         "model_not_found",
       );
     }
-    if (now() - meteringFailedAt < METERING_PAUSE_MS) {
-      return fail(
-        c,
-        503,
-        "usage can't be recorded right now; try again shortly",
-        "unavailable",
-        "api_error",
-      );
-    }
-    const day = dayOf(now());
-    // Reserve what this request may cost before it starts, so requests running at once
-    // can't each see the same room under the budget (review M1).
-    const inputEstimate = Math.ceil(p.rawLength / 4);
-    const budget = usage.budget(userId);
-    let allowance = Number.POSITIVE_INFINITY;
-    if (budget !== null) {
-      const room =
-        budget -
-        usage.spent(userId, day) -
-        (reserved.get(userId) ?? 0) -
-        inputEstimate;
-      if (room <= 0) {
-        return fail(
-          c,
-          429,
-          "today's token budget is spent",
-          "insufficient_quota",
-          "insufficient_quota",
-        );
-      }
-      allowance = Math.min(room, OUTPUT_ALLOWANCE);
-    }
-    if (
-      (inFlight.get(deviceId) ?? 0) >= maxPerDevice ||
-      (inFlight.get(userId) ?? 0) >= maxPerUser
-    ) {
-      return fail(c, 429, "too many requests at once", "rate_limit_exceeded");
-    }
     const model = options.resolve(userId, ref);
     if (!model) {
       return fail(
@@ -349,19 +368,11 @@ export function createLlmProxy(options: LlmProxyOptions) {
         "model_not_found",
       );
     }
-
-    // The audit row first: if it can't be written, nothing is held (review L1).
-    const auditId = storage.audit.open({
-      userId,
-      ts: now(),
-      kind: "llm.proxy",
-      deviceId,
-      detail: { providerId: ref.providerId, model: ref.model.slice(0, 200) },
+    const res = beginReservation(c, caller, p.rawLength, {
+      providerId: ref.providerId,
+      model: ref.model.slice(0, 200),
     });
-    const hold = budget === null ? 0 : inputEstimate + allowance;
-    bump(inFlight, deviceId, 1);
-    bump(inFlight, userId, 1);
-    bump(reserved, userId, hold);
+    if ("refusal" in res) return res.refusal;
 
     const abort = new AbortController();
     const timeout = AbortSignal.timeout(timeoutMs);
@@ -382,28 +393,10 @@ export function createLlmProxy(options: LlmProxyOptions) {
       if (settled) return;
       if (next !== undefined) status = next;
       settled = true;
-      bump(inFlight, deviceId, -1);
-      bump(inFlight, userId, -1);
-      bump(reserved, userId, -hold);
       if (status === "ok" && signal.aborted) {
         status = timeout.aborted ? "timeout" : "cancelled";
       }
-      try {
-        usage.add(userId, deviceId, day, input ?? inputEstimate, outputSoFar());
-      } catch (e) {
-        // Fail closed: refuse requests until usage can be recorded again (review L3).
-        meteringFailedAt = now();
-        logger.error("recording proxy usage failed", {
-          error: e instanceof Error ? e.name : "unknown",
-        });
-      }
-      try {
-        storage.audit.close(userId, auditId, { status, closedAt: now() });
-      } catch (e) {
-        logger.error("closing a proxy audit row failed", {
-          error: e instanceof Error ? e.name : "unknown",
-        });
-      }
+      res.release(status, input ?? res.inputEstimate, outputSoFar());
     };
     const count = (e: LlmEvent): boolean => {
       if (e.type === "usage") {
@@ -414,16 +407,13 @@ export function createLlmProxy(options: LlmProxyOptions) {
       } else if (e.type === "tool_call") {
         produced += JSON.stringify(e.args).length + e.name.length;
       } else if (e.type === "error") {
-        // The client only hears "the provider failed"; the owner needs the upstream status
-        // and code to fix it (review #111 e2e finding 3). Adapter messages are fixed text
-        // plus a status and a pattern-checked code, with the key already scrubbed.
         logger.warn("a proxied provider request failed", {
           providerId: ref.providerId,
           code: e.code ?? "provider_error",
           message: e.message,
         });
       }
-      if (outputSoFar() > allowance) {
+      if (outputSoFar() > res.allowance) {
         status = "budget";
         abort.abort();
         return false;
@@ -435,19 +425,21 @@ export function createLlmProxy(options: LlmProxyOptions) {
       signal,
       timeout,
       count,
-      usageNow: () => usageOf(input ?? inputEstimate, outputSoFar()),
+      usageNow: () => usageOf(input ?? res.inputEstimate, outputSoFar()),
       status: () => status,
       settle,
       abort: () => abort.abort(),
     };
-    const id = `${p.dialect.idPrefix}${crypto.randomUUID().replaceAll("-", "")}`;
-    const base = { id, created: Math.floor(now() / 1000), model: p.model };
+    const base = {
+      id: `${p.dialect.idPrefix}${crypto.randomUUID().replaceAll("-", "")}`,
+      created: Math.floor(now() / 1000),
+      model: p.model,
+    };
     return p.stream
       ? streamResponse(call, base, p.dialect)
       : bufferedResponse(c, call, base, p.dialect);
   }
 
-  /** Reads the whole answer, then writes it in the dialect's non-streaming shape. */
   async function bufferedResponse(
     c: Context<HubEnv>,
     call: Call,
@@ -478,11 +470,13 @@ export function createLlmProxy(options: LlmProxyOptions) {
     } catch {
       failed = "error";
     }
-    // Only a call that otherwise succeeded can be said to have timed out: a budget stop is
-    // not a 504, even if the timeout fires right after it (H-18b review). A provider error
-    // keeps its own code rather than being overwritten by a timeout that also fired.
-    if (failed === undefined && call.status() === "ok" && call.timeout.aborted)
+    if (
+      failed === undefined &&
+      call.status() === "ok" &&
+      call.timeout.aborted
+    ) {
       failed = "timeout";
+    }
     call.settle(failed);
     if (failed === "timeout") {
       return fail(c, 504, "the provider took too long", "timeout", "api_error");
@@ -510,11 +504,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
     );
   }
 
-  /**
-   * Pulled one event at a time, so a slow reader slows the provider instead of making the
-   * Hub buffer its whole answer (H-18 review L4). The dialect decides the frames, so the
-   * Responses and Anthropic APIs get their own event names and terminators.
-   */
   function streamResponse(
     call: Call,
     base: { id: string; created: number; model: string },
@@ -522,33 +511,27 @@ export function createLlmProxy(options: LlmProxyOptions) {
   ): Response {
     const writer = dialect.writer(base);
     const encoder = new TextEncoder();
-    const encode = (frames: readonly Frame[]) =>
-      frames.map((f) => {
-        const data =
-          typeof f.data === "string" ? f.data : JSON.stringify(f.data);
-        return encoder.encode(
-          `${f.event ? `event: ${f.event}\n` : ""}data: ${data}\n\n`,
-        );
-      });
+    const enqueueAll = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      frames: readonly Frame[],
+    ) => {
+      for (const f of frames) ctrl.enqueue(encodeSseFrame(encoder, f));
+    };
     const it = call.events[Symbol.asyncIterator]();
     let started = false;
     let ended = false;
     const end = (ctrl: ReadableStreamDefaultController<Uint8Array>) => {
       if (ended) return;
       ended = true;
-      // Resolve the outcome before the writer runs: a stream cut off by the Hub timeout or a
-      // client cancel must not be written as a clean, complete turn (H-18b review). `settle`
-      // already works out `timeout`/`cancelled` from the signals, so the writer sees it.
       call.settle();
-      for (const frame of encode(writer.end(call.usageNow(), call.status())))
-        ctrl.enqueue(frame);
+      enqueueAll(ctrl, writer.end(call.usageNow(), call.status()));
       ctrl.close();
     };
     const body = new ReadableStream<Uint8Array>({
       async pull(ctrl) {
         if (!started) {
           started = true;
-          for (const frame of encode(writer.open())) ctrl.enqueue(frame);
+          enqueueAll(ctrl, writer.open());
           return;
         }
         try {
@@ -557,29 +540,25 @@ export function createLlmProxy(options: LlmProxyOptions) {
             if (next.done) return end(ctrl);
             const e = next.value;
             if (!call.count(e)) {
-              for (const frame of encode(writer.budgeted()))
-                ctrl.enqueue(frame);
+              enqueueAll(ctrl, writer.budgeted());
               return end(ctrl);
             }
             if (e.type === "error") {
               const code = e.code ?? "provider_error";
               call.settle(code);
-              for (const frame of encode([
-                writer.error("the provider failed", code),
-              ]))
-                ctrl.enqueue(frame);
+              enqueueAll(ctrl, [writer.error("the provider failed", code)]);
               return end(ctrl);
             }
             const frames = writer.event(e);
             if (frames.length > 0) {
-              for (const frame of encode(frames)) ctrl.enqueue(frame);
+              enqueueAll(ctrl, frames);
               return;
             }
           }
         } catch {
-          // Let `settle` name an abort (`timeout`/`cancelled`); anything else is an error.
-          if (call.status() === "ok" && !call.signal.aborted)
+          if (call.status() === "ok" && !call.signal.aborted) {
             call.settle("error");
+          }
           end(ctrl);
         }
       },
@@ -595,114 +574,47 @@ export function createLlmProxy(options: LlmProxyOptions) {
     });
   }
 
-  /** Reads and checks the JSON body, or a refusal Response. */
-  async function readJson(
+  async function parseBody<T>(
     c: Context<HubEnv>,
-  ): Promise<{ json: unknown; raw: string } | { refusal: Response }> {
+    schema: z.ZodType<T>,
+    map: (req: T) => MappedRequest,
+  ): Promise<
+    | {
+        req: T;
+        mapped: Extract<MappedRequest, { ok: true }>;
+        rawLength: number;
+      }
+    | { refusal: Response }
+  > {
     const raw = await readBody(c.req.raw);
     if (raw === null) {
-      return {
-        refusal: fail(c, 413, "the request is too large", "too_large"),
-      };
+      return { refusal: fail(c, 413, "the request is too large", "too_large") };
     }
+    let json: unknown;
     try {
-      return { json: JSON.parse(raw), raw };
+      json = JSON.parse(raw);
     } catch {
+      return { refusal: fail(c, 400, "the body must be JSON", "invalid_json") };
+    }
+    const parsed = schema.safeParse(json);
+    if (!parsed.success) {
+      const where = parsed.error.issues[0]?.path.join(".") || "(root)";
       return {
-        refusal: fail(c, 400, "the body must be JSON", "invalid_json"),
+        refusal: fail(
+          c,
+          400,
+          `invalid request at: ${where}`,
+          "invalid_request",
+        ),
       };
     }
+    const mapped = map(parsed.data);
+    if (!mapped.ok) {
+      return { refusal: fail(c, 400, mapped.error, "invalid_request") };
+    }
+    return { req: parsed.data, mapped, rawLength: raw.length };
   }
 
-  async function chat(c: Context<HubEnv>, caller: Caller): Promise<Response> {
-    const read = await readJson(c);
-    if ("refusal" in read) return read.refusal;
-    const parsed = ChatRequest.safeParse(read.json);
-    if (!parsed.success) {
-      const where = parsed.error.issues[0]?.path.join(".") || "(root)";
-      return fail(c, 400, `invalid request at: ${where}`, "invalid_request");
-    }
-    const req = parsed.data;
-    const mapped = toLlm(req);
-    if (!mapped.ok) return fail(c, 400, mapped.error, "invalid_request");
-
-    // DA-05: a bot is served through the same endpoint, so other apps can call it as a model.
-    const botId = servedBotId(req.model);
-    if (botId !== null) {
-      return servedChat(
-        c,
-        caller,
-        req,
-        mapped.messages,
-        botId,
-        read.raw.length,
-      );
-    }
-    return serveProvider(c, caller, {
-      model: req.model,
-      messages: mapped.messages,
-      tools: mapped.tools,
-      stream: req.stream === true,
-      rawLength: read.raw.length,
-      dialect: openaiDialect({
-        includeUsage: req.stream_options?.include_usage === true,
-      }),
-    });
-  }
-
-  /** Codex CLI: the OpenAI Responses API (H-18b). */
-  async function responses(
-    c: Context<HubEnv>,
-    caller: Caller,
-  ): Promise<Response> {
-    const read = await readJson(c);
-    if ("refusal" in read) return read.refusal;
-    const parsed = ResponsesRequest.safeParse(read.json);
-    if (!parsed.success) {
-      const where = parsed.error.issues[0]?.path.join(".") || "(root)";
-      return fail(c, 400, `invalid request at: ${where}`, "invalid_request");
-    }
-    const mapped = responsesToLlm(parsed.data);
-    if (!mapped.ok) return fail(c, 400, mapped.error, "invalid_request");
-    return serveProvider(c, caller, {
-      model: parsed.data.model,
-      messages: mapped.messages,
-      tools: mapped.tools,
-      stream: parsed.data.stream === true,
-      rawLength: read.raw.length,
-      dialect: responsesDialect(),
-    });
-  }
-
-  /** Claude Code: the Anthropic Messages API (H-18b). */
-  async function messages(
-    c: Context<HubEnv>,
-    caller: Caller,
-  ): Promise<Response> {
-    const read = await readJson(c);
-    if ("refusal" in read) return read.refusal;
-    const parsed = AnthropicRequest.safeParse(read.json);
-    if (!parsed.success) {
-      const where = parsed.error.issues[0]?.path.join(".") || "(root)";
-      return fail(c, 400, `invalid request at: ${where}`, "invalid_request");
-    }
-    const mapped = anthropicToLlm(parsed.data);
-    if (!mapped.ok) return fail(c, 400, mapped.error, "invalid_request");
-    return serveProvider(c, caller, {
-      model: parsed.data.model,
-      messages: mapped.messages,
-      tools: mapped.tools,
-      stream: parsed.data.stream === true,
-      rawLength: read.raw.length,
-      dialect: anthropicDialect(),
-    });
-  }
-
-  /**
-   * DA-05: one request for `bot/<id>` — run the bot as the caller and answer with its final
-   * turn. Metered and audited like a provider model, so a served bot can't bypass a budget.
-   * Only the last user message is used; the run owns the conversation (see `served.ts`).
-   */
   async function servedChat(
     c: Context<HubEnv>,
     caller: Caller,
@@ -711,7 +623,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
     botId: string,
     rawLength: number,
   ): Promise<Response> {
-    const { userId, deviceId } = caller;
     const bots = options.bots;
     if (!bots) {
       return fail(
@@ -732,68 +643,25 @@ export function createLlmProxy(options: LlmProxyOptions) {
         "invalid_request",
       );
     }
-    if (now() - meteringFailedAt < METERING_PAUSE_MS) {
-      return fail(
-        c,
-        503,
-        "usage can't be recorded right now; try again shortly",
-        "unavailable",
-        "api_error",
-      );
-    }
-    const day = dayOf(now());
-    // Same reservation as a provider request: a served run can't each see the same room.
-    const inputEstimate = Math.ceil(rawLength / 4);
-    const budget = usage.budget(userId);
-    let allowance = Number.POSITIVE_INFINITY;
-    if (budget !== null) {
-      const room =
-        budget -
-        usage.spent(userId, day) -
-        (reserved.get(userId) ?? 0) -
-        inputEstimate;
-      if (room <= 0) {
-        return fail(
-          c,
-          429,
-          "today's token budget is spent",
-          "insufficient_quota",
-          "insufficient_quota",
-        );
-      }
-      allowance = Math.min(room, OUTPUT_ALLOWANCE);
-    }
-    if (
-      (inFlight.get(deviceId) ?? 0) >= maxPerDevice ||
-      (inFlight.get(userId) ?? 0) >= maxPerUser
-    ) {
-      return fail(c, 429, "too many requests at once", "rate_limit_exceeded");
-    }
-
-    const auditId = storage.audit.open({
-      userId,
-      ts: now(),
-      kind: "llm.proxy",
-      deviceId,
-      detail: { bot: botId.slice(0, 200) },
+    const res = beginReservation(c, caller, rawLength, {
+      bot: botId.slice(0, 200),
     });
-    const hold = budget === null ? 0 : inputEstimate + allowance;
-    bump(inFlight, deviceId, 1);
-    bump(inFlight, userId, 1);
-    bump(reserved, userId, hold);
+    if ("refusal" in res) return res.refusal;
 
-    const abort = new AbortController();
     const timeout = AbortSignal.timeout(timeoutMs);
-    const signal = AbortSignal.any([abort.signal, c.req.raw.signal, timeout]);
-    const id = `chatcmpl-${crypto.randomUUID().replaceAll("-", "")}`;
-    const base = { id, created: Math.floor(now() / 1000), model: req.model };
+    const signal = AbortSignal.any([c.req.raw.signal, timeout]);
+    const base = {
+      id: `chatcmpl-${crypto.randomUUID().replaceAll("-", "")}`,
+      created: Math.floor(now() / 1000),
+      model: req.model,
+    };
     let status = "ok";
     let input = 0;
     let output = 0;
     let content = "";
     let result: ServedBotResult;
     try {
-      result = await bots.run(userId, botId, lastUser.content, signal);
+      result = await bots.run(caller.userId, botId, lastUser.content, signal);
       if (result.status === "ok") {
         content = result.content;
         input = result.inputTokens;
@@ -813,24 +681,7 @@ export function createLlmProxy(options: LlmProxyOptions) {
       status = "error";
       result = { status: "failed", code: "error" };
     } finally {
-      bump(inFlight, deviceId, -1);
-      bump(inFlight, userId, -1);
-      bump(reserved, userId, -hold);
-      try {
-        usage.add(userId, deviceId, day, input, output);
-      } catch (e) {
-        meteringFailedAt = now();
-        logger.error("recording proxy usage failed", {
-          error: e instanceof Error ? e.name : "unknown",
-        });
-      }
-      try {
-        storage.audit.close(userId, auditId, { status, closedAt: now() });
-      } catch (e) {
-        logger.error("closing a proxy audit row failed", {
-          error: e instanceof Error ? e.name : "unknown",
-        });
-      }
+      res.release(status, input, output);
     }
 
     if (status === "not_found") {
@@ -872,32 +723,18 @@ export function createLlmProxy(options: LlmProxyOptions) {
       );
     }
     const encoder = new TextEncoder();
-    const frame = (data: unknown) =>
-      encoder.encode(
-        `data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`,
-      );
+    const writer = openaiDialect({
+      includeUsage: req.stream_options?.include_usage === true,
+    }).writer(base);
     const body = new ReadableStream<Uint8Array>({
       start(ctrl) {
-        const chunk = (delta: object, finish: string | null) =>
-          frame({
-            ...base,
-            object: "chat.completion.chunk",
-            choices: [{ index: 0, delta, finish_reason: finish }],
-          });
-        ctrl.enqueue(chunk({ role: "assistant" }, null));
-        ctrl.enqueue(chunk({ content }, null));
-        ctrl.enqueue(chunk({}, "stop"));
-        if (req.stream_options?.include_usage) {
-          ctrl.enqueue(
-            frame({
-              ...base,
-              object: "chat.completion.chunk",
-              choices: [],
-              usage: usageOut,
-            }),
-          );
-        }
-        ctrl.enqueue(frame("[DONE]"));
+        const frames = [
+          ...writer.open(),
+          ...writer.event({ type: "text", text: content }),
+          ...writer.event({ type: "done", reason: "stop" }),
+          ...writer.end(usageOut, "ok"),
+        ];
+        for (const f of frames) ctrl.enqueue(encodeSseFrame(encoder, f));
         ctrl.close();
       },
     });
@@ -907,31 +744,81 @@ export function createLlmProxy(options: LlmProxyOptions) {
     });
   }
 
+  const authed =
+    (
+      fn: (c: Context<HubEnv>, caller: Caller) => Promise<Response> | Response,
+    ) =>
+    async (c: Context<HubEnv>) => {
+      const caller = await authenticate(c);
+      return caller ? fn(c, caller) : unauthorized(c);
+    };
+
   const routes = (app: HubApp) => {
-    app.get(`${PROXY_BASE}/models`, async (c) => {
-      const caller = await authenticate(c);
-      if (!caller) return unauthorized(c);
-      return c.json(listModels(caller.userId), 200, NO_STORE);
-    });
-    app.post(`${PROXY_BASE}/chat/completions`, async (c) => {
-      const caller = await authenticate(c);
-      if (!caller) return unauthorized(c);
-      return chat(c, caller);
-    });
-    // Codex CLI calls this route under the `boky` provider's `base_url` (it ignores
-    // `OPENAI_BASE_URL`; see `proxyTarget` in coding-cli.ts, H-18b).
-    app.post(`${PROXY_BASE}/responses`, async (c) => {
-      const caller = await authenticate(c);
-      if (!caller) return unauthorized(c);
-      return responses(c, caller);
-    });
-    // Claude Code appends `/v1/messages` to `ANTHROPIC_BASE_URL`, which the node sets to
-    // the proxy root (`/api/llm`), so the route is `${PROXY_BASE}/messages` (H-18b review).
-    app.post(`${PROXY_BASE}/messages`, async (c) => {
-      const caller = await authenticate(c);
-      if (!caller) return unauthorized(c);
-      return messages(c, caller);
-    });
+    app.get(
+      `${PROXY_BASE}/models`,
+      authed((c, caller) => c.json(listModels(caller.userId), 200, NO_STORE)),
+    );
+    app.post(
+      `${PROXY_BASE}/chat/completions`,
+      authed(async (c, caller) => {
+        const parsed = await parseBody(c, ChatRequest, toLlm);
+        if ("refusal" in parsed) return parsed.refusal;
+        const { req, mapped, rawLength } = parsed;
+        if (req.model.startsWith(SERVED_BOT_PREFIX)) {
+          const botId = req.model.slice(SERVED_BOT_PREFIX.length);
+          if (botId !== "") {
+            return servedChat(
+              c,
+              caller,
+              req,
+              mapped.messages,
+              botId,
+              rawLength,
+            );
+          }
+        }
+        return serveProvider(c, caller, {
+          model: req.model,
+          messages: mapped.messages,
+          tools: mapped.tools,
+          stream: req.stream === true,
+          rawLength,
+          dialect: openaiDialect({
+            includeUsage: req.stream_options?.include_usage === true,
+          }),
+        });
+      }),
+    );
+    app.post(
+      `${PROXY_BASE}/responses`,
+      authed(async (c, caller) => {
+        const parsed = await parseBody(c, ResponsesRequest, responsesToLlm);
+        if ("refusal" in parsed) return parsed.refusal;
+        return serveProvider(c, caller, {
+          model: parsed.req.model,
+          messages: parsed.mapped.messages,
+          tools: parsed.mapped.tools,
+          stream: parsed.req.stream === true,
+          rawLength: parsed.rawLength,
+          dialect: responsesDialect(),
+        });
+      }),
+    );
+    app.post(
+      `${PROXY_BASE}/messages`,
+      authed(async (c, caller) => {
+        const parsed = await parseBody(c, AnthropicRequest, anthropicToLlm);
+        if ("refusal" in parsed) return parsed.refusal;
+        return serveProvider(c, caller, {
+          model: parsed.req.model,
+          messages: parsed.mapped.messages,
+          tools: parsed.mapped.tools,
+          stream: parsed.req.stream === true,
+          rawLength: parsed.rawLength,
+          dialect: anthropicDialect(),
+        });
+      }),
+    );
   };
 
   const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
@@ -948,7 +835,6 @@ export function createLlmProxy(options: LlmProxyOptions) {
         "usage.get": (conn: ClientConnection, p) => {
           const me = conn.identity.userId;
           const userId = p.targetUserId ?? me;
-          // Another user's usage is the owner's to see; to anyone else it doesn't exist.
           if (userId !== me && !options.isOwner(me)) throw notFound();
           if (userId !== me && !storage.users.get(userId)) throw notFound();
           const since = dayOf(now() - (p.days - 1) * 86_400_000);

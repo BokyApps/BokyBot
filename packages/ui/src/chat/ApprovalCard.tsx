@@ -25,12 +25,47 @@ import type {
   ClientToHub,
   ParamsIn,
 } from "@bokybot/protocol";
-import { ErrorCode, SECRET_WRITE_FILE_TOOL } from "@bokybot/protocol";
+import {
+  type ApprovalReviewKind,
+  approvalReviewKind,
+  ErrorCode,
+  SECRET_WRITE_FILE_TOOL,
+} from "@bokybot/protocol";
 import type { ReactElement } from "react";
 import { visible } from "../shared/text.ts";
 
 /** A decision the card offers, with the scope it is sent under (H-13). */
 export type ApprovalDecision = "approve" | "deny" | "self_entry";
+
+/**
+ * Pure keyboard shortcut mapper for a focused `ApprovalCard`:
+ * - `y` -> Allow once (`approve` / `once`)
+ * - `a` -> Always for this device (`approve` / `always_device`) when allowed,
+ *          or 10-min screen session (`approve` / `screen_session`) for GUI tools
+ * - `d` or `n` -> Deny (`deny` / `once`)
+ */
+export function approvalShortcutAction(
+  approval: Approval,
+  event: {
+    key: string;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+  },
+): { decision: ApprovalDecision; scope: ApprovalScope } | undefined {
+  if (approval.status !== "pending") return undefined;
+  if (event.metaKey || event.ctrlKey || event.altKey) return undefined;
+  const k = event.key.toLowerCase();
+  if (k === "y") return { decision: "approve", scope: "once" };
+  if (k === "d" || k === "n") return { decision: "deny", scope: "once" };
+  if (k === "a") {
+    if (canAlways(approval))
+      return { decision: "approve", scope: "always_device" };
+    if (canScreenSession(approval))
+      return { decision: "approve", scope: "screen_session" };
+  }
+  return undefined;
+}
 
 /**
  * The `approval.respond` params the card produces. The `argsHash` is the approval's own,
@@ -94,12 +129,208 @@ export function argLines(args: Record<string, unknown>): ArgLine[] {
   return lines;
 }
 
-const RISK_LABEL: Record<Approval["risk"], string> = {
-  read: "Read",
-  write: "Write",
-  exec: "Run",
-  destructive: "Destructive",
-};
+export type ApprovalRiskKind =
+  | "read"
+  | "write"
+  | "exec"
+  | "privileged"
+  | "review"
+  | "destructive";
+
+export interface ApprovalRiskBadge {
+  kind: ApprovalRiskKind;
+  label: string;
+  toneClass: string;
+  pillClass: string;
+}
+
+const VAULT_SSH_TOOL = "vault_ssh";
+
+function isCommandTool(tool: string): boolean {
+  const lower = tool.toLowerCase();
+  return (
+    lower === "shell" ||
+    lower === VAULT_SSH_TOOL ||
+    lower === "terminal_open" ||
+    lower === "terminal_send" ||
+    lower === "app_open" ||
+    lower.endsWith("_shell") ||
+    lower.includes("bash")
+  );
+}
+
+function commandTextOf(approval: Approval): string | null {
+  const lower = approval.tool.toLowerCase();
+  if (lower === "terminal_send") {
+    if (typeof approval.args.line === "string") return approval.args.line;
+    return typeof approval.args.text === "string" ? approval.args.text : null;
+  }
+  if (lower === "app_open") {
+    const argv = approval.args.command;
+    return Array.isArray(argv) && argv.every((a) => typeof a === "string")
+      ? argv.join(" ")
+      : null;
+  }
+  if (isCommandTool(approval.tool)) {
+    return typeof approval.args.command === "string"
+      ? approval.args.command
+      : null;
+  }
+  return null;
+}
+
+const DESTRUCTIVE_COMMAND_PATTERNS: readonly RegExp[] = [
+  // Direct delete / wipe / format / overwrite binaries in command position (excludes flags like `--rm`).
+  /(?:^|[;&|({\n\s'"])(?:\/[\w./-]*\/)?(?:rm|rmdir|unlink|shred|srm|wipe|dd|mkfs(?:\.[\w-]+)?|mke2fs|mkswap|wipefs|blkdiscard|fdisk|sfdisk|parted|gdisk|sgdisk|truncate|trash|trash-put|remove-item|del|erase|rd|clear-content|clc|set-content|out-file|clear-item|format|diskpart|xcopy|robocopy|mv|cp|install|tee|shutdown|reboot|poweroff|halt)(?=$|[\s;&|)'"])/i,
+  // Destructive git operations (hard reset, clean, force push, branch delete, checkout/restore overwrite, stash drop).
+  /\bgit\b[^;&|\n]*\b(?:reset\s+(?:--hard|--merge)|clean\b|rm\b|push\b[^;&|\n]*(?:--force(?:-with-lease)?|-f\b)|branch\s+-D\b|checkout\s+(?:--|-f\b|--force\b)|restore\b(?!.*--staged)|stash\s+(?:drop|clear))\b/i,
+  // In-place / deleting flags on standard utilities.
+  /\bg?sed\b[^;&|\n]*(?:\s-[a-zA-Z]*i|\s--in-place)/,
+  /\brsync\b[^;&|\n]*(?:--delete|--remove-source-files)/,
+  /\bfind\b[^;&|\n]*\s-delete\b/,
+  /\bgio\s+(?:trash|remove)\b/,
+  /\bln\b[^;&|\n]*(?:\s-[a-zA-Z]*f|\s--force)/,
+  /\bsystemctl\b[^;&|\n]*\b(?:poweroff|reboot|halt)\b/,
+  /\b(?:drop\s+(?:table|database|schema)|truncate\s+table)\b/i,
+  // Truncating file overwrite redirects (ignores `>>`, fd dups like `2>&1`, arrows, and `/dev/null`).
+  /(?<![>&=-])(?:^|[^0-9>&=-])(?:[012]?>(?!>|&|=)|[012]?>\||&>(?!>))\s*(?!\/dev\/(?:null|stdout|stderr|fd\/[12])(?=$|[\s;&|)'"]))(?!nul\b|\$null\b)\S/i,
+];
+
+/**
+ * Compact inline command snippet for command-executing approval cards (shell, vault_ssh,
+ * terminal_send, app_open) when the command is not already shown verbatim in `approval.summary`.
+ */
+export function approvalCommandPreview(approval: Approval): string | null {
+  if (!isCommandTool(approval.tool)) return null;
+  const cmd = commandTextOf(approval);
+  if (!cmd) return null;
+  const clean = visible(cmd).replace(/\s+/g, " ").trim();
+  if (!clean) return null;
+  if (approval.summary.includes(clean)) return null;
+  return clean.length > 180 ? `${clean.slice(0, 179)}…` : clean;
+}
+
+/**
+ * True when a command string visibly performs a genuinely destructive / irreversible
+ * operation (deletes, wipes, overwrites, hard resets, etc.) rather than merely being
+ * privileged (`su`/`sudo`) or opaque/unverifiable (`eval`, `watch`, nested scripts).
+ */
+export function isGenuinelyDestructiveCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (trimmed === "") return false;
+  return DESTRUCTIVE_COMMAND_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+/**
+ * Semantic display classification for an approval card and Needs You badge:
+ * reserves `"destructive"` ("Permanent action") for genuinely destructive operations,
+ * using `"privileged"` for elevated/admin commands and `"review"` for opaque/unverifiable ones.
+ */
+export function approvalRiskKind(approval: Approval): ApprovalRiskKind {
+  const cmd = commandTextOf(approval);
+  const commandTool = isCommandTool(approval.tool);
+  const destructive =
+    approval.risk === "destructive" &&
+    (!commandTool || (cmd !== null && isGenuinelyDestructiveCommand(cmd)));
+  if (destructive) return "destructive";
+  if (approval.privileged === true) return "privileged";
+  if (
+    approval.risk === "destructive" ||
+    bossWarning(approval)?.kind === "needs-check"
+  ) {
+    return "review";
+  }
+  return approval.risk;
+}
+
+/** Plain-English risk badge label and styling shared by chat cards and Needs You inbox. */
+export function approvalRiskBadge(approval: Approval): ApprovalRiskBadge {
+  const kind = approvalRiskKind(approval);
+  switch (kind) {
+    case "read":
+      return {
+        kind,
+        label: "Read",
+        toneClass: "text-muted",
+        pillClass: "border-border bg-surface-2 text-muted",
+      };
+    case "write":
+      return {
+        kind,
+        label: "Change",
+        toneClass: "text-fg",
+        pillClass: "border-border bg-surface-2 text-fg",
+      };
+    case "exec":
+      return {
+        kind,
+        label: "Run",
+        toneClass: "text-fg",
+        pillClass: "border-border bg-surface-2 text-fg",
+      };
+    case "privileged":
+      return {
+        kind,
+        label:
+          approval.tool === "device_diagnostics"
+            ? "Admin access"
+            : "Admin command",
+        toneClass: "text-warning",
+        pillClass: "border-warning/40 bg-warning/12 text-warning",
+      };
+    case "review":
+      return {
+        kind,
+        label: "Needs your review",
+        toneClass: "text-warning",
+        pillClass: "border-warning/40 bg-warning/12 text-warning",
+      };
+    case "destructive":
+      return {
+        kind,
+        label: "Permanent action",
+        toneClass: "text-danger",
+        pillClass: "border-danger/40 bg-danger/10 text-danger",
+      };
+  }
+}
+
+/**
+ * Plain-English heading for an approval card so non-technical users understand what the
+ * assistant is asking to do before expanding technical details.
+ */
+export function approvalHeadline(approval: Approval): string {
+  const tool = approval.tool.toLowerCase();
+  if (tool === VAULT_FILL_CARD_TOOL) return "Fill payment card?";
+  if (tool === SECRET_WRITE_FILE_TOOL) return "Save a secret to a file?";
+  if (SCREEN_CONTROL_TOOLS.has(approval.tool)) return "Control your screen?";
+  if (tool.includes("email_send") || tool.includes("send_email")) {
+    return "Send an email?";
+  }
+  if (tool.includes("files_write") || tool.includes("write_file")) {
+    return "Write a file?";
+  }
+  if (tool.includes("files_edit") || tool.includes("edit_file")) {
+    return "Edit a file?";
+  }
+  const riskKind = approvalRiskKind(approval);
+  if (tool === "device_diagnostics" && riskKind === "privileged") {
+    return "Allow admin diagnostics?";
+  }
+  if (isCommandTool(approval.tool)) {
+    if (riskKind === "destructive") return "Run a permanent command?";
+    if (riskKind === "privileged") return "Allow admin command?";
+    if (riskKind === "review") return "Review this command?";
+    if (tool === VAULT_SSH_TOOL) return "Run an SSH command?";
+    return "Run a command?";
+  }
+  if (riskKind === "destructive") return "Allow permanent action?";
+  if (riskKind === "privileged") return "Allow admin action?";
+  if (riskKind === "review") return "Review this action?";
+  if (riskKind === "write") return "Allow this change?";
+  if (riskKind === "exec") return "Run this action?";
+  return "Allow access?";
+}
 
 /**
  * RA-25: the four GUI control tools (N-20). Only these can be granted for a 10-minute
@@ -174,6 +405,29 @@ export function approvalReason(approval: Approval): string {
     return named.length > 0
       ? `The bot worked from untrusted content: ${named.join(", ")}.`
       : "The bot worked from untrusted content.";
+  }
+  const riskKind = approvalRiskKind(approval);
+  if (approval.tool.toLowerCase() === VAULT_SSH_TOOL) {
+    if (riskKind === "privileged") {
+      return "SSH commands that ask for elevated access always ask first.";
+    }
+    if (riskKind === "destructive") {
+      return "Permanent SSH commands always ask first.";
+    }
+    if (riskKind === "review") {
+      return "This SSH command needs your review before running.";
+    }
+    return "Remote SSH commands ask before running.";
+  }
+  if (riskKind === "privileged") {
+    return approval.deviceId !== undefined
+      ? "This device asks before every elevated command."
+      : "Commands that ask for elevated access always ask first.";
+  }
+  if (riskKind === "review") {
+    return approval.deviceId !== undefined
+      ? "This device asks you to review commands it cannot verify."
+      : "Commands that cannot be fully verified ask for your review.";
   }
   return `This device asks before every ${approval.risk} call.`;
 }
@@ -271,6 +525,23 @@ export function approvalOutcome(approval: Approval): string {
   }
 }
 
+export const APPROVAL_REVIEW_HEADINGS = {
+  deny: "Why the Approval brain thinks you should deny this",
+  unavailable: "The Approval brain couldn't check this one",
+  "needs-check": "The Approval brain leaves this one to you",
+  unclear: "The Approval brain's answer was unclear",
+} satisfies Record<ApprovalReviewKind, string>;
+export const BOSS_REASON_HEADING = APPROVAL_REVIEW_HEADINGS.deny;
+
+export function bossWarning(
+  approval: Approval,
+): { kind: ApprovalReviewKind; text: string } | undefined {
+  const reason = approval.bossReason?.trim();
+  return reason
+    ? { kind: approvalReviewKind(reason), text: visible(reason) }
+    : undefined;
+}
+
 export interface ApprovalCardProps {
   approval: Approval;
   /**
@@ -300,13 +571,6 @@ export interface ApprovalCardProps {
     | undefined;
 }
 
-const RISK_TONE: Record<Approval["risk"], string> = {
-  read: "text-muted",
-  write: "text-fg",
-  exec: "text-fg",
-  destructive: "text-danger",
-};
-
 export function ApprovalCard({
   approval,
   deviceName,
@@ -327,53 +591,83 @@ export function ApprovalCard({
     onRespond(approval, decision, scope);
   };
 
+  const args = argLines(approval.args);
+  const headline = approvalHeadline(approval);
+  const badge = approvalRiskBadge(approval);
+  const commandPreview = approvalCommandPreview(approval);
+  const review = bossWarning(approval);
+  const deny = review?.kind === "deny";
+
   return (
     <section
       aria-label="Approval needed"
       aria-busy={busy ? true : undefined}
-      className="min-w-0 rounded-card border border-accent bg-surface px-3 py-2"
+      tabIndex={onRespond ? 0 : undefined}
+      onKeyDown={
+        onRespond
+          ? (event) => {
+              const shortcut = approvalShortcutAction(approval, event);
+              if (!shortcut) return;
+              event.preventDefault();
+              act(shortcut.decision, shortcut.scope);
+            }
+          : undefined
+      }
+      className="min-w-0 wrap-anywhere rounded-card border border-accent bg-surface px-3 py-2 focus:outline-none focus:ring-2 focus:ring-accent/40"
     >
-      <header className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">Approval needed</h2>
-        <span className={`text-xs font-medium ${RISK_TONE[approval.risk]}`}>
-          {RISK_LABEL[approval.risk]}
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">{headline}</h2>
+        <span className={`text-xs font-medium ${badge.toneClass}`}>
+          {badge.label}
         </span>
       </header>
 
       <p
-        className="mt-1 whitespace-pre-wrap break-words text-sm text-fg"
+        className="mt-1 whitespace-pre-wrap wrap-anywhere text-sm text-fg"
         dir="auto"
       >
         {visible(approval.summary)}
       </p>
-      <p className="text-xs text-muted">
-        {visible(approval.tool)} · {approvalReason(approval)}
+      {commandPreview ? (
+        <pre className="mt-1.5 overflow-x-auto rounded-card border border-border bg-bg px-2 py-1 font-mono text-xs text-fg">
+          <code>{commandPreview}</code>
+        </pre>
+      ) : null}
+      <p className="mt-0.5 text-xs text-muted">
+        {approvalReason(approval)}
         {deviceName !== undefined ? ` · on ${visible(deviceName)}` : ""}
       </p>
 
-      <dl className="mt-2 rounded-card border border-border bg-bg px-2 py-1 text-xs">
-        {argLines(approval.args).map((line) => (
-          <div key={line.key} className="flex gap-2">
-            <dt className="shrink-0 text-muted">{line.key}:</dt>
-            <dd className="min-w-0 break-words text-fg" dir="auto">
-              {line.preview}
-              {line.full !== undefined ? (
-                <>
-                  {`… (${line.more} more characters)`}
-                  <details className="mt-1">
-                    <summary className="cursor-pointer text-muted">
-                      Show all
-                    </summary>
-                    <div className="mt-1 max-h-64 overflow-auto break-all">
-                      {line.full}
-                    </div>
-                  </details>
-                </>
-              ) : null}
-            </dd>
-          </div>
-        ))}
-      </dl>
+      <details className="mt-2 rounded-card border border-border bg-bg px-2 py-1 text-xs">
+        <summary className="cursor-pointer py-0.5 text-muted">
+          Technical details ({visible(approval.tool)})
+        </summary>
+        {args.length > 0 ? (
+          <dl className="mt-1.5 flex flex-col gap-1 border-t border-border pt-1.5">
+            {args.map((line) => (
+              <div key={line.key} className="flex gap-2">
+                <dt className="shrink-0 text-muted">{line.key}:</dt>
+                <dd className="min-w-0 break-words text-fg" dir="auto">
+                  {line.preview}
+                  {line.full !== undefined ? (
+                    <>
+                      {`… (${line.more} more characters)`}
+                      <details className="mt-1">
+                        <summary className="cursor-pointer text-muted">
+                          Show all
+                        </summary>
+                        <div className="mt-1 max-h-64 overflow-auto break-all">
+                          {line.full}
+                        </div>
+                      </details>
+                    </>
+                  ) : null}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        ) : null}
+      </details>
 
       {needsUserConfirmation(approval, "approve") ? (
         // SEC-30 (T3.09): the card says it will ask, so the person knows the approval is
@@ -381,6 +675,26 @@ export function ApprovalCard({
         <p className="mt-2 text-xs text-muted">
           Approving this asks you to confirm it&apos;s you first.
         </p>
+      ) : null}
+
+      {review ? (
+        <div
+          role="note"
+          aria-label={APPROVAL_REVIEW_HEADINGS[review.kind]}
+          className={`mt-2 rounded-card border-2 px-3 py-2 ${deny ? "border-danger bg-danger/10" : "border-accent bg-accent/10"}`}
+        >
+          <p
+            className={`text-sm font-semibold ${deny ? "text-danger" : "text-fg"}`}
+          >
+            {deny ? "⚠" : "ℹ"} {APPROVAL_REVIEW_HEADINGS[review.kind]}
+          </p>
+          <p
+            className="mt-1 whitespace-pre-wrap wrap-anywhere text-sm text-fg"
+            dir="auto"
+          >
+            {review.text}
+          </p>
+        </div>
       ) : null}
 
       {error ? (
@@ -391,7 +705,7 @@ export function ApprovalCard({
 
       {onRespond ? (
         <>
-          <div className="mt-2 flex flex-wrap gap-2">
+          <div className="mt-2 grid grid-cols-2 gap-2 [&>button:nth-child(3)]:col-span-2 md:flex md:flex-wrap">
             <button
               type="button"
               disabled={busy}
@@ -454,7 +768,19 @@ export function ApprovalCard({
             <p role="status" className="mt-2 text-xs text-muted">
               Sending your decision…
             </p>
-          ) : null}
+          ) : (
+            <p className="kbd-hint mt-2 hidden text-[11px] text-muted md:block">
+              Shortcuts: <kbd className="font-mono">Y</kbd> approve
+              {canAlways(approval) || canScreenSession(approval) ? (
+                <>
+                  {" · "}
+                  <kbd className="font-mono">A</kbd> always
+                </>
+              ) : null}
+              {" · "}
+              <kbd className="font-mono">D</kbd> deny
+            </p>
+          )}
         </>
       ) : null}
     </section>

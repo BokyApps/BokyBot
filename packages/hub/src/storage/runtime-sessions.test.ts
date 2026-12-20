@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { newId, type RuntimeId } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { StorageError } from "./errors.ts";
-import { memoryStorage, seedTenant, T0 } from "./testing.ts";
 
 describe("DF-32 bot brains", () => {
   test("an api brain mirrors the bot's model and effort, so the two can never disagree", () => {

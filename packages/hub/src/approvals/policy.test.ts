@@ -6,7 +6,13 @@ import {
   type Risk,
   safetyPresetPolicy,
 } from "@bokybot/protocol";
-import { decide, stricterVerdict, tighten, type Verdict } from "./policy.ts";
+import {
+  approvalTier,
+  decide,
+  stricterVerdict,
+  tighten,
+  type Verdict,
+} from "./policy.ts";
 
 const RISKS: Risk[] = ["read", "write", "exec", "destructive"];
 const short = (v: ReturnType<typeof decide>) =>
@@ -17,11 +23,11 @@ const short = (v: ReturnType<typeof decide>) =>
 describe("decide", () => {
   // [mode, tainted] → read, write, exec, destructive
   const table: [string, boolean, string[]][] = [
-    ["manual", false, ["allow", "ask:policy", "ask:policy", "ask:policy"]],
-    ["manual", true, ["allow", "ask:policy", "ask:policy", "ask:policy"]],
-    ["smart", false, ["allow", "allow", "allow", "ask:policy+judge"]],
+    ["paranoid", false, ["allow", "ask:policy", "ask:policy", "ask:policy"]],
+    ["paranoid", true, ["allow", "ask:policy", "ask:policy", "ask:policy"]],
+    ["auto", false, ["allow", "allow", "allow", "ask:policy+judge"]],
     [
-      "smart",
+      "auto",
       true,
       ["allow", "ask:tainted+judge", "ask:tainted+judge", "ask:tainted+judge"],
     ],
@@ -30,14 +36,14 @@ describe("decide", () => {
   ];
   for (const [mode, tainted, want] of table) {
     test(`${mode}${tainted ? ", tainted" : ""}: ${want.join(", ")}`, () => {
-      const p = approvalPolicy(mode as "manual" | "smart" | "yolo");
+      const p = approvalPolicy(mode as "paranoid" | "auto" | "yolo");
       expect(RISKS.map((r) => short(decide(p, r, tainted)))).toEqual(want);
     });
   }
 
   test("deny refuses whatever the taint, and judge only applies to ask:destructive or tainted auto calls", () => {
     const p: DevicePolicy = {
-      ...approvalPolicy("smart"),
+      ...approvalPolicy("auto"),
       write: "deny" as const,
       exec: "ask" as const,
       destructive: "auto" as const,
@@ -67,16 +73,16 @@ describe("tighten (DA-08: a preset is a ceiling, never a grant)", () => {
     expect(ask(out)).toEqual(["allow", "ask", "ask", "ask"]);
   });
 
-  test("a cautious preset on a smart device clears judge so destructive calls ask a person", () => {
-    const smart = approvalPolicy("smart");
+  test("a cautious preset on a auto device clears judge so destructive calls ask a person", () => {
+    const smart = approvalPolicy("auto");
     const out = tighten(smart, safetyPresetPolicy("cautious"));
     expect(out.judge).toBeUndefined();
     expect(short(decide(out, "destructive", false))).toBe("ask:policy");
     expect(short(decide(out, "destructive", true))).toBe("ask:policy");
   });
 
-  test("balanced and full_access presets preserve smart's Approval Brain on destructive calls", () => {
-    const smart = approvalPolicy("smart");
+  test("balanced and full_access presets preserve Auto's Boss review on destructive calls", () => {
+    const smart = approvalPolicy("auto");
     const balanced = tighten(smart, safetyPresetPolicy("balanced"));
     const full = tighten(smart, safetyPresetPolicy("full_access"));
     expect(balanced.judge).toBe(true);
@@ -88,7 +94,7 @@ describe("tighten (DA-08: a preset is a ceiling, never a grant)", () => {
   });
 
   test("a full_access preset can never loosen a device its owner set to ask or deny", () => {
-    const manual = approvalPolicy("manual");
+    const manual = approvalPolicy("paranoid");
     const out = tighten(manual, safetyPresetPolicy("full_access"));
     expect(risks(out)).toEqual(["auto", "ask", "ask", "ask"]);
     expect(out.judge).toBeUndefined();
@@ -175,7 +181,7 @@ describe("stricterVerdict (OB-90)", () => {
     ).toBe("deny");
 
     const askExecPolicy: DevicePolicy = {
-      ...approvalPolicy("smart"),
+      ...approvalPolicy("auto"),
       exec: "ask",
       destructive: "ask",
       judge: true,
@@ -186,5 +192,35 @@ describe("stricterVerdict (OB-90)", () => {
         decide(askExecPolicy, "destructive", false),
       ),
     ).toEqual({ decision: "ask", reason: "policy", judge: false });
+  });
+});
+
+describe("approvalTier", () => {
+  test("names the mode that decides: yolo runs, auto goes to Boss, the rest asks a person", () => {
+    expect(approvalTier(approvalPolicy("yolo"))).toBe("yolo");
+    expect(approvalTier(approvalPolicy("auto"))).toBe("auto");
+    expect(approvalTier(approvalPolicy("paranoid"))).toBe("paranoid");
+    expect(approvalTier(defaultDevicePolicy())).toBe("paranoid");
+    // A custom policy with Boss on is Auto; anything short of full Yolo is not Yolo.
+    expect(
+      approvalTier({ ...approvalPolicy("auto"), destructive: "deny" }),
+    ).toBe("auto");
+    expect(
+      approvalTier({ ...approvalPolicy("yolo"), autoWhenTainted: [] }),
+    ).toBe("paranoid");
+  });
+
+  test("an Auto preset on a Yolo device brings Boss in for what it tightened", () => {
+    const out = tighten(approvalPolicy("yolo"), safetyPresetPolicy("balanced"));
+    expect(out.destructive).toBe("ask");
+    expect(out.judge).toBe(true);
+    expect(approvalTier(out)).toBe("auto");
+  });
+
+  test("a Paranoid preset on any device asks a person", () => {
+    for (const m of ["paranoid", "auto", "yolo"] as const) {
+      const out = tighten(approvalPolicy(m), safetyPresetPolicy("cautious"));
+      expect(approvalTier(out)).toBe("paranoid");
+    }
   });
 });

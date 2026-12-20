@@ -20,15 +20,23 @@ import {
   type TaskId,
   type TraceStep,
 } from "@bokybot/protocol";
-import { useEffect, useId, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { attachmentUrl } from "../chat/AttachmentList.tsx";
 import { avatarState, failedSinceSuccess } from "../chat/activity.ts";
 import { Composer } from "../chat/Composer.tsx";
 import type { Upload } from "../chat/ComposerAttachments.tsx";
 import { ContextDivider } from "../chat/ContextDivider.tsx";
 import { FlowCards } from "../chat/FlowCards.tsx";
-import { RunErrorRow } from "../chat/header-parts.tsx";
+import { MenuItem, RunErrorRow } from "../chat/header-parts.tsx";
 import { ImageLightbox } from "../chat/ImageLightbox.tsx";
+import { JumpToLatestButton } from "../chat/JumpToLatestButton.tsx";
 import { MessageRow } from "../chat/MessageRow.tsx";
 import { isBoundaryMessage, visibleMessages } from "../chat/messages.ts";
 import { isBubbleRun, ThoughtBubble } from "../chat/ThoughtBubble.tsx";
@@ -39,15 +47,31 @@ import {
 } from "../chat/TracePanel.tsx";
 import { messageDayLabels } from "../chat/timestamp.ts";
 import type { ChatViewProps } from "../chat/types.ts";
+import { useChatScroll } from "../chat/use-chat-scroll.ts";
+import { describeSchedule } from "../connectors/RoutinesPanel.tsx";
 import { visible } from "../shared/text.ts";
+import { useBackDismiss } from "../shell/nav-layer.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
+import {
+  formatScheduledTime,
+  isOverdueScheduled,
+  isPendingScheduledTask,
+} from "./task-state.ts";
 
-const COMPACT_BTN =
-  "min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50";
+const PILL =
+  "inline-block max-w-full shrink-0 truncate whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] leading-4";
+const COMPACT_BTN_BASE =
+  "min-h-11 shrink-0 items-center justify-center whitespace-nowrap rounded-card border border-border bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50 md:min-h-9";
+const COMPACT_BTN = `inline-flex ${COMPACT_BTN_BASE}`;
 const PRIMARY_SMALL =
-  "min-h-9 rounded-card bg-accent px-3 py-1 text-xs font-medium text-accent-fg disabled:opacity-50";
-const DANGER_SMALL =
-  "min-h-9 rounded-card border border-danger/40 bg-danger/10 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/20 disabled:opacity-50";
+  "inline-flex min-h-11 shrink-0 items-center justify-center whitespace-nowrap rounded-card bg-accent px-3 py-1 text-xs font-medium text-accent-fg disabled:opacity-50 md:min-h-9";
+const DANGER_SMALL_BASE =
+  "min-h-11 shrink-0 items-center justify-center whitespace-nowrap rounded-card border border-danger/40 bg-danger/10 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/20 disabled:opacity-50 md:min-h-9";
+const DANGER_SMALL = `inline-flex ${DANGER_SMALL_BASE}`;
+const WIDE = "hidden @2xl/taskhead:inline-flex";
+const NARROW = "@2xl/taskhead:hidden";
+const COMPACT_BTN_WIDE = `${WIDE} ${COMPACT_BTN_BASE}`;
+const DANGER_SMALL_WIDE = `${WIDE} ${DANGER_SMALL_BASE}`;
 
 const NOOP_TYPING = () => {};
 
@@ -56,22 +80,6 @@ function visibleProse(text: string): string {
     .split("\n")
     .map((line) => visible(line.replace(/\t/g, "  ")))
     .join("\n");
-}
-
-function formatScheduledTime(ts: number): string {
-  const date = new Date(ts);
-  if (Number.isNaN(date.getTime())) return "an unreadable time";
-  try {
-    return new Intl.DateTimeFormat("en-GB", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(date);
-  } catch {
-    return `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
-  }
 }
 
 export interface TaskThreadPaneProps {
@@ -153,9 +161,13 @@ export interface TaskThreadPaneProps {
   onToggleRoutine?: ((routine: Routine) => Promise<void> | void) | undefined;
   onOpenSourceChat?: ((conversationId: ConversationId) => void) | undefined;
   onOpenRoutines?: (() => void) | undefined;
+  /** Mobile back action integrated into the thread header (and empty state). */
+  onBack?: (() => void) | undefined;
   onSend?: ChatViewProps["onSend"] | undefined;
   /** Optional override for expanding inline activity by default in tests. */
   defaultActivityOpen?: boolean | undefined;
+  /** Whether the task thread pane is currently visible (handles mobile `hidden -> flex`). */
+  paneVisible?: boolean | undefined;
 }
 
 export function TaskThreadPane({
@@ -214,10 +226,13 @@ export function TaskThreadPane({
   onToggleRoutine,
   onOpenSourceChat,
   onOpenRoutines,
+  onBack,
   onSend,
   defaultActivityOpen = false,
+  paneVisible = true,
 }: TaskThreadPaneProps) {
   const idBase = useId();
+  const menuId = `${idBase}-more-menu`;
   const now = (clock ?? Date.now)();
 
   const activeConvId = task?.conversationId ?? routine?.conversationId;
@@ -225,11 +240,18 @@ export function TaskThreadPane({
   const bot = activeBotId ? bots.find((b) => b.id === activeBotId) : undefined;
   const activeBots = bots.filter((b) => b.archivedAt === undefined);
 
+  const [moreOpen, setMoreOpen] = useState(false);
+  const closeMoreMenu = useCallback(() => setMoreOpen(false), []);
+  useBackDismiss(moreOpen, closeMoreMenu, "task-more");
+  useEffect(() => {
+    if (busy) setMoreOpen(false);
+  }, [busy]);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [handoffBotId, setHandoffBotId] = useState<string>("");
   const [handoffNote, setHandoffNote] = useState("");
+  const [confirmCancelSchedule, setConfirmCancelSchedule] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [activityOpen, setActivityOpen] = useState(defaultActivityOpen);
   const [lightbox, setLightbox] = useState<
@@ -244,9 +266,11 @@ export function TaskThreadPane({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset transient pane controls when selected thread changes
   useEffect(() => {
+    setMoreOpen(false);
     setEditingTitle(false);
     setHandoffOpen(false);
     setHandoffNote("");
+    setConfirmCancelSchedule(false);
     setConfirmDelete(false);
     setActivityOpen(defaultActivityOpen);
   }, [selectedKey, defaultActivityOpen]);
@@ -258,6 +282,74 @@ export function TaskThreadPane({
       titleInputRef.current?.select();
     }
   }, [editingTitle]);
+
+  const cancelDeleteRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (confirmDelete) {
+      cancelDeleteRef.current?.focus();
+    }
+  }, [confirmDelete]);
+
+  const moreContainerRef = useRef<HTMLDivElement>(null);
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const visibleMenuItems = useCallback(
+    (): HTMLElement[] =>
+      [
+        ...(moreMenuRef.current?.querySelectorAll<HTMLElement>(
+          '[role="menuitem"]',
+        ) ?? []),
+      ].filter((el) => window.getComputedStyle(el).display !== "none"),
+    [],
+  );
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    visibleMenuItems()[0]?.focus();
+    const onPointer = (event: MouseEvent) => {
+      if (moreContainerRef.current?.contains(event.target as Node)) return;
+      setMoreOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setMoreOpen(false);
+      moreButtonRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [moreOpen, visibleMenuItems]);
+
+  const onMoreMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Tab") {
+      setMoreOpen(false);
+      return;
+    }
+    const items = visibleMenuItems();
+    if (items.length === 0) return;
+    if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next =
+      event.key === "ArrowDown"
+        ? (at + 1) % items.length
+        : (at - 1 + items.length) % items.length;
+    items[next]?.focus();
+  };
 
   const shown = visibleMessages(messages);
   const dayDividers = messageDayLabels(shown, now);
@@ -297,48 +389,61 @@ export function TaskThreadPane({
     false,
   );
 
-  const scrollerRef = useRef<HTMLDivElement>(null);
-  const prevShownLen = useRef(shown.length);
-  const prevStepLen = useRef(latestSteps.length);
-  useEffect(() => {
-    if (
-      shown.length === prevShownLen.current &&
-      latestSteps.length === prevStepLen.current &&
-      !running
-    ) {
-      return;
-    }
-    prevShownLen.current = shown.length;
-    prevStepLen.current = latestSteps.length;
-    const el = scrollerRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [shown.length, latestSteps.length, running]);
+  const lastShown = shown.at(-1);
+  const lastShownKey = lastShown
+    ? `${lastShown.id}:${lastShown.text.length}:${lastShown.attachments?.length ?? 0}:${lastShown.desktops?.length ?? 0}:${lastShown.final ? 1 : 0}`
+    : undefined;
+  const scroll = useChatScroll({
+    resetKey: task?.id ?? routine?.id,
+    visible: paneVisible,
+    itemCount: shown.length,
+    firstItemKey: shown[0]?.id,
+    lastItemKey: lastShownKey,
+    contentSignal: `${latestSteps.length}:${running ? 1 : 0}:${asking ? 1 : 0}:${failedRuns.length}`,
+  });
 
   if (!task && !routine) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-        <p className="text-base font-medium text-fg">No task selected</p>
-        <p className="max-w-sm text-sm text-muted">
-          Choose a background task on the left or create a new one to watch its
-          progress and steer it live.
-        </p>
-        {onNewTask ? (
-          <button
-            type="button"
-            onClick={onNewTask}
-            className="min-h-10 rounded-card bg-accent px-4 py-2 text-sm font-medium text-accent-fg"
-          >
-            + New task
-          </button>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg">
+        {onBack ? (
+          <header className="flex shrink-0 items-center border-b border-border bg-surface px-3 pt-[max(0.25rem,env(safe-area-inset-top))] pb-1.5 md:hidden">
+            <button
+              type="button"
+              aria-label="Back to tasks"
+              onClick={onBack}
+              className="-ms-1.5 inline-flex min-h-11 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-card px-2 text-sm font-medium text-accent hover:bg-surface-2"
+            >
+              <span aria-hidden="true" className="rtl:rotate-180">
+                ‹
+              </span>
+              <span>Tasks</span>
+            </button>
+          </header>
         ) : null}
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+          <p className="text-base font-medium text-fg">No task selected</p>
+          <p className="max-w-sm text-sm text-muted">
+            Choose a background task on the left or create a new one to watch
+            its progress and steer it live.
+          </p>
+          {onNewTask ? (
+            <button
+              type="button"
+              onClick={onNewTask}
+              className="min-h-10 rounded-card bg-accent px-4 py-2 text-sm font-medium text-accent-fg"
+            >
+              + New task
+            </button>
+          ) : null}
+        </div>
       </div>
     );
   }
 
   const swarmEnabled = activeBotId ? swarmByBot[activeBotId] === true : false;
   const botDisplay = bot ? visible(bot.name) : (activeBotId ?? "Bot");
-  const isScheduledFuture =
-    task?.scheduledAt !== undefined && task.scheduledAt > now;
+  const isPendingScheduled =
+    task !== undefined && isPendingScheduledTask(task, latestRun?.status);
   const isCheckinFuture = task?.checkinAt !== undefined && task.checkinAt > now;
 
   const creatorBotId =
@@ -355,12 +460,48 @@ export function TaskThreadPane({
     latestRun?.id ?? task?.lastRunId ?? routine?.lastRunId;
   const stopRunId = activeRun?.id;
 
+  const titleText = visible(task?.title ?? routine?.title ?? "");
+  const canRename = Boolean(task && onUpdateTask);
+  const canHandoff = Boolean(task && onHandoffTask && activeBots.length > 0);
+  const canDelete = Boolean(task && onDeleteTask);
+  const hasOverflowActions = canRename || canHandoff || canDelete;
+
+  const startRename = () => {
+    if (!task) return;
+    setMoreOpen(false);
+    setHandoffOpen(false);
+    setConfirmDelete(false);
+    setConfirmCancelSchedule(false);
+    setTitleDraft(task.title);
+    setEditingTitle(true);
+  };
+
   const openHandoff = () => {
     if (!task) return;
+    setMoreOpen(false);
+    setEditingTitle(false);
+    setConfirmDelete(false);
+    setConfirmCancelSchedule(false);
     const alternate = activeBots.find((b) => b.id !== task.botId);
     setHandoffBotId((alternate ?? activeBots[0])?.id ?? task.botId);
     setHandoffNote("");
     setHandoffOpen(true);
+  };
+
+  const startConfirmDelete = () => {
+    setMoreOpen(false);
+    setEditingTitle(false);
+    setHandoffOpen(false);
+    setConfirmCancelSchedule(false);
+    setConfirmDelete(true);
+  };
+
+  const startConfirmCancelSchedule = () => {
+    setMoreOpen(false);
+    setEditingTitle(false);
+    setHandoffOpen(false);
+    setConfirmDelete(false);
+    setConfirmCancelSchedule(true);
   };
 
   const saveTitle = async (e: React.FormEvent) => {
@@ -414,81 +555,50 @@ export function TaskThreadPane({
         />
       ));
 
-  const effectiveSend: ChatViewProps["onSend"] =
-    onSend ?? (async () => undefined);
+  const effectiveSend: ChatViewProps["onSend"] = async (
+    text,
+    attachmentIds,
+    clientMessageId,
+    replyToMessageId,
+  ) => {
+    scroll.pinToLatest();
+    if (!onSend) return undefined;
+    if (replyToMessageId !== undefined) {
+      return await onSend(
+        text,
+        attachmentIds,
+        clientMessageId,
+        replyToMessageId,
+      );
+    }
+    return await onSend(text, attachmentIds, clientMessageId);
+  };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-bg">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg">
       {/* Thread Header */}
-      <header className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface px-4 py-3">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {task ? (
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                    task.state === "working"
-                      ? "bg-accent/15 text-accent"
-                      : "bg-ok/15 text-ok"
-                  }`}
-                >
-                  {task.state === "working" ? "Working" : "Settled"}
-                </span>
-              ) : routine ? (
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                    routine.enabled
-                      ? "bg-ok/15 text-ok"
-                      : "bg-surface-2 text-muted"
-                  }`}
-                >
-                  {routine.enabled ? "Routine · Active" : "Routine · Paused"}
-                </span>
-              ) : null}
-
-              <span className="rounded-full border border-border bg-bg px-2 py-0.5 text-[11px] text-fg">
-                {botDisplay}
-              </span>
-
-              <span
-                className={`rounded-full px-2 py-0.5 text-[11px] ${
-                  swarmEnabled
-                    ? "bg-accent/15 text-accent"
-                    : "bg-surface-2 text-muted"
-                }`}
+      <header className="@container/taskhead relative z-20 shrink-0 border-b border-border bg-surface px-3 pt-[max(0.25rem,env(safe-area-inset-top))] pb-1.5 md:px-4 md:py-3">
+        <div className="grid grid-cols-1 gap-y-1 @2xl/taskhead:grid-cols-[minmax(0,1fr)_auto] @2xl/taskhead:gap-x-3">
+          {/* Row 1: Navigation, Title, Wide Edit, and Narrow Overflow Menu */}
+          <div className="flex min-w-0 items-center gap-1.5">
+            {onBack ? (
+              <button
+                type="button"
+                aria-label="Back to tasks"
+                onClick={onBack}
+                className="-ms-1.5 inline-flex min-h-11 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-card px-2 text-sm font-medium text-accent hover:bg-surface-2 md:hidden"
               >
-                {swarmEnabled ? "Swarm" : "Single agent"}
-              </span>
-
-              {creatorLabel ? (
-                <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
-                  {creatorLabel}
+                <span aria-hidden="true" className="rtl:rotate-180">
+                  ‹
                 </span>
-              ) : null}
-
-              {handedOffLabel ? (
-                <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
-                  {handedOffLabel}
-                </span>
-              ) : null}
-
-              {isScheduledFuture && task?.scheduledAt !== undefined ? (
-                <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
-                  Scheduled {formatScheduledTime(task.scheduledAt)}
-                </span>
-              ) : null}
-
-              {isCheckinFuture && task?.checkinAt !== undefined ? (
-                <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
-                  Next check-in {formatScheduledTime(task.checkinAt)}
-                </span>
-              ) : null}
-            </div>
+                <span>Tasks</span>
+              </button>
+            ) : null}
 
             {task && editingTitle ? (
               <form
                 onSubmit={(e) => void saveTitle(e)}
-                className="mt-2 flex flex-wrap items-center gap-2"
+                className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
               >
                 <label htmlFor={`${idBase}-title-edit`} className="sr-only">
                   Task title
@@ -504,7 +614,7 @@ export function TaskThreadPane({
                   onKeyDown={(e) => {
                     if (e.key === "Escape") setEditingTitle(false);
                   }}
-                  className="min-h-9 min-w-[12rem] flex-1 rounded-card border border-border bg-bg px-2.5 py-1 text-sm font-semibold text-fg"
+                  className="min-h-11 min-w-0 flex-1 rounded-card border border-border bg-bg px-2.5 py-1 text-sm font-semibold text-fg md:min-h-9"
                 />
                 <button
                   type="submit"
@@ -523,42 +633,211 @@ export function TaskThreadPane({
                 </button>
               </form>
             ) : (
-              <div className="mt-1 flex items-center gap-2">
+              <>
                 <h2
-                  className="min-w-0 truncate text-base font-semibold text-fg"
+                  className="min-w-0 flex-1 line-clamp-2 text-[15px] leading-5 font-semibold text-fg md:truncate md:text-base"
                   dir="auto"
+                  title={titleText}
                 >
-                  {visible(task?.title ?? routine?.title ?? "")}
+                  {titleText}
                 </h2>
-                {task && onUpdateTask ? (
+                {canRename ? (
                   <button
                     type="button"
                     aria-label="Rename task"
                     disabled={busy}
-                    onClick={() => {
-                      setTitleDraft(task.title);
-                      setEditingTitle(true);
-                    }}
-                    className="min-h-7 shrink-0 rounded-card px-1.5 text-xs text-muted hover:bg-surface-2 hover:text-fg"
+                    onClick={startRename}
+                    className={`${WIDE} min-h-7 shrink-0 items-center rounded-card px-1.5 text-xs text-muted hover:bg-surface-2 hover:text-fg`}
                   >
                     Edit
                   </button>
                 ) : null}
-              </div>
+                {hasOverflowActions ? (
+                  <div
+                    ref={moreContainerRef}
+                    className={`relative shrink-0 ${NARROW}`}
+                  >
+                    <button
+                      ref={moreButtonRef}
+                      type="button"
+                      aria-label="More task actions"
+                      aria-haspopup="menu"
+                      aria-expanded={moreOpen}
+                      aria-controls={menuId}
+                      disabled={busy}
+                      onClick={() => setMoreOpen((open) => !open)}
+                      className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-card border border-border bg-bg text-sm font-semibold text-fg hover:bg-surface-2 disabled:opacity-50"
+                    >
+                      <span aria-hidden="true">•••</span>
+                    </button>
+                    {moreOpen ? (
+                      <div
+                        ref={moreMenuRef}
+                        id={menuId}
+                        role="menu"
+                        aria-label="More task actions"
+                        onKeyDown={onMoreMenuKeyDown}
+                        className="absolute end-0 top-full z-30 mt-1 flex w-56 max-w-[calc(100vw-1.5rem)] flex-col gap-0.5 rounded-card border border-border bg-surface p-1 shadow-lg"
+                      >
+                        {canRename ? (
+                          <MenuItem
+                            icon={
+                              <path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.2 13l-2.7.7.7-2.7 8.1-8.3Z" />
+                            }
+                            disabled={busy}
+                            className="whitespace-nowrap"
+                            onClick={startRename}
+                          >
+                            Rename task
+                          </MenuItem>
+                        ) : null}
+                        {canHandoff ? (
+                          <MenuItem
+                            icon={<path d="M3 8h10m-3.5-3.5L13 8l-3.5 3.5" />}
+                            disabled={busy}
+                            className="whitespace-nowrap"
+                            onClick={openHandoff}
+                          >
+                            Hand off
+                          </MenuItem>
+                        ) : null}
+                        {canDelete ? (
+                          <MenuItem
+                            icon={
+                              <path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5" />
+                            }
+                            danger
+                            disabled={busy}
+                            className="whitespace-nowrap"
+                            onClick={startConfirmDelete}
+                          >
+                            Delete
+                          </MenuItem>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
             )}
-
-            {routine ? (
-              <p className="mt-0.5 text-xs text-muted" dir="auto">
-                {visible(routine.cron)} · {visible(routine.timezone)}
-                {routine.enabled && routine.nextRunAt !== undefined
-                  ? ` · Next: ${formatScheduledTime(routine.nextRunAt)}`
-                  : ""}
-              </p>
-            ) : null}
           </div>
 
-          {/* Action buttons */}
-          <div className="flex flex-wrap items-center gap-1.5">
+          {/* Row 2: Metadata pills (never wrap letter-by-letter) */}
+          <ul
+            aria-label="Task details"
+            className="flex min-w-0 flex-wrap items-center gap-1"
+          >
+            {task ? (
+              <li
+                className={`${PILL} font-medium ${
+                  isPendingScheduled
+                    ? "border border-border bg-surface-2 text-fg"
+                    : task.state === "working"
+                      ? "bg-accent/15 text-accent"
+                      : "bg-ok/15 text-ok"
+                }`}
+              >
+                {isPendingScheduled
+                  ? "Scheduled"
+                  : task.state === "working"
+                    ? "Working"
+                    : "Settled"}
+              </li>
+            ) : routine ? (
+              <li
+                className={`${PILL} font-medium ${
+                  routine.enabled
+                    ? "bg-ok/15 text-ok"
+                    : "bg-surface-2 text-muted"
+                }`}
+              >
+                {routine.enabled ? "Routine · Active" : "Routine · Paused"}
+              </li>
+            ) : null}
+
+            <li
+              className={`${PILL} border border-border bg-bg text-fg`}
+              title={botDisplay}
+            >
+              {botDisplay}
+            </li>
+
+            <li
+              className={`${PILL} ${
+                swarmEnabled
+                  ? "bg-accent/15 text-accent"
+                  : "bg-surface-2 text-muted"
+              }`}
+            >
+              {swarmEnabled ? "Swarm" : "Single agent"}
+            </li>
+
+            {creatorLabel ? (
+              <li
+                className={`${PILL} bg-surface-2 text-muted`}
+                title={creatorLabel}
+              >
+                {creatorLabel}
+              </li>
+            ) : null}
+
+            {handedOffLabel ? (
+              <li
+                className={`${PILL} bg-surface-2 text-muted`}
+                title={handedOffLabel}
+              >
+                {handedOffLabel}
+              </li>
+            ) : null}
+
+            {isPendingScheduled && task.scheduledAt !== undefined ? (
+              <li className={`${PILL} bg-surface-2 text-muted`}>
+                {isOverdueScheduled(task.scheduledAt, now)
+                  ? `Overdue · ${formatScheduledTime(task.scheduledAt)}`
+                  : task.scheduledAt <= now
+                    ? "Starting soon"
+                    : `Starts ${formatScheduledTime(task.scheduledAt)}`}
+              </li>
+            ) : null}
+
+            {isCheckinFuture && task?.checkinAt !== undefined ? (
+              <li className={`${PILL} bg-surface-2 text-muted`}>
+                Next check-in {formatScheduledTime(task.checkinAt)}
+              </li>
+            ) : null}
+
+            {routine ? (
+              <>
+                <li
+                  className={`${PILL} bg-surface-2 text-muted`}
+                  dir="auto"
+                  title={visible(routine.cron)}
+                >
+                  {describeSchedule(routine.cron)}
+                </li>
+                <li
+                  className={`${PILL} bg-surface-2 text-muted`}
+                  dir="auto"
+                  title={visible(routine.timezone)}
+                >
+                  {visible(routine.timezone)}
+                </li>
+                {routine.enabled && routine.nextRunAt !== undefined ? (
+                  <li className={`${PILL} bg-surface-2 text-muted`}>
+                    Next: {formatScheduledTime(routine.nextRunAt)}
+                  </li>
+                ) : null}
+              </>
+            ) : null}
+          </ul>
+
+          {/* Row 3: Action buttons (right column at @2xl/taskhead, single compact row on narrow) */}
+          {/* biome-ignore lint/a11y/useSemanticElements: header action bar is a button group, not a form fieldset */}
+          <div
+            role="group"
+            aria-label="Task actions"
+            className="flex flex-wrap items-center gap-1.5 empty:hidden @2xl/taskhead:col-start-2 @2xl/taskhead:row-start-1 @2xl/taskhead:row-span-2 @2xl/taskhead:self-start @2xl/taskhead:justify-end"
+          >
             {task?.sourceConversationId && onOpenSourceChat ? (
               <button
                 type="button"
@@ -571,7 +850,7 @@ export function TaskThreadPane({
               </button>
             ) : null}
 
-            {task && onHandoffTask && activeBots.length > 0 ? (
+            {canHandoff ? (
               <button
                 type="button"
                 aria-expanded={handoffOpen}
@@ -579,13 +858,13 @@ export function TaskThreadPane({
                 onClick={() =>
                   handoffOpen ? setHandoffOpen(false) : openHandoff()
                 }
-                className={COMPACT_BTN}
+                className={COMPACT_BTN_WIDE}
               >
                 Hand off
               </button>
             ) : null}
 
-            {task && onRunTask && (!running || isScheduledFuture) ? (
+            {task && onRunTask && !running ? (
               <button
                 type="button"
                 disabled={busy}
@@ -608,51 +887,43 @@ export function TaskThreadPane({
             ) : null}
 
             {task && onUpdateTask ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() =>
-                  void onUpdateTask({
-                    taskId: task.id,
-                    state: task.state === "working" ? "settled" : "working",
-                  })
-                }
-                className={COMPACT_BTN}
-              >
-                {task.state === "working" ? "Settle" : "Reopen"}
-              </button>
-            ) : null}
-
-            {task && onDeleteTask ? (
-              confirmDelete ? (
-                <>
+              isPendingScheduled ? (
+                confirmCancelSchedule ? null : (
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => void onDeleteTask(task.id)}
-                    className={DANGER_SMALL}
-                  >
-                    Confirm delete
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setConfirmDelete(false)}
+                    onClick={startConfirmCancelSchedule}
                     className={COMPACT_BTN}
                   >
-                    Cancel
+                    Cancel scheduled task
                   </button>
-                </>
+                )
               ) : (
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => setConfirmDelete(true)}
-                  className={DANGER_SMALL}
+                  onClick={() =>
+                    void onUpdateTask({
+                      taskId: task.id,
+                      state: task.state === "working" ? "settled" : "working",
+                    })
+                  }
+                  className={COMPACT_BTN}
                 >
-                  Delete
+                  {task.state === "working" ? "Settle" : "Reopen"}
                 </button>
               )
+            ) : null}
+
+            {canDelete && !confirmDelete ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={startConfirmDelete}
+                className={DANGER_SMALL_WIDE}
+              >
+                Delete
+              </button>
             ) : null}
 
             {routine && onToggleRoutine ? (
@@ -678,8 +949,74 @@ export function TaskThreadPane({
           </div>
         </div>
 
+        {/* Row 4: Active inline confirmations, errors, and handoff form */}
+        {task && confirmDelete && onDeleteTask ? (
+          // biome-ignore lint/a11y/useSemanticElements: inline delete confirmation strip is an action group, not a form fieldset
+          <div
+            role="group"
+            aria-label="Confirm delete task"
+            className="mt-1.5 flex flex-wrap items-center justify-end gap-2 rounded-card border border-danger/30 bg-danger/5 px-2.5 py-1.5"
+          >
+            <span className="min-w-0 flex-1 text-xs font-medium text-fg">
+              Delete this task?
+            </span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onDeleteTask(task.id)}
+              className={DANGER_SMALL}
+            >
+              Confirm delete
+            </button>
+            <button
+              ref={cancelDeleteRef}
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmDelete(false)}
+              className={COMPACT_BTN}
+            >
+              Cancel
+            </button>
+          </div>
+        ) : null}
+
+        {task && confirmCancelSchedule && onUpdateTask ? (
+          // biome-ignore lint/a11y/useSemanticElements: inline schedule-cancel confirmation strip is an action group, not a form fieldset
+          <div
+            role="group"
+            aria-label="Confirm cancel scheduled task"
+            className="mt-1.5 flex flex-wrap items-center justify-end gap-2 rounded-card border border-danger/30 bg-danger/5 px-2.5 py-1.5"
+          >
+            <span className="min-w-0 flex-1 text-xs font-medium text-fg">
+              Cancel this scheduled task?
+            </span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setConfirmCancelSchedule(false);
+                void onUpdateTask({
+                  taskId: task.id,
+                  state: "settled",
+                });
+              }}
+              className={DANGER_SMALL}
+            >
+              Confirm cancel
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmCancelSchedule(false)}
+              className={COMPACT_BTN}
+            >
+              Keep
+            </button>
+          </div>
+        ) : null}
+
         {stopError && stopRunId ? (
-          <p role="alert" className="text-xs text-danger">
+          <p role="alert" className="mt-1.5 text-xs text-danger">
             {stopError}
           </p>
         ) : null}
@@ -689,7 +1026,7 @@ export function TaskThreadPane({
           <form
             aria-label="Hand off task"
             onSubmit={(e) => void submitHandoff(e)}
-            className="mt-1 flex flex-col gap-2 rounded-card border border-border bg-bg p-3"
+            className="mt-1.5 flex max-h-[45dvh] flex-col gap-2 overflow-y-auto rounded-card border border-border bg-bg p-3"
           >
             <div className="flex flex-wrap items-center gap-2">
               <label
@@ -704,7 +1041,7 @@ export function TaskThreadPane({
                 value={handoffBotId}
                 disabled={busy}
                 onChange={(e) => setHandoffBotId(e.currentTarget.value)}
-                className="min-h-9 flex-1 rounded-card border border-border bg-surface px-2.5 text-sm text-fg"
+                className="min-h-11 min-w-0 flex-1 rounded-card border border-border bg-surface px-2.5 text-sm text-fg md:min-h-9"
               >
                 {activeBots.map((b) => (
                   <option key={b.id} value={b.id}>
@@ -749,169 +1086,185 @@ export function TaskThreadPane({
       </header>
 
       {/* Scrollable Thread Transcript + Live Activity + FlowCards */}
-      <div ref={scrollerRef} className="min-h-0 flex-1 overflow-y-auto p-4">
-        <div className="mx-auto flex max-w-3xl flex-col gap-4">
-          {shown.length === 0 ? (
-            <div className="rounded-card border border-border bg-surface p-4 text-sm">
-              <p className="text-xs font-medium uppercase tracking-wide text-muted">
-                {task
-                  ? isScheduledFuture && task.scheduledAt !== undefined
-                    ? `Scheduled for ${formatScheduledTime(task.scheduledAt)}`
-                    : "Task prompt"
-                  : "Routine prompt"}
-              </p>
-              <p
-                className="mt-2 whitespace-pre-wrap break-words text-fg"
-                dir="auto"
-              >
-                {visibleProse(task?.prompt ?? routine?.prompt ?? "")}
-              </p>
-            </div>
-          ) : (
-            <ol
-              aria-label="Task thread messages"
-              className="flex flex-col gap-3"
-            >
-              {shown.map((message, index) => (
-                <div key={message.id} className="contents">
-                  {isBoundaryMessage(message) ? (
-                    <ContextDivider
-                      boundary={
-                        message.boundary as NonNullable<Message["boundary"]>
-                      }
-                      at={message.createdAt}
-                    />
-                  ) : (
-                    <MessageRow
-                      message={message}
-                      last={index === lastReply}
-                      live={isBubbleRun(activeRun) ? "idle" : liveAvatarState}
-                      bot={bot}
-                      userAvatar={userAvatar}
-                      devices={devices}
-                      stepsByRun={stepsByRun}
-                      voiceTts={false}
-                      xPosts={undefined}
-                      doneAnimationRunId={undefined}
-                      onDone={undefined}
-                      onOpenTrace={onOpenTrace}
-                      showAttachment={showAttachment}
-                      dayDivider={dayDividers.get(message.id)}
-                    />
-                  )}
-                  {failuresAt(message.id)}
-                </div>
-              ))}
-              {failuresAt(undefined)}
-            </ol>
-          )}
-
-          {shown.length === 0 && failedRuns.length > 0 ? (
-            <ol aria-label="Run failures" className="flex flex-col gap-3">
-              {failuresAt(undefined)}
-            </ol>
-          ) : null}
-
-          {isBubbleRun(activeRun) ? (
-            <div className="flex justify-start">
-              <ThoughtBubble onOpen={() => onOpenTrace?.(activeRun.id)} />
-            </div>
-          ) : null}
-
-          {/* Inline Live Activity / Trace Stream */}
-          {latestRun || latestSteps.length > 0 ? (
-            <section
-              aria-label="Live activity"
-              className="rounded-card border border-border bg-surface p-3"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  {running ? (
-                    <span
-                      aria-hidden="true"
-                      className="size-2 rounded-full bg-accent animate-pulse motion-reduce:animate-none"
-                    />
-                  ) : null}
-                  <span className="text-xs font-semibold text-fg">
-                    {running
-                      ? "Live activity"
-                      : `Latest run activity (${latestSteps.length} step${latestSteps.length === 1 ? "" : "s"})`}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  {!running ? (
-                    <button
-                      type="button"
-                      aria-expanded={activityOpen}
-                      onClick={() => setActivityOpen((o) => !o)}
-                      className={COMPACT_BTN}
-                    >
-                      {activityOpen ? "Hide activity" : "Show activity"}
-                    </button>
-                  ) : null}
-                  {latestRunIdForTrace && onOpenTrace ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenTrace(latestRunIdForTrace)}
-                      className={COMPACT_BTN}
-                    >
-                      Full trace
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-              {showLiveActivity ? (
-                <div className="mt-3 text-sm">
-                  <TraceStepList
-                    steps={latestSteps}
-                    devices={devices}
-                    approvals={approvals}
-                  />
-                </div>
-              ) : null}
-            </section>
-          ) : null}
-
-          {/* Inline Approvals / Secrets / Browser & Desktop Help / Quarantine */}
-          <ul
-            aria-label="Task interactions"
-            className="flex flex-col gap-3 empty:hidden"
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          ref={scroll.scrollerRef}
+          style={scroll.pinned ? { overflowAnchor: "none" } : undefined}
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4"
+        >
+          <div
+            ref={scroll.contentRef}
+            className="mx-auto flex max-w-3xl flex-col gap-4"
           >
-            <FlowCards
-              approvals={approvals}
-              onApproval={onApproval}
-              busyApprovalId={busyApprovalId}
-              approvalError={approvalError}
-              devices={devices}
-              browserHelps={browserHelps}
-              onTakeOver={onTakeOver}
-              busyBrowserHelpId={busyBrowserHelpId}
-              browserHelpError={browserHelpError}
-              desktopHelps={desktopHelps}
-              onDesktopOpen={onDesktopOpen}
-              onDesktopDone={onDesktopDone}
-              openedDesktopHelpId={openedDesktopHelpId}
-              busyDesktopHelpId={busyDesktopHelpId}
-              desktopHelpError={desktopHelpError}
-              bots={bots}
-              now={now}
-              screenSessions={screenSessions}
-              onEndScreenSession={onEndScreenSession}
-              busyScreenSessionKey={busyScreenSessionKey}
-              screenSessionError={screenSessionError}
-              secretRequests={flowSecretRequests}
-              onSecretSubmit={onSecretSubmit}
-              onSecretCancel={onSecretCancel}
-              busySecretId={busySecretId}
-              secretError={secretError}
-              quarantines={quarantines}
-              onQuarantineKeep={onQuarantineKeep}
-              onQuarantineDiscard={onQuarantineDiscard}
-              busyQuarantineId={busyQuarantineId}
-              quarantineError={quarantineError}
-            />
-          </ul>
+            {shown.length === 0 ? (
+              <div className="rounded-card border border-border bg-surface p-4 text-sm">
+                <p className="text-xs font-medium uppercase tracking-wide text-muted">
+                  {task
+                    ? isPendingScheduled && task.scheduledAt !== undefined
+                      ? isOverdueScheduled(task.scheduledAt, now)
+                        ? `Overdue · scheduled for ${formatScheduledTime(task.scheduledAt)}`
+                        : `Scheduled for ${formatScheduledTime(task.scheduledAt)}`
+                      : "Task prompt"
+                    : "Routine prompt"}
+                </p>
+                <p
+                  className="mt-2 whitespace-pre-wrap break-words text-fg"
+                  dir="auto"
+                >
+                  {visibleProse(task?.prompt ?? routine?.prompt ?? "")}
+                </p>
+              </div>
+            ) : (
+              <ol
+                aria-label="Task thread messages"
+                className="flex flex-col gap-3"
+              >
+                {shown.map((message, index) => (
+                  <div key={message.id} className="contents">
+                    {isBoundaryMessage(message) ? (
+                      <ContextDivider
+                        boundary={
+                          message.boundary as NonNullable<Message["boundary"]>
+                        }
+                        at={message.createdAt}
+                      />
+                    ) : (
+                      <MessageRow
+                        message={message}
+                        last={index === lastReply}
+                        live={isBubbleRun(activeRun) ? "idle" : liveAvatarState}
+                        bot={bot}
+                        userAvatar={userAvatar}
+                        devices={devices}
+                        stepsByRun={stepsByRun}
+                        voiceTts={false}
+                        xPosts={undefined}
+                        doneAnimationRunId={undefined}
+                        onDone={undefined}
+                        onOpenTrace={onOpenTrace}
+                        showAttachment={showAttachment}
+                        dayDivider={dayDividers.get(message.id)}
+                      />
+                    )}
+                    {failuresAt(message.id)}
+                  </div>
+                ))}
+                {failuresAt(undefined)}
+              </ol>
+            )}
+
+            {shown.length === 0 && failedRuns.length > 0 ? (
+              <ol aria-label="Run failures" className="flex flex-col gap-3">
+                {failuresAt(undefined)}
+              </ol>
+            ) : null}
+
+            {isBubbleRun(activeRun) ? (
+              <div className="flex justify-start">
+                <ThoughtBubble onOpen={() => onOpenTrace?.(activeRun.id)} />
+              </div>
+            ) : null}
+
+            {/* Inline Live Activity / Trace Stream */}
+            {latestRun || latestSteps.length > 0 ? (
+              <section
+                aria-label="Live activity"
+                className="rounded-card border border-border bg-surface p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    {running ? (
+                      <span
+                        aria-hidden="true"
+                        className="size-2 rounded-full bg-accent animate-pulse motion-reduce:animate-none"
+                      />
+                    ) : null}
+                    <span className="text-xs font-semibold text-fg">
+                      {running
+                        ? "Live activity"
+                        : `Latest run activity (${latestSteps.length} step${latestSteps.length === 1 ? "" : "s"})`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {!running ? (
+                      <button
+                        type="button"
+                        aria-expanded={activityOpen}
+                        onClick={() => setActivityOpen((o) => !o)}
+                        className={COMPACT_BTN}
+                      >
+                        {activityOpen ? "Hide activity" : "Show activity"}
+                      </button>
+                    ) : null}
+                    {latestRunIdForTrace && onOpenTrace ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTrace(latestRunIdForTrace)}
+                        className={COMPACT_BTN}
+                      >
+                        Full trace
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+                {showLiveActivity ? (
+                  <div className="mt-3 text-sm">
+                    <TraceStepList
+                      steps={latestSteps}
+                      devices={devices}
+                      approvals={approvals}
+                    />
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+
+            {/* Inline Approvals / Secrets / Browser & Desktop Help / Quarantine */}
+            <ul
+              aria-label="Task interactions"
+              className="flex flex-col gap-3 empty:hidden"
+            >
+              <FlowCards
+                approvals={approvals}
+                onApproval={onApproval}
+                busyApprovalId={busyApprovalId}
+                approvalError={approvalError}
+                devices={devices}
+                browserHelps={browserHelps}
+                onTakeOver={onTakeOver}
+                busyBrowserHelpId={busyBrowserHelpId}
+                browserHelpError={browserHelpError}
+                desktopHelps={desktopHelps}
+                onDesktopOpen={onDesktopOpen}
+                onDesktopDone={onDesktopDone}
+                openedDesktopHelpId={openedDesktopHelpId}
+                busyDesktopHelpId={busyDesktopHelpId}
+                desktopHelpError={desktopHelpError}
+                bots={bots}
+                now={now}
+                screenSessions={screenSessions}
+                onEndScreenSession={onEndScreenSession}
+                busyScreenSessionKey={busyScreenSessionKey}
+                screenSessionError={screenSessionError}
+                secretRequests={flowSecretRequests}
+                onSecretSubmit={onSecretSubmit}
+                onSecretCancel={onSecretCancel}
+                busySecretId={busySecretId}
+                secretError={secretError}
+                quarantines={quarantines}
+                onQuarantineKeep={onQuarantineKeep}
+                onQuarantineDiscard={onQuarantineDiscard}
+                busyQuarantineId={busyQuarantineId}
+                quarantineError={quarantineError}
+              />
+            </ul>
+          </div>
         </div>
+        <JumpToLatestButton
+          visible={scroll.showJumpToLatest}
+          unseenCount={scroll.unseenCount}
+          onClick={scroll.jumpToLatest}
+        />
       </div>
 
       {/* Bottom Composer for mid-run steering & follow-ups */}

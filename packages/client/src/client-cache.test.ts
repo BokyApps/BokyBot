@@ -120,7 +120,7 @@ describe("the cache and the client together", () => {
       ids.userMessage,
       ids.answer,
     ]);
-    expect(selectTrace(s, ids.run)).toHaveLength(fixtures.traceSteps.length);
+    expect(selectTrace(s, ids.run)).toEqual([]);
     expect(selectDevices(s).map((d) => d.id)).toEqual([ids.pc]);
 
     // Connecting to a dead Hub keeps retrying and keeps what was cached.
@@ -145,18 +145,21 @@ describe("the cache and the client together", () => {
     await second.connect();
     await live(second);
     const subscribe = hub.received.find((c) => c.method === "client.subscribe");
-    expect(subscribe?.params).toEqual({ cursor: 17 });
+    expect(subscribe?.params).toEqual({ cursor: 17, includeTraces: "live" });
     expect(second.store.getState().lastSeq).toBe(18);
     expect(
       selectDevices(second.store.getState())
         .map((d) => d.id)
         .sort(),
     ).toEqual([ids.pc, ids.vm].sort());
-    // It equals a client that replayed everything from nothing.
+    // Durable entities equal a client that replayed everything from nothing (historical trace steps are fetched on demand, not persisted to IndexedDB).
     const fresh = makeClient(hub, new IDBFactory());
     await fresh.connect();
     await live(fresh);
-    expect(second.store.getState()).toEqual(fresh.store.getState());
+    expect({ ...second.store.getState(), steps: {} }).toEqual({
+      ...fresh.store.getState(),
+      steps: {},
+    });
   });
 
   test("what a client learns is persisted while it runs, not only at close", async () => {
@@ -359,7 +362,7 @@ describe("the cache and the client together", () => {
     await live(second);
     expect(
       hub.received.find((c) => c.method === "client.subscribe")?.params,
-    ).toEqual({ cursor: 0 });
+    ).toEqual({ cursor: 0, includeTraces: "live" });
     expect(
       selectMessages(second.store.getState(), ids.conversation),
     ).toHaveLength(2);
@@ -461,7 +464,7 @@ describe("the cache and the client together", () => {
     await live(second);
     expect(
       hub2.received.find((c) => c.method === "client.subscribe")?.params,
-    ).toEqual({ cursor: 2 });
+    ).toEqual({ cursor: 2, includeTraces: "live" });
     expect(selectDevices(second.store.getState()).map((d) => d.id)).toEqual([
       ids.pc,
     ]);
@@ -470,5 +473,70 @@ describe("the cache and the client together", () => {
     const cache = createIdbCache({ hubUrl: second.url, indexedDB: factory });
     const snapshot = await cache.load(ids.owner);
     expect(snapshot?.devices.map((d) => d.id)).toEqual([ids.pc]);
+  });
+
+  test("skips IndexedDB writes on trace.step and run.text-only mutations while keeping steps in memory", async () => {
+    let saves = 0;
+    const baseCache = createIdbCache({
+      hubUrl: "ws://127.0.0.1/ws/client",
+      indexedDB: new IDBFactory(),
+    });
+    const countingCache = {
+      get available() {
+        return baseCache.available;
+      },
+      lastUser: () => baseCache.lastUser(),
+      load: (u: string) => baseCache.load(u),
+      save: (u: string, s: Parameters<typeof baseCache.save>[1]) => {
+        saves++;
+        return baseCache.save(u, s);
+      },
+      clear: (u: string) => baseCache.clear(u),
+      clearHub: () => baseCache.clearHub(),
+      close: () => baseCache.close(),
+    };
+    const hub = await startHub();
+    const client = new HubClient({
+      url: hub.clientUrl,
+      token: hub.clientToken,
+      cache: countingCache,
+      ...FAST,
+      persistDelayMs: 15,
+    });
+    clients.push(client);
+    await client.connect();
+    await live(client);
+    // Wait for initial bindUser persist to settle.
+    await sleep(40);
+    const baselineSaves = saves;
+
+    const baseStep = fixtures.traceSteps[0];
+    if (!baseStep) throw new Error("missing fixture traceStep");
+    for (let i = 0; i < 10; i++) {
+      hub.emit({
+        type: "trace.step",
+        data: {
+          step: {
+            ...baseStep,
+            id: `stp_only000${i}` as never,
+            index: i,
+          },
+        },
+      });
+      hub.emit({
+        type: "run.text",
+        data: {
+          runId: baseStep.runId,
+          conversationId: baseStep.conversationId,
+          text: `delta ${i}`,
+        },
+      });
+    }
+    await waitFor(
+      () => selectTrace(client.store.getState(), baseStep.runId).length === 10,
+    );
+    await sleep(50);
+    // Zero IndexedDB writes triggered by trace.step / run.text-only bursts!
+    expect(saves).toBe(baselineSaves);
   });
 });

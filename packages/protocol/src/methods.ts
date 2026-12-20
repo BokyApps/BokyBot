@@ -1,5 +1,14 @@
 import { z } from "zod";
 import {
+  BRIDGE_MAX_APPS,
+  BridgeCreateParams,
+  BridgeTestWebhookResult,
+  BridgeToken,
+  BridgeUpdateParams,
+  BridgeWebhookSecret,
+  ExternalAppSummary,
+} from "./bridge.ts";
+import {
   BrowserHelp,
   MAX_BROWSER_HELP_REASON,
   TakeoverEndReason,
@@ -19,10 +28,13 @@ import {
 } from "./capabilities.ts";
 import {
   ErrorInfo,
+  hasControlChars,
   LIMITS,
   modelTextLine,
   Name,
+  noSpoofing,
   Risk,
+  SPOOF_MESSAGE,
   Timestamp,
   UntrustedLabel,
   untrustedText,
@@ -65,10 +77,12 @@ import {
   DesktopTunnelKind,
   DesktopTunnelPath,
 } from "./desktop.ts";
-import { DesktopHelp } from "./desktop-help.ts";
 import {
   ApprovalMode,
+  ApprovalModeInput,
   ApprovalScope,
+  ApprovalSettingsBot,
+  ApprovalSettingsDevice,
   ApprovalStatus,
   AttachmentMediaType,
   Attachments,
@@ -77,6 +91,7 @@ import {
   Avatar,
   Bot,
   BotBrain,
+  BotDeviceApprovalOverride,
   BotSandbox,
   BrainAccountId,
   BrainRef,
@@ -85,6 +100,7 @@ import {
   DeviceFact,
   DeviceInfo,
   DevicePolicy,
+  DeviceUpdateView,
   MAX_ATTACHMENTS,
   MAX_GROUP_BOTS,
   MemoryBotDoc,
@@ -94,6 +110,7 @@ import {
   Message,
   ModelPreset,
   ModelRef,
+  NodeUpdateCatalog,
   PendingMemoryWrite,
   Provider,
   RecallBotView,
@@ -136,6 +153,7 @@ import {
   GitAccountView,
   GitRepoSummary,
   GitRepoSyncEntry,
+  GitWorkspaceDiffEntry,
 } from "./git.ts";
 import {
   ConfigSettingValue,
@@ -154,6 +172,7 @@ import {
   DesktopHelpId,
   DeviceId,
   EmailAddressId,
+  ExternalAppId,
   FollowupId,
   GitAccountId,
   MemoryWriteId,
@@ -181,6 +200,7 @@ import {
   McpToolsParams,
 } from "./mcp.ts";
 import { ModelFilter } from "./model-filter.ts";
+import { NodeUpdateParams, NodeUpdateProgressParams } from "./node-update.ts";
 import {
   NotificationPreferences,
   NotificationPreferencesPatch,
@@ -208,6 +228,7 @@ import {
   HarnessView,
   ManagedRuntimeId,
   RuntimeAccountView,
+  RuntimeLogin,
   RuntimeView,
   SubscriptionId,
   SubscriptionUsage,
@@ -234,6 +255,7 @@ import {
   Nonce,
 } from "./signing.ts";
 import { ArgsHash, ToolName, ToolSpec } from "./tools.ts";
+import { UiPreferences, UiPreferencesPatch } from "./ui-preferences.ts";
 import {
   SshUsername,
   VAULT_BULK_MAX,
@@ -774,6 +796,15 @@ export const NodeToHub = {
     }),
     z.object({ ok: z.literal(true) }),
   ),
+  /**
+   * NU-01: where a `node.update` the Hub sent is. Only the device's live connection may
+   * report, and only for the update the Hub has running for it; `message` is the node's own
+   * words for the Hub's log, never shown to a person.
+   */
+  "node.update.progress": request(
+    NodeUpdateProgressParams,
+    z.object({ ok: z.literal(true) }),
+  ),
   ping: Ping,
 } as const;
 
@@ -783,6 +814,18 @@ export const HubToNode = {
     ListDirsResult,
   ),
   "fs.mkdir": request(MkdirParams.extend(FolderProof.shape), MkdirResult),
+  /**
+   * NU-01: replace this node's binary with the Hub's build named `targetName`, whose digest is
+   * `sha256`. Signed by the Hub key the node pinned, over `nodeUpdateSigningInput` with this
+   * connection's session id; sent only to a node whose hello named `NODE_FEATURE_SELF_UPDATE`.
+   * The node answers once every check passed, then reports with `node.update.progress`.
+   * Errors: Forbidden (a check failed, or the node can't replace itself), Conflict (an update
+   * is already running), PermissionDenied (its install folder isn't writable).
+   */
+  "node.update": request(
+    NodeUpdateParams,
+    z.object({ accepted: z.literal(true) }),
+  ),
   /**
    * Starts a call. The response only means "accepted"; output arrives as `tool.progress`
    * and the outcome as `tool.result`. Errors: UnknownTool, WrongDevice, Conflict (callId
@@ -1017,6 +1060,7 @@ export const MAX_WAITING_MESSAGES = 5;
 export const ChatSendParams = z
   .object({
     clientMessageId: ClientMessageId,
+    replyToMessageId: MessageId.optional(),
     /**
      * Absent goes to the bot's main chat (OB-61), which then needs `botId`: it is created
      * on first use. A group (`botIds`) starts a new topical chat instead.
@@ -1371,6 +1415,8 @@ export const ClientToHub = {
     z.object({ fresh: z.boolean().optional() }),
     z.object({
       harnesses: z.array(HarnessView).max(8),
+      /** The owner's sign-in still running (another tab or device, or before a reload). */
+      activeLogin: RuntimeLogin.optional(),
     }),
   ),
   "runtime.check": request(z.object({}), z.object({ ok: z.boolean() })),
@@ -1383,7 +1429,7 @@ export const ClientToHub = {
     z.object({}),
     z.object({ brains: z.array(BrainView).max(64) }),
   ),
-  /** OB-88: the Hub-wide Approval brain that judges Smart-mode calls; null means Automatic. */
+  /** OB-88: the Hub-wide Approval brain that judges Auto-mode calls; null means Automatic. */
   "brain.approval.get": request(
     z.object({}),
     z.object({ brain: BotBrain.nullable() }),
@@ -1450,8 +1496,13 @@ export const ClientToHub = {
     z.object({
       runtimeId: ManagedRuntimeId,
       accountId: BrainAccountId.optional(),
+      /** Stop the owner's sign-in already running (another tab, device or reload) first. */
+      replace: z.boolean().optional(),
     }),
-    z.object({ ok: z.boolean() }),
+    z.object({
+      ok: z.boolean(),
+      attemptId: RuntimeLogin.shape.attemptId,
+    }),
   ),
   /** The code the sign-in page shows, written to the CLI's stdin. Never a password. */
   "runtime.login.submit": request(
@@ -1931,6 +1982,52 @@ export const ClientToHub = {
       hasMore: z.boolean(),
     }),
   ),
+  /**
+   * External Bot Bridge: the caller's own external apps (never a token or a secret). Every
+   * `bridge.*` method is scoped to the authenticated user; another user's app id answers
+   * NotFound exactly like an unknown one.
+   */
+  "bridge.list": request(
+    z.object({}),
+    z.object({ apps: z.array(ExternalAppSummary).max(BRIDGE_MAX_APPS) }),
+  ),
+  /**
+   * Links a new external app to some of the caller's own bots. The raw bearer token, and the
+   * webhook secret when one was asked for, are returned here once and never again.
+   */
+  "bridge.create": request(
+    BridgeCreateParams,
+    z.object({
+      app: ExternalAppSummary,
+      token: BridgeToken,
+      webhookSecret: BridgeWebhookSecret.optional(),
+    }),
+  ),
+  /** Renames, re-links, enables/disables or re-points the webhook of one app. */
+  "bridge.update": request(
+    BridgeUpdateParams,
+    z.object({ app: ExternalAppSummary }),
+  ),
+  /** A new bearer token; the old one stops working at once. */
+  "bridge.rotateToken": request(
+    z.object({ id: ExternalAppId }),
+    z.object({ app: ExternalAppSummary, token: BridgeToken }),
+  ),
+  /** A new webhook signing secret (made if there was none); the old one stops signing. */
+  "bridge.rotateWebhookSecret": request(
+    z.object({ id: ExternalAppId }),
+    z.object({ app: ExternalAppSummary, webhookSecret: BridgeWebhookSecret }),
+  ),
+  /** Deletes the app, its token, its webhook secret and its outbox. Threads stay as chats. */
+  "bridge.delete": request(
+    z.object({ id: ExternalAppId }),
+    z.object({ ok: z.literal(true) }),
+  ),
+  /** Sends a signed `ping` to the app's webhook under the same SSRF rules as a real one. */
+  "bridge.testWebhook": request(
+    z.object({ id: ExternalAppId }),
+    BridgeTestWebhookResult,
+  ),
   /** Clone or pull/sync the Git repositories attached to a bot into its workspace. */
   "git.bot.sync": request(
     z.object({
@@ -1941,6 +2038,17 @@ export const ClientToHub = {
     }),
     z.object({
       results: z.array(GitRepoSyncEntry).max(LIMITS.list),
+    }),
+  ),
+  /** Read-only unified git diff across a bot's workspace and cloned repositories. */
+  "git.workspace.diff": request(
+    z.object({
+      botId: BotId,
+      owner: z.string().max(128).optional(),
+      name: z.string().max(128).optional(),
+    }),
+    z.object({
+      entries: z.array(GitWorkspaceDiffEntry).max(LIMITS.list),
     }),
   ),
   /**
@@ -2036,8 +2144,10 @@ export const ClientToHub = {
   "mcpServer.list": request(
     z.object({}),
     z.object({
-      servers: z.array(McpConnectorView).max(20),
-      catalogue: z.array(McpCatalogueEntry).max(8),
+      servers: z.array(McpConnectorView).max(32),
+      catalogue: z.array(McpCatalogueEntry).max(24),
+      /** Hub's OAuth callback URL (`<publicOrigin>/oauth/callback`), when configured. */
+      redirectUri: z.string().max(2048).optional(),
     }),
   ),
   /**
@@ -2256,6 +2366,30 @@ export const ClientToHub = {
   "secret.discard": request(
     z.object({ quarantineId: QuarantineId }),
     z.object({ status: QuarantineStatus }),
+  ),
+  /**
+   * Deletes every pending held value belonging to the caller now; placeholders stay. Emits
+   * `secret.quarantineResolved` for each discarded hold so live clients update immediately.
+   */
+  "secret.discardAll": request(
+    z.object({}),
+    z.object({ discarded: z.number().int().min(0) }),
+  ),
+  /**
+   * Moves a pending held value into the caller's Secret Vault (`vault_items`, source
+   * `"quarantine"`) in one step. Auto-detects known services/hosts when possible; unknown
+   * keys save as custom items whose host binds safely on first use (SV-11). Works even for
+   * holds with no `botId`. Needs an active signed-in session.
+   */
+  "secret.saveToVault": request(
+    z.object({
+      quarantineId: QuarantineId,
+      name: VaultItemName.optional(),
+    }),
+    z.object({
+      status: QuarantineStatus,
+      item: VaultItem.optional(),
+    }),
   ),
   /** The caller's recorded places where a secret was found, newest first (H-66). */
   "secret.sources": request(
@@ -2586,6 +2720,8 @@ export const ClientToHub = {
             brain: BotBrain.optional(),
             /** D-05: the look picked in setup; the preset's own when absent. */
             avatar: BotFields.shape.avatar,
+            /** Optional proactive follow-up settings (e.g. follow-ups ON in user's local timezone). */
+            proactive: BotProactive.optional(),
           }),
         )
         .min(1)
@@ -2674,6 +2810,27 @@ export const ClientToHub = {
     z.object({ denied: z.boolean() }),
   ),
   /**
+   * Renames one of the caller's own active devices, or resets it to its default name when
+   * `name` is `null`. Keeps the device's original default name so its stable prompt handle
+   * and existing approvals/folders/configs never break. Does not require recent sign-in.
+   * Errors: NotFound for an unknown, revoked, or foreign device; InvalidParams for an empty,
+   * overlong, or control-character name.
+   */
+  "device.rename": request(
+    z.strictObject({
+      deviceId: DeviceId,
+      name: z
+        .string()
+        .trim()
+        .min(1)
+        .max(80)
+        .refine((s) => !hasControlChars(s), "no control characters")
+        .refine(noSpoofing, SPOOF_MESSAGE)
+        .nullable(),
+    }),
+    z.object({ device: Device }),
+  ),
+  /**
    * Revoke one of the caller's own devices (H-12): its key stops working at once and its
    * live connection is closed (INV-17). Kept in the list, marked revoked; the node must join
    * again to come back. `revoked` is false for an unknown, foreign or already revoked id.
@@ -2720,6 +2877,50 @@ export const ClientToHub = {
   "device.removeFact": request(
     z.object({ deviceId: DeviceId, key: z.string().max(80) }),
     z.object({ removed: z.boolean() }),
+  ),
+  /**
+   * NU-01: the version of every device the caller owns, against the node binaries this Hub
+   * serves. Shared devices are their owner's to update and are not listed.
+   */
+  "device.update.status": request(
+    z.object({}),
+    NodeUpdateCatalog.extend({
+      devices: z.array(DeviceUpdateView).max(LIMITS.list),
+    }),
+  ),
+  /**
+   * NU-01: sends the Hub's node binary to one of the caller's own devices now, or queues it
+   * for when the device is back (`queueIfOffline`). A device that is already up to date is
+   * answered with its view and nothing is sent. Errors: NotFound (not the caller's own
+   * device), Conflict (the device can't take a remote update, one is running, or it is
+   * offline and `queueIfOffline` is not set).
+   */
+  "device.update.push": request(
+    z.object({ deviceId: DeviceId, queueIfOffline: z.boolean().optional() }),
+    z.object({ device: DeviceUpdateView }),
+  ),
+  /** NU-01: `device.update.push` for every outdated device the caller owns that can take one. */
+  "device.update.pushAll": request(
+    z.object({ queueIfOffline: z.boolean().optional() }),
+    z.object({
+      pushed: z.array(DeviceId).max(LIMITS.list),
+      queued: z.array(DeviceId).max(LIMITS.list),
+      skipped: z
+        .array(z.object({ deviceId: DeviceId, reason: z.string().max(64) }))
+        .max(LIMITS.list),
+      devices: z.array(DeviceUpdateView).max(LIMITS.list),
+    }),
+  ),
+  /**
+   * NU-01: drops a queued update. An update already sent to the node can't be called back:
+   * `cancelled` is false then.
+   */
+  "device.update.cancel": request(
+    z.object({ deviceId: DeviceId }),
+    z.object({
+      cancelled: z.boolean(),
+      device: DeviceUpdateView.optional(),
+    }),
   ),
   /**
    * The caller's profile memory (M-01/M-02, U-13): their `USER.md`, and one `MEMORY.md` per
@@ -2902,7 +3103,7 @@ export const ClientToHub = {
    */
   "device.setPolicy": request(
     z.union([
-      z.object({ deviceId: DeviceId, mode: ApprovalMode }),
+      z.object({ deviceId: DeviceId, mode: ApprovalModeInput }),
       z.object({ deviceId: DeviceId, policy: DevicePolicy }),
     ]),
     z.object({ device: Device }),
@@ -2940,11 +3141,49 @@ export const ClientToHub = {
   /**
    * The caller's approval mode (H-13). It is applied to every device the caller owns, then
    * each can be set on its own with `device.setPolicy`; new devices and the Hub's own tools
-   * follow it. Needs a recent sign-in.
+   * follow it. Requires an active session.
    */
   "user.setApprovalMode": request(
-    z.object({ mode: ApprovalMode }),
+    z.object({ mode: ApprovalModeInput }),
     z.object({ user: User, devices: z.array(Device).max(LIMITS.list) }),
+  ),
+  /**
+   * Security and Approvals (decisions.md 2026-12-16): the caller's canonical approval
+   * settings. `defaultMode` is their account-wide mode (absent: Auto); `overrides` are the
+   * per-bot, per-device modes they chose for bots with full system access; `bots` are their
+   * own non-archived bots and `devices` the non-revoked devices they can reach, so a client
+   * can draw the matrix without other calls. Requires an active session.
+   */
+  "approval.settings.get": request(
+    z.object({}).strict(),
+    z.object({
+      defaultMode: ApprovalMode,
+      overrides: z.array(BotDeviceApprovalOverride).max(LIMITS.list * 64),
+      bots: z.array(ApprovalSettingsBot).max(LIMITS.list * 4),
+      devices: z.array(ApprovalSettingsDevice).max(LIMITS.list * 4),
+    }),
+  ),
+  /**
+   * Security and Approvals: sets (or with `mode: null` clears, back to the default) the
+   * approval mode of one of the caller's own bots on one device they can reach. It applies
+   * while the bot has full system access; scoped-folder and sandboxed bots always run in
+   * Yolo. Emits `approval.botDeviceMode.changed` to the caller's clients and is audited.
+   * Requires an active session. Error: NotFound for a bot or device the caller can't use.
+   */
+  "approval.setBotDeviceMode": request(
+    z
+      .object({
+        botId: BotId,
+        deviceId: DeviceId,
+        mode: ApprovalModeInput.nullable(),
+      })
+      .strict(),
+    z.object({
+      botId: BotId,
+      deviceId: DeviceId,
+      mode: ApprovalMode.nullable(),
+      overrides: z.array(BotDeviceApprovalOverride).max(LIMITS.list * 64),
+    }),
   ),
   /**
    * Ends every LLM proxy token one of the caller's own devices issued so far (H-18), without
@@ -3196,6 +3435,11 @@ export const ClientToHub = {
     z.object({ routineId: RoutineId }),
     z.object({ deleted: z.boolean() }),
   ),
+  /** Start one run without advancing its cron schedule. */
+  "routine.runNow": request(
+    z.object({ routineId: RoutineId }),
+    z.object({ runId: RunId, conversationId: ConversationId }),
+  ),
   /** A routine's history: its latest runs, newest first. NotFound for someone else's. */
   "routine.runs": request(
     z.object({
@@ -3313,6 +3557,16 @@ export const ClientToHub = {
   "push.preferences.set": request(
     NotificationPreferencesPatch,
     z.object({ preferences: NotificationPreferences }),
+  ),
+  /** Reads the signed-in user's UI appearance preferences (color scheme & mode). */
+  "user.preferences.get": request(
+    z.object({}),
+    z.object({ preferences: UiPreferences }),
+  ),
+  /** Updates one or more of the signed-in user's UI appearance preferences. */
+  "user.preferences.set": request(
+    UiPreferencesPatch,
+    z.object({ preferences: UiPreferences }),
   ),
   // Tasks: background task threads run asynchronously by bots using their
   // configured brain. Owner-only (INV-03/H-60); a member gets Forbidden before

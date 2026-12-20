@@ -1,14 +1,4 @@
-/**
- * DA-05: a bot served as an OpenAI-compatible model. `servedBotRunner` runs one Hub run for
- * the caller and resolves with the final answer, so the LLM proxy (H-18) can hand a request
- * for `bot/<botId>` to the same loop a chat uses: the bot's instructions, tools, skills,
- * memory and policy all apply, and the client sees only the final answer, never the trace.
- *
- * The caller is the device's user, never the bot's owner: a bot they cannot see is "not
- * found", exactly like a model they cannot use (INV-03, INV-04). A run is created per
- * request; the request's own message history is not replayed here — the bot's memory and the
- * conversation the run creates are its context, which is this card's scope.
- */
+/** DA-05: runs a visible bot through the agent loop and returns its final answer for the LLM proxy. */
 import {
   type BotId,
   ErrorCode,
@@ -26,9 +16,7 @@ export type ServedBotResult =
   | { status: "failed"; code: string };
 
 export interface ServedBots {
-  /** The bots `userId` may call as a model, for `GET /models`. */
   list: (userId: UserId) => readonly { id: string; name: string }[];
-  /** Runs one of `userId`'s visible bots on `text`; `signal` aborts the run. */
   run: (
     userId: UserId,
     botId: string,
@@ -46,8 +34,7 @@ export function servedBotRunner(options: {
   return async (userId, botId, text, signal) => {
     let sent: Awaited<ReturnType<AgentLoop["send"]>>;
     try {
-      // `send` resolves the bot with `getVisible`, so another user's private bot is NotFound.
-      // OB-99: a program sent this, not a person, so an Antigravity brain refuses it.
+      // OB-99: automated=true so Antigravity brains refuse programmatic proxy calls.
       sent = await agent.send(userId, {
         botId: botId as BotId,
         text,
@@ -70,13 +57,10 @@ export function servedBotRunner(options: {
     if (signal.aborted) onAbort();
     else signal.addEventListener("abort", onAbort, { once: true });
     try {
-      // `done` never rejects (H-05 review M2), but a throwing storage read still must not
-      // escape into the proxy.
       const run = await sent.done;
       if (run.status !== "succeeded") {
         return { status: "failed", code: run.error?.code ?? run.status };
       }
-      // Only the final assistant turn of *this* run: the answer, not a trace step.
       const answer = storage.messages
         .listByConversation(userId, conversationId)
         .filter((m) => m.role === "assistant" && m.runId === runId)

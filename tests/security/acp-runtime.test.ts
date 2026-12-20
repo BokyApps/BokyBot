@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotId, ConversationId } from "@bokybot/protocol";
-import { fakeAcpAgent } from "../../packages/hub/src/runtimes/acp.fake.ts";
 import {
   acpRuntime,
   managedAcpRuntime,
@@ -13,6 +12,7 @@ import type {
   RuntimeApproval,
   RuntimeEvent,
 } from "../../packages/hub/src/runtimes/types.ts";
+import { fakeAcpAgent } from "../../packages/hub/testing/runtimes/acp.fake.ts";
 
 const dirs: string[] = [];
 afterEach(async () => {

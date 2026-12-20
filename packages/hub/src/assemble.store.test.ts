@@ -9,12 +9,12 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testConfig } from "../testing/testing.ts";
 import { assembleHub } from "./assemble.ts";
 import { BOOTSTRAP_USER_ID } from "./auth.ts";
 import { silentLogger } from "./log.ts";
 import { SECRET_STORE_TOOL } from "./secrets/index.ts";
 import { openStorage } from "./storage/index.ts";
-import { testConfig } from "./testing.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {

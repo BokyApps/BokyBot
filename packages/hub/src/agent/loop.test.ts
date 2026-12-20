@@ -24,6 +24,7 @@ import {
   tools as sampleTools,
 } from "@bokybot/protocol/testing";
 import { z } from "zod";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createLogger, silentLogger } from "../log.ts";
 import { memoryUpdateDef } from "../memory/profile.ts";
@@ -38,7 +39,6 @@ import {
 import type { LlmProvider } from "../providers/index.ts";
 import { createQuarantine } from "../quarantine/index.ts";
 import { skillReadTool } from "../skills/index.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream, type EventInput } from "../stream/index.ts";
 import { thinkTool } from "../tools/think.ts";
 import { todoTool } from "../tools/todo.ts";
@@ -53,6 +53,7 @@ import {
   type EmailRunContext,
   type ResolvedModel,
 } from "./loop.ts";
+import { HUB_RESTART_ERROR, HUB_RESTART_ERROR_CODE } from "./runs/shared.ts";
 import { unfence } from "./untrusted.ts";
 import { type ProgressInput, STUCK_NUDGE } from "./watchdog.ts";
 
@@ -947,6 +948,102 @@ describe("OB-63 a message sent while the bot works waits for it", () => {
     );
   });
 
+  describe("hub restart vs explicit Stop", () => {
+    /** A harness whose one model call waits until its run is aborted. */
+    const blocked = () => {
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const h = harness([
+        async (request) => {
+          entered();
+          await new Promise<void>((resolve) => {
+            if (request.signal?.aborted) return resolve();
+            request.signal?.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+          });
+          return reply({ text: "never sent" });
+        },
+      ]);
+      return { h, started };
+    };
+
+    test("a graceful shutdown tags the run it interrupts with hub_restart", async () => {
+      const { h, started } = blocked();
+      const sent = await h.agent.send(h.alice.user.id, {
+        conversationId: h.alice.conversation.id,
+        text: "long job",
+      });
+      await started;
+      expect(h.agent.hasActiveRun(h.alice.conversation.id)).toBe(true);
+      await h.agent.close();
+      expect(h.agent.hasActiveRun(h.alice.conversation.id)).toBe(false);
+      const run = await sent.done;
+      expect(run.status).toBe("cancelled");
+      expect(run.error).toEqual(HUB_RESTART_ERROR);
+      expect(run.error?.code).toBe(HUB_RESTART_ERROR_CODE);
+      expect(h.storage.runs.get(h.alice.user.id, sent.runId)?.error?.code).toBe(
+        "hub_restart",
+      );
+    });
+
+    test("an explicit cancel ends the run cancelled with no hub_restart error and persists stop intent immediately", async () => {
+      const { h, started } = blocked();
+      const sent = await h.agent.send(h.alice.user.id, {
+        conversationId: h.alice.conversation.id,
+        text: "long job",
+      });
+      await started;
+      expect(h.agent.cancel(h.alice.user.id, sent.runId)).toBe(true);
+      // Persisted synchronously before the run finishes, so a crash mid-abort won't resume it.
+      const mid = h.storage.runs.get(h.alice.user.id, sent.runId);
+      expect(mid?.error?.code).toBe("user_stopped");
+      const run = await sent.done;
+      expect(run.status).toBe("cancelled");
+      expect(run.error).toBeUndefined();
+    });
+
+    test("a Stop that lands just before shutdown stays a Stop", async () => {
+      const { h, started } = blocked();
+      const sent = await h.agent.send(h.alice.user.id, {
+        conversationId: h.alice.conversation.id,
+        text: "long job",
+      });
+      await started;
+      expect(
+        h.agent.stopConversation(h.alice.user.id, h.alice.conversation.id),
+      ).toBe(1);
+      await h.agent.close();
+      const run = await sent.done;
+      expect(run.status).toBe("cancelled");
+      expect(run.error).toBeUndefined();
+    });
+
+    test("a late cancel after shutdown starts does not erase hub_restart, and send is refused while closing", async () => {
+      const { h, started } = blocked();
+      const sent = await h.agent.send(h.alice.user.id, {
+        conversationId: h.alice.conversation.id,
+        text: "long job",
+      });
+      await started;
+      const closing = h.agent.close();
+      // Late cancel arrives after shutdown already aborted the controller.
+      h.agent.cancel(h.alice.user.id, sent.runId);
+      await expect(
+        h.agent.send(h.alice.user.id, {
+          conversationId: h.alice.conversation.id,
+          text: "too late",
+        }),
+      ).rejects.toThrow("hub is stopping");
+      await closing;
+      const run = await sent.done;
+      expect(run.status).toBe("cancelled");
+      expect(run.error?.code).toBe(HUB_RESTART_ERROR_CODE);
+    });
+  });
+
   test("a Hub shutdown starts no follow-up: the message stays stored, unanswered", async () => {
     let entered!: () => void;
     const started = new Promise<void>((resolve) => {
@@ -1035,7 +1132,7 @@ describe("OB-63 a message sent while the bot works waits for it", () => {
 
   test("a credential typed into a waiting message is held exactly as a normal send", async () => {
     const CANARY = `sk-CANARY${"a1B2c3D4".repeat(4)}`;
-    const HELD = "[secret held: OpenAI-style key, q_";
+    const HELD = "[secret held: OpenAI-style key (sk-••••), q_";
     const gate = gatedFirstTurn("first answer");
     const h = harness([gate.turn, reply({ text: "second answer" })], {
       quarantine: true,
@@ -2718,7 +2815,7 @@ describe("DA-06 built-in tools and the session's cost", () => {
 
 describe("H-64 a credential is held before it reaches the model, the trace or the chat", () => {
   const CANARY = `sk-CANARY${"a1B2c3D4".repeat(4)}`;
-  const HELD = "[secret held: OpenAI-style key, q_";
+  const HELD = "[secret held: OpenAI-style key (sk-••••), q_";
   const holds = (h: Harness) =>
     h.storage.db
       .query<{ user_id: string; exposed: number; source: string }, []>(

@@ -27,6 +27,11 @@ export interface ShellMoves {
   openSettings: () => void;
   /** ×, Escape, the backdrop and Back: the one way Settings closes, so no dead entry stays. */
   closeSettings: () => void;
+  /**
+   * Mobile overhaul: a tap on the phone's bottom tab bar. Another tab is `show`; the tab
+   * already on screen pops to its root (the task list, the wiki tree, the Settings index).
+   */
+  tabTap: (tab: Tab, active: Tab) => void;
 }
 
 /** The moves for one nav controller. A plain function: it holds no state of its own. */
@@ -81,5 +86,43 @@ export function shellMoves(nav: NavController): ShellMoves {
     nav.closeOverlay();
   };
 
-  return { show, backToChats, openSettings, closeSettings };
+  const tabTap = (tab: Tab, active: Tab) => {
+    if (tab !== active) {
+      // From Settings to the screen already behind it: closing is the move, not a push.
+      const chatOpen =
+        nav.state.conversationId !== undefined || nav.state.botId !== undefined;
+      if (
+        active === "settings" &&
+        screenTab(tab) === nav.state.screen &&
+        !(tab === "chats" && chatOpen)
+      ) {
+        closeSettings();
+        return;
+      }
+      show(tab);
+      return;
+    }
+    if (tab === "tasks" && nav.state.taskId !== undefined) {
+      nav.push({ taskId: undefined });
+      return;
+    }
+    if (tab === "wiki" && nav.state.page !== undefined) {
+      nav.push({ page: undefined });
+      return;
+    }
+    if (tab === "settings" && nav.state.section !== undefined) {
+      nav.push({ overlay: "settings", section: undefined });
+      return;
+    }
+    if (
+      tab === "chats" &&
+      (nav.state.conversationId !== undefined ||
+        nav.state.botId !== undefined ||
+        nav.state.overlay !== undefined)
+    ) {
+      show("chats");
+    }
+  };
+
+  return { show, backToChats, openSettings, closeSettings, tabTap };
 }

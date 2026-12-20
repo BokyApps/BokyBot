@@ -14,13 +14,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId } from "@bokybot/protocol";
 import {
+  type FakeCodexStep,
+  fakeCodex,
+} from "../../testing/runtimes/fake-codex.ts";
+import {
   type CodexAuthMode,
   type CodexOptions,
   codexHome,
   codexRuntime,
   generatedImage,
 } from "./codex.ts";
-import { type FakeCodexStep, fakeCodex } from "./fake-codex.ts";
 import type { HubMcpEndpoint } from "./mcp.ts";
 import {
   type RuntimeApproval,

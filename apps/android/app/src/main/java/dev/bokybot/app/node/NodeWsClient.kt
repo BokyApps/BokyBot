@@ -2,6 +2,7 @@ package dev.bokybot.app.node
 
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.node.tools.AndroidToolResult
+import dev.bokybot.app.node.tools.PngAttachment
 import dev.bokybot.app.protocol.ErrorCode
 import dev.bokybot.app.protocol.ProtocolLimits
 import dev.bokybot.app.protocol.RpcFrameCodec
@@ -26,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -74,12 +76,24 @@ class NodeWsClient(
     private const val MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
     private const val MAX_TOOL_OUTPUT = 128_000
     private const val MAX_INVALID_FRAMES = 8
+    internal const val MAX_PENDING_RESULTS = 64
   }
+
+  private data class PendingToolResult(
+    val callId: String,
+    val baseParams: JsonObject,
+    val pngAttachments: List<PngAttachment>,
+  )
 
   private val scope = CoroutineScope(SupervisorJob() + dispatcher)
   private val nextId = AtomicLong(1L)
   private val callVerifier = NodeCallVerifier()
   private val runningJobs = ConcurrentHashMap<String, Job>()
+  private val outboxLock = Any()
+  private val pendingResults = LinkedHashMap<String, PendingToolResult>()
+
+  @Volatile
+  private var activeCallHub: (suspend (String, JsonObject, Long) -> JsonObject)? = null
 
   @Volatile
   private var activeTools: List<String> = initialTools
@@ -122,13 +136,35 @@ class NodeWsClient(
   fun stop() {
     if (closed) return
     closed = true
-    for (job in runningJobs.values) job.cancel()
-    runningJobs.clear()
+    activeCallHub = null
+    cancelAllRunningAndOutbox()
     reconnectWakeup?.complete(Unit)
     currentSocket?.close(1000, "node stopped")
     currentSocket = null
     onStatusChanged(NodeConnectionStatus.Stopped)
     scope.cancel()
+  }
+
+  private fun cancelAllRunningAndOutbox() {
+    for (job in runningJobs.values) job.cancel()
+    runningJobs.clear()
+    synchronized(outboxLock) {
+      pendingResults.clear()
+    }
+  }
+
+  private fun enqueuePendingResult(entry: PendingToolResult) {
+    if (closed) return
+    synchronized(outboxLock) {
+      pendingResults.remove(entry.callId)
+      pendingResults[entry.callId] = entry
+      while (pendingResults.size > MAX_PENDING_RESULTS) {
+        val iter = pendingResults.entries.iterator()
+        if (!iter.hasNext()) break
+        iter.next()
+        iter.remove()
+      }
+    }
   }
 
   private suspend fun runLoop() {
@@ -144,7 +180,10 @@ class NodeWsClient(
       val outcome = connectOnce(wsUrl)
       if (closed) return
       when (outcome) {
-        SessionOutcome.Stop -> return
+        SessionOutcome.Stop -> {
+          cancelAllRunningAndOutbox()
+          return
+        }
         is SessionOutcome.Retry -> {
           if (outcome.wasStable || forceReconnectRequested) attempt = 0
           val waitMs =
@@ -178,7 +217,7 @@ class NodeWsClient(
 
   private suspend fun connectOnce(wsUrl: String): SessionOutcome {
     onStatusChanged(NodeConnectionStatus.Connecting)
-    callVerifier.resetForReconnect()
+    callVerifier.resetForReconnect(runningJobs.keys.toSet())
 
     val opened = CompletableDeferred<WsSocket>()
     val disconnected = CompletableDeferred<Pair<Int?, String?>>()
@@ -251,7 +290,7 @@ class NodeWsClient(
               )
               val job =
                 scope.launch {
-                  executeAndReport(call, ::callHub)
+                  executeAndReport(call)
                 }
               runningJobs[call.callId] = job
             }
@@ -345,7 +384,9 @@ class NodeWsClient(
     currentSocket = sock
 
     var heartbeatJob: Job? = null
+    var flushJob: Job? = null
     var authedAt: Long? = null
+    val sessionCallHub: suspend (String, JsonObject, Long) -> JsonObject = ::callHub
 
     return try {
       withTimeout(requestTimeoutMs) { opened.await() }
@@ -412,7 +453,12 @@ class NodeWsClient(
       authenticated = true
       authedAt = clockMs()
       maxFrameBytes = ProtocolLimits.FRAME_BYTES
+      activeCallHub = sessionCallHub
       onStatusChanged(NodeConnectionStatus.Connected)
+      flushJob =
+        scope.launch {
+          flushPendingResults(sessionCallHub)
+        }
 
       val heartbeatMs =
         ((helloRes["heartbeatMs"] as? JsonPrimitive)?.longOrNull ?: 30_000L).coerceIn(1_000L, 60_000L)
@@ -461,10 +507,12 @@ class NodeWsClient(
     } catch (e: Exception) {
       SessionOutcome.Retry(wasStable = false, message = e.message)
     } finally {
+      flushJob?.cancel()
       heartbeatJob?.cancel()
       authenticated = false
-      for (job in runningJobs.values) job.cancel()
-      runningJobs.clear()
+      if (activeCallHub === sessionCallHub) {
+        activeCallHub = null
+      }
       for (d in pending.values) d.cancel()
       pending.clear()
       if (currentSocket === sock) currentSocket = null
@@ -472,9 +520,67 @@ class NodeWsClient(
     }
   }
 
+  private fun isTerminalResultRejection(code: Int): Boolean =
+    code == ErrorCode.NOT_FOUND ||
+      code == ErrorCode.INVALID_PARAMS ||
+      code == ErrorCode.FORBIDDEN ||
+      code == ErrorCode.UNAUTHENTICATED ||
+      code == ErrorCode.PAYLOAD_TOO_LARGE
+
+  private suspend fun tryDeliverResult(
+    entry: PendingToolResult,
+    caller: suspend (String, JsonObject, Long) -> JsonObject,
+  ): Boolean {
+    val attachmentsJson = ArrayList<JsonObject>(entry.pngAttachments.size)
+    for (att in entry.pngAttachments) {
+      if (att.bytes.isEmpty() || att.bytes.size > MAX_ATTACHMENT_BYTES) continue
+      val uploaded = uploadPngAttachment(entry.callId, att.bytes, att.name, caller) ?: return false
+      attachmentsJson.add(uploaded)
+    }
+    val params =
+      if (attachmentsJson.isEmpty()) {
+        entry.baseParams
+      } else {
+        buildJsonObject {
+          entry.baseParams.forEach { (k, v) -> put(k, v) }
+          put("attachments", buildJsonArray { attachmentsJson.forEach { add(it) } })
+        }
+      }
+    return try {
+      caller("tool.result", params, requestTimeoutMs)
+      true
+    } catch (e: RpcCallException) {
+      isTerminalResultRejection(e.code)
+    } catch (_: TimeoutCancellationException) {
+      false
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private suspend fun flushPendingResults(
+    caller: suspend (String, JsonObject, Long) -> JsonObject,
+  ) {
+    while (!closed && activeCallHub === caller) {
+      val next =
+        synchronized(outboxLock) {
+          pendingResults.values.firstOrNull()
+        } ?: return
+      if (!tryDeliverResult(next, caller)) {
+        return
+      }
+      synchronized(outboxLock) {
+        if (pendingResults[next.callId] === next) {
+          pendingResults.remove(next.callId)
+        }
+      }
+    }
+  }
+
   private suspend fun executeAndReport(
     call: VerifiedToolCall,
-    callHub: suspend (String, JsonObject, Long) -> JsonObject,
   ) {
     val startMs = clockMs()
     val outcome =
@@ -482,6 +588,13 @@ class NodeWsClient(
         withTimeout(call.timeoutMs) {
           onExecuteCall(call)
         }
+      } catch (_: TimeoutCancellationException) {
+        AndroidToolResult(
+          status = "timeout",
+          output = "",
+          errorCode = "timeout",
+          errorMessage = "tool call timed out",
+        )
       } catch (_: CancellationException) {
         AndroidToolResult(
           status = "cancelled",
@@ -501,17 +614,6 @@ class NodeWsClient(
         callVerifier.markFinished(call.callId)
       }
 
-    // Upload PNG attachments via `attachment.put` before `tool.result` references their ids.
-    val attachmentsJson = ArrayList<JsonObject>()
-    if (outcome.status == "ok" && outcome.pngAttachments.isNotEmpty()) {
-      for (att in outcome.pngAttachments) {
-        val uploaded = uploadPngAttachment(call.callId, att.bytes, att.name, callHub)
-        if (uploaded != null) {
-          attachmentsJson.add(uploaded)
-        }
-      }
-    }
-
     val durationMs = (clockMs() - startMs).coerceAtLeast(0L)
     val clippedOutput =
       if (outcome.output.length > MAX_TOOL_OUTPUT) {
@@ -521,7 +623,7 @@ class NodeWsClient(
       }
     val truncated = outcome.truncated || outcome.output.length > MAX_TOOL_OUTPUT
 
-    val resultParams =
+    val baseParams =
       buildJsonObject {
         put("callId", call.callId)
         put("status", outcome.status)
@@ -535,13 +637,21 @@ class NodeWsClient(
           }
         }
         put("durationMs", durationMs)
-        if (attachmentsJson.isNotEmpty()) {
-          put("attachments", buildJsonArray { attachmentsJson.forEach { add(it) } })
-        }
       }
 
-    runCatching {
-      callHub("tool.result", resultParams, requestTimeoutMs)
+    val entry =
+      PendingToolResult(
+        callId = call.callId,
+        baseParams = baseParams,
+        pngAttachments = if (outcome.status == "ok") outcome.pngAttachments else emptyList(),
+      )
+    val caller = activeCallHub
+    if (caller == null || !tryDeliverResult(entry, caller)) {
+      enqueuePendingResult(entry)
+      val current = activeCallHub
+      if (current != null && current !== caller) {
+        scope.launch { flushPendingResults(current) }
+      }
     }
   }
 
@@ -576,6 +686,10 @@ class NodeWsClient(
       val res =
         try {
           callHub("attachment.put", params, requestTimeoutMs)
+        } catch (_: TimeoutCancellationException) {
+          return null
+        } catch (e: CancellationException) {
+          throw e
         } catch (_: Exception) {
           return null
         }

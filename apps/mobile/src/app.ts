@@ -34,6 +34,7 @@ import { loginThroughBrowser, validateHubBase } from "./login.ts";
 import { registerPush } from "./push.ts";
 import type { Rpc } from "./rpc.ts";
 import { createSessionStore, type SessionStore } from "./session-store.ts";
+import { SettingsAuth } from "./settings.ts";
 import { buildShareDraft, resolveShareTarget } from "./share.ts";
 import { recordVoiceNote } from "./voice.ts";
 
@@ -286,6 +287,18 @@ export class MobileApp {
     const clip = await recordVoiceNote(this.bridge);
     const text = await this.#transcribe(clip);
     return this.send(text);
+  }
+
+  /**
+   * The Hub's account routes (`/api/auth/*`) with this app's credential: the cookie in a
+   * browser, the session token as a Bearer header on a device.
+   */
+  settingsAuth(): SettingsAuth {
+    return new SettingsAuth({
+      hubBase: this.hubBase,
+      fetch: this.#fetch,
+      credential: this.credential,
+    });
   }
 
   /** Registers this device for push. The Hub only ever sends a wake-up. */

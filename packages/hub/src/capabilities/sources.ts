@@ -1,17 +1,4 @@
-/**
- * OB-69 (`docs/design/capability-sources.md`): what can serve a capability slot besides a
- * stored API provider. Three source kinds are offered and resolved here:
- *
- * - **Provider** — today's `CapabilityAdapter` over a `Provider` row (in `registry.ts`).
- * - **Brain** — a signed-in harness, run straight through its own CLI in the brain
- *   account's own home: Grok search and images, Claude Code search. A brain never becomes
- *   a `Provider` row.
- * - **Vault** — an API key the Secret Vault holds. The service catalogue decides the host,
- *   header and models; the key is read only for the call and goes nowhere else.
- *
- * Everything here is internal: no credential, endpoint or header is part of an offer, a
- * selection, an error or a log line. Offers carry labels and, at most, a plain note.
- */
+// OB-69: Non-provider capability sources (signed-in brains and vault API keys).
 import {
   type AttachmentMediaType,
   type BrainView,
@@ -29,37 +16,31 @@ import {
   vaultService,
 } from "@bokybot/protocol";
 import { cleanUntrusted } from "../agent/untrusted.ts";
-import { egressPolicy, type PinnedFetch, pinnedFetch } from "../net/egress.ts";
-import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
+import type { PinnedFetch } from "../net/egress.ts";
+import type { Lookup } from "../providers/hosts.ts";
 import type { FetchLike } from "../providers/types.ts";
 import { clipOutput, stripInvisible, toolError } from "../tools/types.ts";
 import { vaultSearchBackend } from "../tools/web/search.ts";
+import {
+  CapabilitySourceError,
+  checkMediaKind,
+  formatSearchHits,
+  pinnedOriginFetch,
+} from "./http.ts";
 import type {
   CapabilityAdapter,
   CapabilityContext,
   CapabilityResult,
 } from "./registry.ts";
-import { MODELS } from "./xai.ts";
 
-/** A source's failure with a Hub-written code and sentence (never raw far-end text). */
-export class CapabilitySourceError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "CapabilitySourceError";
-  }
-}
+export { CapabilitySourceError };
 
-/** What a source adapter gets: the tool context plus what the source resolved to. */
 export type CapabilitySourceContext = Omit<CapabilityContext, "provider"> & {
   provider?: Provider;
   source: CapabilitySource;
   label: string;
 };
 
-/** A source adapter owns one slot and one source kind; the service owns selection. */
 export interface CapabilitySourceAdapter {
   slot: CapabilitySlot;
   models(): readonly string[] | Promise<readonly string[]>;
@@ -78,56 +59,41 @@ const RUNTIME_NAMES: Readonly<Record<string, string>> = {
   commandcode: "Command Code",
 };
 
-/** The model label a Grok CLI search stores when the CLI picks its own model. */
 export const GROK_DEFAULT_MODEL = "default";
-
-/** OB-69c: the label a Grok media run stores; the CLI picks its Imagine model. */
 export const GROK_MEDIA_MODEL = "default";
-
-/** The model label a Claude Code search stores: the CLI and its subscription pick it. */
 export const CLAUDE_DEFAULT_MODEL = "default";
-
-const OPENAI_MODELS: Readonly<
-  Partial<Record<CapabilitySlot, readonly string[]>>
-> = {
-  stt: ["gpt-4o-transcribe", "whisper-1"],
-  tts: ["gpt-4o-mini-tts", "tts-1"],
-  image: ["gpt-image-1.5"],
-};
+export const XAI_MODELS = {
+  stt: ["grok-voice-transcribe-2.0"],
+  tts: ["grok-tts"],
+  image: ["grok-imagine-image-2.0"],
+  video: ["grok-imagine-video-1.5", "grok-imagine-video-1.5-lite"],
+  x_search: ["grok-4.7"],
+  web_search: ["grok-4.7"],
+} as const;
 
 const SEARCH_MODEL = "default";
-const SEARCH_SERVICES: Readonly<Record<string, readonly CapabilitySlot[]>> = {
-  tavily: ["web_search"],
-  brave: ["web_search"],
-  exa: ["web_search"],
-};
-
-/**
- * The vault services an adapter exists for today. The catalogue in `vault.ts` is wider; a
- * service with no row here is not offered, rather than offered and failing.
- */
-const VAULT_SLOTS: Readonly<Record<string, readonly CapabilitySlot[]>> = {
-  xai: Slots.options,
-  openai: ["stt", "tts", "image"],
-  ...SEARCH_SERVICES,
-};
+const BRAIN_ID_RE =
+  /^harness:([a-z][a-z0-9-]{0,31}(?::[a-z0-9][a-z0-9._-]{0,63})?):([a-z0-9][a-z0-9-]{0,31})$/;
 
 const VAULT_MODELS: Readonly<
   Record<string, Readonly<Partial<Record<CapabilitySlot, readonly string[]>>>>
 > = {
-  xai: MODELS,
-  openai: OPENAI_MODELS,
+  xai: XAI_MODELS,
+  openai: {
+    stt: ["gpt-4o-transcribe", "gpt-transcribe", "whisper-1"],
+    tts: ["gpt-4o-mini-tts", "tts-1"],
+    image: ["gpt-image-1.5"],
+  },
   tavily: { web_search: [SEARCH_MODEL] },
   brave: { web_search: [SEARCH_MODEL] },
   exa: { web_search: [SEARCH_MODEL] },
 };
 
-/** The implemented slots for a vault service, in slot order. */
 export function vaultServiceSlots(service: string): readonly CapabilitySlot[] {
-  return VAULT_SLOTS[service] ?? [];
+  const table = VAULT_MODELS[service];
+  return table ? Slots.options.filter((s) => (table[s]?.length ?? 0) > 0) : [];
 }
 
-/** The models an implemented vault service offers for a slot, or undefined. */
 export function vaultModels(
   service: string,
   slot: CapabilitySlot,
@@ -136,79 +102,48 @@ export function vaultModels(
   return models && models.length > 0 ? models : undefined;
 }
 
-/** `harness:<runtime>:<account>` back to its parts, or null for anything else. */
 export function parseBrainId(
   brainId: string,
 ): { runtimeId: string; accountId: string } | null {
-  const match =
-    /^harness:([a-z][a-z0-9-]{0,31}(?::[a-z0-9][a-z0-9._-]{0,63})?):([a-z0-9][a-z0-9-]{0,31})$/.exec(
-      brainId,
-    );
-  const runtimeId = match?.[1];
-  const accountId = match?.[2];
-  return runtimeId && accountId ? { runtimeId, accountId } : null;
+  const match = BRAIN_ID_RE.exec(brainId);
+  return match?.[1] && match[2]
+    ? { runtimeId: match[1], accountId: match[2] }
+    : null;
 }
 
-/** The runtime's name, for a note or a context line. */
-export function runtimeName(runtimeId: string): string {
-  return RUNTIME_NAMES[runtimeId] ?? "Brain";
-}
+export const runtimeName = (runtimeId: string) =>
+  RUNTIME_NAMES[runtimeId] ?? "Brain";
 
-/** A vault item's select label: `OpenAI key "Work"`. */
 export function vaultKeyLabel(item: VaultItem): string {
   const service = vaultService(item.service ?? "")?.name ?? "Vault";
   return cleanUntrusted(`${service} key "${item.name}"`).slice(0, LIMITS.name);
 }
 
-/**
- * The brain offers. Grok and Claude Code are offered per account because the CLI home pins
- * one. Only a ready (signed-in) brain is offered.
- */
 export function brainOffers(brains: readonly BrainView[]): CapabilityOffer[] {
   const offers: CapabilityOffer[] = [];
   for (const brain of brains) {
     if (brain.ref.kind !== "harness" || !brain.ready) continue;
-    if (brain.ref.runtimeId === "claude-code") {
-      // OB-69b: Claude's own WebSearch, through the `claude -p` runner. It answers in
-      // prose, so the structured hit list is the adapter's best effort, not a guarantee.
-      const label = cleanUntrusted(`${brain.label} · Claude sub`).slice(
-        0,
-        LIMITS.name,
-      );
-      offers.push({
-        slot: "web_search",
-        source: { kind: "brain", brainId: brain.id },
-        label,
-        providerName: label,
-        models: [CLAUDE_DEFAULT_MODEL],
-      });
-      continue;
-    }
-    if (brain.ref.runtimeId !== "grok") continue;
-    const label = cleanUntrusted(`${brain.label} · SuperGrok sub`).slice(
-      0,
-      LIMITS.name,
-    );
-    for (const slot of [
-      "x_search",
-      "web_search",
-      // OB-69c: the CLI's own Imagine image tool. No video: 1.0.77 has no
-      // text-to-video tool, only an image-to-video one that is plan-gated.
-      "image",
-    ] as const) {
+    const isClaude = brain.ref.runtimeId === "claude-code";
+    if (!isClaude && brain.ref.runtimeId !== "grok") continue;
+    const label = cleanUntrusted(
+      `${brain.label} · ${isClaude ? "Claude sub" : "SuperGrok sub"}`,
+    ).slice(0, LIMITS.name);
+    const slots: readonly CapabilitySlot[] = isClaude
+      ? ["web_search"]
+      : ["x_search", "web_search", "image"];
+    const model = isClaude ? CLAUDE_DEFAULT_MODEL : GROK_DEFAULT_MODEL;
+    for (const slot of slots)
       offers.push({
         slot,
         source: { kind: "brain", brainId: brain.id },
         label,
         providerName: label,
-        models: [GROK_DEFAULT_MODEL],
+        models: [model],
       });
-    }
   }
   return offers;
 }
 
-/** The vault offers, one per item and slot an implemented adapter covers. */
 export function vaultOffers(items: readonly VaultItem[]): CapabilityOffer[] {
   const offers: CapabilityOffer[] = [];
   for (const item of items) {
@@ -224,44 +159,32 @@ export function vaultOffers(items: readonly VaultItem[]): CapabilityOffer[] {
         label,
         providerName: label,
         models: [...models],
-        ...(item.bots === "all"
-          ? {}
-          : { note: "Only the bots allowed on this key can use it." }),
+        ...(item.bots !== "all" && {
+          note: "Only the bots allowed on this key can use it.",
+        }),
       });
     }
   }
   return offers;
 }
 
-/**
- * OB-78d: the owner's active API keys as the Capabilities screen names them. A known
- * service says its own name (`NanoGPT`); a custom key is what the person called it, so a
- * sentence like "Set up my Work key" still reads as something they chose.
- */
 export function capabilityVaultKeys(
   items: readonly VaultItem[],
 ): CapabilityVaultKey[] {
   return items
-    .filter(
-      (item) =>
-        item.type === "api_key" && item.status === "active" && item.service,
-    )
+    .filter((i) => i.type === "api_key" && i.status === "active" && i.service)
     .slice(0, 64)
-    .map((item) => {
-      const serviceName =
+    .map((item) => ({
+      itemId: item.id,
+      label: vaultKeyLabel(item),
+      serviceName:
         item.service === "custom"
           ? cleanUntrusted(item.name).slice(0, LIMITS.name)
-          : (vaultService(item.service ?? "")?.name ?? "Other");
-      return {
-        itemId: item.id,
-        label: vaultKeyLabel(item),
-        serviceName,
-        ...(item.service === undefined ? {} : { service: item.service }),
-      };
-    });
+          : (vaultService(item.service ?? "")?.name ?? "Other"),
+      ...(item.service !== undefined && { service: item.service }),
+    }));
 }
 
-/** A plain sentence for a slot with no offer. */
 const HINTS: Readonly<Record<CapabilitySlot, string>> = {
   stt: "Speech needs an xAI API key in the vault (your Grok subscription doesn't include speech in the CLI). An OpenAI key also works.",
   tts: "Speech needs an xAI API key in the vault (your Grok subscription doesn't include speech in the CLI). An OpenAI key also works.",
@@ -274,7 +197,6 @@ const HINTS: Readonly<Record<CapabilitySlot, string>> = {
     "Sign in to Claude Code or Grok, or add a Tavily, Brave, Exa or xAI key to the vault, to search the web.",
 };
 
-/** OB-69: hints only for slots that have no source at all. */
 export function capabilityHints(
   offers: readonly CapabilityOffer[],
 ): CapabilityHint[] {
@@ -284,7 +206,6 @@ export function capabilityHints(
   );
 }
 
-/** A synthetic, never-stored provider so the existing adapters can run a vault key. */
 export function vaultProvider(options: {
   userId: UserId;
   service: string;
@@ -306,82 +227,14 @@ export function vaultProvider(options: {
   };
 }
 
-/** The one host a vault key may reach, pinned and checked like every other egress. */
-function pinnedHostFetch(options: {
-  origin: string;
-  header?: { name: string; value: string };
-  fetch?: PinnedFetch;
-  lookup?: Lookup;
-  timeoutMs?: number;
-}): FetchLike {
-  const fetchFn = options.fetch ?? pinnedFetch;
-  const lookup = options.lookup ?? defaultLookup;
-  const policy = egressPolicy();
-  return async (url, init) => {
-    let target: URL;
-    try {
-      target = new URL(url);
-    } catch {
-      throw new CapabilitySourceError(
-        "vault_destination_refused",
-        "the vault key's destination was refused",
-      );
-    }
-    if (
-      target.origin !== options.origin ||
-      target.username ||
-      target.password ||
-      target.href.length > 4000
-    )
-      throw new CapabilitySourceError(
-        "vault_destination_refused",
-        "the vault key's destination was refused",
-      );
-    const addresses = await resolveHost(target.hostname, lookup);
-    if (!addresses || policy.check(addresses) !== "ok")
-      throw new CapabilitySourceError(
-        "vault_destination_refused",
-        "the vault key's destination was refused",
-      );
-    const headers = new Headers(init.headers);
-    let body: string | Uint8Array<ArrayBuffer> | undefined;
-    if (init.body instanceof FormData) {
-      const encoded = new Response(init.body);
-      const type = encoded.headers.get("content-type");
-      if (type) headers.set("content-type", type);
-      body = new Uint8Array(await encoded.arrayBuffer());
-    } else if (typeof init.body === "string") {
-      body = init.body;
-    } else if (init.body instanceof Uint8Array) {
-      body = Uint8Array.from(init.body);
-    } else if (init.body instanceof ArrayBuffer) {
-      body = new Uint8Array(init.body);
-    }
-    if (options.header) headers.set(options.header.name, options.header.value);
-    return fetchFn(
-      target.href,
-      {
-        method: init.method === "GET" ? "GET" : "POST",
-        headers: Object.fromEntries(headers),
-        ...(body === undefined ? {} : { body }),
-        redirect: "manual",
-        signal:
-          init.signal ?? AbortSignal.timeout(options.timeoutMs ?? 120_000),
-      },
-      addresses,
-    );
-  };
-}
-
-/** A vault key for an OpenAI-compatible endpoint: the key goes only to that origin. */
-export function vaultProviderFetch(options: {
+export const vaultProviderFetch = (options: {
   origin: string;
   service: string;
   key: string;
   fetch?: PinnedFetch;
   lookup?: Lookup;
-}): FetchLike {
-  return pinnedHostFetch({
+}): FetchLike =>
+  pinnedOriginFetch({
     origin: options.origin,
     header: {
       name: options.service === "elevenlabs" ? "xi-api-key" : "authorization",
@@ -390,23 +243,20 @@ export function vaultProviderFetch(options: {
           ? options.key
           : `Bearer ${options.key}`,
     },
-    ...(options.fetch ? { fetch: options.fetch } : {}),
-    ...(options.lookup ? { lookup: options.lookup } : {}),
+    ...(options.fetch && { fetch: options.fetch }),
+    ...(options.lookup && { lookup: options.lookup }),
   });
-}
 
-/** A vault key for a search backend: the backend sets its own header; this pins the host. */
-export function vaultSearchFetch(options: {
+export const vaultSearchFetch = (options: {
   origin: string;
   fetch?: PinnedFetch;
   lookup?: Lookup;
-}): FetchLike {
-  return pinnedHostFetch({
+}): FetchLike =>
+  pinnedOriginFetch({
     origin: options.origin,
-    ...(options.fetch ? { fetch: options.fetch } : {}),
-    ...(options.lookup ? { lookup: options.lookup } : {}),
+    ...(options.fetch && { fetch: options.fetch }),
+    ...(options.lookup && { lookup: options.lookup }),
   });
-}
 
 export interface GrokRunInput {
   accountId: string;
@@ -414,157 +264,155 @@ export interface GrokRunInput {
   slot: "x_search" | "web_search";
   signal: AbortSignal;
 }
-
-/** OB-69b: one headless `claude -p` search in a Claude Code account's own home. */
 export interface ClaudeRunInput {
   accountId: string;
   query: string;
   signal: AbortSignal;
 }
-
-/** OB-69c: one headless image generation through the Grok account's own CLI. */
 export interface GrokMediaRunInput {
   accountId: string;
   prompt: string;
   slot: "image";
   signal: AbortSignal;
 }
-
-/** OB-69c: the bytes a Grok media run saved, and the type its magic numbers prove. */
 export interface GrokMedia {
   bytes: Uint8Array;
   mediaType: AttachmentMediaType;
 }
 
-/**
- * Grok's live search through its own CLI. The runner is injected by the assembly so this
- * module never knows the binary path or the account home; tests use a fake.
- */
+export function brainSourceAdapter(options: {
+  slot: CapabilitySlot;
+  model: string;
+  timeoutMs: number;
+  runtimeId?: string;
+  skipOnAbort?: boolean;
+  cancelMsg: string;
+  timeoutMsg: string;
+  failMsg: string;
+  execute: (
+    text: string,
+    accountId: string,
+    signal: AbortSignal,
+  ) => Promise<CapabilityResult>;
+}): CapabilitySourceAdapter {
+  return {
+    slot: options.slot,
+    models: () => [options.model],
+    async run(input, ctx) {
+      const text = typeof input.text === "string" ? input.text.trim() : "";
+      if (!text) return toolError("invalid_input", "text is required");
+      if (ctx.source.kind !== "brain")
+        return toolError(
+          "capability_unavailable",
+          "the selected source is not a brain",
+        );
+      const brain = parseBrainId(ctx.source.brainId);
+      if (
+        !brain ||
+        (options.runtimeId !== undefined &&
+          brain.runtimeId !== options.runtimeId)
+      )
+        return toolError(
+          "capability_unavailable",
+          "the selected brain could not be read",
+        );
+      if (options.skipOnAbort && ctx.signal.aborted)
+        return toolError("cancelled", options.cancelMsg);
+      const signal = AbortSignal.any([
+        ctx.signal,
+        AbortSignal.timeout(options.timeoutMs),
+      ]);
+      try {
+        return await options.execute(text, brain.accountId, signal);
+      } catch (e) {
+        if (e instanceof CapabilitySourceError)
+          return toolError(e.code, e.message);
+        if (ctx.signal.aborted)
+          return toolError("cancelled", options.cancelMsg);
+        if (signal.aborted) return toolError("timeout", options.timeoutMsg);
+        return toolError("capability_failed", options.failMsg);
+      }
+    },
+  };
+}
+
 export function grokSearchAdapter(options: {
   slot: "x_search" | "web_search";
   run: (input: GrokRunInput) => Promise<string>;
   timeoutMs?: number;
 }): CapabilitySourceAdapter {
-  return {
+  return brainSourceAdapter({
     slot: options.slot,
-    models: () => [GROK_DEFAULT_MODEL],
-    async run(input, ctx) {
-      const query = typeof input.text === "string" ? input.text.trim() : "";
-      if (!query) return toolError("invalid_input", "text is required");
-      if (ctx.source.kind !== "brain")
-        return toolError(
-          "capability_unavailable",
-          "the selected source is not a brain",
+    model: GROK_DEFAULT_MODEL,
+    timeoutMs: options.timeoutMs ?? 60_000,
+    cancelMsg: "The Grok search was cancelled.",
+    timeoutMsg: "The Grok search timed out.",
+    failMsg: "the Grok search failed",
+    async execute(query, accountId, signal) {
+      const answer = await options.run({
+        accountId,
+        query,
+        slot: options.slot,
+        signal,
+      });
+      if (answer.trim() === "")
+        throw new CapabilitySourceError(
+          "capability_failed",
+          "Grok returned no answer",
         );
-      const brain = parseBrainId(ctx.source.brainId);
-      if (!brain)
-        return toolError(
-          "capability_unavailable",
-          "the selected brain could not be read",
-        );
-      const signal = AbortSignal.any([
-        ctx.signal,
-        AbortSignal.timeout(options.timeoutMs ?? 60_000),
-      ]);
-      try {
-        const answer = await options.run({
-          accountId: brain.accountId,
-          query,
-          slot: options.slot,
-          signal,
-        });
-        if (answer.trim() === "")
-          throw new CapabilitySourceError(
-            "capability_failed",
-            "Grok returned no answer",
-          );
-        return {
-          status: "ok",
-          ...clipOutput(stripInvisible(answer), LIMITS.toolOutput),
-        };
-      } catch (e) {
-        if (e instanceof CapabilitySourceError)
-          return toolError(e.code, e.message);
-        if (ctx.signal.aborted)
-          return toolError("cancelled", "The Grok search was cancelled.");
-        if (signal.aborted)
-          return toolError("timeout", "The Grok search timed out.");
-        return toolError("capability_failed", "the Grok search failed");
-      }
+      return {
+        status: "ok",
+        ...clipOutput(stripInvisible(answer), LIMITS.toolOutput),
+      };
     },
-  };
+  });
 }
 
-/**
- * OB-69c: Grok's own image tool through its CLI. The runner is injected by the assembly
- * so this module never knows the binary path or the account home.
- */
 export function grokMediaAdapter(options: {
   slot: "image";
   run: (input: GrokMediaRunInput) => Promise<GrokMedia>;
   timeoutMs?: number;
 }): CapabilitySourceAdapter {
-  return {
+  return brainSourceAdapter({
     slot: options.slot,
-    models: () => [GROK_MEDIA_MODEL],
-    async run(input, ctx) {
-      const prompt = typeof input.text === "string" ? input.text.trim() : "";
-      if (!prompt) return toolError("invalid_input", "text is required");
-      if (ctx.source.kind !== "brain")
-        return toolError(
-          "capability_unavailable",
-          "the selected source is not a brain",
+    model: GROK_MEDIA_MODEL,
+    timeoutMs: options.timeoutMs ?? 200_000,
+    cancelMsg: "The Grok image was cancelled.",
+    timeoutMsg: "The Grok image timed out.",
+    failMsg: "the Grok image request failed",
+    async execute(prompt, accountId, signal) {
+      const media = await options.run({
+        accountId,
+        prompt,
+        slot: options.slot,
+        signal,
+      });
+      if (
+        media.bytes.byteLength === 0 ||
+        media.bytes.byteLength > LIMITS.attachmentBytes
+      )
+        throw new CapabilitySourceError(
+          "capability_failed",
+          "Grok's image could not be stored",
         );
-      const brain = parseBrainId(ctx.source.brainId);
-      if (!brain)
-        return toolError(
-          "capability_unavailable",
-          "the selected brain could not be read",
+      if (
+        !checkMediaKind(media.bytes, "image") ||
+        !media.mediaType.startsWith("image/")
+      )
+        throw new CapabilitySourceError(
+          "capability_failed",
+          "Grok's answer was not an image",
         );
-      const signal = AbortSignal.any([
-        ctx.signal,
-        AbortSignal.timeout(options.timeoutMs ?? 200_000),
-      ]);
-      try {
-        const media = await options.run({
-          accountId: brain.accountId,
-          prompt,
-          slot: options.slot,
-          signal,
-        });
-        if (
-          media.bytes.byteLength === 0 ||
-          media.bytes.byteLength > LIMITS.attachmentBytes
-        )
-          throw new CapabilitySourceError(
-            "capability_failed",
-            "Grok's image could not be stored",
-          );
-        if (!media.mediaType.startsWith("image/"))
-          throw new CapabilitySourceError(
-            "capability_failed",
-            "Grok's answer was not an image",
-          );
-        return {
-          status: "ok",
-          output: "Image generated.",
-          truncated: false,
-          media: { bytes: media.bytes, mediaType: media.mediaType },
-        };
-      } catch (e) {
-        if (e instanceof CapabilitySourceError)
-          return toolError(e.code, e.message);
-        if (ctx.signal.aborted)
-          return toolError("cancelled", "The Grok image was cancelled.");
-        if (signal.aborted)
-          return toolError("timeout", "The Grok image timed out.");
-        return toolError("capability_failed", "the Grok image request failed");
-      }
+      return {
+        status: "ok",
+        output: "Image generated.",
+        truncated: false,
+        media: { bytes: media.bytes, mediaType: media.mediaType },
+      };
     },
-  };
+  });
 }
 
-/** A vault key through one of the existing OpenAI-compatible adapters. */
 export function vaultProviderAdapter(options: {
   slot: CapabilitySlot;
   service: string;
@@ -580,30 +428,27 @@ export function vaultProviderAdapter(options: {
   return {
     slot: options.slot,
     models: () => options.models,
-    async run(input, ctx) {
-      const provider = vaultProvider({
-        userId: ctx.userId,
-        service: options.service,
-        baseUrl: options.baseUrl,
-        models: options.models,
-        ...(options.now ? { now: options.now } : {}),
-      });
-      return options.adapter.run(input, {
+    run: (input, ctx) =>
+      options.adapter.run(input, {
         ...ctx,
-        provider,
+        provider: vaultProvider({
+          userId: ctx.userId,
+          service: options.service,
+          baseUrl: options.baseUrl,
+          models: options.models,
+          ...(options.now && { now: options.now }),
+        }),
         fetch: vaultProviderFetch({
           origin,
           service: options.service,
           key: options.key,
-          ...(options.fetch ? { fetch: options.fetch } : {}),
-          ...(options.lookup ? { lookup: options.lookup } : {}),
+          ...(options.fetch && { fetch: options.fetch }),
+          ...(options.lookup && { lookup: options.lookup }),
         }),
-      });
-    },
+      }),
   };
 }
 
-/** A vault Tavily/Brave/Exa key through the existing search backends. */
 export function vaultSearchAdapter(options: {
   service: string;
   key: string;
@@ -630,13 +475,7 @@ export function vaultSearchAdapter(options: {
         const hits = await backend.search(query, 5, signal);
         if (hits.length === 0)
           return { status: "ok", output: "No results.", truncated: false };
-        const text = hits
-          .map(
-            (h, i) =>
-              `${i + 1}. [${h.title.replace(/[[\]]/g, "")}](${h.url})${h.snippet ? `\n   ${h.snippet}` : ""}`,
-          )
-          .join("\n");
-        return { status: "ok", ...clipOutput(text, 20_000) };
+        return { status: "ok", ...clipOutput(formatSearchHits(hits), 20_000) };
       } catch {
         if (ctx.signal.aborted)
           return toolError("cancelled", "The search was cancelled.");

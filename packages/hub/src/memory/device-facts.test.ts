@@ -6,8 +6,12 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { DeviceInfo } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { StorageError } from "../storage/errors.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import {
   deviceFactsHandler,
   deviceFactsHubTool,

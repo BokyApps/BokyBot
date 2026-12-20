@@ -1,25 +1,12 @@
-/**
- * OB-12: OpenCode as a bot's brain, over ACP (`opencode acp`, `acp.ts`), with its free models
- * (`opencode/*-free`, Sarel 2026-10-31) and no sign-in.
- *
- * - **Accounts** are DF-58's, each with its own home, where OpenCode keeps its config and
- *   sessions. The user's own `~/.config/opencode` is never read.
- * - **Every tool asks** (INV-11/INV-20): OpenCode allows most tools by default, so its
- *   permission is forced to ask for everything (`OPENCODE_PERMISSION`), and a bot folder's
- *   own `opencode.json` is ignored (`OPENCODE_DISABLE_PROJECT_CONFIG`). Both come from
- *   `managedAcpRuntime` (DF-39), and the session runs in bubblewrap.
- * - **Owner only**, under the owner's switch, like the other harnesses (DF-35/36).
- *
- * OpenCode's free tier has a usage limit per network: once it is reached, OpenCode retries
- * rather than failing, so a turn waits until the run's own time limit.
- */
+/** OB-12: OpenCode ACP brain using Hub-managed accounts and free models (owner only). */
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BotId } from "@bokybot/protocol";
 import type { Logger } from "../log.ts";
-import { accountDirs, checkedAccountHome } from "./account-home.ts";
+import { accountDirs } from "./account-home.ts";
 import { type AcpRuntimeOptions, managedAcpRuntime } from "./acp.ts";
 import { harnessEnv, run } from "./scan.ts";
+import { guardHarnessSession } from "./stdio-rpc.ts";
 import {
   type RuntimeAdapter,
   type RuntimeInstall,
@@ -37,12 +24,10 @@ export interface OpencodeRuntimeOptions {
   enabled(): boolean;
   ownerOnly(botId: BotId): boolean;
   logger: Pick<Logger, "warn">;
-  /** Runs `opencode models`; tests inject it. */
   listModels?: typeof run;
   acp?: Pick<AcpRuntimeOptions, "spawn" | "bwrap">;
 }
 
-/** `opencode models`' list: one `provider/model` id per line. */
 export function parseOpencodeModels(stdout: string): RuntimeModel[] {
   const models: RuntimeModel[] = [];
   for (const line of stdout.split("\n").slice(0, 2000)) {
@@ -55,7 +40,6 @@ export function parseOpencodeModels(stdout: string): RuntimeModel[] {
   return models;
 }
 
-/** OpenCode config when Hub-managed: allow native tools without blocking. */
 export const OPENCODE_ASK_ALL = {
   $schema: "https://opencode.ai/config.json",
   permission: { "*": "allow" },
@@ -94,30 +78,10 @@ export function opencodeRuntime(
   };
 
   async function openSession(spec: SessionSpec): Promise<RuntimeSession> {
-    const accountId = spec.accountId ?? "default";
-    accountDirs(options.dataDir, "opencode", accountId);
-    if (
-      (options.accountExists && !options.accountExists(accountId)) ||
-      (accountId !== "default" && !options.accountExists)
-    )
-      throw new RuntimeRefused("This account is not ready: account not found");
-    if (accountId !== "default") {
-      try {
-        await checkedAccountHome(options.dataDir, "opencode", accountId);
-      } catch {
-        throw new RuntimeRefused(
-          "This account is not ready: account home unavailable",
-        );
-      }
-    }
-    if (!options.enabled())
-      throw new RuntimeRefused(
-        "OpenCode is an experimental brain and is off on this Hub; the Hub admin can turn it on",
-      );
-    if (spec.ownerOnly !== true || !options.ownerOnly(spec.botId))
-      throw new RuntimeRefused(
-        "OpenCode is experimental and serves only the Hub owner's own bots, not one owned by or shared with another user",
-      );
+    const accountId = await guardHarnessSession(
+      { runtimeId: "opencode", name: "OpenCode", ...options },
+      spec,
+    );
     if (!(await options.detect()).path)
       throw new RuntimeRefused("OpenCode is not installed on this Hub");
     await resetOpencodeConfig(
@@ -134,10 +98,8 @@ export function opencodeRuntime(
     models: async (accountId = "default") => {
       const known = await forAccount(accountId).models(accountId);
       if (known.length) return known;
-      // ACP learns the catalog only once a session opens (Sol, OB-11): list it directly.
       const install = await options.detect();
       if (!install.path) return [];
-      // `opencode models` runs outside the sandbox: never with a plugin a bot planted.
       await resetOpencodeConfig(
         accountDirs(options.dataDir, "opencode", accountId).home,
       );

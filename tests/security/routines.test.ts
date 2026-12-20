@@ -103,10 +103,10 @@ function setup(script: mockLlm.Script, options: { delayMs?: number } = {}) {
     storage,
     stream,
     logger: silentLogger,
-    // Smart's model would let everything through: only the routine rule stops it.
+    // Boss's model would let everything through: only the routine rule stops it.
     judge: async (input) => {
       judged.push(input);
-      return "allow";
+      return { verdict: "allow" as const };
     },
     now,
   });
@@ -426,12 +426,22 @@ describe("SEC-33: a routine keeps the tools it was created with", () => {
   });
 });
 
-describe("SEC H-30: a routine run never gets an ask approved", () => {
-  test("a destructive call from a routine is refused at once, with no approval left waiting", async () => {
+describe("SEC H-30: a routine run never raises an approval card", () => {
+  test("in Paranoid, a destructive call from a routine is refused at once with no approval left waiting", async () => {
     const h = setup([
       reply({ toolCalls: [{ name: "wipe", args: { args: [] } }] }),
       reply({ text: "I couldn't wipe it." }),
     ]);
+    h.storage.users.update(h.sarel.user.id, { approvalMode: "paranoid" });
+    h.storage.devices.update(h.sarel.user.id, h.sarel.device.id, {
+      policy: {
+        read: "auto",
+        write: "ask",
+        exec: "ask",
+        destructive: "ask",
+        autoWhenTainted: [],
+      },
+    });
     const routine = h.due();
     await h.fire();
     const [run] = h.runsOf(routine);
@@ -461,13 +471,13 @@ describe("SEC H-30: a routine run never gets an ask approved", () => {
     h.approvals.close();
   });
 
-  test("a tainted write from a routine never reaches Smart's model, which would have allowed it", async () => {
+  test("in Paranoid, a tainted write from a routine never reaches Boss's model", async () => {
     const script = [
       reply({ toolCalls: [{ name: "read_web", args: { args: [] } }] }),
       reply({ toolCalls: [{ name: "touch", args: { args: [] } }] }),
       reply({ text: "done" }),
     ];
-    // Control: the same turn in a user's own run is judged, and allowed.
+    // Control: in Auto, the same turn in a user's own run is judged by Boss, and allowed.
     const user = setup(script);
     const sent = await user.agent.send(user.sarel.user.id, {
       conversationId: user.sarel.conversation.id,
@@ -481,6 +491,16 @@ describe("SEC H-30: a routine run never gets an ask approved", () => {
     user.approvals.close();
 
     const h = setup(script);
+    h.storage.users.update(h.sarel.user.id, { approvalMode: "paranoid" });
+    h.storage.devices.update(h.sarel.user.id, h.sarel.device.id, {
+      policy: {
+        read: "auto",
+        write: "ask",
+        exec: "ask",
+        destructive: "ask",
+        autoWhenTainted: [],
+      },
+    });
     const routine = h.due();
     await h.fire();
     const [run] = h.runsOf(routine);

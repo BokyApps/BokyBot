@@ -2,7 +2,7 @@
   "name": "@bokybot/client",
   "version": "0.0.0",
   "private": true,
-  "license": "Apache-2.0",
+  "license": "MIT",
   "type": "module",
   "sideEffects": false,
   "main": "src/index.ts",
@@ -10,7 +10,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./react": "./src/react.ts",
-    "./testing/rtl": "./testing/rtl.ts"
+    "./testing/rtl": "./testing/rtl.ts",
+    "./testing/fake-canvas": "./testing/fake-canvas.ts"
   },
   "dependencies": {
     "@bokybot/protocol": "workspace:*"

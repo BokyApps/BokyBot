@@ -16,6 +16,7 @@ import { apiModelOf, BrainPicker } from "../brains/BrainPicker.tsx";
 import { ModelPicker } from "../brains/ModelPicker.tsx";
 import { Reauth } from "../settings/AccountPanel.tsx";
 import type { AuthApi } from "../settings/auth-api.ts";
+import { localTimezone } from "../shared/timezone.ts";
 import { needsReauth, primaryBot } from "./onboarding.ts";
 
 export function StarterBotsStep({
@@ -49,14 +50,20 @@ export function StarterBotsStep({
   /** Whether the owner has an authenticator app: the prompt asks for its code. */
   totp?: boolean;
 }) {
+  // Default to 1 capable starter assistant (Boss). Extra specialists are opt-in below.
   const [picked, setPicked] = useState<ReadonlySet<string>>(
     () =>
-      new Set(
-        STARTER_BOT_PRESETS.filter((p) => p.required || p.recommended).map(
-          (p) => p.id,
-        ),
-      ),
+      new Set(STARTER_BOT_PRESETS.filter((p) => p.required).map((p) => p.id)),
   );
+  const [followUpsOn, setFollowUpsOn] = useState(true);
+  const [showSpecialists, setShowSpecialists] = useState(
+    () =>
+      initialEditing !== undefined &&
+      initialEditing !== "boss" &&
+      STARTER_BOT_PRESETS.some((p) => p.id === initialEditing),
+  );
+  const [customAiOpen, setCustomAiOpen] = useState<Record<string, boolean>>({});
+  const detectedTimezone = localTimezone();
   const [models, setModels] = useState<Record<string, ModelRef | undefined>>(
     {},
   );
@@ -101,6 +108,16 @@ export function StarterBotsStep({
                   ? { brain }
                   : { model: defaultModel as ModelRef }),
           ...(parts ? { avatar: `preset:${encode(parts)}` } : {}),
+          ...(p.required
+            ? {
+                proactive: {
+                  mode: followUpsOn
+                    ? ("follow_ups" as const)
+                    : ("off" as const),
+                  timezone: detectedTimezone,
+                },
+              }
+            : {}),
         };
       }),
     });
@@ -134,157 +151,193 @@ export function StarterBotsStep({
       setBusy(false);
     }
   };
+  const primaryPreset = STARTER_BOT_PRESETS.find((p) => p.required);
+  const specialistPresets = STARTER_BOT_PRESETS.filter((p) => !p.required);
+
+  const renderPresetCard = (preset: (typeof STARTER_BOT_PRESETS)[number]) => {
+    const selected = picked.has(preset.id);
+    const parts = avatars[preset.id];
+    const open = selected && editing === preset.id;
+    const aiPickerOpen = customAiOpen[preset.id] === true;
+    return (
+      <div
+        key={preset.id}
+        // The builder needs the whole width; a half-width card would squeeze its drawers.
+        className={`min-w-0 rounded-card border p-4 ${
+          preset.required ? "border-accent/40 bg-accent/5" : "border-border"
+        } ${open ? "sm:col-span-2" : ""}`}
+      >
+        <label className="flex min-h-11 items-center gap-3">
+          <input
+            type="checkbox"
+            checked={selected}
+            disabled={preset.required || busy}
+            onChange={() => {
+              setPicked((previous) => {
+                const next = new Set(previous);
+                if (next.has(preset.id)) next.delete(preset.id);
+                else next.add(preset.id);
+                return next;
+              });
+            }}
+          />
+          <BotAvatar
+            avatar={parts ? `preset:${encode(parts)}` : preset.avatar}
+          />
+          <span className="text-sm font-medium">
+            {preset.name}
+            {preset.required ? " · Your main assistant" : ""}
+          </span>
+        </label>
+        <p className="mt-2 text-sm text-muted">{preset.description}</p>
+        {preset.required ? (
+          <label className="mt-3 flex min-h-11 items-center gap-2 rounded-card border border-border bg-bg px-3 py-2 text-sm">
+            <input
+              type="checkbox"
+              checked={followUpsOn}
+              disabled={busy}
+              onChange={(e) => setFollowUpsOn(e.currentTarget.checked)}
+            />
+            <span>
+              Follow-up reminders{" "}
+              <span className="text-xs text-muted">({detectedTimezone})</span>
+            </span>
+          </label>
+        ) : null}
+        {selected ? (
+          <div className="mt-2 flex flex-wrap gap-4">
+            <button
+              type="button"
+              className="min-h-11 text-sm underline disabled:opacity-60"
+              aria-expanded={open}
+              disabled={busy}
+              onClick={() => setEditing(open ? undefined : preset.id)}
+            >
+              {open ? "Done" : "Change avatar"}
+              <span className="sr-only">
+                {open ? ` with ${preset.name}'s avatar` : ` for ${preset.name}`}
+              </span>
+            </button>
+            {(hasBrainPicker && brain) || defaultModel ? (
+              <button
+                type="button"
+                className="min-h-11 text-sm text-muted underline disabled:opacity-60"
+                aria-expanded={aiPickerOpen}
+                disabled={busy}
+                onClick={() =>
+                  setCustomAiOpen((prev) => ({
+                    ...prev,
+                    [preset.id]: !prev[preset.id],
+                  }))
+                }
+              >
+                {aiPickerOpen
+                  ? "Hide AI override"
+                  : `Choose a different AI for ${preset.name}`}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {open ? (
+          <fieldset className="mt-2 min-w-0" disabled={busy}>
+            <AvatarBuilder
+              parts={parts ?? avatarParts(preset.avatar)}
+              onChange={(next) =>
+                setAvatars((previous) => ({
+                  ...previous,
+                  [preset.id]: next,
+                }))
+              }
+            />
+          </fieldset>
+        ) : null}
+        {selected && aiPickerOpen && hasBrainPicker && brain ? (
+          <fieldset className="mt-3 min-w-0" disabled={busy}>
+            <legend className="mb-2 text-xs text-muted">
+              AI for {preset.name}
+            </legend>
+            <BrainPicker
+              client={client}
+              value={botBrains[preset.id] ?? brain ?? null}
+              disabled={busy}
+              onChange={(next) =>
+                setBotBrains((previous) => ({
+                  ...previous,
+                  [preset.id]: next ?? undefined,
+                }))
+              }
+            />
+          </fieldset>
+        ) : selected && aiPickerOpen && defaultModel ? (
+          <fieldset className="mt-3 min-w-0" disabled={busy}>
+            <legend className="mb-2 text-xs text-muted">
+              Model for {preset.name}
+            </legend>
+            <ModelPicker
+              client={client}
+              value={preset.id in models ? models[preset.id] : defaultModel}
+              disabled={busy}
+              onChange={(model) =>
+                setModels((previous) => ({
+                  ...previous,
+                  [preset.id]: model,
+                }))
+              }
+            />
+          </fieldset>
+        ) : null}
+      </div>
+    );
+  };
+
   return (
     <section aria-labelledby="starter-bots-heading">
       <h2 id="starter-bots-heading" className="text-lg font-semibold">
-        Pick your starter bots
+        Meet your assistant
       </h2>
       <p className="mt-2 text-sm text-muted">
-        Boss is your primary assistant. Pick the others you want; you can add or
-        remove bots later.
+        Start with Boss — your everyday personal assistant. You can add more
+        specialists now or anytime later.
       </p>
       {harness ? (
         <p className="mt-2 text-sm">
-          They think with{" "}
-          {HARNESS_NAMES[harness.runtimeId as HarnessId] ?? harness.runtimeId},
-          the brain you picked.
+          Powered by{" "}
+          {HARNESS_NAMES[harness.runtimeId as HarnessId] ?? harness.runtimeId}.
         </p>
       ) : null}
       {harness?.runtimeId === "antigravity" ? (
         <p className="mt-2 rounded-card border border-border bg-surface-2 px-3 py-2 text-xs text-muted">
           Note: Antigravity works great for direct chat, but can&apos;t run
-          background routines or delegate to other bots yet. Add Claude, Codex,
-          or an API key anytime to unlock those.
+          background routines or delegate to other assistants yet. Add Claude,
+          ChatGPT, or an API key anytime to unlock those.
         </p>
       ) : null}
       {!brain ? (
         <p role="alert" className="mt-3 text-sm text-danger">
-          Pick a brain for your bots in the previous step first.
+          Pick an AI in the previous step first.
         </p>
       ) : null}
-      <div className="mt-4 grid items-start gap-3 sm:grid-cols-2">
-        {STARTER_BOT_PRESETS.toSorted(
-          (a, b) =>
-            Number(b.required || b.recommended) -
-            Number(a.required || a.recommended),
-        ).map((preset) => {
-          const selected = picked.has(preset.id);
-          const parts = avatars[preset.id];
-          const open = selected && editing === preset.id;
-          return (
-            <div
-              key={preset.id}
-              // The builder needs the whole width; a half-width card would squeeze its drawers.
-              className={`min-w-0 rounded-card border border-border p-4 ${open ? "sm:col-span-2" : ""}`}
-            >
-              <label className="flex min-h-11 items-center gap-3">
-                <input
-                  type="checkbox"
-                  checked={selected}
-                  disabled={preset.required || busy}
-                  onChange={() => {
-                    setPicked((previous) => {
-                      const next = new Set(previous);
-                      if (next.has(preset.id)) next.delete(preset.id);
-                      else next.add(preset.id);
-                      return next;
-                    });
-                  }}
-                />
-                <BotAvatar
-                  avatar={parts ? `preset:${encode(parts)}` : preset.avatar}
-                />
-                <span className="text-sm font-medium">
-                  {preset.name}
-                  {preset.required
-                    ? " (required · always on)"
-                    : preset.recommended
-                      ? " (recommended)"
-                      : ""}
-                </span>
-              </label>
-              <p className="mt-2 text-sm text-muted">{preset.description}</p>
-              {preset.defaultSkills.length > 0 ? (
-                <p className="mt-2 text-xs text-muted">
-                  Default skills: {preset.defaultSkills.join(", ")}
-                </p>
-              ) : null}
-              {preset.suggestedSkills.length > 0 ? (
-                <p className="mt-2 text-xs text-muted">
-                  Suggested skills: {preset.suggestedSkills.join(", ")}. Enable
-                  matching skills when available.
-                </p>
-              ) : null}
-              {selected ? (
-                <button
-                  type="button"
-                  className="mt-2 min-h-11 text-sm underline disabled:opacity-60"
-                  aria-expanded={open}
-                  disabled={busy}
-                  onClick={() => setEditing(open ? undefined : preset.id)}
-                >
-                  {open ? "Done" : "Change avatar"}
-                  <span className="sr-only">
-                    {open
-                      ? ` with ${preset.name}'s avatar`
-                      : ` for ${preset.name}`}
-                  </span>
-                </button>
-              ) : null}
-              {open ? (
-                <fieldset className="mt-2 min-w-0" disabled={busy}>
-                  <AvatarBuilder
-                    parts={parts ?? avatarParts(preset.avatar)}
-                    onChange={(next) =>
-                      setAvatars((previous) => ({
-                        ...previous,
-                        [preset.id]: next,
-                      }))
-                    }
-                  />
-                </fieldset>
-              ) : null}
-              {selected && hasBrainPicker && brain ? (
-                <fieldset className="mt-3 min-w-0" disabled={busy}>
-                  <legend className="mb-2 text-xs text-muted">
-                    Brain for {preset.name}
-                  </legend>
-                  <BrainPicker
-                    client={client}
-                    value={botBrains[preset.id] ?? brain ?? null}
-                    disabled={busy}
-                    onChange={(next) =>
-                      setBotBrains((previous) => ({
-                        ...previous,
-                        [preset.id]: next ?? undefined,
-                      }))
-                    }
-                  />
-                </fieldset>
-              ) : selected && defaultModel ? (
-                <fieldset className="mt-3 min-w-0" disabled={busy}>
-                  <legend className="mb-2 text-xs text-muted">
-                    Model for {preset.name}
-                  </legend>
-                  <ModelPicker
-                    client={client}
-                    value={
-                      preset.id in models ? models[preset.id] : defaultModel
-                    }
-                    disabled={busy}
-                    onChange={(model) =>
-                      setModels((previous) => ({
-                        ...previous,
-                        [preset.id]: model,
-                      }))
-                    }
-                  />
-                </fieldset>
-              ) : null}
-            </div>
-          );
-        })}
-      </div>
+      {primaryPreset ? (
+        <div className="mt-4">{renderPresetCard(primaryPreset)}</div>
+      ) : null}
+      {specialistPresets.length > 0 ? (
+        <details
+          open={showSpecialists}
+          onToggle={(e) => setShowSpecialists(e.currentTarget.open)}
+          className="mt-4 rounded-card border border-border bg-surface-2/30 p-3"
+        >
+          <summary className="min-h-11 cursor-pointer py-2 text-sm font-medium">
+            Add specialist assistants (optional)
+            {picked.size > 1 ? ` · ${picked.size - 1} selected` : ""}
+          </summary>
+          <p className="mb-3 text-xs text-muted">
+            Extra assistants for coding, research, writing, or planning.
+          </p>
+          <div className="grid items-start gap-3 sm:grid-cols-2">
+            {specialistPresets.map(renderPresetCard)}
+          </div>
+        </details>
+      ) : null}
       {error ? (
         <p role="alert" className="mt-3 text-sm text-danger">
           {error}
@@ -294,16 +347,16 @@ export function StarterBotsStep({
         <Reauth
           api={api}
           totp={totp}
-          reason="Creating your bots with this brain needs a recent sign-in."
+          reason="Creating your assistant with this AI needs a recent sign-in."
           onDone={async (ok) => {
             const retry = confirm;
             setConfirm(undefined);
             if (ok) await retry();
-            else setError("Confirm it's you to create your bots, then Finish.");
+            else setError("Confirm it's you to finish setup, then try again.");
           }}
         />
       ) : null}
-      <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
+      <div className="sticky bottom-0 z-10 -mx-5 mt-6 flex flex-col gap-2 border-t border-border bg-surface px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:bg-surface/95 md:backdrop-blur sm:flex-row sm:justify-end">
         {onBack ? (
           <button
             type="button"
@@ -320,7 +373,7 @@ export function StarterBotsStep({
           disabled={!ready || busy}
           onClick={() => void finish()}
         >
-          {busy ? "Creating bots…" : "Finish"}
+          {busy ? "Setting up…" : "Finish"}
         </button>
       </div>
     </section>

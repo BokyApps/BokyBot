@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { T0 } from "../../testing/storage/testing.ts";
 import {
   DATA_DIR_ENV,
   DB_FILENAME,
@@ -22,7 +23,6 @@ import { MigrationError, StorageError } from "./errors.ts";
 import { schemaVersion } from "./migrate.ts";
 import { MIGRATIONS } from "./migrations.ts";
 import { openStorage } from "./repos.ts";
-import { T0 } from "./testing.ts";
 
 const posix = process.platform !== "win32";
 const mode = (path: string) => statSync(path).mode & 0o777;

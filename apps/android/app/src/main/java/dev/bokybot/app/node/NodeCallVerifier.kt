@@ -162,10 +162,10 @@ class NodeCallVerifier(
     }
   }
 
-  fun resetForReconnect() {
+  fun resetForReconnect(stillRunningCallIds: Set<String> = emptySet()) {
     synchronized(lock) {
-      running.clear()
-      seen.clear()
+      running.retainAll(stillRunningCallIds)
+      seen.keys.retainAll(stillRunningCallIds)
     }
   }
 

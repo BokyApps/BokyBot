@@ -33,10 +33,12 @@ import type {
   DesktopHelp,
   Device,
   DeviceId,
+  DeviceUpdateView,
   Event,
   HubSettings,
   HubUpdateStatus,
   Message,
+  NotificationPreferences,
   Run,
   RuntimeLogin,
   SecretQuarantine,
@@ -44,9 +46,10 @@ import type {
   Task,
   ToolResultStatus,
   TraceStep,
+  UiPreferences,
   VaultItem,
 } from "@bokybot/protocol";
-import { TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
+import { sameUiPreferences, TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
 
 // ── State ───────────────────────────────────────────────────────────────────────
 
@@ -74,6 +77,17 @@ export interface HubState {
   readonly hubSettings?: HubSettings;
   /** Live Hub software update state; refreshed on connect and via `hub.update.changed`, never cached. */
   readonly hubUpdate?: HubUpdateStatus;
+  /**
+   * The user's notification categories as last announced live by `push.preferences.changed`
+   * (a change from this or another device). Undefined until one arrives: Settings reads
+   * `push.preferences.get` for the current value. In memory only, never cached.
+   */
+  readonly notificationPreferences?: NotificationPreferences;
+  /**
+   * The user's UI appearance preferences (color scheme + mode) as populated by bootstrap,
+   * `user.preferences.get/set`, or live `user.preferences.changed` events. In memory only.
+   */
+  readonly uiPreferences?: UiPreferences;
   /** The last `seq` applied. 0 means nothing yet. Resume with this. */
   readonly lastSeq: number;
   readonly conversations: Readonly<Record<string, Conversation>>;
@@ -118,6 +132,8 @@ export interface HubState {
    */
   readonly vaultItems: Readonly<Record<string, VaultItem>>;
   readonly devices: Readonly<Record<string, Device>>;
+  /** Live update eligibility and progress. Refreshed on reconnect, never persisted. */
+  readonly deviceUpdates: Readonly<Record<string, DeviceUpdateView>>;
   /**
    * RD-02: each device's desktop side, by device id, from `desktop.updated` and the first
    * `desktop.list`. In memory only: it is not part of the cached snapshot, because a stale
@@ -158,6 +174,12 @@ export interface PersistedSnapshot {
 /** How many deleted-conversation tombstones are kept. */
 export const MAX_TOMBSTONES = 1000;
 
+/** Maximum number of finished runs whose trace steps are kept in memory (LRU). Active runs are never evicted. */
+export const MAX_FINISHED_TRACE_RUNS = 12;
+
+/** Maximum number of trace steps retained in memory for a single run. */
+export const MAX_STEPS_PER_RUN = 500;
+
 /**
  * How many resolved (kept, discarded, expired) holds are kept. A pending hold is kept until
  * its expiry, after which it is pruned like a resolved one (U-34 review #5).
@@ -190,6 +212,7 @@ export const initialState: HubState = Object.freeze({
   quarantines: EMPTY_RECORD,
   vaultItems: EMPTY_RECORD,
   devices: EMPTY_RECORD,
+  deviceUpdates: EMPTY_RECORD,
   desktops: EMPTY_RECORD,
   tasks: EMPTY_RECORD,
   deleted: EMPTY_RECORD,
@@ -243,6 +266,7 @@ class Draft {
   changed = false;
   readonly #fresh = new WeakSet<object>();
   readonly #finalDirty = new Set<string>();
+  #traceDirty = false;
   /** The newest event `ts` applied, the clock the quarantine prune uses (review #5). */
   #latestTs = 0;
 
@@ -263,6 +287,7 @@ class Draft {
   }
 
   apply(e: Event): void {
+    if (e.type === "run.text" && e.seq === 0) return;
     if (e.seq <= this.s.lastSeq) return;
     this.s.lastSeq = e.seq;
     this.changed = true;
@@ -283,6 +308,8 @@ class Draft {
       case "run.updated":
       case "run.finished":
         this.putRun(e.data.run);
+        break;
+      case "run.text":
         break;
       case "trace.step":
         this.putStep(e.data.step);
@@ -339,6 +366,12 @@ class Draft {
       case "device.updated":
         this.putDevice(e.data.device);
         break;
+      case "device.update":
+        this.s.deviceUpdates = this.#w(this.s.deviceUpdates);
+        (this.s.deviceUpdates as Record<string, DeviceUpdateView>)[
+          e.data.device.deviceId
+        ] = e.data.device;
+        break;
       case "device.deleted":
         this.removeDevice(e.data.deviceId);
         break;
@@ -359,6 +392,12 @@ class Draft {
         break;
       case "hub.update.changed":
         this.s.hubUpdate = e.data.status;
+        break;
+      case "push.preferences.changed":
+        this.s.notificationPreferences = e.data.preferences;
+        break;
+      case "user.preferences.changed":
+        this.s.uiPreferences = e.data.preferences;
         break;
       case "bot.changed":
         this.s.botsVersion += 1;
@@ -475,6 +514,14 @@ class Draft {
     const isNew = !own(this.s.runs, r.id);
     this.s.runs = this.#w(this.s.runs);
     (this.s.runs as Record<string, Run>)[r.id] = r;
+    const existingSteps = own(this.s.steps, r.id);
+    if (existingSteps !== undefined) {
+      this.s.steps = this.#w(this.s.steps);
+      const rec = this.s.steps as Record<string, readonly TraceStep[]>;
+      delete rec[r.id];
+      rec[r.id] = existingSteps;
+      this.#traceDirty = true;
+    }
     if (!isNew) return;
     this.s.runIds = this.#w(this.s.runIds);
     const prev = own(this.s.runIds, r.conversationId);
@@ -487,11 +534,39 @@ class Draft {
   putStep(step: TraceStep): void {
     if (this.#gone(step.conversationId)) return;
     this.changed = true;
+    this.#traceDirty = true;
     this.s.steps = this.#w(this.s.steps);
     const prev = own(this.s.steps, step.runId);
     const steps = prev ? this.#w(prev as TraceStep[]) : [];
     upsertSorted(steps, step, (x) => x.index);
-    (this.s.steps as Record<string, readonly TraceStep[]>)[step.runId] = steps;
+    if (steps.length > MAX_STEPS_PER_RUN) {
+      steps.splice(0, steps.length - MAX_STEPS_PER_RUN);
+    }
+    const rec = this.s.steps as Record<string, readonly TraceStep[]>;
+    delete rec[step.runId];
+    rec[step.runId] = steps;
+  }
+
+  #pruneTraces(): void {
+    if (!this.#traceDirty) return;
+    const keys = Object.keys(this.s.steps);
+    if (keys.length <= MAX_FINISHED_TRACE_RUNS) return;
+    const evictable: string[] = [];
+    for (const runId of keys) {
+      const run = own(this.s.runs, runId);
+      const isActive =
+        run !== undefined && !TERMINAL_RUN_STATUSES.includes(run.status);
+      if (!isActive) {
+        evictable.push(runId);
+      }
+    }
+    if (evictable.length <= MAX_FINISHED_TRACE_RUNS) return;
+    this.s.steps = this.#w(this.s.steps);
+    const rec = this.s.steps as Record<string, readonly TraceStep[]>;
+    const dropCount = evictable.length - MAX_FINISHED_TRACE_RUNS;
+    for (let i = 0; i < dropCount; i++) {
+      delete rec[evictable[i] as string];
+    }
   }
 
   putApproval(a: Approval): void {
@@ -589,7 +664,14 @@ class Draft {
   removeDevice(deviceId: string): void {
     const hasDevice = own(this.s.devices, deviceId);
     const hasDesktop = own(this.s.desktops, deviceId);
-    if (!hasDevice && !hasDesktop) return;
+    const hasUpdate = own(this.s.deviceUpdates, deviceId);
+    if (!hasDevice && !hasDesktop && !hasUpdate) return;
+    if (hasUpdate) {
+      this.s.deviceUpdates = this.#w(this.s.deviceUpdates);
+      delete (this.s.deviceUpdates as Record<string, DeviceUpdateView>)[
+        deviceId
+      ];
+    }
     this.changed = true;
     if (hasDevice) {
       this.s.devices = this.#w(this.s.devices);
@@ -616,6 +698,7 @@ class Draft {
   finish(prev: HubState): HubState {
     if (!this.changed) return prev;
     this.#pruneQuarantines();
+    this.#pruneTraces();
     for (const cid of this.#finalDirty) {
       const cm = own(this.s.messages, cid);
       if (!cm) continue;
@@ -648,14 +731,14 @@ export function reduce(state: HubState, event: Event): HubState {
   return applyEvents(state, [event]);
 }
 
-/** The state as flat entity lists (for the cache). */
+/** The state as flat entity lists (for the cache). Trace steps are fetched on demand via `run.traceSteps` and never serialized into IndexedDB. */
 export function toSnapshot(state: HubState): PersistedSnapshot {
   return {
     lastSeq: state.lastSeq,
     conversations: Object.values(state.conversations),
     messages: Object.values(state.messages).flatMap((m) => m.all),
     runs: Object.values(state.runs),
-    steps: Object.values(state.steps).flat(),
+    steps: [],
     approvals: Object.values(state.approvals),
     secretRequests: Object.values(state.secretRequests),
     quarantines: Object.values(state.quarantines),
@@ -1301,10 +1384,11 @@ export function selectConversationQuarantines(
     ].reverse();
     for (const q of oldestFirst) {
       const run = q.runId ? own(state.runs, q.runId) : undefined;
-      if (!run) continue;
-      const list = byConversation.get(run.conversationId);
+      const convId = q.conversationId ?? run?.conversationId;
+      if (!convId) continue;
+      const list = byConversation.get(convId);
       if (list) list.push(q);
-      else byConversation.set(run.conversationId, [q]);
+      else byConversation.set(convId, [q]);
     }
     byRuns.set(state.runs, byConversation);
   }
@@ -1781,14 +1865,25 @@ export interface HubStore {
    * values `vault.reveal` returns never reach the store.
    */
   setVaultItems(items: readonly VaultItem[]): void;
+  setDeviceUpdates(
+    items: readonly DeviceUpdateView[],
+    before?: HubState["deviceUpdates"],
+    partial?: boolean,
+  ): void;
   /** Puts tasks from an RPC answer (`task.list`, `task.get`, `task.create`, etc.), keeping newer stream versions. */
   putTasks(tasks: readonly Task[]): void;
+  /** Puts trace steps fetched on demand via `run.traceSteps`. */
+  putTraceSteps(runId: string, steps: readonly TraceStep[]): void;
+  /** Puts paginated messages fetched on demand via `conversation.messages`. */
+  putMessages(conversationId: string, messages: readonly Message[]): void;
   /** Drops tasks by id, as `task.deleted` would. */
   removeTasks(taskIds: readonly string[]): void;
   /** Drops cached devices absent from the Hub's current `deviceIds` list (reconciled on subscribe). */
   pruneDevices(validIds: ReadonlySet<string>): void;
   /** Replaces the state with a validated snapshot. */
   hydrate(snapshot: PersistedSnapshot): void;
+  /** Stores the user's current UI appearance preferences (bootstrap or RPC response). */
+  setUiPreferences(preferences: UiPreferences): void;
   /** Back to the empty state (a CursorExpired, a logout, another user). */
   reset(): void;
 }
@@ -1811,6 +1906,21 @@ export function createStore(initial: HubState = initialState): HubStore {
       };
     },
     applyEvents: (events) => set(applyEvents(state, events)),
+    setDeviceUpdates(items, before = state.deviceUpdates, partial = false) {
+      // A progress or deletion event can overtake a slow RPC, especially pushAll.
+      const current = state.deviceUpdates;
+      const next: Record<string, DeviceUpdateView> = partial
+        ? { ...current }
+        : {};
+      for (const item of items) {
+        if (before[item.deviceId] === current[item.deviceId])
+          next[item.deviceId] = item;
+      }
+      for (const [id, item] of Object.entries(current)) {
+        if (before[id] !== item) next[id] = item;
+      }
+      set({ ...state, deviceUpdates: next });
+    },
     setVaultItems(items) {
       const vaultItems: Record<string, VaultItem> = {};
       for (const item of items) vaultItems[item.id] = item;
@@ -1824,6 +1934,22 @@ export function createStore(initial: HubState = initialState): HubStore {
         const prev = own(state.tasks, t.id);
         if (prev && prev.updatedAt > t.updatedAt) continue;
         draft.putTask(t);
+      }
+      set(draft.finish(state));
+    },
+    putTraceSteps(runId, steps) {
+      if (steps.length === 0) return;
+      const draft = new Draft(state);
+      for (const step of steps) {
+        if (step.runId === runId) draft.putStep(step);
+      }
+      set(draft.finish(state));
+    },
+    putMessages(conversationId, messages) {
+      if (messages.length === 0) return;
+      const draft = new Draft(state);
+      for (const m of messages) {
+        if (m.conversationId === conversationId) draft.putMessage(m);
       }
       set(draft.finish(state));
     },
@@ -1843,6 +1969,10 @@ export function createStore(initial: HubState = initialState): HubStore {
       set(draft.finish(state));
     },
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),
+    setUiPreferences: (preferences) => {
+      if (sameUiPreferences(state.uiPreferences, preferences)) return;
+      set({ ...state, uiPreferences: preferences });
+    },
     reset: () => set(initialState),
   };
 }

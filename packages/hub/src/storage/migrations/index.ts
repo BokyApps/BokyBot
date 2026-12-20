@@ -1,23 +1,3 @@
-/**
- * The Hub's ordered migration registry (RF-13).
- *
- * Where a migration lives:
- *  - `legacy-v0-v99.ts` is **frozen**: migrations v1..v99, byte-for-byte as they shipped.
- *    Never edit it. Every live Hub pins each migration's SQL checksum in
- *    `schema_migrations` and refuses to start on a mismatch, so an edit breaks every
- *    deployed database; `migrate.test.ts` pins a digest over the list to catch drift.
- *  - From v100 on, every migration MUST live in its own file in this directory, named
- *    `vNNN_<name>.ts` (version zero-padded to three digits, e.g. `v100_widgets.ts`),
- *    exporting its single `Migration`, and be registered in `V100_PLUS_MIGRATIONS`
- *    below, in order. `migrate.test.ts` checks the directory against the registry on
- *    every run, so a missing file, a stray one, or a badly named one fails the build
- *    rather than a Hub start.
- *
- * The runner's rules are unchanged: numbers are 1..N with no gaps, each migration runs in
- * its own transaction, and a shipped migration is never edited — the next one fixes
- * forward. See `legacy-v0-v99.ts`'s header and `migrate.ts` for the rest.
- */
-
 import type { Migration } from "./legacy-v0-v99.ts";
 import { LEGACY_MIGRATIONS } from "./legacy-v0-v99.ts";
 import { v100HubConfigSettings } from "./v100_hub_config_settings.ts";
@@ -44,14 +24,23 @@ import { v120ComposioLinkAccounts } from "./v120_composio_link_accounts.ts";
 import { v121ConversationContextHandoff } from "./v121_conversation_context_handoff.ts";
 import { v122RemoveConversationContextHandoff } from "./v122_remove_conversation_context_handoff.ts";
 import { v123BotProactive } from "./v123_bot_proactive.ts";
+import { v124ExternalApps } from "./v124_external_apps.ts";
+import { v125ReliabilitySecurity } from "./v125_reliability_security.ts";
+import { v126ThreeModeApprovals } from "./v126_three_mode_approvals.ts";
+import { v127BotDeviceApprovalModes } from "./v127_bot_device_approval_modes.ts";
+import { v128UserUiPreferences } from "./v128_user_ui_preferences.ts";
+import { v129DeviceDefaultName } from "./v129_device_default_name.ts";
+import { v130UserDictationPreferences } from "./v130_user_dictation_preferences.ts";
+import { v131TaskCancelTool } from "./v131_task_cancel_tool.ts";
+import { v132MessageReplies } from "./v132_message_replies.ts";
+import { v133McpOauthStaticClientAndGooglePresets } from "./v133_mcp_oauth_static_client_and_google_presets.ts";
+import { v134QuarantineContext } from "./v134_quarantine_context.ts";
+import { v135MessageDesktops } from "./v135_message_desktops.ts";
+import { v136BossDesktopTool } from "./v136_boss_desktop_tool.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
 
-/**
- * Migrations v100 and later, one per file (`vNNN_<name>.ts`), in order. To add one:
- * create its file in this directory, then list it here.
- */
 export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v100HubConfigSettings,
   v101ApprovalBrain,
@@ -77,9 +66,21 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v121ConversationContextHandoff,
   v122RemoveConversationContextHandoff,
   v123BotProactive,
+  v124ExternalApps,
+  v125ReliabilitySecurity,
+  v126ThreeModeApprovals,
+  v127BotDeviceApprovalModes,
+  v128UserUiPreferences,
+  v129DeviceDefaultName,
+  v130UserDictationPreferences,
+  v131TaskCancelTool,
+  v132MessageReplies,
+  v133McpOauthStaticClientAndGooglePresets,
+  v134QuarantineContext,
+  v135MessageDesktops,
+  v136BossDesktopTool,
 ];
 
-/** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */
 export const MIGRATIONS: readonly Migration[] = [
   ...LEGACY_MIGRATIONS,
   ...V100_PLUS_MIGRATIONS,

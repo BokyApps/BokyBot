@@ -209,7 +209,9 @@ describe("TasksPanel", () => {
       conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpqr7"),
       title: "Scheduled Caddy check",
       state: "working",
+      lastRunId: undefined,
       lastRunStatus: undefined,
+      settledAt: undefined,
       scheduledAt: NOW + 3_600_000,
     };
     const checkinTask: Task = {
@@ -430,6 +432,28 @@ describe("TasksPanel", () => {
     expect(openedRoutines).toBe(true);
   });
 
+  test("renders compact Manage routines button in Routines header even with zero routines", () => {
+    let opened = 0;
+    const view = rtl.render(
+      <TasksPanel
+        tasks={[]}
+        onSelectTask={() => {}}
+        routines={[]}
+        routinesOn
+        bots={[fixtures.boss]}
+        onOpenRoutines={() => {
+          opened += 1;
+        }}
+      />,
+    );
+    const q = rtl.within(view.container);
+    expect(q.getByText("No routines yet.")).toBeTruthy();
+    const manage = q.getByRole("button", { name: "Manage routines" });
+    expect(manage.textContent).toBe("Manage");
+    rtl.fireEvent.click(manage);
+    expect(opened).toBe(1);
+  });
+
   test("shows 7-day auto-removal helper note inside expanded Settled section", () => {
     const { working, settled } = makeTasks();
     const note = "Settled tasks are removed after 7 days unless reopened.";
@@ -476,6 +500,316 @@ describe("TasksPanel", () => {
     rtl.fireEvent.click(eq.getByRole("button", { name: /Settled \(0\)/ }));
     expect(emptySettled.container.textContent).toContain(note);
     expect(emptySettled.container.textContent).toContain("No settled tasks.");
+  });
+
+  test("groups future scheduled tasks into Scheduled section directly above Routines, sorted soonest first, with inline cancel", async () => {
+    const { working, settled } = makeTasks();
+    const checkinTask: Task = {
+      ...working,
+      id: TaskId.parse("tsk_0123456789abcdefghjkmnpq11"),
+      conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpq11"),
+      title: "Active check-in task",
+      lastRunStatus: "succeeded",
+      checkinAt: NOW + 300_000,
+    };
+    const laterScheduled: Task = {
+      ...settled,
+      id: TaskId.parse("tsk_0123456789abcdefghjkmnpq12"),
+      conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpq12"),
+      title: "2027 Alfred follow-up",
+      state: "working",
+      lastRunId: undefined,
+      lastRunStatus: undefined,
+      settledAt: undefined,
+      scheduledAt: new Date(2027, 0, 20, 9, 0).getTime(),
+    };
+    const soonerScheduled: Task = {
+      ...settled,
+      id: TaskId.parse("tsk_0123456789abcdefghjkmnpq13"),
+      conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpq13"),
+      title: "Tomorrow morning backup",
+      state: "working",
+      lastRunId: undefined,
+      lastRunStatus: undefined,
+      settledAt: undefined,
+      scheduledAt: NOW + 3_600_000,
+    };
+    const updates: Array<Record<string, unknown>> = [];
+
+    const view = rtl.render(
+      <TasksPanel
+        tasks={[settled, laterScheduled, working, checkinTask, soonerScheduled]}
+        selectedTaskId={checkinTask.id}
+        onSelectTask={() => {}}
+        routines={[fixtures.routine]}
+        routinesOn
+        bots={[fixtures.boss]}
+        clock={() => NOW}
+        onUpdateTask={async (u) => {
+          updates.push(u);
+        }}
+      />,
+    );
+    const q = rtl.within(view.container);
+
+    // Working has running + check-in task (neither future scheduled task)
+    const workingList = q.getByRole("list", { name: "Working tasks" });
+    const workingItems = rtl.within(workingList).getAllByRole("listitem");
+    expect(workingItems).toHaveLength(2);
+    expect(workingList.textContent).toContain("Configure Caddy reverse proxy");
+    expect(workingList.textContent).toContain("Active check-in task");
+    expect(workingList.textContent).not.toContain("2027 Alfred follow-up");
+
+    // Check-in task thread header pill remains "Working"
+    const header = view.container.querySelector("header");
+    expect(header?.textContent).toContain("Working");
+    expect(header?.textContent).toContain("Next check-in ");
+
+    // Scheduled starts open when non-empty and sorts soonest first with formatted date/time
+    const scheduledToggle = q.getByRole("button", { name: /Scheduled \(2\)/ });
+    expect(scheduledToggle.getAttribute("aria-expanded")).toBe("true");
+    const scheduledList = q.getByRole("list", { name: "Scheduled tasks" });
+    const scheduledItems = rtl.within(scheduledList).getAllByRole("listitem");
+    expect(scheduledItems).toHaveLength(2);
+    expect(scheduledItems[0]?.textContent).toContain("Tomorrow morning backup");
+    expect(scheduledItems[1]?.textContent).toContain("2027 Alfred follow-up");
+    const timeEl = scheduledItems[1]?.querySelector("time");
+    expect(timeEl?.textContent).toBe(
+      new Intl.DateTimeFormat("en-GB", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(new Date(laterScheduled.scheduledAt as number)),
+    );
+    expect(
+      scheduledItems[1]?.querySelector('[data-status="scheduled"]'),
+    ).toBeTruthy();
+    expect(timeEl?.getAttribute("datetime")).toBe(
+      new Date(laterScheduled.scheduledAt as number).toISOString(),
+    );
+
+    // Exact DOM order: Working -> Settled -> Scheduled -> Routines
+    const workingHeading = q.getByRole("heading", { name: /Working \(2\)/ });
+    const settledToggle = q.getByRole("button", { name: /Settled \(1\)/ });
+    const routinesToggle = q.getByRole("button", { name: /Routines \(1\)/ });
+    const PRECEDING = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(
+      workingHeading.compareDocumentPosition(settledToggle) & PRECEDING,
+    ).toBeTruthy();
+    expect(
+      settledToggle.compareDocumentPosition(scheduledToggle) & PRECEDING,
+    ).toBeTruthy();
+    expect(
+      scheduledToggle.compareDocumentPosition(routinesToggle) & PRECEDING,
+    ).toBeTruthy();
+
+    // Collapsible toggle collapses and re-expands Scheduled
+    rtl.fireEvent.click(scheduledToggle);
+    expect(scheduledToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(q.queryByRole("list", { name: "Scheduled tasks" })).toBeNull();
+    rtl.fireEvent.click(scheduledToggle);
+    expect(scheduledToggle.getAttribute("aria-expanded")).toBe("true");
+
+    // Clicking inline Cancel on a scheduled task requires 2-step confirmation before settling
+    rtl.fireEvent.click(
+      q.getByRole("button", {
+        name: "Cancel scheduled task 2027 Alfred follow-up",
+      }),
+    );
+    expect(updates).toHaveLength(0);
+    rtl.fireEvent.click(
+      q.getByRole("button", { name: "Confirm cancel 2027 Alfred follow-up" }),
+    );
+    await rtl.waitFor(() => {
+      expect(updates).toContainEqual({
+        taskId: laterScheduled.id,
+        state: "settled",
+      });
+    });
+  });
+
+  test("Scheduled renders even when routinesOn is false, starts collapsed when empty, and shows Starting soon for past-due pending tasks", () => {
+    const { settled } = makeTasks();
+    const emptyView = rtl.render(
+      <TasksPanel
+        tasks={[settled]}
+        onSelectTask={() => {}}
+        routinesOn={false}
+        bots={[fixtures.boss]}
+        clock={() => NOW}
+      />,
+    );
+    const eq = rtl.within(emptyView.container);
+    const emptyToggle = eq.getByRole("button", { name: /Scheduled \(0\)/ });
+    expect(emptyToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(eq.queryByRole("button", { name: /Routines/ })).toBeNull();
+    rtl.fireEvent.click(emptyToggle);
+    expect(emptyToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(emptyView.container.textContent).toContain("No scheduled tasks.");
+    rtl.cleanup();
+
+    const pastDueScheduled: Task = {
+      ...settled,
+      id: TaskId.parse("tsk_0123456789abcdefghjkmnpq14"),
+      conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpq14"),
+      title: "Due scheduled task",
+      state: "working",
+      lastRunId: undefined,
+      lastRunStatus: undefined,
+      settledAt: undefined,
+      scheduledAt: NOW - 5_000,
+    };
+    const dueView = rtl.render(
+      <TasksPanel
+        tasks={[pastDueScheduled]}
+        onSelectTask={() => {}}
+        routinesOn={false}
+        bots={[fixtures.boss]}
+        clock={() => NOW}
+      />,
+    );
+    const dq = rtl.within(dueView.container);
+    const scheduledList = dq.getByRole("list", { name: "Scheduled tasks" });
+    expect(scheduledList.textContent).toContain("Due scheduled task");
+    expect(scheduledList.textContent).toContain("Starting soon");
+    // Only-scheduled state: Working shows "No working tasks.", Settled collapsed, auto-selected
+    expect(dueView.container.textContent).toContain("No working tasks.");
+    expect(
+      dq
+        .getByRole("button", { name: /Settled \(0\)/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    const header = dueView.container.querySelector("header");
+    expect(header?.textContent).toContain("Scheduled");
+    expect(header?.textContent).toContain("Starting soon");
+    expect(header?.textContent).not.toContain("Working");
+    const overdueScheduled: Task = {
+      ...pastDueScheduled,
+      id: TaskId.parse("tsk_0123456789abcdefghjkmnpq19"),
+      conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpq19"),
+      title: "Stuck overdue task",
+      scheduledAt: NOW - 10 * 60_000,
+    };
+    dueView.rerender(
+      <TasksPanel
+        tasks={[overdueScheduled]}
+        onSelectTask={() => {}}
+        routinesOn={false}
+        bots={[fixtures.boss]}
+        clock={() => NOW}
+      />,
+    );
+    expect(
+      dq.getByRole("list", { name: "Scheduled tasks" }).textContent,
+    ).toContain("Overdue · ");
+    expect(dueView.container.querySelector("header")?.textContent).toContain(
+      "Overdue · ",
+    );
+  });
+
+  test("only-scheduled state auto-selects scheduled task with Scheduled pill and 2-step Cancel scheduled task button; transitions to Working on run start or attention", async () => {
+    const { settled } = makeTasks();
+    const scheduledTask: Task = {
+      ...settled,
+      id: TaskId.parse("tsk_0123456789abcdefghjkmnpq15"),
+      conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpq15"),
+      title: "Future migration prep",
+      state: "working",
+      lastRunId: undefined,
+      lastRunStatus: undefined,
+      settledAt: undefined,
+      scheduledAt: NOW + 86_400_000,
+    };
+    const updates: Array<Record<string, unknown>> = [];
+
+    const view = rtl.render(
+      <TasksPanel
+        tasks={[scheduledTask]}
+        onSelectTask={() => {}}
+        onRunTask={() => {}}
+        onUpdateTask={async (u) => {
+          updates.push(u);
+        }}
+        bots={[fixtures.boss]}
+        clock={() => NOW}
+      />,
+    );
+    const q = rtl.within(view.container);
+    expect(
+      q.getByRole("list", { name: "Scheduled tasks" }).textContent,
+    ).toContain("Future migration prep");
+    expect(view.container.textContent).toContain("No working tasks.");
+    expect(q.getByRole("button", { name: "Run now" })).toBeTruthy();
+    const cancelBtn = q.getByRole("button", { name: "Cancel scheduled task" });
+    expect(cancelBtn).toBeTruthy();
+    // 2-step confirm in thread pane: first click reveals Confirm cancel / Keep, Keep aborts
+    rtl.fireEvent.click(cancelBtn);
+    expect(updates).toHaveLength(0);
+    rtl.fireEvent.click(q.getByRole("button", { name: "Keep" }));
+    expect(updates).toHaveLength(0);
+    rtl.fireEvent.click(
+      q.getByRole("button", { name: "Cancel scheduled task" }),
+    );
+    rtl.fireEvent.click(q.getByRole("button", { name: "Confirm cancel" }));
+    await rtl.waitFor(() => {
+      expect(updates).toContainEqual({
+        taskId: scheduledTask.id,
+        state: "settled",
+      });
+    });
+    const header = view.container.querySelector("header");
+    expect(header?.textContent).toContain("Scheduled");
+    expect(header?.textContent).toContain("Starts ");
+
+    // Transition to Working immediately when a run starts (even before task.updated clears scheduledAt)
+    const startedRun = {
+      ...fixtures.run,
+      id: RunId.parse("run_0123456789abcdefghjkmnpq15"),
+      conversationId: scheduledTask.conversationId,
+      status: "running" as const,
+      finishedAt: undefined,
+    };
+    view.rerender(
+      <TasksPanel
+        tasks={[scheduledTask]}
+        onSelectTask={() => {}}
+        onUpdateTask={() => {}}
+        bots={[fixtures.boss]}
+        runs={{ [startedRun.id]: startedRun }}
+        runIdsByConv={{ [scheduledTask.conversationId]: [startedRun.id] }}
+        clock={() => NOW}
+      />,
+    );
+    expect(
+      q.getByRole("list", { name: "Working tasks" }).textContent,
+    ).toContain("Future migration prep");
+    expect(q.queryByRole("list", { name: "Scheduled tasks" })).toBeNull();
+    expect(view.container.querySelector("header")?.textContent).toContain(
+      "Working",
+    );
+
+    // Transition to Working when needing approval/attention
+    const pendingApproval: Approval = {
+      ...fixtures.approval,
+      conversationId: scheduledTask.conversationId,
+      status: "pending",
+    };
+    view.rerender(
+      <TasksPanel
+        tasks={[scheduledTask]}
+        onSelectTask={() => {}}
+        onUpdateTask={() => {}}
+        bots={[fixtures.boss]}
+        allApprovals={[pendingApproval]}
+        clock={() => NOW}
+      />,
+    );
+    expect(
+      q.getByRole("list", { name: "Working tasks" }).textContent,
+    ).toContain("Future migration prep");
+    expect(q.queryByRole("list", { name: "Scheduled tasks" })).toBeNull();
   });
 });
 
@@ -714,4 +1048,154 @@ describe("TasksTab & ChatTab task integration", () => {
     expect(rpcCalls).not.toContain("brain.list");
     expect(chatView.container.textContent).toContain("Swarm");
   });
+
+  test("pending scheduled tasks do not inflate ChatTab workingTaskCount badge and TasksTab prefers active working over scheduled", async () => {
+    const { working, settled } = makeTasks();
+    const pendingScheduled: Task = {
+      ...settled,
+      id: TaskId.parse("tsk_0123456789abcdefghjkmnpq21"),
+      conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpq21"),
+      title: "Alfred 2027 task",
+      state: "working",
+      lastRunId: undefined,
+      lastRunStatus: undefined,
+      settledAt: undefined,
+      scheduledAt: new Date(2027, 0, 20, 9, 0).getTime(),
+    };
+
+    const makeClient = (taskMap: Record<string, Task>) => {
+      const store = createStore({
+        ...initialState,
+        lastSeq: 10,
+        hubSettings: {
+          features: {
+            sharing: false,
+            routines: false,
+            projects: true,
+            devices: false,
+          },
+          runtimeSandbox: true,
+        },
+        tasks: taskMap,
+      });
+      return {
+        store,
+        connection: {
+          state: "live",
+          attempt: 0,
+          retryAt: undefined,
+          error: undefined,
+          user: fixtures.owner,
+          headSeq: 10,
+        },
+        subscribeConnection: () => () => {},
+        connect: () => Promise.resolve(),
+        close: () => Promise.resolve(),
+        url: "wss://hub.example.com/ws/client",
+        botList: () => Promise.resolve({ bots: [fixtures.boss] }),
+        taskList: () => Promise.resolve({ tasks: Object.values(taskMap) }),
+        request: (method: string) => {
+          if (method === "hub.settings.get") {
+            return Promise.resolve({
+              features: {
+                sharing: false,
+                routines: false,
+                projects: true,
+                devices: false,
+              },
+              runtimeSandbox: true,
+            });
+          }
+          if (method === "provider.list")
+            return Promise.resolve({ providers: [] });
+          if (method === "runtime.scan")
+            return Promise.resolve({ harnesses: [] });
+          if (method === "modelPreset.list")
+            return Promise.resolve({ modelPresets: [] });
+          if (method === "usage.subscriptions")
+            return Promise.resolve({ subscriptions: [] });
+          return Promise.resolve({});
+        },
+      } as unknown as HubClient;
+    };
+
+    // 1) Working + pending scheduled -> badge shows "1", not "2"
+    // Also place scheduled task first in map so TasksTab fallback selection is exercised
+    const mixedClient = makeClient({
+      [pendingScheduled.id]: pendingScheduled,
+      [working.id]: working,
+    });
+    const mixedView = rtl.render(
+      <App
+        client={mixedClient}
+        initialTab="chats"
+        initialBots={[fixtures.boss]}
+      />,
+    );
+    const mq = rtl.within(mixedView.container);
+    await rtl.waitFor(() => {
+      expect(mq.getByTestId("tasks-working-badge")).toBeTruthy();
+    });
+    expect(mq.getByTestId("tasks-working-badge").textContent).toBe("1");
+
+    // Opening Tasks prefers the active working task even though scheduled came first in store
+    rtl.fireEvent.click(mq.getByRole("button", { name: "Tasks" }));
+    await rtl.waitFor(() => {
+      expect(
+        mq.getByRole("heading", { name: "Configure Caddy reverse proxy" }),
+      ).toBeTruthy();
+    });
+    rtl.cleanup();
+
+    // 2) Only a pending scheduled task -> tasks-working-badge is absent
+    const scheduledOnlyClient = makeClient({
+      [pendingScheduled.id]: pendingScheduled,
+    });
+    const onlyView = rtl.render(
+      <App
+        client={scheduledOnlyClient}
+        initialTab="chats"
+        initialBots={[fixtures.boss]}
+      />,
+    );
+    const oq = rtl.within(onlyView.container);
+    await rtl.waitFor(() => {
+      expect(oq.getByRole("button", { name: "Tasks" })).toBeTruthy();
+    });
+    expect(oq.queryByTestId("tasks-working-badge")).toBeNull();
+    expect(oq.queryByTestId("tasks-attention-dot")).toBeNull();
+  });
+});
+
+test("mobile task selection gives the thread its own screen and a way back", () => {
+  const { working } = makeTasks();
+  function Phone() {
+    const [detail, setDetail] = useState(false);
+    return (
+      <TasksPanel
+        tasks={[working]}
+        selectedTaskId={working.id}
+        bots={[fixtures.boss]}
+        detailOpen={detail}
+        onSelectTask={() => setDetail(true)}
+        onBack={() => setDetail(false)}
+      />
+    );
+  }
+  const q = rtl.render(<Phone />);
+  const list = q.getByLabelText("Tasks list");
+  const back = q.getByRole("button", { name: "Back to tasks" });
+  const detail = q.getByTestId("task-detail");
+  expect(back.closest("header")).toBeTruthy();
+  expect(detail.contains(back)).toBe(true);
+  expect(list.classList.contains("max-h-72")).toBe(false);
+  expect(detail.classList.contains("hidden")).toBe(true);
+  rtl.fireEvent.click(
+    rtl.within(list).getByText("Configure Caddy reverse proxy"),
+  );
+  expect(list.classList.contains("hidden")).toBe(true);
+  expect(detail.classList.contains("hidden")).toBe(false);
+  rtl.fireEvent.click(back);
+  expect(list.classList.contains("hidden")).toBe(false);
+  expect(detail.classList.contains("hidden")).toBe(true);
 });

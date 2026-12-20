@@ -1,28 +1,14 @@
 /**
- * Quarantine for credentials a run comes across (H-64, P-09). The Hub holds a detected value
- * in a temporary vault slot (`kind: "quarantine"`), tells its owner (`secret.quarantined`),
- * and hands back a placeholder for the text the model, the trace and the chat get. The owner
- * keeps it as one of their secrets (`secret.keep`, H-61's `user_secret`) or discards it;
- * unanswered, it expires. Detection is heuristic ({@link detectSecrets}): nothing here
- * means "no secret got through".
- *
- * - **Values already in the vault keep `[redacted]`**: `logger.scrubKnown` runs first. A
- *   held value is in the vault too, so the same key seen again later is not a second hold.
- * - **Caps**: per run and per owner (20 pending each), so a page of fake keys can't flood
- *   the vault or the owner. Past a cap a find is redacted, not held.
- * - **The record never carries the value**: the label comes from the rule that matched, and
- *   the source (a path, a URL, a tool name: untrusted, INV-07) is scrubbed before it is
- *   stored or sent.
- * - **Expiry**: a discarded or expired value is deleted from the vault; the placeholder in
- *   the text stays.
- * - **Sources (H-66)**: the place a find came from is recorded under the find's owner, so a
- *   later call that reaches it asks ({@link recordedAt}, `sources.ts`). Keeping or
- *   discarding the value leaves it recorded; only `secret.forgetSource` allows it again.
+ * Credential quarantine (H-64, P-09): holds detected credentials in temporary vault slots,
+ * tracks discovered source locations (H-66), and handles `secret.keep` / `secret.discard`.
  */
+
 import type { Database } from "bun:sqlite";
+import { createHmac, randomBytes } from "node:crypto";
 import {
   type BotId,
   type ClientToHub,
+  type ConversationId,
   type Device,
   type DeviceId,
   DeviceInfo,
@@ -30,6 +16,7 @@ import {
   LIMITS,
   newId,
   type QuarantineId,
+  type QuarantineKind,
   type QuarantineStatus,
   quarantinePlaceholder,
   RpcError,
@@ -38,6 +25,7 @@ import {
   SecretSource,
   type SecretSourceRecord,
   type UserId,
+  VaultValues,
 } from "@bokybot/protocol";
 import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
@@ -45,38 +33,149 @@ import type { Logger } from "../log.ts";
 import { USER_SECRET_KIND } from "../secrets/index.ts";
 import { secretsRepo } from "../secrets/repo.ts";
 import { compact, parseStored, readJson } from "../storage/util.ts";
-import type { EventStream } from "../stream/index.ts";
+import type { Emit, EventStream } from "../stream/index.ts";
 import type { Vault } from "../vault/index.ts";
-import { detectSecrets, replaceHits } from "./detect.ts";
+import { detectSecrets, replaceHits, type SecretHit } from "./detect.ts";
 import { callSources, type HostInfo, sourceKey } from "./sources.ts";
 
-/** How long a held value waits for its owner before the Hub lets it go. */
 export const QUARANTINE_TTL_MS = 24 * 60 * 60 * 1000;
-/** Most pending holds one run may open. */
 export const MAX_HOLDS_PER_RUN = 20;
-/** Most pending holds one owner may have. */
 export const MAX_HOLDS_PER_USER = 20;
-/**
- * Most new URL rows one run may add. Past it a run records no more pages (H-66 reviews 1, 7).
- * The cap is only on `url` rows: an injected page must not spend the run's budget on fake-key
- * URLs and so stop a real file read (`files_read ~/.aws/credentials`) from being recorded.
- */
 export const MAX_SOURCES_PER_RUN = 20;
-/** The vault `kind` a held value is sealed under. */
 export const QUARANTINE_KIND = "quarantine";
 
 const REDACTED = "[redacted]";
+const MAX_DISMISSED_DIGESTS = 512;
 
-/** Where a scan's text came from, and whose a find in it is. */
+/** File paths that are test suites, fixtures, mocks, or example/template configs. */
+const TEST_OR_EXAMPLE_PATH_RE =
+  /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|fixtures|testdata)\/|(?:^|\/)tests\/.*\.[a-z0-9]+$|\.(?:test|spec|stories|fixture|mock)\.[a-z0-9]+$|\.(?:example|sample|template|dist)(?:\.[a-z0-9]+)?$/i;
+
+/** Grep/diff line prefix referencing a test, spec, fixture, or example file. */
+const TEST_GREP_LINE_RE =
+  /^\s*[+-]?\s*(?:[A-Za-z0-9_./-]*?(?:\.(?:test|spec|stories|fixture|mock)\.[A-Za-z0-9]+|(?:^|\/)(?:__tests__|__mocks__|__fixtures__|fixtures|testdata|tests)\/[^\s:]+))(?::\d+(?::\d+)?)?:/i;
+
+/** Unit test harness or detector-implementation line markers. */
+const TEST_OR_DETECTOR_CODE_RE =
+  /\b(?:expect\s*\(|toBe\s*\(|toEqual\s*\(|toMatch(?:Object)?\s*\(|quarantine\.hold\s*\(|detectSecrets\s*\(|CREDENTIAL_RULES\b|mockResolvedValue|mockReturnValue|vi\.fn\s*\(|jest\.fn\s*\(|describe\s*\(|it\s*\(|test\s*\()/;
+
+/** Source-code snippet markers for generic/low-confidence assignment matches. */
+const GENERIC_CODE_SNIPPET_RE =
+  /\b(?:JSON\.stringify\s*\(|export\s+const\s+|(?:const|let|var)\s+[A-Za-z_$]|function\s+[A-Za-z_$]|interface\s+[A-Za-z_$]|type\s+[A-Za-z_$]|return\s+\{|new\s+RegExp\s*\()/;
+
+/** Serialized/double-escaped JSON wrapper typical of internal runtime_other tool echoes. */
+const JSON_ESCAPED_BLOB_RE = /\\n|\\"/;
+
+/** Returns true when a file path is clearly a test, fixture, mock, or example template. */
+export function isTestOrExamplePath(path: string): boolean {
+  const normalized = path.replaceAll("\\", "/");
+  return TEST_OR_EXAMPLE_PATH_RE.test(normalized);
+}
+
+function lineContaining(text: string, start: number, end: number): string {
+  const lineStart = text.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  const nextNl = text.indexOf("\n", end);
+  const lineEnd = nextNl === -1 ? text.length : nextNl;
+  return text.slice(lineStart, lineEnd);
+}
+
+/**
+ * Decides whether a detected hit should become a user-facing Held Secret card or stay
+ * redacted-only (`[redacted]`). Defensive redaction ALWAYS runs for every hit regardless.
+ */
+function shouldHoldHitForUser(
+  hit: SecretHit,
+  text: string,
+  source: SecretSource,
+): boolean {
+  if (source.kind === "file" && isTestOrExamplePath(source.path)) {
+    return false;
+  }
+  const line = lineContaining(text, hit.start, hit.end);
+  if (TEST_GREP_LINE_RE.test(line) || TEST_OR_DETECTOR_CODE_RE.test(line)) {
+    return false;
+  }
+  const isGeneric = hit.sourceType === "generic_assignment";
+  if (isGeneric && GENERIC_CODE_SNIPPET_RE.test(line)) {
+    return false;
+  }
+  if (source.kind === "tool" && source.tool === "runtime_other") {
+    if (isGeneric || JSON_ESCAPED_BLOB_RE.test(line)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const VAULT_SECRET_FALLBACK_FIELDS = new Set([
+  "key",
+  "password",
+  "sudoPassword",
+  "value",
+  "secret",
+  "token",
+  "apiKey",
+  "privateKey",
+  "passphrase",
+  "totp",
+  "totpSecret",
+  "keyValue",
+  "cvv",
+  "code",
+  "number",
+  "pin",
+  "recoveryCodes",
+]);
+
+function addExactSecret(out: Set<string>, value: unknown): void {
+  if (typeof value === "string" && value.length > 0) out.add(value);
+}
+
+/** Collects exact credential values from a decrypted `vault_item` JSON string. */
+function collectVaultItemSecrets(raw: string, out: Set<string>): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  const typed = VaultValues.safeParse(parsed);
+  if (typed.success) {
+    const v = typed.data;
+    const fields =
+      v.type === "api_key"
+        ? [v.key]
+        : v.type === "login"
+          ? [v.password, v.totp]
+          : v.type === "card"
+            ? [v.number, v.code]
+            : v.type === "sudo"
+              ? [v.password]
+              : v.type === "ssh_key"
+                ? [v.privateKey, v.passphrase, v.password, v.sudoPassword]
+                : [v.keyValue];
+    for (const f of fields) addExactSecret(out, f);
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  for (const [k, field] of Object.entries(parsed)) {
+    if (!VAULT_SECRET_FALLBACK_FIELDS.has(k)) continue;
+    if (typeof field === "string") addExactSecret(out, field);
+    else if (Array.isArray(field)) {
+      for (const entry of field) addExactSecret(out, entry);
+    }
+  }
+}
+
 export interface HoldContext {
-  /** Who is asked: the device's owner for a device read, the run's user otherwise. */
   ownerId: UserId;
   runId?: RunId | undefined;
-  /** The run's bot, which a kept value is bound to; none means discard-only. */
   botId?: BotId | undefined;
-  /** As found: untrusted, scrubbed here before it is stored. */
+  /** Only populated when `ownerId` is the run's own user (INV-04). */
+  conversationId?: ConversationId | undefined;
+  /** Safe, scrubbed summary of what ran (e.g. command head or tool label). */
+  sourceDetail?: string | undefined;
   source: SecretSource;
-  /** Found after the model: the value already reached the provider. */
   exposed?: boolean;
 }
 
@@ -98,6 +197,9 @@ interface Row {
   kind: string;
   label: string;
   source: string;
+  conversation_id?: string | null;
+  context_title?: string | null;
+  source_detail?: string | null;
   exposed: number;
   status: QuarantineStatus;
   created_at: number;
@@ -113,11 +215,13 @@ const toQuarantine = (r: Row): SecretQuarantine =>
     compact({
       id: r.id,
       userId: r.user_id,
-      // Not emitted: a shared device's owner must not learn the member's run (INV-04).
       botId: r.bot_id,
       kind: r.kind,
       label: r.label,
       source: readJson(r.source, "secret quarantine", r.id, "source"),
+      conversationId: r.conversation_id ?? null,
+      contextTitle: r.context_title ?? null,
+      sourceDetail: r.source_detail ?? null,
       placeholder: quarantinePlaceholder(r.label, r.id),
       status: r.status,
       createdAt: r.created_at,
@@ -131,18 +235,79 @@ export function createQuarantine(options: QuarantineOptions) {
   const now = options.now ?? Date.now;
   const ttlMs = options.ttlMs ?? QUARANTINE_TTL_MS;
   const secrets = secretsRepo(db);
+  // Process-local ephemeral HMAC key so recently dismissed false positives stay redacted-only
+  // without ever persisting a value or hash to SQLite, logs, or events (INV-07).
+  const ephemeralDismissKey = randomBytes(32);
+  const dismissedDigests = new Map<string, number>();
 
-  /**
-   * A source string with every credential in it replaced. `[redacted]` rather than a hold's
-   * placeholder: H-66 matches a later call against the stored form, which must come out the
-   * same every time the place is read.
-   */
+  const dismissKey = (userId: UserId, value: string): string =>
+    `${userId}:${createHmac("sha256", ephemeralDismissKey).update(value).digest("base64url")}`;
+
+  const rememberDismissed = (userId: UserId, value: string): void => {
+    const key = dismissKey(userId, value);
+    dismissedDigests.delete(key);
+    dismissedDigests.set(key, now() + ttlMs);
+    if (dismissedDigests.size > MAX_DISMISSED_DIGESTS) {
+      const oldest = dismissedDigests.keys().next().value;
+      if (oldest !== undefined) dismissedDigests.delete(oldest);
+    }
+  };
+
+  const wasRecentlyDismissed = (userId: UserId, value: string): boolean => {
+    const key = dismissKey(userId, value);
+    const expiresAt = dismissedDigests.get(key);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= now()) {
+      dismissedDigests.delete(key);
+      return false;
+    }
+    return true;
+  };
+
   const scrubPart = (text: string): string => {
     const scrubbed = logger.scrub(text);
     return replaceHits(scrubbed, detectSecrets(scrubbed), () => REDACTED);
   };
 
-  /** `source` as it may be stored and sent (INV-07); a URL with a hit keeps its origin. */
+  const cleanContextLine = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined;
+    const cleaned = scrubPart(raw)
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120);
+    return cleaned.length > 0 ? cleaned : undefined;
+  };
+
+  const lookupContextTitle = (
+    ownerId: UserId,
+    conversationId: ConversationId | undefined,
+  ): string | undefined => {
+    if (!conversationId) return undefined;
+    try {
+      const taskRow = db
+        .query<{ title: string }, [string, string]>(
+          "SELECT title FROM tasks WHERE conversation_id = ? AND user_id = ? LIMIT 1",
+        )
+        .get(conversationId, ownerId);
+      if (taskRow?.title) return cleanContextLine(taskRow.title);
+    } catch {
+      // Minimal test DBs may not include tasks table; fall back to conversations.
+    }
+    try {
+      const convRow = db
+        .query<{ title: string }, [string, string]>(
+          "SELECT title FROM conversations WHERE id = ? AND user_id = ? LIMIT 1",
+        )
+        .get(conversationId, ownerId);
+      if (convRow?.title) return cleanContextLine(convRow.title);
+    } catch {
+      // Ignore if unavailable.
+    }
+    return undefined;
+  };
+
+  /** Scrubs untrusted source details before storage/emission (INV-07). */
   const cleanSource = (source: SecretSource): SecretSource => {
     let out: unknown;
     let fallback: SecretSource;
@@ -185,7 +350,6 @@ export function createQuarantine(options: QuarantineOptions) {
     return parsed.success ? parsed.data : fallback;
   };
 
-  /** A device's reported host, as `sourceKey` needs it; none until the device reports one. */
   const infoOf = (deviceId: DeviceId): HostInfo => {
     const row = db
       .query<{ info: string | null }, [string]>(
@@ -201,16 +365,6 @@ export function createQuarantine(options: QuarantineOptions) {
       : undefined;
   };
 
-  /**
-   * H-66: remembers where a find came from, under its owner. A place found again keeps one
-   * row with the newer date. Not a place (a message, `shell`, a subagent): nothing.
-   *
-   * Rows the owner hasn't forgotten are never evicted (H-66 review 1): a steered run must
-   * not erase a real place. Instead one run may add at most {@link MAX_SOURCES_PER_RUN} new
-   * `url` rows; past that it records no more pages and logs how many. `file` and `mcp` rows
-   * are not capped, so a real one is always recorded (H-66 review 7). `secret.sources` lists
-   * the newest `LIMITS.list` of whatever the owner still has.
-   */
   const recordSource = (
     ownerId: UserId,
     runId: RunId | undefined,
@@ -225,7 +379,6 @@ export function createQuarantine(options: QuarantineOptions) {
     let recorded = 0;
     let capped = false;
     db.transaction(() => {
-      // A place already recorded keeps its row (and its first `run_id`), only the date moves.
       const held = db
         .query<{ id: string }, [string, string]>(
           "SELECT id FROM secret_sources WHERE user_id = ? AND source_key = ?",
@@ -237,8 +390,6 @@ export function createQuarantine(options: QuarantineOptions) {
         ).run(at, ownerId, key);
         return;
       }
-      // Only URL rows count against the cap (H-66 review 7): a page of fake keys can't use
-      // the run's budget and leave a real `file` or `mcp` place unrecorded.
       if (runId && key.startsWith("url ")) {
         recorded =
           db
@@ -263,7 +414,6 @@ export function createQuarantine(options: QuarantineOptions) {
         at,
       );
     })();
-    // Counts only: never the value, its label or where it was found.
     if (capped) {
       logger.info("a place was not recorded: the run reached its source cap", {
         runId,
@@ -284,18 +434,11 @@ export function createQuarantine(options: QuarantineOptions) {
       )
       .all(...params)
       .flatMap((r) => {
-        // Written only by `recordSource`; a row that doesn't parse names no place.
         const parsed = SecretSource.safeParse(JSON.parse(r.source));
         return parsed.success ? [{ ...r, source: parsed.data }] : [];
       });
   };
 
-  /**
-   * When a secret was last found at a place this call reaches, or null (H-66). The call's
-   * user's sources, and on a device someone else owns, the owner's too: H-64 recorded what
-   * that device read under its owner, who also decides the ask (OQ-01). The call's target is
-   * scrubbed as a recorded source was, so the two compare in the same form.
-   */
   function recordedAt(
     call: {
       userId: UserId;
@@ -318,18 +461,18 @@ export function createQuarantine(options: QuarantineOptions) {
       ),
     );
     wanted.delete(null);
-    // Newest first, so the first match is the date the card shows.
-    const hit = rows.find((r) => wanted.has(sourceKey(r.source, info)));
-    return hit?.found_at ?? null;
+    return (
+      rows.find((r) => wanted.has(sourceKey(r.source, info)))?.found_at ?? null
+    );
   }
 
-  const pending = (column: "user_id" | "run_id", value: string): number =>
+  const pendingRunCount = (runId: string): number =>
     db
       .query<{ n: number }, [string, number]>(
         `SELECT COUNT(*) AS n FROM secret_quarantines
-         WHERE ${column} = ? AND status = 'pending' AND expires_at > ?`,
+         WHERE run_id = ? AND status = 'pending' AND expires_at > ?`,
       )
-      .get(value, now())?.n ?? 0;
+      .get(runId, now())?.n ?? 0;
 
   const getRow = (userId: UserId, id: string): Row | null =>
     db
@@ -338,19 +481,18 @@ export function createQuarantine(options: QuarantineOptions) {
       )
       .get(id, userId);
 
-  /** Moves a pending hold to `status`, deleting its value, and tells its owner. */
   const resolve = (
     row: Row,
     status: "kept" | "discarded" | "expired",
-    beforeDelete?: (value: string) => void,
+    beforeDelete?: (value: string, emit: Emit) => void,
   ): QuarantineStatus => {
     const userId = row.user_id as UserId;
     return stream.commit((emit) => {
-      const value = beforeDelete ? vault.get(userId, row.vault_ref) : null;
-      // A value that went missing can't be kept: the hold has run out.
+      const value =
+        beforeDelete || status === "discarded"
+          ? vault.get(userId, row.vault_ref)
+          : null;
       const final = beforeDelete && value === null ? "expired" : status;
-      // Compare-and-set from `pending` first, so a hold is answered once: a second keep
-      // can't store a second copy.
       const updated = db
         .query<Row, [string, number, string, string]>(
           `UPDATE secret_quarantines SET status = ?, resolved_at = ?
@@ -358,7 +500,10 @@ export function createQuarantine(options: QuarantineOptions) {
         )
         .get(final, now(), row.id, userId);
       if (!updated) return getRow(userId, row.id)?.status ?? "expired";
-      if (beforeDelete && value !== null) beforeDelete(value);
+      if (status === "discarded" && value !== null) {
+        rememberDismissed(userId, value);
+      }
+      if (beforeDelete && value !== null) beforeDelete(value, emit);
       vault.delete(userId, row.vault_ref);
       emit(userId, {
         type: "secret.quarantineResolved",
@@ -368,7 +513,6 @@ export function createQuarantine(options: QuarantineOptions) {
     });
   };
 
-  /** Lets every hold past its expiry go. Returns how many. */
   function sweep(): number {
     const rows = db
       .query<Row, [number]>(
@@ -379,11 +523,6 @@ export function createQuarantine(options: QuarantineOptions) {
     return rows.length;
   }
 
-  /**
-   * Discards every pending hold of `userId` (SV-02's Emergency Purge): each goes through
-   * `resolve`, so its value leaves the vault and its owner gets `secret.quarantineResolved`,
-   * as a person's own discard would. Returns how many.
-   */
   function discardAll(userId: UserId): number {
     const rows = db
       .query<Row, [string]>(
@@ -394,38 +533,110 @@ export function createQuarantine(options: QuarantineOptions) {
     return rows.length;
   }
 
-  /**
-   * `text` with each detected credential held and replaced by its placeholder (or by
-   * `[redacted]` when a cap is reached or the vault refuses it). Must not be called inside
-   * a `stream.commit`: each hold commits its own event.
-   */
   function hold(text: string, ctx: HoldContext): string {
     const known = logger.scrubKnown(text);
     const hits = detectSecrets(known);
     if (hits.length === 0 && known === text) return known;
     const source = cleanSource(ctx.source);
-    // H-66: the place is recorded for every credential in it: one past a cap, and one
-    // already in the vault (`[redacted]` above, so not held a second time).
-    recordSource(ctx.ownerId, ctx.runId, source);
+    const holdableMask = hits.map((hit) =>
+      shouldHoldHitForUser(hit, known, source),
+    );
+    const hasHoldableHit = holdableMask.some(Boolean);
+    if (hasHoldableHit || known !== text) {
+      if (!(source.kind === "file" && isTestOrExamplePath(source.path))) {
+        recordSource(ctx.ownerId, ctx.runId, source);
+      }
+    }
     if (hits.length === 0) return known;
-    let forOwner = pending("user_id", ctx.ownerId);
-    let forRun = ctx.runId ? pending("run_id", ctx.runId) : 0;
-    // One value seen twice in one text is one hold.
+    if (!hasHoldableHit) {
+      return replaceHits(known, hits, () => REDACTED);
+    }
+
+    const atNow = now();
+    const existingRows = db
+      .query<Pick<Row, "id" | "label" | "vault_ref">, [string, number]>(
+        `SELECT id, label, vault_ref FROM secret_quarantines
+         WHERE user_id = ? AND status = 'pending' AND expires_at > ?
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(ctx.ownerId, atNow);
+
+    const existingByValue = new Map<string, string>();
+    for (const existing of existingRows) {
+      try {
+        const val = vault.get(ctx.ownerId, existing.vault_ref);
+        if (val !== null && !existingByValue.has(val)) {
+          existingByValue.set(
+            val,
+            quarantinePlaceholder(existing.label, existing.id),
+          );
+        }
+      } catch {
+        // Ignore corrupt/unreadable legacy rows.
+      }
+    }
+
+    const savedValues = new Set<string>();
+    if (
+      hits.some((hit, i) => holdableMask[i] && !existingByValue.has(hit.value))
+    ) {
+      const vaultRows = db
+        .query<{ id: string; kind: string }, [string]>(
+          `SELECT id, kind FROM vault_entries
+           WHERE user_id = ? AND kind IN ('vault_item', 'user_secret', 'provider_api_key')
+           ORDER BY id ASC`,
+        )
+        .all(ctx.ownerId);
+      for (const row of vaultRows) {
+        try {
+          const val = vault.get(ctx.ownerId, row.id);
+          if (!val) continue;
+          if (row.kind === "vault_item")
+            collectVaultItemSecrets(val, savedValues);
+          else savedValues.add(val);
+        } catch {
+          // Ignore corrupt/unreadable vault rows.
+        }
+      }
+    }
+
+    const contextTitle = lookupContextTitle(ctx.ownerId, ctx.conversationId);
+    const sourceDetail = cleanContextLine(ctx.sourceDetail);
+
+    let forOwner = existingRows.length;
+    let forRun = ctx.runId ? pendingRunCount(ctx.runId) : 0;
     const placed = new Map<string, string>();
     let held = 0;
+    let hitIndex = 0;
+
     const out = replaceHits(known, hits, (hit) => {
+      const allowHold = holdableMask[hitIndex++] === true;
+      if (!allowHold) return REDACTED;
       const done = placed.get(hit.value);
       if (done !== undefined) return done;
+      const existingPlaceholder = existingByValue.get(hit.value);
+      if (existingPlaceholder !== undefined) {
+        placed.set(hit.value, existingPlaceholder);
+        return existingPlaceholder;
+      }
+      if (
+        savedValues.has(hit.value) ||
+        wasRecentlyDismissed(ctx.ownerId, hit.value)
+      ) {
+        placed.set(hit.value, REDACTED);
+        return REDACTED;
+      }
       let put = REDACTED;
       if (forOwner < MAX_HOLDS_PER_USER && forRun < MAX_HOLDS_PER_RUN) {
         const at = now();
         const id = newId("quarantine");
-        // `runId` is kept in the row only (the per-run cap); the event never carries it,
-        // so a device's owner can't learn the member's run (INV-04).
         const q = SecretQuarantine.parse({
           id,
           userId: ctx.ownerId,
           ...(ctx.botId ? { botId: ctx.botId } : {}),
+          ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
+          ...(contextTitle ? { contextTitle } : {}),
+          ...(sourceDetail ? { sourceDetail } : {}),
           kind: hit.kind,
           label: hit.label,
           source,
@@ -439,13 +650,13 @@ export function createQuarantine(options: QuarantineOptions) {
           try {
             ref = vault.put(ctx.ownerId, QUARANTINE_KIND, hit.value);
           } catch {
-            // Too large or not valid Unicode: hold nothing, but keep it out of the text.
             return REDACTED;
           }
           db.query(
             `INSERT INTO secret_quarantines (id, user_id, run_id, bot_id, vault_ref, kind,
-               label, source, exposed, status, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+               label, source, conversation_id, context_title, source_detail,
+               exposed, status, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
           ).run(
             q.id,
             q.userId,
@@ -455,6 +666,9 @@ export function createQuarantine(options: QuarantineOptions) {
             q.kind,
             q.label,
             JSON.stringify(q.source),
+            q.conversationId ?? null,
+            q.contextTitle ?? null,
+            q.sourceDetail ?? null,
             ctx.exposed === true ? 1 : 0,
             q.createdAt,
             q.expiresAt,
@@ -474,29 +688,53 @@ export function createQuarantine(options: QuarantineOptions) {
       placed.set(hit.value, put);
       return put;
     });
-    // Counts only: never the value, its label or where it was found.
-    logger.info("credentials found and held", {
-      found: placed.size,
-      held,
-      exposed: ctx.exposed === true,
-    });
+
+    if (held > 0) {
+      logger.info("credentials found and held", {
+        found: placed.size,
+        held,
+        exposed: ctx.exposed === true,
+      });
+    }
     return out;
   }
 
-  const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
-
-  /** The caller's hold, still pending and in time; otherwise the status it ended in. */
   const pendingRow = (
     userId: UserId,
     id: QuarantineId,
   ): Row | QuarantineStatus => {
     const row = getRow(userId, id);
-    // Someone else's hold reads exactly like a missing one (PR-29).
-    if (!row) throw notFound();
+    if (!row) throw new RpcError(ErrorCode.NotFound, "not found");
     if (row.status !== "pending") return row.status;
     if (row.expires_at <= now()) return resolve(row, "expired");
     return row;
   };
+
+  function keepInVault<T>(
+    userId: UserId,
+    quarantineId: QuarantineId,
+    save: (
+      value: string,
+      meta: { label: string; kind: QuarantineKind; botId: BotId | null },
+      emit: Emit,
+    ) => T,
+  ): { status: QuarantineStatus; saved?: T } {
+    const row = pendingRow(userId, quarantineId);
+    if (typeof row === "string") return { status: row };
+    let saved: T | undefined;
+    const status = resolve(row, "kept", (value, emit) => {
+      saved = save(
+        value,
+        {
+          label: row.label,
+          kind: row.kind as QuarantineKind,
+          botId: (row.bot_id as BotId | null) ?? null,
+        },
+        emit,
+      );
+    });
+    return saved !== undefined ? { status, saved } : { status };
+  }
 
   const handler: {
     client: PeerHandler<typeof ClientToHub, ClientConnection>;
@@ -505,8 +743,6 @@ export function createQuarantine(options: QuarantineOptions) {
       methods: {
         "secret.keep": (conn, p) => {
           const userId = conn.identity.userId;
-          // SV-02 keeps a held value as a vault item through `vault.add`; this path binds one use.
-          // OB-92: a `terminal` use is one-shot, never a kept binding.
           if (
             p.use.kind === "vault" ||
             p.use.kind === "terminal" ||
@@ -519,7 +755,6 @@ export function createQuarantine(options: QuarantineOptions) {
           }
           const row = pendingRow(userId, p.quarantineId);
           if (typeof row === "string") return { status: row };
-          // A kept value is bound to a bot (H-61); a hold without one can only be discarded.
           if (row.bot_id === null) {
             throw new RpcError(
               ErrorCode.Conflict,
@@ -545,6 +780,9 @@ export function createQuarantine(options: QuarantineOptions) {
           if (typeof row === "string") return { status: row };
           return { status: resolve(row, "discarded") };
         },
+        "secret.discardAll": (conn) => ({
+          discarded: discardAll(conn.identity.userId),
+        }),
         "secret.sources": (conn) => ({
           sources: sourceRows([conn.identity.userId], LIMITS.list).map(
             (r): SecretSourceRecord => ({
@@ -554,7 +792,6 @@ export function createQuarantine(options: QuarantineOptions) {
             }),
           ),
         }),
-        // Someone else's source reads like a missing one: nothing is deleted (INV-04).
         "secret.forgetSource": (conn, p) => ({
           forgotten:
             db
@@ -565,7 +802,7 @@ export function createQuarantine(options: QuarantineOptions) {
     },
   };
 
-  return { hold, sweep, discardAll, recordedAt, handler };
+  return { hold, sweep, discardAll, keepInVault, recordedAt, handler };
 }
 
 export type Quarantine = ReturnType<typeof createQuarantine>;

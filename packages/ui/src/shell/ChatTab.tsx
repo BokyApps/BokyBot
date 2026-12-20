@@ -18,6 +18,7 @@ import {
   useDevices,
   useHubClient,
   useHubSelector,
+  useLiveText,
   useMessages,
   useRun,
   useTasks,
@@ -64,12 +65,14 @@ import { ChatView, type ComposerSeed, failedSinceSuccess } from "../chat/index";
 import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
 import { CONNECTION_NOTE } from "../devices/DevicesView";
 import { screenSessionKey } from "../devices/ScreenSessionNotice.tsx";
+import { isPendingScheduledTask } from "../projects/task-state.ts";
 import {
   KEEP_REAUTH_REASON,
   useQuarantineActions,
 } from "../quarantine/QuarantinePanel.tsx";
 import { Reauth } from "../settings/AccountPanel";
 import { useFeature } from "../shared/features.tsx";
+import { useIsDesktop } from "../shared/ResizableColumn.tsx";
 import { readSeenRuns, writeSeenRuns } from "../shared/seen-runs.ts";
 import {
   type SecretAnswer,
@@ -80,7 +83,9 @@ import { conversationActivity } from "./activity.ts";
 import { useDesktopHandoffs } from "./desktop-handoff.ts";
 import { BarFooter } from "./NavBar";
 import { useNav } from "./nav-history.ts";
+import { useNavLayer } from "./nav-layer.ts";
 import type { Tab } from "./tabs";
+import { usePublishTaskBadges } from "./task-badges.tsx";
 import type { OpenRequest, ShellAuth } from "./types.ts";
 
 /** What a failed stop says (U-30): the Hub's own error text may quote the run. */
@@ -109,6 +114,7 @@ export function ChatTab({
   onBossDraft,
   pane,
   onClosePane,
+  mobileNav,
   onOpenSettings,
   onOpenRoutines,
   onOpenTasks,
@@ -138,6 +144,8 @@ export function ChatTab({
   pane?: ReactNode | undefined;
   /** The pane's phone back button: the chat list. */
   onClosePane?: (() => void) | undefined;
+  /** Mobile overhaul: the phone's bottom tab bar, shown on the list and the panes. */
+  mobileNav?: ReactNode | undefined;
   onOpenSettings: () => void;
   onOpenRoutines: () => void;
   onOpenTasks: () => void;
@@ -188,10 +196,30 @@ export function ChatTab({
     mainOfNavBot?.id;
   const picked =
     navBot !== undefined && mainOfNavBot === undefined ? navBot : undefined;
-  const [traceRunId, setTraceRunId] = useState(initialTraceRunId);
+  const [seededTraceRunId, setSeededTraceRunId] = useState(initialTraceRunId);
+  const traceLayer = useNavLayer("trace");
+  const traceRunId =
+    pane === undefined
+      ? traceLayer.open
+        ? traceLayer.key
+        : seededTraceRunId
+      : undefined;
+  const handleTrace = useCallback(
+    (runId: string | undefined) => {
+      setSeededTraceRunId(undefined);
+      if (runId === undefined) traceLayer.close();
+      else traceLayer.show(runId);
+    },
+    [traceLayer.close, traceLayer.show],
+  );
+  const clearTraceBeforeNav = useCallback(() => {
+    setSeededTraceRunId(undefined);
+    if (!nav) traceLayer.close();
+  }, [nav, traceLayer.close]);
   const selected = useConversation(openId);
   const messages = useMessages(selected?.id);
   const activeRun = useActiveRun(selected?.id);
+  const liveText = useLiveText(activeRun?.id);
   // F1: failed runs say why, live and after a reload (the store caches runs too).
   const runIds = useHubSelector((s) =>
     selected ? s.runIds[selected.id] : undefined,
@@ -210,6 +238,26 @@ export function ChatTab({
   // Every run's steps, so each reply can show the devices it touched (U-15).
   const stepsByRun = useHubSelector((s) => s.steps);
   const connection = useConnectionState();
+  const fetchedTracesRef = useRef<{ client: HubClient; ids: Set<string> }>({
+    client,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (connection !== "live" || !traceRunId || traceSteps.length > 0) return;
+    if (typeof client.runTraceSteps !== "function") return;
+    const parsed = RunId.safeParse(traceRunId);
+    if (!parsed.success) return;
+    if (fetchedTracesRef.current.client !== client) {
+      fetchedTracesRef.current = { client, ids: new Set() };
+    }
+    if (fetchedTracesRef.current.ids.has(parsed.data)) return;
+    fetchedTracesRef.current.ids.add(parsed.data);
+    void client.runTraceSteps(parsed.data).catch(() => {
+      if (fetchedTracesRef.current.client === client) {
+        fetchedTracesRef.current.ids.delete(parsed.data);
+      }
+    });
+  }, [client, connection, traceRunId, traceSteps.length]);
   const fetchedTasksFor = useRef<HubClient | undefined>(undefined);
   useEffect(() => {
     if (connection !== "live" || !isOwner || !projectsOn) return;
@@ -248,14 +296,35 @@ export function ChatTab({
   const screenSessions = useChatScreenSessions(selected?.id, fallbackBotId);
   // RD-01: the bot's browser pages waiting for this owner (plus routed task handovers).
   const browserHelps = useChatBrowserHelps(selected?.id, fallbackBotId);
-  const [takeover, setTakeover] = useState<BrowserHelp>();
-  const closeTakeover = useCallback(() => setTakeover(undefined), []);
+  const takeoverLayer = useNavLayer("takeover");
+  const takeover =
+    pane === undefined && takeoverLayer.open && takeoverLayer.key !== undefined
+      ? browserHelps.find((help) => help.id === takeoverLayer.key)
+      : undefined;
+  const openTakeover = useCallback(
+    (help: BrowserHelp) => {
+      takeoverLayer.show(help.id);
+    },
+    [takeoverLayer.show],
+  );
+  const takeoverKeyRef = useRef<string | undefined>(undefined);
+  takeoverKeyRef.current = takeoverLayer.key;
+  const closeTakeover = useCallback(() => {
+    takeoverLayer.close(takeoverKeyRef.current);
+  }, [takeoverLayer.close]);
   // A help that ended elsewhere (another tab drove it, or its time ran out) closes here.
   useEffect(() => {
-    if (takeover === undefined) return;
-    if (browserHelps.some((help) => help.id === takeover.id)) return;
-    setTakeover(undefined);
-  }, [browserHelps, takeover]);
+    if (pane !== undefined) return;
+    if (!takeoverLayer.open || takeoverLayer.key === undefined) return;
+    if (browserHelps.some((help) => help.id === takeoverLayer.key)) return;
+    takeoverLayer.close(takeoverLayer.key);
+  }, [
+    browserHelps,
+    pane,
+    takeoverLayer.close,
+    takeoverLayer.key,
+    takeoverLayer.open,
+  ]);
   // RD-05: the desktop boxes waiting for this owner (plus routed task hand-offs).
   const desktopHandoffs = useDesktopHandoffs(client, selected?.id, {
     includeRoutedTasks: true,
@@ -473,7 +542,7 @@ export function ChatTab({
           c.botId === botId && c.kind === "main" && c.archivedAt === undefined,
       );
       if (main !== undefined && nav?.state.conversationId === main.id) return;
-      setTraceRunId(undefined);
+      clearTraceBeforeNav();
       nav?.push({
         screen: "chats",
         botId,
@@ -482,7 +551,7 @@ export function ChatTab({
         page: undefined,
       });
     },
-    [conversations, nav],
+    [clearTraceBeforeNav, conversations, nav],
   );
 
   // AA-02: native's `open` and the fragment deep links both land here. A bot with
@@ -501,7 +570,7 @@ export function ChatTab({
     handledOpen.current = openRequest.nonce;
     if (openRequest.conversationId !== undefined) {
       // The bridge and `fragmentDeepLink` validated the design doc's id shape.
-      setTraceRunId(undefined);
+      clearTraceBeforeNav();
       nav?.push({
         screen: "chats",
         overlay: undefined,
@@ -513,7 +582,15 @@ export function ChatTab({
     }
     if (openRequest.botId !== undefined)
       openBot(openRequest.botId as Bot["id"]);
-  }, [botsLoaded, connection, nav, openBot, openedHere, openRequest]);
+  }, [
+    botsLoaded,
+    clearTraceBeforeNav,
+    connection,
+    nav,
+    openBot,
+    openedHere,
+    openRequest,
+  ]);
 
   // OB-78d: a "Set up…" entry in Settings asked Boss. Once the bot list is here, open the
   // primary bot's main chat (a bot with no history opens the new-chat draft) and let App
@@ -817,17 +894,17 @@ export function ChatTab({
     let attention = false;
     for (const t of tasks) {
       if (t.state !== "working") continue;
-      working++;
-      if (t.lastRunStatus === "awaiting_approval") {
+      const latestRunId = allRunIds[t.conversationId]?.at(-1);
+      const latestStatus =
+        latestRunId !== undefined ? runs[latestRunId]?.status : undefined;
+      if (
+        t.lastRunStatus === "awaiting_approval" ||
+        latestStatus === "awaiting_approval"
+      ) {
         attention = true;
-      } else {
-        const latestRunId = allRunIds[t.conversationId]?.at(-1);
-        if (
-          latestRunId !== undefined &&
-          runs[latestRunId]?.status === "awaiting_approval"
-        ) {
-          attention = true;
-        }
+      }
+      if (!isPendingScheduledTask(t, latestStatus)) {
+        working++;
       }
     }
     if (!attention && taskConversationIds.size > 0) {
@@ -906,6 +983,9 @@ export function ChatTab({
     allQuarantines,
     activityNow,
   ]);
+  // Mobile overhaul: the phone tab bar shows the same Tasks badge as the bar's foot.
+  usePublishTaskBadges(workingTaskCount, taskNeedsAttention);
+  const desktop = useIsDesktop();
 
   // Confirming identity for a policy change (H-13): the conversation comes back after,
   // with the approved decision retried exactly once. SEC-30 (T3.09): the same screen is
@@ -1009,7 +1089,7 @@ export function ChatTab({
         // beneath it, so Back shows the list again; the header's back goes back instead of
         // pushing a second list.
         onSelect={(id) => {
-          setTraceRunId(undefined);
+          clearTraceBeforeNav();
           if (id === undefined) {
             onClosePane?.();
             return;
@@ -1024,6 +1104,7 @@ export function ChatTab({
         }}
         pane={pane}
         onClosePane={onClosePane}
+        mobileNav={mobileNav}
         share={share}
         onShareApplied={onShareApplied}
         barFooter={(rail) => (
@@ -1031,6 +1112,7 @@ export function ChatTab({
             client={client}
             isOwner={isOwner}
             rail={rail}
+            phone={!desktop}
             activeTab={activeTab}
             routinesOn={routinesOn}
             projectsOn={projectsOn}
@@ -1045,6 +1127,7 @@ export function ChatTab({
         )}
         note={CONNECTION_NOTE[connection]}
         activeRun={activeRun}
+        liveText={liveText}
         failedRuns={failedRuns}
         lastRun={lastRun}
         approvals={approvals}
@@ -1054,7 +1137,7 @@ export function ChatTab({
         busyApprovalId={busyApprovalId}
         approvalError={approvalError}
         browserHelps={browserHelps}
-        onTakeOver={setTakeover}
+        onTakeOver={openTakeover}
         desktopHelps={desktopHandoffs.helps}
         onDesktopOpen={desktopHandoffs.open}
         onDesktopDone={(help) => desktopHandoffs.finish(help, "done")}
@@ -1082,7 +1165,7 @@ export function ChatTab({
             ? { runId: traceRunId, run: traceRun, steps: traceSteps }
             : undefined
         }
-        onOpenTrace={setTraceRunId}
+        onOpenTrace={handleTrace}
         onStopRun={stopRun}
         stoppingRunId={stoppingRunId}
         stopError={
@@ -1098,7 +1181,7 @@ export function ChatTab({
             botId,
             ...input,
           });
-          setTraceRunId(undefined);
+          clearTraceBeforeNav();
           nav?.push({
             screen: "chats" as const,
             conversationId: openedHere(created.conversation.id as string),
@@ -1120,13 +1203,14 @@ export function ChatTab({
           await client.conversationDelete(conversationId);
           clearDraft(conversationId, (clock ?? Date.now)());
           if (openId !== conversationId) return;
-          setTraceRunId(undefined);
+          clearTraceBeforeNav();
           nav?.replace({
             screen: "chats",
             overlay: undefined,
             conversationId: undefined,
             botId: gone?.botId,
             page: undefined,
+            layers: undefined,
           });
         }}
         onRestart={(conversationId) =>
@@ -1142,7 +1226,12 @@ export function ChatTab({
             current.map((b) => (b.id === r.bot.id ? r.bot : b)),
           );
         }}
-        onSend={async (text, attachmentIds, clientMessageId) => {
+        onSend={async (
+          text,
+          attachmentIds,
+          clientMessageId,
+          replyToMessageId,
+        ) => {
           // A conversation that is already open gets the message; otherwise the bot the
           // caller switched to starts a new one, which then opens, so the reply lands in
           // view and the next message goes to the same conversation instead of a new one.
@@ -1154,12 +1243,15 @@ export function ChatTab({
               ? [...attachmentIds]
               : undefined;
           const key = clientMessageId !== undefined ? { clientMessageId } : {};
+          const reply =
+            replyToMessageId !== undefined ? { replyToMessageId } : {};
           if (selected) {
             await client.chatSend({
               conversationId: selected.id,
               text,
               ...(attachments ? { attachments } : {}),
               ...key,
+              ...reply,
             });
             return;
           }

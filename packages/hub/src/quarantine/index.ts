@@ -4,10 +4,16 @@
  * credential; `sources.ts` for where a find came from and what reaches it again (H-66);
  * `sweep.ts` for the sweep of what was stored before (H-65).
  */
-export { detectSecrets, replaceHits, type SecretHit } from "./detect.ts";
+export {
+  detectSecrets,
+  replaceHits,
+  type SecretHit,
+  type SecretHitSourceType,
+} from "./detect.ts";
 export {
   createQuarantine,
   type HoldContext,
+  isTestOrExamplePath,
   MAX_HOLDS_PER_RUN,
   MAX_HOLDS_PER_USER,
   MAX_SOURCES_PER_RUN,
@@ -16,5 +22,5 @@ export {
   type Quarantine,
   type QuarantineOptions,
 } from "./service.ts";
-export { callSources } from "./sources.ts";
+export { callSources, safeCommandHint } from "./sources.ts";
 export { createStoredSweep, type StoredSweep } from "./sweep.ts";

@@ -1,7 +1,7 @@
 ---
 title: "Approvals and sandboxes"
 summary: "Why bots ask before acting, the approval modes, the Approval brain, and the sandbox a run gets"
-updated: "2026-11-29"
+updated: "2026-12-16"
 sources: []
 ---
 # Approvals and sandboxes
@@ -41,53 +41,68 @@ Deny is refused without another card.
 There are two layers:
 
 - **Device policy** — per risk level: read, write, exec and destructive, each `auto`, `ask`
-  or `deny`. The account-wide **Manual**, **Smart** and **YOLO** modes set all four for every
-  device you own, and a device's own settings can override them. YOLO asks for a confirmation
-  when you turn it on, because it runs everything without asking.
-- **Bot tool safety** — Cautious, Auto or Yolo. Cautious and Auto are a **ceiling** on that
-  bot's runs: they can only add an ask, never remove one the device set by hand. Auto is the
-  normal choice: it uses the Approval brain in Smart mode; Cautious always asks a person
-  directly. **Yolo** on your own bot, on a device you own (or a Hub tool), is your own say-so:
-  the bot acts as you and nothing asks, whatever the device's mode — no approval cards, no
-  Approval brain, no taint checks, root commands and screen control included. A few things
-  still ask even then: a bot changing its own access or power, writing to an external secret
-  store, re-reading a place a credential was found, an MCP tool you set to always ask, and a
-  write by a run that an email started. A Yolo bot shared with others, a member's run, someone
+  or `deny`. The account-wide approval mode (**Paranoid**, **Auto** or **Yolo**) sets all four
+  for every device you own, and a device's own settings can override them. Yolo asks for a
+  confirmation when you turn it on, because it runs everything without asking.
+- **Bot tool safety** — Paranoid, Auto or Yolo (the protocol still calls these presets
+  `cautious`, `balanced` and `full_access`). Paranoid and Auto are a **ceiling** on that bot's
+  runs: they can only add an ask, never remove one the device set by hand. **Yolo** on your own
+  bot, on a device you own (or a Hub tool), is your own say-so: the bot acts as you and nothing
+  asks, whatever the device's mode. A Yolo bot shared with others, a member's run, someone
   else's device and a project card run keep the device's own policy.
 
-Smart is the Hub's default approval mode. Rather than making you babysit every step, Smart
-routes tainted writes/commands and destructive actions to the **Approval brain**. To pick
-it, open a brain's card in **Settings → Brains** and press **Use for approvals**: it works on
-a ready Claude Code or Codex account, or an enabled API brain (which judges with the model
-picked on its card). Only one brain judges at a time, and its card shows a green
-**Approvals** badge even when closed. Press the button again to go back to **Automatic**,
-which uses Claude Sonnet / Codex `gpt-6-sol` or the bot's API model.
+The three modes:
+
+- **Paranoid** — Ask me before running actions (strict checks). Every write, command and
+  destructive call asks you directly; Boss is never consulted.
+- **Auto** (the default) — Routine actions run automatically. The Approval brain reviews high-risk
+  actions — destructive actions (shell commands the Hub rates destructive included), root (`sudo`)
+  commands, calls on a run that read untrusted content, re-reading a place a secret was found,
+  and background task or routine calls — and only asks you, in plain English, when something looks
+  wrong. Its default is to allow; it says no only when an action is clearly a bad idea, and then
+  the approval card shows **Why the Approval brain thinks you should deny this** with one or two
+  sentences, above Deny and Approve. A routine that runs unattended can't show a card, so a call
+  the Approval brain won't approve there is refused with its reason.
+- **Yolo** — No approvals at all. Every call runs at once with no card and no Boss review,
+  root commands, screen control, email-started writes and always-ask tools included.
+
+The **Approval brain** can be picked in **Settings → Brains** with **Use for approvals** (or
+viewed and opened from **Settings → Security and Approvals**): choose a ready Claude Code, Codex,
+or Grok account, or an enabled API brain. Antigravity is blocked for approvals because automated
+approval checks risk breaching Google's Terms of Service — pick Claude Code, Codex, Grok, or an
+API brain instead. The owner's configured Approval brain and harnesses apply only to the owner's
+runs; members always use their own brains and enabled API providers. When set to Automatic (or if
+the picked brain is unavailable), Auto tries Boss's brain, Boss's backup brain, the requesting
+bot's brain and its backup brain, the owner's ready eligible harness accounts (Claude Code, Codex,
+Grok), and finally the run user's own enabled API providers. Partial answers or safety refusals
+stop fallback immediately and ask you. If no brain can review at all, a high-risk or tainted action
+asks you with a clear note explaining the Approval brain wasn't available (fail closed). Only one
+brain judges at a time, and its card shows a green **Approvals** badge even when closed.
 The same Approval brain also runs the **progress check** on long runs, chats and project cards (every 10
 minutes: still moving, or stuck?); it only adds a line to the trace and never stops a run
 (see [[bokybot-chat]], "Long runs and the progress check").
-The Approval brain considers your request and recent conversation: it allows reasonable
-troubleshooting or diagnostic steps (such as `--help`, logs, or status checks) and
-pre-approved destructive actions when your prompt clearly asked to delete or overwrite those
-specific targets. It escalates to you whenever an action is unrequested, overly broad,
-touches secrets/credentials, or if the Approval brain is unavailable or times out. The Hub also classifies shell commands conservatively: deletions (`rm`, `rmdir`, `del`,
+
+In Auto, a few things still ask you directly without Boss: a bot changing its own access or
+power, writing to an external secret store, an MCP tool you set to always ask, screen control,
+a write by a run that an email started, an external app call, and a destructive or root action
+on a device shared with someone else. Some limits hold in every mode, Yolo included: secrets are
+still redacted from logs and output, a device policy set to **deny** still denies, a sudo
+password is still asked on the secure card, using a vault login, key, passkey or payment card
+still shows its consent card (see [[bokybot-vault]]), and Hub security changes still need a
+recent passkey sign-in.
+
+The Hub classifies shell commands conservatively: deletions (`rm`, `rmdir`, `del`,
 `Remove-Item`, `shred`, `dd`, `mkfs`, `truncate`, `find -delete`, `rsync --delete`,
 `git clean`, `git reset --hard`), overwrites (`cp`, `mv`, `install`, `ln -f`, `>`,
 `sed -i`, `perl -pi`), nested shells or inline evals, and obfuscated or unparseable
-commands are elevated from `exec` to **destructive** so they go through the Approval brain
-or an approval card even on a clean run (ordinary read-only commands, `>>` appends,
-`--help`/`--version`, `chmod`/`chown`, and container/service commands like `docker rm`,
-`docker compose down`, `podman`, and `systemctl` stay `exec`). Manual mode and
-Cautious bots always ask a person directly without consulting the Approval brain. YOLO
-runs everything, with the exceptions below.
+commands are elevated from `exec` to **destructive** (ordinary read-only commands, `>>`
+appends, `--help`/`--version`, `chmod`/`chown`, and container/service commands like `docker
+rm`, `docker compose down`, `podman`, and `systemctl` stay `exec`). In Paranoid that means a
+card; in Auto, Boss reviews it.
 
-A command that elevates (`sudo`, `doas`, `pkexec`, `su`) is **privileged** and asks a person
-every time, YOLO included, unless the owner marked the device as **bot-only** or the bot is
-your own **Yolo** bot on your own device (above), where it just runs. Otherwise, a bot whose
-tool safety is Yolo (like SysAdmin) on a Smart or YOLO device — someone else's device it was
-shared, say — sends its root command to the Approval brain, which approves it only when your own chat request
-plainly asks for what it does, on a device you own, one command at a time. Anything it doubts,
-and anything touching users, sudo rights, SSH, the firewall, boot or disks, still asks you.
-Approving it does not give the bot a password: for sudo commands in `shell` (or terminal
+A command that elevates (`sudo`, `doas`, `pkexec`, `su`) is **privileged**. Paranoid asks you
+every time (unless the owner marked the device **bot-only**); Auto sends it to Boss; Yolo runs
+it. Approving it does not give the bot a password: for sudo commands in `shell` (or terminal
 sessions), the bot asks for it once per run on the secure card (`secret_request` with
 `use: { kind: "sudo", device }`), or for a single waiting terminal prompt with a `terminal`
 use. Never write a sudo password to a file. The Hub keeps a run-scoped password in memory only
@@ -129,8 +144,8 @@ silently falls back to the host.
 - The vault encrypts credentials at rest. A secret typed into the secure input card goes
   straight there; the model gets a handle, not the value.
 - A secret a run finds is held in a temporary vault slot, replaced by a placeholder in the
-  chat, trace and memory, and offered to you to keep. Reading that source again asks first,
-  even in YOLO.
+  chat, trace and memory, and offered to you to keep. Reading that source again asks you
+  first in Paranoid, goes to Boss in Auto, and runs in Yolo.
 - A credential found in ordinary text is quarantined the same way. Detection is pattern-based,
   so it can miss some secrets and flag harmless values.
 

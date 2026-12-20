@@ -1,23 +1,3 @@
-/**
- * `GET /api/attachments/<id>` (U-23): the bytes of one image a tool produced, or a file a
- * bot sent (OB-31), for the client that owns it; and `POST /api/uploads` (OB-47): one file
- * a person attaches to a chat message.
- *
- * Clients authenticate with the `boky_session` cookie (H-10, so a browser page never handles
- * a token) or an `Authorization: Bearer <token>` header carrying the session token (native
- * app). An unknown id and another user's id answer alike (404), the media type is the one
- * the Hub validated on upload — never the file's extension — and `content-length` comes from
- * that same stored size, so a response can't be longer than what was stored.
- *
- * When cookie-authenticated, an upload is a same-origin POST: the browser's `Origin` must name
- * this Hub (or one of the configured origins), and a request without one is refused, because
- * a page on another site could otherwise make the browser post a file with the user's cookie.
- * When a `Bearer` header is present, cookie fallback is disabled and a valid Bearer token
- * satisfies authentication without `Origin` or cookies. The body is read with a hard cap and
- * cancelled past it, never buffered without bound; the `content-type` header is only the
- * browser's claim and never decides the stored type.
- */
-
 import {
   type Attachment,
   AttachmentId,
@@ -36,18 +16,11 @@ import {
   sanitizeUploadName,
 } from "./store.ts";
 
-/** The id is 26 random characters: no reason to let a browser or proxy keep it for long. */
 const CACHE = { "cache-control": "private, max-age=3600" };
-/**
- * A refusal must never be cached: an image fetched while a session had lapsed would stay
- * broken for an hour after signing back in (U-23 review 11).
- */
 const NO_STORE = { "cache-control": "no-store" };
 
-/**
- * `attachment` with the name twice (RFC 6266): an ASCII fallback for old clients, and the
- * real name UTF-8 encoded. Quotes, backslashes and controls never reach the header.
- */
+export const DEFAULT_UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
+
 export function contentDisposition(name: string): string {
   let clean = "";
   for (const ch of name.slice(0, 200)) {
@@ -60,40 +33,28 @@ export function contentDisposition(name: string): string {
 
 export interface AttachmentRoutesOptions {
   attachments: AttachmentStore;
-  /** The signed-in user of a session token, or null if it isn't one. */
   sessionUser: (token: string | undefined) => UserId | null;
   logger: Logger;
-  /**
-   * OB-47: canonical origins a browser may post an upload from. The request's own `Host`
-   * is always accepted too (that is the page the Hub serves); anything else is refused.
-   */
   origins?: readonly string[];
-  /** OB-47: the largest upload body, `BOKY_UPLOAD_MAX_BYTES`. Default 25 MiB. */
   maxBytes?: number;
 }
 
-/** The default upload cap: `BOKY_UPLOAD_MAX_BYTES`'s own default. */
-export const DEFAULT_UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
-
-/** Whether `origin` is this Hub's page (same `Host`) or one the operator allowed. */
 function originAllowed(
   origin: string | undefined,
   host: string | undefined,
   allowed: ReadonlySet<string>,
 ): boolean {
   if (!origin) return false;
-  let url: URL;
   try {
-    url = new URL(origin);
+    const url = new URL(origin);
+    return (
+      url.origin === origin && (url.host === host || allowed.has(url.origin))
+    );
   } catch {
     return false;
   }
-  return (
-    url.origin === origin && (url.host === host || allowed.has(url.origin))
-  );
 }
 
-/** The body, or null when it is over `limit`; cancels the stream instead of reading on. */
 async function readCapped(
   body: ReadableStream<Uint8Array>,
   limit: number,
@@ -109,12 +70,9 @@ async function readCapped(
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      // Once the first bytes say image, the smaller image cap applies at once, so a 20 MiB
-      // screenshot is not read to its end only to be refused.
       if (!image && head.length < 64) {
         head = Buffer.concat([Buffer.from(head), value.subarray(0, 64)]);
-        const type = attachmentMediaType(head);
-        image = type?.startsWith("image/") === true;
+        image = attachmentMediaType(head)?.startsWith("image/") === true;
       }
       if (size > limit || (image && size > imageLimit)) {
         await reader.cancel().catch(() => {});
@@ -134,7 +92,26 @@ async function readCapped(
 export function attachmentRoutes(options: AttachmentRoutesOptions) {
   const maxBytes = options.maxBytes ?? DEFAULT_UPLOAD_MAX_BYTES;
   const allowed = new Set(options.origins ?? []);
+
   return (app: HubApp): void => {
+    const deny = (
+      c: Context<HubEnv>,
+      status: 400 | 401 | 403 | 404 | 413 | 503,
+      reason: string,
+      extra?: Record<string, string>,
+    ) => {
+      options.logger.warn(`an upload was refused: ${reason}`, {
+        audit: "upload.denied",
+        reason,
+        ...extra,
+      });
+      return c.json(
+        { error: reason },
+        status,
+        status === 503 ? { ...NO_STORE, "retry-after": "2" } : NO_STORE,
+      );
+    };
+
     app.get("/api/attachments/:id", async (c: Context<HubEnv>) => {
       const parsed = AttachmentId.safeParse(c.req.param("id"));
       if (!parsed.success) {
@@ -147,9 +124,8 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
         options.sessionUser,
       );
       if (!auth.ok) return c.json({ error: "signed_out" }, 401, NO_STORE);
-      const userId = auth.userId;
 
-      const row = options.attachments.get(userId, parsed.data);
+      const row = options.attachments.get(auth.userId, parsed.data);
       if (!row) return c.json({ error: "not_found" }, 404, NO_STORE);
 
       const file = Bun.file(options.attachments.fileFor(parsed.data));
@@ -159,9 +135,6 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
         });
         return c.json({ error: "not_found" }, 404, NO_STORE);
       }
-      // OB-31: a file (anything not shown inline) is always a download, and so is media
-      // asked for with `?download=1`. With `attachment`, `nosniff` and a sandbox CSP, an
-      // HTML or SVG file a bot sent is saved, never run as a page on the Hub's origin.
       const inline =
         /^(image|audio|video)\//.test(row.mediaType) &&
         c.req.query("download") === undefined;
@@ -178,9 +151,6 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
                   "sandbox; default-src 'none'; frame-ancestors 'none'",
               }),
           "content-length": String(row.size),
-          // The Hub's `SECURITY_HEADERS` set this on every response, but the route states it
-          // itself so it stays safe mounted alone: a body labelled `image/png` is never sniffed
-          // as HTML even if the magic-byte check ever regresses (U-23 review 12).
           "x-content-type-options": "nosniff",
           ...CACHE,
         },
@@ -193,16 +163,7 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
         c.req.header("cookie"),
         options.sessionUser,
       );
-      if (!auth.ok) {
-        options.logger.warn("an upload was refused without a session", {
-          audit: "upload.denied",
-          reason: "signed_out",
-        });
-        return c.json({ error: "signed_out" }, 401, NO_STORE);
-      }
-      const userId = auth.userId;
-      // Fail closed on a missing Origin when cookie-authenticated: only the web page posts
-      // with cookies, so a request that cannot prove where it came from gets nothing.
+      if (!auth.ok) return deny(c, 401, "signed_out");
       if (auth.source !== "bearer") {
         let host = c.req.header("host");
         if (!host) {
@@ -213,22 +174,12 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
           }
         }
         if (!originAllowed(c.req.header("origin"), host, allowed)) {
-          options.logger.warn("an upload was refused from another origin", {
-            audit: "upload.denied",
-            reason: "origin",
-          });
-          return c.json({ error: "origin" }, 403, NO_STORE);
+          return deny(c, 403, "origin");
         }
       }
-      // A declared length over the cap is refused before a byte is read; a body that lies
-      // about it is caught past the cap by the reader.
       const declared = Number(c.req.header("content-length") ?? "0");
       if (Number.isFinite(declared) && declared > maxBytes) {
-        options.logger.warn("an upload was refused as too large", {
-          audit: "upload.denied",
-          reason: "too_large",
-        });
-        return c.json({ error: "too_large" }, 413, NO_STORE);
+        return deny(c, 413, "too_large");
       }
       if (!c.req.raw.body) return c.json({ error: "invalid" }, 400, NO_STORE);
       const bytes = await readCapped(
@@ -236,38 +187,27 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
         maxBytes,
         LIMITS.attachmentBytes,
       );
-      if (bytes === "too_large") {
-        options.logger.warn("an upload was refused as too large", {
-          audit: "upload.denied",
-          reason: "too_large",
-        });
-        return c.json({ error: "too_large" }, 413, NO_STORE);
-      }
+      if (bytes === "too_large") return deny(c, 413, "too_large");
       if (bytes === "invalid")
         return c.json({ error: "invalid" }, 400, NO_STORE);
+
       let attachment: Attachment;
       try {
-        attachment = await options.attachments.saveUpload(userId, {
+        attachment = await options.attachments.saveUpload(auth.userId, {
           bytes,
           name: sanitizeUploadName(c.req.query("name")),
           maxBytes,
         });
       } catch (e) {
-        // `saveUpload` names only the rule and never the bytes; size caps are 413, corrupt payloads are 400.
+        if (e instanceof RpcError && e.code === ErrorCode.RateLimited) {
+          return deny(c, 503, "busy");
+        }
         if (e instanceof RpcError && e.code === ErrorCode.InvalidParams) {
-          const tooLarge = e.message.includes("too large");
-          if (tooLarge) {
-            options.logger.warn("an upload was refused as too large", {
-              audit: "upload.denied",
-              reason: "too_large",
-            });
-            return c.json({ error: "too_large" }, 413, NO_STORE);
-          }
-          options.logger.warn("an upload was refused as invalid", {
-            audit: "upload.denied",
-            reason: "invalid",
+          if (e.message.includes("too large")) return deny(c, 413, "too_large");
+          return deny(c, 400, "invalid", {
+            detail: e.message,
+            size: String(bytes.byteLength),
           });
-          return c.json({ error: "invalid" }, 400, NO_STORE);
         }
         throw e;
       }

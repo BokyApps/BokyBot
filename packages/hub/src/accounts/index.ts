@@ -1,10 +1,5 @@
 /**
- * H-10 wiring: the `/api/auth/*` routes, the authenticator that turns a session into a
- * connection identity, and the handler that closes a revoked session's live connections.
- *
- * Every state-changing route takes JSON only and only from a page on this Hub (its `Origin`
- * must name the `Host` it was sent to): with the `SameSite=Strict` cookie, that is the CSRF
- * defence (T1.04). Responses are never cached.
+ * Auth wiring (H-10): `/api/auth/*` routes, connection authenticator, and session liveness.
  */
 import { ErrorCode, RpcError, type User, type UserId } from "@bokybot/protocol";
 import type {
@@ -24,7 +19,7 @@ import {
   readSessionCookie,
   sessionCookie,
 } from "./cookie.ts";
-import { type Passkeys, relyingParty } from "./passkeys.ts";
+import { type Passkeys, type RelyingParty, relyingParty } from "./passkeys.ts";
 import type { Accounts } from "./service.ts";
 import { SESSION_TTL_MS } from "./service.ts";
 import {
@@ -45,13 +40,70 @@ const NO_STORE = { "cache-control": "no-store" } as const;
 const BEARER_AUTH_POST_PATHS: ReadonlySet<string> = new Set([
   "/api/auth/logout",
   "/api/auth/reauth",
+  "/api/auth/logout-everywhere",
+  "/api/auth/invites",
+  "/api/auth/invites/revoke",
+  "/api/auth/members/disable",
+  "/api/auth/totp/begin",
+  "/api/auth/totp/enable",
+  "/api/auth/passkey/remove",
+  "/api/auth/password",
+  "/api/auth/passkey/skip",
 ]);
+const HOST_RE =
+  /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+const NO_RP =
+  "passkeys need the Hub's host name (or localhost), not an IP address";
 
-/**
- * Sessions for clients, device signatures for nodes (H-12), and the bootstrap token for
- * either only while the Hub has no owner (R11): once someone has claimed it, the shared
- * token signs nobody in, user or device. A node then has to join by signing in.
- */
+export async function readJsonBody(
+  c: Context<HubEnv>,
+): Promise<Record<string, unknown> | null> {
+  if (!c.req.header("content-type")?.startsWith("application/json"))
+    return null;
+  try {
+    const v: unknown = await c.req.json();
+    return v && typeof v === "object" && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function hubBaseUrl(
+  requestUrl: string,
+  host: string | null | undefined,
+  forwardedProto: string | null | undefined,
+  hops: number,
+): string {
+  const h = (host ?? "").trim();
+  if (h.length === 0 || h.length > 255 || !HOST_RE.test(h)) return "";
+  let proto = "";
+  if (hops > 0 && forwardedProto) {
+    const chain = forwardedProto
+      .split(",")
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean);
+    const p = chain[Math.max(0, chain.length - hops)];
+    if (p === "http" || p === "https") proto = p;
+  }
+  if (!proto) {
+    try {
+      const p = new URL(requestUrl).protocol.replace(/:$/, "");
+      if (p === "http" || p === "https") proto = p;
+    } catch {
+      /* ignore */
+    }
+  }
+  if (!proto) return "";
+  try {
+    const u = new URL(`${proto}://${h}`);
+    return u.origin === "null" ? "" : u.origin;
+  } catch {
+    return "";
+  }
+}
+
 export function accountsAuthenticator(
   accounts: Accounts,
   users: { get(id: UserId): User | null },
@@ -60,21 +112,19 @@ export function accountsAuthenticator(
 ): Authenticator {
   return {
     async authenticate(role, credential, ctx): Promise<Identity | null> {
-      if (ctx.method === "device-sig") {
+      if (ctx.method === "device-sig")
         return deviceSig ? deviceSig.authenticate(role, credential, ctx) : null;
-      }
       if (ctx.method === "session") {
         if (role !== "client") return null;
         const userId = accounts.sessionUser(credential);
         const user = userId ? users.get(userId) : null;
         if (!userId || !user || user.disabled) return null;
-        const identity: ClientIdentity = {
+        return {
           role,
           userId,
           user,
           session: accounts.digestOf(credential),
-        };
-        return identity;
+        } satisfies ClientIdentity;
       }
       if (accounts.claimed()) return null;
       const identity = await token.authenticate(role, credential, ctx);
@@ -85,13 +135,8 @@ export function accountsAuthenticator(
   };
 }
 
-/** Where client connections signed in with the bootstrap token (no session) are kept. */
 const TOKEN_CLIENTS = "token";
 
-/**
- * Closes the live connections of revoked sessions (INV-17), and, once the Hub is claimed,
- * the ones signed in with the bootstrap token before it (R11, review F1).
- */
 export function sessionConnections() {
   const live = new Map<string, Set<ClientConnection>>();
   const open = new WeakSet<ClientConnection>();
@@ -115,51 +160,28 @@ export function sessionConnections() {
     },
   };
   const close = (key: string) => {
-    for (const conn of [...(live.get(key) ?? [])]) {
+    for (const conn of [...(live.get(key) ?? [])])
       conn.close(4001, "signed out");
-    }
     live.delete(key);
   };
   return {
     handler,
-    revoke(digests: readonly string[]) {
+    revoke: (digests: readonly string[]) => {
       for (const d of digests) close(d);
     },
-    revokeTokenClients() {
-      close(TOKEN_CLIENTS);
-    },
-    /** Whether `conn` is a live WebSocket connection tracked by this registry. */
+    revokeTokenClients: () => close(TOKEN_CLIENTS),
     has: (conn: ClientConnection) => open.has(conn),
-    /** Session digests that currently have at least one open WebSocket connection. */
     digests: () => [...live.keys()].filter((k) => k !== TOKEN_CLIENTS),
   };
 }
 
-/**
- * OB-94: one activity rule across HTTP and WebSocket.
- * - Authenticated HTTP requests (`sessionUser`) refresh `last_seen_at` (throttled to 60s).
- * - WebSocket heartbeats / `ping` frames are handled before `dispatch()` in `connection.ts`
- *   and NEVER count as activity.
- * - Automatic non-user WebSocket calls (`client.subscribe` on connect/reconnect, and the
- *   5-minute background `usage.subscriptions` poll without `refresh: true`) do NOT refresh
- *   `last_seen_at`, though they still verify session liveness and close expired sockets.
- * - Every other client WebSocket RPC is user-originated and refreshes `last_seen_at`.
- */
 export function isSessionActivity(method: string, params: unknown): boolean {
   if (method === "client.subscribe") return false;
-  if (method === "usage.subscriptions") {
+  if (method === "usage.subscriptions")
     return (params as { refresh?: unknown } | null)?.refresh === true;
-  }
   return true;
 }
 
-/**
- * OB-94: wraps client methods so every call on a live session-authenticated WebSocket
- * re-checks session liveness (3-day idle timeout and 30-day absolute cap) before running
- * the handler. If the session has expired or was deleted, its live sockets are closed with
- * 4001 and the call is refused. User-originated calls (`isSessionActivity`) also refresh
- * `last_seen_at` so an active WebSocket-only browser stays signed in up to the 30-day cap.
- */
 export function requireActiveSession(
   handler: ConnectionHandler,
   deps: {
@@ -174,14 +196,13 @@ export function requireActiveSession(
     if (typeof inner !== "function") continue;
     gated[name] = (conn: ClientConnection, params: unknown) => {
       const s = (conn.identity as ClientIdentity).session;
-      if (s !== undefined && deps.sessions.has(conn)) {
-        const alive = deps.checkSession(s, {
-          touch: isSessionActivity(name, params),
-        });
-        if (!alive) {
-          conn.close(4001, "signed out");
-          throw new RpcError(ErrorCode.Unauthenticated, "session expired");
-        }
+      if (
+        s !== undefined &&
+        deps.sessions.has(conn) &&
+        !deps.checkSession(s, { touch: isSessionActivity(name, params) })
+      ) {
+        conn.close(4001, "signed out");
+        throw new RpcError(ErrorCode.Unauthenticated, "session expired");
       }
       return (inner as (c: ClientConnection, p: unknown) => unknown)(
         conn,
@@ -204,19 +225,13 @@ export interface AccountRoutesOptions {
   now: () => number;
   passkeys: Passkeys;
   logger: Logger;
-  /** Add `Secure` to the cookie: the Hub is reached over TLS. */
   secureCookies: boolean;
-  /**
-   * How many reverse proxies stand in front of the Hub (`BOKY_TRUSTED_PROXY_HOPS`). The
-   * client address for throttling is then that many entries from the right of
-   * `X-Forwarded-For`; with 0 the header is ignored, since anyone can send it.
-   */
   trustedProxyHops?: number;
 }
 
-/** `/api/auth/*`. Mount with `startHub(config, { routes })`. */
 export function accountRoutes(options: AccountRoutesOptions) {
   const { accounts, passkeys, secureCookies } = options;
+  const hops = options.trustedProxyHops ?? 0;
 
   const sameOrigin = (c: Context<HubEnv>): boolean => {
     const origin = c.req.header("origin");
@@ -226,20 +241,6 @@ export function accountRoutes(options: AccountRoutesOptions) {
       return new URL(origin).host === host;
     } catch {
       return false;
-    }
-  };
-  const body = async (
-    c: Context<HubEnv>,
-  ): Promise<Record<string, unknown> | null> => {
-    if (!c.req.header("content-type")?.startsWith("application/json"))
-      return null;
-    try {
-      const v: unknown = await c.req.json();
-      return v && typeof v === "object" && !Array.isArray(v)
-        ? (v as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
     }
   };
   const str = (v: unknown, max = 1024) =>
@@ -260,12 +261,14 @@ export function accountRoutes(options: AccountRoutesOptions) {
     error: string,
     message?: string,
   ) => c.json({ error, ...(message ? { message } : {}) }, status, NO_STORE);
-  /** The signed-in user of a request, from its cookie. */
-  const sessionOf = (c: Context<HubEnv>) => {
-    const { sessionCookie: token } = readSessionCookie(c.req.header("cookie"));
-    const userId = token ? accounts.sessionUser(token) : null;
-    return token && userId ? { token, userId } : null;
-  };
+  const signedOut = (c: Context<HubEnv>, bearer: boolean) =>
+    bearer
+      ? c.json({ ok: true }, 200, NO_STORE)
+      : c.json({ ok: true }, 200, {
+          ...NO_STORE,
+          "set-cookie": clearedSessionCookie(secureCookies),
+        });
+
   const bearerRouteAuth = new WeakMap<Request, SessionAuthResult>();
   const resolveBearerRouteAuth = (c: Context<HubEnv>): SessionAuthResult => {
     const cached = bearerRouteAuth.get(c.req.raw);
@@ -278,61 +281,56 @@ export function accountRoutes(options: AccountRoutesOptions) {
     bearerRouteAuth.set(c.req.raw, auth);
     return auth;
   };
-  /**
-   * Adding a sign-in method or changing one needs a recent proof (step-up, T1.02): a stolen
-   * or left-open session alone can't plant its own passkey or TOTP seed.
-   */
-  const recentOnly = (c: Context<HubEnv>) => {
-    const s = sessionOf(c);
-    if (!s) return { refused: refuse(c, 401, "signed_out") } as const;
-    if (!accounts.recentAuth(accounts.digestOf(s.token))) {
-      return {
-        refused: refuse(
-          c,
-          403,
-          "reauth_required",
-          "confirm it's you: sign in again first",
-        ),
-      } as const;
+
+  type SessionInfo = { token: string; userId: UserId; bearer: boolean };
+  const sessionOf = (c: Context<HubEnv>): SessionInfo | null => {
+    if (hasBearerAuthorization(c.req.header("authorization"))) {
+      const auth = resolveBearerRouteAuth(c);
+      return auth.ok && auth.source === "bearer"
+        ? { token: auth.token, userId: auth.userId, bearer: true }
+        : null;
     }
-    return { session: s } as const;
+    const { sessionCookie: token } = readSessionCookie(c.req.header("cookie"));
+    const userId = token ? accounts.sessionUser(token) : null;
+    return token && userId ? { token, userId, bearer: false } : null;
   };
-  const hops = options.trustedProxyHops ?? 0;
-  /** Owner-only routes (H-11): a member's session gets 403, whatever it sends. */
-  const ownerOf = (c: Context<HubEnv>, recent: boolean) => {
-    const g = recent
-      ? recentOnly(c)
-      : (() => {
-          const s = sessionOf(c);
-          return s
-            ? ({ session: s } as const)
-            : ({ refused: refuse(c, 401, "signed_out") } as const);
-        })();
-    if (g.refused) return g;
-    if (accounts.roleOf(g.session.userId) !== "owner") {
-      return {
-        refused: refuse(
-          c,
-          403,
-          "owner_only",
-          "only the Hub's owner can do this",
-        ),
-      } as const;
-    }
-    return g;
-  };
+
+  const withSession =
+    (
+      fn: (c: Context<HubEnv>, s: SessionInfo) => Response | Promise<Response>,
+    ) =>
+    (c: Context<HubEnv>) => {
+      const s = sessionOf(c);
+      return s ? fn(c, s) : refuse(c, 401, "signed_out");
+    };
+
+  const withOwner = (
+    fn: (c: Context<HubEnv>, s: SessionInfo) => Response | Promise<Response>,
+  ) =>
+    withSession((c, s) =>
+      accounts.roleOf(s.userId) === "owner"
+        ? fn(c, s)
+        : refuse(c, 403, "owner_only", "only the Hub's owner can do this"),
+    );
+
+  const withRp =
+    (
+      fn: (
+        c: Context<HubEnv>,
+        rp: RelyingParty,
+      ) => Response | Promise<Response>,
+    ) =>
+    (c: Context<HubEnv>) => {
+      const rp = relyingParty(c.req.header("origin") ?? "");
+      return rp ? fn(c, rp) : refuse(c, 400, "no_passkeys", NO_RP);
+    };
+
   const ipOf = (c: Context<HubEnv>): string =>
     clientAddress(
       c.env.server.requestIP(c.req.raw)?.address ?? "unknown",
       c.req.header("x-forwarded-for"),
       hops,
     );
-  /** The passkey RP of a request; the middleware has already matched Origin to Host. */
-  const rpOf = (c: Context<HubEnv>) =>
-    relyingParty(c.req.header("origin") ?? "");
-  const NO_RP =
-    "passkeys need the Hub's host name (or localhost), not an IP address";
-  /** A WebAuthn response as the browser sent it; the library checks the rest. */
   const credentialOf = <T>(v: unknown): T | null =>
     v && typeof v === "object" && typeof (v as { id?: unknown }).id === "string"
       ? (v as T)
@@ -341,8 +339,6 @@ export function accountRoutes(options: AccountRoutesOptions) {
   return (app: HubApp) => {
     for (const path of ["/api/auth/*", "/api/setup/*"]) {
       app.use(path, async (c, next) => {
-        // The app's exchange is called by a native app, which sends no `Origin`: what
-        // authenticates it is the one-time code in its body, not a cookie (U-21).
         if (c.req.path === "/api/auth/app/exchange") return next();
         if (c.req.method !== "GET") {
           if (
@@ -350,9 +346,9 @@ export function accountRoutes(options: AccountRoutesOptions) {
             BEARER_AUTH_POST_PATHS.has(c.req.path) &&
             hasBearerAuthorization(c.req.header("authorization"))
           ) {
-            const auth = resolveBearerRouteAuth(c);
-            if (!auth.ok) return refuse(c, 401, "signed_out");
-            return next();
+            return resolveBearerRouteAuth(c).ok
+              ? next()
+              : refuse(c, 401, "signed_out");
           }
           if (!sameOrigin(c)) {
             return refuse(
@@ -369,9 +365,8 @@ export function accountRoutes(options: AccountRoutesOptions) {
 
     app.get("/api/auth/state", (c) => {
       const auth = resolveBearerRouteAuth(c);
-      if (auth.source === "bearer" && !auth.ok) {
+      if (auth.source === "bearer" && !auth.ok)
         return refuse(c, 401, "signed_out");
-      }
       const s = auth.ok ? { token: auth.token, userId: auth.userId } : null;
       const profile = s ? accounts.profile(s.userId) : null;
       return c.json(
@@ -384,7 +379,7 @@ export function accountRoutes(options: AccountRoutesOptions) {
                 ...(profile.avatar ? { avatar: profile.avatar } : {}),
                 totp: profile.totp,
                 role: accounts.roleOf(s.userId) ?? "member",
-                recent: accounts.recentAuth(accounts.digestOf(s.token)),
+                recent: true,
               }
             : {}),
         },
@@ -393,19 +388,14 @@ export function accountRoutes(options: AccountRoutesOptions) {
       );
     });
 
-    // ── First-run setup (W-01) ────────────────────────────────────────────────────
-    // No claim code: the first visitor to an unclaimed Hub becomes its admin, so a new Hub
-    // is kept private until set up. Once claimed, setup answers `claimed` and creates nothing.
-
     app.get("/api/setup/state", (c) =>
       c.json({ state: accounts.claimed() ? "claimed" : "open" }, 200, NO_STORE),
     );
 
     app.post("/api/setup/admin", async (c) => {
-      if (accounts.claimed()) {
+      if (accounts.claimed())
         return refuse(c, 409, "claimed", "this Hub has an owner");
-      }
-      const b = await body(c);
+      const b = await readJsonBody(c);
       if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
       const r = await accounts.setupAdmin({
         loginName: str(b.username, 64),
@@ -414,22 +404,19 @@ export function accountRoutes(options: AccountRoutesOptions) {
         userAgent: ua(c),
       });
       if (!r.ok) {
-        return refuse(
-          c,
+        const status =
           r.code === "claimed" || r.code === "taken"
             ? 409
             : r.code === "rate_limited"
               ? 429
-              : 400,
-          r.code,
-          r.message,
-        );
+              : 400;
+        return refuse(c, status, r.code, r.message);
       }
       return signedIn(c, r.token, 201);
     });
 
     app.post("/api/auth/login", async (c) => {
-      const b = await body(c);
+      const b = await readJsonBody(c);
       if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
       const totp = str(b.totp, 16);
       const r = await accounts.login({
@@ -439,11 +426,9 @@ export function accountRoutes(options: AccountRoutesOptions) {
         ip: ipOf(c),
         userAgent: ua(c),
       });
-      if (!r.ok) {
-        // One answer for a wrong name and a wrong password: which one isn't said.
-        return refuse(c, r.code === "rate_limited" ? 429 : 401, r.code);
-      }
-      return signedIn(c, r.token);
+      return r.ok
+        ? signedIn(c, r.token)
+        : refuse(c, r.code === "rate_limited" ? 429 : 401, r.code);
     });
 
     app.post("/api/auth/logout", (c) => {
@@ -454,66 +439,61 @@ export function accountRoutes(options: AccountRoutesOptions) {
         return c.json({ ok: true }, 200, NO_STORE);
       }
       if (auth.ok) accounts.endSession(auth.token);
-      return c.json({ ok: true }, 200, {
-        ...NO_STORE,
-        "set-cookie": clearedSessionCookie(secureCookies),
-      });
+      return signedOut(c, false);
     });
 
-    app.post("/api/auth/logout-everywhere", (c) => {
-      const s = sessionOf(c);
-      if (!s) return refuse(c, 401, "signed_out");
-      accounts.endAllSessions(s.userId);
-      return c.json({ ok: true }, 200, {
-        ...NO_STORE,
-        "set-cookie": clearedSessionCookie(secureCookies),
-      });
-    });
+    app.post(
+      "/api/auth/logout-everywhere",
+      withSession((c, s) => {
+        accounts.endAllSessions(s.userId);
+        return signedOut(c, s.bearer);
+      }),
+    );
 
-    // ── Invites and members (H-11) ────────────────────────────────────────────────
+    app.post(
+      "/api/auth/invites",
+      withOwner((c, s) => {
+        const r = accounts.createInvite(s.userId);
+        if (!r.ok) return refuse(c, 409, "limit", r.message);
+        const origin = sameOrigin(c)
+          ? (c.req.header("origin") ?? "")
+          : hubBaseUrl(
+              c.req.url,
+              c.req.header("host"),
+              c.req.header("x-forwarded-proto"),
+              hops,
+            );
+        return c.json(
+          {
+            inviteId: r.inviteId,
+            link: `${origin}/invite#token=${r.token}`,
+            expiresAt: r.expiresAt,
+          },
+          201,
+          NO_STORE,
+        );
+      }),
+    );
 
-    app.post("/api/auth/invites", (c) => {
-      const g = ownerOf(c, true);
-      if (g.refused) return g.refused;
-      const r = accounts.createInvite(g.session.userId);
-      if (!r.ok) return refuse(c, 409, "limit", r.message);
-      // The token rides in the fragment, which never reaches a server log (PR-28).
-      const origin = c.req.header("origin") ?? "";
-      return c.json(
-        {
-          inviteId: r.inviteId,
-          link: `${origin}/invite#token=${r.token}`,
-          expiresAt: r.expiresAt,
-        },
-        201,
-        NO_STORE,
-      );
-    });
+    app.get(
+      "/api/auth/invites",
+      withOwner((c, s) =>
+        c.json({ invites: accounts.listInvites(s.userId) }, 200, NO_STORE),
+      ),
+    );
 
-    app.get("/api/auth/invites", (c) => {
-      const g = ownerOf(c, false);
-      if (g.refused) return g.refused;
-      return c.json(
-        { invites: accounts.listInvites(g.session.userId) },
-        200,
-        NO_STORE,
-      );
-    });
-
-    app.post("/api/auth/invites/revoke", async (c) => {
-      const g = ownerOf(c, false);
-      if (g.refused) return g.refused;
-      const b = await body(c);
-      const ok = b
-        ? accounts.revokeInvite(g.session.userId, str(b.inviteId, 64))
-        : false;
-      return ok
-        ? c.json({ ok: true }, 200, NO_STORE)
-        : refuse(c, 404, "unknown");
-    });
+    app.post(
+      "/api/auth/invites/revoke",
+      withOwner(async (c, s) => {
+        const b = await readJsonBody(c);
+        return b && accounts.revokeInvite(s.userId, str(b.inviteId, 64))
+          ? c.json({ ok: true }, 200, NO_STORE)
+          : refuse(c, 404, "unknown");
+      }),
+    );
 
     app.post("/api/auth/invite/accept", async (c) => {
-      const b = await body(c);
+      const b = await readJsonBody(c);
       if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
       const r = await accounts.acceptInvite({
         token: str(b.token, 128),
@@ -523,45 +503,44 @@ export function accountRoutes(options: AccountRoutesOptions) {
         userAgent: ua(c),
       });
       if (!r.ok) {
-        return refuse(
-          c,
+        const status =
           r.code === "rate_limited"
             ? 429
             : r.code === "bad_invite"
               ? 403
               : r.code === "taken"
                 ? 409
-                : 400,
-          r.code,
-          r.message,
-        );
+                : 400;
+        return refuse(c, status, r.code, r.message);
       }
       return signedIn(c, r.token, 201);
     });
 
-    app.get("/api/auth/members", (c) => {
-      const g = ownerOf(c, false);
-      if (g.refused) return g.refused;
-      return c.json({ members: accounts.listMembers() }, 200, NO_STORE);
-    });
+    app.get(
+      "/api/auth/members",
+      withOwner((c) =>
+        c.json({ members: accounts.listMembers() }, 200, NO_STORE),
+      ),
+    );
 
-    app.post("/api/auth/members/disable", async (c) => {
-      const g = ownerOf(c, true);
-      if (g.refused) return g.refused;
-      const b = await body(c);
-      const ok =
-        b && typeof b.disabled === "boolean"
-          ? accounts.setDisabled(str(b.userId, 64) as UserId, b.disabled)
-          : false;
-      return ok
-        ? c.json({ ok: true }, 200, NO_STORE)
-        : refuse(c, 400, "invalid", "no such member, or nothing to change");
-    });
+    app.post(
+      "/api/auth/members/disable",
+      withOwner(async (c) => {
+        const b = await readJsonBody(c);
+        const ok =
+          b && typeof b.disabled === "boolean"
+            ? accounts.setDisabled(str(b.userId, 64) as UserId, b.disabled)
+            : false;
+        return ok
+          ? c.json({ ok: true }, 200, NO_STORE)
+          : refuse(c, 400, "invalid", "no such member, or nothing to change");
+      }),
+    );
 
     app.post("/api/auth/reauth", async (c) => {
       const auth = resolveBearerRouteAuth(c);
       if (!auth.ok) return refuse(c, 401, "signed_out");
-      const b = await body(c);
+      const b = await readJsonBody(c);
       if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
       const totp = str(b.totp, 16);
       const r = await accounts.reauth({
@@ -570,180 +549,172 @@ export function accountRoutes(options: AccountRoutesOptions) {
         totp: totp || undefined,
         ip: ipOf(c),
       });
-      if (!r.ok)
-        return refuse(c, r.code === "rate_limited" ? 429 : 401, r.code);
-      return c.json({ ok: true }, 200, NO_STORE);
-    });
-
-    app.post("/api/auth/reauth/passkey", async (c) => {
-      const s = sessionOf(c);
-      if (!s) return refuse(c, 401, "signed_out");
-      const rp = rpOf(c);
-      if (!rp) return refuse(c, 400, "no_passkeys", NO_RP);
-      const b = await body(c);
-      const response = credentialOf<AuthenticationResponseJSON>(b?.response);
-      const userId =
-        b && response
-          ? await passkeys.loginVerify(str(b.ceremony, 64), response, rp)
-          : null;
-      // Someone else's passkey proves nothing about this session.
-      if (userId !== s.userId) return refuse(c, 401, "invalid");
-      accounts.markRecent(accounts.digestOf(s.token));
-      return c.json({ ok: true }, 200, NO_STORE);
-    });
-
-    app.post("/api/auth/totp/begin", (c) => {
-      const g = recentOnly(c);
-      if (g.refused) return g.refused;
-      const s = g.session;
-      const r = accounts.beginTotp(s.userId);
-      return r ? c.json(r, 200, NO_STORE) : refuse(c, 400, "invalid");
-    });
-
-    app.post("/api/auth/totp/enable", async (c) => {
-      const g = recentOnly(c);
-      if (g.refused) return g.refused;
-      const s = g.session;
-      const b = await body(c);
-      const ok = b ? accounts.enableTotp(s.userId, str(b.code, 16)) : false;
-      return ok
+      return r.ok
         ? c.json({ ok: true }, 200, NO_STORE)
-        : refuse(c, 400, "invalid", "that code doesn't match");
+        : refuse(c, r.code === "rate_limited" ? 429 : 401, r.code);
     });
 
-    app.post("/api/auth/passkey/register/options", async (c) => {
-      const g = recentOnly(c);
-      if (g.refused) return g.refused;
-      const s = g.session;
-      const rp = rpOf(c);
-      if (!rp) return refuse(c, 400, "no_passkeys", NO_RP);
-      const r = await passkeys.registerOptions(s.userId, rp);
-      return r
-        ? c.json(r, 200, NO_STORE)
-        : refuse(c, 409, "limit", "too many passkeys");
-    });
+    app.post(
+      "/api/auth/reauth/passkey",
+      withSession((c, s) =>
+        withRp(async (c2, rp) => {
+          const b = await readJsonBody(c2);
+          const response = credentialOf<AuthenticationResponseJSON>(
+            b?.response,
+          );
+          const userId =
+            b && response
+              ? await passkeys.loginVerify(str(b.ceremony, 64), response, rp)
+              : null;
+          if (userId !== s.userId) return refuse(c2, 401, "invalid");
+          accounts.markRecent(accounts.digestOf(s.token));
+          return c2.json({ ok: true }, 200, NO_STORE);
+        })(c),
+      ),
+    );
 
-    app.post("/api/auth/passkey/register/verify", async (c) => {
-      const g = recentOnly(c);
-      if (g.refused) return g.refused;
-      const s = g.session;
-      const rp = rpOf(c);
-      if (!rp) return refuse(c, 400, "no_passkeys", NO_RP);
-      const b = await body(c);
-      const response = credentialOf<RegistrationResponseJSON>(b?.response);
-      const ok =
-        b && response
-          ? await passkeys.registerVerify(
-              s.userId,
-              str(b.ceremony, 64),
-              response,
-              rp,
-              str(b.label, 64) || null,
-            )
-          : false;
-      return ok
-        ? c.json({ ok: true }, 201, NO_STORE)
-        : refuse(c, 400, "invalid", "the passkey wasn't accepted");
-    });
+    app.post(
+      "/api/auth/totp/begin",
+      withSession((c, s) => {
+        const r = accounts.beginTotp(s.userId);
+        return r ? c.json(r, 200, NO_STORE) : refuse(c, 400, "invalid");
+      }),
+    );
 
-    app.post("/api/auth/passkey/login/options", async (c) => {
-      const rp = rpOf(c);
-      if (!rp) return refuse(c, 400, "no_passkeys", NO_RP);
-      // Unauthenticated: shares the sign-in budget, so a flood can't push out others'
-      // ceremonies (review F6).
-      if (!accounts.attemptAllowed(ipOf(c)))
-        return refuse(c, 429, "rate_limited");
-      return c.json(await passkeys.loginOptions(rp), 200, NO_STORE);
-    });
+    app.post(
+      "/api/auth/totp/enable",
+      withSession(async (c, s) => {
+        const b = await readJsonBody(c);
+        return b && accounts.enableTotp(s.userId, str(b.code, 16))
+          ? c.json({ ok: true }, 200, NO_STORE)
+          : refuse(c, 400, "invalid", "that code doesn't match");
+      }),
+    );
 
-    app.post("/api/auth/passkey/login/verify", async (c) => {
-      const rp = rpOf(c);
-      if (!rp) return refuse(c, 400, "no_passkeys", NO_RP);
-      const b = await body(c);
-      const app = appPasskeyBinding(b?.app);
-      if (b && "app" in b && !app) return refuse(c, 400, "invalid");
-      const response = credentialOf<AuthenticationResponseJSON>(b?.response);
-      const userId =
-        b && response
-          ? await passkeys.loginVerify(str(b.ceremony, 64), response, rp)
-          : null;
-      // A disabled member's passkey signs nobody in (H-11).
-      if (!userId || accounts.roleOf(userId) === null) {
-        return refuse(c, 401, "invalid");
-      }
-      if (app) {
-        const code = options.appCodes.issue({
-          ...app,
-          userId,
-          authAt: options.now(),
-          reauth: true,
-        });
-        return c.json({ code, state: app.state }, 200, NO_STORE);
-      }
-      return signedIn(c, accounts.startSession(userId, ua(c)));
-    });
+    app.post(
+      "/api/auth/passkey/register/options",
+      withSession((c, s) =>
+        withRp(async (c2, rp) => {
+          const r = await passkeys.registerOptions(s.userId, rp);
+          return r
+            ? c2.json(r, 200, NO_STORE)
+            : refuse(c2, 409, "limit", "too many passkeys");
+        })(c),
+      ),
+    );
 
-    // W-05 / INV-04: the skip belongs to the authenticated user, never a body-supplied id.
-    app.get("/api/auth/passkey/setup", (c) => {
-      const s = sessionOf(c);
-      if (!s) return refuse(c, 401, "signed_out");
-      return c.json(
-        {
-          passkeys: passkeys.list(s.userId).length,
-          skipped: accounts.passkeySetupSkipped(s.userId),
-        },
-        200,
-        NO_STORE,
-      );
-    });
+    app.post(
+      "/api/auth/passkey/register/verify",
+      withSession((c, s) =>
+        withRp(async (c2, rp) => {
+          const b = await readJsonBody(c2);
+          const response = credentialOf<RegistrationResponseJSON>(b?.response);
+          const ok =
+            b && response
+              ? await passkeys.registerVerify(
+                  s.userId,
+                  str(b.ceremony, 64),
+                  response,
+                  rp,
+                  str(b.label, 64) || null,
+                )
+              : false;
+          return ok
+            ? c2.json({ ok: true }, 201, NO_STORE)
+            : refuse(c2, 400, "invalid", "the passkey wasn't accepted");
+        })(c),
+      ),
+    );
 
-    app.post("/api/auth/passkey/skip", (c) => {
-      const s = sessionOf(c);
-      if (!s) return refuse(c, 401, "signed_out");
-      accounts.skipPasskeySetup(s.userId);
-      return c.json({ ok: true }, 200, NO_STORE);
-    });
+    app.post(
+      "/api/auth/passkey/login/options",
+      withRp(async (c, rp) => {
+        if (!accounts.attemptAllowed(ipOf(c)))
+          return refuse(c, 429, "rate_limited");
+        return c.json(await passkeys.loginOptions(rp), 200, NO_STORE);
+      }),
+    );
 
-    app.get("/api/auth/passkeys", (c) => {
-      const s = sessionOf(c);
-      if (!s) return refuse(c, 401, "signed_out");
-      return c.json({ passkeys: passkeys.list(s.userId) }, 200, NO_STORE);
-    });
+    app.post(
+      "/api/auth/passkey/login/verify",
+      withRp(async (c, rp) => {
+        const b = await readJsonBody(c);
+        const app = appPasskeyBinding(b?.app);
+        if (b && "app" in b && !app) return refuse(c, 400, "invalid");
+        const response = credentialOf<AuthenticationResponseJSON>(b?.response);
+        const userId =
+          b && response
+            ? await passkeys.loginVerify(str(b.ceremony, 64), response, rp)
+            : null;
+        if (!userId || accounts.roleOf(userId) === null)
+          return refuse(c, 401, "invalid");
+        if (app) {
+          const code = options.appCodes.issue({
+            ...app,
+            userId,
+            authAt: options.now(),
+            reauth: true,
+          });
+          return c.json({ code, state: app.state }, 200, NO_STORE);
+        }
+        return signedIn(c, accounts.startSession(userId, ua(c)));
+      }),
+    );
 
-    app.post("/api/auth/passkey/remove", async (c) => {
-      const g = recentOnly(c);
-      if (g.refused) return g.refused;
-      const s = g.session;
-      const b = await body(c);
-      const ok = b ? passkeys.remove(s.userId, str(b.id, 1024)) : false;
-      return ok
-        ? c.json({ ok: true }, 200, NO_STORE)
-        : refuse(c, 404, "unknown");
-    });
+    app.get(
+      "/api/auth/passkey/setup",
+      withSession((c, s) =>
+        c.json(
+          {
+            passkeys: passkeys.list(s.userId).length,
+            skipped: accounts.passkeySetupSkipped(s.userId),
+          },
+          200,
+          NO_STORE,
+        ),
+      ),
+    );
 
-    app.post("/api/auth/password", async (c) => {
-      const s = sessionOf(c);
-      if (!s) return refuse(c, 401, "signed_out");
-      const b = await body(c);
-      if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
-      const r = await accounts.changePassword(
-        s.userId,
-        str(b.current),
-        str(b.next),
-        ipOf(c),
-      );
-      if (!r.ok) {
-        return refuse(
-          c,
-          r.code === "rate_limited" ? 429 : 400,
-          r.code,
-          r.message,
+    app.post(
+      "/api/auth/passkey/skip",
+      withSession((c, s) => {
+        accounts.skipPasskeySetup(s.userId);
+        return c.json({ ok: true }, 200, NO_STORE);
+      }),
+    );
+
+    app.get(
+      "/api/auth/passkeys",
+      withSession((c, s) =>
+        c.json({ passkeys: passkeys.list(s.userId) }, 200, NO_STORE),
+      ),
+    );
+
+    app.post(
+      "/api/auth/passkey/remove",
+      withSession(async (c, s) => {
+        const b = await readJsonBody(c);
+        return b && passkeys.remove(s.userId, str(b.id, 1024))
+          ? c.json({ ok: true }, 200, NO_STORE)
+          : refuse(c, 404, "unknown");
+      }),
+    );
+
+    app.post(
+      "/api/auth/password",
+      withSession(async (c, s) => {
+        const b = await readJsonBody(c);
+        if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
+        const r = await accounts.changePassword(
+          s.userId,
+          str(b.current),
+          str(b.next),
+          ipOf(c),
         );
-      }
-      return c.json({ ok: true }, 200, {
-        ...NO_STORE,
-        "set-cookie": clearedSessionCookie(secureCookies),
-      });
-    });
+        return r.ok
+          ? signedOut(c, s.bearer)
+          : refuse(c, r.code === "rate_limited" ? 429 : 400, r.code, r.message);
+      }),
+    );
   };
 }

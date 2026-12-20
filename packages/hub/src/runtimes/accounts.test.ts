@@ -1,13 +1,18 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ManagedRuntimeId } from "@bokybot/protocol";
+import {
+  ErrorCode,
+  type HarnessView,
+  type ManagedRuntimeId,
+} from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
+import { silentLogger } from "../log.ts";
 import { createAccountHome } from "./account-home.ts";
 import { runtimeAccountHandler } from "./accounts.ts";
-import type { RuntimeLoginService } from "./login.ts";
+import { runtimeLogin } from "./login.ts";
 
 const cleanup: string[] = [];
 afterEach(async () => {
@@ -62,12 +67,14 @@ test("runtime.account.remove deletes per-brain allowSwarm settings for the remov
       },
     ],
     login: {
-      start: async () => {},
+      start: async () => "test-attempt",
+      active: () => undefined,
+      hasActive: () => false,
       submit: () => {},
       cancel: () => {},
       signOut: async () => {},
       close: () => {},
-    } as unknown as RuntimeLoginService,
+    },
   });
 
   const conn = {
@@ -93,4 +100,70 @@ test("runtime.account.remove deletes per-brain allowSwarm settings for the remov
   expect(
     storage.runtimeSettings.allowSwarm("harness:claude-code:default"),
   ).toBe(true);
+});
+
+test("account.add creates no row or directory if another sign-in wins before or during its scan", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "accounts-conflict-"));
+  cleanup.push(dataDir);
+  const storage = memoryStorage();
+  const { user } = seedTenant(storage, "owner", "owner");
+  storage.runtimeAccounts.ensureDefault("claude-code", 1);
+  const conn = {
+    identity: { role: "client", userId: user.id },
+  } as ClientConnection;
+  const accountScan = Promise.withResolvers<HarnessView[]>();
+  const loginScan = Promise.withResolvers<HarnessView[]>();
+  const preparing = Promise.withResolvers<void>();
+  const login = runtimeLogin({
+    dataDir,
+    env: {},
+    logger: silentLogger,
+    publish: () => {},
+    scan: () => {
+      preparing.resolve();
+      return loginScan.promise;
+    },
+  });
+  let scans = 0;
+  const handler = runtimeAccountHandler({
+    storage,
+    dataDir,
+    login,
+    scan: () => {
+      scans++;
+      return accountScan.promise;
+    },
+  });
+  const add = handler.client?.methods?.["runtime.account.add"];
+  if (!add) throw new Error("missing account.add");
+  const params = { runtimeId: "claude-code" } as const;
+  const before = storage.runtimeAccounts.list("claude-code");
+  const racing = add(conn, params);
+  const pending = login.start(user.id, "codex");
+  await preparing.promise;
+  try {
+    const conflict = {
+      code: ErrorCode.Conflict,
+      message: "a sign-in is already running",
+    };
+    await expect(add(conn, params)).rejects.toMatchObject(conflict);
+    expect(scans).toBe(1);
+    accountScan.resolve([
+      {
+        id: "claude-code",
+        found: "managed",
+        tooOld: false,
+        signIn: "signed-out",
+        adapter: "ready",
+      },
+    ]);
+    await expect(racing).rejects.toMatchObject(conflict);
+    expect(storage.runtimeAccounts.list("claude-code")).toEqual(before);
+    expect(await readdir(dataDir)).toEqual([]);
+    expect(login.active(user.id)?.runtimeId).toBe("codex");
+  } finally {
+    login.close();
+    loginScan.resolve([]);
+    await pending;
+  }
 });

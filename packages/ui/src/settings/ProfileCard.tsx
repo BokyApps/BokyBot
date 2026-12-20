@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { AvatarBuilder } from "../bots/AvatarBuilder.tsx";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
 import { avatarParts, encode } from "../bots/pixel-avatar.ts";
+import { useBackDismiss } from "../shell/nav-layer.ts";
 
 /**
  * OB-44: who is signed in, at the top of Settings > You & people. It is the old account menu
@@ -21,13 +22,14 @@ export function ProfileCard() {
   }, [editing]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
-  if (!user) return null;
 
   const close = () => {
     dialog.current?.close();
     setEditing(false);
     opener.current?.focus();
   };
+  useBackDismiss(Boolean(user && editing), close, "profile-avatar");
+  if (!user) return null;
   return (
     <>
       <section
@@ -68,7 +70,7 @@ export function ProfileCard() {
         ref={dialog}
         aria-label="Your avatar"
         onCancel={close}
-        className="m-auto max-h-[90dvh] w-[min(48rem,calc(100%-2rem))] overflow-y-auto rounded-card border border-border bg-surface p-4 text-fg backdrop:bg-black/50"
+        className="m-auto max-h-[calc(100dvh-2rem)] w-[min(48rem,calc(100%-2rem))] overflow-y-auto rounded-card border border-border bg-surface p-4 text-fg backdrop:bg-black/50"
       >
         {editing ? (
           <form

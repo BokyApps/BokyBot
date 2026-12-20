@@ -11,6 +11,7 @@
  * the browser's wording never shown — while the shell is still introducing itself.
  */
 
+import type { HubClient } from "@bokybot/client";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   ErrorCode,
@@ -24,6 +25,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   hasAndroidFeature,
@@ -120,6 +122,36 @@ function refusalText(error: unknown): string {
     : "Couldn't turn notifications on. Try again.";
 }
 
+const NOOP_UNSUB = () => {};
+
+/** The live store, when the client has one (tests may inject a bare `PushClient`). */
+function storeOf(client: PushClient): HubClient["store"] | undefined {
+  const store = (client as { store?: HubClient["store"] }).store;
+  return store &&
+    typeof store.subscribe === "function" &&
+    typeof store.getState === "function"
+    ? store
+    : undefined;
+}
+
+/**
+ * The categories a live `push.preferences.changed` last announced (a toggle on another
+ * device or tab), so this panel follows them without a reload.
+ */
+function useLivePreferences(
+  client: PushClient,
+): NotificationPreferences | undefined {
+  const subscribe = useCallback(
+    (cb: () => void) => storeOf(client)?.subscribe(cb) ?? NOOP_UNSUB,
+    [client],
+  );
+  const read = useCallback(
+    () => storeOf(client)?.getState().notificationPreferences,
+    [client],
+  );
+  return useSyncExternalStore(subscribe, read, read);
+}
+
 function savePreferencesErrorText(error: unknown): string {
   return codeOf(error) === ErrorCode.Forbidden
     ? "Sign in to the Hub to change notification preferences."
@@ -167,6 +199,21 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
   const [prefsError, setPrefsError] = useState<string>();
   const savingRef = useRef(false);
   const mountedRef = useRef(true);
+  const livePrefs = useLivePreferences(client);
+  const liveVersionRef = useRef(0);
+  const livePrefsRef = useRef<NotificationPreferences | undefined>(livePrefs);
+
+  // Another device (or tab) changed the categories: show what the Hub now enforces. A
+  // toggle being saved here defers live application until the save completes so in-flight
+  // switches don't jump backward, while liveVersionRef prevents stale GET responses from
+  // overwriting a newer live push.preferences.changed event.
+  useEffect(() => {
+    if (!livePrefs) return;
+    liveVersionRef.current += 1;
+    livePrefsRef.current = livePrefs;
+    if (savingRef.current) return;
+    setPrefs({ ...livePrefs });
+  }, [livePrefs]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -177,13 +224,16 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
 
   useEffect(() => {
     let live = true;
+    const versionBefore = liveVersionRef.current;
     setPrefsLoading(true);
     setPrefsError(undefined);
     void client
       .pushPreferencesGet()
       .then((res) => {
         if (!live) return;
-        setPrefs(res.preferences);
+        if (liveVersionRef.current === versionBefore) {
+          setPrefs(res.preferences);
+        }
         setPrefsError(undefined);
       })
       .catch(() => {
@@ -202,16 +252,30 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
     if (prefsLoading || savingRef.current) return;
     const prev = prefs;
     const next = !prev[key];
+    const versionBeforeSave = liveVersionRef.current;
     savingRef.current = true;
     setSavingKey(key);
     setPrefsError(undefined);
     setPrefs({ ...prev, [key]: next });
     try {
       const res = await client.pushPreferencesSet({ [key]: next });
-      if (mountedRef.current) setPrefs(res.preferences);
+      if (mountedRef.current) {
+        if (
+          liveVersionRef.current !== versionBeforeSave &&
+          livePrefsRef.current
+        ) {
+          setPrefs({ ...livePrefsRef.current });
+        } else {
+          setPrefs(res.preferences);
+        }
+      }
     } catch (error) {
       if (mountedRef.current) {
-        setPrefs(prev);
+        setPrefs(
+          liveVersionRef.current !== versionBeforeSave && livePrefsRef.current
+            ? { ...livePrefsRef.current }
+            : prev,
+        );
         setPrefsError(savePreferencesErrorText(error));
       }
     } finally {
@@ -358,20 +422,25 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
                   aria-describedby={descId}
                   disabled={prefsLoading || savingKey !== null}
                   onClick={() => void toggleCategory(item.key)}
-                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 disabled:opacity-60 ${
-                    checked
-                      ? "border-accent bg-accent"
-                      : "border-border bg-surface-2"
-                  }`}
+                  className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-60"
                 >
                   <span
                     aria-hidden="true"
-                    className={`inline-block size-4 rounded-full transition-transform ${
+                    className={`inline-flex h-6 w-11 items-center rounded-full border transition-colors ${
                       checked
-                        ? "translate-x-[22px] bg-accent-fg"
-                        : "translate-x-1 bg-muted"
+                        ? "border-accent bg-accent"
+                        : "border-border bg-surface-2"
                     }`}
-                  />
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block size-4 rounded-full transition-transform ${
+                        checked
+                          ? "translate-x-[22px] bg-accent-fg"
+                          : "translate-x-1 bg-muted"
+                      }`}
+                    />
+                  </span>
                 </button>
               </div>
             );

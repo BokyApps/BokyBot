@@ -58,6 +58,22 @@ describe("git/url", () => {
     expect(
       normalizeGitBaseUrl("forgejo", "https://git.example.com?q=1"),
     ).toHaveProperty("error");
+    expect(
+      normalizeGitBaseUrl("forgejo", "http://[fd00:ec2::254]/"),
+    ).toHaveProperty("error");
+    expect(
+      normalizeGitBaseUrl("forgejo", "https://[::ffff:169.254.169.254]/"),
+    ).toHaveProperty("error");
+    expect(
+      normalizeGitBaseUrl("forgejo", "http://127.0.0.1:3000/", {
+        allowPrivate: false,
+      }),
+    ).toHaveProperty("error");
+    expect(
+      normalizeGitBaseUrl("forgejo", "https://192.168.1.50/", {
+        allowPrivate: false,
+      }),
+    ).toHaveProperty("error");
   });
 
   test("parseRepoRef parses owner/repo and full URLs and blocks traversal", () => {

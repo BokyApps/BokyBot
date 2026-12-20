@@ -24,15 +24,15 @@ import type { Logger } from "../log.ts";
 import type { Storage } from "../storage/index.ts";
 import { type HubTool, toolError } from "../tools/types.ts";
 import { isInQuietHours } from "./quiet-hours.ts";
-import { createProactiveRepo } from "./repo.ts";
+import { createProactiveRepo, type ProactiveCheckInCandidate } from "./repo.ts";
 
-/** Explicit follow-ups delayed more than 24h past `runAt` are marked missed instead of stale-firing. */
 export const FOLLOWUP_MISSED_AFTER_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_POLL_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface ProactiveServiceOptions {
-  storage: Pick<Storage, "db" | "bots" | "conversations">;
+  storage: Pick<Storage, "db" | "bots" | "conversations"> &
+    Partial<Pick<Storage, "users">>;
   send: AgentLoop["send"];
   logger: Logger;
   now?: () => number;
@@ -53,28 +53,25 @@ const RemindUserArgs = z.object({
   runAt: z.union([z.number(), z.string().max(64)]).optional(),
 });
 
-function buildFollowupPrompt(followup: BotFollowup): string {
-  const title = cleanUntrusted(followup.title);
-  const prompt = cleanUntrusted(followup.prompt);
-  return [
-    `[Scheduled follow-up: ${title}]`,
-    prompt,
+const buildFollowupPrompt = (f: BotFollowup) =>
+  [
+    `[Scheduled follow-up: ${cleanUntrusted(f.title)}]`,
+    cleanUntrusted(f.prompt),
     "",
     `Carry out this scheduled follow-up briefly in plain, conversational English for the user. If the matter is already resolved or nothing warrants interrupting them right now, reply with only ${SILENT_TOKEN}.`,
   ].join("\n");
-}
 
-function buildCheckInPrompt(bot: Bot): string {
-  const guidance = bot.proactive?.guidance?.trim() ?? "";
+const buildCheckInPrompt = (bot: Bot) => {
+  const g = bot.proactive?.guidance?.trim() ?? "";
   return [
     "[Autonomous proactive check-in]",
     "You have periodic initiative enabled for this conversation.",
-    guidance ? `Bot initiative guidance: ${cleanUntrusted(guidance)}` : "",
+    g ? `Bot initiative guidance: ${cleanUntrusted(g)}` : "",
     `Review the conversation context and any relevant updates. Send a brief, plain-English message ONLY if something timely or genuinely useful needs the user's attention. Otherwise reply with only ${SILENT_TOKEN} so no message or notification is sent.`,
   ]
     .filter(Boolean)
     .join("\n");
-}
+};
 
 function resolveRunAtMs(
   args: z.infer<typeof RemindUserArgs>,
@@ -83,10 +80,7 @@ function resolveRunAtMs(
   if (args.delayMinutes !== undefined && args.runAt !== undefined) {
     return "remind_user: provide either delayMinutes or runAt, not both";
   }
-  const maxAt = at + FOLLOWUP_MAX_DELAY_MINUTES * 60_000;
-  if (args.delayMinutes !== undefined) {
-    return at + args.delayMinutes * 60_000;
-  }
+  if (args.delayMinutes !== undefined) return at + args.delayMinutes * 60_000;
   if (args.runAt !== undefined) {
     const parsed =
       typeof args.runAt === "number" ? args.runAt : Date.parse(args.runAt);
@@ -94,13 +88,17 @@ function resolveRunAtMs(
       return "remind_user: runAt must be a valid future timestamp or ISO date";
     }
     const ms = Math.trunc(parsed);
-    if (ms <= at || ms > maxAt) {
+    if (ms <= at || ms > at + FOLLOWUP_MAX_DELAY_MINUTES * 60_000) {
       return `remind_user: runAt must be between now and ${FOLLOWUP_MAX_DELAY_MINUTES} minutes from now`;
     }
     return ms;
   }
   return "remind_user: delayMinutes or runAt is required";
 }
+
+const isBusyError = (e: unknown) =>
+  e instanceof RpcError &&
+  (e.code === ErrorCode.Conflict || e.code === ErrorCode.RateLimited);
 
 export function createProactiveService(options: ProactiveServiceOptions) {
   const { storage, send, logger } = options;
@@ -112,21 +110,28 @@ export function createProactiveService(options: ProactiveServiceOptions) {
   let ticking = false;
   let inFlight: Promise<void> | null = null;
   let closed = false;
+  const busyBots = new Set<BotId>();
+  const busyFollowups = new Set<FollowupId>();
+  const pendingRuns = new Set<Promise<void>>();
+
+  const userActive = (userId: BotFollowup["userId"]): boolean => {
+    if (!storage.users) return repo.isUserActive(userId);
+    const u = storage.users.get(userId);
+    return u !== null && !u.disabled;
+  };
+  const botVisible = (userId: BotFollowup["userId"], botId: BotId) =>
+    storage.bots.getVisible
+      ? storage.bots.getVisible(userId, botId)
+      : storage.bots.get(userId, botId);
 
   const toolDef = defineTool({
     name: "remind_user",
-    description: [
-      "Schedule a one-shot future follow-up or reminder in the current conversation.",
-      'action "schedule" needs title, prompt (what to check or tell the user when it fires), and delayMinutes (1..43200) or runAt (future epoch ms or ISO timestamp);',
-      '"list" shows pending follow-ups for this bot; "cancel" cancels one by followupId.',
-      `When a scheduled follow-up fires, replying ${SILENT_TOKEN} suppresses posting if nothing needs attention.`,
-    ].join(" "),
+    description: `Schedule, list, or cancel a one-shot follow-up in the current chat. Always pass "action" ("schedule" | "list" | "cancel"); for "schedule" also pass "title", "prompt", and either "delayMinutes" (1..43200) or "runAt" (ISO timestamp), e.g. {"action":"schedule","title":"Call Smiths","prompt":"Remind user to call Smiths about their quote","delayMinutes":1}. Reply ${SILENT_TOKEN} when firing if nothing needs interrupting.`,
     params: RemindUserArgs,
     targetable: false,
     risk: "write",
   });
-
-  const describe = (f: BotFollowup): string =>
+  const describe = (f: BotFollowup) =>
     JSON.stringify({
       followupId: f.id,
       title: f.title,
@@ -137,7 +142,7 @@ export function createProactiveService(options: ProactiveServiceOptions) {
   const tool: HubTool = {
     def: toolDef,
     source: "hub",
-    offeredTo: (_userId, bot) =>
+    offeredTo: (_u, bot) =>
       bot?.proactive?.mode === "follow_ups" ||
       bot?.proactive?.mode === "proactive",
     riskFor: (args) => (args.action === "list" ? "read" : "write"),
@@ -171,6 +176,7 @@ export function createProactiveService(options: ProactiveServiceOptions) {
       const sources = ctx.taintSources ?? [];
       if (
         ctx.tainted &&
+        ctx.approvedByUser !== true &&
         (sources.length === 0 || sources.some((s) => s !== "hub"))
       ) {
         return toolError(
@@ -197,8 +203,7 @@ export function createProactiveService(options: ProactiveServiceOptions) {
             "remind_user: no such pending follow-up on this bot",
           );
         }
-        const cancelled = repo.cancelFollowup(ctx.userId, target.id, at);
-        if (!cancelled) {
+        if (!repo.cancelFollowup(ctx.userId, target.id, at)) {
           return toolError(
             "not_found",
             "remind_user: follow-up is no longer pending",
@@ -210,7 +215,6 @@ export function createProactiveService(options: ProactiveServiceOptions) {
           truncated: false,
         };
       }
-
       if (!ctx.conversationId) {
         return toolError(
           "invalid_context",
@@ -234,23 +238,21 @@ export function createProactiveService(options: ProactiveServiceOptions) {
           "remind_user: title and prompt are required",
         );
       }
-      const runAtOrError = resolveRunAtMs(args, at);
-      if (typeof runAtOrError === "string") {
-        return toolError("invalid_args", runAtOrError);
-      }
+      const runAt = resolveRunAtMs(args, at);
+      if (typeof runAt === "string") return toolError("invalid_args", runAt);
       if (repo.countPending(ctx.userId) >= FOLLOWUP_MAX_PER_USER) {
         return toolError(
           "limit_reached",
           `remind_user: at most ${FOLLOWUP_MAX_PER_USER} pending follow-ups are allowed`,
         );
       }
-      const followup = repo.createFollowup(ctx.userId, {
+      const f = repo.createFollowup(ctx.userId, {
         id: newId("followup"),
         botId: ctx.bot.id,
         conversationId: conv.id,
         title,
         prompt,
-        runAt: runAtOrError,
+        runAt,
         tools: [...ctx.bot.tools],
         ...(ctx.runId ? { createdInRunId: ctx.runId } : {}),
         createdAt: at,
@@ -258,7 +260,7 @@ export function createProactiveService(options: ProactiveServiceOptions) {
       });
       return {
         status: "ok",
-        output: `Scheduled: ${describe(followup)}`,
+        output: `Scheduled: ${describe(f)}`,
         truncated: false,
       };
     },
@@ -267,36 +269,38 @@ export function createProactiveService(options: ProactiveServiceOptions) {
   const handler: ConnectionHandler = {
     client: {
       methods: {
-        "followup.list": (conn, p) => {
-          const userId = conn.identity.userId;
-          return {
-            followups: repo.listFollowups(userId, {
-              ...(p.botId ? { botId: p.botId as BotId } : {}),
-              status: "pending",
-              limit: FOLLOWUP_MAX_PER_USER,
-            }),
-          };
-        },
-        "followup.cancel": (conn, p) => {
-          const userId = conn.identity.userId;
-          return {
-            cancelled: repo.cancelFollowup(
-              userId,
-              p.followupId as FollowupId,
-              now(),
-            ),
-          };
-        },
+        "followup.list": (conn, p) => ({
+          followups: repo.listFollowups(conn.identity.userId, {
+            ...(p.botId ? { botId: p.botId as BotId } : {}),
+            status: "pending",
+            limit: FOLLOWUP_MAX_PER_USER,
+          }),
+        }),
+        "followup.cancel": (conn, p) => ({
+          cancelled: repo.cancelFollowup(
+            conn.identity.userId,
+            p.followupId as FollowupId,
+            now(),
+          ),
+        }),
       },
     },
   };
 
-  async function fireFollowup(f: BotFollowup, at: number): Promise<void> {
+  async function fireFollowup(
+    f: BotFollowup,
+    at: number,
+  ): Promise<{ completion: Promise<void> } | null> {
+    if (busyFollowups.has(f.id)) return null;
     if (at - f.runAt > FOLLOWUP_MISSED_AFTER_MS) {
       repo.updateFollowupStatus(f.id, "missed", { updatedAt: at });
-      return;
+      return null;
     }
-    const bot = storage.bots.get(f.userId, f.botId);
+    if (!userActive(f.userId)) {
+      repo.updateFollowupStatus(f.id, "skipped", { updatedAt: at });
+      return null;
+    }
+    const bot = botVisible(f.userId, f.botId);
     const conv = storage.conversations.get(f.userId, f.conversationId);
     if (
       !bot ||
@@ -307,9 +311,9 @@ export function createProactiveService(options: ProactiveServiceOptions) {
         bot.proactive?.mode !== "proactive")
     ) {
       repo.updateFollowupStatus(f.id, "skipped", { updatedAt: at });
-      return;
+      return null;
     }
-
+    busyFollowups.add(f.id);
     let sent: Awaited<ReturnType<AgentLoop["send"]>>;
     try {
       sent = await send(
@@ -325,94 +329,83 @@ export function createProactiveService(options: ProactiveServiceOptions) {
         },
       );
     } catch (e) {
-      if (
-        e instanceof RpcError &&
-        (e.code === ErrorCode.Conflict || e.code === ErrorCode.RateLimited)
-      ) {
-        return;
-      }
+      busyFollowups.delete(f.id);
+      if (isBusyError(e)) return null;
       repo.updateFollowupStatus(f.id, "failed", { updatedAt: now() });
       logger.warn("proactive follow-up failed to start", {
         followupId: f.id,
         error: e instanceof Error ? e.message : "unknown",
       });
-      return;
+      return null;
     }
-
     repo.updateFollowupStatus(f.id, "fired", {
       firedRunId: sent.runId,
       updatedAt: now(),
     });
-    const ended = await sent.done;
-    if (ended.status === "failed") {
-      repo.updateFollowupStatus(f.id, "failed", {
-        firedRunId: sent.runId,
-        updatedAt: now(),
+    const completion = sent.done
+      .then((ended) => {
+        if (ended.status === "failed") {
+          repo.updateFollowupStatus(f.id, "failed", {
+            firedRunId: sent.runId,
+            updatedAt: now(),
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        busyFollowups.delete(f.id);
+        pendingRuns.delete(completion);
       });
-    }
+    pendingRuns.add(completion);
+    return { completion };
   }
 
   async function runCheckIn(
-    userId: BotFollowup["userId"],
-    bot: Bot,
+    c: ProactiveCheckInCandidate,
     at: number,
-  ): Promise<void> {
+  ): Promise<{ completion: Promise<void> } | null> {
+    const { userId, bot, state, mainConversationId, lastMainMessageAt } = c;
+    if (busyBots.has(bot.id) || !userActive(userId)) return null;
     const cfg = bot.proactive;
-    if (cfg?.mode !== "proactive") return;
+    if (cfg?.mode !== "proactive") return null;
     if (
       isInQuietHours(at, cfg.quietHoursStart, cfg.quietHoursEnd, cfg.timezone)
-    ) {
-      return;
-    }
-    const main = storage.conversations.main(userId, bot.id);
-    if (!main || main.archivedAt !== undefined) return;
-    const lastMsgAt = repo.lastConversationMessageAt(userId, main.id);
-    if (lastMsgAt === null) return;
-    if (at - lastMsgAt < PROACTIVE_MIN_IDLE_MINUTES * 60_000) return;
-
-    const state = repo.getState(userId, bot.id);
+    )
+      return null;
+    if (!mainConversationId || lastMainMessageAt === null) return null;
+    if (at - lastMainMessageAt < PROACTIVE_MIN_IDLE_MINUTES * 60_000)
+      return null;
     const recentSent = (state?.sentTimestamps ?? []).filter(
       (ts) => at - ts < DAY_MS,
     );
-    const maxPerDay = cfg.maxPerDay ?? PROACTIVE_DEFAULT_MAX_PER_DAY;
-    if (recentSent.length >= maxPerDay) return;
-
+    if (recentSent.length >= (cfg.maxPerDay ?? PROACTIVE_DEFAULT_MAX_PER_DAY))
+      return null;
     const intervalMs =
       (cfg.checkInIntervalMinutes ?? PROACTIVE_DEFAULT_INTERVAL_MINUTES) *
       60_000;
     if (
       state?.lastCheckinAt !== undefined &&
       at - state.lastCheckinAt < intervalMs
-    ) {
-      return;
-    }
+    )
+      return null;
 
+    busyBots.add(bot.id);
     let sent: Awaited<ReturnType<AgentLoop["send"]>>;
     try {
       sent = await send(
         userId,
-        { conversationId: main.id, text: "" },
-        {
-          proactive: {
-            kind: "checkin",
-            prompt: buildCheckInPrompt(bot),
-          },
-        },
+        { conversationId: mainConversationId, text: "" },
+        { proactive: { kind: "checkin", prompt: buildCheckInPrompt(bot) } },
       );
     } catch (e) {
-      if (
-        e instanceof RpcError &&
-        (e.code === ErrorCode.Conflict || e.code === ErrorCode.RateLimited)
-      ) {
-        return;
-      }
+      busyBots.delete(bot.id);
+      if (isBusyError(e)) return null;
       logger.warn("proactive check-in failed to start", {
         botId: bot.id,
         error: e instanceof Error ? e.message : "unknown",
       });
-      return;
+      return null;
     }
-
     if (storage.bots.get(userId, bot.id)) {
       repo.upsertState(userId, bot.id, {
         lastCheckinAt: at,
@@ -420,45 +413,63 @@ export function createProactiveService(options: ProactiveServiceOptions) {
         updatedAt: at,
       });
     }
-    const ended = await sent.done;
-    const doneAt = now();
-    if (
-      ended.status === "succeeded" &&
-      repo.hasAssistantMessageForRun(userId, ended.id) &&
-      storage.bots.get(userId, bot.id)
-    ) {
-      repo.upsertState(userId, bot.id, {
-        lastCheckinAt: at,
-        lastSentAt: doneAt,
-        sentTimestamps: [...recentSent, doneAt],
-        updatedAt: doneAt,
+    const completion = sent.done
+      .then((ended) => {
+        const doneAt = now();
+        if (
+          ended.status === "succeeded" &&
+          repo.hasAssistantMessageForRun(userId, ended.id) &&
+          storage.bots.get(userId, bot.id)
+        ) {
+          const latest = repo.getState(userId, bot.id);
+          const latestSent = (latest?.sentTimestamps ?? recentSent).filter(
+            (ts) => doneAt - ts < DAY_MS,
+          );
+          repo.upsertState(userId, bot.id, {
+            lastCheckinAt: latest?.lastCheckinAt ?? at,
+            lastSentAt: doneAt,
+            sentTimestamps: [...latestSent, doneAt],
+            updatedAt: doneAt,
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        busyBots.delete(bot.id);
+        pendingRuns.delete(completion);
       });
-    }
+    pendingRuns.add(completion);
+    return { completion };
   }
 
-  async function runTick(): Promise<void> {
+  async function admitTick(): Promise<Promise<void>[]> {
     const at = now();
-    const due = repo.dueFollowups(at);
-    const work: Promise<void>[] = [];
-
-    for (const f of due) {
+    const admissions: Promise<{ completion: Promise<void> } | null>[] = [];
+    for (const f of repo.dueFollowups(at)) {
       if (closed) break;
-      work.push(fireFollowup(f, at));
+      if (!busyFollowups.has(f.id)) admissions.push(fireFollowup(f, at));
     }
-
-    for (const { userId, bot } of repo.listProactiveBots()) {
+    for (const c of repo.listProactiveCheckInCandidates()) {
       if (closed) break;
-      work.push(runCheckIn(userId, bot, at));
+      if (!busyBots.has(c.bot.id)) admissions.push(runCheckIn(c, at));
     }
-
-    await Promise.allSettled(work);
+    const settled = await Promise.allSettled(admissions);
+    return settled.flatMap((item) =>
+      item.status === "fulfilled" && item.value !== null
+        ? [item.value.completion]
+        : [],
+    );
   }
 
   function tick(): Promise<void> {
     if (closed) return Promise.resolve();
     if (ticking && inFlight) return inFlight;
     ticking = true;
-    const p = runTick()
+    let completions: Promise<void>[] = [];
+    const run = admitTick()
+      .then((started) => {
+        completions = started;
+      })
       .catch((e) => {
         logger.warn("proactive scheduler tick failed", {
           error: e instanceof Error ? e.message : "unknown",
@@ -466,18 +477,14 @@ export function createProactiveService(options: ProactiveServiceOptions) {
       })
       .finally(() => {
         ticking = false;
-        if (inFlight === p) inFlight = null;
+        if (inFlight === run) inFlight = null;
       });
-    inFlight = p;
-    return p;
-  }
-
-  function start(): void {
-    if (closed || timer) return;
-    timer = setInterval(() => {
-      void tick();
-    }, pollMs);
-    timer.unref?.();
+    inFlight = run;
+    return run.then(async () => {
+      if (completions.length > 0) {
+        await Promise.race([Promise.allSettled(completions), Bun.sleep(25)]);
+      }
+    });
   }
 
   function stop(): void {
@@ -487,23 +494,26 @@ export function createProactiveService(options: ProactiveServiceOptions) {
     }
   }
 
-  async function close(): Promise<void> {
-    closed = true;
-    stop();
-    if (inFlight) await inFlight;
-  }
-
   return {
     handler,
     tool,
     repo,
     tick,
-    start,
-    stop,
-    close,
-    deleteForBot: (botId: BotId) => {
-      repo.deleteForBot(botId);
+    start() {
+      if (closed || timer) return;
+      timer = setInterval(() => void tick(), pollMs);
+      timer.unref?.();
     },
+    stop,
+    async close() {
+      closed = true;
+      stop();
+      if (inFlight) await inFlight;
+      if (pendingRuns.size > 0) await Promise.allSettled([...pendingRuns]);
+      busyBots.clear();
+      busyFollowups.clear();
+    },
+    deleteForBot: (botId: BotId) => repo.deleteForBot(botId),
   };
 }
 

@@ -1,58 +1,21 @@
 /**
- * The app sign-in flow (U-21): the other half of the mobile app's browser sign-in.
- *
- * The app cannot do passkeys itself: iOS fixes the relying-party id at build time and
- * Android needs the app's signing key in the Hub's `assetlinks.json`, which a Play-signed
- * and an F-Droid-signed build do not share (S-04 §2). So the app opens the Hub's own login
- * page in the **system browser**, where passkeys work for any host name, and the Hub sends
- * the app back a one-time code over the app's custom scheme.
- *
- * The flow, in three steps:
- *
- * 1. `GET /app/login` — a page the Hub serves, with the app's `state` and its callback
- *    scheme in the query. It signs a person in (a passkey, or a password) with the Hub's
- *    own endpoints, so the page ends up with the Hub's session cookie.
- * 2. `POST /api/auth/app/code` — the signed-in page asks for a one-time code bound to that
- *    `state`. The Hub remembers the code for five minutes; the page then redirects to
- *    `bokybot://auth?code=…&state=…`.
- * 3. `POST /api/auth/app/exchange` — the app posts the code and gets a **session token**,
- *    which it keeps in the platform's secure store. The token is a normal Hub session: it
- *    signs the app's WebSocket in (`client.auth { method: "session", token }`) and ends
- *    when the session ends. It inherits the browser session's authentication time.
- *
- * A pairing step-up takes the same callback path, with a code issued only after a passkey
- * assertion. Its exchange updates the existing native bearer session for the same account
- * so a connected app can retry on its existing socket.
- *
- * The code is the only credential in step 3, so that route is the one place a request may
- * come from outside the Hub's own page (a native app sends no `Origin`); the cookie is
- * never what it authenticates.
- *
- * The codes live in memory: they are short-lived and single-use, and a Hub restart in the
- * middle of a sign-in means the app asks again. The `redirect` the app asks for is not
- * trusted: only the pinned `bokybot://auth` scheme is ever redirected to.
+ * Mobile app browser sign-in flow (U-21): `/app/login` and `/api/auth/app/*`.
  */
 import { createHash, randomBytes } from "node:crypto";
 import type { UserId } from "@bokybot/protocol";
-import type { Context } from "hono";
-import type { HubApp, HubEnv } from "../http.ts";
+import type { HubApp } from "../http.ts";
 import type { Logger } from "../log.ts";
 import { readSessionCookie } from "./cookie.ts";
+import { readJsonBody } from "./index.ts";
 import type { Accounts } from "./service.ts";
 import { authenticateSession } from "./session-auth.ts";
 
-/** The scheme the app comes back to. Pinned: the Hub never redirects anywhere else. */
 export const APP_CALLBACK_URL = "bokybot://auth";
-
-/** How long a one-time code may be exchanged. */
 export const APP_CODE_TTL_MS = 5 * 60_000;
-/** How many codes may wait at once; the oldest goes when there are more. */
 export const MAX_PENDING_CODES = 100;
 
 const NO_STORE = { "cache-control": "no-store" };
-/** The state the app generates: it must survive the round trip through the browser. */
 const STATE = /^[A-Za-z0-9_-]{16,128}$/;
-/** The one-time code the Hub mints. */
 const CODE = /^[A-Za-z0-9_-]{16,512}$/;
 const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 
@@ -64,7 +27,6 @@ interface PendingCode {
   reauth?: boolean;
 }
 
-/** Re-authentication always uses PKCE, even for callers that omit it on regular sign-in. */
 export function appPasskeyBinding(value: unknown) {
   if (!value || typeof value !== "object") return null;
   const { state, challenge } = value as Record<string, unknown>;
@@ -76,9 +38,6 @@ export function appPasskeyBinding(value: unknown) {
     : null;
 }
 
-/**
- * The one-time codes waiting to be exchanged. In memory, single use, and short-lived.
- */
 export class AppCodes {
   readonly #pending = new Map<string, PendingCode & { expiresAt: number }>();
   readonly #now: () => number;
@@ -101,16 +60,13 @@ export class AppCodes {
     return code;
   }
 
-  /** The code's record, spent: a code works once, and an expired one never works. */
   take(code: string): PendingCode | null {
     const found = this.#pending.get(code);
     if (found === undefined) return null;
     this.#pending.delete(code);
-    if (found.expiresAt <= this.#now()) return null;
-    return found;
+    return found.expiresAt <= this.#now() ? null : found;
   }
 
-  /** How many codes are waiting. For tests. */
   get size(): number {
     return this.#pending.size;
   }
@@ -120,29 +76,12 @@ export interface AppLoginRoutesOptions {
   accounts: Accounts;
   logger: Logger;
   codes: AppCodes;
-  /** The app's callback scheme. Only this one is ever redirected to. */
   callbackUrl?: string;
 }
 
-/** `/app/login` and `/api/auth/app/*`. Mount with `startHub(config, { routes })`. */
 export function appLoginRoutes(options: AppLoginRoutesOptions) {
   const { accounts, codes, logger } = options;
   const callbackUrl = options.callbackUrl ?? APP_CALLBACK_URL;
-
-  const body = async (
-    c: Context<HubEnv>,
-  ): Promise<Record<string, unknown> | null> => {
-    if (!c.req.header("content-type")?.startsWith("application/json"))
-      return null;
-    try {
-      const v: unknown = await c.req.json();
-      return v && typeof v === "object" && !Array.isArray(v)
-        ? (v as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  };
 
   return (app: HubApp) => {
     app.get("/app/login", (c) => {
@@ -150,16 +89,15 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
       const redirect = c.req.query("redirect") ?? "";
       if (!STATE.test(state))
         return c.text("this sign-in link is not valid", 400, NO_STORE);
-      // The app asks where to return to; only the pinned scheme is ever used, so a link
-      // cannot turn the Hub into a redirector to somewhere else.
       if (redirect !== callbackUrl)
         return c.text("this sign-in link is not for this app", 400, NO_STORE);
       const reauth = c.req.query("reauth") === "1";
       if (
         reauth &&
         !appPasskeyBinding({ state, challenge: c.req.query("challenge") })
-      )
+      ) {
         return c.text("this passkey link is not valid", 400, NO_STORE);
+      }
       return c.html(loginPage(callbackUrl, reauth), 200, NO_STORE);
     });
 
@@ -183,7 +121,7 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
       );
       const userId = token ? accounts.sessionUser(token) : null;
       if (!userId) return c.json({ error: "signed_out" }, 401, NO_STORE);
-      const b = await body(c);
+      const b = await readJsonBody(c);
       const state = typeof b?.state === "string" ? b.state : "";
       if (!STATE.test(state))
         return c.json({ error: "invalid" }, 400, NO_STORE);
@@ -191,8 +129,9 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
       if (
         challenge !== undefined &&
         (typeof challenge !== "string" || !CHALLENGE.test(challenge))
-      )
+      ) {
         return c.json({ error: "invalid" }, 400, NO_STORE);
+      }
       const authAt = token
         ? accounts.sessionAuthTime(accounts.digestOf(token))
         : null;
@@ -209,42 +148,40 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
     });
 
     app.post("/api/auth/app/exchange", async (c) => {
-      const b = await body(c);
+      const b = await readJsonBody(c);
       const code = typeof b?.code === "string" ? b.code : "";
       if (!CODE.test(code)) return c.json({ error: "invalid" }, 400, NO_STORE);
       const pending = codes.take(code);
       if (!pending) return c.json({ error: "invalid" }, 400, NO_STORE);
-      // U-21: a callback intercepted by another Android app is useless without the verifier.
       const verifier = b?.verifier;
-      // AA-01 (Sol's review): an app that sends a verifier started a PKCE sign-in, so its code
-      // must carry a challenge. Otherwise an app that intercepted `bokybot://auth` could mint
-      // an unchallenged code on its own account, hand it back with the intercepted state, and
-      // sign the victim's app into the attacker's account.
-      if (!pending.challenge && verifier !== undefined)
+      if (!pending.challenge && verifier !== undefined) {
         return c.json({ error: "invalid" }, 400, NO_STORE);
+      }
       if (pending.challenge) {
         if (
           typeof verifier !== "string" ||
           !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) ||
           createHash("sha256").update(verifier).digest("base64url") !==
             pending.challenge
-        )
+        ) {
           return c.json({ error: "invalid" }, 400, NO_STORE);
+        }
       }
-      if (pending.reauth !== (b?.reauth === true ? true : undefined))
+      if (pending.reauth !== (b?.reauth === true ? true : undefined)) {
         return c.json({ error: "invalid" }, 400, NO_STORE);
-      if (accounts.roleOf(pending.userId) === null)
+      }
+      if (accounts.roleOf(pending.userId) === null) {
         return c.json({ error: "signed_out" }, 401, NO_STORE);
+      }
       if (pending.reauth) {
         const session = authenticateSession(
           c.req.header("authorization"),
           undefined,
           (token) => (token ? accounts.sessionUser(token) : null),
         );
-        if (!session.ok || session.userId !== pending.userId)
+        if (!session.ok || session.userId !== pending.userId) {
           return c.json({ error: "invalid" }, 401, NO_STORE);
-        // The socket already authenticated with this session digest. Renew its proof
-        // at the assertion time so the next privileged RPC can use the same connection.
+        }
         accounts.markRecent(accounts.digestOf(session.token), pending.authAt);
         return c.json({ token: session.token }, 200, NO_STORE);
       }
@@ -261,13 +198,6 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
   };
 }
 
-/**
- * The sign-in page. It is the Hub's own page, so the session cookie it gets is a normal
- * Hub session; the page's only job is to sign in and hand the app a one-time code.
- *
- * The Hub's CSP allows no inline script and no inline style, so the page loads its script
- * and its stylesheet from the Hub itself.
- */
 function loginPage(callbackUrl: string, reauth: boolean): string {
   return `<!doctype html>
 <html lang="en">
@@ -343,13 +273,6 @@ form {
 }
 `;
 
-/**
- * The page's script. It signs in with the Hub's own endpoints (the same ones the web UI
- * uses), then asks for a one-time code and hands it to the app.
- *
- * The WebAuthn options arrive as base64url strings and go back as base64url strings, which
- * every browser understands — the newer `parseRequestOptionsFromJSON` does not.
- */
 const LOGIN_JS = `const params = new URLSearchParams(location.search);
 const state = params.get("state") ?? "";
 const challenge = params.get("challenge") ?? undefined;
@@ -390,7 +313,6 @@ async function post(path, body) {
   return { ok: res.ok, status: res.status, payload };
 }
 
-/** The app gets the code and goes back to it. */
 function returnToApp(code) {
   if (typeof code !== "string" || code === "") {
     say("the Hub sent no sign-in code");
@@ -418,7 +340,16 @@ async function signInWithPasskey() {
   say("waiting for your passkey…");
   const options = await post("/api/auth/passkey/login/options", {});
   if (!options.ok) {
-    say("this Hub has no passkeys here (" + options.status + ")");
+    const code = options.payload?.error;
+    if (code === "no_passkeys") {
+      say("Passkeys need the Hub's domain name (not an IP address).");
+    } else if (code === "rate_limited") {
+      say("Too many tries. Wait a few minutes, then try again.");
+    } else if (options.status >= 500 || code === "internal_error") {
+      say("The Hub ran into a server error starting passkey sign-in. Try again.");
+    } else {
+      say("Couldn't start passkey sign-in (" + options.status + ").");
+    }
     return;
   }
   const ceremony = options.payload?.ceremony;
@@ -438,12 +369,19 @@ async function signInWithPasskey() {
   let credential;
   try {
     credential = await navigator.credentials.get({ publicKey });
-  } catch {
-    say("the passkey was cancelled");
+  } catch (err) {
+    const name = err && typeof err === "object" ? String(err.name ?? "") : "";
+    if (name === "NotSupportedError") {
+      say("This browser can't use passkeys here.");
+    } else if (name === "SecurityError") {
+      say("Passkeys aren't allowed on this address.");
+    } else {
+      say("the passkey was cancelled");
+    }
     return;
   }
   if (!credential) {
-    say("the passkey was cancelled");
+    say("No passkey was selected. Try again.");
     return;
   }
   const response = {

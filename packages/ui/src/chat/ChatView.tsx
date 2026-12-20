@@ -16,7 +16,9 @@ import {
   useColumnWidth,
   useIsDesktop,
 } from "../shared/ResizableColumn.tsx";
+import { useImmersivePaneActive } from "../shell/immersive-pane.tsx";
 import { useNav } from "../shell/nav-history.ts";
+import { usePowerUser } from "../shell/power-user-context.tsx";
 import { avatarState, dominantState } from "./activity.ts";
 import { BotList } from "./BotList.tsx";
 import { ConversationPane } from "./ConversationPane.tsx";
@@ -57,6 +59,9 @@ export function ChatView({
   xPosts,
   note,
   activeRun,
+  liveText,
+  headerExtras,
+  composerAccessory,
   failedRuns = [],
   lastRun,
   approvals = [],
@@ -110,6 +115,7 @@ export function ChatView({
   share,
   onShareApplied,
   barFooter,
+  mobileNav,
   taskByConversation,
   runs,
   onOpenTask,
@@ -161,6 +167,7 @@ export function ChatView({
   // open bot's chats under its row. OB-81: opening it pushes a history entry, so Back
   // closes it before it leaves the chat.
   const nav = useNav();
+  const powerUser = usePowerUser();
   const [drawerOpen, setDrawerOpen] = useState(initialChatsOpen ?? false);
   const chatsOpen = nav ? nav.state.overlay === "chats" : drawerOpen;
   const openChats = () => {
@@ -248,6 +255,23 @@ export function ChatView({
   const topicStateOf = (id: Conversation["id"]) =>
     avatarState(activity[id], typing && selected?.id === id);
   const draftKey = selected?.id ?? (draft ? `new:${draft.id}` : undefined);
+  // Mobile overhaul: the bottom tab bar belongs to the root screens (the list, the drawer,
+  // the panes). A conversation or immersive detail pane keeps the whole height, its composer
+  // on the bottom edge.
+  const immersivePane = useImmersivePaneActive();
+  const conversationOnScreen = open && !chatsOpen && pane === undefined;
+  const showMobileNav =
+    mobileNav !== undefined &&
+    !desktop &&
+    !conversationOnScreen &&
+    !immersivePane;
+  // Wiki and Tasks are tabs of their own on a phone; only Routines (no tab) keeps "‹ Chats".
+  // Do not gate on `showMobileNav`, so hiding the tab bar for an immersive detail pane does
+  // not bring back the fallback "Back to chats" bar.
+  const paneHasTab =
+    mobileNav !== undefined &&
+    !desktop &&
+    (nav?.state.screen === "wiki" || nav?.state.screen === "tasks");
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       {/* On mobile the list is its own screen; on md+ it is a fixed side column. OB-44: it is
@@ -277,11 +301,61 @@ export function ChatView({
             className="size-7"
           />
           {botsRail ? null : (
-            <span className="truncate font-semibold tracking-tight">
-              BokyBot
-            </span>
+            <>
+              <span className="flex-1 truncate font-semibold tracking-tight">
+                BokyBot
+              </span>
+              {powerUser ? (
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={powerUser.openPalette}
+                    aria-label="Open command palette"
+                    title="Command palette (⌘K / Ctrl+K)"
+                    className="rounded border border-border bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted hover:border-accent/50 hover:text-fg"
+                  >
+                    ⌘K
+                  </button>
+                  <button
+                    type="button"
+                    onClick={powerUser.toggleSplitPane}
+                    aria-label="Toggle split supervision pane"
+                    aria-pressed={powerUser.splitOpen}
+                    title="Toggle desktop split-pane (Supervision, Needs You, Worktree Diff)"
+                    className={`hidden rounded border px-1.5 py-0.5 font-mono text-[11px] lg:inline-block ${
+                      powerUser.splitOpen
+                        ? "border-accent bg-accent/15 text-accent"
+                        : "border-border bg-surface-2 text-muted hover:border-accent/50 hover:text-fg"
+                    }`}
+                  >
+                    ◫
+                  </button>
+                </div>
+              ) : null}
+            </>
           )}
         </div>
+        {desktop && powerUser && powerUser.needsYouCount > 0 ? (
+          <div className="shrink-0 border-b border-border px-2 py-1.5">
+            <button
+              type="button"
+              data-testid="sidebar-needs-you"
+              onClick={powerUser.openNeedsYou}
+              aria-label={`Needs You (${powerUser.needsYouCount})`}
+              title={`Needs You (${powerUser.needsYouCount} pending)`}
+              className={`flex w-full items-center rounded-card border border-warning/40 bg-warning/12 text-xs font-medium text-warning hover:bg-warning/20 ${
+                botsRail
+                  ? "justify-center px-1 py-1.5"
+                  : "justify-between px-2.5 py-1.5"
+              }`}
+            >
+              {botsRail ? null : <span>Needs You</span>}
+              <span className="rounded-full bg-warning/25 px-1.5 py-0.5 font-mono text-[11px] font-semibold">
+                {powerUser.needsYouCount}
+              </span>
+            </button>
+          </div>
+        ) : null}
         {chatsOpen && open ? (
           // OB-86: the phone's Chats screen is this list with the open bot's chats under
           // it; the way back to the chat it came from.
@@ -418,7 +492,7 @@ export function ChatView({
         </div>
         {barFooter ? (
           <div
-            className={`shrink-0 border-t border-border ${
+            className={`shrink-0 border-t border-border empty:hidden has-[>:empty:only-child]:hidden ${
               botsRail ? "p-1" : "p-2"
             }`}
           >
@@ -432,7 +506,7 @@ export function ChatView({
       >
         {pane !== undefined ? (
           <>
-            {onClosePane ? (
+            {onClosePane && !paneHasTab ? (
               // A phone shows the list or the pane, never both: this is the way back, and it
               // also clears the open chat, as tapping Chats in the old bar did.
               <div className="flex shrink-0 items-center border-b border-border bg-surface px-2 py-1 md:hidden">
@@ -440,18 +514,29 @@ export function ChatView({
                   type="button"
                   onClick={onClosePane}
                   aria-label="Back to chats"
-                  className="min-h-11 rounded-card px-2 text-sm text-accent"
+                  title="Back to chats"
+                  className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-card text-accent hover:bg-surface-2"
                 >
-                  ‹ Chats
+                  <span
+                    aria-hidden="true"
+                    className="icon-mask icon-home size-5"
+                  />
                 </button>
               </div>
             ) : null}
-            <div className="min-h-0 flex-1 overflow-y-auto p-4">{pane}</div>
+            <div
+              className={`min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto ${
+                immersivePane ? "p-0" : "p-3"
+              } md:p-4`}
+            >
+              {pane}
+            </div>
           </>
         ) : (
           <ConversationPane
             voice={voice}
             key={selected?.id ?? (draft ? `new:${draft.id}` : "none")}
+            visible={desktop || (open && !chatsOpen)}
             selected={selected}
             starting={draft}
             headerBot={bots?.find((b) => b.id === activeBotId)}
@@ -461,6 +546,9 @@ export function ChatView({
             upload={upload}
             initialComposer={initialComposer}
             activeRun={activeRun}
+            liveText={liveText}
+            headerExtras={headerExtras}
+            composerAccessory={composerAccessory}
             failedRuns={failedRuns}
             lastRun={lastRun}
             approvals={approvals}
@@ -541,6 +629,7 @@ export function ChatView({
           />
         )}
       </section>
+      {showMobileNav ? mobileNav : null}
     </div>
   );
 }

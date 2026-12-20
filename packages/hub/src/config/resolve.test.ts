@@ -3,10 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { newId, RUNTIME_CONFIG_KEYS } from "@bokybot/protocol";
+import { testConfig } from "../../testing/testing.ts";
 import { assembleHub } from "../assemble.ts";
 import { createLogger } from "../log.ts";
 import { openStorage } from "../storage/index.ts";
-import { testConfig } from "../testing.ts";
 import {
   BOOTSTRAP_KEYS,
   CONFIG_SPECS,

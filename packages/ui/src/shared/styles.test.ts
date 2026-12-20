@@ -100,3 +100,61 @@ describe("bot chat font size tokens and rules", () => {
     expect(composerBlock).toContain("line-height: var(--chat-line-height);");
   });
 });
+
+describe("pixel-art home icon mask", () => {
+  test(".icon-home uses crisp pixel-art SVG mask with pixelated rendering", () => {
+    const at = css.indexOf(".icon-home {");
+    expect(at).toBeGreaterThan(-1);
+    const block = css.slice(at, css.indexOf("}", at));
+    expect(block).toContain("image-rendering: pixelated;");
+    const match = block.match(/data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)/);
+    expect(match?.[1]).toBeTruthy();
+    const decoded = Buffer.from(match?.[1] ?? "", "base64").toString("utf8");
+    expect(decoded).toContain('shape-rendering="crispEdges"');
+    expect(decoded).toContain('viewBox="0 0 13 13"');
+  });
+});
+
+describe("composer send icon mask", () => {
+  test(".icon-send defines both mask-image and -webkit-mask-image", () => {
+    const at = css.indexOf(".icon-send {");
+    expect(at).toBeGreaterThan(-1);
+    const block = css.slice(at, css.indexOf("}", at));
+    expect(block).toContain("mask-image: url(");
+    expect(block).toContain("-webkit-mask-image: url(");
+  });
+});
+
+describe("chat message row containment for smooth keyboard resize", () => {
+  test(".chat-message-row isolates layout/style without paint clipping and defers off-screen history", () => {
+    const rowAt = css.indexOf(".chat-message-row {");
+    expect(rowAt).toBeGreaterThan(-1);
+    const rowBlock = css.slice(rowAt, css.indexOf("}", rowAt));
+    expect(rowBlock).toContain("contain: layout style;");
+    expect(rowBlock).toContain("padding-inline-end: 4px;");
+    expect(rowBlock).toContain("margin-inline-end: -4px;");
+    expect(rowBlock).not.toContain("paint");
+
+    const historySelector = ".chat-message-row:not(:nth-last-child(-n + 12)) {";
+    const historyAt = css.indexOf(historySelector);
+    expect(historyAt).toBeGreaterThan(-1);
+    const historyBlock = css.slice(historyAt, css.indexOf("}", historyAt));
+    expect(historyBlock).toContain("content-visibility: auto;");
+    expect(historyBlock).toContain("contain-intrinsic-block-size: auto 96px;");
+  });
+});
+
+describe("swipe-to-reply touch-action and selection rules", () => {
+  test(".message-row-wrap declares touch-action: pan-y and .message-swipe-dragging disables user-select", () => {
+    const wrapAt = css.indexOf(".message-row-wrap {");
+    expect(wrapAt).toBeGreaterThan(-1);
+    const wrapBlock = css.slice(wrapAt, css.indexOf("}", wrapAt));
+    expect(wrapBlock).toMatch(/touch-action:\s*pan-y\b/);
+
+    const draggingAt = css.indexOf(".message-swipe-dragging {");
+    expect(draggingAt).toBeGreaterThan(-1);
+    const draggingBlock = css.slice(draggingAt, css.indexOf("}", draggingAt));
+    expect(draggingBlock).toContain("user-select: none;");
+    expect(draggingBlock).toContain("-webkit-user-select: none;");
+  });
+});

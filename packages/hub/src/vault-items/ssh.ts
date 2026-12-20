@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -19,16 +19,25 @@ import {
   SecretHandle,
   SecretHost,
   SshUsername,
+  type UserId,
   type VaultItem,
 } from "@bokybot/protocol";
 import { z } from "zod";
+import { isPrivilegedCall, vaultSshSummary } from "../approvals/privileged.ts";
 import type { Logger } from "../log.ts";
+import {
+  classifyAddress,
+  defaultLookup,
+  type Lookup,
+  resolveHost,
+} from "../providers/hosts.ts";
 import { scrubError, scrubValues } from "../secrets/redact.ts";
 import type { AuditRepo } from "../storage/index.ts";
 import {
   clipOutput,
   type HubTool,
   type HubToolResult,
+  stripInvisible,
   toolError,
 } from "../tools/types.ts";
 import { VAULT_SSH_TOOL } from "./names.ts";
@@ -64,14 +73,14 @@ function rejectSshKey(
 }
 
 /**
- * Clean up pasted line endings, BOM/zero-width chars, stray surrounding text, and
- * whitespace inside the base64 body, re-wrapping cleanly for OpenSSH libcrypto.
+ * Clean pasted line endings, BOM/zero-width chars, stray surrounding text, and whitespace
+ * inside the base64 body, re-wrapping cleanly for OpenSSH libcrypto.
  */
 export function normalizeSshPrivateKey(raw: string, logger?: Logger): string {
-  const cleaned = raw
+  const trimmed = raw
     .replace(/\uFEFF|[\u200B-\u200D]/g, "")
-    .replace(/\r\n?/g, "\n");
-  const trimmed = cleaned.trim();
+    .replace(/\r\n?/g, "\n")
+    .trim();
 
   if (/^PuTTY-User-Key-File-/i.test(trimmed)) {
     rejectSshKey(
@@ -120,12 +129,11 @@ export function normalizeSshPrivateKey(raw: string, logger?: Logger): string {
     );
   }
 
-  const inner = trimmed.slice(mBegin.index + header.length, endIdx);
-  const rawLines = inner
+  const rawLines = trimmed
+    .slice(mBegin.index + header.length, endIdx)
     .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
   const pemHeaders: string[] = [];
   let idx = 0;
   while (
@@ -135,7 +143,6 @@ export function normalizeSshPrivateKey(raw: string, logger?: Logger): string {
     pemHeaders.push(rawLines[idx] as string);
     idx++;
   }
-
   const b64 = rawLines.slice(idx).join("").replace(/\s+/g, "");
   if (b64.length === 0 || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
     rejectSshKey(
@@ -154,7 +161,6 @@ export function normalizeSshPrivateKey(raw: string, logger?: Logger): string {
   return `${header}\n${headerBlock}${wrapped}\n${footer}\n`;
 }
 
-/** Map OpenSSH key algorithm name to a short human-readable type badge. */
 function sshKeyTypeOf(algo: string): string {
   if (algo === "ssh-ed25519") return "ed25519";
   if (algo === "ssh-rsa") return "rsa";
@@ -164,10 +170,7 @@ function sshKeyTypeOf(algo: string): string {
   return "other";
 }
 
-/**
- * Derive non-secret public key, SHA-256 OpenSSH fingerprint, and algorithm badge
- * from a single-line OpenSSH public key (`ssh-ed25519 AAAA... comment`).
- */
+/** Derive non-secret public key, SHA-256 OpenSSH fingerprint, and algorithm badge. */
 export function fingerprintOfPublicKey(line: string): {
   publicKey: string;
   fingerprint: string;
@@ -179,9 +182,7 @@ export function fingerprintOfPublicKey(line: string): {
       .split("\n")
       .map((l) => l.trim())
       .find((l) => l.length > 0) ?? "";
-  const parts = firstLine.split(/\s+/);
-  const algo = parts[0] ?? "";
-  const b64 = parts[1] ?? "";
+  const [algo = "", b64 = ""] = firstLine.split(/\s+/);
   if (!algo || !b64) {
     throw new RpcError(
       ErrorCode.InvalidParams,
@@ -206,51 +207,121 @@ export function fingerprintOfPublicKey(line: string): {
   };
 }
 
-function writeAskpassFiles(
+async function withTempSshDir<T>(
+  prefix: string,
+  fn: (dir: string) => Promise<T>,
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  try {
+    await chmod(dir, 0o700);
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function writeAskpassFiles(
   dir: string,
   passphrase: string,
-): { askpassFile: string; passFile: string } {
+): Promise<{ askpassFile: string; passFile: string }> {
   const passFile = join(dir, "pass");
   const askpassFile = join(dir, "askpass.sh");
-  writeFileSync(passFile, passphrase, { mode: 0o600 });
-  const escapedPassPath = passFile.replace(/'/g, "'\\''");
-  writeFileSync(askpassFile, `#!/bin/sh\nexec cat '${escapedPassPath}'\n`, {
+  await writeFile(passFile, passphrase, { mode: 0o600 });
+  const escaped = passFile.replace(/'/g, "'\\''");
+  await writeFile(askpassFile, `#!/bin/sh\nexec cat '${escaped}'\n`, {
     mode: 0o700,
   });
   return { askpassFile, passFile };
 }
 
+/** Run a child process asynchronously with timeout, optional abort signal, and safe pipe drain. */
+async function runProcess(
+  cmd: string[],
+  opts: {
+    stdin?: Uint8Array | "ignore";
+    env?: Record<string, string | undefined>;
+    timeoutMs: number;
+    signal?: AbortSignal;
+  },
+): Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+}> {
+  const proc = Bun.spawn(cmd, {
+    stdin: opts.stdin ?? "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(opts.env ? { env: opts.env } : {}),
+  });
+  let timedOut = false;
+  let aborted = false;
+  const kill = () => {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    kill();
+  }, opts.timeoutMs);
+  const onAbort = () => {
+    aborted = true;
+    kill();
+  };
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+  if (opts.signal?.aborted) onAbort();
+  try {
+    const stdoutPromise = new Response(proc.stdout).text();
+    const stderrPromise = new Response(proc.stderr).text();
+    const exitCode = await proc.exited;
+    const pipes = Promise.all([stdoutPromise, stderrPromise]);
+    const [stdout, stderr] =
+      timedOut || aborted
+        ? await Promise.race([
+            pipes,
+            new Promise<[string, string]>((resolve) =>
+              setTimeout(() => resolve(["", ""]), 100),
+            ),
+          ])
+        : await pipes;
+    return { exitCode, stdout, stderr, timedOut, aborted };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
- * Validate an SSH private key (and optional passphrase) using `ssh-keygen -y` inside an
- * ephemeral `0o700` directory, returning normalized private key and public metadata.
+ * Validate an SSH private key (and optional passphrase) asynchronously via `ssh-keygen -y`
+ * inside an ephemeral `0o700` directory, returning normalized private key & public metadata.
  */
-export function inspectSshPrivateKey(
+export async function inspectSshPrivateKey(
   privateKey: string,
   passphrase?: string,
   sshKeygenBin = "ssh-keygen",
   logger?: Logger,
-): {
+): Promise<{
   privateKey: string;
   publicKey: string;
   fingerprint: string;
   keyType: string;
-} {
+}> {
   const normalized = normalizeSshPrivateKey(privateKey, logger);
-  const dir = mkdtempSync(join(tmpdir(), "boky-ssh-key-"));
-  try {
-    chmodSync(dir, 0o700);
+  return withTempSshDir("boky-ssh-key-", async (dir) => {
     const keyFile = join(dir, "id_key");
-    writeFileSync(keyFile, normalized, { mode: 0o600 });
+    await writeFile(keyFile, normalized, { mode: 0o600 });
 
     const res =
       passphrase !== undefined
-        ? (() => {
-            const { askpassFile } = writeAskpassFiles(dir, passphrase);
-            return Bun.spawnSync([sshKeygenBin, "-y", "-f", keyFile], {
-              stdin: "ignore",
-              stdout: "pipe",
-              stderr: "pipe",
-              timeout: 5_000,
+        ? await (async () => {
+            const { askpassFile } = await writeAskpassFiles(dir, passphrase);
+            return runProcess([sshKeygenBin, "-y", "-f", keyFile], {
+              timeoutMs: 5_000,
               env: {
                 ...process.env,
                 DISPLAY: "none",
@@ -259,15 +330,12 @@ export function inspectSshPrivateKey(
               },
             });
           })()
-        : Bun.spawnSync([sshKeygenBin, "-y", "-P", "", "-f", keyFile], {
-            stdin: "ignore",
-            stdout: "pipe",
-            stderr: "pipe",
-            timeout: 5_000,
+        : await runProcess([sshKeygenBin, "-y", "-P", "", "-f", keyFile], {
+            timeoutMs: 5_000,
           });
 
-    if (res.exitCode !== 0) {
-      const errText = new TextDecoder().decode(res.stderr).toLowerCase();
+    if (res.exitCode !== 0 || res.timedOut) {
+      const errText = res.stderr.toLowerCase();
       if (errText.includes("passphrase") || errText.includes("decrypt")) {
         if (passphrase === undefined) {
           rejectSshKey(
@@ -305,36 +373,28 @@ export function inspectSshPrivateKey(
       );
     }
 
-    const pubOut = new TextDecoder().decode(res.stdout);
-    const derived = fingerprintOfPublicKey(pubOut);
-    return { privateKey: normalized, ...derived };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+    return { privateKey: normalized, ...fingerprintOfPublicKey(res.stdout) };
+  });
 }
 
-/**
- * Generate a fresh Ed25519 SSH keypair on the Hub inside an ephemeral `0o700` directory.
- */
-export function generateSshKeypair(
+/** Generate a fresh Ed25519 SSH keypair asynchronously inside an ephemeral `0o700` directory. */
+export async function generateSshKeypair(
   comment?: string,
   sshKeygenBin = "ssh-keygen",
-): {
+): Promise<{
   privateKey: string;
   publicKey: string;
   fingerprint: string;
   keyType: string;
-} {
+}> {
   const safeComment =
     (comment ?? "bokybot")
       .replace(/[^a-zA-Z0-9._@:-]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 64) || "bokybot";
-  const dir = mkdtempSync(join(tmpdir(), "boky-ssh-gen-"));
-  try {
-    chmodSync(dir, 0o700);
+  return withTempSshDir("boky-ssh-gen-", async (dir) => {
     const keyFile = join(dir, "id_ed25519");
-    const res = Bun.spawnSync(
+    const res = await runProcess(
       [
         sshKeygenBin,
         "-t",
@@ -347,27 +407,23 @@ export function generateSshKeypair(
         keyFile,
         "-q",
       ],
-      {
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: 10_000,
-      },
+      { timeoutMs: 10_000 },
     );
-    if (res.exitCode !== 0) {
+    if (res.exitCode !== 0 || res.timedOut) {
       throw new RpcError(
         ErrorCode.Internal,
         "vault.ssh.generate: ssh-keygen could not create an Ed25519 keypair",
       );
     }
-    const privateKey = normalizeSshPrivateKey(readFileSync(keyFile, "utf8"));
-    const derived = fingerprintOfPublicKey(
-      readFileSync(`${keyFile}.pub`, "utf8"),
-    );
-    return { privateKey, ...derived };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+    const [privRaw, pubRaw] = await Promise.all([
+      readFile(keyFile, "utf8"),
+      readFile(`${keyFile}.pub`, "utf8"),
+    ]);
+    return {
+      privateKey: normalizeSshPrivateKey(privRaw),
+      ...fingerprintOfPublicKey(pubRaw),
+    };
+  });
 }
 
 function splitHostPort(host: string): { hostname: string; port?: number } {
@@ -421,7 +477,7 @@ function sshSecretNeedles(values: {
   ];
 }
 
-/** Scrub private key material (full key, body lines, encodings), passphrase, password, and sudo password. */
+/** Scrub private key material, passphrase, password, and sudo password from text. */
 export function scrubSshText(
   logger: Logger,
   text: string,
@@ -442,6 +498,7 @@ function shellSingleQuote(value: string): string {
 // Keep zero single-quote characters in this script body because `wrapRemoteSudoCommand` embeds it inside `'...'`.
 const REMOTE_SUDO_WRAPPER_SCRIPT = [
   '_boky_d=""',
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
   'for _boky_base in "${TMPDIR:-/tmp}" "${HOME:-.}"; do',
   '  _boky_cand="$(mktemp -d "$_boky_base/boky-sudo.XXXXXX" 2>/dev/null)" || continue',
   '  chmod 700 "$_boky_cand" 2>/dev/null || { rm -rf "$_boky_cand"; continue; }',
@@ -509,6 +566,7 @@ const REMOTE_SUDO_WRAPPER_SCRIPT = [
   'chmod 700 "$_boky_d/askpass" "$_boky_d/sudo"',
   'export SUDO_ASKPASS="$_boky_d/askpass"',
   'export PATH="$_boky_d:$PATH"',
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
   '_boky_sh="${SHELL:-/bin/sh}"',
   '[ -x "$_boky_sh" ] || _boky_sh=/bin/sh',
   '"$_boky_sh" -c "$1" </dev/null',
@@ -525,13 +583,25 @@ export function wrapRemoteSudoCommand(command: string): string {
   return `sh -c ${shellSingleQuote(REMOTE_SUDO_WRAPPER_SCRIPT)} _ ${shellSingleQuote(command)}`;
 }
 
+/** Sanitize a userId into a single path segment for tenant-isolated `known_hosts` storage. */
+function safeUserSegment(userId: UserId): string {
+  const cleaned = userId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return cleaned.length > 0 && cleaned !== "." && cleaned !== ".."
+    ? cleaned
+    : "unknown";
+}
+
 export interface VaultSshOptions {
   items: Pick<VaultItems, "resolveForBot"> &
-    Partial<Pick<VaultItems, "sshSudoForBot">>;
+    Partial<Pick<VaultItems, "sshSudoForBot" | "peek" | "list">>;
   audit: Pick<AuditRepo, "open" | "close">;
   dataDir: string;
   knownHostsPath?: string | undefined;
   sshBin?: string | undefined;
+  /** Optional DNS lookup override (defaults to `defaultLookup`). */
+  lookup?: Lookup | undefined;
+  /** Whether `userId` is the Hub owner (may reach private/LAN SSH targets; defaults to false). */
+  isOwner?: ((userId: UserId) => boolean) | undefined;
   logger: Logger;
   now?: () => number;
 }
@@ -539,8 +609,10 @@ export interface VaultSshOptions {
 export function createVaultSsh(options: VaultSshOptions) {
   const now = options.now ?? Date.now;
   const sshBin = options.sshBin ?? "ssh";
-  const knownHostsPath =
-    options.knownHostsPath ?? join(options.dataDir, "ssh", "known_hosts");
+  const lookup = options.lookup ?? defaultLookup;
+  const knownHostsFor = (userId: UserId): string =>
+    options.knownHostsPath ??
+    join(options.dataDir, "ssh", safeUserSegment(userId), "known_hosts");
 
   const params = z
     .object({
@@ -573,6 +645,28 @@ export function createVaultSsh(options: VaultSshOptions) {
       egress: true,
     }),
     source: "shell",
+    summarize(args, userId) {
+      const handle = typeof args.item === "string" ? args.item : undefined;
+      const item =
+        handle !== undefined
+          ? (options.items.peek?.(userId, handle) ??
+            options.items.list?.(userId).find((i) => i.id === handle) ??
+            null)
+          : null;
+      const meta = item
+        ? {
+            name: stripInvisible(item.name),
+            ...(item.sshUsername !== undefined
+              ? { sshUsername: stripInvisible(item.sshUsername) }
+              : {}),
+          }
+        : null;
+      return vaultSshSummary(
+        args,
+        meta,
+        isPrivilegedCall({ tool: VAULT_SSH_TOOL, args }),
+      );
+    },
     async run(raw, ctx): Promise<HubToolResult> {
       const parsed = params.safeParse(raw);
       if (!parsed.success) {
@@ -602,6 +696,31 @@ export function createVaultSsh(options: VaultSshOptions) {
         );
       }
       const effectivePort = port ?? target.port ?? 22;
+
+      // Egress check: block forbidden/metadata addresses for everyone and private/LAN IPs for non-owners.
+      const allowPrivate = options.isOwner?.(ctx.userId) === true;
+      const addresses = await resolveHost(target.hostname, lookup);
+      if (addresses === null) {
+        return toolError(
+          "blocked_address",
+          `${VAULT_SSH_TOOL}: that host could not be resolved`,
+        );
+      }
+      for (const addr of addresses) {
+        const cls = classifyAddress(addr);
+        if (cls === "forbidden") {
+          return toolError(
+            "blocked_address",
+            `${VAULT_SSH_TOOL}: that host is a forbidden or link-local address`,
+          );
+        }
+        if ((cls === "private" || cls === "proxy") && !allowPrivate) {
+          return toolError(
+            "blocked_address",
+            `${VAULT_SSH_TOOL}: only the Hub owner may connect to private network hosts`,
+          );
+        }
+      }
 
       let resolved: VaultUse<"ssh_key"> | VaultUse<"sudo"> =
         options.items.resolveForBot(
@@ -646,13 +765,11 @@ export function createVaultSsh(options: VaultSshOptions) {
             `${VAULT_SSH_TOOL}: sudo password must be a single line for SSH`,
           );
         }
-      } else {
-        if (!sshHostAllowed(item.hosts, target.hostname, effectivePort)) {
-          return toolError(
-            "denied",
-            `${VAULT_SSH_TOOL}: that SSH credential is restricted to its allowed hosts`,
-          );
-        }
+      } else if (!sshHostAllowed(item.hosts, target.hostname, effectivePort)) {
+        return toolError(
+          "denied",
+          `${VAULT_SSH_TOOL}: that SSH credential is restricted to its allowed hosts`,
+        );
       }
 
       const effectiveUser = user ?? item.sshUsername;
@@ -711,7 +828,6 @@ export function createVaultSsh(options: VaultSshOptions) {
         explicitSudo = { item: sItem, password: sr.values.password };
       }
 
-      // Now that preflight checks passed, record `lastUsedAt` and `vault.used`.
       const recorded = options.items.resolveForBot(
         { userId: ctx.userId, bot: ctx.bot },
         handle,
@@ -723,7 +839,6 @@ export function createVaultSsh(options: VaultSshOptions) {
           `${VAULT_SSH_TOOL}: ${recorded.error}`,
         );
       }
-
       if (ctx.signal.aborted) {
         return toolError("aborted", `${VAULT_SSH_TOOL}: aborted`);
       }
@@ -788,7 +903,8 @@ export function createVaultSsh(options: VaultSshOptions) {
       };
       const secretNeedles = sshSecretNeedles(secretValues);
 
-      mkdirSync(dirname(knownHostsPath), { recursive: true, mode: 0o700 });
+      const knownHostsPath = knownHostsFor(ctx.userId);
+      await mkdir(dirname(knownHostsPath), { recursive: true, mode: 0o700 });
 
       const argsHash = await hashArgs({
         item: handle,
@@ -825,204 +941,156 @@ export function createVaultSsh(options: VaultSshOptions) {
 
       const remoteCommand =
         sudoPassword !== undefined ? wrapRemoteSudoCommand(command) : command;
-      const tmpDir = mkdtempSync(join(tmpdir(), "boky-ssh-run-"));
-      let timedOut = false;
-      let aborted = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
+      const commonArgs = [
+        // Never read the Hub host's ~/.ssh/config (ProxyCommand, LocalCommand, IdentityFile).
+        "-F",
+        "/dev/null",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        `UserKnownHostsFile=${knownHostsPath}`,
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-p",
+        String(effectivePort),
+        "--",
+        `${effectiveUser}@${target.hostname}`,
+        remoteCommand,
+      ];
 
       try {
-        chmodSync(tmpDir, 0o700);
-        const env: Record<string, string | undefined> = { ...process.env };
-        delete env.SSH_AUTH_SOCK;
+        return await withTempSshDir("boky-ssh-run-", async (tmpDir) => {
+          const env: Record<string, string | undefined> = { ...process.env };
+          delete env.SSH_AUTH_SOCK;
+          const setAskpass = async (secret: string) => {
+            const { askpassFile } = await writeAskpassFiles(tmpDir, secret);
+            env.DISPLAY = "none";
+            env.SSH_ASKPASS = askpassFile;
+            env.SSH_ASKPASS_REQUIRE = "force";
+          };
 
-        let sshArgs: string[];
-        if (loginPassword !== undefined) {
-          const { askpassFile } = writeAskpassFiles(tmpDir, loginPassword);
-          env.DISPLAY = "none";
-          env.SSH_ASKPASS = askpassFile;
-          env.SSH_ASKPASS_REQUIRE = "force";
-          sshArgs = [
-            "-o",
-            "PubkeyAuthentication=no",
-            "-o",
-            "PasswordAuthentication=yes",
-            "-o",
-            "KbdInteractiveAuthentication=yes",
-            "-o",
-            "PreferredAuthentications=password,keyboard-interactive",
-            "-o",
-            "NumberOfPasswordPrompts=1",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            `UserKnownHostsFile=${knownHostsPath}`,
-            "-o",
-            "ConnectTimeout=15",
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "BatchMode=no",
-            "-p",
-            String(effectivePort),
-            "--",
-            `${effectiveUser}@${target.hostname}`,
-            remoteCommand,
-          ];
-        } else {
-          if (values.type !== "ssh_key" || values.privateKey === undefined) {
+          let authArgs: string[];
+          if (loginPassword !== undefined) {
+            await setAskpass(loginPassword);
+            authArgs = [
+              "-o",
+              "PubkeyAuthentication=no",
+              "-o",
+              "PasswordAuthentication=yes",
+              "-o",
+              "KbdInteractiveAuthentication=yes",
+              "-o",
+              "PreferredAuthentications=password,keyboard-interactive",
+              "-o",
+              "NumberOfPasswordPrompts=1",
+              "-o",
+              "BatchMode=no",
+            ];
+          } else {
+            if (values.type !== "ssh_key" || values.privateKey === undefined) {
+              options.audit.close(ctx.userId, auditId, {
+                status: "error",
+                closedAt: now(),
+              });
+              return toolError(
+                "ssh_failed",
+                `${VAULT_SSH_TOOL}: SSH credential has no private key or password`,
+              );
+            }
+            const keyFile = join(tmpDir, "id_key");
+            await writeFile(
+              keyFile,
+              normalizeSshPrivateKey(values.privateKey),
+              {
+                mode: 0o600,
+              },
+            );
+            if (values.passphrase !== undefined) {
+              await setAskpass(values.passphrase);
+            }
+            authArgs = [
+              "-i",
+              keyFile,
+              "-o",
+              "IdentitiesOnly=yes",
+              "-o",
+              "PreferredAuthentications=publickey",
+              "-o",
+              values.passphrase !== undefined
+                ? "BatchMode=no"
+                : "BatchMode=yes",
+            ];
+          }
+
+          const timeout = timeoutMs ?? DEFAULT_SSH_TIMEOUT_MS;
+          const proc = await runProcess([sshBin, ...authArgs, ...commonArgs], {
+            stdin:
+              sudoPassword !== undefined
+                ? new TextEncoder().encode(`${sudoPassword}\n`)
+                : "ignore",
+            env,
+            timeoutMs: timeout,
+            signal: ctx.signal,
+          });
+          const combined =
+            proc.stdout.length > 0 && proc.stderr.length > 0
+              ? `${proc.stdout.replace(/\n$/, "")}\n${proc.stderr}`
+              : proc.stdout || proc.stderr;
+          const scrubbed = scrubSshText(options.logger, combined, secretValues);
+
+          if (proc.timedOut) {
+            options.audit.close(ctx.userId, auditId, {
+              status: "timeout",
+              closedAt: now(),
+            });
+            return {
+              status: "error",
+              ...clipOutput(scrubbed, LIMITS.toolOutput),
+              error: scrubError(
+                options.logger,
+                {
+                  code: "timeout",
+                  message: `${VAULT_SSH_TOOL}: command timed out after ${timeout}ms`,
+                },
+                ...secretNeedles,
+              ),
+            };
+          }
+          if (proc.aborted) {
+            options.audit.close(ctx.userId, auditId, {
+              status: "aborted",
+              closedAt: now(),
+            });
+            return toolError("aborted", `${VAULT_SSH_TOOL}: aborted`);
+          }
+          if (proc.exitCode !== 0) {
             options.audit.close(ctx.userId, auditId, {
               status: "error",
               closedAt: now(),
             });
-            return toolError(
-              "ssh_failed",
-              `${VAULT_SSH_TOOL}: SSH credential has no private key or password`,
-            );
+            return {
+              status: "error",
+              ...clipOutput(scrubbed, LIMITS.toolOutput),
+              error: scrubError(
+                options.logger,
+                {
+                  code: "exit_nonzero",
+                  message: `${VAULT_SSH_TOOL}: ssh exited with code ${proc.exitCode}`,
+                },
+                ...secretNeedles,
+              ),
+            };
           }
-          const keyFile = join(tmpDir, "id_key");
-          writeFileSync(keyFile, normalizeSshPrivateKey(values.privateKey), {
-            mode: 0o600,
+          options.audit.close(ctx.userId, auditId, {
+            status: "ok",
+            closedAt: now(),
           });
-          if (values.passphrase !== undefined) {
-            const { askpassFile } = writeAskpassFiles(
-              tmpDir,
-              values.passphrase,
-            );
-            env.DISPLAY = "none";
-            env.SSH_ASKPASS = askpassFile;
-            env.SSH_ASKPASS_REQUIRE = "force";
-          }
-          sshArgs = [
-            "-i",
-            keyFile,
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "PreferredAuthentications=publickey",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            `UserKnownHostsFile=${knownHostsPath}`,
-            "-o",
-            "ConnectTimeout=15",
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            values.passphrase !== undefined ? "BatchMode=no" : "BatchMode=yes",
-            "-p",
-            String(effectivePort),
-            "--",
-            `${effectiveUser}@${target.hostname}`,
-            remoteCommand,
-          ];
-        }
-
-        const proc = Bun.spawn([sshBin, ...sshArgs], {
-          stdin:
-            sudoPassword !== undefined
-              ? new TextEncoder().encode(`${sudoPassword}\n`)
-              : "ignore",
-          stdout: "pipe",
-          stderr: "pipe",
-          env,
+          return { status: "ok", ...clipOutput(scrubbed, LIMITS.toolOutput) };
         });
-
-        const timeout = timeoutMs ?? DEFAULT_SSH_TIMEOUT_MS;
-        timer = setTimeout(() => {
-          timedOut = true;
-          try {
-            proc.kill("SIGKILL");
-          } catch {}
-        }, timeout);
-        onAbort = () => {
-          aborted = true;
-          try {
-            proc.kill("SIGKILL");
-          } catch {}
-        };
-        ctx.signal.addEventListener("abort", onAbort, { once: true });
-
-        const stdoutPromise = new Response(proc.stdout).text();
-        const stderrPromise = new Response(proc.stderr).text();
-        const exitCode = await proc.exited;
-        const pipes = Promise.all([stdoutPromise, stderrPromise]);
-        const [stdout, stderr] =
-          timedOut || aborted
-            ? await Promise.race([
-                pipes,
-                new Promise<[string, string]>((resolve) =>
-                  setTimeout(() => resolve(["", ""]), 100),
-                ),
-              ])
-            : await pipes;
-
-        const combined =
-          stdout.length > 0 && stderr.length > 0
-            ? `${stdout.replace(/\n$/, "")}\n${stderr}`
-            : stdout || stderr;
-        const scrubbed = scrubSshText(options.logger, combined, secretValues);
-
-        if (timedOut) {
-          options.audit.close(ctx.userId, auditId, {
-            status: "timeout",
-            closedAt: now(),
-          });
-          const clipped = clipOutput(scrubbed, LIMITS.toolOutput);
-          return {
-            status: "error",
-            ...clipped,
-            error: scrubError(
-              options.logger,
-              {
-                code: "timeout",
-                message: `${VAULT_SSH_TOOL}: command timed out after ${timeout}ms`,
-              },
-              ...secretNeedles,
-            ),
-          };
-        }
-
-        if (aborted) {
-          options.audit.close(ctx.userId, auditId, {
-            status: "aborted",
-            closedAt: now(),
-          });
-          return toolError("aborted", `${VAULT_SSH_TOOL}: aborted`);
-        }
-
-        if (exitCode !== 0) {
-          options.audit.close(ctx.userId, auditId, {
-            status: "error",
-            closedAt: now(),
-          });
-          const clipped = clipOutput(scrubbed, LIMITS.toolOutput);
-          return {
-            status: "error",
-            ...clipped,
-            error: scrubError(
-              options.logger,
-              {
-                code: "exit_nonzero",
-                message: `${VAULT_SSH_TOOL}: ssh exited with code ${exitCode}`,
-              },
-              ...secretNeedles,
-            ),
-          };
-        }
-
-        options.audit.close(ctx.userId, auditId, {
-          status: "ok",
-          closedAt: now(),
-        });
-        return {
-          status: "ok",
-          ...clipOutput(scrubbed, LIMITS.toolOutput),
-        };
       } catch (e) {
         options.audit.close(ctx.userId, auditId, {
           status: "error",
@@ -1036,12 +1104,6 @@ export function createVaultSsh(options: VaultSshOptions) {
           "ssh_failed",
           scrubSshText(options.logger, msg, secretValues),
         );
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-        if (onAbort !== undefined) {
-          ctx.signal.removeEventListener("abort", onAbort);
-        }
-        rmSync(tmpDir, { recursive: true, force: true });
       }
     },
   };

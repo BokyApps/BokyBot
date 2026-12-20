@@ -25,6 +25,7 @@ import {
   useProviderRead,
 } from "../brains/useProviderRead.ts";
 import { AttachmentList } from "../chat/AttachmentList.tsx";
+import { useBackDismiss } from "../shell/nav-layer.ts";
 
 export type CapabilitiesClient = Pick<
   HubClient,
@@ -495,7 +496,7 @@ function CapabilityRow({
         </p>
       ) : null}
       {reason ? <p className="text-sm text-muted">{reason}</p> : null}
-      {onTest && slot !== "stt" ? (
+      {onTest && slot !== "stt" && ready ? (
         showText ? (
           <label className="flex min-w-0 flex-col gap-1 text-sm">
             Test text
@@ -835,7 +836,11 @@ export function CapabilitiesPanel({
     }
   }
   return (
-    <section aria-label="Capabilities" className="flex min-w-0 flex-col gap-4">
+    <section
+      id="settings-capabilities"
+      aria-label="Capabilities"
+      className="flex min-w-0 scroll-mt-4 flex-col gap-4"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-semibold">Capabilities</h2>
         <button
@@ -1146,6 +1151,7 @@ function DeleteRecipeDialog({
   const cancelButton = useRef<HTMLButtonElement>(null);
   const cancel = useRef(onCancel);
   cancel.current = onCancel;
+  useBackDismiss(true, onCancel, "delete-recipe");
   useEffect(() => {
     const opener = document.activeElement;
     cancelButton.current?.focus();

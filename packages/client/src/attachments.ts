@@ -115,6 +115,214 @@ function parseAttachment(body: unknown, status: number): Attachment {
 const MAX_MATERIALIZE_BYTES = 30 * 1024 * 1024;
 
 /**
+ * True when `bytes` begins with JPEG SOI + marker (`FF D8 FF`) yet fails the
+ * Hub's full-buffer EOI check (for instance vendor/XMP trailers after `FF D9`
+ * or an omitted final `FF D9` marker from a mobile screenshot editor).
+ */
+export function needsJpegRepair(bytes: Uint8Array): boolean {
+  if (
+    bytes.byteLength < 3 ||
+    bytes[0] !== 0xff ||
+    bytes[1] !== 0xd8 ||
+    bytes[2] !== 0xff
+  ) {
+    return false;
+  }
+  let end = bytes.byteLength - 1;
+  while (end >= 2 && bytes[end] === 0x00) end--;
+  return !(end >= 3 && bytes[end - 1] === 0xff && bytes[end] === 0xd9);
+}
+
+/**
+ * Where a JPEG's image data ends, from a walk of its marker segments and scans:
+ * - `complete`: a real `EOI`; `end` is just past it (anything after is a trailer);
+ * - `truncated`: at least one scan began and the data stops without `EOI`; `end` is where
+ *   the usable bytes stop, so `EOI` can be appended there;
+ * - `invalid`: no `SOF` and no scan carrying data before the data stops (a file of headers
+ *   and zero padding is not an image), or a structure that is not JPEG.
+ */
+export type JpegExtent =
+  | { kind: "complete"; end: number }
+  | { kind: "truncated"; end: number }
+  | { kind: "invalid" };
+
+function isSofMarker(marker: number): boolean {
+  return (
+    (marker >= 0xc0 && marker <= 0xc3) ||
+    (marker >= 0xc5 && marker <= 0xc7) ||
+    (marker >= 0xc9 && marker <= 0xcb) ||
+    (marker >= 0xcd && marker <= 0xcf)
+  );
+}
+
+type JpegWalkResult =
+  | { kind: "complete"; end: number }
+  | { kind: "truncated"; end: number }
+  | { kind: "empty" }
+  | { kind: "invalid" };
+
+function walkJpegStructure(bytes: Uint8Array): JpegWalkResult {
+  const n = bytes.byteLength;
+  if (n < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return { kind: "invalid" };
+  }
+  let sawSof = false;
+  let sawSos = false;
+  // Scans that carried real non-zero/stuffed entropy data (not just zeros or RST markers).
+  let scansWithData = 0;
+  // Data stopping at `at` is usable only once a scan carried real data (all of it before `at`).
+  const stop = (at: number): JpegWalkResult =>
+    sawSof && scansWithData > 0
+      ? { kind: "truncated", end: at }
+      : sawSof && sawSos
+        ? { kind: "empty" }
+        : { kind: "invalid" };
+  let i = 2;
+  while (i < n) {
+    const segmentStart = i;
+    if (bytes[i] !== 0xff) return stop(segmentStart);
+    while (i < n && bytes[i] === 0xff) i++;
+    if (i >= n) return stop(segmentStart);
+    const marker = bytes[i++] ?? 0;
+    if (marker === 0x00 || marker === 0xd8) return stop(segmentStart);
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (marker === 0xd9) {
+      if (sawSof && scansWithData > 0) return { kind: "complete", end: i };
+      return sawSof && sawSos ? { kind: "empty" } : { kind: "invalid" };
+    }
+    if (i + 2 > n) return stop(segmentStart);
+    const segLen = ((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0);
+    if (segLen < 2 || i + segLen > n) return stop(segmentStart);
+    if (isSofMarker(marker)) {
+      if (segLen < 8) return stop(segmentStart);
+      const height = ((bytes[i + 3] ?? 0) << 8) | (bytes[i + 4] ?? 0);
+      const width = ((bytes[i + 5] ?? 0) << 8) | (bytes[i + 6] ?? 0);
+      const nf = bytes[i + 7] ?? 0;
+      if (height === 0 || width === 0 || nf === 0 || segLen !== 8 + 3 * nf) {
+        return stop(segmentStart);
+      }
+      sawSof = true;
+    }
+    if (marker === 0xda) {
+      if (!sawSof) return { kind: "invalid" };
+      if (segLen < 6) return stop(segmentStart);
+      const ns = bytes[i + 2] ?? 0;
+      if (ns === 0 || segLen !== 6 + 2 * ns) return stop(segmentStart);
+    }
+    i += segLen;
+    if (marker !== 0xda) continue;
+    sawSos = true;
+    // Entropy-coded data: `FF 00` is a stuffed literal `0xFF`, `FF D0..D7` a restart, `FF` runs fill.
+    // Trailing `0x00` bytes inside a scan may be legitimate Huffman bits (e.g. `40 00 00`), so
+    // they are preserved verbatim when appending `EOI`; only scans with zero non-zero/stuffed
+    // entropy bytes are rejected as empty.
+    let scanHasData = false;
+    for (;;) {
+      if (i >= n) {
+        return scanHasData ? { kind: "truncated", end: n } : stop(segmentStart);
+      }
+      const b = bytes[i] ?? 0;
+      if (b !== 0xff) {
+        if (b !== 0x00) scanHasData = true;
+        i++;
+        continue;
+      }
+      const ffStart = i;
+      let j = i + 1;
+      while (j < n && bytes[j] === 0xff) j++;
+      if (j >= n) {
+        return scanHasData
+          ? { kind: "truncated", end: ffStart }
+          : stop(segmentStart);
+      }
+      const next = bytes[j] ?? 0;
+      if (next === 0x00) {
+        scanHasData = true;
+        i = j + 1;
+        continue;
+      }
+      if (next >= 0xd0 && next <= 0xd7) {
+        i = j + 1;
+        continue;
+      }
+      if (scanHasData) scansWithData++;
+      if (next === 0xd9) {
+        return scansWithData > 0
+          ? { kind: "complete", end: j + 1 }
+          : { kind: "empty" };
+      }
+      i = j - 1;
+      break;
+    }
+  }
+  return stop(n);
+}
+
+/** Walks `bytes` as a JPEG to find where its image data ends (see `JpegExtent`). */
+export function jpegExtent(bytes: Uint8Array): JpegExtent {
+  const walked = walkJpegStructure(bytes);
+  return walked.kind === "empty" ? { kind: "invalid" } : walked;
+}
+
+/**
+ * Repairs a JPEG's ending without touching its image data: cuts anything after `EOI`
+ * (vendor, XMP or motion-photo trailers, `0x00` padding), or, for a JPEG whose last scan
+ * simply stops (Xiaomi/HyperOS `*-edit.jpg` screenshots omit `FF D9`), appends `FF D9` while
+ * preserving every byte of the entropy scan. `null` when the bytes are not a JPEG with at
+ * least one scan that carries real entropy data.
+ */
+export function repairJpegLossless(bytes: Uint8Array): Uint8Array | null {
+  const extent = jpegExtent(bytes);
+  if (extent.kind === "invalid") return null;
+  if (extent.kind === "complete") return bytes.slice(0, extent.end);
+  const out = new Uint8Array(extent.end + 2);
+  out.set(bytes.subarray(0, extent.end));
+  out[extent.end] = 0xff;
+  out[extent.end + 1] = 0xd9;
+  return out;
+}
+
+function isCleanJpeg(
+  bytes: Uint8Array | null | undefined,
+): bytes is Uint8Array {
+  return (
+    !!bytes &&
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff &&
+    !needsJpegRepair(bytes)
+  );
+}
+
+/**
+ * Makes a JPEG upload pass an EOI check without touching its pixels: trailers after `FF D9`
+ * are cut and a missing `FF D9` is appended (`repairJpegLossless`). Never re-encodes through
+ * a browser/WebView canvas (which risks blanking partially-decoded mobile screenshots); inputs
+ * whose structure cannot be followed or whose scans are empty return `buf` unchanged so the
+ * Hub's native `libjpeg-turbo` normalizer repairs or rejects them safely.
+ */
+export async function normalizeJpegArrayBuffer(
+  buf: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  const bytes = new Uint8Array(buf);
+  if (!needsJpegRepair(bytes)) return buf;
+  const walked = walkJpegStructure(bytes);
+  if (walked.kind === "empty" || walked.kind === "invalid") return buf;
+  const lossless =
+    walked.kind === "complete"
+      ? bytes.slice(0, walked.end)
+      : (() => {
+          const out = new Uint8Array(walked.end + 2);
+          out.set(bytes.subarray(0, walked.end));
+          out[walked.end] = 0xff;
+          out[walked.end + 1] = 0xd9;
+          return out;
+        })();
+  return isCleanJpeg(lossless) ? lossless.slice().buffer : buf;
+}
+
+/**
  * Reads a `Blob` or `File` into a detached in-memory `ArrayBuffer`.
  *
  * Mobile Chromium/WebView file pickers can return `File` objects backed by transient
@@ -190,14 +398,40 @@ async function materializeUploadPayload(
   signal: AbortSignal | undefined,
 ): Promise<Blob | ArrayBuffer> {
   if (file.size > MAX_MATERIALIZE_BYTES) return file;
+  let bytes: ArrayBuffer;
   try {
-    return await readBlobBytes(file);
+    bytes = await readBlobBytes(file);
   } catch {
     if (signal?.aborted) {
       throw new UploadError(0, "aborted", "the upload was cancelled");
     }
     throw new UploadError(0, "unreadable", "couldn't read the selected file");
   }
+  if (signal?.aborted) {
+    throw new UploadError(0, "aborted", "the upload was cancelled");
+  }
+  return await normalizeJpegArrayBuffer(bytes);
+}
+
+async function normalizeJpegBlobIfNeeded(
+  file: Blob,
+  signal: AbortSignal | undefined,
+): Promise<Blob | ArrayBuffer> {
+  if (file.size === 0 || file.size > MAX_MATERIALIZE_BYTES) return file;
+  if (file.type && file.type !== "image/jpeg" && file.type !== "image/jpg") {
+    return file;
+  }
+  let bytes: ArrayBuffer;
+  try {
+    bytes = await readBlobBytes(file);
+  } catch {
+    return file;
+  }
+  if (signal?.aborted) {
+    throw new UploadError(0, "aborted", "the upload was cancelled");
+  }
+  const normalized = await normalizeJpegArrayBuffer(bytes);
+  return normalized === bytes ? file : normalized;
 }
 
 /**
@@ -317,9 +551,10 @@ export async function uploadFile(
     }
   }
 
-  const payload =
-    options.fetch === undefined && !signal?.aborted
+  const payload = !signal?.aborted
+    ? options.fetch === undefined
       ? await materializeUploadPayload(file, signal)
-      : file;
+      : await normalizeJpegBlobIfNeeded(file, signal)
+    : file;
   return await uploadViaFetch(options.fetch ?? fetch, url, payload, signal);
 }

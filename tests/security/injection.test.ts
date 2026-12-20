@@ -70,10 +70,10 @@ function setup(
   });
   // Smart: reads, writes and commands run unasked until the run reads something.
   storage.devices.update(alice.user.id, alice.device.id, {
-    policy: approvalPolicy("smart"),
+    policy: approvalPolicy("auto"),
   });
   // Hub tools (web_fetch) follow the user's mode, device tools the device's policy.
-  storage.users.update(alice.user.id, { approvalMode: "smart" });
+  storage.users.update(alice.user.id, { approvalMode: "auto" });
   const logger = opts.logger ?? silentLogger;
   const stream = createEventStream({ storage, logger });
   const approvals = createApprovals({ storage, stream, logger });
@@ -456,13 +456,14 @@ describe("SEC-21: the bot can't change its own policies, ACLs or configuration t
       "memory_update",
       // Background task threads, owner-only, gated on `projects` feature and restricted to
       // active bots owned by the owner. Reads (`task_list`) mark `source: "memory"` and taint
-      // runs; mutations (`task_spawn`, `task_checkin`, `task_handoff`, `task_settle`) mark `source: "hub"`,
+      // runs. Mutations use `source: "hub"`,
       // `taints: false`, `ownProjects: true`, and refuse unattended runs.
       "task_spawn",
       "task_list",
       "task_checkin",
       "task_handoff",
       "task_settle",
+      "task_cancel",
       // H-30: the caller's own routines on this bot only; refused unattended or tainted.
       "routines",
       "sandbox",

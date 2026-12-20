@@ -1,44 +1,7 @@
 import type { Migration } from "./legacy-v0-v99.ts";
 
-/**
- * Widens `vault_items.type` CHECK constraint to accept `'ssh_key'`, preserving every
- * existing row and both indexes (same rebuild pattern as `v107_vault_sudo`).
- */
 export const v111VaultSshKey: Migration = {
   version: 111,
   name: "vault_ssh_key",
-  sql: `CREATE TABLE vault_items_v111 (
-      id           TEXT PRIMARY KEY,
-      user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-      type         TEXT NOT NULL CHECK (type IN ('api_key', 'login', 'passkey', 'card', 'sudo', 'ssh_key')),
-      name         TEXT NOT NULL,
-      fields       TEXT NOT NULL CHECK (json_valid(fields)),
-      bots         TEXT NOT NULL CHECK (json_valid(bots)),
-      status       TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
-      source       TEXT NOT NULL CHECK (source IN ('settings', 'chat', 'quarantine', 'import')),
-      bot_id       TEXT,
-      has_username INTEGER NOT NULL CHECK (has_username IN (0, 1)),
-      has_password INTEGER NOT NULL CHECK (has_password IN (0, 1)),
-      has_totp     INTEGER NOT NULL CHECK (has_totp IN (0, 1)),
-      has_note     INTEGER NOT NULL CHECK (has_note IN (0, 1)),
-      rp_id        TEXT,
-      brand        TEXT,
-      last4        TEXT CHECK (last4 IS NULL OR (length(last4) = 4 AND last4 NOT GLOB '*[^0-9]*')),
-      expires_at   INTEGER,
-      created_at   INTEGER NOT NULL,
-      updated_at   INTEGER NOT NULL,
-      last_used_at INTEGER,
-      UNIQUE (id, user_id)
-    ) STRICT;
-    INSERT INTO vault_items_v111 (id, user_id, type, name, fields, bots, status, source, bot_id,
-        has_username, has_password, has_totp, has_note, rp_id, brand, last4, expires_at,
-        created_at, updated_at, last_used_at)
-      SELECT id, user_id, type, name, fields, bots, status, source, bot_id,
-        has_username, has_password, has_totp, has_note, rp_id, brand, last4, expires_at,
-        created_at, updated_at, last_used_at
-      FROM vault_items;
-    DROP TABLE vault_items;
-    ALTER TABLE vault_items_v111 RENAME TO vault_items;
-    CREATE INDEX idx_vault_items_user ON vault_items (user_id, created_at);
-    CREATE INDEX idx_vault_items_expires ON vault_items (expires_at);`,
+  sql: "CREATE TABLE vault_items_v111 (\n      id           TEXT PRIMARY KEY,\n      user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,\n      type         TEXT NOT NULL CHECK (type IN ('api_key', 'login', 'passkey', 'card', 'sudo', 'ssh_key')),\n      name         TEXT NOT NULL,\n      fields       TEXT NOT NULL CHECK (json_valid(fields)),\n      bots         TEXT NOT NULL CHECK (json_valid(bots)),\n      status       TEXT NOT NULL CHECK (status IN ('active', 'revoked')),\n      source       TEXT NOT NULL CHECK (source IN ('settings', 'chat', 'quarantine', 'import')),\n      bot_id       TEXT,\n      has_username INTEGER NOT NULL CHECK (has_username IN (0, 1)),\n      has_password INTEGER NOT NULL CHECK (has_password IN (0, 1)),\n      has_totp     INTEGER NOT NULL CHECK (has_totp IN (0, 1)),\n      has_note     INTEGER NOT NULL CHECK (has_note IN (0, 1)),\n      rp_id        TEXT,\n      brand        TEXT,\n      last4        TEXT CHECK (last4 IS NULL OR (length(last4) = 4 AND last4 NOT GLOB '*[^0-9]*')),\n      expires_at   INTEGER,\n      created_at   INTEGER NOT NULL,\n      updated_at   INTEGER NOT NULL,\n      last_used_at INTEGER,\n      UNIQUE (id, user_id)\n    ) STRICT;\n    INSERT INTO vault_items_v111 (id, user_id, type, name, fields, bots, status, source, bot_id,\n        has_username, has_password, has_totp, has_note, rp_id, brand, last4, expires_at,\n        created_at, updated_at, last_used_at)\n      SELECT id, user_id, type, name, fields, bots, status, source, bot_id,\n        has_username, has_password, has_totp, has_note, rp_id, brand, last4, expires_at,\n        created_at, updated_at, last_used_at\n      FROM vault_items;\n    DROP TABLE vault_items;\n    ALTER TABLE vault_items_v111 RENAME TO vault_items;\n    CREATE INDEX idx_vault_items_user ON vault_items (user_id, created_at);\n    CREATE INDEX idx_vault_items_expires ON vault_items (expires_at);",
 };

@@ -1,62 +1,40 @@
 /**
- * The skills lock (SEC-24): what each installed skill is, by source and by content.
- *
- * Every install through `install.ts` records the skill's source (git URL and commit, local
- * directory, or the bundled set) and a hash of its whole tree in `<root>/.skills.lock.json`.
- * The loader re-hashes each locked skill and refuses one whose files changed since: a skill is
- * instructions the model follows, so a silent edit (by a compromised tool, a bad sync, a
- * hand-edit that was meant to be reviewed) is a new skill nobody approved. Updates go through
- * `trust.ts`, which shows the diff and installs only the hash that was approved.
- *
- * A skill directory with no lock entry was put there by the operator by hand; it loads as the
- * operator's own file (it is still untrusted text to the model, INV-10).
+ * Skills lock (SEC-24): pins each installed skill's source and full-tree sha256.
  */
 import { createHash, randomUUID } from "node:crypto";
-import type { Dirent } from "node:fs";
-import {
-  lstat,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { ErrorCode, RpcError } from "@bokybot/protocol";
 import { z } from "zod";
+import {
+  errorCode,
+  rmRf,
+  rpcErr,
+  SKILL_HASH_RE,
+  SKILL_NAME_RE,
+  walkSkillTree,
+} from "./shared.ts";
 
 export const LOCK_FILE = ".skills.lock.json";
-/** Hashing stops past these: a skill tree that big was refused at install anyway. */
 export const MAX_HASH_FILES = 4096;
 export const MAX_HASH_BYTES = 64 * 1024 * 1024;
 const MAX_LOCK_BYTES = 1024 * 1024;
-
-const NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const HASH_RE = /^sha256:[0-9a-f]{64}$/;
 
 export type SkillSource =
   | { kind: "git"; url: string; commit: string | null }
   | { kind: "directory"; path: string }
   | { kind: "bundled" }
-  /**
-   * Written by the learning loop (H-42) from a run, or by a curator merge (K-03) from a
-   * proposal, and in either case approved by the owner. A merge has no run behind it.
-   */
   | {
       kind: "learned";
-      /** Exactly one of the two is set; `SourceSchema` refuses a lock with both or neither. */
       runId?: string | undefined;
       proposalId?: string | undefined;
     };
 
 export interface LockEntry {
   source: SkillSource;
-  /** `sha256:` over every file's path and content; see `treeHash`. */
   hash: string;
   installedAt: string;
-  /**
-   * The owner let this skill's scripts run on the host instead of in the N-11 sandbox. Reset
-   * by every update: new code is asked about again.
-   */
   scriptsOnHost?: boolean;
 }
 
@@ -88,82 +66,63 @@ export const SourceSchema = z.discriminatedUnion("kind", [
         .regex(/^skc_[A-Za-z0-9]{6,64}$/)
         .optional(),
     })
-    // Exactly one origin: the run that drafted it, or the curator proposal that merged it.
     .refine((v) => (v.runId === undefined) !== (v.proposalId === undefined)),
 ]);
 
 const LockSchema = z.object({
   version: z.literal(1),
   skills: z.record(
-    z.string().regex(NAME_RE),
+    z.string().regex(SKILL_NAME_RE),
     z.object({
       source: SourceSchema,
-      hash: z.string().regex(HASH_RE),
+      hash: z.string().regex(SKILL_HASH_RE),
       installedAt: z.string().max(40),
       scriptsOnHost: z.boolean().optional(),
     }),
   ),
 });
 
-export function emptyLock(): SkillLock {
-  return { version: 1, skills: {} };
-}
+export const emptyLock = (): SkillLock => ({ version: 1, skills: {} });
 
 export type LockRead =
   | { ok: true; lock: SkillLock }
   | { ok: false; error: string };
 
-/** The lock for `root`. A missing file is an empty lock; anything unreadable is an error. */
 export async function readLock(root: string): Promise<LockRead> {
   const file = join(resolve(root), LOCK_FILE);
+  const bad = {
+    ok: false as const,
+    error: "the skills lock file is unreadable",
+  };
+  let st: Stats;
   try {
-    const st = await lstat(file);
-    if (!st.isFile() || st.size > MAX_LOCK_BYTES) {
-      return { ok: false, error: "the skills lock file is unreadable" };
-    }
+    st = await lstat(file);
   } catch (err) {
-    if ((err as { code?: unknown }).code === "ENOENT") {
-      return { ok: true, lock: emptyLock() };
-    }
-    return { ok: false, error: "the skills lock file is unreadable" };
+    return errorCode(err) === "ENOENT" ? { ok: true, lock: emptyLock() } : bad;
   }
+  if (!st.isFile() || st.size > MAX_LOCK_BYTES) return bad;
   try {
     const parsed = LockSchema.safeParse(
       JSON.parse(await readFile(file, "utf8")),
     );
-    if (!parsed.success) {
-      return { ok: false, error: "the skills lock file is unreadable" };
-    }
-    const lock: SkillLock = { version: 1, skills: {} };
-    for (const [name, entry] of Object.entries(parsed.data.skills)) {
-      lock.skills[name] = {
-        source: entry.source,
-        hash: entry.hash,
-        installedAt: entry.installedAt,
-        ...(entry.scriptsOnHost === undefined
-          ? {}
-          : { scriptsOnHost: entry.scriptsOnHost }),
+    if (!parsed.success) return bad;
+    const skills: Record<string, LockEntry> = {};
+    for (const [name, e] of Object.entries(parsed.data.skills)) {
+      skills[name] = {
+        source: e.source,
+        hash: e.hash,
+        installedAt: e.installedAt,
+        ...(e.scriptsOnHost !== undefined
+          ? { scriptsOnHost: e.scriptsOnHost }
+          : {}),
       };
     }
-    return { ok: true, lock };
+    return { ok: true, lock: { version: 1, skills } };
   } catch {
-    return { ok: false, error: "the skills lock file is unreadable" };
+    return bad;
   }
 }
 
-/** Writes beside and renames over, so a crash never leaves half a lock. */
-async function writeLock(root: string, lock: SkillLock): Promise<void> {
-  const base = resolve(root);
-  const tmp = join(base, `${LOCK_FILE}.${randomUUID()}.tmp`);
-  try {
-    await writeFile(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
-    await rename(tmp, join(base, LOCK_FILE));
-  } finally {
-    await rm(tmp, { force: true });
-  }
-}
-
-/** One lock writer per root at a time: read-modify-write must not interleave. */
 const queues = new Map<string, Promise<unknown>>();
 
 export function updateLock(
@@ -175,7 +134,15 @@ export function updateLock(
     const read = await readLock(key);
     if (!read.ok) throw new Error(read.error);
     change(read.lock);
-    await writeLock(key, read.lock);
+    const tmp = join(key, `${LOCK_FILE}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(tmp, `${JSON.stringify(read.lock, null, 2)}\n`, {
+        mode: 0o600,
+      });
+      await rename(tmp, join(key, LOCK_FILE));
+    } finally {
+      await rmRf(tmp);
+    }
   });
   const settled = run.catch(() => {});
   queues.set(key, settled);
@@ -186,7 +153,6 @@ export function updateLock(
 }
 
 export interface TreeFile {
-  /** `/`-separated, relative to the skill directory. */
   path: string;
   sha256: string;
   size: number;
@@ -196,58 +162,14 @@ export type TreeList =
   | { ok: true; files: TreeFile[] }
   | { ok: false; error: string };
 
-/** Every file under `dir`, sorted by path. Refuses symlinks and special files. */
-export async function listTree(dir: string): Promise<TreeList> {
-  const files: TreeFile[] = [];
-  let bytes = 0;
-  const stack: string[] = [""];
-  while (stack.length > 0) {
-    const rel = stack.pop() ?? "";
-    let entries: Dirent[];
-    try {
-      entries = await readdir(rel === "" ? dir : join(dir, rel), {
-        withFileTypes: true,
-      });
-    } catch {
-      return { ok: false, error: "the skill directory could not be read" };
-    }
-    for (const entry of entries) {
-      const child = rel === "" ? entry.name : `${rel}/${entry.name}`;
-      if (entry.isSymbolicLink()) {
-        return { ok: false, error: "the skill contains a symlink" };
-      }
-      if (entry.isDirectory()) {
-        stack.push(child);
-        continue;
-      }
-      if (!entry.isFile()) {
-        return { ok: false, error: "the skill contains a special file" };
-      }
-      if (files.length >= MAX_HASH_FILES) {
-        return { ok: false, error: "the skill has too many files to check" };
-      }
-      let content: Buffer;
-      try {
-        content = await readFile(join(dir, child));
-      } catch {
-        return { ok: false, error: "the skill directory could not be read" };
-      }
-      bytes += content.length;
-      if (bytes > MAX_HASH_BYTES) {
-        return { ok: false, error: "the skill is too large to check" };
-      }
-      files.push({
-        path: child,
-        sha256: createHash("sha256").update(content).digest("hex"),
-        size: content.length,
-      });
-    }
-  }
-  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { ok: true, files };
-}
+export const listTree = (dir: string): Promise<TreeList> =>
+  walkSkillTree(dir, {
+    maxFiles: MAX_HASH_FILES,
+    maxBytes: MAX_HASH_BYTES,
+    withHashes: true,
+    tooManyFilesError: "the skill has too many files to check",
+  });
 
-/** The tree's identity: `sha256:` over each file's path and content hash, in path order. */
 export function hashOf(files: readonly TreeFile[]): string {
   const h = createHash("sha256");
   for (const f of files) h.update(`${f.path}\0${f.sha256}\n`);
@@ -261,10 +183,73 @@ export async function treeHash(
   return listed.ok ? { ok: true, hash: hashOf(listed.files) } : listed;
 }
 
-/**
- * The commit a fresh clone checked out, read from its `.git` without running git. Null when
- * it can't be told (an unusual layout): the hash still pins the content.
- */
+export async function pinSkillTree(
+  skillsDir: string,
+  name: string,
+  dir: string,
+  source: SkillSource,
+  installedAt: string,
+  extraDeletes: readonly string[] = [],
+): Promise<string> {
+  const hashed = await treeHash(dir);
+  if (!hashed.ok) throw new Error(hashed.error);
+  await updateLock(resolve(skillsDir), (lock) => {
+    lock.skills[name] = { source, hash: hashed.hash, installedAt };
+    for (const del of extraDeletes) if (del !== name) delete lock.skills[del];
+  });
+  return hashed.hash;
+}
+
+export async function writeSkillMdAndPin(opts: {
+  skillsDir: string;
+  name: string;
+  content: string;
+  existing: boolean;
+  source: SkillSource;
+  installedAt: string;
+  extraDeletes?: readonly string[];
+}): Promise<void> {
+  const dir = join(opts.skillsDir, opts.name);
+  const file = join(dir, "SKILL.md");
+  const pin = () =>
+    pinSkillTree(
+      opts.skillsDir,
+      opts.name,
+      dir,
+      opts.source,
+      opts.installedAt,
+      opts.extraDeletes,
+    );
+  if (!opts.existing) {
+    await mkdir(opts.skillsDir, { recursive: true });
+    await mkdir(dir).catch(() =>
+      rpcErr(ErrorCode.Conflict, "a skill with that name exists"),
+    );
+    try {
+      await writeFile(file, opts.content, { flag: "wx" });
+      await pin();
+    } catch (e) {
+      await rmRf(dir);
+      throw e instanceof RpcError
+        ? e
+        : new RpcError(ErrorCode.Internal, "the skill could not be saved");
+    }
+    return;
+  }
+  const temp = join(opts.skillsDir, `.skill-${randomUUID()}`);
+  let previous: Buffer | undefined;
+  try {
+    previous = await readFile(file);
+    await writeFile(temp, opts.content, { flag: "wx" });
+    await rename(temp, file);
+    await pin();
+  } catch {
+    await rmRf(temp);
+    if (previous !== undefined) await writeFile(file, previous).catch(() => {});
+    rpcErr(ErrorCode.Internal, "the skill could not be saved");
+  }
+}
+
 export async function readGitCommit(repo: string): Promise<string | null> {
   const commit = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
   try {

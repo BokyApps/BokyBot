@@ -18,6 +18,13 @@ sealed interface AddResult {
 
   data object Duplicate : AddResult
 
+  /**
+   * Another Hub already uses this hostname on a different port or scheme. The WebView's one
+   * cookie jar shares cookies across ports of a host (RFC 6265 §8.5), so two such Hubs would
+   * overwrite (and could read) each other's `boky_session`; only one is allowed.
+   */
+  data class SameHost(val existing: Hub) : AddResult
+
   data class InvalidUrl(val problem: HubUrl.Problem) : AddResult
 
   data object Full : AddResult
@@ -45,6 +52,10 @@ class HubStore(
     private val ID = Regex("^[A-Za-z0-9_-]{16}$")
 
     /** 12 random bytes as unpadded base64url: 16 characters, 96 bits. */
+    /** The lowercase hostname of a canonical origin (`scheme://host[:port]`), port dropped. */
+    fun hostOf(origin: String): String =
+      origin.substringAfter("://").substringBefore('/').substringBeforeLast(':').lowercase(java.util.Locale.ROOT)
+
     fun randomId(random: SecureRandom = SecureRandom()): String {
       val bytes = ByteArray(12)
       random.nextBytes(bytes)
@@ -69,7 +80,10 @@ class HubStore(
     return hubs
   }
 
-  /** Adds a Hub by its address. A bare host means https; duplicates of an origin are refused. */
+  /**
+   * Adds a Hub by its address. A bare host means https; duplicates of an origin, and a second
+   * Hub on an already used hostname (any port or scheme), are refused.
+   */
   fun add(input: String, name: String = ""): AddResult {
     val hubs = ArrayList(list())
     val origin =
@@ -78,6 +92,8 @@ class HubStore(
         is HubUrl.Result.Valid -> parsed.origin
       }
     if (hubs.any { it.origin == origin }) return AddResult.Duplicate
+    val host = hostOf(origin)
+    hubs.firstOrNull { hostOf(it.origin) == host }?.let { return AddResult.SameHost(it) }
     if (hubs.size >= MAX_HUBS) return AddResult.Full
     val id = freshId(hubs)
     val display = cleanName(name) ?: defaultName(origin)

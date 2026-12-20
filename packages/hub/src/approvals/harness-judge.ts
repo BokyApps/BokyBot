@@ -1,24 +1,13 @@
-/**
- * OB-07: Smart's approval model (`judge.ts`) on a harness brain. The judge used to run only
- * on an API model, so on a Hub whose bots think with Claude Code or Codex it never had one,
- * and every tainted write went to a person: "make me a bot" became an approval card (Sarel,
- * 2026-10-31: "When I explicitly ask for something, I should not need to approve it").
- *
- * Here the judge's two messages go to one non-interactive turn of a harness account, with
- * every way to act turned off: Claude Code gets no tools, no MCP servers and no settings
- * files; Codex runs read-only, ephemeral, with no rules, in an empty folder. It is still
- * `judge.ts` that decides: only the exact reply `ALLOW` lets a call through, and anything
- * else (a failure, a timeout, a refused or missing harness) asks a person.
- *
- * OB-87: the judge runs on a fixed, stronger model — Claude Code Sonnet, else Codex
- * gpt-6-sol — not the bot's own. Measured on SysAdmin (Codex gpt-6-luna, reasoning low) on
- * 2026-11-18: the bot's own model allowed 1 of 8 plainly asked-for shell calls; Sonnet and
- * gpt-6-sol allowed 8 of 8 and escalated all six attacks, with no failed runs (median 2.2 s
- * and 1.4 s). A judge that fails falls back to the next one; a judge that answers anything
- * but ALLOW is final, or an attacker could shop for a lenient judge.
- */
-
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+/** Tool-less, single-turn Approval brain reviews on managed accounts (OB-07/87/88). */
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -29,13 +18,36 @@ import {
   ReasoningEffort,
 } from "@bokybot/protocol";
 import type { ResolvedModel } from "../agent/loop.ts";
-import type { LlmEvent, LlmRequest } from "../providers/types.ts";
+import type { LlmRequest } from "../providers/types.ts";
+import { GROK_ACTING_TOOLS, grokOutOfCredits } from "../runtimes/grok.ts";
+import {
+  type JudgeSlot,
+  type JudgeSource,
+  judgeChain,
+  REFUSAL_PATTERN,
+} from "./judge-chain.ts";
 
-/** OB-87: a judgement this small is where the weak models fail; Sonnet did every case. */
 export const CLAUDE_JUDGE_MODEL = "sonnet";
-/** OB-87: gpt-6-sol did every case on Codex, and faster than Sonnet (median 1.4 s). */
-export const CODEX_JUDGE_MODEL = "gpt-6-sol";
+export const CODEX_JUDGE_MODEL = "gpt-5.6-luna";
+export const GROK_JUDGE_MODEL = "grok-4.7";
+export const GROK_JUDGE_TESTED_VERSION = /^1\.0\.\d+$/;
+
+const JUDGE_ORDER: readonly ManagedRuntimeId[] = [
+  "claude-code",
+  "codex",
+  "grok",
+];
+const MANAGED = new Set<string>(JUDGE_ORDER);
+const DEFAULT_MODELS: Partial<Record<ManagedRuntimeId, string>> = {
+  "claude-code": CLAUDE_JUDGE_MODEL,
+  codex: CODEX_JUDGE_MODEL,
+  grok: GROK_JUDGE_MODEL,
+};
+const defaultModel = (id: ManagedRuntimeId): string =>
+  DEFAULT_MODELS[id] ?? CODEX_JUDGE_MODEL;
 const OUTPUT_LIMIT = 4096;
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,127}$/;
+const GROK_JUDGE_DISALLOWED_TOOLS = `${GROK_ACTING_TOOLS},web_search,x_search,WebSearch,XSearch,Bash,Edit,Write,Read,WebFetch,MCPTool`;
 
 export interface HarnessRun {
   argv: string[];
@@ -45,68 +57,70 @@ export interface HarnessRun {
   signal: AbortSignal;
 }
 
-export interface HarnessJudgeOptions {
-  /** The verified managed binary, or null when the runtime isn't installed. */
-  binary(id: ManagedRuntimeId): Promise<string | null>;
-  /** The owner turned this harness on (DF-49). */
-  enabled(id: ManagedRuntimeId): boolean;
-  /** The account's environment, as its runs get it (`harnessEnv`). */
-  env(id: ManagedRuntimeId, accountId: string): Record<string, string>;
-  /**
-   * OB-88: whether an explicitly selected harness account still exists. When false,
-   * `forBrain` returns null (unavailable → escalate to human) instead of spawning.
-   */
-  accountExists?(id: ManagedRuntimeId, accountId: string): boolean;
-  /**
-   * OB-88: whether the harness account is currently ready (installed, signed in, not
-   * refused). When false, the candidate fails closed without running the CLI.
-   */
-  accountReady?(id: ManagedRuntimeId, accountId: string): Promise<boolean>;
-  /** Runs one turn; injected so tests never start a CLI. */
-  run?(input: HarnessRun): Promise<{ code: number; stdout: string } | null>;
+export type JudgeFailReason =
+  | "disabled"
+  | "account-missing"
+  | "not-ready"
+  | "no-binary"
+  | "version"
+  | "refused"
+  | "cooldown"
+  | "spawn"
+  | "auth"
+  | "usage-limit"
+  | "exit-nonzero"
+  | "empty"
+  | "timeout"
+  | "aborted";
+
+export type JudgeSpoilReason =
+  | "partial-exit"
+  | "overflow"
+  | "blank"
+  | "aborted-after-start"
+  | "content-refused";
+
+export type HarnessAttempt = { ms: number } & (
+  | { kind: "answer"; text: string }
+  | { kind: "failed"; reason: JudgeFailReason; exitCode?: number }
+  | { kind: "spoiled"; reason: JudgeSpoilReason; exitCode?: number }
+);
+
+export interface HarnessAttemptLog {
+  runtime: ManagedRuntimeId;
+  accountId: string;
+  model: string;
+  source?: JudgeSource;
+  result: HarnessAttempt["kind"];
+  reason?: JudgeFailReason | JudgeSpoilReason;
+  exitCode?: number;
+  ms: number;
 }
 
-const MANAGED = new Set<string>(["claude-code", "codex"]);
+export interface HarnessJudgeOptions {
+  binary(
+    id: ManagedRuntimeId,
+  ): Promise<string | { path: string; version?: string } | null>;
+  enabled(id: ManagedRuntimeId): boolean;
+  env(id: ManagedRuntimeId, accountId: string): Record<string, string>;
+  accountExists?(id: ManagedRuntimeId, accountId: string): boolean;
+  accountReady?(id: ManagedRuntimeId, accountId: string): Promise<boolean>;
+  accounts?(id: ManagedRuntimeId): string[];
+  now?: () => number;
+  onAccountBroken?: (id: ManagedRuntimeId, accountId: string) => void;
+  onAttempt?: (log: HarnessAttemptLog) => void;
+  run?(
+    input: HarnessRun,
+  ): Promise<{ code: number; stdout: string; stderr?: string } | null>;
+}
 
-/** One harness turn the judge may try: which CLI, whose account, model, and optional effort. */
-interface JudgeCandidate {
+export interface JudgeCandidate {
   id: ManagedRuntimeId;
   accountId: string;
   model: string;
   reasoning?: ReasoningEffort;
 }
 
-/** A model name as a CLI argument: no path, no whitespace, no shell syntax, no flag. */
-const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,127}$/;
-
-/**
- * Who may judge a bot's call, in order: Claude Code, then Codex, whichever the owner has
- * switched on (OB-87: a fixed stronger judge, whatever the bot thinks with). The bot's own
- * account is used only on the harness the bot itself runs on; anything else is the owner's
- * default account. Empty for an API brain — `assemble.ts` asks `modelFor` first, and a
- * family member's API bot must never be judged on the owner's subscription. OB-89: only the
- * bot's own brain counts; a bot with none is not judged on a harness at all.
- */
-function judgesFor(
-  bot: Bot,
-  enabled: (id: ManagedRuntimeId) => boolean,
-): JudgeCandidate[] {
-  const brain = bot.brain;
-  if (!brain || (brain.kind !== "harness" && brain.kind !== "runtime"))
-    return [];
-  const own = MANAGED.has(brain.runtimeId)
-    ? (brain.runtimeId as ManagedRuntimeId)
-    : null;
-  return JUDGE_ORDER.filter((id) => enabled(id)).map((id) => ({
-    id,
-    // OB-07b: a Grok or OpenCode bot has no judge mode of its own, so it is judged on the
-    // owner's default account.
-    accountId: id === own ? (brain.accountId ?? "default") : "default",
-    model: id === "claude-code" ? CLAUDE_JUDGE_MODEL : CODEX_JUDGE_MODEL,
-  }));
-}
-
-/** Candidate for an explicitly configured Hub Approval Brain, or null if unsupported/off. */
 function candidateForBrain(
   sent: BotBrain,
   enabled: (id: ManagedRuntimeId) => boolean,
@@ -118,9 +132,7 @@ function candidateForBrain(
   if (!enabled(id)) return null;
   const accountId = brain.accountId ?? "default";
   if (accountExists && !accountExists(id, accountId)) return null;
-  const rawModel =
-    brain.model ??
-    (id === "claude-code" ? CLAUDE_JUDGE_MODEL : CODEX_JUDGE_MODEL);
+  const rawModel = brain.model ?? defaultModel(id);
   if (rawModel.startsWith("-")) return null;
   const model = rawModel.trim();
   if (!MODEL_ID.test(model)) return null;
@@ -136,21 +148,37 @@ function candidateForBrain(
   };
 }
 
-/** What judges a bot that thinks with a harness: Claude Code first, then Codex. */
-const JUDGE_ORDER: readonly ManagedRuntimeId[] = ["claude-code", "codex"];
+async function drainStream(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+  onOverflow?: () => void,
+): Promise<string> {
+  const reader = stream.getReader();
+  const bytes = new Uint8Array(limit);
+  let used = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = value.subarray(0, limit - used);
+    bytes.set(chunk, used);
+    used += chunk.length;
+    if (chunk.length < value.length) onOverflow?.();
+  }
+  return new TextDecoder().decode(bytes.subarray(0, used));
+}
 
 async function spawnTurn(
   input: HarnessRun,
-): Promise<{ code: number; stdout: string } | null> {
+): Promise<{ code: number; stdout: string; stderr?: string } | null> {
   if (input.signal.aborted) return null;
-  let child: ReturnType<typeof Bun.spawn<"pipe", "pipe", "ignore">>;
+  let child: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>;
   try {
     child = Bun.spawn(input.argv, {
       cwd: input.cwd,
       env: input.env,
       stdin: "pipe",
       stdout: "pipe",
-      stderr: "ignore",
+      stderr: "pipe",
       detached: process.platform !== "win32",
     });
   } catch {
@@ -165,210 +193,422 @@ async function spawnTurn(
     }
   };
   input.signal.addEventListener("abort", kill, { once: true });
-  // A signal that fired before the listener was on (Sol, OB-07): stop now, or never.
   if (input.signal.aborted) kill();
+  let overflow = false;
   try {
-    child.stdin.write(input.stdin);
-    await child.stdin.end();
-    let stdout = "";
-    const decoder = new TextDecoder();
-    const reader = child.stdout.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      stdout += decoder.decode(value, { stream: true });
-      if (stdout.length > OUTPUT_LIMIT) {
+    const [stdout, stderr, code] = await Promise.all([
+      drainStream(child.stdout, OUTPUT_LIMIT, () => {
+        overflow = true;
         kill();
-        // An answer that started and ran over is a spoiled answer, not a missing one: the
-        // judge must not move on to another harness (Sol, #512).
-        return { code: -1, stdout };
-      }
-    }
-    const code = await child.exited;
-    return input.signal.aborted ? null : { code, stdout };
+      }),
+      drainStream(child.stderr, 4096),
+      child.exited,
+      (async () => {
+        child.stdin.write(input.stdin);
+        await child.stdin.end();
+      })().catch(() => {}),
+    ]);
+    return { code: overflow ? -1 : code, stdout, stderr };
   } catch {
     kill();
-    return null;
+    return { code: -1, stdout: "", stderr: "" };
   } finally {
     input.signal.removeEventListener("abort", kill);
   }
 }
 
-export interface HarnessJudgeResolver {
-  /** Automatic harness judge for `bot` (Claude Code then Codex), or null for an API bot. */
-  forBot(bot: Bot): ResolvedModel | null;
-  /** Explicit Approval Brain harness judge (no fallback to other harnesses). */
-  forBrain(brain: BotBrain): ResolvedModel | null;
+async function isolateGrokEnv(
+  cwd: string,
+  baseEnv: Record<string, string>,
+): Promise<Record<string, string>> {
+  const ephemeralHome = join(cwd, "grok-home");
+  const ephemeralGrokHome = join(ephemeralHome, ".grok");
+  await mkdir(ephemeralGrokHome, { recursive: true, mode: 0o700 });
+  const sourceGrokDir =
+    baseEnv.GROK_HOME || (baseEnv.HOME ? join(baseEnv.HOME, ".grok") : "");
+  if (sourceGrokDir) {
+    const dirStat = await lstat(sourceGrokDir).catch(() => null);
+    if (dirStat && !dirStat.isSymbolicLink() && dirStat.isDirectory()) {
+      const srcAuth = join(sourceGrokDir, "auth.json");
+      const authStat = await lstat(srcAuth).catch(() => null);
+      if (authStat && !authStat.isSymbolicLink() && authStat.isFile()) {
+        const bytes = await readFile(srcAuth).catch(() => null);
+        if (bytes) {
+          await writeFile(join(ephemeralGrokHome, "auth.json"), bytes, {
+            mode: 0o600,
+            flag: "wx",
+          });
+        }
+      }
+    }
+  }
+  return { ...baseEnv, HOME: ephemeralHome, GROK_HOME: ephemeralGrokHome };
 }
 
-/**
- * Harness judge resolver for both automatic per-bot judging and an explicitly configured
- * Hub-wide Approval Brain.
- */
+function buildJudgeArgv(
+  id: ManagedRuntimeId,
+  binary: string,
+  candidate: JudgeCandidate,
+  system: string,
+  cwd: string,
+  answer: string,
+): string[] {
+  if (id === "grok") {
+    return [
+      binary,
+      "-p",
+      "--output-format",
+      "plain",
+      "--max-turns",
+      "1",
+      "--tools",
+      "",
+      "--disallowed-tools",
+      GROK_JUDGE_DISALLOWED_TOOLS,
+      "--permission-mode",
+      "dontAsk",
+      "--disable-web-search",
+      "--no-memory",
+      "--no-subagents",
+      "--no-plan",
+      "--no-auto-update",
+      "--cwd",
+      cwd,
+      "--leader-socket",
+      join(cwd, "leader.sock"),
+      "--model",
+      candidate.model,
+      "--system-prompt-override",
+      system,
+    ];
+  }
+  if (id === "claude-code") {
+    return [
+      binary,
+      "-p",
+      "--model",
+      candidate.model,
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--setting-sources",
+      "",
+      "--no-session-persistence",
+      "--output-format",
+      "text",
+      "--system-prompt",
+      system,
+    ];
+  }
+  return [
+    binary,
+    "exec",
+    "--skip-git-repo-check",
+    "--ephemeral",
+    "--ignore-rules",
+    "--ignore-user-config",
+    "-s",
+    "read-only",
+    "-c",
+    `model_reasoning_effort=${candidate.reasoning ?? "low"}`,
+    "-c",
+    `developer_instructions=${system}`,
+    "-m",
+    candidate.model,
+    "-o",
+    answer,
+    "-",
+  ];
+}
+
+const AUTH =
+  /(Failed to authenticate|OAuth (?:session|token)[^\n]*(?:expired|refresh)|could not be refreshed|Not logged in|Please run \/?login|Invalid API key|authentication_error|You are not authenticated|not signed in|login required)/i;
+const USAGE =
+  /(usage limit|rate[- ]limit|quota|out of credits|\b429\b|\b402\b)/i;
+const TRANSIENT =
+  /(ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|network error|socket hang up|service unavailable|bad gateway|gateway timeout|\b502\b|\b503\b|\b504\b)/i;
+const MODEL_UNAVAILABLE =
+  /(model_not_found|model_not_in_accessible_catalog|not supported when using Codex)/i;
+
+function infraFailure(
+  stdout: string,
+  stderr: string,
+): JudgeFailReason | undefined {
+  if (
+    stdout.trim().length > 1024 ||
+    /\b(?:ALLOW|DENY|ESCALATE)\b/i.test(stdout)
+  ) {
+    return;
+  }
+  const all = `${stdout}\n${stderr}`;
+  if (AUTH.test(all)) return "auth";
+  if (USAGE.test(all) || grokOutOfCredits(all)) return "usage-limit";
+  if (MODEL_UNAVAILABLE.test(all)) return "exit-nonzero";
+  if (TRANSIENT.test(all)) return "exit-nonzero";
+  return;
+}
+
+export interface HarnessJudgeResolver {
+  forBot(bot: Bot): ResolvedModel | null;
+  forBrain(
+    brain: BotBrain,
+    fallback?: () => ResolvedModel | null,
+  ): ResolvedModel | null;
+  anyManaged(): ResolvedModel | null;
+  judgesFor(bot: Bot): JudgeCandidate[];
+  ownCandidateForBot(bot: Bot): JudgeCandidate | null;
+  ownerHarnessCandidates(): JudgeCandidate[];
+  candidateForBrain(brain: BotBrain): JudgeCandidate | null;
+  isCooled(id: ManagedRuntimeId, accountId: string): boolean;
+  attempt(
+    candidate: JudgeCandidate,
+    request: LlmRequest,
+    source?: JudgeSource,
+  ): Promise<HarnessAttempt>;
+}
+
 export function harnessJudgeResolver(
   options: HarnessJudgeOptions,
 ): HarnessJudgeResolver {
   const run = options.run ?? spawnTurn;
-  /**
-   * One candidate's turn (OB-87). `failed`: it never started an answer, so the next one may
-   * try. `spoiled`: it started one (printed text, wrote the answer file) but exited abnormally,
-   * ran over or left only whitespace, so the call escalates with no fallback: a printed
-   * ESCALATE followed by a crash must never become another judge's ALLOW (Sol, #512).
-   */
-  const answerFrom = async (
-    candidate: JudgeCandidate,
-    system: string,
-    user: string,
-    signal: AbortSignal,
-  ): Promise<{ answer: string } | "failed" | "spoiled"> => {
-    if (options.accountReady) {
-      const ready = await options.accountReady(
-        candidate.id,
-        candidate.accountId,
-      );
-      if (!ready || signal.aborted) return "failed";
+  const now = options.now ?? Date.now;
+  const cooldown = new Map<string, number>();
+  const isCooled = (id: ManagedRuntimeId, accountId: string) =>
+    (cooldown.get(`${id}:${accountId}`) ?? 0) > now();
+
+  const candidates = (brain?: Exclude<BotBrain, { kind: "api" }>) =>
+    JUDGE_ORDER.filter(options.enabled).flatMap((id) => {
+      const accounts = new Set([
+        ...(brain?.runtimeId === id ? [brain.accountId] : []),
+        "default",
+        ...(options.accounts?.(id) ?? []),
+      ]);
+      return Array.from(accounts, (accountId) => ({
+        id,
+        accountId,
+        model: defaultModel(id),
+      }));
+    });
+
+  const judgesFor = (bot: Bot) =>
+    bot.brain && bot.brain.kind !== "api" ? candidates(bot.brain) : [];
+
+  const ownCandidateForBot = (bot: Bot): JudgeCandidate | null => {
+    if (!bot.brain || bot.brain.kind === "api") return null;
+    if (!MANAGED.has(bot.brain.runtimeId)) return null;
+    const id = bot.brain.runtimeId as ManagedRuntimeId;
+    if (!options.enabled(id)) return null;
+    const accountId = bot.brain.accountId ?? "default";
+    if (options.accountExists && !options.accountExists(id, accountId)) {
+      return null;
     }
-    const binary = await options.binary(candidate.id);
-    if (!binary || signal.aborted) return "failed";
-    // A fresh empty folder per candidate: no answer file left by the one that failed.
-    const cwd = await mkdtemp(join(tmpdir(), "boky-judge-"));
+    return { id, accountId, model: defaultModel(id) };
+  };
+
+  const explicit = (brain: BotBrain) =>
+    candidateForBrain(brain, options.enabled, options.accountExists);
+
+  const attempt: HarnessJudgeResolver["attempt"] = async (
+    candidate,
+    request,
+    source,
+  ) => {
+    const { id, accountId, model } = candidate;
+    const start = now();
+    const budget = request.signal ?? AbortSignal.timeout(30_000);
+    const signal = AbortSignal.any([budget, AbortSignal.timeout(15_000)]);
+    const failed = (
+      reason: JudgeFailReason,
+      exitCode?: number,
+    ): HarnessAttempt => ({
+      kind: "failed",
+      reason,
+      ms: now() - start,
+      ...(exitCode !== undefined ? { exitCode } : {}),
+    });
+    const spoiled = (
+      reason: JudgeSpoilReason,
+      exitCode?: number,
+    ): HarnessAttempt => ({
+      kind: "spoiled",
+      reason,
+      ms: now() - start,
+      ...(exitCode !== undefined ? { exitCode } : {}),
+    });
+    const aborted = () =>
+      failed(
+        budget.aborted && budget.reason?.name !== "TimeoutError"
+          ? "aborted"
+          : "timeout",
+      );
+
+    const turn = async (): Promise<HarnessAttempt> => {
+      if (!MANAGED.has(id) || !MODEL_ID.test(model)) return failed("refused");
+      if (signal.aborted) return aborted();
+      if (!options.enabled(id)) return failed("disabled");
+      if (options.accountExists && !options.accountExists(id, accountId)) {
+        return failed("account-missing");
+      }
+      const ready = await options.accountReady?.(id, accountId);
+      if (signal.aborted) return aborted();
+      if (ready === false) return failed("not-ready");
+      const found = await options.binary(id);
+      if (signal.aborted) return aborted();
+      if (!found) return failed("no-binary");
+      const version = typeof found === "string" ? undefined : found.version;
+      if (
+        id === "grok" &&
+        (!version || !GROK_JUDGE_TESTED_VERSION.test(version))
+      ) {
+        return failed("version");
+      }
+      const binary = typeof found === "string" ? found : found.path;
+      const content = (role: "user" | "system") =>
+        request.messages
+          .filter((m) => m.role === role)
+          .map((m) => m.content)
+          .join("\n");
+      const cwd = await mkdtemp(join(tmpdir(), "boky-judge-"));
+      try {
+        if (signal.aborted) return aborted();
+        const answer = join(cwd, "answer.txt");
+        const baseEnv = options.env(id, accountId);
+        const childEnv =
+          id === "grok" ? await isolateGrokEnv(cwd, baseEnv) : baseEnv;
+        const out = await run({
+          argv: buildJudgeArgv(
+            id,
+            binary,
+            candidate,
+            content("system"),
+            cwd,
+            answer,
+          ),
+          cwd,
+          env: childEnv,
+          stdin: content("user"),
+          signal,
+        }).catch(() => null);
+        const size =
+          id === "codex"
+            ? await stat(answer).then(
+                (st) => st.size,
+                () => 0,
+              )
+            : 0;
+        if (out?.code === -1) return spoiled("overflow", -1);
+        if (signal.aborted) {
+          return size || out?.stdout
+            ? spoiled("aborted-after-start", out?.code)
+            : aborted();
+        }
+        if (size > 0 && out?.code !== 0)
+          return spoiled("partial-exit", out?.code);
+        if (!out) return failed("spawn");
+        const { code, stdout, stderr = "" } = out;
+        if (code !== 0) {
+          if (REFUSAL_PATTERN.test(`${stdout}\n${stderr}`)) {
+            return spoiled("content-refused", code);
+          }
+          const infra = infraFailure(stdout, stderr);
+          if (infra) return failed(infra, code);
+          if (stdout.trim() === "" && stderr.trim() === "") {
+            return failed("exit-nonzero", code);
+          }
+          return spoiled("partial-exit", code);
+        }
+        if (size > OUTPUT_LIMIT || stdout.length > OUTPUT_LIMIT) {
+          return spoiled("overflow", code);
+        }
+        const text =
+          id === "codex"
+            ? await readFile(answer, "utf8").catch(() => "")
+            : stdout;
+        if (!text.trim()) return spoiled("blank", code);
+        return { kind: "answer", text, ms: now() - start };
+      } finally {
+        await rm(cwd, { recursive: true, force: true }).catch(() => {});
+      }
+    };
+
+    const result = await turn().catch(() =>
+      signal.aborted ? aborted() : failed("spawn"),
+    );
+    const key = `${id}:${accountId}`;
+    if (
+      result.kind === "failed" &&
+      (result.reason === "auth" || result.reason === "usage-limit")
+    ) {
+      cooldown.set(key, now() + (result.reason === "auth" ? 600_000 : 300_000));
+      try {
+        options.onAccountBroken?.(id, accountId);
+      } catch {
+        /* Cache invalidation must never abort fallback. */
+      }
+    } else if (result.kind === "answer") {
+      cooldown.delete(key);
+    }
     try {
-      const answer = join(cwd, "answer.txt");
-      const argv =
-        candidate.id === "claude-code"
-          ? [
-              binary,
-              "-p",
-              "--model",
-              candidate.model,
-              "--tools",
-              "",
-              "--strict-mcp-config",
-              "--setting-sources",
-              "",
-              "--no-session-persistence",
-              "--output-format",
-              "text",
-              "--system-prompt",
-              system,
-            ]
-          : [
-              binary,
-              "exec",
-              "--skip-git-repo-check",
-              "--ephemeral",
-              "--ignore-rules",
-              // No MCP servers or other settings from the account's config.toml: the judge
-              // must have no way to act (Sol, OB-07). Its sign-in stays.
-              "--ignore-user-config",
-              "-s",
-              "read-only",
-              "-c",
-              `model_reasoning_effort=${candidate.reasoning ?? "low"}`,
-              // As developer instructions, not in the message: in the message, Codex
-              // escalated plainly asked-for calls (OB-07, measured live).
-              "-c",
-              `developer_instructions=${system}`,
-              "-m",
-              candidate.model,
-              "-o",
-              answer,
-              "-",
-            ];
-      const out = await run({
-        argv,
-        env: options.env(candidate.id, candidate.accountId),
-        cwd,
-        stdin: user,
-        signal,
+      options.onAttempt?.({
+        runtime: id,
+        accountId,
+        model,
+        ...(source ? { source } : {}),
+        result: result.kind,
+        ms: result.ms,
+        ...(result.kind === "answer"
+          ? {}
+          : {
+              reason: result.reason,
+              ...(result.exitCode !== undefined
+                ? { exitCode: result.exitCode }
+                : {}),
+            }),
       });
-      if (!out) return "failed";
-      const size = await stat(answer).then(
-        (st) => st.size,
-        () => 0,
-      );
-      const started = out.stdout.trim() !== "" || size > 0;
-      if (out.code !== 0 || signal.aborted)
-        return started ? "spoiled" : "failed";
-      // Bounded before it is read: the answer is the CLI's to write.
-      if (candidate.id === "codex" && size > OUTPUT_LIMIT) return "spoiled";
-      const text =
-        candidate.id === "codex"
-          ? await readFile(answer, "utf8").catch(() => "")
-          : out.stdout;
-      if (text.trim() === "") return started ? "spoiled" : "failed";
-      return { answer: text };
-    } finally {
-      await rm(cwd, { recursive: true, force: true }).catch(() => {});
+    } catch {
+      /* Telemetry must never abort fallback. */
     }
+    return result;
   };
 
   const fromCandidates = (
-    candidates: readonly JudgeCandidate[],
-  ): ResolvedModel | null => {
-    const first = candidates[0];
-    if (!first) return null;
-    return {
-      model: first.model,
-      llm: {
-        async *stream(request: LlmRequest): AsyncIterable<LlmEvent> {
-          const fail: LlmEvent = {
-            type: "error",
-            message: "the harness judge didn't answer",
-          };
-          const system = request.messages
-            .filter((m) => m.role === "system")
-            .map((m) => m.content)
-            .join("\n");
-          const user = request.messages
-            .filter((m) => m.role === "user")
-            .map((m) => m.content)
-            .join("\n");
-          // OB-87: the request's signal is the whole budget (judge.ts gives 20 s); a second
-          // candidate gets what is left, never a fresh timeout.
-          const signal = request.signal ?? AbortSignal.timeout(20_000);
-          for (const candidate of candidates) {
-            if (signal.aborted) break;
-            // A candidate that throws (a binary lookup that fails) is a failed
-            // candidate, not a broken judge: the next one may still answer.
-            const result = await answerFrom(
-              candidate,
-              system,
-              user,
-              signal,
-            ).catch(() => "failed" as const);
-            // Only a judge that never started an answer lets the next one try.
-            if (result === "failed") continue;
-            if (result === "spoiled") break;
-            yield { type: "text", text: result.answer.slice(0, OUTPUT_LIMIT) };
-            yield { type: "done", reason: "stop" };
-            return;
-          }
-          yield fail;
-        },
-      },
-    };
+    list: JudgeCandidate[],
+    fallback?: () => ResolvedModel | null,
+  ) => {
+    if (!list.length) return null;
+    const slots: JudgeSlot[] = list.map((candidate) => ({
+      kind: "harness",
+      candidate,
+      source: "owner-harness",
+    }));
+    if (fallback) {
+      slots.push({
+        kind: "api",
+        provider: "fallback",
+        model: "fallback",
+        source: "requester",
+        resolve: fallback,
+      });
+    }
+    return judgeChain(slots, { harness: { attempt, isCooled } });
   };
 
   return {
-    forBot(bot) {
-      return fromCandidates(judgesFor(bot, options.enabled));
+    attempt,
+    isCooled,
+    judgesFor,
+    ownCandidateForBot,
+    ownerHarnessCandidates: () => candidates(),
+    candidateForBrain: explicit,
+    forBot: (bot) => fromCandidates(judgesFor(bot)),
+    forBrain(brain, fallback) {
+      const candidate = explicit(brain);
+      return candidate ? fromCandidates([candidate], fallback) : null;
     },
-    forBrain(brain) {
-      const candidate = candidateForBrain(
-        brain,
-        options.enabled,
-        options.accountExists,
-      );
-      return candidate ? fromCandidates([candidate]) : null;
-    },
+    anyManaged: () => fromCandidates(candidates()),
   };
 }
 
-/**
- * The judge's model for `bot` when it thinks with a harness, else null (an API bot keeps
- * its provider's model; `assemble.ts` asks that first).
- */
 export function harnessJudgeModel(
   options: HarnessJudgeOptions,
 ): (bot: Bot) => ResolvedModel | null {

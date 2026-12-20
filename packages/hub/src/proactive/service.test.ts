@@ -8,11 +8,15 @@ import {
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
 import { z } from "zod";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import { createAgentLoop } from "../agent/loop.ts";
 import type { ClientConnection } from "../connection.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { captureLogs } from "../testing.ts";
 import type { HubTool, HubToolContext } from "../tools/types.ts";
 import {
   createProactiveService,
@@ -467,5 +471,223 @@ describe("proactive scheduler", () => {
     expect(
       h.proactive.repo.getState(h.owner.user.id, h.owner.bot.id),
     ).toBeNull();
+  });
+
+  test("a 10-minute check-in on one bot does not block proactive ticks for other bots, and disabled users are skipped in SQL and before send", async () => {
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((res) => {
+      releaseSlow = res;
+    });
+    const h = setup([
+      async () => {
+        await slowGate;
+        return reply({ text: "Slow bot finished" });
+      },
+      reply({ text: "Fast bot check-in!" }),
+    ]);
+
+    // Configure Bot 1 (slow) and Bot 2 (fast) for proactive check-ins.
+    h.storage.bots.update(h.owner.user.id, h.owner.bot.id, {
+      proactive: { mode: "proactive", checkInIntervalMinutes: 30 },
+    });
+    const main1 = h.storage.conversations.getOrCreateMain(h.owner.user.id, {
+      id: newId("conversation"),
+      botId: h.owner.bot.id,
+      title: h.owner.bot.name,
+      at: NOON_UTC,
+    });
+    h.storage.messages.create(h.owner.user.id, {
+      id: newId("message"),
+      conversationId: main1.id,
+      role: "user",
+      text: "Hello bot 1",
+      final: true,
+      createdAt: NOON_UTC,
+    });
+
+    const fastBot = h.storage.bots.create(h.owner.user.id, {
+      id: newId("bot"),
+      name: "FastBot",
+      avatar: "preset:worker",
+      instructions: "Fast.",
+      allowedDevices: "all",
+      proactive: { mode: "proactive", checkInIntervalMinutes: 30 },
+      createdAt: NOON_UTC + 1,
+      updatedAt: NOON_UTC + 1,
+    });
+    const main2 = h.storage.conversations.getOrCreateMain(h.owner.user.id, {
+      id: newId("conversation"),
+      botId: fastBot.id,
+      title: fastBot.name,
+      at: NOON_UTC,
+    });
+    h.storage.messages.create(h.owner.user.id, {
+      id: newId("message"),
+      conversationId: main2.id,
+      role: "user",
+      text: "Hello bot 2",
+      final: true,
+      createdAt: NOON_UTC + 10 * 60_000,
+    });
+
+    // Disabled user with a due follow-up -> skipped in dueFollowups SQL & never fires.
+    const disabledTenant = seedTenant(h.storage, "DisabledMember", "member");
+    h.storage.bots.update(disabledTenant.user.id, disabledTenant.bot.id, {
+      proactive: { mode: "proactive", checkInIntervalMinutes: 30 },
+    });
+    const disabledFollowup = h.proactive.repo.createFollowup(
+      disabledTenant.user.id,
+      {
+        id: newId("followup"),
+        botId: disabledTenant.bot.id,
+        conversationId: disabledTenant.conversation.id,
+        title: "Should not run",
+        prompt: "Never send",
+        runAt: NOON_UTC + 5 * 60_000,
+        createdAt: NOON_UTC,
+        updatedAt: NOON_UTC,
+      },
+    );
+    h.storage.users.update(disabledTenant.user.id, { disabled: true });
+    expect(
+      h.proactive.repo
+        .dueFollowups(NOON_UTC + 20 * 60_000)
+        .some((f) => f.id === disabledFollowup.id),
+    ).toBe(false);
+
+    // At T + 20m: Bot 1 is idle enough (20m >= 15m), Bot 2 is NOT idle enough yet (10m < 15m).
+    // Tick 1 starts Bot 1's slow check-in and MUST resolve promptly without waiting for slowGate!
+    h.setClock(NOON_UTC + 20 * 60_000);
+    const t0 = Date.now();
+    await h.proactive.tick();
+    expect(Date.now() - t0).toBeLessThan(500);
+
+    // At T + 30m: Bot 1 is still running its 10-minute check-in, while Bot 2 is now idle (20m >= 15m).
+    // Tick 2 MUST NOT be blocked by Bot 1 and MUST fire Bot 2 without double-firing Bot 1!
+    h.setClock(NOON_UTC + 30 * 60_000);
+    await h.proactive.tick();
+    const bot2Msgs = h.storage.messages.listByConversation(
+      h.owner.user.id,
+      main2.id,
+    );
+    expect(bot2Msgs.some((m) => m.text === "Fast bot check-in!")).toBe(true);
+    expect(
+      h.storage.runs.list(disabledTenant.user.id, {
+        trigger: "proactive",
+      } as never),
+    ).toHaveLength(1); // Only the initial seeded non-proactive run exists on disabledTenant
+
+    releaseSlow();
+    await h.proactive.close();
+    await h.agent.close();
+  });
+
+  test("fires scheduled reminders on shared bots and skips them after sharing is revoked", async () => {
+    const h = setup([reply({ text: "Shared bot reminder fired!" })]);
+    const member = seedTenant(h.storage, "Member", "member");
+    const sharedBot = h.storage.bots.create(h.owner.user.id, {
+      id: newId("bot"),
+      name: "SharedHelper",
+      avatar: "preset:default",
+      instructions: "Help the household",
+      visibility: "shared",
+      sharedWith: [member.user.id],
+      allowedDevices: [],
+      proactive: { mode: "follow_ups" },
+      createdAt: NOON_UTC,
+      updatedAt: NOON_UTC,
+    });
+    const memberConv = h.storage.conversations.create(member.user.id, {
+      id: newId("conversation"),
+      botId: sharedBot.id,
+      title: "Shared chat",
+      createdAt: NOON_UTC,
+      updatedAt: NOON_UTC,
+    });
+    const f1 = h.proactive.repo.createFollowup(member.user.id, {
+      id: newId("followup"),
+      botId: sharedBot.id,
+      conversationId: memberConv.id,
+      title: "Take out bins",
+      prompt: "Remind member about bins",
+      runAt: NOON_UTC + 5 * 60_000,
+      tools: [],
+      createdAt: NOON_UTC,
+      updatedAt: NOON_UTC,
+    });
+    h.setClock(NOON_UTC + 6 * 60_000);
+    await h.proactive.tick();
+    expect(h.proactive.repo.getFollowup(member.user.id, f1.id)?.status).toBe(
+      "fired",
+    );
+
+    // Revoking sharing skips subsequent reminders on that shared bot.
+    const f2 = h.proactive.repo.createFollowup(member.user.id, {
+      id: newId("followup"),
+      botId: sharedBot.id,
+      conversationId: memberConv.id,
+      title: "After revoke",
+      prompt: "Should be skipped",
+      runAt: NOON_UTC + 10 * 60_000,
+      tools: [],
+      createdAt: NOON_UTC,
+      updatedAt: NOON_UTC,
+    });
+    h.storage.bots.update(h.owner.user.id, sharedBot.id, {
+      visibility: "personal",
+      sharedWith: [],
+    });
+    h.setClock(NOON_UTC + 11 * 60_000);
+    await h.proactive.tick();
+    expect(h.proactive.repo.getFollowup(member.user.id, f2.id)?.status).toBe(
+      "skipped",
+    );
+    await h.proactive.close();
+    await h.agent.close();
+  });
+
+  test("remind_user honors explicit user approval on a tainted turn while still blocking unapproved tainted turns", async () => {
+    const h = setup();
+    const bot = h.storage.bots.get(h.owner.user.id, h.owner.bot.id);
+    if (!bot) throw new Error("expected bot");
+    const blocked = await h.proactive.tool.run(
+      {
+        action: "schedule",
+        title: "Call Smiths",
+        prompt: "Remind user to call Smiths",
+        delayMinutes: 1,
+      },
+      {
+        userId: h.owner.user.id,
+        bot,
+        conversationId: h.owner.conversation.id,
+        tainted: true,
+        taintSources: ["file"],
+        signal: new AbortController().signal,
+      },
+    );
+    expect(blocked.status).toBe("error");
+    expect(blocked.error?.code).toBe("refused_tainted");
+
+    const approved = await h.proactive.tool.run(
+      {
+        action: "schedule",
+        title: "Call Smiths",
+        prompt: "Remind user to call Smiths",
+        delayMinutes: 1,
+      },
+      {
+        userId: h.owner.user.id,
+        bot,
+        conversationId: h.owner.conversation.id,
+        tainted: true,
+        taintSources: ["file"],
+        approvedByUser: true,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(approved.status).toBe("ok");
+    await h.proactive.close();
+    await h.agent.close();
   });
 });

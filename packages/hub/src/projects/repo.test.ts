@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { newId, type Task } from "@bokybot/protocol";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import { HUB_RESTART_ERROR } from "../agent/runs/shared.ts";
 import { tasksRepo } from "./repo.ts";
 
 describe("tasksRepo", () => {
@@ -549,5 +554,497 @@ describe("tasksRepo", () => {
     expect(repo.expiredSettled(cutoff).map((t) => t.id)).toContain(
       settledWithApproval.id,
     );
+  });
+
+  test("workingUnscheduled excludes disabled users, archived bots, and non-hub_restart cancelled tasks so live tasks are never starved", () => {
+    const { storage, alice, bob, secondBot, repo, makeConv } = setup();
+
+    // Disable Bob and archive Alice's second bot.
+    storage.users.update(bob.user.id, { disabled: true });
+    storage.bots.update(alice.user.id, secondBot.id, { archivedAt: T0 + 50 });
+
+    const insertTaskWithRun = (opts: {
+      userId: typeof alice.user.id;
+      botId: typeof alice.bot.id;
+      status:
+        | "queued"
+        | "running"
+        | "awaiting_approval"
+        | "cancelled"
+        | "failed"
+        | "succeeded";
+      error?: { code: string; message: string };
+      updatedAt: number;
+      title: string;
+    }) => {
+      const conv = makeConv(opts.userId, opts.botId, opts.title);
+      const run = storage.runs.create(opts.userId, {
+        id: newId("run"),
+        conversationId: conv.id,
+        botId: opts.botId,
+        status: opts.status,
+        trigger: "task",
+        startedAt: opts.updatedAt,
+        ...(opts.status === "cancelled" ||
+        opts.status === "failed" ||
+        opts.status === "succeeded"
+          ? { finishedAt: opts.updatedAt + 1 }
+          : {}),
+        ...(opts.error ? { error: opts.error } : {}),
+      });
+      return repo.insert({
+        id: newId("task"),
+        userId: opts.userId,
+        botId: opts.botId,
+        conversationId: conv.id,
+        title: opts.title,
+        prompt: "work",
+        state: "working",
+        lastRunId: run.id,
+        lastRunStatus: opts.status,
+        createdBy: { kind: "user" },
+        createdAt: opts.updatedAt,
+        updatedAt: opts.updatedAt,
+      });
+    };
+
+    // Seed older ineligible rows (> limit) that must NOT crowd out live tasks.
+    for (let i = 0; i < 15; i += 1) {
+      insertTaskWithRun({
+        userId: alice.user.id,
+        botId: alice.bot.id,
+        status: "cancelled",
+        updatedAt: T0 + i,
+        title: `User stopped ${i}`,
+      });
+      insertTaskWithRun({
+        userId: alice.user.id,
+        botId: secondBot.id,
+        status: "running",
+        updatedAt: T0 + 100 + i,
+        title: `Archived bot ${i}`,
+      });
+      insertTaskWithRun({
+        userId: bob.user.id,
+        botId: bob.bot.id,
+        status: "cancelled",
+        error: HUB_RESTART_ERROR,
+        updatedAt: T0 + 200 + i,
+        title: `Disabled user ${i}`,
+      });
+    }
+    insertTaskWithRun({
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      status: "cancelled",
+      error: { code: "other_cancel", message: "other" },
+      updatedAt: T0 + 300,
+      title: "Other cancel code",
+    });
+    insertTaskWithRun({
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      status: "failed",
+      error: { code: "runtime_error", message: "boom" },
+      updatedAt: T0 + 301,
+      title: "Failed",
+    });
+
+    // Live eligible tasks (newer updatedAt than all ineligible rows above).
+    const liveRestarted = insertTaskWithRun({
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      status: "cancelled",
+      error: HUB_RESTART_ERROR,
+      updatedAt: T0 + 1_000,
+      title: "Live hub_restart",
+    });
+    const liveRunning = insertTaskWithRun({
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      status: "running",
+      updatedAt: T0 + 1_001,
+      title: "Live running",
+    });
+    const liveQueued = insertTaskWithRun({
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      status: "queued",
+      updatedAt: T0 + 1_002,
+      title: "Live queued",
+    });
+    const liveApproval = insertTaskWithRun({
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      status: "awaiting_approval",
+      updatedAt: T0 + 1_003,
+      title: "Live approval",
+    });
+
+    expect(repo.workingUnscheduled(10).map((t) => t.id)).toEqual([
+      liveRestarted.id,
+      liveRunning.id,
+      liveQueued.id,
+      liveApproval.id,
+    ]);
+  });
+
+  test("workingWithUnfinishedStatus returns working tasks with unfinished last_run_status including armed check-ins", () => {
+    const { storage, alice, repo, makeConv } = setup();
+    const makeRun = (convId: ReturnType<typeof makeConv>["id"]) =>
+      storage.runs.create(alice.user.id, {
+        id: newId("run"),
+        conversationId: convId,
+        botId: alice.bot.id,
+        status: "succeeded",
+        trigger: "task",
+        startedAt: T0 + 10,
+        finishedAt: T0 + 20,
+      });
+
+    const convArmed = makeConv();
+    const armedRunning = repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: convArmed.id,
+      title: "Armed running",
+      prompt: "work",
+      state: "working",
+      lastRunId: makeRun(convArmed.id).id,
+      lastRunStatus: "running",
+      checkinAt: T0 + 5_000,
+      checkinPrompt: "check later",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+    });
+    const convQueued = makeConv();
+    const queued = repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: convQueued.id,
+      title: "Queued",
+      prompt: "work",
+      state: "working",
+      lastRunId: makeRun(convQueued.id).id,
+      lastRunStatus: "queued",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 20,
+      updatedAt: T0 + 20,
+    });
+    const convDone = makeConv();
+    repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: convDone.id,
+      title: "Already terminal",
+      prompt: "work",
+      state: "working",
+      lastRunId: makeRun(convDone.id).id,
+      lastRunStatus: "succeeded",
+      checkinAt: T0 + 5_000,
+      createdBy: { kind: "user" },
+      createdAt: T0 + 30,
+      updatedAt: T0 + 30,
+    });
+    const convSettled = makeConv();
+    repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: convSettled.id,
+      title: "Settled",
+      prompt: "work",
+      state: "settled",
+      settledAt: T0 + 40,
+      lastRunId: makeRun(convSettled.id).id,
+      lastRunStatus: "running",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 40,
+      updatedAt: T0 + 40,
+    });
+
+    expect(repo.workingWithUnfinishedStatus().map((t) => t.id)).toEqual([
+      armedRunning.id,
+      queued.id,
+    ]);
+  });
+
+  test("workingWithStallRecoveries returns only working tasks with positive stallRecoveries", () => {
+    const { alice, repo, makeConv } = setup();
+    const withStreak = repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "With streak",
+      prompt: "work",
+      state: "working",
+      stallRecoveries: 3,
+      createdBy: { kind: "user" },
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+    });
+    repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "Zero streak",
+      prompt: "work",
+      state: "working",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 20,
+      updatedAt: T0 + 20,
+    });
+    repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "Settled with streak",
+      prompt: "work",
+      state: "settled",
+      settledAt: T0 + 30,
+      stallRecoveries: 2,
+      createdBy: { kind: "user" },
+      createdAt: T0 + 30,
+      updatedAt: T0 + 30,
+    });
+
+    expect(repo.workingWithStallRecoveries().map((t) => t.id)).toEqual([
+      withStreak.id,
+    ]);
+  });
+
+  test("hasCompletedToolCall detects completed tool results on the run or its direct child runs and ignores cancelled/denied", () => {
+    const { storage, alice, bob, repo, makeConv } = setup();
+    const conv = makeConv(alice.user.id, alice.bot.id, "Tool progress");
+    const run1 = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      status: "running",
+      trigger: "task",
+      startedAt: T0 + 100,
+    });
+    const run2 = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      status: "running",
+      trigger: "task",
+      startedAt: T0 + 200,
+    });
+    const childRun = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      parentRunId: run2.id,
+      status: "running",
+      trigger: "delegation",
+      startedAt: T0 + 210,
+    });
+
+    // Empty run: false.
+    expect(repo.hasCompletedToolCall(alice.user.id, run1.id)).toBe(false);
+
+    // Non-tool-result steps and cancelled/denied tool_results: still false.
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run1.id,
+      conversationId: conv.id,
+      index: 0,
+      kind: "tool_call",
+      callId: newId("toolCall"),
+      tool: "shell",
+      args: { command: "ls" },
+      risk: "exec",
+      startedAt: T0 + 101,
+    });
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run1.id,
+      conversationId: conv.id,
+      index: 1,
+      kind: "tool_result",
+      callId: newId("toolCall"),
+      status: "cancelled",
+      output: "",
+      startedAt: T0 + 102,
+      endedAt: T0 + 103,
+    });
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run1.id,
+      conversationId: conv.id,
+      index: 2,
+      kind: "tool_result",
+      callId: newId("toolCall"),
+      status: "denied",
+      output: "",
+      startedAt: T0 + 104,
+      endedAt: T0 + 105,
+    });
+    expect(repo.hasCompletedToolCall(alice.user.id, run1.id)).toBe(false);
+
+    // Completed tool_result ("error" or "ok"): true (and user-scoped).
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run1.id,
+      conversationId: conv.id,
+      index: 3,
+      kind: "tool_result",
+      callId: newId("toolCall"),
+      status: "error",
+      output: "exit 1",
+      startedAt: T0 + 106,
+      endedAt: T0 + 107,
+    });
+    expect(repo.hasCompletedToolCall(alice.user.id, run1.id)).toBe(true);
+    expect(repo.hasCompletedToolCall(bob.user.id, run1.id)).toBe(false);
+
+    // Child subagent completed tool_result counts for parent run.
+    expect(repo.hasCompletedToolCall(alice.user.id, run2.id)).toBe(false);
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: childRun.id,
+      conversationId: conv.id,
+      index: 0,
+      kind: "tool_result",
+      callId: newId("toolCall"),
+      status: "ok",
+      output: "done",
+      startedAt: T0 + 211,
+      endedAt: T0 + 212,
+    });
+    expect(repo.hasCompletedToolCall(alice.user.id, run2.id)).toBe(true);
+  });
+
+  test("previousTopLevelRunErrorCode returns the latest non-excluded task/user run error code (including bot-spawned runs with parentRunId) and ignores child delegation runs", () => {
+    const { storage, alice, repo, makeConv } = setup();
+    const conv = makeConv(alice.user.id, alice.bot.id, "Run history");
+    // Initial bot-spawned task run carries parentRunId from the spawning chat run.
+    const r0 = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      parentRunId: alice.run.id,
+      status: "failed",
+      trigger: "task",
+      error: { code: "stall_timeout", message: "stalled on bot-spawned run" },
+      startedAt: T0 + 50,
+      finishedAt: T0 + 60,
+    });
+    const r1 = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      status: "failed",
+      trigger: "task",
+      error: { code: "stall_timeout", message: "stalled" },
+      startedAt: T0 + 100,
+      finishedAt: T0 + 110,
+    });
+    const r2 = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      status: "cancelled",
+      trigger: "task",
+      error: HUB_RESTART_ERROR,
+      startedAt: T0 + 200,
+      finishedAt: T0 + 210,
+    });
+    // Child run newer than r1 with a different error must be ignored.
+    storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      parentRunId: r1.id,
+      status: "failed",
+      trigger: "delegation",
+      error: { code: "runtime_error", message: "child failed" },
+      startedAt: T0 + 150,
+      finishedAt: T0 + 155,
+    });
+
+    // Excluding r1 and r2 should find r0 even though r0 has parentRunId set.
+    const botSpawnedConv = makeConv(
+      alice.user.id,
+      alice.bot.id,
+      "Bot spawned history",
+    );
+    const botSpawnedFirst = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: botSpawnedConv.id,
+      botId: alice.bot.id,
+      parentRunId: alice.run.id,
+      status: "failed",
+      trigger: "task",
+      error: { code: "stall_timeout", message: "bot-spawned stall" },
+      startedAt: T0 + 100,
+      finishedAt: T0 + 110,
+    });
+    const botSpawnedSecond = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: botSpawnedConv.id,
+      botId: alice.bot.id,
+      status: "running",
+      trigger: "task",
+      startedAt: T0 + 200,
+    });
+    expect(
+      repo.previousTopLevelRunErrorCode(
+        alice.user.id,
+        botSpawnedConv.id,
+        botSpawnedSecond.id,
+      ),
+    ).toBe("stall_timeout");
+    expect(
+      repo.previousTopLevelRunErrorCode(
+        alice.user.id,
+        botSpawnedConv.id,
+        botSpawnedFirst.id,
+      ),
+    ).toBeNull();
+
+    expect(
+      repo.previousTopLevelRunErrorCode(alice.user.id, conv.id, r0.id),
+    ).toBe("hub_restart");
+    expect(
+      repo.previousTopLevelRunErrorCode(alice.user.id, conv.id, r1.id),
+    ).toBe("hub_restart");
+    expect(
+      repo.previousTopLevelRunErrorCode(alice.user.id, conv.id, r2.id),
+    ).toBe("stall_timeout");
+
+    // Clean run without error returns null.
+    const r3 = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      status: "succeeded",
+      trigger: "task",
+      startedAt: T0 + 300,
+      finishedAt: T0 + 310,
+    });
+    const r4 = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      status: "running",
+      trigger: "task",
+      startedAt: T0 + 400,
+    });
+    expect(
+      repo.previousTopLevelRunErrorCode(alice.user.id, conv.id, r4.id),
+    ).toBeNull();
+    expect(
+      repo.previousTopLevelRunErrorCode(alice.user.id, conv.id, r3.id),
+    ).toBeNull();
   });
 });

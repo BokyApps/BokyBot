@@ -9,9 +9,13 @@ import {
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { RunOrigin, SendParams } from "../agent/runs/types.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream, type EventStream } from "../stream/event-stream.ts";
 import type { HubToolContext } from "../tools/types.ts";
 import { createProjectService } from "./service.ts";
@@ -148,6 +152,7 @@ describe("createProjectTools", () => {
       "task_checkin",
       "task_handoff",
       "task_settle",
+      "task_cancel",
     ]);
 
     const spawn = must(byName.get("task_spawn"), "task_spawn");
@@ -156,6 +161,11 @@ describe("createProjectTools", () => {
     const handoff = must(byName.get("task_handoff"), "task_handoff");
     const settle = must(byName.get("task_settle"), "task_settle");
 
+    const cancel = must(byName.get("task_cancel"), "task_cancel");
+    expect(cancel.ownProjects).toBe(true);
+    expect(cancel.taints).toBe(false);
+    expect(cancel.def.spec.risk).toBe("write");
+    expect(cancel.def.spec.targetable).toBe(false);
     expect(spawn.ownProjects).toBe(true);
     expect(checkin.ownProjects).toBe(true);
     expect(handoff.ownProjects).toBe(true);
@@ -167,14 +177,14 @@ describe("createProjectTools", () => {
     expect(handoff.taints).toBe(false);
     expect(settle.taints).toBe(false);
 
-    for (const tool of [spawn, list, checkin, handoff, settle]) {
+    for (const tool of [spawn, list, checkin, handoff, settle, cancel]) {
       expect(tool.offeredTo?.(owner.user.id, owner.bot)).toBe(true);
       expect(tool.offeredTo?.(member.user.id, member.bot)).toBe(false);
       expect(tool.offeredTo?.(owner.user.id, member.bot)).toBe(false);
     }
   });
 
-  test("gates all 4 tools on feature toggle and blocks unattended mutations", async () => {
+  test("gates all task tools on feature toggle and blocks unattended mutations", async () => {
     const { byName, toolCtx, setFeatureEnabled } = setup({
       featureEnabled: false,
     });
@@ -184,6 +194,7 @@ describe("createProjectTools", () => {
       "task_checkin",
       "task_handoff",
       "task_settle",
+      "task_cancel",
     ]) {
       const res = await must(byName.get(name), name).run({}, toolCtx());
       expect(res.status).toBe("error");
@@ -199,6 +210,7 @@ describe("createProjectTools", () => {
       "task_checkin",
       "task_handoff",
       "task_settle",
+      "task_cancel",
     ]) {
       const res = await must(byName.get(name), name).run({}, unattendedCtx);
       expect(res).toMatchObject({

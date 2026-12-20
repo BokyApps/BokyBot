@@ -22,10 +22,18 @@ import { useMemo, useState } from "react";
 import type { Upload } from "../chat/ComposerAttachments.tsx";
 import type { TraceView } from "../chat/TracePanel.tsx";
 import type { ChatViewProps } from "../chat/types.ts";
+import { describeSchedule } from "../connectors/RoutinesPanel.tsx";
 import { visible } from "../shared/text.ts";
+import { useImmersivePane } from "../shell/immersive-pane.tsx";
+import { useNav } from "../shell/nav-history.ts";
 import type { SecretAnswer } from "../vault/SecretCard.tsx";
 import { TaskCreateDialog, type TaskCreateInput } from "./TaskCreateDialog.tsx";
 import { TaskThreadPane } from "./TaskThreadPane.tsx";
+import {
+  compareScheduled,
+  formatScheduledTime,
+  isPendingScheduledTask,
+} from "./task-state.ts";
 
 export type TaskStatusKind =
   | "attention"
@@ -67,7 +75,7 @@ export function taskStatusKind(
     return "running";
   }
   if (
-    (task.scheduledAt !== undefined && task.scheduledAt > options.now) ||
+    isPendingScheduledTask(task, options.latestRun?.status) ||
     (task.checkinAt !== undefined && task.checkinAt > options.now)
   ) {
     return "scheduled";
@@ -96,7 +104,7 @@ function StatusIndicator({ kind }: { kind: TaskStatusKind }) {
           aria-label="Needs attention"
           title="Needs your attention"
           data-status="attention"
-          className="size-2 shrink-0 rounded-full bg-amber-500"
+          className="size-2 shrink-0 rounded-full bg-warning"
         />
       );
     case "succeeded":
@@ -238,6 +246,14 @@ export interface TasksPanelProps {
   onOpenRoutines?: (() => void) | undefined;
   onSend?: ChatViewProps["onSend"] | undefined;
   defaultActivityOpen?: boolean | undefined;
+  /**
+   * Mobile overhaul (phase D): below `md` the list and the thread are two screens. `true`
+   * shows the thread with a "‹ Tasks" back row, `false` the list. Undefined keeps the old
+   * stacked layout (a bare panel in a test or the proof). Desktop always shows both.
+   */
+  detailOpen?: boolean | undefined;
+  /** The thread's phone back row, for a task; a routine just clears its selection. */
+  onBack?: (() => void) | undefined;
 }
 
 export function TasksPanel({
@@ -308,12 +324,19 @@ export function TasksPanel({
   onOpenRoutines,
   onSend,
   defaultActivityOpen = false,
+  detailOpen,
+  onBack,
 }: TasksPanelProps) {
   const now = (clock ?? Date.now)();
+  const nav = useNav();
+  const masterDetail = detailOpen !== undefined;
+  useImmersivePane(masterDetail && detailOpen === true);
   const [createOpen, setCreateOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [settledOverride, setSettledOverride] = useState<boolean>();
+  const [scheduledOverride, setScheduledOverride] = useState<boolean>();
+  const [confirmCancelTaskId, setConfirmCancelTaskId] = useState<TaskId>();
   const [routinesOpen, setRoutinesOpen] = useState(true);
 
   const botNameOf = (id: BotId) => bots.find((b) => b.id === id)?.name;
@@ -343,18 +366,27 @@ export function TasksPanel({
     return t.lastRunId ? runs[t.lastRunId] : undefined;
   };
 
-  const { workingTasks, settledTasks } = useMemo(() => {
+  const { workingTasks, scheduledTasks, settledTasks } = useMemo(() => {
     const working: Task[] = [];
+    const scheduled: Task[] = [];
     const settled: Task[] = [];
-    for (const t of tasks) {
-      if (t.state === "working") working.push(t);
-      else settled.push(t);
-    }
     const latestRun = (t: Task): Run | undefined => {
       const convRunId = runIdsByConv[t.conversationId]?.at(-1);
       if (convRunId !== undefined && runs[convRunId]) return runs[convRunId];
       return t.lastRunId ? runs[t.lastRunId] : undefined;
     };
+    for (const t of tasks) {
+      if (t.state !== "working") {
+        settled.push(t);
+      } else if (
+        !attentionConvs.has(t.conversationId) &&
+        isPendingScheduledTask(t, latestRun(t)?.status)
+      ) {
+        scheduled.push(t);
+      } else {
+        working.push(t);
+      }
+    }
     const tier = (t: Task): number => {
       const latest = latestRun(t);
       const status = latest?.status ?? t.lastRunStatus;
@@ -373,15 +405,24 @@ export function TasksPanel({
         b.updatedAt - a.updatedAt ||
         (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
+    scheduled.sort(compareScheduled);
     settled.sort(
       (a, b) =>
         b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
-    return { workingTasks: working, settledTasks: settled };
+    return {
+      workingTasks: working,
+      scheduledTasks: scheduled,
+      settledTasks: settled,
+    };
   }, [tasks, runs, runIdsByConv, attentionConvs]);
 
+  const scheduledOpen = scheduledOverride ?? scheduledTasks.length > 0;
   const settledOpen =
-    settledOverride ?? (workingTasks.length === 0 && settledTasks.length > 0);
+    settledOverride ??
+    (workingTasks.length === 0 &&
+      scheduledTasks.length === 0 &&
+      settledTasks.length > 0);
 
   const selectedRoutine = selectedRoutineId
     ? routines.find((r) => r.id === selectedRoutineId)
@@ -392,6 +433,7 @@ export function TasksPanel({
         ? tasks.find((t) => t.id === selectedTaskId)
         : undefined) ??
       workingTasks[0] ??
+      scheduledTasks[0] ??
       settledTasks[0]);
 
   const activeConvId =
@@ -420,7 +462,10 @@ export function TasksPanel({
 
   const shownError = actionError ?? error;
 
-  const renderTaskRow = (t: Task) => {
+  const renderTaskRow = (
+    t: Task,
+    variant: "working" | "scheduled" | "settled",
+  ) => {
     const isSelected = selectedTask?.id === t.id && !selectedRoutine;
     const latestRun = latestRunForTask(t);
     const kind = taskStatusKind(t, {
@@ -430,8 +475,17 @@ export function TasksPanel({
     });
     const botLabel = visible(botNameOf(t.botId) ?? t.botId);
     const isSwarm = swarmByBot[t.botId] === true;
+    const isScheduled = variant === "scheduled";
     const isWorking = t.state === "working";
     const rowTitle = visible(t.title);
+    const scheduledDate =
+      isScheduled && t.scheduledAt !== undefined
+        ? new Date(t.scheduledAt)
+        : undefined;
+    const scheduledIso =
+      scheduledDate !== undefined && !Number.isNaN(scheduledDate.getTime())
+        ? scheduledDate.toISOString()
+        : undefined;
 
     return (
       <li key={t.id}>
@@ -446,10 +500,11 @@ export function TasksPanel({
             type="button"
             aria-current={isSelected ? "true" : undefined}
             onClick={() => {
+              setConfirmCancelTaskId(undefined);
               onSelectRoutine?.(undefined);
               onSelectTask(t.id);
             }}
-            className="flex min-w-0 flex-1 flex-col gap-1 text-left"
+            className="flex min-h-11 min-w-0 flex-1 flex-col justify-center gap-1 text-left md:min-h-0"
           >
             <div className="flex items-center gap-2">
               <StatusIndicator kind={kind} />
@@ -463,9 +518,9 @@ export function TasksPanel({
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 pl-4 text-[11px] text-muted">
-              <span className="truncate">{botLabel}</span>
+              <span className="min-w-0 truncate">{botLabel}</span>
               <span
-                className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none ${
+                className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] leading-none ${
                   isSwarm
                     ? "bg-accent/15 text-accent"
                     : "bg-surface-2 text-muted"
@@ -473,48 +528,217 @@ export function TasksPanel({
               >
                 {isSwarm ? "Swarm" : "Single"}
               </span>
-              <span className="ml-auto shrink-0">
-                {formatRelativeTime(t.updatedAt, now)}
-              </span>
+              {isScheduled && t.scheduledAt !== undefined ? (
+                <time
+                  dateTime={scheduledIso}
+                  title={formatScheduledTime(t.scheduledAt)}
+                  className="ml-auto shrink-0 whitespace-nowrap"
+                >
+                  {formatScheduledTime(t.scheduledAt, { now, compact: true })}
+                </time>
+              ) : (
+                <span className="ml-auto shrink-0 whitespace-nowrap">
+                  {formatRelativeTime(t.updatedAt, now)}
+                </span>
+              )}
             </div>
           </button>
 
           {onUpdateTask ? (
-            <button
-              type="button"
-              disabled={busy}
-              aria-label={
-                isWorking ? `Settle ${rowTitle}` : `Reopen ${rowTitle}`
-              }
-              title={isWorking ? "Settle" : "Reopen"}
-              onClick={(e) => {
-                e.stopPropagation();
-                void runAction(() =>
-                  onUpdateTask({
-                    taskId: t.id,
-                    state: isWorking ? "settled" : "working",
-                  }),
-                );
-              }}
-              className="min-h-8 min-w-8 shrink-0 rounded-card border border-transparent text-xs text-muted hover:border-border hover:bg-surface hover:text-fg disabled:opacity-50"
-            >
-              {isWorking ? "✓" : "↺"}
-            </button>
+            isScheduled && confirmCancelTaskId === t.id ? (
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={`Confirm cancel ${rowTitle}`}
+                  title="Confirm cancel scheduled task"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmCancelTaskId(undefined);
+                    void runAction(() =>
+                      onUpdateTask({
+                        taskId: t.id,
+                        state: "settled",
+                      }),
+                    );
+                  }}
+                  className="min-h-11 shrink-0 whitespace-nowrap rounded-card border border-danger/40 bg-danger/10 px-2 text-xs font-medium text-danger hover:bg-danger/20 disabled:opacity-50 md:min-h-8"
+                >
+                  Cancel?
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={`Keep ${rowTitle}`}
+                  title="Keep scheduled task"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmCancelTaskId(undefined);
+                  }}
+                  className="min-h-11 min-w-11 shrink-0 rounded-card border border-transparent text-xs text-muted hover:border-border hover:bg-surface hover:text-fg disabled:opacity-50 md:min-h-8 md:min-w-8"
+                >
+                  ↩
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={
+                  isScheduled
+                    ? `Cancel scheduled task ${rowTitle}`
+                    : isWorking
+                      ? `Settle ${rowTitle}`
+                      : `Reopen ${rowTitle}`
+                }
+                title={
+                  isScheduled
+                    ? "Cancel scheduled task"
+                    : isWorking
+                      ? "Settle"
+                      : "Reopen"
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isScheduled) {
+                    setConfirmCancelTaskId(t.id);
+                    return;
+                  }
+                  setConfirmCancelTaskId(undefined);
+                  void runAction(() =>
+                    onUpdateTask({
+                      taskId: t.id,
+                      state: isWorking ? "settled" : "working",
+                    }),
+                  );
+                }}
+                className="min-h-11 min-w-11 shrink-0 rounded-card border border-transparent text-xs text-muted hover:border-border hover:bg-surface hover:text-fg disabled:opacity-50 md:min-h-8 md:min-w-8"
+              >
+                {isScheduled ? "×" : isWorking ? "✓" : "↺"}
+              </button>
+            )
           ) : null}
         </div>
       </li>
     );
   };
 
+  const thread = (
+    <TaskThreadPane
+      paneVisible={!masterDetail || Boolean(detailOpen)}
+      task={selectedTask}
+      routine={selectedRoutine}
+      bots={bots}
+      swarmByBot={swarmByBot}
+      messages={messages}
+      activeRun={activeRun}
+      runs={runs}
+      runIds={activeRunIds}
+      stepsByRun={stepsByRun}
+      devices={devices}
+      approvals={approvals}
+      onApproval={onApproval}
+      busyApprovalId={busyApprovalId}
+      approvalError={approvalError}
+      browserHelps={browserHelps}
+      onTakeOver={onTakeOver}
+      busyBrowserHelpId={busyBrowserHelpId}
+      browserHelpError={browserHelpError}
+      desktopHelps={desktopHelps}
+      onDesktopOpen={onDesktopOpen}
+      onDesktopDone={onDesktopDone}
+      openedDesktopHelpId={openedDesktopHelpId}
+      busyDesktopHelpId={busyDesktopHelpId}
+      desktopHelpError={desktopHelpError}
+      screenSessions={screenSessions}
+      onEndScreenSession={onEndScreenSession}
+      busyScreenSessionKey={busyScreenSessionKey}
+      screenSessionError={screenSessionError}
+      secretRequests={secretRequests}
+      onSecretSubmit={onSecretSubmit}
+      onSecretCancel={onSecretCancel}
+      busySecretId={busySecretId}
+      secretError={secretError}
+      quarantines={quarantines}
+      onQuarantineKeep={onQuarantineKeep}
+      onQuarantineDiscard={onQuarantineDiscard}
+      busyQuarantineId={busyQuarantineId}
+      quarantineError={quarantineError}
+      trace={trace}
+      onOpenTrace={onOpenTrace}
+      onStopRun={onStopRun}
+      stoppingRunId={stoppingRunId}
+      stopError={stopError}
+      userAvatar={userAvatar}
+      clock={clock}
+      upload={upload}
+      busy={busy}
+      onNewTask={onCreateTask ? () => setCreateOpen(true) : undefined}
+      onUpdateTask={
+        onUpdateTask
+          ? async (input) => {
+              await runAction(() => onUpdateTask(input));
+            }
+          : undefined
+      }
+      onHandoffTask={
+        onHandoffTask
+          ? async (input) => {
+              await runAction(() => onHandoffTask(input));
+            }
+          : undefined
+      }
+      onRunTask={
+        onRunTask
+          ? async (taskId) => {
+              await runAction(() => onRunTask(taskId));
+            }
+          : undefined
+      }
+      onDeleteTask={
+        onDeleteTask
+          ? async (taskId) => {
+              await runAction(() => onDeleteTask(taskId));
+            }
+          : undefined
+      }
+      onToggleRoutine={
+        onToggleRoutine
+          ? async (routine) => {
+              await runAction(() => onToggleRoutine(routine));
+            }
+          : undefined
+      }
+      onOpenSourceChat={onOpenSourceChat}
+      onOpenRoutines={onOpenRoutines}
+      onBack={
+        masterDetail
+          ? () => {
+              if (selectedRoutine) onSelectRoutine?.(undefined);
+              else onBack?.();
+            }
+          : undefined
+      }
+      onSend={onSend}
+      defaultActivityOpen={defaultActivityOpen}
+    />
+  );
+
   return (
     <section
       aria-label="Tasks"
-      className="flex h-full min-h-0 flex-col overflow-hidden rounded-card border border-border bg-bg md:flex-row"
+      className={`flex h-full min-h-0 flex-col overflow-hidden rounded-card border border-border bg-bg md:flex-row${
+        masterDetail && detailOpen ? " max-md:rounded-none max-md:border-0" : ""
+      }`}
     >
       {/* Left sidebar */}
       <aside
         aria-label="Tasks list"
-        className="flex max-h-72 w-full shrink-0 flex-col gap-3 overflow-y-auto border-b border-border bg-surface p-3 md:max-h-none md:w-72 md:border-r md:border-b-0"
+        className={
+          masterDetail
+            ? `${detailOpen ? "hidden" : "flex"} min-h-0 w-full flex-1 flex-col gap-3 overflow-y-auto bg-surface p-3 md:flex md:w-72 md:flex-none md:shrink-0 md:border-r md:border-border`
+            : "flex max-h-72 w-full shrink-0 flex-col gap-3 overflow-y-auto border-b border-border bg-surface p-3 md:max-h-none md:w-72 md:border-r md:border-b-0"
+        }
       >
         <div className="flex items-center justify-between gap-2">
           <h1 className="text-base font-semibold text-fg">Tasks</h1>
@@ -523,7 +747,7 @@ export function TasksPanel({
               type="button"
               disabled={busy}
               onClick={() => setCreateOpen(true)}
-              className="min-h-9 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-60"
+              className="min-h-11 shrink-0 whitespace-nowrap rounded-card bg-accent px-3 py-1 text-xs font-medium text-accent-fg disabled:opacity-60 md:min-h-9 md:px-2.5"
             >
               + New task
             </button>
@@ -550,13 +774,13 @@ export function TasksPanel({
           </h2>
           {workingTasks.length === 0 ? (
             <p className="px-1 py-1 text-xs text-muted">
-              {settledTasks.length === 0
+              {scheduledTasks.length === 0 && settledTasks.length === 0
                 ? "No tasks yet."
                 : "No working tasks."}
             </p>
           ) : (
             <ul aria-label="Working tasks" className="flex flex-col gap-1">
-              {workingTasks.map(renderTaskRow)}
+              {workingTasks.map((t) => renderTaskRow(t, "working"))}
             </ul>
           )}
         </div>
@@ -567,7 +791,7 @@ export function TasksPanel({
             type="button"
             aria-expanded={settledOpen}
             onClick={() => setSettledOverride(!settledOpen)}
-            className="flex min-h-8 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg"
+            className="flex min-h-11 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg md:min-h-8"
           >
             <span>Settled ({settledTasks.length})</span>
             <span aria-hidden="true">{settledOpen ? "▾" : "▸"}</span>
@@ -583,25 +807,62 @@ export function TasksPanel({
                 </p>
               ) : (
                 <ul aria-label="Settled tasks" className="flex flex-col gap-1">
-                  {settledTasks.map(renderTaskRow)}
+                  {settledTasks.map((t) => renderTaskRow(t, "settled"))}
                 </ul>
               )}
             </>
           ) : null}
         </div>
 
+        {/* Scheduled collapsible section */}
+        <div className="flex flex-col gap-1.5 border-t border-border pt-2">
+          <button
+            type="button"
+            aria-expanded={scheduledOpen}
+            onClick={() => setScheduledOverride(!scheduledOpen)}
+            className="flex min-h-11 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg md:min-h-8"
+          >
+            <span>Scheduled ({scheduledTasks.length})</span>
+            <span aria-hidden="true">{scheduledOpen ? "▾" : "▸"}</span>
+          </button>
+          {scheduledOpen ? (
+            scheduledTasks.length === 0 ? (
+              <p className="px-1 py-1 text-xs text-muted">
+                No scheduled tasks.
+              </p>
+            ) : (
+              <ul aria-label="Scheduled tasks" className="flex flex-col gap-1">
+                {scheduledTasks.map((t) => renderTaskRow(t, "scheduled"))}
+              </ul>
+            )
+          ) : null}
+        </div>
+
         {/* Routines collapsible section */}
         {routinesOn ? (
           <div className="flex flex-col gap-1.5 border-t border-border pt-2">
-            <button
-              type="button"
-              aria-expanded={routinesOpen}
-              onClick={() => setRoutinesOpen((o) => !o)}
-              className="flex min-h-8 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg"
-            >
-              <span>Routines ({routines.length})</span>
-              <span aria-hidden="true">{routinesOpen ? "▾" : "▸"}</span>
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                aria-expanded={routinesOpen}
+                onClick={() => setRoutinesOpen((o) => !o)}
+                className="flex min-h-11 min-w-0 flex-1 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg md:min-h-8"
+              >
+                <span>Routines ({routines.length})</span>
+                <span aria-hidden="true">{routinesOpen ? "▾" : "▸"}</span>
+              </button>
+              {onOpenRoutines ? (
+                <button
+                  type="button"
+                  aria-label="Manage routines"
+                  title="Open full Routines manager"
+                  onClick={onOpenRoutines}
+                  className="min-h-11 shrink-0 whitespace-nowrap rounded-card border border-border bg-bg px-2 text-xs font-medium text-muted hover:border-accent/50 hover:bg-surface-2 hover:text-fg md:min-h-7"
+                >
+                  Manage
+                </button>
+              ) : null}
+            </div>
             {routinesOpen ? (
               routines.length === 0 ? (
                 <p className="px-1 py-1 text-xs text-muted">No routines yet.</p>
@@ -619,7 +880,7 @@ export function TasksPanel({
                             onSelectTask(undefined);
                             onSelectRoutine?.(r.id);
                           }}
-                          className={`flex w-full flex-col gap-0.5 rounded-card border px-2 py-1.5 text-left transition-colors ${
+                          className={`flex min-h-11 w-full flex-col justify-center gap-0.5 rounded-card border px-2 py-1.5 text-left transition-colors md:min-h-0 ${
                             isSelected
                               ? "border-accent bg-accent/10"
                               : "border-transparent bg-bg hover:border-border hover:bg-surface-2"
@@ -642,11 +903,16 @@ export function TasksPanel({
                             </span>
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 pl-4 text-[11px] text-muted">
-                            <span className="truncate">{botLabel}</span>
-                            <span>·</span>
-                            <span className="truncate">{visible(r.cron)}</span>
+                            <span className="min-w-0 truncate">{botLabel}</span>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className="min-w-0 truncate"
+                              title={visible(r.cron)}
+                            >
+                              {describeSchedule(r.cron)}
+                            </span>
                             {r.enabled && r.nextRunAt !== undefined ? (
-                              <span className="ml-auto shrink-0">
+                              <span className="ml-auto shrink-0 whitespace-nowrap">
                                 {formatNextRun(r.nextRunAt, now)}
                               </span>
                             ) : null}
@@ -663,95 +929,16 @@ export function TasksPanel({
       </aside>
 
       {/* Right thread pane */}
-      <TaskThreadPane
-        task={selectedTask}
-        routine={selectedRoutine}
-        bots={bots}
-        swarmByBot={swarmByBot}
-        messages={messages}
-        activeRun={activeRun}
-        runs={runs}
-        runIds={activeRunIds}
-        stepsByRun={stepsByRun}
-        devices={devices}
-        approvals={approvals}
-        onApproval={onApproval}
-        busyApprovalId={busyApprovalId}
-        approvalError={approvalError}
-        browserHelps={browserHelps}
-        onTakeOver={onTakeOver}
-        busyBrowserHelpId={busyBrowserHelpId}
-        browserHelpError={browserHelpError}
-        desktopHelps={desktopHelps}
-        onDesktopOpen={onDesktopOpen}
-        onDesktopDone={onDesktopDone}
-        openedDesktopHelpId={openedDesktopHelpId}
-        busyDesktopHelpId={busyDesktopHelpId}
-        desktopHelpError={desktopHelpError}
-        screenSessions={screenSessions}
-        onEndScreenSession={onEndScreenSession}
-        busyScreenSessionKey={busyScreenSessionKey}
-        screenSessionError={screenSessionError}
-        secretRequests={secretRequests}
-        onSecretSubmit={onSecretSubmit}
-        onSecretCancel={onSecretCancel}
-        busySecretId={busySecretId}
-        secretError={secretError}
-        quarantines={quarantines}
-        onQuarantineKeep={onQuarantineKeep}
-        onQuarantineDiscard={onQuarantineDiscard}
-        busyQuarantineId={busyQuarantineId}
-        quarantineError={quarantineError}
-        trace={trace}
-        onOpenTrace={onOpenTrace}
-        onStopRun={onStopRun}
-        stoppingRunId={stoppingRunId}
-        stopError={stopError}
-        userAvatar={userAvatar}
-        clock={clock}
-        upload={upload}
-        busy={busy}
-        onNewTask={onCreateTask ? () => setCreateOpen(true) : undefined}
-        onUpdateTask={
-          onUpdateTask
-            ? async (input) => {
-                await runAction(() => onUpdateTask(input));
-              }
-            : undefined
-        }
-        onHandoffTask={
-          onHandoffTask
-            ? async (input) => {
-                await runAction(() => onHandoffTask(input));
-              }
-            : undefined
-        }
-        onRunTask={
-          onRunTask
-            ? async (taskId) => {
-                await runAction(() => onRunTask(taskId));
-              }
-            : undefined
-        }
-        onDeleteTask={
-          onDeleteTask
-            ? async (taskId) => {
-                await runAction(() => onDeleteTask(taskId));
-              }
-            : undefined
-        }
-        onToggleRoutine={
-          onToggleRoutine
-            ? async (routine) => {
-                await runAction(() => onToggleRoutine(routine));
-              }
-            : undefined
-        }
-        onOpenSourceChat={onOpenSourceChat}
-        onOpenRoutines={onOpenRoutines}
-        onSend={onSend}
-        defaultActivityOpen={defaultActivityOpen}
-      />
+      {masterDetail ? (
+        <div
+          data-testid="task-detail"
+          className={`${detailOpen ? "flex" : "hidden"} min-h-0 min-w-0 flex-1 flex-col md:flex`}
+        >
+          {thread}
+        </div>
+      ) : (
+        thread
+      )}
 
       {onCreateTask ? (
         <TaskCreateDialog
@@ -770,8 +957,13 @@ export function TasksPanel({
             if (res.ok) {
               setCreateOpen(false);
               if (res.value) {
-                onSelectRoutine?.(undefined);
-                onSelectTask(res.value.id);
+                const createdId = res.value.id;
+                const selectCreated = () => {
+                  onSelectRoutine?.(undefined);
+                  onSelectTask(createdId);
+                };
+                if (nav) nav.consumeLayer("dialog", selectCreated);
+                else selectCreated();
               }
             }
           }}

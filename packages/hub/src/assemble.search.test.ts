@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
+import { testConfig } from "../testing/testing.ts";
 import { ensureDefaultBot } from "./agent/prompt.ts";
 import { assembleHub } from "./assemble.ts";
 import { BOOTSTRAP_USER_ID } from "./auth.ts";
 import { silentLogger } from "./log.ts";
-import { testConfig } from "./testing.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {

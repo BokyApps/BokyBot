@@ -85,6 +85,34 @@ describe("the chat's Android affordances (AA-02)", () => {
     expect(q.queryByRole("button", { name: "Add to home screen" })).toBeNull();
   });
 
+  test("Add to home screen is reachable in the More overflow menu even when no conversation is selected yet", async () => {
+    const a = android(["widget"]);
+    const view = rtl.render(
+      <AndroidBridgeProvider value={a.bridge}>
+        {chat({
+          conversations: [],
+          selected: undefined,
+          starting: f.boss,
+          activeBotId: f.boss.id,
+          messages: [],
+        })}
+      </AndroidBridgeProvider>,
+    );
+    const q = rtl.within(view.container);
+    const more = q.getByRole("button", { name: "More" });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(more);
+    });
+    const pinItem = q.getByRole("menuitem", { name: "Add to home screen" });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(pinItem);
+    });
+    expect(a.posted).toContainEqual({
+      type: "widget.pin",
+      botId: f.boss.id,
+    });
+  });
+
   test("a share with no chat open asks which chat, and applies nothing yet", async () => {
     const a = android(["share"]);
     const view = rtl.render(

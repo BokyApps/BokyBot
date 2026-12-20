@@ -315,7 +315,8 @@ test("OB-89: starter setup refuses forged brains (another user's provider, unlis
     assertClean();
   }
 
-  // 6. Enabling a disabled ready harness requires a recent sign-in (step-up).
+  // 6. Enabling a disabled ready harness goes through step-up; a refused one (an ended
+  //    session, since 2026-12-16 never a merely old one) changes nothing.
   const stale = await alice.call(ClientToHub, "bot.starters.create", {
     bots: [
       {

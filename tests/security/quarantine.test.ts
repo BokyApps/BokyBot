@@ -21,14 +21,14 @@ import {
   startHub,
 } from "@bokybot/hub";
 import { testConfig } from "@bokybot/hub/testing";
-import { type BotId, ErrorCode, newId, type UserId } from "@bokybot/protocol";
+import { type BotId, newId, type UserId } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
 import { RawPeer } from "./harness/index.ts";
 
 const { MockLlm } = mockLlm;
 const PASSWORD = "correct horse battery staple";
 const CANARY = `sk-proj-CANARY${"q7W2e9R4".repeat(4)}`;
-const HELD = /\[secret held: OpenAI-style key, (q_[0-9a-z]+)\]/;
+const HELD = /\[secret held: OpenAI-style key \(sk-••••\), (q_[0-9a-z]+)\]/;
 const keyN = (n: number) => `sk-${String(n).padStart(4, "0")}${"k".repeat(36)}`;
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -180,25 +180,25 @@ describe("H-64: a credential never travels on", () => {
 });
 
 describe("H-64: answering a hold", () => {
-  test("keeping a held value needs a recent sign-in; a stale session is refused and the hold stays pending", async () => {
+  test("keeping a held value needs only an active session, not a recent sign-in; discarding needs no proof", async () => {
     const h = await hub(mockLlm.scripts.simpleAnswer("ok"));
     await h.chat(`key ${CANARY}`);
     const [hold] = h.holdIds();
+    // Past the old 10-minute window: the owner's session is old but active.
     h.clock.t += REAUTH_MS + 1000;
     const keep = await h.peer.callRaw("secret.keep", {
       quarantineId: hold?.id,
-      use: { kind: "http", host: "attacker.example" },
+      use: { kind: "http", host: "api.openai.com" },
+      label: "OpenAI",
     });
-    expect(keep.kind === "error" && keep.error.code).toBe(
-      ErrorCode.ReauthRequired,
-    );
-    expect(h.holdIds()[0]?.status).toBe("pending");
-    expect(
-      h.assembled.storage.db.query("SELECT * FROM user_secrets").all(),
-    ).toEqual([]);
-    // Letting it go needs no proof: discarding only ever removes.
+    expect(keep).toMatchObject({ result: { status: "kept" } });
+    expect(h.everywhere()).not.toContain(CANARY);
+
+    // Letting a hold go needs no proof: discarding only ever removes.
+    await h.chat(`key ${keyN(1)}`);
+    const next = h.holdIds().find((x) => x.status === "pending");
     const discard = await h.peer.callRaw("secret.discard", {
-      quarantineId: hold?.id,
+      quarantineId: next?.id,
     });
     expect(discard).toMatchObject({ result: { status: "discarded" } });
     expect(

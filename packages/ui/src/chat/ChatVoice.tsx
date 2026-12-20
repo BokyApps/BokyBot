@@ -1,17 +1,84 @@
 /** DF-28: browser recording and speech use only the bot's configured Hub slots. */
-import {
-  Attachment,
-  type BotId,
-  LIMITS,
-  type MessageId,
-} from "@bokybot/protocol";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Attachment, type BotId, type MessageId } from "@bokybot/protocol";
+import { useEffect, useRef, useState } from "react";
 import { attachmentUrl } from "./AttachmentList.tsx";
 
 export interface ChatVoice {
   botId: BotId;
   stt: boolean;
   tts: boolean;
+}
+
+/**
+ * Candidate `MediaRecorder` MIME types probed in priority order:
+ * Opus WebM/Ogg on Chromium & Firefox, followed by MP4/AAC on Safari & iOS WebKit.
+ */
+export const VOICE_MIME_CANDIDATES = [
+  "audio/webm;codecs=opus",
+  "audio/webm",
+  "audio/ogg;codecs=opus",
+  "audio/ogg",
+  "audio/mp4;codecs=mp4a.40.2",
+  "audio/mp4",
+  "audio/aac",
+] as const;
+
+export interface NegotiatedAudioFormat {
+  /** Exact MIME string to pass to `new MediaRecorder(stream, { mimeType })`, or `undefined` to let WebKit pick its default. */
+  readonly recorderMimeType: string | undefined;
+  /** Normalized base `Content-Type` sent to `/transcribe` (`audio/webm`, `audio/ogg`, `audio/mp4`, `audio/aac`). */
+  readonly contentType: string;
+  /** Matching file extension (`.webm`, `.ogg`, `.m4a`, `.aac`). */
+  readonly extension: ".webm" | ".ogg" | ".m4a" | ".aac";
+}
+
+export function normalizeRecordedAudioMime(
+  rawMimeType: string | undefined,
+): Pick<NegotiatedAudioFormat, "contentType" | "extension"> {
+  const base = rawMimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (base === "audio/mp4" || base === "audio/x-m4a" || base === "audio/m4a") {
+    return { contentType: "audio/mp4", extension: ".m4a" };
+  }
+  if (base === "audio/aac" || base === "audio/x-aac") {
+    return { contentType: "audio/aac", extension: ".aac" };
+  }
+  if (base === "audio/ogg") {
+    return { contentType: "audio/ogg", extension: ".ogg" };
+  }
+  if (base === "audio/webm") {
+    return { contentType: "audio/webm", extension: ".webm" };
+  }
+  // Safari/iOS WebKit defaults `MediaRecorder` to MP4/AAC when `mimeType` is empty.
+  return { contentType: "audio/mp4", extension: ".m4a" };
+}
+
+/**
+ * Pure `MediaRecorder` MIME negotiation with graceful Safari/iOS `audio/mp4` fallback.
+ */
+export function negotiateVoiceRecordingFormat(
+  isTypeSupported?: ((mimeType: string) => boolean) | undefined,
+): NegotiatedAudioFormat {
+  if (typeof isTypeSupported === "function") {
+    for (const candidate of VOICE_MIME_CANDIDATES) {
+      try {
+        if (isTypeSupported(candidate)) {
+          return {
+            recorderMimeType: candidate,
+            ...normalizeRecordedAudioMime(candidate),
+          };
+        }
+      } catch {
+        // Ignore non-standard browser throws on unknown codec strings.
+      }
+    }
+  }
+  // Fallback for Safari/iOS versions where `isTypeSupported` is absent or rejects explicit strings
+  // while default `new MediaRecorder(stream)` records native `audio/mp4`.
+  return {
+    recorderMimeType: undefined,
+    contentType: "audio/mp4",
+    extension: ".m4a",
+  };
 }
 
 export function useChatVoice(botId: BotId | undefined, connected: boolean) {
@@ -38,211 +105,6 @@ export function useChatVoice(botId: BotId | undefined, connected: boolean) {
 
 const BUTTON =
   "min-h-11 shrink-0 rounded-card border border-border px-3 text-sm text-accent disabled:opacity-40";
-// Matches the existing voice route's cap; 60 seconds at 48 kbit/s fits beneath it.
-const MAX_AUDIO = 512 * 1024;
-
-export function VoiceInput({
-  botId,
-  disabled,
-  onTranscript,
-  onBusy,
-}: {
-  botId: BotId;
-  disabled: boolean;
-  onTranscript(text: string): void;
-  onBusy(busy: boolean): void;
-}) {
-  const [state, setState] = useState<
-    "idle" | "permission" | "recording" | "transcribing"
-  >("idle");
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const recording = useRef<MediaRecorder | undefined>(undefined);
-  const stream = useRef<MediaStream | undefined>(undefined);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const request = useRef<AbortController | undefined>(undefined);
-  const transcript = useRef(onTranscript);
-  transcript.current = onTranscript;
-  useEffect(() => {
-    onBusy(state !== "idle");
-    return () => onBusy(false);
-  }, [state, onBusy]);
-  const cancel = useCallback(() => {
-    request.current?.abort();
-    clearTimeout(timer.current);
-    if (recording.current?.state === "recording") recording.current.stop();
-    stream.current?.getTracks().forEach((track) => {
-      track.stop();
-    });
-  }, []);
-  useEffect(() => () => cancel(), [cancel]);
-
-  const start = async () => {
-    setError("");
-    setNotice("");
-    if (
-      !navigator.mediaDevices?.getUserMedia ||
-      typeof MediaRecorder === "undefined"
-    ) {
-      setError("Recording is unavailable. Use a supported browser over HTTPS.");
-      return;
-    }
-    const mimeType = [
-      "audio/webm;codecs=opus",
-      "audio/ogg;codecs=opus",
-      "audio/webm",
-      "audio/ogg",
-    ].find((type) => MediaRecorder.isTypeSupported(type));
-    if (!mimeType) {
-      setError("This browser cannot record a supported audio format.");
-      return;
-    }
-    const controller = new AbortController();
-    request.current = controller;
-    setState("permission");
-    try {
-      const source = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (controller.signal.aborted) {
-        source.getTracks().forEach((track) => {
-          track.stop();
-        });
-        return;
-      }
-      stream.current = source;
-      const recorder = new MediaRecorder(source, {
-        mimeType,
-        audioBitsPerSecond: 48000,
-      });
-      recording.current = recorder;
-      const chunks: Blob[] = [];
-      let size = 0;
-      let tooLarge = false;
-      recorder.ondataavailable = (event) => {
-        size += event.data.size;
-        if (size > MAX_AUDIO) {
-          tooLarge = true;
-          if (recorder.state === "recording") recorder.stop();
-        } else chunks.push(event.data);
-      };
-      recorder.onerror = () => {
-        if (controller.signal.aborted) return;
-        cancel();
-        setState("idle");
-        setError("Recording failed. Try again.");
-      };
-      recorder.onstop = async () => {
-        if (request.current === controller) clearTimeout(timer.current);
-        source.getTracks().forEach((track) => {
-          track.stop();
-        });
-        if (controller.signal.aborted) return;
-        if (tooLarge || size === 0) {
-          setState("idle");
-          setError(
-            tooLarge
-              ? "Recording is too large. Try a shorter clip."
-              : "No audio was recorded. Try again.",
-          );
-          return;
-        }
-        setState("transcribing");
-        try {
-          const response = await fetch(`/api/chat/voice/${botId}/transcribe`, {
-            method: "POST",
-            body: new Blob(chunks, { type: mimeType }),
-            signal: AbortSignal.any([
-              controller.signal,
-              AbortSignal.timeout(35_000),
-            ]),
-          });
-          if (!response.ok) throw new Error("transcription failed");
-          const result = (await response.json()) as { text?: unknown };
-          if (
-            typeof result.text !== "string" ||
-            !result.text.trim() ||
-            result.text.length > LIMITS.messageText
-          )
-            throw new Error("invalid transcript");
-          if (controller.signal.aborted) return;
-          transcript.current(result.text);
-          setNotice("Transcribed. Edit your message before sending.");
-        } catch {
-          if (!controller.signal.aborted)
-            setError(
-              "Could not transcribe. Check the STT capability in Settings and try again.",
-            );
-        } finally {
-          if (!controller.signal.aborted) setState("idle");
-        }
-      };
-      recorder.start(250);
-      timer.current = setTimeout(() => {
-        if (recorder.state === "recording") recorder.stop();
-      }, 60_000);
-      setState("recording");
-    } catch (failure) {
-      if (controller.signal.aborted) return;
-      cancel();
-      setState("idle");
-      setError(
-        failure instanceof DOMException && failure.name === "NotAllowedError"
-          ? "Microphone permission was denied. Allow the microphone in your browser settings, then try again."
-          : "Could not open the microphone. Check that it is connected and try again.",
-      );
-    }
-  };
-  return (
-    <div className="mt-2 flex flex-wrap items-center gap-2">
-      <button
-        type="button"
-        className={BUTTON}
-        disabled={
-          disabled || state === "permission" || state === "transcribing"
-        }
-        aria-label={
-          state === "recording" ? "Stop recording" : "Record voice message"
-        }
-        aria-pressed={state === "recording"}
-        onClick={() =>
-          state === "recording" ? recording.current?.stop() : void start()
-        }
-      >
-        {state === "recording" ? "■ Stop" : "● Mic"}
-      </button>
-      {state !== "idle" ? (
-        <>
-          <span role="status" className="text-sm text-muted">
-            {state === "permission"
-              ? "Allow microphone access in your browser…"
-              : state === "recording"
-                ? "Recording… (up to 60 seconds)"
-                : "Transcribing…"}
-          </span>
-          <button
-            type="button"
-            className={BUTTON}
-            onClick={() => {
-              cancel();
-              setState("idle");
-            }}
-          >
-            Cancel
-          </button>
-        </>
-      ) : null}
-      {error ? (
-        <p role="alert" className="text-sm text-danger">
-          {error}
-        </p>
-      ) : null}
-      {notice ? (
-        <p role="status" className="text-sm text-muted">
-          {notice}
-        </p>
-      ) : null}
-    </div>
-  );
-}
 
 export function SpeakMessage({ messageId }: { messageId: MessageId }) {
   const [source, setSource] = useState<string>();

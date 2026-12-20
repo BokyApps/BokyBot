@@ -8,7 +8,6 @@
 import { describe, expect, test } from "bun:test";
 import { newId, type TraceStep, type User } from "@bokybot/protocol";
 import { fixtures } from "@bokybot/protocol/testing";
-import { isConstraintError, StorageError } from "./errors.ts";
 import {
   ARGS_HASH,
   memoryStorage,
@@ -16,7 +15,8 @@ import {
   snapshot,
   T0,
   type Tenant,
-} from "./testing.ts";
+} from "../../testing/storage/testing.ts";
+import { isConstraintError, StorageError } from "./errors.ts";
 
 function world(attackerRole: User["role"], victimRole: User["role"]) {
   const s = memoryStorage();

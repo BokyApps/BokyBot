@@ -1,66 +1,45 @@
 /**
  * OB-40: the config view behind a bot's card. The list's auxiliary controls live here, in
- * five collapsible sections that all start minimized; the owner opens only what they came
- * for. Save, Cancel and Delete sit at the foot and never move.
+ * collapsible sections that start minimized; the owner opens only what they came for. Save,
+ * Cancel and Delete sit at the foot and never move.
  *
- * The security logic is the panel's own (SB-08): the access confirmation before a widening
- * and the sharing fieldset still ask here; OB-96 retired SB-11's untrusted-model tick. When one of them needs the owner's attention on save, the Security section opens so
- * the question is on screen rather than hidden behind a collapsed header.
+ * Access level, folders, repository access, device access, and per-device approval modes
+ * live in Settings → Security and Approvals so every bot's security settings are managed in
+ * one unified place. Saving here never touches or wipes those fields.
  *
  * Every label is text from the Hub: names, model ids and paths are rendered as text.
- *
- * OB-41b wires the slots OB-40 left: a Personality under the Instructions (sent with every
- * save, "" clears it), a backup brain under the Brain picker whose "None" is no failover, and
- * an "Other tools" checklist read once from `tool.catalog` the first time Tools opens. The
- * backup is sent only once touched, and a backup equal to the main brain is refused here with
- * the same comparison the Hub makes, so the owner sees the reason without a round trip.
  */
 import type { HubClient } from "@bokybot/client";
 import {
   type Bot,
   type BotBrain,
   type BotProactive,
-  type BotRepoAccess,
-  type BotSandbox,
   type CapabilitySelections,
   CONFINABLE_TOOLS,
   DEVICE_TOOL_NAMES,
-  type Device,
   type HarnessId,
   LIMITS,
-  type ModelRef,
   PROACTIVE_DEFAULT_INTERVAL_MINUTES,
   PROACTIVE_DEFAULT_MAX_PER_DAY,
   type ProviderView,
-  type SafetyPreset,
   type SkillCuratorEntry,
   type UserId,
 } from "@bokybot/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
-import {
-  apiModelOf,
-  BrainPicker,
-  brainOfBot,
-  sameBrain,
-} from "../brains/BrainPicker";
+import { BrainPicker, brainOfBot, sameBrain } from "../brains/BrainPicker";
 import type { ModelPickerClient } from "../brains/ModelPicker";
 import {
   BotEmailPanel,
   type BotEmailPanelClient,
 } from "../connectors/BotEmailPanel.tsx";
 import type { Member } from "../settings/auth-api";
+import { useOpenSecuritySettings } from "../settings/SecurityApprovalsPanel.tsx";
+import { requestSecurityBot } from "../settings/security-bot-request.ts";
 import { useFeature } from "../shared/features.tsx";
+import { localTimezone } from "../shared/timezone.ts";
 import { AvatarBuilder } from "./AvatarBuilder.tsx";
-import {
-  ACCESS_LABEL,
-  AccessConfirm,
-  BotAccess,
-  SANDBOXED,
-  wideningSandbox,
-} from "./BotAccess.tsx";
 import { BotAvatar } from "./BotAvatar.tsx";
-import { BotRepos, type BotReposClient } from "./BotRepos.tsx";
 import { avatarParts, encode } from "./pixel-avatar.ts";
 
 const input =
@@ -80,16 +59,15 @@ export type BotSection =
   | "brain"
   | "proactive"
   | "email"
-  | "security"
+  | "sharing"
   | "tools"
   | "avatar";
 
-const SECTIONS: readonly { id: BotSection; title: string }[] = [
+const BASE_SECTIONS: readonly { id: BotSection; title: string }[] = [
   { id: "instructions", title: "Instructions and Personality" },
   { id: "brain", title: "Brain" },
   { id: "proactive", title: "Proactive & Follow-ups" },
   { id: "email", title: "Email" },
-  { id: "security", title: "Security" },
   { id: "tools", title: "Tools and Skills" },
   { id: "avatar", title: "Avatar" },
 ];
@@ -100,39 +78,6 @@ const SECTIONS: readonly { id: BotSection; title: string }[] = [
  * enable, minus the device tools the checklist above already offers (RA-24).
  */
 const DEVICE_TOOLS: ReadonlySet<string> = new Set(DEVICE_TOOL_NAMES);
-
-/**
- * DA-08's presets as the owner reads them in this screen. The Hub enforces the preset.
- * HA-01: on a harness brain (Claude Code, Codex, …) the preset picks the harness's own
- * approvals, and no preset is Auto; Device access below still holds in every one.
- */
-const TOOL_SAFETY: readonly [SafetyPreset, string, string, string][] = [
-  [
-    "cautious",
-    "Cautious",
-    "asks before every write, command or destructive call",
-    "BokyBot asks you before every write, command or destructive call",
-  ],
-  [
-    "balanced",
-    "Auto",
-    "asks for destructive calls and for writes and commands after reading external content; normal writes and commands follow each device's policy",
-    "the brain's own Auto mode decides, and asks you only when it can't",
-  ],
-  [
-    "full_access",
-    "Full auto",
-    "never asks on your own devices: the bot acts as you",
-    "never asks: the bot acts as you, within its device access",
-  ],
-];
-const safetyDescription = (p: SafetyPreset | "", harness: boolean): string =>
-  harness
-    ? (TOOL_SAFETY.find(([name]) => name === (p || "balanced"))?.[3] ?? "")
-    : (TOOL_SAFETY.find(([name]) => name === p)?.[2] ??
-      "Each device's own approval settings decide until you pick one.");
-const safetyLabel = (p: SafetyPreset): string =>
-  TOOL_SAFETY.find(([name]) => name === p)?.[1] ?? p;
 
 const brainLabel = (brain: BotBrain | null): string => {
   if (!brain) return "No brain yet";
@@ -157,20 +102,15 @@ export interface BotPatch {
   instructions: string;
   /** OB-41: the bot's voice and tone; an empty string clears it. */
   personality: string;
-  /** The API model the brain runs, for the access question's wording (SB-08). */
-  model?: ModelRef;
   /** DF-57: sent when chosen; a new bot always sends one (OB-89: no Hub default). */
   brain?: BotBrain | null;
   /** OB-41: sent only when the owner touched it; null clears the backup brain. */
   backupBrain?: BotBrain | null;
-  safetyPreset?: SafetyPreset | null;
   /**
    * OB-40: per-bot image/x-search overrides are gone; the Hub-wide capabilities under
    * Brains apply. `{}` replaces whatever an older bot carried.
    */
   capabilities: CapabilitySelections;
-  sandbox: BotSandbox;
-  allowedDevices: Bot["allowedDevices"];
   skills: string[];
   /**
    * RA-24/OB-41b: every tool the bot enables, device and other alike. A full-access bot's
@@ -178,8 +118,6 @@ export interface BotPatch {
    * the "Other tools" checklist can still be turned on and off.
    */
   tools: string[];
-  /** Granted GitHub / Forgejo repositories; sent only once touched on edit/create. */
-  repos?: BotRepoAccess[];
   /** Per-bot proactive follow-up / check-in settings; sent once touched or enabled on create. */
   proactive?: BotProactive | null;
 }
@@ -192,12 +130,9 @@ export interface BotConfigProps {
   bot?: Bot | undefined;
   client: ModelPickerClient &
     Partial<Pick<HubClient, "request">> &
-    Partial<BotEmailPanelClient> &
-    Partial<BotReposClient>;
+    Partial<BotEmailPanelClient>;
   members: readonly Member[] | undefined;
   membersError: boolean;
-  /** The caller's own devices: where a folder may be mounted (SB-02), and what a bot may target. */
-  devices: readonly Device[];
   /** The Hub's installed skills (U-31), so the owner can turn one on for this bot. */
   skills: readonly SkillCuratorEntry[] | undefined;
   /** The providers the picker starts from, for a static render or a test. */
@@ -230,7 +165,6 @@ export function BotConfig({
   client,
   members,
   membersError,
-  devices,
   skills,
   initialProviders,
   initialToolCatalog,
@@ -241,7 +175,15 @@ export function BotConfig({
   deleting = false,
 }: BotConfigProps) {
   const sharing = useFeature("sharing");
+  const openSecuritySettings = useOpenSecuritySettings();
   const skillDescIdBase = useId();
+  const sections = sharing
+    ? [
+        ...BASE_SECTIONS.slice(0, 4),
+        { id: "sharing" as const, title: "Sharing" },
+        ...BASE_SECTIONS.slice(4),
+      ]
+    : BASE_SECTIONS;
   const [open, setOpen] = useState<ReadonlySet<BotSection>>(
     () => new Set(initialOpenSections),
   );
@@ -277,46 +219,22 @@ export function BotConfig({
   >(initialToolCatalog);
   const [catalogFailed, setCatalogFailed] = useState(false);
   const catalogAsked = useRef(initialToolCatalog !== undefined);
-  const model = apiModelOf(brain) ?? undefined;
   // OB-89: there is no Hub default to start from, so a new bot is saved only once a brain is
   // picked: a harness account, or a provider and one of its models.
   const picked =
     brain !== null &&
     (brain.kind !== "api" || (brain.providerId !== undefined && !!brain.model));
   const [brainMissing, setBrainMissing] = useState(false);
-  // DA-08: "" means no preset, so the device's own policy alone decides.
-  const [safety, setSafety] = useState<SafetyPreset | "">(
-    bot?.safetyPreset ?? "",
-  );
-  // RA-24: a full-access bot is offered every device tool and cannot be narrowed here,
+  // RA-24: a legacy full-access bot is offered every device tool and cannot be narrowed here,
   // so the picker shows the union and saves nothing for it; the Hub computes that union
   // per run and the stored list stays as it was.
   const [tools, setTools] = useState<string[]>(bot?.tools ?? []);
-  const fullAccess = safety === "full_access";
-  // HA-01: a harness brain with no preset runs on its own Auto mode, so Auto reads as picked.
-  const harnessBrain = brain !== null && brain.kind !== "api";
-  const shownSafety: SafetyPreset | "" =
-    safety === "" && harnessBrain ? "balanced" : safety;
-  // SB-08: what the bot may reach. Always sent, so a bot the migration moved into a
-  // sandbox has its flag cleared the moment the owner saves a mode.
-  const [sandbox, setSandbox] = useState<BotSandbox>(bot?.sandbox ?? SANDBOXED);
-  // OB-40: which devices the bot may target; a new bot reaches none until picked.
-  const [allowedDevices, setAllowedDevices] = useState<Bot["allowedDevices"]>(
-    bot?.allowedDevices ?? [],
-  );
+  const fullAccess = bot?.safetyPreset === "full_access";
+  const sandboxMode = bot?.sandbox.mode ?? "sandboxed";
   // U-31: the skills stay local until Save now, so turning one on never writes on its own.
   const [chosenSkills, setChosenSkills] = useState<string[]>(
     () => bot?.skills ?? [],
   );
-  const [repos, setRepos] = useState<BotRepoAccess[]>(() => bot?.repos ?? []);
-  const [reposTouched, setReposTouched] = useState(false);
-  const browserTimeZone = () => {
-    try {
-      return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-    } catch {
-      return "UTC";
-    }
-  };
   const [proactiveTouched, setProactiveTouched] = useState(false);
   const [proactiveMode, setProactiveMode] = useState<BotProactive["mode"]>(
     () => bot?.proactive?.mode ?? "off",
@@ -336,15 +254,12 @@ export function BotConfig({
     () => bot?.proactive?.quietHoursEnd ?? "",
   );
   const [proactiveTimezone, setProactiveTimezone] = useState<string>(
-    () => bot?.proactive?.timezone ?? browserTimeZone(),
+    () => bot?.proactive?.timezone ?? localTimezone(),
   );
   const [proactiveGuidance, setProactiveGuidance] = useState<string>(
     () => bot?.proactive?.guidance ?? "",
   );
   const [proactiveError, setProactiveError] = useState<string>();
-  // The owner's own say-so, before the Hub's ask for a recent sign-in.
-  const [asking, setAsking] = useState(false);
-  const [confirmed, setConfirmed] = useState(false);
   const [confirming, setConfirming] = useState(false);
 
   // OB-41b: the Tools checklist's catalogue, read once, the first time the section opens.
@@ -373,7 +288,6 @@ export function BotConfig({
     );
   }, [open, owner, client]);
 
-  const widening = wideningSandbox(bot?.sandbox ?? SANDBOXED, sandbox);
   // OB-41: the Hub refuses a backup equal to the main brain, so the form says why first. A
   // null main brain is none of its own, which the Hub reads as an empty API brain.
   const backupClash =
@@ -439,19 +353,14 @@ export function BotConfig({
     ...(touched ? { avatar: `preset:${encode(parts)}` } : {}),
     instructions,
     personality,
-    ...(model ? { model } : {}),
     ...(!bot || brainTouched ? { brain } : {}),
     ...(backupTouched ? { backupBrain } : {}),
-    safetyPreset: safety || null,
     // OB-40: no per-bot capability overrides; the Hub-wide selection under Brains applies.
     capabilities: {},
-    sandbox,
-    allowedDevices,
     skills: chosenSkills,
     // RA-24/OB-41b: a full-access bot's device tools are the Hub's union at run time, so the
     // ones it stores are sent unchanged; the "Other tools" checklist still turns on and off.
     tools,
-    ...(reposTouched ? { repos } : {}),
     ...(proactiveTouched || (!bot && proactiveMode !== "off")
       ? { proactive: nextProactive() }
       : {}),
@@ -479,11 +388,6 @@ export function BotConfig({
       return;
     }
     setProactiveError(undefined);
-    if (!confirmed && (widening.host || widening.folders.length > 0)) {
-      openOnly("security");
-      setAsking(true);
-      return;
-    }
     onSave(patch());
   };
 
@@ -515,8 +419,10 @@ export function BotConfig({
       }
       case "email":
         return bot ? "An email address of its own." : "Save the bot first.";
-      case "security":
-        return `${ACCESS_LABEL[sandbox.mode]} · ${shownSafety === "" ? "Tool safety set per device" : safetyLabel(shownSafety)}${repos.length > 0 ? ` · ${repos.length} repo${repos.length === 1 ? "" : "s"}` : ""}`;
+      case "sharing":
+        return sharedWith.length > 0
+          ? `Shared with ${sharedWith.length} ${sharedWith.length === 1 ? "person" : "people"}`
+          : "Only you";
       case "tools": {
         const other = tools.filter((name) => !DEVICE_TOOLS.has(name)).length;
         const device = fullAccess
@@ -577,7 +483,7 @@ export function BotConfig({
         </p>
       ) : null}
 
-      {SECTIONS.map(({ id, title }) => {
+      {sections.map(({ id, title }) => {
         const expanded = open.has(id);
         return (
           <section
@@ -826,7 +732,7 @@ export function BotConfig({
                             aria-label="Proactive timezone"
                             className={input}
                             value={proactiveTimezone}
-                            placeholder="Asia/Phnom_Penh"
+                            placeholder={localTimezone()}
                             disabled={busy}
                             onChange={(e) => {
                               setProactiveTimezone(e.currentTarget.value);
@@ -873,246 +779,95 @@ export function BotConfig({
                     </p>
                   )
                 ) : null}
-                {id === "security" ? (
-                  <>
-                    <BotAccess
-                      client={
-                        client.request
-                          ? { request: client.request.bind(client) }
-                          : undefined
-                      }
-                      sandbox={sandbox}
-                      devices={devices}
-                      shared={sharedWith.length > 0}
-                      migrated={bot?.sandboxMigrated === true}
-                      busy={busy}
-                      onChange={(next) => {
-                        setConfirmed(false);
-                        setSandbox(next);
-                      }}
-                    />
-                    {asking ? (
-                      <AccessConfirm
-                        botName={bot?.name ?? (name || "This bot")}
-                        model={model}
-                        devices={devices}
-                        allowedDevices={allowedDevices}
-                        sandbox={sandbox}
-                        widening={widening}
-                        busy={busy}
-                        onConfirm={() => {
-                          setAsking(false);
-                          setConfirmed(true);
-                          onSave(patch());
-                        }}
-                        onCancel={() => setAsking(false)}
-                      />
-                    ) : null}
-                    <BotRepos
-                      {...(bot ? { botId: bot.id } : {})}
-                      repos={repos}
-                      busy={busy}
-                      client={client}
-                      onChange={(next) => {
-                        setRepos(next);
-                        setReposTouched(true);
-                      }}
-                    />
-                    <fieldset className="flex min-w-0 flex-col gap-2">
-                      <legend className="text-sm font-medium">
-                        Tool safety
-                      </legend>
-                      <div
-                        role="radiogroup"
-                        aria-label="Tool safety"
-                        className="flex flex-wrap gap-2"
-                      >
-                        {TOOL_SAFETY.map(([value, label]) => (
-                          // biome-ignore lint/a11y/useSemanticElements: OB-40's segmented control needs buttons with aria-checked, not native radios.
-                          <button
-                            key={value}
-                            type="button"
-                            role="radio"
-                            aria-checked={shownSafety === value}
-                            disabled={busy}
-                            onClick={() => setSafety(value)}
-                            className={`min-h-11 rounded-card border px-3 py-2 text-sm ${
-                              shownSafety === value
-                                ? "border-accent bg-accent text-accent-fg"
-                                : "border-border text-fg"
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                      <p className="text-xs text-muted">
-                        {safetyDescription(safety, harnessBrain)}
-                      </p>
-                    </fieldset>
-                    <fieldset className="flex min-w-0 flex-col gap-2">
-                      <legend className="text-sm font-medium">
-                        Device access
-                      </legend>
-                      <label className="flex min-h-11 items-center gap-2 text-sm">
-                        <input
-                          type="checkbox"
-                          className="size-4"
-                          aria-label="All devices"
-                          checked={allowedDevices === "all"}
-                          disabled={busy}
-                          onChange={(e) =>
-                            setAllowedDevices(
-                              e.currentTarget.checked ? "all" : [],
-                            )
-                          }
-                        />
-                        <span>All devices</span>
-                      </label>
-                      {devices.length === 0 ? (
-                        <p className="text-sm text-muted">
-                          No devices of yours yet. Pair one first.
-                        </p>
-                      ) : (
-                        devices.map((d) => (
-                          <label
-                            key={d.id}
-                            className="flex min-h-11 items-center gap-2 text-sm"
-                          >
-                            <input
-                              type="checkbox"
-                              className="size-4"
-                              checked={
-                                allowedDevices === "all" ||
-                                allowedDevices.includes(d.id)
-                              }
-                              disabled={busy || allowedDevices === "all"}
-                              onChange={(e) => {
-                                // Read the target before the state updater: React clears
-                                // `currentTarget` once the handler returns.
-                                const on = e.currentTarget.checked;
-                                setAllowedDevices((prev) =>
-                                  on
-                                    ? [
-                                        ...new Set([
-                                          ...(prev === "all" ? [] : prev),
-                                          d.id,
-                                        ]),
-                                      ]
-                                    : prev === "all"
-                                      ? []
-                                      : prev.filter((id) => id !== d.id),
-                                );
-                              }}
-                            />
-                            <span className={wraps}>{d.name}</span>
-                          </label>
-                        ))
-                      )}
-                    </fieldset>
-                    {sharing ? (
-                      <fieldset
-                        className="flex flex-col gap-2 rounded-card border border-border p-3"
-                        disabled={busy}
-                      >
-                        <legend className="text-sm font-medium">
-                          Share this bot
-                        </legend>
-                        <p className="text-sm text-muted">
-                          Chosen people get their own chats. This bot uses your
-                          provider and model; you pay, including subscription
-                          usage. They cannot edit the bot or see your keys or
-                          other chats. Removing access keeps their history but
-                          stops further messages.
-                        </p>
-                        {membersError ? (
-                          <p role="alert">
-                            People couldn't be read. Existing access is kept.
-                          </p>
-                        ) : members === undefined ? (
-                          <p>Reading people…</p>
-                        ) : null}
-                        {members
-                          ?.filter(
-                            (m) =>
-                              m.role !== "owner" &&
-                              (!m.disabled ||
-                                sharedWith.includes(m.userId as UserId)),
-                          )
-                          .map((m) => (
-                            <label
-                              key={m.userId}
-                              className="flex min-h-11 items-center gap-2 text-sm"
-                            >
-                              <input
-                                type="checkbox"
-                                className="size-4"
-                                checked={sharedWith.includes(
-                                  m.userId as UserId,
-                                )}
-                                disabled={
-                                  sandbox.mode === "host" ||
-                                  (m.disabled &&
-                                    !sharedWith.includes(m.userId as UserId))
-                                }
-                                onChange={(e) =>
-                                  setSharedWith(
-                                    e.currentTarget.checked
-                                      ? [...sharedWith, m.userId as UserId]
-                                      : sharedWith.filter(
-                                          (id) => id !== m.userId,
-                                        ),
-                                  )
-                                }
-                              />
-                              {m.avatar ? (
-                                <BotAvatar
-                                  avatar={m.avatar}
-                                  className="size-8"
-                                />
-                              ) : null}
-                              {m.loginName}
-                              {m.disabled ? " (disabled)" : ""}
-                            </label>
-                          ))}
-                        {sandbox.mode === "host" ? (
-                          <p className="text-sm text-muted">
-                            Choose Sandboxed or Folders before sharing.
-                          </p>
-                        ) : null}
-                        {sharedWith.length > 0 ? (
-                          <>
-                            <label className="flex min-h-11 items-center gap-2 text-sm">
-                              <input
-                                type="checkbox"
-                                checked={ownerCanRead}
-                                onChange={(e) =>
-                                  setOwnerCanRead(e.currentTarget.checked)
-                                }
-                              />
-                              Let me read members' new chats with this bot
-                            </label>
-                            <label className="flex min-h-11 items-center gap-2 text-sm">
-                              <input
-                                type="checkbox"
-                                checked={sharedMemory}
-                                onChange={(e) =>
-                                  setSharedMemory(e.currentTarget.checked)
-                                }
-                              />
-                              Share this bot's memory between everyone using it
-                            </label>
-                          </>
-                        ) : null}
-                      </fieldset>
-                    ) : null}
-                    <p
-                      aria-disabled="true"
-                      className="flex min-h-11 items-center rounded-card border border-border bg-surface-2 px-3 py-2 text-sm text-muted opacity-60"
-                    >
-                      Vault access — coming soon
+                {id === "sharing" && sharing ? (
+                  <fieldset
+                    className="flex flex-col gap-2 rounded-card border border-border p-3"
+                    disabled={busy}
+                  >
+                    <legend className="text-sm font-medium">
+                      Share this bot
+                    </legend>
+                    <p className="text-sm text-muted">
+                      Chosen people get their own chats. This bot uses your
+                      provider and model; you pay, including subscription usage.
+                      They cannot edit the bot or see your keys or other chats.
+                      Removing access keeps their history but stops further
+                      messages.
                     </p>
-                  </>
+                    {membersError ? (
+                      <p role="alert">
+                        People couldn't be read. Existing access is kept.
+                      </p>
+                    ) : members === undefined ? (
+                      <p>Reading people…</p>
+                    ) : null}
+                    {members
+                      ?.filter(
+                        (m) =>
+                          m.role !== "owner" &&
+                          (!m.disabled ||
+                            sharedWith.includes(m.userId as UserId)),
+                      )
+                      .map((m) => (
+                        <label
+                          key={m.userId}
+                          className="flex min-h-11 items-center gap-2 text-sm"
+                        >
+                          <input
+                            type="checkbox"
+                            className="size-4"
+                            checked={sharedWith.includes(m.userId as UserId)}
+                            disabled={
+                              sandboxMode === "host" ||
+                              (m.disabled &&
+                                !sharedWith.includes(m.userId as UserId))
+                            }
+                            onChange={(e) =>
+                              setSharedWith(
+                                e.currentTarget.checked
+                                  ? [...sharedWith, m.userId as UserId]
+                                  : sharedWith.filter((id) => id !== m.userId),
+                              )
+                            }
+                          />
+                          {m.avatar ? (
+                            <BotAvatar avatar={m.avatar} className="size-8" />
+                          ) : null}
+                          {m.loginName}
+                          {m.disabled ? " (disabled)" : ""}
+                        </label>
+                      ))}
+                    {sandboxMode === "host" ? (
+                      <p className="text-sm text-muted">
+                        Choose Sandboxed or Folders in Security and Approvals
+                        before sharing.
+                      </p>
+                    ) : null}
+                    {sharedWith.length > 0 ? (
+                      <>
+                        <label className="flex min-h-11 items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={ownerCanRead}
+                            onChange={(e) =>
+                              setOwnerCanRead(e.currentTarget.checked)
+                            }
+                          />
+                          Let me read members' new chats with this bot
+                        </label>
+                        <label className="flex min-h-11 items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={sharedMemory}
+                            onChange={(e) =>
+                              setSharedMemory(e.currentTarget.checked)
+                            }
+                          />
+                          Share this bot's memory between everyone using it
+                        </label>
+                      </>
+                    ) : null}
+                  </fieldset>
                 ) : null}
                 {id === "tools" ? (
                   <>
@@ -1185,7 +940,7 @@ export function BotConfig({
                         <p className="text-sm text-muted">
                           Full access: this bot gets every device tool,
                           including new ones.
-                          {sandbox.mode !== "host"
+                          {sandboxMode !== "host"
                             ? " This bot is confined, so its sandbox runs only the ones that stay inside it."
                             : ""}
                         </p>
@@ -1195,7 +950,7 @@ export function BotConfig({
                           // RA-24: a confined full-access bot only really gets the tools
                           // SB-03 lets through, so the ticks show that set.
                           const offered =
-                            sandbox.mode === "host" ||
+                            sandboxMode === "host" ||
                             name === "shell" ||
                             CONFINABLE_TOOLS.has(name);
                           return (
@@ -1296,7 +1051,30 @@ export function BotConfig({
         );
       })}
 
-      <div className="flex flex-wrap gap-2">
+      {bot ? (
+        <button
+          type="button"
+          onClick={() => {
+            requestSecurityBot(bot.id);
+            openSecuritySettings();
+          }}
+          className="flex min-h-11 w-full items-center justify-between gap-2 rounded-card border border-border bg-surface px-3 py-2 text-left text-sm text-fg hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          <span className={wraps}>
+            Manage access &amp; approvals in Security and Approvals
+          </span>
+          <span aria-hidden="true" className="shrink-0 text-muted">
+            →
+          </span>
+        </button>
+      ) : (
+        <p className="text-xs text-muted">
+          New bots start Sandboxed. Manage access, folders, devices, repos, and
+          approvals in Security and Approvals after saving.
+        </p>
+      )}
+
+      <div className="sticky bottom-0 z-10 -mx-3 flex flex-wrap gap-2 border-t border-border bg-surface px-3 py-3 md:bg-surface/95 md:backdrop-blur">
         <button type="submit" className={primary} disabled={busy}>
           {busy ? "Saving…" : "Save"}
         </button>

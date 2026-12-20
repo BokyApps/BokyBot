@@ -5,17 +5,66 @@
  */
 export type KeyVerdict = "send" | "newline" | "ignore";
 
+/** Environment signals used to decide whether keyboard Enter inserts a newline. */
+export interface EnterNewlineEnv {
+  /** True when running inside the BokyBot Android WebView (`window.BokyAndroid`). */
+  hasAndroidBridge?: boolean;
+  /** `navigator.userAgent`, when available. */
+  userAgent?: string;
+  /** True when `matchMedia("(pointer: coarse)")` matches a touch primary pointer. */
+  coarsePointer?: boolean;
+}
+
+const MOBILE_UA = /\b(?:android|iphone|ipad|ipod)\b/i;
+
 /**
- * What a key press in the composer means. Enter sends; Shift+Enter is a newline. Enter that
- * finishes an IME composition (the candidate of a Japanese or Chinese input method) is neither:
- * it confirms the text, and sending there would post half-typed words.
+ * Whether tapping Enter/Return in the chat composer should insert a newline instead of
+ * sending. True on Android WebView, Android/iOS mobile user agents, and touch-first
+ * (`pointer: coarse`) environments; false on desktop browsers with mouse/keyboard.
+ */
+export function shouldEnterInsertNewline(env?: EnterNewlineEnv): boolean {
+  if (env !== undefined) {
+    if (env.hasAndroidBridge) return true;
+    if (env.userAgent !== undefined && MOBILE_UA.test(env.userAgent)) {
+      return true;
+    }
+    return env.coarsePointer === true;
+  }
+  const win =
+    typeof window !== "undefined"
+      ? (window as unknown as {
+          BokyAndroid?: unknown;
+          matchMedia?: (query: string) => { matches: boolean };
+        })
+      : undefined;
+  const userAgent =
+    typeof navigator !== "undefined" ? navigator.userAgent : undefined;
+  const coarsePointer =
+    typeof win?.matchMedia === "function"
+      ? win.matchMedia("(pointer: coarse)").matches
+      : false;
+  return shouldEnterInsertNewline({
+    hasAndroidBridge: win?.BokyAndroid !== undefined,
+    ...(userAgent !== undefined ? { userAgent } : {}),
+    coarsePointer,
+  });
+}
+
+/**
+ * What a key press in the composer means. On desktop, Enter sends and Shift+Enter inserts a
+ * newline; on Android / touch mobile keyboards (`enterInsertsNewline: true`), Enter inserts
+ * a newline so only the explicit Send button submits. Enter that finishes an IME composition
+ * (the candidate of a Japanese or Chinese input method) is neither: it confirms the text,
+ * and sending there would post half-typed words.
  */
 export function keyVerdict(event: {
   key: string;
   shiftKey: boolean;
   isComposing: boolean;
+  enterInsertsNewline?: boolean;
 }): KeyVerdict {
   if (event.key !== "Enter" || event.isComposing) return "ignore";
+  if (event.enterInsertsNewline) return "newline";
   return event.shiftKey ? "newline" : "send";
 }
 

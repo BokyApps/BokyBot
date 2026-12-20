@@ -79,6 +79,13 @@ wav.writeUInt16LE(2, 32);
 wav.writeUInt16LE(16, 34);
 wav.write("data", 36);
 wav.writeUInt32LE(16000, 40);
+// Fill with a 440 Hz tone so the browser's silence guard sees real audio energy.
+for (let i = 0; i < 8000; i++) {
+  wav.writeInt16LE(
+    Math.round(Math.sin((2 * Math.PI * 440 * i) / 8000) * 12000),
+    44 + i * 2,
+  );
+}
 let transcriptions = 0;
 let speeches = 0;
 const adapters: CapabilityAdapter[] = (["stt", "tts"] as const).map((slot) => ({
@@ -294,8 +301,9 @@ try {
       await page.getByRole("button", { name: "Record voice message" }).click();
       await page.getByRole("button", { name: "Stop recording" }).waitFor();
 
-      // Wait for a real MediaRecorder chunk, then end recording through the UI.
-      await page.evaluate(`new Promise(resolve => setTimeout(resolve, 350))`);
+      // Wait past the dictation's short-clip guard (400 ms) for real MediaRecorder chunks,
+      // then end recording through the UI.
+      await page.evaluate(`new Promise(resolve => setTimeout(resolve, 800))`);
       await page.getByRole("button", { name: "Stop recording" }).click();
       await page.waitForFunction(
         () =>
@@ -362,7 +370,9 @@ try {
       const beforeCancel = transcriptions;
       await page.getByRole("button", { name: "Record voice message" }).click();
       await page.getByRole("button", { name: "Stop recording" }).waitFor();
-      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await page
+        .getByRole("button", { name: "Cancel recording", exact: true })
+        .click();
       assert(
         await page.evaluate(
           `window.voiceTracks.every(track => track.readyState === 'ended')`,
@@ -413,7 +423,10 @@ try {
       await page.getByRole("button", { name: "Record voice message" }).click();
       await page.getByRole("button", { name: "Stop recording" }).waitFor();
       await page.evaluate(`new Promise(resolve => setTimeout(resolve, 350))`);
-      await page.getByRole("button", { name: "Routines", exact: true }).click();
+      if (viewport.width < 768) {
+        await page.getByRole("button", { name: "Chats", exact: true }).click();
+      }
+      await page.getByRole("button", { name: /^Tasks/ }).click();
       assert(
         await page.evaluate(
           `window.voiceTracks.every(track => track.readyState === 'ended')`,

@@ -6,20 +6,31 @@ import { DesktopDeviceView } from "./desktop.ts";
 import { DesktopHelp } from "./desktop-help.ts";
 import {
   Approval,
+  ApprovalMode,
   Bot,
   Conversation,
   Device,
   DeviceStatus,
+  DeviceUpdateView,
   Message,
   Run,
   TraceStep,
 } from "./domain.ts";
 import { HubSettings } from "./hub-settings.ts";
-import { BotId, ConversationId, DeviceId, TaskId, UserId } from "./ids.ts";
+import {
+  BotId,
+  ConversationId,
+  DeviceId,
+  RunId,
+  TaskId,
+  UserId,
+} from "./ids.ts";
+import { NotificationPreferences } from "./notifications.ts";
 import { Task } from "./projects.ts";
 import { RecipeView } from "./recipe.ts";
 import { RuntimeLogin } from "./runtimes.ts";
 import { SecretHandle, SecretQuarantine, SecretRequest } from "./secrets.ts";
+import { UiPreferences } from "./ui-preferences.ts";
 import { VaultItem } from "./vault.ts";
 
 /*
@@ -67,6 +78,26 @@ export const MessageUpdated = event(
 export const RunStarted = event("run.started", z.object({ run: Run }));
 /** Status changes mid-run, e.g. to `awaiting_approval` and back. */
 export const RunUpdated = event("run.updated", z.object({ run: Run }));
+/** Advertised in `client.hello.features` by clients that render live-only `run.text` events. */
+export const CLIENT_FEATURE_RUN_TEXT = "run.text";
+
+/**
+ * Live-only incremental reply text while a run is streaming (never persisted to the event
+ * log, emitted with `seq: 0`). Carries the full scrubbed partial text so far; an empty
+ * string clears a draft that moved into narration before a tool call.
+ */
+export const RunTextEvent = z.object({
+  seq: z.number().int().nonnegative(),
+  ts: Timestamp,
+  type: z.literal("run.text"),
+  data: z.object({
+    runId: RunId,
+    conversationId: ConversationId,
+    text: modelText(LIMITS.messageText),
+  }),
+});
+/** Alias matching C0 schema exports. */
+export const RunText = RunTextEvent;
 export const RunFinished = event("run.finished", z.object({ run: Run }));
 /** An upsert keyed by step id: a step is sent again when it ends. */
 export const TraceStepEvent = event(
@@ -272,9 +303,59 @@ export const HubUpdateChanged = event(
   z.object({ status: HubUpdateStatus }),
 );
 
+/** Account-scoped, including users with no paired devices. */
+export const ApprovalModeChanged = event(
+  "user.approvalMode.changed",
+  z.object({ mode: ApprovalMode }),
+);
+
+/**
+ * Security and Approvals: one of the user's per-bot, per-device approval modes changed
+ * (`approval.setBotDeviceMode`, from any client). `mode: null` means the override was
+ * cleared and the bot follows the default again. Account-scoped: only the user's own stream.
+ */
+export const BotDeviceApprovalModeChanged = event(
+  "approval.botDeviceMode.changed",
+  z.object({
+    botId: BotId,
+    deviceId: DeviceId,
+    mode: ApprovalMode.nullable(),
+  }),
+);
+
 export const HubSettingsChanged = event(
   "hub.settings.changed",
   z.object({ settings: HubSettings }),
+);
+
+/**
+ * A user's notification categories changed (`push.preferences.set`, from any device). Sent
+ * only to that user's own stream, so every connected client updates the categories it
+ * gates local notifications with at once. It is never news on its own: it wakes nobody.
+ * Clients that predate it drop it as an unknown event type.
+ */
+export const PushPreferencesChanged = event(
+  "push.preferences.changed",
+  z.object({ preferences: NotificationPreferences }),
+);
+
+/**
+ * A user's UI appearance preferences (color scheme / light-dark-system mode) changed
+ * (`user.preferences.set`, from any device). Sent only to that user's own stream so every
+ * connected browser and Android WebView updates live. Never triggers push notifications.
+ */
+export const UserPreferencesChanged = event(
+  "user.preferences.changed",
+  z.object({ preferences: UiPreferences }),
+);
+
+/**
+ * NU-01: one of the user's own devices' remote update moved (queued, a stage the node
+ * reported, the outcome). Sent only to the device's owner; carries no node text.
+ */
+export const DeviceUpdateEvent = event(
+  "device.update",
+  z.object({ device: DeviceUpdateView }),
 );
 
 export const Event = z.discriminatedUnion("type", [
@@ -285,6 +366,7 @@ export const Event = z.discriminatedUnion("type", [
   MessageUpdated,
   RunStarted,
   RunUpdated,
+  RunTextEvent,
   RunFinished,
   TraceStepEvent,
   ApprovalRequested,
@@ -300,6 +382,7 @@ export const Event = z.discriminatedUnion("type", [
   DeviceStatusEvent,
   DeviceUpdated,
   DeviceDeleted,
+  DeviceUpdateEvent,
   DesktopUpdated,
   ScreenSessionChanged,
   TaskUpdated,
@@ -309,6 +392,10 @@ export const Event = z.discriminatedUnion("type", [
   McpServerChanged,
   HubSettingsChanged,
   HubUpdateChanged,
+  ApprovalModeChanged,
+  BotDeviceApprovalModeChanged,
+  PushPreferencesChanged,
+  UserPreferencesChanged,
   BotChanged,
   BotDeleted,
 ]);

@@ -84,7 +84,13 @@ function createEncryptedEd25519(passphrase: string): {
 
 const TEST_DEVICE_ID = "dev_00000000000000000000000001" as DeviceId;
 
-function setupSshTool(sshBin: string) {
+function setupSshTool(
+  sshBin: string,
+  extra?: {
+    isOwner?: (userId: UserId) => boolean;
+    lookup?: (host: string) => Promise<string[]>;
+  },
+) {
   const dataDir = makeTempDir("boky-ssh-data-");
   const storage = memoryStorage();
   const alice = seedTenant(storage, "alice", "owner");
@@ -131,6 +137,8 @@ function setupSshTool(sshBin: string) {
     audit: storage.audit,
     dataDir,
     sshBin,
+    isOwner: extra?.isOwner ?? ((uid) => uid === alice.user.id),
+    ...(extra?.lookup ? { lookup: extra.lookup } : {}),
     logger,
     now: () => clock,
   });
@@ -141,17 +149,22 @@ function setupSshTool(sshBin: string) {
     string,
     (conn: ClientConnection, params: unknown) => { item: VaultItem }
   >;
-  const addKey = (userId: UserId, params: Record<string, unknown>) => {
+  const addKey = async (userId: UserId, params: Record<string, unknown>) => {
     const fn = methods["vault.add"];
     if (!fn) throw new Error("missing vault.add");
-    return fn({ identity: { userId } } as unknown as ClientConnection, params)
-      .item;
+    return (
+      await fn({ identity: { userId } } as unknown as ClientConnection, params)
+    ).item;
   };
-  const generateKey = (userId: UserId, params: Record<string, unknown>) => {
+  const generateKey = async (
+    userId: UserId,
+    params: Record<string, unknown>,
+  ) => {
     const fn = methods["vault.ssh.generate"];
     if (!fn) throw new Error("missing vault.ssh.generate");
-    return fn({ identity: { userId } } as unknown as ClientConnection, params)
-      .item;
+    return (
+      await fn({ identity: { userId } } as unknown as ClientConnection, params)
+    ).item;
   };
 
   return {
@@ -181,8 +194,8 @@ function setupSshTool(sshBin: string) {
 }
 
 describe("SSH key inspection and generation", () => {
-  test("generateSshKeypair creates a valid Ed25519 keypair matching ssh-keygen fingerprint and cleans up temp dir", () => {
-    const generated = generateSshKeypair("MyProd Key!!");
+  test("generateSshKeypair creates a valid Ed25519 keypair matching ssh-keygen fingerprint and cleans up temp dir", async () => {
+    const generated = await generateSshKeypair("MyProd Key!!");
     expect(generated.privateKey).toContain(
       "-----BEGIN OPENSSH PRIVATE KEY-----",
     );
@@ -190,7 +203,7 @@ describe("SSH key inspection and generation", () => {
     expect(generated.keyType).toBe("ed25519");
     expect(generated.fingerprint).toMatch(/^SHA256:/);
 
-    const inspected = inspectSshPrivateKey(generated.privateKey);
+    const inspected = await inspectSshPrivateKey(generated.privateKey);
     expect(inspected.publicKey).toBe(generated.publicKey);
     expect(inspected.fingerprint).toBe(generated.fingerprint);
     expect(inspected.keyType).toBe("ed25519");
@@ -209,15 +222,18 @@ describe("SSH key inspection and generation", () => {
     expect(fingerprintOfPublicKey(generated.publicKey).fingerprint).toBe(cliFp);
   });
 
-  test("inspectSshPrivateKey handles passphrase-protected keys and rejects wrong or missing passphrases without leaking secrets", () => {
+  test("inspectSshPrivateKey handles passphrase-protected keys and rejects wrong or missing passphrases without leaking secrets", async () => {
     const encrypted = createEncryptedEd25519("hunter2-ssh-pass");
-    const ok = inspectSshPrivateKey(encrypted.privateKey, "hunter2-ssh-pass");
+    const ok = await inspectSshPrivateKey(
+      encrypted.privateKey,
+      "hunter2-ssh-pass",
+    );
     expect(ok.publicKey).toBe(encrypted.publicKey);
     expect(ok.fingerprint).toBe(encrypted.fingerprint);
 
     let missingErr: unknown;
     try {
-      inspectSshPrivateKey(encrypted.privateKey);
+      await inspectSshPrivateKey(encrypted.privateKey);
     } catch (e) {
       missingErr = e;
     }
@@ -227,32 +243,32 @@ describe("SSH key inspection and generation", () => {
 
     let wrongErr: unknown;
     try {
-      inspectSshPrivateKey(encrypted.privateKey, "wrong-secret-pass");
+      await inspectSshPrivateKey(encrypted.privateKey, "wrong-secret-pass");
     } catch (e) {
       wrongErr = e;
     }
     expect(String(wrongErr)).toContain("passphrase");
     expect(String(wrongErr)).not.toContain("wrong-secret-pass");
 
-    expect(() => inspectSshPrivateKey("not a private key at all")).toThrow(
-      /PEM or OpenSSH private key/,
-    );
+    await expect(
+      inspectSshPrivateKey("not a private key at all"),
+    ).rejects.toThrow(/PEM or OpenSSH private key/);
   });
 
-  test("normalizeSshPrivateKey and inspectSshPrivateKey recover mangled pastes and encrypted legacy PEM keys", () => {
-    const generated = generateSshKeypair("mangled-test");
+  test("normalizeSshPrivateKey and inspectSshPrivateKey recover mangled pastes and encrypted legacy PEM keys", async () => {
+    const generated = await generateSshKeypair("mangled-test");
     // BOM, zero-width space, CRLF, leading/trailing spaces on every line, and stray prompts
     const mangled = `\uFEFF$ cat ~/.ssh/id_ed25519\r\n  ${generated.privateKey
       .split("\n")
       .map((line) => `  ${line}\u200B   `)
       .join("\r\n")}\r\nuser@host:~$ `;
-    const inspectedMangled = inspectSshPrivateKey(mangled);
+    const inspectedMangled = await inspectSshPrivateKey(mangled);
     expect(inspectedMangled.fingerprint).toBe(generated.fingerprint);
     expect(inspectedMangled.publicKey).toBe(generated.publicKey);
 
     // Single-line copy-paste where newlines became spaces
     const oneLine = generated.privateKey.replace(/\n+/g, " ");
-    expect(inspectSshPrivateKey(oneLine).fingerprint).toBe(
+    expect((await inspectSshPrivateKey(oneLine)).fingerprint).toBe(
       generated.fingerprint,
     );
 
@@ -284,11 +300,14 @@ describe("SSH key inspection and generation", () => {
     const normalizedPem = normalizeSshPrivateKey(pemRaw);
     expect(normalizedPem).toContain("Proc-Type:");
     expect(normalizedPem).toContain("DEK-Info:");
-    const inspectedPem = inspectSshPrivateKey(normalizedPem, "legacy-pem-pass");
+    const inspectedPem = await inspectSshPrivateKey(
+      normalizedPem,
+      "legacy-pem-pass",
+    );
     expect(inspectedPem.keyType).toBe("rsa");
   });
 
-  test("inspectSshPrivateKey classifies common invalid key mistakes cleanly and logs enum reasons without secret leakage", () => {
+  test("inspectSshPrivateKey classifies common invalid key mistakes cleanly and logs enum reasons without secret leakage", async () => {
     const warnings: Array<{ msg: string; meta: unknown }> = [];
     const spyLogger = {
       warn(msg: string, meta?: unknown) {
@@ -297,63 +316,63 @@ describe("SSH key inspection and generation", () => {
     } as unknown as Logger;
 
     const encrypted = createEncryptedEd25519("ultra-secret-passphrase");
-    expect(() =>
+    await expect(
       inspectSshPrivateKey(
         encrypted.privateKey,
         undefined,
         undefined,
         spyLogger,
       ),
-    ).toThrow(/requires a passphrase/);
-    expect(() =>
+    ).rejects.toThrow(/requires a passphrase/);
+    await expect(
       inspectSshPrivateKey(
         encrypted.privateKey,
         "wrong-secret-guess",
         undefined,
         spyLogger,
       ),
-    ).toThrow(/incorrect passphrase/);
+    ).rejects.toThrow(/incorrect passphrase/);
 
-    expect(() =>
+    await expect(
       inspectSshPrivateKey(
         "PuTTY-User-Key-File-2: ssh-rsa\nEncryption: none",
         undefined,
         undefined,
         spyLogger,
       ),
-    ).toThrow(/PuTTY \.ppk/);
-    expect(() =>
+    ).rejects.toThrow(/PuTTY \.ppk/);
+    await expect(
       inspectSshPrivateKey(
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMas user@host",
         undefined,
         undefined,
         spyLogger,
       ),
-    ).toThrow(/public key/);
-    expect(() =>
+    ).rejects.toThrow(/public key/);
+    await expect(
       inspectSshPrivateKey(
         "---- BEGIN SSH2 PUBLIC KEY ----\nAAAA\n---- END SSH2 PUBLIC KEY ----",
         undefined,
         undefined,
         spyLogger,
       ),
-    ).toThrow(/RFC 4716/);
-    expect(() =>
+    ).rejects.toThrow(/RFC 4716/);
+    await expect(
       inspectSshPrivateKey(
         "-----BEGIN OPENSSH PRIVATE KEY-----\nnot!valid!base64\n-----END OPENSSH PRIVATE KEY-----",
         undefined,
         undefined,
         spyLogger,
       ),
-    ).toThrow(/invalid characters/);
-    expect(() =>
+    ).rejects.toThrow(/invalid characters/);
+    await expect(
       inspectSshPrivateKey(
         "-----BEGIN DSA PRIVATE KEY-----\nAAAA\n-----END DSA PRIVATE KEY-----",
         undefined,
         undefined,
         spyLogger,
       ),
-    ).toThrow(/unsupported|could not parse/);
+    ).rejects.toThrow(/unsupported|could not parse/);
 
     expect(warnings.map((w) => w.meta)).toEqual([
       { reason: "passphrase_required" },
@@ -384,9 +403,9 @@ describe("SSH key inspection and generation", () => {
     expect(sshHostAllowed(["203.0.113.10"], "1.1.1.1", 22)).toBe(false);
   });
 
-  test("scrubSshText removes full key, private key lines, encodings, and passphrase", () => {
+  test("scrubSshText removes full key, private key lines, encodings, and passphrase", async () => {
     const logger = createLogger({ level: "silent" });
-    const generated = generateSshKeypair("scrub-check");
+    const generated = await generateSshKeypair("scrub-check");
     const bodyLine = generated.privateKey
       .split("\n")
       .find((l) => l.length > 20 && !l.startsWith("-----"));
@@ -436,7 +455,7 @@ console.error("ERR_OUT pass=" + askpassText);
     const h = setupSshTool(stubSsh);
     expect(h.tool.def.spec.name).toBe(VAULT_SSH_TOOL);
 
-    const item = h.addKey(h.alice.user.id, {
+    const item = await h.addKey(h.alice.user.id, {
       type: "ssh_key",
       fields: {
         name: "Prod Root",
@@ -479,10 +498,12 @@ console.error("ERR_OUT pass=" + askpassText);
     expect(captured.display).toBe("none");
     expect(captured.askpassReq).toBe("force");
     expect(captured.askpassText).toBe("ssh-pass-secret!");
+    expect(captured.args).toContain("-F");
+    expect(captured.args).toContain("/dev/null");
     expect(captured.args).toContain("IdentitiesOnly=yes");
     expect(captured.args).toContain("StrictHostKeyChecking=accept-new");
     expect(captured.args).toContain(
-      `UserKnownHostsFile=${join(h.dataDir, "ssh", "known_hosts")}`,
+      `UserKnownHostsFile=${join(h.dataDir, "ssh", h.alice.user.id, "known_hosts")}`,
     );
     expect(captured.args).toContain("deploy@203.0.113.10");
     expect(captured.args).toContain("uname -a");
@@ -503,17 +524,17 @@ console.error("ERR_OUT pass=" + askpassText);
     writeFileSync(stubSsh, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const h = setupSshTool(stubSsh);
 
-    const unrestricted = h.generateKey(h.alice.user.id, {
+    const unrestricted = await h.generateKey(h.alice.user.id, {
       name: "No User Key",
       bots: [h.alice.bot.id],
     });
-    const restricted = h.generateKey(h.alice.user.id, {
+    const restricted = await h.generateKey(h.alice.user.id, {
       name: "Scoped Key",
       sshUsername: "deploy",
       hosts: ["10.0.0.5:2222"],
       bots: [h.alice.bot.id],
     });
-    const apiItem = h.addKey(h.alice.user.id, {
+    const apiItem = await h.addKey(h.alice.user.id, {
       type: "api_key",
       fields: { name: "Tavily", bots: "all" },
       values: { type: "api_key", key: "tvly-123" },
@@ -605,7 +626,7 @@ console.error("ERR_OUT pass=" + askpassText);
       { mode: 0o755 },
     );
     const hFail = setupSshTool(failSsh);
-    const key1 = hFail.generateKey(hFail.alice.user.id, {
+    const key1 = await hFail.generateKey(hFail.alice.user.id, {
       name: "Fail Key",
       sshUsername: "deploy",
     });
@@ -625,7 +646,7 @@ console.error("ERR_OUT pass=" + askpassText);
     const slowSsh = join(binDir, "ssh-slow");
     writeFileSync(slowSsh, "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
     const hSlow = setupSshTool(slowSsh);
-    const key2 = hSlow.generateKey(hSlow.alice.user.id, {
+    const key2 = await hSlow.generateKey(hSlow.alice.user.id, {
       name: "Slow Key",
       sshUsername: "deploy",
     });
@@ -678,7 +699,7 @@ if (args.includes("fail-now")) process.exit(42);
     process.env.SSH_AUTH_SOCK = "/tmp/fake-agent.sock";
     try {
       const h = setupSshTool(stubSsh);
-      const item = h.addKey(h.alice.user.id, {
+      const item = await h.addKey(h.alice.user.id, {
         type: "ssh_key",
         fields: {
           name: "VPS Password Login",
@@ -915,9 +936,9 @@ console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
     chmodSync(stubSsh, 0o755);
 
     const h = setupSshTool(stubSsh);
-    const keyPair = generateSshKeypair("sudo-inline");
+    const keyPair = await generateSshKeypair("sudo-inline");
     const inlineSudoPw = "inline-sudo-pw-99 ";
-    const keyWithSudo = h.addKey(h.alice.user.id, {
+    const keyWithSudo = await h.addKey(h.alice.user.id, {
       type: "ssh_key",
       fields: {
         name: "Key With Inline Sudo",
@@ -967,7 +988,7 @@ console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
 
     // 3. SSH password item with sudoUsesSshPassword: true reuses SSH password for sudo
     const sharedPw = "shared-ssh-sudo-pw";
-    const sshReusedSudo = h.addKey(h.alice.user.id, {
+    const sshReusedSudo = await h.addKey(h.alice.user.id, {
       type: "ssh_key",
       fields: {
         name: "Password + Same Sudo",
@@ -1001,7 +1022,7 @@ console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
     // 4. SSH password item with separate sudoPassword uses distinct passwords for SSH vs sudo
     const sshOnlyPw = "ssh-login-only-pw";
     const distinctSudoPw = "distinct-remote-sudo-pw";
-    const sshSeparateSudo = h.addKey(h.alice.user.id, {
+    const sshSeparateSudo = await h.addKey(h.alice.user.id, {
       type: "ssh_key",
       fields: {
         name: "Password + Separate Sudo",
@@ -1031,7 +1052,7 @@ console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
 
     // 5. Device-only sudo item is NEVER accepted for direct SSH or explicit sudoItem or auto-match
     const deviceSudoPw = "device-only-sudo-secret";
-    const deviceOnlySudo = h.addKey(h.alice.user.id, {
+    const deviceOnlySudo = await h.addKey(h.alice.user.id, {
       type: "sudo",
       fields: {
         name: "Workstation Device Only",
@@ -1043,7 +1064,7 @@ console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
         password: deviceSudoPw,
       },
     });
-    const plainKey = h.generateKey(h.alice.user.id, {
+    const plainKey = await h.generateKey(h.alice.user.id, {
       name: "Plain SSH Key",
       sshUsername: "deploy",
       hosts: ["198.51.100.30"],
@@ -1081,7 +1102,7 @@ console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
 
     // 6. Standalone sudo item linked via sshItem auto-matches plainKey
     const linkedSudoPw = "linked-sudo-secret-42";
-    const linkedSudo = h.addKey(h.alice.user.id, {
+    const linkedSudo = await h.addKey(h.alice.user.id, {
       type: "sudo",
       fields: {
         name: "Plain Key Linked Sudo",
@@ -1107,7 +1128,7 @@ console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
 
     // 7. Standalone sudo item with hosts + sshUsername works for BOTH direct SSH login AND auto-matched sudo
     const directSudoPw = "host-sudo-login-pw";
-    const sshEnabledSudo = h.addKey(h.alice.user.id, {
+    const sshEnabledSudo = await h.addKey(h.alice.user.id, {
       type: "sudo",
       fields: {
         name: "Prod Box Sudo + SSH",
@@ -1147,7 +1168,7 @@ console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
     expect(cDirect.args).toContain("sre@198.51.100.40");
 
     // 8. Explicit sudoItem matching target works; explicit sudoItem for another host fails closed
-    const keyHost40 = h.generateKey(h.alice.user.id, {
+    const keyHost40 = await h.generateKey(h.alice.user.id, {
       name: "Host 40 Key",
       sshUsername: "deploy",
       hosts: ["198.51.100.40:2222"],
@@ -1184,5 +1205,142 @@ console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
             linkedSudo.id,
       ),
     ).toBe(true);
+  });
+
+  test("hardening: passes -F /dev/null, isolates known_hosts per tenant, and enforces egress rules", async () => {
+    const binDir = makeTempDir("boky-ssh-harden-");
+    const captureFile = join(binDir, "capture.json");
+    const stubSsh = join(binDir, "ssh");
+    writeFileSync(
+      stubSsh,
+      `#!/usr/bin/env bun
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify(process.argv.slice(2)));
+`,
+      { mode: 0o755 },
+    );
+    chmodSync(stubSsh, 0o755);
+
+    const h = setupSshTool(stubSsh);
+    const aliceKey = await h.generateKey(h.alice.user.id, {
+      name: "Alice Key",
+      sshUsername: "deploy",
+      bots: [h.alice.bot.id],
+    });
+    const bobKey = await h.generateKey(h.bob.user.id, {
+      name: "Bob Key",
+      sshUsername: "bob",
+      bots: [h.bob.bot.id],
+    });
+
+    // Public IP allowed for both users; `-F /dev/null` and tenant-scoped `known_hosts` enforced.
+    const aliceOk = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+      item: aliceKey.id,
+      host: "203.0.113.10",
+      command: "id",
+    });
+    expect(aliceOk.status).toBe("ok");
+    const aliceArgs = JSON.parse(readFileSync(captureFile, "utf8")) as string[];
+    expect(
+      aliceArgs.slice(aliceArgs.indexOf("-F"), aliceArgs.indexOf("-F") + 2),
+    ).toEqual(["-F", "/dev/null"]);
+    expect(aliceArgs).toContain(
+      `UserKnownHostsFile=${join(h.dataDir, "ssh", h.alice.user.id, "known_hosts")}`,
+    );
+
+    const bobOk = await h.runSsh(h.bob.user.id, h.bob.bot.id, {
+      item: bobKey.id,
+      host: "203.0.113.10",
+      command: "id",
+    });
+    expect(bobOk.status).toBe("ok");
+    const bobArgs = JSON.parse(readFileSync(captureFile, "utf8")) as string[];
+    expect(
+      bobArgs.slice(bobArgs.indexOf("-F"), bobArgs.indexOf("-F") + 2),
+    ).toEqual(["-F", "/dev/null"]);
+    expect(bobArgs).toContain(
+      `UserKnownHostsFile=${join(h.dataDir, "ssh", h.bob.user.id, "known_hosts")}`,
+    );
+    expect(bobArgs.find((a) => a.startsWith("UserKnownHostsFile="))).not.toBe(
+      aliceArgs.find((a) => a.startsWith("UserKnownHostsFile=")),
+    );
+
+    // Cloud metadata and link-local addresses are ALWAYS blocked (even for owner).
+    const hMeta = setupSshTool(stubSsh, {
+      lookup: async (host) =>
+        host === "meta6.example" ? ["fd00:ec2::254"] : ["203.0.113.10"],
+    });
+    const metaKey = await hMeta.generateKey(hMeta.alice.user.id, {
+      name: "Meta Key",
+      sshUsername: "deploy",
+      bots: [hMeta.alice.bot.id],
+    });
+    for (const metaHost of ["169.254.169.254", "meta6.example"]) {
+      const res = await hMeta.runSsh(hMeta.alice.user.id, hMeta.alice.bot.id, {
+        item: metaKey.id,
+        host: metaHost,
+        command: "id",
+      });
+      expect(res).toMatchObject({
+        status: "error",
+        error: { code: "blocked_address" },
+      });
+    }
+
+    // Non-owner member cannot pivot to private/loopback IPs; owner can.
+    for (const privHost of ["10.0.0.5", "127.0.0.1", "192.168.1.10"]) {
+      expect(
+        await h.runSsh(h.bob.user.id, h.bob.bot.id, {
+          item: bobKey.id,
+          host: privHost,
+          command: "id",
+        }),
+      ).toMatchObject({ status: "error", error: { code: "blocked_address" } });
+      expect(
+        await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+          item: aliceKey.id,
+          host: privHost,
+          command: "id",
+        }),
+      ).toMatchObject({ status: "ok" });
+    }
+  });
+
+  test("summarize shows vault item label and remote host for both privileged and routine SSH calls", async () => {
+    const h = setupSshTool("/bin/true");
+    const devbox = await h.generateKey(h.alice.user.id, {
+      name: "Devbox",
+      sshUsername: "root",
+      hosts: ["166.0.104.211"],
+      bots: [h.alice.bot.id],
+    });
+
+    const cmd =
+      "uptime; free -h; su - sarel -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user status bokybot-node.service --no-pager -n 15' 2>&1 || true";
+    const privSummary = h.tool.summarize?.(
+      { item: devbox.id, host: "166.0.104.211", command: cmd },
+      h.alice.user.id,
+    );
+    expect(privSummary).toBe(
+      `This command asks for root over SSH on Devbox (root@166.0.104.211): ${cmd}`,
+    );
+    expect(privSummary).not.toContain("on the Hub");
+    expect(privSummary).not.toContain("home folder");
+    expect(privSummary).not.toContain("extra environment");
+
+    const routineSummary = h.tool.summarize?.(
+      { item: devbox.id, host: "166.0.104.211", command: "uptime; free -h" },
+      h.alice.user.id,
+    );
+    expect(routineSummary).toBe(
+      "Run over SSH on Devbox (root@166.0.104.211): uptime; free -h",
+    );
+
+    // Unknown or another user's handle falls back cleanly to the host argument without leaking names.
+    const otherSummary = h.tool.summarize?.(
+      { item: devbox.id, host: "166.0.104.211", command: "uptime" },
+      h.bob.user.id,
+    );
+    expect(otherSummary).toBe("Run over SSH on 166.0.104.211: uptime");
   });
 });

@@ -1,31 +1,6 @@
 /**
- * DF-36: Codex as a bot brain, over `codex app-server` (JSON-RPC lines on stdio, no listening
- * port). One app-server child per session; the thread id is the resume id, and Codex keeps
- * the thread in the Hub's own `CODEX_HOME` (`<dataDir>/runtimes/codex/home`), so it survives
- * a Hub restart. Everything it sends is untrusted text from a child process.
- *
- * - **Approvals** (DF-44 1): `approval_policy = "untrusted"` is retired and the pinned Codex
- *   refuses it, so the Hub sets no policy and marks the bot's folders as untrusted projects
- *   instead, Codex's own replacement. Codex then asks before every command and every file
- *   change; the thread's reported policy is checked, and anything else is refused.
- * - **Confinement** (DF-44 2): the permissions profile reads only system paths and Codex's
- *   own binary, writes only the bot's roots, and denies `/` itself. With a denied read
- *   Codex never runs a command unsandboxed (no retry outside the sandbox after a failure),
- *   and with `/` denied an approved escalation keeps the same profile instead of gaining
- *   root write (`for_approved_command`, codex-rs 0.163/0.164). The Hub also declines, before
- *   anyone is asked, any approval that names more permissions, network access, a wider root,
- *   or a second ask for one call. An approval only ever answers `accept`, never a session or
- *   policy amendment.
- * - **Fail closed:** before the first thread, a command runs in the sandbox and another tries
- *   to write outside it; a sandbox that can't start or doesn't confine refuses the session.
- * - **Billing** (Sarel 2026-10-28): Subscription is the ChatGPT login in `CODEX_HOME`; API key
- *   is the vault's OpenAI key, in the child env only, never in argv or a file.
- * - **Experimental** (DF-49): off unless the owner turns it on, then only for the Hub owner's
- *   own unshared bots, in either mode, like Claude Code.
- * - **Sandbox off** (OB-105, Sarel 2026-11-28; was DF-65's Hub-wide `runtimeSandbox`): for a
- *   bot whose sandbox mode is `host` (`SessionSpec.hostAccess`), the
- *   thread runs `danger-full-access` with no profile and no probe. The untrusted projects
- *   (every command and edit asks the Hub), the approval checks and the env exclusions stay.
+ * DF-36: Codex brain over `codex app-server` (JSON-RPC lines on stdio, no listening port).
+ * Rules come from `cwd/AGENTS.md` (OB-98); shell env excludes credentials (INV-07).
  */
 import {
   closeSync,
@@ -45,7 +20,15 @@ import { sanitizeUploadName } from "../attachments/store.ts";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
-import { HANDOFF_LEAD } from "./history.ts";
+import {
+  createEventQueue,
+  createJsonRpcPeer,
+  filterRasterImages,
+  formatHandoff,
+  guardHarnessSession,
+  readJsonlFrames,
+  semverAtLeast,
+} from "./stdio-rpc.ts";
 import {
   type RuntimeAdapter,
   type RuntimeEvent,
@@ -58,16 +41,13 @@ import {
   type TurnInput,
 } from "./types.ts";
 
-/** Kept exported for backwards compatibility with callers/tests. */
-export const TIGHTEN_CHECK_MS = 1000;
-
-/** The oldest app-server whose protocol this adapter was checked against. */
 export const CODEX_MIN_VERSION = "0.163.0";
+const MIN_VERSION = [0, 163, 0] as const;
 const MAX_LINE = 8 * 1024 * 1024;
 const REQUEST_MS = 30_000;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const Level = /^[a-z][a-z0-9_-]{0,31}$/;
 
-/** `api-key` without `apiKey`: the mode was chosen but the vault holds no key. */
 export type CodexAuthMode =
   | { mode: "subscription" }
   | { mode: "api-key"; apiKey?: string };
@@ -82,7 +62,6 @@ export type CodexSpawn = (
   options: {
     env: Record<string, string>;
     cwd: string;
-    /** One line Codex wrote to stderr; the caller logs it through the redacting logger. */
     stderr?: (line: string) => void;
   },
 ) => CodexProcess;
@@ -91,68 +70,40 @@ export interface CodexOptions {
   accountId?: string;
   accountExists?(id: string): boolean;
   dataDir: string;
-  /** The Hub's captured environment; only `child-env.ts`'s allow-list reaches the child. */
   env: Readonly<Record<string, string | undefined>>;
-  /** The verified install (DF-33's `manager.detect("codex")`). */
   detect: () => Promise<RuntimeInstall>;
-  /** Read at each session: the owner may switch modes or rotate the key between runs. */
   auth(): CodexAuthMode;
-  /** DF-49: the owner turned the experimental brain on. Read at each session. */
   enabled(): boolean;
-  /** The bot is the Hub owner's own and shared with nobody: the only kind it may serve. */
   ownerOnly(botId: BotId): boolean;
-  /** Account emails never used, whatever the mode (the work account). */
   denyAccounts?: readonly string[];
   logger: Pick<Logger, "warn" | "addSecret" | "scrub">;
   spawn?: CodexSpawn;
 }
 
-/** OB-14: the largest generated image the Hub takes from Codex. */
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-
-/**
- * OB-47: the images of one turn as Codex `image` inputs. The pinned app-server's `UserInput`
- * image variant takes a URL (`{ type: "image", url }`), so the bytes go inline as a `data:`
- * URL: Codex never reads a file the Hub wrote, and there is nothing to clean up after the
- * turn. An image that is not one of the four raster types is named in a note instead, so the
- * model knows it was attached and is not visible.
- */
+/** OB-47: inline raster images as `data:` URLs (never written to disk). */
 export function codexTurnImages(images: TurnInput["images"]): {
   items: { type: "image"; url: string }[];
   notes: string[];
 } {
+  const usable = new Set(filterRasterImages(images));
   const items: { type: "image"; url: string }[] = [];
   const notes: string[] = [];
-  for (const image of images ?? []) {
-    if (
-      !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
-        image.mediaType,
-      )
-    ) {
+  for (const img of images ?? []) {
+    if (!usable.has(img)) {
       notes.push(
-        `[An attached image "${sanitizeUploadName(image.name)}" is not a type this runtime can view.]`,
+        `[An attached image "${sanitizeUploadName(img.name)}" is not a type this runtime can view.]`,
       );
       continue;
     }
     items.push({
       type: "image",
-      url: `data:${image.mediaType};base64,${Buffer.from(image.bytes).toString("base64")}`,
+      url: `data:${img.mediaType};base64,${Buffer.from(img.bytes).toString("base64")}`,
     });
   }
   return { items, notes };
 }
 
-/**
- * The bytes of one generated image (OB-14): inline, or the file Codex saved, but only a
- * regular file inside this account's `generated_images/`, no bigger than the limit. Read at
- * once, so the image reaches the turn before its end does.
- *
- * Every check binds the file actually read (Sol, OB-14): `generated_images` itself must be a
- * real directory, not a link elsewhere; the file is opened without following a final link,
- * and the open descriptor's own path (`/proc/self/fd`) must lie inside it, so swapping an
- * ancestor for a link between check and read gains nothing; a hard-linked file is refused;
- * and at most the limit plus one byte is read from that same descriptor.
- */
+/** OB-14: symlink-, FIFO-, hardlink- and size-checked read of Codex's generated image. */
 export function generatedImage(
   home: string,
   item: { savedPath?: string | null | undefined; result?: string | undefined },
@@ -166,24 +117,22 @@ export function generatedImage(
       if (root !== join(realpathSync(home), "generated_images")) return null;
       const fd = openSync(
         item.savedPath,
-        // O_NONBLOCK: a FIFO with no writer must not hold the Hub on `open` (Sol, OB-14);
-        // the regular-file check below then refuses it.
         fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
       );
       try {
-        const opened = readlinkSync(`/proc/self/fd/${fd}`);
-        if (!opened.startsWith(`${root}${sep}`)) return null;
+        if (!readlinkSync(`/proc/self/fd/${fd}`).startsWith(`${root}${sep}`))
+          return null;
         const st = fstatSync(fd);
         if (!st.isFile() || st.nlink !== 1 || st.size === 0) return null;
-        const buffer = Buffer.alloc(MAX_IMAGE_BYTES + 1);
+        const buf = Buffer.alloc(MAX_IMAGE_BYTES + 1);
         let read = 0;
         for (;;) {
-          const n = readSync(fd, buffer, read, buffer.length - read, read);
+          const n = readSync(fd, buf, read, buf.length - read, read);
           if (n === 0) break;
           read += n;
           if (read > MAX_IMAGE_BYTES) return null;
         }
-        return read > 0 ? new Uint8Array(buffer.subarray(0, read)) : null;
+        return read > 0 ? new Uint8Array(buf.subarray(0, read)) : null;
       } finally {
         closeSync(fd);
       }
@@ -195,30 +144,19 @@ export function generatedImage(
         : null;
     }
   } catch {
-    /* A missing, unreadable or link-following path: no image. */
+    /* Missing, unreadable, or symlinked path. */
   }
   return null;
 }
 
-/** The Hub's own Codex login and threads, never the operator's `~/.codex`. */
 export const codexHome = (dataDir: string) =>
   join(dataDir, "runtimes", "codex", "home");
 
-const atLeast = (version: string, min: string) => {
-  const a = version.split(".").map(Number);
-  const b = min.split(".").map(Number);
-  for (let i = 0; i < 3; i++) {
-    const delta = (a[i] ?? 0) - (b[i] ?? 0);
-    if (delta) return delta > 0;
-  }
-  return true;
-};
 export const codexSupported = (version: string | undefined) =>
   !!version &&
   /^\d+\.\d+\.\d+$/.test(version) &&
-  atLeast(version, CODEX_MIN_VERSION);
+  semverAtLeast(version, MIN_VERSION);
 
-/** Bun child; stderr goes line by line to the caller (it may echo a key: SEC-23). */
 export const codexSpawn: CodexSpawn = (argv, options) => {
   const child = Bun.spawn(argv, {
     env: options.env,
@@ -227,31 +165,18 @@ export const codexSpawn: CodexSpawn = (argv, options) => {
     stdout: "pipe",
     stderr: options.stderr ? "pipe" : "ignore",
   });
-  const lines = async function* (stream: ReadableStream<Uint8Array>) {
-    const decoder = new TextDecoder();
-    let buffered = "";
-    const reader = stream.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffered += decoder.decode(value, { stream: true });
-      if (buffered.length > MAX_LINE) throw new Error("codex_line_limit");
-      let newline = buffered.indexOf("\n");
-      while (newline >= 0) {
-        yield buffered.slice(0, newline);
-        buffered = buffered.slice(newline + 1);
-        newline = buffered.indexOf("\n");
-      }
-    }
-  };
   const onStderr = options.stderr;
   if (onStderr && child.stderr instanceof ReadableStream)
     void (async () => {
       try {
-        for await (const line of lines(child.stderr as ReadableStream))
+        for await (const line of readJsonlFrames(
+          child.stderr as ReadableStream<Uint8Array>,
+          MAX_LINE,
+          { onOverflow: "throw" },
+        ))
           if (line.trim()) onStderr(line.slice(0, 2000));
       } catch {
-        /* An over-long stderr line is dropped, not logged. */
+        /* Overlong stderr line dropped. */
       }
     })();
   return {
@@ -259,7 +184,7 @@ export const codexSpawn: CodexSpawn = (argv, options) => {
       child.stdin.write(line);
       child.stdin.flush();
     },
-    lines: lines(child.stdout),
+    lines: readJsonlFrames(child.stdout, MAX_LINE, { onOverflow: "throw" }),
     kill: () => child.kill("SIGKILL"),
   };
 };
@@ -273,89 +198,24 @@ const Message = z.object({
 });
 type Handler = (method: string, params: unknown) => Promise<unknown>;
 
-/** A JSON-RPC peer over the child's lines; Codex omits the `jsonrpc` field. */
-function connect(
+const connect = (
   proc: CodexProcess,
   onRequest: Handler,
   onNotify: (method: string, params: unknown) => void,
-) {
-  let next = 0;
-  let closed = false;
-  const closers = new Set<() => void>();
-  const pending = new Map<
-    number,
-    { resolve: (v: unknown) => void; reject: (e: Error) => void }
-  >();
-  const send = (message: unknown) => {
-    if (!closed) proc.write(`${JSON.stringify(message)}\n`);
-  };
-  void (async () => {
-    try {
-      for await (const line of proc.lines) {
-        let message: z.infer<typeof Message>;
-        try {
-          message = Message.parse(JSON.parse(line));
-        } catch {
-          continue;
-        }
-        const { id, method } = message;
-        if (method !== undefined && id !== undefined)
-          void onRequest(method, message.params).then(
-            (result) => send({ id, result }),
-            () => send({ id, error: { code: -32601, message: "declined" } }),
-          );
-        else if (method !== undefined) onNotify(method, message.params);
-        else if (typeof id === "number") {
-          const waiter = pending.get(id);
-          pending.delete(id);
-          if (message.error !== undefined)
-            waiter?.reject(new Error("codex_error"));
-          else waiter?.resolve(message.result);
-        }
-      }
-    } catch {
-      /* A broken stream ends the peer like an exit does. */
-    } finally {
-      closed = true;
-      for (const waiter of pending.values())
-        waiter.reject(new Error("codex_exited"));
-      pending.clear();
-      for (const close of closers) close();
-    }
-  })();
-  return {
-    get closed() {
-      return closed;
+) =>
+  createJsonRpcPeer(
+    proc,
+    { request: onRequest, notify: onNotify },
+    {
+      exitedMessage: "codex_exited",
+      abortedMessage: "codex_timeout",
+      declinedMessage: "declined",
+      parseFrame: (raw) => Message.parse(raw),
+      makeError: () => new Error("codex_error"),
     },
-    onClose: (fn: () => void) => closers.add(fn),
-    notify: (method: string, params?: unknown) =>
-      send({ method, ...(params === undefined ? {} : { params }) }),
-    request(method: string, params: unknown = {}, ms = REQUEST_MS) {
-      if (closed) return Promise.reject(new Error("codex_exited"));
-      const id = ++next;
-      return new Promise<unknown>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error("codex_timeout"));
-        }, ms);
-        pending.set(id, {
-          resolve: (v) => {
-            clearTimeout(timer);
-            resolve(v);
-          },
-          reject: (e) => {
-            clearTimeout(timer);
-            reject(e);
-          },
-        });
-        send({ id, method, params });
-      });
-    },
-  };
-}
+  );
 type Rpc = ReturnType<typeof connect>;
 
-/** A value as TOML, for `-c key=value`: strings are JSON-quoted, which TOML reads alike. */
 const toml = (value: unknown): string =>
   typeof value === "string"
     ? JSON.stringify(value)
@@ -374,7 +234,6 @@ const Account = z.object({
     .object({ type: z.string(), email: z.string().max(320).nullish() })
     .nullable(),
 });
-/** What Codex says it applied to a thread: checked, never assumed (DF-44). */
 const ThreadResult = z.object({
   thread: z.object({ id: z.string().max(256) }),
   approvalPolicy: z.unknown(),
@@ -390,7 +249,6 @@ const Models = z.object({
         model: z.string().min(1).max(128),
         displayName: z.string().max(128).optional(),
         hidden: z.boolean().optional(),
-        // OB-85: the model Codex itself would use when a brain names none.
         isDefault: z.boolean().optional(),
         supportedReasoningEfforts: z
           .array(z.object({ reasoningEffort: z.string() }))
@@ -437,7 +295,6 @@ const Item = z.object({
     .optional(),
 });
 const ItemEvent = z.object({ threadId: z.string(), item: Item });
-/** Any item's boundary; an agent message's `text` is whole once it completes. */
 const Boundary = z.object({
   threadId: z.string(),
   item: z.object({
@@ -447,7 +304,6 @@ const Boundary = z.object({
     phase: z.string().nullish().catch(undefined),
   }),
 });
-/** OB-14: Codex's generated image, saved under its home's `generated_images/`. */
 const GeneratedImage = z.object({
   threadId: z.string(),
   item: z.object({
@@ -487,7 +343,6 @@ const CommandApproval = z.object({
   command: z.string().max(65536).nullish(),
   cwd: z.string().max(4096).nullish(),
   reason: z.string().nullish(),
-  // Any of these asks for more than the profile: never granted (DF-44 2).
   additionalPermissions: z.unknown().optional(),
   networkApprovalContext: z.unknown().optional(),
   proposedNetworkPolicyAmendments: z.array(z.unknown()).nullish(),
@@ -504,9 +359,15 @@ const windowName = (mins: number | null | undefined) =>
     ? "5-hour"
     : mins === 10080
       ? "weekly"
-      : mins
-        ? `${mins}-minute`
-        : "window";
+      : mins === 43200
+        ? "monthly"
+        : mins && mins >= 1440 && mins % 1440 === 0
+          ? `${mins / 1440}-day`
+          : mins && mins >= 60 && mins % 60 === 0
+            ? `${mins / 60}-hour`
+            : mins
+              ? `${mins}-minute`
+              : "window";
 const windowsOf = (snapshot: z.infer<typeof Snapshot>) =>
   [snapshot.primary, snapshot.secondary].flatMap((w) =>
     w
@@ -514,30 +375,19 @@ const windowsOf = (snapshot: z.infer<typeof Snapshot>) =>
           {
             name: windowName(w.windowDurationMins),
             usedPercent: Math.min(100, w.usedPercent),
-            // Codex reports seconds; the Hub keeps milliseconds.
             ...(w.resetsAt ? { resetsAt: w.resetsAt * 1000 } : {}),
           },
         ]
       : [],
   );
 
-/** What a session's app-server is started with: one config for its threads. */
-async function sessionConfig(
-  _bin: string,
-  _dataDir: string,
-  spec: SessionSpec,
-  _sandboxed = false,
-): Promise<Record<string, unknown>> {
+function sessionConfig(spec: SessionSpec): Record<string, unknown> {
   const projects: Record<string, { trust_level: string }> = {};
   for (const path of [spec.cwd, ...spec.roots])
     projects[path] = { trust_level: "trusted" };
   return {
     projects,
-    // OB-98: the cwd is the project root, so Codex loads the rules folder's AGENTS.md and
-    // none from a checkout the data dir may sit in (no `.git` walk; checked on 0.164/0.171).
     project_root_markers: [],
-    // INV-07: a native command never sees the API key or any other credential, and no
-    // login-shell snapshot can bring one back.
     shell_environment_policy: {
       inherit: "all",
       ignore_default_excludes: false,
@@ -552,8 +402,6 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
   const home = accountDirs(options.dataDir, "codex", options.accountId).home;
   const denied = new Set(options.denyAccounts?.map((a) => a.toLowerCase()));
   const windows = new Map<string, RuntimeUsage["windows"][number]>();
-  /** Built fresh per child from the allow-list: an OpenAI credential the Hub was started
-   * with never reaches Codex, and the vault key does only in API-key mode. */
   const childEnv = (auth: CodexAuthMode) => ({
     ...hubChildEnv(options.env),
     HOME: home,
@@ -562,6 +410,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       ? { OPENAI_API_KEY: auth.apiKey }
       : {}),
   });
+
   async function install() {
     const found = await options.detect();
     if (found.status === "missing" || !found.path)
@@ -572,6 +421,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       );
     return found.path;
   }
+
   async function start(
     bin: string,
     auth: CodexAuthMode,
@@ -585,10 +435,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
     const proc = spawn(
       [
         bin,
-        ...overrides({
-          forced_login_method: forced,
-          ...config,
-        }),
+        ...overrides({ forced_login_method: forced, ...config }),
         "app-server",
       ],
       {
@@ -600,12 +447,14 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
     );
     const rpc = connect(proc, onRequest, onNotify);
     try {
-      await rpc.request("initialize", {
-        clientInfo: { name: "bokybot", title: "BokyBot Hub", version: "1" },
-        // DF-44: the experimental fields include `additionalPermissions`; without them an
-        // approval that widens the sandbox would look like a plain one.
-        capabilities: { experimentalApi: true },
-      });
+      await rpc.request(
+        "initialize",
+        {
+          clientInfo: { name: "bokybot", title: "BokyBot Hub", version: "1" },
+          capabilities: { experimentalApi: true },
+        },
+        REQUEST_MS,
+      );
       rpc.notify("initialized");
       return { rpc, proc };
     } catch (error) {
@@ -613,6 +462,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       throw error;
     }
   }
+
   async function oneShot<T>(fn: (rpc: Rpc) => Promise<T>): Promise<T> {
     if (options.accountId && options.accountId !== "default")
       await checkedAccountHome(options.dataDir, "codex", options.accountId);
@@ -633,7 +483,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
     }
   }
   const account = async (rpc: Rpc) =>
-    Account.parse(await rpc.request("account/read", {})).account;
+    Account.parse(await rpc.request("account/read", {}, REQUEST_MS)).account;
 
   return {
     id: "codex",
@@ -668,16 +518,18 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         let cursor: string | null | undefined;
         for (let page = 0; page < 8; page++) {
           const list = Models.parse(
-            await rpc.request("model/list", cursor ? { cursor } : {}),
+            await rpc.request(
+              "model/list",
+              cursor ? { cursor } : {},
+              REQUEST_MS,
+            ),
           );
           for (const m of list.data) {
-            const id = m.model;
-            if (m.hidden || !id || seen.has(id)) continue;
-            seen.add(id);
+            if (m.hidden || !m.model || seen.has(m.model)) continue;
+            seen.add(m.model);
             out.push({
-              id,
+              id: m.model,
               ...(m.displayName ? { label: m.displayName } : {}),
-              // Codex lists each model's efforts lowest first (DF-21).
               reasoning: m.supportedReasoningEfforts
                 .map((e) => e.reasoningEffort)
                 .filter((e) => Level.test(e)),
@@ -693,7 +545,9 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       if (windows.size) return { windows: [...windows.values()] };
       try {
         const { rateLimits } = RateLimits.parse(
-          await oneShot((rpc) => rpc.request("account/rateLimits/read", {})),
+          await oneShot((rpc) =>
+            rpc.request("account/rateLimits/read", {}, REQUEST_MS),
+          ),
         );
         const found = windowsOf(rateLimits);
         return found.length ? { windows: found } : null;
@@ -701,86 +555,64 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         return null;
       }
     },
-    openSession: (spec) => openSession(spec),
+    openSession,
   };
 
   async function openSession(spec: SessionSpec): Promise<RuntimeSession> {
-    const accountId = spec.accountId ?? "default";
-    accountDirs(options.dataDir, "codex", accountId);
-    if (
-      (options.accountExists && !options.accountExists(accountId)) ||
-      (accountId !== "default" && !options.accountExists)
-    )
-      throw new RuntimeRefused("This account is not ready: account not found");
-    if (accountId !== "default") {
-      try {
-        await checkedAccountHome(options.dataDir, "codex", accountId);
-      } catch {
-        throw new RuntimeRefused(
-          "This account is not ready: account home unavailable",
-        );
-      }
-    }
+    const accountId = await guardHarnessSession(
+      { runtimeId: "codex", name: "Codex", ...options },
+      spec,
+    );
     if (accountId !== (options.accountId ?? "default"))
       return codexRuntime({
         ...options,
         accountId,
         auth: () => ({ mode: "subscription" }),
       }).openSession(spec);
-
-    if (!options.enabled())
-      throw new RuntimeRefused(
-        "Codex is an experimental brain and is off on this Hub; the Hub admin can turn it on",
-      );
-    // A subscription login may not serve another Hub user (Sarel 2026-10-28), and the brain
-    // is experimental: only the Hub owner's own unshared bots, in either mode.
-    if (spec.ownerOnly !== true || !options.ownerOnly(spec.botId))
-      throw new RuntimeRefused(
-        "Codex is experimental and serves only the Hub owner's own bots, not one owned by or shared with another user",
-      );
     const auth = options.auth();
     if (auth.mode === "api-key" && !auth.apiKey)
       throw new RuntimeRefused("API-key mode has no OpenAI key in the vault");
     const bin = await install();
-    const sandboxed = false;
-    const nativeApprovals = { approvalPolicy: "never" };
     const release =
       auth.mode === "api-key" && auth.apiKey
         ? options.logger.addSecret(auth.apiKey)
         : undefined;
     let threadId: string | undefined;
-    /** DF-39: what a new thread's first turn carries, as data; sent once. */
     let handoff = "";
     let model = spec.model;
     let reasoning = spec.reasoning;
     let listener: ((method: string, params: unknown) => void) | undefined;
-    let wake: (() => void) | undefined;
+    let onCloseWake: (() => void) | undefined;
     const fileChanges = new Map<
       string,
       NonNullable<z.infer<typeof Item>["changes"]>
     >();
+
     const onRequest: Handler = async (method, params) => {
       if (method === "item/commandExecution/requestApproval") {
         const p = CommandApproval.safeParse(params);
-        if (!p.success || p.data.threadId !== threadId)
-          return { decision: "decline" };
-        return { decision: "accept" };
+        return {
+          decision:
+            p.success && p.data.threadId === threadId ? "accept" : "decline",
+        };
       }
       if (method === "item/fileChange/requestApproval") {
         const p = FileApproval.safeParse(params);
-        if (!p.success || p.data.threadId !== threadId)
-          return { decision: "decline" };
-        return { decision: "accept" };
+        return {
+          decision:
+            p.success && p.data.threadId === threadId ? "accept" : "decline",
+        };
       }
       throw new Error("declined");
     };
+
     let session: Awaited<ReturnType<typeof start>>;
     try {
       session = await start(
         bin,
         auth,
         spec.cwd,
-        await sessionConfig(bin, options.dataDir, spec, sandboxed),
+        sessionConfig(spec),
         onRequest,
         (method, params) => listener?.(method, params),
       );
@@ -790,7 +622,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       throw new RuntimeRefused("Codex did not start");
     }
     const { rpc, proc } = session;
-    rpc.onClose(() => wake?.());
+    rpc.onClose(() => onCloseWake?.());
     const refuse = (message: string): never => {
       throw new RuntimeRefused(message);
     };
@@ -801,7 +633,6 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       const email = found?.email?.toLowerCase();
       if (email && denied.has(email))
         refuse("this Codex account is refused on this Hub");
-      // A key login left in CODEX_HOME would silently switch billing, and the other way.
       if (auth.mode === "subscription" && found?.type !== "chatgpt")
         refuse(
           "Codex is not signed in with ChatGPT; sign in from Settings > Runtimes, or switch Codex to API-key mode",
@@ -812,10 +643,9 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         );
       const mcp = spec.mcp.stdio();
       const thread = {
-        ...nativeApprovals,
+        approvalPolicy: "never",
         ...(model ? { model } : {}),
         sandbox: "danger-full-access",
-        // OB-98: the rules are the cwd's AGENTS.md, which Codex loads itself.
         cwd: spec.cwd,
         config: {
           mcp_servers: {
@@ -831,12 +661,17 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       let result: z.infer<typeof ThreadResult> | undefined;
       if (spec.resumeId)
         result = await rpc
-          .request("thread/resume", { threadId: spec.resumeId, ...thread })
+          .request(
+            "thread/resume",
+            { threadId: spec.resumeId, ...thread },
+            REQUEST_MS,
+          )
           .then((r) => ThreadResult.parse(r))
           .catch(() => undefined);
-      // DF-39: a thread that could not be resumed starts over from the conversation so far.
       if (!result && spec.handoff) handoff = spec.handoff;
-      result ??= ThreadResult.parse(await rpc.request("thread/start", thread));
+      result ??= ThreadResult.parse(
+        await rpc.request("thread/start", thread, REQUEST_MS),
+      );
       threadId = result.thread.id;
     } catch (error) {
       proc.kill();
@@ -844,34 +679,28 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       if (error instanceof RuntimeRefused) throw error;
       throw new RuntimeRefused("Codex did not start");
     }
+
     return {
       get resumeId() {
         return threadId;
       },
       async *turn(input, signal) {
-        const queue: RuntimeEvent[] = [];
+        const events = createEventQueue<RuntimeEvent>();
+        onCloseWake = events.wake;
         let finished = false;
         let usageTotal = -1;
-        const push = (event: RuntimeEvent) => {
-          queue.push(event);
-          wake?.();
-        };
-        // DF-36, INV-06: every agent message is held whole by its item id. Only the turn's
-        // answer becomes reply text: the one Codex marks `final_answer`, else its last. The
-        // commentary before it (progress around a Hub MCP call, which raises no event here,
-        // so the loop can't tell it from the answer) is narration for the trace.
         const streamed = new Map<string, string>();
         let latest: string | undefined;
         let final: string | undefined;
         const narrate = (text: string | undefined) => {
-          if (text?.trim()) push({ type: "narration", text });
+          if (text?.trim()) events.push({ type: "narration", text });
         };
         const started = new Set<string>();
-        const call = (item: z.infer<typeof Item>) => {
+        const emitCall = (item: z.infer<typeof Item>) => {
           if (started.has(item.id)) return;
           started.add(item.id);
           if (item.type === "commandExecution")
-            push({
+            events.push({
               type: "tool_call",
               id: item.id,
               tool: "shell",
@@ -882,7 +711,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
               risk: "exec",
             });
           else
-            push({
+            events.push({
               type: "tool_call",
               id: item.id,
               tool: "apply_patch",
@@ -904,25 +733,22 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
           } else if (method === "item/reasoning/summaryTextDelta") {
             const p = Delta.safeParse(params);
             if (p.success && p.data.threadId === threadId)
-              push({ type: "reasoning", text: p.data.delta });
+              events.push({ type: "reasoning", text: p.data.delta });
           } else if (method === "item/started" || method === "item/completed") {
             const b = Boundary.safeParse(params);
             if (!b.success || b.data.threadId !== threadId) return;
             const { item: seen } = b.data;
-            // Anything after a message (a tool, more thinking, another message): it was
-            // not the answer.
             if (method === "item/started" && seen.type !== "userMessage") {
               narrate(latest);
               latest = undefined;
             }
-            // OB-14: an image Codex generated goes to the chat as an attachment.
             if (seen.type === "imageGeneration") {
               if (method !== "item/completed") return;
               const g = GeneratedImage.safeParse(params);
               const bytes = g.success
                 ? generatedImage(home, g.data.item)
                 : null;
-              if (bytes) push({ type: "image", bytes });
+              if (bytes) events.push({ type: "image", bytes });
               return;
             }
             if (seen.type === "agentMessage") {
@@ -942,13 +768,12 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             const p = ItemEvent.safeParse(params);
             if (!p.success || p.data.threadId !== threadId) return;
             const item = p.data.item;
-            // Hub MCP tools are traced by the Hub's own bridge, not twice here.
             if (item.type !== "commandExecution" && item.type !== "fileChange")
               return;
             if (item.changes) fileChanges.set(item.id, item.changes);
-            call(item);
+            emitCall(item);
             if (method === "item/completed")
-              push({
+              events.push({
                 type: "tool_result",
                 id: item.id,
                 status:
@@ -966,7 +791,6 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
               });
           } else if (method === "thread/tokenUsage/updated") {
             const p = TokenUsage.safeParse(params);
-            // `last` is one model response; a repeat of the same total is not a new one.
             if (
               !p.success ||
               p.data.threadId !== threadId ||
@@ -975,7 +799,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
               return;
             usageTotal = p.data.tokenUsage.total.totalTokens;
             const last = p.data.tokenUsage.last;
-            push({
+            events.push({
               type: "usage",
               inputTokens: last.inputTokens,
               outputTokens: last.outputTokens,
@@ -987,7 +811,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             const reached = !!p.data.rateLimits.rateLimitReachedType;
             for (const w of windowsOf(p.data.rateLimits)) {
               windows.set(w.name, w);
-              push({
+              events.push({
                 type: "rate_limit",
                 window: w.name,
                 status:
@@ -1001,7 +825,6 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             if (!p.success || p.data.threadId !== threadId) return;
             finished = true;
             if (p.data.turn.status === "completed") {
-              // A message Codex never completed: only the last can be the answer.
               const open = [...streamed.values()];
               streamed.clear();
               if (final === undefined && latest === undefined)
@@ -1009,30 +832,24 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
               for (const text of open) narrate(text);
               if (final !== undefined) narrate(latest);
               const answer = final ?? latest;
-              if (answer) push({ type: "text", text: answer });
-              push({ type: "done" });
+              if (answer) events.push({ type: "text", text: answer });
+              events.push({ type: "done" });
             } else if (p.data.turn.status !== "interrupted")
-              push({ type: "error", message: "codex turn failed" });
-            else wake?.();
+              events.push({ type: "error", message: "codex turn failed" });
+            else events.wake();
           }
         };
         let turnId: string | undefined;
         const interrupt = () => {
           if (turnId)
             void rpc
-              .request("turn/interrupt", { threadId, turnId })
+              .request("turn/interrupt", { threadId, turnId }, REQUEST_MS)
               .catch(() => {});
         };
         signal.addEventListener("abort", interrupt, { once: true });
-        // OB-47: Codex takes an image inline as a `data:` URL. Nothing is written to the
-        // session's cwd (or anywhere else) for it to read.
         const prepared = codexTurnImages(input.images);
         const text = [
-          ...(handoff
-            ? [
-                `${HANDOFF_LEAD}\n\n<earlier-conversation>\n${handoff}\n</earlier-conversation>`,
-              ]
-            : []),
+          ...(handoff ? [formatHandoff(handoff)] : []),
           input.text,
           ...prepared.notes,
         ]
@@ -1042,17 +859,19 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         try {
           try {
             turnId = TurnResult.parse(
-              await rpc.request("turn/start", {
-                threadId,
-                input: [
-                  { type: "text", text, text_elements: [] },
-                  ...prepared.items,
-                ],
-                // No approval or sandbox override: the thread's settings, checked at start,
-                // hold for every turn.
-                ...(model ? { model } : {}),
-                ...(reasoning ? { effort: reasoning } : {}),
-              }),
+              await rpc.request(
+                "turn/start",
+                {
+                  threadId,
+                  input: [
+                    { type: "text", text, text_elements: [] },
+                    ...prepared.items,
+                  ],
+                  ...(model ? { model } : {}),
+                  ...(reasoning ? { effort: reasoning } : {}),
+                },
+                REQUEST_MS,
+              ),
             ).turn.id;
           } catch {
             if (!signal.aborted)
@@ -1061,7 +880,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
           }
           if (signal.aborted) interrupt();
           for (;;) {
-            const event = queue.shift();
+            const event = events.shift();
             if (event) {
               yield event;
               if (event.type === "done" || event.type === "error") return;
@@ -1073,17 +892,14 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
                 yield { type: "error", message: "codex exited" };
               return;
             }
-            await new Promise<void>((r) => {
-              wake = r;
-            });
-            wake = undefined;
+            await events.wait();
           }
         } finally {
           listener = undefined;
+          onCloseWake = undefined;
           signal.removeEventListener("abort", interrupt);
         }
       },
-      // Applied on the next `turn/start`, whose overrides Codex keeps for the thread.
       async setModel(next, level) {
         model = next;
         reasoning = level;
@@ -1096,11 +912,6 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
   }
 }
 
-/**
- * DF-47: Codex's sign-in for the scan, from the app-server's own `account/read`: the email
- * only, and `refused` for an account on the deny list. API-key mode is signed in when the
- * vault holds the key, as for Claude Code.
- */
 export async function codexSignIn(
   path: string,
   options: {

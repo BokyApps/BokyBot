@@ -166,8 +166,8 @@ class InMemoryHubCache : HubCache {
 }
 
 /**
- * Legacy per-Hub JSON disk cache retained only for tests/migration cleanup; production builds use
- * [RoomHubCache] (SQLite via Room).
+ * Per-Hub JSON disk cache retained for tests; the WebView shell keeps the background
+ * connection's state in [InMemoryHubCache] only (the page renders chats itself).
  */
 class FileHubCache(private val rootDir: File) : HubCache {
   private val lock = Any()

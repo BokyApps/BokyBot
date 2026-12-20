@@ -1,9 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { hashArgs, newId, type Task } from "@bokybot/protocol";
+import {
+  ErrorCode,
+  hashArgs,
+  newId,
+  RpcError,
+  type Task,
+} from "@bokybot/protocol";
 import { Hono } from "hono";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import { turnedOff } from "../features.ts";
 import type { HubEnv } from "../http.ts";
 import { secretsRepo } from "../secrets/repo.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import {
   type ClientBootstrapPayload,
   clientBootstrapRoutes,
@@ -128,6 +139,68 @@ describe("GET /api/client/bootstrap", () => {
         type: "message.created",
         data: { message: alice.message },
       });
+      // Seed pending & resolved secret_quarantines for alice plus pending for bob.
+      const alicePendingQId = newId("quarantine");
+      const aliceResolvedQId = newId("quarantine");
+      const bobPendingQId = newId("quarantine");
+      const qSource = JSON.stringify({ kind: "tool", tool: "files" });
+      storage.db.run(
+        `INSERT INTO secret_quarantines (id, user_id, run_id, bot_id, vault_ref, kind, label, source, exposed, status, created_at, expires_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          alicePendingQId,
+          alice.user.id,
+          activeRun.id,
+          alice.bot.id,
+          "vlt_secret_ref_1",
+          "api_key",
+          "Example Key",
+          qSource,
+          0,
+          "pending",
+          T0 + 360,
+          T0 + 86_400_000,
+          null,
+        ],
+      );
+      storage.db.run(
+        `INSERT INTO secret_quarantines (id, user_id, run_id, bot_id, vault_ref, kind, label, source, exposed, status, created_at, expires_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          aliceResolvedQId,
+          alice.user.id,
+          activeRun.id,
+          alice.bot.id,
+          "vlt_secret_ref_2",
+          "api_key",
+          "Old Key",
+          qSource,
+          0,
+          "discarded",
+          T0 + 300,
+          T0 + 86_400_000,
+          T0 + 320,
+        ],
+      );
+      storage.db.run(
+        `INSERT INTO secret_quarantines (id, user_id, run_id, bot_id, vault_ref, kind, label, source, exposed, status, created_at, expires_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          bobPendingQId,
+          bob.user.id,
+          null,
+          bob.bot.id,
+          "vlt_secret_ref_bob",
+          "api_key",
+          "Bob Key",
+          qSource,
+          0,
+          "pending",
+          T0 + 370,
+          T0 + 86_400_000,
+          null,
+        ],
+      );
       // Share bob's device with alice (sharedWith must be redacted for alice).
       storage.devices.update(bob.user.id, bob.device.id, {
         sharedWith: [alice.user.id],
@@ -164,6 +237,7 @@ describe("GET /api/client/bootstrap", () => {
       const compressed = new Uint8Array(await res.arrayBuffer());
       const rawJson = new TextDecoder().decode(Bun.gunzipSync(compressed));
       expect(rawJson).not.toContain("HUGE HISTORICAL TRACE");
+      expect(rawJson).not.toContain("vlt_secret_ref");
 
       const body = JSON.parse(rawJson) as ClientBootstrapPayload;
       expect(body.headSeq).toBe(2);
@@ -175,6 +249,12 @@ describe("GET /api/client/bootstrap", () => {
       expect(body.recentRuns.map((r) => r.id)).toEqual([finishedRun.id]);
       expect(body.pendingApprovals.map((a) => a.id)).toContain(approval.id);
       expect(body.pendingSecrets.map((s) => s.id)).toContain(secretReq.id);
+      expect(body.pendingQuarantines.map((q) => q.id)).toEqual([
+        alicePendingQId,
+      ]);
+      expect("vault_ref" in (body.pendingQuarantines[0] ?? {})).toBe(false);
+      expect("run_id" in (body.pendingQuarantines[0] ?? {})).toBe(false);
+      expect("runId" in (body.pendingQuarantines[0] ?? {})).toBe(false);
       expect(body.conversations.map((c) => c.id)).toEqual([
         alice.conversation.id,
       ]);
@@ -194,6 +274,54 @@ describe("GET /api/client/bootstrap", () => {
       expect(body.conversations.map((c) => c.id)).not.toContain(
         bob.conversation.id,
       );
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("returns HTTP 200 with tasks: [] when projects.listTasks throws Forbidden (member user or disabled projects feature)", async () => {
+    const storage = memoryStorage();
+    try {
+      const alice = seedTenant(storage, "alice", "owner");
+      const bob = seedTenant(storage, "bob", "member");
+      const tokens = new Map<string, typeof alice.user.id>([
+        ["alice-token-1234567890", alice.user.id],
+        ["bob-token-1234567890ab", bob.user.id],
+      ]);
+      let projectsEnabled = true;
+      const app = new Hono<HubEnv>();
+      clientBootstrapRoutes({
+        sessionUser: (t) => (t ? (tokens.get(t) ?? null) : null),
+        storage,
+        projects: {
+          listTasks: (userId) => {
+            if (userId !== alice.user.id) {
+              throw new RpcError(ErrorCode.Forbidden, "owner only");
+            }
+            if (!projectsEnabled) {
+              throw turnedOff("projects");
+            }
+            return [];
+          },
+        },
+      })(app);
+
+      const memberRes = await app.request("/api/client/bootstrap", {
+        headers: { authorization: "Bearer bob-token-1234567890ab" },
+      });
+      expect(memberRes.status).toBe(200);
+      const memberBody = (await memberRes.json()) as ClientBootstrapPayload;
+      expect(memberBody.user.id).toBe(bob.user.id);
+      expect(memberBody.tasks).toEqual([]);
+
+      projectsEnabled = false;
+      const disabledRes = await app.request("/api/client/bootstrap", {
+        headers: { authorization: "Bearer alice-token-1234567890" },
+      });
+      expect(disabledRes.status).toBe(200);
+      const disabledBody = (await disabledRes.json()) as ClientBootstrapPayload;
+      expect(disabledBody.user.id).toBe(alice.user.id);
+      expect(disabledBody.tasks).toEqual([]);
     } finally {
       storage.close();
     }

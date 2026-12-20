@@ -3,9 +3,14 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { newId } from "@bokybot/protocol";
+import {
+  ARGS_HASH,
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import { isConstraintError } from "./errors.ts";
 import { MIGRATIONS } from "./migrations.ts";
-import { ARGS_HASH, memoryStorage, seedTenant, T0 } from "./testing.ts";
 
 const OWN_TABLES = [
   "users",
@@ -240,6 +245,15 @@ describe("no secrets in the schema", () => {
     // discovery read and every request is checked against.
     "mcp_connectors.oauth_token_endpoint",
     "mcp_oauth_pending.token_endpoint",
+    // Static confidential OAuth client secret vault references (`vlt_…`). The secret itself
+    // is AES-256-GCM encrypted in `vault_entries`, never stored in plaintext.
+    "mcp_connectors.oauth_client_secret_ref",
+    "mcp_oauth_pending.client_secret_ref",
+    // External Bot Bridge: the bearer token's SHA-256 digest and its first characters for
+    // display (neither authenticates), and a vault ref to the sealed webhook secret.
+    "external_apps.token_hash",
+    "external_apps.token_prefix",
+    "external_apps.webhook_secret_enc",
   ]);
 
   test("no column of any table can hold a raw secret", () => {
@@ -749,6 +763,7 @@ describe("SQL is never built from strings", () => {
     import.meta.dir,
     join(import.meta.dir, "..", "memory"),
     join(import.meta.dir, "..", "projects"),
+    join(import.meta.dir, "..", "bridge"),
   ];
   const files = dirs.flatMap((dir) =>
     readdirSync(dir)

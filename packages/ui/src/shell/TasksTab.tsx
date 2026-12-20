@@ -1,4 +1,4 @@
-import { RpcError } from "@bokybot/client";
+import { type HubClient, RpcError } from "@bokybot/client";
 import {
   useActiveRun,
   useConnection,
@@ -29,7 +29,7 @@ import {
   type SecretRequest,
   type TaskId,
 } from "@bokybot/protocol";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { userAvatar } from "../bots/pixel-avatar.ts";
 import {
   useApprovalConfirm,
@@ -38,6 +38,10 @@ import {
 import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
 import { screenSessionKey } from "../devices/ScreenSessionNotice.tsx";
 import { TasksPanel } from "../projects/TasksPanel.tsx";
+import {
+  compareScheduled,
+  isPendingScheduledTask,
+} from "../projects/task-state.ts";
 import {
   KEEP_REAUTH_REASON,
   useQuarantineActions,
@@ -51,6 +55,7 @@ import {
 } from "../vault/SecretCard.tsx";
 import { useDesktopHandoffs } from "./desktop-handoff.ts";
 import { useNav } from "./nav-history.ts";
+import { useNavLayer } from "./nav-layer.ts";
 import type { ShellAuth } from "./types.ts";
 
 const STOP_FAILED = "Could not stop the run. It may have already finished.";
@@ -58,6 +63,13 @@ const STOP_FAILED = "Could not stop the run. It may have already finished.";
 export interface TasksTabProps {
   selectedId?: string | undefined;
   onSelect?: ((id: string | undefined) => void) | undefined;
+  /**
+   * Mobile overhaul (phase D): below `md`, whether the thread (not the list) is on screen.
+   * `App` derives it from `nav.state.taskId`, so Back walks thread → list.
+   */
+  detailOpen?: boolean | undefined;
+  /** The thread's phone "‹ Tasks" back row. */
+  onCloseDetail?: (() => void) | undefined;
   auth?: ShellAuth | undefined;
   clock?: (() => number) | undefined;
 }
@@ -96,7 +108,14 @@ export function swarmEnabledForBot(
   return providers.find((p) => p.id === providerId)?.allowSwarm === true;
 }
 
-export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
+export function TasksTab({
+  selectedId,
+  onSelect,
+  detailOpen,
+  onCloseDetail,
+  auth,
+  clock,
+}: TasksTabProps) {
   const client = useHubClient();
   const nav = useNav();
   const user = useConnection().user;
@@ -134,32 +153,58 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
   const [selectedRoutineId, setSelectedRoutineId] = useState<
     RoutineId | undefined
   >();
-  const [traceRunId, setTraceRunId] = useState<string | undefined>();
+  const traceLayer = useNavLayer("trace");
+  const traceRunId = traceLayer.open ? traceLayer.key : undefined;
+  const handleTrace = useCallback(
+    (runId: string | undefined) => {
+      if (runId === undefined) traceLayer.close();
+      else traceLayer.show(runId);
+    },
+    [traceLayer.close, traceLayer.show],
+  );
 
   const effectiveTaskId = selectedId ?? localSelectedTaskId;
   const activeRoutine =
     routinesOn && selectedRoutineId
       ? routines.find((r) => r.id === selectedRoutineId)
       : undefined;
-  const activeTask = activeRoutine
-    ? undefined
-    : ((effectiveTaskId
-        ? tasks.find((t) => t.id === effectiveTaskId)
-        : undefined) ?? tasks[0]);
+  const activeTask = useMemo(() => {
+    if (activeRoutine) return undefined;
+    if (effectiveTaskId) {
+      const explicit = tasks.find((t) => t.id === effectiveTaskId);
+      if (explicit) return explicit;
+    }
+    const latestStatusFor = (t: (typeof tasks)[number]) => {
+      const latestRunId = runIdsByConv[t.conversationId]?.at(-1) ?? t.lastRunId;
+      return latestRunId !== undefined ? runs[latestRunId]?.status : undefined;
+    };
+    const activeWorking = tasks.find(
+      (t) =>
+        t.state === "working" && !isPendingScheduledTask(t, latestStatusFor(t)),
+    );
+    if (activeWorking) return activeWorking;
+    const pendingScheduled = tasks
+      .filter((t) => isPendingScheduledTask(t, latestStatusFor(t)))
+      .sort(compareScheduled)[0];
+    return pendingScheduled ?? tasks[0];
+  }, [activeRoutine, effectiveTaskId, tasks, runIdsByConv, runs]);
 
   const selectTask = useCallback(
     (id: string | undefined) => {
       setLocalSelectedTaskId(id);
       onSelect?.(id);
-      setTraceRunId(undefined);
+      traceLayer.close();
     },
-    [onSelect],
+    [onSelect, traceLayer.close],
   );
 
-  const selectRoutine = useCallback((id: RoutineId | undefined) => {
-    setSelectedRoutineId(id);
-    setTraceRunId(undefined);
-  }, []);
+  const selectRoutine = useCallback(
+    (id: RoutineId | undefined) => {
+      setSelectedRoutineId(id);
+      traceLayer.close();
+    },
+    [traceLayer.close],
+  );
 
   const activeConvId =
     activeRoutine?.conversationId ?? activeTask?.conversationId;
@@ -168,6 +213,26 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
   const activeRun = useActiveRun(activeConvId);
   const traceRun = useRun(traceRunId);
   const traceSteps = useTrace(traceRunId);
+  const fetchedTracesRef = useRef<{ client: HubClient; ids: Set<string> }>({
+    client,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (connection !== "live" || !traceRunId || traceSteps.length > 0) return;
+    if (typeof client.runTraceSteps !== "function") return;
+    const parsed = RunId.safeParse(traceRunId);
+    if (!parsed.success) return;
+    if (fetchedTracesRef.current.client !== client) {
+      fetchedTracesRef.current = { client, ids: new Set() };
+    }
+    if (fetchedTracesRef.current.ids.has(parsed.data)) return;
+    fetchedTracesRef.current.ids.add(parsed.data);
+    void client.runTraceSteps(parsed.data).catch(() => {
+      if (fetchedTracesRef.current.client === client) {
+        fetchedTracesRef.current.ids.delete(parsed.data);
+      }
+    });
+  }, [client, connection, traceRunId, traceSteps.length]);
 
   const approvals = useConversationApprovals(activeConvId);
   const browserHelps = useConversationBrowserHelps(activeConvId);
@@ -187,13 +252,32 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
     confirm,
   });
 
-  const [takeover, setTakeover] = useState<BrowserHelp>();
-  const closeTakeover = useCallback(() => setTakeover(undefined), []);
+  const takeoverLayer = useNavLayer("takeover");
+  const takeover =
+    takeoverLayer.open && takeoverLayer.key !== undefined
+      ? browserHelps.find((help) => help.id === takeoverLayer.key)
+      : undefined;
+  const openTakeover = useCallback(
+    (help: BrowserHelp) => {
+      takeoverLayer.show(help.id);
+    },
+    [takeoverLayer.show],
+  );
+  const takeoverKeyRef = useRef<string | undefined>(undefined);
+  takeoverKeyRef.current = takeoverLayer.key;
+  const closeTakeover = useCallback(() => {
+    takeoverLayer.close(takeoverKeyRef.current);
+  }, [takeoverLayer.close]);
   useEffect(() => {
-    if (takeover === undefined) return;
-    if (browserHelps.some((help) => help.id === takeover.id)) return;
-    setTakeover(undefined);
-  }, [browserHelps, takeover]);
+    if (!takeoverLayer.open || takeoverLayer.key === undefined) return;
+    if (browserHelps.some((help) => help.id === takeoverLayer.key)) return;
+    takeoverLayer.close(takeoverLayer.key);
+  }, [
+    browserHelps,
+    takeoverLayer.close,
+    takeoverLayer.key,
+    takeoverLayer.open,
+  ]);
 
   const [busyScreenSessionKey, setBusyScreenSessionKey] = useState<string>();
   const [screenSessionError, setScreenSessionError] = useState<
@@ -458,6 +542,10 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
         routinesOn={routinesOn}
         selectedRoutineId={activeRoutine?.id}
         onSelectRoutine={selectRoutine}
+        {...(detailOpen === undefined
+          ? {}
+          : { detailOpen: detailOpen || activeRoutine !== undefined })}
+        onBack={onCloseDetail}
         bots={bots}
         swarmByBot={swarmByBot}
         messages={messages}
@@ -475,7 +563,7 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
         approvalError={approvalError}
         allBrowserHelps={allBrowserHelps}
         browserHelps={browserHelps}
-        onTakeOver={setTakeover}
+        onTakeOver={openTakeover}
         allDesktopHelps={allDesktopHelps}
         desktopHelps={desktopHandoffs.helps}
         onDesktopOpen={desktopHandoffs.open}
@@ -503,7 +591,7 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
             ? { runId: traceRunId, run: traceRun, steps: traceSteps }
             : undefined
         }
-        onOpenTrace={setTraceRunId}
+        onOpenTrace={handleTrace}
         onStopRun={stopRun}
         stoppingRunId={stoppingRunId}
         stopError={
@@ -520,8 +608,12 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
         error={error}
         onCreateTask={async (input) => {
           const { task } = await client.taskCreate(input);
-          selectRoutine(undefined);
-          selectTask(task.id);
+          const selectCreated = () => {
+            selectRoutine(undefined);
+            selectTask(task.id);
+          };
+          if (nav) nav.consumeLayer("dialog", selectCreated);
+          else selectCreated();
           return task;
         }}
         onUpdateTask={async (input) => {

@@ -5,12 +5,15 @@
  */
 import { describe, expect, test } from "bun:test";
 import {
+  type AndroidBridgeHandle,
   type AndroidNative,
   type AndroidNativeWindow,
   type AndroidOpenTarget,
   type AndroidShare,
   type BridgeTimer,
+  canOpenPhoneControls,
   detectAndroidBridge,
+  openPhoneControls,
 } from "./android-bridge.ts";
 
 const VAPID = `B${"A".repeat(86)}`;
@@ -266,5 +269,126 @@ describe("detecting the Android bridge (AA-02)", () => {
     await bridge.hello();
     expect(seen).toEqual([true]);
     expect(bridge.features.size).toBe(0);
+  });
+});
+
+describe("Phone Controls & Notifications (mobile overhaul, phase G)", () => {
+  const handleOf = (
+    bridge: NonNullable<ReturnType<typeof detectAndroidBridge>>,
+  ): AndroidBridgeHandle => ({
+    bridge,
+    features: bridge.features,
+    helloed: bridge.helloed,
+  });
+
+  test("hello keeps the phoneControls feature", () => {
+    const n = nativeWindow();
+    const t = fakeTimer();
+    const bridge = detectAndroidBridge(n.win, t.timer);
+    n.reply({ type: "hello", version: 1, features: ["phoneControls"] });
+    expect(bridge?.features.has("phoneControls")).toBe(true);
+  });
+
+  test("openPhoneControls posts exactly one phoneControls.open without a shim", () => {
+    const n = nativeWindow();
+    const t = fakeTimer();
+    const bridge = detectAndroidBridge(n.win, t.timer);
+    n.posted.length = 0;
+    expect(bridge?.openPhoneControls()).toBe(true);
+    expect(n.posted).toEqual([{ type: "phoneControls.open" }]);
+    // Fire and forget: nothing waits for a reply.
+    expect(t.waiting).toBe(1); // only the hello timeout from detection
+  });
+
+  test("the shell's shim is preferred when it is a function", () => {
+    const n = nativeWindow();
+    let calls = 0;
+    n.native.openPhoneControls = () => {
+      calls++;
+    };
+    const bridge = detectAndroidBridge(n.win, fakeTimer().timer);
+    n.posted.length = 0;
+    expect(bridge?.openPhoneControls()).toBe(true);
+    expect(calls).toBe(1);
+    expect(n.posted).toEqual([]);
+  });
+
+  test("a throwing shim falls back to the message", () => {
+    const n = nativeWindow();
+    n.native.openPhoneControls = () => {
+      throw new Error("gone");
+    };
+    const bridge = detectAndroidBridge(n.win, fakeTimer().timer);
+    n.posted.length = 0;
+    expect(bridge?.openPhoneControls()).toBe(true);
+    expect(n.posted).toEqual([{ type: "phoneControls.open" }]);
+  });
+
+  test("returns false when postMessage throws", () => {
+    const n = nativeWindow();
+    const bridge = detectAndroidBridge(n.win, fakeTimer().timer);
+    n.native.postMessage = () => {
+      throw new Error("detached");
+    };
+    expect(bridge?.openPhoneControls()).toBe(false);
+  });
+
+  test("the helper is false in a browser, before hello, and without the feature", () => {
+    expect(canOpenPhoneControls(null, {})).toBe(false);
+    expect(openPhoneControls(null, {})).toBe(false);
+
+    const n = nativeWindow();
+    const bridge = detectAndroidBridge(n.win, fakeTimer().timer);
+    if (!bridge) throw new Error("no bridge");
+    // Before hello: no feature, no shim.
+    expect(canOpenPhoneControls(handleOf(bridge), n.win)).toBe(false);
+    n.reply({ type: "hello", version: 1, features: ["push"] });
+    expect(canOpenPhoneControls(handleOf(bridge), n.win)).toBe(false);
+    n.posted.length = 0;
+    expect(openPhoneControls(handleOf(bridge), n.win)).toBe(false);
+    expect(n.posted).toEqual([]);
+  });
+
+  test("the helper opens when hello advertised it, or the shim exists", () => {
+    const n = nativeWindow();
+    const bridge = detectAndroidBridge(n.win, fakeTimer().timer);
+    if (!bridge) throw new Error("no bridge");
+    n.reply({ type: "hello", version: 1, features: ["phoneControls"] });
+    n.posted.length = 0;
+    expect(openPhoneControls(handleOf(bridge), n.win)).toBe(true);
+    expect(n.posted).toEqual([{ type: "phoneControls.open" }]);
+
+    const m = nativeWindow();
+    m.native.openPhoneControls = () => {};
+    const shimmed = detectAndroidBridge(m.win, fakeTimer().timer);
+    if (!shimmed) throw new Error("no bridge");
+    expect(canOpenPhoneControls(handleOf(shimmed), m.win)).toBe(true);
+  });
+
+  test("reauth posts {type:'reauth'}, resolves ok/error reasons, and times out cleanly", async () => {
+    const n = nativeWindow();
+    const t = fakeTimer();
+    const bridge = detectAndroidBridge(n.win, t.timer);
+    if (!bridge) throw new Error("bridge missing");
+    n.reply({ type: "hello", version: 1, features: ["signin", "reauth"] });
+    expect((await bridge.hello())?.features).toContain("reauth");
+    n.posted.length = 0;
+
+    const okPromise = bridge.reauth();
+    expect(n.posted).toEqual([{ type: "reauth" }]);
+    n.reply({ type: "reauth.result", ok: true });
+    expect(await okPromise).toEqual({ ok: true });
+
+    const errPromise = bridge.reauth();
+    n.reply({ type: "reauth.result", ok: false, reason: "cancelled" });
+    expect(await errPromise).toEqual({ ok: false, reason: "cancelled" });
+
+    const unknownPromise = bridge.reauth();
+    n.reply({ type: "reauth.result", ok: false, reason: "weird_code" });
+    expect(await unknownPromise).toEqual({ ok: false, reason: "failed" });
+
+    const timeoutPromise = bridge.reauth();
+    t.advance(120_000);
+    expect(await timeoutPromise).toBeNull();
   });
 });

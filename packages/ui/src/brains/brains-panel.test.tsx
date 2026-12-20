@@ -17,6 +17,7 @@ import {
   type ProviderView,
   RpcError,
   type RuntimeAccountView,
+  type RuntimeLogin,
   type RuntimeView,
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
@@ -226,6 +227,11 @@ function hub() {
     reauthApprovalOnce: false,
     reauthSwarmOnce: false,
     approvalFail: undefined as RpcError | undefined,
+    /** The owner's sign-in `runtime.scan` reports running (another tab, a device, a reload). */
+    activeLogin: undefined as RuntimeLogin | undefined,
+    /** `runtime.login.start` refuses with this while set. */
+    loginStartFail: undefined as RpcError | undefined,
+    addFail: undefined as RpcError | undefined,
     fail: new Set<string>(),
     testOK: true,
     moveFails: false,
@@ -239,7 +245,13 @@ function hub() {
     if (state.fail.has(method)) throw new Error("disconnected");
     switch (method) {
       case "runtime.scan":
-        return { harnesses: structuredClone(state.harnesses) };
+        return {
+          harnesses: structuredClone(state.harnesses),
+          ...(state.activeLogin ? { activeLogin: state.activeLogin } : {}),
+        };
+      case "runtime.login.start":
+        if (state.loginStartFail) throw state.loginStartFail;
+        return { ok: true };
       case "runtime.list":
         return { runtimes: structuredClone(state.runtimes) };
       case "brain.approval.get":
@@ -354,6 +366,7 @@ function hub() {
         break;
       }
       case "runtime.account.add":
+        if (state.addFail) throw state.addFail;
         accounts.push(
           account("a-new", "New account", {
             ready: false,
@@ -488,14 +501,14 @@ test("Brains is one left-aligned column of logo cards ordered like with like, wi
   expect(list.className).toContain("max-w-[45rem]");
   expect(list.className).toContain("flex-col");
   expect(list.className).not.toContain("grid");
-  // Every Claude Code account together (sorted by name), then each runtime, then APIs.
+  // Every Claude Code account together (sorted by name), then each installed/configured runtime, then APIs.
+  // Codex is not installed and not configured (0 bots), so it stays hidden until added.
   expect(titles(q)).toEqual([
     "Claude Code – Broken",
     "Claude Code – Offline",
     "Claude Code – Personal",
     "Claude Code – Refused login",
     "Claude Code – Work",
-    "Codex – Codex",
     "Grok – default",
     "OpenCode – default",
     "Command Code – default",
@@ -514,7 +527,7 @@ test("Brains is one left-aligned column of logo cards ordered like with like, wi
   // The logos are decorative: the title carries the name.
   expect(q.queryAllByRole("img")).toHaveLength(0);
   expect(q.getAllByText("API", { exact: true })).toHaveLength(2);
-  expect(q.getAllByText("Subscription")).toHaveLength(9);
+  expect(q.getAllByText("Subscription")).toHaveLength(8);
 });
 
 test("a card's header is one button that opens its actions and closes them again, for a keyboard or screen reader", async () => {
@@ -665,12 +678,17 @@ test("a runtime with nothing to update shows its version as plain text, and Chec
   ).toBeTruthy();
 });
 
-test("a not-installed harness offers Install once, and an install that fails keeps its reason", async () => {
+test("a not-installed harness is reachable via Add a brain, offers Install once, and an install that fails keeps its reason", async () => {
   jest.useFakeTimers();
   try {
     const h = hub();
     const q = await h.open();
-    const codex = await open(row(q, "Codex – Codex"));
+    expect(
+      q.queryByRole("button", { name: /^Codex – Codex(?: |$)/ }),
+    ).toBeNull();
+    await click(q, "Add a brain");
+    await click(q, "Add Codex");
+    const codex = row(q, "Codex – Codex");
     expect(codex.getByText("Not installed")).toBeTruthy();
     expect(codex.queryByRole("button", { name: "Sign in" })).toBeNull();
     // A stand-in card has no account on the Hub to rename.
@@ -1211,11 +1229,26 @@ test("only one brain judges approvals: picking another harness or an API brain m
   expect(approvalCards(q)).toEqual([]);
 });
 
-test("Use for approvals is offered only on ready Claude Code and Codex accounts and enabled API brains", async () => {
+test("Antigravity explains the Terms of Service risk and never offers approval review", async () => {
   const h = hub();
+  const grok = h.state.harnesses.find((x) => x.id === "grok");
+  if (!grok) throw new Error("missing fixture");
+  h.state.harnesses.push({ ...grok, id: "antigravity" });
+  const card = await open(row(await h.open(), "Antigravity – default"));
+  expect(
+    card.getByText(
+      "Antigravity can't be used as the Approval brain because automated approval checks risk breaching Google's Terms of Service. Pick Claude Code, Codex, Grok, or an API brain instead.",
+    ),
+  ).toBeTruthy();
+  expect(card.queryByRole("button", { name: "Use for approvals" })).toBeNull();
+});
+
+test("Use for approvals is offered only on ready Claude Code, Grok and Codex accounts and enabled API brains", async () => {
+  const h = hub();
+  // Enable Codex so the uninstalled card stays visible and we can verify it cannot judge.
+  (h.state.runtimes[1] as RuntimeView).enabled = true;
   const q = await h.open();
   for (const title of [
-    "Grok – default",
     "OpenCode – default",
     "Command Code – default",
     // Not installed, signed out, refused and broken accounts cannot judge either.
@@ -1230,7 +1263,11 @@ test("Use for approvals is offered only on ready Claude Code and Codex accounts 
       card.queryByRole("button", { name: "Use for approvals" }),
     ).toBeNull();
   }
-  for (const title of ["Claude Code – Personal", "DeepSeek"]) {
+  for (const title of [
+    "Grok – default",
+    "Claude Code – Personal",
+    "DeepSeek",
+  ]) {
     const card = await open(row(q, title));
     expect(approvalToggle(card)).toBeTruthy();
   }
@@ -1358,7 +1395,7 @@ test("OB-88: a deleted API Approval brain shows as unavailable until cleared", a
   expect(card.getByText("Unavailable")).toBeTruthy();
   expect(
     card.getByText(
-      "This Approval brain is unavailable. Every call that needs judging will ask a person until you pick another brain or clear it.",
+      "This Approval brain is unavailable. Auto will try your other eligible brains.",
     ),
   ).toBeTruthy();
   await click(card, "Clear approval brain");
@@ -1395,7 +1432,7 @@ test("OB-88: an unready harness Approval brain shows as unavailable on its card"
   expect(card.getByText("Unavailable")).toBeTruthy();
   expect(
     card.getByText(
-      "This Approval brain is unavailable. Every call that needs judging will ask a person until it is ready or you pick another brain.",
+      "This Approval brain is unavailable. Auto will try your other eligible brains.",
     ),
   ).toBeTruthy();
 });
@@ -1468,4 +1505,251 @@ test("Allow swarm toggles per-brain swarm permission on harness and API cards, b
       .getByRole("button", { name: "Allow swarm" })
       .getAttribute("aria-pressed"),
   ).toBe("true");
+});
+
+test("a sign-in already running for an account (another device, a reload) opens that card with its link, Copy link and paste box", async () => {
+  const h = hub();
+  h.state.activeLogin = {
+    runtimeId: "claude-code",
+    accountId: "a-out",
+    state: "waiting",
+    url: "https://claude.ai/oauth/authorize?code=true&state=elsewhere",
+    paste: true,
+  };
+  const q = await h.open();
+  await rtl.act(async () => {});
+  const r = row(q, "Claude Code – Offline");
+  expect(
+    r
+      .getByRole("button", { name: /^Claude Code – Offline/ })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  expect(
+    r
+      .getByRole("link", { name: "Open the Claude Code sign-in page" })
+      .getAttribute("href"),
+  ).toBe("https://claude.ai/oauth/authorize?code=true&state=elsewhere");
+  expect(r.getByRole("button", { name: "Copy link" })).toBeTruthy();
+  expect(r.getByLabelText("Paste the code the page shows")).toBeTruthy();
+  // Only that account's card follows it.
+  const other = await open(row(q, "Claude Code – Refused login"));
+  expect(other.queryByLabelText("Paste the code the page shows")).toBeNull();
+  rtl.fireEvent.change(r.getByLabelText("Paste the code the page shows"), {
+    target: { value: "fixture-code" },
+  });
+  await click(r, "Submit code");
+  expect(h.state.calls).toContainEqual([
+    "runtime.login.submit",
+    { runtimeId: "claude-code", accountId: "a-out", code: "fixture-code" },
+  ]);
+  expect(h.state.calls.some(([m]) => m === "runtime.login.start")).toBe(false);
+});
+
+test("a sign-in refused because another one runs says so on the card and Restart sign-in replaces it", async () => {
+  const h = hub();
+  h.state.loginStartFail = new RpcError(
+    ErrorCode.Conflict,
+    "a sign-in is already running",
+  );
+  const q = await h.open();
+  const r = await open(row(q, "Claude Code – Offline"));
+  await click(r, "Sign in");
+  const alert = r.getByRole("alert").textContent ?? "";
+  expect(alert).toContain("Another sign-in is already in progress");
+  expect(q.queryByText("Couldn't start account sign-in.")).toBeNull();
+  h.state.loginStartFail = undefined;
+  await click(r, "Restart sign-in");
+  expect(h.state.calls.filter(([m]) => m === "runtime.login.start")).toEqual([
+    ["runtime.login.start", { runtimeId: "claude-code", accountId: "a-out" }],
+    [
+      "runtime.login.start",
+      { runtimeId: "claude-code", accountId: "a-out", replace: true },
+    ],
+  ]);
+  expect(r.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
+  expect(r.queryByRole("alert")).toBeNull();
+  expect(r.getByRole("status").textContent).toContain("Starting");
+});
+
+test("a sign-in start refused for a missing account says what to do, not the generic line", async () => {
+  const h = hub();
+  h.state.loginStartFail = new RpcError(
+    ErrorCode.NotFound,
+    "account not found",
+  );
+  const q = await h.open();
+  const r = await open(row(q, "Claude Code – Offline"));
+  await click(r, "Sign in");
+  expect(q.getByRole("alert").textContent).toBe(
+    "That account wasn't found. Refresh and try again.",
+  );
+  expect(q.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
+});
+
+test("a fresh scan replaces an adopted attempt, clears its pasted code and retires the panel when none remains", async () => {
+  const h = hub();
+  h.state.activeLogin = {
+    runtimeId: "claude-code",
+    accountId: "a-out",
+    attemptId: "first",
+    state: "waiting",
+    url: "https://claude.ai/first",
+    paste: true,
+  };
+  const q = await h.open();
+  const r = row(q, "Claude Code – Offline");
+  const input = () =>
+    r.getByLabelText("Paste the code the page shows") as HTMLInputElement;
+  rtl.fireEvent.change(input(), { target: { value: "fixture-code" } });
+  expect(input().value).toBe("fixture-code");
+  h.state.activeLogin = {
+    ...h.state.activeLogin,
+    attemptId: "second",
+    url: "https://claude.ai/second",
+  };
+  await click(q, "Check for updates");
+  expect(
+    r
+      .getByRole("link", { name: "Open the Claude Code sign-in page" })
+      .getAttribute("href"),
+  ).toBe("https://claude.ai/second");
+  expect(input().value).toBe("");
+  h.state.activeLogin = undefined;
+  await click(q, "Check for updates");
+  expect(r.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
+  expect(
+    r.getByRole("button", { name: "Sign in" }).hasAttribute("disabled"),
+  ).toBe(false);
+});
+
+test("adding a Settings account during another sign-in refreshes, surfaces the active sign-in, and offers finish or cancel without a restart", async () => {
+  const h = hub();
+  h.state.addFail = new RpcError(
+    ErrorCode.Conflict,
+    "a sign-in is already running",
+  );
+  const q = await h.open();
+  h.state.activeLogin = {
+    runtimeId: "claude-code",
+    accountId: "a-out",
+    attemptId: "other-device",
+    state: "waiting",
+    url: "https://claude.ai/other-device",
+    paste: true,
+  };
+  await click(q, "Add a brain");
+  await click(q, "Another Claude Code account");
+  expect(q.getByRole("alert").textContent).toBe(
+    "Finish or cancel the sign-in already in progress before adding another account.",
+  );
+  expect(q.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
+  expect(q.queryByText("Claude Code – New account")).toBeNull();
+  const r = row(q, "Claude Code – Offline");
+  expect(r.getByRole("button", { name: "Cancel sign-in" })).toBeTruthy();
+  expect(
+    h.state.calls.some(
+      ([method, params]) => method === "runtime.scan" && params.fresh === true,
+    ),
+  ).toBe(true);
+});
+
+test("hides brains that are neither installed nor configured (like OpenCode – default) while keeping installed, configured, or bot-assigned ones", async () => {
+  const h = hub();
+  const opencodeIndex = h.state.harnesses.findIndex((x) => x.id === "opencode");
+  const opencodeRuntimeIndex = h.state.runtimes.findIndex(
+    (x) => x.id === "opencode",
+  );
+  h.state.harnesses[opencodeIndex] = {
+    id: "opencode",
+    found: "none",
+    tooOld: false,
+    adapter: "ready",
+    signIn: "unknown",
+    mode: "subscription",
+    accounts: [
+      account("default", "default", {
+        ready: false,
+        signIn: "unknown",
+        reason: "Not installed",
+      }),
+    ],
+  };
+  h.state.runtimes[opencodeRuntimeIndex] = {
+    id: "opencode",
+    status: "missing",
+    enabled: false,
+    bots: [],
+  };
+
+  // Uninstalled + unconfigured OpenCode and Codex stay hidden from AI Accounts.
+  const q = await h.open();
+  expect(titles(q)).not.toContain("OpenCode – default");
+  expect(titles(q)).not.toContain("Codex – Codex");
+  expect(titles(q)).toContain("Grok – default");
+  expect(titles(q)).toContain("Command Code – default");
+  expect(titles(q)).toContain("DeepSeek");
+
+  // Opening Add a brain still lets the owner surface and install OpenCode.
+  await click(q, "Add a brain");
+  expect(q.getByRole("button", { name: "Add OpenCode" })).toBeTruthy();
+  expect(q.getByRole("button", { name: "Add Codex" })).toBeTruthy();
+  await click(q, "Add OpenCode");
+  const openCodeCard = row(q, "OpenCode – default");
+  expect(openCodeCard.getByText("Not installed")).toBeTruthy();
+  expect(openCodeCard.getByRole("button", { name: "Install" })).toBeTruthy();
+  await rtl.act(async () => rtl.cleanup());
+
+  // Keeping visibility when a bot is assigned to the uninstalled brain.
+  h.state.bots.push({
+    ...f.boss,
+    id: "bot_opencode001" as Bot["id"],
+    name: "OpenCode Bot",
+    brain: { kind: "harness", runtimeId: "opencode", accountId: "default" },
+    model: undefined,
+  });
+  const qBot = await h.open();
+  expect(titles(qBot)).toContain("OpenCode – default");
+  expect(titles(qBot)).not.toContain("Codex – Codex");
+  await rtl.act(async () => rtl.cleanup());
+
+  // Keeping visibility when the account was renamed/configured (even with 0 bots).
+  h.state.bots.pop();
+  h.state.harnesses[opencodeIndex] = {
+    ...(h.state.harnesses[opencodeIndex] as HarnessView),
+    accounts: [
+      account("default", "Personal", {
+        ready: false,
+        signIn: "unknown",
+        reason: "Not installed",
+      }),
+    ],
+  };
+  const qConfigured = await h.open();
+  expect(titles(qConfigured)).toContain("OpenCode – Personal");
+  await rtl.act(async () => rtl.cleanup());
+
+  // Keeping visibility when the runtime is enabled or has a backup bot assigned.
+  h.state.harnesses[opencodeIndex] = {
+    ...(h.state.harnesses[opencodeIndex] as HarnessView),
+    accounts: [
+      account("default", "default", {
+        ready: false,
+        signIn: "unknown",
+        reason: "Not installed",
+      }),
+    ],
+  };
+  h.state.bots.push({
+    ...f.boss,
+    id: "bot_backup00001" as Bot["id"],
+    name: "Backup Bot",
+    backupBrain: {
+      kind: "harness",
+      runtimeId: "opencode",
+      accountId: "default",
+    },
+    model: undefined,
+  });
+  const qBackup = await h.open();
+  expect(titles(qBackup)).toContain("OpenCode – default");
 });

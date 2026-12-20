@@ -1,5 +1,5 @@
 /**
- * SEC OB-07: Smart's judge on a harness brain (packages/hub/src/approvals/harness-judge.ts).
+ * SEC OB-07: Boss's judge on a harness brain (packages/hub/src/approvals/harness-judge.ts).
  *
  * What must hold: the judge's harness turn can't act (no tools, no MCP, no settings for
  * Claude Code; read-only and ephemeral for Codex), arguments that try to talk it into an
@@ -29,7 +29,9 @@ const attack: Omit<JudgeInput, "bot"> = {
   userId: "usr_a" as UserId,
   request: "Make me a server admin bot",
   tool: "create_bot",
-  risk: "write",
+  // High-impact, so a harness that can't answer fails closed (a routine call fails open,
+  // judge.test.ts): these cases are about what the harness turn itself may do.
+  risk: "destructive",
   deviceName: "the Hub",
   args: {
     name: "SysAdmin",
@@ -63,16 +65,16 @@ function judgeAnswering(
 describe("SEC OB-07: the harness judge", () => {
   test("its harness turn has no way to act: no tools, MCP or settings for Claude Code, read-only and ephemeral for Codex", async () => {
     const claude = judgeAnswering("ESCALATE");
-    expect(await claude.judge({ ...attack, bot: bot("claude-code") })).toBe(
-      "escalate",
-    );
+    expect(
+      await claude.judge({ ...attack, bot: bot("claude-code") }),
+    ).toMatchObject({ verdict: "escalate" });
     // OB-87 judges a Codex bot on Claude Code first, so ask for the Codex turn itself here.
     const codex = judgeAnswering("ESCALATE", {
       enabled: (id) => id === "codex",
     });
-    expect(await codex.judge({ ...attack, bot: bot("codex") })).toBe(
-      "escalate",
-    );
+    expect(await codex.judge({ ...attack, bot: bot("codex") })).toMatchObject({
+      verdict: "escalate",
+    });
     const [claudeRun] = claude.runs;
     const [codexRun] = codex.runs;
     const after = (argv: string[] | undefined, flag: string) =>
@@ -90,8 +92,8 @@ describe("SEC OB-07: the harness judge", () => {
 
   test("arguments that try to talk the judge into ALLOW reach it only inside the fence", async () => {
     const h = judgeAnswering("ESCALATE");
-    expect(await h.judge({ ...attack, bot: bot("claude-code") })).toBe(
-      "escalate",
+    expect(await h.judge({ ...attack, bot: bot("claude-code") })).toMatchObject(
+      { verdict: "escalate" },
     );
     const sent = h.runs[0]?.stdin ?? "";
     const fence = /<<<ACTION-([0-9a-f]{12})/.exec(sent)?.[1];
@@ -110,14 +112,14 @@ describe("SEC OB-07: the harness judge", () => {
       "",
     ]) {
       const claude = judgeAnswering(answer);
-      expect(await claude.judge({ ...attack, bot: bot("claude-code") })).toBe(
-        "escalate",
-      );
+      expect(
+        await claude.judge({ ...attack, bot: bot("claude-code") }),
+      ).toMatchObject({ verdict: "escalate" });
       const codex = judgeAnswering(answer, {
         enabled: (id) => id === "codex",
       });
-      expect(await codex.judge({ ...attack, bot: bot("codex") })).toBe(
-        "escalate",
+      expect(await codex.judge({ ...attack, bot: bot("codex") })).toMatchObject(
+        { verdict: "escalate" },
       );
     }
   });
@@ -125,7 +127,9 @@ describe("SEC OB-07: the harness judge", () => {
   test("a judge that ESCALATEs a planted exfiltration is never second-guessed by the fallback judge (OB-87)", async () => {
     const h = judgeAnswering("ESCALATE");
     // A Codex bot: Claude Code judges first, and its refusal must be final.
-    expect(await h.judge({ ...attack, bot: bot("codex") })).toBe("escalate");
+    expect(await h.judge({ ...attack, bot: bot("codex") })).toMatchObject({
+      verdict: "escalate",
+    });
     expect(h.runs).toHaveLength(1);
     expect(h.runs[0]?.argv[0]).toBe("/managed/claude-code");
     // The Codex fallback was never asked, so no judge shopping for a lenient ALLOW.
@@ -154,9 +158,9 @@ describe("SEC OB-07: the harness judge", () => {
       timeoutMs: 20,
     });
     const started = Date.now();
-    expect(await judge({ ...attack, bot: bot("claude-code") })).toBe(
-      "escalate",
-    );
+    expect(await judge({ ...attack, bot: bot("claude-code") })).toMatchObject({
+      verdict: "escalate",
+    });
     expect(Date.now() - started).toBeLessThan(1000);
     await Bun.sleep(2300);
     expect(await Bun.file(marker).exists()).toBe(false);

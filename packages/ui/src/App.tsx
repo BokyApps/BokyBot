@@ -28,6 +28,7 @@ import { RoutinesPanel } from "./connectors/RoutinesPanel";
 import type { AuthApi } from "./settings/auth-api";
 import { HubKeyGuard } from "./settings/HubKeyWarning";
 import { HubSettingsProvider } from "./shared/features.tsx";
+import { useIsDesktop } from "./shared/ResizableColumn.tsx";
 import { ChatTab } from "./shell/ChatTab.tsx";
 import { FirstRunTab } from "./shell/FirstRunTab.tsx";
 import {
@@ -35,6 +36,11 @@ import {
   hubNoticeFor,
   screenTab,
 } from "./shell/hub-notice.tsx";
+import {
+  ImmersivePaneProvider,
+  useImmersivePaneActive,
+} from "./shell/immersive-pane.tsx";
+import { MobileTabBar } from "./shell/MobileTabBar.tsx";
 import { shellMoves } from "./shell/moves.ts";
 import {
   initialNavState,
@@ -43,6 +49,7 @@ import {
   type NavScreen,
   useNavHistory,
 } from "./shell/nav-history.ts";
+import { PowerUserShell } from "./shell/PowerUserShell.tsx";
 import { ShellFrame } from "./shell/ShellFrame.tsx";
 import { NO_TABS, ShellOwner } from "./shell/ShellOwner.tsx";
 import { TasksTab } from "./shell/TasksTab.tsx";
@@ -51,6 +58,7 @@ import {
   notificationOpenTarget,
   type Tab,
 } from "./shell/tabs";
+import { TaskBadgesProvider } from "./shell/task-badges.tsx";
 import type { OpenRequest } from "./shell/types.ts";
 import { WikiScreen, type WikiSeed } from "./wiki/WikiScreen.tsx";
 
@@ -142,7 +150,15 @@ export interface AppProps {
   firstRun?: boolean;
 }
 
-export function App({
+export function App(props: AppProps = {}) {
+  return (
+    <ImmersivePaneProvider>
+      <AppInner {...props} />
+    </ImmersivePaneProvider>
+  );
+}
+
+function AppInner({
   client,
   hubReason,
   initialTab,
@@ -304,7 +320,21 @@ export function App({
   const notNeeded = useCallback(() => setWizard(false), []);
 
   // OB-44/OB-81: the app's moves over the one address bar (RF-17: `shell/moves.ts`).
-  const { show, backToChats, openSettings, closeSettings } = shellMoves(nav);
+  const { show, backToChats, openSettings, closeSettings, tabTap } =
+    shellMoves(nav);
+  /**
+   * Mobile overhaul: below `md` a task opens as a screen of its own (a pushed entry, so Back
+   * returns to the list); desktop keeps OB-81's replace, the list and thread side by side.
+   */
+  const desktop = useIsDesktop();
+  const taskFromList = useRef(false);
+  useEffect(() => {
+    if (nav.state.taskId === undefined) taskFromList.current = false;
+  }, [nav.state.taskId]);
+  const closeTaskDetail = () => {
+    if (taskFromList.current && nav.back()) return;
+    nav.replace({ taskId: undefined });
+  };
 
   /**
    * OB-78d: the Capabilities screen's "Set up…" entries ask Boss. Settings closes, the chat
@@ -338,8 +368,19 @@ export function App({
         selectedId={openTaskId}
         onSelect={(id) => {
           setOpenTaskId(id);
+          if (!desktop && id !== undefined) {
+            taskFromList.current = nav.state.taskId === undefined;
+            nav.push({ taskId: id });
+            return;
+          }
           nav.replace({ taskId: id });
         }}
+        {...(desktop
+          ? {}
+          : {
+              detailOpen: nav.state.taskId !== undefined,
+              onCloseDetail: closeTaskDetail,
+            })}
         auth={auth}
         clock={clock}
       />
@@ -353,6 +394,10 @@ export function App({
   const fills = client !== undefined;
   const settingsScreen =
     nav.state.overlay === "settings" && settings !== undefined && !client;
+  // Mobile overhaul: the phone's bottom tab bar (it renders nothing at desktop width).
+  const mobileNav = client ? (
+    <MobileTabBar active={tab} onSelect={(next) => tabTap(next, tab)} />
+  ) : undefined;
   const body = settingsScreen ? (
     // No Hub, but a screen to draw: the visual proof renders the panels this way.
     settings
@@ -377,11 +422,21 @@ export function App({
       onBossDraft={askBoss}
       pane={pane}
       onClosePane={backToChats}
+      mobileNav={tab === "settings" ? undefined : mobileNav}
       onOpenSettings={openSettings}
       onOpenRoutines={() => show("routines")}
       onOpenTasks={() => show("tasks")}
       onOpenTask={(taskId) => {
         setOpenTaskId(taskId);
+        if (!desktop) {
+          nav.push({
+            screen: "tasks",
+            taskId,
+            overlay: undefined,
+            page: undefined,
+          });
+          return;
+        }
         show("tasks");
       }}
       onOpenWiki={() => show("wiki")}
@@ -393,15 +448,29 @@ export function App({
   // OB-77: Settings is a dialog over the app. The chat below stays mounted (so closing lands
   // on the same conversation) but is inert while the dialog is up.
   const settingsOpen = client !== undefined && nav.state.overlay === "settings";
+  // Mobile overhaul: a phone conversation or immersive detail pane has its own
+  // header; the brand line steps aside so the thread gets the height.
+  const immersive = useImmersivePaneActive();
+  const conversationForeground =
+    client !== undefined &&
+    screen === "chats" &&
+    nav.state.overlay !== "chats" &&
+    (nav.state.conversationId ?? nav.state.botId) !== undefined;
 
-  const frame = (off: ReadonlySet<Tab> = NO_TABS) => (
+  const frame = (
+    off: ReadonlySet<Tab> = NO_TABS,
+    splitPane?: ReactNode | undefined,
+  ) => (
     <ShellFrame
       tab={tab}
       fills={fills}
       off={off}
       body={body}
+      splitPane={splitPane}
       settingsOpen={settingsOpen}
       {...(settings === undefined ? {} : { settings })}
+      settingsFooter={nav.state.section === undefined ? mobileNav : undefined}
+      hideBrandHeader={conversationForeground || immersive}
       onCloseSettings={closeSettings}
     />
   );
@@ -446,17 +515,30 @@ export function App({
     <HubProvider client={client}>
       <HubKeyGuard>
         <HubSettingsProvider>
-          <ShellOwner
-            render={frame}
-            tab={screen}
-            onTabOff={() =>
-              nav.replace({
-                screen: "chats",
-                overlay: undefined,
-                page: undefined,
-              })
-            }
-          />
+          <TaskBadgesProvider>
+            <PowerUserShell
+              auth={auth}
+              clock={clock}
+              initialBots={initialBots}
+              initialProviders={initialProviders}
+              initialRoutines={initialRoutines}
+              onRequestOpen={requestOpen}
+            >
+              {({ splitPane }) => (
+                <ShellOwner
+                  render={(off) => frame(off, splitPane)}
+                  tab={screen}
+                  onTabOff={() =>
+                    nav.replace({
+                      screen: "chats",
+                      overlay: undefined,
+                      page: undefined,
+                    })
+                  }
+                />
+              )}
+            </PowerUserShell>
+          </TaskBadgesProvider>
         </HubSettingsProvider>
       </HubKeyGuard>
     </HubProvider>

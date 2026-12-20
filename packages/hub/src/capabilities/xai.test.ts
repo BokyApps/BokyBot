@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CapabilitySlot, newId, type Provider } from "@bokybot/protocol";
 import { fixtures, mockLlm } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { createAgentLoop } from "../agent/loop.ts";
+import { structuralJpegNormalizer } from "../attachments/jpeg.ts";
 import { createAttachmentStore } from "../attachments/store.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import type { CapabilityContext } from "./registry.ts";
 import { createCapabilities } from "./service.ts";
@@ -18,7 +19,7 @@ const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const fn of cleanup.splice(0).reverse()) fn();
 });
-const jpeg = new Uint8Array([255, 216, 255, 0]);
+const jpeg = new Uint8Array([255, 216, 255, 0, 255, 217]);
 const provider: Provider = {
   ...fixtures.provider,
   baseUrl: "https://api.x.ai/v1",
@@ -346,6 +347,7 @@ test("the Settings test exposes the fixed API-key-required message", async () =>
     attachments: createAttachmentStore({
       dir,
       attachments: storage.attachments,
+      jpeg: structuralJpegNormalizer,
     }),
   });
   const result = await service.handler.client.methods?.["capability.test"]?.(
@@ -426,6 +428,7 @@ test("an xAI image reaches the final chat attachment, progress reaches the trace
     attachments: createAttachmentStore({
       dir,
       attachments: storage.attachments,
+      jpeg: structuralJpegNormalizer,
     }),
   });
   const llm = new mockLlm.MockLlm([

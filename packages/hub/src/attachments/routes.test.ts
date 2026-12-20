@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,6 +15,8 @@ import type { NodeConnection } from "../connection.ts";
 import type { HubEnv } from "../http.ts";
 import { silentLogger } from "../log.ts";
 import { openStorage, type Storage } from "../storage/index.ts";
+import { type JpegNormalizer, structuralJpegNormalizer } from "./jpeg.ts";
+import { createNativeJpegNormalizer } from "./jpeg-native.ts";
 import { attachmentRoutes } from "./routes.ts";
 import {
   type AttachmentStore,
@@ -40,7 +42,7 @@ function fakeConn(deviceId: DeviceId): NodeConnection {
   return { identity: { deviceId }, closed: false } as unknown as NodeConnection;
 }
 
-function open(options: { now?: () => number } = {}): {
+function open(options: { now?: () => number; jpeg?: JpegNormalizer } = {}): {
   dir: string;
   storage: Storage;
   store: AttachmentStore;
@@ -76,6 +78,7 @@ function open(options: { now?: () => number } = {}): {
       attachments: storage.attachments,
       logger: silentLogger,
       now,
+      jpeg: options.jpeg ?? structuralJpegNormalizer,
     }),
   };
 }
@@ -563,5 +566,95 @@ describe("POST /api/uploads (OB-47)", () => {
     const hugeRes = await post(app, hugeTruncatedJpeg, { name: "huge.jpg" });
     expect(hugeRes.status).toBe(413);
     expect(await hugeRes.json()).toEqual({ error: "too_large" });
+  });
+
+  test("POST /api/uploads returns 503 with Retry-After on jpeg busy, 400 on rejected, and 200 with repaired size on repaired", async () => {
+    const sampleJpeg = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0xff, 0xd9,
+    ]);
+    const repairedJpeg = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33, 0x44, 0xff, 0xd9,
+    ]);
+
+    // 503 busy + Retry-After: 2
+    const busyEnv = open({
+      jpeg: {
+        async normalize() {
+          return { status: "busy", reason: "jpeg normalizer busy" };
+        },
+      },
+    });
+    const busyApp = appFor(busyEnv.store, busyEnv.owner, busyEnv.other);
+    const busyRes = await post(busyApp, sampleJpeg, { name: "busy.jpg" });
+    expect(busyRes.status).toBe(503);
+    expect(busyRes.headers.get("retry-after")).toBe("2");
+    expect(await busyRes.json()).toEqual({ error: "busy" });
+
+    // 400 invalid on rejected
+    const rejectEnv = open({
+      jpeg: {
+        async normalize() {
+          return { status: "rejected", reason: "corrupt scan" };
+        },
+      },
+    });
+    const rejectApp = appFor(rejectEnv.store, rejectEnv.owner, rejectEnv.other);
+    const rejectRes = await post(rejectApp, sampleJpeg, { name: "bad.jpg" });
+    expect(rejectRes.status).toBe(400);
+    expect(await rejectRes.json()).toEqual({ error: "invalid" });
+
+    // 200 with repaired size on repaired
+    const repairEnv = open({
+      jpeg: {
+        async normalize() {
+          return {
+            status: "repaired",
+            bytes: repairedJpeg,
+            method: "jpegtran",
+          };
+        },
+      },
+    });
+    const repairApp = appFor(repairEnv.store, repairEnv.owner, repairEnv.other);
+    const repairRes = await post(repairApp, sampleJpeg, { name: "edit.jpg" });
+    expect(repairRes.status).toBe(200);
+    expect(await repairRes.json()).toMatchObject({
+      mediaType: "image/jpeg",
+      size: repairedJpeg.byteLength,
+    });
+
+    // Subprocess timeout in native normalizer maps to 503 busy (NOT 400 invalid)
+    const realJpeg = new Uint8Array(
+      readFileSync(
+        join(import.meta.dir, "__fixtures__", "sample-64x48-exif6.jpg"),
+      ),
+    );
+    const timeoutEnv = open({
+      jpeg: createNativeJpegNormalizer({
+        binaries: {
+          djpeg: "/usr/bin/djpeg",
+          jpegtran: "/usr/bin/jpegtran",
+          cjpeg: "/usr/bin/cjpeg",
+        },
+        runner: async () => ({
+          exitCode: null,
+          stdout: new Uint8Array(0),
+          stderr: "",
+          timedOut: true,
+          stdoutOverflow: false,
+        }),
+      }),
+    });
+    const timeoutApp = appFor(
+      timeoutEnv.store,
+      timeoutEnv.owner,
+      timeoutEnv.other,
+    );
+    const timeoutRes = await post(timeoutApp, realJpeg, {
+      name: "timed-out.jpg",
+    });
+    expect(timeoutRes.status).toBe(503);
+    expect(timeoutRes.headers.get("retry-after")).toBe("2");
+    expect(await timeoutRes.json()).toEqual({ error: "busy" });
   });
 });

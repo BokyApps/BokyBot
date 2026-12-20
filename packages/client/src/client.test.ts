@@ -2,17 +2,28 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   ClientToHub,
   DEFAULT_NOTIFICATION_PREFERENCES,
+  DEFAULT_UI_PREFERENCES,
   decodeFrame,
   ErrorCode,
   type Event,
+  encodeError,
+  encodeNotification,
   encodeResult,
+  HubToClient,
+  RunId,
 } from "@bokybot/protocol";
 import {
   FakeHub,
   type FakeHubOptions,
   fixtures,
 } from "@bokybot/protocol/testing";
+import { RawHub, type RawHubOptions } from "../testing/raw-hub.ts";
 import { sleep, waitFor } from "../testing/wait.ts";
+import {
+  applyApprovalSettingsEvent,
+  effectiveModeFor,
+  overrideFor,
+} from "./approval-settings.ts";
 import {
   backoffDelay,
   HubClient,
@@ -26,7 +37,9 @@ import {
   selectDevice,
   selectDevices,
   selectMessages,
+  selectQuarantines,
   selectRun,
+  selectTasks,
   selectTrace,
 } from "./store.ts";
 
@@ -45,11 +58,18 @@ const FAST = {
 } satisfies Partial<HubClientOptions>;
 
 const hubs: FakeHub[] = [];
+const rawHubs: RawHub[] = [];
 const clients: HubClient[] = [];
 
 async function startHub(options: FakeHubOptions = {}): Promise<FakeHub> {
   const hub = await FakeHub.start(options);
   hubs.push(hub);
+  return hub;
+}
+
+function startRawHub(options: RawHubOptions = {}): RawHub {
+  const hub = new RawHub(options);
+  rawHubs.push(hub);
   return hub;
 }
 
@@ -85,6 +105,7 @@ const subscribeCursors = (hub: FakeHub) =>
 afterEach(async () => {
   await Promise.all(clients.splice(0).map((c) => c.close()));
   await Promise.all(hubs.splice(0).map((h) => h.stop()));
+  await Promise.all(rawHubs.splice(0).map((h) => h.stop()));
 });
 
 const live = (client: HubClient) =>
@@ -106,7 +127,10 @@ describe("handshake", () => {
       protocolVersion: 0,
       client: { name: "bokybot-client" },
     });
-    expect(hub.received[2]?.params).toEqual({ cursor: 0 });
+    expect(hub.received[2]?.params).toEqual({
+      cursor: 0,
+      includeTraces: "live",
+    });
     expect(client.user).toEqual(fixtures.owner);
     expect(client.connection.headSeq).toBe(0);
     expect(client.connection.error).toBeUndefined();
@@ -1063,6 +1087,12 @@ describe("the quarantine calls the held-secret card and Settings make (U-34)", (
           label: "Work key",
         }),
       () => client.secretDiscard(ids.quarantine),
+      () => client.secretDiscardAll(),
+      () =>
+        client.secretSaveToVault({
+          quarantineId: ids.quarantine,
+          name: "Work key",
+        }),
       () => client.secretSources(),
       () => client.secretForgetSource("src_place0001" as never),
     ];
@@ -1072,6 +1102,11 @@ describe("the quarantine calls the held-secret card and Settings make (U-34)", (
     expect(sent.map((c) => [c.method, c.params])).toEqual([
       ["secret.keep", { quarantineId: ids.quarantine, use, label: "Work key" }],
       ["secret.discard", { quarantineId: ids.quarantine }],
+      ["secret.discardAll", {}],
+      [
+        "secret.saveToVault",
+        { quarantineId: ids.quarantine, name: "Work key" },
+      ],
       ["secret.sources", {}],
       ["secret.forgetSource", { sourceId: "src_place0001" }],
     ]);
@@ -1270,6 +1305,181 @@ describe("the push calls the browser makes (H-31)", () => {
       ["push.preferences.set", { routines: false }],
       ["push.preferences.get", {}],
     ]);
+  });
+
+  test("approval mode follows the Hub on both connections, even without paired devices", async () => {
+    const hub = await startHub();
+    const phone = makeClient(hub);
+    const browser = makeClient(hub);
+    await phone.connect();
+    await browser.connect();
+    await live(phone);
+    await live(browser);
+    for (const [writer, mode] of [
+      [phone, "paranoid"],
+      [browser, "yolo"],
+      [phone, "auto"],
+    ] as const) {
+      expect((await writer.setApprovalMode(mode)).user.approvalMode).toBe(mode);
+      await waitFor(
+        () =>
+          browser.user?.approvalMode === mode &&
+          phone.user?.approvalMode === mode,
+      );
+    }
+  });
+
+  test("Security and Approvals: per-bot, per-device modes load from the Hub and stay live on every client", async () => {
+    const terry = {
+      ...fixtures.boss,
+      sandbox: { mode: "host" as const },
+    };
+    const hostTerry = { id: terry.id, sandboxMode: "host" as const };
+    const hub = await startHub({ bots: [terry] });
+    const phone = makeClient(hub);
+    const browser = makeClient(hub);
+    await phone.connect();
+    await browser.connect();
+    await live(phone);
+    await live(browser);
+    let seen = await browser.getApprovalSettings();
+    expect(seen.overrides).toEqual([]);
+    expect(seen.bots.map((b) => [b.id, b.sandboxMode])).toEqual([
+      [terry.id, "host"],
+    ]);
+    expect(seen.devices.map((d) => d.id)).toContain(ids.pc);
+    const stop = browser.subscribeEvents((event) => {
+      seen = applyApprovalSettingsEvent(seen, event);
+    });
+    try {
+      const set = await phone.setBotDeviceApprovalMode(
+        terry.id,
+        ids.pc,
+        "yolo",
+      );
+      expect(set.mode).toBe("yolo");
+      expect(set.overrides.map((o) => [o.botId, o.deviceId, o.mode])).toEqual([
+        [terry.id, ids.pc, "yolo"],
+      ]);
+      await waitFor(() => overrideFor(seen, terry.id, ids.pc) === "yolo");
+      expect(effectiveModeFor(seen, hostTerry, ids.pc)).toBe("yolo");
+
+      await phone.setBotDeviceApprovalMode(terry.id, ids.pc, null);
+      await waitFor(() => overrideFor(seen, terry.id, ids.pc) === null);
+      await phone.setApprovalMode("paranoid");
+      await waitFor(() => seen.defaultMode === "paranoid");
+      // Default follows the account's mode; a sandboxed bot is always Yolo.
+      expect(effectiveModeFor(seen, hostTerry, ids.pc)).toBe("paranoid");
+      expect(
+        effectiveModeFor(
+          seen,
+          { id: terry.id, sandboxMode: "sandboxed" },
+          ids.pc,
+        ),
+      ).toBe("yolo");
+    } finally {
+      stop();
+    }
+    await expect(
+      phone.setBotDeviceApprovalMode(terry.id, ids.pc, "custom" as never),
+    ).rejects.toThrow();
+  });
+
+  test("a preference change reaches every connected client live as push.preferences.changed", async () => {
+    const hub = await startHub();
+    const phone = makeClient(hub);
+    const browser = makeClient(hub);
+    await phone.connect();
+    await browser.connect();
+    await live(phone);
+    await live(browser);
+    expect(browser.store.getState().notificationPreferences).toBeUndefined();
+
+    await phone.pushPreferencesSet({ tasks: true });
+    await waitFor(
+      () => browser.store.getState().notificationPreferences?.tasks === true,
+    );
+    expect(browser.store.getState().notificationPreferences).toEqual({
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      tasks: true,
+    });
+
+    await browser.pushPreferencesSet({ tasks: false });
+    await waitFor(
+      () => phone.store.getState().notificationPreferences?.tasks === false,
+    );
+  });
+
+  test("UI appearance preferences persist via userPreferencesGet/Set and sync live across clients", async () => {
+    const hub = await startHub();
+    const desktop = makeClient(hub);
+    const phone = makeClient(hub);
+    await desktop.connect();
+    await phone.connect();
+    await live(desktop);
+    await live(phone);
+
+    const initial = await desktop.userPreferencesGet();
+    expect(initial.preferences).toEqual({ ...DEFAULT_UI_PREFERENCES });
+
+    await desktop.userPreferencesSet({
+      themeScheme: "tokyo-night",
+      themeMode: "dark",
+    });
+    await waitFor(
+      () => phone.store.getState().uiPreferences?.themeScheme === "tokyo-night",
+    );
+    expect(phone.store.getState().uiPreferences).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
+      themeScheme: "tokyo-night",
+      themeMode: "dark",
+    });
+
+    await phone.userPreferencesSet({ themeMode: "light" });
+    await waitFor(
+      () => desktop.store.getState().uiPreferences?.themeMode === "light",
+    );
+    expect(desktop.store.getState().uiPreferences).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
+      themeScheme: "tokyo-night",
+      themeMode: "light",
+    });
+  });
+
+  test("voice dictation preferences sync live across clients without touching the theme", async () => {
+    const hub = await startHub();
+    const desktop = makeClient(hub);
+    const phone = makeClient(hub);
+    await desktop.connect();
+    await phone.connect();
+    await live(desktop);
+    await live(phone);
+
+    await desktop.userPreferencesSet({
+      dictationAutoSend: true,
+      dictationLanguage: "af",
+      dictationVocabulary: "BokyBot, Hilda",
+      dictationShortcut: "Ctrl+Alt+D",
+    });
+    await waitFor(
+      () => phone.store.getState().uiPreferences?.dictationLanguage === "af",
+    );
+    expect(phone.store.getState().uiPreferences).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
+      dictationAutoSend: true,
+      dictationLanguage: "af",
+      dictationVocabulary: "BokyBot, Hilda",
+      dictationShortcut: "Ctrl+Alt+D",
+    });
+
+    await phone.userPreferencesSet({ dictationShortcut: "" });
+    await waitFor(
+      () => desktop.store.getState().uiPreferences?.dictationShortcut === "",
+    );
+    expect(desktop.store.getState().uiPreferences?.themeScheme).toBe("default");
+    await expect(
+      desktop.userPreferencesSet({ dictationLanguage: "english" as "en" }),
+    ).rejects.toThrow();
   });
 });
 
@@ -1478,4 +1688,417 @@ describe("M5 read cache and single-flight deduplication", () => {
     ]);
     expect(await client.deviceDelete(ids.vm)).toEqual({ deleted: false });
   });
+});
+
+describe("bootstrap, includeTraces, heartbeat, and on-demand loaders", () => {
+  const bootstrapPayload = (
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> => {
+    const olderFinished = {
+      ...fixtures.run,
+      id: ids.run,
+      status: "succeeded",
+      startedAt: fixtures.run.startedAt,
+      finishedAt: fixtures.run.finishedAt,
+    };
+    const activeRun = {
+      ...fixtures.run,
+      id: ids.routineRun,
+      status: "running",
+      startedAt: fixtures.run.startedAt + 50_000,
+      finishedAt: undefined,
+    };
+    return {
+      headSeq: 42,
+      user: fixtures.owner,
+      bots: [fixtures.boss],
+      devices: [fixtures.vm],
+      tasks: [fixtures.taskWorking],
+      // Deliberately put olderFinished after nothing or pass active + older to verify chronological sort
+      activeRuns: [activeRun],
+      recentRuns: [olderFinished],
+      pendingApprovals: [fixtures.approval],
+      pendingSecrets: [fixtures.secretRequest],
+      pendingQuarantines: [fixtures.quarantine],
+      conversations: [fixtures.conversation],
+      recentMessages: {
+        [ids.conversation]: [fixtures.userMessage, fixtures.answer],
+      },
+      hasMoreMessages: {},
+      ...overrides,
+    };
+  };
+
+  test("session: true fetches /api/client/bootstrap, hydrates store chronologically, and subscribes at headSeq", async () => {
+    const hub = startRawHub({ headSeq: 42 });
+    const fetchCalls: Array<{ url: string; init: RequestInit | undefined }> =
+      [];
+    const older2 = {
+      ...fixtures.run,
+      id: RunId.parse("run_newerfin01"),
+      status: "succeeded",
+      startedAt: fixtures.run.startedAt + 20_000,
+      finishedAt: fixtures.run.startedAt + 21_000,
+    };
+    const activeRun = {
+      ...fixtures.run,
+      id: ids.routineRun,
+      status: "running",
+      startedAt: fixtures.run.startedAt + 50_000,
+      finishedAt: undefined,
+    };
+    const payload = bootstrapPayload({
+      activeRuns: [activeRun],
+      // Deliberately out of order (newer finished before older finished) to test sorting
+      recentRuns: [older2, fixtures.run],
+    });
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      fetchCalls.push({ url, init });
+      return Response.json(payload);
+    }) as unknown as typeof fetch;
+
+    const client = new HubClient({
+      url: hub.url,
+      session: true,
+      cache: false,
+      fetch: fetchImpl,
+      ...FAST,
+    });
+    clients.push(client);
+    await client.connect();
+    await live(client);
+
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]?.url).toBe(
+      `http://127.0.0.1:${hub.port}/api/client/bootstrap?messagesPerConversation=100`,
+    );
+    expect(fetchCalls[0]?.init?.credentials).toBe("same-origin");
+    expect(fetchCalls[0]?.init?.redirect).toBe("error");
+    expect(fetchCalls[0]?.init?.cache).toBe("no-store");
+    expect(
+      (fetchCalls[0]?.init?.headers as Record<string, string>)?.Authorization,
+    ).toBeUndefined();
+
+    expect(hub.conns[0]?.cursors).toEqual([42]);
+    const state = client.store.getState();
+    expect(state.lastSeq).toBe(42);
+    expect(selectConversations(state)).toEqual([fixtures.conversation]);
+    expect(selectMessages(state, ids.conversation)).toEqual([
+      fixtures.userMessage,
+      fixtures.answer,
+    ]);
+    expect(selectDevices(state)).toEqual([fixtures.vm]);
+    expect(selectTasks(state)).toEqual([fixtures.taskWorking]);
+    expect(selectQuarantines(state)).toEqual([fixtures.quarantine]);
+    expect(selectActiveRun(state, ids.conversation)?.id).toBe(ids.routineRun);
+    expect(state.runIds[ids.conversation]).toEqual([
+      ids.run,
+      older2.id,
+      ids.routineRun,
+    ]);
+  });
+
+  test("sessionToken bootstrap sends Authorization Bearer header and credentials: omit", async () => {
+    const hub = startRawHub({ headSeq: 12 });
+    const fetchCalls: Array<{ url: string; init: RequestInit | undefined }> =
+      [];
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      fetchCalls.push({ url, init });
+      return Response.json(bootstrapPayload({ headSeq: 12 }));
+    }) as unknown as typeof fetch;
+
+    const client = new HubClient({
+      url: hub.url,
+      sessionToken: "sess-tok-123",
+      cache: false,
+      fetch: fetchImpl,
+      ...FAST,
+    });
+    clients.push(client);
+    await client.connect();
+    await live(client);
+
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]?.init?.credentials).toBe("omit");
+    expect(
+      (fetchCalls[0]?.init?.headers as Record<string, string>)?.Authorization,
+    ).toBe("Bearer sess-tok-123");
+    expect(hub.conns[0]?.cursors).toEqual([12]);
+  });
+
+  test("bootstrap HTTP 404 or invalid JSON falls back cleanly to WebSocket replay from 0", async () => {
+    for (const makeResponse of [
+      () => new Response("not found", { status: 404 }),
+      () => new Response("{not-json", { status: 200 }),
+    ]) {
+      const hub = startRawHub({ headSeq: 0 });
+      const fetchImpl = (async () => makeResponse()) as unknown as typeof fetch;
+      const client = new HubClient({
+        url: hub.url,
+        session: true,
+        cache: false,
+        fetch: fetchImpl,
+        ...FAST,
+      });
+      clients.push(client);
+      await client.connect();
+      await live(client);
+      expect(hub.conns[0]?.cursors).toEqual([0]);
+      expect(client.store.getState().lastSeq).toBe(0);
+    }
+  });
+
+  test("client.subscribe falls back cleanly when Hub rejects includeTraces with InvalidParams", async () => {
+    const seenParams: unknown[] = [];
+    const hub = startRawHub({
+      headSeq: 0,
+      override: (msg) => {
+        if (msg.method !== "client.subscribe") return undefined;
+        seenParams.push(msg.params);
+        if (
+          typeof msg.params === "object" &&
+          msg.params !== null &&
+          "includeTraces" in msg.params
+        ) {
+          return encodeError(
+            msg.id,
+            new RpcError(
+              ErrorCode.InvalidParams,
+              "unknown field includeTraces",
+            ),
+          );
+        }
+        return undefined;
+      },
+    });
+    const client = new HubClient({
+      url: hub.url,
+      token: "tok",
+      cache: false,
+      bootstrap: false,
+      ...FAST,
+    });
+    clients.push(client);
+    await client.connect();
+    await live(client);
+
+    expect(seenParams).toEqual([
+      { cursor: 0, includeTraces: "live" },
+      { cursor: 0 },
+    ]);
+  });
+
+  test("active inbound traffic suppresses premature heartbeat pings while silent links still time out", async () => {
+    let stopSpamming = false;
+    let spamTimer: ReturnType<typeof setInterval> | undefined;
+    const activeHub = startRawHub({
+      heartbeatMs: 80,
+      headSeq: 0,
+      onSubscribed: (conn) => {
+        let seq = 1;
+        spamTimer = setInterval(() => {
+          if (stopSpamming) return;
+          conn.send(
+            encodeNotification(HubToClient, "event", {
+              seq: seq++,
+              ts: Date.now(),
+              type: "device.status",
+              data: { deviceId: ids.vm, status: "online" },
+            }),
+          );
+        }, 20);
+      },
+    });
+    try {
+      const activeClient = new HubClient({
+        url: activeHub.url,
+        token: "tok",
+        cache: false,
+        bootstrap: false,
+        reconnect: FAST.reconnect,
+        persistDelayMs: 10,
+        requestTimeoutMs: 70,
+        heartbeat: { minMs: 20, maxMs: 200 },
+      });
+      clients.push(activeClient);
+      await activeClient.connect();
+      await live(activeClient);
+
+      // Longer than heartbeatMs + requestTimeoutMs while inbound events keep arriving
+      await sleep(190);
+      expect(activeClient.state).toBe("live");
+      expect(activeHub.conns).toHaveLength(1);
+      expect(activeHub.conns[0]?.methods).not.toContain("ping");
+
+      // Stop inbound traffic; idle heartbeat ping should now fire normally
+      stopSpamming = true;
+      await waitFor(
+        () => activeHub.conns[0]?.methods.includes("ping") === true,
+        {
+          label: "idle ping after inbound traffic stops",
+          timeoutMs: 1000,
+        },
+      );
+    } finally {
+      if (spamTimer) clearInterval(spamTimer);
+    }
+
+    // Silent server ignoring ping must still time out and reconnect
+    const silentHub = startRawHub({
+      heartbeatMs: 40,
+      ignore: ["ping"],
+    });
+    const silentClient = new HubClient({
+      url: silentHub.url,
+      token: "tok",
+      cache: false,
+      bootstrap: false,
+      reconnect: FAST.reconnect,
+      persistDelayMs: 10,
+      requestTimeoutMs: 50,
+      heartbeat: { minMs: 20, maxMs: 200 },
+    });
+    clients.push(silentClient);
+    await silentClient.connect();
+    await live(silentClient);
+
+    await waitFor(() => silentHub.conns.length >= 2, {
+      label: "reconnect after silent heartbeat timeout",
+      timeoutMs: 2000,
+    });
+  });
+
+  test("runTraceSteps and conversationMessages populate the store from RPC answers", async () => {
+    const reply = {
+      ...fixtures.answer,
+      replyToMessageId: fixtures.userMessage.id,
+      replyTo: {
+        messageId: fixtures.userMessage.id,
+        role: fixtures.userMessage.role,
+        text: fixtures.userMessage.text,
+      },
+    };
+    let sent: unknown;
+    const hub = startRawHub({
+      headSeq: 0,
+      override: (msg) => {
+        if (msg.method === "chat.send") {
+          sent = msg.params;
+          return encodeResult(ClientToHub, "chat.send", msg.id, {
+            conversationId: ids.conversation,
+            messageId: ids.userMessage,
+            runId: ids.run,
+          });
+        }
+        if (msg.method === "run.traceSteps") {
+          return encodeResult(ClientToHub, "run.traceSteps", msg.id, {
+            steps: fixtures.traceSteps,
+          });
+        }
+        if (msg.method === "conversation.messages") {
+          return encodeResult(ClientToHub, "conversation.messages", msg.id, {
+            messages: [fixtures.userMessage, reply],
+            hasMore: false,
+          });
+        }
+        return undefined;
+      },
+    });
+    const client = new HubClient({
+      url: hub.url,
+      token: "tok",
+      cache: false,
+      bootstrap: false,
+      ...FAST,
+    });
+    clients.push(client);
+    await client.connect();
+    await live(client);
+
+    const steps = await client.runTraceSteps(ids.run);
+    expect(steps).toEqual(fixtures.traceSteps);
+    expect(selectTrace(client.store.getState(), ids.run)).toEqual(
+      fixtures.traceSteps,
+    );
+
+    await client.chatSend({
+      conversationId: ids.conversation,
+      text: "explain",
+      replyToMessageId: fixtures.answer.id,
+    });
+    expect(sent).toMatchObject({ replyToMessageId: fixtures.answer.id });
+    const page = await client.conversationMessages({
+      conversationId: ids.conversation,
+      limit: 50,
+    });
+    expect(page.hasMore).toBe(false);
+    expect(selectMessages(client.store.getState(), ids.conversation)).toEqual([
+      fixtures.userMessage,
+      reply,
+    ]);
+  });
+});
+
+test("node update RPCs hydrate the store and send queue options only when requested", async () => {
+  const calls: unknown[] = [];
+  const device = {
+    ...fixtures.deviceUpdate,
+    online: false,
+    stage: "idle" as const,
+  };
+  const queued = { ...device, stage: "queued" as const };
+  const hub = startRawHub({
+    headSeq: 0,
+    override: (msg) => {
+      if (!msg.method.startsWith("device.update.")) return undefined;
+      calls.push(msg.params);
+      switch (msg.method) {
+        case "device.update.status":
+          return encodeResult(ClientToHub, msg.method, msg.id, {
+            hubVersion: "dev",
+            hubCommit: null,
+            targets: [],
+            devices: [device],
+          });
+        case "device.update.push":
+          return encodeResult(ClientToHub, msg.method, msg.id, {
+            device: queued,
+          });
+        case "device.update.pushAll":
+          return encodeResult(ClientToHub, msg.method, msg.id, {
+            pushed: [],
+            queued: [ids.vm],
+            skipped: [],
+            devices: [queued],
+          });
+        case "device.update.cancel":
+          return encodeResult(ClientToHub, msg.method, msg.id, {
+            cancelled: true,
+            device,
+          });
+      }
+      return undefined;
+    },
+  });
+  const client = makeClient(
+    { clientUrl: hub.url, clientToken: "test" },
+    { bootstrap: false },
+  );
+  await client.connect();
+  await live(client);
+  const current = () => client.store.getState().deviceUpdates[ids.vm];
+  await client.deviceUpdateStatus();
+  expect(current()).toEqual(device);
+  await client.deviceUpdatePush(ids.vm, { queueIfOffline: true });
+  expect(current()).toEqual(queued);
+  expect((await client.deviceUpdateCancel(ids.vm)).cancelled).toBe(true);
+  expect(current()).toEqual(device);
+  await client.deviceUpdatePushAll({ queueIfOffline: true });
+  expect(current()).toEqual(queued);
+  expect(calls).toEqual([
+    {},
+    { deviceId: ids.vm, queueIfOffline: true },
+    { deviceId: ids.vm },
+    { queueIfOffline: true },
+  ]);
 });

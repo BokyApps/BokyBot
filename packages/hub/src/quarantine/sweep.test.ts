@@ -2,11 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { ErrorCode, newId, RpcError, type UserId } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createProfileMemory } from "../memory/profile.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { captureLogs } from "../testing.ts";
 import { openVault } from "../vault/index.ts";
 import {
   createQuarantine,
@@ -73,7 +77,9 @@ function setup(batchSize = 2) {
     storage.db
       .query<{ t: string }, []>(
         `SELECT group_concat(t, '\n') AS t FROM (
-           SELECT text AS t FROM messages UNION ALL SELECT data FROM trace_steps
+           SELECT text AS t FROM messages
+           UNION ALL SELECT reply_to FROM messages WHERE reply_to IS NOT NULL
+           UNION ALL SELECT data FROM trace_steps
            UNION ALL SELECT content FROM memories UNION ALL SELECT text FROM memory_pending
            UNION ALL SELECT entry_text FROM memory_pending UNION ALL SELECT detail FROM audit_log
            UNION ALL SELECT data FROM events)`,
@@ -189,9 +195,9 @@ describe("H-65: the stored-secrets sweep", () => {
 
     const after = h.everything();
     for (const v of VALUES) expect(after).not.toContain(v);
-    expect(after).toContain("[secret held: OpenAI-style key, q_");
+    expect(after).toContain("[secret held: OpenAI-style key (sk-••••), q_");
     expect(after).toContain("[secret held: PEM private key, q_");
-    expect(after).toContain("[secret held: password, q_");
+    expect(after).toContain("[secret held: DB password, q_");
     // Stored JSON is still JSON, with the placeholder inside the string it replaced.
     const detail = h.storage.db
       .query<{ detail: string }, []>("SELECT detail FROM audit_log")
@@ -259,6 +265,42 @@ describe("H-65: the stored-secrets sweep", () => {
     expect(h.holds().length).toBe(1);
     expect(h.everything()).not.toContain(keyN(7));
     expect(h.everything()).toContain("[redacted]");
+  });
+
+  test("redacts secrets stored inside messages.reply_to JSON while staying within MAX_REPLY_TEXT", () => {
+    const h = setup(10);
+    const secret = keyN(88);
+    // Construct a 240-char reply_to excerpt containing a secret so holding it expands past 240 chars.
+    const padded = `${"a".repeat(240 - secret.length - 1)} ${secret}`;
+    expect(padded.length).toBe(240);
+    const msg = h.storage.messages.create(h.alice.user.id, {
+      id: newId("message"),
+      conversationId: h.alice.conversation.id,
+      role: "user",
+      text: "clean follow-up",
+      final: true,
+      createdAt: T0,
+      replyToMessageId: h.alice.message.id,
+      replyTo: {
+        messageId: h.alice.message.id,
+        role: "assistant",
+        text: padded,
+      },
+    });
+    expect(h.everything()).toContain(secret);
+
+    h.drain(h.sweepOf());
+
+    expect(h.everything()).not.toContain(secret);
+    const reloaded = h.storage.messages.get(h.alice.user.id, msg.id);
+    expect(reloaded).not.toBeNull();
+    expect(reloaded?.replyTo?.text.length).toBeLessThanOrEqual(240);
+    expect(reloaded?.replyTo?.text).not.toContain(secret);
+    expect(reloaded?.replyTo?.text).toContain("[secret held:");
+    const holds = h.holds();
+    expect(holds).toHaveLength(1);
+    expect(holds[0]?.bot_id).toBe(h.alice.bot.id);
+    expect(holds[0]?.exposed).toBe(1);
   });
 
   test("it resumes from its saved cursor after a restart and a second pass holds nothing new", () => {

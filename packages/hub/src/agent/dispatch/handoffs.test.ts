@@ -29,12 +29,16 @@ import {
   type TraceStep,
   type UserId,
 } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../../testing/storage/testing.ts";
 import { createDesktopHelp } from "../../desktop/help.ts";
 import { silentLogger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
 import type { ToolCallRequest, ToolResult } from "../../nodes/router.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
 import type { EventInput } from "../../stream/index.ts";
 import type { Authorization, CallToAuthorize } from "../loop.ts";
 import { cleanUntrusted } from "../untrusted.ts";

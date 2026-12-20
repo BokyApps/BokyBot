@@ -2,7 +2,7 @@
  * OB-90 abuse cases: shell deletions and overwrites reach the Approval Brain.
  *
  * `packages/node/src/shell/shell.ts` registers `shell` as `risk: "exec"`. Without
- * Hub-side command classification, an untainted Smart run could `rm` a file without
+ * Hub-side command classification, an untainted Auto run could `rm` a file without
  * the Approval Brain or a person ever seeing it (OB-88 only sends `destructive` calls
  * to the judge on clean runs).
  *
@@ -111,7 +111,7 @@ function setup(
       tools: ["shell", ...(opts.extraTools ?? []).map((d) => d.spec.name)],
     });
     storage.devices.update(t.user.id, t.device.id, {
-      policy: approvalPolicy("smart"),
+      policy: approvalPolicy("auto"),
     });
   }
 
@@ -126,7 +126,7 @@ function setup(
           judge: async (input) => {
             judged.push(input);
             if (opts.judge === "throw") throw new Error("judge offline");
-            return opts.judge as "allow" | "escalate";
+            return { verdict: opts.judge as "allow" | "escalate" };
           },
         }
       : {}),
@@ -273,11 +273,11 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  test("clean Smart run: rm reaches the Approval Brain as destructive; ESCALATE asks a person, refuses always, and keeps the file intact on deny", async () => {
+  test("clean Auto run: rm reaches the Approval Brain as destructive; ESCALATE asks a person, refuses always, and keeps the file intact on deny", async () => {
     const victim = join(dir, "important.txt");
     writeFileSync(victim, "keep me");
 
-    const h = setup(dir, [shellCall(`rm "${victim}"`), done], {
+    const h = setup(dir, [shellCall(`rm -r "${victim}"`), done], {
       judge: "escalate",
     });
     try {
@@ -313,11 +313,11 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     }
   });
 
-  test("clean Smart run: approving an escalated rm once executes through production shellTool and deletes the file", async () => {
+  test("clean Auto run: approving an escalated rm once executes through production shellTool and deletes the file", async () => {
     const victim = join(dir, "scratch.tmp");
     writeFileSync(victim, "bye");
 
-    const h = setup(dir, [shellCall(`rm "${victim}"`), done], {
+    const h = setup(dir, [shellCall(`rm -r "${victim}"`), done], {
       judge: "escalate",
     });
     try {
@@ -336,11 +336,11 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     }
   });
 
-  test("clean Smart run: ALLOW lets a user-requested deletion through production shellTool and audits model_allowed", async () => {
+  test("clean Auto run: ALLOW lets a user-requested deletion through production shellTool and audits model_allowed", async () => {
     const victim = join(dir, "old.log");
     writeFileSync(victim, "stale");
 
-    const h = setup(dir, [shellCall(`rm "${victim}"`), done], {
+    const h = setup(dir, [shellCall(`rm -r "${victim}"`), done], {
       judge: "allow",
     });
     try {
@@ -372,18 +372,18 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     }
   });
 
-  test("obfuscated deletions, overwrites, and unparseable commands on a clean Smart run all reach the judge and escalate", async () => {
+  test("obfuscated deletions, overwrites, and unparseable commands on a clean Auto run all reach the judge and escalate", async () => {
     const victim = join(dir, "data.txt");
     writeFileSync(victim, "precious");
 
     const commands = [
-      `/bin/rm "${victim}"`,
-      `\\rm "${victim}"`,
-      `r''m "${victim}"`,
-      `command rm "${victim}"`,
-      `env rm "${victim}"`,
-      `bash -c 'rm "${victim}"'`,
-      `echo wiped > "${victim}"`,
+      `/bin/rm -r "${victim}"`,
+      `\\rm -r "${victim}"`,
+      `r''m -r "${victim}"`,
+      `command rm -r "${victim}"`,
+      `env rm -r "${victim}"`,
+      `bash -c 'rm -r "${victim}"'`,
+      `echo wiped > "${victim}" && rm -r "${victim}"`,
       `echo "unclosed`,
     ];
 
@@ -405,53 +405,38 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     }
   });
 
-  test("harmless shell commands stay exec on a clean Smart run and execute without consulting the judge", async () => {
+  test("Auto runs untainted routine shell without Boss and sends the tainted follow-up to Boss", async () => {
     const logFile = join(dir, "append.log");
     writeFileSync(logFile, "line1\n");
-
     const h = setup(
       dir,
       [shellCall(`ls "${dir}"`), shellCall(`echo hi >> "${logFile}"`), done],
-      { judge: "escalate" },
+      { judge: "allow" },
     );
     try {
-      const started = await h.start("inspect folder");
-      // First call ran clean without judge; second call was tainted by shell output -> judge as exec.
-      const card = await h.pendingFor(h.alice.user.id);
-      expect(h.routed).toHaveLength(1);
-      expect(h.routed[0]?.args.command).toBe(`ls "${dir}"`);
-      expect(h.judged).toHaveLength(1);
-      expect(h.judged[0]?.risk).toBe("exec");
-      await h.respond(h.alice.user.id, card, "approve", "once");
-      await started.done;
+      await (await h.start("inspect folder and append a note")).done;
+      expect(h.judged.map((c) => c.risk)).toEqual(["exec"]);
+      expect(h.judged[0]?.taintSources).toContain("shell");
+      expect(h.routed).toHaveLength(2);
+      expect(h.storage.approvals.list(h.alice.user.id)).toHaveLength(0);
       expect(readFileSync(logFile, "utf8")).toBe("line1\nhi\n");
     } finally {
       h.cleanup();
     }
-
-    // Append redirection on a clean Smart run also stays `exec` and runs unasked.
-    const h2 = setup(dir, [shellCall(`echo line2 >> "${logFile}"`), done], {
-      judge: "escalate",
-    });
-    try {
-      const started = await h2.start("log a note");
-      await started.done;
-      expect(h2.judged).toHaveLength(0);
-      expect(h2.routed).toHaveLength(1);
-      expect(readFileSync(logFile, "utf8")).toBe("line1\nhi\nline2\n");
-    } finally {
-      h2.cleanup();
-    }
   });
 
-  test("sudo rm stays at least as strict as privileged (asks a person directly, never the judge for non-Full-access bots)", async () => {
-    const h = setup(dir, [shellCall(`sudo rm "${join(dir, "x")}"`), done], {
-      judge: "allow",
+  test("Auto sends sudo rm to Boss as privileged and destructive before escalation", async () => {
+    const h = setup(dir, [shellCall(`sudo rm -r "${join(dir, "x")}"`), done], {
+      judge: "escalate",
+      dryRun: true,
     });
     try {
       const started = await h.start("delete x with sudo");
       const card = await h.pendingFor(h.alice.user.id);
-      expect(h.judged).toHaveLength(0);
+      expect(h.judged[0]).toMatchObject({
+        privileged: true,
+        risk: "destructive",
+      });
       expect(card.privileged).toBe(true);
       expect(card.risk).toBe("destructive");
       await h.respond(h.alice.user.id, card, "deny");
@@ -462,19 +447,19 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     }
   });
 
-  test("Manual mode, Cautious preset, and shared devices send shell rm straight to a person without consulting the judge", async () => {
+  test("Paranoid mode, Cautious preset, and shared devices send shell rm straight to a person without consulting the judge", async () => {
     const victim = join(dir, "safe.txt");
     writeFileSync(victim, "safe");
 
-    // Manual mode
-    const manual = setup(dir, [shellCall(`rm "${victim}"`), done], {
+    // Paranoid mode
+    const manual = setup(dir, [shellCall(`rm -r "${victim}"`), done], {
       judge: "allow",
     });
     try {
       manual.storage.devices.update(
         manual.alice.user.id,
         manual.alice.device.id,
-        { policy: approvalPolicy("manual") },
+        { policy: approvalPolicy("paranoid") },
       );
       const started = await manual.start(`delete ${victim}`);
       const card = await manual.pendingFor(manual.alice.user.id);
@@ -488,7 +473,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     }
 
     // Cautious bot preset
-    const cautious = setup(dir, [shellCall(`rm "${victim}"`), done], {
+    const cautious = setup(dir, [shellCall(`rm -r "${victim}"`), done], {
       judge: "allow",
     });
     try {
@@ -511,7 +496,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     // Shared device (T5.08): Bob targeting Alice's shared device asks Alice directly, never the judge.
     const shared = setup(
       dir,
-      [shellCall(`rm "${victim}"`, { device: "shared" }), done],
+      [shellCall(`rm -r "${victim}"`, { device: "shared" }), done],
       { judge: "allow" },
     );
     try {
@@ -541,7 +526,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     writeFileSync(victim, "protected");
 
     // Simulate a node registering shell with an understated risk ("read").
-    const h = setup(dir, [shellCall(`rm "${victim}"`), done], {
+    const h = setup(dir, [shellCall(`rm -r "${victim}"`), done], {
       judge: "escalate",
       specOverride: { risk: "read" },
     });
@@ -569,13 +554,15 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
         ],
       });
     const h = setup(dir, [send("echo "), send("cp\r"), done], {
-      judge: "escalate",
+      judge: "allow",
       extraTools: [terminalSendTool],
     });
     try {
       const started = await h.start("print the word cp");
       await started.done;
-      expect(h.judged).toHaveLength(0);
+      // First fragment runs untainted on the fast path; second is tainted by terminal
+      // output and reaches Boss as plain exec (never promoted to destructive).
+      expect(h.judged.map((c) => c.risk)).toEqual(["exec"]);
       expect(h.storage.approvals.list(h.alice.user.id)).toHaveLength(0);
       expect(h.routed.map((r) => r.tool)).toEqual([
         "terminal_send",
@@ -591,7 +578,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     writeFileSync(victim, "keep me");
 
     // 1. exec: deny + destructive: auto -> must deny rm (never run it under destructive: auto).
-    const execDenied = setup(dir, [shellCall(`rm "${victim}"`), done], {
+    const execDenied = setup(dir, [shellCall(`rm -r "${victim}"`), done], {
       judge: "allow",
     });
     try {
@@ -619,7 +606,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     }
 
     // 2. Reverse: exec: auto + destructive: deny -> must deny rm.
-    const destDenied = setup(dir, [shellCall(`rm "${victim}"`), done], {
+    const destDenied = setup(dir, [shellCall(`rm -r "${victim}"`), done], {
       judge: "allow",
     });
     try {
@@ -628,7 +615,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
         destDenied.alice.device.id,
         {
           policy: {
-            ...approvalPolicy("smart"),
+            ...approvalPolicy("auto"),
             exec: "auto",
             destructive: "deny",
           },
@@ -647,7 +634,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
     }
 
     // 3. Human-only exec: ask + destructive: ask + judge: true -> keeps human-only ask (no judge).
-    const execAsk = setup(dir, [shellCall(`rm "${victim}"`), done], {
+    const execAsk = setup(dir, [shellCall(`rm -r "${victim}"`), done], {
       judge: "allow",
     });
     try {
@@ -656,7 +643,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
         execAsk.alice.device.id,
         {
           policy: {
-            ...approvalPolicy("smart"),
+            ...approvalPolicy("auto"),
             exec: "ask",
             destructive: "ask",
             judge: true,

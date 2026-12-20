@@ -131,6 +131,63 @@ Gradle invocation on Hilda must hold `/tmp/bokybot-gradle.lock`, including tests
 flock -w 600 /tmp/bokybot-gradle.lock env JAVA_HOME="$HOME/.local/jdk-17" ANDROID_HOME="$HOME/Android/Sdk" apps/android/gradlew -p apps/android testDebugUnitTest guardFoss assembleDebug lintDebug --no-daemon --no-configuration-cache
 ```
 
+## WebView shell, Phone Controls and the shared session
+
+Since 0.7.4 the app is a lean **Hub WebView shell** again: chats, wiki, tasks, usage, settings,
+approvals and every other Hub feature are the Hub's live web UI (`web/HubWebViewHost.kt`), so a
+Hub update needs no new APK. Native Compose is kept only for first-run onboarding, the offline
+screen (Retry / Phone controls / Switch Hub) and **Phone Controls** (`ui/phone/`): Hub address,
+switcher, reconnect and sign out (which also clears the page's storage and any waiting share); phone notification permission, the background connection,
+battery optimisation and Android's notification settings; the Device Access levels 1–4
+(`DeviceAccessSection`); and About & Updates. Notification *categories* are managed in the Hub's
+own Settings page and synced through `push.preferences.get` / `push.preferences.changed`.
+
+The page opens Phone Controls with `window.BokyAndroid.openPhoneControls()` (a document-start
+script, top frame of the Hub origin only, that posts `{"type":"phoneControls.open"}`); the
+`hello` reply lists `phoneControls` among its features. The node service and the updater open
+it with `EXTRA_OPEN_SETTINGS` / `EXTRA_OPEN_PHONE_CONTROLS`.
+
+**Sign in once.** The Hub accepts the same token as the `boky_session` cookie and as a Bearer /
+`client.auth` session, and `web/WebViewSessionSync.kt` keeps the two carriers in step: a native
+token (an upgrade from the Compose build or a PKCE Custom Tab sign-in) is written into the
+WebView cookie jar before the page loads; a sign-in inside the page is copied into the encrypted
+secret store when the page settles (and on resume, pause and a 4 s poll while in front) so the
+background connection, the phone node and the updater start; a cookie seen earlier and now gone
+after a *clean* same-origin load is a sign-out and clears the native token. A token the Hub
+refused is remembered by SHA-256 digest only and never copied in again. Native Sign out calls
+`/api/auth/logout` with the Bearer token, clears the token and expires the cookie
+(`Max-Age=0`) before reloading. Neither cookie values nor tokens are ever logged.
+
+**Hub identity before credentials.** For a Hub whose identity key is already pinned, every
+WebView load waits for `HubIdentityProbe` (a `client.hello` over `/ws/client`, no cookie, no
+`client.auth`): only the pinned key lets the page load and the cookie be injected. Another key
+shows a "new identity key" screen (Phone Controls to review and trust it, or Switch Hub); an
+unreachable Hub shows the offline screen. A key change the background connection sees unloads
+the page the same way.
+
+**One Hub per host name.** The WebView's single cookie jar shares cookies across the ports of a
+host (RFC 6265 §8.5), so a second Hub on an already used host name (any port) is refused, and
+on every Hub switch the outgoing Hub's `boky_session` is removed from the jar (its next load
+re-injects the native token). Sign-out detection never acts before a load, never on an
+unreadable or malformed cookie, and a signed-out token is never adopted back from the jar.
+
+**`/desktop` stays out of the privileged frame.** The Hub's proxied desktop boxes under
+`/desktop/` run with a relaxed CSP, so a top-level navigation there opens in a Custom Tab, and
+bridge messages are refused while the top frame shows that path.
+
+Phone Controls is also a static launcher shortcut (long-press the app icon), so it stays
+reachable when a Hub page misbehaves.
+
+Picked JPEGs that lack their `FF D9` end marker are repaired before the page gets them
+(`web/FileUploadNormalizerHelper.kt`, at most 32 MiB read; repaired copies in
+`cacheDir/normalized-uploads/`, served through the app's FileProvider and deleted after an hour).
+The repair is lossless first (`JpegInspector.repairLossless`: trailers after `FF D9` are cut,
+a missing `FF D9` is appended); only a JPEG whose structure cannot be followed is decoded and
+re-encoded with `BitmapFactory`. The page repeats the same lossless repair
+(`packages/client` `repairJpegLossless`) and never uploads a canvas re-encode whose draw did
+not provably paint, so older app versions are covered by the Hub's web bundle alone.
+The native Compose build's Room/JSON chat caches are deleted on first start.
+
 ## Widget and shortcuts
 
 **The favourite-bot widget.** A widget shows one bot: its avatar, its name and its Hub. It
@@ -207,7 +264,8 @@ never travel in an intent, which Binder caps at 1 MiB.
 - **No cleartext.** `usesCleartextTraffic="false"`; the debug source set adds a network
   security config that permits cleartext for `localhost`, `127.0.0.1` and `10.0.2.2` only,
   matching the three loopback names `HubUrl` accepts when `BuildConfig.DEBUG` is on.
-- **Backup off**, WebView debugging on only in debug builds, file and content access off,
+- **Backup off**, WebView debugging on only in debug builds, file access off (content access
+  on only so the page can read what the file chooser returns),
   mixed content never allowed, third-party cookies off, algorithmic darkening off (the UI
   has its own theme).
 - **Passkey sign-in** opens `/app/login` in a Custom Tab (state + PKCE S256), takes the

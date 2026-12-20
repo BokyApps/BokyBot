@@ -35,6 +35,7 @@ const COMMON_TOOLS = [
   "task_checkin",
   "task_handoff",
   "task_settle",
+  "task_cancel",
 ] as const;
 
 /**
@@ -52,9 +53,11 @@ export const STARTER_BOT_PRESETS = [
     id: "boss",
     name: "Boss",
     avatar: "preset:boss",
-    description: "Your primary assistant. Always included.",
+    description:
+      "Your everyday assistant — answers questions, helps with tasks, and sends follow-up reminders.",
     required: true,
     recommended: false,
+    proactive: { mode: "follow_ups" as const },
     defaultSkills: ["grill-me"],
     suggestedSkills: [],
     instructions: [
@@ -67,6 +70,7 @@ export const STARTER_BOT_PRESETS = [
     tools: [
       ...FILE_TOOLS,
       "shell",
+      "desktop",
       "subagent",
       "delegate",
       "order",

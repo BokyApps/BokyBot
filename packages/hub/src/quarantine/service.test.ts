@@ -13,26 +13,32 @@ import {
   type SecretQuarantine,
   type UserId,
 } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { USER_SECRET_KIND } from "../secrets/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { captureLogs } from "../testing.ts";
 import { openVault } from "../vault/index.ts";
 import {
   createQuarantine,
   type HoldContext,
+  isTestOrExamplePath,
   MAX_HOLDS_PER_RUN,
   MAX_HOLDS_PER_USER,
   MAX_SOURCES_PER_RUN,
   QUARANTINE_KIND,
   QUARANTINE_TTL_MS,
+  safeCommandHint,
 } from "./index.ts";
 
 const KEY = `sk-${"A1b2C3d4".repeat(5)}`;
 /** A distinct OpenAI-style key per `n`. */
 const keyN = (n: number) => `sk-${String(n).padStart(4, "0")}${"x".repeat(36)}`;
-const HELD = /\[secret held: OpenAI-style key, (q_[0-9a-z]+)\]/;
+const HELD = /\[secret held: OpenAI-style key \(sk-••••\), (q_[0-9a-z]+)\]/;
 
 function setup() {
   const storage = memoryStorage();
@@ -82,7 +88,10 @@ function setup() {
   const call = (userId: UserId, method: string, params: unknown) => {
     const handle = methods[method];
     if (!handle) throw new Error(`no ${method}`);
-    return handle(conn(userId), params) as { status: string };
+    return handle(conn(userId), params) as {
+      status?: string;
+      discarded?: number;
+    };
   };
   const quarantined = (type = "secret.quarantined") =>
     events
@@ -106,6 +115,7 @@ function setup() {
       .all();
   return {
     storage,
+    stream,
     alice,
     bob,
     vault,
@@ -143,7 +153,7 @@ describe("H-64 a found credential is held in the vault and replaced by a placeho
     expect(event?.q).toMatchObject({
       id,
       kind: "api_key",
-      label: "OpenAI-style key",
+      label: "OpenAI-style key (sk-••••)",
       botId: h.alice.bot.id,
       status: "pending",
       expiresAt: T0 + QUARANTINE_TTL_MS,
@@ -552,5 +562,328 @@ describe("H-66 a find records its place, under the find's owner", () => {
         .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM secret_sources")
         .get()?.n,
     ).toBe(1);
+  });
+});
+
+describe("deduplication and bulk discardAll", () => {
+  test("repeating an already-pending value across a fresh logger reuses the existing hold instead of spamming duplicates", () => {
+    const h = setup();
+    const first = h.q.hold("DB_PASSWORD=hunter2hunter2", h.found());
+    const id = first.match(
+      /\[secret held: DB password, (q_[A-Za-z0-9]+)\]/,
+    )?.[1];
+    expect(id).toBeDefined();
+    expect(h.rows()).toHaveLength(1);
+
+    // Simulate a Hub restart where the in-memory logger does not yet know the quarantined value.
+    const freshLogger = captureLogs().logger;
+    const restarted = createQuarantine({
+      db: h.storage.db,
+      vault: h.vault,
+      stream: h.stream,
+      logger: freshLogger,
+      now: () => T0 + 1000,
+    });
+    const second = restarted.hold("DB_PASSWORD=hunter2hunter2", h.found());
+    expect(second).toBe(first);
+    expect(h.rows()).toHaveLength(1);
+    expect(h.quarantined("secret.quarantined")).toHaveLength(1);
+  });
+
+  test("secret.discardAll clears all pending holds of the caller, emits resolved events, and leaves other users alone", () => {
+    const h = setup();
+    h.q.hold(`${keyN(1)} and ${keyN(2)}`, h.found());
+    h.q.hold(
+      keyN(3),
+      h.found({
+        ownerId: h.bob.user.id,
+        botId: h.bob.bot.id,
+        runId: h.bob.run.id,
+      }),
+    );
+    expect(
+      h
+        .rows()
+        .filter((r) => r.user_id === h.alice.user.id && r.status === "pending"),
+    ).toHaveLength(2);
+
+    const res = h.call(h.alice.user.id, "secret.discardAll", {});
+    expect(res).toEqual({ discarded: 2 });
+    expect(
+      h
+        .rows()
+        .filter((r) => r.user_id === h.alice.user.id && r.status === "pending"),
+    ).toHaveLength(0);
+    expect(
+      h
+        .rows()
+        .filter((r) => r.user_id === h.bob.user.id && r.status === "pending"),
+    ).toHaveLength(1);
+    expect(
+      h
+        .quarantined("secret.quarantineResolved")
+        .filter(
+          (e) => e.userId === h.alice.user.id && e.q.status === "discarded",
+        ),
+    ).toHaveLength(2);
+  });
+
+  test("already-saved Vault secrets (including 8–15 char passwords after simulated restart) redact with 0 duplicate holds", () => {
+    const h = setup();
+    const shortPw = "S3cur3Pass99"; // 12 chars (8-15 char password)
+    const savedApiKey = `sk-${"Z9y8X7w6".repeat(5)}`;
+    const savedUserSecret = "usrSec_9876543210abc";
+    const savedProviderKey = `gsk_${"P9q8R7s6".repeat(5)}`;
+
+    // Seed saved secrets directly in the owner's vault across all three saved kinds.
+    h.vault.put(
+      h.alice.user.id,
+      "vault_item",
+      JSON.stringify({
+        type: "login",
+        username: "alice",
+        password: shortPw,
+      }),
+    );
+    h.vault.put(
+      h.alice.user.id,
+      "vault_item",
+      JSON.stringify({ type: "api_key", key: savedApiKey }),
+    );
+    h.vault.put(h.alice.user.id, USER_SECRET_KIND, savedUserSecret);
+    h.vault.put(h.alice.user.id, "provider_api_key", savedProviderKey);
+
+    // Simulate a Hub restart with a brand-new logger that has not cached these values in memory.
+    const freshLogger = captureLogs().logger;
+    const restarted = createQuarantine({
+      db: h.storage.db,
+      vault: h.vault,
+      stream: h.stream,
+      logger: freshLogger,
+      now: () => T0 + 2000,
+    });
+
+    const out1 = restarted.hold(`DB_PASSWORD=${shortPw}`, h.found());
+    const out2 = restarted.hold(`key=${savedApiKey}`, h.found());
+    const out3 = restarted.hold(`SERVICE_TOKEN=${savedUserSecret}`, h.found());
+    const out4 = restarted.hold(`GROQ=${savedProviderKey}`, h.found());
+
+    expect(out1).toBe("DB_PASSWORD=[redacted]");
+    expect(out2).toBe("key=[redacted]");
+    expect(out3).toBe("SERVICE_TOKEN=[redacted]");
+    expect(out4).toBe("GROQ=[redacted]");
+    expect(h.rows()).toHaveLength(0);
+    expect(h.quarantined("secret.quarantined")).toHaveLength(0);
+
+    // Another user's vault must NOT deduplicate against Alice's saved secrets (tenant isolation).
+    const bobOut = restarted.hold(
+      `DB_PASSWORD=${shortPw}`,
+      h.found({
+        ownerId: h.bob.user.id,
+        botId: h.bob.bot.id,
+        runId: h.bob.run.id,
+      }),
+    );
+    expect(bobOut).toMatch(/^DB_PASSWORD=\[secret held: DB password, q_/);
+    expect(h.rows()).toHaveLength(1);
+    expect(h.rows()[0]?.user_id).toBe(h.bob.user.id);
+  });
+
+  test("MEDIUM 5: vault dedupe inspects only exact secret fields (never usernames/notes/trimmed variants) and scales past 100 entries", () => {
+    const h = setup();
+    // Seed 115 vault items; the 115th holds the target password so any LIMIT 100 would miss it.
+    for (let i = 0; i < 114; i++) {
+      h.vault.put(
+        h.alice.user.id,
+        "vault_item",
+        JSON.stringify({
+          type: "api_key",
+          key: `k_filler_${String(i).padStart(4, "0")}_xyz`,
+        }),
+      );
+    }
+    const targetPw = "PastLimit100Pw!";
+    h.vault.put(
+      h.alice.user.id,
+      "vault_item",
+      JSON.stringify({
+        type: "login",
+        username: "alice_login_9999",
+        password: targetPw,
+        note: "note_secret_value_8888",
+      }),
+    );
+    // Saved password with trailing space must NOT suppress a distinct trimmed value.
+    h.vault.put(
+      h.alice.user.id,
+      "vault_item",
+      JSON.stringify({
+        type: "login",
+        username: "padded_user",
+        password: "TrimCheck9999 ",
+      }),
+    );
+
+    const freshLogger = captureLogs().logger;
+    const restarted = createQuarantine({
+      db: h.storage.db,
+      vault: h.vault,
+      stream: h.stream,
+      logger: freshLogger,
+      now: () => T0 + 3000,
+    });
+
+    // Entry #115 is still deduped (no LIMIT 100 cutoff).
+    expect(restarted.hold(`DB_PASSWORD=${targetPw}`, h.found())).toBe(
+      "DB_PASSWORD=[redacted]",
+    );
+    expect(h.rows()).toHaveLength(0);
+
+    // Non-secret fields (`username`, `note`) must NEVER suppress holding a credential.
+    const userOut = restarted.hold("DB_PASSWORD=alice_login_9999", h.found());
+    expect(userOut).toMatch(/^DB_PASSWORD=\[secret held: DB password, q_/);
+    const noteOut = restarted.hold(
+      "DB_PASSWORD=note_secret_value_8888",
+      h.found(),
+    );
+    expect(noteOut).toMatch(/^DB_PASSWORD=\[secret held: DB password, q_/);
+
+    // Trimmed variant must NOT match a saved untrimmed password (`"TrimCheck9999 "`).
+    const trimOut = restarted.hold("DB_PASSWORD=TrimCheck9999", h.found());
+    expect(trimOut).toMatch(/^DB_PASSWORD=\[secret held: DB password, q_/);
+    expect(h.rows()).toHaveLength(3);
+  });
+});
+
+describe("defensive redaction vs user-facing Held Secrets & enriched context", () => {
+  test("test/fixture/example files still redact every secret without creating Held Secret cards or recording secret sources", () => {
+    const h = setup();
+    const paths = [
+      "/home/sarel/BokyBot/packages/hub/src/wire/client-bootstrap.test.ts",
+      "/repo/src/auth.spec.tsx",
+      "/repo/__tests__/vault.ts",
+      "/repo/.env.example",
+    ];
+    for (const path of paths) {
+      expect(isTestOrExamplePath(path)).toBe(true);
+      const out = h.q.hold(
+        `authorization: "Bearer ${"aB3dE5fG7hI9jK1lM3nO5pQ7rS"}"; key=${KEY}`,
+        h.found({
+          source: { kind: "file", deviceId: h.alice.device.id, path },
+        }),
+      );
+      expect(out).not.toContain(KEY);
+      expect(out).not.toContain("aB3dE5fG7hI9jK1lM3nO5pQ7rS");
+      expect(out).toContain("[redacted]");
+    }
+    expect(h.rows()).toHaveLength(0);
+    expect(h.quarantined("secret.quarantined")).toHaveLength(0);
+    const sources = h.call(
+      h.alice.user.id,
+      "secret.sources",
+      {},
+    ) as unknown as {
+      sources: unknown[];
+    };
+    expect(sources.sources).toHaveLength(0);
+  });
+
+  test("grep lines from test files, unit-test assertions, generic code snippets, and runtime_other JSON blobs redact-only", () => {
+    const h = setup();
+    const grepLine = `packages/hub/src/vault-items/service.test.ts:837:    h.quarantine.hold("found ${KEY} in a page", {`;
+    const outGrep = h.q.hold(
+      grepLine,
+      h.found({
+        source: { kind: "tool", tool: "shell", deviceId: h.alice.device.id },
+      }),
+    );
+    expect(outGrep).not.toContain(KEY);
+    expect(outGrep).toContain("[redacted]");
+
+    const codeSnippet =
+      'JSON.stringify({ apiKey: "mock_key_value_99887766" }), expect(res).toBe(200);';
+    const outCode = h.q.hold(
+      codeSnippet,
+      h.found({
+        source: { kind: "tool", tool: "shell", deviceId: h.alice.device.id },
+      }),
+    );
+    expect(outCode).not.toContain("mock_key_value_99887766");
+    expect(outCode).toContain("[redacted]");
+
+    const runtimeGeneric = "CUSTOM_SECRET=untrusted_runtime_val_9988";
+    const outRuntimeGeneric = h.q.hold(
+      runtimeGeneric,
+      h.found({
+        source: { kind: "tool", tool: "runtime_other" },
+        exposed: true,
+      }),
+    );
+    expect(outRuntimeGeneric).toBe("CUSTOM_SECRET=[redacted]");
+
+    const runtimeBlob = JSON.stringify({
+      status: "ok",
+      output: `line1\nkey ${KEY}`,
+    });
+    const outRuntimeBlob = h.q.hold(
+      runtimeBlob,
+      h.found({
+        source: { kind: "tool", tool: "runtime_other" },
+        exposed: true,
+      }),
+    );
+    expect(outRuntimeBlob).not.toContain(KEY);
+    expect(outRuntimeBlob).toContain("[redacted]");
+
+    expect(h.rows()).toHaveLength(0);
+    expect(h.quarantined("secret.quarantined")).toHaveLength(0);
+  });
+
+  test("dismissing a held secret suppresses re-holding the same value while still redacting it", () => {
+    const h = setup();
+    const first = h.q.hold(`OPENAI_API_KEY=${KEY}`, h.found());
+    const id = first.match(HELD)?.[1];
+    expect(id).toBeDefined();
+    expect(h.rows()).toHaveLength(1);
+
+    h.call(h.alice.user.id, "secret.discard", { quarantineId: id });
+    const again = h.q.hold(`OPENAI_API_KEY=${KEY}`, h.found());
+    expect(again).toBe("OPENAI_API_KEY=[redacted]");
+    expect(h.rows()).toHaveLength(1);
+    expect(h.quarantined("secret.quarantined")).toHaveLength(1);
+  });
+
+  test("enriches owner holds with scrubbed conversationId, contextTitle, and sourceDetail while omitting them for other tenants", () => {
+    const h = setup();
+    h.storage.conversations.update(h.alice.user.id, h.alice.conversation.id, {
+      title: `Stripe setup with ${KEY}`,
+    });
+    const out = h.q.hold(
+      `STRIPE_KEY=${KEY}`,
+      h.found({
+        conversationId: h.alice.conversation.id,
+        sourceDetail: `cat ~/.env ${KEY}`,
+        source: { kind: "tool", tool: "shell", deviceId: h.alice.device.id },
+      }),
+    );
+    expect(out).toMatch(HELD);
+    const ev = h.quarantined("secret.quarantined").at(-1)?.q;
+    expect(ev?.conversationId).toBe(h.alice.conversation.id);
+    expect(ev?.contextTitle).toBe("Stripe setup with [redacted]");
+    expect(ev?.sourceDetail).toBe("cat ~/.env [redacted]");
+    expect(JSON.stringify(ev)).not.toContain(KEY);
+  });
+
+  test("safeCommandHint extracts only safe executable/subcommand heads without flags or secrets", () => {
+    expect(safeCommandHint("cat ~/.env | grep KEY")).toBe("cat ~/.env");
+    expect(safeCommandHint("FOO=secret123456 /usr/bin/git grep foo")).toBe(
+      "git grep",
+    );
+    expect(
+      safeCommandHint("curl -H 'Authorization: Bearer secret' https://x"),
+    ).toBe("curl");
+    expect(safeCommandHint("tool sk-AbCdEfGhIjKlMnOpQrStUvWxYz012345")).toBe(
+      "tool",
+    );
   });
 });

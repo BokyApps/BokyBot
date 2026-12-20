@@ -2,7 +2,7 @@
   "name": "@bokybot/ui",
   "version": "0.0.0",
   "private": true,
-  "license": "AGPL-3.0-only",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -14,9 +14,14 @@
     "e2e:chat": "bun run testing/chat-e2e.ts",
     "e2e:xss": "bun run testing/xss-e2e.ts",
     "e2e:layout": "bun run testing/layout-e2e.ts",
+    "e2e:mobile": "bun run testing/layout-e2e.ts --mobile-only",
     "e2e:inline-editor": "bun run testing/inline-editor-e2e.ts",
     "e2e:folders": "bun run testing/folder-picker-e2e.ts",
-    "e2e:chat-list": "bun run testing/chat-list-e2e.ts"
+    "e2e:chat-list": "bun run testing/chat-list-e2e.ts",
+    "e2e:image-upload": "bun run testing/image-upload-e2e.ts",
+    "e2e:swipe": "bun run testing/swipe-reply-e2e.ts",
+    "e2e:back": "bun run testing/back-overlays-e2e.ts",
+    "e2e:tasks-mobile": "bun run testing/task-mobile-e2e.ts"
   },
   "dependencies": {
     "@bokybot/client": "workspace:*",

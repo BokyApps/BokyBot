@@ -520,7 +520,7 @@ describe("background task interactive cards in bot chat (UI integration)", () =>
     );
     await until(
       () =>
-        workerRow.querySelector(".bg-amber-500") !== null &&
+        workerRow.querySelector(".bg-warning") !== null &&
         workerRow.querySelector(".bg-accent") !== null &&
         q.queryByTestId("tasks-attention-dot") !== null,
       "review dot, unread dot, and BarFooter tasks-attention-dot",
@@ -542,7 +542,7 @@ describe("background task interactive cards in bot chat (UI integration)", () =>
       () => workerRow.querySelector(".bg-accent") === null,
       "unread cleared",
     );
-    expect(workerRow.querySelector(".bg-amber-500")).not.toBeNull();
+    expect(workerRow.querySelector(".bg-warning")).not.toBeNull();
     expect(q.queryByTestId("tasks-attention-dot")).not.toBeNull();
 
     // Resolving clears both review dot and BarFooter attention dot.
@@ -550,7 +550,7 @@ describe("background task interactive cards in bot chat (UI integration)", () =>
     await until(
       () =>
         q.queryByTestId("tasks-attention-dot") === null &&
-        workerRow.querySelector(".bg-amber-500") === null,
+        workerRow.querySelector(".bg-warning") === null,
       "review and attention dots cleared",
     );
   });
@@ -726,7 +726,7 @@ describe("background task interactive cards in bot chat (UI integration)", () =>
     );
     await until(
       () =>
-        bossRow.querySelector(".bg-amber-500") !== null &&
+        bossRow.querySelector(".bg-warning") !== null &&
         bossRow.querySelector(".bg-accent") !== null,
       "Boss review + unread dots while Wiki tab open",
     );
@@ -735,7 +735,7 @@ describe("background task interactive cards in bot chat (UI integration)", () =>
     );
     if (!otherButton) throw new Error("Missing OtherBot row button");
     rtl.fireEvent.click(otherButton);
-    expect(bossRow.querySelector(".bg-amber-500")).not.toBeNull();
+    expect(bossRow.querySelector(".bg-warning")).not.toBeNull();
     expect(bossRow.querySelector(".bg-accent")).not.toBeNull();
 
     // Open Boss's chat and emit second concurrent task's approval.

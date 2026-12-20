@@ -21,13 +21,13 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm, tools as sampleTools } from "@bokybot/protocol/testing";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { CallToAuthorize } from "../agent/loop.ts";
 import { createAgentLoop } from "../agent/loop.ts";
 import type { Judge } from "../approvals/judge.ts";
 import { createApprovals } from "../approvals/service.ts";
 import { silentLogger } from "../log.ts";
 import type { BotPatch } from "../storage/bots.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { webFetchTool } from "../tools/web/fetch.ts";
 import {
@@ -47,7 +47,7 @@ type Script = mockLlm.Script | ((ids: Ids) => mockLlm.Script);
 
 /**
  * The owner's chat Hub with the real approval policy, the real bot manager and the real
- * Hub tools. `judgeCalls` records Smart's model: a bot-profile change that ends up there
+ * Hub tools. `judgeCalls` records Boss's model: a bot-profile change that ends up there
  * has escaped OB-68's rule, so the tests pin it at zero.
  */
 function setup(
@@ -107,7 +107,7 @@ function setup(
   const judgeCalls: string[] = [];
   const judge: Judge = async (input) => {
     judgeCalls.push(input.tool);
-    return opts.judgeAllows === true ? "allow" : "escalate";
+    return { verdict: opts.judgeAllows === true ? "allow" : "escalate" };
   };
   const approvals = createApprovals({
     storage,
@@ -385,7 +385,7 @@ describe("OB-68: the owner's instruction changes their own bots without a card",
 });
 
 describe("OB-68: outside content and destructive or widening changes still ask", () => {
-  test("the same update_bot after a web fetch asks a person, never Smart's model", async () => {
+  test("the same update_bot after a web fetch asks a person, never Boss's model", async () => {
     const h = setup(
       (ids) => [
         reply({
@@ -495,7 +495,7 @@ describe("OB-68: only the owner's own chat run gets the exemption", () => {
   test("in Manual mode (the strictest) the same update_bot still asks", async () => {
     const h = setup(
       (ids) => [listBrains(), updateCoder(ids), reply({ text: "done" })],
-      { approvalMode: "manual" },
+      { approvalMode: "paranoid" },
     );
     const sent = await h.start();
     const card = await pendingCard(h, "update_bot");

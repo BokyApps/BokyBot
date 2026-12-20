@@ -307,6 +307,73 @@ class HubRpcClientTest {
     } finally { client.close() }
   }
 
+  @Test fun `native sign-out ends the session and a new sign-in reconnects cleanly`() = runTest {
+    val secrets = InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) }
+    val authTokens = mutableListOf<String>()
+    val transport = ScriptedTransport { _, socket ->
+      socket.onSend = { req, s ->
+        if (req.method == "client.auth") authTokens += (req.params["token"] as JsonPrimitive).content
+        respondHealthy(req, s)
+      }
+    }
+    var authCleared = 0
+    val client = HubRpcClient(hub, secrets, InMemoryHubCache(), transport,
+      dispatcher = StandardTestDispatcher(testScheduler),
+      backoff = ReconnectBackoff(initialDelayMs = 10, jitter = 0.0), clockMs = { currentTime },
+      onAuthCleared = { authCleared++ })
+    try {
+      client.start()
+      runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      assertEquals("usr_123456", client.hubState.value.user?.id)
+
+      secrets.clearSessionToken(hub.id)
+      client.clearLocalStateOnSignOut()
+      runCurrent()
+      advanceTimeBy(1_000); runCurrent()
+      assertTrue(client.connectionState.value is ConnectionState.AuthRequired)
+      assertNull(client.hubState.value.user)
+      assertEquals(1, authCleared)
+      assertEquals(1, transport.attempts)
+      assertEquals(1000, transport.sockets[0].closedCode)
+
+      val newToken = "session_token_fedcba9876543210"
+      secrets.setSessionToken(hub.id, newToken)
+      client.reconnectNow()
+      runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      assertEquals(2, transport.attempts)
+      assertEquals(listOf(validToken, newToken), authTokens)
+    } finally { client.close() }
+  }
+
+  @Test fun `a rotated session token re-authenticates on reconnectNow`() = runTest {
+    val secrets = InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) }
+    val authTokens = mutableListOf<String>()
+    val transport = ScriptedTransport { _, socket ->
+      socket.onSend = { req, s ->
+        if (req.method == "client.auth") authTokens += (req.params["token"] as JsonPrimitive).content
+        respondHealthy(req, s)
+      }
+    }
+    val client = HubRpcClient(hub, secrets, InMemoryHubCache(), transport,
+      dispatcher = StandardTestDispatcher(testScheduler),
+      backoff = ReconnectBackoff(initialDelayMs = 10, maxDelayMs = 10, jitter = 0.0), clockMs = { currentTime })
+    try {
+      client.start()
+      runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      val rotated = "session_token_rotated_000000"
+      secrets.setSessionToken(hub.id, rotated)
+      client.reconnectNow()
+      runCurrent()
+      advanceTimeBy(10); runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      assertEquals(2, transport.attempts)
+      assertEquals(listOf(validToken, rotated), authTokens)
+    } finally { client.close() }
+  }
+
   @Test fun `handshake request timeout retries rather than cancelling recovery`() = runTest {
     val transport = ScriptedTransport { attempt, socket ->
       if (attempt > 0) socket.onSend = ::respondHealthy
@@ -356,6 +423,50 @@ class HubRpcClientTest {
       transport.sockets.single().pushEvent(3, "message.created", message("msg_next"))
       runCurrent()
       assertEquals(listOf(2L, 3L), delivered)
+    } finally { client.close() }
+  }
+
+  @Test fun `preference changes reach the cache before notifications, replayed or live`() = runTest {
+    val order = mutableListOf<String>()
+    fun prefs(tasks: Boolean) = buildJsonObject {
+      putJsonObject("preferences") {
+        put("messages", true); put("approvals", true); put("errors", true); put("routines", true); put("tasks", tasks)
+      }
+    }
+    val message = buildJsonObject {
+      putJsonObject("message") {
+        put("id", "msg_live"); put("conversationId", "cnv_chat"); put("role", "assistant"); put("text", "Ready")
+      }
+    }
+    val transport = ScriptedTransport { _, socket ->
+      socket.onSend = { req, s ->
+        if (req.method == "client.subscribe") {
+          // Changed on another device while this one was away: replayed, never notified,
+          // but still the categories from now on.
+          s.pushEvent(1, "push.preferences.changed", prefs(tasks = true))
+          backgroundScope.launch {
+            delay(5)
+            s.pushResult(req.id, buildJsonObject { put("headSeq", 1) })
+          }
+        } else respondHealthy(req, s)
+      }
+    }
+    val client = HubRpcClient(hub, InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      InMemoryHubCache(), transport, dispatcher = StandardTestDispatcher(testScheduler), eventBatchWindowMs = 0,
+      clockMs = { currentTime },
+      onLiveEvents = { events, _ -> events.forEach { order += "live:${it.type}" } },
+      onNotificationPreferences = { order += "prefs:tasks=${it.tasks}" })
+    try {
+      client.start(); runCurrent()
+      advanceTimeBy(5); runCurrent()
+      assertEquals(listOf("prefs:tasks=true"), order)
+      // Live: the newest change in a batch lands before that batch is offered for notifying.
+      transport.sockets.single().pushEvent(2, "push.preferences.changed", prefs(tasks = false))
+      transport.sockets.single().pushEvent(3, "message.created", message)
+      runCurrent()
+      assertEquals("prefs:tasks=false", order[1])
+      assertTrue(order.contains("live:message.created"))
+      assertTrue(order.indexOf("prefs:tasks=false") < order.indexOf("live:message.created"))
     } finally { client.close() }
   }
 

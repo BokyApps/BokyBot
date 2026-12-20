@@ -121,7 +121,8 @@ describe("U-34: the held-secret card in the chat", () => {
       () => s.q.queryByRole("region", { name: "Held secret" }),
       "the card",
     );
-    expect(card.textContent).toContain("API key: OpenAI-style key");
+    expect(card.textContent).toContain("API key");
+    expect(card.textContent).toContain("OpenAI-style key");
     expect(card.textContent).toContain("in ~/projects/app/.env on");
     expect(s.q.queryAllByRole("region", { name: "Held secret" })).toHaveLength(
       1,

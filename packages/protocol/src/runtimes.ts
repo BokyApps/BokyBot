@@ -168,6 +168,8 @@ export const RuntimeLogin = z.object({
   /** Hub-authored error shown while waiting (e.g., rejected pasted API key). Never raw CLI output (INV-07). */
   error: z.string().max(200).optional(),
   account: z.email().max(320).optional(),
+  /** Shared by the start response, scan and events for one attempt. Older Hubs omit it. */
+  attemptId: z.string().min(1).max(64).optional(),
 });
 export type RuntimeLogin = z.infer<typeof RuntimeLogin>;
 

@@ -3269,6 +3269,351 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     });
   });
 
+  test("watchAntigravityTurnOutcome ignores mid-turn step_type=17 after automatic retry and clean recovery", async () => {
+    const root = await tempDir();
+    const convDir = join(root, "antigravity-acp", "conversations");
+    await mkdir(convDir, { recursive: true });
+    const dbPath = join(convDir, "sess-recovered.db");
+    const db = new Database(dbPath);
+    db.exec(
+      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+    );
+    db.query(
+      "INSERT INTO steps (idx, step_type, step_payload) VALUES (68, 132, ?)",
+    ).run(Buffer.from("prior tool call"));
+    db.close();
+
+    const check = await watchAntigravityTurnOutcome(
+      root,
+      "sess-recovered",
+      () => 1_700_000_000_000,
+    );
+
+    const db2 = new Database(dbPath);
+    // Attempt 1 failed planner step (type=15, status=7) + error step (type=17)
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (69, 15, ?)",
+      )
+      .run(Buffer.from([0x08, 0x0f, 0x20, 0x07]));
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (70, 17, ?)",
+      )
+      .run(
+        Buffer.from(
+          "API error (attempt 1): stream reading error: unexpected EOF2'3d0d74d8-d991-44e9-a1ad-be244ce70c40-70",
+        ),
+      );
+    // Automatic retry succeeded: planner (type=15, status=3), tool call (132), final planner response (type=15, status=3)
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (71, 15, ?)",
+      )
+      .run(Buffer.from([0x08, 0x0f, 0x20, 0x03]));
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (72, 132, ?)",
+      )
+      .run(Buffer.from("wiki_write succeeded"));
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (73, 15, ?)",
+      )
+      .run(Buffer.from([0x08, 0x0f, 0x20, 0x03]));
+    db2.close();
+
+    // Cleanly recovered turn with real assistant response is NOT a failure
+    expect(
+      await check("end_turn", { hasAssistantResponse: true }),
+    ).toBeUndefined();
+    expect(await check("end_turn")).toBeUndefined();
+
+    // Without a real assistant response, still caught as transient network failure
+    expect(
+      await check("end_turn", { hasAssistantResponse: false }),
+    ).toMatchObject({
+      kind: "transient",
+      reason: "provider_unavailable",
+    });
+
+    // Refusal stopReason is never suppressed even with later planner steps
+    expect(
+      await check("refusal", { hasAssistantResponse: true }),
+    ).toMatchObject({
+      kind: "quota",
+    });
+  });
+
+  test("watchAntigravityTurnOutcome still catches unrecovered terminal errors, failed retries, and dangling tool calls", async () => {
+    const root = await tempDir();
+    const convDir = join(root, "antigravity-acp", "conversations");
+    await mkdir(convDir, { recursive: true });
+    const dbPath = join(convDir, "sess-unrecovered.db");
+    const db = new Database(dbPath);
+    db.exec(
+      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+    );
+    db.query(
+      "INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 14, ?)",
+    ).run(Buffer.from("user prompt"));
+    db.close();
+
+    const check = await watchAntigravityTurnOutcome(
+      root,
+      "sess-unrecovered",
+      () => 1_700_000_000_000,
+    );
+
+    // Case 1: step_type=17 followed only by a failed planner step (status=7)
+    const db2 = new Database(dbPath);
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (2, 17, ?)",
+      )
+      .run(
+        Buffer.from(
+          "API error (attempt 1): stream reading error: unexpected EOF",
+        ),
+      );
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (3, 15, ?)",
+      )
+      .run(Buffer.from([0x08, 0x0f, 0x20, 0x07]));
+    db2.close();
+    expect(
+      await check("end_turn", { hasAssistantResponse: true }),
+    ).toMatchObject({
+      kind: "transient",
+      reason: "provider_unavailable",
+    });
+
+    // Case 2: recovered once at idx=4, then ran a dangling tool call at idx=5 with no final planner step
+    const db3 = new Database(dbPath);
+    db3
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (4, 15, ?)",
+      )
+      .run(Buffer.from([0x08, 0x0f, 0x20, 0x03]));
+    db3
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (5, 132, ?)",
+      )
+      .run(Buffer.from("tool call"));
+    db3.close();
+    expect(
+      await check("end_turn", { hasAssistantResponse: true }),
+    ).toMatchObject({
+      kind: "transient",
+      reason: "provider_unavailable",
+    });
+
+    // Case 3: recovered at idx=6, then hit a NEW terminal step_type=17 at idx=7
+    const db4 = new Database(dbPath);
+    db4
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (6, 15, ?)",
+      )
+      .run(Buffer.from([0x08, 0x0f, 0x20, 0x03]));
+    db4
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (7, 17, ?)",
+      )
+      .run(Buffer.from("INTERNAL (code 500): upstream blew up"));
+    db4.close();
+    expect(
+      await check("end_turn", { hasAssistantResponse: true }),
+    ).toMatchObject({
+      kind: "transient",
+      reason: "upstream_internal",
+      httpStatus: "500",
+    });
+  });
+
+  test("parseAntigravityErrorStep and watchAntigravityTurnOutcome classify binary-adjacent transient network errors", async () => {
+    const now = 1_700_000_000_000;
+    // Protobuf field 6 wire type 2 tag byte 0x32 ('2') glued directly onto 'unexpected EOF'
+    expect(
+      parseAntigravityErrorStep(
+        "end_turn",
+        ";API error (attempt 1): stream reading error: unexpected EOF2'3d0d74d8-d991-44e9-a1ad-be244ce70c40-70",
+        now,
+      ),
+    ).toEqual({
+      kind: "transient",
+      reason: "provider_unavailable",
+      message:
+        "Antigravity lost its connection to the upstream model. Try again shortly.",
+    });
+
+    expect(
+      parseAntigravityErrorStep(
+        "end_turn",
+        "connection reset by peer2'abc-123",
+        now,
+      ),
+    ).toMatchObject({
+      kind: "transient",
+      reason: "provider_unavailable",
+    });
+
+    expect(
+      parseAntigravityErrorStep("end_turn", "broken pipeB'tail-bytes", now),
+    ).toMatchObject({
+      kind: "transient",
+      reason: "provider_unavailable",
+    });
+
+    // Binary protobuf step_type=17 payload (0x08 0x11 ... field 2 string + field 6 string starting with 0x32 '2')
+    const errMsg = Buffer.from(
+      "API error (attempt 1): stream reading error: unexpected EOF",
+    );
+    const stepUuid = Buffer.from("3d0d74d8-d991-44e9-a1ad-be244ce70c40-70");
+    const protoPayload = Buffer.concat([
+      Buffer.from([0x08, 0x11, 0x20, 0x03]),
+      Buffer.from([0x12, errMsg.length]),
+      errMsg,
+      Buffer.from([0x32, stepUuid.length]),
+      stepUuid,
+    ]);
+
+    const root = await tempDir();
+    const convDir = join(root, "antigravity-acp", "conversations");
+    await mkdir(convDir, { recursive: true });
+    const dbPath = join(convDir, "sess-proto.db");
+    const db = new Database(dbPath);
+    db.exec(
+      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+    );
+    db.close();
+
+    const check = await watchAntigravityTurnOutcome(
+      root,
+      "sess-proto",
+      () => now,
+    );
+    const db2 = new Database(dbPath);
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 17, ?)",
+      )
+      .run(protoPayload);
+    db2.close();
+
+    expect(await check("end_turn")).toEqual({
+      kind: "transient",
+      reason: "provider_unavailable",
+      message:
+        "Antigravity lost its connection to the upstream model. Try again shortly.",
+    });
+  });
+
+  test("full runtime turn succeeds when mid-turn step_type=17 recovers with a completed assistant reply", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const convDir = join(home, "antigravity-acp", "conversations");
+    await mkdir(convDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(home, "antigravity-acp", "acp_token.json"), "{}", {
+      mode: 0o600,
+    });
+    const sessionId = "agy-midturn-recover";
+    const dbPath = join(convDir, `${sessionId}.db`);
+    const initDb = new Database(dbPath);
+    initDb.exec(
+      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+    );
+    initDb
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 14, ?)",
+      )
+      .run(Buffer.from("init"));
+    initDb.close();
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({ jsonrpc: "2.0", id: frame.id, result: { sessionId } });
+        } else if (frame.method === "session/prompt") {
+          const db = new Database(dbPath);
+          db.query(
+            "INSERT INTO steps (idx, step_type, step_payload) VALUES (2, 17, ?)",
+          ).run(
+            Buffer.from(
+              "API error (attempt 1): stream reading error: unexpected EOF2'3d0d74d8",
+            ),
+          );
+          db.query(
+            "INSERT INTO steps (idx, step_type, step_payload) VALUES (3, 15, ?)",
+          ).run(Buffer.from([0x08, 0x0f, 0x20, 0x03]));
+          db.close();
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: {
+                  type: "text",
+                  text: "Research complete and saved to the wiki.",
+                },
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+    const session = await rt.openSession(makeSpec(cwd));
+    const got: RuntimeEvent[] = [];
+    for await (const ev of session.turn(
+      { text: "run research" },
+      new AbortController().signal,
+    )) {
+      got.push(ev);
+    }
+    await session.close();
+    expect(got.some((e) => e.type === "error")).toBe(false);
+    expect(got.some((e) => e.type === "done")).toBe(true);
+    expect(
+      got
+        .filter(
+          (e): e is Extract<RuntimeEvent, { type: "text" }> =>
+            e.type === "text",
+        )
+        .map((e) => e.text)
+        .join(""),
+    ).toBe("Research complete and saved to the wiki.");
+  });
+
   test("usage() falls back to cached stale usage when remainingMs <= 0 after authGate wait", async () => {
     const dataDir = await tempDir();
     const cwd = await tempDir();
@@ -6224,5 +6569,125 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     expect(peakLiveTransports).toBe(1);
     await taskA.close();
     expect(liveTransports).toBe(0);
+  });
+
+  test("sends Hub-repaired strict-valid JPEG bytes (including trimmed vendor trailers) cleanly to ACP without triggering invalid_image fallback", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const validJpegFixture = new Uint8Array(
+      await Bun.file(
+        join(
+          import.meta.dir,
+          "..",
+          "attachments",
+          "__fixtures__",
+          "sample-64x48-exif6.jpg",
+        ),
+      ).arrayBuffer(),
+    );
+    const withVendorTrailer = new Uint8Array(validJpegFixture.byteLength + 12);
+    withVendorTrailer.set(validJpegFixture, 0);
+    withVendorTrailer.set(
+      new TextEncoder().encode("MIUI_TRAILER"),
+      validJpegFixture.byteLength,
+    );
+
+    const prompts: Array<
+      Array<{ type: string; text?: string; mimeType?: string; data?: string }>
+    > = [];
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { promptCapabilities: { image: true } },
+            },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "agy-repaired-jpeg" },
+          });
+        } else if (frame.method === "session/prompt") {
+          const p = frame.params as {
+            sessionId: string;
+            prompt: Array<{
+              type: string;
+              text?: string;
+              mimeType?: string;
+              data?: string;
+            }>;
+          };
+          prompts.push(p.prompt);
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: p.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Decoded cleanly." },
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const events: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      {
+        text: "inspect repaired screenshot",
+        images: [
+          {
+            name: "Screenshot_2026-12-16-edit.jpg",
+            mediaType: "image/jpeg",
+            bytes: withVendorTrailer,
+          },
+        ],
+      },
+      new AbortController().signal,
+    )) {
+      events.push(e);
+    }
+
+    // Single attempt (no -32602 retry) carrying exact EOI-terminated JPEG bytes.
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.[1]).toEqual({
+      type: "image",
+      mimeType: "image/jpeg",
+      data: Buffer.from(validJpegFixture).toString("base64"),
+    });
+    expect(events).toEqual([
+      { type: "text", text: "Decoded cleanly." },
+      { type: "done" },
+    ]);
+    await session.close();
   });
 });

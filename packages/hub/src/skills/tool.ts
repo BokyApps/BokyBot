@@ -1,12 +1,4 @@
-/**
- * `skill_read` (K-01): progressive disclosure's second half. The prompt lists only enabled
- * skills' names and descriptions (`skillsPrompt`); the model loads a body, or one of the
- * skill's files, on demand through this Hub tool.
- *
- * Only skills the run's bot enables can be read, so a disabled or unknown name reads the
- * same as a missing one. Skills come from git repositories (K-02) and are untrusted text:
- * the loop taints the run with source `skill` (INV-10), and the output says so.
- */
+/** `skill_read` (K-01): progressive disclosure tool for enabled skills. */
 import { defineTool } from "@bokybot/protocol";
 import { z } from "zod";
 import {
@@ -30,9 +22,7 @@ export const skillReadDef = defineTool({
 });
 
 export function skillReadTool(options: {
-  /** The installed skills, read at call time so an install or removal shows up. */
   skills: () => readonly Skill[];
-  /** Called with the skill's name once a body or a file is returned (K-03's use counts). */
   recordUse?: (name: string) => void;
   maxChars?: number;
 }): HubTool {
@@ -40,8 +30,6 @@ export function skillReadTool(options: {
   return {
     def: skillReadDef,
     source: "skill",
-    // Unmodified bundled skills shipped with the Hub are trusted reference material; every
-    // third-party, learned, modified, or unlocked skill still taints the run via `taintSources`.
     taints: false,
     async run(args, ctx) {
       const name = String(args.name ?? "");
@@ -73,8 +61,6 @@ export function skillReadTool(options: {
         ),
         maxChars,
       );
-      // Only a read that actually returned something counts as use (K-03): the curator's idea
-      // of "unused" has to mean what it says.
       options.recordUse?.(skill.name);
       return {
         status: "ok",

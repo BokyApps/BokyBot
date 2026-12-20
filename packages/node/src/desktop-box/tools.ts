@@ -244,10 +244,9 @@ export function registerDesktopTool(
     switch (args.action) {
       case "open":
         return ok(
-          "The desktop is running. To let the person finish something themselves " +
-            "(a CAPTCHA, a 2FA code, a sign-in), call ask_person with a one-line reason: " +
-            "the chat shows them an Open desktop card, the run waits, and returns when " +
-            "they are done.",
+          `The desktop is running (${id}). An Open desktop button is shown to the user right in chat. ` +
+            "To pause and wait while the person finishes something themselves " +
+            "(a CAPTCHA, a 2FA code, a sign-in), call ask_person with a one-line reason.",
         );
       case "screenshot": {
         const name = `desktop-${ctx.callId.replace(/[^A-Za-z0-9_-]/g, "_")}.png`;
@@ -391,7 +390,9 @@ export function registerDesktopTool(
     if (args.boxId === undefined) {
       const running = boxes.filter((b) => b.state === "running");
       if (running.length === 1)
-        return ok(`The desktop is already running (${running[0]?.id}).`);
+        return ok(
+          `The desktop is already running (${running[0]?.id}). An Open desktop button is shown to the user right in chat.`,
+        );
       if (running.length > 1)
         return fail(
           "ambiguous",
@@ -409,7 +410,9 @@ export function registerDesktopTool(
     const target = named ?? boxes[0];
     if (target !== undefined) {
       if (target.state === "running")
-        return ok(`The desktop is already running (${target.id}).`);
+        return ok(
+          `The desktop is already running (${target.id}). An Open desktop button is shown to the user right in chat.`,
+        );
       // A start already in flight is reported, never doubled with a second box.
       if (target.state === "pulling" || target.state === "starting")
         return ok(startProgress(target));
@@ -449,7 +452,7 @@ export function registerDesktopTool(
     }
     manager.touch(outcome.box.id as DesktopBoxId);
     return ok(
-      `The desktop box is running (${outcome.box.id}). The user can open it themselves, ` +
+      `The desktop box is running (${outcome.box.id}). An Open desktop button is shown to the user right in chat, ` +
         "or you can work it with screenshot, click, type, key and scroll.",
     );
   }

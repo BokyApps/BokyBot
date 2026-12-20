@@ -35,15 +35,15 @@ import {
   findBwrap,
 } from "../../packages/hub/src/runtimes/acp.ts";
 import { runtimeSandbox } from "../../packages/hub/src/runtimes/approval.ts";
-import {
-  type FakeStep,
-  fakeRuntime,
-} from "../../packages/hub/src/runtimes/fake.ts";
 import { runtimeRegistry } from "../../packages/hub/src/runtimes/index.ts";
 import {
   rulesFolderPath,
   writeRulesFolder,
 } from "../../packages/hub/src/runtimes/rules.ts";
+import {
+  type FakeStep,
+  fakeRuntime,
+} from "../../packages/hub/testing/runtimes/fake.ts";
 
 const scratch: string[] = [];
 const temp = (tag: string) => {

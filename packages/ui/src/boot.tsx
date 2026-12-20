@@ -17,10 +17,12 @@ import {
 import { BotsSection } from "./bots/BotsPanel";
 import { BrainsPanel } from "./brains/BrainsPanel";
 import { applyStoredChatFontSize } from "./chat/chat-font.ts";
+import { useHubDictationSync } from "./chat/dictation-preferences.ts";
 import { clearAllDrafts } from "./chat/drafts.ts";
 import { CapabilitiesPanel } from "./connectors/CapabilitiesPanel";
 import { ConnectorsSection } from "./connectors/ConnectorsPanel";
 import { EmailAddressesPanel } from "./connectors/EmailAddressesPanel.tsx";
+import { ExternalAppsPanel } from "./connectors/ExternalAppsPanel.tsx";
 import { MemorySection } from "./connectors/KnowledgePanel";
 import { SkillsPanel } from "./connectors/SkillsPanel";
 import {
@@ -43,9 +45,11 @@ import {
   fragmentInviteToken,
 } from "./settings/auth-api";
 import { ChatFontControl } from "./settings/ChatFontControl.tsx";
+import { DictationSettings } from "./settings/DictationSettings.tsx";
 import { NotificationsPanel } from "./settings/NotificationsPanel.tsx";
 import { PeoplePanel } from "./settings/PeoplePanel";
 import { ProfileCard } from "./settings/ProfileCard.tsx";
+import { SecurityApprovalsSection } from "./settings/SecurityApprovalsPanel";
 import { SettingsPage } from "./settings/SettingsPage";
 import { ThemeControl } from "./settings/ThemeControl.tsx";
 import { useSignOutCoordinator } from "./settings/use-sign-out.ts";
@@ -57,13 +61,14 @@ import {
   safeStorage,
 } from "./shared/hub-config";
 import { browserPushEnv, syncBrowserPushSubscription } from "./shared/push.ts";
+import { UiModeProvider, WhenAdvanced } from "./shared/ui-mode.tsx";
 import {
   fragmentDeepLink,
   fragmentTab,
   redirectBrainRoute,
   tabUrl,
 } from "./shell/tabs";
-import { applyStoredTheme } from "./theme.ts";
+import { applyStoredTheme, useHubThemeSync } from "./theme.ts";
 import { HubUpdatesPanel } from "./updates/HubUpdateControl.tsx";
 import { VaultSection } from "./vault/VaultPanel";
 import "./styles.css";
@@ -72,6 +77,17 @@ import "./styles.css";
 // page that never opens it.
 applyStoredTheme();
 applyStoredChatFontSize();
+
+// The SPA manages its own scroll containers (and resets chats to the latest message on
+// navigation); prevent the browser / Android WebView from restoring stale scroll positions
+// across `popstate` transitions.
+try {
+  if ("scrollRestoration" in history) {
+    history.scrollRestoration = "manual";
+  }
+} catch {
+  // Opaque origin or sandboxed environment.
+}
 
 // Reading `sessionStorage` itself can throw (blocked cookies, an opaque origin, a sandboxed
 // iframe), not just calling it. `safeStorage` degrades to memory, so such a browser still gets
@@ -292,6 +308,9 @@ function Root() {
     };
   }, [client, session]);
 
+  useHubThemeSync(client);
+  useHubDictationSync(client);
+
   const again = () => setGeneration((g) => g + 1);
 
   // Live-testing fix 1: the account panel's sign-out acts on the first click. The live
@@ -445,8 +464,19 @@ function Root() {
                     ) : null,
                   // CN-04a: mail accounts and calendar feeds. A connector's secret goes to
                   // the vault; the tile shows only the account and where it goes.
+                  // External Bot Bridge: other programs linked to some of the user's
+                  // own bots, under the connectors; its token is shown once.
                   connectors: phase.client ? (
-                    <ConnectorsSection client={phase.client} />
+                    <>
+                      <ConnectorsSection client={phase.client} />
+                      <WhenAdvanced>
+                        <ExternalAppsPanel
+                          client={phase.client}
+                          api={api}
+                          totp={phase.totp}
+                        />
+                      </WhenAdvanced>
+                    </>
                   ) : null,
                   // OB-59: profile memory moved into the wiki, so Settings → Memory is the
                   // pointer to the Wiki tab and long-term memory. U-13's USER.md/MEMORY.md
@@ -466,13 +496,20 @@ function Root() {
                       owner={phase.owner}
                     />
                   ) : null,
+                  // Security and Approvals (decisions.md 2026-12-16): the unified home for
+                  // approval modes, Approval brain summary, and per-bot access/folders/devices/repos.
+                  security: phase.client ? (
+                    <SecurityApprovalsSection
+                      client={phase.client}
+                      owner={phase.owner}
+                    />
+                  ) : null,
                   // OB-44: the Registry was its own tab; it is a Settings section now, shown
                   // to the same people (everyone with a session).
                   registry: phase.client ? (
                     <RegistryTab auth={{ api, totp: phase.totp }} />
                   ) : null,
-                  // SV-03: the Secret Vault replaces Safety, and today's held secrets move
-                  // in below it as "Found in chats". `#settings/safety` lands here too.
+                  // SV-03: the Secret Vault and any held secrets waiting for review.
                   vault: phase.client ? (
                     <div className="flex min-w-0 flex-col gap-6">
                       <VaultSection
@@ -480,23 +517,11 @@ function Root() {
                         api={api}
                         totp={phase.totp}
                       />
-                      <section
-                        aria-label="Found in chats"
-                        className="flex min-w-0 flex-col gap-2"
-                      >
-                        <h2 className="text-base font-semibold">
-                          Found in chats
-                        </h2>
-                        <p className="text-xs text-muted">
-                          When a run comes across a key or a password, it is
-                          held here. You decide whether to keep it.
-                        </p>
-                        <QuarantineSection
-                          client={phase.client}
-                          api={api}
-                          totp={phase.totp}
-                        />
-                      </section>
+                      <QuarantineSection
+                        client={phase.client}
+                        api={api}
+                        totp={phase.totp}
+                      />
                     </div>
                   ) : null,
                   people: (
@@ -506,6 +531,8 @@ function Root() {
                       <ProfileCard />
                       <ThemeControl />
                       <ChatFontControl />
+                      {/* Voice dictation: how the mic behaves, synced to every device. */}
+                      <DictationSettings />
                       <AccountPanel api={api} onSignedOut={onSignedOut} />
                       {/* BE-01: the owner's own addresses, the only From that may instruct
                           a bot by mail. */}
@@ -567,10 +594,12 @@ const androidBridge = detectAndroidBridge();
 const desktopBridge = createDesktopBridge();
 createRoot(root).render(
   <StrictMode>
-    <AndroidBridgeProvider value={androidBridge}>
-      <DesktopBridgeProvider value={desktopBridge}>
-        <Root />
-      </DesktopBridgeProvider>
-    </AndroidBridgeProvider>
+    <UiModeProvider>
+      <AndroidBridgeProvider value={androidBridge}>
+        <DesktopBridgeProvider value={desktopBridge}>
+          <Root />
+        </DesktopBridgeProvider>
+      </AndroidBridgeProvider>
+    </UiModeProvider>
   </StrictMode>,
 );

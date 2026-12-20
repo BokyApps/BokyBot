@@ -1,7 +1,7 @@
 ---
 title: "Connectors"
 summary: "Connect your own email account, calendar, BokyDo, any MCP server and — optionally — a thousand apps through Composio, so your bots can search, read, send and reply without ever seeing your password"
-updated: "2026-12-08"
+updated: "2026-12-16"
 sources: []
 ---
 # Connectors
@@ -187,6 +187,18 @@ write asks.
 If the tile ever says **Sign in again** (you signed out of BokyDo, revoked the app there, or the
 sign-in went unused for 30 days), press it and allow BokyBot once more. Bots can't use that
 connection until you do; nothing else is lost.
+
+## Google Workspace (Official MCP)
+
+BokyBot includes ready-made presets for Google's six official Workspace MCP servers under **MCP servers**: **Google Gmail**, **Google Calendar**, **Google Drive**, **Google Docs**, **Google Sheets**, and **Google Tasks**. Google requires AI agents to use these official MCP servers starting February 1, 2027.
+
+1. Open Google Cloud Console → **APIs & Services → Credentials** and create an OAuth 2.0 **Web application** client.
+2. Enable **“Use this client for an AI-powered agent”** (Personal Mode on Google's free Standard Tier — up to 5,000 requests/day).
+3. Copy BokyBot's **Redirect URI** shown on the preset card and add it under **Authorized redirect URIs**.
+4. Enable the matching Google Workspace MCP server (for example `gmailmcp.googleapis.com`) in your Google Cloud project.
+5. Paste your **Client ID** and **Client Secret** into the preset tile and press **Sign in with Google**.
+
+Your Client Secret and OAuth tokens are encrypted in your [[bokybot-vault]] and never shown again. Google's Workspace AI Tools rules cap derived memory at 30 days; disconnecting a Google connector automatically purges its cached tool outputs and vault secrets.
 
 ## Add an MCP server by address
 

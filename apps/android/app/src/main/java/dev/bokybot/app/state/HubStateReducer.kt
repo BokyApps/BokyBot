@@ -15,8 +15,8 @@ import dev.bokybot.app.protocol.Task
 import dev.bokybot.app.protocol.TraceStep
 
 /**
- * Describes the incremental persistent changes produced by one batched reducer pass so Room can
- * apply a minimal SQLite transaction instead of rewriting the whole state snapshot.
+ * Describes the incremental persistent changes produced by one batched reducer pass so the cache can
+ * apply a minimal update instead of rewriting the whole state snapshot.
  *
  * Historical `trace_steps` are NEVER included here — traces remain purely in-memory LRU.
  */
@@ -73,7 +73,7 @@ object HubStateReducer {
 
   /**
    * Reduces a batch of events in a single mutable-draft pass, copying only the top-level maps
-   * actually mutated by events in the batch and producing a [HubCacheDelta] for Room.
+   * actually mutated by events in the batch and producing a [HubCacheDelta] for the cache.
    */
   fun applyBatch(
     state: HubState,
@@ -85,6 +85,7 @@ object HubStateReducer {
     }
 
     var lastSeq = state.lastSeq
+    var user = state.user
     var botsVersion = state.botsVersion
     var changed = false
 
@@ -429,6 +430,9 @@ object HubStateReducer {
           botsVersion++
           botsChanged = true
         }
+        // Notification categories live in the per-Hub preference cache, not in HubState.
+        is HubEvent.PushPreferencesChanged -> Unit
+        is HubEvent.ApprovalModeChanged -> user = user?.copy(approvalMode = event.mode)
         is HubEvent.Unknown -> Unit
       }
     }
@@ -450,6 +454,7 @@ object HubStateReducer {
     val nextState =
       state.copy(
         lastSeq = lastSeq,
+        user = user,
         bots = bots ?: state.bots,
         conversations = conversations ?: state.conversations,
         messages = messages ?: state.messages,

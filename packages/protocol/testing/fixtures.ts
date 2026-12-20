@@ -14,6 +14,7 @@ import type {
   Device,
   DeviceId,
   DeviceInfo,
+  DeviceUpdateView,
   Event,
   GitAccountView,
   GitRepoSummary,
@@ -169,6 +170,19 @@ function device(
     createdAt: T0,
   };
 }
+
+export const deviceUpdate: DeviceUpdateView = {
+  deviceId: ids.vm,
+  online: true,
+  nodeVersion: vmInfo.nodeVersion,
+  nodeCommit: null,
+  targetName: "bokybot-node-linux-x64",
+  updateAvailable: true,
+  pushSupported: true,
+  stage: "downloading",
+  progressPct: 40,
+  updateId: "nup_0123456789abcdef",
+};
 
 export const vm = device(ids.vm, "VM", "server", vmInfo);
 export const pc = device(ids.pc, "Sarel's PC", "desktop", pcInfo);
@@ -915,5 +929,67 @@ export const events: Event[] = [
     ts: T0 + 110_000,
     type: "device.deleted",
     data: { deviceId: ids.phone },
+  },
+  {
+    seq: 43,
+    ts: T0 + 111_000,
+    type: "run.text",
+    data: {
+      runId: run.id,
+      conversationId: ids.conversation,
+      text: "Your VM home has",
+    },
+  },
+  // A notification category toggled on another device: clients update the categories
+  // they gate local notifications with. It wakes nobody.
+  {
+    seq: 44,
+    ts: T0 + 112_000,
+    type: "push.preferences.changed",
+    data: {
+      preferences: {
+        messages: true,
+        approvals: true,
+        errors: true,
+        routines: true,
+        tasks: true,
+      },
+    },
+  },
+  // Account-wide approval mode changed on another device: clients sync live.
+  {
+    seq: 45,
+    ts: T0 + 113_000,
+    type: "user.approvalMode.changed",
+    data: { mode: "auto" },
+  },
+  // A per-bot, per-device approval mode changed on another device: clients sync live.
+  {
+    seq: 46,
+    ts: T0 + 114_000,
+    type: "approval.botDeviceMode.changed",
+    data: { botId: ids.boss, deviceId: ids.pc, mode: "yolo" },
+  },
+  // UI appearance preferences changed on another device: every connected client updates live.
+  {
+    seq: 47,
+    ts: T0 + 115_000,
+    type: "user.preferences.changed",
+    data: {
+      preferences: {
+        themeScheme: "catppuccin",
+        themeMode: "dark",
+        dictationAutoSend: false,
+        dictationLanguage: "af",
+        dictationVocabulary: "BokyBot, Hilda",
+        dictationShortcut: "Ctrl+Shift+Space",
+      },
+    },
+  },
+  {
+    seq: 48,
+    ts: T0 + 116_000,
+    type: "device.update",
+    data: { device: deviceUpdate },
   },
 ];

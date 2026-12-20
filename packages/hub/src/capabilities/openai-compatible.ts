@@ -1,3 +1,4 @@
+// DF-27: OpenAI-compatible capability adapters (image, tts, stt).
 import {
   CapabilityInput,
   CapabilityOffer,
@@ -5,110 +6,81 @@ import {
   type Provider,
 } from "@bokybot/protocol";
 import { attachmentMediaType } from "../attachments/store.ts";
-import { egressPolicy, type PinnedFetch, pinnedFetch } from "../net/egress.ts";
-import { type Lookup, resolveHost } from "../providers/hosts.ts";
+import type { PinnedFetch } from "../net/egress.ts";
+import type { Lookup } from "../providers/hosts.ts";
 import type { FetchLike } from "../providers/types.ts";
-import { clipOutput, stripInvisible, toolError } from "../tools/types.ts";
-import { readUpTo, withAbort } from "../tools/web/fetch.ts";
+import { toolError } from "../tools/types.ts";
+import { withAbort } from "../tools/web/fetch.ts";
+import {
+  buildSttForm,
+  checkMediaKind,
+  decodeBase64Media,
+  okMedia,
+  PublicFetchError,
+  parseSttResult,
+  publicMediaGet,
+  readBodyUpTo,
+  readJsonBody,
+  validAudioAttachment,
+} from "./http.ts";
 import type { CapabilityAdapter, CapabilityResult } from "./registry.ts";
 
 const NANO_MODELS =
   "https://api.nano-gpt.com/api/v1/image-models?detailed=true";
-const isNano = (p: Provider) =>
-  p.baseUrl !== undefined && new URL(p.baseUrl).hostname === "api.nano-gpt.com";
+const NANO_TTL_MS = 5 * 60_000;
 
-/** DF-27: provider credentials stay in the service; result downloads never receive them. */
+function isNano(p: Provider): boolean {
+  if (!p.baseUrl) return false;
+  try {
+    return new URL(p.baseUrl).hostname === "api.nano-gpt.com";
+  } catch {
+    return false;
+  }
+}
+
 export function openAiCapabilityAdapters(options: {
   providerFetch?: (provider: Provider) => FetchLike;
   fetch?: PinnedFetch;
   lookup?: Lookup;
 }): CapabilityAdapter[] {
-  const fetchPublic = options.fetch ?? pinnedFetch;
-  const policy = egressPolicy();
-  async function publicGet(
-    url: string,
-    signal: AbortSignal,
-  ): Promise<Response> {
-    signal.throwIfAborted();
-    let target = new URL(url);
-    for (let hop = 0; hop <= 3; hop++) {
-      if (
-        !["https:", "http:"].includes(target.protocol) ||
-        target.username ||
-        target.password ||
-        target.href.length > 4000
-      )
-        throw new Error("invalid media URL");
-      const addresses = await withAbort(
-        resolveHost(target.hostname, options.lookup),
-        signal,
-      );
-      if (!addresses || policy.check(addresses) !== "ok")
-        throw new Error("media address refused");
-      const response = await withAbort(
-        fetchPublic(
-          target.href,
-          {
-            method: "GET",
-            headers: {},
-            redirect: "manual",
-            signal,
-          },
-          addresses,
-        ),
-        signal,
-      );
-      if (![301, 302, 303, 307, 308].includes(response.status)) return response;
-      await response.body?.cancel();
-      const location = response.headers.get("location");
-      if (!location) throw new Error("invalid media redirect");
-      target = new URL(location, target);
-    }
-    throw new Error("too many media redirects");
-  }
-  async function bytes(response: Response, max: number, signal: AbortSignal) {
-    const body = await withAbort(readUpTo(response, max, signal), signal);
-    if (body.cut || body.bytes.length === 0)
-      throw new Error("invalid or oversized response");
-    return body.bytes;
-  }
+  const getOpts = {
+    fetch: options.fetch,
+    lookup: options.lookup,
+    allowHttp: true,
+  };
   const matches = (p: Provider) =>
     p.kind === "openai-compatible" &&
     p.baseUrl !== undefined &&
     (p.auth === "api_key" || p.auth === "none");
-  const modelList = (models: unknown): string[] =>
+  const modelList = (models: unknown) =>
     CapabilityOffer.shape.models.parse(models);
-  const NANO_MODELS_TTL_MS = 5 * 60_000;
-  let nanoModelsCache: { at: number; models: string[] } | undefined;
-  let nanoModelsPending: Promise<string[]> | undefined;
+
+  let nanoCache: { at: number; models: string[] } | undefined;
+  let nanoPending: Promise<string[]> | undefined;
   const models = async (p: Provider): Promise<string[]> => {
     if (!isNano(p)) return modelList(p.models);
-    if (nanoModelsCache && Date.now() - nanoModelsCache.at < NANO_MODELS_TTL_MS)
-      return nanoModelsCache.models;
-    if (nanoModelsPending) return nanoModelsPending;
+    if (nanoCache && Date.now() - nanoCache.at < NANO_TTL_MS)
+      return nanoCache.models;
+    if (nanoPending) return nanoPending;
     const task = (async () => {
       const signal = AbortSignal.timeout(15_000);
-      const response = await publicGet(NANO_MODELS, signal);
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error("image model discovery failed");
-      }
-      const json: { data?: { id?: unknown }[] } = JSON.parse(
-        new TextDecoder().decode(
-          await bytes(response, 2 * 1024 * 1024, signal),
-        ),
-      );
+      const json = (await readJsonBody(
+        await publicMediaGet(NANO_MODELS, signal, getOpts),
+        2 * 1024 * 1024,
+        signal,
+      )) as { data?: { id?: unknown }[] };
       if (!Array.isArray(json.data))
         throw new Error("invalid image model list");
       const parsed = modelList(json.data.map((m) => m.id));
-      nanoModelsCache = { at: Date.now(), models: parsed };
+      nanoCache = { at: Date.now(), models: parsed };
       return parsed;
     })().finally(() => {
-      if (nanoModelsPending === task) nanoModelsPending = undefined;
+      if (nanoPending === task) nanoPending = undefined;
     });
-    nanoModelsPending = task;
+    nanoPending = task;
     return task;
   };
+
   return (["image", "tts", "stt"] as const).map(
     (slot): CapabilityAdapter => ({
       slot,
@@ -123,8 +95,8 @@ export function openAiCapabilityAdapters(options: {
             "capability_unavailable",
             "the selected provider is unavailable",
           );
-        const fetch = ctx.fetch ?? options.providerFetch?.(ctx.provider);
-        if (!fetch)
+        const fetchFn = ctx.fetch ?? options.providerFetch?.(ctx.provider);
+        if (!fetchFn)
           return toolError(
             "capability_unavailable",
             "the selected capability has no transport",
@@ -137,60 +109,53 @@ export function openAiCapabilityAdapters(options: {
           signal.throwIfAborted();
           const { model, options: settings } = ctx.selection;
           const baseUrl = ctx.provider.baseUrl?.replace(/\/+$/, "");
+
+          const failRes = async (res: Response) => {
+            await res.body?.cancel();
+            return toolError(
+              "capability_failed",
+              res.status === 401 || res.status === 403
+                ? "the capability endpoint refused the provider credential"
+                : "the selected capability endpoint failed",
+            );
+          };
+
           if (slot === "stt") {
-            if (
-              !ctx.attachment ||
-              ctx.attachment.size > LIMITS.attachmentBytes ||
-              !ctx.attachment.type.startsWith("audio/")
-            )
+            if (!validAudioAttachment(ctx.attachment))
               return toolError(
                 "invalid_input",
                 "an audio attachment is required",
               );
-            const form = new FormData();
-            form.set("model", model);
-            form.set("file", ctx.attachment, "audio");
-            const response = await withAbort(
-              fetch(`${baseUrl}/audio/transcriptions`, {
+            const res = await withAbort(
+              fetchFn(`${baseUrl}/audio/transcriptions`, {
                 method: "POST",
-                body: form,
+                body: buildSttForm(
+                  model,
+                  ctx.attachment,
+                  parsed.data.language ?? settings?.language,
+                  parsed.data.prompt,
+                ),
                 redirect: "manual",
                 signal,
               }),
               signal,
             );
-            if (!response.ok) {
-              await response.body?.cancel();
-              return toolError(
-                "capability_failed",
-                response.status === 401 || response.status === 403
-                  ? "the capability endpoint refused the provider credential"
-                  : "the selected capability endpoint failed",
-              );
-            }
-            const json: { text?: unknown } = JSON.parse(
-              new TextDecoder().decode(
-                await bytes(response, LIMITS.toolOutput * 4, signal),
-              ),
-            );
-            if (typeof json.text !== "string" || json.text.trim() === "")
-              throw new Error("missing transcript");
-            return {
-              status: "ok",
-              ...clipOutput(stripInvisible(json.text), LIMITS.toolOutput),
-            };
+            return res.ok
+              ? await parseSttResult(res, LIMITS.toolOutput * 4, signal)
+              : failRes(res);
           }
+
           if (!parsed.data.text)
             return toolError("invalid_input", "text is required");
           const format = settings?.response_format ?? "b64_json";
-          if (slot === "image" && !["b64_json", "url"].includes(format)) {
+          if (slot === "image" && format !== "b64_json" && format !== "url")
             return toolError(
               "invalid_input",
               "the image response format is unsupported",
             );
-          }
-          const response = await withAbort(
-            fetch(
+
+          const res = await withAbort(
+            fetchFn(
               `${baseUrl}/${slot === "image" ? "images/generations" : "audio/speech"}`,
               {
                 method: "POST",
@@ -203,10 +168,11 @@ export function openAiCapabilityAdapters(options: {
                         model,
                         prompt: parsed.data.text,
                         n: 1,
-                        ...(settings?.size ? { size: settings.size } : {}),
-                        ...(isNano(ctx.provider) || settings?.response_format
-                          ? { response_format: format }
-                          : {}),
+                        ...(settings?.size && { size: settings.size }),
+                        ...((isNano(ctx.provider) ||
+                          settings?.response_format) && {
+                          response_format: format,
+                        }),
                       }
                     : {
                         model,
@@ -219,71 +185,55 @@ export function openAiCapabilityAdapters(options: {
             ),
             signal,
           );
-          if (!response.ok) {
-            await response.body?.cancel();
-            return toolError(
-              "capability_failed",
-              response.status === 401 || response.status === 403
-                ? "the capability endpoint refused the provider credential"
-                : "the selected capability endpoint failed",
-            );
-          }
+          if (!res.ok) return failRes(res);
+
           if (slot === "tts") {
-            const audio = await bytes(response, LIMITS.attachmentBytes, signal);
+            const audio = await readBodyUpTo(
+              res,
+              LIMITS.attachmentBytes,
+              signal,
+            );
             if (attachmentMediaType(audio) !== "audio/mpeg")
               throw new Error("invalid speech bytes");
-            return {
-              status: "ok",
-              output: "Speech generated.",
-              truncated: false,
-              media: {
-                bytes: audio,
-                mediaType: "audio/mpeg",
-              },
-            };
+            return okMedia("Speech generated.", audio, "audio/mpeg");
           }
-          const json: { data?: { b64_json?: unknown; url?: unknown }[] } =
-            JSON.parse(
-              new TextDecoder().decode(
-                await bytes(
-                  response,
-                  Math.ceil((LIMITS.attachmentBytes * 4) / 3) + 65536,
-                  signal,
-                ),
-              ),
-            );
-          const image = json.data?.[0];
-          let data: Uint8Array;
-          if (typeof image?.b64_json === "string") {
-            data = Buffer.from(image.b64_json, "base64");
-            if (Buffer.from(data).toString("base64") !== image.b64_json)
-              throw new Error("invalid image encoding");
-          } else if (typeof image?.url === "string") {
-            const download = await publicGet(image.url, signal);
-            if (!download.ok) {
-              await download.body?.cancel();
-              return toolError(
-                "image_download_failed",
-                [401, 403, 404, 410].includes(download.status)
-                  ? "the generated image URL expired or is unavailable; generate it again"
-                  : "the generated image could not be downloaded",
-              );
-            }
-            data = await bytes(download, LIMITS.attachmentBytes, signal);
-          } else throw new Error("missing image");
-          const mediaType = attachmentMediaType(data);
-          if (
-            !data.length ||
-            data.length > LIMITS.attachmentBytes ||
-            !mediaType?.startsWith("image/")
-          )
-            throw new Error("invalid image bytes");
-          return {
-            status: "ok",
-            output: "Image generated.",
-            truncated: false,
-            media: { bytes: data, mediaType },
+
+          const json = (await readJsonBody(
+            res,
+            Math.ceil((LIMITS.attachmentBytes * 4) / 3) + 65536,
+            signal,
+          )) as {
+            data?: { b64_json?: unknown; url?: unknown }[];
           };
+          const image = json.data?.[0];
+          let data: Uint8Array | null = null;
+          if (typeof image?.b64_json === "string") {
+            data = decodeBase64Media(image.b64_json);
+            if (!data) throw new Error("invalid image encoding");
+          } else if (typeof image?.url === "string") {
+            try {
+              data = await readBodyUpTo(
+                await publicMediaGet(image.url, signal, getOpts),
+                LIMITS.attachmentBytes,
+                signal,
+              );
+            } catch (e) {
+              if (e instanceof PublicFetchError && e.kind === "http_error") {
+                return toolError(
+                  "image_download_failed",
+                  [401, 403, 404, 410].includes(e.status ?? 0)
+                    ? "the generated image URL expired or is unavailable; generate it again"
+                    : "the generated image could not be downloaded",
+                );
+              }
+              throw e;
+            }
+          } else {
+            throw new Error("missing image");
+          }
+          const mediaType = checkMediaKind(data, "image");
+          if (!mediaType) throw new Error("invalid image bytes");
+          return okMedia("Image generated.", data, mediaType);
         } catch {
           return toolError(
             "capability_failed",

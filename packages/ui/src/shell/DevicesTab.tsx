@@ -3,33 +3,30 @@ import {
   useConnection,
   useDesktop,
   useDevices,
+  useDeviceUpdates,
   useHubClient,
 } from "@bokybot/client/react";
 import {
-  type ApprovalMode,
-  DEFAULT_APPROVAL_MODE,
   type DesktopBoxView,
   type Device,
   type DeviceId,
   ErrorCode,
   UserId,
 } from "@bokybot/protocol";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { DESKTOP_UNSUPPORTED_TEXT } from "../devices/DesktopPanel.tsx";
 import { DeviceApprove } from "../devices/DeviceApprove.tsx";
 import { DeviceBotsEditor } from "../devices/DeviceBots.tsx";
 import { DeviceFactsPanel } from "../devices/DeviceFacts.tsx";
 import {
-  ApprovalModePicker,
   DeviceSettings,
-  MODE_LABEL,
   type ShareMember,
-  YOLO_CONFIRM,
 } from "../devices/DeviceSettings.tsx";
 import { DevicesView } from "../devices/DevicesView";
 import { InstallNodePanel } from "../devices/InstallNodePanel.tsx";
 import { Reauth } from "../settings/AccountPanel";
 import type { Member } from "../settings/auth-api";
+import { useOpenSecuritySettings } from "../settings/SecurityApprovalsPanel.tsx";
 import { useInlineEditor } from "../shared/inline-editor.ts";
 import type { ShellAuth } from "./types.ts";
 
@@ -46,13 +43,14 @@ const ACTION_FAILED = "Couldn't do that. Try again.";
 const NEEDS_ACCOUNT = "Sign in with your account to change this.";
 
 /**
- * The devices tab (U-05, U-13): the list, plus the account-wide approval mode (H-13) and one
- * device's settings (policy, sharing, proxy tokens).
+ * The devices tab (U-05, U-13): the list and one device's settings (sharing, proxy tokens,
+ * desktop). Approval modes live in Settings → Security and Approvals (decisions.md
+ * 2026-12-16); this tab only links there.
  *
- * The container reads the client SDK and runs the step-up flow; `DevicesView`,
- * `ApprovalModePicker` and `DeviceSettings` stay presentational. There is one `pending` action
- * rather than one per button, so every action that needs a recent sign-in (revoke, delete,
- * set mode, set policy, share, revoke proxy tokens) parks itself the same way.
+ * The container reads the client SDK and runs the step-up flow; `DevicesView` and
+ * `DeviceSettings` stay presentational. There is one `pending` action rather than one per
+ * button, so every action that needs a sign-in (revoke, delete, share, revoke proxy tokens)
+ * parks itself the same way.
  */
 export function DevicesTab({
   auth,
@@ -64,12 +62,29 @@ export function DevicesTab({
   const devices = useDevices();
   const connection = useConnection();
   const client = useHubClient();
-  /**
-   * The approval mode picked in this session. Until one is picked, the Hub's copy is what shows:
-   * `client.user` can arrive after mount, so freezing the default at mount would render Manual
-   * on an account that is actually Smart.
-   */
-  const [chosen, setChosen] = useState<ApprovalMode>();
+  const updates = useDeviceUpdates();
+  const [updateError, setUpdateError] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new device snapshot invalidates server-side eligibility.
+  useEffect(() => {
+    if (
+      connection.state !== "live" ||
+      typeof client.deviceUpdateStatus !== "function"
+    )
+      return;
+    let active = true;
+    // Refresh eligibility on a device hello, disconnection or pairing as well as Hub reconnect.
+    void client.deviceUpdateStatus().then(
+      () => {
+        if (active) setUpdateError(false);
+      },
+      (error) => {
+        if (active) setUpdateError(error?.code !== ErrorCode.MethodNotFound);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [client, connection.state, devices]);
   // DF-18: the device whose settings are open, inside its own row of the list.
   const editor = useInlineEditor<DeviceId>(initialManageDeviceId);
   const editing = editor.editing;
@@ -89,7 +104,7 @@ export function DevicesTab({
   // From the connection, not `client.user`: that getter is a snapshot, and the user arrives after
   // `client.auth`, so reading it at render would leave the Settings buttons and the mode stale.
   const owner = connection.user;
-  const mode = chosen ?? owner?.approvalMode ?? DEFAULT_APPROVAL_MODE;
+  const openSecurity = useOpenSecuritySettings();
   // RA-17: the owner's own joined devices, for a bot on "all" moved to a list.
   const ownDeviceIds = devices
     .filter((d) => d.userId === owner?.id && d.revokedAt === undefined)
@@ -134,6 +149,31 @@ export function DevicesTab({
     }
   };
 
+  const rename = async (
+    device: Device,
+    name: string | null,
+  ): Promise<boolean> => {
+    if (running.current) return false;
+    running.current = true;
+    setInFlight(true);
+    setMessage(undefined);
+    try {
+      const r = await client.deviceRename(device.id, name);
+      setMessage(
+        name === null
+          ? `Reset device name to ${r.device.name}.`
+          : `Renamed to ${r.device.name}.`,
+      );
+      return true;
+    } catch {
+      setMessage(ACTION_FAILED);
+      return false;
+    } finally {
+      running.current = false;
+      setInFlight(false);
+    }
+  };
+
   const revoke = (device: Device) =>
     void run(async () => {
       const r = await client.deviceRevoke(device.id);
@@ -146,23 +186,6 @@ export function DevicesTab({
       if (r.deleted && editing === device.id) editor.close();
       setMessage(r.deleted ? `${device.name} was deleted.` : ACTION_FAILED);
     });
-
-  /**
-   * YOLO is confirmed before anything is sent, not inside the action (H-13): a step-up retry
-   * would otherwise put the same question to the person twice.
-   */
-  const confirmYolo = (next: ApprovalMode) =>
-    next !== "yolo" || window.confirm(YOLO_CONFIRM);
-
-  const changeMode = (next: ApprovalMode) => {
-    if (!confirmYolo(next)) return;
-    void run(async () => {
-      const r = await client.setApprovalMode(next);
-      const saved = r.user.approvalMode ?? DEFAULT_APPROVAL_MODE;
-      setChosen(saved);
-      setMessage(`Approval mode saved: ${MODE_LABEL[saved]}.`);
-    });
-  };
 
   const manage = (device: Device, opener: HTMLElement) => {
     editor.open(device.id, opener);
@@ -235,22 +258,7 @@ export function DevicesTab({
           ownerId={owner.id}
           busy={inFlight}
           {...(message ? { message } : {})}
-          onSetMode={(m) => {
-            if (!confirmYolo(m)) return;
-            void run(async () => {
-              const r = await client.deviceSetPolicy({
-                deviceId: open.id,
-                mode: m,
-              });
-              setMessage(`Saved: ${r.device.name} is now on ${MODE_LABEL[m]}.`);
-            });
-          }}
-          onSetPolicy={(policy) => {
-            void run(async () => {
-              await client.deviceSetPolicy({ deviceId: open.id, policy });
-              setMessage("Policy saved.");
-            });
-          }}
+          onOpenSecurity={openSecurity}
           onShare={(userId, shared) => {
             void run(async () => {
               await client.deviceShare({
@@ -342,16 +350,55 @@ export function DevicesTab({
   }
 
   return (
-    // A column with a gap: the picker and the list are separate cards.
+    // A column with a gap: the approvals link and the list are separate cards.
     <div className="flex flex-col gap-3">
-      <ApprovalModePicker mode={mode} busy={inFlight} onChange={changeMode} />
+      <section className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border bg-surface p-3">
+        <p className="min-w-0 text-sm text-muted">
+          Approval modes for your bots and devices are set in one place.
+        </p>
+        <button
+          type="button"
+          onClick={openSecurity}
+          className="min-h-11 max-w-full rounded-card border border-border px-3 py-2 text-sm font-medium"
+        >
+          Manage approval modes in Security and Approvals
+        </button>
+      </section>
 
+      {updateError ? (
+        <p role="status" className="text-sm text-muted">
+          Couldn’t refresh node update status.
+        </p>
+      ) : null}
       <DevicesView
         devices={devices}
+        updates={updates}
+        updateBusy={inFlight}
+        onUpdate={(update) =>
+          void run(async () => {
+            if (update.stage === "queued")
+              await client.deviceUpdateCancel(update.deviceId);
+            else
+              await client.deviceUpdatePush(update.deviceId, {
+                queueIfOffline: !update.online,
+              });
+          })
+        }
+        onUpdateAll={() =>
+          void run(async () => {
+            const result = await client.deviceUpdatePushAll({
+              queueIfOffline: true,
+            });
+            setMessage(
+              `${result.pushed.length} started, ${result.queued.length} queued, ${result.skipped.length} skipped.`,
+            );
+          })
+        }
         connectionState={connection.state}
         // A device shared with us follows its owner's policy (H-13), so there is nothing to
         // open on it.
         canManage={(d) => d.userId === owner?.id}
+        onRename={rename}
         onManage={manage}
         editorFor={settingsFor}
         {...(auth

@@ -12,9 +12,9 @@ import {
   type Run,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { AgentLoop, SendParams } from "../agent/loop.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { servedBotRunner } from "./served.ts";
 
 type Sent = Awaited<ReturnType<AgentLoop["send"]>>;

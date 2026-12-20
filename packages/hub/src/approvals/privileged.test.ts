@@ -5,10 +5,12 @@
  */
 import { describe, expect, test } from "bun:test";
 import {
+  formatVaultSshTarget,
   isPrivilegedCall,
   isPrivilegedDiagnostics,
   privilegedHelper,
   privilegedSummary,
+  vaultSshSummary,
 } from "./privileged.ts";
 
 describe("privilegedHelper", () => {
@@ -41,7 +43,7 @@ describe("privilegedHelper", () => {
     }
   });
 
-  test("a helper anywhere in the line asks, so no shell grammar hides one", () => {
+  test("a helper in any command position asks, while non-command argument mentions do not", () => {
     for (const line of [
       "ls && sudo rm -rf x",
       "cat f | sudo tee out",
@@ -57,13 +59,22 @@ describe("privilegedHelper", () => {
       "find . -exec sudo rm {} +",
       'bash -lc "sudo id"',
       "sh -c 'sudo id'",
-      "echo {sudo,id}",
+      "{sudo,id} whoami",
       "ls\nsudo id",
     ]) {
       expect(privilegedHelper(line)).toBe("sudo");
     }
-    // The price: a helper's name as an argument asks too. One question, never root.
-    expect(privilegedHelper("grep sudo /var/log/auth.log")).toBe("sudo");
+    for (const nonCommand of [
+      "echo sudo",
+      "echo 'sudo rm -rf /'",
+      'echo "sudo id"',
+      "grep sudo /var/log/auth.log",
+      "git commit -m 'fix sudo prompt'",
+      "echo {sudo,id}",
+      "sh -c 'echo sudo'",
+    ]) {
+      expect(privilegedHelper(nonCommand)).toBeNull();
+    }
   });
 });
 
@@ -96,10 +107,22 @@ describe("isPrivilegedCall", () => {
     ).toContain(": pkexec gparted —");
   });
 
-  test("among the rest, only the host-running tools carry a command line", () => {
+  test("among the rest, only the host-running tools (and vault_ssh) carry a command line", () => {
     expect(
       isPrivilegedCall({ tool: "shell", args: { command: "sudo ls" } }),
     ).toBe(true);
+    expect(
+      isPrivilegedCall({
+        tool: "vault_ssh",
+        args: { host: "prod", command: "sudo systemctl restart nginx" },
+      }),
+    ).toBe(true);
+    expect(
+      isPrivilegedCall({
+        tool: "vault_ssh",
+        args: { host: "prod", command: "systemctl status nginx" },
+      }),
+    ).toBe(false);
     expect(
       isPrivilegedCall({ tool: "sandbox", args: { command: "sudo ls" } }),
     ).toBe(false);
@@ -152,6 +175,50 @@ describe("privilegedSummary", () => {
       "d".repeat(500),
     );
     expect(summary.length).toBeLessThan(1_500);
+  });
+
+  test("vault_ssh shows remote SSH target and omits Hub / home folder / extra environment wording", () => {
+    const cmd =
+      "uptime; free -h; su - sarel -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user status bokybot-node.service --no-pager -n 15' 2>&1 || true";
+    const summary = privilegedSummary(
+      { item: "vlt_devbox01", host: "166.0.104.211", command: cmd },
+      "the Hub",
+      "vault_ssh",
+    );
+    expect(summary).toBe(
+      `This command asks for root over SSH on 166.0.104.211: ${cmd}`,
+    );
+    expect(summary).not.toContain("on the Hub");
+    expect(summary).not.toContain("home folder");
+    expect(summary).not.toContain("extra environment");
+
+    expect(
+      vaultSshSummary(
+        { host: "166.0.104.211", command: cmd },
+        { name: "Devbox", sshUsername: "root" },
+        true,
+      ),
+    ).toBe(
+      `This command asks for root over SSH on Devbox (root@166.0.104.211): ${cmd}`,
+    );
+
+    expect(
+      vaultSshSummary(
+        { host: "166.0.104.211", port: 2222, command: "uptime; free -h" },
+        { name: "Devbox", sshUsername: "sarel" },
+        false,
+      ),
+    ).toBe(
+      "Run over SSH on Devbox (sarel@166.0.104.211:2222): uptime; free -h",
+    );
+
+    expect(
+      formatVaultSshTarget(
+        { host: "devbox.example.com" },
+        { name: "devbox.example.com" },
+      ),
+    ).toBe("devbox.example.com");
+    expect(formatVaultSshTarget({})).toBe("a remote SSH host");
   });
 });
 

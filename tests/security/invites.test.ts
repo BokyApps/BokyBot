@@ -144,7 +144,7 @@ test("guessing invite tokens locks that address out", async () => {
   expect((await h.accept(real, "anna")).status).toBe(429);
 });
 
-test("owner-only: a member can't invite, list or disable anyone, and inviting needs step-up", async () => {
+test("owner-only: a member can't invite, list or disable anyone; the owner's active session invites without a recent sign-in", async () => {
   const h = await hub();
   const member = h.cookieOf(
     await h.accept(h.tokenOf((await h.invite()).body.link), "anna"),
@@ -163,10 +163,12 @@ test("owner-only: a member can't invite, list or disable anyone, and inviting ne
       )
     ).status,
   ).toBe(403);
+  // Past the old 10-minute window, the owner's active session still invites at once.
   h.clock.t += REAUTH_MS + 1000;
-  const stale = await h.invite();
-  expect(stale.r.status).toBe(403);
-  expect((stale.body as { error?: string }).error).toBe("reauth_required");
+  const later = await h.invite();
+  expect(later.r.status).toBe(201);
+  // The member still can't, however active their own session is.
+  expect((await h.invite(member)).r.status).toBe(403);
 });
 
 test("INV-04: a member gets a chat with the bot the owner shares, owns no bots, and sees none of the owner's chats", async () => {

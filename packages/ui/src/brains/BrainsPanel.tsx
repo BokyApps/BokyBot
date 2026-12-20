@@ -36,6 +36,7 @@ import { BrainLogo, BrainMarkGlyph, harnessMark } from "./brain-logos.tsx";
 import {
   accountsOf,
   HarnessBrainCard,
+  shouldShowHarnessAccount,
   useHarnessBrains,
 } from "./HarnessBrains";
 import { useProviderRead } from "./useProviderRead";
@@ -212,6 +213,10 @@ export function BrainsPanel({
   const [adding, setAdding] = useState(false);
   const [apiAdd, setApiAdd] = useState(false);
   const [account, setAccount] = useState<{ runtimeId: ManagedRuntimeId }>();
+  const [revealed, setRevealed] = useState<ReadonlySet<ManagedRuntimeId>>(
+    () => new Set(),
+  );
+  const [revealedOpen, setRevealedOpen] = useState<ManagedRuntimeId>();
   const [notice, setNotice] = useState<string>();
   // Only an explicit Add click starts login. Reconnects never repeat a mutation.
   // biome-ignore lint/correctness/useExhaustiveDependencies: each request object represents one owner click
@@ -234,36 +239,60 @@ export function BrainsPanel({
       prev ? { ...prev, settings: { ...prev.settings, approval } } : prev,
     );
   const entries: Entry[] = [];
+  const hiddenHarnesses: ManagedRuntimeId[] = [];
   if (data) {
     const { settings } = data;
     if (!brains.hidden) {
       HARNESS_ORDER.forEach((id, group) => {
         const harness = brains.harnesses?.find((h) => h.id === id);
         if (harness?.adapter !== "ready") return;
+        const runtime = settings.runtimes.find((r) => r.id === id);
         const state = cardState(harness);
+        let shown = 0;
         for (const account of accountsOf(harness, state)) {
+          const key = `harness:${id}:${account.id}`;
+          const signingIn =
+            brains.signIn?.id === id &&
+            (brains.signIn.accountId ?? "default") === account.id;
+          const restarting =
+            brains.restart?.id === id &&
+            brains.restart.accountId === account.id;
+          if (
+            !shouldShowHarnessAccount({
+              runtimeId: id,
+              harness,
+              account,
+              runtime,
+              settings,
+              installing: brains.installing === id,
+              signingIn,
+              restarting,
+              revealed: revealed.has(id) || initialExpanded === key,
+            })
+          ) {
+            continue;
+          }
+          shown++;
           entries.push({
-            key: `harness:${id}:${account.id}`,
+            key,
             group,
             name: account.label,
             node: (
               <HarnessBrainCard
-                key={`harness:${id}:${account.id}`}
+                key={key}
                 brains={brains}
                 runtimeId={id}
                 harness={harness}
                 account={account}
                 defaultOpen={
-                  brains.signIn?.id === id &&
-                  (brains.signIn.accountId ?? "default") === account.id
-                    ? true
-                    : initialExpanded === `harness:${id}:${account.id}`
+                  signingIn || revealedOpen === id || initialExpanded === key
                 }
                 onApproval={setApproval}
               />
             ),
           });
         }
+        if (shown === 0) hiddenHarnesses.push(id);
       });
     }
     for (const provider of data.providers) {
@@ -291,7 +320,7 @@ export function BrainsPanel({
         ),
       });
     }
-    // OB-88: a removed Approval brain stays configured so judging fails closed to a person;
+    // OB-88: a removed Approval brain stays configured (Boss's own brain judges meanwhile);
     // surface it here as unavailable until the owner picks another brain or clears it.
     const approval = settings.approval;
     const missingApproval =
@@ -341,9 +370,8 @@ export function BrainsPanel({
           >
             <div className="flex min-w-0 flex-col gap-2 text-sm">
               <p className="text-danger">
-                This Approval brain is unavailable. Every call that needs
-                judging will ask a person until you pick another brain or clear
-                it.
+                This Approval brain is unavailable. Auto will try your other
+                eligible brains.
               </p>
               {approval.kind === "api" && approval.model ? (
                 <p className="text-xs text-muted">
@@ -410,7 +438,7 @@ export function BrainsPanel({
       {adding ? (
         <fieldset
           aria-label="Add a brain"
-          className="flex max-w-[45rem] flex-wrap gap-2 rounded-card border border-border p-3"
+          className="flex min-w-0 max-w-[45rem] flex-wrap gap-2 rounded-card border border-border p-3"
         >
           {data?.settings.runtimes
             // OB-99: one Antigravity account per Hub, so there is never "another".
@@ -434,6 +462,26 @@ export function BrainsPanel({
                 </button>
               );
             })}
+          {hiddenHarnesses.map((id) => {
+            const mark = harnessMark(id);
+            return (
+              <button
+                key={`add-${id}`}
+                type="button"
+                className={`${button} inline-flex items-center gap-2`}
+                onClick={() => {
+                  setRevealed((prev) => new Set(prev).add(id));
+                  setRevealedOpen(id);
+                  setAdding(false);
+                }}
+              >
+                {mark.icon ? (
+                  <BrainMarkGlyph icon={mark.icon} size={16} />
+                ) : null}
+                Add {HARNESS_NAMES[id]}
+              </button>
+            );
+          })}
           <button
             type="button"
             className={button}
@@ -451,7 +499,7 @@ export function BrainsPanel({
         </fieldset>
       ) : null}
       {apiAdd ? (
-        <div className="max-w-[45rem]">
+        <div className="min-w-0 max-w-[45rem]">
           <ApiBrainAdd
             client={client}
             api={api}

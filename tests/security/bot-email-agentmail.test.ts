@@ -28,8 +28,8 @@ import {
 import { memoryStorage, seedTenant } from "@bokybot/hub/testing";
 import { newId, type UserId } from "@bokybot/protocol";
 import type { CallToAuthorize } from "../../packages/hub/src/agent/loop.ts";
-import { createFakeAgentMail } from "../../packages/hub/src/connectors/fake-agentmail.ts";
 import type { HubToolContext } from "../../packages/hub/src/tools/types.ts";
+import { createFakeAgentMail } from "../../packages/hub/testing/connectors/fake-agentmail.ts";
 
 const KEY = "am_test_0123456789abcdef";
 const OWNER = "sarel@example.com";

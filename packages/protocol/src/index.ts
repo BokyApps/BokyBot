@@ -1,4 +1,6 @@
+export * from "./boss-review.ts";
 export * from "./bot-presets.ts";
+export * from "./bridge.ts";
 export * from "./browser-help.ts";
 export * from "./capabilities.ts";
 export * from "./common.ts";
@@ -15,6 +17,7 @@ export * from "./hub-settings.ts";
 export * from "./ids.ts";
 export * from "./mcp.ts";
 export * from "./methods.ts";
+export * from "./node-update.ts";
 export * from "./notifications.ts";
 export * from "./pairing.ts";
 export * from "./proactive.ts";
@@ -28,6 +31,7 @@ export * from "./secret-mask.ts";
 export * from "./secrets.ts";
 export * from "./signing.ts";
 export * from "./tools.ts";
+export * from "./ui-preferences.ts";
 export * from "./vault.ts";
 export * from "./x-embeds.ts";
 

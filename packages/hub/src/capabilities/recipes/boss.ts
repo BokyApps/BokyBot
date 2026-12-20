@@ -1,34 +1,6 @@
-/**
- * OB-78c: Boss builds capability recipes on the fly (Sarel 2026-11-14).
- *
- * The five tools are the owner's own, offered only to their primary bot, and never to a
- * shared bot or another user's bot. They are the only writer of the `recipes` table and
- * the `recipe.*` client methods are its reader for the screen (OB-78d).
- *
- * - `recipe_draft` is the format gate: the protocol schema is the standard, and a document
- *   that does not validate never reaches the table or the network.
- * - `recipe_test` runs a draft once against one vault key and returns only a diagnosis:
- *   statuses, which response fields were found, the fixed error class and the answer's
- *   shape (keys and types). It never returns the key or a response value; media the service
- *   produced is stored as an attachment for the owner to look at (U-23), never as data.
- *   The engine's key-host rule applies unchanged: a host the key is not tied to is refused
- *   before anything is sent, unless a person approves it on the existing first-use card
- *   (`bindHost`, SV-11) — the test reuses that flow rather than inventing a second one.
- * - `recipe_save` publishes a draft only when its last test passed. The Hub's own policy
- *   asks a person whenever the run read outside content (the normal case: Boss read the
- *   provider's docs), and the card says the recipe's name, its capability, the key and
- *   every host: "Sends your key 'Nano-GPT' to nano-gpt.com only, to make videos". An
- *   untainted owner chat saves directly (OB-68's rule); a run nobody watched stages the
- *   save for the owner's decision (OB-64), approveable with `recipe.approve`.
- * - `recipe_list` / `recipe_delete` say what exists and remove one; delete is
- *   `destructive`, so it asks like any delete.
- *
- * Nothing here can overwrite a built-in (a file with its own id) or another user's recipe
- * (every query is scoped by the authenticated user).
- */
+// OB-78c: Boss capability recipe builder tools and owner-only RPC methods.
 import {
   type Attachment,
-  AttachmentId,
   type Bot,
   defineTool,
   ErrorCode,
@@ -40,6 +12,7 @@ import {
   type RecipeView,
   RpcError,
   type ToolCallId,
+  type ToolDef,
   type UserId,
   type VaultItem,
   vaultService,
@@ -62,6 +35,7 @@ import {
   toolError,
 } from "../../tools/types.ts";
 import type { VaultItems } from "../../vault-items/index.ts";
+import { audioAttachment } from "../http.ts";
 import type { CapabilityResult } from "../registry.ts";
 import type { RecipeEntry } from "./engine.ts";
 import {
@@ -77,7 +51,6 @@ export const RECIPE_SAVE_TOOL = "recipe_save";
 export const RECIPE_LIST_TOOL = "recipe_list";
 export const RECIPE_DELETE_TOOL = "recipe_delete";
 
-/** The five, offered together and never enableable on another bot. */
 export const BOSS_RECIPE_TOOLS: ReadonlySet<string> = new Set([
   RECIPE_DRAFT_TOOL,
   RECIPE_TEST_TOOL,
@@ -86,14 +59,13 @@ export const BOSS_RECIPE_TOOLS: ReadonlySet<string> = new Set([
   RECIPE_DELETE_TOOL,
 ]);
 
-/** Tests one draft may run in an hour (the card's limit). */
 export const RECIPE_TESTS_PER_HOUR = 10;
-/** Drafts one owner may keep, so a steered run cannot fill the table. */
 export const MAX_RECIPES = 64;
 
 const HOUR = 60 * 60 * 1000;
+const RECIPE_ID_RE = /^rcp_[A-Za-z0-9]{6,64}$/;
+const recipeIdStr = z.string().regex(RECIPE_ID_RE, "a recipe id");
 
-/** Plain words for a capability slot, as a card finishes its sentence with. */
 const SLOT_WORDS: Readonly<Record<Recipe["slot"], string>> = {
   stt: "transcribe audio",
   tts: "speak text",
@@ -103,13 +75,20 @@ const SLOT_WORDS: Readonly<Record<Recipe["slot"], string>> = {
   web_search: "search the web",
 };
 
-/** A name, the way a card or a tool can show it: cleaned, one line, capped. */
-function plain(text: string, max = 80): string {
-  const clean = stripInvisible(text).replace(/\s+/g, " ").trim();
-  return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`;
+class BossFail extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
-/** The fixed class a capability result's error code names, when it is a recipe class. */
+const plain = (text: string, max = 80) => {
+  const clean = stripInvisible(text).replace(/\s+/g, " ").trim();
+  return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`;
+};
+
 function classOfCode(code: string | undefined): RecipeErrorClass | undefined {
   if (!code?.startsWith("recipe_")) return undefined;
   const name = code.slice("recipe_".length);
@@ -118,9 +97,8 @@ function classOfCode(code: string | undefined): RecipeErrorClass | undefined {
     : undefined;
 }
 
-/** Hosts joined for a sentence: "a, b and c", with the rest counted. */
 function hostWords(hosts: readonly string[]): string {
-  const shown = hosts.slice(0, 4).map((host) => plain(host, 80));
+  const shown = hosts.slice(0, 4).map((h) => plain(h, 80));
   if (hosts.length > shown.length)
     shown.push(`${hosts.length - shown.length} more`);
   return shown.length <= 1
@@ -128,48 +106,18 @@ function hostWords(hosts: readonly string[]): string {
     : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
 }
 
-/** A key looked up by handle or by the name a person gave it. */
-function findItem(
-  items: readonly VaultItem[],
-  wanted: string,
-): VaultItem | null {
-  const text = wanted.trim();
-  const byId = items.find((item) => item.id === text);
-  if (byId) return byId;
-  const matches = items.filter((item) => item.name.trim() === text);
-  return matches[0] ?? null;
-}
-
-/** The owner's active API keys a recipe could run with. Never reads a value. */
-function keysFor(
-  items: readonly VaultItem[],
-  recipe: Pick<Recipe, "service">,
-): VaultItem[] {
-  return items.filter(
-    (item) =>
-      item.type === "api_key" &&
-      item.status === "active" &&
-      (recipe.service === "custom" || item.service === recipe.service),
-  );
-}
-
 export interface RecipeToolsOptions {
   recipes: RecipesRepo;
   ownerId: UserId;
-  /** The owner's keys, with the bot rules and the SV-11 host binding. */
   vaultItems: Pick<VaultItems, "list" | "resolveForBot" | "bindHost">;
   attachments: AttachmentStore;
-  /** Asks a person before a key is sent to a host it is not tied to (SV-11). */
   alwaysAsk?: (call: CallToAuthorize) => Promise<Authorization>;
-  /** Tells open clients a recipe changed; the event is also the broken notification. */
   changed?: (userId: UserId, view: RecipeView) => void;
   fetch?: PinnedFetch;
   lookup?: Lookup;
   logger?: Pick<Logger, "addSecret">;
   now?: () => number;
-  /** Default {@link RECIPE_TESTS_PER_HOUR}; tests inject a smaller one. */
   testsPerHour?: number;
-  /** Default {@link MAX_RECIPES}. */
   maxRecipes?: number;
 }
 
@@ -178,9 +126,7 @@ const draftParams = z
     recipe: z
       .record(z.string(), z.unknown())
       .describe("The whole bokybot.recipe/1 document"),
-    id: z
-      .string()
-      .regex(/^rcp_[A-Za-z0-9]{6,64}$/, "a recipe id")
+    id: recipeIdStr
       .optional()
       .describe(
         "An existing recipe of yours to draft the next version of; omit for a new one",
@@ -190,10 +136,7 @@ const draftParams = z
 
 const testParams = z
   .object({
-    draftId: z
-      .string()
-      .regex(/^rcp_[A-Za-z0-9]{6,64}$/, "a recipe id")
-      .describe("The draft from recipe_draft"),
+    draftId: recipeIdStr.describe("The draft from recipe_draft"),
     vaultItem: z
       .string()
       .min(1)
@@ -212,19 +155,9 @@ const testParams = z
   })
   .strict();
 
-const saveParams = z
-  .object({
-    draftId: z.string().regex(/^rcp_[A-Za-z0-9]{6,64}$/, "a recipe id"),
-  })
-  .strict();
-
+const saveParams = z.object({ draftId: recipeIdStr }).strict();
 const listParams = z.object({}).strict();
-
-const deleteParams = z
-  .object({
-    id: z.string().regex(/^rcp_[A-Za-z0-9]{6,64}$/, "a recipe id"),
-  })
-  .strict();
+const deleteParams = z.object({ id: recipeIdStr }).strict();
 
 const draftDef = defineTool({
   name: RECIPE_DRAFT_TOOL,
@@ -283,10 +216,8 @@ export function createRecipeTools(options: RecipeToolsOptions) {
   const now = options.now ?? Date.now;
   const testsPerHour = options.testsPerHour ?? RECIPE_TESTS_PER_HOUR;
   const maxRecipes = options.maxRecipes ?? MAX_RECIPES;
-  /** Sliding windows per (user, recipe); in memory, so a restart only forgets a limit. */
   const testTimes = new Map<string, number[]>();
 
-  /** The owner's primary bot, on a run of the owner's own; nothing else. */
   const offeredTo = (userId: UserId, bot?: Bot) =>
     userId === options.ownerId &&
     bot !== undefined &&
@@ -295,41 +226,32 @@ export function createRecipeTools(options: RecipeToolsOptions) {
     bot.visibility === "personal" &&
     (bot.sharedWith?.length ?? 0) === 0;
 
-  const notYours = (tool: string) =>
-    toolError(
-      "not_allowed",
-      `${tool}: only the owner's own primary bot can do this`,
-    );
-
   const changed = (userId: UserId, view: RecipeView) => {
     try {
       options.changed?.(userId, view);
     } catch {
-      // A subscriber's failure must not undo a saved draft or recipe.
+      /* Ignore subscriber failure. */
     }
   };
 
-  /** The published, offerable recipes; drafts (including a pending save) never are. */
   const entries = (userId: UserId): RecipeEntry[] =>
-    recipes.list(userId).flatMap((stored) => {
-      if (!stored.published || stored.view.status === "draft") return [];
-      return [
-        {
-          id: stored.view.id,
-          recipe: stored.published,
-          status: stored.view.status === "broken" ? "broken" : "active",
-        },
-      ];
-    });
+    recipes.list(userId).flatMap((s) =>
+      !s.published || s.view.status === "draft"
+        ? []
+        : [
+            {
+              id: s.view.id,
+              recipe: s.published,
+              status: s.view.status === "broken" ? "broken" : "active",
+            },
+          ],
+    );
 
-  const documentOf = (stored: StoredRecipe): Recipe | undefined =>
-    stored.draft ?? stored.published;
+  const lookupStored = (userId: UserId, rawId: unknown): StoredRecipe | null =>
+    typeof rawId === "string" && RECIPE_ID_RE.test(rawId)
+      ? recipes.get(userId, rawId as RecipeId)
+      : null;
 
-  /**
-   * Real use from a capability call (the service reports it): three `shape`/`not_found`
-   * failures in a row mark the recipe broken and tell its owner once. A tool result that
-   * just crossed that line also says so, so the bot answers with the news.
-   */
   const reportUse = (
     userId: UserId,
     recipeId: string,
@@ -339,23 +261,26 @@ export function createRecipeTools(options: RecipeToolsOptions) {
     if (!id.success) return;
     const errorClass =
       result.status === "ok" ? undefined : classOfCode(result.error?.code);
-    const changedUse = recipes.recordUse(
+    const updated = recipes.recordUse(
       userId,
       id.data,
       result.status === "ok",
       errorClass,
       now(),
     );
-    if (!changedUse?.justBroke) return;
-    changed(userId, changedUse.recipe.view);
-    const name = plain(changedUse.recipe.view.name, 60);
+    if (!updated?.justBroke) return;
+    changed(userId, updated.recipe.view);
     result.output =
-      `${result.output}\n\n"${name}" stopped working — ask Boss to fix it.`.trim();
+      `${result.output}\n\n"${plain(updated.recipe.view.name, 60)}" stopped working — ask Boss to fix it.`.trim();
   };
 
-  /** Takes one of the hour's test slots, or false when the draft is over its limit. */
   const takeTestSlot = (userId: UserId, id: RecipeId): boolean => {
     const at = now();
+    if (testTimes.size > 256) {
+      for (const [k, ts] of testTimes)
+        if (ts.length === 0 || at - (ts[ts.length - 1] ?? 0) >= HOUR)
+          testTimes.delete(k);
+    }
     const key = `${userId}:${id}`;
     const recent = (testTimes.get(key) ?? []).filter((t) => at - t < HOUR);
     if (recent.length >= testsPerHour) {
@@ -367,518 +292,478 @@ export function createRecipeTools(options: RecipeToolsOptions) {
     return true;
   };
 
-  /** Reads the key for a test, asking a person first for any host it is not tied to. */
-  const keyFor = async (
+  async function authorizeUntiedHosts(
+    args: z.infer<typeof testParams>,
+    ctx: HubToolContext,
+    current: VaultItem,
+    untied: readonly string[],
+  ): Promise<VaultItem> {
+    const sentence = `Needs your OK to send "${plain(current.name)}" to ${hostWords(untied)}.`;
+    if (ctx.unattended)
+      throw new BossFail(
+        "needs_approval",
+        `${sentence} A routine can't ask; ask the user in a conversation first.`,
+      );
+    if (
+      options.alwaysAsk === undefined ||
+      ctx.runId === undefined ||
+      ctx.callId === undefined
+    )
+      throw new BossFail(
+        "needs_person",
+        `${sentence} Ask the user in a conversation whether the key may go to ${hostWords(untied)}, then approve it in Settings.`,
+      );
+    let decision: Authorization;
+    try {
+      decision = await options.alwaysAsk({
+        userId: ctx.userId,
+        bot: ctx.bot,
+        runId: ctx.runId,
+        tool: testDef.spec,
+        args: { draftId: args.draftId, vaultItem: plain(current.name) },
+        deviceId: undefined,
+        risk: "read",
+        tainted: ctx.tainted,
+        ...(ctx.emailRun && { emailRun: true }),
+        ...(ctx.externalApp && { externalApp: true }),
+        callId: ctx.callId,
+        signal: ctx.signal,
+        summary: `Let "${plain(current.name)}" be sent to ${hostWords(untied)}? BokyBot will remember ${untied.length === 1 ? "this site" : "these sites"} for this key.`,
+      });
+    } catch {
+      throw new BossFail(
+        "needs_person",
+        `${sentence} The approval could not be asked; try again in a conversation.`,
+      );
+    }
+    if (decision.decision !== "allow")
+      throw new BossFail(
+        "denied",
+        `the user did not approve sending that key to ${hostWords(untied)}.`,
+      );
+    const fresh = vaultItems.list(ctx.userId).find((f) => f.id === current.id);
+    if (fresh?.status !== "active" || fresh.type !== "api_key")
+      throw new BossFail(
+        "unknown_key",
+        "the key changed while the card was waiting; ask again.",
+      );
+    for (const host of untied)
+      if (!vaultItems.bindHost(ctx.userId, fresh.id, host, now()))
+        throw new BossFail(
+          "unknown_key",
+          `that key could not be bound to ${plain(host, 80)}; nothing was sent.`,
+        );
+    return vaultItems.list(ctx.userId).find((f) => f.id === fresh.id) ?? fresh;
+  }
+
+  async function keyFor(
     args: z.infer<typeof testParams>,
     ctx: HubToolContext,
     recipe: Recipe,
     item: VaultItem,
-  ): Promise<{ key: string; tiedHosts: string[] } | HubToolResult> => {
+  ) {
     let current =
-      vaultItems.list(ctx.userId).find((found) => found.id === item.id) ?? item;
+      vaultItems.list(ctx.userId).find((f) => f.id === item.id) ?? item;
     const untied = untiedRecipeHosts(recipe, current.hosts ?? []);
-    if (untied.length > 0) {
-      const sentence = `Needs your OK to send "${plain(current.name)}" to ${hostWords(untied)}.`;
-      if (ctx.unattended) {
-        return toolError(
-          "needs_approval",
-          `${RECIPE_TEST_TOOL}: ${sentence} A routine can't ask; ask the user in a conversation first.`,
-        );
-      }
-      if (
-        options.alwaysAsk === undefined ||
-        ctx.runId === undefined ||
-        ctx.callId === undefined
-      ) {
-        return toolError(
-          "needs_person",
-          `${RECIPE_TEST_TOOL}: ${sentence} Ask the user in a conversation whether the key may go to ${hostWords(untied)}, then approve it in Settings.`,
-        );
-      }
-      const { runId, callId } = ctx;
-      let decision: Authorization;
-      try {
-        decision = await options.alwaysAsk({
-          userId: ctx.userId,
-          bot: ctx.bot,
-          runId,
-          tool: testDef.spec,
-          // The card shows these; they never hold the value.
-          args: { draftId: args.draftId, vaultItem: plain(current.name) },
-          deviceId: undefined,
-          risk: "read",
-          tainted: ctx.tainted,
-          callId,
-          signal: ctx.signal,
-          summary: `Let "${plain(current.name)}" be sent to ${hostWords(untied)}? BokyBot will remember ${untied.length === 1 ? "this site" : "these sites"} for this key.`,
-        });
-      } catch {
-        return toolError(
-          "needs_person",
-          `${RECIPE_TEST_TOOL}: ${sentence} The approval could not be asked; try again in a conversation.`,
-        );
-      }
-      if (decision.decision !== "allow") {
-        return toolError(
-          "denied",
-          `${RECIPE_TEST_TOOL}: the user did not approve sending that key to ${hostWords(untied)}.`,
-        );
-      }
-      // The person approved the key they saw, for those sites. Re-read the item so a
-      // revoked or replaced key binds nothing, then remember exactly those hosts (SV-11).
-      const fresh = vaultItems
-        .list(ctx.userId)
-        .find((found) => found.id === current.id);
-      if (fresh?.status !== "active" || fresh.type !== "api_key") {
-        return toolError(
-          "unknown_key",
-          `${RECIPE_TEST_TOOL}: the key changed while the card was waiting; ask again.`,
-        );
-      }
-      for (const host of untied) {
-        if (!vaultItems.bindHost(ctx.userId, fresh.id, host, now())) {
-          return toolError(
-            "unknown_key",
-            `${RECIPE_TEST_TOOL}: that key could not be bound to ${plain(host, 80)}; nothing was sent.`,
-          );
-        }
-      }
-      current =
-        vaultItems.list(ctx.userId).find((found) => found.id === fresh.id) ??
-        fresh;
-    }
-    // The engine checks every host again; this is the read that only happens after it.
+    if (untied.length > 0)
+      current = await authorizeUntiedHosts(args, ctx, current, untied);
     const use = vaultItems.resolveForBot(
       { userId: ctx.userId, bot: { id: ctx.bot.id, userId: ctx.bot.userId } },
       current.id,
       { type: "api_key", tool: RECIPE_TEST_TOOL },
     );
-    if ("error" in use)
-      return toolError("unknown_key", `${RECIPE_TEST_TOOL}: ${use.error}`);
+    if ("error" in use) throw new BossFail("unknown_key", use.error);
     options.logger?.addSecret(use.values.key);
     return { key: use.values.key, tiedHosts: current.hosts ?? [] };
-  };
+  }
 
-  /** The model a test runs with, reading a live list when the recipe only has one. */
-  const modelFor = async (
+  async function modelFor(
     recipe: Recipe,
     key: string,
     tiedHosts: readonly string[],
     signal: AbortSignal,
-  ): Promise<string> => {
+  ): Promise<string> {
     if (recipe.models?.static)
       return recipe.models.default ?? recipe.models.static[0] ?? "";
     if (recipe.models?.default && !recipe.models.list)
       return recipe.models.default;
-    if (recipe.models?.list) {
-      const models = await recipeModels(recipe, {
-        key,
-        tiedHosts,
-        signal,
-        ...(options.fetch ? { fetch: options.fetch } : {}),
-        ...(options.lookup ? { lookup: options.lookup } : {}),
-      });
-      return recipe.models.default ?? models[0] ?? "";
-    }
-    return "";
-  };
+    if (!recipe.models?.list) return "";
+    const models = await recipeModels(recipe, {
+      key,
+      tiedHosts,
+      signal,
+      ...(options.fetch && { fetch: options.fetch }),
+      ...(options.lookup && { lookup: options.lookup }),
+    });
+    return recipe.models.default ?? models[0] ?? "";
+  }
 
-  const draftTool: HubTool = {
-    def: draftDef,
-    source: "hub",
-    taints: false,
-    offeredTo,
-    summarize: (args) =>
-      `Draft the recipe "${plain(String((args.recipe as Record<string, unknown> | undefined)?.name ?? "a recipe"))}"`,
-    async run(args, ctx) {
-      if (!offeredTo(ctx.userId, ctx.bot)) return notYours(RECIPE_DRAFT_TOOL);
-      const parsed = draftParams.safeParse(args);
-      if (!parsed.success)
-        return toolError(
-          "invalid_args",
-          `${RECIPE_DRAFT_TOOL}: give the whole recipe document`,
-        );
-      const checked = validateRecipe(parsed.data.recipe);
-      if (!checked.ok) {
-        return toolError(
-          "invalid_recipe",
-          `${RECIPE_DRAFT_TOOL}: ${clipOutput(checked.errors.join("; "), 4000).output}`,
-        );
-      }
-      let stored: StoredRecipe | null;
-      if (parsed.data.id !== undefined) {
-        stored = recipes.draft(
-          ctx.userId,
-          parsed.data.id as RecipeId,
-          checked.recipe,
-          now(),
-        );
-        if (!stored)
-          return toolError(
-            "not_found",
-            `${RECIPE_DRAFT_TOOL}: no recipe of yours by that id`,
-          );
-      } else {
-        if (recipes.list(ctx.userId).length >= maxRecipes)
-          return toolError(
-            "too_many_recipes",
-            `${RECIPE_DRAFT_TOOL}: too many recipes are kept; delete one first`,
-          );
-        stored = recipes.create(ctx.userId, checked.recipe, now());
-      }
-      changed(ctx.userId, stored.view);
-      return ok({
-        ok: true,
-        draftId: stored.view.id,
-        name: stored.view.name,
-        slot: stored.view.slot,
-        hosts: stored.view.hosts,
-        version: stored.view.version,
-        note: "Nothing has run yet. Test it with recipe_test against one of the user's keys.",
-      });
+  function bossTool<T extends z.ZodType>(
+    def: ToolDef,
+    opts: {
+      source: HubTool["source"];
+      taints: boolean;
+      schema: T;
+      invalidMsg: string;
+      summarize?: HubTool["summarize"];
+      run: (args: z.infer<T>, ctx: HubToolContext) => Promise<HubToolResult>;
     },
-  };
-
-  const testTool: HubTool = {
-    def: testDef,
-    // The diagnosis carries the far end's key names and its own field names; that is
-    // outside text, so the run is tainted and a later save asks a person (INV-10/INV-15).
-    source: "web",
-    taints: true,
-    offeredTo,
-    summarize: (args) => `Test the recipe draft ${String(args.draftId ?? "")}`,
-    async run(args, ctx) {
-      if (!offeredTo(ctx.userId, ctx.bot)) return notYours(RECIPE_TEST_TOOL);
-      const parsed = testParams.safeParse(args);
-      if (!parsed.success)
-        return toolError(
-          "invalid_args",
-          `${RECIPE_TEST_TOOL}: give the draft id and the key's name or handle`,
-        );
-      const stored = recipes.get(ctx.userId, parsed.data.draftId as RecipeId);
-      const recipe = stored ? documentOf(stored) : undefined;
-      if (!stored || !recipe)
-        return toolError(
-          "not_found",
-          `${RECIPE_TEST_TOOL}: no draft of yours by that id`,
-        );
-      const item = findItem(vaultItems.list(ctx.userId), parsed.data.vaultItem);
-      if (item?.type !== "api_key" || item.status !== "active")
-        return toolError(
-          "unknown_key",
-          `${RECIPE_TEST_TOOL}: no active API key with that name`,
-        );
-      if (recipe.service !== "custom" && recipe.service !== item.service)
-        return toolError(
-          "wrong_key",
-          `${RECIPE_TEST_TOOL}: that key belongs to a different service than this recipe`,
-        );
-      // A transcription recipe's `{{audio}}` is one uploaded part, as a bot's own call
-      // would get it (U-23): the attachment must be the caller's and must be audio.
-      let attachment: Blob | undefined;
-      if (parsed.data.input?.attachmentId !== undefined) {
-        const id = AttachmentId.safeParse(parsed.data.input.attachmentId);
-        const row = id.success
-          ? options.attachments.get(ctx.userId, id.data)
-          : null;
-        if (!row?.mediaType.startsWith("audio/"))
+  ): HubTool {
+    const name = def.spec.name;
+    return {
+      def,
+      source: opts.source,
+      taints: opts.taints,
+      offeredTo,
+      ...(opts.summarize && { summarize: opts.summarize }),
+      async run(rawArgs, ctx) {
+        if (!offeredTo(ctx.userId, ctx.bot))
           return toolError(
-            "invalid_args",
-            `${RECIPE_TEST_TOOL}: no such audio attachment`,
+            "not_allowed",
+            `${name}: only the owner's own primary bot can do this`,
           );
-        attachment = Bun.file(options.attachments.fileFor(row.id), {
-          type: row.mediaType,
-        });
-      }
-      const prepared = await keyFor(parsed.data, ctx, recipe, item);
-      if ("status" in prepared && prepared.status === "error") return prepared;
-      const { key, tiedHosts } = prepared as {
-        key: string;
-        tiedHosts: string[];
-      };
-      if (!takeTestSlot(ctx.userId, stored.view.id))
-        return toolError(
-          "rate_limited",
-          `${RECIPE_TEST_TOOL}: ${testsPerHour} tests for one draft an hour is the limit; wait before trying again`,
-        );
-      let model = "";
-      try {
-        model = await modelFor(recipe, key, tiedHosts, ctx.signal);
-      } catch (e) {
-        return toolError(
-          "recipe_models",
-          `${RECIPE_TEST_TOOL}: the recipe's model list could not be read (${e instanceof Error ? plain(e.message, 200) : "unknown"})`,
-        );
-      }
-      const text = parsed.data.input?.text ?? recipe.test?.prompt;
-      const result = await runRecipe(
-        recipe,
-        text === undefined ? {} : { text },
-        {
-          key,
-          tiedHosts,
-          model,
-          slot: recipe.slot,
-          signal: ctx.signal,
-          diagnose: true,
-          ...(attachment ? { attachment } : {}),
-          ...(options.fetch ? { fetch: options.fetch } : {}),
-          ...(options.lookup ? { lookup: options.lookup } : {}),
-          now,
-        },
-      );
-      const errorClass =
-        result.diagnosis?.errorClass ??
-        (result.status === "ok" ? undefined : classOfCode(result.error?.code));
-      // Sol's review of #496: the result belongs to the draft that ran, not to whatever
-      // draft carries this id now; a replaced draft gets no result and must be tested.
-      const updated = stored.draftJson
-        ? recipes.recordTest(
-            ctx.userId,
-            stored.view.id,
-            stored.draftJson,
-            now(),
-            result.status === "ok",
-            errorClass,
-          )
-        : null;
-      if (updated) changed(ctx.userId, updated.view);
-      else
-        return toolError(
-          "draft_changed",
-          `${RECIPE_TEST_TOOL}: the draft changed while it was being tested, so this result doesn't count; test the current draft`,
-        );
-
-      let attachments: Attachment[] | undefined;
-      if (result.media) {
+        const parsed = opts.schema.safeParse(rawArgs);
+        if (!parsed.success)
+          return toolError("invalid_args", `${name}: ${opts.invalidMsg}`);
         try {
-          const savedAttachment = await options.attachments.save(
-            ctx.userId,
-            (ctx.callId ?? newId("toolCall")) as ToolCallId,
-            result.media,
-          );
-          attachments = [savedAttachment];
-        } catch {
-          // The diagnosis still says media was produced; only the preview is lost.
+          return await opts.run(parsed.data, ctx);
+        } catch (e) {
+          if (e instanceof BossFail)
+            return toolError(e.code, `${name}: ${e.message}`);
+          throw e;
         }
-      }
-      const diagnosis = result.diagnosis;
-      const output = {
-        ok: result.status === "ok",
-        ...(errorClass === undefined ? {} : { errorClass }),
-        ...(diagnosis === undefined
-          ? {}
-          : {
-              calls: diagnosis.calls.map((call) => ({
-                method: call.method,
-                path: call.path,
-                status: call.status,
-                ...(call.shape === undefined ? {} : { shape: call.shape }),
+      },
+    };
+  }
+
+  const tools: HubTool[] = [
+    bossTool(draftDef, {
+      source: "hub",
+      taints: false,
+      schema: draftParams,
+      invalidMsg: "give the whole recipe document",
+      summarize: (args) =>
+        `Draft the recipe "${plain(String((args.recipe as Record<string, unknown> | undefined)?.name ?? "a recipe"))}"`,
+      async run(data, ctx) {
+        const checked = validateRecipe(data.recipe);
+        if (!checked.ok)
+          throw new BossFail(
+            "invalid_recipe",
+            clipOutput(checked.errors.join("; "), 4000).output,
+          );
+        let stored: StoredRecipe | null;
+        if (data.id !== undefined) {
+          stored = recipes.draft(
+            ctx.userId,
+            data.id as RecipeId,
+            checked.recipe,
+            now(),
+          );
+          if (!stored)
+            throw new BossFail("not_found", "no recipe of yours by that id");
+        } else {
+          if (recipes.list(ctx.userId).length >= maxRecipes)
+            throw new BossFail(
+              "too_many_recipes",
+              "too many recipes are kept; delete one first",
+            );
+          stored = recipes.create(ctx.userId, checked.recipe, now());
+        }
+        changed(ctx.userId, stored.view);
+        return ok({
+          ok: true,
+          draftId: stored.view.id,
+          name: stored.view.name,
+          slot: stored.view.slot,
+          hosts: stored.view.hosts,
+          version: stored.view.version,
+          note: "Nothing has run yet. Test it with recipe_test against one of the user's keys.",
+        });
+      },
+    }),
+
+    bossTool(testDef, {
+      source: "web",
+      taints: true,
+      schema: testParams,
+      invalidMsg: "give the draft id and the key's name or handle",
+      summarize: (args) =>
+        `Test the recipe draft ${String(args.draftId ?? "")}`,
+      async run(data, ctx) {
+        const stored = recipes.get(ctx.userId, data.draftId as RecipeId);
+        const recipe = stored ? (stored.draft ?? stored.published) : undefined;
+        if (!stored || !recipe)
+          throw new BossFail("not_found", "no draft of yours by that id");
+        const items = vaultItems.list(ctx.userId);
+        const wanted = data.vaultItem.trim();
+        const item =
+          items.find((i) => i.id === wanted) ??
+          items.find((i) => i.name.trim() === wanted);
+        if (item?.type !== "api_key" || item.status !== "active")
+          throw new BossFail("unknown_key", "no active API key with that name");
+        if (recipe.service !== "custom" && recipe.service !== item.service)
+          throw new BossFail(
+            "wrong_key",
+            "that key belongs to a different service than this recipe",
+          );
+        let attachment: Blob | undefined;
+        if (data.input?.attachmentId !== undefined) {
+          const found = audioAttachment(
+            options.attachments,
+            ctx.userId,
+            data.input.attachmentId,
+          );
+          if (!found)
+            throw new BossFail("invalid_args", "no such audio attachment");
+          attachment = found;
+        }
+        const prepared = await keyFor(data, ctx, recipe, item);
+        if (!takeTestSlot(ctx.userId, stored.view.id))
+          throw new BossFail(
+            "rate_limited",
+            `${testsPerHour} tests for one draft an hour is the limit; wait before trying again`,
+          );
+        let model = "";
+        try {
+          model = await modelFor(
+            recipe,
+            prepared.key,
+            prepared.tiedHosts,
+            ctx.signal,
+          );
+        } catch (e) {
+          throw new BossFail(
+            "recipe_models",
+            `the recipe's model list could not be read (${e instanceof Error ? plain(e.message, 200) : "unknown"})`,
+          );
+        }
+        const text = data.input?.text ?? recipe.test?.prompt;
+        const result = await runRecipe(
+          recipe,
+          text === undefined ? {} : { text },
+          {
+            key: prepared.key,
+            tiedHosts: prepared.tiedHosts,
+            model,
+            slot: recipe.slot,
+            signal: ctx.signal,
+            diagnose: true,
+            ...(attachment && { attachment }),
+            ...(options.fetch && { fetch: options.fetch }),
+            ...(options.lookup && { lookup: options.lookup }),
+            now,
+          },
+        );
+        const errorClass =
+          result.diagnosis?.errorClass ??
+          (result.status === "ok"
+            ? undefined
+            : classOfCode(result.error?.code));
+        const updated = stored.draftJson
+          ? recipes.recordTest(
+              ctx.userId,
+              stored.view.id,
+              stored.draftJson,
+              now(),
+              result.status === "ok",
+              errorClass,
+            )
+          : null;
+        if (!updated)
+          throw new BossFail(
+            "draft_changed",
+            "the draft changed while it was being tested, so this result doesn't count; test the current draft",
+          );
+        changed(ctx.userId, updated.view);
+
+        let attachments: Attachment[] | undefined;
+        if (result.media) {
+          try {
+            attachments = [
+              await options.attachments.save(
+                ctx.userId,
+                (ctx.callId ?? newId("toolCall")) as ToolCallId,
+                result.media,
+              ),
+            ];
+          } catch {
+            /* Preview failure doesn't fail diagnosis. */
+          }
+        }
+        const d = result.diagnosis;
+        return {
+          status: "ok",
+          output: JSON.stringify({
+            ok: result.status === "ok",
+            ...(errorClass !== undefined && { errorClass }),
+            ...(d !== undefined && {
+              calls: d.calls.map((c) => ({
+                method: c.method,
+                path: c.path,
+                status: c.status,
+                ...(c.shape !== undefined && { shape: c.shape }),
               })),
-              fields: diagnosis.fields,
-              polls: diagnosis.polls,
+              fields: d.fields,
+              polls: d.polls,
             }),
-        ...(result.media
-          ? {
+            ...(result.media && {
               media: {
                 type: result.media.mediaType,
                 bytes: result.media.bytes.byteLength,
                 attached: attachments !== undefined,
               },
-            }
-          : {}),
-        ...(result.status === "ok" ? {} : { message: result.output }),
-      };
-      return {
-        status: "ok",
-        output: JSON.stringify(output),
-        truncated: false,
-        ...(attachments ? { attachments } : {}),
-      };
-    },
-  };
+            }),
+            ...(result.status !== "ok" && { message: result.output }),
+          }),
+          truncated: false,
+          ...(attachments && { attachments }),
+        };
+      },
+    }),
 
-  /** The card's plain sentence: the recipe, its capability, the key and every host. */
-  const saveSummary = (
-    args: Record<string, unknown>,
-    userId: UserId,
-  ): string => {
-    const id = typeof args.draftId === "string" ? args.draftId : "";
-    const stored = /^rcp_[A-Za-z0-9]{6,64}$/.test(id)
-      ? recipes.get(userId, id as RecipeId)
-      : null;
-    const recipe = stored ? documentOf(stored) : undefined;
-    if (!recipe) return "Save a capability recipe";
-    const keys = keysFor(vaultItems.list(userId), recipe);
-    const serviceName = vaultService(recipe.service)?.name;
-    const keyWords =
-      keys.length === 0
-        ? "a key you add later"
-        : keys.length === 1
-          ? `your key "${plain(keys[0]?.name ?? "")}"`
-          : `your ${serviceName ? `${plain(serviceName)} ` : ""}keys (${keys
-              .slice(0, 3)
-              .map((key) => `"${plain(key.name, 40)}"`)
-              .join(", ")}${keys.length > 3 ? ", …" : ""})`;
-    return `Save the recipe "${plain(recipe.name)}": it sends ${keyWords} to ${hostWords(recipe.hosts)} only, to ${SLOT_WORDS[recipe.slot]}.`;
-  };
-
-  const saveTool: HubTool = {
-    def: saveDef,
-    source: "hub",
-    taints: false,
-    offeredTo,
-    summarize: saveSummary,
-    async run(args, ctx) {
-      if (!offeredTo(ctx.userId, ctx.bot)) return notYours(RECIPE_SAVE_TOOL);
-      const parsed = saveParams.safeParse(args);
-      if (!parsed.success)
-        return toolError(
-          "invalid_args",
-          `${RECIPE_SAVE_TOOL}: give the draft id`,
-        );
-      const stored = recipes.get(ctx.userId, parsed.data.draftId as RecipeId);
-      if (!stored?.draft)
-        return toolError(
-          "not_found",
-          `${RECIPE_SAVE_TOOL}: no draft of yours by that id`,
-        );
-      if (stored.view.lastTest?.ok !== true) {
-        return toolError(
-          "not_tested",
-          `${RECIPE_SAVE_TOOL}: this draft's last test did not pass, or it has none; test it with recipe_test and fix it first`,
-        );
-      }
-      // OB-64/OB-78c: a run nobody watched never publishes; the owner approves it later.
-      if (ctx.unattended) {
-        const staged = recipes.stageSave(ctx.userId, stored.view.id, now());
-        if (staged) changed(ctx.userId, staged.view);
+    bossTool(saveDef, {
+      source: "hub",
+      taints: false,
+      schema: saveParams,
+      invalidMsg: "give the draft id",
+      summarize: (args, userId) => {
+        const stored = lookupStored(userId, args.draftId);
+        const recipe = stored ? (stored.draft ?? stored.published) : undefined;
+        if (!recipe) return "Save a capability recipe";
+        const keys = vaultItems
+          .list(userId)
+          .filter(
+            (i) =>
+              i.type === "api_key" &&
+              i.status === "active" &&
+              (recipe.service === "custom" || i.service === recipe.service),
+          );
+        const svc = vaultService(recipe.service)?.name;
+        const keyWords =
+          keys.length === 0
+            ? "a key you add later"
+            : keys.length === 1
+              ? `your key "${plain(keys[0]?.name ?? "")}"`
+              : `your ${svc ? `${plain(svc)} ` : ""}keys (${keys
+                  .slice(0, 3)
+                  .map((k) => `"${plain(k.name, 40)}"`)
+                  .join(", ")}${keys.length > 3 ? ", …" : ""})`;
+        return `Save the recipe "${plain(recipe.name)}": it sends ${keyWords} to ${hostWords(recipe.hosts)} only, to ${SLOT_WORDS[recipe.slot]}.`;
+      },
+      async run(data, ctx) {
+        const stored = recipes.get(ctx.userId, data.draftId as RecipeId);
+        if (!stored?.draft)
+          throw new BossFail("not_found", "no draft of yours by that id");
+        if (stored.view.lastTest?.ok !== true)
+          throw new BossFail(
+            "not_tested",
+            "this draft's last test did not pass, or it has none; test it with recipe_test and fix it first",
+          );
+        if (ctx.unattended) {
+          const staged = recipes.stageSave(ctx.userId, stored.view.id, now());
+          if (staged) changed(ctx.userId, staged.view);
+          return ok({
+            saved: false,
+            pending: true,
+            id: stored.view.id,
+            message:
+              "Saved for your review; it'll be offered once the owner approves it.",
+          });
+        }
+        const saved = recipes.publish(ctx.userId, stored.view.id, now());
+        if (!saved)
+          throw new BossFail(
+            "not_found",
+            "the draft disappeared while saving; ask again",
+          );
+        changed(ctx.userId, saved.view);
         return ok({
-          saved: false,
-          pending: true,
-          id: stored.view.id,
-          message:
-            "Saved for your review; it'll be offered once the owner approves it.",
+          saved: true,
+          id: saved.view.id,
+          name: saved.view.name,
+          slot: saved.view.slot,
+          version: saved.view.version,
+          hosts: saved.view.hosts,
         });
-      }
-      const saved = recipes.publish(ctx.userId, stored.view.id, now());
-      if (!saved)
-        return toolError(
-          "not_found",
-          `${RECIPE_SAVE_TOOL}: the draft disappeared while saving; ask again`,
-        );
-      changed(ctx.userId, saved.view);
-      return ok({
-        saved: true,
-        id: saved.view.id,
-        name: saved.view.name,
-        slot: saved.view.slot,
-        version: saved.view.version,
-        hosts: saved.view.hosts,
-      });
-    },
+      },
+    }),
+
+    bossTool(listDef, {
+      source: "hub",
+      taints: false,
+      schema: listParams,
+      invalidMsg: "no parameters expected",
+      async run(_data, ctx) {
+        return ok({
+          recipes: recipes.list(ctx.userId).map((s) => ({
+            id: s.view.id,
+            name: s.view.name,
+            slot: s.view.slot,
+            service: s.view.service,
+            hosts: s.view.hosts,
+            status: s.view.status,
+            version: s.view.version,
+            draft: s.view.draft,
+            pending: s.view.pending === true,
+            lastTest: s.view.lastTest ?? null,
+          })),
+        });
+      },
+    }),
+
+    bossTool(deleteDef, {
+      source: "hub",
+      taints: false,
+      schema: deleteParams,
+      invalidMsg: "give the recipe id",
+      summarize: (args, userId) => {
+        const stored = lookupStored(userId, args.id);
+        return stored
+          ? `Delete the recipe "${plain(stored.view.name)}" and its saved versions`
+          : "Delete a capability recipe";
+      },
+      async run(data, ctx) {
+        return ok({ deleted: recipes.remove(ctx.userId, data.id as RecipeId) });
+      },
+    }),
+  ];
+
+  const ownerOnly = (conn: ClientConnection) => {
+    if (conn.identity.userId !== options.ownerId)
+      throw new RpcError(
+        ErrorCode.Forbidden,
+        "only the Hub owner builds capability recipes",
+      );
   };
 
-  const listTool: HubTool = {
-    def: listDef,
-    source: "hub",
-    taints: false,
-    offeredTo,
-    async run(_args, ctx) {
-      if (!offeredTo(ctx.userId, ctx.bot)) return notYours(RECIPE_LIST_TOOL);
-      return ok({
-        recipes: recipes.list(ctx.userId).map((stored) => ({
-          id: stored.view.id,
-          name: stored.view.name,
-          slot: stored.view.slot,
-          service: stored.view.service,
-          hosts: stored.view.hosts,
-          status: stored.view.status,
-          version: stored.view.version,
-          draft: stored.view.draft,
-          pending: stored.view.pending === true,
-          lastTest: stored.view.lastTest ?? null,
-        })),
-      });
-    },
-  };
-
-  const deleteTool: HubTool = {
-    def: deleteDef,
-    source: "hub",
-    taints: false,
-    offeredTo,
-    summarize: (args, userId) => {
-      const id = typeof args.id === "string" ? args.id : "";
-      const stored = /^rcp_[A-Za-z0-9]{6,64}$/.test(id)
-        ? recipes.get(userId, id as RecipeId)
-        : null;
-      return stored
-        ? `Delete the recipe "${plain(stored.view.name)}" and its saved versions`
-        : "Delete a capability recipe";
-    },
-    async run(args, ctx) {
-      if (!offeredTo(ctx.userId, ctx.bot)) return notYours(RECIPE_DELETE_TOOL);
-      const parsed = deleteParams.safeParse(args);
-      if (!parsed.success)
-        return toolError(
-          "invalid_args",
-          `${RECIPE_DELETE_TOOL}: give the recipe id`,
-        );
-      const deleted = recipes.remove(ctx.userId, parsed.data.id as RecipeId);
-      return ok({ deleted });
-    },
-  };
-
-  const tools = [draftTool, testTool, saveTool, listTool, deleteTool];
-
-  /** The four owner-only client methods the Capabilities screen (OB-78d) reads. */
   const handler: ConnectionHandler = {
     client: {
       methods: {
-        "recipe.list": (conn: ClientConnection) => {
-          if (conn.identity.userId !== options.ownerId)
-            throw new RpcError(
-              ErrorCode.Forbidden,
-              "only the Hub owner builds capability recipes",
-            );
+        "recipe.list": (conn) => {
+          ownerOnly(conn);
           return {
             recipes: recipes
               .list(conn.identity.userId)
               .slice(0, maxRecipes)
-              .map((stored) => stored.view),
+              .map((s) => s.view),
           };
         },
-        "recipe.get": (conn: ClientConnection, params) => {
-          if (conn.identity.userId !== options.ownerId)
-            throw new RpcError(
-              ErrorCode.Forbidden,
-              "only the Hub owner builds capability recipes",
-            );
+        "recipe.get": (conn, params) => {
+          ownerOnly(conn);
           const stored = recipes.get(conn.identity.userId, params.id);
           if (!stored) throw new RpcError(ErrorCode.NotFound, "not found");
           return {
             recipe: stored.view,
-            ...(stored.published ? { published: stored.published } : {}),
-            ...(stored.draft ? { draft: stored.draft } : {}),
+            ...(stored.published && { published: stored.published }),
+            ...(stored.draft && { draft: stored.draft }),
           };
         },
-        "recipe.delete": (conn: ClientConnection, params) => {
-          if (conn.identity.userId !== options.ownerId)
-            throw new RpcError(
-              ErrorCode.Forbidden,
-              "only the Hub owner builds capability recipes",
-            );
-          return {
-            deleted: recipes.remove(conn.identity.userId, params.id),
-          };
+        "recipe.delete": (conn, params) => {
+          ownerOnly(conn);
+          return { deleted: recipes.remove(conn.identity.userId, params.id) };
         },
-        "recipe.approve": (conn: ClientConnection, params) => {
-          if (conn.identity.userId !== options.ownerId)
-            throw new RpcError(
-              ErrorCode.Forbidden,
-              "only the Hub owner builds capability recipes",
-            );
+        "recipe.approve": (conn, params) => {
+          ownerOnly(conn);
           const stored = recipes.get(conn.identity.userId, params.id);
           if (!stored) throw new RpcError(ErrorCode.NotFound, "not found");
           if (stored.view.pending !== true)

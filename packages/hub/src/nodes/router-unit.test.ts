@@ -15,9 +15,9 @@ import {
   type ToolCallParams,
   UserId,
 } from "@bokybot/protocol";
+import { captureLogs, memoryStorage } from "../../testing/testing.ts";
 import type { NodeIdentity } from "../auth.ts";
 import type { NodeConnection } from "../connection.ts";
-import { captureLogs, memoryStorage } from "../testing.ts";
 import {
   createNodeService,
   type NodeRegistry,

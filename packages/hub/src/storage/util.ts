@@ -1,13 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { StorageError } from "./errors.ts";
 
-/** Source of "now" (epoch ms) for the few writes the data layer stamps itself. */
 export type Clock = () => number;
+export type Bind = string | number | null;
 
-/**
- * What a protocol zod schema looks like to this package. Structural on purpose: the hub
- * validates with the protocol's schemas without needing its own copy of zod.
- */
 export interface Schema<Out> {
   parse(input: unknown): Out;
   safeParse(input: unknown):
@@ -20,20 +16,13 @@ export interface Schema<Out> {
       };
 }
 
-/** The type a schema accepts (before defaults are filled in). Ids come out as plain strings. */
 export type Input<S extends { readonly _zod: { readonly input: unknown } }> =
   S["_zod"]["input"];
 
-/** Like `Omit`, but applied to each member of a union. */
 export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
   ? Omit<T, K>
   : never;
 
-/**
- * An update: a subset of the entity's mutable fields. `null` clears an optional field,
- * `undefined` leaves a field alone. Identity fields (`id`, `userId`, `createdAt`) can't be
- * named, so a patch can never move a row to another user.
- */
 export type Patch<T, K extends keyof T> = {
   [P in K]?: undefined extends T[P] ? Exclude<T[P], undefined> | null : T[P];
 };
@@ -46,7 +35,6 @@ function describe(
     .join(", ");
 }
 
-/** Validates data coming FROM the database. Failure means the stored row is corrupt. */
 export function parseStored<T>(
   schema: Schema<T>,
   entity: string,
@@ -61,7 +49,6 @@ export function parseStored<T>(
   );
 }
 
-/** Validates data going INTO the database (fills in the protocol's defaults). */
 export function parseInput<T>(
   schema: Schema<T>,
   entity: string,
@@ -75,7 +62,6 @@ export function parseInput<T>(
   );
 }
 
-/** Parses a JSON column. Reports the column, never its content. */
 export function readJson(
   text: string | null,
   entity: string,
@@ -94,22 +80,46 @@ export function readJson(
   }
 }
 
-/** A copy of `obj` without its null and undefined values (absent column = absent field). */
 export function compact(obj: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(obj).filter(([, v]) => v !== null && v !== undefined),
-  );
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== null && v !== undefined) out[k] = v;
+  }
+  return out;
 }
 
 export const bit = (b: boolean): 0 | 1 => (b ? 1 : 0);
+export const optBit = (b: boolean | undefined): 0 | 1 | null =>
+  b === undefined ? null : b ? 1 : 0;
+export const flagBit = (b: boolean | undefined): 1 | null => (b ? 1 : null);
+export const fromOptBit = (v: number | null): boolean | undefined =>
+  v === null ? undefined : v === 1;
+export const fromFlagBit = (v: number | null): true | undefined =>
+  v === 1 ? true : undefined;
 export const json = (v: unknown): string => JSON.stringify(v);
 export const jsonOrNull = (v: unknown): string | null =>
   v === undefined ? null : JSON.stringify(v);
 
-/**
- * Applies a patch to an entity for re-validation. Only `allowed` keys may be named
- * (anything else is a caller bug or an attempt to change identity, and throws).
- */
+export function rowMapper<R, T>(
+  schema: Schema<T>,
+  entity: string,
+  idOf: (r: R) => string,
+  map: (
+    r: R,
+    j: (col: string, text: string | null) => unknown,
+  ) => Record<string, unknown>,
+): (r: R) => T {
+  return (r) => {
+    const id = idOf(r);
+    return parseStored(
+      schema,
+      entity,
+      id,
+      compact(map(r, (col, text) => readJson(text, entity, id, col))),
+    );
+  };
+}
+
 export function applyPatch<T extends object>(
   entity: string,
   current: T,
@@ -131,7 +141,20 @@ export function applyPatch<T extends object>(
   return next;
 }
 
-/** Clamps a caller-supplied page size to 1..max (default `def`). */
+export function patchEntity<T extends object>(
+  entity: string,
+  schema: Schema<T>,
+  current: T | null,
+  patch: object,
+  allowed: readonly string[],
+  prepare?: (merged: Record<string, unknown>, current: T) => void,
+): T | null {
+  if (!current) return null;
+  const merged = applyPatch(entity, current, patch, allowed);
+  prepare?.(merged, current);
+  return parseInput(schema, entity, merged);
+}
+
 export function pageSize(limit: number | undefined, def = 100, max = 1000) {
   if (limit === undefined) return def;
   if (!Number.isInteger(limit) || limit < 1) {
@@ -140,11 +163,6 @@ export function pageSize(limit: number | undefined, def = 100, max = 1000) {
   return Math.min(limit, max);
 }
 
-/**
- * Runs `fn` in a write transaction. Inside an outer transaction it becomes a savepoint, so
- * repositories compose: callers can wrap several writes (a message and its event) in one
- * `db.transaction(...)` and everything commits or rolls back together.
- */
 export function atomically<T>(db: Database, fn: () => T): T {
   const run = db.transaction(fn);
   return db.inTransaction ? run() : run.immediate();

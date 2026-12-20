@@ -24,6 +24,211 @@
       ]
     },
     {
+      "id": "google_gmail",
+      "name": "Google Gmail",
+      "icon": "📧",
+      "badge": "Official Google MCP",
+      "blurb": "Search, read, draft, and send Gmail directly through Google's official Workspace MCP server.",
+      "defaultAddress": "https://gmailmcp.googleapis.com/mcp/v1",
+      "addressLabel": "Google Gmail MCP endpoint",
+      "addressHint": "https://gmailmcp.googleapis.com/mcp/v1",
+      "tokenLabel": "OAuth Client Secret",
+      "tokenRequired": false,
+      "signIn": true,
+      "oauthOnly": true,
+      "confidentialClient": true,
+      "offlineAccess": true,
+      "defaultScopes": [
+        "https://www.googleapis.com/auth/gmail.modify",
+        "https://www.googleapis.com/auth/gmail.compose",
+        "https://www.googleapis.com/auth/gmail.send"
+      ],
+      "setupUrl": "https://console.cloud.google.com/apis/credentials",
+      "setupSteps": [
+        "Open Google Cloud Console → APIs & Services → Credentials and create an OAuth 2.0 Web application client.",
+        "Enable \"Use this client for an AI-powered agent\" (Personal Mode on Google's free Standard Tier — up to 5,000 requests/day).",
+        "Copy BokyBot's Redirect URI below and add it under Authorized redirect URIs on that client.",
+        "Enable Google's official Gmail MCP server (gmailmcp.googleapis.com) in your Google Cloud project.",
+        "Paste your Client ID and Client Secret below, then click Sign in with Google."
+      ],
+      "retentionNote": "Google Workspace AI Tools rules cap derived memory at 30 days. Disconnecting purges cached Google tool outputs and vault secrets automatically.",
+      "reads": [
+        "list_drafts",
+        "get_draft",
+        "get_thread",
+        "get_message",
+        "search_threads",
+        "list_labels",
+        "list_filters"
+      ]
+    },
+    {
+      "id": "google_calendar",
+      "name": "Google Calendar",
+      "icon": "📅",
+      "badge": "Official Google MCP",
+      "blurb": "Check availability, search events, and manage your Google Calendar through Google's official MCP server.",
+      "defaultAddress": "https://calendarmcp.googleapis.com/mcp/v1",
+      "addressLabel": "Google Calendar MCP endpoint",
+      "addressHint": "https://calendarmcp.googleapis.com/mcp/v1",
+      "tokenLabel": "OAuth Client Secret",
+      "tokenRequired": false,
+      "signIn": true,
+      "oauthOnly": true,
+      "confidentialClient": true,
+      "offlineAccess": true,
+      "defaultScopes": [
+        "https://www.googleapis.com/auth/calendar.events",
+        "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+        "https://www.googleapis.com/auth/calendar.freebusy"
+      ],
+      "setupUrl": "https://console.cloud.google.com/apis/credentials",
+      "setupSteps": [
+        "Open Google Cloud Console → APIs & Services → Credentials and create (or reuse) an OAuth 2.0 Web application client.",
+        "Enable \"Use this client for an AI-powered agent\" (Personal Mode on Google's free Standard Tier — up to 5,000 requests/day).",
+        "Copy BokyBot's Redirect URI below and add it under Authorized redirect URIs on that client.",
+        "Enable Google's official Calendar MCP server (calendarmcp.googleapis.com) in your Google Cloud project.",
+        "Paste your Client ID and Client Secret below, then click Sign in with Google."
+      ],
+      "retentionNote": "Google Workspace AI Tools rules cap derived memory at 30 days. Disconnecting purges cached Google tool outputs and vault secrets automatically.",
+      "reads": [
+        "list_events",
+        "get_event",
+        "list_calendars",
+        "suggest_time",
+        "search_events"
+      ]
+    },
+    {
+      "id": "google_drive",
+      "name": "Google Drive",
+      "icon": "📁",
+      "badge": "Official Google MCP",
+      "blurb": "Search, read, and manage files and shared drives through Google's official Drive MCP server.",
+      "defaultAddress": "https://drivemcp.googleapis.com/mcp/v1",
+      "addressLabel": "Google Drive MCP endpoint",
+      "addressHint": "https://drivemcp.googleapis.com/mcp/v1",
+      "tokenLabel": "OAuth Client Secret",
+      "tokenRequired": false,
+      "signIn": true,
+      "oauthOnly": true,
+      "confidentialClient": true,
+      "offlineAccess": true,
+      "defaultScopes": [
+        "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/drive.file"
+      ],
+      "setupUrl": "https://console.cloud.google.com/apis/credentials",
+      "setupSteps": [
+        "Open Google Cloud Console → APIs & Services → Credentials and create (or reuse) an OAuth 2.0 Web application client.",
+        "Enable \"Use this client for an AI-powered agent\" (Personal Mode on Google's free Standard Tier — up to 5,000 requests/day).",
+        "Copy BokyBot's Redirect URI below and add it under Authorized redirect URIs on that client.",
+        "Enable Google's official Drive MCP server (drivemcp.googleapis.com) in your Google Cloud project.",
+        "Paste your Client ID and Client Secret below, then click Sign in with Google."
+      ],
+      "retentionNote": "Google Workspace AI Tools rules cap derived memory at 30 days. Disconnecting purges cached Google tool outputs and vault secrets automatically.",
+      "reads": [
+        "download_file_content",
+        "get_file_metadata",
+        "get_file_permissions",
+        "get_shared_drive_metadata",
+        "list_file_revisions",
+        "list_recent_files",
+        "list_shared_drives",
+        "read_file_content",
+        "search_files"
+      ]
+    },
+    {
+      "id": "google_docs",
+      "name": "Google Docs",
+      "icon": "📝",
+      "badge": "Official Google MCP",
+      "blurb": "Read and edit Google Docs documents through Google's official Docs MCP server.",
+      "defaultAddress": "https://docsmcp.googleapis.com/mcp/v1",
+      "addressLabel": "Google Docs MCP endpoint",
+      "addressHint": "https://docsmcp.googleapis.com/mcp/v1",
+      "tokenLabel": "OAuth Client Secret",
+      "tokenRequired": false,
+      "signIn": true,
+      "oauthOnly": true,
+      "confidentialClient": true,
+      "offlineAccess": true,
+      "defaultScopes": [
+        "https://www.googleapis.com/auth/documents",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/drive.readonly"
+      ],
+      "setupUrl": "https://console.cloud.google.com/apis/credentials",
+      "setupSteps": [
+        "Open Google Cloud Console → APIs & Services → Credentials and create (or reuse) an OAuth 2.0 Web application client.",
+        "Enable \"Use this client for an AI-powered agent\" (Personal Mode on Google's free Standard Tier — up to 5,000 requests/day).",
+        "Copy BokyBot's Redirect URI below and add it under Authorized redirect URIs on that client.",
+        "Enable Google's official Docs MCP server (docsmcp.googleapis.com) in your Google Cloud project.",
+        "Paste your Client ID and Client Secret below, then click Sign in with Google."
+      ],
+      "retentionNote": "Google Workspace AI Tools rules cap derived memory at 30 days. Disconnecting purges cached Google tool outputs and vault secrets automatically.",
+      "reads": ["read_doc"]
+    },
+    {
+      "id": "google_sheets",
+      "name": "Google Sheets",
+      "icon": "📊",
+      "badge": "Official Google MCP",
+      "blurb": "Read and update spreadsheet ranges through Google's official Sheets MCP server.",
+      "defaultAddress": "https://sheetsmcp.googleapis.com/mcp/v1",
+      "addressLabel": "Google Sheets MCP endpoint",
+      "addressHint": "https://sheetsmcp.googleapis.com/mcp/v1",
+      "tokenLabel": "OAuth Client Secret",
+      "tokenRequired": false,
+      "signIn": true,
+      "oauthOnly": true,
+      "confidentialClient": true,
+      "offlineAccess": true,
+      "defaultScopes": [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/drive.readonly"
+      ],
+      "setupUrl": "https://console.cloud.google.com/apis/credentials",
+      "setupSteps": [
+        "Open Google Cloud Console → APIs & Services → Credentials and create (or reuse) an OAuth 2.0 Web application client.",
+        "Enable \"Use this client for an AI-powered agent\" (Personal Mode on Google's free Standard Tier — up to 5,000 requests/day).",
+        "Copy BokyBot's Redirect URI below and add it under Authorized redirect URIs on that client.",
+        "Enable Google's official Sheets MCP server (sheetsmcp.googleapis.com) in your Google Cloud project.",
+        "Paste your Client ID and Client Secret below, then click Sign in with Google."
+      ],
+      "retentionNote": "Google Workspace AI Tools rules cap derived memory at 30 days. Disconnecting purges cached Google tool outputs and vault secrets automatically.",
+      "reads": ["get_values", "get_spreadsheet"]
+    },
+    {
+      "id": "google_tasks",
+      "name": "Google Tasks",
+      "icon": "☑️",
+      "badge": "Official Google MCP",
+      "blurb": "List, read, and manage your Google Tasks lists through Google's official Tasks MCP server.",
+      "defaultAddress": "https://tasksmcp.googleapis.com/mcp/v1",
+      "addressLabel": "Google Tasks MCP endpoint",
+      "addressHint": "https://tasksmcp.googleapis.com/mcp/v1",
+      "tokenLabel": "OAuth Client Secret",
+      "tokenRequired": false,
+      "signIn": true,
+      "oauthOnly": true,
+      "confidentialClient": true,
+      "offlineAccess": true,
+      "defaultScopes": ["https://www.googleapis.com/auth/tasks"],
+      "setupUrl": "https://console.cloud.google.com/apis/credentials",
+      "setupSteps": [
+        "Open Google Cloud Console → APIs & Services → Credentials and create (or reuse) an OAuth 2.0 Web application client.",
+        "Enable \"Use this client for an AI-powered agent\" (Personal Mode on Google's free Standard Tier — up to 5,000 requests/day).",
+        "Copy BokyBot's Redirect URI below and add it under Authorized redirect URIs on that client.",
+        "Enable Google's official Tasks MCP server (tasksmcp.googleapis.com) in your Google Cloud project.",
+        "Paste your Client ID and Client Secret below, then click Sign in with Google."
+      ],
+      "retentionNote": "Google Workspace AI Tools rules cap derived memory at 30 days. Disconnecting purges cached Google tool outputs and vault secrets automatically.",
+      "reads": ["list_task_lists", "list_tasks", "get_task"]
+    },
+    {
       "id": "custom",
       "name": "Add an MCP server by address",
       "icon": "🔌",

@@ -77,7 +77,7 @@ Standard JSON-RPC codes plus BokyBot's own (`ErrorCode` in `rpc.ts`):
 | -32007 | `UnsupportedVersion` | protocol version mismatch |
 | -32008 | `UnknownTool` | the node doesn't have that tool |
 | -32009 | `WrongDevice` | a `tool.call` addressed to a different device |
-| -32010 | `ReauthRequired` | a step-up change (`STEP_UP_METHODS` in `packages/hub/src/accounts/step-up.ts`) from a session that is no longer live, or a strict/widening change (`STRICT_STEP_UP`, the widening direction of `DIRECTIONAL_STEP_UP`, `approval.respond` `always_device`, sandbox widening/harness activation, or widening `hub.settings.set`) from a session that hasn't signed in or re-authenticated in the last 10 minutes (H-10 step-up, OB-94: a live ≤3d session may tighten/remove/rename; widening or installing/executing new code keeps 10-min re-auth); re-authenticate with `POST /api/auth/reauth` (or `/api/auth/reauth/passkey`) and retry |
+| -32010 | `ReauthRequired` | a step-up change (`STEP_UP_METHODS` in `packages/hub/src/accounts/step-up.ts`, `approval.respond` `always_device`/`screen_session`, sandbox widening/harness activation, `hub.settings.set`, `hub.config.set`) from a session that is no longer live (idle past 3 days, past its 30-day cap, or revoked), or from a connection with no session once the Hub is claimed. An active signed-in session (cookie or Bearer app token) is enough for every step-up change: there is no 10-minute recent-sign-in requirement (removed 2026-12-16). Sign in again and retry; `POST /api/auth/reauth` (or `/api/auth/reauth/passkey`) still works for older clients |
 
 Never reply to a notification, not even with an error. A peer that sends invalid frames repeatedly should
 be disconnected.
@@ -165,7 +165,7 @@ For the built-in Hub device, the owner manages `folderRoots` using `folder.roots
 and `folder.roots.set { roots: string[] }` (1–32 absolute paths, 4096 characters each).
 Both return `{ roots, home, user, unreadable, deviceId? }`; `user` is the Hub's Unix user,
 `unreadable` lists roots awaiting OS permission changes, and `deviceId` is present when
-the built-in device has started. Setting needs a recent sign-in and records one
+the built-in device has started. Setting needs an active signed-in session (step-up) and records one
 `folder.root` audit row per added/removed canonical path. Fresh and migrated installations
 start with the Hub user's home; restarting preserves the saved list.
 
@@ -440,7 +440,7 @@ node                                              Hub                    user's 
   registers *its own* key produces a different check code. Because the link carries the check code, approval
   no longer proves the user read the device's screen — see the OB-104 decision in `docs/security/decisions.md`
   — so the approval page names the device, warns to add it only if you just ran the installer on it, and
-  still requires a signed-in session with recent step-up. Manual entry without `check` in the link (or after
+  still requires an active signed-in session (step-up). Manual entry without `check` in the link (or after
   a rejected link check code) still asks the user to type it from the device's screen. The user code is not a
   credential: it only points at a pending request, and approving binds the device to the approving user's
   account. Whether the Hub owner must also approve new devices is a server setting (not built yet).
@@ -515,8 +515,8 @@ node                                              Hub                    user's 
   characters: no escape sequences).
 - **As built (H-12, N-05).** The Hub's key is made on first start and kept in the vault; `node.hello` and
   `client.hello` carry its `hubKeyId`. A join request lives 10 minutes, is polled no faster than every 5 s, and at most 50 wait
-  at once, 5 per address; five wrong check codes refuse it. Approval needs a recent sign-in (step-up,
-  `ReauthRequired`). Every `tool.call` to a node that signed in by key carries the Hub's signature; such a
+  at once, 5 per address; five wrong check codes refuse it. Approval needs an active signed-in session (step-up,
+  `ReauthRequired` otherwise). Every `tool.call` to a node that signed in by key carries the Hub's signature; such a
   node (`Node({ device })`) refuses an unsigned or wrongly signed call, and a Hub whose `hubKeyId` isn't the
   one it pinned. `device.revoke` ends the device's key and live connection; `device.delete` deletes an active or revoked device from the Hub, removing its shares, MCP pins and device facts while keeping history. Once the Hub is claimed (H-10)
   the bootstrap token signs no node in, and nodes that used it are disconnected: they join with
@@ -677,7 +677,7 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `tool.catalog` | request | `{}` → `{ tools: [{ name, summary }] }` (OB-41): every tool a bot may enable, sorted by name, each with a one-line summary (≤200 characters, control characters stripped) from the tool's own catalogue description. Hub owner only (Forbidden for a member, before any lookup): the Tools checklist in Settings > Bots reads it |
 | `bot.setModel` | request | `{ botId, model: { providerId, model }, acceptUntrustedModel? }` → `{ bot }`. Bot owner only. Clears any named model, since an inline model replaces it. A model change stores a `brain` divider in the caller's conversations with the bot (OB-62). `acceptUntrustedModel` is deprecated and ignored (OB-96: any model the owner adds is trusted) |
 | `bot.list` | request | `{}` → `{ bots: Bot[], primaryBotId? }`: the caller's own bots, then bots other users share; never archived ones (H-20). Then sorted by the caller's `bot.reorder` order, when they set one (OB-86). `primaryBotId` is the caller's own Boss: the bot flagged `primary` (D-03), never matched by name |
-| `bot.starters.create` | request | `{ bots: [{ preset, model?, brain?, avatar? }] }` → `{ bots, primaryBotId }` (W-03): owner only, first-run setup in one transaction. Boss is required and becomes primary; preset ids must be known and unique (1–16 picks). Each pick carries its own brain (OB-89: there is no Hub default brain): `brain` is checked exactly as `bot.create`'s (a ready harness account, `invalid_params` otherwise; a harness that is off is turned on, which needs a recent sign-in; an `api` brain names a provider and one of its models), and `model` must be usable by the caller. A pick with neither is `invalid_params` (`brain: choose a brain for each bot`). `avatar` (D-05) is a preset key as in `bot.create`; absent, the preset's own avatar. All bots start personal and sandboxed; suggested skills grant nothing. A durable receipt makes retries return the original result, including after reconnect/restart; existing bots without a receipt give Conflict. |
+| `bot.starters.create` | request | `{ bots: [{ preset, model?, brain?, avatar? }] }` → `{ bots, primaryBotId }` (W-03): owner only, first-run setup in one transaction. Boss is required and becomes primary; preset ids must be known and unique (1–16 picks). Each pick carries its own brain (OB-89: there is no Hub default brain): `brain` is checked exactly as `bot.create`'s (a ready harness account, `invalid_params` otherwise; a harness that is off is turned on, which needs step-up (an active signed-in session); an `api` brain names a provider and one of its models), and `model` must be usable by the caller. A pick with neither is `invalid_params` (`brain: choose a brain for each bot`). `avatar` (D-05) is a preset key as in `bot.create`; absent, the preset's own avatar. All bots start personal and sandboxed; suggested skills grant nothing. A durable receipt makes retries return the original result, including after reconnect/restart; existing bots without a receipt give Conflict. |
 | `bot.create` | request | `{ name, avatar? ("preset:<slug>": "preset:boss", or the pixel builder's "preset:px1-<base36>"), instructions?, personality?, model?, modelPresetId?, brain?, backupBrain?, tools?, skills?, allowedDevices? ("all" or device ids), visibility?, sharedWith? (user ids), ownerCanRead?, sharedMemory?, safetyPreset? ("cautious" \| "balanced" \| "full_access") }` → `{ bot, warnings? }`: a new bot owned by the caller, who must be the Hub owner (Forbidden for a member: one admin manages bots). Omitted lists start empty (no tools, no devices). `personality` is the bot's voice and tone (≤4000 characters, appended after its instructions), and may hold tab and newlines only. `backupBrain` is the brain a run moves to when the main brain is unavailable (failover lands in OB-43): validated exactly like `brain`, and refused when it equals the main brain. `sharedWith` names the chosen enabled users; each gets a separate conversation if they have none (`conversation.created`). Empty revokes all grants; `visibility` alone never grants access. InvalidParams names the field for an unknown tool or skill or a device the caller can't reach, or a named model they can't use; NotFound for a provider they can't use; Conflict past 64 bots |
 | `bot.update` | request | `{ botId, …any bot.create field }` → `{ bot, warnings? }`: changes the caller's own bot; Hub owner only (Forbidden for a member, before any lookup). Omitted fields stay. Only names the change adds are checked, so a bot keeps a tool, skill or device it already lists. `personality` follows the same rule as `instructions`; `backupBrain: null` clears the backup brain. Turning it `shared` opens a conversation for each member who has none with it. `safetyPreset: null` clears the preset, leaving each device's own policy alone. A change to the bot's brain (runtime/harness, account, provider, `model`, `modelPresetId` or `reasoningEffort`) stores a `brain` divider in each of the caller's non-archived conversations with it that has a message, sent as a `message.created` (OB-62). NotFound for an unknown or archived bot |
 | `bot.delete` | request | `{ botId }` → `{ deleted }`: Hub owner only (Forbidden for a member). Deletes the bot and every chat led by it, for every user, in one operation (OB-66): each chat gets `conversation.deleted` on its own owner's stream, a group where the bot was only a participant keeps its chat and loses the bot from its participants (`conversation.updated`), its routines, memory rows and runs go with it, and every user whose list held it gets `bot.deleted` so `bot.list` is read again. A user left with no conversation gets one with the oldest bot they can still see. Audit rows stay (INV-20). False for an unknown or archived bot; Conflict for the caller's `primary` bot (Boss is required, D-03; it can still be renamed and re-avatared) |
@@ -687,21 +687,21 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `device.lookup` | request | `{ userCode }` → `{ request: { name, keyFingerprint, requestedAt, expiresAt } }`: a device asking to join |
 | `device.approve` | request | `{ userCode, checkCode, name? }` → `{ deviceId }`. The check code (carried in the link's `#code=…&check=…` fragment in OB-104, or typed off the device) must match the request's key |
 | `device.deny` | request | `{ userCode }` → `{ denied }` |
-| `device.revoke` | request | `{ deviceId }` → `{ revoked }`: revoke one of your own devices; its key stops working and its live connection closes (INV-17). Needs a recent sign-in (step-up). |
+| `device.revoke` | request | `{ deviceId }` → `{ revoked }`: revoke one of your own devices; its key stops working and its live connection closes (INV-17). Needs step-up (an active signed-in session). |
 | `device.delete` | request | `{ deviceId }` → `{ deleted }`: permanently delete one of your own devices (active or revoked); closes any live connection, removes its shares, MCP pins and device facts, prunes it from bots' explicit device lists and scoped sandbox paths, and emits `device.deleted` to the owner and any sharees. Audit and chat history stay. Needs a live trusted session (step-up). |
 | `memory.pending` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{}` → `{ writes: PendingMemoryWrite[] }`: the caller's memory writes waiting for a decision (SEC-25), oldest first (≤256; the Hub keeps at most 50 a user). A `PendingMemoryWrite` is `{ id (mwr_…), botId, runId?, target: "user" \| "bot" (USER.md or the bot's MEMORY.md), action: "add" \| "replace" \| "remove", text? (the note to save, ≤512), current? (the note a replace or remove targets, as it was when staged), reason: "tainted" \| "unattended" \| "approval", taintSources, createdAt }`. A `memory_update` is staged, not saved and not dropped, when its run had read untrusted content, ran unattended (a routine), or `BOKY_MEMORY_WRITE_APPROVAL` is on. Text is model output: render it as text |
 | `memory.approve` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{ id }` → `{ approved: true }`: save a pending write as its run would have, with its provenance and the approval time. NotFound, alike, for an unknown or someone else's id or a bot the caller can no longer use; `Conflict` for a replace or remove whose note changed or went since it was staged (it stays pending until rejected); InvalidParams when the document is full or the text fails the injection scan |
 | `memory.reject` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{ id }` → `{ rejected }`: drop a pending write; false for an unknown or someone else's id |
 | `skill.proposals` | request | `{}` → `{ proposals: SkillProposal[] }`: the caller's skill drafts waiting for a decision (H-42), newest first. A `SkillProposal` is `{ id (skp_…), botId, runId, kind: "new" \| "refine", name, description, content (the whole SKILL.md, ≤32 KiB), hash (sha256 hex of content), diff? (refine: a line diff from the installed SKILL.md), tainted, taintSources, reviewFindings? (SEC-42: the names of the injection rules the automated review matched in this draft — never the matched text — absent when it reads clean), createdAt }`. Content is model output about a run that may have read untrusted text: render it as text; a `reviewFindings` entry is what the owner should look at, but nothing installs without their approval either way |
-| `skill.approveProposal` | request | `{ proposalId, hash }` → `{ name }`: install the draft, if `hash` is the one shown. A new skill is pinned (source `learned`) and enabled on the bot whose run drafted it; a refinement replaces the learned skill's SKILL.md, only if it is still the version the draft was made against (else `Conflict`). Hub owner only; needs a recent sign-in (step-up) |
+| `skill.approveProposal` | request | `{ proposalId, hash }` → `{ name }`: install the draft, if `hash` is the one shown. A new skill is pinned (source `learned`) and enabled on the bot whose run drafted it; a refinement replaces the learned skill's SKILL.md, only if it is still the version the draft was made against (else `Conflict`). Hub owner only; needs step-up (an active signed-in session) |
 | `skill.rejectProposal` | request | `{ proposalId }` → `{ rejected }`: drop a draft; false for an unknown or someone else's id |
 | `skill.curatorProposals` | request | `{}` → `{ proposals: SkillCuratorProposal[] }`: the curator's (K-03) proposals waiting for the owner's decision, newest first: at most 20 are pending per user (the review drafts nothing more until some are decided), and a listing stops before 768 KiB, so a full inbox of large merges still fits a frame (the oldest wait for the next listing). A `SkillCuratorProposal` is `{ id (skc_…), kind: "merge" \| "remove", name (for a merge: the skill that replaces the sources; for a removal: the one that goes), sources (the skills a merge folds in, or the one a removal takes out), description (one sentence, ≤1024), content (a merge: the whole proposed SKILL.md, ≤32 KiB; a removal: empty), hash (sha256 hex of the canonical JSON `{"kind","name","sources","content"}`, keys in that order: the whole change, so one removal's hash can't approve another), diff? (a merge: a line diff from each source, in `sources` order), tainted (always true: the review read skill bodies, which are untrusted text), taintSources (always `["skill"]`), reviewFindings? (SEC-42: as on a `SkillProposal`, for a merge's text), createdAt }`. Render `content` and `diff` as text, never as markup |
-| `skill.approveCuratorProposal` | request | `{ proposalId, hash }` → `{ applied: string[] }` (the names now installed): apply a curator proposal if `hash` is the one shown. A merge writes the proposed SKILL.md as one skill and takes the folded ones away, re-pointing the bots that had them; a removal deletes one skill. Both are refused with `Conflict` if a skill changed since the proposal was drafted, or if any skill it would take away is now pinned, disabled, or no longer covered by the opt-ins (`includeInstalled`, `includeBundled`): those are checked again at approval, not only when the review drafted it. A merged skill is recorded in the skills lock as `learned` from its proposal, whatever its sources were; a removed or folded skill is remembered, so startup does not seed a removed bundled skill again (installing it again clears that). `NotFound` for an unknown id and for someone else's, alike; `Forbidden` for anyone but the Hub owner; `InvalidParams` for a hash that isn't the one shown. Hub owner only; needs a recent sign-in (step-up) |
+| `skill.approveCuratorProposal` | request | `{ proposalId, hash }` → `{ applied: string[] }` (the names now installed): apply a curator proposal if `hash` is the one shown. A merge writes the proposed SKILL.md as one skill and takes the folded ones away, re-pointing the bots that had them; a removal deletes one skill. Both are refused with `Conflict` if a skill changed since the proposal was drafted, or if any skill it would take away is now pinned, disabled, or no longer covered by the opt-ins (`includeInstalled`, `includeBundled`): those are checked again at approval, not only when the review drafted it. A merged skill is recorded in the skills lock as `learned` from its proposal, whatever its sources were; a removed or folded skill is remembered, so startup does not seed a removed bundled skill again (installing it again clears that). `NotFound` for an unknown id and for someone else's, alike; `Forbidden` for anyone but the Hub owner; `InvalidParams` for a hash that isn't the one shown. Hub owner only; needs step-up (an active signed-in session) |
 | `skill.rejectCuratorProposal` | request | `{ proposalId }` → `{ rejected }`: drop a curator proposal; false for an unknown or someone else's id |
 | `skill.curatorStatus` | request | `{}` → `{ skills: SkillCuratorEntry[], config }`: every installed skill with its use (at most 256), and the settings in force (K-03). A `SkillCuratorEntry` is `{ name, source: "learned" \| "git" \| "directory" \| "bundled", useCount, lastUsedAt (null if never read), pinned, disabled, wouldDisable (unused for `unusedDays` under today's settings), reviewable }`. Hub owner only |
-| `skill.setSkillPinned` | request | `{ name, pinned }` → `{ entry }`: pin or unpin one skill (K-03). A pinned skill is never disabled, merged or removed. Hub owner only; needs a recent sign-in (step-up) |
+| `skill.setSkillPinned` | request | `{ name, pinned }` → `{ entry }`: pin or unpin one skill (K-03). A pinned skill is never disabled, merged or removed. Hub owner only; needs step-up (an active signed-in session) |
 | `skill.restoreSkill` | request | `{ name }` → `{ entry }`: bring a skill the curator disabled back, re-enabled on the bots it was taken from (K-03). Its files were never touched. `Conflict` if it is not disabled. Hub owner only |
-| `skill.setCuratorConfig` | request | `{ config }` → `{ config }`: change the curator's settings (K-03) — `enabled`, `unusedDays`, `reviewEnabled`, `includeInstalled`, `includeBundled`. Defaults: on, 90 days, the review **off** (it sends skill text to the owner's model provider, so it is opt-in), both opt-ins off. Hub owner only; needs a recent sign-in (step-up) |
+| `skill.setCuratorConfig` | request | `{ config }` → `{ config }`: change the curator's settings (K-03) — `enabled`, `unusedDays`, `reviewEnabled`, `includeInstalled`, `includeBundled`. Defaults: on, 90 days, the review **off** (it sends skill text to the owner's model provider, so it is opt-in), both opt-ins off. Hub owner only; needs step-up (an active signed-in session) |
 | `routine.list` | request | `{}` → `{ routines: Routine[] }` (≤50): the caller's routines (H-30), soonest next run first, paused ones last. A `Routine` is `{ id (rtn_…), userId, botId, conversationId, title, prompt (≤4000), cron, timezone, enabled, nextRunAt?, lastRunAt?, lastRunId?, lastStatus? ("succeeded" \| "failed" \| "cancelled" \| "skipped" \| "missed"), createdInRunId?, tools? (the bot's tool set when it was created, SEC-33), createdAt, updatedAt }`. `cron` is five fields (`minute hour day-of-month month day-of-week`; numbers, `*`, ranges, steps, lists, `JAN`–`DEC`, `SUN`–`SAT`) read in `timezone` (IANA). Title and prompt may be model text: render as text |
 | `routine.create` | request | `{ botId, conversationId?, title, prompt, cron, timezone, enabled? }` → `{ routine }`: a routine on a bot the caller can use; without `conversationId` the Hub starts a conversation with the bot for it, and the Hub records the bot's current tools so a run never gains a tool added later (SEC-33). InvalidParams names the field (a cron the Hub can't read or that runs more often than every 5 minutes, an unknown timezone, a conversation with another bot); NotFound for a bot or conversation the caller can't see; Conflict past 50 routines |
 | `routine.update` | request | `{ routineId, title?, prompt?, cron?, timezone?, enabled? }` → `{ routine }`: edit, pause (`enabled: false`) or resume the caller's own routine; omitted fields stay. Pausing cancels the routine's run in progress (the kill switch, SEC-33). NotFound for someone else's |
@@ -711,7 +711,7 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `push.subscribe` | request | `{ endpoint (https, ≤1024), keys: { p256dh (base64url, 65-byte point), auth (base64url, 16 bytes) }, content? ("none" \| "preview", default "none") }` → `{ subscriptionId (psh_…) }`: registers this browser or UnifiedPush distributor for wake-ups, bound to the authenticated user and session. `content: "preview"` opts in to the v1 payload (bot name, kind, ids and a cleaned ≤160-character body, at most 2 KiB; AA-03); content-free stays the default and is also the fallback when an event is not this user's. The same endpoint again replaces its keys and content mode. Forbidden without a signed-in session (the setup token); Conflict when the user already has 10 endpoints |
 | `push.unsubscribe` | request | `{ endpoint (https, ≤1024) }` → `{ removed }`: stops waking the caller's own endpoint; false if they had none |
 | `registry.list` | request | `{}` → `{ entries: RegistryEntryView[] }` (≤256): what the signed index offers (H-52), with whether each is installed and whether the disk tree still matches the pin. A `RegistryEntryView` is `{ name, description (index text: render as text), kind: "skill" \| "plugin", version?, source (`{ kind: "bundled" }` or `{ kind: "git", url }`), hash? (`sha256:` of the exact tree), installed, updateAvailable }`. Anyone authenticated may browse |
-| `registry.install` | request | `{ name }` → `{ name }`: install the entry. Bundled entries are already on disk, so this only confirms them; git entries are cloned, refused unless they hold exactly the named skill and match the pin, and locked by URL and commit like any other install (SEC-24). Hub owner only (Forbidden for a member); needs a recent sign-in (step-up). NotFound for an unknown name; Conflict when the entry is not installable yet or what was fetched does not match the index |
+| `registry.install` | request | `{ name }` → `{ name }`: install the entry. Bundled entries are already on disk, so this only confirms them; git entries are cloned, refused unless they hold exactly the named skill and match the pin, and locked by URL and commit like any other install (SEC-24). Hub owner only (Forbidden for a member); needs step-up (an active signed-in session). NotFound for an unknown name; Conflict when the entry is not installable yet or what was fetched does not match the index |
 | `mcp.list` | request | `{ deviceId }` → `{ servers: McpServerView[] }` (≤64): the MCP servers seen on one of the caller's **own** devices (SEC-41). A `McpServerView` is `{ deviceId, server, mode: on\|ask\|off, tools: [{ name, status: approved\|pending, hash, description, changed }] }` (≤128 tools). `hash` is sha256 of the canonical JSON of the tool's spec as the Hub offers it; `description` is what a model is shown for the pending version when there is one (else the approved one), cut to 1000 characters (`mcp.tool` has it whole); `changed` means an approved version exists and differs. Descriptions are the server's text: render them as text. NotFound for a device the caller doesn't own, shared or not (alike) |
 | `mcp.tool` | request | `{ deviceId, tool }` → `{ approved, pending }`: one MCP tool's whole `ToolSpec`s on one of the caller's own devices (SEC-41), approved and pending, each null when there is none: everything the hash covers, so the owner can compare before approving (`mcp.list` cuts descriptions). The server's text: render it as text. NotFound, alike, for an unknown tool or a device the caller doesn't own |
 | `mcp.approve` | request | `{ deviceId, tool, hash }` → `{ approved }`: offer a new or changed MCP tool again, if `hash` is still the pending one. Step-up. False, alike, for an unknown tool, a device the caller doesn't own, or a stale hash |
@@ -721,7 +721,7 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `device.removeFact` | request | `{ deviceId, key }` → `{ removed }`: removes a learned fact. `auto:` facts can't be removed (the next report writes them back); false for an unknown key or device, or one the caller doesn't own |
 | `memory.list` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{}` → `{ user: MemoryDoc, bots: MemoryBotDoc[], extraction? }` (≤256): the caller's profile memory (M-01/M-02, U-13): `USER.md` and one `MEMORY.md` per bot they can see. A `MemoryDoc` is `{ content, base }`: the notes, one per line, `""` when nothing is saved, and `base` the revision (`sha256:…`) the text was read at. A `MemoryBotDoc` is `{ botId, name, shared, content, base }`; `shared` means the document is the one everyone who uses the bot reads (H-20). `name` and `content` are the user's or the model's text: render as text. `extraction` (M-06), present when long-term memory runs on Hindsight, is `{ provider, model, recommended }`: the extraction model the Hub is configured with (the operator's `HINDSIGHT_LLM_MODEL`, a second egress separate from the bot's model; names match `[A-Za-z0-9._:/@-]`, ≤64 and ≤128). `recommended` is false when the name looks like a reasoning model: the UI warns, never blocks |
 | `memory.set` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{ target: "user", base, content }` or `{ target: "bot", botId, base, content }` → `{ content, base }`: replaces `USER.md` or one bot's `MEMORY.md` with a whole document, one note per line (U-13). Each line is cleaned of controls and bidi overrides and blanks are dropped, as `memory_update` does; a note past the note cap (400), a document past its cap (USER.md 1500, MEMORY.md 2500), or one with more than 200 notes is refused (InvalidParams), not cut. `base` is the revision `memory.list` reported for the document being edited; when the document is no longer that text the Hub answers Conflict and stores nothing, so a note saved in between is not lost. Stored as the user's own text (source `user`); empty content removes the document. NotFound for a bot the caller can't see (anyone else's private bot); Forbidden for a bot whose memory is shared, because each note there carries its author's name and a whole document could strip another member's. Returns the stored text and its new revision |
-| `device.setPolicy` | request | `{ deviceId, mode: manual\|smart\|yolo }` or `{ deviceId, policy: DevicePolicy }` → `{ device }`: how calls on one of the caller's own devices are decided (H-13). Step-up. NotFound for a device the caller doesn't own (a shared one is its owner's to set) |
+| `device.setPolicy` | request | `{ deviceId, mode: paranoid\|auto\|yolo }` (legacy `manual`/`cautious`/`ask`, `smart`, `off`/`bypass` accepted) or `{ deviceId, policy: DevicePolicy }` → `{ device }`: how calls on one of the caller's own devices are decided (H-13). Step-up. NotFound for a device the caller doesn't own (a shared one is its owner's to set) |
 | `device.share` | request | `{ deviceId, targetUserId, shared }` → `{ device }`: shares one of the caller's own devices with another active user, or stops. Step-up. NotFound as above; InvalidParams, alike, for themself or an unknown or disabled user |
 | `device.setBotOnly` | request | `{ deviceId, botOnly }` → `{ device }`: marks one of the caller's own devices as one the owner works on through bots (SB-05). A command that asks for root on the host (`sudo`, `doas`, `pkexec`, `su`) runs there without asking, for the owner alone; on every other device it asks a person, every time. Step-up. NotFound for a device the caller doesn't own (a shared one is its owner's to set) |
 | `user.setAvatar` | request | `{ avatar }` → `{ user }`: saves only the authenticated caller's avatar (DF-24). Same local preset / pixel-builder format as `bot.create`; URLs and uploads are refused. No target user id is accepted. The optional `User.avatar` is returned by `client.auth`; `/api/auth/state` and the existing owner-only `/api/auth/members` include it too. Absent means the existing fallback. |
@@ -737,7 +737,7 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `task.handoff` | request | `{ taskId, botId, note? (≤4000) }` → `{ task }`: stops any active run on the thread, reassigns the lead bot on the task conversation, clears native runtime session state, appends a `brain` context boundary divider message, updates `botId`/`handedOffFromBotId`, marks `working`, and kicks off a new run for the receiving bot. Emits `conversation.updated`, `message.created`, and `task.updated` |
 | `task.run` | request | `{ taskId, prompt? }` → `{ task }`: stops any active run on the thread, clears `scheduledAt`, marks `working`, and immediately starts a fresh background run with `prompt` (or the task's stored prompt). Emits `task.updated` |
 | `task.delete` | request | `{ taskId }` → `{ ok: true, taskId }`: cancels any active run on the thread, deletes its conversation (and task row via cascade), and emits `task.deleted` |
-| `brain.swarm.set` | request | `{ brain: BrainRef, allowSwarm: boolean }` → `{ brain, allowSwarm }`: toggles per-brain background swarm mode (owner only; directional step-up — enabling requires 10-minute recent auth, disabling uses a live trusted session) and writes a `brain.swarm` audit record |
+| `brain.swarm.set` | request | `{ brain: BrainRef, allowSwarm: boolean }` → `{ brain, allowSwarm }`: toggles per-brain background swarm mode (owner only; step-up: an active signed-in session, either direction) and writes a `brain.swarm` audit record |
 | `hub.status` | request | `{}` → `{ startedAt, lastBeatAt, intervalMs, downtime }`: the Hub's own liveness (H-85). `lastBeatAt` moves every minute; `startedAt` is this boot's first beat. `downtime` is `{ from, to, ms }` for the gap before this boot, or null when there was none or it was shorter than two intervals. The screen shows the gap, never a guess |
 | `event` | notification (Hub → client) | one `Event` |
 | `ping` | request (both ways) | `{ t? }` → `{ t }` |
@@ -891,10 +891,10 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 - **Approvals (H-13).** A call is decided by its target device's policy (set by the device's owner; a user
   the device is shared with runs under it), or for the Hub's own tools by the run user's mode. Per risk it is
   `auto`, `ask` or `deny`; on a tainted run, `auto` above read becomes an ask unless the risk is in
-  `autoWhenTainted`. The modes are presets: *Manual* asks before every write, exec and destructive call;
-  *Smart* (the default for a user who never chose) runs untainted write and exec, sends a tainted one to the
-  approval model (`judge`), which may run it or ask the person, and asks before every destructive call;
-  *YOLO* runs everything. An ask stores an `Approval` (its `callId` is the one the call is sent with),
+  `autoWhenTainted`. The modes are presets (see `docs/approvals.md`): *Paranoid* asks before every write, exec and
+  destructive call; *Auto* (the default for a user who never chose) sends everything that would ask
+  (tainted, destructive, root, secret-place, background) to Boss (`judge`), which approves by default
+  and asks the person only with a plain-English `bossReason` on the approval; *Yolo* runs everything. An ask stores an `Approval` (its `callId` is the one the call is sent with),
   emits `approval.requested`, and sets the run to `awaiting_approval` until it is answered, expires (5
   minutes) or the run ends. A call on a device shared with the run's user is decided by the device's
   owner (OQ-01): the approval carries `deciderId`, its events go to that user only, and the run's user
@@ -1033,6 +1033,13 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
   and it is not tried again until the client registers it again with `push.subscribe`; an endpoint the egress
   rules refuse (a non-public address, say) is deleted at once. A user may hold at most ten endpoints, and the
   Hub sends at most four wake-ups at a time.
+  **Categories.** `push.preferences.get`/`.set` hold the user's per-category switches (default: everything
+  on except `tasks`). A finished run wakes under `errors` if it failed, `tasks` if it ran in a task's
+  conversation, `routines` for a routine, otherwise `messages`; a run with no answer of its own (a handoff,
+  a check-in or tool turn) wakes nobody. A task's report in the main chat carries the task run's `runId`
+  and never wakes on its own. Only a Hub-authored notice (a final assistant message with no `runId`, outside
+  an External Bot Bridge thread) wakes under `errors`. Android's background connection applies the same
+  rules and the same switches to its local notifications, kept in step by `push.preferences.changed`.
 
 - **The mobile app's sign-in (U-21).** Not a WebSocket method: plain HTTP, because the app signs in
   through the **system browser**, where passkeys work for any host name (S-04 §2). Three steps:
@@ -1100,6 +1107,8 @@ notification. Each event is `{ seq, ts, type, data }`:
 | `task.deleted` | `{ taskId, userId }`: a background task and its thread were deleted. Clients drop the task from store |
 | `bot.changed` | `{ bot }`: one of the user's own bots was created, changed or archived (`archivedAt` set), by a client's `bot.*` call or a bot's `create_bot`/`update_bot` (OB-01). An upsert keyed by bot id; sent only to the bot's owner |
 | `bot.deleted` | `{ botId }`: the bot was deleted outright (OB-66). A tombstone with no owner in it, sent to the bot's owner, every user it was shared with and every user whose chat it was in; an open client reads `bot.list` again and drops it |
+| `user.approvalMode.changed` | `{ mode }` sent to the caller’s own sessions in the same transaction as the device updates, even with no devices paired. |
+| `push.preferences.changed` | `{ preferences }`: the user's notification categories (`messages`, `approvals`, `errors`, `routines`, `tasks`) after a `push.preferences.set` that changed them, from any device. Sent only to that user. Clients that gate local notifications (Android's background connection) switch to these at once; it never wakes anyone itself. Older clients drop it as an unknown type |
 
 **Final answers vs the trace.** Only user input and the final assistant answer are `message`s. Reasoning,
 tool calls, tool results and notes are `trace.step`s. A streamed answer is a `message.created` with
@@ -1213,7 +1222,7 @@ Defined in `domain.ts` (P-02): `User`, `Device` (+ `DeviceInfo`, `DevicePolicy`)
   `maxSandboxMode` ceiling and sharing (INV-26), resolved at dispatch (SB-03).
   `bot.create`/`bot.update` take it as `BotFields.sandbox` (owner only, like every bot field; not part of a bot
   bundle, so an import is always `sandboxed`). A widening (`sandboxed` < `scoped` < `host`, a new folder, `ro`
-  to `rw`) answers `ReauthRequired` without a recent sign-in, and sets back to `ask` each risk an "always"
+  to `rw`) answers `ReauthRequired` from an ended session, and sets back to `ask` each risk an "always"
   approval on the bot's runs had made `auto` (audited as `policy.changed`, `via: "bot.sandbox"`). `host` on a
   shared bot is `InvalidParams`, whichever is set first. A `scoped` folder must be on the caller's own device and
   pass `sandboxPathRefusal`: absolute, no `.`/`..`, never `/`, a home (including macOS's `/var/root`) or a
@@ -1238,9 +1247,8 @@ Defined in `domain.ts` (P-02): `User`, `Device` (+ `DeviceInfo`, `DevicePolicy`)
   itself is a `tool_call` step named `runtime_<tool>` with `ToolCallStep.runtime` set (the UI's badge), approved
   through the Hub's policy. `bot.create`/`bot.update` set it with `brain` (DF-57): an `api` brain needs a
   provider and one of its models and sets `model` and `reasoningEffort`; a `harness` brain clears them, and if
-  that runtime is off it is turned on, which needs a recent sign-in (as `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
-directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,
-disabling uses a live trusted session) persists a per-brain swarm toggle in
+  that runtime is off it is turned on, which needs step-up, an active signed-in session (as `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
+step-up: an active signed-in session, either direction) persists a per-brain swarm toggle in
 `brain_settings` (`harness:<runtimeId>:<accountId>` or
 `api:<providerId>`) and records a `brain.swarm` audit entry. When enabled, background
 task runs on that brain allow parallel subagent/swarm spawning; when disabled, background
@@ -1739,10 +1747,11 @@ live in `packages/hub/src/capabilities/recipes/builtin/` (OB-78b).
 
 A recipe has a `name`, the vault `service` its key belongs to (or `custom`), one
 capability `slot`, and the `hosts` it calls with the key. `auth` is `{kind: "bearer"}`,
-`{kind: "header", name}`, `{kind: "query", param}` or `{kind: "basic"}`. `request` is a
+`{kind: "header", name}`, `{kind: "query", param}`, `{kind: "basic"}` or `{kind: "token"}`
+(`Authorization: Token <key>`, Deepgram's convention). `request` is a
 `method` (`GET` or `POST`), a `path` (path and query only: no scheme, host, `..` or
 fragment; a placeholder may not be its first segment), an `encoding` (`json`, `multipart`,
-`form` or `none`), a JSON `body`, and at most 8 constant `headers` (never
+`form`, `binary` or `none`), a JSON `body`, and at most 8 constant `headers` (never
 `authorization`, `cookie`, `host` or a framing header). `models` is `{default?, static?}`
 or `{default?, list: {request, ids}}`; `capability.list` shows a keyed recipe's fixed
 models, and a live list is read by a Test or by Boss (it needs the key, so listing offers
@@ -1755,8 +1764,15 @@ runs.
 
 Only these placeholders are allowed, each with an optional literal default
 (`{{size|1024x1024}}`): `prompt`, `text`, `query`, `model`, `voice`, `size`, `duration`,
-`audio` (a multipart file part) and `job.id` (async polls only). A value is a JSON string
+`language` and `vocabulary` (speech-to-text hints), `audio` (a multipart file part, or the
+whole body of a `binary` request, which must be exactly `"{{audio}}"`; a models list request
+is never multipart or binary) and `job.id` (async polls only). A value is a JSON string
 in a body and URL-encoded in a path or query, so it can never splice into the document.
+`language` and `vocabulary` are optional: with no value and no default, the whole body
+field or query pair is left out rather than sent empty, so they may only be a whole query
+value or a whole body field (never a path segment, a query key, an array item, or spliced
+into other text). The engine re-validates them (`SttLanguage`, `SttPrompt`) and drops an
+invalid one.
 A JSON path is the subset `$.a.b[0].c` (keys, indexes, one `[*]` wildcard): no filters
 or scripts. The design's fixed limits apply: a 64 KiB body plus uploads, an 8 MiB answer,
 20 result rows, three HTTP calls per run plus polls, `max_seconds` at most 900.
@@ -1829,11 +1845,21 @@ DF-28 adds same-origin, session-cookie HTTP actions for chat voice controls:
 
 - `GET /api/chat/voice/<botId>` → `{stt, tts}` booleans, resolved against the
   visible bot's overrides and Hub defaults. Removed/disabled providers are unavailable.
-- `POST /api/chat/voice/<botId>/transcribe` takes raw audio bytes with an
-  allowlisted `audio/*` Content-Type (codec parameters accepted). Clips are at most
-  512 KiB and checked against their media signature. The effective STT adapter
-  returns `{text}` (cleaned, secret-scrubbed, nonempty, at most 64k). Recordings are
-  transient; neither audio nor transcript is persisted or sent as a message.
+- `POST /api/chat/voice/<botId>/transcribe[?language=xx&prompt=…]` takes raw audio
+  bytes with an allowlisted `audio/*` Content-Type (codec parameters accepted). Clips are
+  at most 6 MiB (`STT_AUDIO_MAX_BYTES`; a route-level body limit, and the server's body
+  cap is raised for this path only: JSON routes keep 1 MiB) and checked against their
+  media signature; the provider call may take 90 s. `language` (`SttLanguage`, e.g. `en`,
+  `pt-BR`; empty or `auto` means detect) and `prompt` (vocabulary, at most 1000
+  characters, control characters removed) are optional; when absent, the Hub uses the
+  caller's synced `dictationLanguage` and `dictationVocabulary`, so the web client sends
+  neither and vocabulary never travels in a URL. An invalid `language` is 400
+  `invalid_language`. The effective STT adapter receives them as `language`/`prompt` and
+  omits empty ones. It returns `{text}` (cleaned, secret-scrubbed, nonempty, at most
+  64k). An empty transcript, or a known Whisper silence hallucination ("you", "Thanks for
+  watching", subtitle credits) on a clip under 64 KiB, is 422 `no_speech`; a provider
+  rate limit is 502 `rate_limited`. Recordings are transient; neither audio nor
+  transcript is persisted or sent as a message.
 - `POST /api/chat/voice/messages/<messageId>/speak` reads the caller's stored,
   final assistant message (at most 16,000 characters), checks current bot access
   and the effective TTS slot, and returns `{attachment}`. Speech uses the existing
@@ -1843,9 +1869,12 @@ DF-28 adds same-origin, session-cookie HTTP actions for chat voice controls:
 All responses are `no-store`; foreign entities return 404, expired sessions 401,
 foreign browser origins 403, concurrent voice requests by the same user 429,
 unavailable slots 503, and provider failures a fixed error code with 502.
-The UI records only after a click and browser permission, stops tracks on cancel
-or navigation, and limits clips to 60 seconds. A transcript remains editable in
-the composer until Send. Typed image/audio/video attachments render inline;
+The UI records only after a click, a hold or the shortcut and browser permission, stops
+tracks on cancel, unmount or a hidden page (which finalizes the clip), and limits clips to
+300 seconds at 28 kbit/s. It skips the Hub for clips under 400 ms or near-silent audio. A
+transcript is inserted at the cursor and remains editable in the composer until Send,
+unless the user chose Auto-send (`dictationAutoSend`); a failed transcription keeps the
+clip in memory behind Retry. Typed image/audio/video attachments render inline;
 provider-only media URLs remain ordinary links and never autoplay remote media.
 
 ## Knowledge wiki and long-term memory on the Memory screen (OB-30)
@@ -1930,7 +1959,7 @@ its own app server's `account/rateLimits/read`, Grok from its agent's `_x.ai/bil
 
 `runtime.list` (`{}` → `{runtimes}`), `runtime.check` (`{}` → `{ok}`),
 `runtime.install` and `runtime.cancel` (`{runtimeId: "claude-code" | "codex" | "grok" | "antigravity" | "opencode" | "commandcode"}` →
-`{ok}`) are owner-only. Every change needs a recent sign-in; `runtime.list` and
+`{ok}`) are owner-only. Every change needs an active signed-in session (step-up); `runtime.list` and
 `runtime.scan` only read, so they don't (DF-55: setup's cards and an install's
 progress poll must keep working on a session older than ten minutes). Runtime rows
 contain `id`, `status` (`managed`, `system`, `missing`), optional `path`, `version`,
@@ -1946,8 +1975,11 @@ with an atomic pointer rename after artifact, file and version verification.
 `runtime.install` refuses them. OpenCode has no sign-in (`runtime.login.start` refuses
 it): its free models need no account, so a found OpenCode scans as `signed-in`.
 
-`runtime.scan` (`{}` → `{harnesses}`, DF-47) is owner-only; as a read it needs
-no recent sign-in (DF-55).
+`runtime.scan` (`{}` → `{harnesses, activeLogin?}`, DF-47) is owner-only; as a read it needs
+no recent sign-in (DF-55). `activeLogin` is the caller's own guided sign-in still
+running or starting. A reloaded page or another device can show its link and paste
+box. A later scan can replace or clear that view. A terminal event for the same
+`attemptId` takes precedence even if it arrives before the scan response.
 It returns one row per agent CLI the Hub knows (`claude-code`, `codex`, `grok`,
 `antigravity`, `opencode`, `gemini`, `pi`, `commandcode`): `found` (`managed` for the DF-33 copy, else
 `system` from `PATH`, `~/.local/bin` or `/usr/local/bin`, else `none`), optional
@@ -1978,7 +2010,9 @@ Account RPCs (DF-58), all owner-only:
 - `runtime.account.list`: `{runtimeId}` → `{accounts}` (same entries as the scan).
   This read needs no recent sign-in.
 - `runtime.account.add`: `{runtimeId}` → `{accountId}`. Rejects unknown request
-  fields, including paths. Creates a Hub-generated account ID and an empty
+  fields, including paths. The Hub reserves the sign-in slot before creating
+  anything. A sign-in already running or starting returns `conflict` and leaves
+  no new account or folder. On success the Hub creates an account ID and an empty
   `runtimes/<id>/accounts/<accountId>/home` with mode 0700, then starts that
   harness's guided login there. Five accounts including `default` is the cap;
   a sixth is `conflict`. Failed or cancelled login leaves an account to retry
@@ -2000,7 +2034,7 @@ Account RPCs (DF-58), all owner-only:
   native sessions are cleared.
   `default` cannot be removed.
 
-Add, rename, removal (including preview) and all login changes require recent sign-in.
+Add, rename, removal (including preview) and all login changes require an active signed-in session (step-up).
 The `runtime.login.*` params and `runtime.login` events accept optional
 `accountId` (omitted means `default` for compatibility). Start, submit, cancel
 and sign-out operate only on that account. Login/status/model/turn processes
@@ -2043,20 +2077,20 @@ named takes the creating bot's own, and Settings always sends one. A bot that st
 has none answers with the "pick a brain" error; it never borrows one at run time.
 
 `brain.approval.get` (`{}` → `{brain}`, owner only) and `brain.approval.set`
-(`{brain}` → `{brain}`, owner only, needs a recent sign-in) configure the
-Hub-wide **Approval Brain** that judges actions on the user's behalf in Smart
+(`{brain}` → `{brain}`, owner only, needs an active signed-in session) configure the
+Hub-wide **Approval Brain** that judges actions on the user's behalf (as Boss) in Auto
 mode (migration 101, `approval_brain`). Accepts a tested API provider with one
 of its enabled models, or a ready judge-capable harness (`claude-code` or
 `codex`, turning that runtime on if needed); other harnesses (`grok`,
 `opencode`, `commandcode`, and by name `antigravity`, OB-99) are refused (`invalid_params`). `null` resets to
 Automatic (per-bot API model or Claude Code Sonnet / Codex `gpt-6-sol`). One
-`brain.approval` audit line records each change. When an explicit Approval
-Brain is configured and unavailable at judgement time, Smart mode fails closed
-and escalates to a human rather than falling back to the bot's own model.
+`brain.approval` audit line records each change. When the configured Approval
+Brain can't be resolved, Boss's own brain (the primary bot's) reviews instead, then
+the requesting bot's. When no brain can answer, a routine call fails open (allowed and
+logged) and a destructive, root or secret-place call fails closed (asks the person).
 
 `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
-directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,
-disabling uses a live trusted session) persists a per-brain swarm toggle in
+step-up: an active signed-in session, either direction) persists a per-brain swarm toggle in
 `brain_settings` (`harness:<runtimeId>:<accountId>` or
 `api:<providerId>`) and records a `brain.swarm` audit entry. When enabled, background
 task runs on that brain allow parallel subagent/swarm spawning; when disabled, background
@@ -2066,8 +2100,7 @@ task runs cap helper delegation at a single focused subagent (`allowSwarm` absen
 `runtime.enable` (`{runtimeId: "claude-code" | "codex" | "grok" | "opencode", enabled}` →
 `{ok}`, DF-49; `codex` since DF-36, `grok` since OB-11, `opencode` since OB-12) is the owner's switch for an experimental runtime
 brain; each is off by default and each change writes a `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
-directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,
-disabling uses a live trusted session) persists a per-brain swarm toggle in
+step-up: an active signed-in session, either direction) persists a per-brain swarm toggle in
 `brain_settings` (`harness:<runtimeId>:<accountId>` or
 `api:<providerId>`) and records a `brain.swarm` audit entry. When enabled, background
 task runs on that brain allow parallel subagent/swarm spawning; when disabled, background
@@ -2077,7 +2110,7 @@ task runs cap helper delegation at a single focused subagent (`allowSwarm` absen
 `runtime.enable` audit
 line. Every `runtime.list` row carries `enabled`. While a runtime is off,
 sessions of its existing bots are refused. Turned on, it still serves only the owner's own unshared
-bots. Same owner and recent sign-in rules as the other runtime methods.
+bots. Same owner and session (step-up) rules as the other runtime methods.
 
 **Antigravity (OB-99, "Subscription, guarded").** `antigravity` is Google's Antigravity CLI
 (`agy` ≥ 1.5.12) over ACP, on the owner's own subscription. Under Google's Dec 1, 2026
@@ -2096,18 +2129,32 @@ that callback URL with the same `state`, and refuses anything else (`invalid_par
 The Hub never reads its token or calls a Google endpoint (usage bars are read solely via the official `agy usage --json` CLI), names
 itself `bokybot` to `agy`, and sends no system prompt.
 
-`runtime.login.start`, `runtime.login.cancel` (`{runtimeId}` → `{ok}`) and
-`runtime.login.submit` (`{runtimeId, code}` → `{ok}`, `code` printable ASCII up
+`runtime.login.start` (`{runtimeId, accountId?, replace?}` → `{ok, attemptId?}`),
+`runtime.login.cancel` (`{runtimeId, accountId?}` → `{ok}`) and
+`runtime.login.submit` (`{runtimeId, accountId?, code}` → `{ok}`, `code` printable ASCII up
 to 1024 characters) are the guided sign-in (DF-48), with the same owner and
-recent sign-in rules. The Hub runs the CLI's own login in a pseudo-terminal
+session (step-up) rules. The Hub assigns a unique `attemptId` (1–64 characters)
+to each start. The start response, `activeLogin` and every `runtime.login` event
+for that attempt share the ID, including a cancellation during startup. Events
+can precede the start response. Clients use the ID to distinguish the replacement
+from the sign-in it cancelled. Older Hubs omit the ID.
+
+The Hub runs the CLI's own login in a pseudo-terminal
 (Claude Code: `claude auth login --claudeai` under the Hub's `CLAUDE_CONFIG_DIR`)
 and reports progress to the caller as `runtime.login` events (`{login}`):
 `runtimeId`, `state` (`starting`, `waiting`, `signed-in`, `refused`, `failed`,
 `cancelled`, `timed-out`), and while waiting only the sign-in `url` (https, on
 the CLI's own sign-in hosts), a `deviceCode`, and `paste: true` when the CLI asks
 for the code the page shows; `submit` writes that code to the CLI's stdin. All
-other CLI output is discarded; only the outcome is logged (DF-58). One login runs at a time (a second
-`start` is `conflict`); it is killed after 10 minutes or on `cancel`. When the
+other CLI output is discarded; only the outcome is logged (DF-58). The `url` is
+taken from an OSC 8 hyperlink's target (Claude Code 2.1.348 prints one) or the
+visible text, and either must pass the https schema and the host allow-list. One
+login runs at a time (a second `start` is `conflict`, "a sign-in is already
+running"). With `replace: true`, the Hub checks the target with a fresh scan and
+prepares the profile before stopping the caller's current CLI and sending its
+`cancelled` event. Failed preparation preserves the existing login. A caller
+cannot replace another user's login or interrupt a start still preparing.
+A login is killed after 10 minutes or on `cancel`. When the
 CLI exits the Hub re-scans (`runtime.scan`): an account on the deny list is
 signed out again and reported `refused` with its `account`. Codex (DF-36) runs
 `codex login --device-auth` under the Hub's `CODEX_HOME`: the relayed `url` is
@@ -2117,7 +2164,7 @@ password.
 
 `runtime.login.signOut` (`{runtimeId}` → `{ok}`, DF-50) runs the CLI's own
 sign-out under the Hub's config dir (Claude Code: `claude auth logout`; Codex: `codex logout`): the
-refused card's button. Same owner and recent sign-in rules; `conflict` while a
+refused card's button. Same owner and session (step-up) rules; `conflict` while a
 sign-in of that CLI runs or when it is not installed.
 
 The Hub's runtime registry uses `runtimeManager.registry(adapters)` so the agent

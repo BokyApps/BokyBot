@@ -1,16 +1,3 @@
-/**
- * CN-04a: the connector service. One mailbox and one calendar feed per user; both secrets
- * live in the Secret Vault; both are usable by the connecting user's own bots only.
- *
- * How a connector is enabled for a bot (Sarel, 2026-11-14; the simplest consistent rule):
- * the tools are ordinary Hub tools, so they are offered to a bot only when its Tools
- * checklist has them **and** the run user owns the bot. Every bot starts with them off;
- * connecting never edits a bot. A shared bot therefore can't use the owner's mailbox even
- * if someone ticks the tool, because a run by another user has no connector and a run by
- * the owner has one that still names a bot the owner owns. This is deliberately stricter
- * than "the owner ticks it": email is read-and-send, and the design's shared-bot rule is
- * reads-only with an explicit opt-in that phase 1 doesn't build.
- */
 import type { Database } from "bun:sqlite";
 import {
   type BotId,
@@ -38,18 +25,17 @@ import {
 } from "./calendar.ts";
 import {
   advanceEmail,
-  type InferOptions,
   inferEmail,
   type MxResolver,
   splitAddress,
 } from "./infer.ts";
 import {
   connectorCatalogue,
-  type EmailPreset,
   type EmailSettings,
   EmailSettings as EmailSettingsSchema,
   presetForDomain,
 } from "./settings.ts";
+import { compactObj, resolveVaultSecret, rpcError } from "./shared.ts";
 import {
   EmailTransportError,
   type EmailTransportFactory,
@@ -76,15 +62,12 @@ export interface ServiceEmail {
   settings: EmailSettings;
   password: string;
 }
-
 export interface ServiceCalendar {
   connector: ConnectorView;
   url: string;
 }
-
 export interface ConnectorsOptions {
   db: Database;
-  /** The vault's items: `add`, `removeOwned` and the two resolve paths. */
   items: Pick<
     VaultItems,
     "add" | "removeOwned" | "resolveForBot" | "resolveForOwner"
@@ -93,14 +76,12 @@ export interface ConnectorsOptions {
   now?: () => number;
   transport?: EmailTransportFactory;
   calendar?: CalendarReader;
-  /** Tests inject DNS, MX and the ISPDB fetch. */
   lookup?: Lookup;
   fetch?: PinnedFetch;
   mx?: MxResolver;
   ispdbBase?: string;
   onChange?: () => void;
 }
-
 export interface Connectors {
   list(userId: UserId): ConnectorView[];
   catalogue(): ConnectorCatalogueEntry[];
@@ -110,159 +91,119 @@ export interface Connectors {
   ): Promise<ConnectorView>;
   disconnect(userId: UserId, id: string): boolean;
   test(userId: UserId, id: string): Promise<ConnectorView>;
-  /** Whether the user has a connector of that kind, for `offeredTo`. */
   has(userId: UserId, kind: ConnectorKind): boolean;
-  /** The mailbox a bot run may use, or the fixed sentence why not. */
   emailFor(
     userId: UserId,
     bot: { id: BotId; userId: UserId },
   ): ServiceEmail | { error: string };
-  /** The feed a bot run may use, or the fixed sentence why not. */
   calendarFor(
     userId: UserId,
     bot: { id: BotId; userId: UserId },
   ): ServiceCalendar | { error: string };
   markUsed(userId: UserId, id: string): void;
-  handler: {
-    client: PeerHandler<typeof ClientToHub, ClientConnection>;
-  };
+  handler: { client: PeerHandler<typeof ClientToHub, ClientConnection> };
 }
 
-const MAX_ERROR = 300;
-
-function rpc(message: string): RpcError {
-  return new RpcError(ErrorCode.InvalidParams, message.slice(0, 300));
-}
-
-function message(error: unknown): string {
-  return error instanceof EmailTransportError
-    ? error.message
-    : "the mail server could not be reached";
-}
+const DAY_MS = 86_400_000;
+const MISSING_SECRET_MSG =
+  "the saved password is missing; connect the account again";
 
 export function connectorsRepo(db: Database) {
-  const row = db.query<ConnectorRow, [string, string]>(
+  const qList = db.query<ConnectorRow, [string]>(
+    "SELECT * FROM connector_connections WHERE user_id = ? ORDER BY created_at DESC",
+  );
+  const qGet = db.query<ConnectorRow, [string, string]>(
     "SELECT * FROM connector_connections WHERE user_id = ? AND id = ?",
   );
+  const qByKind = db.query<ConnectorRow, [string, string]>(
+    "SELECT * FROM connector_connections WHERE user_id = ? AND kind = ?",
+  );
+  const qInsert = db.query(
+    "INSERT INTO connector_connections (id, user_id, kind, account, label, config, vault_ref, status, last_error, created_at, updated_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  );
+  const qUpdate = db.query(
+    "UPDATE connector_connections SET account = ?, label = ?, config = ?, vault_ref = ?, status = ?, last_error = ?, updated_at = ? WHERE user_id = ? AND id = ?",
+  );
+  const qTouch = db.query(
+    "UPDATE connector_connections SET last_used_at = ? WHERE user_id = ? AND id = ?",
+  );
+  const qRemove = db.query(
+    "DELETE FROM connector_connections WHERE user_id = ? AND id = ?",
+  );
   return {
-    list(userId: UserId): ConnectorRow[] {
-      return db
-        .query<ConnectorRow, [string]>(
-          "SELECT * FROM connector_connections WHERE user_id = ? ORDER BY created_at DESC",
-        )
-        .all(userId);
-    },
-    get(userId: UserId, id: string): ConnectorRow | null {
-      return row.get(userId, id) ?? null;
-    },
-    byKind(userId: UserId, kind: ConnectorKind): ConnectorRow | null {
-      return (
-        db
-          .query<ConnectorRow, [string, string]>(
-            "SELECT * FROM connector_connections WHERE user_id = ? AND kind = ?",
-          )
-          .get(userId, kind) ?? null
-      );
-    },
-    insert(value: ConnectorRow): void {
-      db.query(
-        `INSERT INTO connector_connections
-          (id, user_id, kind, account, label, config, vault_ref, status,
-           last_error, created_at, updated_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        value.id,
-        value.user_id,
-        value.kind,
-        value.account,
-        value.label,
-        value.config,
-        value.vault_ref,
-        value.status,
-        value.last_error,
-        value.created_at,
-        value.updated_at,
-        value.last_used_at,
-      );
-    },
-    update(value: ConnectorRow): boolean {
-      const result = db
-        .query(
-          `UPDATE connector_connections
-           SET account = ?, label = ?, config = ?, vault_ref = ?, status = ?,
-               last_error = ?, updated_at = ?
-           WHERE user_id = ? AND id = ?`,
-        )
-        .run(
-          value.account,
-          value.label,
-          value.config,
-          value.vault_ref,
-          value.status,
-          value.last_error,
-          value.updated_at,
-          value.user_id,
-          value.id,
-        );
-      return result.changes > 0;
-    },
-    touchUse(userId: UserId, id: string, at: number): void {
-      db.query(
-        "UPDATE connector_connections SET last_used_at = ? WHERE user_id = ? AND id = ?",
-      ).run(at, userId, id);
-    },
-    remove(userId: UserId, id: string): boolean {
-      const result = db
-        .query("DELETE FROM connector_connections WHERE user_id = ? AND id = ?")
-        .run(userId, id);
-      return result.changes > 0;
-    },
+    list: (userId: UserId) => qList.all(userId),
+    get: (userId: UserId, id: string) => qGet.get(userId, id) ?? null,
+    byKind: (userId: UserId, kind: ConnectorKind) =>
+      qByKind.get(userId, kind) ?? null,
+    insert: (v: ConnectorRow) =>
+      void qInsert.run(
+        v.id,
+        v.user_id,
+        v.kind,
+        v.account,
+        v.label,
+        v.config,
+        v.vault_ref,
+        v.status,
+        v.last_error,
+        v.created_at,
+        v.updated_at,
+        v.last_used_at,
+      ),
+    update: (v: ConnectorRow) =>
+      qUpdate.run(
+        v.account,
+        v.label,
+        v.config,
+        v.vault_ref,
+        v.status,
+        v.last_error,
+        v.updated_at,
+        v.user_id,
+        v.id,
+      ).changes > 0,
+    touchUse: (userId: UserId, id: string, at: number) =>
+      void qTouch.run(at, userId, id),
+    remove: (userId: UserId, id: string) => qRemove.run(userId, id).changes > 0,
   };
 }
 
 function view(row: ConnectorRow): ConnectorView {
   let detail: string | undefined;
   try {
-    const config: unknown = JSON.parse(row.config);
-    if (row.kind === "email" && config && typeof config === "object") {
-      const c = config as {
-        imap?: { host?: unknown };
-        smtp?: { host?: unknown };
-      };
+    const c = JSON.parse(row.config) as {
+      imap?: { host?: unknown };
+      smtp?: { host?: unknown };
+      host?: unknown;
+    } | null;
+    if (c && typeof c === "object") {
       if (
+        row.kind === "email" &&
         typeof c.imap?.host === "string" &&
         typeof c.smtp?.host === "string"
       ) {
         detail = `${c.imap.host} · ${c.smtp.host}`;
+      } else if (row.kind === "calendar" && typeof c.host === "string") {
+        detail = c.host;
       }
-    } else if (
-      row.kind === "calendar" &&
-      config &&
-      typeof config === "object"
-    ) {
-      const c = config as { host?: unknown };
-      if (typeof c.host === "string") detail = c.host;
     }
   } catch {
-    // A row that can't be read still lists; its detail is simply absent.
+    // Unreadable config still lists without detail.
   }
-  return ConnectorView.parse({
-    id: row.id,
-    kind: row.kind,
-    account: row.account,
-    label: row.label,
-    status: row.status,
-    ...(detail !== undefined ? { detail } : {}),
-    ...(row.last_error !== null ? { lastError: row.last_error } : {}),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    ...(row.last_used_at !== null ? { lastUsedAt: row.last_used_at } : {}),
-  });
-}
-
-function providerOf(settings: EmailSettings): EmailPreset | undefined {
-  const split = splitAddress(settings.username);
-  return split ? presetForDomain(split.domain) : undefined;
+  return ConnectorView.parse(
+    compactObj({
+      id: row.id,
+      kind: row.kind,
+      account: row.account,
+      label: row.label,
+      status: row.status,
+      detail,
+      lastError: row.last_error ?? undefined,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      lastUsedAt: row.last_used_at ?? undefined,
+    }),
+  );
 }
 
 export function createConnectors(options: ConnectorsOptions): Connectors {
@@ -271,73 +212,37 @@ export function createConnectors(options: ConnectorsOptions): Connectors {
   const transport = options.transport ?? imapTransportFactory;
   const calendar =
     options.calendar ??
-    createCalendarReader({
-      ...(options.lookup ? { lookup: options.lookup } : {}),
-      ...(options.fetch ? { fetch: options.fetch } : {}),
-      now,
-    });
-
-  /** The vault item's secret, for an owner-initiated check (Settings' Test). */
-  const ownerSecret = (
-    userId: UserId,
-    row: ConnectorRow,
-    kind: "login" | "api_key",
-    tool: string,
-  ): { value: string } | { error: string } => {
-    const resolved = options.items.resolveForOwner(userId, row.vault_ref, {
-      type: kind,
-      tool,
-    });
-    if ("error" in resolved) {
-      return {
-        error: "the saved password is missing; connect the account again",
-      };
-    }
-    if (resolved.values.type === "login") {
-      const password = resolved.values.password;
-      if (password === undefined) {
-        return {
-          error: "the saved password is missing; connect the account again",
-        };
-      }
-      return { value: password };
-    }
-    if (resolved.values.type === "api_key") {
-      return { value: resolved.values.key };
-    }
-    return { error: "the saved secret has the wrong shape" };
-  };
-
-  const botSecret = (
-    userId: UserId,
-    bot: { id: BotId; userId: UserId },
-    row: ConnectorRow,
-    kind: "login" | "api_key",
-    tool: string,
-  ): { value: string; connector: ConnectorView } | { error: string } => {
-    const resolved = options.items.resolveForBot(
-      { userId, bot },
-      row.vault_ref,
-      { type: kind, tool },
+    createCalendarReader(
+      compactObj({ lookup: options.lookup, fetch: options.fetch, now }),
     );
-    if ("error" in resolved) return { error: resolved.error };
-    if (resolved.values.type === "login") {
-      if (resolved.values.password === undefined) {
-        return {
-          error: "the saved password is missing; connect the account again",
-        };
-      }
-      return { value: resolved.values.password, connector: view(row) };
+
+  const verifyEmail = async (
+    settings: EmailSettings,
+    password: string,
+    who: string,
+  ): Promise<string | null> => {
+    const release = options.logger.addSecret(password);
+    const email = transport(settings, password);
+    try {
+      await email.verify();
+      return null;
+    } catch (error) {
+      const msg =
+        error instanceof EmailTransportError && error.kind === "auth"
+          ? `${who} refused the app password. Check that it is an app password, not your normal password.`
+          : error instanceof EmailTransportError
+            ? error.message
+            : "the mail server could not be reached";
+      return scrubValues(options.logger, msg, password);
+    } finally {
+      await email.close();
+      release();
     }
-    if (resolved.values.type === "api_key") {
-      return { value: resolved.values.key, connector: view(row) };
-    }
-    return { error: "the saved secret has the wrong shape" };
   };
 
   const save = (
     userId: UserId,
-    value: {
+    v: {
       kind: ConnectorKind;
       account: string;
       label: string;
@@ -346,42 +251,34 @@ export function createConnectors(options: ConnectorsOptions): Connectors {
     },
   ): ConnectorView => {
     const at = now();
-    const existing = repo.byKind(userId, value.kind);
+    const existing = repo.byKind(userId, v.kind);
     const row: ConnectorRow = {
       id: existing?.id ?? newId("connector"),
       user_id: userId,
-      kind: value.kind,
-      account: value.account.slice(0, 320),
-      label: value.label.slice(0, 128),
-      config: value.config,
-      vault_ref: value.vaultRef,
+      kind: v.kind,
+      account: v.account.slice(0, 320),
+      label: v.label.slice(0, 128),
+      config: v.config,
+      vault_ref: v.vaultRef,
       status: "connected",
       last_error: null,
       created_at: existing?.created_at ?? at,
       updated_at: at,
       last_used_at: existing?.last_used_at ?? null,
     };
-    if (existing) {
-      if (!repo.update(row)) {
-        options.items.removeOwned(userId, value.vaultRef);
-        throw new RpcError(
-          ErrorCode.Internal,
-          "the connection could not be saved",
-        );
-      }
-      // The old secret is no longer reachable by any row; delete it after the new one is
-      // in place, so a failed replace never leaves the user with nothing.
-      options.items.removeOwned(userId, existing.vault_ref);
-    } else {
-      try {
+    try {
+      if (existing) {
+        if (!repo.update(row)) throw new Error("update_failed");
+        options.items.removeOwned(userId, existing.vault_ref);
+      } else {
         repo.insert(row);
-      } catch {
-        options.items.removeOwned(userId, value.vaultRef);
-        throw new RpcError(
-          ErrorCode.Internal,
-          "the connection could not be saved",
-        );
       }
+    } catch {
+      options.items.removeOwned(userId, v.vaultRef);
+      throw new RpcError(
+        ErrorCode.Internal,
+        "the connection could not be saved",
+      );
     }
     return view(row);
   };
@@ -391,65 +288,52 @@ export function createConnectors(options: ConnectorsOptions): Connectors {
     params: Extract<ConnectorConnectParams, { kind: "email" }>,
   ): Promise<ConnectorView> => {
     const split = splitAddress(params.email);
-    if (split === null) throw rpc("That doesn't look like an email address.");
+    if (!split) throw rpcError("That doesn't look like an email address.");
     let settings: EmailSettings;
-    let provider: EmailPreset | undefined;
+    let provider = undefined as ReturnType<typeof presetForDomain>;
     if (params.advanced) {
-      const advanced = await advanceEmail(params.email, params.advanced, {
-        ...(options.lookup ? { lookup: options.lookup } : {}),
-      });
-      if ("error" in advanced) throw rpc(advanced.error);
-      settings = advanced;
+      const adv = await advanceEmail(
+        params.email,
+        params.advanced,
+        compactObj({ lookup: options.lookup }),
+      );
+      if ("error" in adv) throw rpcError(adv.error);
+      settings = adv;
       provider = presetForDomain(split.domain);
     } else {
-      const infer: InferOptions = {
-        ...(options.lookup ? { lookup: options.lookup } : {}),
-        ...(options.fetch ? { fetch: options.fetch } : {}),
-        ...(options.mx ? { mx: options.mx } : {}),
-        ...(options.ispdbBase ? { ispdbBase: options.ispdbBase } : {}),
-      };
-      const found = await inferEmail(params.email, infer);
+      const found = await inferEmail(
+        params.email,
+        compactObj({
+          lookup: options.lookup,
+          fetch: options.fetch,
+          mx: options.mx,
+          ispdbBase: options.ispdbBase,
+        }),
+      );
       if (!found.ok) {
-        throw new RpcError(ErrorCode.InvalidParams, found.hint.reason, {
-          needsAdvanced: true,
-          ...(found.hint.provider ? { provider: found.hint.provider } : {}),
-        });
+        throw rpcError(
+          found.hint.reason,
+          ErrorCode.InvalidParams,
+          compactObj({ needsAdvanced: true, provider: found.hint.provider }),
+        );
       }
       settings = found.settings;
       provider = found.provider;
     }
-    const named = provider ?? providerOf(settings);
-    settings = {
+    const named = provider ?? presetForDomain(split.domain);
+    settings = compactObj({
       ...settings,
       username: split.address,
-      ...(named ? { providerId: named.id, providerName: named.name } : {}),
+      providerId: named?.id,
+      providerName: named?.name,
       gmail: named?.gmail === true || settings.imap.host === "imap.gmail.com",
-    };
-
-    const release = options.logger.addSecret(params.appPassword);
-    const email = transport(settings, params.appPassword);
-    try {
-      await email.verify();
-    } catch (error) {
-      const kind =
-        error instanceof EmailTransportError ? error.kind : "unreachable";
-      const who = settings.providerName ?? "the mail server";
-      // A library error is text a far end can influence; scrub the password even though
-      // this transport never formats it into one.
-      throw rpc(
-        scrubValues(
-          options.logger,
-          kind === "auth"
-            ? `${who} refused the app password. Check that it is an app password, not your normal password.`
-            : message(error),
-          params.appPassword,
-        ),
-      );
-    } finally {
-      await email.close();
-      release();
-    }
-
+    });
+    const err = await verifyEmail(
+      settings,
+      params.appPassword,
+      settings.providerName ?? "the mail server",
+    );
+    if (err !== null) throw rpcError(err);
     const item = options.items.add(userId, {
       type: "login",
       fields: {
@@ -481,12 +365,12 @@ export function createConnectors(options: ConnectorsOptions): Connectors {
     params: Extract<ConnectorConnectParams, { kind: "calendar" }>,
   ): Promise<ConnectorView> => {
     const normalized = normalizeFeedUrl(params.url);
-    if ("error" in normalized) throw rpc(normalized.error);
+    if ("error" in normalized) throw rpcError(normalized.error);
     const at = now();
-    const checked = await calendar.events(normalized.url, at, at + 86_400_000, {
+    const checked = await calendar.events(normalized.url, at, at + DAY_MS, {
       force: true,
     });
-    if ("error" in checked) throw rpc(checked.error);
+    if ("error" in checked) throw rpcError(checked.error);
     const label = (params.name?.trim() || "Calendar feed").slice(0, 128);
     const item = options.items.add(userId, {
       type: "api_key",
@@ -508,18 +392,40 @@ export function createConnectors(options: ConnectorsOptions): Connectors {
     });
   };
 
-  const list = (userId: UserId): ConnectorView[] => repo.list(userId).map(view);
+  const forBot = (
+    userId: UserId,
+    bot: { id: BotId; userId: UserId },
+    kind: ConnectorKind,
+  ): { row: ConnectorRow; secret: string } | { error: string } => {
+    if (bot.userId !== userId) {
+      return {
+        error: `this bot belongs to someone else, so it can't use your ${kind === "email" ? "mail" : "calendar"}`,
+      };
+    }
+    const row = repo.byKind(userId, kind);
+    if (!row) {
+      return {
+        error:
+          kind === "email"
+            ? "no email account is connected: Settings → Connectors → Email account"
+            : "no calendar feed is connected: Settings → Connectors → Calendar feed",
+      };
+    }
+    const secret = resolveVaultSecret(
+      options.items,
+      { userId, bot },
+      row.vault_ref,
+      kind === "email" ? "login" : "api_key",
+      kind === "email" ? "email" : "calendar_events",
+    );
+    return "error" in secret ? secret : { row, secret: secret.value };
+  };
 
   const service: Omit<Connectors, "handler"> = {
-    list,
+    list: (userId) => repo.list(userId).map(view),
     catalogue: connectorCatalogue,
-
-    connect(userId, params) {
-      return params.kind === "email"
-        ? connectEmail(userId, params)
-        : connectCalendar(userId, params);
-    },
-
+    connect: (userId, p) =>
+      p.kind === "email" ? connectEmail(userId, p) : connectCalendar(userId, p),
     disconnect(userId, id) {
       const row = repo.get(userId, id);
       if (!row) return false;
@@ -527,126 +433,77 @@ export function createConnectors(options: ConnectorsOptions): Connectors {
       if (removed) options.items.removeOwned(userId, row.vault_ref);
       return removed;
     },
-
     async test(userId, id) {
       const row = repo.get(userId, id);
-      if (!row)
+      if (!row) {
         throw new RpcError(ErrorCode.NotFound, "no connector by that id");
-      let failure: string | null = null;
-      if (row.kind === "email") {
-        const found = ownerSecret(userId, row, "login", "connector.test");
-        if ("error" in found) {
-          failure = found.error;
-        } else {
-          let settings: EmailSettings;
-          try {
-            settings = EmailSettingsSchema.parse(JSON.parse(row.config));
-          } catch {
-            failure = "the saved server settings are unreadable; connect again";
-            throw rpc(failure);
-          }
-          const email = transport(settings, found.value);
-          const release = options.logger.addSecret(found.value);
-          try {
-            await email.verify();
-          } catch (error) {
-            failure = scrubValues(
-              options.logger,
-              error instanceof EmailTransportError && error.kind === "auth"
-                ? `${settings.providerName ?? "The mail server"} refused the app password. Check that it is an app password, not your normal password.`
-                : message(error),
-              found.value,
-            );
-          } finally {
-            await email.close();
-            release();
-          }
-        }
-      } else {
-        const found = ownerSecret(userId, row, "api_key", "connector.test");
-        if ("error" in found) {
-          failure = found.error;
-        } else {
-          const at = now();
-          const checked = await calendar.events(
-            found.value,
-            at,
-            at + 86_400_000,
-            { force: true },
-          );
-          if ("error" in checked) failure = checked.error;
-        }
       }
-      const at = now();
+      const found = resolveVaultSecret(
+        options.items,
+        { userId },
+        row.vault_ref,
+        row.kind === "email" ? "login" : "api_key",
+        "connector.test",
+        MISSING_SECRET_MSG,
+      );
+      let failure: string | null = null;
+      if ("error" in found) {
+        failure = found.error;
+      } else if (row.kind === "email") {
+        let settings: EmailSettings;
+        try {
+          settings = EmailSettingsSchema.parse(JSON.parse(row.config));
+        } catch {
+          throw rpcError(
+            "the saved server settings are unreadable; connect again",
+          );
+        }
+        failure = await verifyEmail(
+          settings,
+          found.value,
+          settings.providerName ?? "The mail server",
+        );
+      } else {
+        const at = now();
+        const checked = await calendar.events(found.value, at, at + DAY_MS, {
+          force: true,
+        });
+        if ("error" in checked) failure = checked.error;
+      }
       const next: ConnectorRow = {
         ...row,
         status: failure === null ? "connected" : "error",
-        last_error: failure === null ? null : failure.slice(0, MAX_ERROR),
-        updated_at: at,
+        last_error: failure === null ? null : failure.slice(0, 300),
+        updated_at: now(),
       };
       repo.update(next);
       return view(next);
     },
-
-    has(userId, kind) {
-      return repo.byKind(userId, kind) !== null;
-    },
-
+    has: (userId, kind) => repo.byKind(userId, kind) !== null,
     emailFor(userId, bot) {
-      if (bot.userId !== userId) {
-        return {
-          error: "this bot belongs to someone else, so it can't use your mail",
-        };
-      }
-      const row = repo.byKind(userId, "email");
-      if (!row) {
-        return {
-          error:
-            "no email account is connected: Settings → Connectors → Email account",
-        };
-      }
-      let settings: EmailSettings;
+      const res = forBot(userId, bot, "email");
+      if ("error" in res) return res;
       try {
-        settings = EmailSettingsSchema.parse(JSON.parse(row.config));
+        return {
+          connector: view(res.row),
+          settings: EmailSettingsSchema.parse(JSON.parse(res.row.config)),
+          password: res.secret,
+        };
       } catch {
         return {
           error: "the saved server settings are unreadable; connect again",
         };
       }
-      const secret = botSecret(userId, bot, row, "login", "email");
-      if ("error" in secret) return secret;
-      return { connector: secret.connector, settings, password: secret.value };
     },
-
     calendarFor(userId, bot) {
-      if (bot.userId !== userId) {
-        return {
-          error:
-            "this bot belongs to someone else, so it can't use your calendar",
-        };
-      }
-      const row = repo.byKind(userId, "calendar");
-      if (!row) {
-        return {
-          error:
-            "no calendar feed is connected: Settings → Connectors → Calendar feed",
-        };
-      }
-      const secret = botSecret(userId, bot, row, "api_key", "calendar_events");
-      if ("error" in secret) return secret;
-      return { connector: secret.connector, url: secret.value };
+      const res = forBot(userId, bot, "calendar");
+      return "error" in res
+        ? res
+        : { connector: view(res.row), url: res.secret };
     },
-
-    markUsed(userId, id) {
-      repo.touchUse(userId, id, now());
-    },
+    markUsed: (userId, id) => repo.touchUse(userId, id, now()),
   };
 
-  /**
-   * The `connector.*` methods. Identity is the authenticated connection's user, never a
-   * parameter (INV-03); a connector id from another user's row behaves like one that
-   * doesn't exist.
-   */
   const methods: NonNullable<
     PeerHandler<typeof ClientToHub, ClientConnection>["methods"]
   > = {
@@ -671,8 +528,8 @@ export function createConnectors(options: ConnectorsOptions): Connectors {
 
   return {
     ...service,
-    handler: {
-      client: { methods },
-    } as { client: PeerHandler<typeof ClientToHub, ClientConnection> },
+    handler: { client: { methods } } as {
+      client: PeerHandler<typeof ClientToHub, ClientConnection>;
+    },
   };
 }

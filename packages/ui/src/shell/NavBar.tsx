@@ -14,11 +14,13 @@ export function BarFooter({
   client,
   isOwner,
   rail,
+  phone = false,
   activeTab,
   routinesOn,
   projectsOn,
   workingTaskCount = 0,
   taskNeedsAttention = false,
+  navBadges,
   auth,
   onOpenWiki,
   onOpenRoutines,
@@ -28,6 +30,12 @@ export function BarFooter({
   client: HubClient;
   isOwner: boolean;
   rail: boolean;
+  /**
+   * Mobile overhaul: below `md` the bottom tab bar owns Wiki, Tasks and Settings, so the foot
+   * keeps only what has no tab (usage, updates, the desktop prompt, and Routines when Tasks
+   * is not reachable).
+   */
+  phone?: boolean;
   /** OB-44: the screen the bar is beside (Settings, Routines, Tasks, Wiki, Chats). */
   activeTab: Tab;
   /** DF-65: only a switched-on area keeps its button. */
@@ -35,6 +43,8 @@ export function BarFooter({
   projectsOn: boolean;
   workingTaskCount?: number;
   taskNeedsAttention?: boolean;
+  /** Optional badge counts keyed by nav id (`wiki`, `routines`, `tasks`, `settings`, etc.). */
+  navBadges?: Readonly<Record<string, number>> | undefined;
   auth?: ShellAuth | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
@@ -42,6 +52,9 @@ export function BarFooter({
   onOpenTasks: () => void;
   onOpenSettings: () => void;
 }) {
+  const tasksReachable = projectsOn && isOwner;
+  // Routines live inside Tasks (collapsible section + Manage / Open Routines) whenever Tasks is reachable.
+  const showRoutines = routinesOn && !tasksReachable;
   const tasksTitle =
     workingTaskCount > 0 && taskNeedsAttention
       ? `Tasks (${workingTaskCount} working, needs attention)`
@@ -67,82 +80,108 @@ export function BarFooter({
         />
       ) : null}
       <DesktopNodePrompt rail={rail} />
-      <div
-        className={
-          rail
-            ? "flex flex-col items-center gap-1"
-            : "flex flex-wrap items-center gap-1"
-        }
-      >
-        <BarButton
-          label="Wiki"
-          rail={rail}
-          active={activeTab === "wiki"}
-          onClick={onOpenWiki}
-          icon={<WikiIcon />}
-        />
-        {routinesOn ? (
-          <BarButton
-            label="Routines"
-            rail={rail}
-            active={activeTab === "routines"}
-            onClick={onOpenRoutines}
-            icon={<RoutinesIcon />}
-          />
-        ) : null}
-        {projectsOn && isOwner ? (
-          <BarButton
-            label="Tasks"
-            title={tasksTitle}
-            rail={rail}
-            active={activeTab === "tasks"}
-            onClick={onOpenTasks}
-            icon={
-              <span className="relative inline-flex shrink-0">
-                <TasksIcon />
-                {taskNeedsAttention ? (
-                  <span
-                    aria-hidden="true"
-                    data-testid="tasks-attention-dot"
-                    className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-amber-500 ring-1 ring-surface"
-                  />
-                ) : rail && workingTaskCount > 0 ? (
-                  <span
-                    aria-hidden="true"
-                    data-testid="tasks-working-dot"
-                    className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-accent ring-1 ring-surface"
-                  />
-                ) : null}
-              </span>
-            }
-            badge={
-              !rail && workingTaskCount > 0 ? (
-                <span
-                  data-testid="tasks-working-badge"
-                  className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent"
-                >
-                  {workingTaskCount}
-                </span>
-              ) : undefined
-            }
-          />
-        ) : null}
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          aria-label="Settings"
-          title="Settings"
-          aria-current={activeTab === "settings" ? "page" : undefined}
-          className={`flex min-h-11 items-center gap-2 rounded-card px-2 text-sm ${
-            activeTab === "settings"
-              ? "bg-surface-2 text-accent"
-              : "text-muted hover:bg-surface-2"
-          }`}
+      {phone && !showRoutines ? null : (
+        <div
+          className={
+            rail ? "flex flex-col items-center gap-1" : "flex flex-col gap-0.5"
+          }
         >
-          <GearIcon />
-          {rail ? null : "Settings"}
-        </button>
-      </div>
+          {phone ? null : (
+            <BarButton
+              label="Wiki"
+              rail={rail}
+              active={activeTab === "wiki"}
+              onClick={onOpenWiki}
+              icon={<WikiIcon />}
+              badge={
+                !rail && (navBadges?.wiki ?? 0) > 0 ? (
+                  <span className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent">
+                    {navBadges?.wiki}
+                  </span>
+                ) : undefined
+              }
+            />
+          )}
+          {showRoutines ? (
+            <BarButton
+              label="Routines"
+              rail={rail}
+              active={activeTab === "routines"}
+              onClick={onOpenRoutines}
+              icon={<RoutinesIcon />}
+              badge={
+                !rail && (navBadges?.routines ?? 0) > 0 ? (
+                  <span className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent">
+                    {navBadges?.routines}
+                  </span>
+                ) : undefined
+              }
+            />
+          ) : null}
+          {tasksReachable && !phone ? (
+            <BarButton
+              label="Tasks"
+              title={tasksTitle}
+              rail={rail}
+              active={
+                activeTab === "tasks" ||
+                (activeTab === "routines" && !showRoutines)
+              }
+              onClick={onOpenTasks}
+              icon={
+                <span className="relative inline-flex shrink-0">
+                  <TasksIcon />
+                  {taskNeedsAttention ? (
+                    <span
+                      aria-hidden="true"
+                      data-testid="tasks-attention-dot"
+                      className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-warning ring-1 ring-surface"
+                    />
+                  ) : rail && workingTaskCount > 0 ? (
+                    <span
+                      aria-hidden="true"
+                      data-testid="tasks-working-dot"
+                      className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-accent ring-1 ring-surface"
+                    />
+                  ) : null}
+                </span>
+              }
+              badge={
+                !rail && (navBadges?.tasks ?? workingTaskCount) > 0 ? (
+                  <span
+                    data-testid="tasks-working-badge"
+                    className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent"
+                  >
+                    {navBadges?.tasks ?? workingTaskCount}
+                  </span>
+                ) : undefined
+              }
+            />
+          ) : null}
+          {phone ? null : (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="Settings"
+              title="Settings"
+              aria-current={activeTab === "settings" ? "page" : undefined}
+              className={`flex min-h-11 md:min-h-9 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
+                activeTab === "settings"
+                  ? "bg-surface-2 text-accent"
+                  : "text-muted hover:bg-surface-2"
+              }`}
+            >
+              <GearIcon />
+              {rail ? null : <span className="truncate">Settings</span>}
+              {!rail && (navBadges?.settings ?? 0) > 0 ? (
+                <span className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent">
+                  {navBadges?.settings}
+                </span>
+              ) : null}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -175,18 +214,18 @@ function BarButton({
       aria-label={label}
       title={title ?? label}
       aria-current={active ? "page" : undefined}
-      className={`flex min-h-11 items-center gap-1.5 rounded-card px-2 text-sm ${
+      className={`flex min-h-11 md:min-h-9 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
         active ? "bg-surface-2 text-accent" : "text-muted hover:bg-surface-2"
       }`}
     >
       {icon}
-      {rail ? null : <span>{label}</span>}
+      {rail ? null : <span className="truncate">{label}</span>}
       {rail ? null : badge}
     </button>
   );
 }
 
-function GearIcon() {
+export function GearIcon() {
   return (
     <svg
       aria-hidden="true"
@@ -206,7 +245,7 @@ function GearIcon() {
 }
 
 /** OB-55: an open book, for the vault of pages. */
-function WikiIcon() {
+export function WikiIcon() {
   return (
     <svg
       aria-hidden="true"
@@ -225,7 +264,7 @@ function WikiIcon() {
   );
 }
 
-function RoutinesIcon() {
+export function RoutinesIcon() {
   return (
     <svg
       aria-hidden="true"
@@ -244,7 +283,7 @@ function RoutinesIcon() {
   );
 }
 
-function TasksIcon() {
+export function TasksIcon() {
   return (
     <svg
       aria-hidden="true"
@@ -259,6 +298,30 @@ function TasksIcon() {
     >
       <path d="M12 3 3 8l9 5 9-5-9-5z" />
       <path d="m3 13 9 5 9-5" />
+    </svg>
+  );
+}
+
+/** Minimalist single-color pixel-art home icon matching `.icon-home` in styles.css. */
+export function ChatsIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 13 13"
+      width="20"
+      height="20"
+      fill="currentColor"
+      shapeRendering="crispEdges"
+    >
+      <rect x="6" y="1" width="1" height="1" />
+      <rect x="5" y="2" width="3" height="1" />
+      <rect x="4" y="3" width="5" height="1" />
+      <rect x="3" y="4" width="7" height="1" />
+      <rect x="2" y="5" width="9" height="1" />
+      <rect x="1" y="6" width="11" height="1" />
+      <rect x="2" y="7" width="9" height="1" />
+      <rect x="2" y="8" width="3" height="4" />
+      <rect x="8" y="8" width="3" height="4" />
     </svg>
   );
 }

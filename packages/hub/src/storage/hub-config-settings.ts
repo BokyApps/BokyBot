@@ -19,12 +19,6 @@ interface ConfigSettingRow {
 
 const MAX_SETTING_JSON_CHARS = 32_768;
 
-/**
- * RF-14: typed storage repository for Layer 2 runtime policy config (`hub_config_settings`).
- *
- * Only `RuntimeConfigKey` values may be stored here; bootstrap/secret/network-trust keys
- * are refused here, by the SQLite CHECK constraint, and again by `resolveConfig()`.
- */
 export function hubConfigSettingsRepo(db: Database, now: Clock = Date.now) {
   const toRecord = (row: ConfigSettingRow): StoredConfigSetting => {
     const key = RuntimeConfigKey.safeParse(row.key);
@@ -49,6 +43,25 @@ export function hubConfigSettingsRepo(db: Database, now: Clock = Date.now) {
     };
   };
 
+  const qGet = db.query<ConfigSettingRow, [string]>(
+    "SELECT key, value, updated_at, updated_by FROM hub_config_settings WHERE key = ?",
+  );
+  const qList = db.query<ConfigSettingRow, []>(
+    "SELECT key, value, updated_at, updated_by FROM hub_config_settings ORDER BY key",
+  );
+  const qAll = db.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM hub_config_settings ORDER BY key",
+  );
+  const qSet = db.query<void, [string, string, number, string]>(
+    `INSERT INTO hub_config_settings (key, value, updated_at, updated_by)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (key) DO UPDATE SET
+       value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
+  );
+  const qDelete = db.query<void, [string]>(
+    "DELETE FROM hub_config_settings WHERE key = ?",
+  );
+
   return {
     get(key: RuntimeConfigKey): StoredConfigSetting | null {
       const parsedKey = parseInput(
@@ -56,32 +69,17 @@ export function hubConfigSettingsRepo(db: Database, now: Clock = Date.now) {
         "hubConfigSettings.key",
         key,
       );
-      const row = db
-        .query<ConfigSettingRow, [string]>(
-          "SELECT key, value, updated_at, updated_by FROM hub_config_settings WHERE key = ?",
-        )
-        .get(parsedKey);
+      const row = qGet.get(parsedKey);
       return row ? toRecord(row) : null;
     },
 
     list(): StoredConfigSetting[] {
-      const rows = db
-        .query<ConfigSettingRow, []>(
-          "SELECT key, value, updated_at, updated_by FROM hub_config_settings ORDER BY key",
-        )
-        .all();
-      return rows.map(toRecord);
+      return qList.all().map(toRecord);
     },
 
-    /** Returns every stored runtime override as a plain key -> parsed value map. */
     all(): Record<string, unknown> {
-      const rows = db
-        .query<{ key: string; value: string }, []>(
-          "SELECT key, value FROM hub_config_settings ORDER BY key",
-        )
-        .all();
       const out: Record<string, unknown> = {};
-      for (const row of rows) {
+      for (const row of qAll.all()) {
         out[row.key] = readJson(
           row.value,
           "hub_config_settings",
@@ -120,14 +118,7 @@ export function hubConfigSettingsRepo(db: Database, now: Clock = Date.now) {
           `hubConfigSettings.${parsedKey}: value must serialize to valid JSON within ${MAX_SETTING_JSON_CHARS} bytes`,
         );
       }
-      db.query(
-        `INSERT INTO hub_config_settings (key, value, updated_at, updated_by)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT (key) DO UPDATE SET
-           value = excluded.value,
-           updated_at = excluded.updated_at,
-           updated_by = excluded.updated_by`,
-      ).run(parsedKey, encoded, parsedAt, parsedUser);
+      qSet.run(parsedKey, encoded, parsedAt, parsedUser);
     },
 
     delete(key: RuntimeConfigKey): boolean {
@@ -136,10 +127,7 @@ export function hubConfigSettingsRepo(db: Database, now: Clock = Date.now) {
         "hubConfigSettings.key",
         key,
       );
-      return (
-        db.query("DELETE FROM hub_config_settings WHERE key = ?").run(parsedKey)
-          .changes > 0
-      );
+      return qDelete.run(parsedKey).changes > 0;
     },
   };
 }

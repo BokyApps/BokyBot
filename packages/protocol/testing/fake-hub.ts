@@ -90,6 +90,7 @@ import type { ServerWebSocket } from "bun";
 import type {
   Approval,
   ApprovalId,
+  ApprovalMode,
   Attachment,
   Bot,
   BotId,
@@ -137,6 +138,7 @@ import type {
   ToolCallSandbox,
   ToolResultStatus,
   TraceStep,
+  UiPreferences,
   User,
   UserId,
 } from "../src/index.ts";
@@ -145,6 +147,7 @@ import {
   ClientToHub,
   DEFAULT_NOTIFICATION_PREFERENCES,
   DEFAULT_TOPIC_EXPIRY_DAYS,
+  DEFAULT_UI_PREFERENCES,
   decodeFrame,
   defaultDevicePolicy,
   deriveSessionId,
@@ -165,6 +168,7 @@ import {
   keyFingerprint,
   LIMITS,
   MAX_ATTACHMENTS,
+  mergeUiPreferences,
   NodeToHub,
   newId,
   nodeAuthSigningInput,
@@ -175,6 +179,7 @@ import {
   publicKeyBytes,
   RpcError,
   SecretHandle,
+  sameUiPreferences,
   sign,
   toolCallSigningInput,
   USER_CODE_ALPHABET,
@@ -322,6 +327,8 @@ export interface FakeHubOptions {
   hubSettings?: HubSettings;
   /** Initial per-user notification preferences for the fake Hub's user. */
   notificationPreferences?: Partial<NotificationPreferences>;
+  /** Initial per-user UI preferences for the fake Hub's user. */
+  uiPreferences?: Partial<UiPreferences>;
   /** Optional initial update status for Hub software update tests. */
   hubUpdate?: HubUpdateStatus;
   /** 0 (the default) picks a random free port. Always binds 127.0.0.1. */
@@ -807,6 +814,12 @@ export class FakeHub {
     UserId,
     NotificationPreferences
   >();
+  private readonly uiPreferences = new Map<UserId, UiPreferences>();
+  /** Security and Approvals: the user's per-bot, per-device approval modes. */
+  private readonly botDeviceModes = new Map<
+    string,
+    { botId: BotId; deviceId: DeviceId; mode: ApprovalMode; updatedAt: number }
+  >();
   /** SV-03: vault items and their values, by handle. Values stay out of events and logs. */
   private readonly vault = new Map<
     SecretHandle,
@@ -916,11 +929,17 @@ export class FakeHub {
     );
     this.clientToken = options.clientToken ?? DEFAULT_CLIENT_TOKEN;
     this.nodeToken = options.nodeToken ?? DEFAULT_NODE_TOKEN;
-    this.user = options.user ?? fixtures.owner;
+    this.user = { ...(options.user ?? fixtures.owner) };
     if (options.notificationPreferences) {
       this.notificationPreferences.set(this.user.id, {
         ...DEFAULT_NOTIFICATION_PREFERENCES,
         ...options.notificationPreferences,
+      });
+    }
+    if (options.uiPreferences) {
+      this.uiPreferences.set(this.user.id, {
+        ...DEFAULT_UI_PREFERENCES,
+        ...options.uiPreferences,
       });
     }
     this.bots = options.bots ?? [fixtures.boss];
@@ -1777,6 +1796,66 @@ export class FakeHub {
       case "hub.settings.get":
         this.respond(conn, ClientToHub, msg.method, msg.id, this.hubSettings);
         return;
+      case "user.setApprovalMode": {
+        const mode = msg.params.mode;
+        this.user.approvalMode = mode;
+        this.emit({ type: "user.approvalMode.changed", data: { mode } });
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          user: this.user,
+          devices: [],
+        });
+        return;
+      }
+      case "approval.settings.get": {
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          defaultMode: this.user.approvalMode ?? "auto",
+          overrides: [...this.botDeviceModes.values()],
+          bots: this.bots
+            .filter((b) => b.userId === this.user.id && !b.archivedAt)
+            .map((b) => ({
+              id: b.id,
+              name: b.name,
+              avatar: b.avatar,
+              sandboxMode: b.sandbox.mode,
+              allowedDevices: b.allowedDevices,
+              ...(b.primary ? { primary: true as const } : {}),
+            })),
+          devices: this.devices
+            .filter((d) => d.userId === this.user.id && !d.revokedAt)
+            .map((d) => ({ id: d.id, name: d.name, status: d.status })),
+        });
+        return;
+      }
+      case "approval.setBotDeviceMode": {
+        const { botId, deviceId, mode } = msg.params;
+        if (
+          !this.bots.some((b) => b.id === botId && b.userId === this.user.id) ||
+          !this.devices.some(
+            (d) => d.id === deviceId && d.userId === this.user.id,
+          )
+        )
+          throw new RpcError(ErrorCode.NotFound, "not found");
+        const key = `${botId}:${deviceId}`;
+        if (mode === null) this.botDeviceModes.delete(key);
+        else
+          this.botDeviceModes.set(key, {
+            botId,
+            deviceId,
+            mode,
+            updatedAt: Date.now(),
+          });
+        this.emit({
+          type: "approval.botDeviceMode.changed",
+          data: { botId, deviceId, mode },
+        });
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          botId,
+          deviceId,
+          mode,
+          overrides: [...this.botDeviceModes.values()],
+        });
+        return;
+      }
       case "push.preferences.get": {
         const preferences = this.notificationPreferences.get(this.user.id) ?? {
           ...DEFAULT_NOTIFICATION_PREFERENCES,
@@ -1802,6 +1881,43 @@ export class FakeHub {
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           preferences: { ...next },
         });
+        // Like the Hub: the user's other clients hear about a real change at once.
+        if (
+          (Object.keys(next) as (keyof NotificationPreferences)[]).some(
+            (key) => next[key] !== current[key],
+          )
+        ) {
+          this.emit({
+            type: "push.preferences.changed",
+            data: { preferences: { ...next } },
+          });
+        }
+        return;
+      }
+      case "user.preferences.get": {
+        const preferences = this.uiPreferences.get(this.user.id) ?? {
+          ...DEFAULT_UI_PREFERENCES,
+        };
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          preferences: { ...preferences },
+        });
+        return;
+      }
+      case "user.preferences.set": {
+        const current = this.uiPreferences.get(this.user.id) ?? {
+          ...DEFAULT_UI_PREFERENCES,
+        };
+        const next: UiPreferences = mergeUiPreferences(current, msg.params);
+        this.uiPreferences.set(this.user.id, next);
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          preferences: { ...next },
+        });
+        if (!sameUiPreferences(next, current)) {
+          this.emit({
+            type: "user.preferences.changed",
+            data: { preferences: { ...next } },
+          });
+        }
         return;
       }
       case "client.hello": {

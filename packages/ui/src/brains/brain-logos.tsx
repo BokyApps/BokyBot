@@ -1098,6 +1098,7 @@ export function BrainMarkGlyph({
             gradientUnits="userSpaceOnUse"
           >
             {spec.gradient.stops.map((stop, i) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: static SVG gradient stops are fixed and ordered
               <stop key={i} offset={stop.offset} stopColor={stop.color} />
             ))}
           </linearGradient>
@@ -1105,9 +1106,11 @@ export function BrainMarkGlyph({
       )}
       {spec.paths.map((p, i) =>
         typeof p === "string" ? (
+          // biome-ignore lint/suspicious/noArrayIndexKey: static SVG paths are fixed and ordered
           <path key={i} d={p} fillRule={rule} />
         ) : (
           <path
+            // biome-ignore lint/suspicious/noArrayIndexKey: static SVG paths are fixed and ordered
             key={i}
             d={p.d}
             fill={p.fill}

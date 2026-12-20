@@ -4,7 +4,10 @@
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/jetbrains-mono";
 
-/* Design tokens. Light is the default; dark applies via the OS setting or data-theme="dark". */
+/* Design tokens. Light is the default; dark applies via the OS setting or data-theme="dark".
+   All 11 schemes (BokyBot Default + 10 GNU/Linux themes) are kept in exact parity with
+   `packages/ui/src/themes/catalog.ts` (enforced by `catalog.test.ts`). */
+/* scheme:default:light */
 :root {
   --bg: #fafaf9;
   --surface: #ffffff;
@@ -16,7 +19,13 @@
   --accent-fg: #ffffff;
   --link: #1d4ed8;
   --danger: #d1403a;
-  --ok: #2f9e5f;
+  --ok: #1e824c;
+  --warning: #b45309;
+  --warning-fg: #ffffff;
+  --code-bg: #f3f3f1;
+  --diff-add-bg: color-mix(in srgb, var(--ok) 14%, transparent);
+  --diff-del-bg: color-mix(in srgb, var(--danger) 14%, transparent);
+  --brand-bg: var(--accent);
   --radius: 14px;
   --bubble-shadow: #c6ccd6;
   --chat-font-size: 0.875rem;
@@ -24,8 +33,29 @@
   color-scheme: light;
 }
 
+.theme-swatch[data-scheme="default"] {
+  --bg: #fafaf9;
+  --surface: #ffffff;
+  --surface-2: #f3f3f1;
+  --border: #e4e4e0;
+  --text: #1c1c1a;
+  --text-muted: #6b6b66;
+  --accent: #5b5bd6;
+  --accent-fg: #ffffff;
+  --link: #1d4ed8;
+  --danger: #d1403a;
+  --ok: #1e824c;
+  --warning: #b45309;
+  --warning-fg: #ffffff;
+  --code-bg: #f3f3f1;
+  --bubble-shadow: #c6ccd6;
+  color-scheme: light;
+}
+
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+  :root:not([data-scheme]):not([data-theme="light"]),
+  :root[data-scheme="default"]:not([data-theme="light"]),
+  .theme-swatch[data-scheme="default"]:not([data-theme="light"]) {
     --bg: #111110;
     --surface: #1a1a18;
     --surface-2: #242421;
@@ -37,12 +67,18 @@
     --link: #7ab8ff;
     --danger: #f0716b;
     --ok: #4cc084;
+    --warning: #f59e0b;
+    --warning-fg: #111110;
+    --code-bg: #242421;
     --bubble-shadow: #34363e;
     color-scheme: dark;
   }
 }
 
-:root[data-theme="dark"] {
+/* scheme:default:dark */
+:root:not([data-scheme])[data-theme="dark"],
+:root[data-scheme="default"][data-theme="dark"],
+.theme-swatch[data-scheme="default"][data-theme="dark"] {
   --bg: #111110;
   --surface: #1a1a18;
   --surface-2: #242421;
@@ -54,7 +90,473 @@
   --link: #7ab8ff;
   --danger: #f0716b;
   --ok: #4cc084;
+  --warning: #f59e0b;
+  --warning-fg: #111110;
+  --code-bg: #242421;
   --bubble-shadow: #34363e;
+  color-scheme: dark;
+}
+
+/* ── Catppuccin (Latte / Mocha) ────────────────────────────────────────────────────────── */
+/* scheme:catppuccin:light */
+:root[data-scheme="catppuccin"],
+.theme-swatch[data-scheme="catppuccin"] {
+  --bg: #eff1f5;
+  --surface: #ffffff;
+  --surface-2: #e6e9ef;
+  --border: #ccd0da;
+  --text: #4c4f69;
+  --text-muted: #5c5f77;
+  --accent: #8839ef;
+  --accent-fg: #ffffff;
+  --link: #1e66f5;
+  --danger: #d20f39;
+  --ok: #2c7a3b;
+  --warning: #a85700;
+  --warning-fg: #ffffff;
+  --code-bg: #e6e9ef;
+  --bubble-shadow: #bcc0cc;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-scheme="catppuccin"]:not([data-theme="light"]),
+  .theme-swatch[data-scheme="catppuccin"]:not([data-theme="light"]) {
+    --bg: #1e1e2e;
+    --surface: #181825;
+    --surface-2: #313244;
+    --border: #45475a;
+    --text: #cdd6f4;
+    --text-muted: #a6adc8;
+    --accent: #cba6f7;
+    --accent-fg: #11111b;
+    --link: #89b4fa;
+    --danger: #f38ba8;
+    --ok: #a6e3a1;
+    --warning: #f9e2af;
+    --warning-fg: #11111b;
+    --code-bg: #313244;
+    --bubble-shadow: #11111b;
+    color-scheme: dark;
+  }
+}
+/* scheme:catppuccin:dark */
+:root[data-scheme="catppuccin"][data-theme="dark"],
+.theme-swatch[data-scheme="catppuccin"][data-theme="dark"] {
+  --bg: #1e1e2e;
+  --surface: #181825;
+  --surface-2: #313244;
+  --border: #45475a;
+  --text: #cdd6f4;
+  --text-muted: #a6adc8;
+  --accent: #cba6f7;
+  --accent-fg: #11111b;
+  --link: #89b4fa;
+  --danger: #f38ba8;
+  --ok: #a6e3a1;
+  --warning: #f9e2af;
+  --warning-fg: #11111b;
+  --code-bg: #313244;
+  --bubble-shadow: #11111b;
+  color-scheme: dark;
+}
+
+/* ── Gruvbox (Light / Dark) ────────────────────────────────────────────────────────────── */
+/* scheme:gruvbox:light */
+:root[data-scheme="gruvbox"],
+.theme-swatch[data-scheme="gruvbox"] {
+  --bg: #fbf1c7;
+  --surface: #f9f5d7;
+  --surface-2: #ebdbb2;
+  --border: #d5c4a1;
+  --text: #282828;
+  --text-muted: #504945;
+  --accent: #af3a03;
+  --accent-fg: #fbf1c7;
+  --link: #076678;
+  --danger: #9d0006;
+  --ok: #427b58;
+  --warning: #9d5b08;
+  --warning-fg: #fbf1c7;
+  --code-bg: #ebdbb2;
+  --bubble-shadow: #bdae93;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-scheme="gruvbox"]:not([data-theme="light"]),
+  .theme-swatch[data-scheme="gruvbox"]:not([data-theme="light"]) {
+    --bg: #282828;
+    --surface: #1d2021;
+    --surface-2: #3c3836;
+    --border: #504945;
+    --text: #ebdbb2;
+    --text-muted: #bdae93;
+    --accent: #fabd2f;
+    --accent-fg: #1d2021;
+    --link: #83a598;
+    --danger: #fb4934;
+    --ok: #b8bb26;
+    --warning: #fe8019;
+    --warning-fg: #1d2021;
+    --code-bg: #3c3836;
+    --bubble-shadow: #141617;
+    color-scheme: dark;
+  }
+}
+/* scheme:gruvbox:dark */
+:root[data-scheme="gruvbox"][data-theme="dark"],
+.theme-swatch[data-scheme="gruvbox"][data-theme="dark"] {
+  --bg: #282828;
+  --surface: #1d2021;
+  --surface-2: #3c3836;
+  --border: #504945;
+  --text: #ebdbb2;
+  --text-muted: #bdae93;
+  --accent: #fabd2f;
+  --accent-fg: #1d2021;
+  --link: #83a598;
+  --danger: #fb4934;
+  --ok: #b8bb26;
+  --warning: #fe8019;
+  --warning-fg: #1d2021;
+  --code-bg: #3c3836;
+  --bubble-shadow: #141617;
+  color-scheme: dark;
+}
+
+/* ── Tokyo Night (Day / Night) ─────────────────────────────────────────────────────────── */
+/* scheme:tokyo-night:light */
+:root[data-scheme="tokyo-night"],
+.theme-swatch[data-scheme="tokyo-night"] {
+  --bg: #e1e2e7;
+  --surface: #f5f5f7;
+  --surface-2: #d5d6db;
+  --border: #b4b5b9;
+  --text: #2b3b75;
+  --text-muted: #4f5878;
+  --accent: #2959aa;
+  --accent-fg: #ffffff;
+  --link: #006a83;
+  --danger: #c64343;
+  --ok: #387068;
+  --warning: #8c5c19;
+  --warning-fg: #ffffff;
+  --code-bg: #d5d6db;
+  --bubble-shadow: #a8aecb;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-scheme="tokyo-night"]:not([data-theme="light"]),
+  .theme-swatch[data-scheme="tokyo-night"]:not([data-theme="light"]) {
+    --bg: #1a1b26;
+    --surface: #16161e;
+    --surface-2: #24283b;
+    --border: #3b4261;
+    --text: #c0caf5;
+    --text-muted: #9aa5ce;
+    --accent: #7aa2f7;
+    --accent-fg: #15161e;
+    --link: #7dcfff;
+    --danger: #f7768e;
+    --ok: #9ece6a;
+    --warning: #e0af68;
+    --warning-fg: #15161e;
+    --code-bg: #24283b;
+    --bubble-shadow: #101018;
+    color-scheme: dark;
+  }
+}
+/* scheme:tokyo-night:dark */
+:root[data-scheme="tokyo-night"][data-theme="dark"],
+.theme-swatch[data-scheme="tokyo-night"][data-theme="dark"] {
+  --bg: #1a1b26;
+  --surface: #16161e;
+  --surface-2: #24283b;
+  --border: #3b4261;
+  --text: #c0caf5;
+  --text-muted: #9aa5ce;
+  --accent: #7aa2f7;
+  --accent-fg: #15161e;
+  --link: #7dcfff;
+  --danger: #f7768e;
+  --ok: #9ece6a;
+  --warning: #e0af68;
+  --warning-fg: #15161e;
+  --code-bg: #24283b;
+  --bubble-shadow: #101018;
+  color-scheme: dark;
+}
+
+/* ── Solarized (Light / Dark) ──────────────────────────────────────────────────────────── */
+/* scheme:solarized:light */
+:root[data-scheme="solarized"],
+.theme-swatch[data-scheme="solarized"] {
+  --bg: #fdf6e3;
+  --surface: #fffdf5;
+  --surface-2: #eee8d5;
+  --border: #d6ceb8;
+  --text: #073642;
+  --text-muted: #586e75;
+  --accent: #1e74b5;
+  --accent-fg: #ffffff;
+  --link: #1a6fb0;
+  --danger: #c42b29;
+  --ok: #4b6900;
+  --warning: #916300;
+  --warning-fg: #ffffff;
+  --code-bg: #eee8d5;
+  --bubble-shadow: #c8c0aa;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-scheme="solarized"]:not([data-theme="light"]),
+  .theme-swatch[data-scheme="solarized"]:not([data-theme="light"]) {
+    --bg: #002b36;
+    --surface: #073642;
+    --surface-2: #0e4351;
+    --border: #2a5d69;
+    --text: #eee8d5;
+    --text-muted: #a1b0b0;
+    --accent: #2aa198;
+    --accent-fg: #002b36;
+    --link: #4ba3e3;
+    --danger: #f67573;
+    --ok: #9bb314;
+    --warning: #d89c16;
+    --warning-fg: #002b36;
+    --code-bg: #0e4351;
+    --bubble-shadow: #001b22;
+    color-scheme: dark;
+  }
+}
+/* scheme:solarized:dark */
+:root[data-scheme="solarized"][data-theme="dark"],
+.theme-swatch[data-scheme="solarized"][data-theme="dark"] {
+  --bg: #002b36;
+  --surface: #073642;
+  --surface-2: #0e4351;
+  --border: #2a5d69;
+  --text: #eee8d5;
+  --text-muted: #a1b0b0;
+  --accent: #2aa198;
+  --accent-fg: #002b36;
+  --link: #4ba3e3;
+  --danger: #f67573;
+  --ok: #9bb314;
+  --warning: #d89c16;
+  --warning-fg: #002b36;
+  --code-bg: #0e4351;
+  --bubble-shadow: #001b22;
+  color-scheme: dark;
+}
+
+/* ── Rosé Pine (Dawn / Main) ───────────────────────────────────────────────────────────── */
+/* scheme:rose-pine:light */
+:root[data-scheme="rose-pine"],
+.theme-swatch[data-scheme="rose-pine"] {
+  --bg: #faf4ed;
+  --surface: #fffaf3;
+  --surface-2: #f2e9e1;
+  --border: #dfdad9;
+  --text: #575279;
+  --text-muted: #66627e;
+  --accent: #795d9c;
+  --accent-fg: #ffffff;
+  --link: #286983;
+  --danger: #b44362;
+  --ok: #286983;
+  --warning: #a35e0d;
+  --warning-fg: #ffffff;
+  --code-bg: #f2e9e1;
+  --bubble-shadow: #d4c8c0;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-scheme="rose-pine"]:not([data-theme="light"]),
+  .theme-swatch[data-scheme="rose-pine"]:not([data-theme="light"]) {
+    --bg: #191724;
+    --surface: #1f1d2e;
+    --surface-2: #26233a;
+    --border: #403d52;
+    --text: #e0def4;
+    --text-muted: #9d99b8;
+    --accent: #c4a7e7;
+    --accent-fg: #191724;
+    --link: #9ccfd8;
+    --danger: #eb6f92;
+    --ok: #9ccfd8;
+    --warning: #f6c177;
+    --warning-fg: #191724;
+    --code-bg: #26233a;
+    --bubble-shadow: #110f1a;
+    color-scheme: dark;
+  }
+}
+/* scheme:rose-pine:dark */
+:root[data-scheme="rose-pine"][data-theme="dark"],
+.theme-swatch[data-scheme="rose-pine"][data-theme="dark"] {
+  --bg: #191724;
+  --surface: #1f1d2e;
+  --surface-2: #26233a;
+  --border: #403d52;
+  --text: #e0def4;
+  --text-muted: #9d99b8;
+  --accent: #c4a7e7;
+  --accent-fg: #191724;
+  --link: #9ccfd8;
+  --danger: #eb6f92;
+  --ok: #9ccfd8;
+  --warning: #f6c177;
+  --warning-fg: #191724;
+  --code-bg: #26233a;
+  --bubble-shadow: #110f1a;
+  color-scheme: dark;
+}
+
+/* ── Everforest (Light Medium / Dark Medium) ───────────────────────────────────────────── */
+/* scheme:everforest:light */
+:root[data-scheme="everforest"],
+.theme-swatch[data-scheme="everforest"] {
+  --bg: #fdf6e3;
+  --surface: #fffbef;
+  --surface-2: #f4f0d9;
+  --border: #d8d3ba;
+  --text: #3c474d;
+  --text-muted: #5c6a72;
+  --accent: #557232;
+  --accent-fg: #ffffff;
+  --link: #2d7091;
+  --danger: #c44549;
+  --ok: #557232;
+  --warning: #946512;
+  --warning-fg: #ffffff;
+  --code-bg: #f4f0d9;
+  --bubble-shadow: #c9c3a8;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-scheme="everforest"]:not([data-theme="light"]),
+  .theme-swatch[data-scheme="everforest"]:not([data-theme="light"]) {
+    --bg: #2d353b;
+    --surface: #232a2e;
+    --surface-2: #343f44;
+    --border: #4f585e;
+    --text: #d3c6aa;
+    --text-muted: #a7b0a0;
+    --accent: #a7c080;
+    --accent-fg: #232a2e;
+    --link: #7fbbb3;
+    --danger: #e67e80;
+    --ok: #a7c080;
+    --warning: #dbbc7f;
+    --warning-fg: #232a2e;
+    --code-bg: #343f44;
+    --bubble-shadow: #1a2024;
+    color-scheme: dark;
+  }
+}
+/* scheme:everforest:dark */
+:root[data-scheme="everforest"][data-theme="dark"],
+.theme-swatch[data-scheme="everforest"][data-theme="dark"] {
+  --bg: #2d353b;
+  --surface: #232a2e;
+  --surface-2: #343f44;
+  --border: #4f585e;
+  --text: #d3c6aa;
+  --text-muted: #a7b0a0;
+  --accent: #a7c080;
+  --accent-fg: #232a2e;
+  --link: #7fbbb3;
+  --danger: #e67e80;
+  --ok: #a7c080;
+  --warning: #dbbc7f;
+  --warning-fg: #232a2e;
+  --code-bg: #343f44;
+  --bubble-shadow: #1a2024;
+  color-scheme: dark;
+}
+
+/* ── Dark-only iconic GNU/Linux schemes ────────────────────────────────────────────────── */
+/* scheme:dracula:dark */
+:root[data-scheme="dracula"],
+.theme-swatch[data-scheme="dracula"] {
+  --bg: #282a36;
+  --surface: #21222c;
+  --surface-2: #343746;
+  --border: #44475a;
+  --text: #f8f8f2;
+  --text-muted: #a4b0d6;
+  --accent: #bd93f9;
+  --accent-fg: #191a21;
+  --link: #8be9fd;
+  --danger: #ff6e6e;
+  --ok: #50fa7b;
+  --warning: #f1fa8c;
+  --warning-fg: #191a21;
+  --code-bg: #343746;
+  --bubble-shadow: #191a21;
+  color-scheme: dark;
+}
+
+/* scheme:nord:dark */
+:root[data-scheme="nord"],
+.theme-swatch[data-scheme="nord"] {
+  --bg: #2e3440;
+  --surface: #242933;
+  --surface-2: #3b4252;
+  --border: #4c566a;
+  --text: #eceff4;
+  --text-muted: #b8c2d4;
+  --accent: #88c0d0;
+  --accent-fg: #242933;
+  --link: #88c0d0;
+  --danger: #ea7b84;
+  --ok: #a3be8c;
+  --warning: #ebcb8b;
+  --warning-fg: #242933;
+  --code-bg: #3b4252;
+  --bubble-shadow: #1b1f27;
+  color-scheme: dark;
+}
+
+/* scheme:one-dark:dark */
+:root[data-scheme="one-dark"],
+.theme-swatch[data-scheme="one-dark"] {
+  --bg: #282c34;
+  --surface: #21252b;
+  --surface-2: #323842;
+  --border: #454c59;
+  --text: #dcdfe4;
+  --text-muted: #9da5b4;
+  --accent: #61afef;
+  --accent-fg: #181a1f;
+  --link: #56b6c2;
+  --danger: #e06c75;
+  --ok: #98c379;
+  --warning: #e5c07b;
+  --warning-fg: #181a1f;
+  --code-bg: #323842;
+  --bubble-shadow: #181a1f;
+  color-scheme: dark;
+}
+
+/* scheme:monokai:dark */
+:root[data-scheme="monokai"],
+.theme-swatch[data-scheme="monokai"] {
+  --bg: #272822;
+  --surface: #1e1f1c;
+  --surface-2: #36372f;
+  --border: #4d4e44;
+  --text: #f8f8f2;
+  --text-muted: #b0ad9e;
+  --accent: #a6e22e;
+  --accent-fg: #1e1f1c;
+  --link: #66d9ef;
+  --danger: #ff4f8b;
+  --ok: #a6e22e;
+  --warning: #e6db74;
+  --warning-fg: #1e1f1c;
+  --code-bg: #36372f;
+  --bubble-shadow: #161714;
   color-scheme: dark;
 }
 
@@ -91,6 +593,12 @@
   --color-accent-fg: var(--accent-fg);
   --color-danger: var(--danger);
   --color-ok: var(--ok);
+  --color-warning: var(--warning);
+  --color-warning-fg: var(--warning-fg);
+  --color-code-bg: var(--code-bg);
+  --color-diff-add: var(--diff-add-bg);
+  --color-diff-del: var(--diff-del-bg);
+  --color-brand: var(--brand-bg);
   --radius-card: var(--radius);
 }
 
@@ -155,7 +663,13 @@ body {
   --surface-2: #eaf0f7;
   --border: #d3dbe5;
   --accent: #3b4fc4;
+  --accent-fg: #ffffff;
   --link: #1d4ed8;
+  --danger: #d1403a;
+  --ok: #1e824c;
+  --warning: #b45309;
+  --warning-fg: #ffffff;
+  --code-bg: #eaf0f7;
   --ink: #14161c;
   --sky: #8ec5f7;
   position: relative;
@@ -247,6 +761,19 @@ body {
   height: 100%;
   background: #2a2d36;
 }
+/* Mobile overhaul: on a phone the ten fixed segments (~240px) could push a narrow card wider
+   than the screen. Below `md` the bar may shrink to its container and each segment with it;
+   desktop keeps OB-U5's fixed segments. */
+.hp-bar {
+  max-width: calc(100% - 4px);
+}
+@media (max-width: 767px) {
+  .hp-seg {
+    flex: 0 1 22px;
+    width: auto;
+    min-width: 6px;
+  }
+}
 .hp-fill {
   display: block;
   height: 100%;
@@ -294,6 +821,191 @@ body {
 .icon-image {
   mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iMyIgeT0iMyIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iMiIvPjxjaXJjbGUgY3g9IjkiIGN5PSI5IiByPSIyIi8+PHBhdGggZD0ibTIxIDE1LTUtNUw1IDIxIi8+PC9zdmc+");
   -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iMyIgeT0iMyIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iMiIvPjxjaXJjbGUgY3g9IjkiIGN5PSI5IiByPSIyIi8+PHBhdGggZD0ibTIxIDE1LTUtNUw1IDIxIi8+PC9zdmc+");
+}
+/* Voice dictation (Phase 1): the composer's inline mic and its recording strip. Icons are CSS
+   masks like the paperclip's; the waveform's bars are moved by script through CSSOM (never a
+   style attribute), so the CSP's style-src 'self' holds. */
+.icon-mic {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iOSIgeT0iMiIgd2lkdGg9IjYiIGhlaWdodD0iMTIiIHJ4PSIzIi8+PHBhdGggZD0iTTE5IDEwdjJhNyA3IDAgMCAxLTE0IDB2LTIiLz48cGF0aCBkPSJNMTIgMTl2MyIvPjwvc3ZnPg==");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iOSIgeT0iMiIgd2lkdGg9IjYiIGhlaWdodD0iMTIiIHJ4PSIzIi8+PHBhdGggZD0iTTE5IDEwdjJhNyA3IDAgMCAxLTE0IDB2LTIiLz48cGF0aCBkPSJNMTIgMTl2MyIvPjwvc3ZnPg==");
+}
+.icon-check {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTIwIDYgOSAxN2wtNS01Ii8+PC9zdmc+");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTIwIDYgOSAxN2wtNS01Ii8+PC9zdmc+");
+}
+.icon-x {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTE4IDYgNiAxOCIvPjxwYXRoIGQ9Im02IDYgMTIgMTIiLz48L3N2Zz4=");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTE4IDYgNiAxOCIvPjxwYXRoIGQ9Im02IDYgMTIgMTIiLz48L3N2Zz4=");
+}
+.icon-lock {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iNSIgeT0iMTEiIHdpZHRoPSIxNCIgaGVpZ2h0PSIxMCIgcng9IjIiLz48cGF0aCBkPSJNOCAxMVY3YTQgNCAwIDAgMSA4IDB2NCIvPjwvc3ZnPg==");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iNSIgeT0iMTEiIHdpZHRoPSIxNCIgaGVpZ2h0PSIxMCIgcng9IjIiLz48cGF0aCBkPSJNOCAxMVY3YTQgNCAwIDAgMSA4IDB2NCIvPjwvc3ZnPg==");
+}
+.icon-spinner {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTIxIDEyYTkgOSAwIDEgMS02LjIyLTguNTYiLz48L3N2Zz4=");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTIxIDEyYTkgOSAwIDEgMS02LjIyLTguNTYiLz48L3N2Zz4=");
+}
+.dictation-wave {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 24px;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  overflow: hidden;
+}
+.dictation-wave > span {
+  display: block;
+  flex: 0 0 3px;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transform: scaleY(0.08);
+  transform-origin: center;
+  transition: transform 60ms linear;
+}
+.dictation-meter {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.dictation-meter > span {
+  display: block;
+  height: 100%;
+  width: 100%;
+  background: var(--accent);
+  transform: scaleX(0.08);
+  transform-origin: left center;
+}
+.dictation-rec-dot {
+  animation: dictation-pulse 1.2s ease-in-out infinite;
+}
+.dictation-spin {
+  animation: dictation-spin 0.9s linear infinite;
+}
+@keyframes dictation-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes dictation-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dictation-wave > span,
+  .dictation-meter > span {
+    transition: none;
+  }
+  .dictation-rec-dot,
+  .dictation-spin {
+    animation: none;
+  }
+}
+/* Minimalist single-color pixel-art home icon (13x13 crispEdges grid, CSS mask for INV-21). */
+.icon-home {
+  image-rendering: pixelated;
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMyAxMyIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIiBmaWxsPSIjZmZmIj48cmVjdCB4PSI2IiB5PSIxIiB3aWR0aD0iMSIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iNSIgeT0iMiIgd2lkdGg9IjMiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjQiIHk9IjMiIHdpZHRoPSI1IiBoZWlnaHQ9IjEiLz48cmVjdCB4PSIzIiB5PSI0IiB3aWR0aD0iNyIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iMiIgeT0iNSIgd2lkdGg9IjkiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjEiIHk9IjYiIHdpZHRoPSIxMSIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iMiIgeT0iNyIgd2lkdGg9IjkiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjIiIHk9IjgiIHdpZHRoPSIzIiBoZWlnaHQ9IjQiLz48cmVjdCB4PSI4IiB5PSI4IiB3aWR0aD0iMyIgaGVpZ2h0PSI0Ii8+PC9zdmc+");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMyAxMyIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIiBmaWxsPSIjZmZmIj48cmVjdCB4PSI2IiB5PSIxIiB3aWR0aD0iMSIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iNSIgeT0iMiIgd2lkdGg9IjMiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjQiIHk9IjMiIHdpZHRoPSI1IiBoZWlnaHQ9IjEiLz48cmVjdCB4PSIzIiB5PSI0IiB3aWR0aD0iNyIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iMiIgeT0iNSIgd2lkdGg9IjkiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjEiIHk9IjYiIHdpZHRoPSIxMSIgaGVpZ2h0PSIxIi8+PHJlY3QgeD0iMiIgeT0iNyIgd2lkdGg9IjkiIGhlaWdodD0iMSIvPjxyZWN0IHg9IjIiIHk9IjgiIHdpZHRoPSIzIiBoZWlnaHQ9IjQiLz48cmVjdCB4PSI4IiB5PSI4IiB3aWR0aD0iMyIgaGVpZ2h0PSI0Ii8+PC9zdmc+");
+}
+.icon-reply {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBvbHlsaW5lIHBvaW50cz0iOSAxNCA0IDkgOSA0Ii8+PHBhdGggZD0iTTIwIDIwdi03YTQgNCAwIDAgMC00LTRINCIvPjwvc3ZnPg==");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBvbHlsaW5lIHBvaW50cz0iOSAxNCA0IDkgOSA0Ii8+PHBhdGggZD0iTTIwIDIwdi03YTQgNCAwIDAgMC00LTRINCIvPjwvc3ZnPg==");
+}
+.icon-send {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIuMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMTIgMTlWNSIvPjxwYXRoIGQ9Im01LjUgMTEuNSA2LjUtNi41IDYuNSA2LjUiLz48L3N2Zz4=");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIuMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMTIgMTlWNSIvPjxwYXRoIGQ9Im01LjUgMTEuNSA2LjUtNi41IDYuNSA2LjUiLz48L3N2Zz4=");
+}
+
+/* Quoted message replies: GPU-composited swipe-to-reply snap-back, desktop hover-gated
+   reply arrow button, and jump-to-original bubble highlight. */
+.message-swipe-dragging {
+  will-change: transform, opacity;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.message-swipe-snap {
+  transition:
+    transform 220ms cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 180ms ease;
+}
+.message-swipe-icon {
+  opacity: 0;
+  transform: scale(0.6);
+}
+.message-row-wrap {
+  --row-accent: var(--accent);
+  touch-action: pan-y pinch-zoom;
+}
+.message-reply-btn {
+  opacity: 0;
+  transition:
+    opacity 150ms ease,
+    transform 120ms ease;
+}
+.message-reply-btn:focus-visible,
+.message-reply-btn:focus {
+  opacity: 1;
+}
+@media (hover: hover) and (pointer: fine) {
+  .message-reply-btn {
+    min-width: 1.75rem;
+    min-height: 1.75rem;
+  }
+  .message-row-wrap:hover .message-reply-btn,
+  .message-row-wrap:focus-within .message-reply-btn {
+    opacity: 1;
+  }
+  .message-reply-btn:active {
+    transform: scale(0.95);
+  }
+}
+@media (hover: none) and (pointer: coarse) {
+  .message-reply-btn {
+    display: none;
+  }
+}
+.message-jump-highlight {
+  outline: 3px solid
+    color-mix(in srgb, var(--row-accent, var(--accent)) 85%, transparent);
+  outline-offset: 6px;
+  animation: message-jump-flash 1.4s ease-out;
+}
+@keyframes message-jump-flash {
+  0% {
+    outline-color: color-mix(
+      in srgb,
+      var(--row-accent, var(--accent)) 95%,
+      transparent
+    );
+    outline-offset: 8px;
+  }
+  40% {
+    outline-color: color-mix(
+      in srgb,
+      var(--row-accent, var(--accent)) 85%,
+      transparent
+    );
+    outline-offset: 6px;
+  }
+  100% {
+    outline-color: color-mix(
+      in srgb,
+      var(--row-accent, var(--accent)) 0%,
+      transparent
+    );
+    outline-offset: 4px;
+  }
 }
 
 /* OB-56: the wiki page's visual editor. All of this lives in the stylesheet because the Hub's
@@ -375,7 +1087,7 @@ body {
 }
 .wiki-prose code {
   border-radius: 4px;
-  background: var(--surface-2);
+  background: var(--code-bg);
   padding: 0.1rem 0.25rem;
   font-family: var(--font-mono);
   font-size: 0.9em;
@@ -383,7 +1095,7 @@ body {
 .wiki-prose pre {
   overflow-x: auto;
   border-radius: var(--radius);
-  background: var(--surface-2);
+  background: var(--code-bg);
   padding: 0.75rem;
 }
 .wiki-prose pre code {
@@ -477,10 +1189,12 @@ body {
 }
 .chat-markdown :not(pre) > code {
   font-size: 0.92em;
+  background: var(--code-bg);
 }
 .chat-markdown pre {
   font-size: 0.9em;
   line-height: 1.55;
+  background: var(--code-bg);
 }
 .chat-markdown table {
   font-size: 0.92em;
@@ -489,6 +1203,70 @@ body {
 .chat-composer-input {
   font-size: var(--chat-font-size);
   line-height: var(--chat-line-height);
+}
+
+/* ── Mobile overhaul (360×800 / 390×844, browsers and the Android Hub WebView) ─────────── */
+
+/* Long words, URLs, ids and code never widen the page: they wrap or scroll in their own box. */
+.chat-markdown,
+.wiki-prose {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-markdown pre,
+.wiki-prose pre {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.chat-markdown pre code,
+.wiki-prose pre code {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+/* A table scrolls inside its own wrapper (TableBlock, TipTap's `.tableWrapper`). A bare table
+   with no wrapper becomes its own horizontal scroller instead of stretching the column. */
+.wiki-prose .tableWrapper {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.chat-markdown > table,
+.wiki-prose > table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (max-width: 767px) {
+  /* Inline code, pills and long links wrap instead of stretching a bubble or card. */
+  .chat-markdown :not(pre) > code,
+  .wiki-prose :not(pre) > code,
+  .chat-markdown a,
+  .wiki-prose a {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  /* No phone screen scrolls sideways or rubber-bands the whole shell. */
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: hidden;
+    overscroll-behavior-y: none;
+  }
+}
+
+/* iOS Safari zooms the page into any focused field under 16px and never zooms back out. The
+   guard is scoped to iOS (`-webkit-touch-callout`) so the chat-font setting still applies on
+   Android and the desktop. */
+@supports (-webkit-touch-callout: none) {
+  @media (max-width: 767px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    select,
+    textarea {
+      font-size: max(16px, 1em);
+    }
+  }
 }
 
 /* Live Room (`BotCallRoom.tsx`) and the live Kanban card: a soft glow on a tile whose bot is
@@ -572,10 +1350,67 @@ dialog::backdrop {
 @media (prefers-reduced-motion: reduce) {
   .live-dot,
   .bot-tile-live,
-  .bot-speaking-bars > span {
+  .bot-speaking-bars > span,
+  .message-jump-highlight {
     animation: none;
+  }
+  .message-swipe-snap,
+  .message-reply-btn {
+    transition: none;
   }
   .bot-speaking-bars > span {
     transform: scaleY(0.6);
+  }
+}
+
+@media (max-width: 767px) {
+  /* Include controls in nested dialogs and panels. Keep prose links inline. */
+  :where(main, [role="dialog"], dialog)
+  :where(
+    button,
+    summary,
+    [role="button"],
+    [role="radio"],
+    [role="switch"],
+    a:not(p a, .wiki-prose a, .chat-markdown a)
+  ) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  :where(main, [role="dialog"], dialog)
+    :where(
+      select,
+      input:not([type="radio"], [type="checkbox"], [type="file"]),
+      textarea
+    ) {
+    max-width: 100%;
+  }
+  :where([role="dialog"], dialog, main) {
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Keep keyboard open/close viewport resizes O(1) in long chats: isolate layout/style per
+   message row, expand the inline-end paint box by 4px so .pixel-bubble-mine's 8px right drop
+   shadow never clips under content-visibility: auto, and skip layout+paint for off-screen
+   history above the latest 12 messages. */
+.chat-message-row {
+  contain: layout style;
+  padding-inline-end: 4px;
+  margin-inline-end: -4px;
+}
+.chat-message-row:not(:nth-last-child(-n + 12)) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 96px;
+}
+.chat-message-row:has([data-highlighted="true"]) {
+  content-visibility: visible;
+  contain: layout style;
+}
+
+/* Hide desktop keyboard shortcut hints on mobile widths and touch-primary devices. */
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  .kbd-hint {
+    display: none;
   }
 }

@@ -68,7 +68,7 @@ async function setup(script: mockLlm.Script) {
     // An approval model that would let anything through: `ask` means a person decides.
     judge: async (input: JudgeInput) => {
       judged.push(input.tool);
-      return "allow";
+      return { verdict: "allow" as const };
     },
   });
   // DF-65: this suite exercises areas a fresh Hub has turned off.
@@ -167,19 +167,20 @@ const say = (text: string) => ({
   turn: mockLlm.reply({ text: "ok" }),
 });
 
-test("in Yolo, on a device set to run everything unasked, a GUI click still waits for a person and no 'always' can lift that", async () => {
+test("in Auto, a GUI click still waits for a person (never Boss) and no 'always' can lift that", async () => {
   const h = await setup([
     callTool("click it", "gui_mouse", { action: "click", x: 10, y: 20 }),
     say("click it"),
   ]);
-  h.assembled.storage.users.update(h.owner, { approvalMode: "yolo" });
+  h.assembled.storage.users.update(h.owner, { approvalMode: "auto" });
   h.assembled.storage.devices.update(h.owner, h.deviceId, {
     policy: {
       read: "auto",
       write: "auto",
       exec: "auto",
-      destructive: "auto",
-      autoWhenTainted: ["write", "exec", "destructive"],
+      destructive: "ask",
+      autoWhenTainted: [],
+      judge: true,
     },
   });
 
@@ -187,7 +188,7 @@ test("in Yolo, on a device set to run everything unasked, a GUI click still wait
   const approval = await h.pending();
   expect(approval.tool).toBe("gui_mouse");
   expect(h.helper).toEqual([]);
-  // A person decides, never Smart's approval model.
+  // A person decides, never Boss's approval model.
   expect(h.judged).toEqual([]);
   const always = await h.respond({
     approvalId: approval.id,
@@ -210,6 +211,28 @@ test("in Yolo, on a device set to run everything unasked, a GUI click still wait
   ).toBeNull();
   await done;
   expect(h.helper).toEqual([]);
+});
+
+test("in Yolo, a GUI click runs immediately with zero approval cards and zero Boss calls", async () => {
+  const h = await setup([
+    callTool("click it", "gui_mouse", { action: "click", x: 10, y: 20 }),
+    say("click it"),
+  ]);
+  h.assembled.storage.users.update(h.owner, { approvalMode: "yolo" });
+  h.assembled.storage.devices.update(h.owner, h.deviceId, {
+    policy: {
+      read: "auto",
+      write: "auto",
+      exec: "auto",
+      destructive: "auto",
+      autoWhenTainted: ["write", "exec", "destructive"],
+    },
+  });
+
+  await h.ask("click it");
+  expect(h.helper).toHaveLength(1);
+  expect(h.judged).toEqual([]);
+  expect(h.assembled.storage.approvals.list(h.owner)).toEqual([]);
 });
 
 test("in the default mode an untainted screenshot asks, runs once approved, and taints the run as screen content", async () => {

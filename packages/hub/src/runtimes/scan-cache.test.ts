@@ -11,10 +11,10 @@ import type {
   HarnessView,
   ManagedRuntimeId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createProviderService } from "../providers/manage.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
-import { captureLogs } from "../testing.ts";
 import { runtimeAccountHandler } from "./accounts.ts";
 import { brainHandler } from "./brains.ts";
 import { runtimeHandler } from "./handler.ts";
@@ -75,13 +75,18 @@ esac
     adapter: () => ({ models: async () => [] }),
     apiBrains: async () => [],
   });
-  const login = {
-    start: async () => {},
+  const login: RuntimeLoginService = {
+    active: () => undefined,
+    hasActive: () => false,
+    start: async (_user, _id, _account, options) => {
+      await options?.createAccount?.();
+      return "test-attempt";
+    },
     submit: () => {},
     cancel: () => {},
     signOut: async () => {},
     close: () => {},
-  } as unknown as RuntimeLoginService;
+  };
   const manager = {
     install: async () => ({ ok: true, version: "2.1.300" }),
     check: async () => {},

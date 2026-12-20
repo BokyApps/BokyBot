@@ -1,7 +1,4 @@
-/**
- * RF-11: Shared run helpers — text sanitization/quarantine, step/note writers,
- * run finishing, device intersection, and shared constants.
- */
+/** Shared run helpers: sanitization, trace/reasoning writers, reply streamer, abort racing, and run finishing. */
 
 import {
   type Bot,
@@ -10,41 +7,49 @@ import {
   ErrorCode,
   type ErrorInfo,
   LIMITS,
+  MAX_MESSAGE_DESKTOPS,
   newId,
   RpcError,
   type Run,
   type RunId,
   type TraceStep,
+  type TraceStepId,
+  type Usage,
   type UserId,
 } from "@bokybot/protocol";
 import { type Logger, scrubDeep } from "../../log.ts";
 import type { HoldContext, Quarantine } from "../../quarantine/index.ts";
 import type { Storage } from "../../storage/index.ts";
 import type { Emit, EventStream } from "../../stream/index.ts";
+import { clipForModel } from "../context.ts";
 import type { CostAccounting } from "../cost/tracker.ts";
 import { costOf } from "../cost.ts";
-import type { StepInput } from "../dispatch/pipeline.ts";
+import type { AuditBase, StepInput } from "../dispatch/pipeline.ts";
+import { type FencedToolContent, fenceForModel } from "../dispatch/tainted.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { clip, errorName } from "../dispatch/util.ts";
 import { cleanUntrusted, safeErrorCode } from "../untrusted.ts";
-import type { FinishRunFn } from "./types.ts";
+import type { Delegation, FinishRunFn } from "./types.ts";
 
 export const TRACE_TEXT = LIMITS.traceText;
 export const MESSAGE_TEXT = LIMITS.messageText;
-/** `ErrorInfo.message`'s schema cap. */
 export const ERROR_MESSAGE_MAX = 4000;
 
-/**
- * SV-04: Hub tools every conversation run is offered, whether or not the bot's own tool
- * list names them. Adding a secret is the user's own action on the card, and `vault_list`
- * shows only the metadata of the user's own items, so this widens no bot's reach; it is
- * why neither needs a per-bot tool-list migration any more. Conversation runs only: a
- * routine and its descendants keep the tools frozen at its creation (SEC-33), and a card
- * run keeps its fixed set (H-67). SV-06's `vault_sign_in` and `vault_fill_totp` join them: each
- * use asks a person every time and a routine is refused, and an item still names the bots
- * that may use it, so offering the tool to every bot lets a bot ask, never act alone.
- * SV-07's `vault_fill_card` is the same, one card per payment.
- */
+export const HUB_RESTART_ERROR_CODE = "hub_restart";
+export const HUB_RESTART_ERROR: ErrorInfo = {
+  code: HUB_RESTART_ERROR_CODE,
+  message: "interrupted by hub restart",
+};
+/** Crash-safety marker written before explicit Stop aborts a run; cleared on clean cancel finish. */
+export const USER_STOPPED_ERROR_CODE = "user_stopped";
+export const USER_STOPPED_ERROR: ErrorInfo = {
+  code: USER_STOPPED_ERROR_CODE,
+  message: "stopped by user",
+};
+export const ABORT_REASON_EXPLICIT = "explicit_stop";
+export const ABORT_REASON_SHUTDOWN = "hub_shutdown";
+
+/** SV-04..SV-07: Hub tools offered to every conversation run (never routines, SEC-33). */
 export const ALWAYS_OFFERED_TOOLS: ReadonlySet<string> = new Set([
   "secret_request",
   "vault_list",
@@ -61,6 +66,10 @@ export const SILENT_TOKEN = "[[SILENT]]";
 
 const SILENT_PATTERN =
   /^(?:\[\[SILENT\]\]|\[SILENT\]|SILENT|NO_NOTIFICATION)\.?$/i;
+const WS_RE = /\s+/g;
+const SQLITE_BUSY_CODE_RE = /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/;
+const SQLITE_BUSY_MSG_RE =
+  /\b(?:database (?:is|table is) locked|SQLITE_BUSY|SQLITE_LOCKED)\b/i;
 
 export function isSilentReply(text: string): boolean {
   const trimmed = text.trim();
@@ -80,8 +89,291 @@ export function intersectDevices(
 }
 
 export function titleFrom(text: string): string {
-  const line = text.replace(/\s+/g, " ").trim();
-  return clip(line, 60);
+  return clip(text.replace(WS_RE, " ").trim(), 60);
+}
+
+export function statusFromRun(
+  status: Run["status"],
+): "ok" | "error" | "cancelled" {
+  return status === "succeeded"
+    ? "ok"
+    : status === "cancelled"
+      ? "cancelled"
+      : "error";
+}
+
+/** Races an AbortSignal with a deterministically disposable listener (no listener leaks). */
+export function raceAbort(signal: AbortSignal): {
+  aborted: Promise<"aborted">;
+  dispose: () => void;
+} {
+  if (signal.aborted) {
+    return { aborted: Promise.resolve("aborted"), dispose: () => {} };
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<"aborted">((resolve) => {
+    onAbort = () => resolve("aborted");
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return {
+    aborted,
+    dispose: () => {
+      if (onAbort) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = undefined;
+      }
+    },
+  };
+}
+
+/** Resolves a bot by id or unambiguous display name (never guesses namesakes). */
+export function resolveTargetBot<T extends Pick<Bot, "id" | "name" | "userId">>(
+  candidates: readonly T[],
+  wanted: string,
+  userId: UserId,
+  opts: { preferOwn?: boolean; caseInsensitive?: boolean } = {},
+): { target: T } | { ambiguous: boolean } {
+  const byId = candidates.find((b) => b.id === wanted);
+  if (byId) return { target: byId };
+  const match = opts.caseInsensitive
+    ? (b: T) => b.name.toLowerCase() === wanted.toLowerCase()
+    : (b: T) => b.name === wanted;
+  const own = opts.preferOwn
+    ? candidates.filter((b) => b.userId === userId && match(b))
+    : [];
+  const byName = own.length > 0 ? own : candidates.filter(match);
+  if (byName.length === 1 && byName[0]) return { target: byName[0] };
+  return { ambiguous: byName.length > 1 };
+}
+
+/** Safely invokes the optional `afterRun` hook without failing a finished run. */
+export function runAfterHook(
+  logger: Logger,
+  afterRun:
+    | ((userId: UserId, bot: Bot, run: Run, answer: string) => void)
+    | undefined,
+  userId: UserId,
+  bot: Bot,
+  ended: Run,
+  finalText: string,
+): void {
+  if (ended.status !== "succeeded" || !afterRun) return;
+  try {
+    afterRun(userId, bot, ended, finalText);
+  } catch (e) {
+    logger.warn("an after-run hook failed", {
+      runId: ended.id,
+      error: errorName(e),
+    });
+  }
+}
+
+/** Shared silent/hold/clip/delegation/finish/afterRun epilogue for API and harness drivers. */
+export function finalizeRunAnswer(params: {
+  rawAnswer: string;
+  userId: UserId;
+  bot: Bot;
+  run: Run;
+  delegation: Delegation | undefined;
+  held: (text: string, found: HoldContext) => string;
+  foundIn: (
+    source: HoldContext["source"],
+    more?: { ownerId?: UserId; exposed?: boolean },
+  ) => HoldContext;
+  state: TurnState;
+  maxAttachments: number;
+  finishOk: (answer?: {
+    text: string;
+    conversationId: ConversationId;
+    attachments?: Run["status"] extends string
+      ? TurnState["attachments"]
+      : never;
+    desktops?: Run["status"] extends string ? TurnState["desktops"] : never;
+  }) => Run;
+  logger: Logger;
+  afterRun?:
+    | ((userId: UserId, bot: Bot, run: Run, answer: string) => void)
+    | undefined;
+  sliceFromEnd?: boolean;
+}): Run {
+  const {
+    rawAnswer,
+    userId,
+    bot,
+    run,
+    delegation,
+    held,
+    foundIn,
+    state,
+    maxAttachments,
+    finishOk,
+    logger,
+    afterRun,
+    sliceFromEnd = false,
+  } = params;
+  if (
+    !delegation &&
+    (run.trigger === "proactive" || run.trigger === "routine") &&
+    isSilentReply(rawAnswer)
+  ) {
+    return finishOk();
+  }
+  const finalText = clip(
+    held(rawAnswer, foundIn({ kind: "message" }, { exposed: true })),
+    MESSAGE_TEXT,
+  );
+  if (delegation) {
+    delegation.report = finalText;
+    return finishOk();
+  }
+  const attachments = sliceFromEnd
+    ? state.attachments.slice(-maxAttachments)
+    : state.attachments.slice(0, maxAttachments);
+  const desktops = state.desktops.slice(0, MAX_MESSAGE_DESKTOPS);
+  const ended = finishOk({
+    text: finalText,
+    conversationId: run.conversationId,
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(desktops.length > 0 ? { desktops } : {}),
+  });
+  runAfterHook(logger, afterRun, userId, bot, ended, finalText);
+  return ended;
+}
+
+export function isTransientSqliteBusyError(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  const code = (e as { code?: unknown }).code;
+  return (
+    (typeof code === "string" && SQLITE_BUSY_CODE_RE.test(code)) ||
+    SQLITE_BUSY_MSG_RE.test(e.message)
+  );
+}
+
+/** Buffers reasoning deltas and writes throttled `reasoning` trace steps. */
+export function createReasoningFlusher(deps: {
+  putStep: (step: StepInput) => TraceStep;
+  state: TurnState;
+  now: () => number;
+  flushMs: number;
+  onBusyError?: (e: unknown) => void;
+}) {
+  const { putStep, state, now, flushMs, onBusyError } = deps;
+  let current:
+    | {
+        id: TraceStepId;
+        index: number;
+        text: string;
+        startedAt: number;
+        sent: number;
+      }
+    | undefined;
+
+  return {
+    append(chunk: string): void {
+      current ??= {
+        id: newId("traceStep"),
+        index: state.nextStepIndex(),
+        text: "",
+        startedAt: now(),
+        sent: 0,
+      };
+      current.text += chunk;
+      this.flush(false);
+    },
+    flush(end: boolean): void {
+      if (!current) return;
+      if (!end && now() - current.sent < flushMs) return;
+      current.sent = now();
+      try {
+        putStep({
+          id: current.id,
+          index: current.index,
+          kind: "reasoning",
+          text: clip(current.text, TRACE_TEXT),
+          startedAt: current.startedAt,
+          ...(end ? { endedAt: now() } : {}),
+        });
+        if (end) current = undefined;
+      } catch (e) {
+        if (!end && onBusyError && isTransientSqliteBusyError(e)) {
+          onBusyError(e);
+          return;
+        }
+        throw e;
+      }
+    },
+  };
+}
+
+/** Opens/closes audit and trace steps for Hub-internal orchestration calls (handoff, child, delegate, order). */
+export function beginTrackedToolCall(deps: {
+  storage: Pick<Storage, "audit">;
+  putStep: (step: StepInput) => TraceStep;
+  state: TurnState;
+  now: () => number;
+  userId: UserId;
+  auditBase: AuditBase;
+  tool: string;
+  args: Record<string, unknown>;
+  toolOutputChars?: number;
+}) {
+  const { storage, putStep, state, now, userId, auditBase, tool, args } = deps;
+  const callId = newId("toolCall");
+  const auditId = storage.audit.open({
+    ...auditBase,
+    ts: now(),
+    kind: "tool.call",
+    callId,
+  });
+  const step = putStep({
+    id: newId("traceStep"),
+    index: state.nextStepIndex(),
+    kind: "tool_call",
+    callId,
+    tool,
+    args,
+    risk: "read",
+    startedAt: now(),
+  });
+  return {
+    callId,
+    finish(o: {
+      status: "ok" | "error" | "cancelled";
+      output: string;
+      error?: ErrorInfo | undefined;
+      source?: "model" | undefined;
+      fenced?: FencedToolContent;
+    }): FencedToolContent {
+      storage.audit.close(userId, auditId, {
+        status: o.status,
+        closedAt: now(),
+      });
+      putStep({ ...step, endedAt: now() });
+      putStep({
+        id: newId("traceStep"),
+        index: state.nextStepIndex(),
+        kind: "tool_result",
+        callId,
+        status: o.status,
+        output: o.output,
+        truncated: false,
+        ...(o.error ? { error: o.error } : {}),
+        trust: "untrusted",
+        ...(o.source ? { source: o.source } : {}),
+        startedAt: now(),
+        endedAt: now(),
+      });
+      if (o.fenced !== undefined) return o.fenced;
+      const forModel = clipForModel(o.output, deps.toolOutputChars);
+      return fenceForModel({
+        source: o.source ?? "model",
+        status: o.status,
+        ...(o.error ? { error: o.error } : {}),
+        truncated: forModel.length < o.output.length,
+        output: forModel,
+      });
+    },
+  };
 }
 
 export interface TextSanitizers {
@@ -98,13 +390,8 @@ export function createTextSanitizers(deps: {
   quarantine: Pick<Quarantine, "hold"> | undefined;
 }): TextSanitizers {
   const { logger, quarantine } = deps;
-  // SEC-23: every registered secret in every spelling, and every well-known credential
-  // shape, is scrubbed from what reaches the trace, the model, the chat and a run's error.
   const scrub = (text: string): string => logger.scrub(text);
-  // `[redacted]` can be longer than what it replaced (an 8-character secret), and the trace
-  // and error fields have schema caps. Scrubbed text may grow up to its field's cap, and is
-  // clipped only past it, so real text is not cut off for nothing (SEC-23 review). A field
-  // whose cap isn't known here keeps the old rule: scrubbing never lengthens it.
+  // Allow scrubbed output to grow up to its schema cap before clipping (SEC-23).
   const scrubFit =
     (cap = 0) =>
     (text: string): string => {
@@ -120,11 +407,6 @@ export function createTextSanitizers(deps: {
       out.output = scrubFit(LIMITS.toolOutput)(step.output);
     return out;
   };
-  /**
-   * `text` after H-64's quarantine, then `scrub` for whatever the detector didn't hold. A
-   * quarantine that fails falls back to `scrub` alone: fail closed, the text still loses
-   * every credential shape SEC-23 knows.
-   */
   const held = (text: string, found: HoldContext): string => {
     if (!quarantine) return scrub(text);
     try {
@@ -134,38 +416,17 @@ export function createTextSanitizers(deps: {
       return scrub(text);
     }
   };
-  /**
-   * Untrusted text a tool or subagent produced, as the trace and the model may see it:
-   * cleaned first (SEC-21), so an escape sequence can't split a credential past the
-   * redaction (#40 review L1); then `scrub` redacts an LLM proxy token (a bearer credential
-   * a device printed beside a coding CLI, H-18 review M2), every known secret (INV-07) and
-   * well-known key shapes (SEC-23).
-   */
+  // Clean first so escape sequences cannot split credentials past redaction (SEC-21, INV-07, SEC-23).
   const untrustedText = (text: string, found: HoldContext): string =>
     held(cleanUntrusted(text), found);
-  /**
-   * A tool's error message is its output too (#40 review L2), and so is its code (RF-10):
-   * a node's `ErrorInfo.code` is any string of up to 64 characters, so the trace, which
-   * clients show as the Hub's own vocabulary, keeps it only when it looks like a code.
-   * The model's copy already went through the same check in `toolResultForModel`.
-   */
   const untrustedError = (e: ErrorInfo, found: HoldContext): ErrorInfo => ({
     ...e,
     code: safeErrorCode(e.code),
     message: untrustedText(e.message, found),
   });
-
-  return {
-    scrub,
-    scrubFit,
-    scrubStep,
-    held,
-    untrustedText,
-    untrustedError,
-  };
+  return { scrub, scrubFit, scrubStep, held, untrustedText, untrustedError };
 }
 
-/** Creates a `putStep` + `note` pair scoped to a single run. */
 export function createRunTraceWriters(deps: {
   storage: Pick<Storage, "traceSteps">;
   stream: Pick<EventStream, "commit">;
@@ -199,7 +460,6 @@ export function createRunTraceWriters(deps: {
       emit(userId, { type: "trace.step", data: { step: stored } });
       return stored;
     });
-
   const note = (level: "info" | "warn" | "error", text: string): TraceStep =>
     putStep({
       id: newId("traceStep"),
@@ -210,11 +470,93 @@ export function createRunTraceWriters(deps: {
       startedAt: now(),
       endedAt: now(),
     });
-
   return { putStep, note };
 }
 
-/** Ends a run, unless it already ended, and returns its final state. */
+export interface ReplyStreamer {
+  append(delta: string): void;
+  reset(): void;
+  flush(): void;
+}
+
+const DEFAULT_REPLY_FLUSH_MS = 80;
+
+/** Live-only throttled `run.text` streamer; scrubs every byte through `scrub(cleanUntrusted(...))`. */
+export function createReplyStreamer(deps: {
+  stream: Pick<EventStream, "emitLive">;
+  scrub: (text: string) => string;
+  now: () => number;
+  userId: UserId;
+  runId: RunId;
+  conversationId: ConversationId;
+  flushMs?: number;
+}): ReplyStreamer {
+  const {
+    stream,
+    scrub,
+    now,
+    userId,
+    runId,
+    conversationId,
+    flushMs = DEFAULT_REPLY_FLUSH_MS,
+  } = deps;
+  let raw = "";
+  let lastSentAt = 0;
+  let lastSentText = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  const emitNow = (text: string) => {
+    clearTimer();
+    const clean =
+      text === "" ? "" : clip(scrub(cleanUntrusted(text)), MESSAGE_TEXT);
+    if (clean !== "" && isSilentReply(clean)) return;
+    if (clean === lastSentText) return;
+    lastSentAt = now();
+    lastSentText = clean;
+    stream.emitLive?.(userId, {
+      type: "run.text",
+      data: { runId, conversationId, text: clean },
+    });
+  };
+
+  return {
+    append(delta) {
+      if (!delta) return;
+      raw += delta;
+      const elapsed = now() - lastSentAt;
+      if (lastSentAt === 0 || elapsed >= flushMs) {
+        emitNow(raw);
+        return;
+      }
+      if (timer === undefined) {
+        timer = setTimeout(
+          () => {
+            timer = undefined;
+            emitNow(raw);
+          },
+          Math.max(1, flushMs - elapsed),
+        );
+        timer.unref?.();
+      }
+    },
+    reset() {
+      clearTimer();
+      raw = "";
+      if (lastSentText !== "") emitNow("");
+    },
+    flush() {
+      clearTimer();
+      if (raw !== "") emitNow(raw);
+    },
+  };
+}
+
 export function createRunFinisher(deps: {
   storage: Pick<Storage, "runs" | "messages" | "conversations">;
   stream: Pick<EventStream, "commit">;
@@ -222,20 +564,27 @@ export function createRunFinisher(deps: {
   scrubFit: (cap?: number) => (text: string) => string;
   cost: CostAccounting;
   orderedBy: Map<RunId, { botId: BotId; name: string }>;
+  isShutdownInterrupt?: (runId: RunId, parentRunId?: RunId) => boolean;
 }): FinishRunFn {
-  const { storage, stream, now, scrubFit, cost, orderedBy } = deps;
-
+  const {
+    storage,
+    stream,
+    now,
+    scrubFit,
+    cost,
+    orderedBy,
+    isShutdownInterrupt,
+  } = deps;
   return function finish(
     userId,
     runId,
     status,
     error,
-    usage,
+    usage: Usage | undefined,
     answer,
     sessionTotal,
     priced,
   ): Run {
-    // A run that spent anything says what it cost, however it ended (DA-06).
     if (usage && sessionTotal !== undefined && costOf(usage).total > 0) {
       cost.noteCost(userId, runId, usage, sessionTotal, priced);
     }
@@ -249,6 +598,16 @@ export function createRunFinisher(deps: {
       ) {
         return current;
       }
+      const endError =
+        status === "cancelled" &&
+        !error &&
+        current.error?.code !== USER_STOPPED_ERROR_CODE &&
+        isShutdownInterrupt?.(runId, current.parentRunId)
+          ? HUB_RESTART_ERROR
+          : error;
+      const clearStopMarker =
+        endError === undefined &&
+        current.error?.code === USER_STOPPED_ERROR_CODE;
       if (answer) {
         const answerAt = now();
         const requester = orderedBy.get(runId);
@@ -259,9 +618,10 @@ export function createRunFinisher(deps: {
           text: answer.text,
           final: true,
           runId,
-          ...(answer.attachments && answer.attachments.length > 0
+          ...(answer.attachments?.length
             ? { attachments: answer.attachments }
             : {}),
+          ...(answer.desktops?.length ? { desktops: answer.desktops } : {}),
           ...(requester ? { requestedBy: requester } : {}),
           createdAt: answerAt,
         });
@@ -270,7 +630,9 @@ export function createRunFinisher(deps: {
           const touched = storage.conversations.update(
             userId,
             answer.conversationId,
-            { updatedAt: answerAt },
+            {
+              updatedAt: answerAt,
+            },
           );
           if (touched) {
             emit(userId, {
@@ -283,15 +645,16 @@ export function createRunFinisher(deps: {
       const ended = storage.runs.update(userId, runId, {
         status,
         finishedAt: now(),
-        // A provider's error text can quote what it was sent (SEC-23).
-        ...(error
+        ...(endError
           ? {
               error: {
-                ...error,
-                message: scrubFit(ERROR_MESSAGE_MAX)(error.message),
+                ...endError,
+                message: scrubFit(ERROR_MESSAGE_MAX)(endError.message),
               },
             }
-          : {}),
+          : clearStopMarker
+            ? { error: null }
+            : {}),
         ...(usage ? { usage } : {}),
         waiting: null,
       });

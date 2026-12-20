@@ -1,15 +1,4 @@
-/**
- * OB-29: Command Code's `PreToolUse` hook, run by the CLI before every tool call, inside the
- * session's sandbox. It hands the call to the Hub over a private Unix socket, and prints the
- * Hub's decision.
- *
- * Command Code runs the tool whenever a hook exits with anything but 0 or 2 (its hooks
- * reference), so this fails closed by hand: every error, a malformed answer and the deadline
- * all exit 2, which blocks the call. The deadline sits under the hook's configured timeout,
- * so the CLI never has to kill it.
- */
-
-/** Below the 600 s hook timeout the Hub configures (`commandcode.ts`). */
+/** OB-29: Command Code `PreToolUse` hook. Fails closed (exit 2) on error, bad JSON, or timeout. */
 export const HOOK_DEADLINE_MS = 570_000;
 const MAX_INPUT = 1024 * 1024;
 
@@ -59,8 +48,7 @@ if (import.meta.main) {
     if (!socket || !token) block("The Hub's approval is unavailable.");
     const input = await Bun.stdin.text();
     if (input.length > MAX_INPUT) block("The tool call is too large to check.");
-    const out = await runHook(socket, token, input);
-    process.stdout.write(`${out}\n`);
+    process.stdout.write(`${await runHook(socket, token, input)}\n`);
     clearTimeout(timer);
     process.exit(0);
   } catch {

@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { newId } from "@bokybot/protocol";
 import { createLogger, silentLogger } from "../../packages/hub/src/log.ts";
 import { codexRuntime } from "../../packages/hub/src/runtimes/codex.ts";
-import { fakeCodex } from "../../packages/hub/src/runtimes/fake-codex.ts";
 import type { RuntimeApproval } from "../../packages/hub/src/runtimes/types.ts";
+import { fakeCodex } from "../../packages/hub/testing/runtimes/fake-codex.ts";
 
 // A real data dir and bot folder: Codex's home and the sandbox probe live in them.
 const data = realpathSync(mkdtempSync(join(tmpdir(), "sec-codex-")));

@@ -11,9 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HarnessView } from "@bokybot/protocol";
+import { fakeCodex } from "../../testing/runtimes/fake-codex.ts";
 import type { ClaudeAuthMode } from "./claude-code.ts";
 import { codexHome } from "./codex.ts";
-import { fakeCodex } from "./fake-codex.ts";
 import { createRuntimeManager, unlockTree } from "./manager.ts";
 import {
   type HarnessScanOptions,
@@ -431,11 +431,12 @@ test("Command Code is signed in as `commandcode status` says, asked in the accou
   await fake(
     dirs.bin,
     "commandcode",
-    `--version) echo 1.65.2;;\nstatus) echo "HOME=$HOME" > "${dirs.root}/cc-env"; echo "✔ Authenticated as alex-example";;`,
+    `--version) echo 1.100.0;;\nstatus) echo "HOME=$HOME" > "${dirs.root}/cc-env"; echo "✔ Authenticated as alex-example";;`,
   );
   expect(byId(await scan(), "commandcode")).toMatchObject({
     found: "system",
-    version: "1.65.2",
+    version: "1.100.0",
+    tooOld: false,
     adapter: "ready",
     signIn: "signed-in",
   });
@@ -445,21 +446,60 @@ test("Command Code is signed in as `commandcode status` says, asked in the accou
   await fake(
     dirs.bin,
     "commandcode",
-    `--version) echo 1.65.2;;\nstatus) echo "Not authenticated";;`,
+    `--version) echo 1.100.0;;\nstatus) echo "Not authenticated";;`,
   );
   expect(byId(await scan(), "commandcode").signIn).toBe("signed-out");
   await fake(
     dirs.bin,
     "commandcode",
-    `--version) echo 1.95.0;;\nstatus) printf "✔ Authenticated\\n  Provider: Command Code\\n";;`,
+    `--version) echo 1.100.0;;\nstatus) printf "✔ Authenticated\\n  Provider: Command Code\\n";;`,
   );
   expect(byId(await scan(), "commandcode").signIn).toBe("signed-in");
   await fake(
     dirs.bin,
     "commandcode",
-    `--version) echo 1.95.0;;\nstatus) printf "\\nRun cmd login to authenticate.\\n"; exit 1;;`,
+    `--version) echo 1.100.0;;\nstatus) printf "\\nRun cmd login to authenticate.\\n"; exit 1;;`,
   );
   expect(byId(await scan(), "commandcode").signIn).toBe("signed-out");
+});
+
+test("Command Code below 1.96.0 is flagged too old with unknown signIn and skips `status`", async () => {
+  const { dirs, fake, scan } = await setup();
+  const statusRan = join(dirs.root, "cc-old-status");
+  await fake(
+    dirs.bin,
+    "commandcode",
+    `--version) echo 1.95.0;;\nstatus) echo ran > "${statusRan}"; echo "✔ Authenticated as alex-example";;`,
+  );
+  const rows = await scan({
+    accounts: (id) =>
+      id === "commandcode"
+        ? [
+            {
+              id: "default",
+              runtimeId: id,
+              label: "",
+              email: null,
+              createdAt: 1,
+            },
+          ]
+        : [],
+  });
+  expect(byId(rows, "commandcode")).toMatchObject({
+    found: "system",
+    version: "1.95.0",
+    tooOld: true,
+    signIn: "unknown",
+    adapter: "ready",
+    accounts: [
+      {
+        id: "default",
+        ready: false,
+        reason: "Too old: update the Hub image or Command Code CLI",
+      },
+    ],
+  });
+  await expect(readFile(statusRan, "utf8")).rejects.toThrow();
 });
 
 test("a CLI that hangs on --version is killed at the timeout and reported found with no version", async () => {

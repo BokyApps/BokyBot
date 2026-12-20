@@ -1,19 +1,8 @@
 #!/usr/bin/env bun
-/**
- * Hub CLI: `bun run packages/hub/src/main.ts`. Configuration comes from the environment
- * (see `config.ts`).
- */
-import { assembleHub } from "./assemble.ts";
+/** Hub CLI: `bun run packages/hub/src/main.ts`. Config comes from env (`config.ts`). */
 import { dropSecretEnv } from "./child-env.ts";
 import { ConfigError, hubPageOrigin, loadConfig } from "./config.ts";
 import { createLogger } from "./log.ts";
-import {
-  importSqliteRecall,
-  installMnemosyne,
-} from "./memory/recall/mnemosyne-install.ts";
-import { recallProvider } from "./memory/recall/select.ts";
-import { hubNodeUrl } from "./nodes/hub-device.ts";
-import { startHub } from "./server.ts";
 import {
   MigrationError,
   StorageError,
@@ -93,6 +82,12 @@ try {
 dropSecretEnv(process.env);
 
 const logger = createLogger({ level: config.logLevel });
+const [{ assembleHub }, { startHub }, { hubNodeUrl }] = await Promise.all([
+  import("./assemble.ts"),
+  import("./server.ts"),
+  import("./nodes/hub-device.ts"),
+]);
+
 let assembled: Awaited<ReturnType<typeof assembleHub>>;
 try {
   assembled = await assembleHub(config, { logger, syncLogLevel: true });
@@ -105,7 +100,6 @@ try {
   }
   throw err;
 }
-// RF-14: after storage opens and migrates, use the DB-merged effective runtime config.
 const effectiveConfig = assembled.config;
 const hub = await startHub(effectiveConfig, {
   logger,
@@ -113,26 +107,22 @@ const hub = await startHub(effectiveConfig, {
   authenticator: assembled.authenticator,
   routes: assembled.routes,
   pairing: assembled.pairing,
-  // RD-02: the desktop box viewer sockets (a box's own WebSocket, not a Connection).
   desktop: assembled.desktopSockets,
-  // DF-19: bound to one non-loopback address (a Tailscale IP), the Hub's own node gets a
-  // 127.0.0.1 listener of its own rather than plain ws:// to that address (N-01).
+  onListening: assembled.setBoundPort,
   ...(effectiveConfig.hubNode &&
   hubNodeUrl(effectiveConfig.host, effectiveConfig.port) === null
     ? { ownDevice: () => assembled.hubNode.deviceId() }
     : {}),
 });
-// H-30: routines run only in a Hub that is serving; tests drive `tick` themselves.
+
 if (assembled.storage.hubSettings.get("routines")) assembled.routines.start();
 if (assembled.storage.hubSettings.get("projects")) assembled.projects.start();
 assembled.proactive.start();
-// BE-01: the bot email listeners. They reconnect/poll and catch up on mail that arrived
-// while the Hub was down.
 assembled.purelymail.start();
 assembled.agentMail.start();
 assembled.runtimeManager.start();
-// OB-28: defer usage warmup until after runtimeManager.start() and warmBrains() finish,
-// avoiding the 3-way boot race on Antigravity verification, model probing, and usage.
+
+// OB-28: defer usage warmup until after runtimeManager.start() and warmBrains() finish.
 void assembled
   .warmBrains()
   .catch(() => {})
@@ -148,8 +138,7 @@ void assembled
     },
     () => {},
   );
-// OB-20: the bundled Mnemosyne installs in the background on first start (and after an
-// upgrade changes its pins); until then recall says memory is unavailable.
+
 if (
   effectiveConfig.memory?.provider === "mnemosyne" &&
   !effectiveConfig.memory.bin
@@ -158,38 +147,50 @@ if (
     dataDir: effectiveConfig.dataDir,
     env: effectiveConfig.runtimeEnv ?? {},
   };
-  void installMnemosyne(host).then(
-    async (outcome) => {
-      if (!outcome.ok) {
-        logger.warn("mnemosyne could not be installed; memory recall is off", {
-          reason: outcome.reason,
+  void Promise.all([
+    import("./memory/recall/mnemosyne-install.ts"),
+    import("./memory/recall/select.ts"),
+  ])
+    .then(
+      async ([
+        { importSqliteRecall, installMnemosyne },
+        { recallProvider },
+      ]) => {
+        const outcome = await installMnemosyne(host);
+        if (!outcome.ok) {
+          logger.warn(
+            "mnemosyne could not be installed; memory recall is off",
+            {
+              reason: outcome.reason,
+            },
+          );
+          return;
+        }
+        if (outcome.installed) logger.info("mnemosyne installed");
+        const moved = await importSqliteRecall({
+          ...host,
+          db: assembled.storage.db,
+          provider: recallProvider(
+            effectiveConfig.memory ?? { provider: "mnemosyne" },
+            assembled.storage.db,
+            host,
+          ),
         });
-        return;
-      }
-      if (outcome.installed) logger.info("mnemosyne installed");
-      const moved = await importSqliteRecall({
-        ...host,
-        db: assembled.storage.db,
-        provider: recallProvider(
-          effectiveConfig.memory ?? { provider: "mnemosyne" },
-          assembled.storage.db,
-          host,
-        ),
-      });
-      if (moved?.moved || moved?.failed)
-        logger.info("earlier memories moved into mnemosyne", moved);
-    },
-    (e) =>
+        if (moved?.moved || moved?.failed)
+          logger.info("earlier memories moved into mnemosyne", moved);
+      },
+    )
+    .catch((e) =>
       logger.warn("mnemosyne install failed", {
         error: e instanceof Error ? e.name : "unknown",
       }),
-  );
+    );
 }
-// Hourly background software update check (prompt/apply handled out-of-band on host).
+
 assembled.hubUpdates.start();
-// W-01: no claim code. Say where to set the Hub up, and that whoever gets there first owns it.
+
 if (!assembled.accounts.claimed()) {
-  const url = hubPageOrigin(config, Number(new URL(hub.url).port));
+  const url = hubPageOrigin(config, hub.port);
   process.stdout.write(
     [
       "",
@@ -203,8 +204,6 @@ if (!assembled.accounts.claimed()) {
 }
 
 if (config.tokenSource === "generated") {
-  // The only place a token is ever printed. This run made it up, so nobody has it yet; it
-  // is not logged, so it appears here once and nowhere else.
   process.stdout.write(
     [
       "",
@@ -235,8 +234,6 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   });
 }
 
-// DF-16: the Hub's own host as the owner's built-in device, now that the port is bound.
-// Last, so a signal during its start-up already finds the handlers above.
 if (config.hubNode) {
-  await assembled.hubNode.start(Number(new URL(hub.url).port), hub.nodePort);
+  await assembled.hubNode.start(hub.port, hub.nodePort);
 }

@@ -10,9 +10,9 @@ import {
   type ProviderId,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createProviderService } from "./manage.ts";
 import type { FetchLike } from "./types.ts";
 

@@ -13,10 +13,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startTestHub, testConfig } from "../../testing/testing.ts";
 import { assembleHub } from "../assemble.ts";
 import { createLogger } from "../log.ts";
 import { type HubServer, startHub } from "../server.ts";
-import { startTestHub, testConfig } from "../testing.ts";
 import {
   installRoutes,
   NODE_TARGETS,

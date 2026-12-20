@@ -13,11 +13,11 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { UserId } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { VaultKeyConfig } from "../config.ts";
 import { silentLogger } from "../log.ts";
 import type { Storage } from "../storage/repos.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
-import { captureLogs } from "../testing.ts";
 import {
   isSecretRef,
   MAX_PLAINTEXT_BYTES,

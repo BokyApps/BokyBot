@@ -9,16 +9,16 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
-import { buildModelIdentity } from "../agent/prompt.ts";
-import type { ClientConnection } from "../connection.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
-import { captureLogs } from "../testing.ts";
 import {
   type FakeChatGptOptions,
   type FakeSubscriptionOptions,
   fakeChatGptServer,
   fakeSubscriptionServer,
-} from "./fake-subscription.ts";
+} from "../../testing/providers/fake-subscription.ts";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
+import { buildModelIdentity } from "../agent/prompt.ts";
+import type { ClientConnection } from "../connection.ts";
 import { createProviderService } from "./manage.ts";
 import {
   REFRESH_EARLY_MS,

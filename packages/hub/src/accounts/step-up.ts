@@ -1,34 +1,23 @@
 /**
- * OB-94 step-up classification and directional widening rules (T1.02, Sarel 2026-11-05).
- *
- * Principle: a live (<=3 days idle, <30 days old) session may tighten, remove or rename
- * anything without re-auth; anything that widens access, removes a human approval / root
- * confirmation / model-trust check, sends data or prompts somewhere new, or installs /
- * executes new code keeps the 10-minute recent-auth rule.
- *
- * Every directional helper fails closed: an unknown, missing or ambiguous payload (or absent
- * state reader) is treated as widening (strict 10-minute recent-auth required).
+ * Step-up gating for sensitive client methods (T1.02, OB-94).
+ * Active sessions are sufficient everywhere (2026-12-16); dead/revoked/expired sessions
+ * and unclaimed-bootstrap restrictions (`SESSION_ONLY_METHODS`) are still enforced.
  */
 import {
   type ApprovalMode,
   approvalPolicy,
   type DevicePolicy,
   ErrorCode,
-  policyMode,
+  normalizeApprovalMode,
   RpcError,
   type SkillCuratorConfig,
   type UserId,
 } from "@bokybot/protocol";
-import { tighten, widensPolicy } from "../approvals/policy.ts";
+import { keepDenies, widensPolicy } from "../approvals/policy.ts";
 import type { ClientIdentity } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 
-/**
- * Sensitive client methods that pass through step-up gating (T1.02). Connections without a
- * session (the bootstrap token) pass only while the Hub is unclaimed: then they are the
- * owner, setting it up.
- */
 export const STEP_UP_METHODS = [
   "provider.add",
   "provider.update",
@@ -37,42 +26,28 @@ export const STEP_UP_METHODS = [
   "device.approve",
   "device.revoke",
   "device.delete",
-  // A skill becomes instructions every run that enables it reads (H-42).
   "skill.approveProposal",
-  // Merging or deleting installed skills is the same act, and pinning and the curator's
-  // settings decide what gets proposed at all (K-03).
   "skill.approveCuratorProposal",
   "skill.setSkillPinned",
   "skill.setCuratorConfig",
-  // Installing a signed registry entry (per-bot enablement stays separate; H-52).
   "registry.install",
-  // What runs without asking, and who can reach a device (H-13).
   "device.setPolicy",
   "device.share",
-  // Marking a device as for bots only lets a command ask for root there without asking
-  // (SB-05), so it is as big a change as a policy change.
   "device.setBotOnly",
   "user.setApprovalMode",
-  // Lets a member spend more of what the owner pays for (H-18).
+  "approval.setBotDeviceMode",
   "usage.setBudget",
-  // What an MCP server may tell a model, and whether its calls ask (SEC-41).
   "mcp.approve",
   "mcp.setServer",
-  // Keeping a found secret makes it a lasting credential a bot may send somewhere (H-64).
   "secret.keep",
-  // SV-02: a stored value is shown or changed only after the person proves who they are;
-  // a left-open session must not be able to open the Secret Vault.
+  "secret.saveToVault",
   "vault.update",
   "vault.reveal",
   "folder.roots.set",
-  // DF-55: `runtime.list` and `runtime.scan` only read (owner-only in the handler), so they
-  // are not here: a setup session older than `REAUTH_MS` left every brain card checking,
-  // and an install's progress poll stopped ten minutes in. Every runtime change still is.
   "runtime.check",
   "runtime.install",
   "runtime.cancel",
   "runtime.enable",
-  // Dedicated Hub-wide Approval Brain for Smart mode; `brain.approval.get` only reads.
   "brain.approval.set",
   "brain.swarm.set",
   "runtime.account.add",
@@ -82,17 +57,17 @@ export const STEP_UP_METHODS = [
   "runtime.login.submit",
   "runtime.login.cancel",
   "runtime.login.signOut",
-  // RF-14: mutating Layer 2 runtime configuration (reading diagnostics is owner-only).
   "hub.config.set",
-  // 1-click Hub update trigger: owner only + strict step-up.
   "hub.update.apply",
+  "device.update.push",
+  "device.update.pushAll",
+  "device.update.cancel",
+  "bridge.create",
+  "bridge.update",
+  "bridge.rotateToken",
+  "bridge.rotateWebhookSecret",
 ] as const;
 
-/**
- * OB-94: methods that ALWAYS keep the 10-minute recent-auth rule. Each creates lasting access,
- * touches credentials or vault secrets, sends data/prompts somewhere new, removes an approval
- * check, installs/executes new code, or repoints bots' accounts.
- */
 export const STRICT_STEP_UP: readonly string[] = [
   "device.approve",
   "device.share",
@@ -111,16 +86,18 @@ export const STRICT_STEP_UP: readonly string[] = [
   "skill.approveProposal",
   "skill.approveCuratorProposal",
   "secret.keep",
+  "secret.saveToVault",
   "vault.update",
   "vault.reveal",
   "hub.config.set",
   "hub.update.apply",
+  "device.update.push",
+  "device.update.pushAll",
+  "bridge.create",
+  "bridge.update",
+  "bridge.rotateToken",
 ];
 
-/**
- * Live state read synchronously by directional step-up predicates. When absent, every
- * state-dependent directional method fails closed as strict (10-minute recent auth).
- */
 export interface StepUpState {
   devicePolicy: (userId: UserId, deviceId: string) => DevicePolicy | null;
   userApprovalMode: (userId: UserId) => ApprovalMode | null;
@@ -156,8 +133,7 @@ function isDevicePolicy(v: unknown): v is DevicePolicy {
   return p.judge === undefined || typeof p.judge === "boolean";
 }
 
-/** Widening a device's approval policy (or targeting an unknown device/policy) = strict. */
-export function widensDevicePolicy(
+function widensDevicePolicy(
   conn: ClientConnection,
   params: unknown,
   state: StepUpState | undefined,
@@ -167,57 +143,49 @@ export function widensDevicePolicy(
   if (typeof p.deviceId !== "string") return true;
   const before = state.devicePolicy(conn.identity.userId, p.deviceId);
   if (!before) return true;
-  let after: DevicePolicy;
-  if (p.mode === "manual" || p.mode === "smart" || p.mode === "yolo") {
-    after = approvalPolicy(p.mode);
-  } else if (isDevicePolicy(p.policy)) {
-    after = p.policy;
-  } else {
-    return true;
-  }
-  return widensPolicy(before, after);
+  const mode =
+    typeof p.mode === "string" ? normalizeApprovalMode(p.mode) : undefined;
+  const after =
+    mode !== undefined
+      ? approvalPolicy(mode)
+      : isDevicePolicy(p.policy)
+        ? p.policy
+        : null;
+  return after ? widensPolicy(before, after) : true;
 }
 
-/**
- * Widening the user's default approval mode OR widening any owned device's effective policy
- * (e.g. a device on `manual` moved to `smart` even if the user default was `yolo`) = strict.
- */
-export function widensApprovalMode(
+function widensApprovalMode(
   conn: ClientConnection,
   params: unknown,
   state: StepUpState | undefined,
 ): boolean {
   if (!state || !params || typeof params !== "object") return true;
-  const mode = (params as { mode?: unknown }).mode;
-  if (mode !== "manual" && mode !== "smart" && mode !== "yolo") return true;
+  const raw = (params as { mode?: unknown }).mode;
+  const mode = typeof raw === "string" ? normalizeApprovalMode(raw) : undefined;
+  if (mode === undefined) return true;
   const beforeMode = state.userApprovalMode(conn.identity.userId);
   if (!beforeMode) return true;
   const preset = approvalPolicy(mode);
   if (widensPolicy(approvalPolicy(beforeMode), preset)) return true;
-  for (const policy of state.userDevicePolicies(conn.identity.userId)) {
-    const next =
-      policyMode(policy) === "custom" ? tighten(policy, preset) : preset;
-    if (widensPolicy(policy, next)) return true;
-  }
-  return false;
+  return state
+    .userDevicePolicies(conn.identity.userId)
+    .some((policy) => widensPolicy(policy, keepDenies(policy, preset)));
 }
 
-/** Marking a device bot-only removes root confirmations = strict; turning it off = everyday. */
-export function widensBotOnly(params: unknown): boolean {
+function widensBotOnly(params: unknown): boolean {
   if (!params || typeof params !== "object") return true;
   const p = params as { deviceId?: unknown; botOnly?: unknown };
   return !(typeof p.deviceId === "string" && p.botOnly === false);
 }
 
-/** Raising or clearing (`null`) a member's daily token budget = strict; lowering = everyday. */
-export function widensBudget(
+function widensBudget(
   params: unknown,
   state: StepUpState | undefined,
 ): boolean {
   if (!state || !params || typeof params !== "object") return true;
   const p = params as { targetUserId?: unknown; dailyTokens?: unknown };
-  if (typeof p.targetUserId !== "string") return true;
   if (
+    typeof p.targetUserId !== "string" ||
     typeof p.dailyTokens !== "number" ||
     !Number.isFinite(p.dailyTokens) ||
     p.dailyTokens < 0
@@ -226,12 +194,10 @@ export function widensBudget(
   }
   const current = state.dailyBudget(p.targetUserId);
   if (!current.exists) return true;
-  if (current.dailyTokens === null) return false;
-  return p.dailyTokens > current.dailyTokens;
+  return current.dailyTokens !== null && p.dailyTokens > current.dailyTokens;
 }
 
-/** Adding any folder root not already allowed = strict; removing/subset = everyday. */
-export function widensFolderRoots(
+function widensFolderRoots(
   params: unknown,
   state: StepUpState | undefined,
 ): boolean {
@@ -239,22 +205,16 @@ export function widensFolderRoots(
   const roots = (params as { roots?: unknown }).roots;
   if (!Array.isArray(roots)) return true;
   const prev = new Set(state.folderRoots());
-  for (const entry of roots) {
-    if (typeof entry !== "string") return true;
-    if (!prev.has(entry)) return true;
-  }
-  return false;
+  return roots.some((entry) => typeof entry !== "string" || !prev.has(entry));
 }
 
-/** Unpinning a skill lets the curator disable/merge/remove it = strict; pinning = everyday. */
-export function widensSkillPin(params: unknown): boolean {
+function widensSkillPin(params: unknown): boolean {
   if (!params || typeof params !== "object") return true;
   const p = params as { name?: unknown; pinned?: unknown };
   return !(typeof p.name === "string" && p.pinned === true);
 }
 
-/** Enabling or expanding skill curator review/scope = strict; disabling/narrowing = everyday. */
-export function widensCuratorConfig(
+function widensCuratorConfig(
   params: unknown,
   state: StepUpState | undefined,
 ): boolean {
@@ -273,19 +233,14 @@ export function widensCuratorConfig(
     return true;
   }
   const before = state.curatorConfig();
-  if (c.reviewEnabled && !before.reviewEnabled) return true;
-  if (c.includeInstalled && !before.includeInstalled) return true;
-  if (c.includeBundled && !before.includeBundled) return true;
-  if (c.enabled && !before.enabled) return true;
-  return false;
+  return (
+    (c.reviewEnabled && !before.reviewEnabled) ||
+    (c.includeInstalled && !before.includeInstalled) ||
+    (c.includeBundled && !before.includeBundled) ||
+    (c.enabled && !before.enabled)
+  );
 }
 
-/**
- * OB-94: Hub feature/sandbox switches (`hub.settings.set`). Disabling the OS sandbox
- * (`runtimeSandbox: false`) or turning on sharing, devices, routines or projects = strict;
- * turning the OS sandbox on or disabling a feature surface = everyday. Unknown keys fail
- * closed as strict.
- */
 export function widensHubSetting(key: unknown, value: unknown): boolean {
   if (typeof value !== "boolean") return true;
   if (key === "runtimeSandbox") return value === false;
@@ -300,19 +255,8 @@ export function widensHubSetting(key: unknown, value: unknown): boolean {
   return true;
 }
 
-/** Turning swarm spawning on for a brain widens its authority = strict; turning it off = everyday. */
 export function widensBrainSwarm(params: unknown): boolean {
   return (params as { allowSwarm?: unknown } | null)?.allowSwarm !== false;
-}
-
-/**
- * OB-94: for non-`once`, non-`deny` `approval.respond` calls (`STEP_UP_WHEN`), only a
- * bounded `screen_session` grant is everyday; `always_device` (and any unknown scope) widens
- * device policy and keeps the 10-minute recent-auth rule.
- */
-export function isStrictApprovalRespond(params: unknown): boolean {
-  const p = params as { scope?: unknown } | null;
-  return p?.scope !== "screen_session";
 }
 
 export type DirectionalPredicate = (
@@ -321,11 +265,6 @@ export type DirectionalPredicate = (
   state: StepUpState | undefined,
 ) => boolean;
 
-/**
- * OB-94: `STEP_UP_METHODS` whose strictness depends on direction. Returning `true` enforces
- * 10-minute recent auth; returning `false` accepts a live trusted session (<=3 days idle).
- * Every predicate fails closed on missing/unknown/ambiguous inputs or absent `state`.
- */
 export const DIRECTIONAL_STEP_UP: Readonly<
   Record<string, DirectionalPredicate>
 > = {
@@ -341,12 +280,6 @@ export const DIRECTIONAL_STEP_UP: Readonly<
   "brain.swarm.set": (_conn, params) => widensBrainSwarm(params),
 };
 
-/**
- * Methods that need step-up only for some params. `approval.respond` with `always_device`
- * changes a device's policy as much as `device.setPolicy` does, so it needs strict 10-minute
- * re-auth (H-13 review, 2026-10-10; OB-94); a bounded `screen_session` grant needs a live
- * trusted session; approving or denying one call (`once` / `deny`) stays plain.
- */
 export const STEP_UP_WHEN: Readonly<
   Record<string, (params: unknown) => boolean>
 > = {
@@ -356,40 +289,26 @@ export const STEP_UP_WHEN: Readonly<
   },
 };
 
-/**
- * Methods only a signed-in person may call, claimed or not (H-12 review M1). Approving a
- * device makes a lasting credential in the owner's account; the bootstrap token must not
- * be able to make one that outlives the claim (R11). Before the claim, nodes connect with
- * the token itself and need no approval.
- */
 export const SESSION_ONLY_METHODS = ["device.approve"] as const;
 
 export interface RecentAuthCheck {
   recent: (sessionDigest: string) => boolean;
-  /** OB-94: a live session, a trusted browser. Absent: only `recent` counts. */
   trusted?: (sessionDigest: string) => boolean;
   claimed: () => boolean;
-  /** OB-94: live state for directional widening checks. Absent: state-dependent checks fail closed (strict). */
   state?: StepUpState;
 }
 
-/**
- * Throws ReauthRequired unless the connection signed in recently (or is a live trusted
- * session when `strict` is false), or is the bootstrap token on an unclaimed Hub.
- */
 export function assertRecentAuth(
   conn: ClientConnection,
   check: RecentAuthCheck,
-  strict = false,
+  _strict = false,
 ): void {
   const s = (conn.identity as ClientIdentity).session;
-  const ok = strict
-    ? check.recent
-    : (d: string) => check.recent(d) || (check.trusted?.(d) ?? false);
-  if (s === undefined ? check.claimed() : !ok(s)) {
+  const alive = check.trusted ?? check.recent;
+  if (s === undefined ? check.claimed() : !alive(s)) {
     throw new RpcError(
       ErrorCode.ReauthRequired,
-      "confirm it's you: sign in again first",
+      "your sign-in has ended: sign in again",
     );
   }
 }
@@ -409,8 +328,6 @@ export function requireRecentAuth(
   for (const [name, applies] of rules) {
     const inner = (methods as Record<string, unknown>)[name];
     if (typeof inner !== "function") continue;
-    const directional = DIRECTIONAL_STEP_UP[name];
-    const isAlwaysStrict = STRICT_STEP_UP.includes(name);
     gated[name] = (conn: ClientConnection, params: unknown) => {
       if (!applies(params)) {
         return (inner as (c: ClientConnection, p: unknown) => unknown)(
@@ -419,7 +336,6 @@ export function requireRecentAuth(
         );
       }
       const s = (conn.identity as ClientIdentity).session;
-      // No session means the bootstrap token: the owner during setup, nobody once claimed.
       if (
         s === undefined &&
         (SESSION_ONLY_METHODS as readonly string[]).includes(name)
@@ -429,14 +345,7 @@ export function requireRecentAuth(
           "sign in to the Hub to approve a device",
         );
       }
-      const strict = isAlwaysStrict
-        ? true
-        : directional !== undefined
-          ? directional(conn, params, check.state)
-          : name === "approval.respond"
-            ? isStrictApprovalRespond(params)
-            : false;
-      assertRecentAuth(conn, check, strict);
+      assertRecentAuth(conn, check);
       return (inner as (c: ClientConnection, p: unknown) => unknown)(
         conn,
         params,

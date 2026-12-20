@@ -21,13 +21,16 @@ describe("the shipped code", () => {
   test("lists the files we think it does", () => {
     expect(shipped.sort()).toEqual([
       "approval-confirm.ts",
+      "approval-settings.ts",
       "attachments.ts",
       "cache.ts",
       "client.ts",
       "desktop.ts",
       "errors.ts",
       "hub-key.ts",
+      "image-canvas.ts",
       "index.ts",
+      "live-text.ts",
       "react.ts",
       "store.ts",
       "url.ts",

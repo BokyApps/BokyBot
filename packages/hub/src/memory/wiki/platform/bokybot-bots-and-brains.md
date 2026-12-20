@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "What a bot is, what a brain is, and how to change either"
-updated: "2026-12-09"
+updated: "2026-12-16"
 sources: []
 ---
 # Bots and brains
@@ -72,7 +72,9 @@ owner's single account and keeps it out of third-party proxy serving or account 
 - **No OpenAI-compatible proxy serving, Approval brain, or backup brain.** You can use
   Antigravity on your own unshared bots for chats, routines, delegations/handoffs, and Project
   Mode (running through official `agy`), while apps calling the Hub's OpenAI-compatible served
-  endpoint, the **Approval brain**, and **backup brains** refuse it before `agy` starts.
+  endpoint, the **Approval brain** (automated approval checks risk breaching Google's Terms of
+  Service — pick Claude Code, Codex, Grok, or an API brain instead), and **backup brains** refuse
+  it before `agy` starts.
 - **Your own, unshared bots.** An Antigravity bot can't be shared, and family members' bots
   can't use it.
 - **No back-channel.** The Hub never reads Antigravity's sign-in token or asks Google anything

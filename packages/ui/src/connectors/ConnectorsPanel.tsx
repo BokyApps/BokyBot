@@ -26,13 +26,17 @@ import {
   type ConnectorId,
   type ConnectorProviderView,
   type ConnectorView,
+  isGoogleMcpCatalogue,
+  MCP_CATALOGUE_SLUGS,
   type McpCatalogueEntry,
+  type McpCatalogueId,
   type McpConnectorView,
   mcpToolName,
   RpcError,
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { visible } from "../shared/text.ts";
+import { useUiMode } from "../shared/ui-mode.tsx";
 import { openWiki } from "../wiki/open-wiki.ts";
 import {
   type GitAccountsClient,
@@ -82,6 +86,8 @@ export interface ConnectorsData {
 export interface McpServersData {
   servers: readonly McpConnectorView[];
   catalogue: readonly McpCatalogueEntry[];
+  /** Hub's OAuth callback URL (`<publicOrigin>/oauth/callback`), when configured. */
+  redirectUri?: string;
 }
 
 /** CN-09: the optional tile's own state, with the last toolkit search on screen. */
@@ -137,11 +143,23 @@ const COMPOSIO_POPULAR_BY_SLUG = new Map(
   COMPOSIO_POPULAR_APPS.map((app) => [app.slug, app]),
 );
 
-function mcpServerSlug(
-  catalogueId: "bokydo" | "custom",
-  address: string,
-): string {
-  if (catalogueId === "bokydo") return "bokydo";
+const COMPOSIO_GOOGLE_WORKSPACE_SLUGS: ReadonlySet<string> = new Set([
+  "gmail",
+  "googlecalendar",
+  "googledrive",
+  "googledocs",
+  "googlesheets",
+  "googleslides",
+  "googletasks",
+  "googlechat",
+]);
+
+const GMAIL_IMAP_NOTICE =
+  "Heads up: Gmail IMAP/SMTP App Passwords don't work with Google Advanced Protection or many Workspace organizations, and sit in a gray area vs Google's official AI-agent MCP policy. For AI agents, use the official Google Gmail MCP preset under MCP servers.";
+
+function mcpServerSlug(catalogueId: McpCatalogueId, address: string): string {
+  const fixed = MCP_CATALOGUE_SLUGS[catalogueId];
+  if (fixed !== undefined) return fixed;
   let host: string;
   try {
     host = new URL(address).hostname;
@@ -156,7 +174,9 @@ function mcpServerSlug(
 function mcpToolsForServer(server: McpConnectorView): string[] {
   const slug = mcpServerSlug(server.catalogueId, server.address);
   return (server.tools ?? [])
-    .map((t) => mcpToolName(slug, t.name))
+    .map((t) =>
+      t.name.startsWith("mcp_") ? t.name : mcpToolName(slug, t.name),
+    )
     .filter((n): n is string => n !== null);
 }
 
@@ -285,6 +305,53 @@ const EMPTY_EMAIL: EmailDraft = {
   smtpPort: "465",
 };
 
+const EMAIL_PROVIDER_TILES = [
+  {
+    id: "gmail",
+    label: "Gmail",
+    hint: "Use a Google App Password (requires 2-Step Verification). We set up the mail server automatically.",
+    helpUrl: "https://myaccount.google.com/apppasswords",
+    placeholder: "you@gmail.com",
+  },
+  {
+    id: "outlook",
+    label: "Outlook",
+    hint: "Outlook, Hotmail, or Microsoft 365 account. We set up the mail server automatically.",
+    helpUrl: "https://account.live.com/proofs/AppPassword",
+    placeholder: "you@outlook.com",
+  },
+  {
+    id: "icloud",
+    label: "iCloud",
+    hint: "Create an app-specific password in your Apple Account settings. We set up the mail server automatically.",
+    helpUrl: "https://account.apple.com/",
+    placeholder: "you@icloud.com",
+  },
+  {
+    id: "fastmail",
+    label: "Fastmail",
+    hint: "Generate an app password under Settings → Privacy & Security → Integrations.",
+    helpUrl: "https://app.fastmail.com/settings/security/tokens",
+    placeholder: "you@fastmail.com",
+  },
+  {
+    id: "yahoo",
+    label: "Yahoo",
+    hint: "Create a Yahoo app password under Account Security. We set up the mail server automatically.",
+    helpUrl: "https://login.yahoo.com/myaccount/security/",
+    placeholder: "you@yahoo.com",
+  },
+  {
+    id: "other",
+    label: "Other",
+    hint: "Any other email provider. We try to find the server automatically, or you can enter server settings below.",
+    helpUrl: undefined,
+    placeholder: "you@example.com",
+  },
+] as const;
+
+type EmailTileId = (typeof EMAIL_PROVIDER_TILES)[number]["id"];
+
 function EmailForm({
   catalogue,
   busy,
@@ -308,10 +375,17 @@ function EmailForm({
     advanced: false,
     ...(initialEmail !== undefined ? { email: initialEmail } : {}),
   });
+  const [selectedTile, setSelectedTile] = useState<EmailTileId | undefined>(
+    undefined,
+  );
   const provider = hintProvider ?? providerFor(catalogue, draft.email);
   const unavailable = provider?.unavailable;
-  const helpUrl = externalUrl(provider?.helpUrl);
-  const advanced = draft.advanced || advancedNeeded;
+  const tileMeta = EMAIL_PROVIDER_TILES.find((t) => t.id === selectedTile);
+  const helpUrl = externalUrl(provider?.helpUrl ?? tileMeta?.helpUrl);
+  const providerNotice =
+    provider?.notice ??
+    (selectedTile === "gmail" ? GMAIL_IMAP_NOTICE : undefined);
+  const advanced = draft.advanced || advancedNeeded || selectedTile === "other";
 
   return (
     <form
@@ -321,12 +395,48 @@ function EmailForm({
         if (unavailable === undefined) onConnect(draft);
       }}
     >
+      <fieldset className="flex flex-col gap-1.5">
+        <legend className="text-xs font-medium text-muted">
+          1. Which email do you use?
+        </legend>
+        <div className="flex flex-wrap gap-1.5">
+          {EMAIL_PROVIDER_TILES.map((tile) => {
+            const active = selectedTile === tile.id;
+            return (
+              <button
+                key={tile.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  setSelectedTile(tile.id);
+                  setDraft((d) => ({
+                    ...d,
+                    advanced: tile.id === "other",
+                  }));
+                }}
+                className={`min-h-10 rounded-card border px-3 py-1.5 text-xs font-medium ${
+                  active
+                    ? "border-accent bg-accent/15 text-accent"
+                    : "border-border bg-bg text-fg hover:bg-surface-2"
+                }`}
+              >
+                {tile.label}
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
+      <p className="text-xs text-muted">
+        2. Enter your email and an app password — we configure the mail server
+        automatically.
+      </p>
       <label className={labelClass}>
         <span className="text-xs text-muted">Email address</span>
         <input
           type="email"
           required
           value={draft.email}
+          placeholder={tileMeta?.placeholder ?? "you@example.com"}
           autoComplete="username"
           onChange={(e) => {
             const value = e.currentTarget.value;
@@ -359,9 +469,11 @@ function EmailForm({
         <p role="alert" className="text-sm text-danger">
           {visible(provider.unavailable)}
         </p>
-      ) : provider?.help !== undefined ? (
+      ) : provider?.help !== undefined || tileMeta !== undefined ? (
         <p className="text-xs text-muted">
-          {visible(provider.help)}{" "}
+          {provider?.help !== undefined
+            ? visible(provider.help)
+            : tileMeta?.hint}{" "}
           {helpUrl !== undefined ? (
             <a
               href={helpUrl}
@@ -374,12 +486,20 @@ function EmailForm({
           ) : null}
         </p>
       ) : null}
+      {unavailable === undefined && providerNotice !== undefined ? (
+        <p className="rounded-card border border-border bg-surface-2/40 p-2 text-xs text-muted">
+          {visible(providerNotice)}
+        </p>
+      ) : null}
       <button
         type="button"
         className="self-start text-xs text-muted underline"
+        aria-expanded={advanced}
         onClick={() => setDraft((d) => ({ ...d, advanced: !advanced }))}
       >
-        Server settings
+        {advanced
+          ? "Hide advanced server settings"
+          : "Server settings (advanced)"}
       </button>
       {advanced ? (
         <div className="grid gap-2 rounded-card border border-border p-3 sm:grid-cols-2">
@@ -1422,12 +1542,25 @@ function ComposioTile({
         </p>
       ) : null}
 
+      {appCards.some((app) => COMPOSIO_GOOGLE_WORKSPACE_SLUGS.has(app.slug)) ||
+      appLinks.some((l) => COMPOSIO_GOOGLE_WORKSPACE_SLUGS.has(l.toolkit)) ? (
+        <p className="mt-3 rounded-card border border-border bg-surface-2/40 p-2 text-xs text-muted">
+          Heads up for Google Workspace apps: starting February 1, 2027, Google
+          requires AI agents to use official Google Workspace MCP servers. For
+          long-term compliance, use BokyBot's official Google Workspace MCP
+          presets under MCP servers.
+        </p>
+      ) : null}
+
       <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
         {appCards.map((app) => {
           const linkState = app.link;
           const isConnected = linkState?.status === "connected";
           const isPending = linkState?.status === "pending";
           const isError = linkState?.status === "error";
+          const isGoogleWorkspaceApp = COMPOSIO_GOOGLE_WORKSPACE_SLUGS.has(
+            app.slug,
+          );
           const accounts = linkState?.accounts ?? [];
           const connectedAccountsCount = accounts.filter(
             (a) => a.status === "connected",
@@ -1459,6 +1592,12 @@ function ComposioTile({
                 {app.description !== undefined ? (
                   <p className="mt-1 text-xs text-muted">
                     {visible(app.description)}
+                  </p>
+                ) : null}
+                {isGoogleWorkspaceApp ? (
+                  <p className="mt-1 text-[11px] text-muted">
+                    Official Google MCP preset available under MCP servers (Feb
+                    1, 2027 requirement for AI agents).
                   </p>
                 ) : null}
                 {isError && linkState?.lastError !== undefined ? (
@@ -2006,6 +2145,11 @@ function BokyDoMark() {
  * loosening, and every server tool is off for every bot until the bot's Tools checklist
  * names it.
  */
+function shortScopeLabel(scope: string): string {
+  const prefix = "https://www.googleapis.com/auth/";
+  return scope.startsWith(prefix) ? scope.slice(prefix.length) : scope;
+}
+
 function McpServers({
   client,
   initial,
@@ -2017,7 +2161,7 @@ function McpServers({
   client: ConnectorsPanelClient;
   initial?: McpServersData;
   /** A static render (proof) opens this tile's form. */
-  initialForm?: "bokydo" | "custom";
+  initialForm?: McpCatalogueId;
   bots?: readonly Bot[] | undefined;
   togglingKey?: string | undefined;
   onToggleBotTools?: (
@@ -2030,14 +2174,26 @@ function McpServers({
   const [loadError, setLoadError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const [form, setForm] = useState<"bokydo" | "custom" | null>(
-    initialForm ?? null,
-  );
-  const [address, setAddress] = useState("");
+  const [form, setForm] = useState<McpCatalogueId | null>(initialForm ?? null);
+  const [address, setAddress] = useState(() => {
+    if (initialForm === undefined) return "";
+    return (
+      initial?.catalogue.find((c) => c.id === initialForm)?.defaultAddress ?? ""
+    );
+  });
   const [token, setToken] = useState("");
   const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
   /** CN-01b: the form wants a token or a client id because the server said so. */
   const [wants, setWants] = useState<"none" | "token" | "client_id">("none");
+  const [wantsClientSecret, setWantsClientSecret] = useState(false);
+  const [showCustomOauth, setShowCustomOauth] = useState(false);
+  const [copiedRedirect, setCopiedRedirect] = useState(false);
+  const [editingCredsId, setEditingCredsId] = useState<ConnectorId | null>(
+    null,
+  );
+  const [editClientId, setEditClientId] = useState("");
+  const [editClientSecret, setEditClientSecret] = useState("");
   /** CN-01b: a sign-in is open in another tab; the event clears this. */
   const [waiting, setWaiting] = useState(false);
   const [confirming, setConfirming] = useState<ConnectorId | null>(null);
@@ -2045,7 +2201,13 @@ function McpServers({
   const read = useCallback(() => {
     void client.mcpServerList().then(
       (result) => {
-        setData({ servers: result.servers, catalogue: result.catalogue });
+        setData({
+          servers: result.servers,
+          catalogue: result.catalogue,
+          ...(result.redirectUri !== undefined
+            ? { redirectUri: result.redirectUri }
+            : {}),
+        });
         setLoadError(undefined);
       },
       (reason: unknown) => {
@@ -2064,7 +2226,13 @@ function McpServers({
     client.mcpServerList().then(
       (result) => {
         if (!live) return;
-        setData({ servers: result.servers, catalogue: result.catalogue });
+        setData({
+          servers: result.servers,
+          catalogue: result.catalogue,
+          ...(result.redirectUri !== undefined
+            ? { redirectUri: result.redirectUri }
+            : {}),
+        });
       },
       (reason: unknown) => {
         if (!live) return;
@@ -2087,6 +2255,9 @@ function McpServers({
     const stop = client.subscribeEvents?.((event) => {
       if (event.type !== "mcpServer.changed") return;
       setWaiting(false);
+      setEditingCredsId(null);
+      setEditClientId("");
+      setEditClientSecret("");
       read();
     });
     return () => stop?.();
@@ -2098,7 +2269,10 @@ function McpServers({
       const others = current.servers.filter(
         (s) =>
           s.id !== server.id &&
-          !(server.catalogueId === "bokydo" && s.catalogueId === "bokydo"),
+          !(
+            server.catalogueId !== "custom" &&
+            s.catalogueId === server.catalogueId
+          ),
       );
       return { ...current, servers: [server, ...others] };
     });
@@ -2122,12 +2296,20 @@ function McpServers({
 
   const readProblem = (reason: unknown, fallback: string): string => {
     if (reason instanceof RpcError) {
-      const data =
+      const errData =
         reason.data && typeof reason.data === "object"
-          ? (reason.data as { needsToken?: unknown; needsClientId?: unknown })
+          ? (reason.data as {
+              needsToken?: unknown;
+              needsClientId?: unknown;
+              needsClientSecret?: unknown;
+            })
           : {};
-      if (data.needsToken === true) setWants("token");
-      if (data.needsClientId === true) setWants("client_id");
+      if (errData.needsToken === true) setWants("token");
+      if (errData.needsClientId === true) setWants("client_id");
+      if (errData.needsClientSecret === true) {
+        setWants("client_id");
+        setWantsClientSecret(true);
+      }
     }
     return reason instanceof Error ? visible(reason.message) : fallback;
   };
@@ -2137,21 +2319,43 @@ function McpServers({
     setAddress("");
     setToken("");
     setClientId("");
+    setClientSecret("");
     setWants("none");
+    setWantsClientSecret(false);
+    setShowCustomOauth(false);
     setError(undefined);
   };
 
-  /** BokyDo's primary action: the normal MCP sign-in. */
-  const signIn = async (catalogue: "bokydo" | "custom") => {
+  const copyRedirectUri = async () => {
+    const uri = data?.redirectUri;
+    if (!uri) return;
+    try {
+      await navigator.clipboard?.writeText(uri);
+      setCopiedRedirect(true);
+      setTimeout(() => setCopiedRedirect(false), 2000);
+    } catch {
+      // Clipboard API may be unavailable; the URI remains selectable.
+    }
+  };
+
+  /** OAuth sign-in flow (BokyDo, Google Workspace presets, or custom static OAuth). */
+  const signIn = async (entry: McpCatalogueEntry) => {
     setBusy(true);
     setError(undefined);
     try {
+      const trimmedAddress = (entry.defaultAddress ?? address).trim();
+      const trimmedClientId = clientId.trim();
+      const includeClientCreds =
+        entry.confidentialClient === true ||
+        wants === "client_id" ||
+        showCustomOauth;
       const result = await client.mcpServerSignIn({
-        catalogue,
-        address: address.trim(),
-        ...(wants === "client_id" && clientId.trim() !== ""
-          ? { clientId: clientId.trim() }
+        catalogue: entry.id,
+        address: trimmedAddress,
+        ...(includeClientCreds && trimmedClientId !== ""
+          ? { clientId: trimmedClientId }
           : {}),
+        ...(includeClientCreds && clientSecret !== "" ? { clientSecret } : {}),
       });
       if (openSignIn(result.authorizeUrl)) closeForm();
     } catch (reason) {
@@ -2163,14 +2367,18 @@ function McpServers({
 
   /**
    * The generic tile: connect as it is, let the Hub start a sign-in when the server asks
-   * for one, or send the token the person pasted.
+   * for one, or send the token / static OAuth credentials the person pasted.
    */
-  const add = async (catalogue: "bokydo" | "custom") => {
+  const add = async (entry: McpCatalogueEntry) => {
     setBusy(true);
     setError(undefined);
     try {
-      if (wants === "client_id") {
-        await signIn(catalogue);
+      if (
+        entry.oauthOnly === true ||
+        wants === "client_id" ||
+        (showCustomOauth && (clientId.trim() !== "" || clientSecret !== ""))
+      ) {
+        await signIn(entry);
         return;
       }
       if (wants === "token" && token === "") {
@@ -2178,7 +2386,7 @@ function McpServers({
         return;
       }
       const result = await client.mcpServerAdd({
-        catalogue,
+        catalogue: entry.id,
         address: address.trim(),
         ...(token !== "" ? { token } : {}),
       });
@@ -2202,13 +2410,29 @@ function McpServers({
     }
   };
 
-  /** The connected tile's "Sign in again": the same flow, from the saved row. */
-  const reconnect = async (id: ConnectorId) => {
+  /** The connected tile's "Sign in again": reuses saved OAuth credentials unless updated. */
+  const reconnect = async (
+    id: ConnectorId,
+    creds?: { clientId?: string; clientSecret?: string },
+  ) => {
     setBusy(true);
     setError(undefined);
     try {
-      const result = await client.mcpServerSignIn({ id });
-      openSignIn(result.authorizeUrl);
+      const trimmedId = creds?.clientId?.trim();
+      const result = await client.mcpServerSignIn({
+        id,
+        ...(trimmedId !== undefined && trimmedId !== ""
+          ? { clientId: trimmedId }
+          : {}),
+        ...(creds?.clientSecret !== undefined && creds.clientSecret !== ""
+          ? { clientSecret: creds.clientSecret }
+          : {}),
+      });
+      if (openSignIn(result.authorizeUrl)) {
+        setEditingCredsId(null);
+        setEditClientId("");
+        setEditClientSecret("");
+      }
     } catch (reason) {
       setError(readProblem(reason, "the sign-in couldn't be started"));
     } finally {
@@ -2287,16 +2511,44 @@ function McpServers({
     }
   };
 
+  const redirectUriBox = () =>
+    data?.redirectUri !== undefined ? (
+      <div className="flex flex-col gap-1 rounded-card border border-border bg-bg/60 p-2 text-xs">
+        <span className="font-medium text-fg">Hub Redirect URI</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <code className="min-w-0 flex-1 break-all text-[11px] text-muted">
+            {visible(data.redirectUri)}
+          </code>
+          <button
+            type="button"
+            onClick={() => void copyRedirectUri()}
+            className="min-h-8 shrink-0 rounded-card border border-border px-2.5 text-xs text-fg hover:bg-surface-2"
+          >
+            {copiedRedirect ? "Copied" : "Copy Redirect URI"}
+          </button>
+        </div>
+      </div>
+    ) : (
+      <p className="rounded-card border border-border bg-bg/60 p-2 text-xs text-muted">
+        Hub public URL is not configured yet. Set{" "}
+        <code>BOKY_ALLOWED_ORIGINS</code> to your Hub's HTTPS origin before
+        signing in.
+      </p>
+    );
+
   const connectedTile = (server: McpConnectorView) => {
     const entry = data?.catalogue.find((c) => c.id === server.catalogueId);
     const signedOut = server.status === "needs_sign_in";
+    const isConfidential =
+      server.hasClientSecret === true || entry?.confidentialClient === true;
+    const isEditingCreds = editingCredsId === server.id;
     return (
       <article
         key={server.id}
         aria-label={server.name}
         className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4"
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {server.catalogueId === "bokydo" ? (
             <BokyDoMark />
           ) : (
@@ -2307,6 +2559,11 @@ function McpServers({
           <h3 className="min-w-0 text-sm font-semibold">
             {visible(server.name)}
           </h3>
+          {entry?.badge !== undefined ? (
+            <span className="rounded-card border border-border px-1.5 py-0.5 text-[10px] uppercase text-muted">
+              {visible(entry.badge)}
+            </span>
+          ) : null}
         </div>
         <p className="mt-1 break-all text-xs text-muted">
           {signedOut ? "Signed out of " : "Connected to "}
@@ -2379,6 +2636,93 @@ function McpServers({
             </button>
           )}
         </div>
+        {isConfidential ? (
+          isEditingCreds ? (
+            <form
+              className="mt-3 flex flex-col gap-2 rounded-card border border-border bg-bg/60 p-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void reconnect(server.id, {
+                  clientId: editClientId,
+                  ...(editClientSecret !== ""
+                    ? { clientSecret: editClientSecret }
+                    : {}),
+                });
+              }}
+            >
+              <label className={labelClass}>
+                <span className="text-xs text-muted">OAuth Client ID</span>
+                <input
+                  type="text"
+                  required
+                  value={editClientId}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(e) => setEditClientId(e.currentTarget.value)}
+                  className={inputClass}
+                />
+              </label>
+              <label className={labelClass}>
+                <span className="text-xs text-muted">
+                  OAuth Client Secret
+                  {server.hasClientSecret ? " (leave blank to keep saved)" : ""}
+                </span>
+                <input
+                  type="password"
+                  required={!server.hasClientSecret}
+                  value={editClientSecret}
+                  placeholder={
+                    server.hasClientSecret ? "Saved in Secret Vault" : ""
+                  }
+                  autoComplete="new-password"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  data-1p-ignore=""
+                  data-lpignore="true"
+                  data-bwignore=""
+                  onChange={(e) => setEditClientSecret(e.currentTarget.value)}
+                  className={inputClass}
+                />
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <button type="submit" disabled={busy} className={primaryClass}>
+                  {busy ? "Opening…" : "Save & Sign in"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditingCredsId(null);
+                    setEditClientId("");
+                    setEditClientSecret("");
+                  }}
+                  className={quietClass}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setEditingCredsId(server.id);
+                setEditClientId(server.clientId ?? "");
+                setEditClientSecret("");
+              }}
+              className="mt-2 self-start text-xs text-muted underline"
+            >
+              Update OAuth credentials
+            </button>
+          )
+        ) : null}
+        {entry?.retentionNote !== undefined ? (
+          <p className="mt-2 text-[11px] text-muted">
+            {visible(entry.retentionNote)}
+          </p>
+        ) : null}
         {!signedOut && server.tools !== undefined && server.tools.length > 0 ? (
           <details className="mt-2">
             <summary className="cursor-pointer text-xs text-muted">
@@ -2430,14 +2774,21 @@ function McpServers({
 
   const formTile = (entry: McpCatalogueEntry) => {
     const open = form === entry.id;
-    const tokenPath = wants === "token";
+    const isGoogle = isGoogleMcpCatalogue(entry.id);
+    const isConfidentialPreset = entry.confidentialClient === true;
+    const tokenPath = wants === "token" && entry.oauthOnly !== true;
+    const showClientCreds =
+      isConfidentialPreset ||
+      wants === "client_id" ||
+      (entry.id === "custom" && showCustomOauth);
+    const setupHref = externalUrl(entry.setupUrl);
     return (
       <article
         key={entry.id}
         aria-label={entry.name}
         className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4"
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {entry.id === "bokydo" ? (
             <BokyDoMark />
           ) : (
@@ -2446,30 +2797,69 @@ function McpServers({
             </span>
           )}
           <h3 className="text-sm font-semibold">{visible(entry.name)}</h3>
+          {entry.badge !== undefined ? (
+            <span className="rounded-card border border-border px-1.5 py-0.5 text-[10px] uppercase text-muted">
+              {visible(entry.badge)}
+            </span>
+          ) : null}
         </div>
         <p className="mt-1 text-xs text-muted">{visible(entry.blurb)}</p>
-        <ErrorLine text={error} />
+        {open ? <ErrorLine text={error} /> : null}
         {open ? (
           <form
             className="mt-3 flex flex-col gap-3"
             onSubmit={(event) => {
               event.preventDefault();
-              void (entry.id === "bokydo" && wants !== "token"
-                ? signIn(entry.id)
-                : add(entry.id));
+              void (entry.oauthOnly === true ||
+              (entry.id === "bokydo" && wants !== "token")
+                ? signIn(entry)
+                : add(entry));
             }}
           >
-            <label className={labelClass}>
-              <span className="text-xs text-muted">{entry.addressLabel}</span>
-              <input
-                type="url"
-                required
-                value={address}
-                placeholder={entry.addressHint}
-                onChange={(event) => setAddress(event.currentTarget.value)}
-                className={inputClass}
-              />
-            </label>
+            {entry.setupSteps !== undefined && entry.setupSteps.length > 0 ? (
+              <div className="flex flex-col gap-1.5 rounded-card border border-border bg-bg/60 p-3 text-xs text-muted">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-fg">
+                    Personal Mode setup
+                  </span>
+                  {setupHref !== undefined ? (
+                    <a
+                      href={setupHref}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-xs underline"
+                    >
+                      Open Google Cloud Console
+                    </a>
+                  ) : null}
+                </div>
+                <ol className="list-decimal space-y-1 pl-4">
+                  {entry.setupSteps.map((step) => (
+                    <li key={step}>{visible(step)}</li>
+                  ))}
+                </ol>
+              </div>
+            ) : null}
+
+            {isConfidentialPreset || showClientCreds ? redirectUriBox() : null}
+
+            {entry.defaultAddress !== undefined ? (
+              <p className="break-all text-xs text-muted">
+                Endpoint: <code>{visible(entry.defaultAddress)}</code>
+              </p>
+            ) : (
+              <label className={labelClass}>
+                <span className="text-xs text-muted">{entry.addressLabel}</span>
+                <input
+                  type="url"
+                  required
+                  value={address}
+                  placeholder={entry.addressHint}
+                  onChange={(event) => setAddress(event.currentTarget.value)}
+                  className={inputClass}
+                />
+              </label>
+            )}
             {tokenPath ? (
               <>
                 <label className={labelClass}>
@@ -2497,37 +2887,90 @@ function McpServers({
                 <Note text="The token is saved in your Secret Vault, bound to this server's address. Bots never see it." />
               </>
             ) : null}
-            {wants === "client_id" ? (
+            {showClientCreds ? (
               <>
-                <p role="alert" className="text-sm text-danger">
-                  This server needs a client id. Ask it for one, or use a
-                  personal access token instead.
-                </p>
+                {wants === "client_id" && !isConfidentialPreset ? (
+                  <p role="alert" className="text-sm text-danger">
+                    {wantsClientSecret
+                      ? "This server needs an OAuth Client ID and Client Secret."
+                      : "This server needs a client id. Ask it for one, or use a personal access token instead."}
+                  </p>
+                ) : null}
                 <label className={labelClass}>
                   <span className="text-xs text-muted">Client ID</span>
                   <input
                     type="text"
                     required
                     value={clientId}
+                    placeholder={
+                      isGoogle
+                        ? "1234567890-xxxx.apps.googleusercontent.com"
+                        : "OAuth client ID"
+                    }
                     autoComplete="off"
                     spellCheck={false}
                     onChange={(event) => setClientId(event.currentTarget.value)}
                     className={inputClass}
                   />
                 </label>
+                <label className={labelClass}>
+                  <span className="text-xs text-muted">
+                    Client Secret
+                    {isConfidentialPreset || wantsClientSecret
+                      ? ""
+                      : " (optional)"}
+                  </span>
+                  <input
+                    type="password"
+                    required={isConfidentialPreset || wantsClientSecret}
+                    value={clientSecret}
+                    placeholder="Sealed in Secret Vault"
+                    autoComplete="new-password"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    data-1p-ignore=""
+                    data-lpignore="true"
+                    data-bwignore=""
+                    onChange={(event) =>
+                      setClientSecret(event.currentTarget.value)
+                    }
+                    className={inputClass}
+                  />
+                </label>
+                <Note text="Your Client Secret and OAuth tokens are encrypted in your Secret Vault and never shown again." />
               </>
+            ) : null}
+            {entry.defaultScopes !== undefined &&
+            entry.defaultScopes.length > 0 ? (
+              <div className="flex flex-col gap-1 text-xs text-muted">
+                <span className="font-medium text-fg">Requested scopes</span>
+                <div className="flex flex-wrap gap-1">
+                  {entry.defaultScopes.map((scope) => (
+                    <code
+                      key={scope}
+                      title={scope}
+                      className="rounded-card border border-border bg-bg px-1.5 py-0.5 text-[11px]"
+                    >
+                      {shortScopeLabel(scope)}
+                    </code>
+                  ))}
+                </div>
+              </div>
             ) : null}
             <div className="flex flex-wrap gap-2">
               <button type="submit" disabled={busy} className={primaryClass}>
                 {busy
                   ? "Connecting…"
-                  : wants === "client_id"
-                    ? "Sign in"
-                    : tokenPath
-                      ? "Connect with token"
-                      : entry.id === "bokydo"
-                        ? "Sign in"
-                        : "Connect"}
+                  : isGoogle
+                    ? "Sign in with Google"
+                    : wants === "client_id" || showClientCreds
+                      ? "Continue to sign in"
+                      : tokenPath
+                        ? "Connect with token"
+                        : entry.signIn === true
+                          ? "Continue to sign in"
+                          : "Connect"}
               </button>
               <button
                 type="button"
@@ -2538,16 +2981,22 @@ function McpServers({
                 Cancel
               </button>
             </div>
-            {entry.signIn === true && !tokenPath && wants !== "client_id" ? (
+            {entry.oauthOnly !== true &&
+            entry.signIn === true &&
+            !tokenPath &&
+            wants !== "client_id" ? (
               <button
                 type="button"
                 className="self-start text-xs text-muted underline"
-                onClick={() => setWants("token")}
+                onClick={() => {
+                  setWants("token");
+                  setShowCustomOauth(false);
+                }}
               >
                 Use a personal access token instead
               </button>
             ) : null}
-            {entry.signIn === true && tokenPath ? (
+            {entry.oauthOnly !== true && entry.signIn === true && tokenPath ? (
               <button
                 type="button"
                 className="self-start text-xs text-muted underline"
@@ -2559,7 +3008,20 @@ function McpServers({
                 Sign in instead
               </button>
             ) : null}
-            {entry.signIn !== true && wants === "none" ? (
+            {entry.id === "custom" && !tokenPath && wants !== "client_id" ? (
+              <button
+                type="button"
+                className="self-start text-xs text-muted underline"
+                onClick={() => setShowCustomOauth((v) => !v)}
+              >
+                {showCustomOauth
+                  ? "Hide OAuth Client ID / Secret"
+                  : "Use static OAuth Client ID / Secret"}
+              </button>
+            ) : null}
+            {entry.oauthOnly !== true &&
+            entry.signIn !== true &&
+            wants === "none" ? (
               <button
                 type="button"
                 className="self-start text-xs text-muted underline"
@@ -2571,18 +3033,27 @@ function McpServers({
             {wants === "none" && entry.id === "bokydo" ? (
               <Note text="You'll sign in on BokyDo's own page. BokyBot keeps the result in your Secret Vault, and bots never see it." />
             ) : null}
+            {entry.retentionNote !== undefined ? (
+              <Note text={entry.retentionNote} />
+            ) : null}
           </form>
         ) : (
           <button
             type="button"
             onClick={() => {
               setForm(entry.id);
+              setAddress(entry.defaultAddress ?? "");
+              setToken("");
+              setClientId("");
+              setClientSecret("");
               setWants("none");
+              setWantsClientSecret(false);
+              setShowCustomOauth(false);
               setError(undefined);
             }}
             className={`${primaryClass} mt-3 self-start`}
           >
-            {entry.signIn === true ? "Sign in" : "Connect"}
+            {isGoogle ? "Set up & Sign in" : "Connect"}
           </button>
         )}
         {waiting && form === null ? (
@@ -2609,20 +3080,29 @@ function McpServers({
 
   const bokydo = data.catalogue.find((entry) => entry.id === "bokydo");
   const custom = data.catalogue.find((entry) => entry.id === "custom");
+  const googleEntries = data.catalogue.filter((entry) =>
+    isGoogleMcpCatalogue(entry.id),
+  );
   const bokydoServer = data.servers.find(
     (server) => server.catalogueId === "bokydo",
   );
   const customServers = data.servers.filter(
     (server) => server.catalogueId === "custom",
   );
+  const googleServerById = new Map(
+    data.servers
+      .filter((server) => isGoogleMcpCatalogue(server.catalogueId))
+      .map((server) => [server.catalogueId, server]),
+  );
   return (
     <section aria-label="MCP servers" className="flex min-w-0 flex-col gap-3">
       <h2 className="text-base font-semibold">MCP servers</h2>
       <p className="text-xs text-muted">
-        BokyDo and any MCP server you add. Each server's tools stay off until
-        you turn them on in a bot's Tools.
+        Official Google Workspace MCP presets, BokyDo, and any MCP server you
+        add. Each server's tools stay off until you turn them on in a bot's
+        Tools.
       </p>
-      <ErrorLine text={error} />
+      {form === null ? <ErrorLine text={error} /> : null}
       {waiting ? (
         <p className="text-xs text-muted">
           Waiting for the sign-in to finish. Keep this tab open.
@@ -2637,6 +3117,26 @@ function McpServers({
         {customServers.map((server) => connectedTile(server))}
         {custom ? formTile(custom) : null}
       </div>
+      {googleEntries.length > 0 ? (
+        <div className="mt-2 flex min-w-0 flex-col gap-2">
+          <div>
+            <h3 className="text-sm font-semibold">
+              Google Workspace (Official MCP)
+            </h3>
+            <p className="text-xs text-muted">
+              Connect Gmail, Calendar, Drive, Docs, Sheets, and Tasks directly
+              through Google's official Workspace MCP servers (Personal Mode,
+              free Standard Tier up to 5,000 req/day).
+            </p>
+          </div>
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+            {googleEntries.map((entry) => {
+              const connected = googleServerById.get(entry.id);
+              return connected ? connectedTile(connected) : formTile(entry);
+            })}
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -2664,8 +3164,9 @@ export function ConnectorsSection({
   /** CN-01a: a static render starts the MCP tiles in this state. */
   initialMcp?: McpServersData;
   /** CN-01a: a static render opens this MCP form. */
-  initialMcpForm?: "bokydo" | "custom";
+  initialMcpForm?: McpCatalogueId;
 }) {
+  const { isAdvanced, setMode } = useUiMode();
   const [data, setData] = useState<ConnectorsData | null>(initial ?? null);
   const [loadError, setLoadError] = useState<string>();
   const [bots, setBots] = useState<readonly Bot[]>();
@@ -3077,22 +3578,45 @@ export function ConnectorsSection({
             : {})}
         />
       </div>
-      {gitClient ? <GitAccountsSection client={gitClient} /> : null}
-      <McpServers
-        client={client}
-        {...(initialMcp !== undefined ? { initial: initialMcp } : {})}
-        {...(initialMcpForm !== undefined
-          ? { initialForm: initialMcpForm }
-          : {})}
-        {...(bots !== undefined ? { bots } : {})}
-        {...(togglingBot !== undefined ? { togglingKey: togglingBot } : {})}
-        {...(client.botUpdate
-          ? {
-              onToggleBotTools: (b: Bot, t: readonly string[], en: boolean) =>
-                void toggleBotTools(b, t, en),
-            }
-          : {})}
-      />
+      {isAdvanced ||
+      initialMcp !== undefined ||
+      initialMcpForm !== undefined ? (
+        <>
+          {gitClient ? <GitAccountsSection client={gitClient} /> : null}
+          <McpServers
+            client={client}
+            {...(initialMcp !== undefined ? { initial: initialMcp } : {})}
+            {...(initialMcpForm !== undefined
+              ? { initialForm: initialMcpForm }
+              : {})}
+            {...(bots !== undefined ? { bots } : {})}
+            {...(togglingBot !== undefined ? { togglingKey: togglingBot } : {})}
+            {...(client.botUpdate
+              ? {
+                  onToggleBotTools: (
+                    b: Bot,
+                    t: readonly string[],
+                    en: boolean,
+                  ) => void toggleBotTools(b, t, en),
+                }
+              : {})}
+          />
+        </>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border bg-surface-2/40 px-3 py-2 text-xs text-muted">
+          <span>
+            Developer tools (MCP servers, Git accounts, External Bot Bridge) are
+            hidden in Basic mode.
+          </span>
+          <button
+            type="button"
+            onClick={() => setMode("advanced")}
+            className="font-medium text-accent underline"
+          >
+            Show Advanced
+          </button>
+        </div>
+      )}
       <button
         type="button"
         onClick={() => openWiki()}

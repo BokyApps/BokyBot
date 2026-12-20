@@ -9,6 +9,7 @@
     <string name="hub_name">Name (optional)</string>
     <string name="hub_address_error">Enter the Hub\'s https address</string>
     <string name="hub_duplicate_error">That Hub is already in the list</string>
+    <string name="hub_same_host_error">“%1$s” already uses this host name. Android shares sign-in cookies between ports of one host, so remove it first to add a Hub on another port.</string>
     <string name="hub_limit_error">The list is full (20 Hubs)</string>
     <string name="hub_hint">https://bokybot.example.com</string>
     <string name="hub_name_required">Give the Hub a name</string>
@@ -104,4 +105,33 @@
     <string name="bg_connection_channel_description">Keeps your BokyBot Hub connected in the background for instant notifications</string>
     <string name="update_channel_name">App updates</string>
     <string name="update_channel_description">Notifications when a newer BokyBot Android build is ready on your Hub</string>
+
+    <!-- Hub WebView shell -->
+    <string name="signin_store_failed">Could not store the session securely</string>
+    <string name="battery_settings_hint">Open Android battery settings to allow unrestricted background use</string>
+    <string name="link_blocked">Blocked an unsafe link</string>
+    <string name="no_browser">No browser found to open the link</string>
+    <string name="onboarding_title">Connect your BokyBot Hub</string>
+    <string name="onboarding_body">Enter your Hub\'s address. You sign in on the Hub\'s own page, once; notifications and phone control use the same session.</string>
+    <string name="onboarding_connect">Connect</string>
+    <string name="offline_title">Can\'t reach %1$s</string>
+    <string name="offline_body">Check your connection, then retry. Phone notifications and phone control keep their own settings.</string>
+    <string name="offline_retry">Retry</string>
+    <string name="offline_open_controls">Phone controls</string>
+    <string name="offline_switch_hub">Switch Hub</string>
+    <string name="phone_controls_title">Phone controls</string>
+    <string name="phone_controls_back">Back to Hub</string>
+    <string name="shortcut_phone_controls_short">Phone controls</string>
+    <string name="shortcut_phone_controls_long">Open phone controls</string>
+    <string name="key_changed_title">%1$s has a new identity key</string>
+    <string name="key_changed_body">This Hub answered with a different identity key than the one this phone trusts, so the app did not open it or send your sign-in. If you replaced or reinstalled the Hub, review and trust the new key in Phone controls. Otherwise switch Hubs and check with whoever runs it.</string>
+    <string name="file_refused">That file cannot be attached</string>
+    <string name="file_chooser_unavailable">No file picker is available on this phone</string>
+    <string name="folder_picker_unavailable">No folder picker is available on this phone</string>
+    <string name="notifications_blocked_hint">Allow notifications in Android notification settings</string>
+    <string name="mic_denied">Microphone permission is needed for voice</string>
+    <string name="mic_blocked_title">Microphone is turned off for BokyBot</string>
+    <string name="mic_blocked_message">Voice dictation needs the microphone. Android won\'t ask again, so turn it on in App settings → Permissions → Microphone.</string>
+    <string name="mic_open_settings">Open App Settings</string>
+    <string name="mic_not_now">Not now</string>
 </resources>

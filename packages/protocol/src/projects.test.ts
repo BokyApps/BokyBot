@@ -186,6 +186,7 @@ describe("tasks protocol", () => {
       expect(preset.tools).toContain("task_checkin");
       expect(preset.tools).toContain("task_handoff");
       expect(preset.tools).toContain("task_settle");
+      expect(preset.tools).toContain("task_cancel");
       expect(preset.tools as readonly string[]).not.toContain("project_list");
       expect(preset.tools as readonly string[]).not.toContain("project_manage");
       expect(preset.tools as readonly string[]).not.toContain("task_manage");
@@ -195,5 +196,15 @@ describe("tasks protocol", () => {
     }
     expect("projectRole" in Bot.shape).toBe(false);
     expect("specialties" in Bot.shape).toBe(false);
+  });
+
+  test("Boss starter preset enables desktop tool by default while specialist presets leave it off", () => {
+    const boss = STARTER_BOT_PRESETS.find((p) => p.id === "boss");
+    expect(boss).toBeDefined();
+    expect(boss?.tools).toContain("desktop");
+    for (const preset of STARTER_BOT_PRESETS) {
+      if (preset.id === "boss") continue;
+      expect(preset.tools as readonly string[]).not.toContain("desktop");
+    }
   });
 });

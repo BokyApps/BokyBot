@@ -27,6 +27,7 @@ import type {
 import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -45,16 +46,21 @@ import { browserHelpMinutesLeft } from "../devices/BrowserHelpCard.tsx";
 import { desktopHelpMinutesLeft } from "../devices/DesktopHelpCard.tsx";
 import { screenSessionMinutesLeft } from "../devices/ScreenSessionNotice.tsx";
 import { isPending } from "../quarantine/quarantine.ts";
+import { Markdown } from "../shared/markdown.tsx";
 import { useNav } from "../shell/nav-history.ts";
+import { usePowerUser } from "../shell/power-user-context.tsx";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
 import { attachmentUrl } from "./AttachmentList.tsx";
 import { brainLabel } from "./brain-label.ts";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import { Composer } from "./Composer.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
+import { ComposerBrainPill } from "./ComposerBrainPill.tsx";
 import { ContextDivider } from "./ContextDivider.tsx";
+import { ExternalAppBadge } from "./ExternalAppBadge.tsx";
 import { FlowCards } from "./FlowCards.tsx";
 import {
+  BRAIN_ICON,
   brainSummary,
   HeaderButton,
   MenuItem,
@@ -63,13 +69,17 @@ import {
 } from "./header-parts.tsx";
 import { useHistoryLightbox } from "./history-lightbox.ts";
 import { ImageLightbox } from "./ImageLightbox.tsx";
+import { JumpToLatestButton } from "./JumpToLatestButton.tsx";
+import { LiveSupervisionBar } from "./LiveSupervisionBar.tsx";
 import { MessageRow } from "./MessageRow.tsx";
 import { visibleMessages } from "./messages.ts";
+import { type ReplyTarget, toReplyTarget } from "./reply.ts";
 import { isBubbleRun, ThoughtBubble } from "./ThoughtBubble.tsx";
 import { TracePanel, type TraceView } from "./TracePanel.tsx";
 import { messageDayLabels } from "./timestamp.ts";
 import { DEFAULT_TOPIC_DAYS, topicExpiryDays, topicTitle } from "./topics.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
+import { useChatScroll } from "./use-chat-scroll.ts";
 
 const WELCOME_STARTERS = [
   "What can you help me with?",
@@ -88,6 +98,9 @@ export function ConversationPane({
   upload,
   initialComposer,
   activeRun,
+  liveText,
+  headerExtras,
+  composerAccessory,
   failedRuns,
   lastRun,
   approvals,
@@ -153,6 +166,7 @@ export function ConversationPane({
   taskByConversation,
   runs,
   onOpenTask,
+  visible = true,
 }: {
   providers: ChatViewProps["providers"];
   /** OB-61: opens the "New topical chat" form for the bot in view. */
@@ -260,10 +274,19 @@ export function ConversationPane({
   /** The clock the held-secret card reads (U-34). */
   now: number;
   onTyping: (typing: boolean) => void;
+  /** Live incremental reply text streaming for `activeRun`. */
+  liveText?: string | undefined;
+  /** Optional extra controls rendered in the conversation header (extension slot). */
+  headerExtras?: ReactNode | undefined;
+  /** Optional accessory rendered inside the composer toolbar (extension slot). */
+  composerAccessory?: ReactNode | undefined;
+  /** Whether this pane is currently visible (handles mobile `hidden -> flex` drawer transitions). */
+  visible?: boolean | undefined;
 }) {
   // OB-81: the header menu and an image both open as history entries, so Back closes them
   // before it leaves the chat. Undefined outside the app (a bare `ChatView` in a test).
   const nav = useNav();
+  const powerUser = usePowerUser();
   const shown = visibleMessages(messages);
   const dayDividers = messageDayLabels(shown, now);
   // OB-95: a resolved sudo card goes once the user writes again.
@@ -281,7 +304,6 @@ export function ConversationPane({
   });
   // OB-62: a divider at the end of the transcript is not the bot's latest reply.
   const lastReply = shown.findLastIndex((m) => m.role === "assistant");
-  const scroller = useRef<HTMLDivElement>(null);
   const bubble = isBubbleRun(activeRun);
   // F1: a failed run sits under the message that started it; one whose message isn't
   // shown (a routine's, or one not synced yet) goes after the last message instead.
@@ -477,9 +499,18 @@ export function ConversationPane({
   const moreRef = useRef<HTMLDivElement>(null);
   const moreButton = useRef<HTMLButtonElement>(null);
   const moreMenu = useRef<HTMLDivElement>(null);
+  const visibleMenuItems = useCallback(
+    (): HTMLElement[] =>
+      [
+        ...(moreMenu.current?.querySelectorAll<HTMLElement>(
+          '[role="menuitem"]',
+        ) ?? []),
+      ].filter((el) => window.getComputedStyle(el).display !== "none"),
+    [],
+  );
   useEffect(() => {
     if (!moreOpen) return;
-    moreMenu.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    visibleMenuItems()[0]?.focus();
     const onPointer = (event: MouseEvent) => {
       if (moreRef.current?.contains(event.target as Node)) return;
       closeMore();
@@ -495,15 +526,32 @@ export function ConversationPane({
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
     };
-  }, [closeMore, moreOpen]);
-  /** Arrow keys move between the menu's items, wrapping like a menu should. */
+  }, [closeMore, moreOpen, visibleMenuItems]);
+  // Global Escape stops an active run when no modal, menu, or inline editor consumes it first.
+  useEffect(() => {
+    if (!running || !activeRun || !onStopRun || typeof document === "undefined")
+      return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (brainOpen || moreOpen || topicEdit) return;
+      if (
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
+        document.querySelector("dialog[open]") !== null ||
+        document.querySelector('[data-testid="composer-brain-popover"]') !==
+          null
+      ) {
+        return;
+      }
+      event.preventDefault();
+      onStopRun(activeRun.id);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [activeRun, brainOpen, moreOpen, onStopRun, running, topicEdit]);
+  /** Arrow keys move between the menu's visible items, wrapping like a menu should. */
   const menuKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    const items = [
-      ...(moreMenu.current?.querySelectorAll<HTMLElement>(
-        '[role="menuitem"]',
-      ) ?? []),
-    ];
+    const items = visibleMenuItems();
     if (items.length === 0) return;
     event.preventDefault();
     const at = items.indexOf(document.activeElement as HTMLElement);
@@ -570,37 +618,43 @@ export function ConversationPane({
     if (running) setRestart({ state: "confirm" });
     else void restartNow();
   };
-  // OB-32: `/new` and `/restart` in the box act here; they are never sent to the bot, even
-  // where they have nothing to do (a new chat has no session to restart yet) (Sol, #426).
-  const send = async (
-    text: string,
-    attachmentIds?: readonly Attachment["id"][],
-    clientMessageId?: string,
-  ) => {
-    const command = text.trim().toLowerCase();
-    if (command === "/new") {
-      // OB-61: a one-off chat is a topic now, so `/new` opens its form (title and expiry).
-      if (onNewTopic && bot) onNewTopic();
-      return;
+  const [replyTarget, setReplyTarget] = useState<ReplyTarget | undefined>(
+    undefined,
+  );
+  const [replyFocusNonce, setReplyFocusNonce] = useState(0);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<
+    Message["id"] | undefined
+  >(undefined);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  // Reset active reply target and jump highlight whenever switching conversations/bots.
+  const conversationSwitchKey = selected?.id ?? draftKey;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally reset on conversation switch
+  useEffect(() => {
+    setReplyTarget(undefined);
+    setHighlightedMessageId(undefined);
+    if (highlightTimer.current !== undefined) {
+      clearTimeout(highlightTimer.current);
+      highlightTimer.current = undefined;
     }
-    if (command === "/restart") {
-      if (selected && onRestart) askRestart();
-      else setRestart({ state: "fresh" });
-      return;
-    }
-    await onSend(text, attachmentIds, clientMessageId);
-  };
-  // BUG-02: a missing model is said up front rather than after a send that fails the run.
-  // DF-57: a bot on a harness brain has something to think with. OB-89: one with no brain of
-  // its own has nothing, whatever other bots use; there is no Hub default to borrow.
-  const missingModel =
-    bot !== undefined &&
-    bot.model === undefined &&
-    bot.modelPresetId === undefined &&
-    (bot.brain === undefined || bot.brain.kind === "api");
-  const headerFor = bot ?? headerBot;
-  const modelMeta =
-    brainLabel(selected ? lastRun : undefined, headerFor, { providers }) ?? "";
+  }, [conversationSwitchKey]);
+  useEffect(
+    () => () => {
+      if (highlightTimer.current !== undefined) {
+        clearTimeout(highlightTimer.current);
+      }
+    },
+    [],
+  );
+  const handleReply = useCallback(
+    (message: Message) => {
+      setReplyTarget(toReplyTarget(message, bot?.name));
+      setReplyFocusNonce((n) => n + 1);
+    },
+    [bot?.name],
+  );
+  const clearReply = useCallback(() => setReplyTarget(undefined), []);
   const liveScreenSessions = screenSessions.filter(
     (s) => screenSessionMinutesLeft(s.expiresAt, now) > 0,
   );
@@ -620,6 +674,90 @@ export function ConversationPane({
     // U-34 review #2: an expired hold is not an open ask any more, even before the Hub
     // sends its resolve event.
     quarantines.filter((q) => isPending(q, now)).length;
+  const liveLen = liveText?.length ?? 0;
+  const hasLiveText = Boolean(bubble && activeRun && liveLen > 0);
+  const lastShown = shown.at(-1);
+  const lastShownKey = lastShown
+    ? `${lastShown.id}:${lastShown.text.length}:${lastShown.attachments?.length ?? 0}:${lastShown.desktops?.length ?? 0}:${lastShown.final ? 1 : 0}`
+    : undefined;
+  const scroll = useChatScroll({
+    resetKey: conversationSwitchKey,
+    visible,
+    itemCount: shown.length,
+    firstItemKey: shown[0]?.id,
+    lastItemKey: lastShownKey,
+    contentSignal: `${bubble ? 1 : 0}:${asking}:${liveLen}:${failedRuns.length}:${liveScreenSessions.length}`,
+  });
+  const scroller = scroll.scrollerRef;
+  const handleJumpToMessage = useCallback(
+    (messageId: Message["id"]) => {
+      const container = scroller.current;
+      if (!container) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(messageId)
+          : messageId.replace(/["\\]/g, "\\$&");
+      const target = container.querySelector<HTMLElement>(
+        `[data-message-id="${escaped}"]`,
+      );
+      if (!target) return;
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      scroll.unpin();
+      target.scrollIntoView?.({
+        behavior: reduced ? "auto" : "smooth",
+        block: "center",
+      });
+      if (highlightTimer.current !== undefined) {
+        clearTimeout(highlightTimer.current);
+      }
+      setHighlightedMessageId(messageId);
+      highlightTimer.current = setTimeout(() => {
+        setHighlightedMessageId((cur) => (cur === messageId ? undefined : cur));
+        highlightTimer.current = undefined;
+      }, 1400);
+    },
+    [scroll.unpin, scroller],
+  );
+  // OB-32: `/new` and `/restart` in the box act here; they are never sent to the bot, even
+  // where they have nothing to do (a new chat has no session to restart yet) (Sol, #426).
+  const send = async (
+    text: string,
+    attachmentIds?: readonly Attachment["id"][],
+    clientMessageId?: string,
+    replyToMessageId?: Message["id"],
+  ) => {
+    const command = text.trim().toLowerCase();
+    if (command === "/new") {
+      // OB-61: a one-off chat is a topic now, so `/new` opens its form (title and expiry).
+      if (onNewTopic && bot) onNewTopic();
+      return;
+    }
+    if (command === "/restart") {
+      if (selected && onRestart) askRestart();
+      else setRestart({ state: "fresh" });
+      return;
+    }
+    scroll.pinToLatest();
+    if (replyToMessageId !== undefined) {
+      await onSend(text, attachmentIds, clientMessageId, replyToMessageId);
+    } else {
+      await onSend(text, attachmentIds, clientMessageId);
+    }
+  };
+  // BUG-02: a missing model is said up front rather than after a send that fails the run.
+  // DF-57: a bot on a harness brain has something to think with. OB-89: one with no brain of
+  // its own has nothing, whatever other bots use; there is no Hub default to borrow.
+  const missingModel =
+    bot !== undefined &&
+    bot.model === undefined &&
+    bot.modelPresetId === undefined &&
+    (bot.brain === undefined || bot.brain.kind === "api");
+  const headerFor = bot ?? headerBot;
+  const modelMeta =
+    brainLabel(selected ? lastRun : undefined, headerFor, { providers }) ?? "";
   const hasFlowCards = asking > 0 || liveScreenSessions.length > 0;
   const flowCardsNode = (
     <FlowCards
@@ -662,19 +800,10 @@ export function ConversationPane({
     />
   );
 
-  // Start at the newest message, and follow new ones when the count grows or the bubble appears.
-  const counted = useRef(0);
-  useEffect(() => {
-    if (shown.length === counted.current && !bubble && asking === 0) return;
-    counted.current = shown.length;
-    const el = scroller.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [shown.length, bubble, asking]);
-
   return (
     <>
       {selected || starting || headerBot ? (
-        <header className="flex items-center gap-2 border-b border-border bg-surface px-3 py-2">
+        <header className="@container/chathead relative z-20 flex shrink-0 flex-nowrap items-center gap-1 border-b border-border bg-surface px-1.5 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] md:gap-2 md:px-3 md:py-2">
           {/* OB-70: the chats drawer is the phone header's one way into the chats list. Its
               own "All bots" button goes back to the bot list; two "Chats" buttons crowded
               the bot name and the brain line. Without a drawer (a bare ChatView), keep the
@@ -685,47 +814,88 @@ export function ConversationPane({
               onClick={onOpenChats}
               aria-label="Chats"
               title="This bot's main chat and topical chats"
-              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
             >
-              Chats
+              <span aria-hidden="true" className="icon-mask icon-home size-5" />
             </button>
           ) : (
             <button
               type="button"
               onClick={onBack}
               aria-label="Back to conversations"
-              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+              title="Back to conversations"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
             >
-              ← Chats
+              <span aria-hidden="true" className="icon-mask icon-home size-5" />
             </button>
           )}
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-base font-semibold" dir="auto">
-              {/* OB-57: who you are talking to; the conversation's title is in the list. */}
-              {headerFor?.name ??
+            {(() => {
+              const headingText =
+                headerFor?.name ??
                 (selected
                   ? selected.title || "Untitled conversation"
-                  : (starting ?? headerBot)?.name)}
-            </h1>
-            {/* OB-57: the visible line is the bot; a screen reader still hears which chat. */}
-            <p data-testid="chat-conversation" className="sr-only">
-              {selected
+                  : ((starting ?? headerBot)?.name ?? "New chat"));
+              const convText = selected
                 ? selected.title || "Untitled conversation"
-                : "New chat"}
-            </p>
+                : "New chat";
+              const isTopic = selected?.kind === "topic";
+              const distinctTitle = convText !== headingText;
+              return (
+                <>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <h1
+                      data-testid={
+                        !isTopic && !distinctTitle
+                          ? "chat-conversation"
+                          : undefined
+                      }
+                      className="truncate text-base font-semibold leading-5"
+                      dir="auto"
+                    >
+                      {headingText}
+                    </h1>
+                    {isTopic ? (
+                      <>
+                        <span aria-hidden="true" className="text-sm text-muted">
+                          ·
+                        </span>
+                        <span
+                          data-testid="chat-conversation"
+                          className="truncate text-sm text-muted"
+                          dir="auto"
+                        >
+                          {convText}
+                        </span>
+                      </>
+                    ) : null}
+                    {/* External Bot Bridge: this chat is an external app's thread, not the
+                        owner's own, so the header says so where the eye lands first. */}
+                    {selected?.externalApp ? (
+                      <ExternalAppBadge app={selected.externalApp} />
+                    ) : null}
+                  </div>
+                  {!isTopic && distinctTitle ? (
+                    <p data-testid="chat-conversation" className="sr-only">
+                      {convText}
+                    </p>
+                  ) : null}
+                </>
+              );
+            })()}
             {modelMeta !== "" ? (
               <p
                 data-testid="chat-model-meta"
-                // OB-70: one Chats button and a menu leave room for the whole brain line,
-                // including on a phone and in a topical chat's five-button header.
-                className="line-clamp-2 break-words text-xs text-muted"
+                title={modelMeta}
+                className="truncate text-xs leading-4 text-muted @2xl/chathead:line-clamp-2 @2xl/chathead:whitespace-normal"
               >
                 {modelMeta}
               </p>
             ) : null}
           </div>
-          {headerFor && (widget || bot) ? (
-            <div className="flex shrink-0 gap-1">
+          {headerExtras || (headerFor && (widget || bot)) ? (
+            <div className="flex shrink-0 flex-nowrap items-center gap-0.5 md:gap-1">
+              {headerExtras}
               {bot && onNewTopic ? (
                 <HeaderButton
                   label="New chat"
@@ -739,6 +909,7 @@ export function ConversationPane({
                   label="Restart"
                   title="Start a fresh session — keeps chat history"
                   disabled={restart?.state === "busy"}
+                  desktopOnly
                   onClick={askRestart}
                   icon={
                     <>
@@ -752,6 +923,7 @@ export function ConversationPane({
                 <HeaderButton
                   label="Add to home screen"
                   title={`Pin ${headerFor.name} to your home screen`}
+                  desktopOnly
                   onClick={() => void pinWidget(headerFor.id)}
                   icon={
                     <>
@@ -767,20 +939,13 @@ export function ConversationPane({
                     label="Brain"
                     title={`Change ${bot.name}'s brain — now ${brainSummary(bot)}`}
                     onClick={openBrain}
-                    icon={
-                      <>
-                        <path d="M5 3.5a2.5 2.5 0 0 0-2.5 2.5v1A2.5 2.5 0 0 0 5 9.5" />
-                        <path d="M11 3.5A2.5 2.5 0 0 1 13.5 6v1A2.5 2.5 0 0 1 11 9.5" />
-                        <path d="M5 9.5v3a2.5 2.5 0 0 0 2.5 2.5H11V13H7.5" />
-                        <path d="M8 9.5V13" />
-                      </>
-                    }
+                    icon={BRAIN_ICON}
                   />
                   {brainOpen && brainClient ? (
                     <div
                       role="dialog"
                       aria-label={`Change ${bot.name}'s brain`}
-                      className="absolute right-0 top-full z-20 mt-1 flex w-[min(22rem,calc(100vw-1.5rem))] flex-col gap-3 rounded-card border border-border bg-surface p-3 shadow-lg"
+                      className="fixed inset-x-3 top-[max(1rem,env(safe-area-inset-top))] z-20 mt-1 flex max-h-[calc(100dvh-2rem)] overflow-y-auto md:absolute md:inset-x-auto md:top-full md:right-0 md:w-[22rem] flex-col gap-3 rounded-card border border-border bg-surface p-3 shadow-lg"
                     >
                       <BrainPicker
                         client={brainClient}
@@ -815,8 +980,17 @@ export function ConversationPane({
                   ) : null}
                 </div>
               ) : null}
-              {selected && (canEditTopic || canDeleteTopic) ? (
-                <div ref={moreRef} className="relative">
+              {(selected &&
+                (canEditTopic || canDeleteTopic || (bot && onRestart))) ||
+              (widget && headerFor) ? (
+                <div
+                  ref={moreRef}
+                  className={
+                    canEditTopic || canDeleteTopic
+                      ? "relative"
+                      : "relative @md/chathead:hidden"
+                  }
+                >
                   <HeaderButton
                     label="More"
                     title="More actions for this chat"
@@ -840,6 +1014,41 @@ export function ConversationPane({
                       onKeyDown={menuKeys}
                       className="absolute right-0 top-full z-20 mt-1 flex w-48 flex-col gap-0.5 rounded-card border border-border bg-surface p-1 shadow-lg"
                     >
+                      {selected && bot && onRestart ? (
+                        <MenuItem
+                          mobileOnly
+                          disabled={restart?.state === "busy"}
+                          onClick={() => {
+                            closeMore();
+                            askRestart();
+                          }}
+                          icon={
+                            <>
+                              <path d="M13 8a5 5 0 1 1-1.5-3.5" />
+                              <path d="M12 2v3h-3" />
+                            </>
+                          }
+                        >
+                          Restart
+                        </MenuItem>
+                      ) : null}
+                      {widget && headerFor ? (
+                        <MenuItem
+                          mobileOnly
+                          onClick={() => {
+                            closeMore();
+                            void pinWidget(headerFor.id);
+                          }}
+                          icon={
+                            <>
+                              <path d="M2.5 7.5 8 2.5l5.5 5v6h-11z" />
+                              <path d="M6 13.5V9.5h4v4" />
+                            </>
+                          }
+                        >
+                          Add to home screen
+                        </MenuItem>
+                      ) : null}
                       {canEditTopic ? (
                         <MenuItem
                           onClick={() => {
@@ -958,116 +1167,183 @@ export function ConversationPane({
             : " Your memory stays private."}
         </p>
       ) : null}
-      <div ref={scroller} className="flex-1 overflow-y-auto p-4">
-        {!selected && starting ? (
-          <div className="flex flex-col gap-3">
-            <p className="text-sm text-muted wrap-anywhere" dir="auto">
-              No messages with {starting.name} yet. Send one below to start.
-            </p>
-            {!missingModel ? (
-              <div className="flex flex-wrap gap-2">
-                {WELCOME_STARTERS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    onClick={() => void send(prompt)}
-                    className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          ref={scroller}
+          style={scroll.pinned ? { overflowAnchor: "none" } : undefined}
+          className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 md:p-4"
+        >
+          <div ref={scroll.contentRef}>
+            {!selected && starting ? (
+              <div className="flex flex-col gap-3">
+                <p className="text-sm text-muted wrap-anywhere" dir="auto">
+                  No messages with {starting.name} yet. Send one below to start.
+                </p>
+                {!missingModel ? (
+                  <div className="flex flex-wrap gap-2">
+                    {WELCOME_STARTERS.map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        onClick={() => void send(prompt)}
+                        className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {hasFlowCards ? (
+                  <ul
+                    aria-label="Messages"
+                    className="mt-2 flex flex-col gap-3"
                   >
-                    {prompt}
-                  </button>
-                ))}
+                    {flowCardsNode}
+                  </ul>
+                ) : null}
               </div>
-            ) : null}
-            {hasFlowCards ? (
-              <ul aria-label="Messages" className="mt-2 flex flex-col gap-3">
+            ) : !selected ? (
+              <p className="m-auto max-w-sm text-center text-sm text-muted">
+                Choose a conversation to read it.
+              </p>
+            ) : shown.length === 0 &&
+              !bubble &&
+              !hasFlowCards &&
+              failedRuns.length === 0 ? (
+              <div className="flex flex-col gap-3">
+                <p className="text-sm text-muted">
+                  No messages yet. Send one below.
+                </p>
+                {!missingModel ? (
+                  <div className="flex flex-wrap gap-2">
+                    {WELCOME_STARTERS.map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        onClick={() => void send(prompt)}
+                        className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <ul aria-label="Messages" className="flex flex-col gap-3">
+                {shown.map((message, i) => {
+                  if (message.boundary)
+                    return (
+                      <ContextDivider
+                        key={message.id}
+                        boundary={message.boundary}
+                        at={message.createdAt}
+                      />
+                    );
+                  return [
+                    <MessageRow
+                      key={message.id}
+                      message={message}
+                      last={i === lastReply && !bubble}
+                      live={live}
+                      bot={bot}
+                      userAvatar={userAvatar}
+                      devices={devices}
+                      stepsByRun={stepsByRun}
+                      voiceTts={voice?.tts === true}
+                      xPosts={xPostEmbeds}
+                      doneAnimationRunId={doneAnimationRunId}
+                      onDone={onDoneAnimationComplete}
+                      onOpenTrace={onOpenTrace}
+                      showAttachment={showAttachment}
+                      dayDivider={dayDividers.get(message.id)}
+                      messagesById={shownById}
+                      onReply={handleReply}
+                      onJumpToMessage={handleJumpToMessage}
+                      highlighted={highlightedMessageId === message.id}
+                    />,
+                    ...failuresAt(message.id),
+                  ];
+                })}
+                {failuresAt(undefined)}
+                {bubble && activeRun ? (
+                  hasLiveText && liveText ? (
+                    <li
+                      data-testid="live-streaming-reply"
+                      className="flex min-w-0 items-end gap-2 justify-start"
+                    >
+                      {bot ? (
+                        <BotAvatar
+                          avatar={bot.avatar}
+                          state={live}
+                          {...(doneAnimationRunId
+                            ? {
+                                doneRunId: doneAnimationRunId,
+                                onDone: onDoneAnimationComplete,
+                              }
+                            : {})}
+                        />
+                      ) : null}
+                      <div className="pixel-bubble pixel-bubble-bot min-w-0 max-w-[calc(100%-4rem)] px-3.5 py-2.5 md:max-w-[72%]">
+                        <span className="sr-only">Assistant: </span>
+                        <div
+                          dir="auto"
+                          className="min-w-0 break-words text-sm leading-relaxed"
+                        >
+                          <Markdown text={liveText} />
+                          <span
+                            aria-hidden="true"
+                            className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-current align-middle opacity-60"
+                          />
+                        </div>
+                      </div>
+                    </li>
+                  ) : (
+                    // U-12: the bot is at work, so its avatar is in the run's state.
+                    <li className="flex items-center gap-2">
+                      {bot ? (
+                        <BotAvatar
+                          avatar={bot.avatar}
+                          state={live}
+                          {...(doneAnimationRunId
+                            ? {
+                                doneRunId: doneAnimationRunId,
+                                onDone: onDoneAnimationComplete,
+                              }
+                            : {})}
+                        />
+                      ) : null}
+                      <ThoughtBubble
+                        onOpen={() => onOpenTrace?.(activeRun.id)}
+                      />
+                    </li>
+                  )
+                ) : null}
+                {/* The cards that ask in the flow (U-14, RD-01, RA-25, U-33, U-34, U-36),
+                oldest first, after the messages and the thought bubble. */}
                 {flowCardsNode}
               </ul>
-            ) : null}
+            )}
           </div>
-        ) : !selected ? (
-          <p className="m-auto max-w-sm text-center text-sm text-muted">
-            Choose a conversation to read it.
-          </p>
-        ) : shown.length === 0 &&
-          !bubble &&
-          !hasFlowCards &&
-          failedRuns.length === 0 ? (
-          <div className="flex flex-col gap-3">
-            <p className="text-sm text-muted">
-              No messages yet. Send one below.
-            </p>
-            {!missingModel ? (
-              <div className="flex flex-wrap gap-2">
-                {WELCOME_STARTERS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    onClick={() => void send(prompt)}
-                    className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
-                  >
-                    {prompt}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <ul aria-label="Messages" className="flex flex-col gap-3">
-            {shown.map((message, i) => {
-              if (message.boundary)
-                return (
-                  <ContextDivider
-                    key={message.id}
-                    boundary={message.boundary}
-                    at={message.createdAt}
-                  />
-                );
-              return [
-                <MessageRow
-                  key={message.id}
-                  message={message}
-                  last={i === lastReply && !bubble}
-                  live={live}
-                  bot={bot}
-                  userAvatar={userAvatar}
-                  devices={devices}
-                  stepsByRun={stepsByRun}
-                  voiceTts={voice?.tts === true}
-                  xPosts={xPostEmbeds}
-                  doneAnimationRunId={doneAnimationRunId}
-                  onDone={onDoneAnimationComplete}
-                  onOpenTrace={onOpenTrace}
-                  showAttachment={showAttachment}
-                  dayDivider={dayDividers.get(message.id)}
-                />,
-                ...failuresAt(message.id),
-              ];
-            })}
-            {failuresAt(undefined)}
-            {bubble && activeRun ? (
-              // U-12: the bot is at work, so its avatar is in the run's state.
-              <li className="flex items-center gap-2">
-                {bot ? (
-                  <BotAvatar
-                    avatar={bot.avatar}
-                    state={live}
-                    {...(doneAnimationRunId
-                      ? {
-                          doneRunId: doneAnimationRunId,
-                          onDone: onDoneAnimationComplete,
-                        }
-                      : {})}
-                  />
-                ) : null}
-                <ThoughtBubble onOpen={() => onOpenTrace?.(activeRun.id)} />
-              </li>
-            ) : null}
-            {/* The cards that ask in the flow (U-14, RD-01, RA-25, U-33, U-34, U-36),
-                oldest first, after the messages and the thought bubble. */}
-            {flowCardsNode}
-          </ul>
-        )}
+        </div>
+        <JumpToLatestButton
+          visible={scroll.showJumpToLatest}
+          unseenCount={scroll.unseenCount}
+          onClick={scroll.jumpToLatest}
+        />
       </div>
+
+      {bubble && activeRun ? (
+        <LiveSupervisionBar
+          run={activeRun}
+          steps={stepsByRun[activeRun.id] ?? []}
+          devices={devices}
+          stopping={stoppingRunId === activeRun.id}
+          onStopRun={missingModel ? onStopRun : undefined}
+          onOpenTrace={onOpenTrace}
+          onOpenSplitPane={powerUser?.openSupervision}
+        />
+      ) : null}
 
       {missingModel ? (
         // BUG-02: hide the composer so a send can't vanish into a failed run, and say
@@ -1105,6 +1381,27 @@ export function ConversationPane({
           onShareApplied={onShareApplied}
           steering={running}
           steerTo={bot?.name}
+          onStop={
+            activeRun && onStopRun ? () => onStopRun(activeRun.id) : undefined
+          }
+          stopping={activeRun !== undefined && stoppingRunId === activeRun.id}
+          composerModelSwitcher={
+            canChangeBrain && editableBot && brainClient && onChangeBrain ? (
+              <ComposerBrainPill
+                bot={editableBot}
+                lastRun={selected ? lastRun : undefined}
+                client={brainClient}
+                providers={providers}
+                onChangeBrain={onChangeBrain}
+                onOpenFullPicker={openBrain}
+                disabled={selected === undefined && starting === undefined}
+              />
+            ) : undefined
+          }
+          composerAccessory={composerAccessory}
+          replyTo={replyTarget}
+          onClearReply={clearReply}
+          replyFocusNonce={replyFocusNonce}
         />
       )}
       {trace && onOpenTrace ? (

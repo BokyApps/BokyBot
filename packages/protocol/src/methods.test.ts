@@ -2,10 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { fixtures as f } from "../testing/index.ts";
 import {
   AttachmentPutParams,
+  CapabilityInput,
   ChatSendParams,
   ClientToHub,
   DEFAULT_NOTIFICATION_PREFERENCES,
+  DEFAULT_UI_PREFERENCES,
   decodeFrame,
+  dictationPromptFromVocabulary,
   ErrorCode,
   EVENT_TYPES,
   Event,
@@ -17,6 +20,7 @@ import {
   LIMITS,
   MAX_GROUP_BOTS,
   type MethodTable,
+  mergeUiPreferences,
   NodeToHub,
   NotificationPreferences,
   NotificationPreferencesPatch,
@@ -25,9 +29,12 @@ import {
   parseInbound,
   parseResult,
   SubscriptionId,
+  sameUiPreferences,
   TOOL_CALL_SIGNED_FIELDS,
   ToolCallParams,
   ToolResultParams,
+  UiPreferences,
+  UiPreferencesPatch,
 } from "./index.ts";
 
 // Format-valid samples. Real signing is exercised in signing.test.ts and pairing.test.ts.
@@ -66,6 +73,10 @@ const samples: Record<
   Record<string, { params: unknown; result?: unknown }>
 > = {
   NodeToHub: {
+    "node.update.progress": {
+      params: { updateId: f.deviceUpdate.updateId, stage: "verifying" },
+      result: { ok: true },
+    },
     "node.hello": {
       params: {
         protocolVersion: 0,
@@ -257,6 +268,20 @@ const samples: Record<
     ping: { params: { t: 1 }, result: { t: 2 } },
   },
   HubToNode: {
+    "node.update": {
+      params: {
+        updateId: f.deviceUpdate.updateId,
+        deviceId: f.ids.vm,
+        targetName: f.deviceUpdate.targetName,
+        sha256: "b".repeat(64),
+        version: "1.2",
+        commit: "",
+        nonce: hello.nonce,
+        expiresAt: toolCall.expiresAt,
+        sig: SIG,
+      },
+      result: { accepted: true },
+    },
     "fs.listDirs": {
       params: {
         deviceId: f.ids.vm,
@@ -394,6 +419,32 @@ const samples: Record<
     ping: { params: {}, result: { t: 2 } },
   },
   ClientToHub: {
+    "device.update.status": {
+      params: {},
+      result: {
+        hubVersion: "1.2",
+        hubCommit: null,
+        targets: [],
+        devices: [f.deviceUpdate],
+      },
+    },
+    "device.update.push": {
+      params: { deviceId: f.ids.vm, queueIfOffline: true },
+      result: { device: f.deviceUpdate },
+    },
+    "device.update.pushAll": {
+      params: { queueIfOffline: true },
+      result: {
+        pushed: [f.ids.vm],
+        queued: [],
+        skipped: [],
+        devices: [f.deviceUpdate],
+      },
+    },
+    "device.update.cancel": {
+      params: { deviceId: f.ids.vm },
+      result: { cancelled: false, device: f.deviceUpdate },
+    },
     "wiki.list": {
       params: {},
       result: {
@@ -1184,6 +1235,12 @@ const samples: Record<
       params: { userCode: "BDFG-HJKL" },
       result: { denied: true },
     },
+    "device.rename": {
+      params: { deviceId: f.ids.pc, name: "Devbox" },
+      result: {
+        device: { ...f.pc, name: "Devbox", defaultName: f.pc.name },
+      },
+    },
     "device.revoke": {
       params: { deviceId: f.ids.pc },
       result: { revoked: true },
@@ -1317,8 +1374,42 @@ const samples: Record<
       result: { user: { ...f.owner, avatar: "preset:px1-1u7k87w75" } },
     },
     "user.setApprovalMode": {
-      params: { mode: "smart" },
-      result: { user: { ...f.owner, approvalMode: "smart" }, devices: [f.pc] },
+      params: { mode: "auto" },
+      result: { user: { ...f.owner, approvalMode: "auto" }, devices: [f.pc] },
+    },
+    "approval.settings.get": {
+      params: {},
+      result: {
+        defaultMode: "auto",
+        overrides: [
+          {
+            botId: f.ids.boss,
+            deviceId: f.ids.pc,
+            mode: "yolo",
+            updatedAt: f.pc.createdAt,
+          },
+        ],
+        bots: [
+          {
+            id: f.ids.boss,
+            name: "Boss",
+            avatar: "preset:boss",
+            sandboxMode: "host",
+            allowedDevices: "all",
+            primary: true,
+          },
+        ],
+        devices: [{ id: f.ids.pc, name: "Sarel's PC", status: "online" }],
+      },
+    },
+    "approval.setBotDeviceMode": {
+      params: { botId: f.ids.boss, deviceId: f.ids.pc, mode: null },
+      result: {
+        botId: f.ids.boss,
+        deviceId: f.ids.pc,
+        mode: null,
+        overrides: [],
+      },
     },
     "skill.proposals": {
       params: {},
@@ -1509,6 +1600,13 @@ const samples: Record<
     "routine.delete": {
       params: { routineId: f.ids.routine },
       result: { deleted: true },
+    },
+    "routine.runNow": {
+      params: { routineId: f.ids.routine },
+      result: {
+        runId: f.routineRun.id,
+        conversationId: f.routine.conversationId,
+      },
     },
     "routine.runs": {
       params: { routineId: f.ids.routine, limit: 10 },
@@ -1843,6 +1941,139 @@ const samples: Record<
         hasMore: false,
       },
     },
+    "bridge.list": {
+      params: {},
+      result: {
+        apps: [
+          {
+            id: "ext_0123456789abcdefghjkmnpqrs",
+            userId: "usr_0123456789abcdefghjkmnpqrs",
+            name: "Hermes",
+            slug: "hermes",
+            enabled: true,
+            botIds: ["bot_0123456789abcdefghjkmnpqrs"],
+            tokenPrefix: "boky_ext_AbCd",
+            webhookUrl: "https://hermes.example.com/hooks/boky",
+            hasWebhookSecret: true,
+            allowPrivateWebhook: false,
+            pendingOutboxCount: 2,
+            createdAt: 1_791_000_000_000,
+            updatedAt: 1_791_000_000_000,
+            lastSeenAt: null,
+          },
+        ],
+      },
+    },
+    "bridge.create": {
+      params: {
+        name: "Hermes",
+        slug: "hermes",
+        botIds: ["bot_0123456789abcdefghjkmnpqrs"],
+        webhookUrl: "https://hermes.example.com/hooks/boky",
+        generateWebhookSecret: true,
+        allowPrivateWebhook: false,
+      },
+      result: {
+        app: {
+          id: "ext_0123456789abcdefghjkmnpqrs",
+          userId: "usr_0123456789abcdefghjkmnpqrs",
+          name: "Hermes",
+          slug: "hermes",
+          enabled: true,
+          botIds: ["bot_0123456789abcdefghjkmnpqrs"],
+          tokenPrefix: "boky_ext_AbCd",
+          webhookUrl: "https://hermes.example.com/hooks/boky",
+          hasWebhookSecret: true,
+          allowPrivateWebhook: false,
+          pendingOutboxCount: 2,
+          createdAt: 1_791_000_000_000,
+          updatedAt: 1_791_000_000_000,
+          lastSeenAt: null,
+        },
+        token: `boky_ext_${"A".repeat(43)}`,
+        webhookSecret: "B".repeat(43),
+      },
+    },
+    "bridge.update": {
+      params: {
+        id: "ext_0123456789abcdefghjkmnpqrs",
+        name: "Hermes Agent",
+        botIds: [],
+        webhookUrl: null,
+        allowPrivateWebhook: true,
+        enabled: false,
+      },
+      result: {
+        app: {
+          id: "ext_0123456789abcdefghjkmnpqrs",
+          userId: "usr_0123456789abcdefghjkmnpqrs",
+          name: "Hermes",
+          slug: "hermes",
+          enabled: true,
+          botIds: ["bot_0123456789abcdefghjkmnpqrs"],
+          tokenPrefix: "boky_ext_AbCd",
+          webhookUrl: "https://hermes.example.com/hooks/boky",
+          hasWebhookSecret: true,
+          allowPrivateWebhook: false,
+          pendingOutboxCount: 2,
+          createdAt: 1_791_000_000_000,
+          updatedAt: 1_791_000_000_000,
+          lastSeenAt: null,
+        },
+      },
+    },
+    "bridge.rotateToken": {
+      params: { id: "ext_0123456789abcdefghjkmnpqrs" },
+      result: {
+        app: {
+          id: "ext_0123456789abcdefghjkmnpqrs",
+          userId: "usr_0123456789abcdefghjkmnpqrs",
+          name: "Hermes",
+          slug: "hermes",
+          enabled: true,
+          botIds: ["bot_0123456789abcdefghjkmnpqrs"],
+          tokenPrefix: "boky_ext_AbCd",
+          webhookUrl: "https://hermes.example.com/hooks/boky",
+          hasWebhookSecret: true,
+          allowPrivateWebhook: false,
+          pendingOutboxCount: 2,
+          createdAt: 1_791_000_000_000,
+          updatedAt: 1_791_000_000_000,
+          lastSeenAt: null,
+        },
+        token: `boky_ext_${"C".repeat(43)}`,
+      },
+    },
+    "bridge.rotateWebhookSecret": {
+      params: { id: "ext_0123456789abcdefghjkmnpqrs" },
+      result: {
+        app: {
+          id: "ext_0123456789abcdefghjkmnpqrs",
+          userId: "usr_0123456789abcdefghjkmnpqrs",
+          name: "Hermes",
+          slug: "hermes",
+          enabled: true,
+          botIds: ["bot_0123456789abcdefghjkmnpqrs"],
+          tokenPrefix: "boky_ext_AbCd",
+          webhookUrl: "https://hermes.example.com/hooks/boky",
+          hasWebhookSecret: true,
+          allowPrivateWebhook: false,
+          pendingOutboxCount: 2,
+          createdAt: 1_791_000_000_000,
+          updatedAt: 1_791_000_000_000,
+          lastSeenAt: null,
+        },
+        webhookSecret: "D".repeat(43),
+      },
+    },
+    "bridge.delete": {
+      params: { id: "ext_0123456789abcdefghjkmnpqrs" },
+      result: { ok: true },
+    },
+    "bridge.testWebhook": {
+      params: { id: "ext_0123456789abcdefghjkmnpqrs" },
+      result: { ok: true, status: 204, latencyMs: 42 },
+    },
     "git.bot.sync": {
       params: {
         botId: "bot_0123456789abcdefghjkmnpqrs",
@@ -1863,6 +2094,27 @@ const samples: Record<
             defaultBranch: "main",
             localPath:
               "/data/bots/bot_0123456789abcdefghjkmnpqrs/workspace/repos/git.example.com/acme/web-app",
+          },
+        ],
+      },
+    },
+    "git.workspace.diff": {
+      params: {
+        botId: "bot_0123456789abcdefghjkmnpqrs",
+      },
+      result: {
+        entries: [
+          {
+            label: "acme/web-app",
+            owner: "acme",
+            name: "web-app",
+            branch: "feat/power-user",
+            headSha: "abcdef123456",
+            dirty: true,
+            changedFiles: 1,
+            untrackedFiles: [],
+            diff: "diff --git a/src/index.ts b/src/index.ts\n--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1,2 @@\n export const ok = true;\n+export const live = true;\n",
+            truncated: false,
           },
         ],
       },
@@ -2337,6 +2589,17 @@ const samples: Record<
       params: { quarantineId: "q_held0001" },
       result: { status: "discarded" },
     },
+    "secret.discardAll": {
+      params: {},
+      result: { discarded: 3 },
+    },
+    "secret.saveToVault": {
+      params: {
+        quarantineId: "q_held0001",
+        name: "App OpenAI key",
+      },
+      result: { status: "kept" },
+    },
     "secret.sources": {
       params: {},
       result: {
@@ -2392,6 +2655,25 @@ const samples: Record<
           ...DEFAULT_NOTIFICATION_PREFERENCES,
           tasks: true,
           routines: false,
+        },
+      },
+    },
+    "user.preferences.get": {
+      params: {},
+      result: { preferences: { ...DEFAULT_UI_PREFERENCES } },
+    },
+    "user.preferences.set": {
+      params: {
+        themeScheme: "catppuccin" as const,
+        themeMode: "dark" as const,
+        dictationLanguage: "af",
+      },
+      result: {
+        preferences: {
+          ...DEFAULT_UI_PREFERENCES,
+          themeScheme: "catppuccin" as const,
+          themeMode: "dark" as const,
+          dictationLanguage: "af",
         },
       },
     },
@@ -2803,6 +3085,22 @@ describe("contract details", () => {
   test("chat.send needs a conversation or a bot", () => {
     expect(
       ChatSendParams.safeParse({ clientMessageId: "cm_0001abcd", text: "hi" })
+        .success,
+    ).toBe(false);
+  });
+
+  test("chat.send accepts only the target id for a quote", () => {
+    const input = {
+      clientMessageId: "cm_0001abcd",
+      conversationId: f.conversation.id,
+      text: "why?",
+      replyToMessageId: f.answer.id,
+    };
+    expect(
+      ChatSendParams.parse({ ...input, replyTo: { text: "forged" } }),
+    ).toEqual(input);
+    expect(
+      ChatSendParams.safeParse({ ...input, replyToMessageId: f.boss.id })
         .success,
     ).toBe(false);
   });
@@ -3336,6 +3634,103 @@ describe("notification preferences schemas and strict validation", () => {
     ).toBe(false);
   });
 
+  test("UiPreferences and UiPreferencesPatch validate closed scheme/mode enums and reject unknown keys", () => {
+    expect(UiPreferences.safeParse(DEFAULT_UI_PREFERENCES).success).toBe(true);
+    expect(UiPreferencesPatch.safeParse({}).success).toBe(true);
+    expect(
+      UiPreferencesPatch.safeParse({
+        themeScheme: "everforest",
+        themeMode: "light",
+      }).success,
+    ).toBe(true);
+    expect(
+      UiPreferencesPatch.safeParse({ themeScheme: "nonexistent" }).success,
+    ).toBe(false);
+    expect(UiPreferencesPatch.safeParse({ themeMode: "sepia" }).success).toBe(
+      false,
+    );
+    expect(
+      UiPreferences.safeParse({
+        ...DEFAULT_UI_PREFERENCES,
+        extra: "nope",
+      }).success,
+    ).toBe(false);
+  });
+
+  test("voice dictation preferences: defaults, older payloads, and strict validation", () => {
+    // A payload from before v129 still parses, with the dictation defaults filled in.
+    expect(
+      UiPreferences.parse({ themeScheme: "nord", themeMode: "dark" }),
+    ).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
+      themeScheme: "nord",
+      themeMode: "dark",
+    });
+    for (const ok of [
+      { dictationAutoSend: true },
+      { dictationLanguage: "auto" },
+      { dictationLanguage: "af" },
+      { dictationVocabulary: "BokyBot, Hilda, Speaches" },
+      { dictationVocabulary: "" },
+      { dictationShortcut: "" },
+      { dictationShortcut: "Ctrl+Shift+Space" },
+      { dictationShortcut: "Alt+D" },
+      { dictationShortcut: "Ctrl+Alt+Shift+Meta+F12" },
+    ]) {
+      expect(UiPreferencesPatch.safeParse(ok).success).toBe(true);
+    }
+    for (const bad of [
+      { dictationAutoSend: "yes" },
+      { dictationLanguage: "EN" },
+      { dictationLanguage: "eng" },
+      { dictationLanguage: "" },
+      { dictationVocabulary: "x".repeat(501) },
+      { dictationVocabulary: "line\nbreak" },
+      { dictationShortcut: "Space" },
+      { dictationShortcut: "Ctrl+Ctrl+K" },
+      { dictationShortcut: "Ctrl+Shift+Enter" },
+      { dictationShortcut: "Hyper+K" },
+    ]) {
+      expect(UiPreferencesPatch.safeParse(bad).success).toBe(false);
+    }
+    expect(
+      mergeUiPreferences(DEFAULT_UI_PREFERENCES, { dictationLanguage: "af" }),
+    ).toEqual({ ...DEFAULT_UI_PREFERENCES, dictationLanguage: "af" });
+    expect(
+      sameUiPreferences(DEFAULT_UI_PREFERENCES, {
+        ...DEFAULT_UI_PREFERENCES,
+        dictationAutoSend: true,
+      }),
+    ).toBe(false);
+    expect(
+      dictationPromptFromVocabulary(" BokyBot ,hilda,, Hilda ,  Speaches  "),
+    ).toBe("BokyBot, hilda, Speaches");
+    expect(dictationPromptFromVocabulary(" , ")).toBe("");
+  });
+
+  test("STT capability input accepts an optional language and prompt and refuses malformed ones", () => {
+    const audio = { attachmentId: "att_media00000" };
+    expect(
+      CapabilityInput.safeParse({ ...audio, language: "af", prompt: "BokyBot" })
+        .success,
+    ).toBe(true);
+    expect(
+      CapabilityInput.safeParse({ ...audio, language: "pt-BR" }).success,
+    ).toBe(true);
+    for (const bad of [
+      { language: "auto" },
+      { language: "en&x=1" },
+      { language: "" },
+      { prompt: "" },
+      { prompt: "a\u0000b" },
+      { prompt: "x".repeat(1001) },
+    ]) {
+      expect(CapabilityInput.safeParse({ ...audio, ...bad }).success).toBe(
+        false,
+      );
+    }
+  });
+
   test("parseInbound rejects unknown keys and non-boolean values on push.preferences.set with InvalidParams", () => {
     for (const params of [
       { extra: true },
@@ -3396,5 +3791,155 @@ describe("subscription usage schema", () => {
       ],
     });
     expect(parsed.success).toBe(true);
+  });
+});
+
+describe("approval mode names on the wire (decisions.md 2026-12-16)", () => {
+  test("approval.setBotDeviceMode takes a mode, a legacy name or null, and nothing else", () => {
+    const params = ClientToHub["approval.setBotDeviceMode"].params;
+    const base = { botId: f.ids.boss, deviceId: f.ids.pc };
+    expect(params.parse({ ...base, mode: "smart" })).toEqual({
+      ...base,
+      mode: "auto",
+    } as never);
+    expect(params.parse({ ...base, mode: null })).toEqual({
+      ...base,
+      mode: null,
+    } as never);
+    expect(params.safeParse({ ...base, mode: "custom" }).success).toBe(false);
+    expect(params.safeParse({ ...base }).success).toBe(false);
+    expect(
+      params.safeParse({ ...base, mode: "yolo", userId: f.ids.member }).success,
+    ).toBe(false);
+  });
+
+  test("approval.botDeviceMode.changed carries a mode or null", () => {
+    const event = {
+      seq: 1,
+      ts: 1,
+      type: "approval.botDeviceMode.changed",
+      data: { botId: f.ids.boss, deviceId: f.ids.pc, mode: null },
+    };
+    expect(Event.parse(event)).toEqual(event as never);
+    expect(
+      Event.safeParse({ ...event, data: { ...event.data, mode: "sometimes" } })
+        .success,
+    ).toBe(false);
+  });
+
+  test("user.setApprovalMode and device.setPolicy accept legacy names as the new modes", () => {
+    const cases: [string, string][] = [
+      ["manual", "paranoid"],
+      ["cautious", "paranoid"],
+      ["ask", "paranoid"],
+      ["smart", "auto"],
+      ["off", "yolo"],
+      ["bypass", "yolo"],
+      ["paranoid", "paranoid"],
+      ["auto", "auto"],
+      ["yolo", "yolo"],
+    ];
+    for (const [raw, mode] of cases) {
+      expect(
+        ClientToHub["user.setApprovalMode"].params.parse({ mode: raw }),
+      ).toEqual({ mode } as never);
+      expect(
+        ClientToHub["device.setPolicy"].params.parse({
+          deviceId: f.ids.vm,
+          mode: raw,
+        }),
+      ).toEqual({ deviceId: f.ids.vm, mode } as never);
+    }
+  });
+
+  test("an unknown mode name is refused", () => {
+    expect(
+      ClientToHub["user.setApprovalMode"].params.safeParse({ mode: "custom" })
+        .success,
+    ).toBe(false);
+    expect(
+      ClientToHub["device.setPolicy"].params.safeParse({
+        deviceId: f.ids.vm,
+        mode: "sometimes",
+      }).success,
+    ).toBe(false);
+  });
+});
+
+test("guided sign-in preserves a bounded attempt id on start and scan, and accepts older Hubs", () => {
+  for (const attemptId of [undefined, "a".repeat(64), "", "a".repeat(65)]) {
+    const fields = attemptId === undefined ? {} : { attemptId };
+    const valid = attemptId === undefined || attemptId.length === 64;
+    const start = { ok: true, ...fields };
+    const scan = {
+      harnesses: [],
+      activeLogin: {
+        runtimeId: "claude-code",
+        state: "starting",
+        ...fields,
+      } as const,
+    };
+    for (const [method, result] of [
+      ["runtime.login.start", start],
+      ["runtime.scan", scan],
+    ] as const) {
+      const parsed = parseResult(ClientToHub, method, result);
+      expect(parsed.ok).toBe(valid);
+      if (parsed.ok) expect(parsed.result).toEqual(result);
+    }
+  }
+});
+
+describe("device.rename wire validation", () => {
+  test("trims valid names, accepts null reset, and rejects empty, overlong, or control-char names", () => {
+    const ok = ClientToHub["device.rename"].params.safeParse({
+      deviceId: f.ids.pc,
+      name: "  Devbox  ",
+    });
+    expect(ok.success).toBe(true);
+    if (ok.success) expect(ok.data.name).toBe("Devbox");
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: null,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "   ",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "a".repeat(81),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "Devbox\nInjected",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "Devbox\u202Eevil",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "Devbox",
+        extra: true,
+      }).success,
+    ).toBe(false);
   });
 });

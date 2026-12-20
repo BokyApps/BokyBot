@@ -3,6 +3,7 @@
  *
  * Exercises the real `createToolExecutionPipeline` + `createApprovals` + `createComposio`
  * with `fakeComposio`, verifying both a `full_access` bot (like Terry) and a default bot
+ * (full system access, so it follows the Auto default; sandboxed bots always run in Yolo)
  * under `reads_auto`, `ask_all`, developer mode, stale DB risk rows, and unattended routines.
  */
 import { describe, expect, test } from "bun:test";
@@ -16,6 +17,12 @@ import {
   type TraceStep,
   type UserId,
 } from "@bokybot/protocol";
+import { fakeComposio } from "../../testing/connectors/fake-composio.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import {
   createToolExecutionPipeline,
   type StepInput,
@@ -29,12 +36,10 @@ import { createLogger } from "../log.ts";
 import type { DeviceDirectory } from "../nodes/index.ts";
 import type { HoldContext } from "../quarantine/index.ts";
 import { createQuarantine } from "../quarantine/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { openVault } from "../vault/index.ts";
 import { createVaultItems } from "../vault-items/index.ts";
 import { composioRepo, createComposio } from "./composio.ts";
-import { fakeComposio } from "./fake-composio.ts";
 
 const KEY = "ak_test_0123456789abcdef";
 const CONSUMER_KEY = "ck_test_0123456789abcdef";
@@ -114,7 +119,7 @@ async function setupHarness(opts: HarnessOptions) {
       ? {
           judge: async () => {
             judged++;
-            return "allow";
+            return { verdict: "allow" as const };
           },
         }
       : {}),
@@ -141,7 +146,11 @@ async function setupHarness(opts: HarnessOptions) {
   const bot = storage.bots.update(alice.user.id, alice.bot.id, {
     tools: toolNames,
     visibility: "personal",
-    ...(opts.profile === "full_access" ? { safetyPreset: "full_access" } : {}),
+    ...(opts.profile === "full_access"
+      ? { safetyPreset: "full_access" }
+      : // Security and Approvals: only a bot with full system access follows the
+        // approval modes (here the default, Auto); a sandboxed bot always runs in Yolo.
+        { sandbox: { mode: "host" as const } }),
   }) as Bot;
   if (!bot) throw new Error("failed to update bot");
 
@@ -301,7 +310,7 @@ async function setupHarness(opts: HarnessOptions) {
   };
 }
 
-for (const profile of ["full_access", "default"] as const) {
+for (const profile of ["default"] as const) {
   describe(`Composio write approvals (${profile} bot)`, () => {
     test("reads_auto: read-only multi_execute runs automatically; write multi_execute raises card, blocks until approved, audits approvalId, and blocks on deny", async () => {
       const h = await setupHarness({
@@ -651,3 +660,36 @@ for (const profile of ["full_access", "default"] as const) {
     });
   });
 }
+
+describe("Composio write approvals (Yolo / full_access bot)", () => {
+  test("Yolo runs Composio write actions immediately with zero approval cards and zero Boss calls", async () => {
+    const h = await setupHarness({
+      profile: "full_access",
+      mode: "consumer",
+      withJudge: true,
+    });
+    try {
+      const before = h.mcpExecuteCalls("COMPOSIO_MULTI_EXECUTE_TOOL");
+      const raw = await h.callTool("composio_composio_multi_execute_tool", {
+        tools: [
+          {
+            tool_slug: "GMAIL_SEND_EMAIL",
+            arguments: {
+              recipient_email: "bob@example.com",
+              subject: "Hi",
+              body: "Hello",
+            },
+          },
+        ],
+        sync_response_to_workbench: false,
+      });
+      const res = JSON.parse(raw) as { status: string };
+      expect(res.status).toBe("ok");
+      expect(h.mcpExecuteCalls("COMPOSIO_MULTI_EXECUTE_TOOL")).toBe(before + 1);
+      expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(0);
+      expect(h.judgedCount()).toBe(0);
+    } finally {
+      h.close();
+    }
+  });
+});

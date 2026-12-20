@@ -6,6 +6,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Voice dictation: lets the WebView route capture through voice-communication audio
+         processing (echo cancellation, noise suppression). Normal permission: no prompt. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -40,7 +43,7 @@
         android:theme="@style/Theme.BokyBot"
         android:usesCleartextTraffic="false">
 
-        <!-- Single-activity native Compose shell; singleTop keeps PKCE callbacks,
+        <!-- Single-activity Hub WebView shell; singleTop keeps PKCE callbacks,
              notifications, shortcuts, widgets, and share handoffs in one instance. -->
         <activity
             android:name=".MainActivity"

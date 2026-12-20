@@ -19,12 +19,12 @@ import {
   type SecretRequest,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { CallToAuthorize } from "../agent/runs/types.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createTerminalSessions } from "../nodes/terminal-sessions.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { captureLogs } from "../testing.ts";
 import type { HubToolContext } from "../tools/types.ts";
 import { openVault } from "../vault/index.ts";
 import { createSecrets } from "./index.ts";

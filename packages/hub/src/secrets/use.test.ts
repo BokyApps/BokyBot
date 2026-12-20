@@ -9,11 +9,11 @@ import {
   type SecretUse,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
+import { captureLogs } from "../../testing/testing.ts";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
 import type { PinnedInit } from "../net/egress.ts";
 import { type ToolCallRequest, ToolRouteError } from "../nodes/router.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
-import { captureLogs } from "../testing.ts";
 import type { HubTool } from "../tools/types.ts";
 import {
   createSecretUses,
@@ -121,17 +121,24 @@ function setup(
   const run = (
     name: string,
     args: Record<string, unknown>,
-    over: { userId?: UserId; unattended?: boolean } = {},
+    over: {
+      userId?: UserId;
+      unattended?: boolean;
+      allowedDevices?: "all" | DeviceId[];
+    } = {},
   ) =>
     (byName.get(name) as HubTool).run(args, {
-      userId: alice.user.id,
+      userId: over.userId ?? alice.user.id,
       bot,
       runId: alice.run.id,
       callId: newId("toolCall"),
       conversationId: alice.conversation.id,
       tainted: false,
       signal: new AbortController().signal,
-      ...over,
+      ...(over.unattended !== undefined ? { unattended: over.unattended } : {}),
+      ...(over.allowedDevices !== undefined
+        ? { allowedDevices: over.allowedDevices }
+        : {}),
     });
   return {
     storage,
@@ -411,5 +418,11 @@ describe("secret_write_file (H-62)", () => {
     });
     const out = await h.run(SECRET_WRITE_FILE_TOOL, write);
     expect(out.error?.code).toBe("device_offline");
+  });
+
+  test("run-scoped allowedDevices confines secret_write_file over bot defaults (INV-12, INV-16)", async () => {
+    const h = setup(FILE);
+    await h.run(SECRET_WRITE_FILE_TOOL, write, { allowedDevices: [] });
+    expect(h.routed[0]?.allowedDevices).toEqual([]);
   });
 });

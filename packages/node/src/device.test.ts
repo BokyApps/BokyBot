@@ -13,16 +13,20 @@ import { fileURLToPath } from "node:url";
 import { DeviceInfo } from "@bokybot/protocol";
 import { clearDesktopSessionCache } from "./desktop/session.ts";
 import {
+  canReplaceBinary,
   cleanLabel,
   collectDeviceInfo,
+  collectSelfUpdateInfo,
   type DeviceProbe,
   detectShells,
   detectTools,
   hostProbe,
+  isCompiledMain,
   MAX_DEVICE_ENTRIES,
   NODE_VERSION,
   PROBE_TOTAL_MS,
   probeEnv,
+  type SelfUpdateProbe,
   shellCandidates,
   TOOL_SPECS,
   type ToolSpec,
@@ -762,5 +766,144 @@ describe("SEC-15: a host probe never inherits the node's environment (RT-04)", (
       delete process.env.BOKY_PROBE_CANARY;
       delete process.env.SERVICE_SECRET;
     }
+  });
+});
+
+describe("self-update inspection (NU-01)", () => {
+  const SHA = "f".repeat(64);
+  const probe = (over: Partial<SelfUpdateProbe> = {}): SelfUpdateProbe => ({
+    platform: "linux",
+    arch: "x64",
+    execPath: "/home/me/.local/bin/bokybot-node",
+    main: "/$bunfs/root/bokybot-node",
+    realpath: (p) => p,
+    hash: async () => SHA,
+    canReplace: () => true,
+    ...over,
+  });
+
+  test("a compiled, writable binary can update itself", async () => {
+    const info = await collectSelfUpdateInfo(probe());
+    expect(info).toEqual({
+      compiled: true,
+      targetName: "bokybot-node-linux-x64",
+      binPath: "/home/me/.local/bin/bokybot-node",
+      sha256: SHA,
+      supported: true,
+      writable: true,
+      reason: "ok",
+    });
+  });
+
+  test("a root-owned install folder is reported as not writable, not an error", async () => {
+    const info = await collectSelfUpdateInfo(
+      probe({
+        execPath: "/usr/local/bin/bokybot-node",
+        canReplace: () => false,
+      }),
+    );
+    expect(info).toMatchObject({
+      supported: false,
+      writable: false,
+      reason: "not_writable",
+      sha256: SHA,
+    });
+  });
+
+  test("bun run is not compiled and never hashes anything", async () => {
+    let hashed = 0;
+    const info = await collectSelfUpdateInfo(
+      probe({
+        execPath: "/usr/bin/bun",
+        main: "/src/packages/node/src/cli.ts",
+        hash: async () => {
+          hashed++;
+          return SHA;
+        },
+      }),
+    );
+    expect(info.reason).toBe("not_compiled");
+    expect(info.sha256).toBeUndefined();
+    expect(hashed).toBe(0);
+  });
+
+  test("an OS or CPU the Hub doesn't build for is unsupported", async () => {
+    const info = await collectSelfUpdateInfo(probe({ arch: "ia32" }));
+    expect(info).toMatchObject({ reason: "unsupported_os", supported: false });
+    expect(info.targetName).toBeUndefined();
+  });
+
+  test("the symlink is resolved, so the real binary is the one replaced", async () => {
+    const seen: string[] = [];
+    const info = await collectSelfUpdateInfo(
+      probe({
+        execPath: "/usr/local/bin/bokybot-node",
+        realpath: () => "/opt/bokybot/bokybot-node",
+        canReplace: (dir, bin) => {
+          seen.push(dir, bin);
+          return true;
+        },
+      }),
+    );
+    expect(info.binPath).toBe("/opt/bokybot/bokybot-node");
+    expect(seen).toEqual(["/opt/bokybot", "/opt/bokybot/bokybot-node"]);
+  });
+
+  test("compiled detection", () => {
+    expect(isCompiledMain("/$bunfs/root/x", "/a/bokybot-node")).toBe(true);
+    expect(isCompiledMain("B:/~BUN/root/x", "C:\\b\\bokybot-node.exe")).toBe(
+      true,
+    );
+    expect(isCompiledMain("/$bunfs/root/x", "/usr/bin/bun")).toBe(false);
+    expect(isCompiledMain("/src/cli.ts", "/a/bokybot-node")).toBe(false);
+    expect(isCompiledMain(undefined, "/a/bokybot-node")).toBe(false);
+  });
+
+  test("canReplaceBinary checks the real folder", () => {
+    if (process.platform === "win32") return;
+    const dir = mkdtempSync(join(tmpdir(), "nu01-dev-"));
+    try {
+      const bin = join(dir, "bokybot-node");
+      writeFileSync(bin, "x");
+      expect(canReplaceBinary(dir, bin)).toBe(true);
+      expect(canReplaceBinary(dir, join(dir, "missing"))).toBe(false);
+      if (process.getuid?.() !== 0) {
+        chmodSync(dir, 0o555);
+        expect(canReplaceBinary(dir, bin)).toBe(false);
+        chmodSync(dir, 0o755);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the report carries the commit, digest and self-update status", async () => {
+    const info = await collectDeviceInfo({
+      probe: { which: () => undefined, run: async () => "" },
+      desktop: {
+        env: {},
+        run: () => Promise.resolve(undefined),
+        isSocket: () => false,
+      },
+      selfUpdate: probe(),
+    });
+    expect(info.nodeBinarySha256).toBe(SHA);
+    expect(info.selfUpdate).toEqual({
+      supported: true,
+      writable: true,
+      reason: "ok",
+    });
+    expect(DeviceInfo.safeParse(info).success).toBe(true);
+    const without = await collectDeviceInfo({
+      probe: { which: () => undefined, run: async () => "" },
+      desktop: {
+        env: {},
+        run: () => Promise.resolve(undefined),
+        isSocket: () => false,
+      },
+      selfUpdate: false,
+    });
+    expect(without.selfUpdate).toBeUndefined();
+    expect(without.nodeBinarySha256).toBeUndefined();
   });
 });

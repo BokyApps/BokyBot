@@ -257,7 +257,7 @@ function checkRecipe(findings: Finding[], root: string): void {
   }
   const required: ReadonlyArray<[string, string]> = [
     ["Categories:", "recipe.categories"],
-    ["License: AGPL-3.0-only", "recipe.license"],
+    ["License: MIT", "recipe.license"],
     ["SourceCode: https://github.com/BokyApps/BokyBot", "recipe.sourcecode"],
     ["RepoType: git", "recipe.repotype"],
     ["Repo: https://github.com/BokyApps/BokyBot.git", "recipe.repo"],

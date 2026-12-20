@@ -8,9 +8,21 @@
  */
 export { needsUserConfirmation } from "./approval-confirm.ts";
 export {
+  type ApprovalSettings,
+  applyApprovalSettingsEvent,
+  effectiveModeFor,
+  overrideFor,
+  withOverride,
+} from "./approval-settings.ts";
+export {
   attachmentPath,
   attachmentUrl,
+  type JpegExtent,
+  jpegExtent,
+  needsJpegRepair,
+  normalizeJpegArrayBuffer,
   readBlobBytes,
+  repairJpegLossless,
   UploadError,
   type UploadFileOptions,
   uploadFile,
@@ -52,6 +64,25 @@ export {
   HUB_KEY_PINNING_ENFORCED,
   hubKeyStoreKey,
 } from "./hub-key.ts";
+export {
+  type Context2D,
+  countPaintedPixels,
+  createPaintSurface,
+  type DecodedImage,
+  decodeImageBlob,
+  meetsCoverage,
+  type PaintCount,
+  type PaintCoverage,
+  type PaintSurface,
+  paintOverWhite,
+  paintSurfaceFactories,
+  UnpaintedCanvasError,
+} from "./image-canvas.ts";
+export {
+  createLiveTextStore,
+  type LiveTextEntry,
+  type LiveTextStore,
+} from "./live-text.ts";
 export type {
   ConversationMessages,
   HubState,

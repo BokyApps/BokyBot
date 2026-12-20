@@ -33,6 +33,7 @@ import type {
   DeviceId,
   EmailAddressId,
   Event,
+  ExternalAppId,
   GitAccountId,
   MemoryWriteId,
   ModelRef,
@@ -52,9 +53,11 @@ import type {
   TakeoverFrame,
   TakeoverInput,
   TakeoverViewport,
+  TraceStep,
   User,
 } from "@bokybot/protocol";
 import {
+  CLIENT_FEATURE_RUN_TEXT,
   CLIENT_FEATURE_SECRET_SUDO,
   CLIENT_FEATURE_SECRET_TERMINAL,
   ClientToHub,
@@ -69,8 +72,14 @@ import {
   parseInbound,
   parseResult,
   RpcError,
+  UiPreferences,
 } from "@bokybot/protocol";
-import { createIdbCache, type HubCache, noopCache } from "./cache.ts";
+import {
+  createIdbCache,
+  type HubCache,
+  noopCache,
+  parseSnapshot,
+} from "./cache.ts";
 import { ClientError, isTransient } from "./errors.ts";
 import {
   checkHubKey,
@@ -81,7 +90,13 @@ import {
   hubKeyStoreKey,
   isPinnedFingerprint,
 } from "./hub-key.ts";
-import { createStore, type HubStore, toSnapshot } from "./store.ts";
+import { createLiveTextStore, type LiveTextStore } from "./live-text.ts";
+import {
+  createStore,
+  type HubStore,
+  type PersistedSnapshot,
+  toSnapshot,
+} from "./store.ts";
 import { normalizeHubUrl } from "./url.ts";
 
 // ── Public types ────────────────────────────────────────────────────────────────
@@ -192,8 +207,10 @@ export interface HubClientOptions {
   heartbeat?: { minMs?: number; maxMs?: number };
   /** How many times `chatSend` tries (the same `clientMessageId` each time). Default 3. */
   sendAttempts?: number;
-  /** How long writes to the cache are batched. Default 250 ms. */
+  /** How long writes to the cache are debounced. Default 1000 ms (1 s). */
   persistDelayMs?: number;
+  /** Maximum delay before a continuous stream of durable events flushes to IndexedDB. Default 5000 ms (5 s). */
+  persistMaxWaitMs?: number;
   /** Wipe the local cache and state when the Hub refuses the token (T3.11). Default true. */
   clearCacheOnAuthFailure?: boolean;
   /**
@@ -211,6 +228,20 @@ export interface HubClientOptions {
   random?: () => number;
   /** Called with errors worth surfacing (a failed attempt, a protocol violation). Never gets the token. */
   onError?: (error: unknown) => void;
+  /**
+   * Filter for historical `trace.step` events on `client.subscribe`. Default `"live"`
+   * skips historical trace step replay while still streaming live steps for active runs;
+   * pass `"all"` for legacy full replay.
+   */
+  includeTraces?: "all" | "live" | "none";
+  /**
+   * Whether fresh connects (`lastSeq === 0` or after `CursorExpired`) attempt
+   * `GET /api/client/bootstrap` before `client.subscribe`. Defaults to true for session
+   * auth when using native sockets or custom `fetch`, falling back cleanly on error.
+   */
+  bootstrap?: boolean;
+  /** Optional `fetch` implementation (for bootstrap requests in tests). */
+  fetch?: typeof fetch;
 }
 
 export type ChatSendInput = Omit<
@@ -240,6 +271,70 @@ const DEFAULT_RECONNECT: ReconnectOptions = {
 const MAX_INVALID_FRAMES = 5;
 /** Events are applied in batches; a batch is flushed at this size even before the timer. */
 const MAX_BATCH = 512;
+const BOOTSTRAP_MESSAGES_PER_CONVERSATION = 100;
+
+function bootstrapUrlFromWs(wsUrl: string): string {
+  const url = new URL(wsUrl);
+  url.protocol =
+    url.protocol === "wss:"
+      ? "https:"
+      : url.protocol === "ws:"
+        ? "http:"
+        : url.protocol;
+  url.pathname = "/api/client/bootstrap";
+  url.search = `?messagesPerConversation=${BOOTSTRAP_MESSAGES_PER_CONVERSATION}`;
+  url.hash = "";
+  return url.toString();
+}
+
+function parseBootstrapSnapshot(raw: unknown): PersistedSnapshot | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.activeRuns) || !Array.isArray(r.recentRuns)) {
+    return undefined;
+  }
+  if (
+    typeof r.recentMessages !== "object" ||
+    r.recentMessages === null ||
+    Array.isArray(r.recentMessages)
+  ) {
+    return undefined;
+  }
+  const messages: unknown[] = [];
+  for (const list of Object.values(
+    r.recentMessages as Record<string, unknown>,
+  )) {
+    if (!Array.isArray(list)) return undefined;
+    for (const msg of list) messages.push(msg);
+  }
+  const runsById = new Map<string, unknown>();
+  for (const item of [...r.recentRuns, ...r.activeRuns]) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      return undefined;
+    }
+    const id = (item as { id?: unknown }).id;
+    if (typeof id !== "string" || id.length === 0) return undefined;
+    runsById.set(id, item);
+  }
+  const parsed = parseSnapshot({
+    lastSeq: r.headSeq,
+    conversations: r.conversations,
+    messages,
+    runs: [...runsById.values()],
+    steps: [],
+    approvals: r.pendingApprovals,
+    secretRequests: r.pendingSecrets,
+    quarantines: r.pendingQuarantines ?? [],
+    devices: r.devices,
+    tasks: r.tasks,
+    deleted: [],
+  });
+  if (!parsed) return undefined;
+  const runs = [...parsed.runs].sort((a, b) => a.startedAt - b.startedAt);
+  return { ...parsed, runs };
+}
 
 const ID_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -341,6 +436,7 @@ class Session {
   headSeq = 0;
   authedAt = 0;
   lastSentAt = Date.now();
+  lastReceivedAt = Date.now();
   /**
    * Set synchronously when the Hub answers a handshake request with an error that retrying
    * can't fix, so the owner sees it even if the socket's `close` is delivered before the
@@ -437,14 +533,16 @@ class Session {
   }
 
   /**
-   * Pings when we've sent nothing for `intervalMs`, and drops the connection if a ping gets
-   * no answer: that is how a half-open connection is noticed.
+   * Pings when the connection has been quiet in both directions for `intervalMs`, and
+   * drops the connection if a ping gets no answer: that is how a half-open connection is
+   * noticed without falsely dropping an active initial replay.
    */
   startHeartbeat(intervalMs: number, pingTimeoutMs: number): void {
     this.#heartbeat = setInterval(
       () => {
         if (this.#closed || this.#pingOutstanding) return;
-        if (Date.now() - this.lastSentAt < intervalMs) return;
+        const lastActivityAt = Math.max(this.lastSentAt, this.lastReceivedAt);
+        if (Date.now() - lastActivityAt < intervalMs) return;
         this.#pingOutstanding = true;
         this.request("ping", { t: Date.now() }, pingTimeoutMs).then(
           () => {
@@ -529,6 +627,9 @@ class Session {
       data,
       this.authed ? LIMITS.frameBytes : LIMITS.preAuthFrameBytes,
     );
+    if (frame.kind !== "invalid") {
+      this.lastReceivedAt = Date.now();
+    }
     switch (frame.kind) {
       case "invalid":
         this.#strike();
@@ -611,6 +712,7 @@ class Session {
 // ── The client ──────────────────────────────────────────────────────────────────
 
 interface ResolvedOptions {
+  session: boolean;
   clientInfo: { name: string; version: string };
   requestTimeoutMs: number;
   reconnect: ReconnectOptions;
@@ -618,9 +720,13 @@ interface ResolvedOptions {
   maxHeartbeatMs: number;
   sendAttempts: number;
   persistDelayMs: number;
+  persistMaxWaitMs: number;
   clearCacheOnAuthFailure: boolean;
   hubKeyStore: HubKeyStore | undefined;
   hubKeyPinningEnforced: boolean;
+  includeTraces: "all" | "live" | "none";
+  bootstrap: boolean;
+  fetchImpl: typeof fetch | undefined;
   random: () => number;
   makeSocket: (url: string) => WebSocket;
   onError: ((error: unknown) => void) | undefined;
@@ -683,6 +789,8 @@ interface Waiter {
 export class HubClient {
   /** The local state. Subscribe to it, or use the React hooks. */
   readonly store: HubStore;
+  /** Non-persisted buffer of live incremental reply text from `run.text` events. */
+  readonly liveText: LiveTextStore;
   /** The normalized Hub URL. */
   readonly url: string;
 
@@ -733,6 +841,7 @@ export class HubClient {
   /** The state last handed to the cache, to skip writes of an unchanged state. */
   #persisted: unknown;
   #persistTimer: ReturnType<typeof setTimeout> | undefined;
+  #persistDeadline: number | undefined;
   /** Cache operations run one at a time, in order. */
   #chain: Promise<void> = Promise.resolve();
   #envBound = false;
@@ -773,6 +882,7 @@ export class HubClient {
           : () => sessionToken;
     const reconnect = { ...DEFAULT_RECONNECT, ...options.reconnect };
     this.#o = {
+      session: options.session === true,
       clientInfo: options.clientInfo ?? {
         name: "bokybot-client",
         version: "0.0.0",
@@ -782,7 +892,11 @@ export class HubClient {
       minHeartbeatMs: options.heartbeat?.minMs ?? 1000,
       maxHeartbeatMs: options.heartbeat?.maxMs ?? 120_000,
       sendAttempts: Math.max(1, options.sendAttempts ?? 3),
-      persistDelayMs: options.persistDelayMs ?? 250,
+      persistDelayMs: options.persistDelayMs ?? 1_000,
+      persistMaxWaitMs: Math.max(
+        options.persistDelayMs ?? 1_000,
+        options.persistMaxWaitMs ?? 5_000,
+      ),
       clearCacheOnAuthFailure: options.clearCacheOnAuthFailure ?? true,
       hubKeyStore:
         options.hubKeyStore === false
@@ -790,6 +904,14 @@ export class HubClient {
           : (options.hubKeyStore ?? defaultHubKeyStore()),
       hubKeyPinningEnforced:
         options.hubKeyPinningEnforced ?? HUB_KEY_PINNING_ENFORCED,
+      includeTraces: options.includeTraces ?? "live",
+      bootstrap:
+        options.bootstrap ??
+        ((options.session === true || sessionToken !== undefined) &&
+          (options.webSocket === undefined || options.fetch !== undefined)),
+      fetchImpl:
+        options.fetch ??
+        (typeof fetch === "function" ? fetch.bind(globalThis) : undefined),
       random: options.random ?? Math.random,
       makeSocket:
         options.webSocket ??
@@ -810,6 +932,7 @@ export class HubClient {
             ...(options.indexedDB ? { indexedDB: options.indexedDB } : {}),
           }));
     this.store = createStore();
+    this.liveText = createLiveTextStore();
   }
 
   // ── Connection state ──────────────────────────────────────────────────────────
@@ -1025,6 +1148,22 @@ export class HubClient {
     return this.#request("run.cancel", { runId });
   }
 
+  /** Fetches all trace steps for one run and stores them locally. */
+  async runTraceSteps(runId: RunId): Promise<readonly TraceStep[]> {
+    const r = await this.#request("run.traceSteps", { runId });
+    this.store.putTraceSteps(runId, r.steps);
+    return r.steps;
+  }
+
+  /** Fetches a page of messages for one conversation and stores them locally. */
+  async conversationMessages(
+    params: ParamsIn<typeof ClientToHub, "conversation.messages">,
+  ): Promise<ResultOf<typeof ClientToHub, "conversation.messages">> {
+    const r = await this.#request("conversation.messages", params);
+    this.store.putMessages(params.conversationId, r.messages);
+    return r;
+  }
+
   /**
    * OB-32: restarts a conversation's bots: stops its running turn and drops their runtime
    * sessions, so the next message starts fresh. The messages stay.
@@ -1188,6 +1327,20 @@ export class HubClient {
     return this.#request("secret.discard", { quarantineId });
   }
 
+  /** Deletes every pending held secret of the caller now; placeholders stay. */
+  secretDiscardAll(): Promise<
+    ResultOf<typeof ClientToHub, "secret.discardAll">
+  > {
+    return this.#request("secret.discardAll", {});
+  }
+
+  /** Moves a pending held secret into the caller's Secret Vault in one step. */
+  secretSaveToVault(
+    input: ParamsIn<typeof ClientToHub, "secret.saveToVault">,
+  ): Promise<ResultOf<typeof ClientToHub, "secret.saveToVault">> {
+    return this.#request("secret.saveToVault", input);
+  }
+
   /** The places a secret was found, newest first (H-66): reading there asks again. */
   secretSources(): Promise<ResultOf<typeof ClientToHub, "secret.sources">> {
     return this.#request("secret.sources", {});
@@ -1227,6 +1380,57 @@ export class HubClient {
     id: ConnectorId,
   ): Promise<ResultOf<typeof ClientToHub, "connector.test">> {
     return this.#request("connector.test", { id });
+  }
+
+  // External Bot Bridge: Settings → Connectors → External bot apps. A raw token comes back
+  // only from create and rotateToken, and a webhook secret only from create and
+  // rotateWebhookSecret; the list never carries either.
+
+  /** The caller's external apps. */
+  bridgeList(): Promise<ResultOf<typeof ClientToHub, "bridge.list">> {
+    return this.#request("bridge.list", {});
+  }
+
+  /** Links a new external app to some of the caller's bots; returns its token once. */
+  bridgeCreate(
+    input: ParamsIn<typeof ClientToHub, "bridge.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.create">> {
+    return this.#request("bridge.create", input);
+  }
+
+  /** Renames, re-links, enables/disables or re-points the webhook of one app. */
+  bridgeUpdate(
+    input: ParamsIn<typeof ClientToHub, "bridge.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.update">> {
+    return this.#request("bridge.update", input);
+  }
+
+  /** A new bearer token for the app; the old one stops working at once. */
+  bridgeRotateToken(
+    id: ExternalAppId,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.rotateToken">> {
+    return this.#request("bridge.rotateToken", { id });
+  }
+
+  /** A new webhook signing secret for the app; the old one stops signing. */
+  bridgeRotateWebhookSecret(
+    id: ExternalAppId,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.rotateWebhookSecret">> {
+    return this.#request("bridge.rotateWebhookSecret", { id });
+  }
+
+  /** Deletes the app, its token, webhook secret and outbox. Its threads stay as chats. */
+  bridgeDelete(
+    id: ExternalAppId,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.delete">> {
+    return this.#request("bridge.delete", { id });
+  }
+
+  /** Sends a signed `ping` to the app's webhook and reports status and latency. */
+  bridgeTestWebhook(
+    id: ExternalAppId,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.testWebhook">> {
+    return this.#request("bridge.testWebhook", { id });
   }
 
   /** Connected GitHub and self-hosted Forgejo PAT accounts. */
@@ -1274,6 +1478,13 @@ export class HubClient {
     input: ParamsIn<typeof ClientToHub, "git.bot.sync">,
   ): Promise<ResultOf<typeof ClientToHub, "git.bot.sync">> {
     return this.#request("git.bot.sync", input);
+  }
+
+  /** Reads unified git diffs for the repositories and workspace of an owned bot. */
+  gitWorkspaceDiff(
+    input: ParamsIn<typeof ClientToHub, "git.workspace.diff">,
+  ): Promise<ResultOf<typeof ClientToHub, "git.workspace.diff">> {
+    return this.#request("git.workspace.diff", input);
   }
 
   // CN-09: Composio, the optional "lots of apps" connector. Its status never carries the
@@ -1685,6 +1896,17 @@ export class HubClient {
     return this.#request("device.deny", { userCode });
   }
 
+  /**
+   * Renames one of this user's active devices, or resets it back to its default name when
+   * `name` is `null`. Does not require recent sign-in.
+   */
+  deviceRename(
+    deviceId: DeviceId,
+    name: string | null,
+  ): Promise<ResultOf<typeof ClientToHub, "device.rename">> {
+    return this.#request("device.rename", { deviceId, name });
+  }
+
   /** Revokes one of this user's devices: its key stops working at once. Needs step-up. */
   deviceRevoke(
     deviceId: DeviceId,
@@ -1734,12 +1956,40 @@ export class HubClient {
 
   /**
    * The caller's approval mode (H-13): applied to every device they own, then each can be set
-   * on its own. Needs a recent sign-in (`ReauthRequired` otherwise).
+   * on its own. The user-scoped event updates every live connection, including this one.
    */
   setApprovalMode(
     mode: ApprovalMode,
   ): Promise<ResultOf<typeof ClientToHub, "user.setApprovalMode">> {
     return this.#request("user.setApprovalMode", { mode });
+  }
+
+  /**
+   * Security and Approvals: the signed-in user's default mode, their per-bot, per-device
+   * overrides, and the bots and devices to draw them for. Keep it live with
+   * `applyApprovalSettingsEvent` on `subscribeEvents`.
+   */
+  getApprovalSettings(): Promise<
+    ResultOf<typeof ClientToHub, "approval.settings.get">
+  > {
+    return this.#request("approval.settings.get", {});
+  }
+
+  /**
+   * Security and Approvals: sets one of the user's own bots' approval mode on one of their
+   * devices, or clears it back to the default with `null`. Applies while the bot has full
+   * system access; every connected client hears `approval.botDeviceMode.changed`.
+   */
+  setBotDeviceApprovalMode(
+    botId: BotId,
+    deviceId: DeviceId,
+    mode: ApprovalMode | null,
+  ): Promise<ResultOf<typeof ClientToHub, "approval.setBotDeviceMode">> {
+    return this.#request("approval.setBotDeviceMode", {
+      botId,
+      deviceId,
+      mode,
+    });
   }
 
   /**
@@ -1750,6 +2000,41 @@ export class HubClient {
     deviceId: DeviceId,
   ): Promise<ResultOf<typeof ClientToHub, "device.revokeProxyTokens">> {
     return this.#request("device.revokeProxyTokens", { deviceId });
+  }
+
+  async deviceUpdateStatus() {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.status", {});
+    this.store.setDeviceUpdates(result.devices, before);
+    return result;
+  }
+
+  async deviceUpdatePush(
+    deviceId: DeviceId,
+    opts: { queueIfOffline?: boolean } = {},
+  ) {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.push", {
+      ...opts,
+      deviceId,
+    });
+    this.store.setDeviceUpdates([result.device], before, true);
+    return result;
+  }
+
+  async deviceUpdatePushAll(opts: { queueIfOffline?: boolean } = {}) {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.pushAll", opts);
+    this.store.setDeviceUpdates(result.devices, before);
+    return result;
+  }
+
+  async deviceUpdateCancel(deviceId: DeviceId) {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.cancel", { deviceId });
+    if (result.device)
+      this.store.setDeviceUpdates([result.device], before, true);
+    return result;
   }
 
   /**
@@ -2036,6 +2321,13 @@ export class HubClient {
     return this.#request("routine.runs", { routineId });
   }
 
+  /** Runs one of the caller's routines right now without moving its next scheduled time. */
+  routineRunNow(
+    routineId: RoutineId,
+  ): Promise<ResultOf<typeof ClientToHub, "routine.runNow">> {
+    return this.#request("routine.runNow", { routineId });
+  }
+
   /** Edits, pauses (`enabled: false`) or resumes one of the caller's routines. */
   routineUpdate(
     params: ParamsIn<typeof ClientToHub, "routine.update">,
@@ -2135,6 +2427,24 @@ export class HubClient {
     patch: ParamsIn<typeof ClientToHub, "push.preferences.set">,
   ): Promise<ResultOf<typeof ClientToHub, "push.preferences.set">> {
     return this.#request("push.preferences.set", patch);
+  }
+
+  /** Reads the signed-in user's UI appearance preferences (color scheme & mode). */
+  async userPreferencesGet(): Promise<
+    ResultOf<typeof ClientToHub, "user.preferences.get">
+  > {
+    const res = await this.#request("user.preferences.get", {});
+    this.store.setUiPreferences(res.preferences);
+    return res;
+  }
+
+  /** Updates one or more of the signed-in user's UI appearance preferences. */
+  async userPreferencesSet(
+    patch: ParamsIn<typeof ClientToHub, "user.preferences.set">,
+  ): Promise<ResultOf<typeof ClientToHub, "user.preferences.set">> {
+    const res = await this.#request("user.preferences.set", patch);
+    this.store.setUiPreferences(res.preferences);
+    return res;
   }
 
   /** The caller's skill proposals waiting for a decision (H-42), newest first. */
@@ -2342,8 +2652,13 @@ export class HubClient {
       {
         protocolVersion: PROTOCOL_VERSION,
         client: this.#o.clientInfo,
-        // OB-92: this client shows a terminal password card (`SecretUse` `terminal`).
-        features: [CLIENT_FEATURE_SECRET_TERMINAL, CLIENT_FEATURE_SECRET_SUDO],
+        // OB-92: this client shows a terminal password card (`SecretUse` `terminal`),
+        // and renders live incremental `run.text` streaming updates.
+        features: [
+          CLIENT_FEATURE_SECRET_TERMINAL,
+          CLIENT_FEATURE_SECRET_SUDO,
+          CLIENT_FEATURE_RUN_TEXT,
+        ],
       },
       timeout,
     );
@@ -2389,9 +2704,13 @@ export class HubClient {
     await this.#bindUser(auth.user.id);
     if (!current()) return;
     this.#set({ state: "syncing", user: auth.user });
+    if (this.store.getState().lastSeq === 0) {
+      await this.#tryBootstrap(gen, s, timeout);
+      if (!current()) return;
+    }
     this.#releaseWaiters(s);
 
-    const sub = await this.#subscribe(s, timeout);
+    const sub = await this.#subscribe(gen, s, timeout);
     if (!current()) return;
     if (sub.deviceIds !== undefined) {
       this.store.pruneDevices(new Set(sub.deviceIds));
@@ -2404,6 +2723,64 @@ export class HubClient {
     this.#ready?.resolve();
     this.#flush();
     this.#checkLive();
+  }
+
+  async #tryBootstrap(
+    gen: number,
+    s: Session,
+    timeout: number,
+  ): Promise<boolean> {
+    const fetchImpl = this.#o.fetchImpl;
+    if (!this.#o.bootstrap || !fetchImpl) return false;
+    const current = () => gen === this.#gen && this.#session === s && !s.closed;
+    let url: string;
+    try {
+      url = bootstrapUrlFromWs(this.url);
+    } catch {
+      return false;
+    }
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+    if (
+      !this.#o.session &&
+      this.#getSessionToken !== undefined &&
+      this.#lastToken !== ""
+    ) {
+      headers.Authorization = `Bearer ${this.#lastToken}`;
+    }
+    let signal: AbortSignal | undefined;
+    if (
+      typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.timeout === "function"
+    ) {
+      signal = AbortSignal.timeout(timeout);
+    }
+    try {
+      const res = await fetchImpl(url, {
+        method: "GET",
+        headers,
+        credentials: this.#o.session ? "same-origin" : "omit",
+        redirect: "error",
+        cache: "no-store",
+        ...(signal ? { signal } : {}),
+      });
+      if (!current() || !res.ok) return false;
+      const body: unknown = await res.json();
+      if (!current()) return false;
+      const snapshot = parseBootstrapSnapshot(body);
+      if (!snapshot) return false;
+      this.store.hydrate(snapshot);
+      const rawPrefs = (body as { uiPreferences?: unknown }).uiPreferences;
+      const parsedPrefs = UiPreferences.safeParse(rawPrefs);
+      if (parsedPrefs.success) {
+        this.store.setUiPreferences(parsedPrefs.data);
+      }
+      this.#persistSoon();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -2445,17 +2822,31 @@ export class HubClient {
     this.#set({ hubKeyMismatch: undefined });
   }
 
-  /** Subscribes from the last applied `seq`. On `CursorExpired`: reset everything and start from 0. */
+  /** Subscribes from the last applied `seq`. On `CursorExpired`: reset everything, bootstrap if available, and resubscribe. */
   async #subscribe(
+    gen: number,
     s: Session,
     timeout: number,
   ): Promise<{ headSeq: number; deviceIds: readonly string[] | undefined }> {
+    const current = () => gen === this.#gen && this.#session === s && !s.closed;
     let cursor = this.store.getState().lastSeq;
+    let includeTraces = this.#o.includeTraces;
+    let bootstrappedAfterExpired = false;
     for (;;) {
       try {
-        const r = await s.request("client.subscribe", { cursor }, timeout);
+        const params =
+          includeTraces === "all" ? { cursor } : { cursor, includeTraces };
+        const r = await s.request("client.subscribe", params, timeout);
         return { headSeq: r.headSeq, deviceIds: r.deviceIds };
       } catch (e) {
+        if (
+          e instanceof RpcError &&
+          e.code === ErrorCode.InvalidParams &&
+          includeTraces !== "all"
+        ) {
+          includeTraces = "all";
+          continue;
+        }
         // From 0 there is nothing left to reset: don't loop.
         if (
           e instanceof RpcError &&
@@ -2463,7 +2854,17 @@ export class HubClient {
           cursor > 0
         ) {
           await this.#resetLocal();
-          cursor = 0;
+          if (!current()) {
+            return { headSeq: 0, deviceIds: undefined };
+          }
+          if (!bootstrappedAfterExpired) {
+            bootstrappedAfterExpired = true;
+            await this.#tryBootstrap(gen, s, timeout);
+            if (!current()) {
+              return { headSeq: 0, deviceIds: undefined };
+            }
+          }
+          cursor = this.store.getState().lastSeq;
           continue;
         }
         throw e;
@@ -2539,6 +2940,7 @@ export class HubClient {
       return;
     }
     this.#session = undefined;
+    this.liveText.clearAll();
     this.#invalidateReadCache();
     this.#readPending.clear();
     this.#flush();
@@ -2604,6 +3006,14 @@ export class HubClient {
 
   #onEvent(s: Session, event: Event): void {
     if (s !== this.#session) return;
+    if (event.type === "run.text") {
+      this.liveText.set(
+        event.data.runId,
+        event.data.conversationId,
+        event.data.text,
+      );
+      return;
+    }
     this.#queue.push(event);
     if (this.#queue.length >= MAX_BATCH) this.#flush();
     else this.#flushTimer ??= setTimeout(() => this.#flush(), 0);
@@ -2616,7 +3026,22 @@ export class HubClient {
     if (this.#queue.length === 0) return;
     const batch = this.#queue;
     this.#queue = [];
+    let cursor = this.store.getState().lastSeq;
+    let mode: ApprovalMode | undefined;
+    for (const e of batch) {
+      if (e.seq > cursor) {
+        cursor = e.seq;
+        if (e.type === "user.approvalMode.changed") mode = e.data.mode;
+      }
+      if (e.type === "run.finished") {
+        this.liveText.clearRun(e.data.run.id);
+      } else if (e.type === "conversation.deleted") {
+        this.liveText.clearConversation(e.data.conversationId);
+      }
+    }
     this.store.applyEvents(batch);
+    if (mode && this.user)
+      this.#set({ user: { ...this.user, approvalMode: mode } });
     if (
       batch.some(
         (e) =>
@@ -2637,7 +3062,12 @@ export class HubClient {
         }
       }
     }
-    this.#persistSoon();
+    const hasDurableChange = batch.some(
+      (e) => e.type !== "trace.step" && e.type !== "run.text",
+    );
+    if (hasDurableChange) {
+      this.#persistSoon();
+    }
     this.#checkLive();
   }
 
@@ -2688,17 +3118,26 @@ export class HubClient {
   }
 
   #persistSoon(): void {
-    if (this.#persistTimer !== undefined || !this.#scopeUser) return;
+    if (!this.#scopeUser) return;
+    const nowMs = Date.now();
+    if (this.#persistDeadline === undefined) {
+      this.#persistDeadline = nowMs + this.#o.persistMaxWaitMs;
+    }
+    const remainingMax = Math.max(0, this.#persistDeadline - nowMs);
+    const delay = Math.min(this.#o.persistDelayMs, remainingMax);
+    clearTimeout(this.#persistTimer);
     this.#persistTimer = setTimeout(() => {
       this.#persistTimer = undefined;
+      this.#persistDeadline = undefined;
       void this.#persistNow();
-    }, this.#o.persistDelayMs);
+    }, delay);
   }
 
   /** Writes the current state to the cache if it changed. Resolves when the cache is idle. */
   #persistNow(): Promise<void> {
     clearTimeout(this.#persistTimer);
     this.#persistTimer = undefined;
+    this.#persistDeadline = undefined;
     const user = this.#scopeUser;
     const state = this.store.getState();
     if (user && this.#cache.available && state !== this.#persisted) {
@@ -2735,6 +3174,7 @@ export class HubClient {
     this.#flushTimer = undefined;
     clearTimeout(this.#persistTimer);
     this.#persistTimer = undefined;
+    this.#persistDeadline = undefined;
     this.store.reset();
     this.#scopeUser = undefined;
     this.#persisted = undefined;

@@ -26,7 +26,7 @@ import {
 
 describe("no raw secrets in the contract (PR-34)", () => {
   const SECRET_NAME =
-    /^(token|secret|password|sudo_?password|passphrase|api_?key|private_?key|access_?token|refresh_?token|session_?token|cookie|pairing_?code)$/i;
+    /^(token|secret|client_?secret|password|sudo_?password|passphrase|api_?key|private_?key|access_?token|refresh_?token|session_?token|cookie|pairing_?code)$/i;
   // The only places a raw credential may cross the wire: the auth handshakes, and a user
   // handing the Hub a provider key (H-16) or a secret a bot asked for (P-08), which go
   // straight into the vault and are never sent back (ProviderView has `hasKey` only, a
@@ -82,10 +82,18 @@ describe("no raw secrets in the contract (PR-34)", () => {
     // the vault bound to exactly that server's host. No view, event, result or log carries
     // it; `connectors/mcp.test.ts` and its abuse cases pin that.
     "ClientToHub mcpServer.add params .token",
+    // Static confidential OAuth client secret for remote MCP servers (e.g. Google Workspace
+    // MCP). Sealed straight into the Secret Vault; never returned on views, events or logs.
+    "ClientToHub mcpServer.add params .clientSecret",
+    "ClientToHub mcpServer.signIn params .clientSecret",
     // GitHub / Forgejo account personal access tokens typed in Settings; stored in the
     // Secret Vault and never returned on views or events.
     "ClientToHub git.account.add params .token",
     "ClientToHub git.account.update params .token",
+    // External Bot Bridge: the app's bearer token, shown to its owner once when made or
+    // rotated. The Hub stores only its SHA-256; no view, event or log carries it again.
+    "ClientToHub bridge.create result .token",
+    "ClientToHub bridge.rotateToken result .token",
   ]);
 
   function walk(schema: unknown, at: string, out: string[]) {

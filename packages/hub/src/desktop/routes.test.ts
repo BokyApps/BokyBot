@@ -1,10 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
+import {
+  rawGet,
+  startTestHub,
+  staticAuthenticator,
+} from "../../testing/testing.ts";
 import type { Identity } from "../auth.ts";
 import { composeHandlers } from "../handler.ts";
 import { createNodeService } from "../nodes/index.ts";
-import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
-import { rawGet, startTestHub, staticAuthenticator } from "../testing.ts";
 import { createDesktop, desktopRoutes, desktopSockets } from "./index.ts";
 
 const ORIGIN = "http://desk.test";
@@ -316,5 +324,84 @@ describe("RD-02: the /desktop route is the owner's, and only for one box", () =>
     expect(
       rig.desktop.verify(`bokybot_desktop=${cookie}`, "dsb_otherbox000001"),
     ).toBeNull();
+  });
+
+  test("filters dangerous response headers from the desktop node while allowing safe headers and same-box redirects", async () => {
+    const rig = await startRig();
+    const minted = await mint(rig, { cookie: "boky_session=session-owner" });
+    const cookie = setCookie(minted);
+    const port = Number(new URL(rig.url).port);
+
+    rig.node.desktopHttp = () => ({
+      status: 302,
+      headers: [
+        ["content-type", "text/plain"],
+        ["etag", '"v1"'],
+        ["set-cookie", "boky_session=evil; Path=/"],
+        ["set-cookie2", "evil=1"],
+        ["service-worker-allowed", "/"],
+        ["clear-site-data", '"*"'],
+        ["x-injected", "bad"],
+        ["location", "https://evil.example/phish"],
+      ],
+      bodyBase64: "",
+    });
+    const blocked = await rawGet(port, `/desktop/${rig.boxes.id}/`, { cookie });
+    expect(blocked.status).toBe(302);
+    expect(blocked.headers["content-type"]).toBe("text/plain");
+    expect(blocked.headers.etag).toBe('"v1"');
+    expect(blocked.headers["set-cookie"]).toBeUndefined();
+    expect(blocked.headers["set-cookie2"]).toBeUndefined();
+    expect(blocked.headers["service-worker-allowed"]).toBeUndefined();
+    expect(blocked.headers["clear-site-data"]).toBeUndefined();
+    expect(blocked.headers["x-injected"]).toBeUndefined();
+    expect(blocked.headers.location).toBeUndefined();
+
+    rig.node.desktopHttp = () => ({
+      status: 302,
+      headers: [["location", `/desktop/${rig.boxes.id}/login`]],
+      bodyBase64: "",
+    });
+    const allowed = await rawGet(port, `/desktop/${rig.boxes.id}/`, { cookie });
+    expect(allowed.status).toBe(302);
+    expect(allowed.headers.location).toBe(`/desktop/${rig.boxes.id}/login`);
+  });
+
+  test("returns 409 desktop_stopped or device_offline for the owner, while non-owners still get 404", async () => {
+    const rig = await startRig();
+    // Stop the box on the node so live state reports stopped.
+    rig.node.desktopBoxes = rig.node.desktopBoxes.map((b) => ({
+      ...b,
+      state: "stopped",
+    }));
+
+    const stopped = await mint(rig, { cookie: "boky_session=session-owner" });
+    expect(stopped.status).toBe(409);
+    expect(await stopped.json()).toEqual({ error: "desktop_stopped" });
+
+    // Non-owner must still receive 404 (never learning box state).
+    const memberStopped = await mint(rig, {
+      cookie: "boky_session=session-member",
+    });
+    expect(memberStopped.status).toBe(404);
+
+    // Bring box back to running, then disconnect node to simulate offline device.
+    rig.node.desktopBoxes = rig.node.desktopBoxes.map((b) => ({
+      ...b,
+      state: "running",
+    }));
+    await rig.node.disconnect();
+    // Brief yield so the Hub processes the node disconnect.
+    await new Promise((r) => setTimeout(r, 50));
+
+    const offline = await mint(rig, { cookie: "boky_session=session-owner" });
+    expect(offline.status).toBe(409);
+    expect(await offline.json()).toEqual({ error: "device_offline" });
+
+    // Non-owner still receives 404 even when the device is offline.
+    const memberOffline = await mint(rig, {
+      cookie: "boky_session=session-member",
+    });
+    expect(memberOffline.status).toBe(404);
   });
 });

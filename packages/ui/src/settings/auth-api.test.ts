@@ -110,7 +110,102 @@ describe("auth api", () => {
         message: "password: at least 12 characters",
       }),
     ).toBe("password: at least 12 characters");
+    expect(authError({ code: "internal_error" })).toContain("server error");
+    expect(authError({ code: "http_502" })).toContain("server error");
     expect(authError({ code: "something_new" })).toContain("went wrong");
+  });
+
+  test("reauthWithPasskey runs options → authenticator → /api/auth/reauth/passkey and classifies real errors", async () => {
+    const { f, calls } = fakeFetch({
+      "/api/auth/passkey/login/options": [
+        200,
+        { ceremony: "c2", options: { challenge: "xyz" } },
+      ],
+      "/api/auth/reauth/passkey": [200, { ok: true }],
+    });
+    const api = authApi({
+      fetch: f,
+      webAuthn: {
+        create: async () => ({}),
+        get: async () => ({ id: "cred-1" }),
+      },
+    });
+    expect(await api.reauthWithPasskey()).toEqual({ ok: true });
+    expect(calls.map((c) => c.url)).toEqual([
+      "/api/auth/passkey/login/options",
+      "/api/auth/reauth/passkey",
+    ]);
+
+    // Server 500 surfaces internal_error with plain-English server error copy.
+    const serverErr = authApi({
+      fetch: fakeFetch({
+        "/api/auth/passkey/login/options": [500, { error: "internal_error" }],
+      }).f,
+      webAuthn: { create: async () => ({}), get: async () => ({}) },
+    });
+    const r500 = await serverErr.reauthWithPasskey();
+    expect(r500).toEqual({ ok: false, code: "internal_error" });
+    expect(authError(r500 as { code: string })).toContain("server error");
+
+    // WebAuthn error names and null credentials map to distinct codes instead of generic cancel.
+    const optsFetch = fakeFetch({
+      "/api/auth/passkey/login/options": [
+        200,
+        { ceremony: "c3", options: { challenge: "abc" } },
+      ],
+      "/api/auth/reauth/passkey": [401, { error: "invalid" }],
+    }).f;
+    const securityErr = authApi({
+      fetch: optsFetch,
+      webAuthn: {
+        create: async () => ({}),
+        get: async () => {
+          throw new DOMException("blocked origin", "SecurityError");
+        },
+      },
+    });
+    expect(await securityErr.reauthWithPasskey()).toEqual({
+      ok: false,
+      code: "webauthn_security",
+    });
+
+    const unsupportedErr = authApi({
+      fetch: optsFetch,
+      webAuthn: {
+        create: async () => ({}),
+        get: async () => {
+          throw new DOMException("unsupported", "NotSupportedError");
+        },
+      },
+    });
+    expect(await unsupportedErr.reauthWithPasskey()).toEqual({
+      ok: false,
+      code: "no_webauthn",
+    });
+
+    const nullCred = authApi({
+      fetch: optsFetch,
+      webAuthn: {
+        create: async () => ({}),
+        get: async () => null,
+      },
+    });
+    expect(await nullCred.reauthWithPasskey()).toEqual({
+      ok: false,
+      code: "no_passkey",
+    });
+
+    // Hub 401 invalid on passkey verify maps to passkey_invalid (not "check what you typed").
+    const rejected = authApi({
+      fetch: optsFetch,
+      webAuthn: {
+        create: async () => ({}),
+        get: async () => ({ id: "wrong-cred" }),
+      },
+    });
+    const rInvalid = await rejected.reauthWithPasskey();
+    expect(rInvalid).toEqual({ ok: false, code: "passkey_invalid" });
+    expect(authError(rInvalid as { code: string })).toContain("passkey");
   });
 
   test("first-run setup posts the username and password to /api/setup/admin, and a lost race reads as a refusal", async () => {

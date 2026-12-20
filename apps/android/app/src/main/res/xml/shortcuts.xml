@@ -5,10 +5,22 @@
      app off the target list on some of them. The category is the same one BotShortcuts
      tags the dynamic bot shortcuts with, so a bot's chip and the app's row agree.
 
-     No `<shortcut>` elements: the static list is empty on purpose — the bots are known
-     only at runtime, from the Hub's page, and BotShortcuts publishes them as dynamic
-     shortcuts with the same category. -->
+     The bots are known only at runtime, from the Hub's page, so BotShortcuts publishes
+     them as dynamic shortcuts with the same category. The one static shortcut opens the
+     native Phone Controls screen, so it is reachable from the app icon even when a Hub page
+     misbehaves or cannot load. -->
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="phone_controls"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_phone_controls"
+        android:shortcutShortLabel="@string/shortcut_phone_controls_short"
+        android:shortcutLongLabel="@string/shortcut_phone_controls_long">
+        <intent
+            android:action="dev.bokybot.app.action.OPEN_PHONE_CONTROLS"
+            android:targetPackage="dev.bokybot.app"
+            android:targetClass="dev.bokybot.app.MainActivity" />
+    </shortcut>
     <share-target android:targetClass="dev.bokybot.app.ShareActivity">
         <data android:mimeType="text/plain" />
         <data android:mimeType="image/*" />

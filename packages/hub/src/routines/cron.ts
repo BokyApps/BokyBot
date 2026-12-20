@@ -1,18 +1,7 @@
 /**
- * Cron schedules read in an IANA timezone (H-30), with no dependency: the Hub ships as a
- * container and every dependency is paid for three times (AGENTS.md §4).
- *
- * Five fields, `minute hour day-of-month month day-of-week`, as Vixie cron reads them:
- * numbers, `*`, ranges `a-b`, steps `*\/n`, `a-b/n` and `a/n`, lists, and three-letter month
- * and weekday names. Day-of-week 7 is Sunday too. When both day fields are restricted a day
- * matching either runs (Vixie's rule), so `0 9 1 * MON` is "the 1st, and every Monday".
- *
- * Wall-clock time in the zone decides, across daylight-saving changes:
- *  - a time the clocks skip (02:30 on a spring-forward night) runs at the same distance
- *    past the change (03:30), so a daily routine still runs that day;
- *  - a time that happens twice (01:30 on a fall-back night) runs once, the first time.
+ * Vixie-style 5-field cron parser in IANA timezones (H-30), zero dependencies.
+ * Spring-forward skipped times shift past the DST gap; fall-back duplicates fire once (first).
  */
-
 export interface CronSchedule {
   readonly minutes: readonly number[];
   readonly hours: readonly number[];
@@ -48,7 +37,6 @@ interface FieldSpec {
   min: number;
   max: number;
   names?: readonly string[];
-  /** Where names start counting: JAN is 1, SUN is 0. */
   nameBase?: number;
 }
 
@@ -69,13 +57,12 @@ function value(text: string, spec: FieldSpec): number | null {
   return i >= 0 ? i + (spec.nameBase ?? 0) : null;
 }
 
-/** One field's values, or the reason it can't be read (naming the field, never echoing it). */
 function field(text: string, spec: FieldSpec): Set<number> | string {
   const out = new Set<number>();
   const bad = `cron: the ${spec.name} field isn't valid`;
   for (const item of text.split(",")) {
     const [range, stepText, extra] = item.split("/");
-    if (range === undefined || extra !== undefined || range === "") return bad;
+    if (!range || extra !== undefined) return bad;
     let step = 1;
     if (stepText !== undefined) {
       if (!/^[0-9]{1,2}$/.test(stepText)) return bad;
@@ -98,7 +85,6 @@ function field(text: string, spec: FieldSpec): Set<number> | string {
         if (to === null || to < from) return bad;
         hi = to;
       } else {
-        // `a/n` runs from a to the end of the range, as Vixie cron reads it.
         hi = stepText !== undefined ? spec.max : from;
       }
     }
@@ -109,9 +95,8 @@ function field(text: string, spec: FieldSpec): Set<number> | string {
 
 export function parseCron(expr: string): CronParse {
   const parts = expr.trim().split(/ +/);
-  if (parts.length !== 5) {
+  if (parts.length !== 5)
     return { ok: false, error: "cron: expected five fields" };
-  }
   const sets: Set<number>[] = [];
   for (const [i, spec] of FIELDS.entries()) {
     const set = field(parts[i] ?? "", spec);
@@ -141,7 +126,6 @@ export function parseCron(expr: string): CronParse {
 }
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
-
 function formatter(timeZone: string): Intl.DateTimeFormat {
   let f = formatters.get(timeZone);
   if (!f) {
@@ -160,7 +144,6 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
   return f;
 }
 
-/** Whether the runtime knows this IANA zone. */
 export function isTimeZone(timeZone: string): boolean {
   try {
     formatter(timeZone);
@@ -178,7 +161,6 @@ export interface WallTime {
   minute: number;
 }
 
-/** The wall-clock time in `timeZone` at instant `ms`. */
 export function wallTime(ms: number, timeZone: string): WallTime {
   const parts: Record<string, number> = {};
   for (const p of formatter(timeZone).formatToParts(ms)) {
@@ -193,35 +175,28 @@ export function wallTime(ms: number, timeZone: string): WallTime {
   };
 }
 
-/** How far the zone's wall clock is ahead of UTC at `ms`, to the minute. */
 function offsetAt(ms: number, timeZone: string): number {
   const w = wallTime(ms, timeZone);
-  const asUtc = Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute);
-  return asUtc - Math.floor(ms / 60_000) * 60_000;
+  return (
+    Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute) -
+    Math.floor(ms / 60_000) * 60_000
+  );
 }
 
 const HOUR = 3_600_000;
-
-/** The instant a wall-clock time happens in the zone (the rules in this file's header). */
 function instantOf(w: WallTime, timeZone: string): number {
   const naive = Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute);
-  // The offsets either side of any change near this time; zones change at most once a day.
   const before = naive - offsetAt(naive - 12 * HOUR, timeZone);
   const after = naive - offsetAt(naive + 12 * HOUR, timeZone);
   const real = [before, after].filter((t) => {
     const back = wallTime(t, timeZone);
     return back.hour === w.hour && back.minute === w.minute;
   });
-  if (real.length > 0) return Math.min(...real);
-  // Skipped by the clocks: read with the offset from before the change, it lands as far past
-  // the change as it was meant to be past the hour.
-  return before;
+  return real.length > 0 ? Math.min(...real) : before;
 }
 
-/** How far ahead `nextRun` looks: enough for any Feb 29 on a weekday-restricted schedule. */
 const SEARCH_DAYS = 366 * 8;
 
-/** The first time the schedule runs strictly after `after`, or null if it never does. */
 export function nextRun(
   schedule: CronSchedule,
   timeZone: string,
@@ -244,17 +219,9 @@ export function nextRun(
     if (!matches) continue;
     for (const hour of schedule.hours) {
       for (const minute of schedule.minutes) {
-        // On the first day, times well before now can't be next; the slack covers a
-        // daylight-saving change between them.
         if (d === 0 && hour * 60 + minute < startMinute - 180) continue;
         const t = instantOf(
-          {
-            year: date.getUTCFullYear(),
-            month,
-            day,
-            hour,
-            minute,
-          },
+          { year: date.getUTCFullYear(), month, day, hour, minute },
           timeZone,
         );
         if (t > after) return t;
@@ -264,16 +231,6 @@ export function nextRun(
   return null;
 }
 
-/**
- * The shortest gap between runs: how often a schedule really runs, so one that would run
- * every minute can be refused before it costs anything. Infinite when it never runs.
- *
- * Every day that runs repeats the same hours × minutes, so the tightest pair within a day is
- * computed exactly, and the pair across midnight is counted as if the next day runs too. A
- * sample of the next `count` runs alone could be dodged: from just before the hour,
- * `0,5,…,55,56,57,58,59` shows twelve runs five minutes apart (H-30 review). The sample
- * still runs, for what daylight-saving changes add.
- */
 export function shortestGap(
   schedule: CronSchedule,
   timeZone: string,

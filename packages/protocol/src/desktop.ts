@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { LIMITS, Timestamp } from "./common.ts";
+import { LIMITS, Timestamp, UntrustedLabel } from "./common.ts";
 import { DesktopBoxId, DeviceId } from "./ids.ts";
 
 /*
@@ -163,3 +163,25 @@ export const DesktopChunk = z
   .regex(/^[A-Za-z0-9+/]*={0,2}$/, "expected base64")
   .max(DESKTOP_TUNNEL_CHUNK_CHARS);
 export type DesktopChunk = z.infer<typeof DesktopChunk>;
+
+/** Maximum inline Open Desktop links attached to one chat message. */
+export const MAX_MESSAGE_DESKTOPS = 4;
+
+/**
+ * Direct one-tap link to a desktop box started or opened during a run,
+ * rendered as an inline action card right in chat (including delivered
+ * background task reports). Opening still mints an owner-scoped cookie via
+ * `POST /desktop/session` so device ownership and box state are enforced.
+ */
+export const MessageDesktop = z.object({
+  deviceId: DeviceId,
+  boxId: DesktopBoxId,
+  /** Human-readable device label captured when the reply was created. */
+  deviceName: UntrustedLabel.min(1).optional(),
+});
+export type MessageDesktop = z.infer<typeof MessageDesktop>;
+
+export const MessageDesktops = z
+  .array(MessageDesktop)
+  .max(MAX_MESSAGE_DESKTOPS);
+export type MessageDesktops = z.infer<typeof MessageDesktops>;

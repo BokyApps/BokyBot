@@ -9,6 +9,7 @@
  */
 import {
   type BotBrain,
+  brainId,
   ErrorCode,
   type HarnessView,
   type ManagedRuntimeId,
@@ -16,13 +17,7 @@ import {
   type RuntimeLogin,
   type RuntimeView,
 } from "@bokybot/protocol";
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   APPROVAL_RUNTIMES,
   type BrainClient,
@@ -32,8 +27,12 @@ import {
   HARNESS_NAMES,
   INSTALL_PROGRESS,
   installRefused,
+  rpcFailure,
   SCAN_TIMEOUT_MS,
   SignInPanel,
+  signInRunning,
+  signInStartError,
+  useRuntimeSignIn,
 } from "./BrainCards.tsx";
 import { BrainUsage, brainUsers } from "./BrainUsage";
 import {
@@ -86,6 +85,80 @@ export function accountsOf(
       refused: state === "refused",
     },
   ];
+}
+
+/**
+ * Whether a harness account should be displayed in Settings -> AI Accounts (Brains).
+ * Harnesses that are neither installed nor configured (and have no bots assigned) stay
+ * hidden from the main list and remain available under "Add a brain".
+ */
+export function shouldShowHarnessAccount({
+  runtimeId,
+  harness,
+  account,
+  runtime,
+  settings,
+  installing = false,
+  signingIn = false,
+  restarting = false,
+  revealed = false,
+}: {
+  runtimeId: ManagedRuntimeId;
+  harness: HarnessView;
+  account: RuntimeAccountView;
+  runtime: RuntimeView | undefined;
+  settings: BrainSettings;
+  installing?: boolean;
+  signingIn?: boolean;
+  restarting?: boolean;
+  revealed?: boolean;
+}): boolean {
+  if (harness.found !== "none") return true;
+  if (revealed || installing || signingIn || restarting) return true;
+  if (runtime?.progress || runtime?.error || runtime?.enabled === true) {
+    return true;
+  }
+  if (account.id !== "default") return true;
+  if (
+    account.label !== "" &&
+    account.label !== "default" &&
+    account.label !== HARNESS_NAMES[runtimeId]
+  ) {
+    return true;
+  }
+  if (
+    account.email ||
+    account.ready ||
+    account.refused ||
+    account.signIn === "signed-in" ||
+    account.signIn === "refused" ||
+    harness.mode === "api-key" ||
+    account.allowSwarm === true
+  ) {
+    return true;
+  }
+  const key = `harness:${runtimeId}:${account.id}`;
+  const approval = settings.approval;
+  if (
+    approval?.kind === "harness" &&
+    approval.runtimeId === runtimeId &&
+    approval.accountId === account.id
+  ) {
+    return true;
+  }
+  if (brainUsers(key, settings.bots, settings.presets).length > 0) return true;
+  if (
+    settings.bots.some(
+      (b) =>
+        b.backupBrain &&
+        b.backupBrain.kind !== "api" &&
+        brainId(b.backupBrain) === key,
+    )
+  ) {
+    return true;
+  }
+  if ((runtime?.bots.length ?? 0) > 0) return true;
+  return false;
 }
 
 /** OB-79: the short state a card's chip shows, and the longer line its panel adds. */
@@ -166,34 +239,27 @@ export function useHarnessBrains({
   const [installing, setInstalling] = useState<ManagedRuntimeId>();
   const [following, setFollowing] = useState(false);
   const [progress, setProgress] = useState<RuntimeView["progress"]>();
-  const [signIn, setSignIn] = useState<{
+  const { signIn, setSignIn, login, code, setCode, adopt, beginSignIn } =
+    useRuntimeSignIn(client);
+  // A start the Hub refused because another sign-in runs: its card offers "Restart sign-in".
+  const [restart, setRestart] = useState<{
     id: ManagedRuntimeId;
-    accountId?: string;
-    since: RuntimeLogin | undefined;
+    accountId: string;
+    message: string;
   }>();
-  const [code, setCode] = useState("");
   const [pending, setPending] = useState<() => Promise<void>>();
   const scanTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const getLogins = () => client.store.getState().runtimeLogins;
-  const logins = useSyncExternalStore(
-    client.store.subscribe,
-    getLogins,
-    getLogins,
+  // A sign-in already running on the Hub (another tab or device, a reload) is followed.
+  const accept = useCallback(
+    (r: {
+      harnesses: HarnessView[];
+      activeLogin?: RuntimeLogin | undefined;
+    }) => {
+      setHarnesses(r.harnesses);
+      adopt(r.activeLogin);
+    },
+    [adopt],
   );
-  const loginKey = (id: string, accountId = "default") =>
-    accountId === "default" ? id : `${id}:${accountId}`;
-  const latest = signIn
-    ? logins[loginKey(signIn.id, signIn.accountId)]
-    : undefined;
-  const login: RuntimeLogin | undefined = signIn
-    ? latest && latest !== signIn.since
-      ? latest
-      : { runtimeId: signIn.id, state: "starting" }
-    : undefined;
-
-  const accept = useCallback((r: { harnesses: HarnessView[] }) => {
-    setHarnesses(r.harnesses);
-  }, []);
   const loadHarnesses = useCallback(
     () =>
       Promise.race([
@@ -216,20 +282,30 @@ export function useHarnessBrains({
     accept(r);
   };
 
+  /**
+   * A `failed` function words every refusal itself, from the Hub's code and message
+   * (undefined: it showed the refusal itself).
+   */
   const call = async (
     fn: () => Promise<void>,
-    failed: string | ((code: number | undefined) => string),
+    failed:
+      | string
+      | ((
+          code: number | undefined,
+          message: string | undefined,
+        ) => string | undefined),
   ) => {
     setBusy(true);
     setMessage(undefined);
+    setRestart(undefined);
     try {
       await fn();
       onChange?.();
     } catch (error) {
-      const rpc = (error as { code?: number } | null)?.code;
+      const { code: rpc, message: said } = rpcFailure(error);
       if (rpc === ErrorCode.ReauthRequired)
         setPending(() => () => call(fn, failed));
-      else if (typeof failed === "function") setMessage(failed(rpc));
+      else if (typeof failed === "function") setMessage(failed(rpc, said));
       // Harness cards are the owner's: anyone else sees none (DF-50).
       else if (rpc === ErrorCode.Forbidden) setHidden(true);
       else setMessage(failed);
@@ -238,31 +314,35 @@ export function useHarnessBrains({
     }
   };
 
+  /**
+   * Adds an account (its sign-in starts on the Hub) or signs one in. `replace` stops the
+   * owner's sign-in already running first: the "Restart sign-in" button.
+   */
   const startAccount = (
     id: ManagedRuntimeId,
     accountId: string,
     add: boolean,
+    replace = false,
   ) =>
-    void call(async () => {
-      if (add) {
-        const r = await client.request("runtime.account.add", {
-          runtimeId: id,
-        });
-        setSignIn({ id, accountId: r.accountId, since: undefined });
-      } else {
-        setSignIn({ id, accountId, since: logins[loginKey(id, accountId)] });
-        try {
-          await client.request("runtime.login.start", {
-            runtimeId: id,
-            accountId,
-          });
-        } catch (e) {
-          setSignIn(undefined);
-          throw e;
+    void call(
+      async () => {
+        await beginSignIn(id, accountId, replace, add);
+        await refresh();
+      },
+      (code, said) => {
+        const text = signInStartError(HARNESS_NAMES[id], code, said, add);
+        if (signInRunning(code, said)) {
+          if (add) {
+            void refresh().catch(() => {});
+            return text;
+          }
+          // Shown on the account's own card, beside the button that fixes it.
+          setRestart({ id, accountId, message: text });
+          return undefined;
         }
-      }
-      await refresh();
-    }, "Couldn't start account sign-in.");
+        return text;
+      },
+    );
 
   const install = (id: ManagedRuntimeId) =>
     void call(
@@ -365,6 +445,7 @@ export function useHarnessBrains({
     progress,
     signIn,
     login,
+    restart,
     code,
     setCode,
     pending,
@@ -427,7 +508,7 @@ export function HarnessBrainCard({
     approval?.kind === "harness" &&
     approval.runtimeId === runtimeId &&
     approval.accountId === account.id;
-  // The Hub takes only a ready Claude Code or Codex account as the Approval brain. A card
+  // The Hub takes only a ready Claude Code, Grok or Codex account as the Approval brain. A card
   // that already is one keeps its switch even if it stopped being ready, so it can be
   // turned off.
   const approvalReady =
@@ -501,10 +582,17 @@ export function HarnessBrainCard({
             {state.detail}
           </p>
         ) : null}
+        {runtimeId === "antigravity" ? (
+          <p className="text-xs text-muted">
+            {
+              "Antigravity can't be used as the Approval brain because automated approval checks risk breaching Google's Terms of Service. Pick Claude Code, Codex, Grok, or an API brain instead."
+            }
+          </p>
+        ) : null}
         {approvalUnavailable ? (
           <p className="text-danger">
-            This Approval brain is unavailable. Every call that needs judging
-            will ask a person until it is ready or you pick another brain.
+            This Approval brain is unavailable. Auto will try your other
+            eligible brains.
           </p>
         ) : null}
         <BrainUsage
@@ -715,6 +803,23 @@ export function HarnessBrainCard({
               Cancel rename
             </button>
           </form>
+        ) : null}
+        {brains.restart?.id === runtimeId &&
+        brains.restart.accountId === account.id &&
+        !brains.signIn ? (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <p role="alert" className="min-w-0 text-danger">
+              {brains.restart.message}
+            </p>
+            <button
+              type="button"
+              className={button}
+              disabled={busy}
+              onClick={() => startAccount(runtimeId, account.id, false, true)}
+            >
+              Restart sign-in
+            </button>
+          </div>
         ) : null}
         {login ? (
           <SignInPanel

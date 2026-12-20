@@ -26,12 +26,18 @@ import {
   type RuntimeLogin,
   type RuntimeView,
 } from "@bokybot/protocol";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { httpsLink } from "../onboarding/onboarding";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
 import type { PresetProviders } from "./BrainUsage";
-import { BrainLogo, harnessMark } from "./brain-logos.tsx";
+import { BrainLogo, BrainMarkGlyph, harnessMark } from "./brain-logos.tsx";
 import type { ProviderConnection } from "./useProviderRead";
 
 export type BrainClient = Pick<HubClient, "request" | "store"> &
@@ -41,7 +47,8 @@ export type BrainSettings = {
   runtimes: RuntimeView[];
   presets: PresetProviders;
   /**
-   * The one brain that judges actions in Smart mode (`brain.approval.get`); null is Automatic.
+   * The one brain that judges actions in Auto mode (`brain.approval.get`); null is Automatic
+   * (Boss's own brain).
    * Optional so callers that never show approvals (onboarding, proofs) need not read it.
    */
   approval?: BotBrain | null;
@@ -51,6 +58,7 @@ export type BrainSettings = {
 export const APPROVAL_RUNTIMES: ReadonlySet<string> = new Set([
   "claude-code",
   "codex",
+  "grok",
 ]);
 
 export const HARNESS_NAMES: Record<HarnessId, string> = {
@@ -61,6 +69,17 @@ export const HARNESS_NAMES: Record<HarnessId, string> = {
   opencode: "OpenCode",
   gemini: "Gemini CLI",
   pi: "Pi",
+  commandcode: "Command Code",
+};
+
+/** Friendly subscription labels so non-technical users immediately recognize what they pay for. */
+export const HARNESS_CONSUMER_LABELS: Partial<Record<HarnessId, string>> = {
+  codex: "ChatGPT Plus / Pro",
+  "claude-code": "Claude Pro / Max",
+  antigravity: "Gemini / Google AI",
+  grok: "Grok / SuperGrok",
+  opencode: "OpenCode",
+  gemini: "Gemini",
   commandcode: "Command Code",
 };
 
@@ -101,6 +120,57 @@ export function cardState(h: HarnessView | undefined): CardState {
   return "signIn";
 }
 
+/**
+ * Whether a harness should appear in the main Onboarding Step 2 list.
+ * Matches Settings -> AI Accounts (`shouldShowHarnessAccount`) and Onboarding Step 3 (`brain.list`):
+ * uninstalled, unconfigured placeholder harnesses stay hidden behind "Add a brain", while
+ * installed, ready, configured, or active harnesses stay visible.
+ */
+export function shouldShowOnboardingHarness({
+  harness,
+  installing = false,
+  signingIn = false,
+  restarting = false,
+  chosen = false,
+  revealed = false,
+}: {
+  harness: HarnessView | undefined;
+  installing?: boolean;
+  signingIn?: boolean;
+  restarting?: boolean;
+  chosen?: boolean;
+  revealed?: boolean;
+}): boolean {
+  if (!harness) return true;
+  if (harness.adapter !== "ready") return false;
+  if (harness.found !== "none") return true;
+  if (revealed || installing || signingIn || restarting || chosen) return true;
+  if (
+    harness.mode === "api-key" ||
+    harness.signIn === "signed-in" ||
+    harness.signIn === "refused" ||
+    harness.account
+  ) {
+    return true;
+  }
+  if (harness.accounts && harness.accounts.length > 0) {
+    return harness.accounts.some(
+      (a) =>
+        a.id !== "default" ||
+        (a.label !== "" &&
+          a.label !== "default" &&
+          a.label !== HARNESS_NAMES[harness.id]) ||
+        Boolean(a.email) ||
+        a.ready ||
+        a.refused ||
+        a.signIn === "signed-in" ||
+        a.signIn === "refused" ||
+        a.allowSwarm === true,
+    );
+  }
+  return false;
+}
+
 /** DF-54: what an install is doing, shown from the click on. */
 export const INSTALL_PROGRESS: Record<
   NonNullable<RuntimeView["progress"]>,
@@ -119,6 +189,223 @@ export function installRefused(name: string, code: number | undefined) {
   if (code === ErrorCode.Forbidden)
     return `Only the Hub's owner can install ${name}.`;
   return `Couldn't start installing ${name}. Check your connection and try again.`;
+}
+
+/** The Hub refused `runtime.login.start` because another sign-in holds its one slot. */
+export const signInRunning = (
+  code: number | undefined,
+  message: string | undefined,
+) => code === ErrorCode.Conflict && /already running/i.test(message ?? "");
+
+/**
+ * Why `runtime.login.start` (or adding an account) was refused, in plain words. Only the
+ * Hub's known refusals are recognised; anything else gets a fixed line, never its raw text.
+ */
+export function signInStartError(
+  name: string,
+  code: number | undefined,
+  message: string | undefined,
+  add = false,
+): string {
+  if (add && signInRunning(code, message))
+    return "Finish or cancel the sign-in already in progress before adding another account.";
+  const m = message ?? "";
+  if (code === ErrorCode.Conflict) {
+    if (/already running/i.test(m))
+      return "Another sign-in is already in progress (in another tab, on another device, or from before a reload). Restart sign-in to stop it and start again here.";
+    if (/not installed|not ready for sign-in/i.test(m))
+      return `${name} needs to be installed before you can sign in.`;
+    if (/allows one account/i.test(m))
+      return "Antigravity allows one account per Hub. Sign in to its first account instead.";
+    if (/no sign-in/i.test(m))
+      return `${name} doesn't need a sign-in: its free models work without an account.`;
+    if (/not available/i.test(m))
+      return `Sign-in for ${name} isn't available on this Hub yet.`;
+    if (/at most 5 accounts/i.test(m))
+      return `${name} already has 5 accounts. Remove one before adding another.`;
+  }
+  if (code === ErrorCode.NotFound)
+    return "That account wasn't found. Refresh and try again.";
+  if (code === ErrorCode.Forbidden)
+    return `Only the Hub's owner can sign in to ${name}.`;
+  return `Couldn't start signing in to ${name}. Check your connection and try again.`;
+}
+
+/** What a failed Hub call said: its code and message, for `signInStartError`. */
+export function rpcFailure(error: unknown): {
+  code: number | undefined;
+  message: string | undefined;
+} {
+  const e = error as { code?: unknown; message?: unknown } | null;
+  return {
+    code: typeof e?.code === "number" ? e.code : undefined,
+    message:
+      error instanceof Error
+        ? error.message
+        : typeof e?.message === "string"
+          ? e.message
+          : undefined,
+  };
+}
+
+/** Older Hubs omit attemptId. For those, ignore the store snapshot from before the click. */
+type SignInState = {
+  id: ManagedRuntimeId;
+  accountId?: string;
+  attemptId?: string | undefined;
+  since?: RuntimeLogin | undefined;
+  seed?: RuntimeLogin;
+  pending?: boolean;
+};
+
+const loginKey = (id: string, accountId = "default") =>
+  accountId === "default" ? id : `${id}:${accountId}`;
+
+const LIVE = new Set<RuntimeLogin["state"]>(["starting", "waiting"]);
+type Logins = Readonly<Record<string, RuntimeLogin>>;
+
+function followedLogin(
+  signIn: SignInState | undefined,
+  logins: Logins,
+): RuntimeLogin | undefined {
+  if (!signIn) return undefined;
+  const latest = logins[loginKey(signIn.id, signIn.accountId)];
+  // While starting, wait for the reply to identify which events belong to this attempt.
+  if (
+    !signIn.pending &&
+    latest &&
+    latest !== signIn.since &&
+    (!signIn.attemptId || latest.attemptId === signIn.attemptId)
+  )
+    return latest;
+  return (
+    signIn.seed ?? {
+      runtimeId: signIn.id,
+      ...(signIn.accountId ? { accountId: signIn.accountId } : {}),
+      state: "starting",
+    }
+  );
+}
+
+function adoptActiveLogin(
+  prev: SignInState | undefined,
+  active: RuntimeLogin | undefined,
+  logins: Logins,
+): SignInState | undefined {
+  // A scan can retire or replace an adopted view. A local click owns its own response.
+  if (prev?.pending) return prev;
+  if (
+    prev &&
+    !prev.seed &&
+    (!active?.attemptId || prev.attemptId !== active.attemptId)
+  )
+    return prev;
+  if (!active || !LIVE.has(active.state)) return undefined;
+  const accountId = active.accountId ?? "default";
+  const stored = logins[loginKey(active.runtimeId, accountId)];
+  if (
+    active.attemptId &&
+    stored?.attemptId === active.attemptId &&
+    !LIVE.has(stored.state)
+  )
+    return prev?.attemptId === active.attemptId ? prev : undefined;
+  // A cached "starting" must never replace a scan that already has the link.
+  const useStored =
+    stored &&
+    LIVE.has(stored.state) &&
+    (active.state === "starting" ||
+      (stored.state === "waiting" &&
+        (active.attemptId
+          ? !!stored.url || !active.url
+          : stored.url === active.url)));
+  return {
+    id: active.runtimeId,
+    accountId,
+    attemptId: active.attemptId,
+    since: useStored ? undefined : stored,
+    seed: active,
+  };
+}
+
+/** Settings and onboarding follow the same attempt, including events delivered before RPC replies. */
+export function useRuntimeSignIn(client: BrainClient) {
+  const [signIn, setSignIn] = useState<SignInState>();
+  const [code, setCode] = useState("");
+  const getLogins = () => client.store.getState().runtimeLogins;
+  const logins = useSyncExternalStore(
+    client.store.subscribe,
+    getLogins,
+    getLogins,
+  );
+  const login = followedLogin(signIn, logins);
+  // The store keeps just one event per account. Keep the last matching link if a
+  // delayed cancellation for an older attempt overwrites that entry.
+  useEffect(() => {
+    if (!login?.attemptId || login.state !== "waiting") return;
+    setSignIn((prev) =>
+      prev && prev.attemptId === login.attemptId && prev.seed !== login
+        ? { ...prev, seed: login }
+        : prev,
+    );
+  }, [login]);
+  const adopt = useCallback(
+    (active: RuntimeLogin | undefined) => {
+      setSignIn((prev) =>
+        adoptActiveLogin(prev, active, client.store.getState().runtimeLogins),
+      );
+    },
+    [client],
+  );
+
+  // Never carry a pasted code across attempts, including a replacement discovered on scan.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the followed attempt changes
+  useEffect(
+    () => setCode(""),
+    [signIn?.id, signIn?.accountId, signIn?.attemptId],
+  );
+
+  const beginSignIn = async (
+    id: ManagedRuntimeId,
+    accountId: string | undefined,
+    replace: boolean,
+    add = false,
+  ) => {
+    if (add) {
+      const r = await client.request("runtime.account.add", { runtimeId: id });
+      setSignIn({ id, accountId: r.accountId });
+      return;
+    }
+    const key = loginKey(id, accountId);
+    const pending: SignInState = {
+      id,
+      ...(accountId !== undefined ? { accountId } : {}),
+      since: getLogins()[key],
+      pending: true,
+    };
+    setSignIn(pending);
+    try {
+      const { attemptId } = await client.request("runtime.login.start", {
+        runtimeId: id,
+        ...(accountId !== undefined ? { accountId } : {}),
+        ...(replace ? { replace: true } : {}),
+      });
+      const latest = getLogins()[key];
+      // Only a legacy restart lacks the id needed to distinguish the old cancellation.
+      const since =
+        !attemptId && replace && latest?.state === "cancelled"
+          ? latest
+          : pending.since;
+      setSignIn((prev) =>
+        prev === pending
+          ? { ...pending, pending: false, attemptId, since }
+          : prev,
+      );
+    } catch (e) {
+      setSignIn((prev) => (prev === pending ? undefined : prev));
+      throw e;
+    }
+  };
+  return { signIn, setSignIn, login, code, setCode, adopt, beginSignIn };
 }
 
 /**
@@ -194,49 +481,43 @@ export function BrainCards({
   // Polled only once the Hub has the install: before that, `runtime.list` shows none.
   const [following, setFollowing] = useState(false);
   const [progress, setProgress] = useState<RuntimeView["progress"]>();
-  // The store's login before the click: an older one (a reload, another tab) is not this one.
-  const [signIn, setSignIn] = useState<{
+  const { signIn, setSignIn, login, code, setCode, adopt, beginSignIn } =
+    useRuntimeSignIn(client);
+  // A start the Hub refused because another sign-in runs: the one "Restart sign-in" retries.
+  const [restart, setRestart] = useState<{
     id: ManagedRuntimeId;
     accountId?: string;
-    since: RuntimeLogin | undefined;
   }>();
-  const [code, setCode] = useState("");
   const [pending, setPending] = useState<() => Promise<void>>();
-  const getLogins = () => client.store.getState().runtimeLogins;
-  const logins = useSyncExternalStore(
-    client.store.subscribe,
-    getLogins,
-    getLogins,
+  const [adding, setAdding] = useState(false);
+  const [revealed, setRevealed] = useState<ReadonlySet<HarnessId>>(
+    () => new Set(),
   );
-  const loginKey = (id: string, accountId = "default") =>
-    accountId === "default" ? id : `${id}:${accountId}`;
-  const latest = signIn
-    ? logins[loginKey(signIn.id, signIn.accountId)]
-    : undefined;
-  const login: RuntimeLogin | undefined = signIn
-    ? latest && latest !== signIn.since
-      ? latest
-      : { runtimeId: signIn.id, state: "starting" }
-    : undefined;
 
   /**
    * Runs one Hub call; a stale session asks to re-confirm, then retries it. A `failed`
-   * function words every refusal itself; otherwise a Forbidden means a non-owner and hides
-   * the cards.
+   * function words every refusal itself (undefined: it showed it); otherwise a Forbidden
+   * means a non-owner and hides the cards.
    */
   const call = async (
     fn: () => Promise<void>,
-    failed: string | ((code: number | undefined) => string),
+    failed:
+      | string
+      | ((
+          code: number | undefined,
+          message: string | undefined,
+        ) => string | undefined),
   ) => {
     setBusy(true);
     setMessage(undefined);
+    setRestart(undefined);
     try {
       await fn();
     } catch (error) {
-      const rpc = (error as { code?: number } | null)?.code;
+      const { code: rpc, message: said } = rpcFailure(error);
       if (rpc === ErrorCode.ReauthRequired)
         setPending(() => () => call(fn, failed));
-      else if (typeof failed === "function") setMessage(failed(rpc));
+      else if (typeof failed === "function") setMessage(failed(rpc, said));
       // Harness cards are the owner's: anyone else sees none (DF-50).
       else if (rpc === ErrorCode.Forbidden) setHidden(true);
       else setMessage(failed);
@@ -247,6 +528,7 @@ export function BrainCards({
   const refresh = async () => {
     const r = await client.request("runtime.scan", { fresh: true });
     setHarnesses(r.harnesses);
+    adopt(r.activeLogin);
   };
   /**
    * DF-55: the scan only reads, so it never waits on the "Confirm it's you" prompt: any
@@ -271,6 +553,7 @@ export function BrainCards({
       ]);
       if (seq !== scanSeq.current) return;
       setHarnesses(r.harnesses);
+      adopt(r.activeLogin);
     } catch (error) {
       if (seq !== scanSeq.current) return;
       if ((error as { code?: number } | null)?.code === ErrorCode.Forbidden)
@@ -302,31 +585,32 @@ export function BrainCards({
     if (rescan) void refresh().catch(() => {});
   }, [rescan]);
 
+  /** Words a refused start; one refused for a running sign-in offers "Restart sign-in". */
+  const startFailed =
+    (id: ManagedRuntimeId, accountId: string | undefined) =>
+    (code: number | undefined, said: string | undefined) => {
+      if (signInRunning(code, said))
+        setRestart({ id, ...(accountId !== undefined ? { accountId } : {}) });
+      return signInStartError(HARNESS_NAMES[id], code, said);
+    };
   const startAccount = (
     id: ManagedRuntimeId,
     accountId: string,
     add: boolean,
+    replace = false,
   ) =>
-    void call(async () => {
-      if (add) {
-        const r = await client.request("runtime.account.add", {
-          runtimeId: id,
-        });
-        setSignIn({ id, accountId: r.accountId, since: undefined });
-      } else {
-        setSignIn({ id, accountId, since: logins[loginKey(id, accountId)] });
-        try {
-          await client.request("runtime.login.start", {
-            runtimeId: id,
-            accountId,
-          });
-        } catch (e) {
-          setSignIn(undefined);
-          throw e;
-        }
-      }
-      await refresh();
-    }, "Couldn't start account sign-in.");
+    void call(
+      async () => {
+        await beginSignIn(id, accountId, replace, add);
+        await refresh();
+      },
+      add
+        ? (code, said) => {
+            if (signInRunning(code, said)) void refresh().catch(() => {});
+            return signInStartError(HARNESS_NAMES[id], code, said, add);
+          }
+        : startFailed(id, accountId),
+    );
   const install = (id: ManagedRuntimeId) =>
     void call(
       async () => {
@@ -427,207 +711,323 @@ export function BrainCards({
   }, [harnesses]);
 
   if (hidden) return null;
-  return (
-    <div className="flex min-w-0 flex-col gap-3">
-      <ul aria-label="Brains" className="flex min-w-0 flex-col gap-3">
-        {HarnessIds.options.map((id) => {
-          const h = harnesses?.find((x) => x.id === id);
-          const state: CardState = harnesses
-            ? cardState(h)
-            : scanFailed
-              ? "unknown"
-              : "checking";
-          // Hide unavailable/parked harnesses (Gemini CLI, Pi, etc.) once the scan is in.
-          if (harnesses && h?.adapter !== "ready") return null;
-          const name = HARNESS_NAMES[id];
-          const heading = `brain-${id}`;
-          return (
-            <li
-              key={id}
-              aria-labelledby={heading}
-              className="min-w-0 rounded-card border border-border p-3 text-sm"
-            >
-              <div className="flex items-center gap-3">
-                <BrainLogo mark={harnessMark(id)} />
-                <div className="min-w-0">
-                  <h3 id={heading} className="font-semibold">
-                    {name}
-                  </h3>
-                  {h && h.found !== "none" ? (
-                    <p className="text-muted">
-                      {h.found === "managed"
-                        ? "Installed by BokyBot"
-                        : "On this machine"}
-                      {h.version ? ` · ${h.version}` : ""}
-                    </p>
-                  ) : null}
-                </div>
-              </div>
-              <p className="mt-1">
-                <StateText state={state} harness={h} />
-              </p>
-              {id === "antigravity" ? (
-                <p className="mt-1 text-xs text-muted">
-                  Works for direct chat; doesn&apos;t support background
-                  routines or delegation to other bots yet.
+
+  const visibleIds = HarnessIds.options.filter((id) => {
+    const h = harnesses?.find((x) => x.id === id);
+    return !(harnesses && h?.adapter !== "ready");
+  });
+
+  const shownIds = harnesses
+    ? visibleIds.filter((id) =>
+        shouldShowOnboardingHarness({
+          harness: harnesses.find((x) => x.id === id),
+          installing: installing === id,
+          signingIn: signIn?.id === id,
+          restarting: restart?.id === id,
+          chosen: chosenRuntime === id,
+          revealed: revealed.has(id),
+        }),
+      )
+    : visibleIds;
+  const hiddenIds = harnesses
+    ? visibleIds.filter((id) => !shownIds.includes(id))
+    : [];
+
+  const isHarnessReady = (id: HarnessId): boolean => {
+    if (!harnesses) return false;
+    const h = harnesses.find((x) => x.id === id);
+    if (!h) return false;
+    if (h.accounts && h.accounts.length > 0) {
+      return h.accounts.some((a) => a.ready && !a.refused);
+    }
+    return cardState(h) === "ready";
+  };
+
+  const readyIds = harnesses ? shownIds.filter(isHarnessReady) : [];
+  const otherIds = harnesses
+    ? shownIds.filter((id) => !isHarnessReady(id))
+    : visibleIds;
+
+  const renderCard = (id: HarnessId) => {
+    const h = harnesses?.find((x) => x.id === id);
+    const state: CardState = harnesses
+      ? cardState(h)
+      : scanFailed
+        ? "unknown"
+        : "checking";
+    const name = HARNESS_NAMES[id];
+    const consumerLabel = HARNESS_CONSUMER_LABELS[id];
+    const heading = `brain-${id}`;
+    const isReadyCard = isHarnessReady(id);
+    return (
+      <li
+        key={id}
+        aria-labelledby={heading}
+        className={`min-w-0 rounded-card border p-3 text-sm ${
+          isReadyCard ? "border-accent/40 bg-accent/5" : "border-border"
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-3">
+            <BrainLogo mark={harnessMark(id)} />
+            <div className="min-w-0">
+              <h3 id={heading} className="font-semibold">
+                {name}
+              </h3>
+              {consumerLabel && consumerLabel !== name ? (
+                <p className="text-xs text-muted">{consumerLabel}</p>
+              ) : null}
+              {h && h.found !== "none" ? (
+                <p className="text-xs text-muted">
+                  {h.found === "managed"
+                    ? "Installed by BokyBot"
+                    : "On this machine"}
+                  {h.version ? ` · ${h.version}` : ""}
                 </p>
               ) : null}
-              {!h?.accounts &&
-              id === chosenRuntime &&
-              chosenAccount === "default" &&
-              state === "ready" ? (
-                <p className="mt-1 font-medium">✓ Your bots' brain</p>
-              ) : null}
-              {state === "install" &&
-              !installable(id) &&
-              id === "commandcode" ? (
-                <CommandCodeInstallHint />
-              ) : null}
-              {(state === "install" || state === "update") &&
-              installable(id) ? (
-                installing === id ? (
-                  <p role="status" aria-live="polite" className="mt-2">
-                    {INSTALL_PROGRESS[progress ?? "waiting"]}
-                  </p>
-                ) : (
-                  <button
-                    type="button"
-                    className={`${button} mt-2`}
-                    aria-describedby={heading}
-                    disabled={busy || !!installing || !!pending}
-                    onClick={() => install(id)}
-                  >
-                    {state === "install" ? "Install" : "Update"}
-                  </button>
+            </div>
+          </div>
+        </div>
+        <p className="mt-1">
+          <StateText state={state} harness={h} />
+        </p>
+        {id === "antigravity" ? (
+          <p className="mt-1 text-xs text-muted">
+            Works for direct chat; doesn&apos;t support background routines or
+            delegation to other bots yet.
+          </p>
+        ) : null}
+        {!h?.accounts &&
+        id === chosenRuntime &&
+        chosenAccount === "default" &&
+        state === "ready" ? (
+          <p className="mt-1 font-medium">✓ Selected for your assistant</p>
+        ) : null}
+        {state === "install" && !installable(id) && id === "commandcode" ? (
+          <CommandCodeInstallHint />
+        ) : null}
+        {(state === "install" || state === "update") && installable(id) ? (
+          installing === id ? (
+            <p role="status" aria-live="polite" className="mt-2">
+              {INSTALL_PROGRESS[progress ?? "waiting"]}
+            </p>
+          ) : (
+            <button
+              type="button"
+              className={`${button} mt-2`}
+              aria-describedby={heading}
+              disabled={busy || !!installing || !!pending}
+              onClick={() => install(id)}
+            >
+              {state === "install" ? "Install" : "Update"}
+            </button>
+          )
+        ) : null}
+        {!h?.accounts && state === "signIn" && managed(id) ? (
+          signIn?.id === id && login ? (
+            <SignInPanel
+              name={name}
+              login={login}
+              code={code}
+              busy={busy}
+              onCode={setCode}
+              onSubmit={() =>
+                void call(
+                  async () => {
+                    await client.request("runtime.login.submit", {
+                      runtimeId: id,
+                      code: code.trim(),
+                    });
+                    setCode("");
+                  },
+                  id === "commandcode"
+                    ? "Couldn't send the API key. Try again."
+                    : "Couldn't send the code. Try again.",
                 )
-              ) : null}
-              {!h?.accounts && state === "signIn" && managed(id) ? (
-                signIn?.id === id && login ? (
-                  <SignInPanel
-                    name={name}
-                    login={login}
-                    code={code}
-                    busy={busy}
-                    onCode={setCode}
-                    onSubmit={() =>
-                      void call(
-                        async () => {
-                          await client.request("runtime.login.submit", {
-                            runtimeId: id,
-                            code: code.trim(),
-                          });
-                          setCode("");
-                        },
-                        id === "commandcode"
-                          ? "Couldn't send the API key. Try again."
-                          : "Couldn't send the code. Try again.",
-                      )
-                    }
-                    onCancel={() =>
-                      void call(async () => {
-                        await client.request("runtime.login.cancel", {
-                          runtimeId: id,
-                        });
-                        setSignIn(undefined);
-                      }, "Couldn't cancel the sign-in.")
-                    }
-                  />
-                ) : (
+              }
+              onCancel={() =>
+                void call(async () => {
+                  await client.request("runtime.login.cancel", {
+                    runtimeId: id,
+                  });
+                  setSignIn(undefined);
+                }, "Couldn't cancel the sign-in.")
+              }
+            />
+          ) : (
+            <button
+              type="button"
+              className={`${button} mt-2`}
+              aria-describedby={heading}
+              disabled={busy || !!signIn || !!pending}
+              onClick={() =>
+                void call(
+                  () => beginSignIn(id, undefined, false),
+                  startFailed(id, undefined),
+                )
+              }
+            >
+              Sign in
+            </button>
+          )
+        ) : null}
+        {!h?.accounts &&
+        onChoose &&
+        state === "ready" &&
+        managed(id) &&
+        !(id === chosenRuntime && chosenAccount === "default") ? (
+          <button
+            type="button"
+            className="mt-2 min-h-11 rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg disabled:opacity-60"
+            aria-describedby={heading}
+            disabled={busy || !!pending}
+            // The harness's first account; the Hub checks it again when the bots are made.
+            onClick={() => choose(id, "default")}
+          >
+            Use for my bots
+          </button>
+        ) : null}
+        {!h?.accounts &&
+        state === "refused" &&
+        managed(id) &&
+        id !== "opencode" ? (
+          <button
+            type="button"
+            className={`${button} mt-2`}
+            aria-describedby={heading}
+            disabled={busy || !!pending}
+            onClick={() =>
+              void call(async () => {
+                await client.request("runtime.login.signOut", {
+                  runtimeId: id,
+                });
+                await refresh();
+              }, `Couldn't sign ${name} out.`)
+            }
+          >
+            Sign out
+          </button>
+        ) : null}
+        {h?.accounts && managed(id) && h.found !== "none" && !h.tooOld ? (
+          <AccountRows
+            client={client}
+            runtimeId={id}
+            accounts={h.accounts}
+            selected={id === chosenRuntime ? chosenAccount : undefined}
+            {...(onChoose
+              ? { choose: (accountId: string) => choose(id, accountId) }
+              : {})}
+            busy={busy || !!pending}
+            signingIn={!!signIn}
+            login={signIn?.id === id ? login : undefined}
+            loginAccount={
+              signIn?.id === id ? (signIn.accountId ?? "default") : undefined
+            }
+            code={code}
+            onCode={setCode}
+            call={call}
+            refresh={refresh}
+            start={(accountId, add) => startAccount(id, accountId, add)}
+            end={() => setSignIn(undefined)}
+          />
+        ) : null}
+      </li>
+    );
+  };
+
+  return (
+    <div className="flex min-w-0 flex-col gap-4">
+      {readyIds.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-accent">
+            Ready to use
+          </h3>
+          <ul aria-label="Ready to use" className="flex min-w-0 flex-col gap-3">
+            {readyIds.map(renderCard)}
+          </ul>
+        </div>
+      ) : null}
+      {otherIds.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-2">
+          {readyIds.length > 0 ? (
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">
+              Connect another AI
+            </h3>
+          ) : null}
+          <ul aria-label="Brains" className="flex min-w-0 flex-col gap-3">
+            {otherIds.map(renderCard)}
+          </ul>
+        </div>
+      ) : null}
+      {hiddenIds.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-2">
+          {readyIds.length === 0 && otherIds.length === 0 ? (
+            <p className="text-sm text-muted">
+              No installed AI tools found on this Hub yet. Install one below or
+              use an API key.
+            </p>
+          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className={button}
+              aria-expanded={adding}
+              onClick={() => setAdding((open) => !open)}
+            >
+              Add a brain
+            </button>
+          </div>
+          {adding ? (
+            <fieldset
+              aria-label="Add a brain"
+              className="flex min-w-0 flex-wrap gap-2 rounded-card border border-border p-3"
+            >
+              {hiddenIds.map((id) => {
+                const mark = harnessMark(id);
+                return (
                   <button
+                    key={`add-${id}`}
                     type="button"
-                    className={`${button} mt-2`}
-                    aria-describedby={heading}
-                    disabled={busy || !!signIn || !!pending}
+                    className={`${button} inline-flex items-center gap-2`}
                     onClick={() => {
-                      const since = logins[id];
-                      void call(async () => {
-                        setSignIn({ id, since });
-                        try {
-                          await client.request("runtime.login.start", {
-                            runtimeId: id,
-                          });
-                        } catch (e) {
-                          setSignIn(undefined);
-                          throw e;
-                        }
-                      }, `Couldn't start signing in to ${name}.`);
+                      setRevealed((prev) => new Set(prev).add(id));
+                      setAdding(false);
                     }}
                   >
-                    Sign in
+                    {mark.icon ? (
+                      <BrainMarkGlyph icon={mark.icon} size={16} />
+                    ) : null}
+                    Add {HARNESS_NAMES[id]}
                   </button>
-                )
-              ) : null}
-              {!h?.accounts &&
-              onChoose &&
-              state === "ready" &&
-              managed(id) &&
-              !(id === chosenRuntime && chosenAccount === "default") ? (
-                <button
-                  type="button"
-                  className={`${button} mt-2`}
-                  aria-describedby={heading}
-                  disabled={busy || !!pending}
-                  // The harness's first account; the Hub checks it again when the bots are made.
-                  onClick={() => choose(id, "default")}
-                >
-                  Use for my bots
-                </button>
-              ) : null}
-              {!h?.accounts &&
-              state === "refused" &&
-              managed(id) &&
-              id !== "opencode" ? (
-                <button
-                  type="button"
-                  className={`${button} mt-2`}
-                  aria-describedby={heading}
-                  disabled={busy || !!pending}
-                  onClick={() =>
-                    void call(async () => {
-                      await client.request("runtime.login.signOut", {
-                        runtimeId: id,
-                      });
-                      await refresh();
-                    }, `Couldn't sign ${name} out.`)
-                  }
-                >
-                  Sign out
-                </button>
-              ) : null}
-              {h?.accounts && managed(id) && h.found !== "none" && !h.tooOld ? (
-                <AccountRows
-                  client={client}
-                  runtimeId={id}
-                  accounts={h.accounts}
-                  selected={id === chosenRuntime ? chosenAccount : undefined}
-                  {...(onChoose
-                    ? { choose: (accountId: string) => choose(id, accountId) }
-                    : {})}
-                  busy={busy || !!pending}
-                  signingIn={!!signIn}
-                  login={signIn?.id === id ? login : undefined}
-                  loginAccount={
-                    signIn?.id === id
-                      ? (signIn.accountId ?? "default")
-                      : undefined
-                  }
-                  code={code}
-                  onCode={setCode}
-                  call={call}
-                  refresh={refresh}
-                  start={(accountId, add) => startAccount(id, accountId, add)}
-                  end={() => setSignIn(undefined)}
-                />
-              ) : null}
-            </li>
-          );
-        })}
-      </ul>
+                );
+              })}
+            </fieldset>
+          ) : null}
+        </div>
+      ) : null}
       {message ? (
         <div className="flex flex-wrap items-center gap-2">
-          <p role="alert" className="text-sm text-danger">
+          <p role="alert" className="min-w-0 text-sm text-danger">
             {message}
           </p>
+          {restart && !signIn ? (
+            <button
+              type="button"
+              className={button}
+              disabled={busy || !!pending}
+              onClick={() => {
+                const { id, accountId } = restart;
+                if (accountId === undefined)
+                  void call(
+                    () => beginSignIn(id, undefined, true),
+                    startFailed(id, undefined),
+                  );
+                else startAccount(id, accountId, false, true);
+              }}
+            >
+              Restart sign-in
+            </button>
+          ) : null}
           {scanFailed ? (
             <button
               type="button"
@@ -728,22 +1128,61 @@ export function SignInPanel({
 }) {
   const link = login.url ? httpsLink(login.url) : undefined;
   const isCommandCode = login.runtimeId === "commandcode";
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [copied, setCopied] = useState<"yes" | "no">();
+  const copiedTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => {
+    panelRef.current?.scrollIntoView?.({ block: "nearest" });
+    return () => clearTimeout(copiedTimer.current);
+  }, []);
+  /** The link, for the browser profile the owner wants (or a phone's other browser). */
+  const copy = async () => {
+    if (!link) return;
+    let ok = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(link);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    setCopied(ok ? "yes" : "no");
+    clearTimeout(copiedTimer.current);
+    copiedTimer.current = setTimeout(() => setCopied(undefined), 1500);
+  };
   return (
-    <div className="mt-2 flex min-w-0 flex-col gap-2">
+    <div ref={panelRef} className="mt-2 flex min-w-0 flex-col gap-2">
       {!link && !login.deviceCode ? (
         <p role="status">Starting {name} sign-in…</p>
       ) : null}
       {link ? (
-        <a
-          href={link}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="break-all text-accent underline"
-        >
-          {isCommandCode
-            ? "Open Command Code sign-in"
-            : `Open the ${name} sign-in page`}
-        </a>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <a
+            href={link}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="inline-flex min-h-11 min-w-0 items-center break-all rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg"
+          >
+            {isCommandCode
+              ? "Open Command Code sign-in"
+              : `Open the ${name} sign-in page`}
+          </a>
+          <button type="button" className={button} onClick={() => void copy()}>
+            {copied === "yes" ? "Copied" : "Copy link"}
+          </button>
+          {copied === "no" ? (
+            <span role="status" className="min-w-0 text-xs text-muted">
+              Couldn&apos;t copy: press and hold the link to copy it.
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      {link && login.paste && !isCommandCode ? (
+        <p className="text-xs text-muted">
+          Open the link (or copy it into the browser profile you want), sign in,
+          and paste the code below.
+        </p>
       ) : null}
       {isCommandCode && link ? (
         <p className="text-xs text-muted">
@@ -753,7 +1192,7 @@ export function SignInPanel({
         </p>
       ) : null}
       {login.deviceCode ? (
-        <p>
+        <p className="break-words">
           Enter this code on that page:{" "}
           <code className="font-mono font-semibold">{login.deviceCode}</code>
         </p>
@@ -771,13 +1210,13 @@ export function SignInPanel({
             if (code.trim()) onSubmit();
           }}
         >
-          <label className="flex min-w-0 flex-1 flex-col gap-1">
+          <label className="flex min-w-0 flex-1 basis-56 flex-col gap-1">
             {isCommandCode
               ? "Paste your Command Code key"
               : "Paste the code the page shows"}
             <input
               type={isCommandCode ? "password" : "text"}
-              className="min-h-11 rounded-card border border-border bg-bg px-3 py-2 text-sm"
+              className="min-h-11 w-full min-w-0 rounded-card border border-border bg-bg px-3 py-2 text-sm"
               autoComplete="off"
               spellCheck={false}
               maxLength={1024}

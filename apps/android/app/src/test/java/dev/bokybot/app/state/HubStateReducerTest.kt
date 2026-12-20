@@ -13,6 +13,11 @@ import dev.bokybot.app.protocol.SecretRequest
 import dev.bokybot.app.protocol.SecretUse
 import dev.bokybot.app.protocol.Task
 import dev.bokybot.app.protocol.TraceStep
+import dev.bokybot.app.protocol.HubEventParser
+import dev.bokybot.app.protocol.User
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -21,6 +26,20 @@ import org.junit.Test
 
 class HubStateReducerTest {
   private val conv = Conversation(id = "cnv_123456", botId = "bot_123456", title = "Main", kind = "main", createdAt = 100L, updatedAt = 100L)
+
+  @Test
+  fun `Hub approval mode changes update the signed-in user in sequence`() {
+    val initial = HubState(user = User("usr_me", "Sam", approvalMode = "auto"))
+    val event = HubEventParser.parse(buildJsonObject {
+      put("seq", 7)
+      put("ts", 100)
+      put("type", "user.approvalMode.changed")
+      putJsonObject("data") { put("mode", "paranoid") }
+    }) as HubEvent.ApprovalModeChanged
+    val updated = HubStateReducer.apply(initial, event)
+    assertEquals(initial.user?.copy(approvalMode = "paranoid"), updated.user)
+    assertSame(updated, HubStateReducer.apply(updated, event.copy(seq = 6, mode = "yolo")))
+  }
 
   @Test
   fun `skips duplicate and out-of-order seqs and advances on unknown events`() {

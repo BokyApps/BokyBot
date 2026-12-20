@@ -31,6 +31,7 @@ function fakeNav(
       index: 0,
       ...(overlay !== undefined ? { overlay } : {}),
     } satisfies NavState,
+    topLayer: undefined,
     pushed: [] as NavPatch[],
     replaced: [] as NavPatch[],
     closed: 0,
@@ -44,6 +45,12 @@ function fakeNav(
     closeOverlay: () => {
       nav.closed += 1;
       return true;
+    },
+    openLayer: () => {},
+    replaceTopLayer: () => {},
+    closeLayer: () => false,
+    consumeLayer: (_kind: unknown, run: () => void) => {
+      run();
     },
   };
   return nav;
@@ -120,5 +127,80 @@ describe("shellMoves (OB-44/OB-81)", () => {
     shellMoves(nav).backToChats();
     expect(nav.pushed).toEqual([]);
     expect(nav.replaced).toEqual([]);
+  });
+});
+
+describe("tabTap: the phone's bottom tab bar (mobile overhaul)", () => {
+  const navAt = (state: Partial<NavState>): RecordedNav => {
+    const nav = fakeNav();
+    nav.state = { ...nav.state, ...state };
+    return nav;
+  };
+
+  test("another tab is a screen move", () => {
+    const nav = navAt({ screen: "chats" });
+    shellMoves(nav).tabTap("wiki", "chats");
+    expect(nav.pushed).toEqual([
+      { screen: "wiki", overlay: undefined, page: undefined },
+    ]);
+    const settings = navAt({ screen: "wiki" });
+    shellMoves(settings).tabTap("settings", "wiki");
+    expect(settings.pushed).toEqual([
+      { overlay: "settings", section: undefined },
+    ]);
+  });
+
+  test("the screen already behind Settings is reached by closing Settings", () => {
+    const nav = navAt({ screen: "tasks", overlay: "settings" });
+    shellMoves(nav).tabTap("tasks", "settings");
+    expect(nav.closed).toBe(1);
+    expect(nav.pushed).toEqual([]);
+  });
+
+  test("Chats from Settings over an open chat goes to the list, not back into the chat", () => {
+    const nav = navAt({
+      screen: "chats",
+      overlay: "settings",
+      conversationId: "cnv_1",
+    });
+    shellMoves(nav).tabTap("chats", "settings");
+    expect(nav.closed).toBe(0);
+    expect(nav.pushed.at(-1)).toMatchObject({
+      screen: "chats",
+      conversationId: undefined,
+      overlay: undefined,
+    });
+  });
+
+  test("re-tapping the active tab pops to its root", () => {
+    const tasks = navAt({ screen: "tasks", taskId: "tsk_1" });
+    shellMoves(tasks).tabTap("tasks", "tasks");
+    expect(tasks.pushed).toEqual([{ taskId: undefined }]);
+
+    const wiki = navAt({ screen: "wiki", page: "Home" });
+    shellMoves(wiki).tabTap("wiki", "wiki");
+    expect(wiki.pushed).toEqual([{ page: undefined }]);
+
+    const settings = navAt({ overlay: "settings", section: "brains" });
+    shellMoves(settings).tabTap("settings", "settings");
+    expect(settings.pushed).toEqual([
+      { overlay: "settings", section: undefined },
+    ]);
+  });
+
+  test("re-tapping a tab already at its root does nothing", () => {
+    for (const [tab, screen] of [
+      ["tasks", "tasks"],
+      ["wiki", "wiki"],
+      ["chats", "chats"],
+    ] as const) {
+      const nav = navAt({ screen });
+      shellMoves(nav).tabTap(tab, tab);
+      expect(nav.pushed).toEqual([]);
+      expect(nav.replaced).toEqual([]);
+    }
+    const settings = navAt({ overlay: "settings" });
+    shellMoves(settings).tabTap("settings", "settings");
+    expect(settings.pushed).toEqual([]);
   });
 });

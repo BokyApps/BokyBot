@@ -51,6 +51,21 @@ data class Bot(
   val updatedAt: Long = 0L,
   val archivedAt: Long? = null,
   val primary: Boolean = false,
+  // Settings parity (domain.ts `Bot`): appended with defaults so cached rows and older Hubs
+  // still decode, and existing constructor call sites stay source-compatible.
+  val brain: BotBrain? = null,
+  val backupBrain: BotBrain? = null,
+  val capabilities: CapabilitySelections? = null,
+  val allowedDevices: AllOrList? = null,
+  val repos: List<BotRepoAccess>? = null,
+  val sharedWith: List<String>? = null,
+  val ownerReadSince: Long? = null,
+  val sharedMemory: Boolean? = null,
+  val safetyPreset: String? = null,
+  val sandbox: BotSandbox? = null,
+  val sandboxMigrated: Boolean? = null,
+  val untrustedModelAck: String? = null,
+  val proactive: BotProactive? = null,
 )
 
 @Serializable
@@ -65,12 +80,22 @@ data class Conversation(
   val participantBotIds: List<String> = emptyList(),
   val kind: String = "topic",
   val expiryDays: Int? = null,
+  /** External Bot Bridge: set only on an app's dedicated thread with [botId]. */
+  val externalApp: ConversationExternalApp? = null,
 ) {
   val isMain: Boolean get() = kind == "main"
 
   val allBotIds: List<String>
     get() = if (participantBotIds.isNotEmpty()) participantBotIds else listOf(botId)
 }
+
+/** `ConversationExternalApp`: the app a bridge thread belongs to. */
+@Serializable
+data class ConversationExternalApp(
+  val id: String,
+  val name: String = "",
+  val slug: String = "",
+)
 
 @Serializable
 data class Attachment(
@@ -209,6 +234,11 @@ data class Approval(
   val userVerified: Boolean? = null,
   val createdAt: Long = 0L,
   val expiresAt: Long = 0L,
+  /**
+   * Auto mode: why Boss thinks this action should be denied, in plain English. Present only when
+   * Boss escalated the call to the person; absent for ordinary asks.
+   */
+  val bossReason: String? = null,
 )
 
 @Serializable(with = SecretUseSerializer::class)
@@ -430,6 +460,8 @@ data class Task(
   val lastRunId: String? = null,
   val lastRunStatus: String? = null,
   val handedOffFromBotId: String? = null,
+  val tainted: Boolean? = null,
+  val taintSources: List<String>? = null,
   val createdAt: Long = 0L,
   val updatedAt: Long = 0L,
   val settledAt: Long? = null,
@@ -559,6 +591,12 @@ data class RoutineResult(
 @Serializable
 data class RoutineDeleteResult(
   val deleted: Boolean = false,
+)
+
+@Serializable
+data class RoutineRunNowResult(
+  val runId: String,
+  val conversationId: String,
 )
 
 @Serializable
@@ -799,6 +837,23 @@ sealed interface HubEvent {
     override val type: String = "bot.deleted"
   }
 
+  data class ApprovalModeChanged(
+    override val seq: Long,
+    override val ts: Long,
+    val mode: String,
+  ) : HubEvent {
+    override val type: String = "user.approvalMode.changed"
+  }
+
+  /** The user's notification categories changed on the Hub (any device). Wakes nobody. */
+  data class PushPreferencesChanged(
+    override val seq: Long,
+    override val ts: Long,
+    val preferences: NotificationPreferences,
+  ) : HubEvent {
+    override val type: String = "push.preferences.changed"
+  }
+
   data class Unknown(
     override val seq: Long,
     override val ts: Long,
@@ -931,6 +986,16 @@ object HubEventParser {
           seq,
           ts,
           data.getValue("botId").jsonPrimitive.content,
+        )
+        "user.approvalMode.changed" -> HubEvent.ApprovalModeChanged(
+          seq,
+          ts,
+          ApprovalModeValues.normalize(data.getValue("mode").jsonPrimitive.content) ?: return null,
+        )
+        "push.preferences.changed" -> HubEvent.PushPreferencesChanged(
+          seq,
+          ts,
+          json.decodeFromJsonElement(NotificationPreferences.serializer(), data.getValue("preferences")),
         )
         else -> HubEvent.Unknown(seq, ts, type)
       }

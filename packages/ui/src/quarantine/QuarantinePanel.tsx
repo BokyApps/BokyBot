@@ -9,18 +9,26 @@
  *   (`secret.forgetSource`); it never keeps or discards a value.
  */
 import type { HubClient } from "@bokybot/client";
-import { useDevices, useQuarantines } from "@bokybot/client/react";
+import {
+  useDevices,
+  useHubSelector,
+  useQuarantines,
+} from "@bokybot/client/react";
 import {
   type Bot,
+  type Conversation,
   type Device,
   ErrorCode,
   type SecretQuarantine,
   type SecretSourceRecord,
   type SecretUse,
+  type Task,
+  type TaskId,
 } from "@bokybot/protocol";
 import { type ReactElement, useEffect, useState } from "react";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
+import { useNav } from "../shell/nav-history.ts";
 import { QuarantineCard } from "./QuarantineCard.tsx";
 import {
   isPending,
@@ -38,22 +46,29 @@ export type QuarantineClient = Pick<
   | "secretSources"
   | "secretForgetSource"
   | "botList"
->;
+> &
+  Partial<Pick<HubClient, "secretDiscardAll" | "secretSaveToVault">>;
 
 /** Why Keep asks for a sign-in: the value becomes one of the user's secrets. */
 export const KEEP_REAUTH_REASON =
   "Keeping a found secret makes it one of yours, so the Hub asks again.";
 
-interface KeepArgs {
-  quarantine: SecretQuarantine;
-  label: string;
-  use: SecretUse;
-}
+type StepUpAction =
+  | {
+      kind: "keep";
+      quarantine: SecretQuarantine;
+      label: string;
+      use: SecretUse;
+    }
+  | {
+      kind: "vault";
+      quarantine: SecretQuarantine;
+    };
 
 /**
- * Keep and Discard, one card at a time. A Keep the Hub answers with `ReauthRequired`
- * parks until the user confirms it's them (`stepUp`), then is retried once; without a
- * signed-in session there is no step-up to give, and the card says so (U-34).
+ * Keep, Save to Vault, Discard, and Dismiss All actions for held secrets. An action the Hub
+ * answers with `ReauthRequired` parks until the user confirms it's them (`stepUp`), then is
+ * retried once; without a signed-in session there is no step-up to give, and the card says so.
  */
 export function useQuarantineActions(
   client: QuarantineClient,
@@ -62,8 +77,10 @@ export function useQuarantineActions(
   clock: () => number = Date.now,
 ) {
   const [busyId, setBusyId] = useState<string>();
+  const [discardingAll, setDiscardingAll] = useState(false);
   const [error, setError] = useState<{ id: string; message: string }>();
-  const [stepUp, setStepUp] = useState<KeepArgs>();
+  const [bulkError, setBulkError] = useState<string>();
+  const [stepUp, setStepUp] = useState<StepUpAction>();
 
   const run = async (
     quarantine: SecretQuarantine,
@@ -73,6 +90,7 @@ export function useQuarantineActions(
   ) => {
     setBusyId(quarantine.id);
     setError(undefined);
+    setBulkError(undefined);
     try {
       // A hold that was already resolved takes nothing and doesn't throw (P-09).
       const { status } = await call();
@@ -91,7 +109,10 @@ export function useQuarantineActions(
     }
   };
 
-  const keep = async (args: KeepArgs, retried = false) => {
+  const keep = async (
+    args: Extract<StepUpAction, { kind: "keep" }>,
+    retried = false,
+  ) => {
     // U-34 review #1: a hold whose expiry has passed is no longer the user's to keep, so a
     // press after it (an idle Settings tab, a step-up that took too long) says so instead of
     // spending a step-up to get QUARANTINE_NOT_TAKEN. This also covers the chat card, so no
@@ -113,20 +134,57 @@ export function useQuarantineActions(
     );
   };
 
+  const saveToVault = async (quarantine: SecretQuarantine, retried = false) => {
+    if (!client.secretSaveToVault) return;
+    if (!isPending(quarantine, clock())) {
+      setError({ id: quarantine.id, message: QUARANTINE_NOT_TAKEN });
+      return;
+    }
+    const call = client.secretSaveToVault.bind(client);
+    await run(
+      quarantine,
+      () => call({ quarantineId: quarantine.id }),
+      "kept",
+      canStepUp && !retried
+        ? () => setStepUp({ kind: "vault", quarantine })
+        : undefined,
+    );
+  };
+
+  const discardAll = async () => {
+    if (!client.secretDiscardAll || discardingAll) return;
+    setDiscardingAll(true);
+    setBulkError(undefined);
+    setError(undefined);
+    try {
+      await client.secretDiscardAll();
+    } catch (e) {
+      setBulkError(quarantineErrorText(e));
+    } finally {
+      setDiscardingAll(false);
+    }
+  };
+
   return {
     busyId,
+    discardingAll,
     error,
-    /** The Keep waiting for "confirm it's you", if any. */
+    bulkError,
+    /** The Keep/Save waiting for "confirm it's you", if any. */
     stepUp,
     keep: (quarantine: SecretQuarantine, label: string, use: SecretUse) =>
-      keep({ quarantine, label, use }),
+      keep({ kind: "keep", quarantine, label, use }),
+    saveToVault: (quarantine: SecretQuarantine) => saveToVault(quarantine),
     discard: (quarantine: SecretQuarantine) =>
       run(quarantine, () => client.secretDiscard(quarantine.id), "discarded"),
-    /** The step-up's answer: retry the parked Keep once, or drop it. */
+    discardAll,
+    /** The step-up's answer: retry the parked action once, or drop it. */
     confirmed: async (ok: boolean) => {
       const parked = stepUp;
       setStepUp(undefined);
-      if (ok && parked) await keep(parked, true);
+      if (!ok || !parked) return;
+      if (parked.kind === "keep") await keep(parked, true);
+      else await saveToVault(parked.quarantine, true);
     },
   };
 }
@@ -138,18 +196,30 @@ export interface QuarantinePanelProps {
   devices?: readonly Device[] | undefined;
   /** The user's bots, so a card can name the one whose run found the hold. */
   bots?: readonly Bot[] | undefined;
+  /** Optional conversations & tasks so cards can show source titles and open them directly. */
+  conversations?: Readonly<Record<string, Conversation>> | undefined;
+  tasks?: Readonly<Record<string, Task>> | undefined;
+  onJumpToConversation?:
+    | ((conversationId: string, botId?: string) => void)
+    | undefined;
+  onJumpToTask?: ((taskId: TaskId) => void) | undefined;
   /** The clock the cards and places read their age against. */
   now?: number | undefined;
   /** The held secret whose Keep or Discard is in flight. */
   busyId?: string | undefined;
+  /** Whether a bulk "Dismiss all" call is in flight. */
+  discardingAll?: boolean | undefined;
   error?: { id: string; message: string } | undefined;
+  bulkError?: string | undefined;
   /** The place whose "allow again" is in flight. */
   busySourceId?: string | undefined;
   sourceMessage?: string | undefined;
   onKeep?:
     | ((quarantine: SecretQuarantine, label: string, use: SecretUse) => void)
     | undefined;
+  onSaveToVault?: ((quarantine: SecretQuarantine) => void) | undefined;
   onDiscard?: ((quarantine: SecretQuarantine) => void) | undefined;
+  onDiscardAll?: (() => void) | undefined;
   onAllowAgain?: ((source: SecretSourceRecord) => void) | undefined;
 }
 
@@ -167,57 +237,121 @@ export function QuarantinePanel({
   sources,
   devices = [],
   bots = [],
+  conversations,
+  tasks,
   now = Date.now(),
   busyId,
+  discardingAll = false,
   error,
+  bulkError,
   busySourceId,
   sourceMessage,
   onKeep,
+  onSaveToVault,
   onDiscard,
+  onDiscardAll,
   onAllowAgain,
+  onJumpToConversation,
+  onJumpToTask,
 }: QuarantinePanelProps): ReactElement {
   // U-34 review #3: Settings is actionable, so it lists only the holds still waiting. A
   // kept, discarded or expired one is history, and its outcome line can't say which secret
   // it was about; the chat keeps that history, this list does not.
   const held = quarantines.filter((q) => isPending(q, now));
+  const taskByConv = new Map<string, Task>();
+  if (tasks) {
+    for (const t of Object.values(tasks)) {
+      taskByConv.set(t.conversationId, t);
+    }
+  }
   return (
     <section aria-label="Held secrets" className="flex flex-col gap-3">
-      <div>
-        <h2 className="text-base font-semibold">Held secrets</h2>
-        <p className="mt-1 text-xs text-muted">
-          When a run comes across a key or a password, it is held here and the
-          bot gets a placeholder instead. You decide whether to keep it.
-          Detection is a set of patterns, so an empty list is not a promise that
-          nothing got through.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h2 className="text-base font-semibold">Held secrets</h2>
+            {held.length > 0 ? (
+              <span className="rounded-full border border-warning/40 bg-warning/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-warning">
+                {held.length}
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-1 text-xs text-muted">
+            When a run spots a credential in output, it is held here and the bot
+            gets a placeholder instead. Save real credentials to Vault, or
+            dismiss test values. Detection uses patterns, so an empty list is
+            not a promise that nothing got through.
+          </p>
+        </div>
+        {held.length >= 2 && onDiscardAll ? (
+          <button
+            type="button"
+            disabled={discardingAll || busyId !== undefined}
+            onClick={() => {
+              if (!discardingAll) onDiscardAll();
+            }}
+            className="min-h-10 shrink-0 rounded-card border border-border bg-surface px-3 text-sm font-medium text-fg hover:bg-surface-2 disabled:opacity-50"
+          >
+            {discardingAll ? "Dismissing…" : `Dismiss all (${held.length})`}
+          </button>
+        ) : null}
       </div>
+
+      {bulkError ? (
+        <p role="alert" className="text-sm text-danger">
+          {bulkError}
+        </p>
+      ) : null}
 
       {held.length === 0 ? (
         <p className="text-sm text-muted">Nothing is held right now.</p>
       ) : (
-        <ul className="flex flex-col gap-2">
-          {held.map((quarantine) => (
-            <li key={quarantine.id} className="min-w-0">
-              <QuarantineCard
-                quarantine={quarantine}
-                botName={bots.find((b) => b.id === quarantine.botId)?.name}
-                devices={devices}
-                now={now}
-                busy={quarantine.id === busyId}
-                error={error?.id === quarantine.id ? error.message : undefined}
-                onKeep={onKeep}
-                onDiscard={onDiscard}
-              />
-            </li>
-          ))}
+        <ul className="flex flex-col gap-2.5">
+          {held.map((quarantine) => {
+            const convId = quarantine.conversationId;
+            const task = convId ? taskByConv.get(convId) : undefined;
+            const conv =
+              convId && conversations ? conversations[convId] : undefined;
+            const contextTitle =
+              quarantine.contextTitle ?? task?.title ?? conv?.title;
+            const isTaskContext = task !== undefined;
+            const onOpenSource =
+              task && onJumpToTask
+                ? () => onJumpToTask(task.id)
+                : convId && onJumpToConversation
+                  ? () => onJumpToConversation(convId, quarantine.botId)
+                  : undefined;
+            return (
+              <li key={quarantine.id} className="min-w-0">
+                <QuarantineCard
+                  quarantine={quarantine}
+                  botName={bots.find((b) => b.id === quarantine.botId)?.name}
+                  contextTitle={contextTitle}
+                  isTaskContext={isTaskContext}
+                  onOpenSource={onOpenSource}
+                  devices={devices}
+                  now={now}
+                  busy={discardingAll || quarantine.id === busyId}
+                  error={
+                    error?.id === quarantine.id ? error.message : undefined
+                  }
+                  onKeep={onKeep}
+                  onSaveToVault={onSaveToVault}
+                  onDiscard={onDiscard}
+                />
+              </li>
+            );
+          })}
         </ul>
       )}
 
       <div>
         <h3 className="text-sm font-semibold">Places that held a secret</h3>
         <p className="mt-1 text-xs text-muted">
-          Reading one of these again asks first, even in Full auto. “Allow
-          again” only forgets the place; it never keeps or discards a value.
+          Reading one of these again asks you first in Paranoid; in Auto, Boss
+          reviews it knowing the place held a secret; Yolo doesn&apos;t ask.
+          “Allow again” only forgets the place; it never keeps or discards a
+          value.
         </p>
         {sources === undefined ? (
           <p className="mt-1 text-sm text-muted">Loading…</p>
@@ -277,6 +411,8 @@ export function QuarantineSection({
   initialSources,
   initialBots,
   now,
+  onJumpToConversation,
+  onJumpToTask,
 }: {
   client: QuarantineClient;
   api?: AuthApi | undefined;
@@ -286,9 +422,39 @@ export function QuarantineSection({
   /** The bots to name a hold's finder, when the caller already has them. */
   initialBots?: readonly Bot[];
   now?: number;
+  onJumpToConversation?:
+    | ((conversationId: string, botId?: string) => void)
+    | undefined;
+  onJumpToTask?: ((taskId: TaskId) => void) | undefined;
 }): ReactElement {
   const quarantines = useQuarantines();
   const devices = useDevices();
+  const conversations = useHubSelector((s) => s.conversations);
+  const tasks = useHubSelector((s) => s.tasks);
+  const nav = useNav();
+  const jumpConversation =
+    onJumpToConversation ??
+    (nav
+      ? (conversationId: string) =>
+          nav.push({
+            screen: "chats",
+            conversationId,
+            botId: undefined,
+            overlay: undefined,
+            page: undefined,
+          })
+      : undefined);
+  const jumpTask =
+    onJumpToTask ??
+    (nav
+      ? (taskId: TaskId) =>
+          nav.push({
+            screen: "tasks",
+            taskId,
+            overlay: undefined,
+            page: undefined,
+          })
+      : undefined);
   // A fixed `now` (the proof, a test) is the clock the Keep guard reads too; otherwise
   // each press reads the wall clock (AGENTS §4).
   const actions = useQuarantineActions(
@@ -371,14 +537,22 @@ export function QuarantineSection({
       sources={sources}
       devices={devices}
       bots={bots}
+      conversations={conversations}
+      tasks={tasks}
       {...(now !== undefined ? { now } : {})}
       busyId={actions.busyId}
+      discardingAll={actions.discardingAll}
       error={actions.error}
+      bulkError={actions.bulkError}
       busySourceId={busySourceId}
       sourceMessage={sourceMessage}
       onKeep={actions.keep}
+      onSaveToVault={client.secretSaveToVault ? actions.saveToVault : undefined}
       onDiscard={actions.discard}
+      onDiscardAll={client.secretDiscardAll ? actions.discardAll : undefined}
       onAllowAgain={allowAgain}
+      onJumpToConversation={jumpConversation}
+      onJumpToTask={jumpTask}
     />
   );
 }

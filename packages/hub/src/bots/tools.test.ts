@@ -6,9 +6,9 @@ import {
   newId,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { silentLogger } from "../log.ts";
 import { hubRuntimeFolders } from "../runtimes/folders.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import type { HubTool, HubToolResult } from "../tools/types.ts";
 import { createBotManager } from "./manage.ts";

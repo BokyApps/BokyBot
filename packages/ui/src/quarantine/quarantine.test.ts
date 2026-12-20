@@ -14,13 +14,17 @@ import { fixtures as f } from "@bokybot/protocol/testing";
 import {
   canKeep,
   EMPTY_USE,
+  humanizeToolSource,
   isPending,
   keepInput,
   matchPlaceholder,
   QUARANTINE_NOT_TAKEN,
   quarantineAgeText,
+  quarantineCompactSourceText,
+  quarantineDisplayTitle,
   quarantineErrorText,
   quarantineExpiryText,
+  quarantineInboxTitle,
   quarantineKindText,
   quarantineOutcome,
   quarantineShownStatus,
@@ -54,8 +58,14 @@ describe("U-34: what the card calls a found secret", () => {
       quarantineSourceText(
         { kind: "tool", tool: "shell", deviceId: f.pc.id },
         "PC",
+        "cat ~/.env",
       ),
-    ).toBe("in what shell returned on PC");
+    ).toBe("in Terminal command (cat ~/.env) on PC");
+    expect(quarantineSourceText({ kind: "tool", tool: "runtime_other" })).toBe(
+      "in Agent tool output",
+    );
+    expect(humanizeToolSource("runtime_other")).toBe("Agent tool output");
+    expect(humanizeToolSource("mcp_hub_shell")).toBe("Terminal command");
     expect(quarantineSourceText({ kind: "message" })).toBe("in a chat message");
   });
 
@@ -116,6 +126,97 @@ describe("U-34: what the card calls a found secret", () => {
     expect(
       quarantineShownStatus({ ...q, status: "kept" }, q.expiresAt + 1),
     ).toBe("kept");
+  });
+
+  test("quarantineDisplayTitle formats bare generic labels cleanly and keeps specific labels direct", () => {
+    expect(quarantineDisplayTitle({ kind: "token", label: "token" })).toBe(
+      "Detected access token",
+    );
+    expect(quarantineDisplayTitle({ kind: "api_key", label: "API key" })).toBe(
+      "Detected API key",
+    );
+    expect(
+      quarantineDisplayTitle({ kind: "password", label: "password" }),
+    ).toBe("Detected password");
+    expect(quarantineDisplayTitle({ kind: "token", label: "secret" })).toBe(
+      "Detected credential",
+    );
+    expect(
+      quarantineDisplayTitle({ kind: "private_key", label: "private key" }),
+    ).toBe("Detected private key");
+    expect(
+      quarantineInboxTitle({
+        kind: "token",
+        label: "GitHub token (ghp_••••)",
+      }),
+    ).toBe("GitHub token (ghp_••••)");
+    expect(
+      quarantineDisplayTitle({ kind: "password", label: "DB_PASSWORD" }),
+    ).toBe("DB_PASSWORD");
+  });
+
+  test("quarantineCompactSourceText formats concise basenames, parent/base for dotfiles/credentials/config, URLs, humanized tools, and chat messages", () => {
+    expect(
+      quarantineCompactSourceText(
+        { kind: "file", deviceId: f.pc.id, path: "~/.aws/credentials" },
+        { botName: "Boss" },
+      ),
+    ).toBe(".aws/credentials · Boss");
+    expect(
+      quarantineCompactSourceText({
+        kind: "file",
+        deviceId: f.pc.id,
+        path: "/home/alice/myapp/.env.local",
+      }),
+    ).toBe("myapp/.env.local");
+    expect(
+      quarantineCompactSourceText({
+        kind: "file",
+        deviceId: f.pc.id,
+        path: "/etc/service/config.json",
+      }),
+    ).toBe("service/config.json");
+    expect(
+      quarantineCompactSourceText({
+        kind: "file",
+        deviceId: f.pc.id,
+        path: "/home/alice/scripts/deploy.sh",
+      }),
+    ).toBe("deploy.sh");
+    expect(
+      quarantineCompactSourceText(
+        { kind: "tool", tool: "shell", deviceId: f.pc.id },
+        { botName: "Boss", sourceDetail: "env" },
+      ),
+    ).toBe("Terminal command (env) · Boss");
+    expect(
+      quarantineCompactSourceText(
+        { kind: "tool", tool: "runtime_other" },
+        { botName: "Terry" },
+      ),
+    ).toBe("Agent tool output · Terry");
+    expect(
+      quarantineCompactSourceText({
+        kind: "url",
+        url: "https://api.example.com/v1/setup",
+      }),
+    ).toBe("api.example.com/v1/setup");
+    expect(
+      quarantineCompactSourceText({
+        kind: "url",
+        url: "https://api.example.com/",
+      }),
+    ).toBe("api.example.com");
+    expect(
+      quarantineCompactSourceText({ kind: "message" }, { botName: "Boss" }),
+    ).toBe("Chat message · Boss");
+    const escaped = quarantineCompactSourceText({
+      kind: "file",
+      deviceId: f.pc.id,
+      path: "/home/alice/a\u202Eb.env",
+    });
+    expect(escaped).not.toContain("\u202E");
+    expect(escaped).toContain("\\u{202e}");
   });
 });
 

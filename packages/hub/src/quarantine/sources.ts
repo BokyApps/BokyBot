@@ -1,20 +1,5 @@
 /**
- * Where a secret was found (H-66): which places a call reaches, and the literal match between
- * one and a recorded source. The store and `secret.sources`/`secret.forgetSource` are in
- * `service.ts`; the ask is in `approvals/service.ts`.
- *
- * Matching is literal after normalising. A path is made absolute against the device's home,
- * as the files tools and `shell`'s `cwd` resolve it (`~`, `./`, a relative path), `.` and `..`
- * are folded and `\` reads as `/`; it is lowercased unless the device runs Linux, so a
- * case-insensitive filesystem (macOS, Windows, a phone's shared storage) and a device that
- * never reported its host fold. A URL is compared as stored (scheme, host and path), an MCP
- * tool by its `mcp_<server>_<tool>` name on its device. Reaching the same file another way
- * (a glob, a script, a symlink, `$HOME/…`) is not matched; its output is still scanned (H-64).
- * Before a device reports its home, `~/.env` and `/home/al/.env` do not fold to one form, so
- * a recorded `~`-relative path is not matched by its absolute spelling (H-66 review 5). The
- * row's key is fixed when it is written, so the same file found again after the home is
- * reported adds a second row (a duplicate list entry that spends cap budget); the two do not
- * fold at write time (H-66 review 7).
+ * Source path normalization and tool-to-source mapping (H-66).
  */
 import { posix } from "node:path";
 import type { DeviceId, DeviceInfo, SecretSource } from "@bokybot/protocol";
@@ -23,7 +8,6 @@ export type HostInfo = Pick<DeviceInfo, "os" | "homeDir"> | undefined;
 
 const ABSOLUTE = /^(?:\/|[a-z]:\/)/i;
 
-/** `path` with `\` as `/` and `~` expanded; a relative path is joined to `from`. */
 function absolute(path: string, home: string, from: string): string {
   const p = path.trim().replaceAll("\\", "/");
   if (p === "~") return home;
@@ -31,7 +15,6 @@ function absolute(path: string, home: string, from: string): string {
   return ABSOLUTE.test(p) ? p : `${from}/${p}`;
 }
 
-/** One spelling per file on a device (see the module comment). */
 export function normalizePath(path: string, info: HostInfo): string {
   const home = info ? absolute(info.homeDir, "~", "~") : "~";
   const p = posix
@@ -40,12 +23,6 @@ export function normalizePath(path: string, info: HostInfo): string {
   return info?.os === "linux" ? p : p.toLowerCase();
 }
 
-/**
- * The string a source is compared by, or null for one that is not a place a later call can
- * reach: a chat message, `shell` (its command line may carry `Authorization: Bearer …`, so
- * none is recorded and a `shell` call is matched by the paths it names), a subagent or a
- * memory write.
- */
 export function sourceKey(source: SecretSource, info: HostInfo): string | null {
   switch (source.kind) {
     case "file":
@@ -61,7 +38,6 @@ export function sourceKey(source: SecretSource, info: HostInfo): string | null {
   }
 }
 
-/** The words of a command line that may name a path; `--opt=/p` names `/p` too. */
 function commandWords(command: string): Set<string> {
   const words = new Set<string>();
   for (const m of command.matchAll(/"([^"]*)"|'([^']*)'|[^\s"'`;|&<>()]+/g)) {
@@ -74,15 +50,6 @@ function commandWords(command: string): Set<string> {
   return words;
 }
 
-/**
- * The places a call reaches, as unscrubbed sources (the caller scrubs them as H-64 scrubs
- * a recorded one): the file a `files_*` call names (home when it names none, as the node
- * does), the page `web_fetch` or the browser opens, an MCP tool, and every path a `shell`
- * command names, resolved against its `cwd`.
- *
- * A browser call reaches a page only through its `url` argument. Each call opens a fresh
- * page and closes it (N-10), so an action that names no URL reads nothing to record.
- */
 export function callSources(
   tool: string,
   args: Record<string, unknown>,
@@ -109,4 +76,41 @@ export function callSources(
     });
   }
   return [];
+}
+
+const SAFE_ARG_TOKEN_RE = /^[A-Za-z0-9._/~-]{1,36}$/;
+
+/**
+ * Extracts a short, non-sensitive command head (e.g. `cat ~/.env`, `git grep`, `env`) for
+ * Held Secret source context. Never includes assignments, flags, or long token-like values.
+ */
+export function safeCommandHint(command: unknown): string | undefined {
+  if (typeof command !== "string") return undefined;
+  const firstSegment = command.split(/[|\n;&]/, 1)[0]?.trim();
+  if (!firstSegment) return undefined;
+  const tokens = firstSegment.split(/\s+/).filter(Boolean);
+  let i = 0;
+  // Skip leading inline env assignments (`FOO=bar cmd ...`) and `sudo` / `env` wrappers.
+  while (
+    i < tokens.length &&
+    /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i] ?? "")
+  ) {
+    i++;
+  }
+  const rawCmd = tokens[i];
+  if (!rawCmd) return undefined;
+  const cmd = rawCmd.replaceAll("\\", "/").split("/").at(-1) ?? rawCmd;
+  if (!/^[A-Za-z0-9._-]{1,32}$/.test(cmd)) return undefined;
+  const next = tokens[i + 1];
+  if (
+    next &&
+    !next.startsWith("-") &&
+    !next.includes("=") &&
+    !next.includes(":") &&
+    SAFE_ARG_TOKEN_RE.test(next) &&
+    !/^[A-Za-z0-9_-]{20,}$/.test(next)
+  ) {
+    return `${cmd} ${next}`.slice(0, 64);
+  }
+  return cmd;
 }

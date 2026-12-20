@@ -83,6 +83,25 @@ describe("device prompt", () => {
     expect(prompt).toContain('pass its "device" value');
   });
 
+  test("renamed devices keep their stable defaultName handle while displaying the custom name", () => {
+    const devbox = device({
+      name: "Devbox",
+      defaultName: "s39212.dartnode.com",
+      kind: "desktop",
+    });
+    const handles = assignDeviceHandles([devbox], ME);
+    expect(handles[0]?.handle).toBe("s39212-dartnode-com");
+    expect(resolveDeviceHandle(handles, "s39212-dartnode-com")).toBe(devbox.id);
+    const [entry] = fenced(renderDevicePrompt(handles));
+    expect(entry).toEqual({
+      device: "s39212-dartnode-com",
+      name: "Devbox",
+      kind: "desktop",
+      os: "linux",
+      osVersion: "Ubuntu 24.04",
+    });
+  });
+
   test("a signed-in desktop is named in the line; none or absent is left out", () => {
     const [wayland] = fenced(
       render([

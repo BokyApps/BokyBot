@@ -4,9 +4,13 @@
  */
 import { describe, expect, test } from "bun:test";
 import { BotId, DeviceId, RunId } from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { AuditFilter } from "./audit.ts";
 import { StorageError } from "./errors.ts";
-import { memoryStorage, seedTenant, T0 } from "./testing.ts";
 
 function setup() {
   const storage = memoryStorage();

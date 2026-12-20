@@ -10,12 +10,12 @@ import {
   type RpcError,
   type UserId,
 } from "@bokybot/protocol";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { botManager } from "../bots/manage.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
-import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
-import { brainHandler } from "./brains.ts";
+import { brainHandler, harnessNotReady } from "./brains.ts";
 
 const ready = (
   id: HarnessView["id"],
@@ -393,6 +393,28 @@ test("brain.approval.get and brain.approval.set manage the Hub-wide Approval Bra
     h.storage.audit.list(h.owner.user.id, { kind: "brain.approval" }),
   ).toHaveLength(1);
 
+  const grok = {
+    kind: "harness",
+    runtimeId: "grok",
+    accountId: "default",
+  } as const;
+  const beforeAutoEnable = h.onChangeCalls();
+  expect(h.storage.runtimeSettings.enabled("grok")).toBe(false);
+  expect(await h.call("brain.approval.set", { brain: grok })).toEqual({
+    brain: grok,
+  });
+  expect(h.storage.runtimeSettings.enabled("grok")).toBe(true);
+  expect(h.onChangeCalls()).toBe(beforeAutoEnable + 1);
+  const error = await h.failure(() =>
+    h.call("brain.approval.set", {
+      brain: { ...grok, runtimeId: "antigravity" },
+    }),
+  );
+  expect(error.code).toBe(ErrorCode.InvalidParams);
+  expect(error.message).toContain(
+    "risks breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead",
+  );
+
   // Setting a tested API model with reasoning works and replaces the harness.
   const api: BotBrain = {
     kind: "api",
@@ -405,10 +427,10 @@ test("brain.approval.get and brain.approval.set manage the Hub-wide Approval Bra
   });
   expect(await h.call("brain.approval.get", {})).toEqual({ brain: api });
 
-  // Unsupported harnesses (Grok, OpenCode, Command Code) are refused fail-closed.
+  // Unsupported harnesses (OpenCode, Command Code) are refused fail-closed.
   const refused = async (brain: unknown) =>
     (await h.failure(() => h.call("brain.approval.set", { brain }))).code;
-  for (const runtimeId of ["grok", "opencode", "commandcode"]) {
+  for (const runtimeId of ["opencode", "commandcode"]) {
     expect(
       await refused({ kind: "harness", runtimeId, accountId: "default" }),
     ).toBe(ErrorCode.InvalidParams);
@@ -666,7 +688,7 @@ test("brain.swarm.set toggles per-brain allowSwarm with owner-only validation, a
   });
 });
 
-test("brain.swarm.set step-up is directional: widening requires 10-min reauth, narrowing accepts a trusted session, ambiguous fails closed", async () => {
+test("brain.swarm.set: an active session may widen or narrow without a recent sign-in; a dead session can do neither", async () => {
   const {
     DIRECTIONAL_STEP_UP,
     requireRecentAuth,
@@ -698,24 +720,98 @@ test("brain.swarm.set step-up is directional: widening requires 10-min reauth, n
   } as unknown as ClientConnection;
   const brain = { kind: "api", providerId: h.provider.id };
 
-  // Trusted-only session cannot widen (`allowSwarm: true`).
-  expect(() => setSwarm(conn, { brain, allowSwarm: true })).toThrow(
-    "confirm it's you",
-  );
-  // Trusted-only session CAN narrow (`allowSwarm: false`).
-  expect(setSwarm(conn, { brain, allowSwarm: false })).toEqual({
-    brain,
-    allowSwarm: false,
-  });
-  // Dead/untrusted session cannot narrow either.
-  recentState.trusted = false;
-  expect(() => setSwarm(conn, { brain, allowSwarm: false })).toThrow(
-    "confirm it's you",
-  );
-  // Fresh recent auth can widen.
-  recentState.recent = true;
+  // An active session signed in long ago widens (`allowSwarm: true`) and narrows.
   expect(setSwarm(conn, { brain, allowSwarm: true })).toEqual({
     brain,
     allowSwarm: true,
   });
+  expect(setSwarm(conn, { brain, allowSwarm: false })).toEqual({
+    brain,
+    allowSwarm: false,
+  });
+  // A dead session can do neither, even if it once signed in recently.
+  recentState.trusted = false;
+  recentState.recent = true;
+  for (const allowSwarm of [true, false]) {
+    expect(() => setSwarm(conn, { brain, allowSwarm })).toThrow(
+      "sign in again",
+    );
+  }
+});
+
+test("harnessNotReady tells Command Code users to update the Hub image or CLI when too old", () => {
+  expect(harnessNotReady(ready("commandcode", { tooOld: true }))).toBe(
+    "Too old: update the Hub image or Command Code CLI",
+  );
+  expect(harnessNotReady(ready("claude-code", { tooOld: true }))).toBe(
+    "Too old: update it in Settings",
+  );
+});
+
+test("brain.list hides harnesses that are neither installed nor configured, while keeping installed, configured, or bot-assigned ones", async () => {
+  const uninstalled = (
+    id: HarnessView["id"],
+    over: Partial<HarnessView> = {},
+  ): HarnessView => ({
+    id,
+    found: "none",
+    tooOld: false,
+    signIn: "unknown",
+    adapter: "ready",
+    accounts: [
+      {
+        id: "default",
+        label: "default",
+        email: null,
+        createdAt: 1,
+        signIn: "unknown",
+        refused: false,
+        ready: false,
+        reason: "Not installed",
+      },
+    ],
+    ...over,
+  });
+
+  const h = setup([
+    ready("claude-code", { account: "me@example.com" }),
+    ready("codex", { signIn: "signed-out" }),
+    uninstalled("opencode"),
+    uninstalled("grok", {
+      accounts: [
+        {
+          id: "default",
+          label: "Personal",
+          email: null,
+          createdAt: 1,
+          signIn: "unknown",
+          refused: false,
+          ready: false,
+          reason: "Not installed",
+        },
+      ],
+    }),
+    uninstalled("commandcode"),
+    uninstalled("antigravity"),
+  ]);
+
+  // Assigned to a bot (primary or backup) or enabled keeps an uninstalled brain visible.
+  h.storage.bots.update(h.owner.user.id, h.owner.bot.id, {
+    backupBrain: {
+      kind: "harness",
+      runtimeId: "commandcode",
+      accountId: "default",
+    },
+  });
+  h.storage.runtimeSettings.setEnabled("antigravity", true);
+
+  const r = await h.call("brain.list", {});
+  expect(r.brains.map((b) => [b.id, b.ready, b.reason])).toEqual([
+    ["harness:claude-code:default", true, undefined],
+    ["harness:codex:default", false, "Not signed in"],
+    ["harness:grok:default", false, "Not installed"],
+    ["harness:commandcode:default", false, "Not installed"],
+    ["harness:antigravity:default", false, "Not installed"],
+    [`api:${h.provider.id}`, true, undefined],
+  ]);
 });

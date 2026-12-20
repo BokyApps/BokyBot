@@ -102,6 +102,7 @@ export interface ChatViewProps {
     text: string,
     attachmentIds?: readonly Attachment["id"][],
     clientMessageId?: string,
+    replyToMessageId?: Message["id"],
   ) => Promise<void>;
   /**
    * OB-48: how a file in the chat box is uploaded. Defaults to the client's `uploadFile`;
@@ -135,6 +136,12 @@ export interface ChatViewProps {
   note?: string | undefined;
   /** The conversation's run in progress, if any. Drives the thought bubble (U-04). */
   activeRun?: Run | undefined;
+  /** Live incremental reply text streaming for `activeRun` (from `run.text` live events). */
+  liveText?: string | undefined;
+  /** Optional extra controls rendered in the conversation header (extension slot). */
+  headerExtras?: ReactNode | undefined;
+  /** Optional accessory rendered inside the composer toolbar (extension slot). */
+  composerAccessory?: ReactNode | undefined;
   /** The conversation's failed runs (F1): each says why under the message that started it. */
   failedRuns?: readonly Run[];
   /** The conversation's newest run: its reasoning level goes in the header (DF-12). */
@@ -304,4 +311,10 @@ export interface ChatViewProps {
   onClosePane?: (() => void) | undefined;
   /** OB-44: pinned under the scrolling bot list, after the usage monitor: Settings, and the areas that have no tab. OB-71: told when the bar is its icon rail, so its buttons stack and drop their words. */
   barFooter?: ((rail: boolean) => ReactNode) | undefined;
+  /**
+   * Mobile overhaul: the phone's bottom tab bar. Rendered under the list, the drawer and the
+   * Wiki/Tasks/Routines panes; hidden while a conversation is on screen so the composer keeps
+   * the bottom edge.
+   */
+  mobileNav?: ReactNode | undefined;
 }

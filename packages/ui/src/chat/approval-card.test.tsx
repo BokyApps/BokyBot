@@ -19,16 +19,23 @@ import { fixtures as f } from "@bokybot/protocol/testing";
 import { isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  APPROVAL_REVIEW_HEADINGS,
   ApprovalCard,
   alwaysHint,
+  approvalHeadline,
   approvalOutcome,
   approvalReason,
   approvalRespondParams,
+  approvalRiskBadge,
+  approvalRiskKind,
   argLines,
+  BOSS_REASON_HEADING,
+  bossWarning,
   canAlways,
   canScreenSession,
   canSelfEnter,
   decisionErrorText,
+  isGenuinelyDestructiveCommand,
   REAUTH_UNAVAILABLE,
   selfEntryHint,
 } from "./ApprovalCard.tsx";
@@ -527,5 +534,214 @@ describe("RD-06: a payment card's third choice, \"I'll type it myself\"", () => 
     const html = render(decided);
     expect(html).toContain("Not filled");
     expect(html).not.toContain("<button");
+  });
+});
+
+describe("Boss's warning (Auto mode)", () => {
+  const REASON =
+    "This deletes your whole home folder, but you only asked to clear the build cache.";
+
+  test("a card with bossReason shows a prominent warning with Boss's plain-English reason above Deny / Approve", () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard
+        approval={policyAsk({ risk: "destructive", bossReason: REASON })}
+        onRespond={() => {}}
+      />,
+    );
+    expect(html).toContain(BOSS_REASON_HEADING);
+    expect(html).toContain(
+      "Why the Approval brain thinks you should deny this",
+    );
+    expect(html).toContain(REASON);
+    expect(html).toContain('role="note"');
+    expect(html).toContain("border-danger");
+    // Directly above the action buttons, after the technical details.
+    const warning = html.indexOf(BOSS_REASON_HEADING);
+    expect(warning).toBeGreaterThan(html.indexOf("Technical details"));
+    expect(warning).toBeLessThan(html.indexOf(">Deny<"));
+    expect(warning).toBeLessThan(html.indexOf(">Approve<"));
+  });
+
+  test("the person can still deny as advised or override and approve", () => {
+    const sent: string[] = [];
+    const tree = ApprovalCard({
+      approval: policyAsk({ bossReason: REASON }),
+      onRespond: (_a, decision, scope) => sent.push(`${decision}/${scope}`),
+    });
+    const all = buttons(tree);
+    all.find((b) => b.label === "Deny")?.click();
+    all.find((b) => b.label === "Approve")?.click();
+    expect(sent).toEqual(["deny/once", "approve/once"]);
+  });
+
+  test("without bossReason (Paranoid) the card stays as it was", () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard approval={policyAsk()} onRespond={() => {}} />,
+    );
+    expect(html).not.toContain(BOSS_REASON_HEADING);
+    expect(bossWarning(policyAsk())).toBeUndefined();
+    expect(bossWarning(policyAsk({ bossReason: "   " }))).toBeUndefined();
+  });
+
+  test("Boss's reason is text: markup stays escaped and hidden characters show as escapes", () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard
+        approval={policyAsk({
+          bossReason: '<img src=x onerror="alert(1)"> bad\u202eidea',
+        })}
+        onRespond={() => {}}
+      />,
+    );
+    expect(html).not.toContain("<img");
+    expect(html).toContain("&lt;img");
+    expect(bossWarning(policyAsk({ bossReason: "bad\u202eidea" }))?.text).toBe(
+      "bad\\u{202e}idea",
+    );
+  });
+
+  test("a settled card shows only its outcome, with no warning", () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard
+        approval={policyAsk({ status: "denied", bossReason: REASON })}
+      />,
+    );
+    expect(html).not.toContain(BOSS_REASON_HEADING);
+  });
+});
+
+for (const [kind, bossReason] of [
+  [
+    "unavailable",
+    "The Approval brain wasn't available to review this automatically.",
+  ],
+  ["needs-check", "Boss cannot reliably verify this."],
+  ["unclear", "Boss gave an unclear answer."],
+] as const) {
+  test(`${kind} gets a neutral informational callout`, () => {
+    const approval = policyAsk({ bossReason });
+    expect(bossWarning(approval)).toEqual({ kind, text: bossReason });
+    const html = renderToStaticMarkup(
+      <ApprovalCard approval={approval} />,
+    ).replaceAll("&#x27;", "'");
+    expect(html).toContain(APPROVAL_REVIEW_HEADINGS[kind]);
+    expect(html).toContain("border-accent bg-accent/10");
+    expect(html).toContain("ℹ");
+    expect(html).not.toContain(BOSS_REASON_HEADING);
+  });
+}
+
+describe("accurate headline and risk badge wording for destructive vs privileged/opaque commands", () => {
+  test("read-only privileged vault_ssh su status check shows Admin command, never Permanent action", () => {
+    const cmd =
+      "uptime; free -h; su - sarel -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user status bokybot-node.service --no-pager -n 15' 2>&1 || true";
+    const approval = policyAsk({
+      tool: "vault_ssh",
+      deviceId: undefined,
+      risk: "destructive",
+      privileged: true,
+      summary: `This command asks for root over SSH on Devbox (root@166.0.104.211): ${cmd}`,
+      args: { item: "vlt_devbox01", host: "166.0.104.211", command: cmd },
+      bossReason:
+        "The Approval brain leaves this one to you. The Approval brain cannot reliably verify the full command or its target. Check it before allowing it.",
+    });
+
+    expect(isGenuinelyDestructiveCommand(cmd)).toBe(false);
+    expect(approvalRiskKind(approval)).toBe("privileged");
+    expect(approvalHeadline(approval)).toBe("Allow admin command?");
+    expect(approvalRiskBadge(approval).label).toBe("Admin command");
+    expect(approvalReason(approval)).toBe(
+      "SSH commands that ask for elevated access always ask first.",
+    );
+
+    const html = render(approval, { withResponder: true });
+    expect(html).toContain("Allow admin command?");
+    expect(html).toContain("Admin command");
+    expect(html).not.toContain("Permanent action");
+    expect(html).not.toContain("Allow permanent action?");
+    expect(html).not.toContain("on the Hub");
+  });
+
+  test("opaque non-privileged commands show Review this command? / Needs your review", () => {
+    for (const cmd of [
+      'eval "$CMD"',
+      "watch -n 2 df -h",
+      "source ~/.bashrc",
+      "parallel echo ::: a b",
+    ]) {
+      const approval = policyAsk({
+        tool: "shell",
+        risk: "destructive",
+        args: { command: cmd },
+      });
+      expect(approvalRiskKind(approval)).toBe("review");
+      expect(approvalHeadline(approval)).toBe("Review this command?");
+      expect(approvalRiskBadge(approval).label).toBe("Needs your review");
+    }
+  });
+
+  test("genuinely destructive commands keep Permanent action even when privileged or over vault_ssh", () => {
+    for (const [tool, cmd, privileged] of [
+      ["shell", "rm -rf /tmp/foo", undefined],
+      ["shell", "git reset --hard HEAD~1", undefined],
+      ["shell", "sed -i 's/a/b/' /etc/hosts", true],
+      ["shell", "echo bad > /etc/motd", true],
+      ["vault_ssh", "sudo rm -rf /var/log/old", true],
+      ["vault_ssh", "su - sarel -c 'rm -rf /tmp/old'", true],
+    ] as const) {
+      const approval = policyAsk({
+        tool,
+        risk: "destructive",
+        ...(privileged ? { privileged: true as const } : {}),
+        args: { command: cmd },
+      });
+      expect(approvalRiskKind(approval)).toBe("destructive");
+      expect(approvalHeadline(approval)).toBe("Run a permanent command?");
+      expect(approvalRiskBadge(approval).label).toBe("Permanent action");
+    }
+  });
+
+  test("non-destructive redirects (2>&1, >/dev/null, >>) and --rm flags are not misclassified as permanent", () => {
+    expect(isGenuinelyDestructiveCommand("systemctl status foo 2>&1")).toBe(
+      false,
+    );
+    expect(isGenuinelyDestructiveCommand("cmd >/dev/null 2>&1")).toBe(false);
+    expect(isGenuinelyDestructiveCommand("echo hi >> /tmp/log.txt")).toBe(
+      false,
+    );
+    expect(
+      isGenuinelyDestructiveCommand("docker run --rm alpine echo ok"),
+    ).toBe(false);
+  });
+
+  test("routine vault_ssh and non-command destructive tools get clear headlines", () => {
+    const routineSsh = policyAsk({
+      tool: "vault_ssh",
+      deviceId: undefined,
+      risk: "exec",
+      args: { host: "166.0.104.211", command: "uptime; free -h" },
+    });
+    expect(approvalHeadline(routineSsh)).toBe("Run an SSH command?");
+    expect(approvalRiskBadge(routineSsh).label).toBe("Run");
+
+    const deleteTool = policyAsk({
+      tool: "delete_repository",
+      risk: "destructive",
+      args: { repo: "demo" },
+    });
+    expect(approvalHeadline(deleteTool)).toBe("Allow permanent action?");
+    expect(approvalRiskBadge(deleteTool).label).toBe("Permanent action");
+  });
+
+  test("command approvals render the shell command preview inline even when summary omits it", () => {
+    const rmCall = policyAsk({
+      tool: "shell",
+      risk: "exec",
+      summary: "Run shell command",
+      args: { command: "rm -f /tmp/demo/.env" },
+    });
+    const html = renderToStaticMarkup(
+      <ApprovalCard approval={rmCall} deviceName="Hub (this server)" />,
+    );
+    expect(html).toContain("rm -f /tmp/demo/.env");
   });
 });

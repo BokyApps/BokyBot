@@ -1,13 +1,6 @@
-/**
- * DF-34: Zero-dependency MCP JSON-RPC stdio bridge to the Hub's private Unix socket.
- * Kept dependency-free so the bundled child cold-starts in a few milliseconds during
- * eager MCP server preloading under load.
- */
-
-/** Matches `LIMITS.frameBytes` (1 MiB), asserted in `mcp.test.ts`. */
+/** DF-34: Zero-dependency MCP JSON-RPC stdio bridge to the Hub's private Unix socket. */
 export const MAX_MCP_FRAME_BYTES = 1024 * 1024;
-
-const DEFAULT_SOCKET_RETRY_BACKOFF_MS = [50, 150, 400] as const;
+const DEFAULT_BACKOFF_MS = [50, 150, 400] as const;
 
 interface McpRpcFrame {
   readonly id?: string | number | null | undefined;
@@ -22,124 +15,112 @@ function parseFrame(raw: string): McpRpcFrame | null {
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     return null;
-  }
-  const rec = parsed as Record<string, unknown>;
-  if (rec.jsonrpc !== "2.0") return null;
-  const id = rec.id;
+  const r = parsed as Record<string, unknown>;
+  if (r.jsonrpc !== "2.0") return null;
+  const id = r.id;
   if (
     id !== undefined &&
     id !== null &&
     typeof id !== "number" &&
     !(typeof id === "string" && id.length <= 256)
-  ) {
+  )
     return null;
-  }
-  if (
-    typeof rec.method !== "string" ||
-    rec.method.length === 0 ||
-    rec.method.length > 100
-  ) {
+  if (typeof r.method !== "string" || !r.method || r.method.length > 100)
     return null;
-  }
   return {
     id: id as string | number | null | undefined,
-    method: rec.method,
-    params: rec.params,
+    method: r.method,
+    params: r.params,
   };
 }
 
-function isIdempotentBridgeCall(method: string, params: unknown): boolean {
+function isIdempotent(method: string, params: unknown): boolean {
   if (method === "tools/list") return true;
-  if (method !== "tools/call") return false;
-  if (!params || typeof params !== "object" || Array.isArray(params)) {
+  if (
+    method !== "tools/call" ||
+    !params ||
+    typeof params !== "object" ||
+    Array.isArray(params)
+  )
     return false;
-  }
   const name = (params as Record<string, unknown>).name;
   return name === "tool_search" || name === "tool_describe";
 }
 
-function errorCodeOf(err: unknown): string {
-  if (!err || typeof err !== "object") return "";
-  const code = (err as { code?: unknown }).code;
-  return typeof code === "string" ? code.toUpperCase() : "";
-}
-
-function errorMessageOf(err: unknown): string {
-  return err instanceof Error ? err.message : "";
-}
-
-function isRetryableBridgeTransportError(
-  err: unknown,
-  idempotent: boolean,
-): boolean {
-  const code = errorCodeOf(err);
-  const msg = errorMessageOf(err);
-  // Pre-accept kernel/socket backlog errors are safe to retry even for `tool_call`.
+function isRetryable(err: unknown, idempotent: boolean): boolean {
+  const code =
+    err &&
+    typeof err === "object" &&
+    typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code.toUpperCase()
+      : "";
+  const msg = err instanceof Error ? err.message : "";
   if (
-    code === "EAGAIN" ||
-    code === "EWOULDBLOCK" ||
-    code === "ENOBUFS" ||
-    code === "ECONNREFUSED" ||
+    ["EAGAIN", "EWOULDBLOCK", "ENOBUFS", "ECONNREFUSED"].includes(code) ||
     /failed to connect|unable to connect/i.test(msg)
-  ) {
+  )
     return true;
-  }
-  if (!idempotent) return false;
   return (
-    code === "ECONNRESET" ||
-    code === "EPIPE" ||
-    code === "ETIMEDOUT" ||
-    /socket connection was closed|unexpected eof|connection reset|broken pipe|timed out/i.test(
-      msg,
-    )
+    idempotent &&
+    (["ECONNRESET", "EPIPE", "ETIMEDOUT"].includes(code) ||
+      /socket connection was closed|unexpected eof|connection reset|broken pipe|timed out/i.test(
+        msg,
+      ))
   );
 }
+
+const STATIC_REPLIES: Record<string, unknown> = {
+  initialize: {
+    protocolVersion: "2024-11-05",
+    capabilities: { tools: {} },
+    serverInfo: { name: "boky-mcp", version: "1.0.0" },
+  },
+  ping: {},
+  "resources/list": { resources: [] },
+  "resources/templates/list": { resourceTemplates: [] },
+  "prompts/list": { prompts: [] },
+};
 
 export interface ServeMcpOptions {
   retryBackoffMs?: readonly number[];
   fetchImpl?: typeof fetch;
 }
 
-/** DF-34: MCP JSON lines on stdio; the Hub callback uses a private Unix socket, never TCP. */
 export async function serveMcp(
   socket: string,
   token: string,
   options: ServeMcpOptions = {},
 ) {
-  const retryBackoffMs =
-    options.retryBackoffMs ?? DEFAULT_SOCKET_RETRY_BACKOFF_MS;
+  const backoff = options.retryBackoffMs ?? DEFAULT_BACKOFF_MS;
   const fetchFn = options.fetchImpl ?? fetch;
   let buffered = "";
   const decoder = new TextDecoder();
   const reader = Bun.stdin.stream().getReader();
   const inFlight = new Set<Promise<void>>();
   let writeChain: Promise<void> = Promise.resolve();
-  const writeResponse = (payload: object) => {
+  const write = (payload: object) => {
     const out = `${JSON.stringify(payload)}\n`;
-    const next = writeChain.then(
+    writeChain = writeChain.then(
       () => Bun.write(Bun.stdout, out).then(() => {}),
       () => Bun.write(Bun.stdout, out).then(() => {}),
     );
-    writeChain = next;
-    return next;
+    return writeChain;
   };
 
   const callBridge = async (
     method: "tools/list" | "tools/call",
     params: unknown,
   ): Promise<unknown> => {
-    const idempotent = isIdempotentBridgeCall(method, params);
+    const idempotent = isIdempotent(method, params);
     const body = JSON.stringify({ method, params });
     for (let attempt = 0; ; attempt++) {
-      let response: Response;
+      let res: Response;
       try {
-        response = await fetchFn("http://localhost/mcp", {
+        res = await fetchFn("http://localhost/mcp", {
           unix: socket,
           method: "POST",
-          // Disable Bun fetch's default 300s client timeout (human approvals / delegations
-          // can legitimately wait longer) and close per request to avoid keep-alive idle races.
           timeout: false,
           headers: {
             authorization: `Bearer ${token}`,
@@ -149,65 +130,44 @@ export async function serveMcp(
           body,
         } as RequestInit & { unix: string; timeout?: number | false });
       } catch (err) {
-        const delayMs = retryBackoffMs[attempt];
-        if (
-          delayMs !== undefined &&
-          isRetryableBridgeTransportError(err, idempotent)
-        ) {
-          await Bun.sleep(delayMs);
+        const delay = backoff[attempt];
+        if (delay !== undefined && isRetryable(err, idempotent)) {
+          await Bun.sleep(delay);
           continue;
         }
         throw err;
       }
-      if (!response.ok) throw new Error(`http_${response.status}`);
-      return response.json();
+      if (!res.ok) throw new Error(`http_${res.status}`);
+      return res.json();
     }
   };
 
   const handleLine = async (line: string) => {
     const frame = parseFrame(line);
-    if (!frame) {
-      await writeResponse({
+    if (!frame)
+      return void (await write({
         jsonrpc: "2.0",
         id: null,
         error: { code: -32600, message: "request failed" },
-      });
-      return;
-    }
+      }));
     if (frame.id === undefined || frame.id === null) return;
-    const id = frame.id;
+    const { id, method } = frame;
     try {
-      let result: unknown;
-      if (frame.method === "initialize") {
-        result = {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: "boky-mcp", version: "1.0.0" },
-        };
-      } else if (frame.method === "ping") {
-        result = {};
-      } else if (frame.method === "resources/list") {
-        result = { resources: [] };
-      } else if (frame.method === "resources/templates/list") {
-        result = { resourceTemplates: [] };
-      } else if (frame.method === "prompts/list") {
-        result = { prompts: [] };
-      } else if (
-        frame.method === "tools/list" ||
-        frame.method === "tools/call"
-      ) {
-        result = await callBridge(frame.method, frame.params);
-      } else {
-        await writeResponse({
+      const result =
+        method in STATIC_REPLIES
+          ? STATIC_REPLIES[method]
+          : method === "tools/list" || method === "tools/call"
+            ? await callBridge(method, frame.params)
+            : undefined;
+      if (result === undefined)
+        return void (await write({
           jsonrpc: "2.0",
           id,
           error: { code: -32601, message: "method not found" },
-        });
-        return;
-      }
-      await writeResponse({ jsonrpc: "2.0", id, result });
+        }));
+      await write({ jsonrpc: "2.0", id, result });
     } catch {
-      await writeResponse({
+      await write({
         jsonrpc: "2.0",
         id,
         error: { code: -32600, message: "request failed" },
@@ -220,25 +180,22 @@ export async function serveMcp(
     const { done, value } = await reader.read();
     if (done) break;
     buffered += decoder.decode(value, { stream: true });
-    let newline = buffered.indexOf("\n");
-    while (newline >= 0) {
-      const line = buffered.slice(0, newline);
-      buffered = buffered.slice(newline + 1);
+    let nl = buffered.indexOf("\n");
+    while (nl >= 0) {
+      const line = buffered.slice(0, nl);
+      buffered = buffered.slice(nl + 1);
       if (Buffer.byteLength(line) > MAX_MCP_FRAME_BYTES) {
         oversized = true;
         break;
       }
       if (line.trim() !== "") {
-        const task = handleLine(line).finally(() => {
-          inFlight.delete(task);
-        });
+        const task = handleLine(line).finally(() => inFlight.delete(task));
         inFlight.add(task);
       }
-      newline = buffered.indexOf("\n");
+      nl = buffered.indexOf("\n");
     }
-    if (!oversized && Buffer.byteLength(buffered) > MAX_MCP_FRAME_BYTES) {
+    if (!oversized && Buffer.byteLength(buffered) > MAX_MCP_FRAME_BYTES)
       oversized = true;
-    }
   }
   await Promise.allSettled(inFlight);
   await writeChain;

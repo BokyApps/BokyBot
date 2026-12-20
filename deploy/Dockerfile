@@ -37,11 +37,15 @@ COPY apps/desktop/src ./apps/desktop/src
 # The Hub and its runtime MCP child (DF-34), plus the UI served from BOKY_UI_DIR.
 # Also bundle the Hub's own node (DF-16) and grep worker so the containerized Hub
 # registers "Hub (this server)" without needing workspace node_modules.
+ARG BOKY_VERSION=dev
+ARG BOKY_COMMIT=
 RUN bun run --filter @bokybot/ui build \
  && bun build packages/hub/src/main.ts --target=bun --outfile=/app/hub.js \
  && bun build packages/hub/src/runtimes/boky-mcp.ts --target=bun --outfile=/app/boky-mcp.js \
  && bun build packages/hub/src/runtimes/commandcode-hook.ts --target=bun --outfile=/app/commandcode-hook.js \
- && bun build packages/node/src/cli.ts --target=bun --external playwright --external playwright-core --outfile=/app/boky-node.js \
+ && bun build packages/node/src/cli.ts --target=bun --external playwright --external playwright-core --define "__BOKY_NODE_VERSION__=$(bun -e 'process.stdout.write(JSON.stringify(process.env.BOKY_VERSION ?? "dev"))')" \
+      --define "__BOKY_NODE_COMMIT__=$(bun -e 'process.stdout.write(JSON.stringify(process.env.BOKY_COMMIT ?? ""))')" \
+      --outfile=/app/boky-node.js \
  && bun build packages/node/src/files/grep-worker.ts --target=bun --outfile=/app/grep-worker.js
 
 # The node, for the Hub to hand to devices (D-11: `curl <hub>/install/node.sh | sh` on Linux
@@ -60,6 +64,8 @@ COPY --from=build /app/packages/node /app/packages/node
 # with `--root` at its folder so the binary can find it (S-03 FINDINGS, "The compile
 # command"); the probe in packages/node/src/files then fails the build if a compiled
 # `files_grep` can't load its worker.
+ARG BOKY_VERSION=dev
+ARG BOKY_COMMIT=
 RUN bun build --compile --root packages/node/src/files --outfile=/tmp/grep-probe \
       packages/node/src/files/grep-probe.ts packages/node/src/files/grep-worker.ts \
  && /tmp/grep-probe && rm /tmp/grep-probe \
@@ -76,6 +82,8 @@ RUN bun build --compile --root packages/node/src/files --outfile=/tmp/grep-probe
       out="/app/node/${name}"; \
       bun build --compile --target="$target" --external playwright \
         --external playwright-core --root packages/node/src/files \
+        --define "__BOKY_NODE_VERSION__=$(bun -e 'process.stdout.write(JSON.stringify(process.env.BOKY_VERSION ?? "dev"))')" \
+        --define "__BOKY_NODE_COMMIT__=$(bun -e 'process.stdout.write(JSON.stringify(process.env.BOKY_COMMIT ?? ""))')" \
         --outfile="$out" \
         packages/node/src/cli.ts packages/node/src/files/grep-worker.ts || exit 1; \
       [ -f "$out" ] || { echo "missing compiled output: $out" >&2; exit 1; }; \
@@ -114,9 +122,10 @@ LABEL org.bokybot.preflight="1"
 # `bash`, `git`, `curl`, `jq`: Antigravity (`run_command`), Claude Code (`Bash`), Codex, and
 # SysAdmin bots expect `bash` and standard CLI utilities in `$PATH`.
 # `openssh-client`: provides `ssh` and `ssh-keygen` for Secret Vault SSH keys (`ssh_key`, `vault_ssh`).
+# `libjpeg-turbo-utils`: provides `djpeg`, `jpegtran`, and `cjpeg` for strict JPEG validation and lossless/tolerant auto-repair.
 RUN apk upgrade --no-cache \
- && apk add --no-cache tini nodejs npm bubblewrap socat bash git curl jq openssh-client \
- && npm install -g --ignore-scripts command-code@1.95.0 \
+ && apk add --no-cache tini nodejs npm bubblewrap socat bash git curl jq openssh-client libjpeg-turbo-utils \
+ && npm install -g --ignore-scripts command-code@1.100.0 \
  && npm cache clean --force \
  && mkdir -p /data && chown bun:bun /data
 

@@ -1,21 +1,3 @@
-/**
- * OB-31: `send_file`, a bot handing the user a file in the chat (Sarel 2026-11-08: "If I
- * ask them for a file, they need to be able to send it to me. Any type. ... individual files
- * or bundled in a zip. Download links when talking through webchat").
- *
- * - **From where**: only the bot's own folders on the Hub (`hubRuntimeFolders`: its scoped
- *   paths on the Hub's device, read-only ones too, or its workspace), resolved from its
- *   working folder. The run's user must reach that device and the bot be allowed on it,
- *   so a shared bot never sends its owner's files to a member (INV-04, INV-16). The Hub's
- *   data dir and the protected folders stay out, as for a runtime's sandbox, except the
- *   bot's own workspace inside it.
- * - **What is opened is what was checked**: each file is opened without following a final
- *   link, and the open file's real path (`/proc/self/fd`) must still be inside a folder the
- *   bot may send from, so swapping a folder for a link between the check and the open
- *   gains nothing (INV-07).
- * - **To whom**: the file becomes an attachment of the run's user, on the bot's answer. Its
- *   bytes never reach the model, only names and sizes; the client gets a download.
- */
 import { constants } from "node:fs";
 import {
   type FileHandle,
@@ -40,11 +22,9 @@ import {
 } from "@bokybot/protocol";
 import { z } from "zod";
 import type { AttachmentStore } from "../attachments/store.ts";
-
 import { type HubTool, toolError } from "../tools/types.ts";
 import { writeZip, type ZipEntry } from "./zip.ts";
 
-/** Most files one zip may hold: a folder of thousands is a mistake, not a request. */
 export const MAX_ZIP_FILES = 2000;
 
 export const sendFileDef = defineTool({
@@ -65,32 +45,20 @@ export const sendFileDef = defineTool({
 
 export interface SendFolders {
   cwd: string;
-  /** Folders the bot may send from: its own, read-only ones included. */
   roots: string[];
-  /** Never sent from, unless inside `allow` (the bot's workspace in the data dir). */
   deny: string[];
   allow: string[];
 }
 
 export interface SendFileOptions {
-  /**
-   * The bot's Hub folders for this run's user and the run's effective devices (INV-16), or
-   * null when it has none they may reach.
-   */
   folders(
     userId: UserId,
     bot: Bot,
     allowedDevices: Bot["allowedDevices"],
   ): Promise<SendFolders | null>;
   attachments: Pick<AttachmentStore, "saveFile">;
-  /** `BOKY_FILE_MAX_BYTES`: the largest one file, or one zip. */
   maxBytes: number;
-  /** Where a zip is built before it is stored. Default the OS temp folder. */
   scratch?: string;
-  /**
-   * Runs between a path's check and its open. Tests swap a folder for a link here, to show
-   * the open file's own path is what decides (Sol, #422).
-   */
   beforeOpen?: (path: string) => Promise<void>;
 }
 
@@ -99,7 +67,6 @@ const inside = (path: string, root: string) => {
   return diff === "" || (!diff.startsWith("..") && !isAbsolute(diff));
 };
 
-/** "12 KB", "3.4 MB": sizes as the model and the user read them. */
 export function humanSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const units = ["KB", "MB", "GB"];
@@ -116,7 +83,6 @@ class Refused extends Error {}
 
 const CHUNK = 256 * 1024;
 
-/** The bytes of an open file, read from the handle itself: never reopened by path. */
 export function fromHandle(handle: FileHandle): ReadableStream<Uint8Array> {
   let position = 0;
   return new ReadableStream<Uint8Array>({
@@ -133,7 +99,6 @@ export function fromHandle(handle: FileHandle): ReadableStream<Uint8Array> {
   });
 }
 
-/** A zip's file name: the bot's words, made into one safe name ending in .zip. */
 function zipName(raw: string | undefined): string {
   const base = (raw ?? "files")
     .replace(/\.zip$/i, "")
@@ -154,14 +119,17 @@ export function sendFileTool(options: SendFileOptions): HubTool {
         ctx.bot,
         ctx.allowedDevices ?? ctx.bot.allowedDevices,
       );
-      if (!folders)
+      if (!folders) {
         return toolError(
           "no_folders",
           "This bot has no folders on the Hub that you can reach, so it has nothing to send from.",
         );
-      const roots = await Promise.all(
-        folders.roots.map((r) => realpath(r).catch(() => null)),
-      ).then((list) => list.filter((r): r is string => r !== null));
+      }
+      const roots = (
+        await Promise.all(
+          folders.roots.map((r) => realpath(r).catch(() => null)),
+        )
+      ).filter((r): r is string => r !== null);
       const deny = await Promise.all(
         folders.deny.map((d) => realpath(d).catch(() => resolve(d))),
       );
@@ -173,7 +141,6 @@ export function sendFileTool(options: SendFileOptions): HubTool {
         (allow.some((a) => inside(real, a)) ||
           !deny.some((d) => inside(real, d)));
 
-      /** Opens `path` as a regular file the bot may send, or throws `Refused`. */
       async function openChecked(path: string) {
         await options.beforeOpen?.(path);
         const handle = await open(
@@ -185,12 +152,12 @@ export function sendFileTool(options: SendFileOptions): HubTool {
         try {
           const info = await handle.stat();
           if (!info.isFile()) throw new Refused(`${path}: not a file`);
-          // What was opened, not what the path says now (Linux; elsewhere, the path again).
           const opened = await readlink(`/proc/self/fd/${handle.fd}`).catch(
             () => realpath(path),
           );
-          if (!sendable(opened))
+          if (!sendable(opened)) {
             throw new Refused(`${path}: outside the folders you may send from`);
+          }
           return { handle, size: info.size, mtime: info.mtime };
         } catch (e) {
           await handle.close();
@@ -198,15 +165,13 @@ export function sendFileTool(options: SendFileOptions): HubTool {
         }
       }
 
-      type Found = { path: string; name: string };
-      const files: Found[] = [];
+      const files: { path: string; name: string }[] = [];
       let folderSeen = false;
       const refusals: string[] = [];
       for (const given of args.paths) {
-        const path = resolve(folders.cwd, given);
         let real: string;
         try {
-          real = await realpath(path);
+          real = await realpath(resolve(folders.cwd, given));
         } catch {
           refusals.push(`${given}: not found`);
           continue;
@@ -220,36 +185,38 @@ export function sendFileTool(options: SendFileOptions): HubTool {
           files.push({ path: real, name: basename(real) });
         } else if (info.isDirectory()) {
           folderSeen = true;
-          // Every regular file below it; links are skipped, never followed.
           const top = basename(real);
           const walk = async (dir: string): Promise<void> => {
             for (const d of await readdir(dir, { withFileTypes: true })) {
               if (files.length > MAX_ZIP_FILES) return;
               const child = join(dir, d.name);
-              // A folder or file the bot may not send (the Hub's data dir under a broad
-              // root) is left out of the zip, not followed into.
               if (!sendable(child)) continue;
               if (d.isDirectory()) await walk(child);
-              else if (d.isFile())
+              else if (d.isFile()) {
                 files.push({
                   path: child,
                   name: `${top}/${relative(real, child).split(sep).join("/")}`,
                 });
+              }
             }
           };
           await walk(real);
-        } else refusals.push(`${given}: not a file or folder`);
+        } else {
+          refusals.push(`${given}: not a file or folder`);
+        }
       }
-      if (files.length > MAX_ZIP_FILES)
+      if (files.length > MAX_ZIP_FILES) {
         return toolError(
           "too_many_files",
           `More than ${MAX_ZIP_FILES} files: send a smaller folder.`,
         );
-      if (!files.length)
+      }
+      if (!files.length) {
         return toolError(
           "nothing_to_send",
           refusals.join("\n") || "Nothing to send.",
         );
+      }
 
       const callId = (ctx.callId ?? newId("toolCall")) as ToolCallId;
       const sent: Attachment[] = [];
@@ -261,10 +228,11 @@ export function sendFileTool(options: SendFileOptions): HubTool {
             const { handle, size } = await openChecked(f.path);
             try {
               if (size === 0) throw new Refused(`${f.name}: empty`);
-              if (size > options.maxBytes)
+              if (size > options.maxBytes) {
                 throw new Refused(
                   `${f.name}: ${humanSize(size)} is over the ${humanSize(options.maxBytes)} limit`,
                 );
+              }
               sent.push(
                 await options.attachments.saveFile(ctx.userId, callId, {
                   source: fromHandle(handle),
@@ -278,56 +246,74 @@ export function sendFileTool(options: SendFileOptions): HubTool {
             }
           }
         } else {
-          // Opened and checked up front, so a refused file stops the zip before it starts.
-          const opened: (Awaited<ReturnType<typeof openChecked>> & {
-            name: string;
-          })[] = [];
+          const names = new Set<string>();
+          const staged: { path: string; name: string; mtime: Date }[] = [];
           let total = 0;
-          try {
-            const names = new Set<string>();
-            for (const f of files) {
-              // Two files of one name (from two folders) keep both.
-              let name = f.name;
-              for (let n = 2; names.has(name); n++) name = `${n}-${f.name}`;
-              names.add(name);
-              const o = { ...(await openChecked(f.path)), name };
-              opened.push(o);
-              total += o.size;
-              if (total > options.maxBytes)
-                throw new Refused(
-                  `the files add up to over the ${humanSize(options.maxBytes)} limit`,
-                );
-            }
-            const dir = await mkdtemp(
-              join(options.scratch ?? tmpdir(), "boky-scratch-zip-"),
-            );
-            try {
-              const file = join(dir, "out.zip");
-              const sink = Bun.file(file).writer();
-              const entries: ZipEntry[] = opened.map((o) => ({
-                name: o.name,
-                mtime: o.mtime,
-                open: () => fromHandle(o.handle),
-              }));
-              const size = await writeZip(entries, sink);
-              await sink.end();
-              if (size > options.maxBytes)
-                throw new Refused(
-                  `the zip is over the ${humanSize(options.maxBytes)} limit`,
-                );
-              sent.push(
-                await options.attachments.saveFile(ctx.userId, callId, {
-                  source: Bun.file(file).stream(),
-                  size,
-                  name: zipName(args.zip),
-                  maxBytes: options.maxBytes,
-                }),
+          for (const f of files) {
+            let name = f.name;
+            for (let n = 2; names.has(name); n++) name = `${n}-${f.name}`;
+            names.add(name);
+            const info = await lstat(f.path).catch(() => {
+              throw new Refused(`${f.path}: not a file you can send`);
+            });
+            if (!info.isFile()) throw new Refused(`${f.path}: not a file`);
+            total += info.size;
+            if (total > options.maxBytes) {
+              throw new Refused(
+                `the files add up to over the ${humanSize(options.maxBytes)} limit`,
               );
-            } finally {
-              await rm(dir, { recursive: true, force: true });
             }
+            staged.push({ path: f.path, name, mtime: info.mtime });
+          }
+
+          const dir = await mkdtemp(
+            join(options.scratch ?? tmpdir(), "boky-scratch-zip-"),
+          );
+          try {
+            const file = join(dir, "out.zip");
+            const sink = Bun.file(file).writer();
+            let openedTotal = 0;
+            const entries: ZipEntry[] = staged.map((s) => {
+              let handle: FileHandle | undefined;
+              return {
+                name: s.name,
+                mtime: s.mtime,
+                async open() {
+                  const opened = await openChecked(s.path);
+                  handle = opened.handle;
+                  openedTotal += opened.size;
+                  if (openedTotal > options.maxBytes) {
+                    throw new Refused(
+                      `the files add up to over the ${humanSize(options.maxBytes)} limit`,
+                    );
+                  }
+                  return fromHandle(opened.handle);
+                },
+                async close() {
+                  if (handle) {
+                    await handle.close();
+                    handle = undefined;
+                  }
+                },
+              };
+            });
+            const size = await writeZip(entries, sink);
+            await sink.end();
+            if (size > options.maxBytes) {
+              throw new Refused(
+                `the zip is over the ${humanSize(options.maxBytes)} limit`,
+              );
+            }
+            sent.push(
+              await options.attachments.saveFile(ctx.userId, callId, {
+                source: Bun.file(file).stream(),
+                size,
+                name: zipName(args.zip),
+                maxBytes: options.maxBytes,
+              }),
+            );
           } finally {
-            await Promise.all(opened.map((o) => o.handle.close()));
+            await rm(dir, { recursive: true, force: true });
           }
         }
       } catch (e) {

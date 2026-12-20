@@ -19,12 +19,15 @@ import {
 import {
   type ClipboardEvent,
   type FormEvent,
+  type ReactNode,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import { type ChatVoice, VoiceInput } from "./ChatVoice.tsx";
+import { useNav } from "../shell/nav-history.ts";
+import type { ChatVoice } from "./ChatVoice.tsx";
 import {
   ComposerAttachments,
   DRAFT_LIMIT,
@@ -45,8 +48,21 @@ import {
   composerSubmit,
   draftAfterSend,
   keyVerdict,
+  shouldEnterInsertNewline,
   textToSend,
 } from "./composer-helpers.ts";
+import {
+  DictationNotices,
+  DictationSetupPopover,
+  DictationStrip,
+  MicButton,
+  openCapabilitiesSettings,
+} from "./DictationControls.tsx";
+import { insertDictation } from "./dictation.ts";
+import {
+  dictationPreferences,
+  useDictationPreferences,
+} from "./dictation-preferences.ts";
 import { clearDraft, readDraft, writeDraft } from "./drafts.ts";
 import { useHistoryLightbox } from "./history-lightbox.ts";
 import { ImageLightbox } from "./ImageLightbox.tsx";
@@ -62,10 +78,57 @@ import {
   needsImagePreparation,
   prepareImageUpload,
 } from "./prepare-image.ts";
+import { type ReplyTarget, replySnippet } from "./reply.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
+import { type DictationEnv, useDictation } from "./useDictation.ts";
 
 const MAX_MATERIALIZE_BYTES = 30 * 1024 * 1024;
 const materializedBlobs = new WeakSet<Blob>();
+
+/**
+ * On Android WebView/Chrome, dismissing the soft keyboard with Back keeps the textarea as
+ * `document.activeElement`, so a blur-then-focus cycle reliably reopens it. On iOS/iPadOS
+ * Safari, blurring an already-focused textarea dismisses an open keyboard, so only blur
+ * first when not on iOS/iPadOS or when `visualViewport` indicates the keyboard is closed.
+ */
+function shouldBlurBeforeRefocus(): boolean {
+  if (typeof navigator === "undefined" || typeof window === "undefined") {
+    return true;
+  }
+  const ua = navigator.userAgent ?? "";
+  const isIos =
+    /iPad|iPhone|iPod/.test(ua) ||
+    (ua.includes("Macintosh") && (navigator.maxTouchPoints ?? 0) > 1);
+  if (!isIos) return true;
+  const vvHeight = window.visualViewport?.height;
+  if (typeof vvHeight !== "number" || !Number.isFinite(vvHeight)) {
+    return false;
+  }
+  return Math.abs(window.innerHeight - vvHeight) <= 100;
+}
+
+function useEnterInsertsNewline(): boolean {
+  const [enterInsertsNewline, setEnterInsertsNewline] = useState(() =>
+    shouldEnterInsertNewline(),
+  );
+  useEffect(() => {
+    setEnterInsertsNewline(shouldEnterInsertNewline());
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mq = window.matchMedia("(pointer: coarse)");
+    const onChange = () => setEnterInsertsNewline(shouldEnterInsertNewline());
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    return undefined;
+  }, []);
+  return enterInsertsNewline;
+}
 
 export function Composer({
   voice,
@@ -82,6 +145,14 @@ export function Composer({
   onShareApplied,
   steering = false,
   steerTo,
+  onStop,
+  stopping = false,
+  composerModelSwitcher,
+  composerAccessory,
+  dictationEnv,
+  replyTo,
+  onClearReply,
+  replyFocusNonce,
 }: {
   voice: ChatVoice | undefined;
   enabled: boolean;
@@ -102,9 +173,26 @@ export function Composer({
   steering?: boolean;
   /** OB-63: whose name the placeholder and tooltip use while steering. */
   steerTo?: string | undefined;
+  /** Cancels the active run when clicked or when Escape is pressed. */
+  onStop?: (() => void) | undefined;
+  /** True while a stop request is in flight. */
+  stopping?: boolean | undefined;
+  /** Inline model & reasoning effort switcher pill rendered inside the bottom toolbar. */
+  composerModelSwitcher?: ReactNode | undefined;
+  /** Optional accessory slot in the composer toolbar (used by Branch 3). */
+  composerAccessory?: ReactNode | undefined;
+  /** Injectable microphone, recorder and fetch for the dictation tests. */
+  dictationEnv?: DictationEnv | undefined;
+  /** Active message being replied to (shown in the preview bar above the input). */
+  replyTo?: ReplyTarget | undefined;
+  /** Clears the active reply target (dismiss button, Escape key, or successful send). */
+  onClearReply?: (() => void) | undefined;
+  /** Incremented whenever a reply target is picked so the textarea focuses even on re-select. */
+  replyFocusNonce?: number | undefined;
 }) {
   const getNow = clock ?? Date.now;
   const { size: chatFontSize } = useChatFontSize();
+  const enterInsertsNewline = useEnterInsertsNewline();
   const [draft, setDraft] = useState(() => {
     if (initial?.text !== undefined) return initial.text;
     if (draftKey === undefined) return "";
@@ -142,7 +230,6 @@ export function Composer({
   // AA-06: an Android share's own refusal (too many files), shown until the next share.
   const [fileError, setFileError] = useState<string>();
   const appliedShare = useRef<number | undefined>(undefined);
-  const [voiceBusy, setVoiceBusy] = useState(false);
 
   const typing = draft.trim() !== "";
   useEffect(() => {
@@ -193,6 +280,12 @@ export function Composer({
   // idempotency key for a logical send until it succeeds or the text/files change.
   const draftNow = useRef(draft);
   draftNow.current = draft;
+  const replyToNow = useRef(replyTo);
+  replyToNow.current = replyTo;
+  const lastReplyFocus = useRef<{
+    id: string | undefined;
+    nonce: number | undefined;
+  }>({ id: undefined, nonce: undefined });
   const retryKey = useRef<{ signature: string; key: string } | undefined>(
     undefined,
   );
@@ -454,20 +547,122 @@ export function Composer({
     );
   };
 
+  // Voice dictation (Phase 1): the mic sits in the bar whenever this view has a bot to
+  // dictate to. Configured, it records and puts the words at the cursor; not configured, it
+  // opens a short setup note instead of hiding.
+  const nav = useNav();
+  const dictationPrefs = useDictationPreferences();
+  const [setupOpen, setSetupOpen] = useState(false);
+  const setupId = useId();
+  const sttConfigured = voice?.stt === true;
+  // Where the cursor goes once the transcript is in and the box is back.
+  const dictatedCursor = useRef<number | undefined>(undefined);
+  const dictation = useDictation({
+    botId: voice?.botId,
+    available: sttConfigured && enabled,
+    shortcut: voice !== undefined ? dictationPrefs.dictationShortcut : "",
+    onUnavailableShortcut: () => {
+      if (!sttConfigured) setSetupOpen(true);
+    },
+    onTranscript: (text) => {
+      const current = draftNow.current;
+      const el = box.current;
+      const inserted = insertDictation(
+        current,
+        el?.selectionStart,
+        el?.selectionEnd,
+        text,
+        LIMITS.messageText,
+      );
+      if (!inserted) throw new Error("message too long");
+      shiftTokens(current, inserted.text);
+      setDraft(inserted.text);
+      draftNow.current = inserted.text;
+      setDismissed(undefined);
+      // Never sends on its own unless the person chose Auto-send in Settings.
+      if (dictationPreferences().dictationAutoSend) {
+        void submit(inserted.text);
+        return;
+      }
+      dictatedCursor.current = inserted.cursor;
+      setCursor(inserted.cursor);
+    },
+    env: dictationEnv,
+  });
+  const dictating = dictation.phase !== "idle";
+  // Defer reply focus while dictating so focus isn't consumed on a hidden textarea.
+  useEffect(() => {
+    if (!replyTo) {
+      lastReplyFocus.current = { id: undefined, nonce: replyFocusNonce };
+      return;
+    }
+    if (dictating) return;
+    if (
+      lastReplyFocus.current.id !== replyTo.messageId ||
+      lastReplyFocus.current.nonce !== replyFocusNonce
+    ) {
+      lastReplyFocus.current = {
+        id: replyTo.messageId,
+        nonce: replyFocusNonce,
+      };
+      const el = box.current;
+      if (!el) return;
+      // On Android WebView/Chrome, dismissing the soft keyboard with Back keeps
+      // the textarea focused as document.activeElement; blur first so focus()
+      // reliably reopens the keyboard on consecutive swipes.
+      if (document.activeElement === el && shouldBlurBeforeRefocus()) {
+        el.blur();
+      }
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+      const len = el.value.length;
+      if (typeof el.setSelectionRange === "function") {
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          // Ignore environments where setSelectionRange is unavailable.
+        }
+      }
+    }
+  }, [replyTo, replyFocusNonce, dictating]);
+  // The box is visible again once dictation ends: focus it with the cursor after the words.
+  useEffect(() => {
+    if (dictating) return;
+    const at = dictatedCursor.current;
+    if (at === undefined) return;
+    dictatedCursor.current = undefined;
+    const el = box.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(at, at);
+  }, [dictating]);
+
   const uploading = items.some((one) => one.status === "uploading");
   const blocked = items.some((one) => one.status === "failed");
   const canSend =
     enabled &&
-    !voiceBusy &&
+    !dictating &&
     !sending &&
     !blocked &&
     (textToSend(draft) !== undefined || items.length > 0);
 
-  const submit = async () => {
-    const next = composerSubmit(draft, canSend, items.length);
+  const submit = async (overrideDraft?: string) => {
+    const candidateDraft = overrideDraft ?? draft;
+    const candidateCanSend =
+      overrideDraft !== undefined
+        ? enabled &&
+          !sending &&
+          !blocked &&
+          (textToSend(candidateDraft) !== undefined || items.length > 0)
+        : canSend;
+    const next = composerSubmit(candidateDraft, candidateCanSend, items.length);
     if (!next) return;
-    const sentDraft = draft;
+    const sentDraft = candidateDraft;
     const sentItems = items;
+    const sentReplyToId = replyTo?.messageId;
     setSending(true);
     setFailed(false);
     try {
@@ -487,14 +682,24 @@ export function Composer({
       // Sol, #461: a manual retry of the same text and files must carry the same idempotency
       // key, or a send the Hub accepted with a lost answer posts twice. The draft still
       // holding this text is what makes it the same logical send.
-      const signature = `${next.text}\u0000${(attachedIds ?? []).join(",")}`;
+      const signature = `${next.text}\u0000${(attachedIds ?? []).join(",")}\u0000${sentReplyToId ?? ""}`;
       const key =
         retryKey.current?.signature === signature
           ? retryKey.current.key
           : newClientMessageId();
       retryKey.current = { signature, key };
-      await onSend(next.text, attachedIds, key);
+      if (sentReplyToId !== undefined) {
+        await onSend(next.text, attachedIds, key, sentReplyToId);
+      } else {
+        await onSend(next.text, attachedIds, key);
+      }
       retryKey.current = undefined;
+      if (
+        sentReplyToId !== undefined &&
+        replyToNow.current?.messageId === sentReplyToId
+      ) {
+        onClearReply?.();
+      }
       // Only what was sent goes: text typed during the send stays, and so do files added
       // after it (Sol, #461).
       const settled = draftAfterSend(draftNow.current, sentDraft);
@@ -638,7 +843,7 @@ export function Composer({
         event.preventDefault();
         addFiles(Array.from(event.dataTransfer.files), false);
       }}
-      className="relative border-t border-border bg-surface px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className="relative min-w-0 shrink-0 border-t border-border bg-surface px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-4 md:pt-2.5 md:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
     >
       {fileError !== undefined ? (
         <p role="alert" className="mb-2 text-sm text-danger">
@@ -657,12 +862,6 @@ export function Composer({
           {notice}
         </p>
       ) : null}
-      <ComposerAttachments
-        items={items}
-        onRemove={remove}
-        onRetry={startUpload}
-        onPreview={(item, src) => openPreview(item, src)}
-      />
       <input
         ref={fileInput}
         type="file"
@@ -676,35 +875,86 @@ export function Composer({
           addFiles(picked, false);
         }}
       />
-      <div className="flex items-end gap-2">
-        <button
-          type="button"
-          aria-label="Attach files"
-          title="Attach files"
-          disabled={!enabled || sending}
-          onClick={() => {
-            const input = fileInput.current;
-            if (!input) return;
-            // Reset before opening the picker rather than inside `onChange`: clearing it
-            // synchronously after `onChange` can invalidate Android Chrome `content://` handles.
-            input.value = "";
-            input.click();
+      {voice !== undefined ? <DictationNotices dictation={dictation} /> : null}
+      {setupOpen && voice !== undefined && !sttConfigured ? (
+        <DictationSetupPopover
+          id={setupId}
+          onClose={() => setSetupOpen(false)}
+          onOpenSettings={() => {
+            setSetupOpen(false);
+            openCapabilitiesSettings(nav?.push);
           }}
-          className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card border border-border bg-bg text-lg text-muted hover:text-fg disabled:opacity-40"
+        />
+      ) : null}
+      <div
+        data-testid="composer-card"
+        className={`flex min-w-0 flex-col rounded-[calc(var(--radius)+6px)] border border-border bg-bg p-1.5 transition-colors has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:ring-2 has-[textarea:focus-visible]:ring-accent/25 ${
+          !enabled ? "opacity-75" : ""
+        }`}
+      >
+        {replyTo ? (
+          <div
+            data-testid="composer-reply-bar"
+            className="mb-1 flex min-w-0 items-center gap-2 rounded-card border border-border/80 bg-surface px-2.5 py-1.5"
+          >
+            <span
+              aria-hidden="true"
+              className="icon-mask icon-reply size-4 shrink-0 text-accent"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold text-accent">
+                Replying to{" "}
+                <span dir="auto" className="[unicode-bidi:isolate]">
+                  {replyTo.senderLabel}
+                </span>
+              </p>
+              <p
+                dir="auto"
+                className="truncate text-xs text-muted [unicode-bidi:isolate]"
+              >
+                {replySnippet(replyTo.text, replyTo.hasAttachments)}
+              </p>
+            </div>
+            {onClearReply ? (
+              <button
+                type="button"
+                aria-label="Cancel reply"
+                title="Cancel reply (Esc)"
+                onClick={onClearReply}
+                className="-my-1.5 inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-sm text-muted hover:bg-surface-2 hover:text-fg md:my-0 md:size-7"
+              >
+                ✕
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {items.length > 0 ? (
+          <div className="px-2">
+            <ComposerAttachments
+              items={items}
+              onRemove={remove}
+              onRetry={startUpload}
+              onPreview={(item, src) => openPreview(item, src)}
+            />
+          </div>
+        ) : null}
+        {/* Tier 1: Full-width textarea. While dictating, the draft stays readable above
+            the strip (or out of the way when there is none yet). */}
+        <div
+          className={
+            dictating
+              ? draft === ""
+                ? "hidden"
+                : "min-w-0 basis-full"
+              : "w-full min-w-0 basis-full"
+          }
         >
-          {/* The house icons are inline SVG (HeaderButton), but the XSS corpus test rejects
-              every `<svg>` in the chat view, so this one is a CSS mask (styles.css). */}
-          <span
-            aria-hidden="true"
-            className="icon-mask icon-paperclip size-5"
-          />
-        </button>
-        <div className="min-w-0 flex-1">
           <textarea
             ref={box}
             aria-label="Message"
             rows={1}
             maxLength={LIMITS.messageText}
+            enterKeyHint={enterInsertsNewline ? "enter" : "send"}
             disabled={!enabled}
             value={draft}
             onChange={(event) => {
@@ -724,14 +974,28 @@ export function Composer({
                 if (first) accept(first);
                 return;
               }
-              if (event.key === "Escape" && query !== undefined) {
-                setDismissed(query);
-                return;
+              if (event.key === "Escape") {
+                if (candidates.length > 0 && query !== undefined) {
+                  event.preventDefault();
+                  setDismissed(query);
+                  return;
+                }
+                if (replyTo && onClearReply) {
+                  event.preventDefault();
+                  onClearReply();
+                  return;
+                }
+                if (steering && onStop && !stopping) {
+                  event.preventDefault();
+                  onStop();
+                  return;
+                }
               }
               const verdict = keyVerdict({
                 key: event.key,
                 shiftKey: event.shiftKey,
                 isComposing: event.nativeEvent.isComposing,
+                enterInsertsNewline,
               });
               if (verdict === "send") {
                 event.preventDefault();
@@ -742,63 +1006,145 @@ export function Composer({
               enabled
                 ? steering
                   ? `Add to what ${steerTo ?? "the bot"} is doing…`
-                  : "Message (Enter sends, @device targets one)"
+                  : enterInsertsNewline
+                    ? "Message (@device targets one)"
+                    : "Message (Enter sends, @device targets one)"
                 : "Choose a conversation first"
             }
-            className="chat-composer-input min-h-11 min-w-0 w-full resize-none rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted disabled:opacity-60"
+            className="chat-composer-input block min-h-10 w-full min-w-0 resize-none border-0 bg-transparent px-2.5 pt-1.5 pb-1.5 text-fg placeholder:text-muted outline-none disabled:opacity-60"
           />
           {candidates.length > 0 ? (
             <ul
               aria-label="Mention a device"
-              className="mt-1 flex flex-wrap gap-1"
+              className="mt-1 flex flex-wrap gap-1 px-2 pb-1"
             >
               {candidates.map((device) => (
                 <li key={device.id}>
                   <button
                     type="button"
                     onClick={() => accept(device)}
-                    className="min-h-11 rounded-card border border-border bg-bg px-2 text-xs text-fg"
+                    className="min-h-11 rounded-card border border-border bg-surface px-2 text-xs text-fg hover:bg-surface-2"
                   >
-                    @{mentionSlug(device)} · {device.name}
+                    @{mentionSlug(device)} ·{" "}
+                    <span className="[unicode-bidi:isolate]" dir="auto">
+                      {device.name}
+                    </span>
                   </button>
                 </li>
               ))}
             </ul>
           ) : mentioned.length > 0 ? (
-            <p className="mt-1 text-xs text-muted">
-              To: {mentioned.map((d) => d.name).join(", ")}
+            <p className="mt-1 px-2 pb-1 text-xs text-muted">
+              To:{" "}
+              {mentioned.map((d, i) => (
+                <span key={d.id}>
+                  {i > 0 ? ", " : ""}
+                  <span className="[unicode-bidi:isolate]" dir="auto">
+                    {d.name}
+                  </span>
+                </span>
+              ))}
             </p>
           ) : null}
         </div>
-        <button
-          type="submit"
-          disabled={!canSend}
-          title={steering ? `Send now to ${steerTo ?? "the bot"}` : undefined}
-          className="min-h-11 shrink-0 rounded-card bg-accent px-4 text-sm font-medium text-accent-fg disabled:opacity-40"
-        >
-          {sending
-            ? uploading
-              ? "Uploading…"
-              : "Sending…"
-            : steering
-              ? "Send now"
-              : "Send"}
-        </button>
+        {/* Tier 2: Optically aligned bottom action toolbar. */}
+        <div className="flex min-w-0 items-center gap-1">
+          <button
+            type="button"
+            aria-label="Attach files"
+            title="Attach files"
+            disabled={!enabled || sending}
+            onClick={() => {
+              const input = fileInput.current;
+              if (!input) return;
+              // Reset before opening the picker rather than inside `onChange`: clearing it
+              // synchronously after `onChange` can invalidate Android Chrome `content://` handles.
+              input.value = "";
+              input.click();
+            }}
+            className={`inline-flex size-11 shrink-0 items-center justify-center rounded-card text-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:opacity-40 ${dictating ? "hidden" : ""}`}
+          >
+            {/* The house icons are inline SVG (HeaderButton), but the XSS corpus test rejects
+                every `<svg>` in the chat view, so this one is a CSS mask (styles.css). */}
+            <span
+              aria-hidden="true"
+              className="icon-mask icon-paperclip size-5"
+            />
+          </button>
+          {dictating ? (
+            <DictationStrip dictation={dictation} />
+          ) : composerModelSwitcher ? (
+            <div className="flex min-w-0 flex-1 items-center">
+              {composerModelSwitcher}
+            </div>
+          ) : (
+            <span aria-hidden="true" className="min-w-0 flex-1" />
+          )}
+          {voice !== undefined ? (
+            <MicButton
+              dictation={dictation}
+              configured={sttConfigured}
+              disabled={!enabled}
+              setupOpen={setupOpen}
+              onOpenSetup={() => setSetupOpen((open) => !open)}
+              setupId={setupId}
+              shortcut={dictationPrefs.dictationShortcut}
+            />
+          ) : null}
+          {steering && onStop ? (
+            <button
+              type="button"
+              data-testid="composer-stop"
+              aria-label={stopping ? "Stopping" : "Stop"}
+              title="Stop this reply (Esc)"
+              disabled={stopping}
+              onClick={onStop}
+              className="inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card border border-danger/50 bg-danger/10 px-0 text-sm font-medium text-fg transition-colors hover:bg-danger/18 disabled:opacity-50 md:px-3"
+            >
+              {stopping ? (
+                <span
+                  aria-hidden="true"
+                  className="icon-mask icon-spinner dictation-spin size-4 text-danger"
+                />
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="inline-block size-3 rounded-[3px] bg-current text-danger"
+                />
+              )}
+              <span className="hidden text-fg md:inline">
+                {stopping ? "Stopping…" : "Stop"}
+              </span>
+            </button>
+          ) : null}
+          <button
+            type="submit"
+            disabled={!canSend}
+            title={steering ? `Send now to ${steerTo ?? "the bot"}` : undefined}
+            className={`inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card bg-accent px-0 text-sm font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40 md:px-4 ${dictating ? "hidden" : ""}`}
+          >
+            <span
+              aria-hidden="true"
+              className={`icon-mask size-5 md:hidden ${
+                sending ? "icon-spinner dictation-spin" : "icon-send"
+              }`}
+            />
+            <span className="sr-only md:not-sr-only">
+              {sending
+                ? uploading
+                  ? "Uploading…"
+                  : "Sending…"
+                : steering
+                  ? "Send now"
+                  : "Send"}
+            </span>
+          </button>
+        </div>
       </div>
-      {voice?.stt ? (
-        <VoiceInput
-          botId={voice.botId}
-          disabled={!enabled}
-          onBusy={setVoiceBusy}
-          onTranscript={(text) => {
-            const next = draft ? `${draft}\n${text}` : text;
-            if (next.length > LIMITS.messageText)
-              throw new Error("message too long");
-            shiftTokens(draft, next);
-            setDraft(next);
-            box.current?.focus();
-          }}
-        />
+      {composerAccessory ? (
+        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+          {composerAccessory}
+        </div>
       ) : null}
       {lightbox ? (
         <ImageLightbox

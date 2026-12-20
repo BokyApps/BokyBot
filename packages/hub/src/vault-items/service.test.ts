@@ -88,11 +88,13 @@ function setup() {
     );
   const secrets = secretsRepo(storage.db);
 
-  const add = (userId: UserId, params: Record<string, unknown>) =>
-    call(userId, "vault.add", {
+  const add = (userId: UserId, params: Record<string, unknown>) => {
+    const res = call(userId, "vault.add", {
       fields: { name: "Item", bots: "all" },
       ...params,
-    }).item;
+    });
+    return res instanceof Promise ? res.then((r) => r.item) : res.item;
+  };
 
   const list = (userId: UserId) =>
     call(userId, "vault.list", {}).items as VaultItem[];
@@ -969,13 +971,15 @@ describe("vault ssh_key items", () => {
     const h = setup();
     const { generateSshKeypair } = await import("./ssh.ts");
 
-    const generated = h.call(h.alice.user.id, "vault.ssh.generate", {
-      name: "Prod Server",
-      sshUsername: "deploy",
-      hosts: ["203.0.113.10"],
-      bots: [h.alice.bot.id],
-      note: "Main VPS key",
-    }).item as VaultItem;
+    const generated = (
+      await h.call(h.alice.user.id, "vault.ssh.generate", {
+        name: "Prod Server",
+        sshUsername: "deploy",
+        hosts: ["203.0.113.10"],
+        bots: [h.alice.bot.id],
+        note: "Main VPS key",
+      })
+    ).item as VaultItem;
 
     expect(generated.type).toBe("ssh_key");
     expect(generated.sshUsername).toBe("deploy");
@@ -1008,8 +1012,8 @@ describe("vault ssh_key items", () => {
     expect(updated.keyType).toBe("ed25519");
 
     // Manual vault.add normalizes key and derives metadata
-    const pair = generateSshKeypair("uploaded-key");
-    const added = h.add(h.alice.user.id, {
+    const pair = await generateSshKeypair("uploaded-key");
+    const added = (await h.add(h.alice.user.id, {
       type: "ssh_key",
       fields: {
         name: "Uploaded Key",
@@ -1021,7 +1025,7 @@ describe("vault ssh_key items", () => {
         type: "ssh_key",
         privateKey: pair.privateKey,
       },
-    }) as VaultItem;
+    })) as VaultItem;
     expect(added.publicKey).toBe(pair.publicKey);
     expect(added.fingerprint).toBe(pair.fingerprint);
 
@@ -1117,12 +1121,14 @@ describe("vault ssh_key items", () => {
     ).toThrow(/username/i);
 
     // Switching password -> key populates key metadata & clears hasPassword
-    const pair = generateSshKeypair("switched-key");
-    const asKey = h.call(h.alice.user.id, "vault.update", {
-      id: created.id,
-      fields: { name: "VPS Switched Key", hosts: null },
-      values: { type: "ssh_key", privateKey: pair.privateKey },
-    }).item as VaultItem;
+    const pair = await generateSshKeypair("switched-key");
+    const asKey = (
+      await h.call(h.alice.user.id, "vault.update", {
+        id: created.id,
+        fields: { name: "VPS Switched Key", hosts: null },
+        values: { type: "ssh_key", privateKey: pair.privateKey },
+      })
+    ).item as VaultItem;
     expect(asKey.sshAuth).toBe("key");
     expect(asKey.hasPassword).toBe(false);
     expect(asKey.publicKey).toBe(pair.publicKey);
@@ -1147,12 +1153,14 @@ describe("vault ssh_key items", () => {
     const h = setup();
 
     // Generate key with optional sudoPassword -> sets hasSudoPassword without exposing password
-    const generated = h.call(h.alice.user.id, "vault.ssh.generate", {
-      name: "Gen + Sudo",
-      sshUsername: "deploy",
-      hosts: ["203.0.113.50:22"],
-      sudoPassword: "gen-sudo-secret ",
-    }).item as VaultItem;
+    const generated = (
+      await h.call(h.alice.user.id, "vault.ssh.generate", {
+        name: "Gen + Sudo",
+        sshUsername: "deploy",
+        hosts: ["203.0.113.50:22"],
+        sudoPassword: "gen-sudo-secret ",
+      })
+    ).item as VaultItem;
     expect(generated.hasSudoPassword).toBe(true);
     expect(JSON.stringify(generated)).not.toContain("gen-sudo-secret");
     const genRevealed = h.call(h.alice.user.id, "vault.reveal", {
@@ -1183,10 +1191,12 @@ describe("vault ssh_key items", () => {
     expect(toggledOff.hasSudoPassword).toBe(false);
 
     // Standalone sudo items: rejects Bob's sshItem, rejects multiline password for SSH target, allows SSH-only & combined targets
-    const bobSsh = h.call(h.bob.user.id, "vault.ssh.generate", {
-      name: "Bob SSH",
-      sshUsername: "bob",
-    }).item as VaultItem;
+    const bobSsh = (
+      await h.call(h.bob.user.id, "vault.ssh.generate", {
+        name: "Bob SSH",
+        sshUsername: "bob",
+      })
+    ).item as VaultItem;
     expect(() =>
       h.add(h.alice.user.id, {
         type: "sudo",
@@ -1283,5 +1293,54 @@ describe("vault ssh_key items", () => {
         expect.objectContaining({ id: generated.id, hasSudoPassword: true }),
       ]),
     );
+  });
+});
+
+describe("secret.saveToVault", () => {
+  test("moves a pending held secret (even without a botId) into vault_items atomically, auto-detects known service, and isolates other users", () => {
+    const h = setup();
+    const key = `sk-${"A".repeat(40)}`;
+    const heldText = h.quarantine.hold(`found ${key} in shell`, {
+      ownerId: h.alice.user.id,
+      source: { kind: "tool", tool: "shell" },
+    });
+    const quarantineId = heldText.match(/, (q_[A-Za-z0-9]+)\]/)?.[1];
+    expect(quarantineId).toBeDefined();
+
+    // Another user sees NotFound and cannot save Alice's held secret.
+    expect(() =>
+      h.call(h.bob.user.id, "secret.saveToVault", { quarantineId }),
+    ).toThrow(RpcError);
+
+    const saved = h.call(h.alice.user.id, "secret.saveToVault", {
+      quarantineId,
+      name: "Saved OpenAI key",
+    }) as { status: string; item?: VaultItem };
+    expect(saved.status).toBe("kept");
+    expect(saved.item?.type).toBe("api_key");
+    expect(saved.item?.source).toBe("quarantine");
+    expect(saved.item?.name).toBe("Saved OpenAI key");
+    expect(saved.item?.service).toBe("openai");
+    expect(saved.item?.hosts).toContain("api.openai.com");
+
+    // Calling again after resolution is a safe no-op returning the resolved status.
+    const again = h.call(h.alice.user.id, "secret.saveToVault", {
+      quarantineId,
+    }) as { status: string; item?: VaultItem };
+    expect(again).toEqual({ status: "kept" });
+
+    // The vault item is stored and listed cleanly; the quarantine hold is no longer pending.
+    const listed = h.call(h.alice.user.id, "vault.list", {}) as {
+      items: VaultItem[];
+    };
+    expect(saved.item?.id).toBeDefined();
+    expect(listed.items.some((i) => i.id === saved.item?.id)).toBe(true);
+    expect(
+      h.storage.db
+        .query<{ n: number }, [string]>(
+          "SELECT COUNT(*) AS n FROM secret_quarantines WHERE user_id = ? AND status = 'pending'",
+        )
+        .get(h.alice.user.id)?.n,
+    ).toBe(0);
   });
 });
