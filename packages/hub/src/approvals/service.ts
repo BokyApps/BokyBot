@@ -1316,7 +1316,9 @@ export function createApprovals(options: ApprovalsOptions) {
       };
     }
 
-    const coalesceKey = `${userId}:${liveBot.id}:${conversationId}:${grant.kind}:${targetKey}`;
+    const coalesceTarget =
+      grant.kind === "repo" ? `${targetKey}:${grant.permission}` : targetKey;
+    const coalesceKey = `${userId}:${liveBot.id}:${conversationId}:${grant.kind}:${coalesceTarget}`;
     const existingFlight = inFlightPermissionAsks.get(coalesceKey);
     if (existingFlight) {
       if (req.signal.aborted) {

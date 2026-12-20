@@ -498,6 +498,7 @@ export function createToolExecutionPipeline(
     // an owned, non-revoked device outside its allowedDevices, raise a Permission Card
     // first, activate immediately on approval, and then continue into Stage 2 tool policy.
     if (
+      depth === 0 &&
       spec.targetable &&
       policyDeviceId !== undefined &&
       ctx.access?.jitEligible &&
@@ -537,7 +538,7 @@ export function createToolExecutionPipeline(
         if (perm.decision === "deny") {
           return deny(
             "denied",
-            `the user denied access to ${targetDevice.name}: ${clip(perm.reason, 160)}`,
+            `access to ${cleanUntrusted(targetDevice.name)} was not granted: ${clip(perm.reason, 160)}`,
             {
               kind: "tool.denied",
               decision: "deny",
