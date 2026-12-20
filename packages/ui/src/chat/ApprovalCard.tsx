@@ -445,6 +445,25 @@ export const SOURCE_LABEL: Record<string, string> = {
   other_user: "another user",
 };
 
+function permissionGrantDescription(
+  g: NonNullable<Approval["permissionGrant"]>,
+): string {
+  if (g.kind === "device") {
+    return g.deviceOnline === false
+      ? "This device is not currently assigned to this bot (currently offline)."
+      : "This device is not currently assigned to this bot.";
+  }
+  if (g.kind === "tool") {
+    return g.toolSummary
+      ? visible(g.toolSummary)
+      : "This tool is not currently enabled for this bot.";
+  }
+  if (g.previousPermission) {
+    return `Upgrades access from ${repoPermissionWord(g.previousPermission)} to ${repoPermissionWord(g.permission)}.`;
+  }
+  return "This repository is not currently assigned to this bot.";
+}
+
 /** Why the call asks, in one line: the device's policy, or what tainted the run. */
 export function approvalReason(approval: Approval): string {
   if (approval.reason === "tainted") {
@@ -455,22 +474,7 @@ export function approvalReason(approval: Approval): string {
       : "The bot worked from untrusted content.";
   }
   const g = approval.permissionGrant;
-  if (g) {
-    if (g.kind === "device") {
-      return g.deviceOnline === false
-        ? "This device is not currently assigned to this bot (currently offline)."
-        : "This device is not currently assigned to this bot.";
-    }
-    if (g.kind === "tool") {
-      return g.toolSummary
-        ? visible(g.toolSummary)
-        : "This tool is not currently enabled for this bot.";
-    }
-    if (g.previousPermission) {
-      return `Upgrades access from ${repoPermissionWord(g.previousPermission)} to ${repoPermissionWord(g.permission)}.`;
-    }
-    return "This repository is not currently assigned to this bot.";
-  }
+  if (g) return permissionGrantDescription(g);
   const riskKind = approvalRiskKind(approval);
   if (approval.tool.toLowerCase() === VAULT_SSH_TOOL) {
     if (riskKind === "privileged") {
@@ -715,7 +719,9 @@ export function ApprovalCard({
         </pre>
       ) : null}
       <p className="mt-0.5 text-xs text-muted">
-        {approvalReason(approval)}
+        {permGrant
+          ? permissionGrantDescription(permGrant)
+          : approvalReason(approval)}
         {!isPerm && deviceName !== undefined
           ? ` · on ${visible(deviceName)}`
           : ""}

@@ -20,6 +20,7 @@ import { type HubTool, toolError } from "../tools/types.ts";
 import {
   cleanJustification,
   isForbiddenJitTool,
+  normalizeJitToolName,
   REQUEST_PERMISSION_TOOL,
 } from "./permission-policy.ts";
 import type {
@@ -201,7 +202,9 @@ export function createPermissionTool(deps: PermissionToolDeps): HubTool {
           deviceOnline,
         };
       } else if (kind === "tool") {
-        const toolName = typeof args.tool === "string" ? args.tool.trim() : "";
+        const rawToolName =
+          typeof args.tool === "string" ? args.tool.trim() : "";
+        const toolName = normalizeJitToolName(rawToolName);
         if (!toolName) {
           return toolError(
             "invalid_args",
@@ -220,7 +223,7 @@ export function createPermissionTool(deps: PermissionToolDeps): HubTool {
           entry !== undefined ||
           (deps.isToolValid
             ? deps.isToolValid(ctx.userId, toolName)
-            : MCP_NAME.test(toolName));
+            : MCP_NAME.test(toolName) && !toolName.startsWith("mcp_hub_"));
         if (!valid) {
           return toolError(
             "unknown_tool",

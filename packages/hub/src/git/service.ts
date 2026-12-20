@@ -890,15 +890,29 @@ export function createGitService(options: GitServiceOptions) {
     },
   };
 
+  const qActiveRepoGrant = storage.db.query<
+    { present: number },
+    [string, string, string]
+  >(
+    "SELECT 1 AS present FROM bot_permission_grants WHERE user_id = ? AND bot_id = ? AND kind = 'repo' AND target_key = ? LIMIT 1",
+  );
+
   const cleanupRemovedRepoGrants = (removed: readonly RemovedRepoGrant[]) => {
     if (removed.length === 0) return;
     const byBot = new Map<BotId, BotRepoAccess[]>();
     for (const item of removed) {
+      const targetKey = repoTargetKey(item.repo);
       const bot = storage.bots.get(item.userId, item.botId);
       const permanentKeys = new Set(
         (bot?.repos ?? []).map((r) => repoTargetKey(r)),
       );
-      if (permanentKeys.has(repoTargetKey(item.repo))) continue;
+      if (permanentKeys.has(targetKey)) continue;
+      // Do not wipe a shared bot clone directory while another task/run still holds a grant.
+      try {
+        if (qActiveRepoGrant.get(item.userId, item.botId, targetKey)) continue;
+      } catch {
+        // Older in-memory test DBs without v139 table fall through cleanly.
+      }
       const list = byBot.get(item.botId) ?? [];
       list.push(item.repo);
       byBot.set(item.botId, list);
