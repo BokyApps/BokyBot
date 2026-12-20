@@ -1,11 +1,8 @@
 # Icons
 
-`icon.png` is a flat placeholder so `tauri.conf.json` resolves during development. Replace it
-with the real icons before a release:
+Platform icon set (`32x32.png`, `64x64.png`, `128x128.png`, `128x128@2x.png`, `icon.png`,
+`icon.icns`, `icon.ico`) generated from `packages/ui/public/icon-512.png`:
 
 ```sh
-bunx tauri icon path/to/bokybot-source.png
+cd apps/desktop && bunx @tauri-apps/cli@2 icon ../../packages/ui/public/icon-512.png
 ```
-
-That writes the platform set (`icon.ico`, `icon.icns`, the store logos) under this directory.
-The signed release bundle is D-12's job (INV-22).

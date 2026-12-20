@@ -1,23 +1,30 @@
 # Release pipeline (D-12): a versioned Hub image, the node binary for five targets,
-# checksums and a signature.
+# prebuilt desktop installers (Linux, Windows, macOS), the Android APK, checksums and a
+# manifest.
 #
 # Trigger: pushing a `v*` tag (re-run the workflow run to retry one). A release is:
 #
 #   * the multi-arch Hub image (linux/amd64 + linux/arm64) pushed to GHCR, tagged with the
-#     version, the bare version and `<major>.<minor>`;
+#     version, the bare version and `<major>.<minor>`, with the release Android APK baked in;
 #   * `bokybot-node` for bun-linux-x64, bun-linux-arm64, bun-windows-x64, bun-windows-arm64
 #     and bun-darwin-arm64, gzipped (S-03 measured ~85-93 MB uncompressed, so shipping them
 #     raw is wasteful);
+#   * desktop app installers (Tauri 2, unsigned builds until release updater keys are added):
+#     Linux (`.deb`, `.AppImage`), Windows (`.exe` NSIS, `.msi`), and macOS Apple Silicon +
+#     Intel (`.dmg`);
+#   * Android release APK (`bokybot-android-<version>.apk`), FOSS-guarded and signed with an
+#     ephemeral PKCS12 keystore so it is installable without storing signing keys in CI;
 #   * `bokybot-<version>.tar.gz`, a `git archive` of the tagged commit: what the one-line
 #     Hub installer (`deploy/get.sh`, D-10b, also attached) unpacks and runs
 #     `deploy/install.sh` from;
-#   * `SHA256SUMS` and `RELEASE-MANIFEST.json`, published as a **draft** GitHub release.
+#   * `SHA256SUMS` (covering all uploaded downloadable assets) and `RELEASE-MANIFEST.json`,
+#     published as a **draft** GitHub release.
 #
-# No job here signs. The maintainer holds the release key offline and signs the draft's
-# manifest on their own machine (`scripts/release.ts sign`), then uploads `SIGNED-RELEASE.json`
-# and publishes the release (scripts/release.ts; G6 decided 2026-10-20). So no secret, environment
-# or third-party step in this workflow can ever reach the key (T9.03), and a release that was
-# never signed stays a draft that no device is pointed at.
+# No job here holds the project's release signing key. The maintainer holds the release key
+# offline and signs the draft's manifest on their own machine (`scripts/release.ts sign`),
+# then uploads `SIGNED-RELEASE.json` and publishes the release (scripts/release.ts; G6 decided
+# 2026-10-20). So no secret, environment or third-party step in this workflow can ever reach
+# the key (T9.03), and a release stays a draft until the maintainer publishes it.
 #
 # Actions are pinned by commit SHA (SEC-02); the image push and the release are plain
 # `docker buildx` and `gh` calls, so no unpinned action ever touches the key.
@@ -34,8 +41,74 @@ env:
   BUN_VERSION: 1.4.2
 
 jobs:
+  android:
+    name: Build the Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No job pushes with git, so the token never needs to stay on disk.
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Install Android SDK components
+        run: |
+          set -euo pipefail
+          (yes || true) | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-36" "build-tools;35.0.0"
+      - name: Build, verify, and sign the Android release APK
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME_21_X64}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          build_tools="$sdk/build-tools/35.0.0"
+
+          cd apps/android
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest guardFoss assembleRelease
+
+          unsigned="app/build/outputs/apk/release/app-release-unsigned.apk"
+          [ -f "$unsigned" ] || unsigned="app/build/outputs/apk/release/app-release.apk"
+          test -s "$unsigned" || { echo "release: no Android APK was produced" >&2; exit 1; }
+
+          mkdir -p ../../dist/android
+          aligned="../../dist/android/bokybot-android-${VERSION}-aligned.apk"
+          signed="../../dist/android/bokybot-android-${VERSION}.apk"
+          "$build_tools/zipalign" -f -p 4 "$unsigned" "$aligned"
+
+          # Sign with an ephemeral PKCS12 keystore so the release APK is installable on Android
+          # without storing long-lived signing keys in CI (T9.03).
+          ks="$(mktemp -u /tmp/bokybot-ephemeral-XXXXXX.p12)"
+          trap 'rm -f "$ks" "$aligned"' EXIT
+          pass="bokybot-ephemeral"
+          keytool -genkeypair -noprompt \
+            -keystore "$ks" -storetype PKCS12 -storepass "$pass" \
+            -alias bokybot -keypass "$pass" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=BokyBot Community Release, OU=Android, O=BokyApps"
+          "$build_tools/apksigner" sign \
+            --ks "$ks" --ks-type PKCS12 --ks-pass "pass:$pass" \
+            --ks-key-alias bokybot --key-pass "pass:$pass" \
+            --out "$signed" "$aligned"
+          "$build_tools/apksigner" verify --verbose "$signed"
+          rm -f "${signed}.idsig"
+          test -s "$signed"
+          ls -lh "$signed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apk
+          path: dist/android/*.apk
+          retention-days: 7
+
   image:
     name: Build and push the Hub image to GHCR
+    needs: [android]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -49,6 +122,16 @@ jobs:
         with:
           # No job pushes with git, so the token never needs to stay on disk.
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-apk
+          path: dist/android
+      - name: Stage the Android APK for the Hub container
+        run: |
+          set -euo pipefail
+          apk="$(find dist/android -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          test -n "$apk" && test -s "$apk" || { echo "release: missing android-apk artifact" >&2; exit 1; }
+          cp "$apk" deploy/android/bokybot.apk
       # The image's RUN steps execute per platform; the runner is amd64, so arm64 needs QEMU.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Log in to GHCR
@@ -74,7 +157,7 @@ jobs:
             --platform linux/amd64,linux/arm64 \
             --file deploy/Dockerfile \
             --build-arg "BOKY_VERSION=${VERSION}" \
-            --build-arg "BOKY_COMMIT=${GITHUB_SHA}" \
+            --build-arg "BOKY_COMMIT=${GITHUB_SHA:-}" \
             "${tags[@]}" \
             --push .
           # `.Manifest` is buildx's "manifest or manifest list" and `.Manifest.Digest` is its
@@ -140,9 +223,152 @@ jobs:
           path: dist
           retention-days: 7
 
+  desktop:
+    name: Build the desktop app (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            bun_target: bun-linux-x64-baseline
+            ext: ""
+            bundles: deb,appimage
+          - label: windows-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            bun_target: bun-windows-x64
+            ext: .exe
+            bundles: nsis,msi
+          - label: macos-arm64
+            os: macos-14
+            rust_target: aarch64-apple-darwin
+            bun_target: bun-darwin-arm64
+            ext: ""
+            bundles: dmg
+          - label: macos-x64
+            os: macos-14
+            rust_target: x86_64-apple-darwin
+            bun_target: bun-darwin-x64
+            ext: ""
+            bundles: dmg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No job pushes with git, so the token never needs to stay on disk.
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libfuse2
+      - name: Set up Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.rust_target }}"
+          rustc --version
+          cargo --version
+      - name: Install workspace dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+      - name: Compile the desktop sidecar binary
+        shell: bash
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/src-tauri/binaries
+          out="apps/desktop/src-tauri/binaries/bokybot-node-${{ matrix.rust_target }}${{ matrix.ext }}"
+          ver_json="$(bun -e 'process.stdout.write(JSON.stringify(process.env.VERSION ?? "dev"))')"
+          sha_json="$(bun -e 'process.stdout.write(JSON.stringify(process.env.GITHUB_SHA ?? ""))')"
+          bun build --compile --root packages/node/src/files \
+            --target=${{ matrix.bun_target }} \
+            --external playwright --external playwright-core \
+            --define "__BOKY_NODE_VERSION__=${ver_json}" \
+            --define "__BOKY_NODE_COMMIT__=${sha_json}" \
+            --outfile="$out" \
+            packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
+          test -s "$out"
+          ls -lh "$out"
+      - name: Build desktop installers
+        shell: bash
+        env:
+          VERSION: ${{ github.ref_name }}
+          BOKY_ALLOW_UNSIGNED_BUILD: "1"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          set -euo pipefail
+          plain="${VERSION#v}"
+          cat > apps/desktop/src-tauri/tauri.release.conf.json <<EOF
+          {
+            "version": "${plain}",
+            "bundle": {
+              "createUpdaterArtifacts": false
+            }
+          }
+          EOF
+          cd apps/desktop
+          bunx @tauri-apps/cli@2 build \
+            --target "${{ matrix.rust_target }}" \
+            --bundles "${{ matrix.bundles }}" \
+            --config src-tauri/tauri.release.conf.json
+      - name: Collect desktop installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle"
+          mkdir -p dist/desktop
+          IFS=',' read -r -a kinds <<< "${{ matrix.bundles }}"
+          for kind in "${kinds[@]}"; do
+            case "$kind" in
+              deb)      dir="$bundle_dir/deb";      ext="deb" ;;
+              appimage) dir="$bundle_dir/appimage"; ext="AppImage" ;;
+              nsis)     dir="$bundle_dir/nsis";     ext="exe" ;;
+              msi)      dir="$bundle_dir/msi";      ext="msi" ;;
+              dmg)      dir="$bundle_dir/dmg";      ext="dmg" ;;
+              *) echo "release: unknown desktop bundle kind: $kind" >&2; exit 1 ;;
+            esac
+            found=0
+            while IFS= read -r -d '' f; do
+              name="$(basename "$f" | tr ' ' '-')"
+              cp "$f" "dist/desktop/$name"
+              found=1
+            done < <(find "$dir" -maxdepth 1 -type f -name "*.$ext" -print0)
+            if [ "$found" -ne 1 ]; then
+              echo "release: expected .$ext installer in $dir for ${{ matrix.label }}" >&2
+              exit 1
+            fi
+          done
+          ls -lh dist/desktop
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.label }}
+          path: dist/desktop/*
+          retention-days: 7
+
   release:
     name: Publish the unsigned draft release
-    needs: [image, node]
+    needs: [image, node, desktop, android]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -162,7 +388,16 @@ jobs:
           pattern: node-*
           merge-multiple: true
           path: dist
-      - name: Build the release manifest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: dist/apps
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-apk
+          path: dist/apps
+      - name: Build the release manifest and checksums
         env:
           VERSION: ${{ github.ref_name }}
           IMAGE_REF: ${{ needs.image.outputs.ref }}
@@ -176,8 +411,16 @@ jobs:
           bun scripts/release.ts manifest --version "$VERSION" --dist dist \
             --image "${IMAGE_REF}@${IMAGE_DIGEST}" \
             --installer "dist/bokybot-${VERSION}.tar.gz"
+          # Extend SHA256SUMS to cover all desktop installers and the Android APK alongside
+          # the node binaries and source archive, sorted by filename so `sha256sum -c` works.
+          (
+            cat dist/SHA256SUMS
+            (cd dist/apps && sha256sum *)
+          ) | LC_ALL=C sort -k2,2 > dist/SHA256SUMS.tmp
+          mv dist/SHA256SUMS.tmp dist/SHA256SUMS
+          cat dist/SHA256SUMS
       # A draft: unlisted, and its `latest` link doesn't move. It's published only after the
-      # owner signs it locally (scripts/release.ts).
+      # owner reviews/signs and publishes it (scripts/release.ts).
       - name: Publish the draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -185,5 +428,5 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$VERSION" --draft --title "$VERSION" --generate-notes \
-            dist/*/*.gz "dist/bokybot-${VERSION}.tar.gz" dist/SHA256SUMS \
+            dist/*/*.gz "dist/bokybot-${VERSION}.tar.gz" dist/apps/* dist/SHA256SUMS \
             dist/RELEASE-MANIFEST.json deploy/get.sh
