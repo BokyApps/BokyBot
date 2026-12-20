@@ -26,7 +26,7 @@ export {
   type DesktopBoxHandoff,
   type DesktopBrowser,
   DesktopBrowserError,
-  KEY_RE,
+  KEY_RE as BROWSER_KEY_RE,
   type LaunchOptions,
   MAX_BATCH_STEPS,
   MAX_EXTRACT_CHARS,
