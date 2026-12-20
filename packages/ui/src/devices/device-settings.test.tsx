@@ -181,4 +181,15 @@ describe("DeviceSettings", () => {
     expect(controls.length).toBeGreaterThan(3);
     expect(controls.filter((tag) => !tag.includes(" disabled"))).toEqual([]);
   });
+
+  test("does not render the removed Desktop box launcher inside device settings", () => {
+    const html = settings({ members: MEMBERS, onOpenSecurity: noop });
+    expect(html).not.toContain("Start desktop");
+    expect(html).not.toContain("Open desktop");
+    expect(html).not.toContain("A desktop box is a small Linux desktop");
+    // Real device settings remain intact.
+    expect(html).toContain("Sharing");
+    expect(html).toContain("Revoke proxy tokens");
+    expect(html).toContain("Manage approval modes in Security and Approvals");
+  });
 });

@@ -1,20 +1,16 @@
-import { DesktopOpenError, openDesktop } from "@bokybot/client";
 import {
   useConnection,
-  useDesktop,
   useDevices,
   useDeviceUpdates,
   useHubClient,
 } from "@bokybot/client/react";
 import {
-  type DesktopBoxView,
   type Device,
   type DeviceId,
   ErrorCode,
   UserId,
 } from "@bokybot/protocol";
 import { useEffect, useRef, useState } from "react";
-import { DESKTOP_UNSUPPORTED_TEXT } from "../devices/DesktopPanel.tsx";
 import { DeviceApprove } from "../devices/DeviceApprove.tsx";
 import { DeviceBotsEditor } from "../devices/DeviceBots.tsx";
 import { DeviceFactsPanel } from "../devices/DeviceFacts.tsx";
@@ -44,8 +40,9 @@ const NEEDS_ACCOUNT = "Sign in with your account to change this.";
 
 /**
  * The devices tab (U-05, U-13): the list and one device's settings (sharing, proxy tokens,
- * desktop). Approval modes live in Settings → Security and Approvals (decisions.md
- * 2026-12-16); this tab only links there.
+ * allowed bots, device facts). Desktop controls live in the bot chat window header, and
+ * approval modes live in Settings → Security and Approvals (decisions.md 2026-12-16); this
+ * tab only links there.
  *
  * The container reads the client SDK and runs the step-up flow; `DevicesView` and
  * `DeviceSettings` stay presentational. There is one `pending` action rather than one per
@@ -90,7 +87,6 @@ export function DevicesTab({
   const editing = editor.editing;
   const [members, setMembers] = useState<ShareMember[]>();
   const [message, setMessage] = useState<string>();
-  const [desktopMessage, setDesktopMessage] = useState<string>();
   /** The action waiting for "confirm it's you". */
   const [pending, setPending] = useState<() => Promise<void>>();
   /** Mirrors `running` for the render, so every control can be disabled while a write is out. */
@@ -190,15 +186,7 @@ export function DevicesTab({
   const manage = (device: Device, opener: HTMLElement) => {
     editor.open(device.id, opener);
     setMessage(undefined);
-    setDesktopMessage(undefined);
     setMembers(undefined);
-    // RD-02: the desktop side comes from the node, so ask once when the panel opens. The
-    // panel also fills from `desktop.updated` events.
-    if (typeof client.desktopList === "function") {
-      void client
-        .desktopList(device.id)
-        .catch(() => setDesktopMessage(ACTION_FAILED));
-    }
     if (!auth) return;
     // Only the Hub owner can list members; anyone else gets an empty list, which reads here as
     // "you may not share" rather than "nobody to share with". The list comes from an HTTP
@@ -222,30 +210,6 @@ export function DevicesTab({
       })
       .catch(() => setMembers(undefined));
   };
-
-  // RD-02: the open device's desktop side, kept live by `desktop.updated`.
-  const desktop = useDesktop(open?.id);
-
-  /** One fixed sentence per desktop action; a Hub error never reaches the screen. */
-  const desktopAction = (action: () => Promise<void>, done: string) =>
-    void run(async () => {
-      try {
-        await action();
-        setDesktopMessage(done);
-      } catch (e) {
-        if (e instanceof DesktopOpenError && e.code === "signed_out") {
-          setDesktopMessage(NEEDS_ACCOUNT);
-          return;
-        }
-        // RD-03: a node too old for the desktop box answers MethodNotFound. Say
-        // "update this device" rather than a generic failure.
-        if ((e as { code?: number }).code === ErrorCode.MethodNotFound) {
-          setDesktopMessage(DESKTOP_UNSUPPORTED_TEXT);
-          return;
-        }
-        throw e;
-      }
-    });
 
   // The open device's settings and facts (M-03: what the Hub knows about it, read and written
   // by the panel itself), under that device's buttons rather than above the whole list.
@@ -280,43 +244,6 @@ export function DevicesTab({
             });
           }}
           onClose={editor.close}
-          {...(desktop ? { desktop } : {})}
-          {...(desktopMessage ? { desktopMessage } : {})}
-          onDesktopRefresh={() =>
-            desktopAction(async () => {
-              await client.desktopList(open.id);
-            }, "Desktop status refreshed.")
-          }
-          onDesktopStart={() =>
-            desktopAction(async () => {
-              await client.desktopStart(open.id);
-            }, "Starting the desktop. The first start downloads about 3.8 GB.")
-          }
-          onDesktopStop={(box: DesktopBoxView) =>
-            desktopAction(async () => {
-              await client.desktopStop(open.id, box.id);
-            }, "Desktop stopped. Anything you signed in to there is kept.")
-          }
-          onDesktopDelete={(box: DesktopBoxView) => {
-            if (
-              !window.confirm(
-                "Delete this desktop and everything in it? Anything you signed in to there is lost.",
-              )
-            )
-              return;
-            desktopAction(async () => {
-              await client.desktopDelete(open.id, box.id);
-            }, "Desktop deleted.");
-          }}
-          onDesktopOpen={(box: DesktopBoxView) =>
-            desktopAction(async () => {
-              const { url } = await openDesktop({
-                deviceId: open.id,
-                boxId: box.id,
-              });
-              window.open(url, "_blank", "noopener,noreferrer");
-            }, "Opened the desktop in a new tab.")
-          }
         />
         {/* RA-17: which bots may use it. Only the Hub owner may change bots. */}
         {owner.role === "owner" ? (

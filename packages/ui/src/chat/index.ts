@@ -23,6 +23,10 @@ export type {
   BrainSourceProvider,
 } from "./brain-label.ts";
 export { brainLabel, providerSource } from "./brain-label.ts";
+export {
+  ChatDesktopControl,
+  type ChatDesktopControlProps,
+} from "./ChatDesktopControl.tsx";
 export { BOTS_COLUMN, ChatView } from "./ChatView.tsx";
 export { ContextDivider } from "./ContextDivider.tsx";
 export type { KeyVerdict } from "./composer-helpers.ts";
@@ -33,6 +37,19 @@ export {
   keyVerdict,
   textToSend,
 } from "./composer-helpers.ts";
+export {
+  DESKTOP_NO_RUNTIME_TEXT,
+  DESKTOP_STATE_LABEL,
+  DESKTOP_UNSUPPORTED_TEXT,
+  type DesktopTarget,
+  type DesktopTargetStatus,
+  type DesktopTargetsSummary,
+  desktopStateText,
+  eligibleDesktopDevices,
+  FIRST_PULL_NOTE,
+  selectBotDesktopTargets,
+  summarizeDesktopTargets,
+} from "./desktop-control.ts";
 export {
   completeMention,
   findMentions,

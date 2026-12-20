@@ -2041,33 +2041,49 @@ export class HubClient {
    * RD-02: one of this user's own devices' desktop side: whether its node found podman or
    * Docker, and its boxes. The list is also kept live by `desktop.updated` events.
    */
-  desktopList(
+  async desktopList(
     deviceId: DeviceId,
   ): Promise<ResultOf<typeof ClientToHub, "desktop.list">> {
-    return this.#request("desktop.list", { deviceId });
+    const before = this.store.getState().desktops;
+    const result = await this.#request("desktop.list", { deviceId });
+    this.store.putDesktop(result.desktop, before);
+    return result;
   }
 
   /** RD-02: starts a desktop box on one of the caller's devices (a 3.75 GB pull first time). */
-  desktopStart(
+  async desktopStart(
     deviceId: DeviceId,
   ): Promise<ResultOf<typeof ClientToHub, "desktop.start">> {
-    return this.#request("desktop.start", { deviceId });
+    const before = this.store.getState().desktops;
+    const result = await this.#request("desktop.start", { deviceId });
+    this.store.putDesktop(result.desktop, before);
+    return result;
   }
 
   /** RD-02: stops a box; its named volume (and anything logged in) stays. */
-  desktopStop(
+  async desktopStop(
     deviceId: DeviceId,
     boxId: DesktopBoxId,
   ): Promise<ResultOf<typeof ClientToHub, "desktop.stop">> {
-    return this.#request("desktop.stop", { deviceId, boxId });
+    const before = this.store.getState().desktops;
+    const result = await this.#request("desktop.stop", { deviceId, boxId });
+    this.store.putDesktop(result.desktop, before);
+    return result;
   }
 
   /** RD-02: removes a box and its volume. The caller has already confirmed. */
-  desktopDelete(
+  async desktopDelete(
     deviceId: DeviceId,
     boxId: DesktopBoxId,
   ): Promise<ResultOf<typeof ClientToHub, "desktop.delete">> {
-    return this.#request("desktop.delete", { deviceId, boxId, confirm: true });
+    const before = this.store.getState().desktops;
+    const result = await this.#request("desktop.delete", {
+      deviceId,
+      boxId,
+      confirm: true,
+    });
+    this.store.putDesktop(result.desktop, before);
+    return result;
   }
 
   /** What the Hub knows about one of this user's own devices (M-03). */

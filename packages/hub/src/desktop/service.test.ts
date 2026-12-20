@@ -507,6 +507,74 @@ describe("RD-02: the desktop service", () => {
     }
   });
 
+  test("publishes an offline desktop.updated event when a node disconnects", async () => {
+    const published: Array<{
+      userId: string;
+      type: string;
+      desktop?: { deviceId: string; online: boolean };
+    }> = [];
+    const storage = memoryStorage(() => T0);
+    const owner = seedTenant(storage, "Owner", "owner");
+    const nodeConn = {
+      identity: { role: "node" as const, deviceId: owner.device.id },
+      request: async () => ({ runtime: "podman" as const, boxes: [] }),
+    } as unknown as NodeConnection;
+    const desktop = createDesktop({
+      devices: storage.devices,
+      registry: {
+        get: (id: string) =>
+          id === owner.device.id
+            ? {
+                deviceId: owner.device.id,
+                userId: owner.user.id,
+                conn: nodeConn,
+              }
+            : undefined,
+      } as unknown as Parameters<typeof createDesktop>[0]["registry"],
+      stream: {
+        publish(
+          userId: string,
+          event: {
+            type: string;
+            data?: { desktop?: { deviceId: string; online: boolean } };
+          },
+        ) {
+          published.push({
+            userId,
+            type: event.type,
+            ...(event.data?.desktop ? { desktop: event.data.desktop } : {}),
+          });
+        },
+      } as unknown as Parameters<typeof createDesktop>[0]["stream"],
+      logger: logger(),
+    });
+    try {
+      await desktop.handler.node.methods?.["desktop.boxes"]?.(nodeConn, {
+        runtime: "podman",
+        boxes: [
+          {
+            id: BOX as never,
+            deviceId: owner.device.id,
+            name: "Desktop",
+            state: "running",
+            createdAt: T0,
+          },
+        ],
+      });
+      expect(published.at(-1)?.desktop?.online).toBe(true);
+
+      desktop.handler.node.onClose?.(nodeConn);
+      expect(published.at(-1)).toMatchObject({
+        userId: owner.user.id,
+        type: "desktop.updated",
+        desktop: { deviceId: owner.device.id, online: false },
+      });
+    } finally {
+      desktop.close();
+      storage.close();
+    }
+  });
+
   test("an expired cookie and a box id that isn't there never mint", async () => {
     const storage = memoryStorage(() => T0 + 1_000_000);
     const owner = seedTenant(storage, "Owner", "owner");

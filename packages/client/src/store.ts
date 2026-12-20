@@ -1870,6 +1870,8 @@ export interface HubStore {
     before?: HubState["deviceUpdates"],
     partial?: boolean,
   ): void;
+  /** Puts one device's desktop state from a desktop.* RPC answer, keeping newer stream updates. */
+  putDesktop(desktop: DesktopDeviceView, before?: HubState["desktops"]): void;
   /** Puts tasks from an RPC answer (`task.list`, `task.get`, `task.create`, etc.), keeping newer stream versions. */
   putTasks(tasks: readonly Task[]): void;
   /** Puts trace steps fetched on demand via `run.traceSteps`. */
@@ -1920,6 +1922,15 @@ export function createStore(initial: HubState = initialState): HubStore {
         if (before[id] !== item) next[id] = item;
       }
       set({ ...state, deviceUpdates: next });
+    },
+    putDesktop(desktop, before = state.desktops) {
+      // A live `desktop.updated` event may have arrived while the RPC was in flight.
+      const current = state.desktops;
+      if (before[desktop.deviceId] !== current[desktop.deviceId]) return;
+      set({
+        ...state,
+        desktops: { ...current, [desktop.deviceId]: desktop },
+      });
     },
     setVaultItems(items) {
       const vaultItems: Record<string, VaultItem> = {};

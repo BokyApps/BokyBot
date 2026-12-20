@@ -1,7 +1,7 @@
 ---
 title: "Desktop boxes"
 summary: "A whole Linux desktop in a container on one of your devices, that you or a bot can open"
-updated: "2026-11-22"
+updated: "2026-12-20"
 sources: []
 ---
 # Desktop boxes
@@ -12,15 +12,16 @@ A **desktop box** is a small Linux desktop (XFCE, with a browser) running in a c
 of your devices. It is for the jobs that need a whole desktop rather than a web page: an app that
 only has a desktop version, or a long manual session where you want to keep working somewhere.
 
-You open it from **Settings > Devices**, under the device that runs it. **Start desktop** creates
-it; **Open desktop** opens it in its own tab, where you can click, type and scroll as on any
-computer. **Stop** shuts the container down; **Delete** removes it.
+You control it directly from the **Desktop** monitor button in the top header of any bot's chat
+window. When no desktop is running, click **Turn on desktop** to start one (creating it on the
+first run). While a desktop is running, the header button lights up with a live active indicator
+and gives you **Open Desktop** (opens it in its own tab, where you can click, type and scroll as
+on any computer) and **Turn Off Desktop** (shuts the container down while keeping your logins).
 
 The first start downloads the desktop's image, about 3.8 GB. Later starts reuse it, so they take
-seconds. A device needs **podman** or **Docker** to run one; if it has neither, the Desktop section
+seconds. A device needs **podman** or **Docker** to run one; if it has neither, the Desktop menu
 says so and gives the one command that installs podman on Linux. If the device's BokyBot is older
-than the desktop feature, the section says **Update BokyBot on this device** instead of failing
-silently.
+than the desktop feature, it says **Update BokyBot on this device** instead of failing silently.
 
 ## When to use it, and when to take over instead
 
@@ -42,8 +43,8 @@ the box's **browser** asks the same way: its `ask_person` there shows this card 
 page takeover), and it brings its own tab to the front first, so you land on the page it is
 on.
 
-- **Open desktop** opens the box in its own tab, exactly as Settings → Devices does, with the
-  same sign-in-backed cookie. Only you get the card, and only you can open the box from it.
+- **Open desktop** opens the box in its own tab, with the same sign-in-backed cookie as the chat
+  header's Desktop button. Only you get the card, and only you can open the box from it.
 - Press **Done** on the card when you have finished; closing the tab the card opened does the
   same. The bot then carries on — it takes a screenshot or reads the page to see what you did,
   and it is never told anything you typed inside the box.
@@ -86,12 +87,15 @@ keeps the volume.
 
 ## What to say when someone asks
 
-You can ask a bot to start or open a desktop for you — BokyBot puts a direct **Open desktop**
-button right in the chat reply (including when a background task finishes) so you can open it in a
-new tab with one tap. You can also manage desktops in Settings, under Devices. A bot can work the
-desktop for you, including browsing in its Chromium window, where you can watch or join in. The
-first start downloads about 3.8 GB, and it needs podman or Docker on that device. Only you can open
-it, and anything you sign in to inside it stays until you delete the desktop. When a bot asks you to
-finish something on the desktop, an **Open desktop** card appears in the chat: open it, do the step
-(a CAPTCHA, a code), and press **Done** or close the tab — the bot carries on from there, and
-nothing you typed inside the box is ever shown to it.
+You can turn a desktop on, open it, or turn it off anytime using the **Desktop** button in the
+top header of the bot's chat window — when a desktop is running, that button shows a live active
+indicator with **Open Desktop** and **Turn Off Desktop**, and when none is running it offers
+**Turn on desktop**. You can also ask a bot to start or open a desktop for you — BokyBot puts a
+direct **Open desktop** button right in the chat reply (including when a background task finishes)
+so you can open it in a new tab with one tap. A bot can work the desktop for you, including
+browsing in its Chromium window, where you can watch or join in. The first start downloads about
+3.8 GB, and it needs podman or Docker on that device. Only you can open it, and anything you sign
+in to inside it stays saved even after it turns off. When a bot asks you to finish something on
+the desktop, an **Open desktop** card appears in the chat: open it, do the step (a CAPTCHA, a
+code), and press **Done** or close the tab — the bot carries on from there, and nothing you typed
+inside the box is ever shown to it.
