@@ -257,12 +257,17 @@ they ask it to. This keeps one household member's mail away from another's bots.
 - **A bot says it can't use mail**: the connector is connected, but the bot's Tools checklist
   doesn't have the email tools ticked.
 
-## Bot email
+## Bot email and messaging gateways
 
 A bot can also have an address of its own — such as `boss@yourdomain.com` through **Purelymail**
 (SMTP + configurable POP3/IMAP) or `boss@agentmail.to` through **AgentMail** — so mail to it opens
 a chat and the bot can reply. That is **Bot settings → Email**, separate from the personal mailbox
 above: different bots can use Purelymail or AgentMail, and only your verified addresses can instruct
 them. See [[bokybot-email]] for setup, shared mailboxes, and why every write still asks.
+
+Each bot can also connect directly to **Telegram**, **Discord**, **Slack**, **WhatsApp**,
+**Matrix**, and **ntfy** over outbound-only connections with fail-closed sender/group allowlists
+and inline approval cards. Manage them per bot in **Bot settings → Messaging Gateways** or across
+all bots in **Settings → Connectors → Messaging Gateways**. See [[bokybot-gateways]].
 
 See also [[bokybot-settings]], [[bokybot-vault]] and [[bokybot-bots-and-brains]].

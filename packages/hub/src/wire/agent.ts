@@ -40,6 +40,7 @@ import { bridgeTools } from "../bridge/index.ts";
 import { BOSS_RECIPE_TOOLS } from "../capabilities/recipes/boss.ts";
 import { featureTool } from "../features.ts";
 import { sendFileTool } from "../files/send.ts";
+import { gatewayTools } from "../gateways/index.ts";
 import { deviceFactsHubTool } from "../memory/index.ts";
 import { wikiTools } from "../memory/wiki/tools.ts";
 import { mcpToolsFor, type NodeService } from "../nodes/index.ts";
@@ -153,11 +154,13 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     agentMail,
     gitRepos,
     bridge,
+    gateways,
     connectorHubTools,
   } = deps.connectors;
   const { harnesses, runtimeManager } = deps.runtimes;
   const isOwner = (userId: UserId) => userId === BOOTSTRAP_USER_ID;
   const externalAppTools = bridgeTools(bridge);
+  const gatewayToolObjects = gatewayTools(gateways);
   const nodeTools = DEVICE_TOOLS;
 
   const routines = createRoutines({
@@ -345,6 +348,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     ...agentMail.tools,
     ...gitRepos.tools,
     ...externalAppTools,
+    ...gatewayToolObjects,
     thinkTool,
     todoTool(),
     skillReadTool({ skills, recordUse: (name) => curator.recordUse(name) }),
@@ -423,13 +427,23 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       ...remoteMcp.toolsFor(userId, bot),
     ],
     capabilityTools: (userId, bot) =>
-      [...capabilityTools, ...gitRepos.tools, ...externalAppTools]
+      [
+        ...capabilityTools,
+        ...gitRepos.tools,
+        ...externalAppTools,
+        ...gatewayToolObjects,
+      ]
         .filter((t) => t.offeredTo?.(userId, bot))
         .map((t) => t.def.spec.name),
     capabilityContext: capabilities.context,
     gitRepoContext: (userId, bot) => gitRepos.promptContext(userId, bot),
     externalAppContext: (userId, bot, conversationId, externalTurn) =>
-      bridge.promptContext(userId, bot, conversationId, externalTurn),
+      [
+        bridge.promptContext(userId, bot, conversationId, externalTurn),
+        gateways.promptContext(userId, bot),
+      ]
+        .filter((s) => s.trim() !== "")
+        .join("\n\n"),
     prepareRepos: (userId, bot, signal) =>
       gitRepos.prepareBotRepos(userId, bot, signal),
     sandboxCeiling: (deviceId) => nodes.registry.get(deviceId)?.maxSandboxMode,
@@ -529,6 +543,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       routines.deleteForBot(bot.id);
       proactive.deleteForBot(bot.id);
       projects.beforeBotDelete(bot.id);
+      void gateways.deleteForBot(bot.id).catch((err) => {
+        logger.warn("gateway: deleteForBot cleanup failed", {
+          botId: bot.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
       agent.stopBot(bot.id);
       for (const chat of chats) agent.stopConversation(chat.userId, chat.id);
     },

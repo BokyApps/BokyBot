@@ -37,6 +37,7 @@ import { v133McpOauthStaticClientAndGooglePresets } from "./v133_mcp_oauth_stati
 import { v134QuarantineContext } from "./v134_quarantine_context.ts";
 import { v135MessageDesktops } from "./v135_message_desktops.ts";
 import { v136BossDesktopTool } from "./v136_boss_desktop_tool.ts";
+import { v137BotGateways } from "./v137_bot_gateways.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -79,6 +80,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v134QuarantineContext,
   v135MessageDesktops,
   v136BossDesktopTool,
+  v137BotGateways,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

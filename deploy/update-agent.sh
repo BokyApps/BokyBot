@@ -371,7 +371,7 @@ EOF
 
 wait_health() {
   local i=0
-  while [ "$i" -le 45 ]; do
+  while [ "$i" -le 50 ]; do
     if [ "$MODE" = "podman-quadlet" ]; then
       local svc_state=""
       svc_state=$(systemctl --user is-active "$SERVICE_NAME" 2>/dev/null | tr -d '\r[:space:]' || true)
@@ -393,9 +393,139 @@ wait_health() {
       fi
     fi
     i=$((i + 1))
-    sleep 2
+    if [ "$i" -le 10 ]; then
+      sleep 1
+    else
+      sleep 2
+    fi
   done
   return 1
+}
+
+format_duration() {
+  local secs="${1:-0}"
+  if [ "$secs" -lt 60 ]; then
+    printf '%ss' "$secs"
+  else
+    printf '%sm %ss' "$((secs / 60))" "$((secs % 60))"
+  fi
+}
+
+resolve_prebuilt_image_ref() {
+  local repo_url="$1"
+  local commit="$2"
+  if [ "${BOKY_PREBUILT_IMAGE:-1}" = "0" ]; then
+    return 1
+  fi
+  local image_repo="${BOKY_PREBUILT_IMAGE_REPO:-}"
+  if [ -n "$image_repo" ]; then
+    if ! printf '%s' "$image_repo" | grep -Eq '^[a-z0-9][a-z0-9._/-]*$'; then
+      return 1
+    fi
+    printf '%s:sha-%s' "$image_repo" "$commit"
+    return 0
+  fi
+  local slug=""
+  slug=$(printf '%s' "$repo_url" | sed -nE 's#^https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)(\.git)?/?$#\1#p' | tr '[:upper:]' '[:lower:]')
+  [ -n "$slug" ] || return 1
+  printf 'ghcr.io/%s:sha-%s' "$slug" "$commit"
+}
+
+try_pull_prebuilt_image() {
+  local runtime="$1"
+  local req_id="$2"
+  local image_ref="$3"
+  local expected_commit="$4"
+  local staging_tag="$5"
+  local short_sha="${expected_commit:0:7}"
+
+  write_host_json "applying" "$req_id" "Checking for prebuilt image (${short_sha})..."
+  local pull_rc=0
+  set +e
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 180 "$runtime" pull "$image_ref" >/dev/null 2>&1
+  else
+    "$runtime" pull "$image_ref" >/dev/null 2>&1
+  fi
+  pull_rc=$?
+  set -e
+  if [ "$pull_rc" -ne 0 ]; then
+    return 1
+  fi
+
+  local pulled_commit=""
+  pulled_commit=$("$runtime" image inspect "$image_ref" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_COMMIT=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
+  if ! commits_match "$pulled_commit" "$expected_commit"; then
+    echo "bokybot-update-agent: prebuilt image $image_ref commit mismatch (got '${pulled_commit}', expected '${expected_commit}'); falling back to local build" >&2
+    return 1
+  fi
+
+  local preflight_label=""
+  preflight_label=$("$runtime" image inspect "$image_ref" --format '{{index .Config.Labels "org.bokybot.preflight"}}' 2>/dev/null | tr -d '\r[:space:]' || true)
+  if [ "$preflight_label" != "1" ]; then
+    echo "bokybot-update-agent: prebuilt image $image_ref missing preflight label; falling back to local build" >&2
+    return 1
+  fi
+
+  if ! "$runtime" tag "$image_ref" "$staging_tag" >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
+run_build_with_progress() {
+  local req_id="$1"
+  local short_sha="$2"
+  local build_log="$3"
+  local started_s="$4"
+  shift 4
+
+  local fifo
+  fifo=$(mktemp -u "${TMPDIR:-/tmp}/bokybot-build-fifo.XXXXXX")
+  mkfifo "$fifo"
+  register_cleanup "$fifo"
+
+  : >"$build_log"
+  "$@" >"$fifo" 2>&1 &
+  local build_pid=$!
+
+  local phase="Building updated BokyBot image (${short_sha})"
+  local last_phase="$phase"
+  local last_report_s
+  last_report_s=$(date +%s)
+  local line=""
+  while IFS= read -r line; do
+    printf '%s\n' "$line"
+    printf '%s\n' "$line" >>"$build_log"
+    case "$line" in
+      *"[boky-build] phase: deps"* | *"bun install --frozen-lockfile"*)
+        phase="Building (1/4): installing dependencies (${short_sha})"
+        ;;
+      *"[boky-build] phase: nodes"* | *"grep-probe"*)
+        phase="Building (2/4): compiling device node binaries (${short_sha})"
+        ;;
+      *"[boky-build] phase: bundle"* | *"@bokybot/ui build"*)
+        phase="Building (3/4): bundling web UI & Hub (${short_sha})"
+        ;;
+      *"[boky-build] phase: runtime"* | *"AS runtime"* | *"COPY --from=build /out/"*)
+        phase="Building (4/4): assembling runtime image (${short_sha})"
+        ;;
+    esac
+    local now_s
+    now_s=$(date +%s)
+    if [ "$phase" != "$last_phase" ] || [ $((now_s - last_report_s)) -ge 15 ]; then
+      local elapsed
+      elapsed=$(format_duration "$((now_s - started_s))")
+      write_host_json "applying" "$req_id" "${phase} (${elapsed})..."
+      last_phase="$phase"
+      last_report_s="$now_s"
+    fi
+  done <"$fifo"
+
+  local rc=0
+  wait "$build_pid" || rc=$?
+  rm -f "$fifo"
+  return "$rc"
 }
 
 preflight_image_migrations() {
@@ -584,49 +714,64 @@ apply_podman_quadlet() {
     return 0
   fi
 
-  local build_src
-  build_src=$(mktemp -d "${TMPDIR:-/tmp}/bokybot-update-src.XXXXXX")
-  register_cleanup "$build_src"
-  local clone_err
-  clone_err=$(mktemp)
-  register_cleanup "$clone_err"
-
-  write_host_json "applying" "$req_id" "Downloading latest BokyBot (${target_commit:0:7})..."
-  local clone_rc=0
-  set +e
-  clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err"
-  clone_rc=$?
-  set -e
-  if [ "$clone_rc" -ne 0 ]; then
-    cat "$clone_err" >&2 || true
-    local cdetail
-    cdetail=$(extract_log_error "$clone_err")
-    rm -rf "$build_src" "$clone_err"
-    write_host_json "failed" "$req_id" "" "Failed to download updates from origin${cdetail:+: $cdetail}."
-    return 1
-  fi
-  rm -f "$clone_err"
-
-  if [ ! -f "$build_src/deploy/Dockerfile" ]; then
-    echo "bokybot-update-agent: missing deploy/Dockerfile in cloned $BRANCH" >&2
-    rm -rf "$build_src"
-    write_host_json "failed" "$req_id" "" "Downloaded repository is missing deploy/Dockerfile."
-    return 1
-  fi
-
-  local new_commit
-  new_commit=$(git -C "$build_src" rev-parse HEAD)
-  local new_short="${new_commit:0:7}"
+  local update_started_s
+  update_started_s=$(date +%s)
+  local new_commit="$target_commit"
+  local new_short="${target_commit:0:7}"
   local new_ver="dev-${new_short}"
   local old_image_id=""
   old_image_id=$(podman image inspect "$TARGET_IMAGE" --format '{{.Id}}' 2>/dev/null || true)
+  local used_prebuilt=0
 
-  write_host_json "applying" "$req_id" "Building updated BokyBot image (${new_short})..."
+  local prebuilt_ref=""
+  if prebuilt_ref=$(resolve_prebuilt_image_ref "$repo_url" "$target_commit"); then
+    if try_pull_prebuilt_image podman "$req_id" "$prebuilt_ref" "$target_commit" "localhost/bokybot-hub:${new_short}"; then
+      used_prebuilt=1
+      say "bokybot-update-agent: pulled verified prebuilt image $prebuilt_ref"
+    fi
+  fi
 
-  local reg_conf
-  reg_conf=$(mktemp)
-  register_cleanup "$reg_conf"
-  cat >"$reg_conf" <<'EOF'
+  if [ "$used_prebuilt" -eq 0 ]; then
+    local build_src
+    build_src=$(mktemp -d "${TMPDIR:-/tmp}/bokybot-update-src.XXXXXX")
+    register_cleanup "$build_src"
+    local clone_err
+    clone_err=$(mktemp)
+    register_cleanup "$clone_err"
+
+    write_host_json "applying" "$req_id" "Downloading latest BokyBot (${new_short})..."
+    local clone_rc=0
+    set +e
+    clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err"
+    clone_rc=$?
+    set -e
+    if [ "$clone_rc" -ne 0 ]; then
+      cat "$clone_err" >&2 || true
+      local cdetail
+      cdetail=$(extract_log_error "$clone_err")
+      rm -rf "$build_src" "$clone_err"
+      write_host_json "failed" "$req_id" "" "Failed to download updates from origin${cdetail:+: $cdetail}."
+      return 1
+    fi
+    rm -f "$clone_err"
+
+    if [ ! -f "$build_src/deploy/Dockerfile" ]; then
+      echo "bokybot-update-agent: missing deploy/Dockerfile in cloned $BRANCH" >&2
+      rm -rf "$build_src"
+      write_host_json "failed" "$req_id" "" "Downloaded repository is missing deploy/Dockerfile."
+      return 1
+    fi
+
+    new_commit=$(git -C "$build_src" rev-parse HEAD)
+    new_short="${new_commit:0:7}"
+    new_ver="dev-${new_short}"
+
+    write_host_json "applying" "$req_id" "Building updated BokyBot image (${new_short})..."
+
+    local reg_conf
+    reg_conf=$(mktemp)
+    register_cleanup "$reg_conf"
+    cat >"$reg_conf" <<'EOF'
 unqualified-search-registries = ["docker.io"]
 short-name-mode = "permissive"
 
@@ -634,78 +779,83 @@ short-name-mode = "permissive"
 "oven/bun" = "docker.io/oven/bun"
 EOF
 
-  local build_log
-  build_log=$(mktemp)
-  register_cleanup "$build_log"
+    local build_log
+    build_log=$(mktemp)
+    register_cleanup "$build_log"
 
-  # Throttle container build CPU and disk I/O so builds do not starve the live Hub.
-  local -a build_prefix=()
-  local build_disk=""
-  if command -v findmnt >/dev/null 2>&1 && command -v lsblk >/dev/null 2>&1; then
-    local mount_dev="" dev_type="" pk="" hops=0
-    mount_dev=$(findmnt -n -o SOURCE --target "${HOME:-/}" 2>/dev/null || true)
-    mount_dev="${mount_dev%%\[*}"
-    if [ -b "$mount_dev" ]; then
-      while [ "$hops" -lt 8 ]; do
-        dev_type=$(lsblk -ndo TYPE "$mount_dev" 2>/dev/null | head -n1 || true)
-        if [ "$dev_type" = "disk" ]; then
-          build_disk="$mount_dev"
-          break
+    # Use proportional fair-share scheduling (IOWeight=20, nice 10, ionice -c2 -n6) so the
+    # live Hub always wins under contention without artificially capping idle SSD throughput
+    # (hard 30M/50M ceilings previously stretched Podman layer commits past 20 minutes).
+    # Operators on constrained spinning disks may still opt into hard caps via
+    # BOKY_BUILD_IO_WRITE_MAX / BOKY_BUILD_IO_READ_MAX.
+    local -a build_prefix=()
+    local build_disk=""
+    if [ -n "${BOKY_BUILD_IO_WRITE_MAX:-}" ] || [ -n "${BOKY_BUILD_IO_READ_MAX:-}" ]; then
+      if command -v findmnt >/dev/null 2>&1 && command -v lsblk >/dev/null 2>&1; then
+        local mount_dev="" dev_type="" pk="" hops=0
+        mount_dev=$(findmnt -n -o SOURCE --target "${HOME:-/}" 2>/dev/null || true)
+        mount_dev="${mount_dev%%\[*}"
+        if [ -b "$mount_dev" ]; then
+          while [ "$hops" -lt 8 ]; do
+            dev_type=$(lsblk -ndo TYPE "$mount_dev" 2>/dev/null | head -n1 || true)
+            if [ "$dev_type" = "disk" ]; then
+              build_disk="$mount_dev"
+              break
+            fi
+            pk=$(lsblk -ndo PKNAME "$mount_dev" 2>/dev/null | head -n1 || true)
+            [ -n "$pk" ] && [ -b "/dev/$pk" ] || break
+            mount_dev="/dev/$pk"
+            hops=$((hops + 1))
+          done
         fi
-        pk=$(lsblk -ndo PKNAME "$mount_dev" 2>/dev/null | head -n1 || true)
-        [ -n "$pk" ] && [ -b "/dev/$pk" ] || break
-        mount_dev="/dev/$pk"
-        hops=$((hops + 1))
-      done
+      fi
     fi
-  fi
-  if [ -n "$build_disk" ] && command -v systemd-run >/dev/null 2>&1; then
-    if systemd-run --user --quiet --scope \
-      -p IOWeight=10 \
-      -p "IOWriteBandwidthMax=${build_disk} 30M" \
-      -p "IOReadBandwidthMax=${build_disk} 50M" \
-      -- true >/dev/null 2>&1; then
-      build_prefix+=(
-        systemd-run --user --quiet --scope
-        -p IOWeight=10
-        -p "IOWriteBandwidthMax=${build_disk} 30M"
-        -p "IOReadBandwidthMax=${build_disk} 50M"
-        --
-      )
+    if command -v systemd-run >/dev/null 2>&1; then
+      local -a scope_props=(-p IOWeight=20)
+      if [ -n "$build_disk" ] && [ -n "${BOKY_BUILD_IO_WRITE_MAX:-}" ]; then
+        scope_props+=(-p "IOWriteBandwidthMax=${build_disk} ${BOKY_BUILD_IO_WRITE_MAX}")
+      fi
+      if [ -n "$build_disk" ] && [ -n "${BOKY_BUILD_IO_READ_MAX:-}" ]; then
+        scope_props+=(-p "IOReadBandwidthMax=${build_disk} ${BOKY_BUILD_IO_READ_MAX}")
+      fi
+      if systemd-run --user --quiet --scope "${scope_props[@]}" -- true >/dev/null 2>&1; then
+        build_prefix+=(systemd-run --user --quiet --scope "${scope_props[@]}" --)
+      fi
     fi
-  fi
-  if command -v nice >/dev/null 2>&1; then
-    build_prefix+=(nice -n 19)
-  fi
-  if command -v ionice >/dev/null 2>&1; then
-    # Use lowest best-effort priority (-c2 -n7) instead of idle (-c3): idle class can
-    # starve podman's storage-untar while it holds the global storage lock, stalling
-    # live container healthchecks.
-    build_prefix+=(ionice -c2 -n7)
-  fi
+    if command -v nice >/dev/null 2>&1; then
+      build_prefix+=(nice -n 19)
+    fi
+    if command -v ionice >/dev/null 2>&1; then
+      # Use lowest best-effort priority (-c2 -n7) instead of idle (-c3): idle class can
+      # starve podman's storage-untar while it holds the global storage lock, stalling
+      # live container healthchecks.
+      build_prefix+=(ionice -c2 -n7)
+    fi
 
-  local build_rc=0
-  set +e
-  CONTAINERS_REGISTRIES_CONF="$reg_conf" ${build_prefix[@]+"${build_prefix[@]}"} podman build \
-    -f "$build_src/deploy/Dockerfile" \
-    --build-arg "BOKY_VERSION=${new_ver}" \
-    --build-arg "BOKY_COMMIT=${new_commit}" \
-    -t "localhost/bokybot-hub:${new_short}" \
-    "$build_src" 2>&1 | tee "$build_log"
-  build_rc=${PIPESTATUS[0]}
-  set -e
-  rm -f "$reg_conf"
-  rm -rf "$build_src"
+    local build_rc=0
+    set +e
+    run_build_with_progress "$req_id" "$new_short" "$build_log" "$update_started_s" \
+      env CONTAINERS_REGISTRIES_CONF="$reg_conf" ${build_prefix[@]+"${build_prefix[@]}"} podman build \
+      -f "$build_src/deploy/Dockerfile" \
+      --build-arg "BOKY_VERSION=${new_ver}" \
+      --build-arg "BOKY_COMMIT=${new_commit}" \
+      -t "localhost/bokybot-hub:${new_short}" \
+      "$build_src"
+    build_rc=$?
+    set -e
+    rm -f "$reg_conf"
+    rm -rf "$build_src"
 
-  if [ "$build_rc" -ne 0 ]; then
-    local detail
-    detail=$(extract_log_error "$build_log")
+    if [ "$build_rc" -ne 0 ]; then
+      local detail
+      detail=$(extract_log_error "$build_log")
+      rm -f "$build_log"
+      echo "bokybot-update-agent: podman build failed (${new_short}): ${detail}" >&2
+      write_host_json "failed" "$req_id" "" "Container build failed${detail:+: $detail}. Kept running version."
+      return 1
+    fi
     rm -f "$build_log"
-    echo "bokybot-update-agent: podman build failed (${new_short}): ${detail}" >&2
-    write_host_json "failed" "$req_id" "" "Container build failed${detail:+: $detail}. Kept running version."
-    return 1
   fi
-  rm -f "$build_log"
 
   local preflight_log
   preflight_log=$(mktemp)
@@ -773,8 +923,10 @@ EOF
   new_image_id=$(podman image inspect "$TARGET_IMAGE" --format '{{.Id}}' 2>/dev/null || true)
   stamp_last_good_podman "$new_image_id"
 
-  say "bokybot-update-agent: updated $SERVICE_NAME to $new_ver ($new_commit)"
-  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short}." "" "$new_ver" "$new_commit"
+  local total_elapsed
+  total_elapsed=$(format_duration "$(($(date +%s) - update_started_s))")
+  say "bokybot-update-agent: updated $SERVICE_NAME to $new_ver ($new_commit) in $total_elapsed"
+  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}." "" "$new_ver" "$new_commit"
   return 0
 }
 
@@ -838,69 +990,88 @@ apply_docker_compose_branch() {
     return 0
   fi
 
-  local build_src
-  build_src=$(mktemp -d "${TMPDIR:-/tmp}/bokybot-update-src.XXXXXX")
-  register_cleanup "$build_src"
-  local clone_err
-  clone_err=$(mktemp)
-  register_cleanup "$clone_err"
-
-  write_host_json "applying" "$req_id" "Downloading latest BokyBot (${target_commit:0:7})..."
-  local clone_rc=0
-  set +e
-  clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err"
-  clone_rc=$?
-  set -e
-  if [ "$clone_rc" -ne 0 ]; then
-    cat "$clone_err" >&2 || true
-    local cdetail
-    cdetail=$(extract_log_error "$clone_err")
-    rm -rf "$build_src" "$clone_err"
-    write_host_json "failed" "$req_id" "" "Failed to download updates from origin${cdetail:+: $cdetail}."
-    return 1
-  fi
-  rm -f "$clone_err"
-
-  if [ ! -f "$build_src/deploy/Dockerfile" ]; then
-    echo "bokybot-update-agent: missing deploy/Dockerfile in cloned $BRANCH" >&2
-    rm -rf "$build_src"
-    write_host_json "failed" "$req_id" "" "Downloaded repository is missing deploy/Dockerfile."
-    return 1
-  fi
-
-  local new_commit
-  new_commit=$(git -C "$build_src" rev-parse HEAD)
-  local new_short="${new_commit:0:7}"
+  local update_started_s
+  update_started_s=$(date +%s)
+  local new_commit="$target_commit"
+  local new_short="${target_commit:0:7}"
   local new_ver="dev-${new_short}"
   local old_image_id=""
   old_image_id=$(docker image inspect "$hub_image" --format '{{.Id}}' 2>/dev/null || true)
   local staging_tag="bokybot-hub-staging:${new_short}"
+  local used_prebuilt=0
 
-  write_host_json "applying" "$req_id" "Building updated BokyBot image (${new_short})..."
-  local build_log
-  build_log=$(mktemp)
-  register_cleanup "$build_log"
-  local build_rc=0
-  set +e
-  docker build \
-    -f "$build_src/deploy/Dockerfile" \
-    --build-arg "BOKY_VERSION=${new_ver}" \
-    --build-arg "BOKY_COMMIT=${new_commit}" \
-    -t "$staging_tag" \
-    "$build_src" 2>&1 | tee "$build_log"
-  build_rc=${PIPESTATUS[0]}
-  set -e
-  rm -rf "$build_src"
-
-  if [ "$build_rc" -ne 0 ]; then
-    local detail
-    detail=$(extract_log_error "$build_log")
-    rm -f "$build_log"
-    echo "bokybot-update-agent: docker build failed (${new_short}): ${detail}" >&2
-    write_host_json "failed" "$req_id" "" "Container build failed${detail:+: $detail}. Kept running version."
-    return 1
+  local prebuilt_ref=""
+  if prebuilt_ref=$(resolve_prebuilt_image_ref "$repo_url" "$target_commit"); then
+    if try_pull_prebuilt_image docker "$req_id" "$prebuilt_ref" "$target_commit" "$staging_tag"; then
+      used_prebuilt=1
+      say "bokybot-update-agent: pulled verified prebuilt image $prebuilt_ref"
+    fi
   fi
-  rm -f "$build_log"
+
+  if [ "$used_prebuilt" -eq 0 ]; then
+    local build_src
+    build_src=$(mktemp -d "${TMPDIR:-/tmp}/bokybot-update-src.XXXXXX")
+    register_cleanup "$build_src"
+    local clone_err
+    clone_err=$(mktemp)
+    register_cleanup "$clone_err"
+
+    write_host_json "applying" "$req_id" "Downloading latest BokyBot (${new_short})..."
+    local clone_rc=0
+    set +e
+    clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err"
+    clone_rc=$?
+    set -e
+    if [ "$clone_rc" -ne 0 ]; then
+      cat "$clone_err" >&2 || true
+      local cdetail
+      cdetail=$(extract_log_error "$clone_err")
+      rm -rf "$build_src" "$clone_err"
+      write_host_json "failed" "$req_id" "" "Failed to download updates from origin${cdetail:+: $cdetail}."
+      return 1
+    fi
+    rm -f "$clone_err"
+
+    if [ ! -f "$build_src/deploy/Dockerfile" ]; then
+      echo "bokybot-update-agent: missing deploy/Dockerfile in cloned $BRANCH" >&2
+      rm -rf "$build_src"
+      write_host_json "failed" "$req_id" "" "Downloaded repository is missing deploy/Dockerfile."
+      return 1
+    fi
+
+    new_commit=$(git -C "$build_src" rev-parse HEAD)
+    new_short="${new_commit:0:7}"
+    new_ver="dev-${new_short}"
+    staging_tag="bokybot-hub-staging:${new_short}"
+
+    write_host_json "applying" "$req_id" "Building updated BokyBot image (${new_short})..."
+    local build_log
+    build_log=$(mktemp)
+    register_cleanup "$build_log"
+    local build_rc=0
+    set +e
+    run_build_with_progress "$req_id" "$new_short" "$build_log" "$update_started_s" \
+      env DOCKER_BUILDKIT=1 docker build \
+      --progress=plain \
+      -f "$build_src/deploy/Dockerfile" \
+      --build-arg "BOKY_VERSION=${new_ver}" \
+      --build-arg "BOKY_COMMIT=${new_commit}" \
+      -t "$staging_tag" \
+      "$build_src"
+    build_rc=$?
+    set -e
+    rm -rf "$build_src"
+
+    if [ "$build_rc" -ne 0 ]; then
+      local detail
+      detail=$(extract_log_error "$build_log")
+      rm -f "$build_log"
+      echo "bokybot-update-agent: docker build failed (${new_short}): ${detail}" >&2
+      write_host_json "failed" "$req_id" "" "Container build failed${detail:+: $detail}. Kept running version."
+      return 1
+    fi
+    rm -f "$build_log"
+  fi
 
   local preflight_log
   preflight_log=$(mktemp)
@@ -960,8 +1131,10 @@ apply_docker_compose_branch() {
   fi
   rm -f "$up_err"
 
-  say "bokybot-update-agent: updated compose hub to $new_ver ($new_commit)"
-  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short}." "" "$new_ver" "$new_commit"
+  local total_elapsed
+  total_elapsed=$(format_duration "$(($(date +%s) - update_started_s))")
+  say "bokybot-update-agent: updated compose hub to $new_ver ($new_commit) in $total_elapsed"
+  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}." "" "$new_ver" "$new_commit"
   return 0
 }
 

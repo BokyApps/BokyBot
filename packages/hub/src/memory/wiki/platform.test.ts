@@ -30,6 +30,7 @@ const EXPECTED = [
   "bokybot-email",
   "bokybot-errands",
   "bokybot-faq",
+  "bokybot-gateways",
   "bokybot-memory-and-wiki",
   "bokybot-overview",
   "bokybot-settings",

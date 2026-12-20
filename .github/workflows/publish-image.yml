@@ -1,0 +1,93 @@
+# Prebuilt multi-arch Hub images on every push to main, so both fresh installs
+# (`deploy/install.sh`) and 1-click branch updates (`deploy/update-agent.sh`) can pull
+# verified commit-pinned images in ~30 seconds instead of building from source locally.
+#
+# Builds linux/amd64 and linux/arm64 natively in parallel (no QEMU emulation) using
+# GHCR registry build caching, then stitches them into a single multi-arch manifest list
+# tagged `ghcr.io/<owner>/<repo>:sha-<full-commit>` and `:main`.
+#
+# Actions are pinned by commit SHA (SEC-02); only the build/manifest jobs hold `packages: write`.
+name: Publish Hub image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push ${{ matrix.platform }} image
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          root="${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/$root"
+          short="${GITHUB_SHA:0:7}"
+          cache_ref="$image:buildcache-$ARCH"
+          docker buildx create --name bokybot --driver docker-container --use
+          docker buildx build \
+            --platform "$PLATFORM" \
+            --file deploy/Dockerfile \
+            --build-arg "BOKY_VERSION=dev-${short}" \
+            --build-arg "BOKY_COMMIT=${GITHUB_SHA}" \
+            --cache-from "type=registry,ref=${cache_ref}" \
+            --cache-to "type=registry,ref=${cache_ref},mode=max" \
+            --tag "${image}:sha-${GITHUB_SHA}-${ARCH}" \
+            --push .
+
+  manifest:
+    name: Publish multi-arch manifest
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Create multi-arch manifest list
+        run: |
+          set -euo pipefail
+          root="${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/$root"
+          docker buildx imagetools create \
+            --tag "${image}:sha-${GITHUB_SHA}" \
+            --tag "${image}:main" \
+            "${image}:sha-${GITHUB_SHA}-amd64" \
+            "${image}:sha-${GITHUB_SHA}-arm64"

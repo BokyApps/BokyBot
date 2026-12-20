@@ -648,6 +648,68 @@ describe("foreign keys are enforced", () => {
     expect(isConstraintError(error)).toBe(true);
     expect(s.bots.get(a.user.id, a.bot.id)).not.toBeNull();
   });
+
+  test("v137 bot_gateways rows cascade on gateway/user deletion and enforce STRICT & CHECK constraints", () => {
+    const { s, a, b } = ids();
+    const gwId = newId("botGateway");
+    run(
+      s.db,
+      `INSERT INTO bot_gateways
+         (id, user_id, bot_id, platform, label, enabled, vault_ref, auth_hint, config_json,
+          chat_mode, group_trigger_mode, allowed_senders_json, approver_senders_json,
+          allowed_groups_json, read_scopes_json, forward_owner_replies, allow_private_host,
+          cursor_text, account_label, last_connected_at, last_message_at, last_error,
+          created_at, updated_at)
+       VALUES (?, ?, ?, 'telegram', 'Ops', 1, NULL, NULL, '{"platform":"telegram"}',
+               'dm_only', 'mention_or_reply', '[]', '[]', '[]', '[]', 0, 0,
+               NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+      gwId,
+      b.user.id,
+      b.bot.id,
+      T0,
+      T0,
+    );
+    run(
+      s.db,
+      `INSERT INTO bot_gateway_threads
+         (user_id, gateway_id, bot_id, external_chat_id, external_thread_id, chat_kind, chat_title, conversation_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'chat_1', '', 'dm', 'Alice', ?, ?, ?)`,
+      b.user.id,
+      gwId,
+      b.bot.id,
+      b.conversation.id,
+      T0,
+      T0,
+    );
+    run(
+      s.db,
+      `INSERT INTO bot_gateway_blocked
+         (id, user_id, gateway_id, sender_id, sender_label, external_chat_id, chat_label, chat_kind, reason, attempt_count, last_seen_at)
+       VALUES ('blk_1', ?, ?, 'stranger', NULL, 'chat_2', NULL, 'dm', 'sender_not_allowed', 1, ?)`,
+      b.user.id,
+      gwId,
+      T0,
+    );
+    // Deleting the gateway cascades child tables while preserving the conversation.
+    run(s.db, "DELETE FROM bot_gateways WHERE id = ?", gwId);
+    expect(
+      s.db
+        .query(
+          "SELECT COUNT(*) AS n FROM bot_gateway_threads WHERE gateway_id = ?",
+        )
+        .get(gwId),
+    ).toEqual({ n: 0 });
+    expect(
+      s.db
+        .query(
+          "SELECT COUNT(*) AS n FROM bot_gateway_blocked WHERE gateway_id = ?",
+        )
+        .get(gwId),
+    ).toEqual({ n: 0 });
+    expect(s.conversations.get(b.user.id, b.conversation.id)).not.toBeNull();
+    // Alice is untouched.
+    expect(s.conversations.get(a.user.id, a.conversation.id)).not.toBeNull();
+  });
 });
 
 describe("audit_log is append-only (INV-20)", () => {
@@ -764,6 +826,7 @@ describe("SQL is never built from strings", () => {
     join(import.meta.dir, "..", "memory"),
     join(import.meta.dir, "..", "projects"),
     join(import.meta.dir, "..", "bridge"),
+    join(import.meta.dir, "..", "gateways"),
   ];
   const files = dirs.flatMap((dir) =>
     readdirSync(dir)

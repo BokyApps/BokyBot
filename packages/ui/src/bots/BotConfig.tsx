@@ -15,17 +15,14 @@ import {
   type BotBrain,
   type BotProactive,
   type CapabilitySelections,
-  CONFINABLE_TOOLS,
   DEVICE_TOOL_NAMES,
   type HarnessId,
   LIMITS,
-  PROACTIVE_DEFAULT_INTERVAL_MINUTES,
-  PROACTIVE_DEFAULT_MAX_PER_DAY,
   type ProviderView,
   type SkillCuratorEntry,
   type UserId,
 } from "@bokybot/protocol";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
 import { BrainPicker, brainOfBot, sameBrain } from "../brains/BrainPicker";
 import type { ModelPickerClient } from "../brains/ModelPicker";
@@ -33,13 +30,24 @@ import {
   BotEmailPanel,
   type BotEmailPanelClient,
 } from "../connectors/BotEmailPanel.tsx";
+import {
+  BotGatewaysPanel,
+  type BotGatewaysPanelClient,
+} from "../gateways/BotGatewaysPanel.tsx";
 import type { Member } from "../settings/auth-api";
 import { useOpenSecuritySettings } from "../settings/SecurityApprovalsPanel.tsx";
 import { requestSecurityBot } from "../settings/security-bot-request.ts";
 import { useFeature } from "../shared/features.tsx";
-import { localTimezone } from "../shared/timezone.ts";
 import { AvatarBuilder } from "./AvatarBuilder.tsx";
 import { BotAvatar } from "./BotAvatar.tsx";
+import {
+  BotProactiveSection,
+  buildProactivePatch,
+  initialProactiveDraft,
+  type ProactiveDraft,
+  proactiveSummary,
+} from "./BotProactiveSection.tsx";
+import { BotToolsSection } from "./BotToolsSection.tsx";
 import { avatarParts, encode } from "./pixel-avatar.ts";
 
 const input =
@@ -59,6 +67,7 @@ export type BotSection =
   | "brain"
   | "proactive"
   | "email"
+  | "gateways"
   | "sharing"
   | "tools"
   | "avatar";
@@ -68,6 +77,7 @@ const BASE_SECTIONS: readonly { id: BotSection; title: string }[] = [
   { id: "brain", title: "Brain" },
   { id: "proactive", title: "Proactive & Follow-ups" },
   { id: "email", title: "Email" },
+  { id: "gateways", title: "Messaging Gateways" },
   { id: "tools", title: "Tools and Skills" },
   { id: "avatar", title: "Avatar" },
 ];
@@ -130,7 +140,8 @@ export interface BotConfigProps {
   bot?: Bot | undefined;
   client: ModelPickerClient &
     Partial<Pick<HubClient, "request">> &
-    Partial<BotEmailPanelClient>;
+    Partial<BotEmailPanelClient> &
+    Partial<BotGatewaysPanelClient>;
   members: readonly Member[] | undefined;
   membersError: boolean;
   /** The Hub's installed skills (U-31), so the owner can turn one on for this bot. */
@@ -158,6 +169,15 @@ function emailClientFor(
     : undefined;
 }
 
+function gatewaysClientFor(
+  client: BotConfigProps["client"],
+): BotGatewaysPanelClient | undefined {
+  const candidate = client as Partial<BotGatewaysPanelClient>;
+  return typeof candidate.gatewayList === "function"
+    ? (candidate as BotGatewaysPanelClient)
+    : undefined;
+}
+
 export function BotConfig({
   busy,
   owner,
@@ -176,12 +196,11 @@ export function BotConfig({
 }: BotConfigProps) {
   const sharing = useFeature("sharing");
   const openSecuritySettings = useOpenSecuritySettings();
-  const skillDescIdBase = useId();
   const sections = sharing
     ? [
-        ...BASE_SECTIONS.slice(0, 4),
+        ...BASE_SECTIONS.slice(0, 5),
         { id: "sharing" as const, title: "Sharing" },
-        ...BASE_SECTIONS.slice(4),
+        ...BASE_SECTIONS.slice(5),
       ]
     : BASE_SECTIONS;
   const [open, setOpen] = useState<ReadonlySet<BotSection>>(
@@ -236,28 +255,8 @@ export function BotConfig({
     () => bot?.skills ?? [],
   );
   const [proactiveTouched, setProactiveTouched] = useState(false);
-  const [proactiveMode, setProactiveMode] = useState<BotProactive["mode"]>(
-    () => bot?.proactive?.mode ?? "off",
-  );
-  const [proactiveInterval, setProactiveInterval] = useState<number>(
-    () =>
-      bot?.proactive?.checkInIntervalMinutes ??
-      PROACTIVE_DEFAULT_INTERVAL_MINUTES,
-  );
-  const [proactiveMaxPerDay, setProactiveMaxPerDay] = useState<number>(
-    () => bot?.proactive?.maxPerDay ?? PROACTIVE_DEFAULT_MAX_PER_DAY,
-  );
-  const [quietStart, setQuietStart] = useState<string>(
-    () => bot?.proactive?.quietHoursStart ?? "",
-  );
-  const [quietEnd, setQuietEnd] = useState<string>(
-    () => bot?.proactive?.quietHoursEnd ?? "",
-  );
-  const [proactiveTimezone, setProactiveTimezone] = useState<string>(
-    () => bot?.proactive?.timezone ?? localTimezone(),
-  );
-  const [proactiveGuidance, setProactiveGuidance] = useState<string>(
-    () => bot?.proactive?.guidance ?? "",
+  const [proactiveDraft, setProactiveDraft] = useState<ProactiveDraft>(() =>
+    initialProactiveDraft(bot?.proactive),
   );
   const [proactiveError, setProactiveError] = useState<string>();
   const [confirming, setConfirming] = useState(false);
@@ -309,42 +308,6 @@ export function BotConfig({
     });
   };
 
-  const nextProactive = (): BotProactive | null => {
-    if (proactiveMode === "off") return null;
-    const guidance = proactiveGuidance.trim();
-    if (proactiveMode === "follow_ups") {
-      return {
-        mode: "follow_ups",
-        ...(guidance ? { guidance } : {}),
-      };
-    }
-    const interval = Math.min(
-      1440,
-      Math.max(
-        30,
-        Math.round(proactiveInterval || PROACTIVE_DEFAULT_INTERVAL_MINUTES),
-      ),
-    );
-    const maxPerDay = Math.min(
-      12,
-      Math.max(
-        1,
-        Math.round(proactiveMaxPerDay || PROACTIVE_DEFAULT_MAX_PER_DAY),
-      ),
-    );
-    const timezone = proactiveTimezone.trim();
-    return {
-      mode: "proactive",
-      checkInIntervalMinutes: interval,
-      maxPerDay,
-      ...(quietStart && quietEnd
-        ? { quietHoursStart: quietStart, quietHoursEnd: quietEnd }
-        : {}),
-      ...(timezone ? { timezone } : {}),
-      ...(guidance ? { guidance } : {}),
-    };
-  };
-
   const patch = (): BotPatch => ({
     name,
     sharedWith,
@@ -361,8 +324,8 @@ export function BotConfig({
     // RA-24/OB-41b: a full-access bot's device tools are the Hub's union at run time, so the
     // ones it stores are sent unchanged; the "Other tools" checklist still turns on and off.
     tools,
-    ...(proactiveTouched || (!bot && proactiveMode !== "off")
-      ? { proactive: nextProactive() }
+    ...(proactiveTouched || (!bot && proactiveDraft.mode !== "off")
+      ? { proactive: buildProactivePatch(proactiveDraft) }
       : {}),
   });
 
@@ -378,8 +341,8 @@ export function BotConfig({
       return;
     }
     if (
-      proactiveMode === "proactive" &&
-      Boolean(quietStart) !== Boolean(quietEnd)
+      proactiveDraft.mode === "proactive" &&
+      Boolean(proactiveDraft.quietStart) !== Boolean(proactiveDraft.quietEnd)
     ) {
       openOnly("proactive");
       setProactiveError(
@@ -408,17 +371,14 @@ export function BotConfig({
       case "brain":
         // OB-41: the failover choice reads beside the main one.
         return `${brainLabel(brain)} · backup: ${backupBrain ? brainLabel(backupBrain) : "None"}`;
-      case "proactive": {
-        if (proactiveMode === "off") return "Off";
-        if (proactiveMode === "follow_ups") return "Follow-ups when asked";
-        const every =
-          proactiveInterval % 60 === 0
-            ? `${proactiveInterval / 60}h`
-            : `${proactiveInterval}m`;
-        return `Proactive · every ${every} (max ${proactiveMaxPerDay}/day)`;
-      }
+      case "proactive":
+        return proactiveSummary(proactiveDraft);
       case "email":
         return bot ? "An email address of its own." : "Save the bot first.";
+      case "gateways":
+        return bot
+          ? "Telegram, Discord, Slack, WhatsApp, Matrix, ntfy."
+          : "Save the bot first.";
       case "sharing":
         return sharedWith.length > 0
           ? `Shared with ${sharedWith.length} ${sharedWith.length === 1 ? "person" : "people"}`
@@ -495,7 +455,11 @@ export function BotConfig({
               aria-expanded={expanded}
               aria-controls={`bot-section-${id}`}
               onClick={() => toggle(id)}
-              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-card px-3 py-2 text-left text-sm font-medium text-fg hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              className={`flex min-h-11 w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm font-medium text-fg transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                expanded
+                  ? "rounded-t-[calc(var(--radius)-1px)]"
+                  : "rounded-[calc(var(--radius)-1px)]"
+              }`}
             >
               <span className={`${wraps}`}>{title}</span>
               <span
@@ -603,168 +567,16 @@ export function BotConfig({
                   </>
                 ) : null}
                 {id === "proactive" ? (
-                  <>
-                    <p className="text-xs text-muted">
-                      Let this bot schedule follow-ups when asked or proactively
-                      check in on your main chat.
-                    </p>
-                    <label className="flex flex-col gap-1 text-sm">
-                      <span className="text-muted">Mode</span>
-                      <select
-                        aria-label="Proactive mode"
-                        className={input}
-                        value={proactiveMode}
-                        disabled={busy}
-                        onChange={(e) => {
-                          setProactiveMode(
-                            e.currentTarget.value as BotProactive["mode"],
-                          );
-                          setProactiveTouched(true);
-                          setProactiveError(undefined);
-                        }}
-                      >
-                        <option value="off">Off</option>
-                        <option value="follow_ups">Follow-ups only</option>
-                        <option value="proactive">Proactive check-ins</option>
-                      </select>
-                    </label>
-                    {proactiveMode === "follow_ups" ? (
-                      <p className="text-xs text-muted">
-                        This bot can schedule one-shot reminders and follow-ups
-                        when you ask in chat, and stays quiet when you do not.
-                      </p>
-                    ) : null}
-                    {proactiveMode === "proactive" ? (
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        <label className="flex flex-col gap-1 text-sm">
-                          <span className="text-muted">Check-in interval</span>
-                          <select
-                            aria-label="Check-in interval"
-                            className={input}
-                            value={String(proactiveInterval)}
-                            disabled={busy}
-                            onChange={(e) => {
-                              setProactiveInterval(
-                                Number(e.currentTarget.value),
-                              );
-                              setProactiveTouched(true);
-                            }}
-                          >
-                            <option value="30">Every 30 minutes</option>
-                            <option value="60">Every hour</option>
-                            <option value="120">Every 2 hours</option>
-                            <option value="180">Every 3 hours</option>
-                            <option value="360">Every 6 hours</option>
-                            <option value="720">Every 12 hours</option>
-                            <option value="1440">Every 24 hours</option>
-                          </select>
-                        </label>
-                        <label className="flex flex-col gap-1 text-sm">
-                          <span className="text-muted">Max per day</span>
-                          <input
-                            type="number"
-                            aria-label="Max per day"
-                            className={input}
-                            min={1}
-                            max={12}
-                            value={proactiveMaxPerDay}
-                            disabled={busy}
-                            onChange={(e) => {
-                              const n = Number(e.currentTarget.value);
-                              if (!Number.isNaN(n)) {
-                                setProactiveMaxPerDay(n);
-                                setProactiveTouched(true);
-                              }
-                            }}
-                          />
-                        </label>
-                        <label className="flex flex-col gap-1 text-sm">
-                          <span className="text-muted">Quiet hours start</span>
-                          <input
-                            type="time"
-                            aria-label="Quiet hours start"
-                            className={input}
-                            value={quietStart}
-                            disabled={busy}
-                            onChange={(e) => {
-                              setQuietStart(e.currentTarget.value);
-                              setProactiveTouched(true);
-                              setProactiveError(undefined);
-                            }}
-                          />
-                        </label>
-                        <label className="flex flex-col gap-1 text-sm">
-                          <span className="text-muted">Quiet hours end</span>
-                          <input
-                            type="time"
-                            aria-label="Quiet hours end"
-                            className={input}
-                            value={quietEnd}
-                            disabled={busy}
-                            onChange={(e) => {
-                              setQuietEnd(e.currentTarget.value);
-                              setProactiveTouched(true);
-                              setProactiveError(undefined);
-                            }}
-                          />
-                        </label>
-                        {quietStart || quietEnd ? (
-                          <div className="sm:col-span-2">
-                            <button
-                              type="button"
-                              className={secondary}
-                              disabled={busy}
-                              onClick={() => {
-                                setQuietStart("");
-                                setQuietEnd("");
-                                setProactiveTouched(true);
-                                setProactiveError(undefined);
-                              }}
-                            >
-                              Clear quiet hours
-                            </button>
-                          </div>
-                        ) : null}
-                        <label className="flex flex-col gap-1 text-sm sm:col-span-2">
-                          <span className="text-muted">Timezone</span>
-                          <input
-                            type="text"
-                            aria-label="Proactive timezone"
-                            className={input}
-                            value={proactiveTimezone}
-                            placeholder={localTimezone()}
-                            disabled={busy}
-                            onChange={(e) => {
-                              setProactiveTimezone(e.currentTarget.value);
-                              setProactiveTouched(true);
-                            }}
-                          />
-                        </label>
-                      </div>
-                    ) : null}
-                    {proactiveMode !== "off" ? (
-                      <label className="flex flex-col gap-1 text-sm">
-                        <span className="text-muted">Guidance (optional)</span>
-                        <textarea
-                          aria-label="Proactive guidance"
-                          className="min-h-20 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg"
-                          value={proactiveGuidance}
-                          maxLength={500}
-                          placeholder="What should this bot check in on or stay quiet about?"
-                          disabled={busy}
-                          onChange={(e) => {
-                            setProactiveGuidance(e.currentTarget.value);
-                            setProactiveTouched(true);
-                          }}
-                        />
-                      </label>
-                    ) : null}
-                    {proactiveError ? (
-                      <p role="alert" className="text-sm text-danger">
-                        {proactiveError}
-                      </p>
-                    ) : null}
-                  </>
+                  <BotProactiveSection
+                    busy={busy}
+                    draft={proactiveDraft}
+                    error={proactiveError}
+                    onChange={(next) => {
+                      setProactiveDraft(next);
+                      setProactiveTouched(true);
+                      setProactiveError(undefined);
+                    }}
+                  />
                 ) : null}
                 {id === "email" ? (
                   bot ? (
@@ -776,6 +588,20 @@ export function BotConfig({
                   ) : (
                     <p className="text-sm text-muted">
                       Save this bot first, then give it an email address.
+                    </p>
+                  )
+                ) : null}
+                {id === "gateways" ? (
+                  bot ? (
+                    <BotGatewaysPanel
+                      botId={bot.id}
+                      botName={name.trim() || bot.name}
+                      owner={owner}
+                      client={gatewaysClientFor(client)}
+                    />
+                  ) : (
+                    <p className="text-sm text-muted">
+                      Save this bot first, then connect messaging gateways.
                     </p>
                   )
                 ) : null}
@@ -870,171 +696,31 @@ export function BotConfig({
                   </fieldset>
                 ) : null}
                 {id === "tools" ? (
-                  <>
-                    <fieldset
-                      aria-label="Skills"
-                      className="flex flex-col gap-2"
-                    >
-                      <legend className="text-sm font-medium">Skills</legend>
-                      <p className="text-xs text-muted">
-                        Installed on this Hub — enable the ones this bot should
-                        use.
-                      </p>
-                      {skills === undefined ? (
-                        <p className="text-sm text-muted">Reading skills…</p>
-                      ) : skills.length === 0 ? (
-                        <p className="text-sm text-muted">
-                          No skills are installed on this Hub yet.
-                        </p>
-                      ) : (
-                        skills.map((s, i) => {
-                          const descId = s.description
-                            ? `${skillDescIdBase}-skill-${i}`
-                            : undefined;
-                          return (
-                            <div key={s.name} className="flex flex-col">
-                              <label className="flex min-h-11 items-center gap-2 text-sm">
-                                <input
-                                  type="checkbox"
-                                  className="size-4 shrink-0"
-                                  aria-describedby={descId}
-                                  checked={chosenSkills.includes(s.name)}
-                                  disabled={busy}
-                                  onChange={(e) => {
-                                    const on = e.currentTarget.checked;
-                                    setChosenSkills((prev) =>
-                                      on
-                                        ? [...new Set([...prev, s.name])]
-                                        : prev.filter((n) => n !== s.name),
-                                    );
-                                  }}
-                                />
-                                <span className={wraps}>{s.name}</span>
-                                {s.disabled ? (
-                                  <span className="text-xs text-muted">
-                                    turned off by the curator
-                                  </span>
-                                ) : null}
-                              </label>
-                              {s.description ? (
-                                <p
-                                  id={descId}
-                                  className={`-mt-2 pb-1 pl-6 text-xs text-muted ${wraps}`}
-                                >
-                                  {s.description}
-                                </p>
-                              ) : null}
-                            </div>
-                          );
-                        })
-                      )}
-                    </fieldset>
-                    <fieldset
-                      aria-label="Device tools"
-                      className="flex flex-col gap-2"
-                    >
-                      <legend className="text-sm font-medium">
-                        Device tools
-                      </legend>
-                      {fullAccess ? (
-                        <p className="text-sm text-muted">
-                          Full access: this bot gets every device tool,
-                          including new ones.
-                          {sandboxMode !== "host"
-                            ? " This bot is confined, so its sandbox runs only the ones that stay inside it."
-                            : ""}
-                        </p>
-                      ) : null}
-                      <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
-                        {DEVICE_TOOL_NAMES.map((name) => {
-                          // RA-24: a confined full-access bot only really gets the tools
-                          // SB-03 lets through, so the ticks show that set.
-                          const offered =
-                            sandboxMode === "host" ||
-                            name === "shell" ||
-                            CONFINABLE_TOOLS.has(name);
-                          return (
-                            <label
-                              key={name}
-                              className="flex min-h-11 items-center gap-2 text-sm"
-                            >
-                              <input
-                                type="checkbox"
-                                className="size-4"
-                                checked={
-                                  fullAccess ? offered : tools.includes(name)
-                                }
-                                disabled={fullAccess || busy}
-                                onChange={(e) => {
-                                  if (fullAccess) return;
-                                  const on = e.currentTarget.checked;
-                                  setTools((prev) =>
-                                    on
-                                      ? [...new Set([...prev, name])]
-                                      : prev.filter((t) => t !== name),
-                                  );
-                                }}
-                              />
-                              {name}
-                            </label>
-                          );
-                        })}
-                      </div>
-                    </fieldset>
-                    {/* OB-41b: the rest of the catalogue (`tool.catalog`), minus the device
-                        tools above. Ticking one edits the same list, so Save sends the union. */}
-                    <fieldset
-                      aria-label="Other tools"
-                      className="flex flex-col gap-2"
-                    >
-                      <legend className="text-sm font-medium">
-                        Other tools
-                      </legend>
-                      {catalogFailed ? (
-                        <p className="text-sm text-muted">
-                          The Hub's tools couldn't be read.
-                        </p>
-                      ) : toolCatalog === undefined ? (
-                        <p className="text-sm text-muted">Reading tools…</p>
-                      ) : otherTools.length === 0 ? (
-                        <p className="text-sm text-muted">
-                          No other tools on this Hub.
-                        </p>
-                      ) : (
-                        <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
-                          {otherTools.map((t) => (
-                            <label
-                              key={t.name}
-                              className="flex min-h-11 items-start gap-2 text-sm"
-                            >
-                              <input
-                                type="checkbox"
-                                className="mt-1 size-4"
-                                checked={tools.includes(t.name)}
-                                disabled={busy}
-                                onChange={(e) => {
-                                  const on = e.currentTarget.checked;
-                                  setTools((prev) =>
-                                    on
-                                      ? [...new Set([...prev, t.name])]
-                                      : prev.filter((n) => n !== t.name),
-                                  );
-                                }}
-                              />
-                              <span className="flex min-w-0 flex-col">
-                                <span className={wraps}>{t.name}</span>
-                                {t.summary ? (
-                                  <span className="text-xs text-muted">
-                                    {t.summary}
-                                  </span>
-                                ) : null}
-                              </span>
-                            </label>
-                          ))}
-                        </div>
-                      )}
-                    </fieldset>
-                  </>
+                  <BotToolsSection
+                    busy={busy}
+                    skills={skills}
+                    chosenSkills={chosenSkills}
+                    onToggleSkill={(skillName, on) =>
+                      setChosenSkills((prev) =>
+                        on
+                          ? [...new Set([...prev, skillName])]
+                          : prev.filter((n) => n !== skillName),
+                      )
+                    }
+                    fullAccess={fullAccess}
+                    sandboxMode={sandboxMode}
+                    tools={tools}
+                    onToggleTool={(toolName, on) =>
+                      setTools((prev) =>
+                        on
+                          ? [...new Set([...prev, toolName])]
+                          : prev.filter((t) => t !== toolName),
+                      )
+                    }
+                    catalogFailed={catalogFailed}
+                    toolCatalog={toolCatalog}
+                    otherTools={otherTools}
+                  />
                 ) : null}
                 {id === "avatar" ? (
                   <AvatarBuilder

@@ -21,6 +21,10 @@ config, collapsed into sections:
 
 - **Instructions and Personality** — what the bot is for, and its voice and tone.
 - **Brain** — brain, model, reasoning and backup brain.
+- **Proactive & Follow-ups** — scheduled reminders and optional check-ins.
+- **Email** — a Purelymail or AgentMail address for this bot ([[bokybot-email]]).
+- **Messaging Gateways** — outbound-only Telegram, Discord, Slack, WhatsApp, Matrix, and ntfy
+  bindings with allowlists and inline approvals ([[bokybot-gateways]]).
 - **Security** — sandbox mode (Sandboxed, Folders, Full access), tool safety (Cautious, Auto,
   Yolo), device access, and sharing (including a shared bot's memory). Vault access is shown
   as **coming soon**; it is not configurable yet.
@@ -50,7 +54,8 @@ secret iCal address). BokyBot works out the mail servers itself, keeps both in t
 Vault, and lets you turn each on for a bot in that bot's Tools. A shared bot never uses your
 accounts. An optional **Lots of apps (via Composio)** tile adds a thousand apps at once
 through a third party that holds their sign-ins; everything it does asks first unless you
-mark a tool as a read. See [[bokybot-connectors]].
+mark a tool as a read. See [[bokybot-connectors]]. You can also view and manage every bot's
+[[bokybot-gateways]] here.
 
 ## Memory
 

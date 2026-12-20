@@ -120,6 +120,7 @@ if (assembled.storage.hubSettings.get("projects")) assembled.projects.start();
 assembled.proactive.start();
 assembled.purelymail.start();
 assembled.agentMail.start();
+assembled.gateways.start();
 assembled.runtimeManager.start();
 
 // OB-28: defer usage warmup until after runtimeManager.start() and warmBrains() finish.

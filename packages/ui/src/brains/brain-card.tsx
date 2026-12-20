@@ -177,7 +177,11 @@ export function BrainCard({
         aria-expanded={open}
         aria-controls={panel}
         onClick={() => setOpen(!open)}
-        className="flex min-h-11 w-full items-center gap-3 p-3 text-left hover:bg-surface-2"
+        className={`flex min-h-11 w-full items-center gap-3 p-3 text-left transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+          open
+            ? "rounded-t-[calc(var(--radius)-1px)]"
+            : "rounded-[calc(var(--radius)-1px)]"
+        }`}
       >
         {logo}
         <span className="min-w-0 flex-1">

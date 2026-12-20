@@ -197,7 +197,11 @@ if [ "$1" = "inspect" ]; then
   fi
   exit 0
 fi
+if [ "$1" = "pull" ]; then
+  exit "\${STUB_PULL_EXIT:-0}"
+fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  img="$3"
   case "$*" in
     *"org.bokybot.preflight"*)
       if [ -n "\${STUB_PREFLIGHT_LABEL:-}" ]; then
@@ -208,9 +212,18 @@ if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
       echo "sha256:0000"
       ;;
     *)
-      if [ -n "\${STUB_RUNNING_COMMIT:-}" ]; then
-        echo "BOKY_COMMIT=\${STUB_RUNNING_COMMIT}"
-      fi
+      case "$img" in
+        *:sha-*)
+          if [ -n "\${STUB_PULLED_COMMIT:-}" ]; then
+            echo "BOKY_COMMIT=\${STUB_PULLED_COMMIT}"
+          fi
+          ;;
+        *)
+          if [ -n "\${STUB_RUNNING_COMMIT:-}" ]; then
+            echo "BOKY_COMMIT=\${STUB_RUNNING_COMMIT}"
+          fi
+          ;;
+      esac
       ;;
   esac
   exit 0
@@ -584,4 +597,114 @@ test("update-agent.sh aborts before tagging or restarting when migration pre-fli
   expect(hostAfter.status).toBe("failed");
   expect(hostAfter.error).toContain("Pre-flight migration check failed");
   expect(hostAfter.error).toContain("version 121");
+});
+
+test("update-agent.sh pulls verified prebuilt GHCR image and skips local build when commit & preflight match", () => {
+  const f = makeAgentFixture();
+  const originSha = git(f.repo, "rev-parse", "HEAD");
+  const reqPath = join(f.dataDir, "updates", "request.json");
+  mkdirSync(join(f.dataDir, "updates"), { recursive: true });
+  writeFileSync(reqPath, JSON.stringify({ id: "req-prebuilt-0001" }));
+
+  const res = f.runAgent(
+    [
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      f.repo,
+      "--deploy-dir",
+      f.deployDir,
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    {
+      BOKY_PREBUILT_IMAGE_REPO: "ghcr.io/bokyapps/bokybot",
+      STUB_PULLED_COMMIT: originSha,
+      STUB_PREFLIGHT_LABEL: "1",
+    },
+  );
+  expect(res.exitCode).toBe(0);
+
+  const podmanCalls = readFileSync(f.podmanLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  expect(
+    podmanCalls.some(
+      (line) => line === `pull ghcr.io/bokyapps/bokybot:sha-${originSha}`,
+    ),
+  ).toBe(true);
+  // Prebuilt pull succeeded and verified: no local container build ran.
+  expect(podmanCalls.some((line) => line.startsWith("build "))).toBe(false);
+  // Pre-flight migration check still ran before tagging & restart.
+  expect(
+    podmanCalls.some(
+      (line) => line.startsWith("run ") && line.includes("--check-migrations"),
+    ),
+  ).toBe(true);
+
+  const hostAfter = JSON.parse(
+    readFileSync(join(f.dataDir, "updates", "host.json"), "utf8"),
+  ) as {
+    status: string;
+    appliedCommit: string | null;
+    progressMessage: string | null;
+    error: string | null;
+  };
+  expect(hostAfter.status).toBe("updated");
+  expect(hostAfter.error).toBeNull();
+  expect(hostAfter.appliedCommit).toBe(originSha);
+  expect(hostAfter.progressMessage).toContain(`main@${originSha.slice(0, 7)}`);
+});
+
+test("update-agent.sh rejects prebuilt image with mismatched BOKY_COMMIT and falls back to local build", () => {
+  const f = makeAgentFixture();
+  const originSha = git(f.repo, "rev-parse", "HEAD");
+  const reqPath = join(f.dataDir, "updates", "request.json");
+  mkdirSync(join(f.dataDir, "updates"), { recursive: true });
+  writeFileSync(reqPath, JSON.stringify({ id: "req-mismatch-0001" }));
+
+  const res = f.runAgent(
+    [
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      f.repo,
+      "--deploy-dir",
+      f.deployDir,
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    {
+      BOKY_PREBUILT_IMAGE_REPO: "ghcr.io/bokyapps/bokybot",
+      STUB_PULLED_COMMIT: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      STUB_PREFLIGHT_LABEL: "1",
+    },
+  );
+  expect(res.exitCode).toBe(0);
+
+  const podmanCalls = readFileSync(f.podmanLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  expect(
+    podmanCalls.some(
+      (line) => line === `pull ghcr.io/bokyapps/bokybot:sha-${originSha}`,
+    ),
+  ).toBe(true);
+  // Mismatched prebuilt image was refused and fell back cleanly to local build.
+  expect(podmanCalls.some((line) => line.startsWith("build "))).toBe(true);
+
+  const hostAfter = JSON.parse(
+    readFileSync(join(f.dataDir, "updates", "host.json"), "utf8"),
+  ) as { status: string; appliedCommit: string | null; error: string | null };
+  expect(hostAfter.status).toBe("updated");
+  expect(hostAfter.error).toBeNull();
+  expect(hostAfter.appliedCommit).toBe(originSha);
 });

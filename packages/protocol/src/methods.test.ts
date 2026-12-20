@@ -2074,6 +2074,119 @@ const samples: Record<
       params: { id: "ext_0123456789abcdefghjkmnpqrs" },
       result: { ok: true, status: 204, latencyMs: 42 },
     },
+    "gateway.list": {
+      params: { botId: f.ids.boss },
+      result: { gateways: [f.botGateway] },
+    },
+    "gateway.create": {
+      params: {
+        botId: f.ids.boss,
+        label: "Telegram Ops",
+        config: { platform: "telegram", pollTimeoutSec: 30 },
+        credentials: {
+          platform: "telegram",
+          botToken: "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345",
+        },
+        enabled: true,
+        chatMode: "dm_only",
+        groupTriggerMode: "mention_or_reply",
+        allowedSenders: ["123456789"],
+        approverSenders: ["123456789"],
+        allowedGroups: [],
+        readScopes: [],
+        forwardOwnerReplies: false,
+        allowPrivateHost: false,
+      },
+      result: { gateway: f.botGateway },
+    },
+    "gateway.update": {
+      params: {
+        id: f.ids.botGateway,
+        label: "Telegram Ops 2",
+        chatMode: "allowed_groups",
+        allowedGroups: [
+          {
+            chatId: "-1001234567890",
+            label: "Ops Room",
+            triggerMode: "mention_or_reply",
+          },
+        ],
+      },
+      result: { gateway: f.botGateway },
+    },
+    "gateway.rotateCredentials": {
+      params: {
+        id: f.ids.botGateway,
+        credentials: {
+          platform: "telegram",
+          botToken: "123456789:ZYXWVUTSRQPONMLKJIHGFEDCBA54321",
+        },
+      },
+      result: { gateway: f.botGateway },
+    },
+    "gateway.clearCredentials": {
+      params: { id: f.ids.botGateway },
+      result: {
+        gateway: {
+          ...f.botGateway,
+          enabled: false,
+          status: "disconnected",
+          hasCredentials: false,
+          authHint: null,
+        },
+      },
+    },
+    "gateway.delete": {
+      params: { id: f.ids.botGateway },
+      result: { ok: true },
+    },
+    "gateway.test": {
+      params: { id: f.ids.botGateway },
+      result: { ok: true, accountLabel: "@boky_ops_bot", latencyMs: 38 },
+    },
+    "gateway.connect": {
+      params: { id: f.ids.botGateway },
+      result: { gateway: f.botGateway },
+    },
+    "gateway.disconnect": {
+      params: { id: f.ids.botGateway },
+      result: {
+        gateway: { ...f.botGateway, enabled: false, status: "disconnected" },
+      },
+    },
+    "gateway.qr": {
+      params: { id: f.ids.botGateway },
+      result: {
+        gatewayId: f.ids.botGateway,
+        status: "qr_ready",
+        qrSvgDataUrl: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        updatedAt: 1_791_000_000_000,
+        expiresAt: 1_791_000_020_000,
+      },
+    },
+    "gateway.blocked.list": {
+      params: { id: f.ids.botGateway },
+      result: {
+        blocked: [
+          {
+            id: "blk_1",
+            gatewayId: f.ids.botGateway,
+            senderId: "999888777",
+            senderLabel: "Stranger",
+            externalChatId: "999888777",
+            chatLabel: null,
+            chatKind: "dm",
+            reason: "sender_not_allowed",
+            attemptCount: 2,
+            lastSeenAt: 1_791_000_000_000,
+          },
+        ],
+      },
+    },
+    "gateway.blocked.clear": {
+      params: { id: f.ids.botGateway },
+      result: { cleared: 1 },
+    },
     "git.bot.sync": {
       params: {
         botId: "bot_0123456789abcdefghjkmnpqrs",
@@ -3939,6 +4052,87 @@ describe("device.rename wire validation", () => {
         deviceId: f.ids.pc,
         name: "Devbox",
         extra: true,
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("bot gateway protocol schemas", () => {
+  test("rejects wildcard '*' and duplicates in allowlists and mismatched credential platforms", () => {
+    const create = ClientToHub["gateway.create"].params;
+    const base = {
+      botId: f.ids.boss,
+      label: "Ops Telegram",
+      config: { platform: "telegram" as const },
+    };
+    expect(create.safeParse(base).success).toBe(true);
+    expect(create.safeParse({ ...base, allowedSenders: ["*"] }).success).toBe(
+      false,
+    );
+    expect(create.safeParse({ ...base, approverSenders: ["*"] }).success).toBe(
+      false,
+    );
+    expect(
+      create.safeParse({
+        ...base,
+        allowedGroups: [{ chatId: "*" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      create.safeParse({
+        ...base,
+        allowedSenders: ["123", "123"],
+      }).success,
+    ).toBe(false);
+    expect(
+      create.safeParse({
+        ...base,
+        allowedGroups: [{ chatId: "-1001" }, { chatId: "-1001" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      create.safeParse({
+        ...base,
+        credentials: {
+          platform: "discord",
+          botToken: "discord-bot-token-long-enough-12345",
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  test("validates self-hosted http(s) URLs without embedded credentials for Matrix and ntfy", () => {
+    const create = ClientToHub["gateway.create"].params;
+    expect(
+      create.safeParse({
+        botId: f.ids.boss,
+        label: "Matrix",
+        config: {
+          platform: "matrix",
+          homeserverUrl: "https://matrix.example.org",
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      create.safeParse({
+        botId: f.ids.boss,
+        label: "Matrix bad",
+        config: {
+          platform: "matrix",
+          homeserverUrl: "https://user:pass@matrix.example.org",
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      create.safeParse({
+        botId: f.ids.boss,
+        label: "ntfy bad scheme",
+        config: {
+          platform: "ntfy",
+          serverUrl: "file:///etc/passwd",
+          inboundTopic: "in",
+          outboundTopic: "out",
+        },
       }).success,
     ).toBe(false);
   });

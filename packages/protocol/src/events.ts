@@ -16,8 +16,10 @@ import {
   Run,
   TraceStep,
 } from "./domain.ts";
+import { BotGatewayView } from "./gateways.ts";
 import { HubSettings } from "./hub-settings.ts";
 import {
+  BotGatewayId,
   BotId,
   ConversationId,
   DeviceId,
@@ -358,6 +360,18 @@ export const DeviceUpdateEvent = event(
   z.object({ device: DeviceUpdateView }),
 );
 
+/** Per-Bot Messaging Gateways: one of the owner's gateway bindings changed. Never carries credentials. */
+export const BotGatewayChanged = event(
+  "gateway.changed",
+  z.object({ gateway: BotGatewayView }),
+);
+
+/** Per-Bot Messaging Gateways: one of the owner's gateway bindings was deleted. */
+export const BotGatewayDeleted = event(
+  "gateway.deleted",
+  z.object({ gatewayId: BotGatewayId, botId: BotId }),
+);
+
 export const Event = z.discriminatedUnion("type", [
   ConversationCreated,
   ConversationUpdated,
@@ -398,6 +412,8 @@ export const Event = z.discriminatedUnion("type", [
   UserPreferencesChanged,
   BotChanged,
   BotDeleted,
+  BotGatewayChanged,
+  BotGatewayDeleted,
 ]);
 export type Event = z.infer<typeof Event>;
 export type EventType = Event["type"];

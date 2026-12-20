@@ -35,6 +35,7 @@ import {
   clearPendingDeviceLink,
   resolveInitialDeviceLink,
 } from "./devices/device-link";
+import { BotGatewaysPanel } from "./gateways/BotGatewaysPanel.tsx";
 import { QuarantineSection } from "./quarantine/QuarantinePanel";
 import { AccountPanel } from "./settings/AccountPanel";
 import { AuthScreen } from "./settings/AuthScreen";
@@ -469,6 +470,10 @@ function Root() {
                   connectors: phase.client ? (
                     <>
                       <ConnectorsSection client={phase.client} />
+                      <BotGatewaysPanel
+                        client={phase.client}
+                        owner={phase.owner}
+                      />
                       <WhenAdvanced>
                         <ExternalAppsPanel
                           client={phase.client}

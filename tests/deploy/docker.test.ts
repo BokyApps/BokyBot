@@ -11,7 +11,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { loadConfig } from "@bokybot/hub";
 import { commandcodeSupported } from "../../packages/hub/src/runtimes/commandcode.ts";
 
@@ -141,7 +141,11 @@ describe("the Dockerfile", () => {
 
   test("copies only workspace package.json manifests before bun install so native/Android edits do not bust the install cache", () => {
     const build = stages[0] ?? "";
-    const installIdx = build.indexOf("RUN bun install --frozen-lockfile");
+    const installMatch =
+      /^RUN\s+(?:--mount=\S+\s+)*(?:\\\n\s*)*(?:[^\n]*\n\s*&&\s*)*bun install --frozen-lockfile/m.exec(
+        build,
+      );
+    const installIdx = installMatch?.index ?? -1;
     expect(installIdx).toBeGreaterThan(0);
     const beforeInstall = build.slice(0, installIdx);
     const afterInstall = build.slice(installIdx);
@@ -180,6 +184,42 @@ describe("the Dockerfile", () => {
     expect(dockerfile).toContain("! -L");
     expect(runtime).toContain("BOKY_ANDROID_DIR=/app/android");
     expect(runtime).toContain("COPY --from=android /app/android /app/android");
+  });
+
+  test("bundles hub with optional baileys externals and stages baileys-core WASM + notices via Bun.resolveSync", () => {
+    const build = stages[0] ?? "";
+    const hubBuildLine =
+      build
+        .split("\n")
+        .find((line) => line.includes("bun build packages/hub/src/main.ts")) ??
+      "";
+    for (const ext of [
+      "better-sqlite3",
+      "sharp",
+      "jimp",
+      "audio-decode",
+      "link-preview-js",
+    ]) {
+      expect(hubBuildLine).toContain(`--external ${ext}`);
+    }
+    expect(build).not.toContain("/app/node_modules/baileys-core");
+    expect(build).toContain('Bun.resolveSync("baileys/package.json"');
+    expect(build).toContain('Bun.resolveSync("baileys-core/package.json"');
+    expect(build).toContain("THIRD_PARTY_LICENSES.md");
+    expect(build).toContain("/out/app/wasm");
+    expect(runtime).toContain("COPY --from=build /out/ /");
+
+    // Verify the exact Bun.resolveSync path resolution succeeds in this workspace's node_modules.
+    const baileysPkg = Bun.resolveSync(
+      "baileys/package.json",
+      join(root, "packages", "hub"),
+    );
+    const coreDir = dirname(
+      Bun.resolveSync("baileys-core/package.json", dirname(baileysPkg)),
+    );
+    expect(existsSync(join(coreDir, "dist", "wasm", "simd.wasm"))).toBe(true);
+    expect(existsSync(join(coreDir, "dist", "wasm", "nosimd.wasm"))).toBe(true);
+    expect(existsSync(join(coreDir, "THIRD_PARTY_LICENSES.md"))).toBe(true);
   });
 });
 

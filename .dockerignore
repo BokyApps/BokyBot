@@ -3,6 +3,7 @@
 .git
 .github
 .claude
+.worktrees
 node_modules
 **/node_modules
 **/dist
@@ -12,6 +13,7 @@ node_modules
 spikes
 tests
 docs
+scripts
 data
 *.log
 .env
@@ -21,5 +23,9 @@ data
 **/*.tsbuildinfo
 apps/android/.gradle
 apps/android/.kotlin
+apps/android/app
 apps/android/build
-apps/android/app/build
+apps/android/gradle
+apps/mobile/android
+apps/mobile/ios
+apps/mobile/src

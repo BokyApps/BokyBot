@@ -40,6 +40,7 @@ import {
 } from "react";
 import type { ModelPickerClient } from "../brains/ModelPicker";
 import type { BotEmailPanelClient } from "../connectors/BotEmailPanel.tsx";
+import type { BotGatewaysPanelClient } from "../gateways/BotGatewaysPanel.tsx";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi, Member } from "../settings/auth-api";
 import { useFeature } from "../shared/features.tsx";
@@ -74,6 +75,7 @@ export interface BotsPanelProps {
     ModelPickerClient &
     Partial<Pick<HubClient, "request" | "store">> &
     Partial<BotEmailPanelClient> &
+    Partial<BotGatewaysPanelClient> &
     Partial<BotReposClient>;
   api: AuthApi;
   /** Whether the user has TOTP on, for the re-auth prompt. */

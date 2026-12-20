@@ -539,6 +539,40 @@ describe("the release workflow", () => {
     expect(parsed.jobs?.image?.permissions?.packages).toBe("write");
     expect(parsed.jobs?.release?.permissions?.contents).toBe("write");
   });
+
+  test("builds desktop installers for Linux, Windows, and macOS plus the FOSS-guarded Android APK", () => {
+    const parsed = Bun.YAML.parse(workflow) as {
+      jobs?: {
+        desktop?: {
+          strategy?: {
+            matrix?: { include?: { label: string; bundles: string }[] };
+          };
+        };
+        android?: { steps?: { run?: string }[] };
+        release?: { needs?: string[] };
+      };
+    };
+    const desktopTargets =
+      parsed.jobs?.desktop?.strategy?.matrix?.include ?? [];
+    expect(desktopTargets.map((t) => `${t.label}:${t.bundles}`)).toEqual([
+      "linux-x64:deb,appimage",
+      "windows-x64:nsis,msi",
+      "macos-arm64:dmg",
+      "macos-x64:dmg",
+    ]);
+    const androidSteps = (parsed.jobs?.android?.steps ?? [])
+      .map((s) => s.run ?? "")
+      .join("\n");
+    expect(androidSteps).toContain("guardFoss");
+    expect(androidSteps).toContain("assembleRelease");
+    expect(androidSteps).toContain("apksigner");
+    expect(parsed.jobs?.release?.needs).toEqual([
+      "image",
+      "node",
+      "desktop",
+      "android",
+    ]);
+  });
 });
 
 describe("the pinned release key", () => {

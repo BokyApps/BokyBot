@@ -9,7 +9,7 @@ import { isIP, type LookupFunction } from "node:net";
 import { addressGroups, classifyAddress } from "../providers/hosts.ts";
 
 export interface PinnedInit {
-  method: "GET" | "POST" | "PATCH" | "DELETE";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   headers: Record<string, string>;
   body?: string | Uint8Array<ArrayBuffer>;
   redirect: "manual";

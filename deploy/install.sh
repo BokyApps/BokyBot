@@ -96,7 +96,11 @@ wait_health() {
   while [ "$_i" -le 90 ]; do
     curl -fsS "http://127.0.0.1:$1/healthz" >/dev/null 2>&1 && return 0
     _i=$((_i + 1))
-    sleep 2
+    if [ "$_i" -le 15 ]; then
+      sleep 1
+    else
+      sleep 2
+    fi
   done
   return 1
 }
@@ -364,7 +368,7 @@ if ! docker compose version >/dev/null 2>&1; then
   # A fresh private directory, not a fixed /tmp path another user could have planted.
   DL=$(mktemp -d)
   curl -fsSL --proto '=https' https://get.docker.com -o "$DL/get-docker.sh"
-  sh "$DL/get-docker.sh"
+  DEBIAN_FRONTEND=noninteractive sh "$DL/get-docker.sh"
   rm -rf "$DL"
   systemctl enable --now docker >/dev/null 2>&1 || true
   docker compose version >/dev/null 2>&1 || die "Docker was installed but 'docker compose' doesn't work"
@@ -522,9 +526,59 @@ TS_HOSTNAME=$TS_NAME"
 fi
 
 # ── Start ───────────────────────────────────────────────────────────────────────
+# Fast path: on a clean GitHub checkout (unless --from-checkout or BOKY_PREBUILT_IMAGE=0),
+# try pulling the commit-pinned GHCR image and verifying its BOKY_COMMIT + preflight label.
+# Falls back transparently to a BuildKit local source build if unavailable.
+try_prebuilt_checkout_image() {
+  [ -z "$FROM_CHECKOUT" ] || return 1
+  [ "${BOKY_PREBUILT_IMAGE:-1}" != "0" ] || return 1
+  command -v git >/dev/null 2>&1 || return 1
+  _repo_root=$(dirname -- "$HERE")
+  _commit=$(git -C "$_repo_root" rev-parse HEAD 2>/dev/null || true)
+  case "$_commit" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) : ;;
+    *) return 1 ;;
+  esac
+  # If the checkout has local tracked edits, build from source so those edits take effect.
+  git -C "$_repo_root" diff --quiet HEAD -- 2>/dev/null || return 1
+
+  _img_repo="${BOKY_PREBUILT_IMAGE_REPO:-}"
+  if [ -z "$_img_repo" ]; then
+    _origin=$(git -C "$_repo_root" remote get-url origin 2>/dev/null || true)
+    _slug=$(printf '%s' "$_origin" | sed -nE 's#^https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)(\.git)?/?$#\1#p' | tr '[:upper:]' '[:lower:]')
+    [ -n "$_slug" ] || return 1
+    _img_repo="ghcr.io/$_slug"
+  fi
+  case "$_img_repo" in
+    *[!a-z0-9._/-]* | "") return 1 ;;
+  esac
+
+  _hub_image=$(docker compose config --images hub 2>/dev/null | head -n 1 || true)
+  [ -n "$_hub_image" ] || return 1
+  _ref="${_img_repo}:sha-${_commit}"
+
+  say "Checking for prebuilt Hub image (${_ref})..."
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 180 docker pull "$_ref" >/dev/null 2>&1 || return 1
+  else
+    docker pull "$_ref" >/dev/null 2>&1 || return 1
+  fi
+
+  _pulled_commit=$(docker image inspect "$_ref" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_COMMIT=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
+  [ "$_pulled_commit" = "$_commit" ] || return 1
+  _preflight=$(docker image inspect "$_ref" --format '{{index .Config.Labels "org.bokybot.preflight"}}' 2>/dev/null | tr -d '\r[:space:]' || true)
+  [ "$_preflight" = "1" ] || return 1
+
+  docker tag "$_ref" "$_hub_image" >/dev/null 2>&1 || return 1
+  say "Prebuilt Hub image verified. Starting the Hub..."
+  docker compose up -d --no-build --pull never
+}
+
 say ""
-say "Building and starting the Hub (the first build takes a few minutes)..."
-docker compose up -d --build
+if ! try_prebuilt_checkout_image; then
+  say "Building and starting the Hub..."
+  DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker compose up -d --build
+fi
 
 wait_health "$PORT" || die "the Hub didn't come up: see 'docker compose logs hub' in $HERE"
 

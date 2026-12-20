@@ -10,6 +10,7 @@ import { BOOTSTRAP_USER_ID } from "./auth.ts";
 import type { CapabilityAdapter } from "./capabilities/registry.ts";
 import type { HubConfig } from "./config.ts";
 import { desktopSockets } from "./desktop/index.ts";
+import type { GatewayAdapterRegistry } from "./gateways/index.ts";
 import { createHubStatus } from "./hub-status.ts";
 import { createNodeCatalog } from "./install/catalog.ts";
 import type { Logger } from "./log.ts";
@@ -35,6 +36,7 @@ import { wireStorage } from "./wire/storage.ts";
 
 export interface AssembleOptions {
   capabilityAdapters?: readonly CapabilityAdapter[];
+  gatewayAdapters?: GatewayAdapterRegistry;
   logger: Logger;
   model?: ResolvedModel;
   judge?: Judge | null;
@@ -64,6 +66,10 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     | ((userId: UserId, events: readonly Event[]) => void)
     | undefined;
   let bridgeRevokeUser: ((userId: UserId) => void) | undefined;
+  let gatewayEvents:
+    | ((userId: UserId, events: readonly Event[]) => void)
+    | undefined;
+  let gatewayRevokeUser: ((userId: UserId) => void) | undefined;
   let clearRunSudo: ((userId: UserId, runId: RunId) => void) | undefined;
 
   const accountsLater = () => wired(accounts, "the accounts service");
@@ -86,6 +92,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     },
     observe: (userId, events) => {
       bridgeEvents?.(userId, events);
+      gatewayEvents?.(userId, events);
       for (const e of events) {
         if (e.type === "run.finished") clearRunSudo?.(userId, e.data.run.id);
       }
@@ -139,7 +146,10 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     nodes: nodeW.nodes,
     cancelAllFor: (userId) =>
       wired(agentLoop, "the agent loop").cancelAllFor(userId),
-    revokeExternalFor: (userId) => bridgeRevokeUser?.(userId),
+    revokeExternalFor: (userId) => {
+      bridgeRevokeUser?.(userId);
+      gatewayRevokeUser?.(userId);
+    },
   });
   accounts = accountsW.accounts;
   const sweeps = wireSweeps({ ...ctx, boot, quarantine: sec.quarantine });
@@ -166,6 +176,9 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     boot,
     vaultItems: secretsW.vaultItems,
     accounts: accountsW.accounts,
+    ...(options.gatewayAdapters !== undefined
+      ? { gatewayAdapters: options.gatewayAdapters }
+      : {}),
   });
 
   const caps = await wireCapabilities({
@@ -224,6 +237,10 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   connW.bridge.bindAgent(agentW.agent);
   bridgeEvents = connW.bridge.onEvents;
   bridgeRevokeUser = connW.bridge.revokeUser;
+  connW.gateways.bindAgent(agentW.agent);
+  connW.gateways.bindCapabilities(caps.capabilities);
+  gatewayEvents = connW.gateways.onEvents;
+  gatewayRevokeUser = connW.gateways.revokeUser;
 
   const hubStatus = createHubStatus({
     heartbeats: boot.storage.heartbeats,
@@ -293,6 +310,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     desktop: nodeW.desktop,
     remoteMcp: connW.remoteMcp,
     bridge: connW.bridge,
+    gateways: connW.gateways,
     proxy: agentW.proxy,
     agent: agentW.agent,
     projects: agentW.projects,
@@ -349,11 +367,13 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     hubNode: nodeW.hubNode,
     purelymail: connW.purelymail,
     agentMail: connW.agentMail,
+    gateways: connW.gateways,
     async close() {
       nodeW.hubNode.stop();
       connW.purelymail.close();
       connW.agentMail.close();
       connW.bridge.close();
+      await connW.gateways.close();
       clearInterval(accountsW.sweep);
       clearInterval(sweeps.quarantineSweep);
       clearInterval(sweeps.uploadSweep);

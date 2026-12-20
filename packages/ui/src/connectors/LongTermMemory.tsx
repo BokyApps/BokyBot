@@ -34,7 +34,7 @@ const button =
 const chip =
   "max-w-32 shrink-0 truncate rounded-full border border-border px-2 py-0.5 text-xs text-muted";
 const memoryButton =
-  "flex min-h-11 w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm";
+  "flex min-h-11 w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 
 type Group = { label: string; memories: RecallMemoryView[] };
 
@@ -306,7 +306,11 @@ export function LongTermMemorySection({
                             type="button"
                             aria-expanded={open}
                             aria-controls={`memory-${memory.id}`}
-                            className={memoryButton}
+                            className={`${memoryButton} ${
+                              open
+                                ? "rounded-t-[calc(var(--radius)-1px)]"
+                                : "rounded-[calc(var(--radius)-1px)]"
+                            }`}
                             onClick={() =>
                               setExpanded(open ? undefined : memory.id)
                             }
