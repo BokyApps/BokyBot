@@ -205,6 +205,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     stopConversation: (userId, conversationId, opts) =>
       loop().stopConversation(userId, conversationId, opts),
     hasActiveRun: (conversationId) => loop().hasActiveRun(conversationId),
+    desktopHelp,
+    browserHelp,
     isOwner,
     isFeatureEnabled: () => feature("projects"),
     logger,

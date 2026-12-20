@@ -226,6 +226,7 @@ export function createChatCoordinator(
     const queuedIsTask =
       list.some((w) => w.isTask) ||
       Boolean(options.taskForConversation?.(userId, conversationId));
+    const queuedTaint = [...new Set(list.flatMap((w) => w.taintSources ?? []))];
     void sendOnce(
       userId,
       {
@@ -238,6 +239,7 @@ export function createChatCoordinator(
         queued: {
           messageId: message.id,
           ...(queuedIsTask ? { isTask: true } : {}),
+          ...(queuedTaint.length > 0 ? { taintSources: queuedTaint } : {}),
         },
       },
     )
@@ -317,7 +319,7 @@ export function createChatCoordinator(
         message,
         foundIn({ kind: "message" }),
       );
-      state.markTainted(turn.taint);
+      state.markTainted([...turn.taint, ...(entry.taintSources ?? [])]);
       msgs.push({
         role: "user",
         content: turn.content,
@@ -437,9 +439,12 @@ export function createChatCoordinator(
     }
 
     const steerRun = activeChatRunId(conversationId);
+    const taskSteerAllowed =
+      fromTask?.allowSteer === true && params.external !== true;
     // External apps never steer an ongoing (potentially owner-untainted) run.
     if (
-      (origin !== undefined || params.external === true) &&
+      ((origin !== undefined && !taskSteerAllowed) ||
+        params.external === true) &&
       steerRun !== undefined
     ) {
       throw new RpcError(
@@ -629,7 +634,14 @@ export function createChatCoordinator(
         });
         if (steerRun !== undefined) {
           touch();
-          return { waiting: true as const, message };
+          const steerTaint = fromTask
+            ? inheritedTaint(
+                fromTask.tainted,
+                fromTask.taintSources,
+                uploadTaint,
+              )
+            : uploadTaint;
+          return { waiting: true as const, message, steerTaint };
         }
       }
       clearWaiting(userId, conversationId, emit);
@@ -662,6 +674,13 @@ export function createChatCoordinator(
             : {}),
           ...(taint.length > 0 ? { tainted: true, taintSources: taint } : {}),
         };
+      } else if (fromQueue) {
+        const taint = [
+          ...new Set([...(fromQueue.taintSources ?? []), ...uploadTaint]),
+        ];
+        if (taint.length > 0) {
+          runMeta = { tainted: true, taintSources: taint };
+        }
       } else if (fromHandoff ?? fromOrder) {
         const src = fromHandoff ?? fromOrder;
         if (src) {
@@ -711,6 +730,9 @@ export function createChatCoordinator(
             : {}),
           ...(params.automated ? { automated: true as const } : {}),
           ...(ongoing.isTask ? { isTask: true as const } : {}),
+          ...(run.steerTaint.length > 0
+            ? { taintSources: run.steerTaint }
+            : {}),
         },
       ]);
       return {

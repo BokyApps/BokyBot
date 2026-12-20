@@ -32,9 +32,11 @@ import {
   taskCancelDef,
   taskCheckinDef,
   taskHandoffDef,
+  taskInspectDef,
   taskListDef,
   taskSettleDef,
   taskSpawnDef,
+  taskSteerDef,
 } from "../projects/tools.ts";
 import { listBundled } from "../skills/install.ts";
 import { skillReadDef } from "../skills/tool.ts";
@@ -399,6 +401,8 @@ const HUB_TOOLS = new Set([
     sendFileDef,
     taskSpawnDef,
     taskListDef,
+    taskInspectDef,
+    taskSteerDef,
     taskCheckinDef,
     taskHandoffDef,
     taskSettleDef,
@@ -844,6 +848,8 @@ describe("tasksSection in system prompt and runtime instructions", () => {
         "wiki_search",
         "task_spawn",
         "task_list",
+        "task_inspect",
+        "task_steer",
         "task_handoff",
         "task_settle",
         "task_cancel",
@@ -858,6 +864,14 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(chatPrompt).toContain("quick summary of your plan");
     expect(chatPrompt).toContain("Do NOT include task or conversation IDs");
     expect(chatPrompt).toContain("omit internal task/thread IDs unless asked");
+    expect(chatPrompt).toContain("TASK OWNERSHIP");
+    expect(chatPrompt).toContain(
+      "never guess whether it is waiting on an approval",
+    );
+    expect(chatPrompt).toContain("never tell the user to check the Tasks tab");
+    expect(chatPrompt).toContain("PROACTIVE RECOVERY");
+    expect(chatPrompt).toContain("task_inspect");
+    expect(chatPrompt).toContain("task_steer");
     expect(chatPrompt).not.toContain(
       "confirming the background task title and id",
     );
@@ -999,6 +1013,41 @@ describe("tasksSection in system prompt and runtime instructions", () => {
       "Finishing this turn with your final reply automatically settles the task.",
     );
     expect(noSettleTaskPrompt).not.toContain("task_settle");
+
+    const ownershipRuntime = buildRuntimeInstructions({
+      bot,
+      runtime: "antigravity",
+      cwd: "/srv/bot",
+      roots: ["/srv/bot"],
+      capabilities: "",
+      tools: [
+        {
+          name: "mcp_hub_task_list",
+          target: "task_list",
+          summary: "List tasks.",
+        },
+        {
+          name: "mcp_hub_task_inspect",
+          target: "task_inspect",
+          summary: "Inspect task.",
+        },
+        {
+          name: "mcp_hub_task_steer",
+          target: "task_steer",
+          summary: "Steer task.",
+        },
+      ],
+    });
+    expect(ownershipRuntime).toContain("TASK OWNERSHIP");
+    expect(ownershipRuntime).toContain(
+      "using mcp_hub_task_list and mcp_hub_task_inspect",
+    );
+    expect(ownershipRuntime).toContain(
+      "with mcp_hub_task_steer (params: { taskId, message, restart: true })",
+    );
+    expect(ownershipRuntime).not.toMatch(/\btask_inspect\b/);
+    expect(ownershipRuntime).not.toMatch(/\btask_steer\b/);
+    expect(ownershipRuntime).not.toMatch(/\btask_list\b/);
   });
 });
 

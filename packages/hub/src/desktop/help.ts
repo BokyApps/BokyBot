@@ -1,5 +1,6 @@
 import {
   type ClientToHub,
+  type ConversationId,
   DESKTOP_HELP_TTL_MS,
   type DesktopBoxId,
   type DesktopHelp,
@@ -10,6 +11,7 @@ import {
   type NodeToHub,
   RpcError,
   type ToolCallId,
+  type UserId,
 } from "@bokybot/protocol";
 import type { ClientConnection, NodeConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
@@ -39,6 +41,10 @@ export interface DesktopHelpService {
   endCall(callId: ToolCallId): void;
   deviceGone(deviceId: DeviceId): void;
   get(helpId: DesktopHelpId): DesktopHelp | undefined;
+  listForConversation(
+    userId: UserId,
+    conversationId: ConversationId,
+  ): DesktopHelp[];
   close(): void;
 }
 

@@ -126,7 +126,7 @@ main chat:
 - Ask your bot to stop a task, even if it is waiting for approval. The bot can use `task_cancel`
   to stop the run, cancel pending approvals and check-ins, and discard queued follow-ups.
   Marking the task **Settled** also stops its work. A bot settling its own task can finish its reply.
-- The other task tools are `task_spawn`, `task_list`, `task_handoff`, `task_checkin` and `task_settle`.
+- The other task tools are `task_spawn`, `task_list`, `task_inspect`, `task_steer`, `task_handoff`, `task_checkin` and `task_settle`.
   Tasks are owner-only. Shared bots and member accounts cannot read or modify them.
 
 ## How do I steer, hand off, or control background swarms?
