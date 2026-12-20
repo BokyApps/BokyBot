@@ -141,7 +141,11 @@ describe("the Dockerfile", () => {
 
   test("copies only workspace package.json manifests before bun install so native/Android edits do not bust the install cache", () => {
     const build = stages[0] ?? "";
-    const installIdx = build.indexOf("RUN bun install --frozen-lockfile");
+    const installMatch =
+      /^RUN\s+(?:--mount=\S+\s+)*(?:\\\n\s*)*(?:[^\n]*\n\s*&&\s*)*bun install --frozen-lockfile/m.exec(
+        build,
+      );
+    const installIdx = installMatch?.index ?? -1;
     expect(installIdx).toBeGreaterThan(0);
     const beforeInstall = build.slice(0, installIdx);
     const afterInstall = build.slice(installIdx);
