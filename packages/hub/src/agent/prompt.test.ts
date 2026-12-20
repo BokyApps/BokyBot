@@ -854,7 +854,13 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(chatPrompt).toContain("read-only system or device audits");
     expect(chatPrompt).toContain("ZERO PRE-INVESTIGATION IN MAIN CHAT");
     expect(chatPrompt).toContain("BRIEF CONFIRMATION");
-    expect(chatPrompt).toContain("On it, working in the background");
+    expect(chatPrompt).toContain(
+      "reassure the user naturally and conversationally",
+    );
+    expect(chatPrompt).toContain(
+      'instead of repeating a canned or robotic opener (such as "On it, working in the background")',
+    );
+    expect(chatPrompt).not.toContain('(e.g. "On it, working in the background');
     expect(chatPrompt).toContain("quick summary of your plan");
     expect(chatPrompt).toContain("Do NOT include task or conversation IDs");
     expect(chatPrompt).toContain("omit internal task/thread IDs unless asked");
@@ -907,7 +913,15 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(chatRuntime).toContain(
       "exit planning immediately with a one-sentence plan to call mcp_hub_task_spawn",
     );
-    expect(chatRuntime).toContain("On it, working in the background");
+    expect(chatRuntime).toContain(
+      "reassure the user naturally and conversationally",
+    );
+    expect(chatRuntime).toContain(
+      'instead of repeating a canned or robotic opener (such as "On it, working in the background")',
+    );
+    expect(chatRuntime).not.toContain(
+      '(e.g. "On it, working in the background',
+    );
     expect(chatRuntime).toContain("quick summary of your plan");
     expect(chatRuntime).toContain("Do NOT include task or conversation IDs");
     expect(chatRuntime).not.toContain(
