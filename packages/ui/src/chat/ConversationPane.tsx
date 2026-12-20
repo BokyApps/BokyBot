@@ -526,6 +526,25 @@ export function ConversationPane({
       document.removeEventListener("keydown", onKey);
     };
   }, [closeMore, moreOpen, visibleMenuItems]);
+  // Global Escape stops an active run when no modal, menu, or inline editor consumes it first.
+  useEffect(() => {
+    if (!running || !activeRun || !onStopRun || typeof document === "undefined")
+      return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (brainOpen || moreOpen || topicEdit) return;
+      if (
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
+        document.querySelector("dialog[open]") !== null
+      ) {
+        return;
+      }
+      event.preventDefault();
+      onStopRun(activeRun.id);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [activeRun, brainOpen, moreOpen, onStopRun, running, topicEdit]);
   /** Arrow keys move between the menu's visible items, wrapping like a menu should. */
   const menuKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;

@@ -162,5 +162,10 @@ describe("LiveSupervisionBar & pairRunToolCalls", () => {
 
     rtl.fireEvent.click(view.getByRole("button", { name: /Stop/ }));
     expect(stopped).toEqual([f.run.id]);
+
+    const cancelled = pairRunToolCalls([callStep], "cancelled");
+    expect(cancelled[0]?.status).toBe("cancelled");
+    const failed = pairRunToolCalls([callStep], "failed");
+    expect(failed[0]?.status).toBe("error");
   });
 });

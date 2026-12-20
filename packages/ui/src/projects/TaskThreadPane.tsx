@@ -48,6 +48,7 @@ import {
 import { messageDayLabels } from "../chat/timestamp.ts";
 import type { ChatViewProps } from "../chat/types.ts";
 import { useChatScroll } from "../chat/use-chat-scroll.ts";
+import { describeSchedule } from "../connectors/RoutinesPanel.tsx";
 import { visible } from "../shared/text.ts";
 import { useBackDismiss } from "../shell/nav-layer.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
@@ -812,7 +813,7 @@ export function TaskThreadPane({
                   dir="auto"
                   title={visible(routine.cron)}
                 >
-                  {visible(routine.cron)}
+                  {describeSchedule(routine.cron)}
                 </li>
                 <li
                   className={`${PILL} bg-surface-2 text-muted`}

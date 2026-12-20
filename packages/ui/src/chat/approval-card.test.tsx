@@ -731,4 +731,17 @@ describe("accurate headline and risk badge wording for destructive vs privileged
     expect(approvalHeadline(deleteTool)).toBe("Allow permanent action?");
     expect(approvalRiskBadge(deleteTool).label).toBe("Permanent action");
   });
+
+  test("command approvals render the shell command preview inline even when summary omits it", () => {
+    const rmCall = policyAsk({
+      tool: "shell",
+      risk: "exec",
+      summary: "Run shell command",
+      args: { command: "rm -f /tmp/demo/.env" },
+    });
+    const html = renderToStaticMarkup(
+      <ApprovalCard approval={rmCall} deviceName="Hub (this server)" />,
+    );
+    expect(html).toContain("rm -f /tmp/demo/.env");
+  });
 });

@@ -490,6 +490,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       bot,
       conversationId,
       allowedDevices,
+      originDeviceId: run.originDeviceId,
       unattended,
       fromRoutine,
       delegation,
@@ -624,6 +625,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       ceiling,
       allowedDevices,
       directory: prepared.directory,
+      ...(prepared.defaultDeviceId
+        ? { defaultDeviceId: prepared.defaultDeviceId }
+        : {}),
       enabled: prepared.enabled,
       runTools: prepared.runTools,
       deviceToolNames: toolCatalogue.deviceToolNames,

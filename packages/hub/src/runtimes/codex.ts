@@ -359,9 +359,15 @@ const windowName = (mins: number | null | undefined) =>
     ? "5-hour"
     : mins === 10080
       ? "weekly"
-      : mins
-        ? `${mins}-minute`
-        : "window";
+      : mins === 43200
+        ? "monthly"
+        : mins && mins >= 1440 && mins % 1440 === 0
+          ? `${mins / 1440}-day`
+          : mins && mins >= 60 && mins % 60 === 0
+            ? `${mins / 60}-hour`
+            : mins
+              ? `${mins}-minute`
+              : "window";
 const windowsOf = (snapshot: z.infer<typeof Snapshot>) =>
   [snapshot.primary, snapshot.secondary].flatMap((w) =>
     w

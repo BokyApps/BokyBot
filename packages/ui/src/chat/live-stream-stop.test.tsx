@@ -131,3 +131,22 @@ test("approvalHeadline describes technical tool calls in plain English", () => {
     }),
   ).toBe("Send an email?");
 });
+
+test("global Escape stops an active run even when focus is outside the textarea", () => {
+  const stopped: string[] = [];
+  const activeRun = { ...f.run, status: "running" as const };
+  rtl.render(
+    <ChatView
+      conversations={[f.conversation]}
+      bots={[f.boss]}
+      selected={f.conversation}
+      messages={[f.userMessage]}
+      activeRun={activeRun}
+      onSelect={() => {}}
+      onSend={async () => {}}
+      onStopRun={(id) => stopped.push(id)}
+    />,
+  );
+  rtl.fireEvent.keyDown(document, { key: "Escape" });
+  expect(stopped).toEqual([activeRun.id]);
+});

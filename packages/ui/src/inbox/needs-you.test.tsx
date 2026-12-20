@@ -510,4 +510,47 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     expect(destroyCard?.textContent).toContain("Run a permanent command?");
     expect(destroyCard?.textContent).toContain("Permanent action");
   });
+
+  test("NeedsYouInbox renders shell command preview inline and auto-focuses first card for immediate D shortcut", async () => {
+    const approval: Approval = {
+      ...f.approval,
+      id: "apr_rm_inline" as Approval["id"],
+      runId: f.run.id,
+      conversationId: f.conversation.id,
+      deviceId: f.pc.id,
+      tool: "shell",
+      risk: "exec",
+      summary: "Run a shell command",
+      args: { command: "rm -f /tmp/alex/other-project/.env" },
+      status: "pending",
+      createdAt: NOW - 1000,
+      expiresAt: NOW + 60_000,
+    };
+    const items = selectNeedsYouItems({
+      approvals: [approval],
+      bots: [f.boss],
+      conversations: [f.conversation],
+      devices: [f.pc],
+      now: NOW,
+    });
+    const responses: Array<[string, string]> = [];
+    const view = rtl.render(
+      <NeedsYouInbox
+        items={items}
+        now={NOW}
+        onRespondApproval={async (a, decision) => {
+          responses.push([a.id, decision]);
+        }}
+      />,
+    );
+    expect(view.container.textContent).toContain(
+      "rm -f /tmp/alex/other-project/.env",
+    );
+    const firstCard = view.getByTestId("needs-you-item-approval");
+    expect(document.activeElement).toBe(firstCard);
+    rtl.fireEvent.keyDown(firstCard, { key: "d" });
+    await rtl.waitFor(() => {
+      expect(responses).toEqual([["apr_rm_inline", "deny"]]);
+    });
+  });
 });

@@ -936,4 +936,23 @@ describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, 
     clock += 300_001;
     expect(resolver.isCooled("claude-code", "default")).toBe(false);
   });
+
+  test("model_not_found / unsupported catalog error is treated as a retriable failure, not spoiled, so fallback succeeds", async () => {
+    const resolver = harnessJudgeResolver({
+      binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+      enabled: (id) => id === "codex" || id === "grok",
+      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+      run: async (r) =>
+        r.argv[0] === "/managed/codex"
+          ? {
+              code: 1,
+              stdout: "OpenAI Codex v0.179.0",
+              stderr:
+                'ERROR: {"type":"error","status":400,"error":{"code":"model_not_found","message":"The \'gpt-6-sol\' model is not supported when using Codex with a ChatGPT account."}}',
+            }
+          : { code: 0, stdout: "ALLOW" },
+    });
+    const judge = createModelJudge({ provider: () => resolver.anyManaged() });
+    expect(await judge(input(codexBot))).toEqual({ verdict: "allow" });
+  });
 });

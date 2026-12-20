@@ -47,6 +47,7 @@ export interface PairedToolCall {
 
 export function pairRunToolCalls(
   steps: readonly TraceStep[],
+  runStatus?: Run["status"],
 ): PairedToolCall[] {
   const ordered = sortedSteps(steps);
   const resultsByCallId = new Map<
@@ -58,6 +59,15 @@ export function pairRunToolCalls(
       resultsByCallId.set(step.callId, step);
     }
   }
+
+  const fallbackStatus: PairedToolCall["status"] =
+    runStatus === "cancelled"
+      ? "cancelled"
+      : runStatus === "failed"
+        ? "error"
+        : runStatus === "succeeded"
+          ? "ok"
+          : "running";
 
   const paired: PairedToolCall[] = [];
   for (const step of ordered) {
@@ -75,7 +85,7 @@ export function pairRunToolCalls(
       args: step.args,
       startedAt: step.startedAt,
       endedAt,
-      status: result ? result.status : "running",
+      status: result ? result.status : fallbackStatus,
       output: result?.output,
       errorMessage: result?.error?.message,
       exitCode: result?.exitCode,
@@ -229,7 +239,10 @@ export function LiveSupervisionBar({
   const [expanded, setExpanded] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const calls = useMemo(() => pairRunToolCalls(steps), [steps]);
+  const calls = useMemo(
+    () => pairRunToolCalls(steps, run.status),
+    [run.status, steps],
+  );
   const diffs = useMemo(() => aggregateRunDiffs(calls), [calls]);
   const runningCall = useMemo(
     () => calls.findLast((c) => c.status === "running"),

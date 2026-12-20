@@ -127,8 +127,8 @@ export function SplitSupervisionDrawer({
   }, [isLiveRun, tab]);
 
   const pairedCalls = useMemo(
-    () => pairRunToolCalls(inspectedSteps),
-    [inspectedSteps],
+    () => pairRunToolCalls(inspectedSteps, inspectedRun?.status),
+    [inspectedRun?.status, inspectedSteps],
   );
   const runDiffs = useMemo(() => aggregateRunDiffs(pairedCalls), [pairedCalls]);
 

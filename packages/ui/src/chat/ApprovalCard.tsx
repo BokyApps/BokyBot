@@ -197,6 +197,20 @@ const DESTRUCTIVE_COMMAND_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
+ * Compact inline command snippet for command-executing approval cards (shell, vault_ssh,
+ * terminal_send, app_open) when the command is not already shown verbatim in `approval.summary`.
+ */
+export function approvalCommandPreview(approval: Approval): string | null {
+  if (!isCommandTool(approval.tool)) return null;
+  const cmd = commandTextOf(approval);
+  if (!cmd) return null;
+  const clean = visible(cmd).replace(/\s+/g, " ").trim();
+  if (!clean) return null;
+  if (approval.summary.includes(clean)) return null;
+  return clean.length > 180 ? `${clean.slice(0, 179)}…` : clean;
+}
+
+/**
  * True when a command string visibly performs a genuinely destructive / irreversible
  * operation (deletes, wipes, overwrites, hard resets, etc.) rather than merely being
  * privileged (`su`/`sudo`) or opaque/unverifiable (`eval`, `watch`, nested scripts).
@@ -580,6 +594,7 @@ export function ApprovalCard({
   const args = argLines(approval.args);
   const headline = approvalHeadline(approval);
   const badge = approvalRiskBadge(approval);
+  const commandPreview = approvalCommandPreview(approval);
   const review = bossWarning(approval);
   const deny = review?.kind === "deny";
 
@@ -613,6 +628,11 @@ export function ApprovalCard({
       >
         {visible(approval.summary)}
       </p>
+      {commandPreview ? (
+        <pre className="mt-1.5 overflow-x-auto rounded-card border border-border bg-bg px-2 py-1 font-mono text-xs text-fg">
+          <code>{commandPreview}</code>
+        </pre>
+      ) : null}
       <p className="mt-0.5 text-xs text-muted">
         {approvalReason(approval)}
         {deviceName !== undefined ? ` · on ${visible(deviceName)}` : ""}

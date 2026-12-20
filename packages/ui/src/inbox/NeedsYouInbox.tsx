@@ -19,11 +19,14 @@ import type {
 } from "@bokybot/protocol";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
   type ApprovalDecision,
+  approvalCommandPreview,
   approvalRiskBadge,
   canAlways,
   canScreenSession,
@@ -134,6 +137,12 @@ export function NeedsYouInbox({
 }: NeedsYouInboxProps) {
   const [filter, setFilter] = useState<"all" | NeedsYouCategory>("all");
   const [focusedIndex, setFocusedIndex] = useState(0);
+  const firstCardRef = useRef<HTMLDivElement | null>(null);
+  const hasVisibleItems = items.length > 0;
+  useEffect(() => {
+    if (!hasVisibleItems) return;
+    firstCardRef.current?.focus({ preventScroll: true });
+  }, [hasVisibleItems]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<"all" | NeedsYouCategory, number> = {
@@ -342,7 +351,15 @@ export function NeedsYouInbox({
           <p className="kbd-hint text-[11px] text-muted">
             Shortcuts: <kbd className="font-mono">↑↓</kbd> select ·{" "}
             <kbd className="font-mono">Y</kbd> approve ·{" "}
-            <kbd className="font-mono">A</kbd> always ·{" "}
+            {visibleItems.some(
+              (i) =>
+                i.approval &&
+                (canAlways(i.approval) || canScreenSession(i.approval)),
+            ) ? (
+              <>
+                <kbd className="font-mono">A</kbd> always ·{" "}
+              </>
+            ) : null}
             <kbd className="font-mono">D</kbd> deny ·{" "}
             <kbd className="font-mono">↵</kbd> open
           </p>
@@ -360,6 +377,9 @@ export function NeedsYouInbox({
               const riskBadge = approval
                 ? approvalRiskBadge(approval)
                 : undefined;
+              const commandPreview = approval
+                ? approvalCommandPreview(approval)
+                : null;
               const busy =
                 approval !== undefined && busyApprovalId === approval.id;
               const err =
@@ -370,6 +390,7 @@ export function NeedsYouInbox({
               return (
                 <div
                   key={item.id}
+                  ref={idx === 0 ? firstCardRef : undefined}
                   role="option"
                   aria-selected={selected}
                   tabIndex={0}
@@ -440,6 +461,11 @@ export function NeedsYouInbox({
                     >
                       {visible(item.summary)}
                     </p>
+                    {commandPreview ? (
+                      <pre className="mt-1 overflow-x-auto rounded-card border border-border bg-bg px-2 py-1 font-mono text-[11px] text-fg">
+                        <code>{commandPreview}</code>
+                      </pre>
+                    ) : null}
                     {item.contextLabel ? (
                       <p
                         className="mt-1 truncate text-[11px] text-muted"

@@ -123,6 +123,7 @@ export interface ToolPipelineContext {
   ceiling: SafetyPreset | undefined;
   allowedDevices: Bot["allowedDevices"];
   directory: DeviceDirectory;
+  defaultDeviceId?: DeviceId | undefined;
   enabled: readonly ToolSpec[];
   runTools: ReadonlyMap<string, HubTool>;
   deviceToolNames: readonly string[];
@@ -225,6 +226,7 @@ export function createToolExecutionPipeline(
     callId: ToolCallId = newId("toolCall"),
     risk: Risk = tool.def.spec.risk,
     emittedBy?: string,
+    approvedByUser?: boolean,
   ): Promise<FencedToolContent> {
     // OB-92: pin the emitting model before parallel subagents can shift fallback.
     const model = emittedBy ?? ctx.modelInUse();
@@ -276,6 +278,7 @@ export function createToolExecutionPipeline(
           tainted: state.tainted,
           outsideTaint: state.outsideTaint,
           taintSources: state.taintSources,
+          ...(approvedByUser ? { approvedByUser: true } : {}),
         }),
         tool.source,
       );
@@ -456,9 +459,10 @@ export function createToolExecutionPipeline(
     }
 
     const argsHash = await hashArgs(valid.args);
+    const effectiveDefaultDeviceId = run.originDeviceId ?? ctx.defaultDeviceId;
     // Hub tools never pass a device id so device-scoped policies cannot loosen them (SEC-14).
     const policyDeviceId = spec.targetable
-      ? (deviceId ?? run.originDeviceId)
+      ? (deviceId ?? effectiveDefaultDeviceId)
       : undefined;
     let summary: string | undefined;
     if (!spec.targetable && hubTool?.summarize) {
@@ -655,7 +659,15 @@ export function createToolExecutionPipeline(
             ),
           )
         : valid.args;
-      return runHubTool(hubTool, args, auditBase, callId, risk, emittedBy);
+      return runHubTool(
+        hubTool,
+        args,
+        auditBase,
+        callId,
+        risk,
+        emittedBy,
+        decision.via === "approval",
+      );
     }
 
     let step: TraceStep | undefined;
@@ -727,8 +739,8 @@ export function createToolExecutionPipeline(
           await ctx.router.call({
             userId,
             ...(deviceId ? { deviceId } : {}),
-            ...(run.originDeviceId
-              ? { defaultDeviceId: run.originDeviceId }
+            ...(effectiveDefaultDeviceId
+              ? { defaultDeviceId: effectiveDefaultDeviceId }
               : {}),
             allowedDevices: ctx.allowedDevices,
             tool: spec.name,
