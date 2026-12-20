@@ -31,6 +31,7 @@ import { buildHarnessCallBridge, executeRuntime } from "./harness/runner.ts";
 import { LIST_BOTS_TOOL } from "./list-bots.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { emailDescended, routineDescended } from "./provenance.ts";
+import { createRunAccess } from "./runs/access.ts";
 import { createChatCoordinator } from "./runs/chat.ts";
 import { executeApiConversation } from "./runs/converse.ts";
 import {
@@ -49,7 +50,7 @@ import {
   intersectDevices,
   notFound,
 } from "./runs/shared.ts";
-import { createToolCatalogue, prepareRunTools } from "./runs/tools.ts";
+import { createToolCatalogue } from "./runs/tools.ts";
 import {
   type ActiveRun,
   type AgentLoop,
@@ -483,27 +484,33 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       delegation?.spend,
     );
     const runtimeBrain = harnessOf(bot);
-    const prepared = prepareRunTools({
+    const access = createRunAccess({
       options,
       tools: toolCatalogue,
       userId,
       bot,
+      run,
       conversationId,
+      ...(taskId ? { taskId } : {}),
       allowedDevices,
-      originDeviceId: run.originDeviceId,
       unattended,
       fromRoutine,
+      emailRun,
+      externalApp: state.provenance.externalApp === true,
+      servedProxy: state.provenance.servedProxy === true,
+      ...(state.provenance.externalReadScopes
+        ? { externalReadScopes: state.provenance.externalReadScopes }
+        : {}),
       delegation,
       fromHandoff,
       handoffDepth,
       maxHandoffs: limits.maxHandoffs,
       runtimeBrain,
       taskContext,
-      external: state.provenance.externalApp === true,
-      ...(state.provenance.externalReadScopes
-        ? { externalReadScopes: state.provenance.externalReadScopes }
-        : {}),
     });
+    const prepared = access.prepared();
+    const effectiveBot = access.bot();
+    const effectiveAllowedDevices = access.allowedDevices();
 
     const past = delegation
       ? {
@@ -569,12 +576,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
     const delegationHandlers = createDelegationHandlers({
       userId,
-      bot,
+      bot: effectiveBot,
       run,
       signal,
       timedOut,
       runtimeMode: runtimeBrain !== undefined,
-      allowedDevices,
+      allowedDevices: effectiveAllowedDevices,
       unattended,
       helperTurns,
       subagentSteps: limits.subagentSteps,
@@ -605,7 +612,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
     const pipeline = createToolExecutionPipeline({
       userId,
-      bot,
+      bot: effectiveBot,
       run,
       state,
       signal,
@@ -613,6 +620,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       logger,
       now,
       authorize: (call) => options.authorize(call),
+      ...(options.requestPermission
+        ? { requestPermission: options.requestPermission }
+        : {}),
+      access,
+      ...(taskId ? { taskId } : {}),
       router: options.router,
       browserHelp: options.browserHelp,
       desktopHelp: options.desktopHelp,
@@ -623,7 +635,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         : undefined,
       modelInUse: () => modelInUse(),
       ceiling,
-      allowedDevices,
+      allowedDevices: effectiveAllowedDevices,
       directory: prepared.directory,
       ...(prepared.defaultDeviceId
         ? { defaultDeviceId: prepared.defaultDeviceId }
@@ -718,7 +730,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             finish,
           },
           userId,
-          bot,
+          effectiveBot,
           runtimeBrain,
           run,
           signal,
@@ -730,8 +742,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             ...(taskContext ? { taskContext } : {}),
             ...(fromProactive ? { proactivePrompt: fromProactive.prompt } : {}),
             specs: prepared.enabled,
+            onAddedSpecs: access.onAdded,
             devices: prepared.handles,
-            allowedDevices,
+            allowedDevices: effectiveAllowedDevices,
             roster: bots,
             devicePrompt: {
               list: prepared.devicePrompt,
@@ -740,9 +753,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             skillsSection: prepared.skillsSection,
             call: buildHarnessCallBridge({
               userId,
-              bot,
+              bot: effectiveBot,
               runId,
-              enabled: prepared.enabled,
+              enabled: () => access.enabled(),
               state,
               pipeline,
               maxSubagentsPerTurn: effectiveLimits.maxSubagentsPerTurn,
@@ -772,7 +785,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         specialists,
         sanitizers,
         userId,
-        bot,
+        bot: effectiveBot,
         run,
         signal,
         timedOut,
@@ -815,6 +828,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         finish,
         enabled: prepared.enabled,
         llmTools: prepared.llmTools,
+        access,
         ownOnline: prepared.ownOnline,
         devicePrompt: prepared.devicePrompt,
         reach: prepared.reach,

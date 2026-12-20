@@ -7,6 +7,7 @@ import type { Accounts } from "./accounts/index.ts";
 import type { ResolvedModel } from "./agent/index.ts";
 import type { Judge } from "./approvals/judge.ts";
 import { BOOTSTRAP_USER_ID } from "./auth.ts";
+import { MCP_NAME } from "./bots/manage.ts";
 import type { CapabilityAdapter } from "./capabilities/registry.ts";
 import type { HubConfig } from "./config.ts";
 import { desktopSockets } from "./desktop/index.ts";
@@ -16,6 +17,7 @@ import { createNodeCatalog } from "./install/catalog.ts";
 import type { Logger } from "./log.ts";
 import type { ProviderService } from "./providers/index.ts";
 import type { PushSender } from "./push/index.ts";
+import type { RemovedRepoGrant } from "./storage/permission-grants.ts";
 import { createHubUpdates, createNodeUpdates } from "./updates/index.ts";
 import { wireAgent } from "./wire/agent.ts";
 import { wireCapabilities, wireProviders } from "./wire/capabilities.ts";
@@ -60,6 +62,10 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   let runtimes: WireRuntimes | undefined;
   let agentLoop: ReturnType<typeof wireAgent>["agent"] | undefined;
   let projects: ReturnType<typeof wireAgent>["projects"] | undefined;
+  let botsManager: ReturnType<typeof wireAgent>["bots"] | undefined;
+  let toolNamesForRef: ReturnType<typeof wireAgent>["toolNamesFor"] | undefined;
+  let gitReposRef: ReturnType<typeof wireConnectors>["gitRepos"] | undefined;
+  const bootRemovedRepoGrants: RemovedRepoGrant[] = [];
   let configStepUpCall: ConfigStepUpCall | undefined;
   let invalidateHarnesses: (() => void) | undefined;
   let bridgeEvents:
@@ -123,6 +129,22 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     accounts: accountsLater,
     runtimes: runtimesLater,
     stepUpCall: (userId, call) => configStepUpCall?.(userId, call) ?? false,
+    grantPermission: (emit, userId, botId, grant) =>
+      botsManager?.grantPermission(emit, userId, botId, grant) ?? null,
+    isToolValid: (userId, tool) =>
+      toolNamesForRef
+        ? toolNamesForRef(userId).has(tool) || MCP_NAME.test(tool)
+        : false,
+    hasGitAccount: (userId, accountId) =>
+      gitReposRef?.getAccount(userId, accountId) !== null &&
+      gitReposRef !== undefined,
+    getTask: (userId, taskId) => projects?.repo.get(userId, taskId) ?? null,
+    taskForConversation: (userId, conversationId) =>
+      projects?.getByConversation(userId, conversationId) ?? null,
+    onRemovedRepoGrants: (removed) => {
+      if (gitReposRef) gitReposRef.cleanupRemovedRepoGrants(removed);
+      else bootRemovedRepoGrants.push(...removed);
+    },
     ...(options.judge !== undefined ? { judge: options.judge } : {}),
     ...(options.approvalTtlMs !== undefined
       ? { approvalTtlMs: options.approvalTtlMs }
@@ -180,6 +202,10 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       ? { gatewayAdapters: options.gatewayAdapters }
       : {}),
   });
+  gitReposRef = connW.gitRepos;
+  if (bootRemovedRepoGrants.length > 0) {
+    connW.gitRepos.cleanupRemovedRepoGrants(bootRemovedRepoGrants.splice(0));
+  }
 
   const caps = await wireCapabilities({
     ...ctx,
@@ -231,6 +257,8 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   });
   agentLoop = agentW.agent;
   projects = agentW.projects;
+  botsManager = agentW.bots;
+  toolNamesForRef = agentW.toolNamesFor;
   connW.bindWake((userId, params, origin) =>
     agentW.agent.send(userId, params, origin),
   );

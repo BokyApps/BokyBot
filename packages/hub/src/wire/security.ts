@@ -7,9 +7,12 @@ import {
   type Bot,
   type BotBrain,
   type BotId,
+  type BotPermissionGrant,
   CLIENT_FEATURE_SECRET_SUDO,
+  type ConversationId,
   type DeviceId,
   ErrorCode,
+  type GitAccountId,
   type ModelRef,
   modelEnabled,
   NODE_FEATURE_SHELL_SUDO,
@@ -17,6 +20,8 @@ import {
   type Provider,
   ProviderAddParams,
   RpcError,
+  type TaskId,
+  type TaskState,
   type UserId,
 } from "@bokybot/protocol";
 import {
@@ -59,6 +64,8 @@ import {
   createSecretUses,
   SECRET_STORE_TOOL,
 } from "../secrets/index.ts";
+import type { RemovedRepoGrant } from "../storage/permission-grants.ts";
+import type { Emit } from "../stream/index.ts";
 import { createVaultCards } from "../vault-items/cards.ts";
 import {
   createVaultItems,
@@ -93,6 +100,20 @@ export interface WireApprovalsDeps extends WireContext {
     userId: UserId,
     call: { tool: string; args: Record<string, unknown> },
   ) => boolean;
+  grantPermission?: (
+    emit: Emit,
+    userId: UserId,
+    botId: BotId,
+    grant: BotPermissionGrant,
+  ) => Bot | null;
+  isToolValid?: (userId: UserId, tool: string) => boolean;
+  hasGitAccount?: (userId: UserId, accountId: GitAccountId) => boolean;
+  getTask?: (userId: UserId, taskId: TaskId) => { state: TaskState } | null;
+  taskForConversation?: (
+    userId: UserId,
+    conversationId: ConversationId,
+  ) => { id: TaskId } | null;
+  onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
   judge?: Judge | null;
   approvalTtlMs?: number;
 }
@@ -347,6 +368,17 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
         claimed: deps.accounts().claimed,
       }),
     stepUpCall: deps.stepUpCall,
+    isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
+    ...(deps.grantPermission ? { grantPermission: deps.grantPermission } : {}),
+    ...(deps.isToolValid ? { isToolValid: deps.isToolValid } : {}),
+    ...(deps.hasGitAccount ? { hasGitAccount: deps.hasGitAccount } : {}),
+    ...(deps.getTask ? { getTask: deps.getTask } : {}),
+    ...(deps.taskForConversation
+      ? { taskForConversation: deps.taskForConversation }
+      : {}),
+    ...(deps.onRemovedRepoGrants
+      ? { onRemovedRepoGrants: deps.onRemovedRepoGrants }
+      : {}),
     logger,
     now,
   });

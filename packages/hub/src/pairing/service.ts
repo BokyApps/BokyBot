@@ -97,6 +97,7 @@ export interface PairingOptions {
   pageOrigin: () => string;
   events?: DeviceEventSink;
   disconnect: (deviceId: DeviceId) => void;
+  onRevoke?: (device: Device, ts: number) => void;
   onDelete?: (device: Device, ts: number) => void;
   logger?: Logger;
   now?: () => number;
@@ -491,6 +492,7 @@ export function createPairing(options: PairingOptions) {
             status: "offline",
           });
           options.disconnect(p.deviceId);
+          options.onRevoke?.(updated ?? device, ts);
           if (updated) {
             options.events?.publish(userId, {
               ts,

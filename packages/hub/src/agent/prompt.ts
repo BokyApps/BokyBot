@@ -6,6 +6,7 @@ import {
   STARTER_BOT_PRESETS,
   type UserId,
 } from "@bokybot/protocol";
+import { REQUEST_PERMISSION_TOOL } from "../approvals/permission-policy.ts";
 import type { HubToolEntry } from "../runtimes/mcp.ts";
 import type { NewBot } from "../storage/bots.ts";
 import type { Storage } from "../storage/index.ts";
@@ -221,6 +222,16 @@ function tasksSection(
   return lines.join("\n");
 }
 
+function permissionsSection(tools: KnowledgeTools): string {
+  if (!tools.has(REQUEST_PERMISSION_TOOL)) return "";
+  const ask = tools.name(REQUEST_PERMISSION_TOOL);
+  return [
+    "## Asking for permissions",
+    `When you need an owned device, a tool, or a connected Git repository that you do not yet have access to, call ${ask} once with a concise plain-English reason (1–2 sentences) instead of sending the user to Settings. For an owned device marked askable, you can either call ${ask} or call the device tool directly to ask for access.`,
+    "Never retry a permission request after the user denies it, and never ask for BokyBot settings, bot-authoring, recipe, or delegation tools.",
+  ].join("\n");
+}
+
 function settingsSection(
   bot: Bot,
   primaryBotName: string | undefined,
@@ -391,6 +402,7 @@ export function buildRuntimeInstructions(ctx: {
     tasksSection(runtimeTools, ctx.taskContext),
     knowledgeSection(runtimeTools),
     proactiveSection(ctx.bot, runtimeTools),
+    permissionsSection(runtimeTools),
     settingsSection(ctx.bot, ctx.primaryBotName, runtimeTools),
     hubToolsSection(ctx.tools ?? [], ctx.bots ?? []),
     `Runtime: ${JSON.stringify(cleanUntrusted(ctx.runtime))}\nModel: ${JSON.stringify(cleanUntrusted(ctx.model ?? "runtime default"))}\nReasoning: ${JSON.stringify(cleanUntrusted(ctx.reasoning ?? "runtime default"))}`,
@@ -439,6 +451,7 @@ export function buildSystemPrompt(ctx: {
     ctx.externalApps?.trim() ?? "",
     knowledgeSection(apiTools),
     proactiveSection(ctx.bot, apiTools),
+    permissionsSection(apiTools),
     settingsSection(ctx.bot, ctx.primaryBotName, apiTools),
     googleRetentionSection(
       ctx.tools !== undefined ? ctx.tools : ctx.bot.tools,

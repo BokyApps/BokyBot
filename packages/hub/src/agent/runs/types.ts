@@ -15,6 +15,7 @@ import type {
   DeviceId,
   ErrorInfo,
   FollowupId,
+  GitAccountView,
   MessageDesktop,
   MessageEmail,
   MessageId,
@@ -34,6 +35,10 @@ import type {
   Usage,
   UserId,
 } from "@bokybot/protocol";
+import type {
+  PermissionRequestInput,
+  PermissionRequestResult,
+} from "../../approvals/service.ts";
 import type { AttachmentStore } from "../../attachments/store.ts";
 import type { ClientConnection } from "../../connection.ts";
 import type { PeerHandler } from "../../handler.ts";
@@ -48,6 +53,7 @@ import type { RuntimeLimits } from "../../runtimes/limits.ts";
 import type { RunSudoStore } from "../../secrets/sudo-store.ts";
 import type { Skill } from "../../skills/index.ts";
 import type { Storage } from "../../storage/index.ts";
+import type { RemovedRepoGrant } from "../../storage/permission-grants.ts";
 import type { EventStream } from "../../stream/index.ts";
 import type { HubTool } from "../../tools/types.ts";
 import type { PricedSession, SpendHandle } from "../cost/tracker.ts";
@@ -135,7 +141,13 @@ export interface AgentLoopOptions {
     | "botDeviceApprovalModes"
   > &
     Partial<
-      Pick<Storage, "modelPresets" | "runtimeSettings" | "runtimeAccounts">
+      Pick<
+        Storage,
+        | "modelPresets"
+        | "runtimeSettings"
+        | "runtimeAccounts"
+        | "permissionGrants"
+      >
     >;
   stream: Pick<EventStream, "commit" | "deleteConversation" | "emitLive">;
   router: Pick<ToolRouter, "call">;
@@ -164,6 +176,16 @@ export interface AgentLoopOptions {
   attachments?: Pick<AttachmentStore, "read" | "claimUploads" | "remove">;
   /** Required policy decision per call (INV-09). */
   authorize: (call: CallToAuthorize) => Authorization | Promise<Authorization>;
+  requestPermission?: (
+    req: PermissionRequestInput,
+  ) => Promise<PermissionRequestResult>;
+  isOwner?: (userId: UserId) => boolean;
+  toolCatalog?: (
+    userId: UserId,
+  ) => readonly { name: string; summary?: string }[];
+  isToolValid?: (userId: UserId, tool: string) => boolean;
+  listGitAccounts?: (userId: UserId) => readonly GitAccountView[];
+  onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
   systemPrompt?: (ctx: {
     bot: Bot;
     devices: string;
@@ -205,7 +227,7 @@ export interface AgentLoopOptions {
   taskForConversation?: (
     userId: UserId,
     conversationId: ConversationId,
-  ) => Pick<Task, "id"> | null;
+  ) => (Pick<Task, "id"> & Partial<Pick<Task, "state">>) | null;
   subagents?: {
     perTurn?: number;
     perRun?: number;

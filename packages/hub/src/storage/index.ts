@@ -52,6 +52,17 @@ export type {
   ModelPresetsRepo,
   NewModelPreset,
 } from "./model-presets.ts";
+export {
+  type PermissionGrantScope,
+  type PermissionGrantsRepo,
+  permissionGrantsRepo,
+  permissionGrantTargetKey,
+  type RemovedRepoGrant,
+  repoTargetKey,
+  type StoredPermissionGrant,
+  type StoredPermissionPayload,
+  widerRepoPermission,
+} from "./permission-grants.ts";
 export type { NewProvider, ProviderPatch, ProvidersRepo } from "./providers.ts";
 export type {
   RecipesRepo,

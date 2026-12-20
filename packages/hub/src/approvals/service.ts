@@ -7,21 +7,28 @@ import {
   type Approval,
   type ApprovalId,
   type ApprovalMode,
+  type ApprovalScope,
   approvalPolicy,
+  type Bot,
   type BotId,
+  type BotPermissionGrant,
   type ConversationId,
   DEFAULT_APPROVAL_MODE,
   type Device,
   type DeviceId,
   type DevicePolicy,
   ErrorCode,
+  type GitAccountId,
   hashArgs,
   LIMITS,
   newId,
   RpcError,
   type Run,
   type RunId,
+  type TaskId,
+  type TaskState,
   type ToolCallId,
+  type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
@@ -32,6 +39,12 @@ import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import { SECRET_WRITE_FILE_TOOL } from "../secrets/use.ts";
 import type { Storage } from "../storage/index.ts";
+import {
+  permissionGrantTargetKey,
+  type RemovedRepoGrant,
+  repoTargetKey,
+  widerRepoPermission,
+} from "../storage/permission-grants.ts";
 import type { Emit, EventStream } from "../stream/index.ts";
 import {
   VAULT_FILL_CARD_TOOL,
@@ -58,6 +71,13 @@ import {
   isUserAuthoredMessage,
   originRequest,
 } from "./judge-origin.ts";
+import {
+  cleanJustification,
+  isForbiddenJitTool,
+  permissionGrantArgs,
+  permissionGrantSummary,
+  REQUEST_PERMISSION_TOOL,
+} from "./permission-policy.ts";
 import {
   approvalTier,
   decide,
@@ -98,6 +118,7 @@ type RecordedSourceProbe = (
 
 /** Tools that ask a person directly per-device via their own Hub handler (H-62, SV-05/06). */
 const ALWAYS_ASKS_ITSELF = new Set<string>([
+  REQUEST_PERMISSION_TOOL,
   SECRET_WRITE_FILE_TOOL,
   VAULT_RUN_TOOL,
   VAULT_SIGN_IN_TOOL,
@@ -106,6 +127,26 @@ const ALWAYS_ASKS_ITSELF = new Set<string>([
   VAULT_PASSKEY_SIGN_IN_TOOL,
   VAULT_FILL_CARD_TOOL,
 ]);
+
+export interface PermissionRequestInput {
+  userId: UserId;
+  bot: Bot;
+  runId: RunId;
+  conversationId: ConversationId;
+  callId: ToolCallId;
+  grant: BotPermissionGrant;
+  tainted: boolean;
+  taintSources?: readonly TrustSource[] | undefined;
+  signal: AbortSignal;
+}
+
+export type PermissionRequestResult =
+  | {
+      decision: "allow";
+      scope: "already" | "permanent" | "task";
+      approvalId?: ApprovalId;
+    }
+  | { decision: "deny"; reason: string; approvalId?: ApprovalId };
 
 export interface ApprovalsOptions {
   storage: Pick<
@@ -119,9 +160,25 @@ export interface ApprovalsOptions {
     | "messages"
     | "audit"
     | "botDeviceApprovalModes"
-  >;
+  > &
+    Partial<Pick<Storage, "permissionGrants">>;
   stream: Pick<EventStream, "commit" | "publish">;
   judge?: Judge;
+  isOwner?: (userId: UserId) => boolean;
+  grantPermission?: (
+    emit: Emit,
+    userId: UserId,
+    botId: BotId,
+    grant: BotPermissionGrant,
+  ) => Bot | null;
+  isToolValid?: (userId: UserId, tool: string) => boolean;
+  hasGitAccount?: (userId: UserId, accountId: GitAccountId) => boolean;
+  getTask?: (userId: UserId, taskId: TaskId) => { state: TaskState } | null;
+  taskForConversation?: (
+    userId: UserId,
+    conversationId: ConversationId,
+  ) => { id: TaskId } | null;
+  onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
   alwaysAsk?: (deviceId: DeviceId, tool: string) => boolean;
   screenTool?: (tool: string) => boolean;
   recordedSource?: RecordedSourceProbe;
@@ -139,7 +196,7 @@ export interface ApprovalsOptions {
 interface Waiter {
   userId: UserId;
   runId: RunId;
-  settle: (status: Approval["status"]) => void;
+  settle: (status: Approval["status"], scope?: ApprovalScope) => void;
 }
 
 interface ScreenGrant {
@@ -157,12 +214,21 @@ export function createApprovals(options: ApprovalsOptions) {
   const ttlMs = options.ttlMs ?? APPROVAL_TTL_MS;
   const waiters = new Map<ApprovalId, Set<Waiter>>();
   const pendingPerRun = new Map<RunId, number>();
+  const inFlightPermissionAsks = new Map<
+    string,
+    Promise<PermissionRequestResult>
+  >();
+  const deniedPermissionKeys = new Set<string>();
   const terminalLines = createTerminalLines();
   const screenGrants = new Map<string, ScreenGrant>();
   const stepUpProofs = new Map<ToolCallId, { digest: string; at: number }>();
 
   const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
   const invalid = (why: string) => new RpcError(ErrorCode.InvalidParams, why);
+  const isOwnerUser = (userId: UserId): boolean =>
+    options.isOwner
+      ? options.isOwner(userId)
+      : storage.users.get(userId)?.role === "owner";
   const deciderOf = (a: Approval): UserId => a.deciderId ?? a.userId;
   const modeOf = (userId: UserId): ApprovalMode =>
     storage.users.get(userId)?.approvalMode ?? DEFAULT_APPROVAL_MODE;
@@ -341,6 +407,19 @@ export function createApprovals(options: ApprovalsOptions) {
       });
     }
   }
+  // Clean up orphaned run-scoped and non-working task permission grants on boot.
+  if (storage.permissionGrants) {
+    try {
+      const removedRepos = storage.permissionGrants.deleteOrphanedOnBoot();
+      if (removedRepos.length > 0) {
+        options.onRemovedRepoGrants?.(removedRepos);
+      }
+    } catch (e) {
+      logger.warn("orphaned permission grants couldn't be swept on boot", {
+        error: e instanceof Error ? e.name : "unknown",
+      });
+    }
+  }
 
   const setRunStatus = (
     userId: UserId,
@@ -399,11 +478,45 @@ export function createApprovals(options: ApprovalsOptions) {
   const reachable = (call: CallToAuthorize): Device | "unreachable" | null => {
     if (call.deviceId === undefined) return null;
     const device = storage.devices.getAccessible(call.userId, call.deviceId);
+    if (!device) return "unreachable";
     const allowed = call.bot.allowedDevices;
-    if (!device || (allowed !== "all" && !allowed.includes(device.id))) {
-      return "unreachable";
+    if (allowed === "all" || allowed.includes(device.id)) {
+      return device;
     }
-    return device;
+    // Check active JIT task/run device grant for non-delegated, owner-attended runs (INV-16).
+    if (
+      storage.permissionGrants &&
+      !call.delegated &&
+      !call.unattended &&
+      !call.emailRun &&
+      !call.externalApp &&
+      device.userId === call.userId &&
+      device.revokedAt === undefined &&
+      call.bot.userId === call.userId
+    ) {
+      const run = storage.runs.get(call.userId, call.runId);
+      if (run) {
+        const taskId = options.taskForConversation?.(
+          call.userId,
+          run.conversationId,
+        )?.id;
+        if (
+          storage.permissionGrants.hasDevice(
+            call.userId,
+            call.bot.id,
+            {
+              conversationId: run.conversationId,
+              ...(taskId ? { taskId } : {}),
+              runId: call.runId,
+            },
+            device.id,
+          )
+        ) {
+          return device;
+        }
+      }
+    }
+    return "unreachable";
   };
 
   const botOnlyFor = (device: Device | null, userId: UserId): boolean =>
@@ -1092,6 +1205,285 @@ export function createApprovals(options: ApprovalsOptions) {
     return decided(call, approval.id, status, expectedTerminalVersion);
   }
 
+  const alreadyGranted = (
+    userId: UserId,
+    liveBot: Bot,
+    conversationId: ConversationId,
+    runId: RunId,
+    grant: BotPermissionGrant,
+  ): boolean => {
+    const targetKey = permissionGrantTargetKey(grant);
+    if (grant.kind === "device") {
+      if (
+        liveBot.allowedDevices === "all" ||
+        liveBot.allowedDevices.includes(grant.deviceId)
+      ) {
+        return true;
+      }
+    } else if (grant.kind === "tool") {
+      if (liveBot.tools.includes(grant.tool)) return true;
+    } else {
+      const existing = (liveBot.repos ?? []).find(
+        (r) => repoTargetKey(r) === targetKey,
+      );
+      if (
+        existing &&
+        widerRepoPermission(existing.permission, grant.permission) ===
+          existing.permission
+      ) {
+        return true;
+      }
+    }
+    if (!storage.permissionGrants) return false;
+    const active = storage.permissionGrants.listActive(userId, liveBot.id, {
+      conversationId,
+      ...(grant.taskId ? { taskId: grant.taskId } : {}),
+      runId,
+    });
+    for (const row of active) {
+      if (row.kind !== grant.kind || row.targetKey !== targetKey) continue;
+      if (grant.kind !== "repo") return true;
+      if (
+        row.payload.kind === "repo" &&
+        widerRepoPermission(row.payload.repo.permission, grant.permission) ===
+          row.payload.repo.permission
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * Just-In-Time (JIT) permission request for missing device, tool, or repository access.
+   * Always human-only: never invokes `options.judge` and never bypassed by Auto/Yolo modes.
+   */
+  async function requestPermission(
+    req: PermissionRequestInput,
+  ): Promise<PermissionRequestResult> {
+    const { userId, runId, conversationId, grant } = req;
+    if (req.signal.aborted) {
+      return { decision: "deny", reason: "the run ended" };
+    }
+    if (req.bot.userId !== userId || !isOwnerUser(userId)) {
+      return {
+        decision: "deny",
+        reason: "only the bot owner can grant permissions",
+      };
+    }
+    const liveBot = storage.bots.get(userId, req.bot.id);
+    if (!liveBot || liveBot.archivedAt !== undefined) {
+      return { decision: "deny", reason: "bot is not available" };
+    }
+
+    if (grant.kind === "device") {
+      const device = storage.devices.get(userId, grant.deviceId);
+      if (!device || device.revokedAt !== undefined) {
+        return { decision: "deny", reason: "that device is not available" };
+      }
+    } else if (grant.kind === "tool") {
+      if (isForbiddenJitTool(grant.tool)) {
+        return {
+          decision: "deny",
+          reason: "that tool cannot be requested this way",
+        };
+      }
+      if (options.isToolValid && !options.isToolValid(userId, grant.tool)) {
+        return { decision: "deny", reason: "unknown tool" };
+      }
+    } else {
+      if (
+        options.hasGitAccount &&
+        !options.hasGitAccount(userId, grant.accountId)
+      ) {
+        return {
+          decision: "deny",
+          reason: "that Git account is not connected",
+        };
+      }
+    }
+
+    if (alreadyGranted(userId, liveBot, conversationId, runId, grant)) {
+      return { decision: "allow", scope: "already" };
+    }
+
+    const targetKey = permissionGrantTargetKey(grant);
+    const deniedKey = `${runId}:${grant.kind}:${targetKey}`;
+    if (deniedPermissionKeys.has(deniedKey)) {
+      return {
+        decision: "deny",
+        reason: "this permission was already denied in this run",
+      };
+    }
+
+    const coalesceKey = `${userId}:${liveBot.id}:${conversationId}:${grant.kind}:${targetKey}`;
+    const existingFlight = inFlightPermissionAsks.get(coalesceKey);
+    if (existingFlight) {
+      if (req.signal.aborted) {
+        return { decision: "deny", reason: "the run ended" };
+      }
+      return await new Promise<PermissionRequestResult>((resolve) => {
+        const onAbort = () =>
+          resolve({ decision: "deny", reason: "the run ended" });
+        req.signal.addEventListener("abort", onAbort, { once: true });
+        void existingFlight.then((res) => {
+          req.signal.removeEventListener("abort", onAbort);
+          resolve(res);
+        });
+      });
+    }
+
+    const flight = (async (): Promise<PermissionRequestResult> => {
+      if ((pendingPerRun.get(runId) ?? 0) >= MAX_PENDING_PER_RUN) {
+        return { decision: "deny", reason: "too many approvals are waiting" };
+      }
+      const denials = storage.approvals.list(userId, {
+        runId,
+        status: "denied",
+        limit: MAX_DENIALS_PER_RUN,
+      }).length;
+      if (denials >= MAX_DENIALS_PER_RUN) {
+        return {
+          decision: "deny",
+          reason: "this run's requests were denied too often; it asks no more",
+        };
+      }
+
+      const cleanedJustification = cleanJustification(
+        grant.justification,
+        logger,
+      );
+      const { justification: _oldJust, ...grantWithoutJust } = grant;
+      const cleanGrant: BotPermissionGrant = {
+        ...grantWithoutJust,
+        botId: liveBot.id,
+        botName: liveBot.name,
+        ...(cleanedJustification !== undefined
+          ? { justification: cleanedJustification }
+          : {}),
+      };
+      const shownArgs = permissionGrantArgs(cleanGrant);
+      const argsHash = await hashArgs(shownArgs);
+      const summary = permissionGrantSummary(cleanGrant);
+      const run = storage.runs.get(userId, runId);
+      const reason = req.tainted ? ("tainted" as const) : ("policy" as const);
+      const sources = req.tainted
+        ? (req.taintSources ?? run?.taintSources ?? []).slice(0, 16)
+        : undefined;
+      const at = now();
+
+      // Backward-compat invariant: NEVER set `deviceId` on JIT permission approvals.
+      const approval = stream.commit((emit) => {
+        const created = storage.approvals.create(userId, {
+          id: newId("approval"),
+          runId,
+          conversationId,
+          callId: req.callId,
+          tool: REQUEST_PERMISSION_TOOL,
+          risk: "write",
+          summary,
+          args: shownArgs,
+          argsHash,
+          reason,
+          ...(sources && sources.length > 0 ? { taintSources: sources } : {}),
+          permissionGrant: cleanGrant,
+          status: "pending",
+          createdAt: at,
+          expiresAt: at + ttlMs,
+        });
+        emit(userId, {
+          type: "approval.requested",
+          data: { approval: created },
+        });
+        writeAudit(userId, {
+          kind: "permission.requested",
+          botId: liveBot.id,
+          runId,
+          callId: req.callId,
+          tool: REQUEST_PERMISSION_TOOL,
+          argsHash,
+          approvalId: created.id,
+          summary,
+          detail: { kind: cleanGrant.kind },
+        });
+        return created;
+      });
+
+      pendingPerRun.set(runId, (pendingPerRun.get(runId) ?? 0) + 1);
+      setRunStatus(userId, runId, "running", "awaiting_approval");
+
+      const settled = await new Promise<{
+        status: Approval["status"];
+        scope?: ApprovalScope;
+      }>((resolve) => {
+        let done = false;
+        const settle = (status: Approval["status"], scope?: ApprovalScope) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          req.signal.removeEventListener("abort", onAbort);
+          const set = waiters.get(approval.id);
+          if (set) {
+            set.delete(waiter);
+            if (set.size === 0) waiters.delete(approval.id);
+          }
+          resolve({ status, ...(scope !== undefined ? { scope } : {}) });
+        };
+        const timer = setTimeout(
+          () => close(userId, approval.id, "expired"),
+          Math.max(0, approval.expiresAt - now()),
+        );
+        const onAbort = () => close(userId, approval.id, "cancelled");
+        const waiter: Waiter = { userId, runId, settle };
+        const set = waiters.get(approval.id) ?? new Set<Waiter>();
+        set.add(waiter);
+        waiters.set(approval.id, set);
+        req.signal.addEventListener("abort", onAbort, { once: true });
+        if (req.signal.aborted) onAbort();
+      });
+
+      const left = (pendingPerRun.get(runId) ?? 1) - 1;
+      if (left > 0) pendingPerRun.set(runId, left);
+      else {
+        pendingPerRun.delete(runId);
+        setRunStatus(userId, runId, "awaiting_approval", "running");
+      }
+
+      if (settled.status === "approved") {
+        return {
+          decision: "allow",
+          scope: settled.scope === "permanent" ? "permanent" : "task",
+          approvalId: approval.id,
+        };
+      }
+      if (settled.status === "denied") {
+        deniedPermissionKeys.add(deniedKey);
+        return {
+          decision: "deny",
+          reason: "the user denied it",
+          approvalId: approval.id,
+        };
+      }
+      return {
+        decision: "deny",
+        reason:
+          settled.status === "expired"
+            ? "nobody approved it in time"
+            : "the run ended",
+        approvalId: approval.id,
+      };
+    })();
+
+    inFlightPermissionAsks.set(coalesceKey, flight);
+    try {
+      return await flight;
+    } finally {
+      if (inFlightPermissionAsks.get(coalesceKey) === flight) {
+        inFlightPermissionAsks.delete(coalesceKey);
+      }
+    }
+  }
+
   function decided(
     call: CallToAuthorize,
     approvalId: ApprovalId,
@@ -1233,6 +1625,160 @@ export function createApprovals(options: ApprovalsOptions) {
           }
           if (p.argsHash !== approval.argsHash) {
             throw invalid("argsHash doesn't match the call");
+          }
+
+          // Strict validation split between JIT permission approvals and normal tool approvals.
+          if (approval.permissionGrant !== undefined) {
+            const grant = approval.permissionGrant;
+            if (p.decision === "self_entry") {
+              throw invalid("this approval can't be answered that way");
+            }
+            if (p.decision === "approve") {
+              if (p.scope !== "permanent" && p.scope !== "task") {
+                throw invalid(
+                  "permission requests accept only 'permanent' or 'task' scope",
+                );
+              }
+            } else if (p.scope !== "once") {
+              throw invalid("denials must use scope 'once'");
+            }
+            if (owner !== userId || !isOwnerUser(userId)) {
+              throw new RpcError(
+                ErrorCode.Forbidden,
+                "only the bot owner can decide permission requests",
+              );
+            }
+
+            const settled = stream.commit((emit) => {
+              if (p.decision === "approve") {
+                const liveBot = storage.bots.get(owner, grant.botId);
+                if (
+                  !liveBot ||
+                  liveBot.userId !== owner ||
+                  liveBot.archivedAt !== undefined
+                ) {
+                  throw invalid("that bot is no longer available");
+                }
+                if (grant.kind === "device") {
+                  const device = storage.devices.get(owner, grant.deviceId);
+                  if (!device || device.revokedAt !== undefined) {
+                    throw invalid("that device is no longer available");
+                  }
+                } else if (grant.kind === "tool") {
+                  if (
+                    isForbiddenJitTool(grant.tool) ||
+                    (options.isToolValid &&
+                      !options.isToolValid(owner, grant.tool))
+                  ) {
+                    throw invalid("that tool cannot be granted");
+                  }
+                } else {
+                  if (
+                    options.hasGitAccount &&
+                    !options.hasGitAccount(owner, grant.accountId)
+                  ) {
+                    throw invalid("that Git account is no longer connected");
+                  }
+                }
+                if (p.scope === "task" && grant.taskId !== undefined) {
+                  const task = options.getTask?.(owner, grant.taskId);
+                  if (
+                    task !== undefined &&
+                    (!task || task.state === "settled")
+                  ) {
+                    throw invalid("that task has already settled");
+                  }
+                }
+              }
+
+              const resolvedScope: ApprovalScope =
+                p.decision === "approve" ? p.scope : "once";
+              const s = storage.approvals.resolve(owner, approval.id, {
+                status: p.decision === "approve" ? "approved" : "denied",
+                decidedBy: userId,
+                decidedAt: now(),
+                scope: resolvedScope,
+              });
+              if (!s) return null;
+
+              if (s.status === "approved") {
+                if (resolvedScope === "permanent") {
+                  if (!options.grantPermission) {
+                    throw new RpcError(
+                      ErrorCode.Internal,
+                      "permanent permission grants are not wired",
+                    );
+                  }
+                  const updated = options.grantPermission(
+                    emit,
+                    owner,
+                    grant.botId,
+                    grant,
+                  );
+                  if (!updated) {
+                    throw invalid("permission could not be saved to this bot");
+                  }
+                } else {
+                  if (!storage.permissionGrants) {
+                    throw new RpcError(
+                      ErrorCode.Internal,
+                      "task permission grants are not wired",
+                    );
+                  }
+                  storage.permissionGrants.upsert({
+                    userId: owner,
+                    botId: grant.botId,
+                    conversationId: approval.conversationId,
+                    taskId: grant.taskId ?? null,
+                    runId: grant.taskId ? null : approval.runId,
+                    grant,
+                    approvalId: approval.id,
+                    createdAt: now(),
+                  });
+                }
+              }
+
+              emit(userId, {
+                type: "approval.resolved",
+                data: { approval: s },
+              });
+              writeAudit(owner, {
+                kind:
+                  s.status === "approved"
+                    ? "permission.granted"
+                    : "permission.denied",
+                botId: grant.botId,
+                runId: approval.runId,
+                callId: approval.callId,
+                tool: REQUEST_PERMISSION_TOOL,
+                argsHash: approval.argsHash,
+                approvalId: approval.id,
+                decision: s.status === "approved" ? resolvedScope : "deny",
+                approverUserId: userId,
+                summary: permissionGrantSummary(grant),
+                detail: {
+                  kind: grant.kind,
+                  ...(s.status === "approved" ? { scope: resolvedScope } : {}),
+                },
+              });
+              return s;
+            });
+
+            if (!settled) {
+              return {
+                status:
+                  storage.approvals.get(owner, approval.id)?.status ??
+                  "expired",
+              };
+            }
+            for (const w of [...(waiters.get(approval.id) ?? [])]) {
+              w.settle(settled.status, settled.scope);
+            }
+            return { status: settled.status };
+          }
+
+          if (p.scope === "permanent" || p.scope === "task") {
+            throw invalid("that scope is only for permission requests");
           }
 
           if (p.decision === "self_entry") {
@@ -1466,7 +2012,7 @@ export function createApprovals(options: ApprovalsOptions) {
           }
 
           for (const w of [...(waiters.get(approval.id) ?? [])]) {
-            w.settle(settled.status);
+            w.settle(settled.status, settled.scope);
           }
           return { status: settled.status };
         },
@@ -1659,6 +2205,13 @@ export function createApprovals(options: ApprovalsOptions) {
 
   return {
     authorize,
+    requestPermission,
+    clearRun(runId: RunId) {
+      const prefix = `${runId}:`;
+      for (const k of [...deniedPermissionKeys]) {
+        if (k.startsWith(prefix)) deniedPermissionKeys.delete(k);
+      }
+    },
     cancelForConversation,
     policyVerdict: (call: CallToAuthorize): Verdict => verdictFor(call).verdict,
     takeStepUpSession(callId: ToolCallId): string | undefined {

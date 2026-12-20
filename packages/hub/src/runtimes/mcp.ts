@@ -98,83 +98,97 @@ export function createHubMcp(options: {
   logger?: Pick<Logger, "warn">;
 }): HubMcpEndpoint & {
   catalog(): HubToolEntry[];
+  addSpecs(incoming: readonly ToolSpec[]): HubToolEntry[];
   setExpiresAt(at: number): void;
 } {
   const now = options.now ?? Date.now;
   let closed = false;
   let expiresAt = options.expiresAt;
   const live = () => !closed && !options.signal.aborted && now() < expiresAt;
-  const aliases = options.specs.flatMap<
-    (typeof options.specs)[number] & {
-      target: string;
-      action: string | undefined;
-    }
-  >((spec) =>
-    spec.name === "memory_update"
-      ? [
-          { ...spec, name: "remember", action: "add", target: spec.name },
-          { ...spec, name: "forget", action: "remove", target: spec.name },
-        ]
-      : [
+  type AliasSpec = ToolSpec & {
+    target: string;
+    action: string | undefined;
+  };
+  const specs: ToolSpec[] = [];
+  const original = new Map<string, AliasSpec>();
+  const allowed = new Map<string, ToolSpec>();
+  const catalog: HubToolEntry[] = [];
+
+  const expose = (spec: ToolSpec): HubToolEntry[] => {
+    const aliases: AliasSpec[] =
+      spec.name === "memory_update"
+        ? [
+            { ...spec, name: "remember", action: "add", target: spec.name },
+            { ...spec, name: "forget", action: "remove", target: spec.name },
+          ]
+        : [
+            {
+              ...spec,
+              name:
+                spec.name === "memory_search" ? "search_memories" : spec.name,
+              target: spec.name,
+              action: undefined,
+            },
+          ];
+    const added: HubToolEntry[] = [];
+    for (const s of aliases) {
+      const suffix =
+        s.name.length <= 56
+          ? s.name
+          : `${s.name.slice(0, 47)}_${createHash("sha256").update(s.name).digest("hex").slice(0, 8)}`;
+      const [kept] = mcpSpecs({
+        servers: [
           {
-            ...spec,
-            name: spec.name === "memory_search" ? "search_memories" : spec.name,
-            target: spec.name,
-            action: undefined,
+            name: "hub",
+            tools: [
+              {
+                name: suffix,
+                description: s.description,
+                inputSchema: s.action
+                  ? {
+                      ...s.params,
+                      properties: Object.fromEntries(
+                        Object.entries(
+                          (s.params.properties ?? {}) as Record<
+                            string,
+                            unknown
+                          >,
+                        ).filter(([k]) => k !== "action"),
+                      ),
+                      required: Array.isArray(s.params.required)
+                        ? s.params.required.filter((k) => k !== "action")
+                        : [],
+                    }
+                  : s.params,
+              },
+            ],
           },
         ],
-  );
-  const specs: ToolSpec[] = [];
-  const original = new Map<string, (typeof aliases)[number]>();
-  for (const s of aliases) {
-    const suffix =
-      s.name.length <= 56
-        ? s.name
-        : `${s.name.slice(0, 47)}_${createHash("sha256").update(s.name).digest("hex").slice(0, 8)}`;
-    const [kept] = mcpSpecs({
-      servers: [
-        {
-          name: "hub",
-          tools: [
-            {
-              name: suffix,
-              description: s.description,
-              inputSchema: s.action
-                ? {
-                    ...s.params,
-                    properties: Object.fromEntries(
-                      Object.entries(
-                        (s.params.properties ?? {}) as Record<string, unknown>,
-                      ).filter(([k]) => k !== "action"),
-                    ),
-                    required: Array.isArray(s.params.required)
-                      ? s.params.required.filter((k) => k !== "action")
-                      : [],
-                  }
-                : s.params,
-            },
-          ],
-        },
-      ],
-    });
-    if (!kept || original.has(kept.name)) {
-      console.warn(
-        `runtime mcp: tool ${s.name} not exposed (invalid or duplicate)`,
-      );
-      continue;
+      });
+      const existing = kept ? original.get(kept.name) : undefined;
+      if (!kept || existing) {
+        if (!kept || existing?.target !== s.target) {
+          console.warn(
+            `runtime mcp: tool ${s.name} not exposed (invalid or duplicate)`,
+          );
+        }
+        continue;
+      }
+      specs.push(kept);
+      original.set(kept.name, s);
+      allowed.set(kept.name, kept);
+      const entry: HubToolEntry = {
+        name: kept.name,
+        target: s.target,
+        summary: summarize(s.description),
+      };
+      catalog.push(entry);
+      added.push(entry);
     }
-    specs.push(kept);
-    original.set(kept.name, s);
-  }
-  const allowed = new Map(specs.map((s) => [s.name, s]));
-  const catalog: HubToolEntry[] = specs.map((s) => {
-    const from = original.get(s.name);
-    return {
-      name: s.name,
-      target: from?.target ?? s.name,
-      summary: summarize(from?.description ?? ""),
-    };
-  });
+    return added;
+  };
+
+  for (const spec of options.specs) expose(spec);
   const search = (query: string) => {
     const q = query.toLowerCase().trim();
     const words = q.split(/[^a-z0-9_]+/).filter((w) => w && !BROWSE.has(w));
@@ -211,6 +225,7 @@ export function createHubMcp(options: {
 
   const endpoint: ReturnType<typeof createHubMcp> = {
     catalog: () => catalog.map((t) => ({ ...t })),
+    addSpecs: (incoming) => incoming.flatMap((spec) => expose(spec)),
     setExpiresAt: (at) => {
       expiresAt = at;
     },

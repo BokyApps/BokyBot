@@ -35,6 +35,7 @@ import {
   configTools,
 } from "../bots/config-tools.ts";
 import { createBotManager } from "../bots/index.ts";
+import { MCP_NAME } from "../bots/manage.ts";
 import { botTools } from "../bots/tools.ts";
 import { bridgeTools } from "../bridge/index.ts";
 import { BOSS_RECIPE_TOOLS } from "../capabilities/recipes/boss.ts";
@@ -202,6 +203,9 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     runtimeAccounts: storage.runtimeAccounts,
     send: (userId, params, origin) => loop().send(userId, params, origin),
     cancelApprovalsForConversation: approvals.cancelForConversation,
+    permissionGrants: storage.permissionGrants,
+    onRemovedRepoGrants: (removed) =>
+      gitRepos.cleanupRemovedRepoGrants(removed),
     stopConversation: (userId, conversationId, opts) =>
       loop().stopConversation(userId, conversationId, opts),
     hasActiveRun: (conversationId) => loop().hasActiveRun(conversationId),
@@ -454,6 +458,14 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       storage.bots.list(userId).find((b) => b.primary)?.name ?? null,
     ...(recall ? { afterRun: recall.afterRun } : {}),
     authorize: approvals.authorize,
+    requestPermission: approvals.requestPermission,
+    isOwner,
+    toolCatalog,
+    isToolValid: (userId, tool) =>
+      toolNamesFor(userId).has(tool) || MCP_NAME.test(tool),
+    listGitAccounts: (userId) => gitRepos.listAccounts(userId),
+    onRemovedRepoGrants: (removed) =>
+      gitRepos.cleanupRemovedRepoGrants(removed),
     ...(deps.progressJudge ? { progressJudge: deps.progressJudge } : {}),
     subagents: {},
     specialists: DEFAULT_SPECIALISTS,
@@ -461,6 +473,14 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     onRunEnd: (userId, run) => {
       projects.onRunSettled(run);
       secrets.clearRun(userId, run.id);
+      approvals.clearRun(run.id);
+      const removedRepos = storage.permissionGrants.deleteForRun(
+        userId,
+        run.id,
+      );
+      if (removedRepos.length > 0) {
+        gitRepos.cleanupRemovedRepoGrants(removedRepos);
+      }
       void learner.consider(userId, run);
     },
     taskForConversation: (userId, conversationId) =>
