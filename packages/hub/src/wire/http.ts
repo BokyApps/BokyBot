@@ -30,6 +30,7 @@ import {
 import type { ClientConnection } from "../connection.ts";
 import { desktopRoutes } from "../desktop/index.ts";
 import { hubSettingsHandler, requireFeatures, turnedOff } from "../features.ts";
+import { gatewayRoutes } from "../gateways/index.ts";
 import { composeHandlers } from "../handler.ts";
 import type { HubApp } from "../http.ts";
 import type { createHubStatus } from "../hub-status.ts";
@@ -250,6 +251,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     connectors.remoteMcp.handler,
     connectors.gitRepos.handler,
     connectors.bridge.handler,
+    connectors.gateways.handler,
     desktop.handler,
     xEmbeds.handler,
     sweeps.storedSweep.handler,
@@ -340,6 +342,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
       call as (conn: ClientConnection, p: Record<string, unknown>) => unknown
     )(hubToolConnection(user, session), params);
   };
+  connectors.gateways.bindDispatch(dispatch);
   return { handler, dispatch };
 }
 
@@ -351,6 +354,7 @@ export interface WireRoutesDeps extends WireContext {
   desktop: WireNodes["desktop"];
   remoteMcp: WireConnectors["remoteMcp"];
   bridge: WireConnectors["bridge"];
+  gateways: WireConnectors["gateways"];
   proxy: WireAgent["proxy"];
   agent: WireAgent["agent"];
   projects: WireAgent["projects"];
@@ -407,6 +411,7 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
     })(app);
     deps.proxy.routes(app);
     bridgeRoutes({ bridge: deps.bridge, logger })(app);
+    gatewayRoutes({ gateways: deps.gateways, sessionUser, logger })(app);
     desktopRoutes({
       desktop: deps.desktop,
       sessionUser: (token) => accounts.sessionUser(token),

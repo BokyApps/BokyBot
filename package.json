@@ -9,7 +9,7 @@
     "apps/*"
   ],
   "scripts": {
-    "check": "biome check . && tsc --noEmit",
+    "check": "biome check . && NODE_OPTIONS=--max-old-space-size=4096 tsc --noEmit",
     "fix": "biome check --write .",
     "test": "bun test",
     "gate": "bun run scripts/gate.ts",

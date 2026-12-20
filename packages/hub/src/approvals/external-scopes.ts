@@ -13,6 +13,7 @@ const PREFIX_SCOPES: ReadonlyArray<readonly [string, BridgeReadScope]> = [
   ["repo_", "repo"],
   ["git_", "repo"],
   ["history_", "chat"],
+  ["bot_gateway", "chat"],
   ["device_", "device"],
   ["gui_", "device"],
   ["terminal_", "device"],

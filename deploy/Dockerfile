@@ -127,7 +127,7 @@ RUN set -eu; \
     mkdir -p /out/app; \
     bun run --filter @bokybot/ui build & \
     ui_pid=$!; \
-    bun build packages/hub/src/main.ts --target=bun --outfile=/out/app/hub.js \
+    bun build packages/hub/src/main.ts --target=bun --external better-sqlite3 --external sharp --external jimp --external audio-decode --external link-preview-js --outfile=/out/app/hub.js \
       && bun build packages/hub/src/runtimes/boky-mcp.ts --target=bun --outfile=/out/app/boky-mcp.js \
       && bun build packages/hub/src/runtimes/commandcode-hook.ts --target=bun --outfile=/out/app/commandcode-hook.js \
       && bun build packages/node/src/cli.ts --target=bun --external playwright --external playwright-core \
@@ -141,7 +141,8 @@ RUN set -eu; \
     cp -r packages/ui/dist /out/app/ui; \
     cp -r packages/hub/skills /out/skills; \
     cp -r packages/hub/registry /out/registry; \
-    cp -r packages/hub/src/memory/wiki/platform /out/app/platform
+    cp -r packages/hub/src/memory/wiki/platform /out/app/platform; \
+    bun -e 'import{cpSync}from"node:fs";import{dirname,join}from"node:path";const b=Bun.resolveSync("baileys/package.json","/app/packages/hub");const c=dirname(Bun.resolveSync("baileys-core/package.json",dirname(b)));cpSync(join(c,"dist/wasm"),"/out/app/wasm",{recursive:true});cpSync(join(c,"THIRD_PARTY_LICENSES.md"),"/out/app/wasm/THIRD_PARTY_LICENSES.md");'
 
 # Optional pre-built Android APKs (AA-07a): release builds may drop bokybot.apk (or legacy
 # bokybot-play.apk / bokybot-foss.apk) into deploy/android/. When none are present (dev builds),

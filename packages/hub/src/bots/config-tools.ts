@@ -946,13 +946,40 @@ async function snapshot(
     );
   }
   if (want("bots")) {
+    const gatewaysByBot = new Map<
+      string,
+      { count: number; enabledCount: number; platforms: Set<string> }
+    >();
+    try {
+      const gwList = arrOf(objectOf(await call("gateway.list")).gateways);
+      for (const rawGw of gwList) {
+        const g = objectOf(rawGw);
+        const bid = String(g.botId ?? "");
+        if (!bid) continue;
+        const entry = gatewaysByBot.get(bid) ?? {
+          count: 0,
+          enabledCount: 0,
+          platforms: new Set<string>(),
+        };
+        entry.count += 1;
+        if (g.enabled === true) entry.enabledCount += 1;
+        if (typeof g.platform === "string" && g.platform) {
+          entry.platforms.add(g.platform);
+        }
+        gatewaysByBot.set(bid, entry);
+      }
+    } catch {
+      // Gateway handler may be unavailable in isolated unit tests.
+    }
     out.bots = arrOf(objectOf(await call("bot.list")).bots)
       .filter((b) => objectOf(b).userId === userId)
       .slice(0, 256)
       .map((b) => {
         const e = objectOf(b);
+        const botId = String(e.id ?? "");
+        const gw = gatewaysByBot.get(botId);
         return {
-          id: String(e.id ?? ""),
+          id: botId,
           name: nameOf(String(e.name ?? "")),
           primary: e.primary === true,
           model: e.model,
@@ -968,6 +995,11 @@ async function snapshot(
           safetyPreset: e.safetyPreset,
           ownerReadSince: e.ownerReadSince,
           sharedMemory: e.sharedMemory === true,
+          gateways: {
+            count: gw?.count ?? 0,
+            enabledCount: gw?.enabledCount ?? 0,
+            platforms: gw ? [...gw.platforms] : [],
+          },
         };
       });
   }

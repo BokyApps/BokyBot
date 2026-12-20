@@ -94,6 +94,11 @@ describe("no raw secrets in the contract (PR-34)", () => {
     // rotated. The Hub stores only its SHA-256; no view, event or log carries it again.
     "ClientToHub bridge.create result .token",
     "ClientToHub bridge.rotateToken result .token",
+    // Per-Bot Messaging Gateways: write-only platform access tokens (Matrix/ntfy) sent
+    // only on create/rotate/test and sealed straight into Vault; never returned on views.
+    "ClientToHub gateway.create params .accessToken",
+    "ClientToHub gateway.rotateCredentials params .accessToken",
+    "ClientToHub gateway.test params .accessToken",
   ]);
 
   function walk(schema: unknown, at: string, out: string[]) {

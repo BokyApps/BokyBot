@@ -22,6 +22,7 @@
  */
 import type {
   ApprovalMode,
+  BotGatewayId,
   BotId,
   BrainRef,
   BrowserHelp,
@@ -1431,6 +1432,93 @@ export class HubClient {
     id: ExternalAppId,
   ): Promise<ResultOf<typeof ClientToHub, "bridge.testWebhook">> {
     return this.#request("bridge.testWebhook", { id });
+  }
+
+  // Per-Bot Messaging Gateways: Settings → Bots → Messaging Gateways (and Settings →
+  // Connectors). Write-only credentials go straight to Vault; views never carry them.
+
+  /** Lists the caller's messaging gateway bindings, optionally filtered to one bot. */
+  gatewayList(
+    botId?: BotId,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.list">> {
+    return this.#request("gateway.list", botId !== undefined ? { botId } : {});
+  }
+
+  /** Creates a new per-bot messaging gateway binding (defaults to fail-closed). */
+  gatewayCreate(
+    input: ParamsIn<typeof ClientToHub, "gateway.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.create">> {
+    return this.#request("gateway.create", input);
+  }
+
+  /** Updates a messaging gateway's config, allowlists, trigger mode, or enabled state. */
+  gatewayUpdate(
+    input: ParamsIn<typeof ClientToHub, "gateway.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.update">> {
+    return this.#request("gateway.update", input);
+  }
+
+  /** Replaces a gateway's write-only credentials in Vault and reconnects if enabled. */
+  gatewayRotateCredentials(
+    input: ParamsIn<typeof ClientToHub, "gateway.rotateCredentials">,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.rotateCredentials">> {
+    return this.#request("gateway.rotateCredentials", input);
+  }
+
+  /** Clears stored credentials (or unpairs a WhatsApp linked session) and disconnects. */
+  gatewayClearCredentials(
+    id: BotGatewayId,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.clearCredentials">> {
+    return this.#request("gateway.clearCredentials", { id });
+  }
+
+  /** Deletes a gateway binding, shreds its Vault credentials/DEK, and keeps chat history. */
+  gatewayDelete(
+    id: BotGatewayId,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.delete">> {
+    return this.#request("gateway.delete", { id });
+  }
+
+  /** Tests connectivity for a saved gateway or an unsaved draft config + credentials. */
+  gatewayTest(
+    input: ParamsIn<typeof ClientToHub, "gateway.test">,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.test">> {
+    return this.#request("gateway.test", input);
+  }
+
+  /** Starts or reconnects a gateway's outbound transport (and begins WhatsApp QR pairing). */
+  gatewayConnect(
+    id: BotGatewayId,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.connect">> {
+    return this.#request("gateway.connect", { id });
+  }
+
+  /** Cleanly disconnects a running gateway transport without deleting its credentials. */
+  gatewayDisconnect(
+    id: BotGatewayId,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.disconnect">> {
+    return this.#request("gateway.disconnect", { id });
+  }
+
+  /** Reads the current WhatsApp QR SVG data URL and pairing status for a gateway. */
+  gatewayQr(
+    id: BotGatewayId,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.qr">> {
+    return this.#request("gateway.qr", { id });
+  }
+
+  /** Lists recent rejected sender/group/approver attempts recorded without execution. */
+  gatewayBlockedList(
+    id: BotGatewayId,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.blocked.list">> {
+    return this.#request("gateway.blocked.list", { id });
+  }
+
+  /** Clears recorded blocked attempts for a gateway. */
+  gatewayBlockedClear(
+    id: BotGatewayId,
+  ): Promise<ResultOf<typeof ClientToHub, "gateway.blocked.clear">> {
+    return this.#request("gateway.blocked.clear", { id });
   }
 
   /** Connected GitHub and self-hosted Forgejo PAT accounts. */

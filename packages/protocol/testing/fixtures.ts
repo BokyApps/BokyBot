@@ -6,6 +6,7 @@ import type {
   Approval,
   Attachment,
   Bot,
+  BotGatewayView,
   BrowserHelp,
   Conversation,
   DesktopBoxView,
@@ -36,6 +37,7 @@ import type {
 import {
   ApprovalId,
   AttachmentId,
+  BotGatewayId,
   BotId,
   BrowserHelpId,
   ConnectorId,
@@ -98,6 +100,7 @@ export const ids = {
   desktopBox: DesktopBoxId.parse("dsb_desk0000001"),
   desktopHelp: DesktopHelpId.parse("dhf_help0001"),
   gitAccount: GitAccountId.parse("git_forgejo01"),
+  botGateway: BotGatewayId.parse("bgw_tg000001"),
   step: (n: number) =>
     TraceStepId.parse(`stp_step${String(n).padStart(4, "0")}`),
 };
@@ -679,6 +682,38 @@ export const gitRepo: GitRepoSummary = {
   cloneUrl: "https://git.example.com/acme/web-app.git",
 };
 
+export const botGateway: BotGatewayView = {
+  id: ids.botGateway,
+  userId: ids.owner,
+  botId: ids.boss,
+  platform: "telegram",
+  label: "Telegram Ops",
+  enabled: true,
+  status: "connected",
+  hasCredentials: true,
+  authHint: "••••7K2Q",
+  accountLabel: "@boky_ops_bot",
+  config: { platform: "telegram", pollTimeoutSec: 30 },
+  chatMode: "dm_only",
+  groupTriggerMode: "mention_or_reply",
+  allowedSenders: ["123456789"],
+  approverSenders: ["123456789"],
+  allowedGroups: [],
+  readScopes: [],
+  forwardOwnerReplies: false,
+  allowPrivateHost: false,
+  qrAvailable: false,
+  qrUpdatedAt: null,
+  qrExpiresAt: null,
+  blockedCount: 0,
+  threadCount: 1,
+  lastConnectedAt: T0 + 115_000,
+  lastMessageAt: T0 + 116_000,
+  lastError: null,
+  createdAt: T0,
+  updatedAt: T0 + 116_000,
+};
+
 export const events: Event[] = [
   {
     seq: 1,
@@ -991,5 +1026,17 @@ export const events: Event[] = [
     ts: T0 + 116_000,
     type: "device.update",
     data: { device: deviceUpdate },
+  },
+  {
+    seq: 49,
+    ts: T0 + 117_000,
+    type: "gateway.changed",
+    data: { gateway: botGateway },
+  },
+  {
+    seq: 50,
+    ts: T0 + 118_000,
+    type: "gateway.deleted",
+    data: { gatewayId: ids.botGateway, botId: ids.boss },
   },
 ];

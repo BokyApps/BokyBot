@@ -12,6 +12,13 @@ import {
   createRemoteMcp,
   type WakeRun,
 } from "../connectors/index.ts";
+import { createDefaultGatewayAdapterRegistry } from "../gateways/adapters/registry.ts";
+import {
+  createGatewayManager,
+  type GatewayAdapterRegistry,
+  type GatewayManager,
+} from "../gateways/index.ts";
+import { renderQrSvg } from "../gateways/qr.ts";
 import { createGitService, type GitService } from "../git/index.ts";
 import type { VaultItems } from "../vault-items/index.ts";
 import type { WireContext } from "./common.ts";
@@ -21,6 +28,7 @@ export interface WireConnectorsDeps extends WireContext {
   boot: WireStorage;
   vaultItems: VaultItems;
   accounts: Accounts;
+  gatewayAdapters?: GatewayAdapterRegistry;
 }
 
 export interface WireConnectors {
@@ -33,6 +41,7 @@ export interface WireConnectors {
   gitRepos: GitService;
   bindWake: (wake: WakeRun) => void;
   bridge: BridgeService;
+  gateways: GatewayManager;
 }
 
 export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
@@ -83,6 +92,16 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
   const purelymail = createPurelymail(mailDeps);
   const agentMail = createAgentMail({ ...mailDeps, purelymail });
   const bridge = createBridgeService({ storage, stream, vault, logger, now });
+  const gateways = createGatewayManager({
+    storage,
+    stream,
+    vault,
+    attachments,
+    logger,
+    now,
+    adapters: deps.gatewayAdapters ?? createDefaultGatewayAdapterRegistry(),
+    renderQrSvg,
+  });
   return {
     connectors,
     connectorHubTools,
@@ -92,6 +111,7 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     agentMail,
     gitRepos,
     bridge,
+    gateways,
     bindWake: (bound) => {
       wake = bound;
     },

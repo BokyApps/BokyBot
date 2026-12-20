@@ -51,6 +51,8 @@ export const ID_PREFIXES = {
   externalApp: "ext",
   // External Bot Bridge: one outbox item (a bot's outbound message or a run's reply).
   externalBridgeMessage: "ebm",
+  // Per-Bot Messaging Gateways: one bot-scoped messaging platform binding.
+  botGateway: "bgw",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -133,6 +135,8 @@ export const ExternalAppId = idSchema("externalApp");
 export type ExternalAppId = z.infer<typeof ExternalAppId>;
 export const ExternalBridgeMessageId = idSchema("externalBridgeMessage");
 export type ExternalBridgeMessageId = z.infer<typeof ExternalBridgeMessageId>;
+export const BotGatewayId = idSchema("botGateway");
+export type BotGatewayId = z.infer<typeof BotGatewayId>;
 
 const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"; // Crockford base32, lowercase
 

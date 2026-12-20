@@ -24,6 +24,27 @@ and year listed for each entry:
 - Source: <https://github.com/lobehub/lobe-icons>, npm `@lobehub/icons-static-svg` 1.102.0.
 - Licence: MIT, Copyright (c) 2023 LobeHub.
 
+### Baileys & baileys-core (WhatsApp Multi-Device gateway, MIT / BSD-3-Clause / Apache-2.0)
+
+- What: `baileys@7.2.4` and `baileys-core@0.6.1` (`dist/wasm/simd.wasm`, `dist/wasm/nosimd.wasm`)
+  used by the per-bot WhatsApp gateway adapter (`packages/hub/src/gateways/adapters/whatsapp.ts`,
+  staged into `/app/wasm` in the container image). Uses the MIT-licensed `libsignal@7.0.1` and
+  `baileys-core@0.6.1` WebAssembly Signal Protocol crates (with BSD-3-Clause, Apache-2.0, Zlib,
+  and Unicode-3.0 permissive crates; zero GPL/AGPL dependencies).
+- Source: <https://github.com/WhiskeySockets/Baileys> (`packages/core`), npm `baileys@7.2.4`,
+  `baileys-core@0.6.1`.
+- Licence: MIT, Copyright (c) 2026 Rajeh Taher / WhiskeySockets (`wacore-*` crates Copyright (c)
+  2025 João Lucas de Oliveira Lopes); permissive Rust crate notices shipped in
+  `baileys-core@0.6.1/THIRD_PARTY_LICENSES.md` and staged at `/app/wasm/THIRD_PARTY_LICENSES.md`
+  in the container image (`BSD-3-Clause`, `Apache-2.0`, `Zlib`, `Unicode-3.0`).
+
+### uqr (QR code SVG generator, MIT)
+
+- What: `uqr@0.1.3` used to render WhatsApp pairing QR codes to SVG data URLs
+  (`packages/hub/src/gateways/qr.ts`).
+- Source: <https://github.com/unjs/uqr>, npm `uqr@0.1.3`.
+- Licence: MIT, Copyright (c) Project Nayuki and Anthony Fu.
+
 ### Bundled skills (adapted, MIT)
 
 Several bundled skills under `packages/hub/skills/` were adapted for BokyBot from the following

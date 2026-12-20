@@ -147,6 +147,18 @@ import {
   MkdirResult,
 } from "./folders.ts";
 import {
+  BotGatewayView,
+  GATEWAY_MAX_BLOCKED,
+  GATEWAY_MAX_PER_USER,
+  GatewayBlockedAttemptView,
+  GatewayCreateParams,
+  GatewayQrResult,
+  GatewayRotateCredentialsParams,
+  GatewayTestParams,
+  GatewayTestResult,
+  GatewayUpdateParams,
+} from "./gateways.ts";
+import {
   BotRepoAccess,
   GitAccountAddParams,
   GitAccountUpdateParams,
@@ -164,6 +176,7 @@ import { HubSettingKey, HubSettings } from "./hub-settings.ts";
 import {
   ApprovalId,
   AttachmentId,
+  BotGatewayId,
   BotId,
   BrowserHelpId,
   ConnectorId,
@@ -2027,6 +2040,67 @@ export const ClientToHub = {
   "bridge.testWebhook": request(
     z.object({ id: ExternalAppId }),
     BridgeTestWebhookResult,
+  ),
+  /**
+   * Per-Bot Messaging Gateways: lists the caller's own bot gateway bindings (optionally
+   * filtered to one bot). Never returns credentials.
+   */
+  "gateway.list": request(
+    z.object({ botId: BotId.optional() }),
+    z.object({
+      gateways: z.array(BotGatewayView).max(GATEWAY_MAX_PER_USER),
+    }),
+  ),
+  /** Creates a new fail-closed messaging gateway binding for one of the caller's own bots. */
+  "gateway.create": request(
+    GatewayCreateParams,
+    z.object({ gateway: BotGatewayView }),
+  ),
+  /** Updates a gateway binding's label, config, allowlists, read scopes, or enabled flag. */
+  "gateway.update": request(
+    GatewayUpdateParams,
+    z.object({ gateway: BotGatewayView }),
+  ),
+  /** Replaces a gateway binding's Vault-sealed credentials and reconnects if enabled. */
+  "gateway.rotateCredentials": request(
+    GatewayRotateCredentialsParams,
+    z.object({ gateway: BotGatewayView }),
+  ),
+  /** Shreds a gateway binding's credentials and WhatsApp Signal auth state, and disconnects. */
+  "gateway.clearCredentials": request(
+    z.object({ id: BotGatewayId }),
+    z.object({ gateway: BotGatewayView }),
+  ),
+  /** Deletes a gateway binding, cryptographically shredding its Vault credentials/DEK. */
+  "gateway.delete": request(
+    z.object({ id: BotGatewayId }),
+    z.object({ ok: z.literal(true) }),
+  ),
+  /** Tests connectivity for a saved gateway binding or candidate config + credentials. */
+  "gateway.test": request(GatewayTestParams, GatewayTestResult),
+  /** Enables/connects a gateway binding immediately. */
+  "gateway.connect": request(
+    z.object({ id: BotGatewayId }),
+    z.object({ gateway: BotGatewayView }),
+  ),
+  /** Disconnects a gateway binding without deleting its credentials. */
+  "gateway.disconnect": request(
+    z.object({ id: BotGatewayId }),
+    z.object({ gateway: BotGatewayView }),
+  ),
+  /** Returns the current live WhatsApp pairing QR SVG data URL, if available. */
+  "gateway.qr": request(z.object({ id: BotGatewayId }), GatewayQrResult),
+  /** Lists recent blocked sender/group discovery entries (metadata only, zero message bodies). */
+  "gateway.blocked.list": request(
+    z.object({ id: BotGatewayId }),
+    z.object({
+      blocked: z.array(GatewayBlockedAttemptView).max(GATEWAY_MAX_BLOCKED),
+    }),
+  ),
+  /** Clears recorded blocked attempts for one gateway binding. */
+  "gateway.blocked.clear": request(
+    z.object({ id: BotGatewayId }),
+    z.object({ cleared: z.number().int().nonnegative() }),
   ),
   /** Clone or pull/sync the Git repositories attached to a bot into its workspace. */
   "git.bot.sync": request(
