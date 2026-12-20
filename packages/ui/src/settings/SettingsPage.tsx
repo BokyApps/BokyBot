@@ -336,13 +336,19 @@ export function SettingsPage({
           className="mt-3 rounded-card border border-border bg-surface"
         >
           <ul className="divide-y divide-border">
-            {shown.map((s) => (
+            {shown.map((s, i) => (
               <li key={s.id}>
                 <button
                   type="button"
                   aria-label={labelOf(s)}
                   aria-describedby={`settings-description-${s.id}`}
-                  className="flex min-h-14 w-full items-center gap-3 px-3 py-2 text-left hover:bg-surface-2"
+                  className={`flex min-h-14 w-full items-center gap-3 px-3 py-2 text-left transition-colors hover:bg-surface-2 focus-visible:relative focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                    i === 0 ? "rounded-t-[calc(var(--radius)-1px)]" : ""
+                  } ${
+                    i === shown.length - 1
+                      ? "rounded-b-[calc(var(--radius)-1px)]"
+                      : ""
+                  }`}
                   onClick={() => open(s.id)}
                 >
                   <span aria-hidden="true" className="w-6 text-center">

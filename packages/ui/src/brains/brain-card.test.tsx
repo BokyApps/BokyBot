@@ -289,3 +289,32 @@ test("a card opens when defaultOpen turns true after its first render, and can s
   await rtl.act(async () => rtl.fireEvent.click(header()));
   expect(header().getAttribute("aria-expanded")).toBe("false");
 });
+
+test("BrainCard clips hover corners inside its rounded border without clipping focus rings", async () => {
+  const view = rtl.render(
+    <ul>
+      <BrainCard
+        id="hover-test"
+        logo={<span>logo</span>}
+        title="Claude Code – Claude Work"
+        accent
+      >
+        <p>Actions</p>
+      </BrainCard>
+    </ul>,
+  );
+  const q = rtl.within(view.container);
+  const header = q.getByRole("button", { name: /Claude Code – Claude Work/ });
+  const card = header.closest("li") as HTMLElement;
+
+  // Wrapper avoids overflow-hidden so focus-visible rings stay crisp and unclipped.
+  expect(card.className).not.toContain("overflow-hidden");
+  expect(header.className).toContain("focus-visible:ring-2");
+  expect(header.className).toContain("rounded-[calc(var(--radius)-1px)]");
+  expect(header.className).not.toContain("rounded-t-[calc(var(--radius)-1px)]");
+
+  // Expanded header rounds only top corners so bottom meets the divider flush.
+  await rtl.act(async () => rtl.fireEvent.click(header));
+  expect(header.className).toContain("rounded-t-[calc(var(--radius)-1px)]");
+  expect(header.className).not.toContain("rounded-[calc(var(--radius)-1px)]");
+});

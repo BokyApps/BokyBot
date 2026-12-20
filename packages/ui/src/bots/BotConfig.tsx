@@ -495,7 +495,11 @@ export function BotConfig({
               aria-expanded={expanded}
               aria-controls={`bot-section-${id}`}
               onClick={() => toggle(id)}
-              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-card px-3 py-2 text-left text-sm font-medium text-fg hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              className={`flex min-h-11 w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm font-medium text-fg transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                expanded
+                  ? "rounded-t-[calc(var(--radius)-1px)]"
+                  : "rounded-[calc(var(--radius)-1px)]"
+              }`}
             >
               <span className={`${wraps}`}>{title}</span>
               <span

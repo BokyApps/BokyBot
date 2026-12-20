@@ -262,3 +262,48 @@ test("the phone index describes each row and opens only the requested panel", ()
     restore();
   }
 });
+
+test("the phone index rounds first and last row hover backgrounds inside the card border", () => {
+  const restore = phoneViewport();
+  try {
+    const view = rtl.render(
+      <SettingsPage
+        sections={{
+          bots: "bots panel",
+          brains: "brains panel",
+          security: "approval panel",
+        }}
+        replaceUrl={() => {}}
+      />,
+    );
+    const nav = rtl
+      .within(view.container)
+      .getByRole("navigation", { name: "Settings sections" });
+    expect(nav.className).not.toContain("overflow-hidden");
+    const buttons = rtl.within(nav).getAllByRole("button");
+    expect(buttons.length).toBe(3);
+    expect(buttons[0]?.className).toContain(
+      "rounded-t-[calc(var(--radius)-1px)]",
+    );
+    expect(buttons[0]?.className).not.toContain(
+      "rounded-b-[calc(var(--radius)-1px)]",
+    );
+    expect(buttons[1]?.className).not.toContain(
+      "rounded-t-[calc(var(--radius)-1px)]",
+    );
+    expect(buttons[1]?.className).not.toContain(
+      "rounded-b-[calc(var(--radius)-1px)]",
+    );
+    expect(buttons[2]?.className).toContain(
+      "rounded-b-[calc(var(--radius)-1px)]",
+    );
+    expect(buttons[2]?.className).not.toContain(
+      "rounded-t-[calc(var(--radius)-1px)]",
+    );
+    for (const btn of buttons) {
+      expect(btn.className).toContain("focus-visible:ring-2");
+    }
+  } finally {
+    restore();
+  }
+});
