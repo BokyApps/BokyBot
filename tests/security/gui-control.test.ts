@@ -12,6 +12,7 @@ import {
   type GuiRequest,
   type GuiWindow,
   type HelperTransport,
+  OverrideMonitor,
   registerGuiTools,
 } from "@bokybot/node";
 import type { DeviceId, ToolCallId, ToolDef } from "@bokybot/protocol";
@@ -217,5 +218,325 @@ describe("SEC-40: a password manager or banking app is never driven", () => {
         key: "enter",
       }),
     ).toMatchObject(refused);
+  });
+});
+
+interface DynamicNode {
+  role: string;
+  name: string;
+  value?: string;
+  isPassword?: boolean;
+  windowApp?: string;
+  windowTitle?: string;
+  bounds?: { x: number; y: number; width: number; height: number };
+  backendHandle?: { kind: "atspi"; busName: string; objectPath: string };
+  source: "atspi";
+}
+
+function dynamicHarness(initial: {
+  windows: GuiWindow[];
+  nodes: DynamicNode[];
+  override?: OverrideMonitor;
+}) {
+  const ops: string[] = [];
+  const state = {
+    windows: [...initial.windows],
+    nodes: [...initial.nodes],
+    pointer: { x: 650, y: 50 },
+  };
+  const override = initial.override ?? new OverrideMonitor();
+  const tools = new Map<string, { def: ToolDef; handler: Handler }>();
+  const transport: HelperTransport = {
+    async request(req: GuiRequest) {
+      ops.push(req.op);
+      switch (req.op) {
+        case "windows":
+          return {
+            id: req.id,
+            ok: true,
+            displays: [
+              {
+                id: "x11-0",
+                name: "X11 :0",
+                width: 1280,
+                height: 800,
+                primary: true,
+              },
+            ],
+            windows: state.windows,
+          };
+        case "a11y_tree":
+          return {
+            id: req.id,
+            ok: true,
+            available: true,
+            nodes: state.nodes,
+          };
+        case "a11y_act": {
+          const check = override.check();
+          if (!check.ok) {
+            return { id: req.id, ok: false, error: { code: check.code } };
+          }
+          const drift = override.checkPointerDrift(
+            state.pointer.x,
+            state.pointer.y,
+          );
+          if (!drift.ok) {
+            return { id: req.id, ok: false, error: { code: drift.code } };
+          }
+          return { id: req.id, ok: true };
+        }
+        case "mouse": {
+          const check = override.check();
+          if (!check.ok) {
+            return { id: req.id, ok: false, error: { code: check.code } };
+          }
+          const drift = override.checkPointerDrift(
+            state.pointer.x,
+            state.pointer.y,
+          );
+          if (!drift.ok) {
+            return { id: req.id, ok: false, error: { code: drift.code } };
+          }
+          state.pointer = {
+            x: req.x ?? state.pointer.x,
+            y: req.y ?? state.pointer.y,
+          };
+          override.recordBotPointer(state.pointer.x, state.pointer.y);
+          return {
+            id: req.id,
+            ok: true,
+            x: state.pointer.x,
+            y: state.pointer.y,
+          };
+        }
+        case "keyboard": {
+          const check = override.check();
+          if (!check.ok) {
+            return { id: req.id, ok: false, error: { code: check.code } };
+          }
+          return { id: req.id, ok: true };
+        }
+        case "screenshot":
+          return { id: req.id, ok: true, width: 1, height: 1, png: PNG_B64 };
+        case "panic":
+          override.panic();
+          return { id: req.id, ok: true };
+        case "resume":
+          override.resume();
+          return { id: req.id, ok: true };
+      }
+    },
+  };
+
+  registerGuiTools(
+    {
+      registerTool(def: ToolDef, handler: Handler) {
+        tools.set(def.spec.name, { def, handler });
+      },
+    } as unknown as Parameters<typeof registerGuiTools>[0],
+    {
+      enabled: true,
+      endpoint: "/tmp/bokybot-sec40-a11y/gui.sock",
+      checkEndpoint: () => true,
+      transport,
+    },
+  );
+  const run = (name: string, args: Record<string, unknown>) => {
+    const tool = tools.get(name);
+    if (!tool) throw new Error(`no tool ${name}`);
+    return tool.handler(tool.def.params.parse(args), {
+      callId: "call_sec40000002" as ToolCallId,
+      deviceId: "dev_sec40000002" as DeviceId,
+      risk: "exec",
+      signal: new AbortController().signal,
+      progress: () => {},
+    });
+  };
+  return { run, ops, state, override };
+}
+
+describe("SEC-40: AT-SPI2 exclusion, password redaction, TOCTOU pop-over, and physical override", () => {
+  test("protected-window controls are excluded from gui_windows(mode='tree') and password values are redacted", async () => {
+    const h = dynamicHarness({
+      windows: [VAULT, EDITOR],
+      nodes: [
+        {
+          role: "button",
+          name: "Copy Vault Password",
+          windowApp: "Bitwarden",
+          windowTitle: "My Vault — bank login",
+          bounds: { x: 20, y: 20, width: 140, height: 30 },
+          backendHandle: {
+            kind: "atspi",
+            busName: "org.bitwarden",
+            objectPath: "/copy",
+          },
+          source: "atspi",
+        },
+        {
+          role: "button",
+          name: "Save File",
+          windowApp: "code",
+          windowTitle: "notes.md",
+          bounds: { x: 640, y: 40, width: 90, height: 28 },
+          backendHandle: {
+            kind: "atspi",
+            busName: "org.code",
+            objectPath: "/save",
+          },
+          source: "atspi",
+        },
+        {
+          role: "password_text",
+          name: "SSH Passphrase",
+          isPassword: true,
+          value: "top-secret-passphrase-999",
+          windowApp: "code",
+          windowTitle: "notes.md",
+          bounds: { x: 640, y: 90, width: 180, height: 28 },
+          source: "atspi",
+        },
+      ],
+    });
+
+    const out = await h.run("gui_windows", { mode: "tree" });
+    expect(out.status).toBe("ok");
+    expect(out.output).toContain('button "Save File"');
+    expect(out.output).toContain("password, value redacted");
+    expect(out.output).not.toContain("Copy Vault Password");
+    expect(out.output).not.toContain("bank login");
+    expect(out.output).not.toContain("top-secret-passphrase-999");
+  });
+
+  test("TOCTOU vault window pop-over over snapshotted [e1] blocks BOTH pointer click and semantic DoAction", async () => {
+    const h = dynamicHarness({
+      windows: [EDITOR],
+      nodes: [
+        {
+          role: "button",
+          name: "Save File",
+          windowApp: "code",
+          windowTitle: "notes.md",
+          bounds: { x: 640, y: 40, width: 90, height: 28 },
+          backendHandle: {
+            kind: "atspi",
+            busName: "org.code",
+            objectPath: "/save",
+          },
+          source: "atspi",
+        },
+      ],
+    });
+
+    // Step 1: Take snapshot while only EDITOR is visible -> [e1] is Save File.
+    const snap = await h.run("gui_windows", { mode: "tree" });
+    expect(snap.status).toBe("ok");
+    expect(snap.output).toContain('[e1] button "Save File"');
+
+    // Step 2: Bitwarden pops up directly over [e1]'s coordinates (640..730, 40..68)!
+    h.state.windows = [
+      win({
+        id: "vault_popover",
+        app: "Bitwarden",
+        title: "Unlock Vault",
+        x: 600,
+        y: 0,
+        width: 400,
+        height: 400,
+        focused: true,
+      }),
+      EDITOR,
+    ];
+    h.ops.length = 0;
+
+    // Both pointer invocation AND semantic DoAction on [e1] MUST fail with gui_protected_app!
+    const ptr = await h.run("gui_mouse", {
+      action: "click",
+      ref: "e1",
+      invoke: "pointer",
+    });
+    expect(ptr).toMatchObject(refused);
+    expect(ptr.error?.message).not.toContain("Bitwarden");
+    expect(ptr.error?.message).not.toContain("Unlock Vault");
+
+    const sem = await h.run("gui_mouse", {
+      action: "click",
+      ref: "e1",
+      invoke: "semantic",
+    });
+    expect(sem).toMatchObject(refused);
+    expect(h.ops).not.toContain("mouse");
+    expect(h.ops).not.toContain("a11y_act");
+  });
+
+  test("physical mouse movement yields with user_intervened and Esc+Esc / portal close latch kill_switch", async () => {
+    const override = new OverrideMonitor();
+    const h = dynamicHarness({
+      windows: [EDITOR],
+      nodes: [
+        {
+          role: "button",
+          name: "Save File",
+          windowApp: "code",
+          windowTitle: "notes.md",
+          bounds: { x: 640, y: 40, width: 90, height: 28 },
+          backendHandle: {
+            kind: "atspi",
+            busName: "org.code",
+            objectPath: "/save",
+          },
+          source: "atspi",
+        },
+      ],
+      override,
+    });
+    await h.run("gui_windows", { mode: "tree" });
+
+    // Bot clicks once -> records pointer at (650, 50).
+    expect(
+      (await h.run("gui_mouse", { action: "click", x: 650, y: 50 })).status,
+    ).toBe("ok");
+
+    // User physically moves mouse 80px away -> next click yields with user_intervened.
+    h.state.pointer = { x: 730, y: 50 };
+    expect(
+      await h.run("gui_mouse", { action: "click", x: 660, y: 50 }),
+    ).toMatchObject({
+      status: "error",
+      error: { code: "user_intervened" },
+    });
+
+    // Resume, then double-Escape trips kill_switch blocking both pointer and semantic actions.
+    override.resume();
+    override.recordKeyEvent("Escape");
+    expect(override.recordKeyEvent("Escape")).toBe(true);
+
+    expect(
+      await h.run("gui_mouse", {
+        action: "click",
+        ref: "e1",
+        invoke: "semantic",
+      }),
+    ).toMatchObject({
+      status: "error",
+      error: { code: "kill_switch" },
+    });
+    expect(
+      await h.run("gui_keyboard", { action: "press", key: "enter" }),
+    ).toMatchObject({
+      status: "error",
+      error: { code: "kill_switch" },
+    });
+
+    // Wayland portal Session.Closed also latches kill_switch until resume().
+    override.resume();
+    override.onPortalSessionClosed();
+    expect(
+      await h.run("gui_mouse", { action: "click", x: 660, y: 50 }),
+    ).toMatchObject({
+      status: "error",
+      error: { code: "kill_switch" },
+    });
   });
 });

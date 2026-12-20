@@ -18,7 +18,11 @@
  * desktop portals (`wayland-backend.ts`, RA-11). macOS and Windows answer `no_backend`
  * for now: the node refuses a Windows pipe until its server SID can be checked (SEC-40).
  */
+import type { A11yNode } from "../a11y/index.ts";
+import { AtspiClient } from "./atspi.ts";
 import type { GuiDisplay, GuiRequest, GuiWindow } from "./helper.ts";
+import type { OverrideMonitor } from "./override.ts";
+import type { UiaProvider } from "./uia.ts";
 
 /** The refusals the node turns into a message (`helper.ts`'s `REFUSALS`). */
 export type BackendRefusal =
@@ -27,7 +31,11 @@ export type BackendRefusal =
   | "no_window_list"
   | "display_not_found"
   | "out_of_bounds"
-  | "unsupported";
+  | "unsupported"
+  | "user_intervened"
+  | "kill_switch"
+  | "stale_ref"
+  | "gui_protected_app";
 
 export class GuiBackendError extends Error {
   constructor(
@@ -42,6 +50,8 @@ export class GuiBackendError extends Error {
 
 export type MouseRequest = Extract<GuiRequest, { op: "mouse" }>;
 export type KeyboardRequest = Extract<GuiRequest, { op: "keyboard" }>;
+export type A11yTreeRequest = Extract<GuiRequest, { op: "a11y_tree" }>;
+export type A11yActRequest = Extract<GuiRequest, { op: "a11y_act" }>;
 
 export interface BackendScreenshot {
   /** The PNG, already size-checked by the node. */
@@ -58,6 +68,14 @@ export interface GuiBackend {
   mouse(request: MouseRequest): Promise<{ x: number; y: number }>;
   keyboard(request: KeyboardRequest): Promise<void>;
   windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }>;
+  /** Optional accessibility tree provider (AT-SPI2 on Linux, UIA on Windows). */
+  a11yTree?(
+    request: A11yTreeRequest,
+  ): Promise<{ available: boolean; nodes: A11yNode[] }>;
+  /** Optional background semantic action executor (cursorless). */
+  a11yAct?(request: A11yActRequest): Promise<void>;
+  /** Optional live cursor position query for physical-override drift detection. */
+  pointerPosition?(): Promise<{ x: number; y: number }>;
 }
 
 export interface CommandResult {
@@ -115,6 +133,10 @@ export interface X11BackendOptions {
   run?: RunCommand;
   /** Where a child's environment comes from. Default: `process.env`. */
   env?: Record<string, string | undefined>;
+  /** Optional physical-override and kill-switch monitor. */
+  override?: OverrideMonitor;
+  /** Optional AT-SPI2 client. Created lazily on demand when omitted. */
+  atspi?: AtspiClient;
 }
 
 /**
@@ -125,12 +147,16 @@ export class X11Backend implements GuiBackend {
   private readonly run: RunCommand;
   private readonly display: string | undefined;
   private readonly env: Record<string, string | undefined>;
+  private readonly override: OverrideMonitor | undefined;
+  private atspi: AtspiClient | undefined;
 
   constructor(options: X11BackendOptions = {}) {
     this.run = options.run ?? bunRunner;
     this.display =
       options.display ?? (options.env ?? process.env).DISPLAY ?? undefined;
     this.env = options.env ?? process.env;
+    this.override = options.override;
+    this.atspi = options.atspi;
   }
 
   /**
@@ -197,6 +223,14 @@ export class X11Backend implements GuiBackend {
   }
 
   async mouse(request: MouseRequest): Promise<{ x: number; y: number }> {
+    this.checkOverride();
+    if (this.override !== undefined) {
+      const live = await this.pointer();
+      const drift = this.override.checkPointerDrift(live.x, live.y);
+      if (!drift.ok) {
+        throw new GuiBackendError("user_intervened", "pointer moved by user");
+      }
+    }
     const button = BUTTONS[request.button];
     // The node's schema requires a position for these actions; a helper that is asked
     // anyway acts at the top left rather than at nothing.
@@ -253,7 +287,9 @@ export class X11Backend implements GuiBackend {
         break;
       }
     }
-    return this.pointer();
+    const after = await this.pointer();
+    this.override?.recordBotPointer(after.x, after.y);
+    return after;
   }
 
   /**
@@ -324,6 +360,7 @@ export class X11Backend implements GuiBackend {
   }
 
   async keyboard(request: KeyboardRequest): Promise<void> {
+    this.checkOverride();
     switch (request.action) {
       case "type": {
         // The text goes in on stdin, never in argv: it is the model's own words and
@@ -403,6 +440,55 @@ export class X11Backend implements GuiBackend {
       return /window id # (0x[0-9a-fA-F]+)/.exec(answer)?.[1]?.toLowerCase();
     } catch {
       return undefined;
+    }
+  }
+
+  async pointerPosition(): Promise<{ x: number; y: number }> {
+    return this.pointer();
+  }
+
+  async a11yTree(
+    request: A11yTreeRequest,
+  ): Promise<{ available: boolean; nodes: A11yNode[] }> {
+    const client = this.ensureAtspi();
+    const res = await client.getTree({
+      ...(request.interactiveOnly !== undefined
+        ? { interactiveOnly: request.interactiveOnly }
+        : {}),
+      ...(request.maxNodes !== undefined ? { maxNodes: request.maxNodes } : {}),
+    });
+    return { available: res.available, nodes: res.nodes };
+  }
+
+  async a11yAct(request: A11yActRequest): Promise<void> {
+    this.checkOverride();
+    if (request.handle.kind !== "atspi") {
+      throw new GuiBackendError("unsupported", "expected atspi handle");
+    }
+    const client = this.ensureAtspi();
+    const res = await client.performAction({
+      busName: request.handle.busName,
+      objectPath: request.handle.objectPath,
+      action: request.action,
+      ...(request.text !== undefined ? { text: request.text } : {}),
+      ...(request.childIndex !== undefined
+        ? { childIndex: request.childIndex }
+        : {}),
+    });
+    if (!res.ok) {
+      throw new GuiBackendError("unsupported", res.reason ?? "atspi_failed");
+    }
+  }
+
+  private ensureAtspi(): AtspiClient {
+    this.atspi ??= new AtspiClient({ env: this.env });
+    return this.atspi;
+  }
+
+  private checkOverride(): void {
+    const status = this.override?.check();
+    if (status !== undefined && !status.ok) {
+      throw new GuiBackendError(status.code, "override active");
     }
   }
 
@@ -506,6 +592,50 @@ function sameWindow(a: string, b: string): boolean {
   const left = Number.parseInt(a.replace(/^0x/i, ""), 16);
   const right = Number.parseInt(b.replace(/^0x/i, ""), 16);
   return Number.isFinite(left) && left === right;
+}
+
+/**
+ * Wires a Windows `UiaProvider` behind `GuiBackend` (a11yTree / a11yAct).
+ * Note: `checkGuiEndpoint` on `win32` remains refused until pipe SID checks land (SEC-40).
+ */
+export function withUiaProvider(
+  base: GuiBackend,
+  uia: UiaProvider,
+): GuiBackend {
+  const pointerPosition = base.pointerPosition;
+  return {
+    screenshot: (display) => base.screenshot(display),
+    mouse: (req) => base.mouse(req),
+    keyboard: (req) => base.keyboard(req),
+    windows: () => base.windows(),
+    ...(pointerPosition !== undefined
+      ? { pointerPosition: () => pointerPosition.call(base) }
+      : {}),
+    async a11yTree(request) {
+      const res = await uia.getTree({
+        ...(request.interactiveOnly !== undefined
+          ? { interactiveOnly: request.interactiveOnly }
+          : {}),
+        ...(request.maxNodes !== undefined
+          ? { maxNodes: request.maxNodes }
+          : {}),
+      });
+      return { available: res.available, nodes: res.nodes };
+    },
+    async a11yAct(request) {
+      if (request.handle.kind !== "uia") {
+        throw new GuiBackendError("unsupported", "expected uia handle");
+      }
+      const res = await uia.performAction({
+        runtimeId: request.handle.runtimeId,
+        action: request.action,
+        ...(request.text !== undefined ? { text: request.text } : {}),
+      });
+      if (!res.ok) {
+        throw new GuiBackendError("unsupported", res.reason ?? "uia_failed");
+      }
+    },
+  };
 }
 
 /**

@@ -14,14 +14,21 @@
  * has one, even if `DISPLAY` is also set: on Ubuntu GNOME that variable is XWayland,
  * whose windows are not the ones the user sees.
  */
+import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { consoleLogger } from "../log.ts";
-import { defaultGuiEndpoint } from "./helper.ts";
+import {
+  callHelper,
+  defaultGuiEndpoint,
+  type HelperTransport,
+  socketTransport,
+} from "./helper.ts";
 import type { GuiBackend } from "./helper-backend.ts";
 import { X11Backend } from "./helper-backend.ts";
 import { startHelperServer } from "./helper-server.ts";
+import { OverrideMonitor } from "./override.ts";
 import { WaylandBackend } from "./wayland-backend.ts";
 
 type Env = Record<string, string | undefined>;
@@ -30,10 +37,14 @@ const HELP = `bokybot-gui-helper: answer a BokyBot node's GUI control requests
 
 Usage:
   bokybot-gui-helper [--socket <path>]
+  bokybot-gui-helper --panic [--socket <path>]
+  bokybot-gui-helper --resume [--socket <path>]
 
 Options:
-  --socket <path>  Where to listen (env: BOKY_GUI_SOCKET). Default: the per-user
-                    address for this platform.
+  --socket <path>  Where to listen or connect (env: BOKY_GUI_SOCKET). Default: the
+                    per-user address for this platform.
+  --panic          Latch the emergency kill switch on the running helper.
+  --resume         Clear the kill switch / override latch on the running helper.
   -h, --help       Show this help.
 
 Environment:
@@ -60,6 +71,8 @@ export interface HelperCliOptions {
   uid?: number;
   /** Stops the helper when the call returns. Defaults to running until a signal. */
   waitFor?: (stop: () => void) => Promise<void>;
+  /** Injectable transport for `--panic` / `--resume` subcommands. */
+  transport?: HelperTransport;
 }
 
 /**
@@ -90,7 +103,39 @@ export async function main(
     io.err("bokybot-gui-helper: Windows is not supported yet (SEC-40)\n");
     return 2;
   }
-  const backend = backendFor(env);
+
+  const isPanic = argv.includes("--panic");
+  const isResume = argv.includes("--resume");
+  if (isPanic && isResume) {
+    io.err("bokybot-gui-helper: pass either --panic or --resume, not both\n");
+    return 2;
+  }
+  if (isPanic || isResume) {
+    const socket = socketPath(argv, env, platform, uid);
+    const op = isPanic ? "panic" : "resume";
+    const res = await callHelper(
+      { id: randomUUID(), op },
+      {
+        endpoint: socket,
+        timeoutMs: 5_000,
+        signal: new AbortController().signal,
+        transport: options.transport ?? socketTransport,
+      },
+    );
+    if (!res.ok) {
+      io.err(`bokybot-gui-helper: ${res.error.message}\n`);
+      return 2;
+    }
+    io.out(
+      isPanic
+        ? "bokybot-gui-helper: kill switch latched\n"
+        : "bokybot-gui-helper: GUI control resumed\n",
+    );
+    return 0;
+  }
+
+  const override = new OverrideMonitor();
+  const backend = backendFor(env, override);
   if (backend === null) {
     io.err(
       "bokybot-gui-helper: no display session: set WAYLAND_DISPLAY (Wayland) or DISPLAY (X11)\n",
@@ -110,6 +155,7 @@ export async function main(
   const server = startHelperServer({
     endpoint: socket,
     backend,
+    override,
   });
   // The node's own check refuses a socket anyone but this uid may open.
   chmodSync(socket, 0o600);
@@ -133,14 +179,26 @@ export async function main(
  * The backend for this session: Wayland whenever the session has one, even with
  * `DISPLAY` set (on Ubuntu GNOME that is XWayland), then X11, then nothing.
  */
-export function backendFor(env: Env): GuiBackend | null {
+export function backendFor(
+  env: Env,
+  override?: OverrideMonitor,
+): GuiBackend | null {
   const wayland =
     (env.WAYLAND_DISPLAY !== undefined && env.WAYLAND_DISPLAY !== "") ||
     (env.XDG_SESSION_TYPE ?? "").toLowerCase() === "wayland";
-  if (wayland) return new WaylandBackend({ env });
+  if (wayland) {
+    return new WaylandBackend({
+      env,
+      ...(override !== undefined ? { override } : {}),
+    });
+  }
   const display = env.DISPLAY;
   if (display !== undefined && display !== "") {
-    return new X11Backend({ display, env });
+    return new X11Backend({
+      display,
+      env,
+      ...(override !== undefined ? { override } : {}),
+    });
   }
   return null;
 }
