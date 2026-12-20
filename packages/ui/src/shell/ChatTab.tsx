@@ -61,7 +61,12 @@ import {
 } from "../chat/approval-confirm.ts";
 import { useChatVoice } from "../chat/ChatVoice.tsx";
 import { clearDraft } from "../chat/drafts.ts";
-import { ChatView, type ComposerSeed, failedSinceSuccess } from "../chat/index";
+import {
+  ChatView,
+  type ComposerSeed,
+  failedSinceSuccess,
+  latestBotConversation,
+} from "../chat/index";
 import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
 import { CONNECTION_NOTE } from "../devices/DevicesView";
 import { screenSessionKey } from "../devices/ScreenSessionNotice.tsx";
@@ -526,22 +531,30 @@ export function ChatTab({
   }, []);
 
   /**
-   * OB-61/OB-81: picking a bot opens its main chat — the user's one continuous chat with it.
-   * A bot whose main chat does not exist yet (first use) opens ready to compose; the first
-   * message, sent with `botId` and no `conversationId`, makes the main chat on the Hub.
-   * Topical chats are opened from the chats column, never by picking the bot. OB-81: it is a
-   * move like any other, so Back returns to the chat that was open before it — a drawer left
-   * beneath the new entry is the chat list Back should show.
+   * OB-61/OB-81: opens a bot's main chat (or fresh main-chat draft when it has none yet).
+   * Used when clicking an already-expanded bot header while viewing a topical chat, when
+   * main chat is the bot's newest chat, or for Settings "Ask Boss" prompts.
    */
-  const openBot = useCallback(
+  const openBotMain = useCallback(
     (botId: Bot["id"]) => {
       // Picking the bot whose main chat is already open is not a move: a push here would
       // make Back show the same chat twice (OB-81).
-      const main = conversations.find(
+      const main = chatConversations.find(
         (c) =>
           c.botId === botId && c.kind === "main" && c.archivedAt === undefined,
       );
-      if (main !== undefined && nav?.state.conversationId === main.id) return;
+      const onChatScreen =
+        pane === undefined &&
+        nav?.state.screen === "chats" &&
+        nav?.state.overlay === undefined;
+      if (
+        onChatScreen &&
+        ((main !== undefined && nav?.state.conversationId === main.id) ||
+          (nav?.state.conversationId === undefined &&
+            nav?.state.botId === botId))
+      ) {
+        return;
+      }
       clearTraceBeforeNav();
       nav?.push({
         screen: "chats",
@@ -551,7 +564,55 @@ export function ChatTab({
         page: undefined,
       });
     },
-    [clearTraceBeforeNav, conversations, nav],
+    [chatConversations, clearTraceBeforeNav, nav, pane],
+  );
+
+  /**
+   * Clicking a bot card opens its most recently active chat (topical or main, matching the
+   * preview snippet under the bot's name). When the bot is already open and expanded in the
+   * sidebar or mobile drawer (`toggleToMainIfActive`), clicking its header switches to its
+   * main chat so main chat always remains one click away.
+   */
+  const openBot = useCallback(
+    (botId: Bot["id"], options?: { toggleToMainIfActive?: boolean }) => {
+      const currentBotId = selected?.botId ?? starting?.id;
+      if (
+        options?.toggleToMainIfActive &&
+        pane === undefined &&
+        botId === currentBotId
+      ) {
+        openBotMain(botId);
+        return;
+      }
+      const latest = latestBotConversation(chatConversations, botId);
+      if (latest !== undefined && latest.kind !== "main") {
+        const onChatScreen =
+          pane === undefined &&
+          nav?.state.screen === "chats" &&
+          nav?.state.overlay === undefined;
+        if (onChatScreen && nav?.state.conversationId === latest.id) return;
+        clearTraceBeforeNav();
+        nav?.push({
+          screen: "chats",
+          conversationId: openedHere(latest.id),
+          botId: undefined,
+          overlay: undefined,
+          page: undefined,
+        });
+        return;
+      }
+      openBotMain(botId);
+    },
+    [
+      chatConversations,
+      clearTraceBeforeNav,
+      nav,
+      openBotMain,
+      openedHere,
+      pane,
+      selected?.botId,
+      starting?.id,
+    ],
   );
 
   // AA-02: native's `open` and the fragment deep links both land here. A bot with
@@ -605,13 +666,13 @@ export function ChatTab({
       if (text === undefined) return;
       const primary = bots.find((bot) => bot.primary) ?? bots[0];
       if (!primary) return;
-      openBot(primary.id);
+      openBotMain(primary.id);
       onBossDraft?.(text);
     };
     ask();
     window.addEventListener(BOSS_CHAT_REQUESTED, ask);
     return () => window.removeEventListener(BOSS_CHAT_REQUESTED, ask);
-  }, [bots, botsLoaded, connection, onBossDraft, openBot]);
+  }, [bots, botsLoaded, connection, onBossDraft, openBotMain]);
 
   // OB-81: an id the store does not know is not a chat. It is a state correction, so the
   // entry is replaced rather than pushed, and the list shows as the design asks. A chat this
@@ -1058,8 +1119,9 @@ export function ChatTab({
         messages={messages}
         bots={bots}
         activeBotId={selected?.botId ?? starting?.id}
-        // OB-44/OB-81: picking a bot leaves the pane and opens its chat, as a history entry.
-        onSelectBot={(botId) => openBot(botId)}
+        // OB-44/OB-81: picking a bot leaves the pane and opens its latest chat (or switches
+        // to its main chat when clicking an already-expanded bot card).
+        onSelectBot={(botId) => openBot(botId, { toggleToMainIfActive: true })}
         starting={starting}
         activity={activity}
         initialComposer={initialComposer}

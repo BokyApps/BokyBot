@@ -12,8 +12,10 @@
 export type { Activity } from "./activity.ts";
 export {
   avatarState,
+  botLiveConversations,
   dominantState,
   failedSinceSuccess,
+  latestBotConversation,
   previewText,
   runErrorHint,
   touchedDeviceIds,

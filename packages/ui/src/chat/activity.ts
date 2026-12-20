@@ -3,7 +3,7 @@
  * `ChatView.tsx` (RF-16): the avatar states the bot rows and replies show, the failure
  * hints under a failed run, the devices a run touched, and a bot row's one-line preview.
  */
-import type { Run, TraceStep } from "@bokybot/protocol";
+import type { Bot, Conversation, Run, TraceStep } from "@bokybot/protocol";
 import type { State } from "../bots/pixel-avatar.ts";
 import { matchPlaceholder } from "../quarantine/quarantine.ts";
 
@@ -140,6 +140,35 @@ function stripMarkdownPreview(text: string): string {
     .replace(/(^|[\s(])(\*|_)([^*_]+)\2(?=[\s).,!?;:]|$)/g, "$1$3")
     .replace(/^\s*[-*+]\s+/gm, "")
     .replace(/^\s*>\s?/gm, "");
+}
+
+/**
+ * Live (non-archived) conversations belonging to `botId`, sorted most recently active first
+ * (`updatedAt DESC`, `createdAt DESC`, `id ASC` — matching `selectConversations`).
+ */
+export function botLiveConversations(
+  conversations: readonly Conversation[],
+  botId: Bot["id"],
+): Conversation[] {
+  return conversations
+    .filter((c) => c.botId === botId && c.archivedAt === undefined)
+    .sort(
+      (a, b) =>
+        b.updatedAt - a.updatedAt ||
+        b.createdAt - a.createdAt ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
+}
+
+/**
+ * The conversation a bot card opens when clicked from another bot or the collapsed list:
+ * its most recently active live chat (topical or main), matching its preview snippet.
+ */
+export function latestBotConversation(
+  conversations: readonly Conversation[],
+  botId: Bot["id"],
+): Conversation | undefined {
+  return botLiveConversations(conversations, botId)[0];
 }
 
 /** A bot row's one-line preview: untrusted text, flattened to one line, kept short. */

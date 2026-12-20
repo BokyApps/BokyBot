@@ -8,7 +8,12 @@ import { type ReactNode, useState } from "react";
 import { BotAvatar, STATE_DOT, stateLabel } from "../bots/BotAvatar.tsx";
 import { useHoldToReorder } from "../bots/bot-order.ts";
 import type { State } from "../bots/pixel-avatar.ts";
-import { type Activity, dominantState, previewText } from "./activity.ts";
+import {
+  type Activity,
+  botLiveConversations,
+  dominantState,
+  previewText,
+} from "./activity.ts";
 
 function botRowState(
   b: Bot,
@@ -23,7 +28,7 @@ function botRowState(
   primaryId: Bot["id"] | undefined,
 ) {
   const botChats = conversations.filter((c) => c.botId === b.id);
-  const liveChats = botChats.filter((c) => c.archivedAt === undefined);
+  const liveChats = botLiveConversations(conversations, b.id);
   const mainChat = liveChats.find((c) => c.kind === "main") ?? botChats[0];
   const id = mainChat?.id;
   const open = b.id === activeBotId;
@@ -35,9 +40,9 @@ function botRowState(
       ? dominantState(liveChats.map((c) => stateOf(b.id, c.id)))
       : stateOf(b.id, id);
   const star = b.id === primaryId;
-  const preview = previewText(
-    (botChats[0]?.id ? activity[botChats[0].id]?.preview : undefined) ??
-      (id ? activity[id]?.preview : undefined),
+  const preview = liveChats.reduce<string | undefined>(
+    (found, c) => found ?? previewText(activity[c.id]?.preview),
+    undefined,
   );
   const ariaLabel = `${b.name}${star ? ", primary bot" : ""}, ${stateLabel(state)}${
     unreadCount > 0 ? `, ${unreadCount} unread` : ""
@@ -148,15 +153,16 @@ export function BotList({
           className="flex flex-col items-center gap-2 p-1"
         >
           {shown.map((b) => {
-            const { id, unreadCount, state, star, ariaLabel } = botRowState(
-              b,
-              conversations,
-              activeBotId,
-              unread,
-              activity,
-              stateOf,
-              primary?.id,
-            );
+            const { id, open, unreadCount, state, star, ariaLabel } =
+              botRowState(
+                b,
+                conversations,
+                activeBotId,
+                unread,
+                activity,
+                stateOf,
+                primary?.id,
+              );
             const row = drag.rowDrag(b.id);
             return (
               <li
@@ -168,9 +174,13 @@ export function BotList({
               >
                 <button
                   type="button"
-                  aria-current={b.id === activeBotId ? "true" : undefined}
+                  aria-current={open ? "true" : undefined}
                   aria-label={ariaLabel}
-                  title={b.name}
+                  title={
+                    open && !mainSelected
+                      ? `${b.name} · Open main chat`
+                      : b.name
+                  }
                   onClick={() => onSelectBot(b.id)}
                   {...(star ? {} : row.handlers)}
                   className="relative grid size-12 touch-manipulation select-none place-items-center rounded-card p-1 [-webkit-touch-callout:none] hover:bg-surface-2 aria-[current=true]:bg-surface-2"
@@ -257,6 +267,14 @@ export function BotList({
                   primary?.id,
                 );
               const row = drag.rowDrag(b.id);
+              const rowTitle =
+                open && !mainSelected
+                  ? !star && hint
+                    ? `Open main chat · ${hint}`
+                    : "Open main chat"
+                  : !star && hint
+                    ? hint
+                    : undefined;
               return (
                 <li
                   key={b.id}
@@ -274,7 +292,7 @@ export function BotList({
                     // The name, the state and the preview, in one sentence for a screen reader.
                     aria-label={ariaLabel}
                     {...(open ? { "aria-expanded": true } : {})}
-                    {...(!star && hint ? { title: hint } : {})}
+                    {...(rowTitle ? { title: rowTitle } : {})}
                     {...(!star && onReorder
                       ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown" }
                       : {})}
