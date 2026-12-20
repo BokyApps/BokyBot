@@ -1,8 +1,10 @@
 # @bokybot/desktop (U-20)
 
-The Tauri 2 desktop app for **Windows and Linux** (macOS is paused, PLAN §11). Its window shows
-your Hub's page, it runs the compiled node as a sidecar, and it adds a tray icon, autostart,
-automatic pairing and auto-update.
+The Tauri 2 desktop app for **Linux, Windows, and macOS** (`.deb`, `.AppImage`, `.exe` NSIS, `.msi`, `.dmg`).
+Its main window loads your configured Hub's page, supports managing multiple Hubs from the local
+Hub Manager / tray menu, and offers a 1-click installer for the persistent per-user `bokybot-node`
+background service (`systemd --user` on Linux, `launchd` LaunchAgent on macOS, Scheduled Task
+`BokyBotNode` on Windows) alongside auto-pairing and auto-update support.
 
 ## Layout
 
@@ -34,21 +36,33 @@ the codes filled in: "Add this computer". One click approves through `autoPair`.
 only a request whose key fingerprint is the one the sidecar printed (T1.03), and the Hub's
 fresh-sign-in step still applies (T2.15). Abuse cases: `tests/security/desktop-autopair.test.ts`.
 
-## Develop
+## Develop & Build
 
 ```sh
 bun test apps/desktop                # the TypeScript core
 bun run --cwd apps/desktop sidecar   # build the node the app bundles as its sidecar
-bunx tauri dev                       # the app (needs the Rust toolchain + Tauri prereqs)
+cd apps/desktop && bunx @tauri-apps/cli@2 dev   # dev build (needs Rust + Tauri v2 prereqs)
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml   # the shell's pure helpers
+```
+
+To produce an unsigned local installer bundle (`.deb`/`.AppImage`, `.exe`/`.msi`, or `.dmg`) before
+release updater keys are configured in `tauri.conf.json`:
+
+```sh
+# Linux / macOS
+cd apps/desktop && BOKY_ALLOW_UNSIGNED_BUILD=1 bunx @tauri-apps/cli@2 build
+
+# Windows (PowerShell)
+cd apps/desktop; $env:BOKY_ALLOW_UNSIGNED_BUILD = "1"; bunx @tauri-apps/cli@2 build
 ```
 
 The sidecar step comes first: Tauri refuses to build without the node binary it bundles
 (`bundle > externalBin`), and `cargo test` builds that same crate. The Rust toolchain has to
 be a recent one — the Tauri 2 crates need rustc 1.90 or newer.
 
-A release build refuses to run while `tauri.conf.json` still has the updater placeholders
-(`build.rs`); the real endpoint and key come from the release pipeline (D-12, X-05).
+A signed release build refuses to run while `tauri.conf.json` still has the updater placeholders
+(`build.rs`) unless `BOKY_ALLOW_UNSIGNED_BUILD=1` is set; the real endpoint and key come from the
+release pipeline (D-12, X-05).
 
 The updater is built without its `zip` feature (the `zip` 4.x crate has unfixed Critical/High
 advisories), so update artifacts must stay Tauri 2's native format (`createUpdaterArtifacts: true`), not
