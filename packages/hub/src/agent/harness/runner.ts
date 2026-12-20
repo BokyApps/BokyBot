@@ -87,11 +87,11 @@ const HUB_UNTRUSTED_FENCE_RE = /(?:<<<)?UNTRUSTED-[0-9a-f]{8,32}/i;
 
 function isHubMcpRuntimeCall(
   tool: string,
-  args: Record<string, unknown>,
+  args: Record<string, unknown> | undefined,
 ): boolean {
   if (tool.startsWith("mcp_hub_") || tool.startsWith("mcp_boky_")) return true;
   return (
-    typeof args.name === "string" &&
+    typeof args?.name === "string" &&
     (args.name.startsWith("mcp_hub_") || args.name.startsWith("mcp_boky_"))
   );
 }
@@ -564,7 +564,9 @@ export async function executeRuntime(
           !folders.deviceId)
       ) {
         outcome = "allow";
-        if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
+        if (!scope.ownFiles && !isHubMcpRuntimeCall(req.tool, req.args)) {
+          markTainted([runtimeSourceOf(req.tool)]);
+        }
         return "allow";
       }
       const verdict = await options.authorize({
@@ -602,7 +604,9 @@ export async function executeRuntime(
       approvalId = verdict.approvalId;
       if (verdict.decision !== "allow") return "deny";
       outcome = "allow";
-      if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
+      if (!scope.ownFiles && !isHubMcpRuntimeCall(req.tool, req.args)) {
+        markTainted([runtimeSourceOf(req.tool)]);
+      }
       return "allow";
     } catch (e) {
       if (!signal.aborted) {
@@ -909,7 +913,9 @@ export async function executeRuntime(
         const call = calls.get(event.id);
         if (!call) continue;
         // OB-23: denied calls never ran; own-file reads don't taint.
-        if (!call.ownFiles && event.status !== "denied")
+        // Hub MCP calls (tool_search, tool_describe, tool_call) manage their own exact
+        // taint inside the Hub tool pipeline; don't double-taint clean schema lookups.
+        if (!call.ownFiles && !call.isHubMcp && event.status !== "denied")
           markTainted([call.source]);
         // Hub MCP tools are already scanned & quarantined by the Hub MCP dispatcher under
         // their real device/file/tool source; never double-quarantine their JSON-escaped
