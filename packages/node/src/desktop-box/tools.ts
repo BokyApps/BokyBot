@@ -18,21 +18,25 @@
  * `ask_person` hands the box to the run's owner through the Hub and answers one fixed
  * sentence — nothing the person does inside the desktop comes back.
  */
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   DESKTOP_HELP_DONE,
   DESKTOP_HELP_TIMEOUT,
   type DesktopBoxId,
   type DesktopBoxView,
 } from "@bokybot/protocol";
+import { RefStore } from "../a11y/index.ts";
 import type { Node } from "../node.ts";
 import type { ToolArgs, ToolContext, ToolOutput } from "../registry.ts";
-import { catArgv, rmArgv, screenshotArgv, xdotoolArgv } from "./argv.ts";
-import { desktopTool, MAX_PNG_BYTES } from "./def.ts";
+import {
+  executeDesktopAction,
+  executeDesktopBatch,
+  pngSize,
+} from "./actions.ts";
+import { desktopTool } from "./def.ts";
 import { type DesktopHandoffResult, waitForDesktopHandoff } from "./handoff.ts";
 import { DesktopError, type DesktopManager } from "./manager.ts";
+
+export { pngSize };
 
 export interface DesktopBoxToolOptions {
   manager: DesktopManager;
@@ -50,6 +54,10 @@ export interface DesktopBoxToolOptions {
    * instead. Default 60 s; tests inject a smaller one so no test sleeps a real minute.
    */
   startWaitMs?: number;
+  /** Optional shared `RefStore` scoped by `desktop:<boxId>`. */
+  refStore?: RefStore;
+  /** Optional redactor hook for belt-and-suspenders snapshot sanitization. */
+  redact?: (text: string) => string;
 }
 
 type DesktopArgs = ToolArgs<typeof desktopTool>;
@@ -139,47 +147,13 @@ function pickBox(
   return { ok: true, box: only };
 }
 
-/** A fresh mode-0700 directory per process, like the GUI tool's capture directory. */
-let shotDir: Promise<string> | undefined;
-async function hostScreenshotPath(
-  directory: string | undefined,
-  callId: string,
-): Promise<string> {
-  if (directory !== undefined) {
-    return join(directory, `${callId.replace(/[^A-Za-z0-9_-]/g, "_")}.png`);
-  }
-  shotDir ??= mkdtemp(join(tmpdir(), "bokybot-desktop-"));
-  const dir = await shotDir.catch((error) => {
-    shotDir = undefined;
-    throw error;
-  });
-  return join(dir, `${callId.replace(/[^A-Za-z0-9_-]/g, "_")}.png`);
-}
-
-/** PNG magic and its IHDR size; null for anything else (a text error page, an empty file). */
-export function pngSize(
-  bytes: Uint8Array,
-): { width: number; height: number } | null {
-  if (bytes.byteLength < 24) return null;
-  const magic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  for (let i = 0; i < magic.length; i++) {
-    if (bytes[i] !== magic[i]) return null;
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return { width: view.getUint32(16), height: view.getUint32(20) };
-}
-
-/** `left`/`right`/`middle` → xdotool's button number. */
-function buttonNumber(button: "left" | "right" | "middle"): number {
-  return button === "left" ? 1 : button === "middle" ? 2 : 3;
-}
-
 export function registerDesktopTool(
   node: Node,
   options: DesktopBoxToolOptions,
 ): void {
   const manager = options.manager;
   const display = options.display ?? ":1";
+  const refStore = options.refStore ?? new RefStore();
 
   node.registerTool(
     desktopTool,
@@ -241,137 +215,36 @@ export function registerDesktopTool(
     const box = picked.box;
     const id = box.id as DesktopBoxId;
 
-    switch (args.action) {
-      case "open":
-        return ok(
-          `The desktop is running (${id}). An Open desktop button is shown to the user right in chat. ` +
-            "To pause and wait while the person finishes something themselves " +
-            "(a CAPTCHA, a 2FA code, a sign-in), call ask_person with a one-line reason.",
-        );
-      case "screenshot": {
-        const name = `desktop-${ctx.callId.replace(/[^A-Za-z0-9_-]/g, "_")}.png`;
-        const inBox = `/tmp/bokybot-${name}`;
-        const shot = await manager.exec(
-          id,
-          screenshotArgv(id, inBox, display),
-          ctx.signal,
-        );
-        if (shot.code !== 0) {
-          return fail(
-            "screenshot_failed",
-            "The desktop did not take a screenshot.",
-          );
-        }
-        const read = await manager.exec(id, catArgv(id, inBox), ctx.signal);
-        // The temporary file is not needed once the bytes are here; a failure to remove it
-        // is not worth failing the call over.
-        await manager
-          .exec(id, rmArgv(id, inBox), ctx.signal)
-          .catch(() => undefined);
-        const size = pngSize(read.stdout);
-        if (read.code !== 0 || size === null) {
-          return fail(
-            "screenshot_failed",
-            "The desktop did not take a screenshot.",
-          );
-        }
-        if (read.stdout.byteLength > MAX_PNG_BYTES) {
-          return fail(
-            "too_large",
-            "The screenshot is larger than BokyBot keeps.",
-          );
-        }
-        const path = await hostScreenshotPath(
-          options.screenshotDir,
-          ctx.callId,
-        );
-        await writeFile(path, read.stdout, { mode: 0o600 });
-        return {
-          status: "ok",
-          output: `screenshot of the desktop (${size.width}×${size.height}), saved to ${path}`,
-          images: [{ path, mediaType: "image/png", name: "desktop.png" }],
-        };
-      }
-      case "click": {
-        if (args.x === undefined || args.y === undefined) {
-          return fail("invalid_args", "A click needs x and y.");
-        }
-        const repeat = args.double === true ? "2" : "1";
-        const argv = xdotoolArgv(id, display, [
-          "mousemove",
-          String(args.x),
-          String(args.y),
-          "click",
-          "--repeat",
-          repeat,
-          String(buttonNumber(args.button ?? "left")),
-        ]);
-        const result = await manager.exec(id, argv, ctx.signal);
-        if (result.code !== 0) {
-          return fail("click_failed", "The click did not reach the desktop.");
-        }
-        return {
-          status: "ok",
-          output: `clicked ${args.double === true ? "twice " : ""}at (${args.x}, ${args.y})`,
-        };
-      }
-      case "type": {
-        if (args.text === undefined) {
-          return fail("invalid_args", "Typing needs text.");
-        }
-        const count = [...args.text].length;
-        const argv = xdotoolArgv(id, display, [
-          "type",
-          "--clearmodifiers",
-          "--delay",
-          "12",
-          "--",
-          args.text,
-        ]);
-        const result = await manager.exec(id, argv, ctx.signal);
-        if (result.code !== 0) {
-          return fail("type_failed", "The text did not reach the desktop.");
-        }
-        // Never the text itself: it may be a password typed into a box (N-20's rule).
-        return {
-          status: "ok",
-          output: `typed ${count} character${count === 1 ? "" : "s"}`,
-        };
-      }
-      case "key": {
-        if (args.key === undefined) {
-          return fail("invalid_args", "A key press needs a key.");
-        }
-        const argv = xdotoolArgv(id, display, [
-          "key",
-          "--clearmodifiers",
-          args.key,
-        ]);
-        const result = await manager.exec(id, argv, ctx.signal);
-        if (result.code !== 0) {
-          return fail("key_failed", "The key did not reach the desktop.");
-        }
-        return { status: "ok", output: `pressed ${args.key}` };
-      }
-      case "scroll": {
-        const notches = args.amount ?? 3;
-        const button = (args.direction ?? "down") === "up" ? "4" : "5";
-        const argv = xdotoolArgv(id, display, [
-          "click",
-          "--repeat",
-          String(notches),
-          button,
-        ]);
-        const result = await manager.exec(id, argv, ctx.signal);
-        if (result.code !== 0) {
-          return fail("scroll_failed", "The scroll did not reach the desktop.");
-        }
-        return {
-          status: "ok",
-          output: `scrolled ${args.direction ?? "down"} ${notches} notch${notches === 1 ? "" : "es"}`,
-        };
-      }
+    if (args.action === "open") {
+      return ok(
+        `The desktop is running (${id}). An Open desktop button is shown to the user right in chat. ` +
+          "To pause and wait while the person finishes something themselves " +
+          "(a CAPTCHA, a 2FA code, a sign-in), call ask_person with a one-line reason.",
+      );
     }
+
+    const actionDeps = {
+      manager,
+      boxId: id,
+      display,
+      callId: ctx.callId,
+      signal: ctx.signal,
+      screenshotDir: options.screenshotDir,
+      refStore,
+      redact: options.redact,
+    };
+
+    if (args.action === "batch") {
+      if (args.steps === undefined) {
+        return fail("invalid_args", "batch needs 1–8 steps.");
+      }
+      return await executeDesktopBatch(actionDeps, args.steps);
+    }
+
+    return await executeDesktopAction(actionDeps, {
+      ...args,
+      action: args.action,
+    });
   }
 
   /**

@@ -16,6 +16,8 @@ const SOURCE_PREFIXES: readonly (readonly [string, TrustSource])[] = [
 
 export function sourceOf(tool: string): TrustSource {
   if (tool === "shell") return "shell";
+  if (tool === "desktop") return "screen";
+  if (tool === "browser") return "web";
   for (const [prefix, source] of SOURCE_PREFIXES) {
     if (tool.startsWith(prefix)) return source;
   }

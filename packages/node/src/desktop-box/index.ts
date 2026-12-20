@@ -25,7 +25,9 @@ import {
 import { registerDesktopTool } from "./tools.ts";
 import { DesktopTunnels, type TunnelSink } from "./tunnel.ts";
 
+export * from "./actions.ts";
 export * from "./argv.ts";
+export * from "./box-a11y.ts";
 export * from "./browser.ts";
 export * from "./cdp-bridge.ts";
 export * from "./def.ts";

@@ -361,6 +361,32 @@ describe("what its buttons decide", () => {
     ]);
   });
 
+  test("a desktop box card offers the 10-minute screen session instead of an 'always', matching Hub SCREEN_TOOL_NAMES", () => {
+    const approval = policyAsk({ tool: "desktop", risk: "exec" });
+    expect(canScreenSession(approval)).toBe(true);
+    expect(canAlways(approval)).toBe(false);
+    expect(approvalHeadline(approval)).toBe("Control your screen?");
+
+    const sent: [string, string, string][] = [];
+    const found = buttons(
+      ApprovalCard({
+        approval,
+        onRespond: (a, decision, scope) => sent.push([a.id, decision, scope]),
+      }),
+    );
+    expect(found.map((b) => b.label)).toEqual([
+      "Deny",
+      "Approve",
+      "Allow screen control for 10 minutes",
+    ]);
+    for (const b of found) b.click();
+    expect(sent).toEqual([
+      [approval.id, "deny", "once"],
+      [approval.id, "approve", "once"],
+      [approval.id, "approve", "screen_session"],
+    ]);
+  });
+
   test("a non-GUI card never offers the screen session", () => {
     const approval = policyAsk({ tool: "files_write" });
     expect(canScreenSession(approval)).toBe(false);

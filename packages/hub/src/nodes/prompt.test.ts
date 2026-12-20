@@ -361,16 +361,30 @@ describe("RA-21 working on a device", () => {
     expect(
       render([device()], { tools: new Set(["gui_screenshot"]) }),
     ).not.toContain(line);
-    expect(
-      render([device()], {
-        tools: new Set([
-          "gui_windows",
-          "gui_screenshot",
-          "gui_mouse",
-          "gui_keyboard",
-        ]),
-      }),
-    ).toContain(line);
+    const prompt = render([device()], {
+      tools: new Set([
+        "gui_windows",
+        "gui_screenshot",
+        "gui_mouse",
+        "gui_keyboard",
+      ]),
+    });
+    expect(prompt).toContain(line);
+    expect(prompt).toContain('mode: "tree"');
+    expect(prompt).toContain("[e1]");
+    expect(prompt).toContain("annotate: true");
+    expect(prompt).toContain("guide");
+    expect(prompt).toContain("batch");
+  });
+
+  test("desktop guidance teaches snapshot refs, guide, annotate, and batch", () => {
+    const prompt = render([device()], { tools: new Set(["desktop"]) });
+    expect(prompt).toContain("A desktop box is a separate Linux desktop");
+    expect(prompt).toContain("snapshot");
+    expect(prompt).toContain("[e1]");
+    expect(prompt).toContain("annotate: true");
+    expect(prompt).toContain("guide");
+    expect(prompt).toContain("batch");
   });
 
   test("forwarding with `order` is offered only when the run has `order` and a reach section", () => {

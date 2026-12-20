@@ -15,12 +15,14 @@ import type { Attachment, DeviceId, Run, TraceStep } from "@bokybot/protocol";
 import { attachmentUrl } from "../chat/AttachmentList.tsx";
 
 /**
- * Tools that open a viewable session: the browser tool (U-10) and N-20's GUI control.
- * `gui_screenshot` is the one that carries a frame; the other three mean the bot is
- * driving the screen, so the session is live even before a frame arrives.
+ * Tools that open a viewable session: the browser tool (U-10), the desktop box tool
+ * (RD-02), and N-20's GUI control. `gui_screenshot`, `browser`, and `desktop` can carry
+ * frames; the other three mean the bot is driving the screen, so the session is live even
+ * before a frame arrives.
  */
 export const LIVE_TOOLS: readonly string[] = [
   "browser",
+  "desktop",
   "gui_screenshot",
   "gui_mouse",
   "gui_keyboard",

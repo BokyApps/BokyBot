@@ -898,7 +898,7 @@ describe("device_diagnostics policyVerdict and screen tool trust/names", () => {
     h.storage.close();
   });
 
-  test("SCREEN_TOOL_NAMES includes all four GUI tools and sourceOf classifies GUI tools as screen", () => {
+  test("SCREEN_TOOL_NAMES includes all four GUI tools and sourceOf classifies GUI, desktop, and browser tools accurately", () => {
     expect(SCREEN_TOOL_NAMES).toContain("gui_screenshot");
     expect(SCREEN_TOOL_NAMES).toContain("gui_mouse");
     expect(SCREEN_TOOL_NAMES).toContain("gui_keyboard");
@@ -907,6 +907,8 @@ describe("device_diagnostics policyVerdict and screen tool trust/names", () => {
     expect(sourceOf("gui_mouse")).toBe("screen");
     expect(sourceOf("gui_keyboard")).toBe("screen");
     expect(sourceOf("gui_windows")).toBe("screen");
+    expect(sourceOf("desktop")).toBe("screen");
+    expect(sourceOf("browser")).toBe("web");
     expect(sourceOf("device_diagnostics")).toBe("node_info");
   });
 });

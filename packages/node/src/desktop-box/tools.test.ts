@@ -260,6 +260,51 @@ describe("RD-02: the bot's desktop tool", () => {
     expect(result.error?.code).toBe("not_found");
     expect(result.error?.message).toContain("No desktop");
   });
+
+  test("snapshot and guide work through the registered desktop tool", async () => {
+    const fake = fakeManager();
+    const snapJson = JSON.stringify({
+      ok: true,
+      backend: "atspi",
+      viewport: { width: 100, height: 100 },
+      windows: [{ id: "w1", app: "App", title: "Main", focused: true }],
+      nodes: [
+        {
+          role: "push button",
+          name: "OK",
+          windowId: "w1",
+          windowApp: "App",
+          interactive: true,
+          bounds: { x: 10, y: 10, width: 20, height: 10 },
+          backendHandle: { kind: "box-atspi", appIndex: 0, path: [0] },
+          source: "atspi",
+        },
+      ],
+    });
+    const manager = {
+      ...fake.manager,
+      exec: async (_id: DesktopBoxId, argv: readonly string[]) => {
+        fake.execs.push([...argv]);
+        if (argv.includes("cat")) {
+          return { code: 0, stdout: PNG, stderr: "" };
+        }
+        if (argv.includes("python3")) {
+          return {
+            code: 0,
+            stdout: new TextEncoder().encode(snapJson),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: new Uint8Array(0), stderr: "" };
+      },
+    } as unknown as DesktopManager;
+    const snap = await call({ manager }, { action: "snapshot" });
+    expect(snap.status).toBe("ok");
+    expect(snap.output).toContain('[e1] button "OK"');
+    const guide = await call({ manager }, { action: "guide", x: 15, y: 15 });
+    expect(guide.status).toBe("ok");
+    expect(guide.output).toContain("read-only, no input sent");
+  });
 });
 
 describe("RD-05: the desktop tool's start and ask_person", () => {
