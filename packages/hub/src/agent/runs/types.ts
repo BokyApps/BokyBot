@@ -305,6 +305,8 @@ export interface AgentLoop {
   stopBot(botId: BotId): number;
   readonly active: number;
   hasActiveRun(conversationId: ConversationId): boolean;
+  /** Hub-wide set of conversation IDs with an active background task run. */
+  activeTaskConversations(): ReadonlySet<ConversationId>;
   close(): Promise<void>;
 }
 

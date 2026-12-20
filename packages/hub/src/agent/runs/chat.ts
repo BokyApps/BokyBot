@@ -448,12 +448,13 @@ export function createChatCoordinator(
       );
     }
     if (steerRun === undefined) {
-      let mine = 0;
+      let count = 0;
       const limit = isTask ? maxActiveTasksPerUser : maxActivePerUser;
       for (const run of active.values()) {
-        if (run.userId === userId && Boolean(run.isTask) === isTask) mine++;
+        if (Boolean(run.isTask) === isTask && (isTask || run.userId === userId))
+          count++;
       }
-      if (mine >= limit) {
+      if (count >= limit) {
         throw new RpcError(
           ErrorCode.RateLimited,
           isTask

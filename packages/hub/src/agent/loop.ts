@@ -858,6 +858,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       }
       return false;
     },
+    activeTaskConversations() {
+      const convs = new Set<ConversationId>();
+      for (const run of active.values()) {
+        if (run.isTask) convs.add(run.conversationId);
+      }
+      return convs;
+    },
     async close() {
       closing = true;
       while (active.size > 0) {

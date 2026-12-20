@@ -687,4 +687,110 @@ describe("createProjectTools", () => {
     expect(handed.status).toBe("ok");
     expect(sent[1]?.params.originDeviceId).toBe(owner.device.id);
   });
+
+  test("task_spawn supports lane and returns queued: true with queuePosition when Hub slots are full, surfaced in task_list", async () => {
+    const storage = memoryStorage(() => T0 + 1_000);
+    const owner = seedTenant(storage, "Owner", "owner");
+    const helper = storage.bots.create(owner.user.id, {
+      id: newId("bot"),
+      name: "Chuck",
+      avatar: "preset:worker",
+      instructions: "Work.",
+      allowedDevices: "all",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+    });
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const activeConvs = new Set<ConversationId>();
+    const service = createProjectService({
+      db: storage.db,
+      stream,
+      bots: storage.bots,
+      conversations: storage.conversations,
+      messages: storage.messages,
+      runs: storage.runs,
+      runtimeSessions: storage.runtimeSessions,
+      users: storage.users,
+      isOwner: (userId) => storage.users.get(userId)?.role === "owner",
+      isFeatureEnabled: () => true,
+      maxConcurrentTasks: 1,
+      activeTaskConversations: () => activeConvs,
+      hasActiveRun: (id) => activeConvs.has(id),
+      now: () => T0 + 1_000,
+      stopConversation: (_u, c) => (activeConvs.delete(c) ? 1 : 0),
+      send: async (userId, params) => {
+        const convId = params.conversationId ?? owner.conversation.id;
+        activeConvs.add(convId);
+        const runId = newId("run");
+        storage.runs.create(userId, {
+          id: runId,
+          botId: owner.bot.id,
+          conversationId: convId,
+          trigger: "task",
+          status: "running",
+          startedAt: T0 + 1_000,
+        });
+        return {
+          conversationId: convId,
+          messageId: newId("message"),
+          runId,
+          done: new Promise<Run>(() => {}),
+        };
+      },
+    });
+    const tools = createProjectTools({
+      service,
+      isOwner: (userId) => storage.users.get(userId)?.role === "owner",
+      isFeatureEnabled: () => true,
+    });
+    const byName = new Map(tools.map((t) => [t.def.spec.name, t]));
+    const spawn = must(byName.get("task_spawn"), "task_spawn");
+    const list = must(byName.get("task_list"), "task_list");
+    const ctx: HubToolContext = {
+      userId: owner.user.id,
+      bot: owner.bot,
+      conversationId: owner.conversation.id,
+      runId: owner.run.id,
+      tainted: false,
+      signal: new AbortController().signal,
+    };
+
+    const first = await spawn.run(
+      { title: "Long refactor", prompt: "Refactor everything", lane: "long" },
+      ctx,
+    );
+    expect(first.status).toBe("ok");
+    if (first.status !== "ok") throw new Error("first failed");
+    expect(JSON.parse(first.output)).toMatchObject({
+      started: true,
+      queued: false,
+      lane: "long",
+    });
+
+    const second = await spawn.run(
+      {
+        title: "Quick health check",
+        prompt: "Check /healthz",
+        bot: helper.id,
+        lane: "quick",
+      },
+      ctx,
+    );
+    expect(second.status).toBe("ok");
+    if (second.status !== "ok") throw new Error("second failed");
+    expect(JSON.parse(second.output)).toMatchObject({
+      started: false,
+      queued: true,
+      lane: "quick",
+      queuePosition: 1,
+    });
+
+    const listed = await list.run({ state: "working" }, ctx);
+    expect(listed.status).toBe("ok");
+    if (listed.status === "ok") {
+      expect(listed.output).toContain("(queued:#1 lane:quick)");
+      expect(listed.output).toContain("Quick health check");
+    }
+    await service.close();
+  });
 });

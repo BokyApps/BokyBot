@@ -1,7 +1,7 @@
 import type { Migration } from "./legacy-v0-v99.ts";
 
-export const v138BotPermissionGrants: Migration = {
-  version: 138,
+export const v139BotPermissionGrants: Migration = {
+  version: 139,
   name: "bot_permission_grants",
   sql: `
     ALTER TABLE approvals ADD COLUMN permission_grant TEXT

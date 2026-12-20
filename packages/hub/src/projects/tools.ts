@@ -13,6 +13,7 @@ import {
   TASK_TITLE_MAX,
   type TaskAuthor,
   TaskId,
+  TaskLane,
   TaskState,
   Timestamp,
   TrustSource,
@@ -28,6 +29,7 @@ import {
   stripInvisible,
   toolError,
 } from "../tools/types.ts";
+import { effectiveTaskLane } from "./queue.ts";
 import type { CancelTaskResult, TaskService } from "./service.ts";
 
 const OUTPUT_MAX = 16_000;
@@ -106,12 +108,13 @@ const taskStateOutput = ({ task, ...counts }: CancelTaskResult) =>
 export const taskSpawnDef = defineTool({
   name: "task_spawn",
   description:
-    "REQUIRED for work taking longer than ~10s (audits, troubleshooting, cleanups, research, multi-file edits, builds): spawn a background task thread ({ title, prompt, bot?, scheduledAt? }). Reply briefly with your plan — no task ID.",
+    "REQUIRED for work taking longer than ~10s (audits, troubleshooting, cleanups, research, multi-file edits, builds): spawn a background task thread ({ title, prompt, bot?, scheduledAt?, lane? }). Optional lane ('quick' | 'normal' | 'long', auto-detected if omitted) prioritizes quick wins in the Hub-wide queue; overflow tasks queue automatically instead of failing. Reply briefly with your plan — no task ID.",
   params: z.object({
     title: z.string().min(1).max(TASK_TITLE_MAX),
     prompt: z.string().min(1).max(TASK_PROMPT_MAX),
     bot: z.string().min(1).max(200).optional(),
     scheduledAt: z.string().min(1).max(64).optional(),
+    lane: TaskLane.optional(),
   }),
   targetable: false,
   risk: "write",
@@ -154,7 +157,7 @@ export const taskSettleDef = defineTool({
 export const taskCancelDef = defineTool({
   name: "task_cancel",
   description:
-    "Stop a running, approval-paused or scheduled background task and mark it settled.",
+    "Stop a running, queued, approval-paused or scheduled background task and mark it settled.",
   params: z.object({ taskId: TaskId }),
   targetable: false,
   risk: "write",
@@ -273,6 +276,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                   ? { sourceConversationId: ctx.conversationId }
                   : {}),
                 ...(scheduledAt !== undefined ? { scheduledAt } : {}),
+                ...(args.lane !== undefined ? { lane: args.lane } : {}),
               },
               {
                 ...(ctx.runId ? { sourceRunId: ctx.runId } : {}),
@@ -287,6 +291,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                   : {}),
               },
             );
+            const queued = task.queuedAt !== undefined;
             return okJson({
               taskId: task.id,
               conversationId: task.conversationId,
@@ -294,11 +299,16 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               botName: stripInvisible(targetBot.name),
               title: stripInvisible(task.title),
               state: task.state,
+              lane: effectiveTaskLane(task),
               ...(task.scheduledAt !== undefined
                 ? { scheduledAt: new Date(task.scheduledAt).toISOString() }
                 : {}),
               mode: service.canSwarm(targetBot) ? "swarm" : "single",
-              started: task.lastRunId !== undefined,
+              started: task.lastRunId !== undefined && !queued,
+              queued,
+              ...(task.queuePosition !== undefined
+                ? { queuePosition: task.queuePosition }
+                : {}),
             });
           },
         ),
@@ -334,19 +344,24 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                   const botLabel = stripInvisible(
                     botNames.get(t.botId) ?? t.botId,
                   );
+                  const lane = effectiveTaskLane(t);
+                  const isQueued = t.queuedAt !== undefined;
                   const active =
-                    t.lastRunStatus === "queued" ||
-                    t.lastRunStatus === "running" ||
-                    t.lastRunStatus === "awaiting_approval";
-                  const runInfo = active
-                    ? `run:${t.lastRunStatus}`
-                    : t.checkinAt !== undefined
-                      ? `checkin:${new Date(t.checkinAt).toISOString()}`
-                      : t.lastRunStatus
-                        ? `run:${t.lastRunStatus}`
-                        : t.scheduledAt !== undefined
-                          ? `scheduled:${new Date(t.scheduledAt).toISOString()}`
-                          : "idle";
+                    !isQueued &&
+                    (t.lastRunStatus === "queued" ||
+                      t.lastRunStatus === "running" ||
+                      t.lastRunStatus === "awaiting_approval");
+                  const runInfo = isQueued
+                    ? `queued:${t.queuePosition !== undefined ? `#${t.queuePosition}` : "pending"} lane:${lane}`
+                    : active
+                      ? `run:${t.lastRunStatus}${lane !== "normal" ? ` lane:${lane}` : ""}`
+                      : t.checkinAt !== undefined
+                        ? `checkin:${new Date(t.checkinAt).toISOString()}`
+                        : t.lastRunStatus
+                          ? `run:${t.lastRunStatus}`
+                          : t.scheduledAt !== undefined
+                            ? `scheduled:${new Date(t.scheduledAt).toISOString()}`
+                            : "idle";
                   const from = t.handedOffFromBotId
                     ? ` from:${stripInvisible(botNames.get(t.handedOffFromBotId) ?? t.handedOffFromBotId)}`
                     : "";
