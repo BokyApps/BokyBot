@@ -132,8 +132,27 @@ function isMissing(error: unknown): boolean {
 export const X11_ESCAPE_KEYCODE = 9;
 
 export interface KeyWatcherProcess {
-  readonly stdout: AsyncIterable<Uint8Array>;
+  readonly stdout: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>;
   kill(): void;
+}
+
+async function* iterateChunks(
+  src: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+  if ("getReader" in src) {
+    const reader = src.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) yield value;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return;
+  }
+  for await (const chunk of src) yield chunk;
 }
 
 export type SpawnKeyWatcher = (
@@ -369,7 +388,7 @@ export class X11Backend implements GuiBackend {
     const streamDecoder = new TextDecoder();
     void (async () => {
       try {
-        for await (const chunk of proc.stdout) {
+        for await (const chunk of iterateChunks(proc.stdout)) {
           if (this.watcherStopped) break;
           parse(streamDecoder.decode(chunk, { stream: true }));
         }

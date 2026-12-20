@@ -257,7 +257,8 @@ function parseCacheItem(raw: DBusValue): CacheItem | null {
 
   const interfaces = asStringArray(raw[ifaceIdx]);
   const name = typeof raw[ifaceIdx + 1] === "string" ? raw[ifaceIdx + 1] : "";
-  const roleId = typeof raw[ifaceIdx + 2] === "number" ? raw[ifaceIdx + 2] : -1;
+  const rawRole = raw[ifaceIdx + 2];
+  const roleId = typeof rawRole === "number" ? rawRole : -1;
   const description =
     typeof raw[ifaceIdx + 3] === "string" ? raw[ifaceIdx + 3] : "";
   const states = asNumberArray(raw[ifaceIdx + 4]);
