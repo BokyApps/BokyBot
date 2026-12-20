@@ -56,6 +56,11 @@ export type ResolveRefResult =
   | { ok: true; entry: RefEntry; snapshot: SnapshotRecord }
   | { ok: false; code: ResolveRefErrorCode; message: string };
 
+export interface MatchLiveNodeOptions {
+  maxCenterDriftPx?: number;
+  redact?: (s: string) => string;
+}
+
 export type MatchLiveNodeResult =
   | { ok: true; node: A11yNode }
   | { ok: false; code: "stale_ref"; message: string };
@@ -107,25 +112,49 @@ function backendHandlesEqual(
   }
 }
 
-function isLiveCandidateUsable(live: A11yNode): boolean {
-  if (live.hidden === true || live.disabled === true) return false;
+function isLiveCandidateVisible(live: A11yNode): boolean {
+  if (live.hidden === true) return false;
   if (live.bounds !== undefined && !isVisibleBounds(live.bounds)) return false;
   return true;
+}
+
+function isLiveCandidateUsable(live: A11yNode): boolean {
+  return isLiveCandidateVisible(live) && live.disabled !== true;
+}
+
+function centerDistance(
+  a: { x: number; y: number; width: number; height: number },
+  b: { x: number; y: number; width: number; height: number },
+): number {
+  const ax = a.x + a.width / 2;
+  const ay = a.y + a.height / 2;
+  const bx = b.x + b.width / 2;
+  const by = b.y + b.height / 2;
+  return Math.hypot(bx - ax, by - ay);
 }
 
 /**
  * Pure semantic re-verification for SPA/UI re-render recovery.
  *
- * 1. Tries an exact `backendHandle` match when available, verifying enabled/visible state,
- *    matching normalized role, and unchanged name (when `entry.name` is non-empty).
- * 2. Falls back to `(role, name, windowApp, nthOfRoleName)` among visible enabled nodes,
- *    rejecting any candidate whose bounding-box center drifted beyond `maxCenterDriftPx`.
+ * 1. Tries an exact `backendHandle` match when available. If that exact handle is found
+ *    in `liveCandidates` but is disabled/hidden or its role/name changed, fails closed
+ *    immediately with `stale_ref` without falling through to a different sibling.
+ * 2. Falls back to `(role, name, windowId || windowApp, nthOfRoleName)` among visible
+ *    siblings (keeping disabled siblings aligned with `putSnapshot`), verifying enabled
+ *    state and `<= maxCenterDriftPx` center drift. If a disabled sibling shifted indices,
+ *    recovers only when there is a unique enabled candidate within `maxCenterDriftPx`.
  */
 export function matchLiveNode(
   entry: RefEntry,
   liveCandidates: readonly A11yNode[],
-  maxCenterDriftPx: number = DEFAULT_MAX_CENTER_DRIFT_PX,
+  opts: number | MatchLiveNodeOptions = DEFAULT_MAX_CENTER_DRIFT_PX,
 ): MatchLiveNodeResult {
+  const maxCenterDriftPx =
+    typeof opts === "number"
+      ? opts
+      : (opts.maxCenterDriftPx ?? DEFAULT_MAX_CENTER_DRIFT_PX);
+  const redact = typeof opts === "number" ? undefined : opts.redact;
+
   if (entry.backendHandle !== undefined) {
     const targetHandle = entry.backendHandle;
     for (const live of liveCandidates) {
@@ -137,41 +166,72 @@ export function matchLiveNode(
           isLiveCandidateUsable(live) &&
           normalizeRole(live.role) === entry.role &&
           (entry.name === "" ||
-            cleanA11yText(live.name, MAX_NAME_CHARS) === entry.name)
+            cleanA11yText(live.name, MAX_NAME_CHARS, redact) === entry.name)
         ) {
           return { ok: true, node: live };
         }
+        return { ok: false, code: "stale_ref", message: STALE_REF_MESSAGE };
       }
     }
   }
 
-  const matching: A11yNode[] = [];
+  const siblings: A11yNode[] = [];
   for (const live of liveCandidates) {
-    if (!isLiveCandidateUsable(live)) continue;
+    if (!isLiveCandidateVisible(live)) continue;
     if (normalizeRole(live.role) !== entry.role) continue;
-    if (cleanA11yText(live.name, MAX_NAME_CHARS) !== entry.name) continue;
-    if (entry.windowApp !== undefined && live.windowApp !== entry.windowApp) {
+    if (cleanA11yText(live.name, MAX_NAME_CHARS, redact) !== entry.name) {
       continue;
     }
-    matching.push(live);
+    if (entry.windowId !== undefined) {
+      if (live.windowId !== entry.windowId) continue;
+    } else if (
+      entry.windowApp !== undefined &&
+      live.windowApp !== entry.windowApp
+    ) {
+      continue;
+    }
+    siblings.push(live);
   }
 
-  const candidate = matching[entry.nthOfRoleName];
-  if (candidate === undefined) {
-    return { ok: false, code: "stale_ref", message: STALE_REF_MESSAGE };
-  }
-
-  if (entry.bounds !== undefined && candidate.bounds !== undefined) {
-    const entryCx = entry.bounds.x + entry.bounds.width / 2;
-    const entryCy = entry.bounds.y + entry.bounds.height / 2;
-    const liveCx = candidate.bounds.x + candidate.bounds.width / 2;
-    const liveCy = candidate.bounds.y + candidate.bounds.height / 2;
-    if (Math.hypot(liveCx - entryCx, liveCy - entryCy) > maxCenterDriftPx) {
-      return { ok: false, code: "stale_ref", message: STALE_REF_MESSAGE };
+  const indexed = siblings[entry.nthOfRoleName];
+  if (indexed !== undefined && isLiveCandidateUsable(indexed)) {
+    if (
+      entry.bounds === undefined ||
+      indexed.bounds === undefined ||
+      centerDistance(entry.bounds, indexed.bounds) <= maxCenterDriftPx
+    ) {
+      return { ok: true, node: indexed };
     }
   }
 
-  return { ok: true, node: candidate };
+  // If a disabled sibling appeared/disappeared and shifted indices, recover ONLY when
+  // there is a unique enabled candidate within maxCenterDriftPx (and closer than a
+  // disabled sibling sitting at the original index).
+  if (entry.bounds !== undefined) {
+    const entryBounds = entry.bounds;
+    const withinDrift: Array<{ node: A11yNode; dist: number }> = [];
+    for (const live of siblings) {
+      if (!isLiveCandidateUsable(live) || live.bounds === undefined) continue;
+      const dist = centerDistance(entryBounds, live.bounds);
+      if (dist <= maxCenterDriftPx) {
+        withinDrift.push({ node: live, dist });
+      }
+    }
+    if (withinDrift.length === 1) {
+      const only = withinDrift[0] as { node: A11yNode; dist: number };
+      if (
+        indexed !== undefined &&
+        !isLiveCandidateUsable(indexed) &&
+        indexed.bounds !== undefined &&
+        centerDistance(entryBounds, indexed.bounds) <= only.dist
+      ) {
+        return { ok: false, code: "stale_ref", message: STALE_REF_MESSAGE };
+      }
+      return { ok: true, node: only.node };
+    }
+  }
+
+  return { ok: false, code: "stale_ref", message: STALE_REF_MESSAGE };
 }
 
 /**
@@ -219,7 +279,7 @@ export class RefStore {
           : { role },
       );
 
-      const countKey = `${node.windowId ?? ""}\0${role}\0${name}`;
+      const countKey = `${node.windowId ?? node.windowApp ?? ""}\0${role}\0${name}`;
       const nthOfRoleName = roleNameCounts.get(countKey) ?? 0;
       roleNameCounts.set(countKey, nthOfRoleName + 1);
 
@@ -381,9 +441,9 @@ export class RefStore {
   matchLiveNode(
     entry: RefEntry,
     liveCandidates: readonly A11yNode[],
-    maxCenterDriftPx: number = DEFAULT_MAX_CENTER_DRIFT_PX,
+    opts: number | MatchLiveNodeOptions = DEFAULT_MAX_CENTER_DRIFT_PX,
   ): MatchLiveNodeResult {
-    return matchLiveNode(entry, liveCandidates, maxCenterDriftPx);
+    return matchLiveNode(entry, liveCandidates, opts);
   }
 
   clearScope(scopeKey: string): void {

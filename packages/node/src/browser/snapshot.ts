@@ -13,19 +13,12 @@
  *   >160px center drift during SPA re-render recovery.
  * - Annotated PNG outputs (`guide`, `screenshot` with `annotate: true`) are written `0600`.
  */
-import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   type A11yActionKind,
   type A11yBounds,
   type A11yNode,
   type A11yViewport,
-  annotatePng,
   cleanA11yText,
-  computeFrameLumaDigest,
-  diffFrameLuma,
-  diffSnapshots,
   formatSnapshot,
   isInteractiveRole,
   isPasswordInput,
@@ -34,7 +27,6 @@ import {
   MAX_NAME_CHARS,
   matchLiveNode,
   normalizeRole,
-  type OverlayBox,
   type RefEntry,
   type RefId,
   type RefStore,
@@ -43,7 +35,6 @@ import {
   type SnapshotRecord,
   sanitizeNode,
 } from "../a11y/index.ts";
-import type { ToolOutput } from "../registry.ts";
 
 /** Minimal CDP session interface compatible with Playwright `CDPSession` and unit fakes. */
 export interface BrowserCdpSession {
@@ -140,6 +131,7 @@ interface CdpAXNode {
   frameId?: string;
 }
 interface CdpDomSnapshotDoc {
+  frameId?: number;
   nodes?: {
     backendNodeId?: number[];
     nodeName?: number[];
@@ -163,6 +155,8 @@ interface DomNodeMeta {
   display?: string;
   visibility?: string;
   opacity?: string;
+  isSubframe?: boolean;
+  frameId?: string;
 }
 
 export const STALE_REF_MSG =
@@ -212,18 +206,6 @@ export function originOf(rawUrl: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-export function shotFileFor(callId: string, suffix?: string) {
-  const dir = join(tmpdir(), "bokybot-browser");
-  const safe = callId.replace(/[^A-Za-z0-9_-]/g, "_");
-  const tag = suffix ? `-${suffix.replace(/[^A-Za-z0-9_-]/g, "_")}` : "";
-  return { dir, file: join(dir, `${safe}${tag}.png`) };
-}
-
-async function writePrivatePng(file: string, bytes: Uint8Array): Promise<void> {
-  await writeFile(file, bytes, { mode: 0o600 });
-  await chmod(file, 0o600).catch(() => {});
 }
 
 export async function withCdp<T>(
@@ -285,12 +267,26 @@ function parseDescribeAttrs(attrs: readonly string[] | undefined): DomNodeMeta {
   return meta;
 }
 
-function parseDomSnapshot(raw: unknown): Map<number, DomNodeMeta> {
+function parseDomSnapshot(raw: unknown): {
+  metaByNode: Map<number, DomNodeMeta>;
+  mainFrameId?: string;
+} {
   const map = new Map<number, DomNodeMeta>();
-  if (!raw || typeof raw !== "object") return map;
+  if (!raw || typeof raw !== "object") return { metaByNode: map };
   const snap = raw as { documents?: CdpDomSnapshotDoc[]; strings?: string[] };
   const strings = Array.isArray(snap.strings) ? snap.strings : [];
-  for (const doc of Array.isArray(snap.documents) ? snap.documents : []) {
+  const docs = Array.isArray(snap.documents) ? snap.documents : [];
+  let mainFrameId: string | undefined;
+  for (let docIdx = 0; docIdx < docs.length; docIdx++) {
+    const doc = docs[docIdx] as CdpDomSnapshotDoc;
+    const docFrameId =
+      typeof doc.frameId === "number" ? strings[doc.frameId] : undefined;
+    if (docIdx === 0 && docFrameId !== undefined) mainFrameId = docFrameId;
+    const isSubframe =
+      docIdx > 0 ||
+      (mainFrameId !== undefined &&
+        docFrameId !== undefined &&
+        docFrameId !== mainFrameId);
     const scrollX =
       typeof doc.scrollOffsetX === "number" ? doc.scrollOffsetX : 0;
     const scrollY =
@@ -326,7 +322,11 @@ function parseDomSnapshot(raw: unknown): Map<number, DomNodeMeta> {
     for (let n = 0; n < backendIds.length; n++) {
       const id = backendIds[n];
       if (typeof id !== "number") continue;
-      const meta: DomNodeMeta = { ...layoutByNode.get(n) };
+      const meta: DomNodeMeta = {
+        ...layoutByNode.get(n),
+        ...(isSubframe ? { isSubframe: true } : {}),
+        ...(docFrameId !== undefined ? { frameId: docFrameId } : {}),
+      };
       const pairs = doc.nodes?.attributes?.[n];
       if (Array.isArray(pairs)) {
         for (let a = 0; a + 1 < pairs.length; a += 2) {
@@ -340,7 +340,10 @@ function parseDomSnapshot(raw: unknown): Map<number, DomNodeMeta> {
       map.set(id, meta);
     }
   }
-  return map;
+  return {
+    metaByNode: map,
+    ...(mainFrameId !== undefined ? { mainFrameId } : {}),
+  };
 }
 
 function isCssHidden(meta: DomNodeMeta | undefined): boolean {
@@ -458,16 +461,27 @@ async function collectLiveAxNodes(
   const axNodes = Array.isArray(axRes?.nodes) ? axRes.nodes : [];
 
   let domMeta = new Map<number, DomNodeMeta>();
+  let mainFrameId: string | undefined;
   let hasDomSnapshot = false;
   try {
     const domRes = await cdp.send("DOMSnapshot.captureSnapshot", {
       computedStyles: ["display", "visibility", "opacity"],
       includeDOMRects: true,
     });
-    domMeta = parseDomSnapshot(domRes);
+    const parsed = parseDomSnapshot(domRes);
+    domMeta = parsed.metaByNode;
+    mainFrameId = parsed.mainFrameId;
     hasDomSnapshot = domMeta.size > 0;
   } catch {
     // Fallback to per-node DOM.describeNode / DOM.getBoxModel below.
+  }
+  if (mainFrameId === undefined) {
+    mainFrameId = axNodes.find(
+      (n) =>
+        typeof n.role?.value === "string" &&
+        normalizeRole(n.role.value) === "rootwebarea" &&
+        n.frameId !== undefined,
+    )?.frameId;
   }
 
   const depths = computeSemanticDepths(axNodes);
@@ -496,8 +510,16 @@ async function collectLiveAxNodes(
     if (isCssHidden(meta)) continue;
 
     let bounds = meta?.bounds;
+    const isSubframe =
+      meta?.isSubframe === true ||
+      (mainFrameId !== undefined &&
+        ax.frameId !== undefined &&
+        ax.frameId !== mainFrameId);
     if (hasDomSnapshot && meta !== undefined && bounds === undefined) continue;
-    if (!hasDomSnapshot && ax.backendDOMNodeId !== undefined) {
+    if (isSubframe && ax.backendDOMNodeId !== undefined) {
+      const boxBounds = await queryBoxModel(cdp, ax.backendDOMNodeId);
+      if (boxBounds !== undefined) bounds = boxBounds;
+    } else if (!hasDomSnapshot && ax.backendDOMNodeId !== undefined) {
       if (!meta) {
         try {
           const desc = (await cdp.send("DOM.describeNode", {
@@ -712,7 +734,11 @@ export async function resolveLiveRef(opts: {
                 : "";
             const pName =
               typeof partialNode.name?.value === "string"
-                ? cleanA11yText(partialNode.name.value, MAX_NAME_CHARS)
+                ? cleanA11yText(
+                    partialNode.name.value,
+                    MAX_NAME_CHARS,
+                    opts.redact,
+                  )
                 : "";
             if (
               (pRole !== "" && pRole !== entry.role) ||
@@ -755,7 +781,11 @@ export async function resolveLiveRef(opts: {
       interactiveOnly: false,
       ...(opts.redact ? { redact: opts.redact } : {}),
     });
-    const matched = matchLiveNode(entry, nodes);
+    const matched = matchLiveNode(
+      entry,
+      nodes,
+      opts.redact ? { redact: opts.redact } : undefined,
+    );
     if (!matched.ok) {
       return { ok: false, code: "stale_ref", message: matched.message };
     }
@@ -788,164 +818,5 @@ export async function resolveLiveRef(opts: {
     role: liveRole,
     name: liveName,
     isPassword,
-  };
-}
-
-export function centerOf(b: A11yBounds): { x: number; y: number } {
-  return {
-    x: Math.round(b.x + b.width / 2),
-    y: Math.round(b.y + b.height / 2),
-  };
-}
-
-/** Takes a screenshot and overlays Set-of-Mark `[1]..[N]` badges (or 200px grid fallback). */
-export async function runAnnotatedScreenshot(opts: {
-  page: SnapshotPage;
-  callId: string;
-  refStore: RefStore;
-  scopeKey: string;
-  actionTimeoutMs: number;
-  interactiveOnly?: boolean;
-  maxRefs?: number;
-  redact?: (s: string) => string;
-  shotSuffix?: string;
-}): Promise<ToolOutput> {
-  const shot = shotFileFor(opts.callId, opts.shotSuffix);
-  await mkdir(shot.dir, { recursive: true });
-  await opts.page.screenshot({
-    path: shot.file,
-    timeout: opts.actionTimeoutMs,
-  });
-  const rawPng = new Uint8Array(await readFile(shot.file));
-  const lumaDigest = computeFrameLumaDigest(rawPng);
-  const prev = opts.refStore.getLatest(opts.scopeKey);
-  const snap = await captureBrowserSnapshot({
-    page: opts.page,
-    refStore: opts.refStore,
-    scopeKey: opts.scopeKey,
-    interactiveOnly: opts.interactiveOnly ?? true,
-    ...(opts.maxRefs !== undefined ? { maxRefs: opts.maxRefs } : {}),
-    ...(opts.redact ? { redact: opts.redact } : {}),
-    ...(lumaDigest ? { lumaDigest } : {}),
-  });
-  const boxes: OverlayBox[] = [];
-  for (const e of snap.record.entries) {
-    if (e.bounds !== undefined) boxes.push({ ref: e.ref, bounds: e.bounds });
-  }
-  const annotated = annotatePng(rawPng, {
-    mode: "som",
-    boxes,
-    gridStepPx: 200,
-  });
-  await writePrivatePng(shot.file, annotated.png);
-  const bytes = (await stat(shot.file)).size;
-  const diff = prev
-    ? diffSnapshots(
-        prev,
-        snap.record,
-        diffFrameLuma(prev.lumaDigest, lumaDigest),
-      )
-    : undefined;
-  const desc =
-    boxes.length > 0
-      ? `${boxes.length} SoM badges (${snap.record.snapshotId})`
-      : `200px coordinate grid fallback (${snap.record.snapshotId})`;
-  return {
-    status: "ok",
-    output: `annotated screenshot saved to ${shot.file} (${bytes} bytes, ${desc})${diff ? ` — ${diff.summary}` : ""}`,
-    images: [
-      { path: shot.file, mediaType: "image/png", name: "screenshot.png" },
-    ],
-  };
-}
-
-/** Read-only target verification overlay (`guide`) — writes `0600` PNG with ZERO input injection. */
-export async function runGuideOverlay(opts: {
-  page: SnapshotPage;
-  callId: string;
-  refStore: RefStore;
-  scopeKey: string;
-  actionTimeoutMs: number;
-  ref?: RefId;
-  snapshotId?: SnapshotId;
-  selector?: string;
-  redact?: (s: string) => string;
-  shotSuffix?: string;
-}): Promise<ToolOutput> {
-  let bounds: A11yBounds | undefined;
-  let label = "target";
-  let detail = "";
-  if (opts.ref !== undefined) {
-    const targetRef = opts.ref;
-    const live = await withCdp(opts.page, undefined, (cdp) =>
-      resolveLiveRef({
-        page: opts.page,
-        cdp,
-        refStore: opts.refStore,
-        scopeKey: opts.scopeKey,
-        ref: targetRef,
-        ...(opts.snapshotId ? { snapshotId: opts.snapshotId } : {}),
-        ...(opts.redact ? { redact: opts.redact } : {}),
-      }),
-    );
-    if (!live.ok) {
-      return {
-        status: "error",
-        output: "",
-        error: { code: live.code, message: live.message },
-      };
-    }
-    if (!live.bounds) {
-      return {
-        status: "error",
-        output: "",
-        error: { code: "stale_ref", message: STALE_REF_MSG },
-      };
-    }
-    bounds = live.bounds;
-    label = `[${targetRef}]`;
-    detail = `[${targetRef}] ${live.role}${live.name ? ` "${live.name}"` : ""}`;
-  } else if (opts.selector !== undefined) {
-    bounds =
-      (await opts.page.boundingBox?.(opts.selector, {
-        timeout: opts.actionTimeoutMs,
-      })) ?? undefined;
-    if (!bounds || !isVisibleBounds(bounds)) {
-      return {
-        status: "error",
-        output: "",
-        error: { code: "stale_ref", message: STALE_REF_MSG },
-      };
-    }
-    detail = opts.selector;
-  } else {
-    return {
-      status: "error",
-      output: "",
-      error: {
-        code: "missing_selector",
-        message: "selector or ref: required to guide",
-      },
-    };
-  }
-
-  const shot = shotFileFor(opts.callId, opts.shotSuffix ?? "guide");
-  await mkdir(shot.dir, { recursive: true });
-  await opts.page.screenshot({
-    path: shot.file,
-    timeout: opts.actionTimeoutMs,
-  });
-  const rawPng = new Uint8Array(await readFile(shot.file));
-  const annotated = annotatePng(rawPng, {
-    mode: "guide",
-    box: { ref: opts.ref ?? "target", bounds, label },
-    label,
-  });
-  await writePrivatePng(shot.file, annotated.png);
-  const rect = `(${Math.round(bounds.x)},${Math.round(bounds.y)} ${Math.round(bounds.width)}x${Math.round(bounds.height)})`;
-  return {
-    status: "ok",
-    output: `guide ${detail} at ${rect} — target verified (read-only, no input sent)`,
-    images: [{ path: shot.file, mediaType: "image/png", name: "guide.png" }],
   };
 }

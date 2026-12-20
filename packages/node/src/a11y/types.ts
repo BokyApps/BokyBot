@@ -33,6 +33,14 @@ export interface A11yBounds {
   height: number;
 }
 
+/** Returns the rounded integer center point of an `A11yBounds` rectangle. */
+export function boundsCenter(b: A11yBounds): { x: number; y: number } {
+  return {
+    x: Math.round(b.x + b.width / 2),
+    y: Math.round(b.y + b.height / 2),
+  };
+}
+
 export interface A11yViewport {
   width: number;
   height: number;

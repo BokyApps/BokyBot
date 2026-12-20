@@ -8,7 +8,7 @@ export const MAX_NAME_CHARS = 160;
 export const MAX_VALUE_CHARS = 120;
 
 /** AT-SPI2 role constant for password text inputs (`ATSPI_ROLE_PASSWORD_TEXT`). */
-export const ATSPI_ROLE_PASSWORD_TEXT = 42;
+export const ATSPI_ROLE_PASSWORD_TEXT = 40;
 
 export const INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
   "button",
@@ -184,11 +184,18 @@ function truncateClean(text: string, maxChars: number): string {
 }
 
 /**
- * Strips control, bidi, and Unicode tag characters, collapses whitespace, and truncates
- * cleanly to `maxChars` with an ellipsis if needed.
+ * Strips control, bidi, and Unicode tag characters, optionally applies `redact`,
+ * collapses whitespace, and truncates cleanly to `maxChars` with an ellipsis if needed.
  */
-export function cleanA11yText(raw: string, maxChars: number): string {
-  return truncateClean(stripUnsafeText(raw), maxChars);
+export function cleanA11yText(
+  raw: string,
+  maxChars: number,
+  redact?: (s: string) => string,
+): string {
+  const stripped = stripUnsafeText(raw);
+  const redacted =
+    redact !== undefined ? stripUnsafeText(redact(stripped)) : stripped;
+  return truncateClean(redacted, maxChars);
 }
 
 /**
@@ -231,10 +238,7 @@ function cleanAndRedact(
   maxChars: number,
   redact?: (s: string) => string,
 ): string {
-  const stripped = stripUnsafeText(raw);
-  const redacted =
-    redact !== undefined ? stripUnsafeText(redact(stripped)) : stripped;
-  return truncateClean(redacted, maxChars);
+  return cleanA11yText(raw, maxChars, redact);
 }
 
 /**

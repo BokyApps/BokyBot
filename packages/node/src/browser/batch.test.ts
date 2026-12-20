@@ -332,6 +332,50 @@ describe("runBrowserBatch execution & guards", () => {
     expect(env.events).toEqual(["click:#link"]);
   });
 
+  test("catches late-committing cross-origin navigation BEFORE the next step runs", async () => {
+    let url = "https://trusted.example/start";
+    let urlCalls = 0;
+    const events: string[] = [];
+    const page: SnapshotPage = {
+      goto: async (u) => {
+        url = u;
+        events.push(`goto:${u}`);
+      },
+      click: async (sel) => {
+        events.push(`click:${sel}`);
+      },
+      fill: async (sel, text) => {
+        events.push(`fill:${sel}:${text.length}`);
+      },
+      press: async () => {},
+      innerText: async () => "",
+      title: async () => "Start",
+      url: () => {
+        urlCalls++;
+        // Call 1: initial expectedOrigin; Call 2: pre-step 1; Call 3: post-step 1 (still trusted);
+        // Call 4: pre-step 2 (late-committing navigation landed on evil.example!)
+        if (urlCalls >= 4) url = "https://evil.example/phish";
+        return url;
+      },
+      screenshot: async () => {},
+    };
+    const env = makeBatchEnv();
+    const out = await runBrowserBatch({
+      page,
+      ctx: env.makeCtx(),
+      refStore: new RefStore(),
+      scopeKey: "browser:bot_batch:default",
+      actionTimeoutMs: 5_000,
+      steps: [
+        { action: "click", selector: "#btn" },
+        { action: "type", selector: "#secret", text: "must-not-leak" },
+      ],
+    });
+    expect(out.status).toBe("error");
+    expect(out.error?.code).toBe("origin_mismatch");
+    expect(events).toEqual(["click:#btn"]);
+  });
+
   test("allows explicit navigate step to change origin", async () => {
     const env = makeBatchEnv({ initialUrl: "https://first.example/" });
     const out = await runBrowserBatch({

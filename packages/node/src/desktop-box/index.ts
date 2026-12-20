@@ -53,6 +53,8 @@ export interface DesktopBoxOptions
   pushEveryMs?: number;
   /** RD-04: options for the bot's browser inside the box (`browser` `desktop: true`). */
   browser?: Omit<BoxBrowserOptions, "manager">;
+  /** Optional redactor hook forwarded to `desktop` snapshots. */
+  redact?: (text: string) => string;
 }
 
 export interface DesktopBoxHandle {
@@ -194,6 +196,7 @@ export function registerDesktopBox(
       ...(options.screenshotDir
         ? { screenshotDir: options.screenshotDir }
         : {}),
+      ...(options.redact ? { redact: options.redact } : {}),
       // RD-05: the idle sweep reads this set through the manager's viewer check.
       onHandoffActive: (boxId, active) => {
         if (active) handoffBoxes.add(boxId);

@@ -423,18 +423,31 @@ export function boxForwardArgv(id: string, port: number): string[] {
 /**
  * In-container AT-SPI2 + X11 window-property fallback helper run as `BOX_USER` (`abc`).
  * Fixed Python source; the single CLI argument is a JSON op payload with no shell
- * interpolation. Password text values (`ATSPI_ROLE_PASSWORD_TEXT` = 42) are stripped
+ * interpolation. Password text values (`ATSPI_ROLE_PASSWORD_TEXT` = 40) are stripped
  * inside Python before writing JSON to stdout.
  */
 export const BOX_A11Y_SCRIPT = [
-  "import json, re, subprocess, sys",
+  "import glob, json, os, re, subprocess, sys",
   "MAX_NODES = 4000",
   "MAX_REFS_CAP = 500",
   "MAX_DEPTH_CAP = 25",
   "MAX_TEXT = 160",
   "MAX_VAL = 120",
-  "ATSPI_PW_ROLE = 42",
+  "ATSPI_PW_ROLE = 40",
   "INTERACTIVE = {'push button','toggle button','button','check box','radio button','combo box','list box','list item','menu item','check menu item','radio menu item','page tab','tab','entry','text','password text','slider','spin button','link','hyperlink','tree item','table cell','switch'}",
+  "def ensure_dbus():",
+  "    if os.environ.get('DBUS_SESSION_BUS_ADDRESS'): return",
+  "    try:",
+  "        for p in sorted(glob.glob('/config/.dbus/session-bus/*'), reverse=True):",
+  "            with open(p, 'r', encoding='utf-8', errors='ignore') as f:",
+  "                for line in f:",
+  "                    line = line.strip()",
+  "                    if line.startswith('DBUS_SESSION_BUS_ADDRESS='):",
+  "                        val = line.split('=', 1)[1].strip().strip(\"'\\\"\")",
+  "                        if val:",
+  "                            os.environ['DBUS_SESSION_BUS_ADDRESS'] = val",
+  "                            return",
+  "    except Exception: pass",
   "def clip(s, n):",
   "    if not isinstance(s, str): return ''",
   "    s = re.sub(r'[\\t\\n\\r\\v\\f]+', ' ', s).strip()",
@@ -460,10 +473,10 @@ export const BOX_A11Y_SCRIPT = [
   "        wr = subprocess.run(['wmctrl','-l','-G','-p','-x'], capture_output=True, text=True, timeout=2)",
   "        if wr.returncode == 0:",
   "            for line in wr.stdout.splitlines():",
-  "                parts = line.split(None, 8)",
+  "                parts = line.split(None, 9)",
   "                if len(parts) < 9: continue",
-  "                wid_hex, _desk, _pid, x, y, w, h, wm_cls, rest = parts",
-  "                title = clip(rest.split(None, 1)[1] if ' ' in rest else rest, MAX_TEXT)",
+  "                wid_hex, _desk, _pid, x, y, w, h, wm_cls = parts[:8]",
+  "                title = clip(parts[9] if len(parts) > 9 else '', MAX_TEXT)",
   "                app = clip(wm_cls.split('.')[-1] if wm_cls else 'window', MAX_TEXT)",
   "                bx, by, bw, bh = int(x), int(y), int(w), int(h)",
   "                if bw <= 0 or bh <= 0: continue",
@@ -509,8 +522,9 @@ export const BOX_A11Y_SCRIPT = [
   "            if rect.width <= 0 or rect.height <= 0: return None",
   "            return {'x': int(rect.x), 'y': int(rect.y), 'width': int(rect.width), 'height': int(rect.height)}",
   "        except Exception: return None",
+  "    pw_role = int(getattr(Atspi.Role, 'PASSWORD_TEXT', ATSPI_PW_ROLE))",
   "    def is_pw(obj, role_id, role_name):",
-  "        if role_id == ATSPI_PW_ROLE or role_name == 'password text': return True",
+  "        if role_id == pw_role or role_name == 'password text': return True",
   "        return False",
   "    def actions_of(obj, pw):",
   "        acts = []",
@@ -637,6 +651,15 @@ export const BOX_A11Y_SCRIPT = [
   "        comp = obj.get_component_iface()",
   "        if comp is None: return res(False, 'unsupported_action')",
   "        return res(comp.grab_focus(), None)",
+  "    if kind == 'select':",
+  "        try:",
+  "            parent = obj.get_parent()",
+  "            sel = parent.get_selection_iface() if parent is not None else None",
+  "            if sel is not None:",
+  "                idx = obj.get_index_in_parent()",
+  "                if idx >= 0:",
+  "                    return res(sel.select_child(idx), None)",
+  "        except Exception: pass",
   "    if kind == 'click' or kind == 'select':",
   "        act = obj.get_action_iface()",
   "        if act is not None:",
@@ -650,9 +673,6 @@ export const BOX_A11Y_SCRIPT = [
   "                    break",
   "            if chosen >= 0:",
   "                return res(act.do_action(chosen), None)",
-  "        if kind == 'select':",
-  "            comp = obj.get_component_iface()",
-  "            if comp is not None and comp.grab_focus(): return res(True, None)",
   "        return res(False, 'unsupported_action')",
   "    if kind == 'type':",
   "        text = op.get('text')",
@@ -666,6 +686,7 @@ export const BOX_A11Y_SCRIPT = [
   "        return res(et.set_text_contents(text), None)",
   "    return res(False, 'unsupported_action')",
   "def main():",
+  "    ensure_dbus()",
   "    try:",
   "        op = json.loads(sys.argv[1])",
   "        if op.get('op') == 'snapshot':",
@@ -683,7 +704,7 @@ export const BOX_A11Y_SCRIPT = [
 ].join("\n");
 
 /**
- * `podman exec --user abc <box> env DISPLAY=:1 python3 -c <BOX_A11Y_SCRIPT> <opJson>`.
+ * `podman exec --user abc <box> env HOME=/config DISPLAY=:1 python3 -c <BOX_A11Y_SCRIPT> <opJson>`.
  * Zero shell interpolation; `opJson` is passed as a single validated argv element.
  */
 export function boxA11yArgv(
@@ -705,6 +726,7 @@ export function boxA11yArgv(
     BOX_USER,
     boxName(id),
     "env",
+    "HOME=/config",
     `DISPLAY=${validDisplay(display)}`,
     "python3",
     "-c",

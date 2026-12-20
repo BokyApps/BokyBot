@@ -374,7 +374,7 @@ describe("RA-21 working on a device", () => {
     expect(prompt).toContain("[e1]");
     expect(prompt).toContain("annotate: true");
     expect(prompt).toContain("guide");
-    expect(prompt).toContain("batch");
+    expect(prompt).not.toContain("batch");
   });
 
   test("desktop guidance teaches snapshot refs, guide, annotate, and batch", () => {
@@ -466,6 +466,7 @@ describe("RD-07 errands on a website", () => {
       tools: new Set(["browser", "desktop"]),
     });
     expect(prompt).toContain(ERRAND);
+    expect(prompt).toContain("stateful multi-step flows in host mode");
     expect(prompt).not.toContain("vault_");
     expect(prompt).not.toContain("`app_open`");
   });

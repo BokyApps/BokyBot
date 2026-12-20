@@ -88,7 +88,7 @@ function makeDeps(opts: HarnessOptions = {}) {
         };
       }
       if (argv.includes("python3")) {
-        const op = JSON.parse(argv[9] ?? "{}") as { op?: string };
+        const op = JSON.parse(argv.at(-1) ?? "{}") as { op?: string };
         const body =
           op.op === "act"
             ? (opts.actPayload ?? (() => ({ acted: true })))()
@@ -154,14 +154,19 @@ describe("DesktopBatchStepSchema and desktopTool schema", () => {
 });
 
 describe("snapshot, ref re-verification, semantic/pointer invoke modes", () => {
-  test("snapshot stores refs under desktop:<boxId> and formats compact outline", async () => {
-    const { deps, refStore } = makeDeps();
+  test("snapshot stores refs under desktop:<boxId>, defaults interactiveOnly to true, and formats compact outline", async () => {
+    const { deps, execs, refStore } = makeDeps();
     const res = await executeDesktopAction(deps, { action: "snapshot" });
     expect(res.status).toBe("ok");
     expect(res.output).toContain("Snapshot s1");
     expect(res.output).toContain('[e1] button "Submit"');
     expect(res.output).toContain('[e2] textbox "Search"');
     expect(refStore.getLatest(scopeKeyForBox(BOX))?.entries).toHaveLength(2);
+    const snapExec = execs.find((a) => a.includes("python3"));
+    expect(JSON.parse(snapExec?.at(-1) ?? "{}")).toMatchObject({
+      op: "snapshot",
+      interactiveOnly: true,
+    });
   });
 
   test("X11 fallback snapshot includes explanatory header note", async () => {
@@ -333,7 +338,9 @@ describe("annotate screenshot, read-only guide, wait, and guarded batch", () => 
     expect(byRef.images?.[0]?.name).toBe("desktop-guide.png");
     expect(execs.some((a) => a.includes("xdotool"))).toBe(false);
     expect(
-      execs.some((a) => a.includes("python3") && a[9]?.includes('"op":"act"')),
+      execs.some(
+        (a) => a.includes("python3") && a.at(-1)?.includes('"op":"act"'),
+      ),
     ).toBe(false);
 
     const byPoint = await executeDesktopAction(deps, {
@@ -373,7 +380,7 @@ describe("annotate screenshot, read-only guide, wait, and guarded batch", () => 
     expect(errRes.output).toContain("batch stopped at step 1/2");
     expect(h.execs.some((a) => a.includes("Return"))).toBe(false);
 
-    // Honors signal.aborted before executing next step
+    // Honors signal.aborted before executing next step, returning status: "cancelled"
     const hAbort = makeDeps({
       onExec: () => {
         hAbort.controller.abort();
@@ -383,7 +390,21 @@ describe("annotate screenshot, read-only guide, wait, and guarded batch", () => 
       { action: "key", key: "Tab" },
       { action: "key", key: "Return" },
     ]);
-    expect(aborted.status).toBe("error");
-    expect(aborted.error?.code).toBe("cancelled");
+    expect(aborted.status).toBe("cancelled");
+
+    // Final snapshot step in batch reuses latest snapshot without clobbering refs
+    const hReuse = makeDeps();
+    const reuseRes = await executeDesktopBatch(hReuse.deps, [
+      { action: "key", key: "Tab" },
+      { action: "snapshot" },
+    ]);
+    expect(reuseRes.status).toBe("ok");
+    const snapCalls = hReuse.execs.filter(
+      (a) => a.includes("python3") && a.at(-1)?.includes('"op":"snapshot"'),
+    );
+    expect(snapCalls).toHaveLength(1);
+    expect(hReuse.refStore.getLatest(scopeKeyForBox(BOX))?.snapshotId).toBe(
+      "s1",
+    );
   });
 });

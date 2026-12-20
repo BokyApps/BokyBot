@@ -22,20 +22,27 @@ describe("boxA11yArgv", () => {
       text: "$(rm -rf /) ; `whoami`",
     });
     const argv = boxA11yArgv(BOX, ":1", payload);
-    expect(argv.slice(0, 7)).toEqual([
+    expect(argv.slice(0, 8)).toEqual([
       "exec",
       "--user",
       "abc",
       boxName(BOX),
       "env",
+      "HOME=/config",
       "DISPLAY=:1",
       "python3",
     ]);
-    expect(argv[7]).toBe("-c");
-    expect(argv[8]).toBe(BOX_A11Y_SCRIPT);
-    expect(argv[9]).toBe(payload);
-    expect(argv).toHaveLength(10);
-    expect(BOX_A11Y_SCRIPT).toContain("ATSPI_PW_ROLE = 42");
+    expect(argv[8]).toBe("-c");
+    expect(argv[9]).toBe(BOX_A11Y_SCRIPT);
+    expect(argv[10]).toBe(payload);
+    expect(argv).toHaveLength(11);
+    expect(BOX_A11Y_SCRIPT).toContain("ATSPI_PW_ROLE = 40");
+    expect(BOX_A11Y_SCRIPT).toContain("PASSWORD_TEXT");
+    expect(BOX_A11Y_SCRIPT).not.toContain("ATSPI_PW_ROLE = 42");
+    expect(BOX_A11Y_SCRIPT).toContain("/config/.dbus/session-bus/*");
+    expect(BOX_A11Y_SCRIPT).toContain("select_child");
+    expect(BOX_A11Y_SCRIPT).toContain("line.split(None, 9)");
+    expect(BOX_A11Y_SCRIPT).not.toContain("comp.grab_focus(): return res(True");
   });
 
   test("rejects malformed box id, display, empty, null-byte, or oversized payloads", () => {

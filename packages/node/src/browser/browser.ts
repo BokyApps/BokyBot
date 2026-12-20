@@ -62,6 +62,7 @@ import {
   fillCard,
   shortCardValues,
 } from "./card.ts";
+import { checkHttpUrl } from "./cdp-actions.ts";
 import {
   type BrowserChoice,
   browserTool,
@@ -523,16 +524,7 @@ function fail(error: ErrorInfo): Promise<ToolOutput> {
 }
 
 function checkUrl(raw: string): string | ErrorInfo {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return { code: "bad_url", message: "url: not a URL" };
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { code: "bad_url", message: "url: http(s) only" };
-  }
-  return url.href;
+  return checkHttpUrl(raw);
 }
 
 async function runBrowser(

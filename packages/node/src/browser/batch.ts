@@ -16,7 +16,7 @@ import { mkdir, stat } from "node:fs/promises";
 import type { ErrorInfo } from "@bokybot/protocol";
 import type { z } from "zod";
 import {
-  type A11yBounds,
+  boundsCenter,
   diffSnapshots,
   isVisibleBounds,
   type RefId,
@@ -24,6 +24,17 @@ import {
   type SnapshotId,
 } from "../a11y/index.ts";
 import type { ToolContext, ToolImage, ToolOutput } from "../registry.ts";
+import {
+  cdpCallOnNode,
+  cdpClearEditableNode,
+  cdpClickBounds,
+  checkHttpUrl,
+  dispatchCdpKey,
+  restoreSnapshotUrlIfBlank,
+  runAnnotatedScreenshot,
+  runGuideOverlay,
+  shotFileFor,
+} from "./cdp-actions.ts";
 import {
   BROWSER_BATCH_ACTIONS,
   type BrowserBatchAction,
@@ -36,18 +47,16 @@ import {
 import {
   type BrowserCdpSession,
   captureBrowserSnapshot,
-  centerOf,
   originOf,
   readViewport,
   resolveLiveRef,
-  runAnnotatedScreenshot,
-  runGuideOverlay,
   type SnapshotPage,
   STALE_REF_MSG,
-  shotFileFor,
   type VerifiedLiveRef,
   withCdp,
 } from "./snapshot.ts";
+
+export { dispatchCdpKey };
 
 export interface ExtendedActionContext {
   page: SnapshotPage;
@@ -75,128 +84,6 @@ const ALLOWED_BATCH_ACTIONS: ReadonlySet<string> = new Set(
 );
 const SCROLL_STEP_PX = 120;
 const DEFAULT_WAIT_MS = 1_000;
-const MODIFIER_BITS: Readonly<Record<string, number>> = {
-  alt: 1,
-  control: 2,
-  ctrl: 2,
-  meta: 4,
-  cmd: 4,
-  command: 4,
-  shift: 8,
-};
-const NAMED_KEYS: Readonly<
-  Record<string, { code: string; keyCode: number; text?: string }>
-> = {
-  Enter: { code: "Enter", keyCode: 13, text: "\r" },
-  Tab: { code: "Tab", keyCode: 9 },
-  Backspace: { code: "Backspace", keyCode: 8 },
-  Delete: { code: "Delete", keyCode: 46 },
-  Escape: { code: "Escape", keyCode: 27 },
-  ArrowUp: { code: "ArrowUp", keyCode: 38 },
-  ArrowDown: { code: "ArrowDown", keyCode: 40 },
-  ArrowLeft: { code: "ArrowLeft", keyCode: 37 },
-  ArrowRight: { code: "ArrowRight", keyCode: 39 },
-  Home: { code: "Home", keyCode: 36 },
-  End: { code: "End", keyCode: 35 },
-  PageUp: { code: "PageUp", keyCode: 33 },
-  PageDown: { code: "PageDown", keyCode: 34 },
-  Space: { code: "Space", keyCode: 32, text: " " },
-};
-
-/** Dispatches a single key or modifier chord (e.g. `Control+a`, `Enter`) over CDP. */
-export async function dispatchCdpKey(
-  cdp: BrowserCdpSession,
-  rawKey: string,
-): Promise<void> {
-  const parts = rawKey.split("+").filter((p) => p.length > 0);
-  const mainKey = parts[parts.length - 1];
-  if (!mainKey) return;
-  let modifiers = 0;
-  for (let i = 0; i < parts.length - 1; i++) {
-    modifiers |= MODIFIER_BITS[(parts[i] as string).toLowerCase()] ?? 0;
-  }
-  const named = NAMED_KEYS[mainKey];
-  const noCtrlMetaAlt = (modifiers & ~8) === 0;
-  const keyCode =
-    named?.keyCode ??
-    (mainKey.length === 1 ? mainKey.toUpperCase().charCodeAt(0) : 0);
-  const code =
-    named?.code ??
-    (mainKey.length === 1 && /[a-zA-Z]/.test(mainKey)
-      ? `Key${mainKey.toUpperCase()}`
-      : mainKey.length === 1 && /[0-9]/.test(mainKey)
-        ? `Digit${mainKey}`
-        : mainKey);
-  const text = noCtrlMetaAlt
-    ? (named?.text ?? (mainKey.length === 1 ? mainKey : undefined))
-    : undefined;
-  const base = {
-    key: mainKey,
-    code,
-    windowsVirtualKeyCode: keyCode,
-    nativeVirtualKeyCode: keyCode,
-    modifiers,
-  };
-  await cdp.send("Input.dispatchKeyEvent", {
-    type: "keyDown",
-    ...base,
-    ...(text !== undefined ? { text } : {}),
-  });
-  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
-}
-
-async function cdpClickBounds(
-  cdp: BrowserCdpSession,
-  bounds: A11yBounds,
-): Promise<void> {
-  const { x, y } = centerOf(bounds);
-  await cdp.send("Input.dispatchMouseEvent", {
-    type: "mouseMoved",
-    x,
-    y,
-    buttons: 0,
-  });
-  await cdp.send("Input.dispatchMouseEvent", {
-    type: "mousePressed",
-    x,
-    y,
-    button: "left",
-    buttons: 1,
-    clickCount: 1,
-  });
-  await cdp.send("Input.dispatchMouseEvent", {
-    type: "mouseReleased",
-    x,
-    y,
-    button: "left",
-    buttons: 0,
-    clickCount: 1,
-  });
-}
-
-async function cdpCallOnNode<T>(
-  cdp: BrowserCdpSession,
-  backendNodeId: number,
-  functionDeclaration: string,
-  args: unknown[] = [],
-): Promise<T | undefined> {
-  const resolved = (await cdp.send("DOM.resolveNode", { backendNodeId })) as {
-    object?: { objectId?: string };
-  };
-  const objectId = resolved?.object?.objectId;
-  if (!objectId) return undefined;
-  try {
-    const res = (await cdp.send("Runtime.callFunctionOn", {
-      objectId,
-      functionDeclaration,
-      arguments: args.map((value) => ({ value })),
-      returnByValue: true,
-    })) as { result?: { value?: T } };
-    return res?.result?.value;
-  } finally {
-    await cdp.send("Runtime.releaseObject", { objectId }).catch(() => {});
-  }
-}
 
 /** Validates params for extended actions before launching a browser context. */
 export function validateExtendedAction(
@@ -317,7 +204,17 @@ export async function runBrowserExtendedAction(
 ): Promise<ToolOutput> {
   const { page, ctx, refStore, scopeKey, actionTimeoutMs, url, redact } = ext;
   if (ctx.signal.aborted) return { status: "cancelled", output: "" };
-  if (url !== undefined) await page.goto(url, { timeout: actionTimeoutMs });
+  if (url !== undefined) {
+    await page.goto(url, { timeout: actionTimeoutMs });
+  } else if (args.ref !== undefined) {
+    await restoreSnapshotUrlIfBlank({
+      page,
+      refStore,
+      scopeKey,
+      actionTimeoutMs,
+      ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
+    });
+  }
 
   try {
     switch (args.action) {
@@ -385,7 +282,12 @@ export async function runBrowserExtendedAction(
           ext,
           async (cdp, live) => {
             if (!live.bounds) return errorOut("stale_ref", STALE_REF_MSG);
-            await cdpClickBounds(cdp, live.bounds);
+            const clicked = await cdpClickBounds(
+              cdp,
+              live.bounds,
+              live.backendDOMNodeId,
+            );
+            if (!clicked.ok) return errorOut(clicked.code, clicked.message);
             return {
               status: "ok",
               output: `clicked [${ref}] ${live.role}${live.name ? ` "${live.name}"` : ""}`,
@@ -414,13 +316,18 @@ export async function runBrowserExtendedAction(
               await cdp.send("DOM.focus", {
                 backendNodeId: live.backendDOMNodeId,
               });
+              await cdpClearEditableNode(cdp, live.backendDOMNodeId);
             } else if (live.bounds) {
-              await cdpClickBounds(cdp, live.bounds);
+              const clicked = await cdpClickBounds(cdp, live.bounds);
+              if (!clicked.ok) return errorOut(clicked.code, clicked.message);
             } else {
               return errorOut("stale_ref", STALE_REF_MSG);
             }
             await cdp.send("Input.insertText", { text });
-            if (args.submit) await dispatchCdpKey(cdp, "Enter");
+            if (args.submit) {
+              if (page.keyboardPress) await page.keyboardPress("Enter");
+              else await dispatchCdpKey(cdp, "Enter");
+            }
             return {
               status: "ok",
               output: `typed ${text.length} chars into [${ref}]${args.submit ? " and submitted" : ""}`,
@@ -480,7 +387,7 @@ export async function runBrowserExtendedAction(
             ext,
             async (cdp, live) => {
               if (!live.bounds) return errorOut("stale_ref", STALE_REF_MSG);
-              const { x, y } = centerOf(live.bounds);
+              const { x, y } = boundsCenter(live.bounds);
               await cdp.send("Input.dispatchMouseEvent", {
                 type: "mouseMoved",
                 x,
@@ -548,7 +455,11 @@ export async function runBrowserExtendedAction(
                   backendNodeId: live.backendDOMNodeId,
                 });
               }
-              await dispatchCdpKey(cdp, key);
+              if (page.keyboardPress) {
+                await page.keyboardPress(key);
+              } else {
+                await dispatchCdpKey(cdp, key);
+              }
               return { status: "ok", output: `pressed ${key} on [${ref}]` };
             },
           );
@@ -579,7 +490,7 @@ export async function runBrowserExtendedAction(
             ext,
             async (cdp, live) => {
               if (!live.bounds) return errorOut("stale_ref", STALE_REF_MSG);
-              const { x, y } = centerOf(live.bounds);
+              const { x, y } = boundsCenter(live.bounds);
               await cdp.send("Input.dispatchMouseEvent", {
                 type: "mouseWheel",
                 x,
@@ -603,7 +514,7 @@ export async function runBrowserExtendedAction(
             timeout: actionTimeoutMs,
           });
           if (box && isVisibleBounds(box)) {
-            const { x, y } = centerOf(box);
+            const { x, y } = boundsCenter(box);
             await withCdp(page, undefined, (cdp) =>
               cdp.send("Input.dispatchMouseEvent", {
                 type: "mouseWheel",
@@ -690,15 +601,7 @@ export async function runBrowserExtendedAction(
 }
 
 function checkStepUrl(raw: string): string | ErrorInfo {
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    return { code: "bad_url", message: "url: not a URL" };
-  }
-  return parsed.protocol === "http:" || parsed.protocol === "https:"
-    ? parsed.href
-    : { code: "bad_url", message: "url: http(s) only" };
+  return checkHttpUrl(raw);
 }
 
 function toExtendedArgs(
@@ -857,7 +760,26 @@ export async function runBrowserBatch(
     }
   }
   if (ctx.signal.aborted) return { status: "cancelled", output: "" };
-  if (url !== undefined) await page.goto(url, { timeout: actionTimeoutMs });
+  if (url !== undefined) {
+    await page.goto(url, { timeout: actionTimeoutMs });
+  } else {
+    const firstNonWait = steps.find((s) => s.action !== "wait");
+    if (
+      firstNonWait &&
+      firstNonWait.action !== "navigate" &&
+      firstNonWait.ref
+    ) {
+      await restoreSnapshotUrlIfBlank({
+        page,
+        refStore,
+        scopeKey,
+        actionTimeoutMs,
+        ...(firstNonWait.snapshotId !== undefined
+          ? { snapshotId: firstNonWait.snapshotId }
+          : {}),
+      });
+    }
+  }
 
   const beforeSnapshot = refStore.getLatest(scopeKey);
   let expectedOrigin = originOf(page.url());
@@ -873,6 +795,25 @@ export async function runBrowserBatch(
     }
     const step = steps[i] as BrowserBatchStep;
     const stepNum = i + 1;
+
+    if (step.action !== "navigate") {
+      const preOrigin = originOf(page.url());
+      if (
+        expectedOrigin !== undefined &&
+        preOrigin !== undefined &&
+        preOrigin !== expectedOrigin
+      ) {
+        const error: ErrorInfo = {
+          code: "origin_mismatch",
+          message: `batch stopped before step ${stepNum} (${step.action}): unexpected cross-origin navigation from ${expectedOrigin} to ${preOrigin}`,
+        };
+        lines.push(
+          `step ${stepNum} (${step.action}): stopped (origin_mismatch: ${expectedOrigin} -> ${preOrigin})`,
+        );
+        return { status: "error", output: lines.join("\n"), error };
+      }
+    }
+
     let out: ToolOutput;
     try {
       out = await runSingleStep(step, stepNum, opts);

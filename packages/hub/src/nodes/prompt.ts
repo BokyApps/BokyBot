@@ -135,7 +135,7 @@ const DEVICE_GUIDANCE: readonly GuidanceLine[] = [
   },
   {
     all: ["gui_windows", "gui_screenshot", "gui_mouse", "gui_keyboard"],
-    text: 'To look at or work the screen yourself, call `gui_windows` with `mode: "tree"` first for `[e1]` element refs (or `gui_screenshot` with `annotate: true` for Set-of-Mark badges), verify risky targets read-only with `guide`, then use `gui_mouse` and `gui_keyboard` (or a short `batch`). Each action asks the user, and password managers and banking apps are always refused.',
+    text: 'To look at or work the screen yourself, call `gui_windows` with `mode: "tree"` first for `[e1]` element refs (or `gui_screenshot` with `annotate: true` for Set-of-Mark badges), verify risky targets read-only with `guide`, then use `gui_mouse` and `gui_keyboard`. Each action asks the user, and password managers and banking apps are always refused.',
   },
   {
     all: ["desktop"],
@@ -143,7 +143,7 @@ const DEVICE_GUIDANCE: readonly GuidanceLine[] = [
   },
   {
     all: ["browser", "desktop"],
-    text: "To do an errand on a website (\"find X on a site and order it\", book a table, pay a bill), work in the desktop box's browser: `browser` with `desktop: true`, starting the box with `desktop` `start` first if none is running (its first start downloads about 3.8 GB, so tell the user and check `status` again). Prefer `snapshot` for `[e1]` refs (`annotate: true` on screenshots, `guide` for read-only verification, and `batch` for short sequences). A device whose own desktop is none, like the Hub's server, can still run a box; opening an app on a device's screen is not this. Show the user what you found (name, price, link) and check it is the right item, unless they already said exactly what to buy. Whatever they said, never press the final order or pay button without the user's clear yes in this chat for that order. When only a person can go on (a CAPTCHA, a slider, a code, a sign-in, card details), `ask_person` with `desktop: true` and one line why, then wait and read the page again before carrying on.",
+    text: "To do an errand on a website (\"find X on a site and order it\", book a table, pay a bill), work in the desktop box's browser: `browser` with `desktop: true`, starting the box with `desktop` `start` first if none is running (its first start downloads about 3.8 GB, so tell the user and check `status` again). Prefer `snapshot` for `[e1]` refs (`annotate: true` on screenshots, `guide` for read-only verification, and `batch` for short sequences; for stateful multi-step flows in host mode, use `batch` or `desktop: true`). A device whose own desktop is none, like the Hub's server, can still run a box; opening an app on a device's screen is not this. Show the user what you found (name, price, link) and check it is the right item, unless they already said exactly what to buy. Whatever they said, never press the final order or pay button without the user's clear yes in this chat for that order. When only a person can go on (a CAPTCHA, a slider, a code, a sign-in, card details), `ask_person` with `desktop: true` and one line why, then wait and read the page again before carrying on.",
   },
   {
     all: [

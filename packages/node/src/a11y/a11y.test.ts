@@ -237,10 +237,12 @@ describe("a11y/sanitize", () => {
   });
 
   test("detects password, OTP, and card fields across all signals", () => {
+    expect(ATSPI_ROLE_PASSWORD_TEXT).toBe(40);
     expect(isPasswordInput({ isPassword: true })).toBe(true);
     expect(isPasswordInput({ atspiRoleId: ATSPI_ROLE_PASSWORD_TEXT })).toBe(
       true,
     );
+    expect(isPasswordInput({ atspiRoleId: 42 })).toBe(false);
     expect(isPasswordInput({ role: "Password Text" })).toBe(true);
     expect(isPasswordInput({ htmlType: "PASSWORD" })).toBe(true);
     expect(isPasswordInput({ autocomplete: "current-password" })).toBe(true);

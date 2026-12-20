@@ -8,9 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DesktopBoxId } from "@bokybot/protocol";
 import {
-  type A11yBounds,
   type A11yNode,
   annotatePng,
+  boundsCenter,
   computeFrameLumaDigest,
   DEFAULT_MAX_CENTER_DRIFT_PX,
   diffFrameLuma,
@@ -97,13 +97,6 @@ export function pngSize(
 
 function buttonNumber(button: "left" | "right" | "middle"): number {
   return button === "left" ? 1 : button === "middle" ? 2 : 3;
-}
-
-function boundsCenter(bounds: A11yBounds): { x: number; y: number } {
-  return {
-    x: Math.round(bounds.x + bounds.width / 2),
-    y: Math.round(bounds.y + bounds.height / 2),
-  };
 }
 
 let shotDir: Promise<string> | undefined;
@@ -215,7 +208,7 @@ async function takeAndStoreSnapshot(
     deps.boxId,
     deps.display,
     {
-      interactiveOnly: opts.interactiveOnly === true,
+      interactiveOnly: opts.interactiveOnly ?? true,
       ...(opts.maxRefs !== undefined ? { maxRefs: opts.maxRefs } : {}),
       ...(deps.redact !== undefined ? { redact: deps.redact } : {}),
       signal: deps.signal,
@@ -280,11 +273,10 @@ async function resolveAndVerifyRef(
       ),
     };
   }
-  const matched = matchLiveNode(
-    resolved.entry,
-    live.nodes,
-    DEFAULT_MAX_CENTER_DRIFT_PX,
-  );
+  const matched = matchLiveNode(resolved.entry, live.nodes, {
+    maxCenterDriftPx: DEFAULT_MAX_CENTER_DRIFT_PX,
+    ...(deps.redact !== undefined ? { redact: deps.redact } : {}),
+  });
   if (!matched.ok) {
     return { ok: false, result: fail(matched.code, matched.message) };
   }
@@ -576,10 +568,13 @@ export async function executeDesktopAction(
   input: DesktopStepInput,
   suffix = "",
 ): Promise<ToolOutput> {
+  if (deps.signal.aborted) {
+    return { status: "cancelled", output: "" };
+  }
   switch (input.action) {
     case "snapshot": {
       const snap = await takeAndStoreSnapshot(deps, {
-        interactiveOnly: input.interactiveOnly,
+        interactiveOnly: input.interactiveOnly ?? true,
         maxRefs: input.maxRefs,
       });
       if (!snap.ok) return snap.result;
@@ -602,7 +597,7 @@ export async function executeDesktopAction(
       const ms = input.waitMs ?? 500;
       const completed = await waitOrAbort(ms, deps.signal);
       if (!completed) {
-        return fail("cancelled", "The wait was cancelled.");
+        return { status: "cancelled", output: "" };
       }
       return ok(`waited ${ms} ms`);
     }
@@ -659,6 +654,9 @@ export async function executeDesktopBatch(
   if (steps.length === 0 || steps.length > 8) {
     return fail("invalid_args", "batch needs between 1 and 8 steps.");
   }
+  if (deps.signal.aborted) {
+    return { status: "cancelled", output: "" };
+  }
   const scopeKey = scopeKeyForBox(deps.boxId);
   const beforeSnap = deps.refStore.getLatest(scopeKey);
   const beforeFrame = await captureRawPng(deps, "-before");
@@ -672,9 +670,8 @@ export async function executeDesktopBatch(
     if (deps.signal.aborted) {
       const msg = lines.length > 0 ? `${lines.join("\n")}\n` : "";
       return {
-        status: "error",
+        status: "cancelled",
         output: `${msg}step ${i + 1} (${step.action}): cancelled`,
-        error: { code: "cancelled", message: "The batch was cancelled." },
         ...(images.length > 0 ? { images } : {}),
       };
     }
@@ -682,6 +679,14 @@ export async function executeDesktopBatch(
     const res = await executeDesktopAction(deps, step, `-b${i + 1}`);
     if (res.images !== undefined && res.images.length > 0) {
       images.push(...res.images);
+    }
+    if (res.status === "cancelled") {
+      lines.push(`step ${i + 1} (${step.action}): cancelled`);
+      return {
+        status: "cancelled",
+        output: lines.join("\n"),
+        ...(images.length > 0 ? { images } : {}),
+      };
     }
     if (res.status !== "ok") {
       const code = res.error?.code ?? "step_failed";
@@ -704,16 +709,24 @@ export async function executeDesktopBatch(
   const afterLuma = afterFrame.ok ? afterFrame.lumaDigest : undefined;
   const visualDiff = diffFrameLuma(beforeLuma, afterLuma);
 
-  const afterSnapRes = await takeAndStoreSnapshot(deps, {
-    interactiveOnly: false,
-    ...(afterLuma !== undefined ? { lumaDigest: afterLuma } : {}),
-  });
-  if (afterSnapRes.ok) {
-    diffText = diffSnapshots(
-      beforeSnap,
-      afterSnapRes.record,
-      visualDiff,
-    ).summary;
+  const lastStep = steps[steps.length - 1];
+  const reusedFinalSnapshot =
+    lastStep?.action === "snapshot" ||
+    (lastStep?.action === "screenshot" && lastStep.annotate === true);
+
+  let afterSnap: SnapshotRecord | undefined = reusedFinalSnapshot
+    ? deps.refStore.getLatest(scopeKey)
+    : undefined;
+  if (afterSnap === undefined) {
+    const afterSnapRes = await takeAndStoreSnapshot(deps, {
+      interactiveOnly: true,
+      ...(afterLuma !== undefined ? { lumaDigest: afterLuma } : {}),
+    });
+    if (afterSnapRes.ok) afterSnap = afterSnapRes.record;
+  }
+
+  if (afterSnap !== undefined) {
+    diffText = diffSnapshots(beforeSnap, afterSnap, visualDiff).summary;
   } else if (visualDiff !== undefined) {
     diffText = `visual diff ${visualDiff}%`;
   }

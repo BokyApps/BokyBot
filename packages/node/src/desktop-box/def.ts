@@ -191,7 +191,7 @@ export const desktopTool = defineTool({
     interactiveOnly: z
       .boolean()
       .optional()
-      .describe("snapshot: return only interactive controls."),
+      .describe("snapshot: return only interactive controls (default true)."),
     maxRefs: z
       .number()
       .int()
