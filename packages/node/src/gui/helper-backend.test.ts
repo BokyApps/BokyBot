@@ -1,9 +1,33 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  A11Y_BUS_NAME,
+  ATSPI_ACCESSIBLE_IFACE,
+  ATSPI_ACTION_IFACE,
+  ATSPI_CACHE_IFACE,
+  ATSPI_COMPONENT_IFACE,
+  ATSPI_REGISTRY_BUS,
+  ATSPI_STATE,
+  AtspiClient,
+} from "./atspi.ts";
+import { connectSessionBus, type DBusValue, Variant } from "./dbus.ts";
 import {
   type CommandResult,
+  createXi2KeyParser,
+  type KeyWatcherProcess,
   type RunCommand,
   X11Backend,
 } from "./helper-backend.ts";
+import { OverrideMonitor } from "./override.ts";
+import { FakeBus, TEST_UID } from "./testing/fake-bus.ts";
+import { WaylandBackend } from "./wayland-backend.ts";
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+});
 
 /** A PNG with a size in its header, as a capture would be. */
 function png(width: number, height: number): Uint8Array {
@@ -223,5 +247,248 @@ describe("N-20 the X11 desktop", () => {
     await expect(
       new X11Backend({ display: DISPLAY, run }).windows(),
     ).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  test("XI2 parser detects Escape (keycode 9), deduplicates paired RawKeyPress+KeyPress, and resets on other keys", () => {
+    const keys: string[] = [];
+    const feed = createXi2KeyParser((k) => keys.push(k));
+
+    // One physical Escape emitting paired RawKeyPress + KeyPress counts ONCE.
+    feed(
+      [
+        "EVENT type 13 (RawKeyPress)",
+        "    device: 3 (10)",
+        "    detail: 9",
+        "EVENT type 2 (KeyPress)",
+        "    device: 2 (10)",
+        "    detail: 9",
+        "EVENT type 14 (RawKeyRelease)",
+        "    detail: 9",
+        "",
+      ].join("\n"),
+    );
+    expect(keys).toEqual(["Escape"]);
+
+    // Chunk split mid-line, non-Escape keycode 38, then KeyPress-only Escape.
+    feed("EVENT type 13 (RawKey");
+    feed("Press)\n    detail: 38\nEVENT type 2 (KeyPress)\n    detail: 9\n");
+    expect(keys).toEqual(["Escape", "key_38", "Escape"]);
+  });
+
+  test("X11Backend xinput watcher trips kill_switch on user Esc+Esc, suppresses bot-injected keys, cleans up on stop(), and degrades if absent", async () => {
+    let now = 1_000;
+    const override = new OverrideMonitor({ now: () => now });
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let killed = false;
+    const stdout = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+      },
+    });
+    const proc: KeyWatcherProcess = {
+      stdout,
+      kill: () => {
+        killed = true;
+        try {
+          controller?.close();
+        } catch {
+          // already closed
+        }
+      },
+    };
+
+    const enc = new TextEncoder();
+    const pushXi2 = (keycode: number) => {
+      controller?.enqueue(
+        enc.encode(`EVENT type 13 (RawKeyPress)\n    detail: ${keycode}\n`),
+      );
+    };
+
+    let releaseKeyboard: (() => void) | undefined;
+    const run: RunCommand = async () => {
+      await new Promise<void>((resolve) => {
+        releaseKeyboard = resolve;
+      });
+      return { code: 0, stdout: new Uint8Array(), stderr: "" };
+    };
+
+    const backend = new X11Backend({
+      display: DISPLAY,
+      run,
+      override,
+      spawnKeyWatcher: () => proc,
+    });
+    backend.start();
+
+    // While backend.keyboard() is actively injecting, Escape events are suppressed!
+    const typing = backend.keyboard({
+      id: "k1",
+      op: "keyboard",
+      action: "press",
+      key: "escape",
+    });
+    pushXi2(9);
+    now += 100;
+    pushXi2(9);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(override.check()).toEqual({ ok: true });
+    releaseKeyboard?.();
+    await typing;
+
+    // Real user Esc+Esc after injection completes trips kill_switch!
+    now += 100;
+    pushXi2(9);
+    now += 150;
+    pushXi2(9);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(override.check()).toEqual({ ok: false, code: "kill_switch" });
+
+    // stop() kills the xinput watcher cleanly.
+    backend.stop();
+    expect(killed).toBe(true);
+
+    // Absent xinput degrades gracefully with zero errors.
+    const noXinput = new X11Backend({
+      display: DISPLAY,
+      override: new OverrideMonitor(),
+      spawnKeyWatcher: () => null,
+    });
+    expect(() => noXinput.start()).not.toThrow();
+    expect(() => noXinput.stop()).not.toThrow();
+  });
+
+  test("X11Backend and WaylandBackend both wire AT-SPI2 a11yTree/a11yAct and exclude protected apps pre-query", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "backend-atspi-"));
+    const sessionBus = await FakeBus.start(dir);
+    const a11yDir = mkdtempSync(join(tmpdir(), "backend-atspi-a11y-"));
+    const a11yBus = await FakeBus.start(a11yDir);
+    cleanups.push(async () => {
+      await a11yBus.stop();
+      await sessionBus.stop();
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(a11yDir, { recursive: true, force: true });
+    });
+
+    sessionBus.serve(A11Y_BUS_NAME, (msg) =>
+      msg.member === "GetAddress"
+        ? { signature: "s", body: [`unix:path=${a11yBus.path}`] }
+        : undefined,
+    );
+
+    const STATE_VISIBLE =
+      (1 << ATSPI_STATE.ENABLED) |
+      (1 << ATSPI_STATE.SENSITIVE) |
+      (1 << ATSPI_STATE.SHOWING) |
+      (1 << ATSPI_STATE.VISIBLE);
+    const appBus = "org.bokybot.Files";
+    const vaultBus = "org.bokybot.Bitwarden";
+    const vaultQueries: string[] = [];
+    const clicks: string[] = [];
+
+    a11yBus.serve(ATSPI_REGISTRY_BUS, (msg) =>
+      msg.interface === ATSPI_ACCESSIBLE_IFACE && msg.member === "GetChildren"
+        ? {
+            signature: "a(so)",
+            body: [
+              [
+                [appBus, "/app"],
+                [vaultBus, "/app"],
+              ],
+            ],
+          }
+        : undefined,
+    );
+    a11yBus.serve(appBus, (msg) => {
+      if (msg.member === "Get" && msg.path === "/app") {
+        return { signature: "v", body: [new Variant("s", "Files")] };
+      }
+      if (msg.interface === ATSPI_CACHE_IFACE && msg.member === "GetItems") {
+        const items: DBusValue[] = [
+          [
+            [appBus, "/app"],
+            [appBus, "/app"],
+            [appBus, "/app"],
+            0,
+            0,
+            [ATSPI_ACCESSIBLE_IFACE],
+            "Files",
+            75,
+            "",
+            [STATE_VISIBLE, 0],
+          ],
+          [
+            [appBus, "/btn"],
+            [appBus, "/app"],
+            [appBus, "/app"],
+            0,
+            0,
+            [ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE, ATSPI_ACTION_IFACE],
+            "Open",
+            43,
+            "",
+            [STATE_VISIBLE, 0],
+          ],
+        ];
+        return { signature: "a((so)(so)(so)iiassusau)", body: [items] };
+      }
+      if (
+        msg.interface === ATSPI_COMPONENT_IFACE &&
+        msg.member === "GetExtents"
+      ) {
+        return { signature: "(iiii)", body: [[10, 10, 80, 30]] };
+      }
+      if (msg.interface === ATSPI_ACTION_IFACE && msg.member === "GetActions") {
+        return { signature: "a(sss)", body: [[["click", "Click", ""]]] };
+      }
+      if (msg.interface === ATSPI_ACTION_IFACE && msg.member === "DoAction") {
+        clicks.push(msg.path ?? "");
+        return { signature: "b", body: [true] };
+      }
+      return undefined;
+    });
+    a11yBus.serve(vaultBus, (msg) => {
+      if (msg.member === "Get" && msg.path === "/app") {
+        return { signature: "v", body: [new Variant("s", "Bitwarden")] };
+      }
+      vaultQueries.push(`${msg.interface ?? ""}.${msg.member ?? ""}`);
+      return { signature: "(iiii)", body: [[0, 0, 100, 30]] };
+    });
+
+    const makeAtspi = () =>
+      new AtspiClient({
+        connectSession: () =>
+          connectSessionBus({
+            address: `unix:path=${sessionBus.path}`,
+            uid: TEST_UID,
+          }),
+        connectA11y: (address) => connectSessionBus({ address, uid: TEST_UID }),
+      });
+
+    const x11 = new X11Backend({ display: DISPLAY, atspi: makeAtspi() });
+    cleanups.push(() => x11.stop());
+    const x11Tree = await x11.a11yTree({ id: "t1", op: "a11y_tree" });
+    expect(x11Tree.available).toBe(true);
+    expect(x11Tree.nodes.map((n) => n.name)).toEqual(["Open"]);
+    await x11.a11yAct({
+      id: "a1",
+      op: "a11y_act",
+      handle: { kind: "atspi", busName: appBus, objectPath: "/btn" },
+      action: "click",
+    });
+
+    const wayland = new WaylandBackend({ atspi: makeAtspi() });
+    cleanups.push(() => wayland.close());
+    const wlTree = await wayland.a11yTree({ id: "t2", op: "a11y_tree" });
+    expect(wlTree.available).toBe(true);
+    expect(wlTree.nodes.map((n) => n.name)).toEqual(["Open"]);
+    await wayland.a11yAct({
+      id: "a2",
+      op: "a11y_act",
+      handle: { kind: "atspi", busName: appBus, objectPath: "/btn" },
+      action: "click",
+    });
+
+    expect(clicks).toEqual(["/btn", "/btn"]);
+    expect(vaultQueries).toEqual([]);
   });
 });

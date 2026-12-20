@@ -152,6 +152,7 @@ export async function main(
   }
 
   const logger = consoleLogger("info");
+  if (backend instanceof X11Backend) backend.start();
   const server = startHelperServer({
     endpoint: socket,
     backend,
@@ -168,6 +169,7 @@ export async function main(
   const stop = () => {
     server.stop();
     if (backend instanceof WaylandBackend) backend.close();
+    if (backend instanceof X11Backend) backend.stop();
     rmSync(socket, { force: true });
   };
   const wait = options.waitFor ?? defaultWait;

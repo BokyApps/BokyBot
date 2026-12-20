@@ -25,9 +25,10 @@ import {
   normalizeRole,
   sanitizeNode,
 } from "../a11y/index.ts";
+import { UIA_RUNTIME_ID_RE } from "./helper.ts";
 import { bunRunner, type RunCommand } from "./helper-backend.ts";
 
-const RUNTIME_ID_RE = /^[0-9]+(?:\.[0-9]+)*$/;
+export { UIA_RUNTIME_ID_RE } from "./helper.ts";
 
 /** Fixed PowerShell script for UIA tree extraction. Zero dynamic interpolation. */
 export const UIA_TREE_SCRIPT = [
@@ -37,6 +38,9 @@ export const UIA_TREE_SCRIPT = [
   "$cfg = if ($raw) { $raw | ConvertFrom-Json } else { [pscustomobject]@{} }",
   "$maxNodes = if ($cfg.maxNodes) { [int]$cfg.maxNodes } else { 200 }",
   "$maxDepth = if ($cfg.maxDepth) { [int]$cfg.maxDepth } else { 10 }",
+  "$interactiveOnly = if ($null -ne $cfg.interactiveOnly) { [bool]$cfg.interactiveOnly } else { $true }",
+  "$maxVisited = 3000; $visited = 0",
+  "$interactiveTypes = @('Button','CheckBox','ComboBox','Edit','Hyperlink','ListItem','MenuItem','RadioButton','Slider','Spinner','TabItem','TreeItem','SplitButton','DataItem')",
   "$root = [System.Windows.Automation.AutomationElement]::RootElement",
   "$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker",
   "$nodes = New-Object System.Collections.Generic.List[object]",
@@ -44,12 +48,15 @@ export const UIA_TREE_SCRIPT = [
   "$win = $walker.GetFirstChild($root)",
   "while ($win -ne $null) {",
   "  $wApp = ''",
-  "  try { $p = Get-Process -Id $win.Current.ProcessId -ErrorAction SilentlyContinue; if ($p) { $wApp = $p.ProcessName } } catch {}",
+  "  try { $p = Get-Process -Id $win.Current.ProcessId -ErrorAction SilentlyContinue; if ($p) { $wApp = [string]$p.ProcessName } } catch {}",
+  "  if ($wApp.Length -gt 180) { $wApp = $wApp.Substring(0, 180) }",
   "  $wTitle = [string]$win.Current.Name",
+  "  if ($wTitle.Length -gt 300) { $wTitle = $wTitle.Substring(0, 300) }",
   "  $queue.Enqueue(@{ el = $win; depth = 0; app = $wApp; title = $wTitle })",
   "  $win = $walker.GetNextSibling($win)",
   "}",
-  "while ($queue.Count -gt 0 -and $nodes.Count -lt $maxNodes) {",
+  "while ($queue.Count -gt 0 -and $nodes.Count -lt $maxNodes -and $visited -lt $maxVisited) {",
+  "  $visited++",
   "  $item = $queue.Dequeue()",
   "  $el = $item.el; $depth = $item.depth",
   "  try {",
@@ -57,27 +64,39 @@ export const UIA_TREE_SCRIPT = [
   "    if (-not $cur.IsOffscreen) {",
   "      $rid = ($el.GetRuntimeId() -join '.')",
   "      $isPwd = [bool]$cur.IsPassword",
-  "      $val = $null",
+  "      $val = $null; $checked = $null",
   "      $pats = @()",
   "      $vp = $null",
   "      if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {",
   "        $pats += 'type'",
-  "        if (-not $isPwd) { $val = [string]$vp.Current.Value }",
+  "        if (-not $isPwd) { $val = [string]$vp.Current.Value; if ($val.Length -gt 300) { $val = $val.Substring(0, 300) } }",
   "      }",
   "      $ip = $null",
   "      if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) { $pats += 'click' }",
+  "      $tp = $null",
+  "      if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) {",
+  "        if ($pats -notcontains 'click') { $pats += 'click' }",
+  "        $ts = [string]$tp.Current.ToggleState",
+  "        if ($ts -eq 'On') { $checked = $true } elseif ($ts -eq 'Off') { $checked = $false } elseif ($ts -eq 'Indeterminate') { $checked = 'mixed' }",
+  "      }",
   "      $sp = $null",
   "      if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) { $pats += 'select' }",
   "      $rect = $cur.BoundingRectangle",
-  "      if ($rid -and $rect.Width -gt 0 -and $rect.Height -gt 0) {",
+  "      $finiteRect = (-not [double]::IsNaN($rect.X)) -and (-not [double]::IsInfinity($rect.X)) -and (-not [double]::IsNaN($rect.Y)) -and (-not [double]::IsInfinity($rect.Y)) -and (-not [double]::IsNaN($rect.Width)) -and (-not [double]::IsInfinity($rect.Width)) -and (-not [double]::IsNaN($rect.Height)) -and (-not [double]::IsInfinity($rect.Height))",
+  "      if ($rid -and $finiteRect -and $rect.Width -gt 0 -and $rect.Height -gt 0) {",
   "        $ct = ($cur.ControlType.ProgrammaticName -replace '^ControlType\\.', '')",
-  "        $nodes.Add([pscustomobject]@{",
-  "          runtimeId = $rid; role = $ct; name = [string]$cur.Name;",
-  "          value = $(if ($isPwd) { $null } else { $val });",
-  "          isPassword = $isPwd; disabled = (-not $cur.IsEnabled); focused = [bool]$cur.HasKeyboardFocus;",
-  "          bounds = @{ x = [math]::Round($rect.X); y = [math]::Round($rect.Y); width = [math]::Round($rect.Width); height = [math]::Round($rect.Height) };",
-  "          windowApp = $item.app; windowTitle = $item.title; depth = $depth; actions = $pats",
-  "        })",
+  "        $isInteractive = $isPwd -or ($interactiveTypes -contains $ct) -or ($pats -contains 'click') -or ($pats -contains 'type') -or ($pats -contains 'select')",
+  "        if ((-not $interactiveOnly) -or $isInteractive) {",
+  "          $nameStr = [string]$cur.Name",
+  "          if ($nameStr.Length -gt 300) { $nameStr = $nameStr.Substring(0, 300) }",
+  "          $nodes.Add([pscustomobject]@{",
+  "            runtimeId = $rid; role = $ct; name = $nameStr;",
+  "            value = $(if ($isPwd) { $null } else { $val });",
+  "            isPassword = $isPwd; disabled = (-not $cur.IsEnabled); focused = [bool]$cur.HasKeyboardFocus; checked = $checked;",
+  "            bounds = @{ x = [math]::Round($rect.X); y = [math]::Round($rect.Y); width = [math]::Round($rect.Width); height = [math]::Round($rect.Height) };",
+  "            windowApp = $item.app; windowTitle = $item.title; depth = $depth; actions = $pats",
+  "          })",
+  "        }",
   "      }",
   "    }",
   "    if ($depth -lt $maxDepth) {",
@@ -126,13 +145,17 @@ const UIA_TREE_ENCODED = encodePowerShell(UIA_TREE_SCRIPT);
 const UIA_ACT_ENCODED = encodePowerShell(UIA_ACT_SCRIPT);
 
 const uiaNodeSchema = z.object({
-  runtimeId: z.string().regex(RUNTIME_ID_RE).max(128),
+  runtimeId: z.string().regex(UIA_RUNTIME_ID_RE).max(128),
   role: z.string().max(64),
   name: z.string().max(400).default(""),
   value: z.string().max(400).nullable().optional(),
   isPassword: z.boolean().optional(),
   disabled: z.boolean().optional(),
   focused: z.boolean().optional(),
+  checked: z
+    .union([z.boolean(), z.literal("mixed")])
+    .nullable()
+    .optional(),
   bounds: A11yBoundsSchema.optional(),
   windowApp: z.string().max(200).optional(),
   windowTitle: z.string().max(400).optional(),
@@ -222,7 +245,7 @@ export class UiaProvider {
           "-EncodedCommand",
           UIA_TREE_ENCODED,
         ],
-        { stdin: JSON.stringify({ maxNodes, maxDepth }) },
+        { stdin: JSON.stringify({ maxNodes, maxDepth, interactiveOnly }) },
       );
     } catch {
       return { available: false, nodes: [], reason: "uia_unavailable" };
@@ -288,6 +311,9 @@ export class UiaProvider {
           : {}),
         ...(item.disabled !== undefined ? { disabled: item.disabled } : {}),
         ...(item.focused !== undefined ? { focused: item.focused } : {}),
+        ...(item.checked !== null && item.checked !== undefined
+          ? { checked: item.checked }
+          : {}),
         ...(item.bounds !== undefined ? { bounds: item.bounds } : {}),
         ...(app !== "" ? { windowApp: app } : {}),
         ...(title !== "" ? { windowTitle: title } : {}),
@@ -303,7 +329,7 @@ export class UiaProvider {
 
   /** Invokes a UIA pattern (`InvokePattern`, `ValuePattern`, `SetFocus`, `SelectionItemPattern`). */
   async performAction(req: UiaActionRequest): Promise<UiaActionResult> {
-    if (!RUNTIME_ID_RE.test(req.runtimeId)) {
+    if (!UIA_RUNTIME_ID_RE.test(req.runtimeId)) {
       return { ok: false, reason: "invalid_runtime_id" };
     }
     let result: Awaited<ReturnType<RunCommand>>;

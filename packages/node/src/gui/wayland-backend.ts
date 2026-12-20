@@ -40,12 +40,16 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AtspiClient } from "./atspi.ts";
 import type { DBusConnection, DBusValue } from "./dbus.ts";
 import { connectSessionBus, DBusError, Variant } from "./dbus.ts";
 import { MAX_PNG_BYTES } from "./def.ts";
 import type { GuiDisplay, GuiWindow } from "./helper.ts";
 import {
+  type A11yActRequest,
+  type A11yTreeRequest,
   type BackendScreenshot,
+  createAtspiA11yProvider,
   type GuiBackend,
   GuiBackendError,
   type KeyboardRequest,
@@ -197,6 +201,8 @@ export interface WaylandBackendOptions {
   timeouts?: WaylandTimeouts;
   /** Physical-override & kill-switch monitor latched on portal `Session.Closed`. */
   override?: OverrideMonitor;
+  atspi?: AtspiClient;
+  denyApps?: readonly string[];
 }
 
 interface PortalResponse {
@@ -563,6 +569,8 @@ export class WaylandBackend implements GuiBackend {
   private readonly randomToken: () => string;
   private readonly timeouts: Required<WaylandTimeouts>;
   private readonly override: OverrideMonitor | undefined;
+  /** Wayland portals expose no physical pointer query; override relies on `Session.Closed` & `--panic`. */
+  private readonly atspiA11y: ReturnType<typeof createAtspiA11yProvider>;
 
   private connectionPromise: Promise<DBusConnection> | undefined;
   private session: PortalSession | undefined;
@@ -607,6 +615,12 @@ export class WaylandBackend implements GuiBackend {
         options.timeouts?.windowListMs ?? DEFAULT_WINDOW_LIST_TIMEOUT_MS,
     };
     this.override = options.override;
+    this.atspiA11y = createAtspiA11yProvider({
+      env: this.env,
+      ...(options.atspi ? { client: options.atspi } : {}),
+      ...(this.override ? { override: this.override } : {}),
+      ...(options.denyApps ? { denyApps: options.denyApps } : {}),
+    });
   }
 
   async screenshot(display?: string): Promise<BackendScreenshot> {
@@ -674,8 +688,14 @@ export class WaylandBackend implements GuiBackend {
     );
   }
 
-  /** Closes the bus connection (the helper's own lifecycle is the server's). */
+  a11yTree = (req: A11yTreeRequest, denyApps?: readonly string[]) =>
+    this.atspiA11y.a11yTree(req, denyApps);
+
+  a11yAct = (req: A11yActRequest) => this.atspiA11y.a11yAct(req);
+
+  /** Closes the bus connection and AT-SPI2 client. */
   close(): void {
+    this.atspiA11y.close();
     this.forgetSession();
     const connection = this.connectionPromise;
     this.connectionPromise = undefined;
