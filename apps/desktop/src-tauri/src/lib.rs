@@ -131,6 +131,7 @@ impl Drop for OperationGuard {
 struct PendingConfirmation(Mutex<Option<bridge::PendingAction>>);
 
 pub fn run() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_autostart::init(

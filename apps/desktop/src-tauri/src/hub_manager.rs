@@ -1037,6 +1037,7 @@ fn build_allowed_origins(local: &LocalHubSettings, active_port: u16) -> String {
 }
 
 fn build_loopback_http_client() -> Result<reqwest::Client, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
@@ -2378,6 +2379,11 @@ mod tests {
         assert!(!scrubbed.contains("super_secret_owner_token_12345"));
         assert!(scrubbed.contains("[redacted-token]"));
         assert!(scrubbed.contains("It is shown once."));
+    }
+
+    #[test]
+    fn loopback_http_client_initializes_rustls_provider_without_panicking() {
+        assert!(build_loopback_http_client().is_ok());
     }
 
     #[test]
