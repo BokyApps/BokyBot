@@ -57,6 +57,19 @@ import {
 } from "./helper-backend.ts";
 import { renderKwinScript } from "./kwin-script.ts";
 import type { OverrideMonitor } from "./override.ts";
+import {
+  checkUmbrielSocket,
+  parseUmbrielWindowList,
+  queryUmbrielSocket,
+  type UmbrielDisplay,
+  type UmbrielQuery,
+  type UmbrielSocketInfo,
+  umbrielSocketPath,
+} from "./umbriel-windows.ts";
+import {
+  WaylandVirtualInput,
+  type WaylandVirtualInputClient,
+} from "./wayland-input.ts";
 import { parseWindowList } from "./window-list.ts";
 
 const PORTAL_BUS = "org.freedesktop.portal.Desktop";
@@ -81,7 +94,7 @@ const WINDOW_SINK_INTERFACE = "rocks.myburgh.BokyBot.WindowSink";
 const REMOTE_DESKTOP_SESSION_FILE = "remote-desktop-token";
 
 /** The desktop whose window-list source this helper can read. */
-export type DesktopKind = "gnome" | "kde" | "other";
+export type DesktopKind = "gnome" | "kde" | "umbriel" | "other";
 
 /** Long enough for a person to read the OS's own consent prompt. */
 const DEFAULT_SCREENSHOT_TIMEOUT_MS = 120_000;
@@ -203,6 +216,12 @@ export interface WaylandBackendOptions {
   override?: OverrideMonitor;
   atspi?: AtspiClient;
   denyApps?: readonly string[];
+  /** Injectable Umbriel IPC query (for tests without a real compositor socket). */
+  umbrielQuery?: UmbrielQuery;
+  /** Injectable Umbriel socket `lstat` check (for tests). */
+  umbrielLstat?: (path: string) => Promise<UmbrielSocketInfo>;
+  /** Injectable Wayland virtual pointer/keyboard client (used on Umbriel when RemoteDesktop portal is absent). */
+  virtualInput?: WaylandVirtualInputClient;
 }
 
 interface PortalResponse {
@@ -256,9 +275,14 @@ export function portalRequestPath(uniqueName: string, token: string): string {
 export function detectDesktop(
   env: Readonly<Record<string, string | undefined>>,
 ): DesktopKind {
-  const name = (env.XDG_CURRENT_DESKTOP ?? "").toLowerCase();
+  const name = (
+    env.XDG_CURRENT_DESKTOP ||
+    env.XDG_SESSION_DESKTOP ||
+    ""
+  ).toLowerCase();
   if (name.includes("gnome")) return "gnome";
   if (name.includes("kde")) return "kde";
+  if (name.includes("umbriel")) return "umbriel";
   return "other";
 }
 
@@ -532,6 +556,7 @@ function asBackendError(
   if (error instanceof DBusError) {
     const missing =
       error.name === "org.freedesktop.DBus.Error.ServiceUnknown" ||
+      error.name === "org.freedesktop.DBus.Error.UnknownInterface" ||
       error.name === "org.freedesktop.DBus.Error.UnknownMethod" ||
       error.name === "org.freedesktop.DBus.Error.UnknownObject";
     if (missing) return new GuiBackendError("no_backend", error.name);
@@ -571,6 +596,13 @@ export class WaylandBackend implements GuiBackend {
   private readonly override: OverrideMonitor | undefined;
   /** Wayland portals expose no physical pointer query; override relies on `Session.Closed` & `--panic`. */
   private readonly atspiA11y: ReturnType<typeof createAtspiA11yProvider>;
+  private readonly umbrielQueryImpl: UmbrielQuery | undefined;
+  private readonly umbrielLstatImpl:
+    | ((path: string) => Promise<UmbrielSocketInfo>)
+    | undefined;
+  private virtualInput: WaylandVirtualInputClient | undefined;
+  private remoteDesktopUnavailable = false;
+  private lastUmbrielDisplays: readonly UmbrielDisplay[] | undefined;
 
   private connectionPromise: Promise<DBusConnection> | undefined;
   private session: PortalSession | undefined;
@@ -615,6 +647,9 @@ export class WaylandBackend implements GuiBackend {
         options.timeouts?.windowListMs ?? DEFAULT_WINDOW_LIST_TIMEOUT_MS,
     };
     this.override = options.override;
+    this.umbrielQueryImpl = options.umbrielQuery;
+    this.umbrielLstatImpl = options.umbrielLstat;
+    this.virtualInput = options.virtualInput;
     this.atspiA11y = createAtspiA11yProvider({
       env: this.env,
       ...(options.atspi ? { client: options.atspi } : {}),
@@ -636,34 +671,63 @@ export class WaylandBackend implements GuiBackend {
   }
 
   async mouse(request: MouseRequest): Promise<{ x: number; y: number }> {
-    return this.serialize(() =>
-      this.withConnection(async (connection) => {
-        try {
-          return await this.doMouse(connection, request);
-        } catch (error) {
-          this.dropSessionOnFailure(error);
-          throw asBackendError(error, "no_consent");
+    return this.serialize(async () => {
+      if (this.desktopKind === "umbriel" && this.remoteDesktopUnavailable) {
+        return await this.doUmbrielMouse(request);
+      }
+      try {
+        return await this.withConnection((connection) =>
+          this.doMouse(connection, request),
+        );
+      } catch (error) {
+        this.dropSessionOnFailure(error);
+        const mapped = asBackendError(error, "no_consent");
+        if (this.desktopKind === "umbriel" && mapped.code === "no_backend") {
+          this.remoteDesktopUnavailable = true;
+          return await this.doUmbrielMouse(request);
         }
-      }),
-    );
+        throw mapped;
+      }
+    });
   }
 
   async keyboard(request: KeyboardRequest): Promise<void> {
-    return this.serialize(() =>
-      this.withConnection(async (connection) => {
-        try {
-          await this.doKeyboard(connection, request);
-        } catch (error) {
-          this.dropSessionOnFailure(error);
-          throw asBackendError(error, "no_consent");
+    return this.serialize(async () => {
+      if (this.desktopKind === "umbriel" && this.remoteDesktopUnavailable) {
+        await this.doUmbrielKeyboard(request);
+        return;
+      }
+      try {
+        await this.withConnection((connection) =>
+          this.doKeyboard(connection, request),
+        );
+      } catch (error) {
+        this.dropSessionOnFailure(error);
+        const mapped = asBackendError(error, "no_consent");
+        if (this.desktopKind === "umbriel" && mapped.code === "no_backend") {
+          this.remoteDesktopUnavailable = true;
+          await this.doUmbrielKeyboard(request);
+          return;
         }
-      }),
-    );
+        throw mapped;
+      }
+    });
   }
 
   async windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }> {
-    return this.serialize(() =>
-      this.withConnection(async (connection) => {
+    return this.serialize(async () => {
+      if (this.desktopKind === "umbriel") {
+        try {
+          const listed = await this.umbrielWindows();
+          return { displays: listed.displays, windows: listed.windows };
+        } catch (error) {
+          throw error instanceof GuiBackendError &&
+            error.code === "no_window_list"
+            ? error
+            : new GuiBackendError("no_window_list", "no window list");
+        }
+      }
+      return this.withConnection(async (connection) => {
         try {
           if (this.desktopKind === "gnome") {
             return await this.gnomeWindows(connection);
@@ -684,8 +748,8 @@ export class WaylandBackend implements GuiBackend {
         throw error instanceof GuiBackendError
           ? error
           : new GuiBackendError("no_window_list", "no window list");
-      }),
-    );
+      });
+    });
   }
 
   a11yTree = (req: A11yTreeRequest, denyApps?: readonly string[]) =>
@@ -693,9 +757,10 @@ export class WaylandBackend implements GuiBackend {
 
   a11yAct = (req: A11yActRequest) => this.atspiA11y.a11yAct(req);
 
-  /** Closes the bus connection and AT-SPI2 client. */
+  /** Closes the bus connection, virtual input client, and AT-SPI2 client. */
   close(): void {
     this.atspiA11y.close();
+    this.virtualInput?.close();
     this.forgetSession();
     const connection = this.connectionPromise;
     this.connectionPromise = undefined;
@@ -1458,6 +1523,93 @@ export class WaylandBackend implements GuiBackend {
       throw error;
     });
     return this.stateDirPromise;
+  }
+
+  // ── Umbriel IPC window list & virtual input fallback ────────────────────────
+
+  private async queryUmbriel(cmd: "windows" | "outputs"): Promise<unknown> {
+    if (this.umbrielQueryImpl !== undefined) {
+      return await this.umbrielQueryImpl(cmd, this.timeouts.windowListMs);
+    }
+    const socketPath = umbrielSocketPath(this.env);
+    if (socketPath === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "no Umbriel IPC socket path in environment",
+      );
+    }
+    const ok = await checkUmbrielSocket(
+      socketPath,
+      this.uid,
+      this.umbrielLstatImpl,
+    );
+    if (!ok) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Umbriel IPC socket is missing or not owned by this user",
+      );
+    }
+    return await queryUmbrielSocket(
+      socketPath,
+      cmd,
+      this.timeouts.windowListMs,
+    );
+  }
+
+  private async umbrielWindows(): Promise<{
+    displays: GuiDisplay[];
+    windows: GuiWindow[];
+    positionedDisplays: UmbrielDisplay[];
+  }> {
+    const [windowsRaw, outputsRaw] = await Promise.all([
+      this.queryUmbriel("windows"),
+      this.queryUmbriel("outputs"),
+    ]);
+    const parsed = parseUmbrielWindowList(windowsRaw, outputsRaw);
+    if (parsed === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Umbriel's window list did not parse",
+      );
+    }
+    this.lastUmbrielDisplays = parsed.positionedDisplays;
+    return parsed;
+  }
+
+  private getVirtualInput(): WaylandVirtualInputClient {
+    this.virtualInput ??= new WaylandVirtualInput({
+      env: this.env,
+      now: this.nowImpl,
+      timeoutMs: this.timeouts.callMs,
+    });
+    return this.virtualInput;
+  }
+
+  private async doUmbrielMouse(
+    request: MouseRequest,
+  ): Promise<{ x: number; y: number }> {
+    const ov = this.override?.check();
+    if (ov !== undefined && !ov.ok) {
+      throw new GuiBackendError(ov.code, "override active");
+    }
+    let displays = this.lastUmbrielDisplays;
+    if (displays === undefined || displays.length === 0) {
+      const listed = await this.umbrielWindows();
+      displays = listed.positionedDisplays;
+    }
+    const pos = await this.getVirtualInput().mouse(request, displays);
+    this.pointerX = pos.x;
+    this.pointerY = pos.y;
+    this.override?.recordBotPointer(pos.x, pos.y);
+    return pos;
+  }
+
+  private async doUmbrielKeyboard(request: KeyboardRequest): Promise<void> {
+    const ov = this.override?.check();
+    if (ov !== undefined && !ov.ok) {
+      throw new GuiBackendError(ov.code, "override active");
+    }
+    await this.getVirtualInput().keyboard(request);
   }
 
   // ── Window lists ────────────────────────────────────────────────────────────
