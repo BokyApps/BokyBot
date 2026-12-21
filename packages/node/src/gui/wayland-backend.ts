@@ -40,18 +40,23 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AtspiClient } from "./atspi.ts";
 import type { DBusConnection, DBusValue } from "./dbus.ts";
 import { connectSessionBus, DBusError, Variant } from "./dbus.ts";
 import { MAX_PNG_BYTES } from "./def.ts";
 import type { GuiDisplay, GuiWindow } from "./helper.ts";
 import {
+  type A11yActRequest,
+  type A11yTreeRequest,
   type BackendScreenshot,
+  createAtspiA11yProvider,
   type GuiBackend,
   GuiBackendError,
   type KeyboardRequest,
   type MouseRequest,
 } from "./helper-backend.ts";
 import { renderKwinScript } from "./kwin-script.ts";
+import type { OverrideMonitor } from "./override.ts";
 import { parseWindowList } from "./window-list.ts";
 
 const PORTAL_BUS = "org.freedesktop.portal.Desktop";
@@ -194,6 +199,10 @@ export interface WaylandBackendOptions {
   /** One portal `handle_token`. Default: 32 hex characters. */
   randomToken?: () => string;
   timeouts?: WaylandTimeouts;
+  /** Physical-override & kill-switch monitor latched on portal `Session.Closed`. */
+  override?: OverrideMonitor;
+  atspi?: AtspiClient;
+  denyApps?: readonly string[];
 }
 
 interface PortalResponse {
@@ -559,6 +568,9 @@ export class WaylandBackend implements GuiBackend {
   private readonly nowImpl: () => number;
   private readonly randomToken: () => string;
   private readonly timeouts: Required<WaylandTimeouts>;
+  private readonly override: OverrideMonitor | undefined;
+  /** Wayland portals expose no physical pointer query; override relies on `Session.Closed` & `--panic`. */
+  private readonly atspiA11y: ReturnType<typeof createAtspiA11yProvider>;
 
   private connectionPromise: Promise<DBusConnection> | undefined;
   private session: PortalSession | undefined;
@@ -602,6 +614,13 @@ export class WaylandBackend implements GuiBackend {
       windowListMs:
         options.timeouts?.windowListMs ?? DEFAULT_WINDOW_LIST_TIMEOUT_MS,
     };
+    this.override = options.override;
+    this.atspiA11y = createAtspiA11yProvider({
+      env: this.env,
+      ...(options.atspi ? { client: options.atspi } : {}),
+      ...(this.override ? { override: this.override } : {}),
+      ...(options.denyApps ? { denyApps: options.denyApps } : {}),
+    });
   }
 
   async screenshot(display?: string): Promise<BackendScreenshot> {
@@ -669,8 +688,14 @@ export class WaylandBackend implements GuiBackend {
     );
   }
 
-  /** Closes the bus connection (the helper's own lifecycle is the server's). */
+  a11yTree = (req: A11yTreeRequest, denyApps?: readonly string[]) =>
+    this.atspiA11y.a11yTree(req, denyApps);
+
+  a11yAct = (req: A11yActRequest) => this.atspiA11y.a11yAct(req);
+
+  /** Closes the bus connection and AT-SPI2 client. */
   close(): void {
+    this.atspiA11y.close();
     this.forgetSession();
     const connection = this.connectionPromise;
     this.connectionPromise = undefined;
@@ -944,6 +969,10 @@ export class WaylandBackend implements GuiBackend {
   private async ensureSession(
     connection: DBusConnection,
   ): Promise<PortalSession> {
+    const ov = this.override?.check();
+    if (ov !== undefined && !ov.ok) {
+      throw new GuiBackendError(ov.code, "override active");
+    }
     if (this.session !== undefined) return this.session;
     this.session = await this.createSession(connection);
     return this.session;
@@ -1093,6 +1122,7 @@ export class WaylandBackend implements GuiBackend {
         },
         () => {
           if (this.session === session) this.session = undefined;
+          this.override?.onPortalSessionClosed();
           void session.unsubscribe();
         },
       );
@@ -1172,6 +1202,7 @@ export class WaylandBackend implements GuiBackend {
     );
     this.pointerX = x;
     this.pointerY = y;
+    this.override?.recordBotPointer(x, y);
   }
 
   private async notifyButton(

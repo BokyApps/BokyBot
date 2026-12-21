@@ -309,4 +309,57 @@ describe("N-10 tool definition", () => {
     expect(browserTool.spec.risk).toBe("exec");
     expect(browserTool.spec.targetable).toBe(true);
   });
+
+  test("refuses extended actions with missing required args before launching", async () => {
+    const h = tracked();
+    expect(await h.run({ action: "select" })).toMatchObject({
+      status: "error",
+      error: { code: "missing_selector" },
+    });
+    expect(
+      await h.run({ action: "select", selector: "#country" }),
+    ).toMatchObject({
+      status: "error",
+      error: { code: "missing_value" },
+    });
+    expect(await h.run({ action: "hover" })).toMatchObject({
+      status: "error",
+      error: { code: "missing_selector" },
+    });
+    expect(await h.run({ action: "focus" })).toMatchObject({
+      status: "error",
+      error: { code: "missing_selector" },
+    });
+    expect(await h.run({ action: "press" })).toMatchObject({
+      status: "error",
+      error: { code: "missing_key" },
+    });
+    expect(await h.run({ action: "guide" })).toMatchObject({
+      status: "error",
+      error: { code: "missing_selector" },
+    });
+    expect(await h.run({ action: "batch" })).toMatchObject({
+      status: "error",
+      error: { code: "missing_steps" },
+    });
+    expect(h.launched).toHaveLength(0);
+  });
+
+  test("supports wait and selector batch end-to-end through registerBrowserTool", async () => {
+    const h = tracked();
+    const waitOut = await h.run({ action: "wait", waitMs: 50 });
+    expect(waitOut).toMatchObject({ status: "ok", output: "waited 50ms" });
+
+    const batchOut = await h.run({
+      action: "batch",
+      steps: [
+        { action: "navigate", url: "https://example.com" },
+        { action: "click", selector: "#go" },
+        { action: "type", selector: "#q", text: "super-secret-val" },
+      ],
+    });
+    expect(batchOut.status).toBe("ok");
+    expect(batchOut.output).toContain("typed 16 chars into #q");
+    expect(batchOut.output).not.toContain("super-secret-val");
+  });
 });

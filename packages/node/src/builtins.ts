@@ -21,6 +21,7 @@ import { registerDiagnosticsTool } from "./diagnostics/index.ts";
 import { type FilesToolsOptions, registerFilesTools } from "./files/index.ts";
 import { type GuiToolOptions, registerGuiTools } from "./gui/index.ts";
 import type { Node } from "./node.ts";
+import type { Redactor } from "./redact.ts";
 import {
   registerSandboxTool,
   type SandboxToolOptions,
@@ -44,6 +45,10 @@ export interface BuiltinToolsOptions {
   desktopBox?: DesktopBoxOptions;
   /** RA-19: interactive terminal sessions (PTY). */
   terminal?: TerminalToolOptions;
+  /** Optional live node `Redactor` wired into browser and desktop-box snapshots. */
+  redactor?: Redactor;
+  /** Optional custom redaction callback (overrides `redactor` when supplied). */
+  redact?: (text: string) => string;
 }
 
 /** What the node holds on to after registration, to clean up when it stops. */
@@ -90,8 +95,14 @@ export function registerBuiltinTools(
       },
     },
   };
+  const redactor = options.redactor;
+  const sharedRedact =
+    options.redact ??
+    (redactor !== undefined ? (s: string) => redactor.redact(s) : undefined);
+  const browserRedact = options.browser?.redact ?? sharedRedact;
   registerBrowserTool(node, {
     ...options.browser,
+    ...(browserRedact !== undefined ? { redact: browserRedact } : {}),
     desktop: options.browser?.desktop ?? boxBrowser,
   });
   registerCodingCliTool(node, options.codingCli);
@@ -99,7 +110,11 @@ export function registerBuiltinTools(
   registerDesktopTools(node, options.desktop);
   registerDiagnosticsTool(node, { advertise: false });
   const terminal: TerminalTools = registerTerminalTools(node, options.terminal);
-  desktopBox = registerDesktopBox(node, options.desktopBox ?? {});
+  const desktopBoxRedact = options.desktopBox?.redact ?? sharedRedact;
+  desktopBox = registerDesktopBox(node, {
+    ...options.desktopBox,
+    ...(desktopBoxRedact !== undefined ? { redact: desktopBoxRedact } : {}),
+  });
   return {
     closeAll: () => {
       terminal.closeAll();

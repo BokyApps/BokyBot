@@ -27,16 +27,28 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LIMITS } from "@bokybot/protocol";
 import type { z } from "zod";
+import { RefStore } from "../a11y/index.ts";
 import type { Node } from "../node.ts";
 import type { ToolContext, ToolOutput } from "../registry.ts";
 import {
   DEFAULT_HELPER_TIMEOUT_MS,
+  type GuiMouseInjectAction,
   guiKeyboardTool,
   guiMouseTool,
   guiScreenshotTool,
   guiWindowsTool,
 } from "./def.ts";
 import { windowIsProtected } from "./guard.ts";
+import {
+  annotateGuiScreenshot,
+  guiA11yScope,
+  type HelperExchange,
+  runAnnotatedScreenshot,
+  runKeyboardByRef,
+  runMouseByRef,
+  runMouseGuide,
+  runWindowsTree,
+} from "./gui-a11y.ts";
 import {
   callHelper,
   checkGuiEndpoint,
@@ -74,6 +86,8 @@ export interface GuiToolOptions {
    * password managers and banking apps in `DEFAULT_DENY_APPS` are always refused.
    */
   denyApps?: readonly string[];
+  /** Optional `RefStore` for `gui_windows(mode="tree")` snapshots. */
+  refStore?: RefStore;
 }
 
 interface GuiDeps {
@@ -286,6 +300,37 @@ function caller(deps: GuiDeps) {
     });
 }
 
+/** Runs a serialized, gate-checked helper workflow inside one queue slot. */
+function slotRunner(deps: GuiDeps) {
+  return (
+    ctx: ToolContext,
+    timeoutMs: number,
+    work: (exchange: HelperExchange) => Promise<ToolOutput>,
+  ): Promise<ToolOutput> =>
+    serialize(async (): Promise<ToolOutput> => {
+      if (!deps.enabled) {
+        return fail(
+          "gui_disabled",
+          "gui: GUI control is not enabled on this node",
+        );
+      }
+      if (!deps.present || !deps.check(deps.endpoint)) {
+        return fail(
+          "gui_unavailable",
+          "gui: no helper is running in this session",
+        );
+      }
+      const exchange: HelperExchange = {
+        endpoint: deps.endpoint,
+        timeoutMs,
+        signal: ctx.signal,
+        transport: deps.transport,
+      };
+      const out = await work(exchange);
+      return out.status === "error" && ctx.signal.aborted ? cancelled() : out;
+    });
+}
+
 /**
  * Registers the four tools. They are advertised only when the operator enabled GUI control
  * and a helper answered the endpoint check; either way they are registered, so a call the
@@ -297,25 +342,28 @@ export function registerGuiTools(
 ): void {
   const deps = resolve(options);
   const call = caller(deps);
+  const runSlot = slotRunner(deps);
+  const refStore = options.refStore ?? new RefStore();
   const advertise = { advertise: deps.enabled && deps.present };
   node.registerTool(
     guiScreenshotTool,
-    (args, ctx) => screenshot(args, ctx, call),
+    (args, ctx) =>
+      screenshot(args, ctx, call, runSlot, refStore, deps.denyApps),
     advertise,
   );
   node.registerTool(
     guiMouseTool,
-    (args, ctx) => mouse(args, ctx, call),
+    (args, ctx) => mouse(args, ctx, call, runSlot, refStore, deps.denyApps),
     advertise,
   );
   node.registerTool(
     guiKeyboardTool,
-    (args, ctx) => keyboard(args, ctx, call),
+    (args, ctx) => keyboard(args, ctx, call, runSlot, refStore, deps.denyApps),
     advertise,
   );
   node.registerTool(
     guiWindowsTool,
-    (args, ctx) => windows(args, ctx, call, deps.denyApps),
+    (args, ctx) => windows(args, ctx, call, runSlot, refStore, deps.denyApps),
     advertise,
   );
 }
@@ -395,19 +443,42 @@ export async function sweepScreenshots(
   );
 }
 
+async function saveCapture(callId: string, bytes: Uint8Array): Promise<string> {
+  const file = await shotPath(callId);
+  await writeFile(file, bytes, { mode: 0o600 });
+  // Reclaim older captures now that this one is safely on disk (review #135 item 2).
+  await sweepScreenshots(dirname(file), Date.now());
+  return file;
+}
+
 async function screenshot(
   args: ScreenshotArgs,
   ctx: ToolContext,
   call: ReturnType<typeof caller>,
+  runSlot: ReturnType<typeof slotRunner>,
+  refStore: RefStore,
+  denyApps: readonly string[],
 ): Promise<ToolOutput> {
   ctx.progress("status", "capturing the screen");
+  const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
+  const scopeKey = guiA11yScope(ctx.bot);
+  if (args.annotate && args.guideRef === undefined) {
+    return runSlot(ctx, timeoutMs, (exchange) =>
+      runAnnotatedScreenshot(exchange, refStore, denyApps, {
+        scopeKey,
+        ...(args.display !== undefined ? { display: args.display } : {}),
+        savePng: (bytes) => saveCapture(ctx.callId, bytes),
+        cleanDisplay: (name) => clean(name, 64),
+      }),
+    );
+  }
   const r = await call(
     {
       op: "screenshot",
       ...(args.display !== undefined ? { display: args.display } : {}),
     },
     ctx,
-    args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS,
+    timeoutMs,
     screenshotGuard,
   );
   if (!r.ok)
@@ -416,14 +487,17 @@ async function screenshot(
       : fail(r.error.code, r.error.message);
   if (r.reply.kind !== "screenshot") return badReply();
   const { shot } = r.reply;
-  const file = await shotPath(ctx.callId);
-  await writeFile(file, shot.bytes, { mode: 0o600 });
-  // Reclaim older captures now that this one is safely on disk (review #135 item 2).
-  await sweepScreenshots(dirname(file), Date.now());
+  const annotated = annotateGuiScreenshot(shot.bytes, refStore, {
+    scopeKey,
+    annotate: false,
+    ...(args.guideRef !== undefined ? { guideRef: args.guideRef } : {}),
+  });
+  if (!annotated.ok) return annotated.output;
+  const file = await saveCapture(ctx.callId, annotated.png);
   return {
     status: "ok",
     // The display name is the helper's (screen-side) text, cleaned like a window title.
-    output: `screenshot of ${clean(shot.display ?? "", 64) || "the primary display"} (${shot.width}×${shot.height}), saved to ${file}`,
+    output: `screenshot of ${clean(shot.display ?? "", 64) || "the primary display"} (${shot.width}×${shot.height})${annotated.note}, saved to ${file}`,
     // The node uploads this file and the result references the Hub's id (U-23): the screen
     // reaches the model and the user as an image, not as a path in the text.
     images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
@@ -450,7 +524,9 @@ function checkMouse(args: MouseArgs): ToolOutput | null {
   return null;
 }
 
-function describeMouse(args: MouseArgs): string {
+function describeMouse(
+  args: Omit<MouseArgs, "action"> & { action: GuiMouseInjectAction },
+): string {
   const at = `(${args.x ?? 0}, ${args.y ?? 0})`;
   switch (args.action) {
     case "move":
@@ -472,13 +548,51 @@ async function mouse(
   args: MouseArgs,
   ctx: ToolContext,
   call: ReturnType<typeof caller>,
+  runSlot: ReturnType<typeof slotRunner>,
+  refStore: RefStore,
+  denyApps: readonly string[],
 ): Promise<ToolOutput> {
+  const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
+  const scopeKey = guiA11yScope(ctx.bot);
+  if (args.action === "guide") {
+    return runSlot(ctx, timeoutMs, (exchange) =>
+      runMouseGuide(exchange, refStore, denyApps, {
+        scopeKey,
+        ...(args.ref !== undefined ? { ref: args.ref } : {}),
+        ...(args.snapshotId !== undefined
+          ? { snapshotId: args.snapshotId }
+          : {}),
+        ...(args.x !== undefined ? { x: args.x } : {}),
+        ...(args.y !== undefined ? { y: args.y } : {}),
+        savePng: (bytes) => saveCapture(ctx.callId, bytes),
+      }),
+    );
+  }
+  const injectAction: GuiMouseInjectAction = args.action;
+  if (args.ref !== undefined) {
+    const targetRef = args.ref;
+    return runSlot(ctx, timeoutMs, (exchange) =>
+      runMouseByRef(exchange, refStore, denyApps, {
+        scopeKey,
+        action: injectAction,
+        button: args.button,
+        ...(args.durationMs !== undefined
+          ? { durationMs: args.durationMs }
+          : {}),
+        ref: targetRef,
+        ...(args.snapshotId !== undefined
+          ? { snapshotId: args.snapshotId }
+          : {}),
+        invoke: args.invoke,
+      }),
+    );
+  }
   const missing = checkMouse(args);
   if (missing) return missing;
   const r = await call(
     {
       op: "mouse",
-      action: args.action,
+      action: injectAction,
       button: args.button,
       ...(args.x !== undefined ? { x: args.x } : {}),
       ...(args.y !== undefined ? { y: args.y } : {}),
@@ -489,7 +603,7 @@ async function mouse(
       ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
     },
     ctx,
-    args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS,
+    timeoutMs,
     mouseGuard(args),
   );
   if (!r.ok)
@@ -499,7 +613,7 @@ async function mouse(
   if (r.reply.kind !== "mouse") return badReply();
   return {
     status: "ok",
-    output: `${describeMouse(args)}; pointer now at (${r.reply.x}, ${r.reply.y})`,
+    output: `${describeMouse({ ...args, action: injectAction })}; pointer now at (${r.reply.x}, ${r.reply.y})`,
   };
 }
 
@@ -533,9 +647,32 @@ async function keyboard(
   args: KeyboardArgs,
   ctx: ToolContext,
   call: ReturnType<typeof caller>,
+  runSlot: ReturnType<typeof slotRunner>,
+  refStore: RefStore,
+  denyApps: readonly string[],
 ): Promise<ToolOutput> {
   const missing = checkKeyboard(args);
   if (missing) return missing;
+  const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
+  if (args.ref !== undefined) {
+    const targetRef = args.ref;
+    const scopeKey = guiA11yScope(ctx.bot);
+    return runSlot(ctx, timeoutMs, (exchange) =>
+      runKeyboardByRef(exchange, refStore, denyApps, {
+        scopeKey,
+        action: args.action,
+        ...(args.text !== undefined ? { text: args.text } : {}),
+        ...(args.key !== undefined ? { key: args.key } : {}),
+        ...(args.keys !== undefined ? { keys: args.keys } : {}),
+        ref: targetRef,
+        ...(args.snapshotId !== undefined
+          ? { snapshotId: args.snapshotId }
+          : {}),
+        invoke: args.invoke,
+        describe: describeKeyboard(args),
+      }),
+    );
+  }
   const r = await call(
     {
       op: "keyboard",
@@ -545,7 +682,7 @@ async function keyboard(
       ...(args.keys !== undefined ? { keys: args.keys } : {}),
     },
     ctx,
-    args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS,
+    timeoutMs,
     keyboardGuard,
   );
   if (!r.ok)
@@ -563,13 +700,22 @@ async function windows(
   args: WindowsArgs,
   ctx: ToolContext,
   call: ReturnType<typeof caller>,
+  runSlot: ReturnType<typeof slotRunner>,
+  refStore: RefStore,
   denyApps: readonly string[],
 ): Promise<ToolOutput> {
-  const r = await call(
-    { op: "windows" },
-    ctx,
-    args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS,
-  );
+  const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
+  if (args.mode === "tree") {
+    const scopeKey = guiA11yScope(ctx.bot);
+    return runSlot(ctx, timeoutMs, (exchange) =>
+      runWindowsTree(exchange, refStore, denyApps, {
+        scopeKey,
+        ...(args.window !== undefined ? { window: args.window } : {}),
+        interactiveOnly: args.interactiveOnly,
+      }),
+    );
+  }
+  const r = await call({ op: "windows" }, ctx, timeoutMs);
   if (!r.ok)
     return ctx.signal.aborted
       ? cancelled()
