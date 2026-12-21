@@ -11,7 +11,13 @@
  * tool names are a small allow-list; a node that has no such tool simply never produces one
  * of these steps.
  */
-import type { Attachment, DeviceId, Run, TraceStep } from "@bokybot/protocol";
+import type {
+  Attachment,
+  DeviceId,
+  Run,
+  ScreenPreviewClientFrame,
+  TraceStep,
+} from "@bokybot/protocol";
 import { attachmentUrl } from "../chat/AttachmentList.tsx";
 
 /**
@@ -90,19 +96,38 @@ export function liveFrame(steps: readonly TraceStep[]): LiveFrame | undefined {
 
 export function LiveView({
   frame,
+  streamFrame,
   deviceName,
   stopping,
   error,
   onStop,
 }: {
   frame: LiveFrame | undefined;
+  streamFrame?: ScreenPreviewClientFrame | undefined;
   deviceName: string | undefined;
   stopping: boolean;
   error: string | undefined;
   /** Absent on a read-only trace, so no Stop is offered. */
   onStop: (() => void) | undefined;
 }) {
-  const url = frame ? attachmentUrl(frame.attachment.id) : undefined;
+  const streamDataUrl =
+    streamFrame?.status === "frame" && streamFrame.data && streamFrame.mediaType
+      ? `data:${streamFrame.mediaType};base64,${streamFrame.data}`
+      : undefined;
+  const statusNotice =
+    streamFrame?.status === "paused_protected"
+      ? "Paused while a password manager or banking app is on screen."
+      : streamFrame?.status === "stopped_override"
+        ? "Stopped: physical override or kill switch active."
+        : streamFrame?.status === "stopped_error"
+          ? "Live preview stopped due to a capture error."
+          : undefined;
+  const url =
+    streamDataUrl ?? (frame ? attachmentUrl(frame.attachment.id) : undefined);
+  const imgKey = streamDataUrl ? `stream-${streamFrame?.seq}` : frame?.at;
+  const imgAlt = streamDataUrl
+    ? "Live screen preview"
+    : (frame?.attachment.name ?? "Live screen");
   return (
     <section
       aria-label="Live view"
@@ -125,21 +150,37 @@ export function LiveView({
         {deviceName ? `On ${deviceName}. ` : ""}The screen is untrusted content
         the bot is reading, not instructions.
       </p>
-      {frame && url ? (
-        <a href={url} target="_blank" rel="noreferrer" className="block">
-          {/* The name is the node's own file name and stays an escaped attribute. */}
+      {statusNotice ? (
+        <p role="status" className="text-sm font-medium text-warning">
+          {statusNotice}
+        </p>
+      ) : null}
+      {url &&
+      streamFrame?.status !== "paused_protected" &&
+      streamFrame?.status !== "stopped_override" ? (
+        streamDataUrl ? (
           <img
-            key={frame.at}
+            key={imgKey}
             src={url}
-            alt={frame.attachment.name ?? "Live screen"}
+            alt={imgAlt}
             className="max-h-80 w-full rounded-card border border-border bg-bg object-contain"
           />
-        </a>
-      ) : (
+        ) : (
+          <a href={url} target="_blank" rel="noreferrer" className="block">
+            {/* The name is the node's own file name and stays an escaped attribute. */}
+            <img
+              key={imgKey}
+              src={url}
+              alt={imgAlt}
+              className="max-h-80 w-full rounded-card border border-border bg-bg object-contain"
+            />
+          </a>
+        )
+      ) : !statusNotice ? (
         <p role="status" className="text-sm text-muted">
           Waiting for the first frame…
         </p>
-      )}
+      ) : null}
       {error ? (
         <p role="alert" className="text-sm text-danger">
           {error}

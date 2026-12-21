@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { hasControlChars, LIMITS } from "./common.ts";
+import { OPENROUTER_DECISION_MODELS } from "./computer-use.ts";
 
 export const ModelFilter = z.object({
   mode: z.enum(["all_except", "only"]),
@@ -71,9 +72,15 @@ export function defaultModelFilter(
     }
     if (curated.length >= 12) break;
   }
+  const decisionModels = OPENROUTER_DECISION_MODELS.filter((m) =>
+    distinct.includes(m),
+  );
   const chosen =
     curated.length > 0
       ? curated
       : pool.filter((m) => !seen.has(m)).slice(0, 10);
-  return { mode: "only", ids: [...new Set([...inUse, ...chosen])] };
+  return {
+    mode: "only",
+    ids: [...new Set([...inUse, ...chosen, ...decisionModels])],
+  };
 }

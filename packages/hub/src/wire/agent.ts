@@ -39,6 +39,10 @@ import { MCP_NAME } from "../bots/manage.ts";
 import { botTools } from "../bots/tools.ts";
 import { bridgeTools } from "../bridge/index.ts";
 import { BOSS_RECIPE_TOOLS } from "../capabilities/recipes/boss.ts";
+import {
+  augmentComputerUseToolDefs,
+  createComputerUseResolver,
+} from "../computer-use/index.ts";
 import { featureTool } from "../features.ts";
 import { sendFileTool } from "../files/send.ts";
 import { gatewayTools } from "../gateways/index.ts";
@@ -95,6 +99,7 @@ export interface WireAgentDeps extends WireContext {
   hubKey: WireNodes["hubKey"];
   browserHelp: WireNodes["browserHelp"];
   desktopHelp: WireNodes["desktopHelp"];
+  screenPreview?: WireNodes["screenPreview"];
   terminalSessions: WireNodes["terminalSessions"];
   capabilities: WireCapabilities;
   providers: ProviderService;
@@ -129,6 +134,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     hubKey,
     browserHelp,
     desktopHelp,
+    screenPreview,
     providers,
   } = deps;
   const {
@@ -163,7 +169,16 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   const isOwner = (userId: UserId) => userId === BOOTSTRAP_USER_ID;
   const externalAppTools = bridgeTools(bridge);
   const gatewayToolObjects = gatewayTools(gateways);
-  const nodeTools = DEVICE_TOOLS;
+  const nodeTools = augmentComputerUseToolDefs(DEVICE_TOOLS);
+  const computerUse = createComputerUseResolver({
+    storage,
+    capabilityFetch: (p) => providers.capabilityFetch(p),
+    resolveApiModel: (userId, ref) => providers.resolveRef(userId, ref),
+    fallbackMainModel: (bot, userId) => {
+      const m = modelFor(bot, userId);
+      return m ? { model: m.model, llm: m.llm } : null;
+    },
+  });
 
   const routines = createRoutines({
     storage,
@@ -478,6 +493,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     specialists: DEFAULT_SPECIALISTS,
     handoffs: {},
     onRunEnd: (userId, run) => {
+      screenPreview?.runEnded(userId, run.conversationId);
       projects.onRunSettled(run);
       secrets.clearRun(userId, run.id);
       approvals.clearRun(run.id);
@@ -498,6 +514,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       projects.hasPendingCheckin(userId, taskId),
     browserHelp,
     desktopHelp,
+    computerUse,
+    ...(screenPreview ? { screenPreview } : {}),
     terminalSessions: deps.terminalSessions,
     runSudo: secrets.runSudo,
     ...(config.sessionTokenBudget

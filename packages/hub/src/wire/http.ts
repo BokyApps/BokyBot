@@ -107,6 +107,7 @@ export interface WireHandlerDeps extends WireContext {
   nodes: WireNodes["nodes"];
   browserHelp: WireNodes["browserHelp"];
   desktopHelp: WireNodes["desktopHelp"];
+  screenPreview?: WireNodes["screenPreview"];
   hubNode: WireNodes["hubNode"];
   hubKey: WireNodes["hubKey"];
   pairing: WireNodes["pairing"];
@@ -143,6 +144,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     nodes,
     browserHelp,
     desktopHelp,
+    screenPreview,
     hubNode,
     hubKey,
     pairing,
@@ -171,6 +173,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     nodes.handler,
     browserHelp.handler,
     desktopHelp.handler,
+    ...(screenPreview ? [screenPreview.handler] : []),
     folderHandler({
       devices: storage.devices,
       nodes: nodes.registry,

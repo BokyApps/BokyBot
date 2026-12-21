@@ -193,15 +193,21 @@ export function ProvidersPanel({
     { providerId: string; model: string; name: string }[]
   >([]);
   const loadUsage = useCallback(async () => {
-    const [approval, caps, presets] = await Promise.all([
+    const [approval, computerUse, caps, presets] = await Promise.all([
       client.request?.("brain.approval.get", {}),
+      client.request?.("brain.computerUse.get", {})?.catch(() => undefined),
       client.capabilityList?.(),
       client.request?.("modelPreset.list", {}),
     ]);
-    return { approval, caps, presets };
+    return { approval, computerUse, caps, presets };
   }, [client]);
   const acceptUsage = useCallback(
-    ({ approval, caps, presets }: Awaited<ReturnType<typeof loadUsage>>) => {
+    ({
+      approval,
+      computerUse,
+      caps,
+      presets,
+    }: Awaited<ReturnType<typeof loadUsage>>) => {
       setPresetRefs(
         Object.fromEntries(
           (presets?.modelPresets ?? []).map((p) => [
@@ -216,6 +222,9 @@ export function ProvidersPanel({
       const approvalModel = apiModelOf(approval?.brain);
       if (approvalModel)
         entries.push({ ...approvalModel, name: "Approval brain" });
+      const computerUseModel = apiModelOf(computerUse?.brain);
+      if (computerUseModel)
+        entries.push({ ...computerUseModel, name: "Computer use brain" });
       for (const [slot, value] of Object.entries(caps?.selections ?? {})) {
         if (!value) continue;
         const source = capabilitySelectionSource(value);

@@ -52,6 +52,23 @@ export function runtimeSettingsRepo(db: Database) {
         "INSERT INTO approval_brain (singleton, brain) VALUES (1, ?) ON CONFLICT (singleton) DO UPDATE SET brain = excluded.brain",
       ).run(JSON.stringify(normalizeBrain(BotBrain.parse(next))));
     },
+    computerUseBrainRef: (): BotBrain | null =>
+      parseStored(
+        db
+          .query<{ brain: string }, []>(
+            "SELECT brain FROM computer_use_brain WHERE singleton = 1",
+          )
+          .get(),
+      ),
+    setComputerUseBrain(next: BotBrain | null) {
+      if (next === null) {
+        db.query("DELETE FROM computer_use_brain WHERE singleton = 1").run();
+        return;
+      }
+      db.query(
+        "INSERT INTO computer_use_brain (singleton, brain) VALUES (1, ?) ON CONFLICT (singleton) DO UPDATE SET brain = excluded.brain",
+      ).run(JSON.stringify(normalizeBrain(BotBrain.parse(next))));
+    },
     allowSwarm(brainId: string): boolean {
       return (
         db

@@ -15,7 +15,7 @@ export function BrainChip({
   tone = "quiet",
   children,
 }: {
-  tone?: "quiet" | "ready" | "alert" | "approval" | "swarm";
+  tone?: "quiet" | "ready" | "alert" | "approval" | "computerUse" | "swarm";
   children: ReactNode;
 }) {
   const colors = {
@@ -23,6 +23,7 @@ export function BrainChip({
     ready: "border-border text-fg",
     alert: "border-danger text-danger",
     approval: "border-ok bg-ok/10 text-ok",
+    computerUse: "border-accent bg-accent/10 text-accent",
     swarm: "border-accent/50 bg-accent/10 text-accent",
   } as const;
   return (
@@ -30,8 +31,31 @@ export function BrainChip({
       className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${colors[tone]}`}
     >
       {tone === "approval" ? <ShieldCheck /> : null}
+      {tone === "computerUse" ? <MonitorCursor /> : null}
       {children}
     </span>
+  );
+}
+
+/** A display with a pointer cursor: the Computer Use chip's mark. */
+export function MonitorCursor({ size = 12 }: { size?: number }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.1"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="shrink-0"
+    >
+      <rect x="2" y="3" width="20" height="14" rx="2" />
+      <path d="M8 21h8M12 17v4" />
+      <path d="m11 8 4 3-2 .5-.5 2-1.5-5.5Z" />
+    </svg>
   );
 }
 
@@ -112,6 +136,81 @@ export function SwarmToggle({
     >
       Allow swarm
     </button>
+  );
+}
+
+/**
+ * The "Use for computer use" switch on a brain card. Zero gatekeeping: any ready API provider
+ * model or any ready harness account can be assigned.
+ */
+export function ComputerUseToggle({
+  active,
+  disabled,
+  className,
+  onToggle,
+}: {
+  active: boolean;
+  disabled: boolean;
+  className: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      className={`${className} inline-flex items-center gap-1.5 ${active ? "border-accent font-medium text-accent" : ""}`}
+      disabled={disabled}
+      onClick={onToggle}
+    >
+      {active ? <MonitorCursor size={14} /> : null}
+      Use for computer use
+    </button>
+  );
+}
+
+/**
+ * Accessible touch/keyboard-friendly helper tooltip explaining the Computer Use brain slot
+ * and recommending fast decision/grounding models while emphasizing ANY model works.
+ */
+export function ComputerUseTooltip({ id }: { id: string }) {
+  const [open, setOpen] = useState(false);
+  const tipId = `${id}-cu-tip`;
+  return (
+    <span className="relative inline-flex items-center">
+      <button
+        type="button"
+        aria-label="About the Computer Use brain"
+        aria-expanded={open}
+        aria-controls={tipId}
+        onClick={() => setOpen((prev) => !prev)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && open) setOpen(false);
+        }}
+        className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-full text-xs font-semibold text-muted hover:bg-surface-2 hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+      >
+        <span
+          aria-hidden="true"
+          className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-border"
+        >
+          ?
+        </span>
+      </button>
+      {open ? (
+        <div
+          id={tipId}
+          role="tooltip"
+          className="z-20 mt-1 w-72 max-w-[calc(100vw-2rem)] rounded-card border border-border bg-surface p-3 text-xs leading-relaxed text-fg shadow-md"
+        >
+          Fast screen grounding &amp; visual checks (~150–400ms) for GUI and
+          Desktop tools. Recommended: OpenRouter decision/grounding models (
+          <code>~typesafe/jev-latest</code>,{" "}
+          <code>~google/gemini-decision-latest</code>, UI-TARS) or fast vision
+          models (Gemini Flash / Helium, Haiku). Any vision-capable API,
+          harness, or local model works — when unset, each bot uses its own
+          brain.
+        </div>
+      ) : null}
+    </span>
   );
 }
 

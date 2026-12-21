@@ -7,15 +7,18 @@
  *
  * The pure helpers at the top are what the tests pin down; the components only lay them out.
  */
+import type { HubClient } from "@bokybot/client";
 import type {
   Approval,
+  ConversationId,
   Device,
   DeviceKind,
   Run,
+  ScreenPreviewClientFrame,
   ToolResultStatus,
   TraceStep,
 } from "@bokybot/protocol";
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   hasLiveSession,
   isRunActive,
@@ -144,6 +147,8 @@ export function TracePanel({
   stopping = false,
   stopError,
   approvals = [],
+  client,
+  conversationId,
 }: {
   trace: TraceView;
   devices: readonly Device[];
@@ -154,6 +159,9 @@ export function TracePanel({
   onStop?: ((runId: string) => void) | undefined;
   stopping?: boolean;
   stopError?: string | undefined;
+  /** Optional Hub client + conversation id to subscribe to ephemeral live screen preview frames. */
+  client?: Pick<HubClient, "watchScreenPreview"> | undefined;
+  conversationId?: ConversationId | undefined;
 }) {
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -185,9 +193,46 @@ export function TracePanel({
   // run's frames are ordinary trace images (U-23) below.
   const live = isRunActive(trace.run) && hasLiveSession(steps);
   const frame = live ? liveFrame(steps) : undefined;
-  const liveDevice = frame
-    ? deviceChip(devices, frame.deviceId)?.label
+  const lastToolDeviceId = steps
+    .slice()
+    .reverse()
+    .find(
+      (s): s is Extract<TraceStep, { kind: "tool_call" }> =>
+        s.kind === "tool_call" && s.deviceId !== undefined,
+    )?.deviceId;
+  const activeDeviceId = frame?.deviceId ?? lastToolDeviceId;
+  const liveDevice = activeDeviceId
+    ? deviceChip(devices, activeDeviceId)?.label
     : undefined;
+  const [streamFrame, setStreamFrame] = useState<
+    ScreenPreviewClientFrame | undefined
+  >();
+  useEffect(() => {
+    if (!live || !client || !activeDeviceId || !conversationId) {
+      setStreamFrame(undefined);
+      return;
+    }
+    let cancelled = false;
+    let stop: (() => void) | undefined;
+    void client
+      .watchScreenPreview({
+        deviceId: activeDeviceId,
+        conversationId,
+        onFrame: (next) => {
+          if (!cancelled) setStreamFrame(next);
+        },
+      })
+      .then((sub) => {
+        if (cancelled) sub.stop();
+        else stop = sub.stop;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      stop?.();
+      setStreamFrame(undefined);
+    };
+  }, [live, client, activeDeviceId, conversationId]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center md:justify-end">
@@ -227,6 +272,7 @@ export function TracePanel({
           {live ? (
             <LiveView
               frame={frame}
+              streamFrame={streamFrame}
               deviceName={liveDevice}
               stopping={stopping}
               error={stopError}

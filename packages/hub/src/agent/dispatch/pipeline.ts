@@ -63,6 +63,12 @@ import {
 } from "../sandbox.ts";
 import { SUBAGENT_TOOL } from "../subagent.ts";
 import { cleanUntrusted, safeErrorCode } from "../untrusted.ts";
+import {
+  dispatchFocusClick,
+  hasComputerUseFields,
+  prepareComputerUseArgs,
+  runPostCaptureGrounding,
+} from "./computer-use-dispatch.ts";
 import { extractRunningDesktopBoxIds } from "./desktop-links.ts";
 import {
   declassify,
@@ -123,6 +129,9 @@ export interface ToolPipelineContext {
   router: AgentLoopOptions["router"];
   browserHelp: AgentLoopOptions["browserHelp"] | undefined;
   desktopHelp: AgentLoopOptions["desktopHelp"] | undefined;
+  computerUse?: AgentLoopOptions["computerUse"] | undefined;
+  screenPreview?: AgentLoopOptions["screenPreview"] | undefined;
+  attachments?: AgentLoopOptions["attachments"] | undefined;
   terminalSessions?: AgentLoopOptions["terminalSessions"] | undefined;
   runSudo?: AgentLoopOptions["runSudo"] | undefined;
   sandboxCeiling: AgentLoopOptions["sandboxCeiling"] | undefined;
@@ -764,6 +773,57 @@ export function createToolExecutionPipeline(
     let confined = false;
     let sudoSentTo: DeviceId | undefined;
 
+    // Semantic Computer Use resolution runs strictly AFTER authorize succeeds.
+    const cuCtx =
+      ctx.computerUse && hasComputerUseFields(spec.name, valid.args)
+        ? {
+            userId,
+            bot,
+            deviceId,
+            defaultDeviceId: effectiveDefaultDeviceId,
+            allowedDevices: liveAllowedDevices(),
+            signal,
+            state,
+            router: ctx.router,
+            resolver: ctx.computerUse,
+            attachments: ctx.attachments,
+          }
+        : undefined;
+    let outboundArgs = valid.args;
+    let postGroundOpts:
+      | { locate?: string | undefined; verify?: string | undefined }
+      | undefined;
+    if (cuCtx) {
+      const preparedCu = await prepareComputerUseArgs(
+        cuCtx,
+        spec.name,
+        valid.args,
+      );
+      if (!preparedCu.ok) {
+        return refusal("target_not_found", preparedCu.message);
+      }
+      outboundArgs = preparedCu.args;
+      if (preparedCu.focusPoint) {
+        await dispatchFocusClick(cuCtx, preparedCu.focusPoint);
+      }
+      if (preparedCu.postLocate || preparedCu.postVerify) {
+        postGroundOpts = {
+          locate: preparedCu.postLocate,
+          verify: preparedCu.postVerify,
+        };
+      }
+    }
+    const endScreenCall =
+      ctx.screenPreview &&
+      deviceId &&
+      (spec.name.startsWith("gui_") || spec.name === "desktop")
+        ? ctx.screenPreview.beginScreenCall(
+            userId,
+            deviceId,
+            run.conversationId,
+          )
+        : undefined;
+
     const registerHelp = (info: { callId: ToolCallId; deviceId: DeviceId }) => {
       if (!askPerson) return;
       const broker = isDesktopHandover ? ctx.desktopHelp : ctx.browserHelp;
@@ -829,7 +889,7 @@ export function createToolExecutionPipeline(
               : {}),
             allowedDevices: liveAllowedDevices(),
             tool: spec.name,
-            args: valid.args,
+            args: outboundArgs,
             risk: spec.risk,
             ...(askTimeoutMs !== undefined ? { timeoutMs: askTimeoutMs } : {}),
             botId: bot.id,
@@ -895,7 +955,7 @@ export function createToolExecutionPipeline(
                 registerHelp(info);
                 return {
                   tool: spec.name,
-                  args: valid.args,
+                  args: outboundArgs,
                   sudo: { secret: sudoUse.secret },
                 };
               }
@@ -914,7 +974,7 @@ export function createToolExecutionPipeline(
               registerHelp(info);
               return sandboxDispatch({
                 tool: spec.name,
-                args: valid.args,
+                args: outboundArgs,
                 bot: dispatchBot,
                 mode: sandbox.mode,
                 deviceId: info.deviceId,
@@ -924,6 +984,7 @@ export function createToolExecutionPipeline(
           sourceOf(spec.name),
         );
       } finally {
+        endScreenCall?.();
         if (activeHelpCallId !== undefined) {
           activeHelpBroker?.endCall(activeHelpCallId);
         }
@@ -1048,7 +1109,18 @@ export function createToolExecutionPipeline(
           : undefined,
       };
     });
-    const output = clip(cleaned, LIMITS.toolOutput);
+    const groundingNote =
+      cuCtx && postGroundOpts && result.status === "ok"
+        ? await runPostCaptureGrounding(
+            cuCtx,
+            { attachments: result.attachments },
+            postGroundOpts,
+          ).catch(() => "")
+        : "";
+    const output = clip(
+      groundingNote ? `${cleaned}${groundingNote}` : cleaned,
+      LIMITS.toolOutput,
+    );
     if (spec.name.startsWith("terminal_") && !confined) {
       ctx.terminalSessions?.observe({
         userId,

@@ -46,6 +46,7 @@ import type {
   ResultOf,
   RoutineId,
   RunId,
+  ScreenPreviewClientFrame,
   SecretHandle,
   SecretRequestId,
   SecretSourceId,
@@ -416,6 +417,7 @@ interface SessionHandlers {
   onEvent(event: Event): void;
   /** RD-01: one live-view frame, only to the connection that opened the session. */
   onTakeoverFrame(frame: TakeoverFrame): void;
+  onScreenPreviewFrame(frame: ScreenPreviewClientFrame): void;
   /** RD-01: the session this connection watched ended (or another viewer took it). */
   onTakeoverEnded(ended: {
     helpId: BrowserHelpId;
@@ -691,6 +693,10 @@ class Session {
           this.#handlers.onTakeoverFrame(msg.params);
           return;
         }
+        if (msg.kind !== "request" && msg.method === "screen.preview.frame") {
+          this.#handlers.onScreenPreviewFrame(msg.params);
+          return;
+        }
         if (msg.kind !== "request" && msg.method === "takeover.ended") {
           this.#handlers.onTakeoverEnded(msg.params);
           return;
@@ -773,6 +779,7 @@ function invalidatesReadCache(method: string): boolean {
     method.startsWith("brain.") &&
     method !== "brain.list" &&
     method !== "brain.approval.get" &&
+    method !== "brain.computerUse.get" &&
     method !== "brain.default.get"
   )
     return true;
@@ -829,6 +836,9 @@ export class HubClient {
   #cacheEpoch = 0;
   /** RD-01: listeners for the live view's frames and its end (one overlay at a time). */
   readonly #takeoverFrames = new Set<(frame: TakeoverFrame) => void>();
+  readonly #screenPreviewFrames = new Set<
+    (frame: ScreenPreviewClientFrame) => void
+  >();
   readonly #takeoverEnds = new Set<
     (ended: { helpId: BrowserHelpId; reason: TakeoverEndReason }) => void
   >();
@@ -1281,6 +1291,49 @@ export class HubClient {
   onTakeoverFrame(listener: (frame: TakeoverFrame) => void): () => void {
     this.#takeoverFrames.add(listener);
     return () => this.#takeoverFrames.delete(listener);
+  }
+
+  /** Ephemeral live screen preview frames while watching an active screen session or call. */
+  onScreenPreviewFrame(
+    listener: (frame: ScreenPreviewClientFrame) => void,
+  ): () => void {
+    this.#screenPreviewFrames.add(listener);
+    return () => this.#screenPreviewFrames.delete(listener);
+  }
+
+  /**
+   * Starts watching live screen preview frames for `(deviceId, conversationId)` and returns
+   * an unsubscribe callback that sends `screen.preview.unwatch`.
+   */
+  async watchScreenPreview(input: {
+    deviceId: DeviceId;
+    conversationId: ConversationId;
+    onFrame: (frame: ScreenPreviewClientFrame) => void;
+  }): Promise<{ ok: boolean; expiresAt: number | null; stop: () => void }> {
+    const off = this.onScreenPreviewFrame((frame) => {
+      if (
+        frame.deviceId === input.deviceId &&
+        frame.conversationId === input.conversationId
+      ) {
+        input.onFrame(frame);
+      }
+    });
+    const res = await this.request("screen.preview.watch", {
+      deviceId: input.deviceId,
+      conversationId: input.conversationId,
+    });
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      off();
+      void this.request("screen.preview.unwatch", {
+        deviceId: input.deviceId,
+        conversationId: input.conversationId,
+      }).catch(() => {});
+    };
+    if (!res.ok) off();
+    return { ...res, stop };
   }
 
   /** RD-01: the watched session ended (Done, Cancel, expiry, the run, or a new viewer). */
@@ -2728,6 +2781,9 @@ export class HubClient {
       // RD-01: live-view frames go straight to the overlay, never into the store or cache.
       onTakeoverFrame: (frame) => {
         for (const listener of this.#takeoverFrames) listener(frame);
+      },
+      onScreenPreviewFrame: (frame) => {
+        for (const listener of this.#screenPreviewFrames) listener(frame);
       },
       onTakeoverEnded: (ended) => {
         for (const listener of this.#takeoverEnds) listener(ended);
