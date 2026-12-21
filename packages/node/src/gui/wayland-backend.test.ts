@@ -371,6 +371,116 @@ describe("RA-11 the Wayland window list", () => {
       client.keyboard({ id: "k2", op: "keyboard", action: "press", key: "a" }),
     ).rejects.toMatchObject({ code: "kill_switch" });
   });
+
+  test("Hyprland / Omarchy reads windows via IPC, falls back to virtual input, and fails closed", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let failMode = false;
+    const mouseCalls: Array<{ x: number | undefined; y: number | undefined }> =
+      [];
+    const keyboardCalls: string[] = [];
+    const override = new OverrideMonitor();
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "Hyprland",
+        HYPRLAND_INSTANCE_SIGNATURE: "omarchy_123",
+      },
+      override,
+      hyprlandQuery: async (cmd) => {
+        if (failMode) throw new Error("hyprland socket closed");
+        if (cmd === "j/clients") {
+          return [
+            {
+              address: "0x55b73d7be770",
+              class: "Alacritty",
+              title: "Omarchy Terminal",
+              at: [20, 40],
+              size: [1200, 800],
+              workspace: { id: 1, name: "1" },
+              mapped: true,
+              hidden: false,
+              floating: false,
+              pinned: false,
+              fullscreen: 0,
+              focusHistoryID: 0,
+            },
+          ];
+        }
+        if (cmd === "j/monitors") {
+          return [
+            {
+              name: "DP-1",
+              description: "Main Monitor",
+              width: 3840,
+              height: 2160,
+              x: 0,
+              y: 0,
+              scale: 2,
+              transform: 0,
+              focused: true,
+              activeWorkspace: { id: 1, name: "1" },
+              specialWorkspace: { id: 0, name: "" },
+            },
+          ];
+        }
+        return { address: "0x55b73d7be770" };
+      },
+      virtualInput: {
+        async mouse(req) {
+          mouseCalls.push({ x: req.x, y: req.y });
+          return { x: req.x ?? 0, y: req.y ?? 0 };
+        },
+        async keyboard(req) {
+          keyboardCalls.push(req.action);
+        },
+        close() {},
+      },
+    });
+
+    const listed = await client.windows();
+    expect(listed.windows).toHaveLength(1);
+    expect(listed.windows[0]).toMatchObject({
+      app: "Alacritty",
+      title: "Omarchy Terminal",
+      focused: true,
+      minimized: false,
+    });
+    expect(listed.displays).toEqual([
+      {
+        id: "DP-1",
+        name: "Main Monitor",
+        width: 1920,
+        height: 1080,
+        primary: true,
+      },
+    ]);
+
+    const at = await client.mouse(move(150, 300));
+    expect(at).toEqual({ x: 150, y: 300 });
+    expect(mouseCalls).toEqual([{ x: 150, y: 300 }]);
+
+    await client.keyboard({
+      id: "k1",
+      op: "keyboard",
+      action: "press",
+      key: "enter",
+    });
+    expect(keyboardCalls).toEqual(["press"]);
+
+    override.panic();
+    await expect(client.mouse(move(10, 20))).rejects.toMatchObject({
+      code: "kill_switch",
+    });
+
+    failMode = true;
+    await expect(client.windows()).rejects.toMatchObject({
+      code: "no_window_list",
+    });
+  });
 });
 
 describe("RA-11 the screenshot portal", () => {

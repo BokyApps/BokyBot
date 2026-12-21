@@ -379,7 +379,9 @@ export async function main(
         ? "bokybot-node: KDE Plasma 6 needs no window-list install; the helper loads a KWin script per request.\n"
         : desktop === "umbriel"
           ? "bokybot-node: Umbriel needs no window-list install; the helper queries Umbriel's IPC socket per request.\n"
-          : "bokybot-node: this desktop has no window-list source, so screen control stays off until it has one.\n",
+          : desktop === "hyprland"
+            ? "bokybot-node: Hyprland needs no window-list install; the helper queries Hyprland's IPC socket per request.\n"
+            : "bokybot-node: this desktop has no window-list source, so screen control stays off until it has one.\n",
     );
   }
 
@@ -409,7 +411,9 @@ export async function main(
           ? "KWin scripting (loaded per request)"
           : desktop === "umbriel"
             ? "Umbriel IPC socket (queried per request)"
-            : "none on this desktop"
+            : desktop === "hyprland"
+              ? "Hyprland IPC socket (queried per request)"
+              : "none on this desktop"
     }\n`,
   );
   if (gnome) {
