@@ -133,7 +133,19 @@ impl DesktopAction {
         }
     }
 
-    pub fn summary(self, hub_label: &str, hub_origin: &str) -> String {
+    pub fn summary_for_mode(self, mode: HubMode, hub_label: &str, hub_origin: &str) -> String {
+        if mode == HubMode::Local {
+            return match self {
+                Self::NodeInstall | Self::NodeUpdate => format!(
+                    "Pair this computer with your local BokyBot Hub ({hub_label}) and start the bundled local control node."
+                ),
+                Self::NodeRestart => format!(
+                    "Restart the bundled local control node connected to {hub_label} ({hub_origin})."
+                ),
+                Self::NodeUninstall => "Stop and disable the local control node for this computer. Your local Hub and pairing keys are kept.".to_string(),
+                Self::OpenHubManager => "Open the BokyBot Hub Manager.".to_string(),
+            };
+        }
         match self {
             Self::NodeInstall => format!(
                 "Download bokybot-node from {hub_origin}, verify its SHA-256 checksum, register this computer, and start the background node service for {hub_label}."
@@ -154,6 +166,7 @@ impl DesktopAction {
 pub struct PendingAction {
     pub nonce: String,
     pub action: DesktopAction,
+    pub mode: HubMode,
     pub hub_id: String,
     pub hub_label: String,
     pub hub_origin: String,
@@ -176,7 +189,9 @@ impl PendingAction {
             nonce: self.nonce.clone(),
             action: self.action.as_str().to_string(),
             title: self.action.title().to_string(),
-            summary: self.action.summary(&self.hub_label, &self.hub_origin),
+            summary: self
+                .action
+                .summary_for_mode(self.mode, &self.hub_label, &self.hub_origin),
             hub_label: self.hub_label.clone(),
             hub_origin: self.hub_origin.clone(),
         }
@@ -184,12 +199,7 @@ impl PendingAction {
 }
 
 pub fn normalized_os() -> &'static str {
-    match std::env::consts::OS {
-        "linux" => "linux",
-        "macos" => "macos",
-        "windows" => "windows",
-        other => other,
-    }
+    std::env::consts::OS
 }
 
 pub fn normalized_arch() -> &'static str {

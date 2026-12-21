@@ -220,19 +220,57 @@ if (config.tokenSource === "generated") {
 }
 
 let stopping = false;
+const triggerShutdown = (signal: string) => {
+  if (stopping) return;
+  stopping = true;
+  logger.info("shutting down", { signal });
+  const failsafe = setTimeout(() => process.exit(0), 4_500);
+  failsafe.unref();
+  assembled.projects.stop();
+  assembled.proactive.stop();
+  assembled.hubNode.stop();
+  hub
+    .stop()
+    .then(() => assembled.close())
+    .finally(() => process.exit(0));
+};
+
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => {
-    if (stopping) return;
-    stopping = true;
-    logger.info("shutting down", { signal });
-    assembled.projects.stop();
-    assembled.proactive.stop();
-    assembled.hubNode.stop();
-    hub
-      .stop()
-      .then(() => assembled.close())
-      .finally(() => process.exit(0));
-  });
+  process.on(signal, () => triggerShutdown(signal));
+}
+
+if (process.env.BOKY_PARENT_WATCHDOG === "stdin") {
+  void (async () => {
+    try {
+      const reader = Bun.stdin.stream().getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          triggerShutdown("parent_stdin_eof");
+          return;
+        }
+        pending += decoder.decode(value, { stream: true });
+        const lines = pending.split(/\r?\n/);
+        pending = lines.pop() ?? "";
+        if (lines.some((line) => line.trim() === "shutdown")) {
+          triggerShutdown("parent_stdin_shutdown");
+          return;
+        }
+        if (pending.length > 4096) pending = pending.slice(-1024);
+      }
+    } catch {
+      triggerShutdown("parent_stdin_error");
+    }
+  })();
+
+  if (process.platform === "darwin") {
+    const ppidPoll = setInterval(() => {
+      if (process.ppid === 1) triggerShutdown("parent_ppid_reaped");
+    }, 2_000);
+    ppidPoll.unref();
+  }
 }
 
 if (config.hubNode) {

@@ -1,6 +1,9 @@
 /** OB-28: reads OpenCode Go key inside bwrap (no network, INV-07) and fetches Go plan usage. */
+import { Database } from "bun:sqlite";
+import { readFileSync } from "node:fs";
 import type { UsageWindow } from "@bokybot/protocol";
 import { bwrapProcArgs, bwrapProcMode } from "./acp.ts";
+import { isCompiledRuntime } from "./mcp.ts";
 import { killProcessGroup } from "./stdio-rpc.ts";
 import { asPercent, asRecordOrNull, mapUsageWindows } from "./usage-store.ts";
 
@@ -26,7 +29,44 @@ if (!found) {
 process.stdout.write(JSON.stringify({ key: found && typeof found.key === "string" ? found.key : null }));
 `;
 
-export function goKeyReadArgs(bwrap: string, bun: string, home: string) {
+export function runReadGoKey(
+  dir: string | undefined = process.env.OC_DIR,
+): void {
+  let found: { key?: unknown } | null = null;
+  if (dir) {
+    try {
+      const db = new Database(`${dir}/opencode.db`, { readonly: true });
+      const row = db
+        .query<{ value: string }, []>(
+          "SELECT value FROM credential WHERE integration_id = 'opencode-go' AND active = 1 ORDER BY time_updated DESC LIMIT 1",
+        )
+        .get();
+      db.close();
+      if (row) found = JSON.parse(row.value) as { key?: unknown };
+    } catch {}
+    if (!found) {
+      try {
+        const raw = JSON.parse(
+          readFileSync(`${dir}/auth.json`, "utf8"),
+        ) as Record<string, { key?: unknown }>;
+        found = raw["opencode-go"] ?? null;
+      } catch {}
+    }
+  }
+  process.stdout.write(
+    JSON.stringify({
+      key: found && typeof found.key === "string" ? found.key : null,
+    }),
+  );
+}
+
+export function goKeyReadArgs(
+  bwrap: string,
+  bun: string,
+  home: string,
+  options: { compiled?: boolean } = {},
+) {
+  const compiled = options.compiled ?? isCompiledRuntime();
   return [
     bwrap,
     "--unshare-all",
@@ -63,8 +103,7 @@ export function goKeyReadArgs(bwrap: string, bun: string, home: string) {
     "/tmp",
     "--",
     bun,
-    "-e",
-    READ_GO_KEY,
+    ...(compiled ? ["--boky-mode=opencode-go-key"] : ["-e", READ_GO_KEY]),
   ];
 }
 

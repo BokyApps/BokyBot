@@ -1,8 +1,9 @@
-//! U-20: the tray icon. The app keeps running when the window is closed, so there is one
-//! place to bring it back, switch between saved Hubs, open the Hub manager, start the app at
-//! login, check for an update, or quit.
+//! System tray icon and dynamic Dual-Mode menu:
+//! Open BokyBot, Local Hub status + Start / Stop / Restart, Saved Hubs, Switch Hub / Setup…,
+//! Keep running in background, Launch at login, Check for updates, and Quit.
 
 use crate::settings::{self, HubEntry};
+use crate::TrayLocalHubState;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuBuilder, MenuItem},
     tray::TrayIconBuilder,
@@ -12,6 +13,16 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_updater::UpdaterExt;
 
 pub const HUB_MENU_PREFIX: &str = "hub:";
+pub const MENU_SHOW: &str = "show";
+pub const MENU_LOCAL_HUB_STATUS: &str = "local_hub_status";
+pub const MENU_LOCAL_HUB_START: &str = "local_hub_start";
+pub const MENU_LOCAL_HUB_STOP: &str = "local_hub_stop";
+pub const MENU_LOCAL_HUB_RESTART: &str = "local_hub_restart";
+pub const MENU_MANAGE_HUBS: &str = "manage_hubs";
+pub const MENU_KEEP_BACKGROUND: &str = "keep_background";
+pub const MENU_AUTOSTART: &str = "autostart";
+pub const MENU_UPDATE: &str = "update";
+pub const MENU_QUIT: &str = "quit";
 
 /// What an update check found. The tray carries the outcome in words: an error's text is
 /// never shown to the user (AGENTS.md: a message names the rule, never the value).
@@ -72,14 +83,116 @@ pub fn format_hub_menu_label(hub: &HubEntry) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalHubControlFlags {
+    pub show_controls: bool,
+    pub can_start: bool,
+    pub can_stop: bool,
+    pub can_restart: bool,
+}
+
+pub(crate) fn local_hub_status_label(state: TrayLocalHubState) -> Option<String> {
+    match state {
+        TrayLocalHubState::NotConfigured => None,
+        TrayLocalHubState::Running { port } => Some(format!("Local Hub: Running (:{port})")),
+        TrayLocalHubState::Starting => Some("Local Hub: Starting…".to_string()),
+        TrayLocalHubState::Stopped => Some("Local Hub: Stopped".to_string()),
+        TrayLocalHubState::Stopping => Some("Local Hub: Stopping…".to_string()),
+        TrayLocalHubState::Error => Some("Local Hub: Error".to_string()),
+    }
+}
+
+pub(crate) fn local_hub_control_flags(state: TrayLocalHubState) -> LocalHubControlFlags {
+    match state {
+        TrayLocalHubState::NotConfigured => LocalHubControlFlags {
+            show_controls: false,
+            can_start: true,
+            can_stop: false,
+            can_restart: false,
+        },
+        TrayLocalHubState::Stopped => LocalHubControlFlags {
+            show_controls: true,
+            can_start: true,
+            can_stop: false,
+            can_restart: false,
+        },
+        TrayLocalHubState::Starting => LocalHubControlFlags {
+            show_controls: true,
+            can_start: false,
+            can_stop: true,
+            can_restart: false,
+        },
+        TrayLocalHubState::Running { .. } => LocalHubControlFlags {
+            show_controls: true,
+            can_start: false,
+            can_stop: true,
+            can_restart: true,
+        },
+        TrayLocalHubState::Stopping => LocalHubControlFlags {
+            show_controls: true,
+            can_start: false,
+            can_stop: false,
+            can_restart: false,
+        },
+        TrayLocalHubState::Error => LocalHubControlFlags {
+            show_controls: true,
+            can_start: true,
+            can_stop: false,
+            can_restart: true,
+        },
+    }
+}
+
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let show = MenuItem::with_id(app, "show", "Show BokyBot", true, None::<&str>)?;
-    let snapshot = app.state::<crate::AppSettings>().snapshot();
+    let snapshot = crate::tray_snapshot(app);
+    let show = MenuItem::with_id(app, MENU_SHOW, "Open BokyBot", true, None::<&str>)?;
 
     let mut builder = MenuBuilder::new(app).item(&show).separator();
 
-    for hub in &snapshot.hubs {
-        let checked = snapshot.active_hub_id.as_deref() == Some(hub.id.as_str());
+    let flags = local_hub_control_flags(snapshot.local_hub);
+    if let Some(status_label) = local_hub_status_label(snapshot.local_hub) {
+        let status_item =
+            MenuItem::with_id(app, MENU_LOCAL_HUB_STATUS, status_label, false, None::<&str>)?;
+        let start_item = MenuItem::with_id(
+            app,
+            MENU_LOCAL_HUB_START,
+            "Start Local Hub",
+            flags.can_start,
+            None::<&str>,
+        )?;
+        let stop_item = MenuItem::with_id(
+            app,
+            MENU_LOCAL_HUB_STOP,
+            "Stop Local Hub",
+            flags.can_stop,
+            None::<&str>,
+        )?;
+        let restart_item = MenuItem::with_id(
+            app,
+            MENU_LOCAL_HUB_RESTART,
+            "Restart Local Hub",
+            flags.can_restart,
+            None::<&str>,
+        )?;
+        builder = builder
+            .item(&status_item)
+            .item(&start_item)
+            .item(&stop_item)
+            .item(&restart_item)
+            .separator();
+    } else {
+        let setup_local = MenuItem::with_id(
+            app,
+            MENU_LOCAL_HUB_START,
+            "Start Local Hub on This Computer…",
+            true,
+            None::<&str>,
+        )?;
+        builder = builder.item(&setup_local).separator();
+    }
+
+    for hub in &snapshot.settings.hubs {
+        let checked = snapshot.settings.active_hub_id.as_deref() == Some(hub.id.as_str());
         let item = CheckMenuItem::with_id(
             app,
             hub_menu_id(&hub.id),
@@ -91,21 +204,36 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         builder = builder.item(&item);
     }
 
-    let manage_hubs = MenuItem::with_id(app, "manage_hubs", "Manage Hubs...", true, None::<&str>)?;
+    let manage_hubs = MenuItem::with_id(
+        app,
+        MENU_MANAGE_HUBS,
+        "Switch Hub / Setup…",
+        true,
+        None::<&str>,
+    )?;
+    let keep_bg = CheckMenuItem::with_id(
+        app,
+        MENU_KEEP_BACKGROUND,
+        "Keep running in background",
+        true,
+        snapshot.settings.keep_running_in_background,
+        None::<&str>,
+    )?;
     let autostart = CheckMenuItem::with_id(
         app,
-        "autostart",
-        "Start BokyBot when I sign in",
+        MENU_AUTOSTART,
+        "Launch at login",
         true,
         autostart_enabled(app),
         None::<&str>,
     )?;
-    let update = MenuItem::with_id(app, "update", "Check for updates", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let update = MenuItem::with_id(app, MENU_UPDATE, "Check for updates", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
 
     builder
         .item(&manage_hubs)
         .separator()
+        .item(&keep_bg)
         .item(&autostart)
         .item(&update)
         .item(&quit)
@@ -123,17 +251,21 @@ pub fn install(app: &App) -> tauri::Result<()> {
         .on_menu_event(|app, event| {
             let id = event.id.as_ref();
             match id {
-                "show" => show_main(app),
-                "manage_hubs" => crate::open_hub_manager_window(app),
-                "autostart" => toggle_autostart(app),
+                MENU_SHOW => crate::open_bokybot_from_tray(app),
+                MENU_LOCAL_HUB_START => crate::start_local_hub_from_tray(app),
+                MENU_LOCAL_HUB_STOP => crate::stop_local_hub_from_tray(app),
+                MENU_LOCAL_HUB_RESTART => crate::restart_local_hub_from_tray(app),
+                MENU_MANAGE_HUBS => crate::open_hub_manager_window(app),
+                MENU_KEEP_BACKGROUND => crate::toggle_keep_in_background_from_tray(app),
+                MENU_AUTOSTART => toggle_autostart(app),
                 // The webview is not given the updater's IPC permission, so the update is
                 // initiated from Rust. Checking is a deliberate user action, so an available
                 // update is installed and the app restarted without a second prompt (U-20).
-                "update" => {
+                MENU_UPDATE => {
                     let app = app.clone();
                     tauri::async_runtime::spawn(async move { check_for_updates(app).await });
                 }
-                "quit" => app.exit(0),
+                MENU_QUIT => app.exit(0),
                 _ => {
                     if let Some(hub_id) = parse_hub_menu_id(id) {
                         let hub_id = hub_id.to_string();
@@ -146,7 +278,8 @@ pub fn install(app: &App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Rebuilds the tray menu in place so saved Hubs, active Hub checkmark, and autostart state stay current.
+/// Rebuilds the tray menu in place so Local Hub status, saved Hubs, background preference,
+/// and autostart state stay current.
 pub fn rebuild_menu(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id("main") {
         match build_menu(app) {
@@ -280,7 +413,9 @@ mod tests {
     #[test]
     fn hub_menu_id_round_trips_and_rejects_unsafe_ids() {
         assert_eq!(hub_menu_id("home-hub-1"), "hub:home-hub-1");
+        assert_eq!(hub_menu_id("local"), "hub:local");
         assert_eq!(parse_hub_menu_id("hub:home-hub-1"), Some("home-hub-1"));
+        assert_eq!(parse_hub_menu_id("hub:local"), Some("local"));
         assert_eq!(parse_hub_menu_id("home-hub-1"), None);
         assert_eq!(parse_hub_menu_id("hub:"), None);
         assert_eq!(parse_hub_menu_id("hub:../evil"), None);
@@ -289,6 +424,18 @@ mod tests {
 
     #[test]
     fn format_hub_menu_label_displays_label_and_host_cleanly() {
+        let local = HubEntry {
+            id: "local".to_string(),
+            label: "This Computer".to_string(),
+            mode: HubMode::Local,
+            url: "http://127.0.0.1:18080".to_string(),
+            port: Some(18080),
+        };
+        assert_eq!(
+            format_hub_menu_label(&local),
+            "This Computer (127.0.0.1:18080)"
+        );
+
         let custom = HubEntry {
             id: "h1".to_string(),
             label: "Home\nHub".to_string(),
@@ -309,5 +456,52 @@ mod tests {
             port: None,
         };
         assert_eq!(format_hub_menu_label(&same_as_host), "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn local_hub_status_label_and_control_flags_match_lifecycle_states() {
+        assert_eq!(local_hub_status_label(TrayLocalHubState::NotConfigured), None);
+        assert_eq!(
+            local_hub_status_label(TrayLocalHubState::Running { port: 18080 }).as_deref(),
+            Some("Local Hub: Running (:18080)")
+        );
+        assert_eq!(
+            local_hub_status_label(TrayLocalHubState::Starting).as_deref(),
+            Some("Local Hub: Starting…")
+        );
+        assert_eq!(
+            local_hub_status_label(TrayLocalHubState::Stopped).as_deref(),
+            Some("Local Hub: Stopped")
+        );
+        assert_eq!(
+            local_hub_status_label(TrayLocalHubState::Stopping).as_deref(),
+            Some("Local Hub: Stopping…")
+        );
+        assert_eq!(
+            local_hub_status_label(TrayLocalHubState::Error).as_deref(),
+            Some("Local Hub: Error")
+        );
+
+        let running = local_hub_control_flags(TrayLocalHubState::Running { port: 18080 });
+        assert!(running.show_controls);
+        assert!(!running.can_start);
+        assert!(running.can_stop);
+        assert!(running.can_restart);
+
+        let stopped = local_hub_control_flags(TrayLocalHubState::Stopped);
+        assert!(stopped.show_controls);
+        assert!(stopped.can_start);
+        assert!(!stopped.can_stop);
+        assert!(!stopped.can_restart);
+
+        let starting = local_hub_control_flags(TrayLocalHubState::Starting);
+        assert!(!starting.can_start);
+        assert!(starting.can_stop);
+        assert!(!starting.can_restart);
+
+        let error = local_hub_control_flags(TrayLocalHubState::Error);
+        assert!(error.can_start);
+        assert!(!error.can_stop);
+        assert!(error.can_restart);
     }
 }

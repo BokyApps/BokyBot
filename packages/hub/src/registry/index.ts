@@ -2,7 +2,7 @@
  * Signed plugin & skill registry index (H-52): canonical JSON signing + Ed25519 verification.
  */
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import {
   Ed25519Signature,
   KeyFingerprint,
@@ -12,10 +12,16 @@ import {
 } from "@bokybot/protocol";
 import { z } from "zod";
 
-export const BUNDLED_REGISTRY_FILE = resolve(
-  import.meta.dir,
-  "../../registry/index.json",
-);
+export function resolveBundledRegistryFile(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  if (env.BOKY_RESOURCES_DIR) {
+    return join(resolve(env.BOKY_RESOURCES_DIR), "registry", "index.json");
+  }
+  return resolve(import.meta.dir, "../../registry/index.json");
+}
+
+export const BUNDLED_REGISTRY_FILE = resolveBundledRegistryFile();
 export const TRUSTED_REGISTRY_KEY =
   "F_4sg-3whl2zsXrYHInJK_CEHxRnxbIz4nvKOZ1slVU";
 export const MAX_INDEX_BYTES = 256 * 1024;
@@ -117,7 +123,7 @@ export async function verifyRegistryEnvelope(
 }
 
 export async function loadRegistryIndex(
-  file: string = BUNDLED_REGISTRY_FILE,
+  file: string = resolveBundledRegistryFile(),
   publicKey: string = TRUSTED_REGISTRY_KEY,
 ): Promise<RegistryLoad> {
   let bytes: Buffer;

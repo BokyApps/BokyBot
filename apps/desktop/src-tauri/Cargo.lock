@@ -166,6 +166,7 @@ dependencies = [
 name = "bokybot-desktop"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "reqwest",
  "rustls",
  "serde",

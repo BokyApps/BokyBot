@@ -13,7 +13,8 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   type MemoryRevision,
   WIKI_PLATFORM_FOLDER,
@@ -63,7 +64,18 @@ export const isWikiSource = (source: string) => RAW_ID.test(source);
 const USER = /^[A-Za-z0-9_-]{1,64}$/;
 const RESERVED = new Set(["index", "log", "schema"]);
 export const PLATFORM_PREFIX = "bokybot-";
-export const PLATFORM_DIR = new URL("./platform/", import.meta.url);
+
+export function resolvePlatformDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): URL {
+  if (env.BOKY_RESOURCES_DIR) {
+    const dir = join(resolve(env.BOKY_RESOURCES_DIR), "platform");
+    return pathToFileURL(dir.endsWith(sep) ? dir : `${dir}${sep}`);
+  }
+  return new URL("./platform/", import.meta.url);
+}
+
+export const PLATFORM_DIR = resolvePlatformDir();
 
 export const slugify = (text: string): string =>
   stripInvisible(text)
@@ -402,7 +414,7 @@ function toPage(slug: string, text: string, platform = false): WikiPage {
   };
 }
 
-export function loadPlatformPages(dir: URL = PLATFORM_DIR): WikiPage[] {
+export function loadPlatformPages(dir: URL = resolvePlatformDir()): WikiPage[] {
   let names: string[];
   try {
     names = readdirSync(dir);

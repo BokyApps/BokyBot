@@ -1,21 +1,28 @@
-//! Desktop multi-Hub settings (`settings.json` v2) and per-Hub node home management.
+//! Desktop multi-Hub settings (`settings.json` v3) and per-Hub node home management.
 //!
 //! Each configured Hub gets its own isolated node home under `<app_data_dir>/nodes/<hub_id>/`,
 //! so switching Hubs or adding another Hub never overwrites an existing Hub's `device.json`
-//! identity or keypair.
+//! identity or keypair. v1 (`{"hub":"..."}`) and v2 (`{"version":2,...}`) files auto-migrate
+//! cleanly to v3 on load.
 
 use crate::sidecar;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::Url;
 
-pub const SETTINGS_VERSION: u32 = 2;
+pub const SETTINGS_VERSION: u32 = 3;
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const IDENTITY_FILE: &str = "device.json";
+
+pub const LOCAL_HUB_ID: &str = "local";
+pub const DEFAULT_LOCAL_HUB_PORT: u16 = 18080;
+pub const DEFAULT_LOCAL_BIND_HOST: &str = "127.0.0.1";
+pub const DEFAULT_LOCAL_HUB_LABEL: &str = "This Computer";
 
 const MAX_HUB_ID_LEN: usize = 64;
 const MAX_LABEL_LEN: usize = 64;
@@ -27,6 +34,59 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 pub enum HubMode {
     Remote,
     Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalBindMode {
+    #[default]
+    Loopback,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalHubSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_local_hub_port")]
+    pub preferred_port: u16,
+    #[serde(default)]
+    pub bind_mode: LocalBindMode,
+    #[serde(default = "default_local_bind_host")]
+    pub bind_host: String,
+    #[serde(default)]
+    pub tls_terminated_upstream: bool,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub local_node_enabled: bool,
+}
+
+fn default_local_hub_port() -> u16 {
+    DEFAULT_LOCAL_HUB_PORT
+}
+
+fn default_local_bind_host() -> String {
+    DEFAULT_LOCAL_BIND_HOST.to_string()
+}
+
+fn default_keep_running_in_background() -> bool {
+    true
+}
+
+impl Default for LocalHubSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preferred_port: DEFAULT_LOCAL_HUB_PORT,
+            bind_mode: LocalBindMode::Loopback,
+            bind_host: DEFAULT_LOCAL_BIND_HOST.to_string(),
+            tls_terminated_upstream: false,
+            allowed_origins: Vec::new(),
+            local_node_enabled: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +106,10 @@ pub struct Settings {
     pub version: u32,
     #[serde(default)]
     pub active_hub_id: Option<String>,
+    #[serde(default = "default_keep_running_in_background")]
+    pub keep_running_in_background: bool,
+    #[serde(default)]
+    pub local_hub: LocalHubSettings,
     #[serde(default)]
     pub hubs: Vec<HubEntry>,
 }
@@ -55,9 +119,100 @@ impl Default for Settings {
         Self {
             version: SETTINGS_VERSION,
             active_hub_id: None,
+            keep_running_in_background: true,
+            local_hub: LocalHubSettings::default(),
             hubs: Vec::new(),
         }
     }
+}
+
+/// Returns `true` if `host` refers strictly to a loopback interface (`127.0.0.0/8`, `::1`, or `localhost`).
+pub fn is_loopback_bind_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    let stripped = trimmed.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(v6) = stripped.parse::<Ipv6Addr>() {
+        return v6.is_loopback();
+    }
+    false
+}
+
+/// Validates and normalizes `LocalHubSettings`.
+/// Non-loopback bind hosts are refused unless `tls_terminated_upstream == true` and
+/// `allowed_origins` contains at least one valid `https://` origin (mirroring Hub config guard).
+pub fn validate_and_normalize_local_hub(local: &mut LocalHubSettings) -> Result<bool, &'static str> {
+    let mut changed = false;
+    if local.preferred_port == 0 {
+        return Err("localHub.preferredPort must be between 1 and 65535");
+    }
+
+    let trimmed_host = local.bind_host.trim().to_string();
+    if trimmed_host.is_empty()
+        || trimmed_host.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '/' | '?' | '#' | '@' | '\\')
+        })
+    {
+        return Err("localHub.bindHost must be a bare host name or IP address");
+    }
+    if trimmed_host != local.bind_host {
+        local.bind_host = trimmed_host;
+        changed = true;
+    }
+
+    let loopback = is_loopback_bind_host(&local.bind_host);
+    if local.bind_mode == LocalBindMode::Loopback && !loopback {
+        return Err("loopback bindMode requires a loopback bindHost (127.0.0.1, ::1, or localhost)");
+    }
+
+    let mut normalized_origins = Vec::with_capacity(local.allowed_origins.len());
+    let mut seen_origins = HashSet::new();
+    for raw in &local.allowed_origins {
+        let parsed = Url::parse(raw.trim()).map_err(|_| "invalid allowedOrigin URL")?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("allowedOrigins must not contain credentials");
+        }
+        let is_https = parsed.scheme() == "https" && parsed.host_str().is_some();
+        let is_loopback_http = parsed.scheme() == "http"
+            && parsed
+                .host_str()
+                .is_some_and(is_loopback_bind_host);
+        if !is_https && !is_loopback_http {
+            return Err("allowedOrigins must use https:// (or loopback http://)");
+        }
+        if local.bind_mode == LocalBindMode::Custom && !is_https {
+            return Err("custom bindMode requires https:// origins in allowedOrigins");
+        }
+        let canonical = sidecar::canonical_origin(&parsed);
+        if canonical != *raw {
+            changed = true;
+        }
+        if seen_origins.insert(canonical.clone()) {
+            normalized_origins.push(canonical);
+        } else {
+            changed = true;
+        }
+    }
+    local.allowed_origins = normalized_origins;
+
+    if local.bind_mode == LocalBindMode::Custom || !loopback {
+        if !local.tls_terminated_upstream {
+            return Err(
+                "non-loopback bindHost requires tlsTerminatedUpstream=true and https:// allowedOrigins",
+            );
+        }
+        if local.allowed_origins.is_empty() {
+            return Err("non-loopback bindHost requires at least one https:// allowedOrigin");
+        }
+    }
+
+    Ok(changed)
 }
 
 /// Validates a Hub ID so it can safely serve as a single directory component under `nodes/`.
@@ -124,7 +279,7 @@ pub fn sanitize_label(raw: Option<&str>, fallback_url: &Url) -> String {
     }
 }
 
-fn clean_single_line(raw: &str) -> String {
+pub(crate) fn clean_single_line(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_space = true;
     for ch in raw.chars() {
@@ -160,68 +315,121 @@ struct RawV2Settings {
     hubs: Vec<HubEntry>,
 }
 
-/// Parses v2 `settings.json` or migrates v1 `{ "hub": "..." }` -> v2.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawV3Settings {
+    version: u32,
+    #[serde(default)]
+    active_hub_id: Option<String>,
+    #[serde(default = "default_keep_running_in_background")]
+    keep_running_in_background: bool,
+    #[serde(default)]
+    local_hub: LocalHubSettings,
+    #[serde(default)]
+    hubs: Vec<HubEntry>,
+}
+
+fn normalize_hub_entries(raw_hubs: Vec<HubEntry>) -> Option<(Vec<HubEntry>, bool)> {
+    let mut changed = false;
+    let mut hubs = Vec::with_capacity(raw_hubs.len());
+    let mut seen_ids = HashSet::new();
+    let mut seen_origins = HashSet::new();
+
+    for entry in raw_hubs {
+        if !is_valid_hub_id(&entry.id) {
+            return None;
+        }
+        let parsed_url = sidecar::parse_hub(&entry.url)?;
+        let canonical_url = sidecar::canonical_origin(&parsed_url);
+        if canonical_url != entry.url {
+            changed = true;
+        }
+        let clean_label = sanitize_label(Some(&entry.label), &parsed_url);
+        if clean_label != entry.label {
+            changed = true;
+        }
+        if !seen_ids.insert(entry.id.clone()) || !seen_origins.insert(canonical_url.clone()) {
+            changed = true;
+            continue;
+        }
+        hubs.push(HubEntry {
+            id: entry.id,
+            label: clean_label,
+            mode: entry.mode,
+            url: canonical_url,
+            port: entry.port,
+        });
+    }
+
+    Some((hubs, changed))
+}
+
+fn normalize_active_hub_id(
+    raw_active: Option<String>,
+    hubs: &[HubEntry],
+    changed: &mut bool,
+) -> Option<String> {
+    match raw_active {
+        Some(ref id) if hubs.iter().any(|h| &h.id == id) => Some(id.clone()),
+        Some(_) => {
+            *changed = true;
+            hubs.first().map(|h| h.id.clone())
+        }
+        None => None,
+    }
+}
+
+/// Parses v3 `settings.json` or migrates v1 (`{"hub":"..."}`) / v2 (`{"version":2,...}`) -> v3.
 /// Returns `(settings, migrated_or_normalized)`, or `None` if invalid/refused.
 pub fn parse_or_migrate(text: &str) -> Option<(Settings, bool)> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let obj = value.as_object()?;
 
     if let Some(version_val) = obj.get("version") {
-        if version_val.as_u64() != Some(u64::from(SETTINGS_VERSION)) {
-            return None;
-        }
-        let raw: RawV2Settings = serde_json::from_value(value).ok()?;
-        if raw.version != SETTINGS_VERSION {
-            return None;
-        }
-        let mut changed = false;
-        let mut hubs = Vec::with_capacity(raw.hubs.len());
-        let mut seen_ids = HashSet::new();
-        let mut seen_origins = HashSet::new();
-
-        for entry in raw.hubs {
-            if !is_valid_hub_id(&entry.id) {
+        let ver = version_val.as_u64()?;
+        if ver == u64::from(SETTINGS_VERSION) {
+            let raw: RawV3Settings = serde_json::from_value(value).ok()?;
+            if raw.version != SETTINGS_VERSION {
                 return None;
             }
-            let parsed_url = sidecar::parse_hub(&entry.url)?;
-            let canonical_url = sidecar::canonical_origin(&parsed_url);
-            if canonical_url != entry.url {
-                changed = true;
-            }
-            let clean_label = sanitize_label(Some(&entry.label), &parsed_url);
-            if clean_label != entry.label {
-                changed = true;
-            }
-            if !seen_ids.insert(entry.id.clone()) || !seen_origins.insert(canonical_url.clone()) {
-                changed = true;
-                continue;
-            }
-            hubs.push(HubEntry {
-                id: entry.id,
-                label: clean_label,
-                mode: entry.mode,
-                url: canonical_url,
-                port: entry.port,
-            });
+            let mut local_hub = raw.local_hub;
+            let mut changed = validate_and_normalize_local_hub(&mut local_hub).ok()?;
+            let (hubs, hubs_changed) = normalize_hub_entries(raw.hubs)?;
+            changed |= hubs_changed;
+            let active_hub_id = normalize_active_hub_id(raw.active_hub_id, &hubs, &mut changed);
+
+            return Some((
+                Settings {
+                    version: SETTINGS_VERSION,
+                    active_hub_id,
+                    keep_running_in_background: raw.keep_running_in_background,
+                    local_hub,
+                    hubs,
+                },
+                changed,
+            ));
         }
-
-        let active_hub_id = match raw.active_hub_id {
-            Some(ref id) if hubs.iter().any(|h| &h.id == id) => Some(id.clone()),
-            Some(_) => {
-                changed = true;
-                hubs.first().map(|h| h.id.clone())
+        if ver == 2 {
+            let raw: RawV2Settings = serde_json::from_value(value).ok()?;
+            if raw.version != 2 {
+                return None;
             }
-            None => None,
-        };
+            let (hubs, _) = normalize_hub_entries(raw.hubs)?;
+            let mut dummy = false;
+            let active_hub_id = normalize_active_hub_id(raw.active_hub_id, &hubs, &mut dummy);
 
-        return Some((
-            Settings {
-                version: SETTINGS_VERSION,
-                active_hub_id,
-                hubs,
-            },
-            changed,
-        ));
+            return Some((
+                Settings {
+                    version: SETTINGS_VERSION,
+                    active_hub_id,
+                    keep_running_in_background: true,
+                    local_hub: LocalHubSettings::default(),
+                    hubs,
+                },
+                true,
+            ));
+        }
+        return None;
     }
 
     // Legacy v1 format: `{ "hub": "https://..." }`
@@ -280,6 +488,62 @@ pub fn add_or_select_hub(
     entry
 }
 
+/// Inserts or updates the dedicated `"local"` Hub entry and optionally selects it as active.
+pub fn upsert_local_hub(
+    settings: &mut Settings,
+    port: u16,
+    label: Option<&str>,
+    select_active: bool,
+) -> HubEntry {
+    let url_str = format!("http://127.0.0.1:{port}");
+    let clean_label = label
+        .map(clean_single_line)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_LOCAL_HUB_LABEL.to_string());
+
+    if let Some(existing) = settings
+        .hubs
+        .iter_mut()
+        .find(|h| h.id == LOCAL_HUB_ID || h.mode == HubMode::Local)
+    {
+        existing.id = LOCAL_HUB_ID.to_string();
+        existing.mode = HubMode::Local;
+        existing.url = url_str;
+        existing.port = Some(port);
+        if label.is_some() {
+            existing.label = clean_label;
+        } else if existing.label.trim().is_empty() {
+            existing.label = DEFAULT_LOCAL_HUB_LABEL.to_string();
+        }
+        let updated = existing.clone();
+        if select_active {
+            settings.active_hub_id = Some(LOCAL_HUB_ID.to_string());
+        }
+        return updated;
+    }
+
+    let entry = HubEntry {
+        id: LOCAL_HUB_ID.to_string(),
+        label: clean_label,
+        mode: HubMode::Local,
+        url: url_str,
+        port: Some(port),
+    };
+    settings.hubs.insert(0, entry.clone());
+    if select_active {
+        settings.active_hub_id = Some(LOCAL_HUB_ID.to_string());
+    }
+    entry
+}
+
+/// Finds the Local Hub entry if configured.
+pub fn find_local_hub(settings: &Settings) -> Option<&HubEntry> {
+    settings
+        .hubs
+        .iter()
+        .find(|h| h.id == LOCAL_HUB_ID || h.mode == HubMode::Local)
+}
+
 /// Switches the active Hub by ID, returning the selected entry or `None` if unknown/invalid.
 pub fn switch_hub(settings: &mut Settings, hub_id: &str) -> Option<HubEntry> {
     if !is_valid_hub_id(hub_id) {
@@ -297,6 +561,9 @@ pub fn remove_hub(settings: &mut Settings, hub_id: &str) -> Option<HubEntry> {
     }
     let idx = settings.hubs.iter().position(|h| h.id == hub_id)?;
     let removed = settings.hubs.remove(idx);
+    if removed.mode == HubMode::Local || removed.id == LOCAL_HUB_ID {
+        settings.local_hub.enabled = false;
+    }
     if settings.active_hub_id.as_deref() == Some(hub_id) {
         settings.active_hub_id = settings.hubs.first().map(|h| h.id.clone());
     }
@@ -309,7 +576,7 @@ pub fn active_hub(settings: &Settings) -> Option<&HubEntry> {
     settings.hubs.iter().find(|h| h.id == active_id)
 }
 
-/// Loads `settings.json`, migrating v1 to v2 on disk when needed, or initializes from `env_hub`.
+/// Loads `settings.json`, migrating v1/v2 to v3 on disk when needed, or initializes from `env_hub`.
 pub fn load_or_init_settings(
     app_data_dir: &Path,
     env_hub: Option<&str>,
@@ -343,6 +610,11 @@ pub fn load_or_init_settings(
 /// Atomically writes `settings.json` inside `app_data_dir` (write temp + rename).
 pub fn save_settings(app_data_dir: &Path, settings: &Settings) -> std::io::Result<()> {
     std::fs::create_dir_all(app_data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(app_data_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let mut json = serde_json::to_string_pretty(settings)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     json.push('\n');
@@ -466,11 +738,16 @@ mod tests {
     }
 
     #[test]
-    fn v1_settings_migrate_to_v2_and_preserve_canonical_origin() {
+    fn v1_settings_migrate_to_v3_and_preserve_canonical_origin() {
         let (settings, migrated) =
             parse_or_migrate(r#"{"hub":"https://Boky.Example.com/app?x=1"}"#).unwrap();
         assert!(migrated);
-        assert_eq!(settings.version, 2);
+        assert_eq!(settings.version, 3);
+        assert!(settings.keep_running_in_background);
+        assert!(!settings.local_hub.enabled);
+        assert_eq!(settings.local_hub.preferred_port, 18080);
+        assert_eq!(settings.local_hub.bind_mode, LocalBindMode::Loopback);
+        assert_eq!(settings.local_hub.bind_host, "127.0.0.1");
         assert_eq!(settings.hubs.len(), 1);
         assert_eq!(settings.hubs[0].url, "https://boky.example.com");
         assert_eq!(settings.hubs[0].label, "boky.example.com");
@@ -484,6 +761,106 @@ mod tests {
         let (reparsed, second_migrated) = parse_or_migrate(&serialized).unwrap();
         assert!(!second_migrated);
         assert_eq!(reparsed, settings);
+    }
+
+    #[test]
+    fn v2_settings_migrate_to_v3_with_defaults() {
+        let v2 = r#"{
+          "version": 2,
+          "activeHubId": "home-abc123",
+          "hubs": [
+            { "id": "home-abc123", "label": "Home VPS", "mode": "remote", "url": "https://home.example/" }
+          ]
+        }"#;
+        let (settings, migrated) = parse_or_migrate(v2).unwrap();
+        assert!(migrated);
+        assert_eq!(settings.version, 3);
+        assert!(settings.keep_running_in_background);
+        assert!(!settings.local_hub.enabled);
+        assert_eq!(settings.active_hub_id.as_deref(), Some("home-abc123"));
+        assert_eq!(settings.hubs.len(), 1);
+        assert_eq!(settings.hubs[0].url, "https://home.example");
+    }
+
+    #[test]
+    fn v3_serializes_exact_camel_case_contract_and_validates_lan_tailscale_readiness() {
+        let mut settings = Settings::default();
+        settings.local_hub.enabled = true;
+        settings.local_hub.local_node_enabled = true;
+        upsert_local_hub(&mut settings, 18080, None, true);
+
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["version"], 3);
+        assert_eq!(json["activeHubId"], "local");
+        assert_eq!(json["keepRunningInBackground"], true);
+        assert_eq!(json["localHub"]["enabled"], true);
+        assert_eq!(json["localHub"]["preferredPort"], 18080);
+        assert_eq!(json["localHub"]["bindMode"], "loopback");
+        assert_eq!(json["localHub"]["bindHost"], "127.0.0.1");
+        assert_eq!(json["localHub"]["tlsTerminatedUpstream"], false);
+        assert_eq!(json["localHub"]["allowedOrigins"], serde_json::json!([]));
+        assert_eq!(json["localHub"]["localNodeEnabled"], true);
+        assert_eq!(json["hubs"][0]["id"], "local");
+        assert_eq!(json["hubs"][0]["mode"], "local");
+        assert_eq!(json["hubs"][0]["port"], 18080);
+
+        // Non-loopback bind without tlsTerminatedUpstream is refused.
+        let unsafe_lan = r#"{
+          "version": 3,
+          "activeHubId": null,
+          "keepRunningInBackground": true,
+          "localHub": {
+            "enabled": true,
+            "preferredPort": 18080,
+            "bindMode": "custom",
+            "bindHost": "100.64.0.1",
+            "tlsTerminatedUpstream": false,
+            "allowedOrigins": ["https://my-mac.ts.net"],
+            "localNodeEnabled": false
+          },
+          "hubs": []
+        }"#;
+        assert!(parse_or_migrate(unsafe_lan).is_none());
+
+        // Non-loopback bind with http:// allowedOrigin is refused.
+        let http_origin = r#"{
+          "version": 3,
+          "activeHubId": null,
+          "keepRunningInBackground": true,
+          "localHub": {
+            "enabled": true,
+            "preferredPort": 18080,
+            "bindMode": "custom",
+            "bindHost": "100.64.0.1",
+            "tlsTerminatedUpstream": true,
+            "allowedOrigins": ["http://100.64.0.1:18080"],
+            "localNodeEnabled": false
+          },
+          "hubs": []
+        }"#;
+        assert!(parse_or_migrate(http_origin).is_none());
+
+        // Non-loopback bind WITH tlsTerminatedUpstream + https:// allowedOrigins is accepted.
+        let valid_tailscale = r#"{
+          "version": 3,
+          "activeHubId": null,
+          "keepRunningInBackground": false,
+          "localHub": {
+            "enabled": true,
+            "preferredPort": 18080,
+            "bindMode": "custom",
+            "bindHost": "100.64.0.1",
+            "tlsTerminatedUpstream": true,
+            "allowedOrigins": ["https://my-mac.ts.net/"],
+            "localNodeEnabled": true
+          },
+          "hubs": []
+        }"#;
+        let (parsed, normalized) = parse_or_migrate(valid_tailscale).unwrap();
+        assert!(normalized);
+        assert!(!parsed.keep_running_in_background);
+        assert_eq!(parsed.local_hub.bind_mode, LocalBindMode::Custom);
+        assert_eq!(parsed.local_hub.allowed_origins, vec!["https://my-mac.ts.net"]);
     }
 
     #[test]
@@ -504,6 +881,7 @@ mod tests {
     #[test]
     fn hub_id_validation_blocks_path_traversal_and_make_hub_id_is_deterministic() {
         assert!(is_valid_hub_id("home-hub_1"));
+        assert!(is_valid_hub_id(LOCAL_HUB_ID));
         for bad in ["", ".", "..", "../etc", "a/b", "a\\b", "hub:1", "hub id"] {
             assert!(!is_valid_hub_id(bad), "expected {bad:?} to be invalid");
         }
@@ -626,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn load_or_init_reads_env_hub_and_migrates_v1_file() {
+    fn load_or_init_reads_env_hub_and_migrates_v1_file_to_v3() {
         let dir = temp_dir("load-or-init");
         let from_env = load_or_init_settings(&dir, Some("http://127.0.0.1:8080/x")).unwrap();
         assert_eq!(from_env.hubs.len(), 1);
@@ -638,10 +1016,10 @@ mod tests {
         )
         .unwrap();
         let migrated = load_or_init_settings(&dir, None).unwrap();
-        assert_eq!(migrated.version, 2);
+        assert_eq!(migrated.version, 3);
         assert_eq!(migrated.hubs[0].url, "https://legacy.example");
         let disk = std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap();
-        assert!(disk.contains("\"version\": 2"));
+        assert!(disk.contains("\"version\": 3"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

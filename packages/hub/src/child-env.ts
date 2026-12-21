@@ -15,6 +15,16 @@ export const CHILD_ENV_ALLOW: readonly string[] = [
   "no_proxy",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
+  "SystemRoot",
+  "SYSTEMDRIVE",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
 ];
 
 export function hubChildEnv(
