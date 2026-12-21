@@ -180,7 +180,7 @@ function tasksSection(
           ]
         : []),
       has("task_settle")
-        ? `Finishing this turn with your final reply automatically settles the task (or you may call ${name("task_settle")} explicitly when done). Only call ${name("task_settle")} with state: "working" when genuinely blocked waiting on the user to answer or confirm something.`
+        ? `Finishing this turn with your final reply automatically settles the task (or you may call ${name("task_settle")} explicitly when done). When you cannot finish the task because of a blocker, missing tool/permission, refusal, or unsupported environment, settle it with ${name("task_settle")} using outcome: "not_completed" before your final reply so the Hub delivers it as "Task could not be completed:" instead of "Task completed:". Only call ${name("task_settle")} with state: "working" when genuinely blocked waiting on the user to answer or confirm something.`
         : "Finishing this turn with your final reply automatically settles the task.",
       taskContext.allowSwarm
         ? "Swarm mode is enabled for this brain: you may spawn multiple parallel subagents when helpful to divide independent work."
@@ -241,7 +241,7 @@ function tasksSection(
   }
   if (has("task_settle")) {
     lines.push(
-      `Settle, reopen, or keep a background task open with ${name("task_settle")} (params: { taskId, state?: "settled" | "working" }; defaults to "settled"). Settling stops active runs, pending approvals and check-ins. A turn settling its own task can still finish its reply.`,
+      `Settle, reopen, or keep a background task open with ${name("task_settle")} (params: { taskId?, state?: "settled" | "working", outcome?: "completed" | "not_completed" }; defaults to "settled"). Use outcome: "not_completed" when a task could not be finished due to a blocker, missing tool/permission, refusal, or unsupported environment. Settling stops active runs, pending approvals and check-ins. A turn settling its own task can still finish its reply.`,
     );
   }
   if (!taskContext && has("task_checkin")) {

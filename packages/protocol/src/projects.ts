@@ -50,6 +50,15 @@ export const TaskState = z.enum(["working", "settled"]);
 export type TaskState = z.infer<typeof TaskState>;
 
 /**
+ * Settlement outcome for a settled background task:
+ * - `completed`: finished normally (also the default when omitted for legacy rows)
+ * - `not_completed`: settled without completing the request (blocker, missing
+ *   tool/permission, refusal, or unsupported environment)
+ */
+export const TaskOutcome = z.enum(["completed", "not_completed"]);
+export type TaskOutcome = z.infer<typeof TaskOutcome>;
+
+/**
  * Scheduling lane for the Hub-wide task queue:
  * - `quick`: fast-lane quick wins (checks, merges, small edits, lookups)
  * - `normal`: standard background work
@@ -75,6 +84,7 @@ export const Task = z.object({
   title: modelTextLine(TASK_TITLE_MAX),
   prompt: taskProse(TASK_PROMPT_MAX),
   state: TaskState,
+  outcome: TaskOutcome.optional(),
   lane: TaskLane.optional(),
   queuedAt: Timestamp.optional(),
   queuePosition: z.number().int().positive().optional(),

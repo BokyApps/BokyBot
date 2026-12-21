@@ -374,23 +374,24 @@ export function createPush(options: PushServiceOptions): PushService {
             });
           }
           if (run.status === "succeeded" && task) {
+            const label =
+              task.state === "settled" && task.outcome === "not_completed"
+                ? "Task could not be completed"
+                : "Task completed";
             const body = ans
               ? taskTitle
                 ? joinTruncated(
-                    `Task completed: ${taskTitle}`,
+                    `${label}: ${taskTitle}`,
                     ans,
                     " — ",
                     PREVIEW_BODY_MAX,
                   )
                 : ans
               : taskTitle
-                ? joinTruncated(
-                    "Task completed",
-                    taskTitle,
-                    ": ",
-                    PREVIEW_BODY_MAX,
-                  )
-                : "Task finished";
+                ? joinTruncated(label, taskTitle, ": ", PREVIEW_BODY_MAX)
+                : task.state === "settled" && task.outcome === "not_completed"
+                  ? "Task could not be completed"
+                  : "Task finished";
             return encode({ ...common, kind: "note", body, taskId: task.id });
           }
           return encode({
@@ -442,17 +443,24 @@ export function createPush(options: PushServiceOptions): PushService {
           });
         }
         if (run.status === "succeeded" && task) {
+          const notCompleted =
+            task.state === "settled" && task.outcome === "not_completed";
           return encode({
             ...common,
             kind: "task",
-            title: titled("Task completed", botName),
+            title: titled(
+              notCompleted ? "Task could not be completed" : "Task completed",
+              botName,
+            ),
             taskId: task.id,
             body:
               taskTitle && srcTitle && srcTitle !== taskTitle
                 ? joinTruncated(taskTitle, srcTitle, " · ", PREVIEW_BODY_MAX)
                 : taskTitle || srcTitle
                   ? clipPreviewText(taskTitle || srcTitle, PREVIEW_BODY_MAX)
-                  : "Task finished",
+                  : notCompleted
+                    ? "Task could not be completed"
+                    : "Task finished",
           });
         }
         const title =

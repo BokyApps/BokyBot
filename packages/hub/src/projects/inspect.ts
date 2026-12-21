@@ -7,6 +7,7 @@ import {
   type RunStatus,
   type Task,
   type TaskId,
+  type TaskOutcome,
   type TaskState,
   type UserId,
 } from "@bokybot/protocol";
@@ -71,6 +72,7 @@ export interface TaskInspection {
   botName: string;
   handedOffFromBotId?: BotId;
   state: TaskState;
+  outcome?: TaskOutcome;
   liveState: TaskLiveState;
   statusSummary: string;
   idleSeconds: number;
@@ -427,10 +429,14 @@ export function inspectTaskSnapshot(
 
   if (task.state === "settled") {
     liveState = "settled";
-    const statusLabel = effectiveRunStatus
-      ? `last run ${effectiveRunStatus}`
-      : "settled";
-    statusSummary = `Task is settled (${statusLabel}).`;
+    if (task.outcome === "not_completed") {
+      statusSummary = "Task settled as not completed.";
+    } else {
+      const statusLabel = effectiveRunStatus
+        ? `last run ${effectiveRunStatus}`
+        : "settled";
+      statusSummary = `Task is settled (${statusLabel}).`;
+    }
   } else if (pendingApprovals.length > 0) {
     liveState = "waiting_approval";
     const first = pendingApprovals[0];
@@ -555,6 +561,9 @@ export function inspectTaskSnapshot(
       ? { handedOffFromBotId: task.handedOffFromBotId }
       : {}),
     state: task.state,
+    ...(task.state === "settled"
+      ? { outcome: task.outcome ?? "completed" }
+      : {}),
     liveState,
     statusSummary,
     idleSeconds,
@@ -634,7 +643,12 @@ export function formatTaskListLine(
   const idle = `idle ${formatDurationCompact(summary.idleSeconds)}`;
   let statusTag: string;
   if (task.state === "settled") {
-    statusTag = task.lastRunStatus ? `run:${task.lastRunStatus}` : "settled";
+    statusTag =
+      task.outcome === "not_completed"
+        ? "not_completed"
+        : task.lastRunStatus
+          ? `run:${task.lastRunStatus}`
+          : "settled";
   } else if (summary.liveState === "waiting_approval") {
     statusTag = summary.blockerSummary
       ? `waiting_approval, ${idle}; ${summary.blockerSummary}`

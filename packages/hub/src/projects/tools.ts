@@ -14,6 +14,7 @@ import {
   type TaskAuthor,
   TaskId,
   TaskLane,
+  TaskOutcome,
   TaskState,
   Timestamp,
   TrustSource,
@@ -100,6 +101,7 @@ const taskStateOutput = ({ task, ...counts }: CancelTaskResult) =>
   okJson({
     taskId: task.id,
     state: task.state,
+    ...(task.outcome !== undefined ? { outcome: task.outcome } : {}),
     ...(task.state === "settled" ? counts : {}),
     ...(task.settledAt !== undefined
       ? { settledAt: new Date(task.settledAt).toISOString() }
@@ -174,8 +176,12 @@ export const taskHandoffDef = defineTool({
 export const taskSettleDef = defineTool({
   name: "task_settle",
   description:
-    "Settle a background task (default, state: 'settled') to stop runs/approvals/check-ins, or reopen/keep it open (state: 'working').",
-  params: z.object({ taskId: TaskId, state: TaskState.optional() }),
+    "Settle a background task (default, state: 'settled') to stop runs/approvals/check-ins, or reopen/keep it open (state: 'working'). Set outcome: 'not_completed' when you cannot finish the task due to a blocker, missing tool/permission, refusal, or unsupported environment so it is delivered as 'Task could not be completed:' instead of 'Task completed:'. Omit taskId inside a task thread.",
+  params: z.object({
+    taskId: TaskId.optional(),
+    state: TaskState.optional(),
+    outcome: TaskOutcome.optional(),
+  }),
   targetable: false,
   risk: "write",
 });
@@ -577,8 +583,13 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
     {
       ...writeBase,
       def: taskSettleDef,
-      summarize: (a) =>
-        `Mark task${typeof a.taskId === "string" ? ` ${a.taskId}` : ""} ${typeof a.state === "string" ? a.state : "settled"}`,
+      summarize: (a) => {
+        const id = typeof a.taskId === "string" ? ` ${a.taskId}` : "";
+        if (a.outcome === "not_completed") {
+          return `Mark task${id} not completed`;
+        }
+        return `Mark task${id} ${typeof a.state === "string" ? a.state : "settled"}`;
+      },
       run: (raw, ctx) =>
         runTool(
           "task_settle",
@@ -586,17 +597,35 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
           raw,
           ctx,
           true,
-          (args, actor) =>
-            taskStateOutput(
+          (args, actor) => {
+            const taskId =
+              args.taskId ??
+              (ctx.conversationId
+                ? service.getByConversation(ctx.userId, ctx.conversationId)?.id
+                : undefined);
+            if (!taskId) {
+              return toolError(
+                "invalid_params",
+                "taskId is required outside a background task thread",
+              );
+            }
+            return taskStateOutput(
               service.updateTaskWithResult(
                 ctx.userId,
                 actor,
-                { taskId: args.taskId, state: args.state ?? "settled" },
+                {
+                  taskId,
+                  state: args.state ?? "settled",
+                  ...(args.outcome !== undefined
+                    ? { outcome: args.outcome }
+                    : {}),
+                },
                 ctx.runId && ctx.conversationId
                   ? { runId: ctx.runId, conversationId: ctx.conversationId }
                   : undefined,
               ),
-            ),
+            );
+          },
         ),
     },
     {
