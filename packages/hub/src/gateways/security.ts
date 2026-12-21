@@ -34,6 +34,7 @@ import {
 } from "./qr.ts";
 import {
   type GatewayInboundAttachment,
+  type GatewayInboundContextMessage,
   type GatewayInboundMessage,
   type GatewayOutboundAttachment,
   type GatewaySessionHandle,
@@ -150,6 +151,18 @@ function matchesSenderEntry(
   return false;
 }
 
+/** Fail-closed sender allowlist check: empty list denies everyone; wildcard '*' is always rejected. */
+export function isApprovedSender(
+  allowedSenders: readonly string[],
+  senderId: string,
+  platform?: GatewayPlatform,
+): boolean {
+  if (senderId === "" || senderId === "*") return false;
+  return allowedSenders.some((id) =>
+    matchesSenderEntry(id, senderId, platform),
+  );
+}
+
 /** Fail-closed approver check: empty list denies everyone; wildcard '*' is always rejected. */
 export function isAuthorizedApprover(
   approverSenders: readonly string[],
@@ -160,6 +173,57 @@ export function isAuthorizedApprover(
   return approverSenders.some((id) =>
     matchesSenderEntry(id, senderId, platform),
   );
+}
+
+export interface InboundTrustDecision {
+  /**
+   * True when the inbound message carries direct-Hub trust (not auto-tainted and not restricted
+   * by external read scopes). Granted on Telegram when the sender is an explicitly allowed
+   * Telegram user ID and any included group context comes solely from allowed Telegram user IDs
+   * or the bot itself.
+   */
+  trustedDirectHub: boolean;
+  /** True when included group/reply context contains any non-approved or unknown participant. */
+  hasUntrustedContext: boolean;
+}
+
+/**
+ * Evaluates whether an inbound gateway turn carries direct-Hub trust or must run as
+ * external/tainted. Unauthenticated platforms (such as ntfy) and non-Telegram platforms remain
+ * external/tainted; Telegram messages from explicitly allowed user IDs carry direct-Hub trust
+ * unless third-party context from non-approved participants is included.
+ */
+export function evaluateInboundTrust(
+  policy: Pick<AccessPolicy, "platform" | "allowedSenders">,
+  event: Pick<
+    GatewayInboundMessage,
+    "chatKind" | "senderId" | "contextMessages"
+  >,
+): InboundTrustDecision {
+  const senderApproved = isApprovedSender(
+    policy.allowedSenders,
+    event.senderId,
+    policy.platform,
+  );
+  const contextMessages = event.contextMessages ?? [];
+  const hasUntrustedContext = contextMessages.some((ctx) => {
+    if (ctx.isBot === true) return false;
+    if (!ctx.senderId) return true;
+    return !isApprovedSender(
+      policy.allowedSenders,
+      ctx.senderId,
+      policy.platform,
+    );
+  });
+
+  if (
+    policy.platform !== "telegram" ||
+    !senderApproved ||
+    hasUntrustedContext
+  ) {
+    return { trustedDirectHub: false, hasUntrustedContext };
+  }
+  return { trustedDirectHub: true, hasUntrustedContext: false };
 }
 
 /** Fail-closed inbound message access check (group allowlist -> sender allowlist -> trigger). */
@@ -184,12 +248,11 @@ export function evaluateInboundAccess(
     }
   }
 
-  const senderAllowed =
-    event.senderId !== "" &&
-    event.senderId !== "*" &&
-    policy.allowedSenders.some((id) =>
-      matchesSenderEntry(id, event.senderId, policy.platform),
-    );
+  const senderAllowed = isApprovedSender(
+    policy.allowedSenders,
+    event.senderId,
+    policy.platform,
+  );
   if (!senderAllowed) {
     return { allow: false, reason: "sender_not_allowed" };
   }
@@ -219,7 +282,12 @@ function sanitizeHeaderValue(
   return stripped.length > 0 ? stripped : "unknown";
 }
 
-/** Formats an inbound gateway message with explicit platform/sender provenance inside an untrusted fence. */
+/**
+ * Formats an inbound gateway message for the agent loop.
+ * External/tainted turns carry explicit provenance and an untrusted fence; direct-Hub trusted
+ * turns (approved Telegram user IDs without untrusted third-party context) are formatted cleanly
+ * without an external untrusted fence.
+ */
 export function formatInboundGatewayText(input: {
   platform: GatewayPlatform;
   chatKind: "dm" | "group";
@@ -229,19 +297,9 @@ export function formatInboundGatewayText(input: {
   senderLabel?: string;
   text: string;
   voiceTranscript?: string;
+  contextMessages?: readonly GatewayInboundContextMessage[];
+  trustedDirectHub?: boolean;
 }): string {
-  const safeSender = cleanOneLine(input.senderLabel, 80);
-  const safeTitle = cleanOneLine(input.chatTitle, 80);
-  const headerParts = [
-    `gateway=${input.platform}`,
-    `chat_kind=${input.chatKind}`,
-    `chat_id=${sanitizeHeaderValue(input.externalChatId, 128)}`,
-    `sender_id=${sanitizeHeaderValue(input.senderId, 128)}`,
-  ];
-  const metaLines: string[] = [];
-  if (safeTitle) metaLines.push(`chat_title: ${safeTitle}`);
-  if (safeSender) metaLines.push(`sender_name: ${safeSender}`);
-
   const rawBody = cleanUntrusted(input.text).trim();
   const transcript = input.voiceTranscript
     ? cleanUntrusted(input.voiceTranscript).trim()
@@ -255,9 +313,44 @@ export function formatInboundGatewayText(input: {
   if (!combined) {
     combined = "[Attachment received]";
   }
-  const fencedPayload =
-    metaLines.length > 0 ? `${metaLines.join("\n")}\n\n${combined}` : combined;
-  const clipped = fencedPayload.slice(0, MAX_GATEWAY_TEXT_CHARS);
+
+  const contextLines = (input.contextMessages ?? [])
+    .map((ctx) => {
+      const body = cleanUntrusted(ctx.text).trim();
+      if (!body) return null;
+      const who = ctx.isBot
+        ? "Bot"
+        : (cleanOneLine(ctx.senderLabel ?? ctx.senderId, 80) ?? "unknown");
+      return input.trustedDirectHub
+        ? `[Replying to ${who}]: ${body}`
+        : `[Context from ${who}]: ${body}`;
+    })
+    .filter((line): line is string => line !== null);
+
+  if (input.trustedDirectHub) {
+    const trustedPayload =
+      contextLines.length > 0
+        ? `${contextLines.join("\n")}\n\n${combined}`
+        : combined;
+    return trustedPayload.slice(0, MAX_GATEWAY_TEXT_CHARS);
+  }
+
+  const safeSender = cleanOneLine(input.senderLabel, 80);
+  const safeTitle = cleanOneLine(input.chatTitle, 80);
+  const headerParts = [
+    `gateway=${input.platform}`,
+    `chat_kind=${input.chatKind}`,
+    `chat_id=${sanitizeHeaderValue(input.externalChatId, 128)}`,
+    `sender_id=${sanitizeHeaderValue(input.senderId, 128)}`,
+  ];
+  const metaLines: string[] = [];
+  if (safeTitle) metaLines.push(`chat_title: ${safeTitle}`);
+  if (safeSender) metaLines.push(`sender_name: ${safeSender}`);
+  const sections: string[] = [];
+  if (metaLines.length > 0) sections.push(metaLines.join("\n"));
+  if (contextLines.length > 0) sections.push(contextLines.join("\n"));
+  sections.push(combined);
+  const clipped = sections.join("\n\n").slice(0, MAX_GATEWAY_TEXT_CHARS);
   return `[External ${headerParts.join(" ")}]\n${fenceUntrusted("model", clipped)}`;
 }
 
@@ -509,6 +602,8 @@ export async function ingestGatewayAttachments(input: {
   logger: Logger;
   scrubError: (msg: string) => string;
   downloadTimeoutMs?: number;
+  /** Defaults to true (fail-closed); false for direct-Hub trusted turns (e.g. approved Telegram user ID). */
+  tainted?: boolean;
 }): Promise<{ ids: AttachmentId[]; transcripts: string[] }> {
   const ids: AttachmentId[] = [];
   const transcripts: string[] = [];
@@ -555,7 +650,7 @@ export async function ingestGatewayAttachments(input: {
             {
               bot: input.bot,
               userId: input.userId,
-              tainted: true,
+              tainted: input.tainted ?? true,
               signal: AbortSignal.timeout(STT_TIMEOUT_MS),
               attachment: new Blob([new Uint8Array(bytes)], {
                 type: audioMime,

@@ -105,9 +105,15 @@ interface TgMessage {
   caption?: string;
   entities?: TgEntity[];
   caption_entities?: TgEntity[];
+  quote?: {
+    text?: string;
+  };
   reply_to_message?: {
     message_id: number;
     from?: TgUser;
+    sender_chat?: TgChat;
+    text?: string;
+    caption?: string;
   };
   photo?: TgPhotoSize[];
   document?: TgDocument;
@@ -531,6 +537,44 @@ export function createTelegramAdapter(): GatewayAdapter {
         if (!text && attachments.length === 0) return;
 
         const chatKind = msg.chat.type === "private" ? "dm" : "group";
+        const replyMsg = msg.reply_to_message;
+        const replyText =
+          chatKind === "group" && replyMsg
+            ? (
+                msg.quote?.text ??
+                replyMsg.text ??
+                replyMsg.caption ??
+                ""
+              ).trim()
+            : "";
+        const replyIsBot = replyMsg?.from?.id === botId;
+        const replySenderId =
+          replyMsg &&
+          !replyMsg.sender_chat &&
+          replyMsg.from &&
+          !replyMsg.from.is_bot
+            ? String(replyMsg.from.id)
+            : undefined;
+        const replySenderLabel = replyMsg?.from
+          ? formatSenderLabel(replyMsg.from)
+          : replyMsg?.sender_chat
+            ? (replyMsg.sender_chat.title ??
+              replyMsg.sender_chat.username ??
+              String(replyMsg.sender_chat.id))
+            : undefined;
+        const contextMessages =
+          replyText.length > 0
+            ? [
+                {
+                  ...(replySenderId ? { senderId: replySenderId } : {}),
+                  ...(replySenderLabel
+                    ? { senderLabel: replySenderLabel }
+                    : {}),
+                  ...(replyIsBot ? { isBot: true } : {}),
+                  text: replyText,
+                },
+              ]
+            : undefined;
         const event: GatewayInboundEvent = {
           kind: "message",
           externalEventId: `tg_upd:${update.update_id}`,
@@ -546,10 +590,11 @@ export function createTelegramAdapter(): GatewayAdapter {
           senderLabel: formatSenderLabel(msg.from),
           text,
           mentionedBot: extractMentionedBot(msg, botUsername),
-          repliedToBot: msg.reply_to_message?.from?.id === botId,
-          replyToExternalMessageId: msg.reply_to_message
-            ? String(msg.reply_to_message.message_id)
+          repliedToBot: replyIsBot,
+          replyToExternalMessageId: replyMsg
+            ? String(replyMsg.message_id)
             : undefined,
+          ...(contextMessages ? { contextMessages } : {}),
           attachments: attachments.length > 0 ? attachments : undefined,
           timestampMs: msg.date * 1000,
         };
