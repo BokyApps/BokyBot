@@ -2173,5 +2173,61 @@ describe("harness/runner: executeRuntime", () => {
         rmSync(dataDir, { recursive: true, force: true });
       }
     });
+
+    test("propagates cacheWriteInputTokens, reasoningTokens, and costUsd from RuntimeEvent usage", async () => {
+      const adapter = makeFakeAdapter(async () =>
+        makeFakeSession("sess_usage", async function* () {
+          yield {
+            type: "usage",
+            inputTokens: 1000,
+            outputTokens: 100,
+            cachedInputTokens: 600,
+            cacheWriteInputTokens: 200,
+            reasoningTokens: 40,
+            costUsd: 0.005,
+          };
+          yield {
+            type: "usage",
+            inputTokens: 500,
+            outputTokens: 50,
+            cachedInputTokens: 300,
+            cacheWriteInputTokens: 50,
+            reasoningTokens: 10,
+            costUsd: 0.002,
+          };
+          yield { type: "text", text: "Done." };
+          yield { type: "done" };
+        }),
+      );
+      const env = setupRuntimeEnv({ adapter });
+      const ended = await executeRuntime(
+        env.deps,
+        env.alice.user.id,
+        env.bot,
+        env.activeBrain,
+        env.alice.run,
+        new AbortController().signal,
+        () => false,
+        {
+          unattended: false,
+          state: env.state,
+          specs: [],
+          call: async () => hubAuthored("ok"),
+          devices: [],
+          roster: [],
+          devicePrompt: { list: "", reach: "" },
+          allowedDevices: "all",
+        },
+      );
+      expect(ended.status).toBe("succeeded");
+      expect(ended.usage).toEqual({
+        inputTokens: 1500,
+        outputTokens: 150,
+        cachedInputTokens: 900,
+        cacheWriteInputTokens: 250,
+        reasoningTokens: 50,
+        costUsd: 0.007,
+      });
+    });
   });
 });

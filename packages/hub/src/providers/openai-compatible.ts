@@ -1,5 +1,6 @@
 // H-04: OpenAI-compatible POST /chat/completions streaming adapter.
 import { randomUUID } from "node:crypto";
+import { fallbackReasoning } from "./reasoning.ts";
 import type {
   FetchLike,
   LlmErrorCode,
@@ -20,9 +21,11 @@ import {
   isObject,
   type Json,
   nonNegInt,
+  nonNegNum,
   rateLimitedCode,
   streamSseOrJson,
   TurnBase,
+  type UsageInfo,
   type WireLimits,
 } from "./wire.ts";
 
@@ -38,6 +41,7 @@ export interface OpenAiCompatibleOptions {
   apiKey?: string | undefined;
   headers?: Readonly<Record<string, string>> | undefined;
   streamUsage?: boolean | undefined;
+  isOpenRouter?: boolean | undefined;
   idleTimeoutMs?: number | undefined;
   limits?: Partial<ProviderLimits> | undefined;
   fetch?: FetchLike | undefined;
@@ -51,8 +55,37 @@ export class ProviderConfigError extends Error {
   }
 }
 
+export const OPENROUTER_HOST_RE = /(^|\.)openrouter\.ai$/i;
+const OPENROUTER_WORD_RE = /\bopenrouter\b/i;
+const OPENROUTER_CACHE_MODEL_RE = /^(anthropic|google)\//i;
 const OPENCODE_HOST = /(^|\.)opencode\.ai$/i;
 const REASONING_GPT_RE = /^(openai\/)?(gpt-([5-9]|\d{2,})|o[134])/;
+
+export function isOpenRouterProvider(
+  row: {
+    name?: string | undefined;
+    baseUrl?: string | undefined;
+    secretRef?: string | undefined;
+  },
+  apiKey?: string,
+): boolean {
+  if (row.baseUrl) {
+    try {
+      const u = new URL(row.baseUrl);
+      if (
+        OPENROUTER_HOST_RE.test(u.hostname) ||
+        u.pathname.toLowerCase().includes("/openrouter")
+      )
+        return true;
+    } catch {
+      /* Ignore malformed URL here; transport validation handles it. */
+    }
+  }
+  if (row.name && OPENROUTER_WORD_RE.test(row.name)) return true;
+  if (row.secretRef && OPENROUTER_WORD_RE.test(row.secretRef)) return true;
+  if (apiKey?.startsWith("sk-or-")) return true;
+  return false;
+}
 
 export function statusCode(status: number): LlmErrorCode {
   if (status === 429) return "rate_limited";
@@ -81,7 +114,14 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       newCallId: options.newCallId,
       ConfigError: ProviderConfigError,
     });
-    this.#isOpenRouter = this.#t.base.hostname === "openrouter.ai";
+    this.#isOpenRouter =
+      options.isOpenRouter ??
+      (OPENROUTER_HOST_RE.test(this.#t.base.hostname) ||
+        this.#t.base.pathname.toLowerCase().includes("/openrouter") ||
+        (apiKey?.startsWith("sk-or-") ?? false) ||
+        Object.keys(options.headers ?? {}).some((k) =>
+          k.toLowerCase().startsWith("x-openrouter-"),
+        ));
     this.#apiKey = apiKey;
     this.#headers = options.headers ?? {};
     this.#streamUsage = options.streamUsage ?? true;
@@ -122,28 +162,107 @@ export class OpenAiCompatibleProvider implements LlmProvider {
   }
 
   #requestBody(request: LlmRequest): Json {
+    const messages = request.messages.map(toWireMessage);
+    if (
+      this.#isOpenRouter &&
+      OPENROUTER_CACHE_MODEL_RE.test(request.model) &&
+      request.cacheControl !== false
+    ) {
+      applyOpenRouterCacheControl(messages);
+    }
     const body: Json = {
       model: request.model,
-      messages: request.messages.map(toWireMessage),
+      messages,
       stream: true,
     };
     if (this.#streamUsage) body.stream_options = { include_usage: true };
     const effort = request.reasoningEffort;
-    if (effort !== undefined) {
+    if (request.disableReasoning) {
+      if (this.#isOpenRouter) {
+        body.reasoning = { enabled: false };
+      } else if (
+        fallbackReasoning(
+          { kind: "openai-compatible", baseUrl: this.#t.base.href },
+          request.model,
+        )?.levels.includes("none")
+      ) {
+        body.reasoning_effort = "none";
+      }
+    } else if (effort !== undefined) {
       if (this.#isOpenRouter) body.reasoning = { effort };
       else body.reasoning_effort = effort;
     }
     if (
       request.temperature !== undefined &&
-      !(
-        REASONING_GPT_RE.test(request.model) &&
-        effort !== undefined &&
-        effort !== "none"
-      )
+      (request.disableReasoning ||
+        !(
+          REASONING_GPT_RE.test(request.model) &&
+          effort !== undefined &&
+          effort !== "none"
+        ))
     )
       body.temperature = request.temperature;
+    if (
+      request.maxTokens !== undefined &&
+      Number.isInteger(request.maxTokens) &&
+      request.maxTokens > 0
+    ) {
+      if (
+        !this.#isOpenRouter &&
+        this.#t.base.hostname === "api.openai.com" &&
+        REASONING_GPT_RE.test(request.model)
+      ) {
+        body.max_completion_tokens = request.maxTokens;
+      } else {
+        body.max_tokens = request.maxTokens;
+      }
+    }
     if (request.tools?.length) body.tools = request.tools.map(toWireTool);
     return body;
+  }
+}
+
+const EPHEMERAL_CACHE = { type: "ephemeral" } as const;
+
+function markMessageCacheControl(msg: Json): boolean {
+  if (typeof msg.content === "string") {
+    if (msg.content === "") return false;
+    msg.content = [
+      { type: "text", text: msg.content, cache_control: EPHEMERAL_CACHE },
+    ];
+    return true;
+  }
+  if (Array.isArray(msg.content)) {
+    for (let i = msg.content.length - 1; i >= 0; i--) {
+      const part = msg.content[i];
+      if (
+        isObject(part) &&
+        part.type === "text" &&
+        typeof part.text === "string" &&
+        part.text !== ""
+      ) {
+        msg.content[i] = { ...part, cache_control: EPHEMERAL_CACHE };
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function applyOpenRouterCacheControl(messages: Json[]): void {
+  // Breakpoint 1: last non-empty system message.
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role === "system" && markMessageCacheControl(m)) break;
+  }
+  // Breakpoint 2: last stable non-system history message before the newest message.
+  let nonSystemCount = 0;
+  for (const m of messages) if (m.role !== "system") nonSystemCount++;
+  if (nonSystemCount < 2) return;
+  for (let i = messages.length - 2; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.role === "system") continue;
+    if (markMessageCacheControl(m)) break;
   }
 }
 
@@ -204,7 +323,7 @@ class Turn extends TurnBase {
   #nextKey = 0;
   #finish: LlmFinishReason | undefined;
   #sawDone = false;
-  #usage: { inputTokens: number; outputTokens: number } | undefined;
+  #usage: UsageInfo | undefined;
 
   onDoneMarker(): void {
     this.#sawDone = true;
@@ -312,7 +431,34 @@ class Turn extends TurnBase {
     if (!isObject(raw)) return;
     const inputTokens = nonNegInt(raw.prompt_tokens);
     const outputTokens = nonNegInt(raw.completion_tokens);
-    if (inputTokens !== undefined && outputTokens !== undefined)
-      this.#usage = { inputTokens, outputTokens };
+    if (inputTokens === undefined || outputTokens === undefined) return;
+    const promptDetails = isObject(raw.prompt_tokens_details)
+      ? raw.prompt_tokens_details
+      : undefined;
+    const completionDetails = isObject(raw.completion_tokens_details)
+      ? raw.completion_tokens_details
+      : undefined;
+    const cachedInputTokens =
+      nonNegInt(promptDetails?.cached_tokens) ??
+      nonNegInt(raw.cache_read_input_tokens);
+    const cacheWriteInputTokens =
+      nonNegInt(promptDetails?.cache_write_tokens) ??
+      nonNegInt(raw.cache_creation_input_tokens);
+    const reasoningTokens = nonNegInt(completionDetails?.reasoning_tokens);
+    const costUsd = nonNegNum(raw.cost);
+    this.#usage = {
+      inputTokens,
+      outputTokens,
+      ...(cachedInputTokens !== undefined && cachedInputTokens > 0
+        ? { cachedInputTokens }
+        : {}),
+      ...(cacheWriteInputTokens !== undefined && cacheWriteInputTokens > 0
+        ? { cacheWriteInputTokens }
+        : {}),
+      ...(reasoningTokens !== undefined && reasoningTokens > 0
+        ? { reasoningTokens }
+        : {}),
+      ...(costUsd !== undefined ? { costUsd } : {}),
+    };
   }
 }

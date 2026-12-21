@@ -203,7 +203,11 @@ describe("wireApprovals Approval Brain resolution", () => {
       { providerId: h.alice.provider.id, model: "judge-pro" },
     ]);
     expect(h.approvalLlm.requests).toHaveLength(1);
-    expect(h.approvalLlm.requests[0]?.reasoningEffort).toBe("high");
+    expect(h.approvalLlm.requests[0]?.disableReasoning).toBe(true);
+    expect(h.approvalLlm.requests[0]?.maxTokens).toBe(96);
+    expect(h.approvalLlm.requests[0]?.temperature).toBe(0);
+    expect(h.approvalLlm.requests[0]?.cacheControl).toBe(true);
+    expect(h.approvalLlm.requests[0]?.reasoningEffort).toBeUndefined();
     expect(h.botLlm.requests).toHaveLength(0);
 
     h.sec.approvals.close();
@@ -540,6 +544,8 @@ describe("Option 1: multi-brain Automatic fallback, hilda repro, user-api fallba
     expect(apiCalls).toHaveLength(0);
 
     // Pass 2: Grok also fails -> falls back to user's enabled API provider (preferring claude-sonnet).
+    // Clear the per-run verdict cache from Pass 1 so Pass 2 exercises fallback resolution.
+    h.sec.approvals.clearRun(h.alice.run.id);
     grokWorks = false;
     expect(await h.sec.approvals.authorize(h.destructiveCall())).toEqual({
       decision: "allow",
@@ -578,7 +584,9 @@ describe("Option 1: multi-brain Automatic fallback, hilda repro, user-api fallba
       via: "model",
     });
     expect(backupLlm.requests).toHaveLength(1);
-    expect(backupLlm.requests[0]?.reasoningEffort).toBe("medium");
+    expect(backupLlm.requests[0]?.disableReasoning).toBe(true);
+    expect(backupLlm.requests[0]?.maxTokens).toBe(96);
+    expect(backupLlm.requests[0]?.reasoningEffort).toBeUndefined();
     expect(h.botLlm.requests).toHaveLength(0);
 
     h.sec.approvals.close();
@@ -767,9 +775,74 @@ describe("Option 1: multi-brain Automatic fallback, hilda repro, user-api fallba
     });
     expect(backupLlm.requests).toHaveLength(1);
     expect(backupLlm.requests[0]?.model).toBe("coder-backup-model");
-    expect(backupLlm.requests[0]?.reasoningEffort).toBe("low");
+    expect(backupLlm.requests[0]?.disableReasoning).toBe(true);
+    expect(backupLlm.requests[0]?.maxTokens).toBe(96);
+    expect(backupLlm.requests[0]?.reasoningEffort).toBeUndefined();
     // Owner harnesses were NOT needed because worker's backupBrain answered first.
     expect(harnessRuns).toHaveLength(0);
+
+    h.sec.approvals.close();
+    h.storage.close();
+  });
+
+  test("utility-tier routing prefers fast non-reasoning model on same provider when primary is a reasoning model, while honoring explicit Approval Brain", async () => {
+    const fastLlm = new MockLlm([reply({ text: "ALLOW" })]);
+    const apiCalls: Array<{ userId: UserId; ref: ModelRef }> = [];
+    const h = setup({
+      botScript: [
+        reply({ text: "DENY: slow primary should not be called first" }),
+      ],
+      approvalScript: [reply({ text: "ALLOW" })],
+      resolveBrainApi: (userId, ref) => {
+        apiCalls.push({ userId, ref });
+        return { llm: fastLlm, model: ref.model };
+      },
+    });
+    h.storage.providers.update(h.alice.user.id, h.alice.provider.id, {
+      models: ["deepseek-reasoner", "deepseek-chat"],
+      enabled: true,
+    });
+    const reasoningBot =
+      h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+        model: {
+          providerId: h.alice.provider.id,
+          model: "deepseek-reasoner",
+        },
+      }) ?? h.alice.bot;
+
+    expect(
+      await h.sec.approvals.authorize({
+        ...h.destructiveCall(),
+        bot: reasoningBot,
+      }),
+    ).toEqual({ decision: "allow", via: "model" });
+    expect(apiCalls).toEqual([
+      {
+        userId: h.alice.user.id,
+        ref: { providerId: h.alice.provider.id, model: "deepseek-chat" },
+      },
+    ]);
+    expect(fastLlm.requests[0]?.disableReasoning).toBe(true);
+    expect(fastLlm.requests[0]?.maxTokens).toBe(96);
+
+    // Explicit Approval Brain always takes precedence over automatic utility routing.
+    h.sec.approvals.clearRun(h.alice.run.id);
+    h.storage.runtimeSettings.setApprovalBrain({
+      kind: "api",
+      providerId: h.alice.provider.id,
+      model: "deepseek-reasoner",
+    });
+    expect(
+      await h.sec.approvals.authorize({
+        ...h.destructiveCall(),
+        bot: reasoningBot,
+      }),
+    ).toEqual({ decision: "allow", via: "model" });
+    expect(h.approvalRefs).toEqual([
+      { providerId: h.alice.provider.id, model: "deepseek-reasoner" },
+    ]);
+    expect(h.approvalLlm.requests[0]?.disableReasoning).toBe(true);
+    expect(h.approvalLlm.requests[0]?.maxTokens).toBe(96);
 
     h.sec.approvals.close();
     h.storage.close();

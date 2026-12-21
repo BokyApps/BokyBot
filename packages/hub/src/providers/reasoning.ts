@@ -77,11 +77,14 @@ function hostOf(provider: ReasoningProvider): string | undefined {
   }
 }
 
+const OPENROUTER_HOST_RE = /(^|\.)openrouter\.ai$/i;
+
 export function publishesReasoning(provider: ReasoningProvider): boolean {
   const host = hostOf(provider);
   return (
     provider.kind === "openai-compatible" &&
-    (host === "chatgpt.com" || host === "openrouter.ai")
+    (host === "chatgpt.com" ||
+      (host !== undefined && OPENROUTER_HOST_RE.test(host)))
   );
 }
 
@@ -123,7 +126,7 @@ function resolveTable(
   if (provider.kind === "anthropic") return ["anthropic", model];
   if (provider.kind !== "openai-compatible") return undefined;
   const host = hostOf(provider);
-  if (host === "openrouter.ai") {
+  if (host !== undefined && OPENROUTER_HOST_RE.test(host)) {
     if (model.startsWith("openai/")) return ["openai", model.slice(7)];
     if (model.startsWith("x-ai/")) return ["xai", model.slice(5)];
     return undefined;

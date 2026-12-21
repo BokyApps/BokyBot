@@ -7,11 +7,14 @@ import type {
   Message,
   MessageId,
   Run,
+  RunId,
+  TraceStep,
   TrustSource,
   UserId,
 } from "@bokybot/protocol";
 import type { AttachmentStore } from "../../attachments/store.ts";
-import type { LlmMessage } from "../../providers/index.ts";
+import { scrubDeep } from "../../log.ts";
+import type { LlmMessage, LlmToolCall } from "../../providers/index.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
 import type { Storage } from "../../storage/index.ts";
 import {
@@ -19,14 +22,45 @@ import {
   type LoadedAttachment,
   loadAttachments,
 } from "../attachments.ts";
-import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
+import { clipForModel, DEFAULT_TOOL_OUTPUT_CHARS } from "../context.ts";
+import { appendToolResults } from "../dispatch/messages.ts";
+import {
+  type FencedToolContent,
+  hubAuthored,
+  refusal,
+} from "../dispatch/tainted.ts";
+import {
+  cleanUntrusted,
+  contentFence,
+  fenceUntrusted,
+  safeErrorCode,
+} from "../untrusted.ts";
 import { systemMessageFenceSource } from "./email.ts";
 
+/** Generous byte/char ceiling for cross-turn rehydrated tool outputs before high-water compaction. */
+export const DEFAULT_MAX_TOOL_HISTORY_CHARS = 512_000;
+
+const SAFE_CALL_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
+
+type ToolCallTraceStep = Extract<TraceStep, { kind: "tool_call" }>;
+type ToolResultTraceStep = Extract<TraceStep, { kind: "tool_result" }>;
+
+interface RehydratedToolBatch {
+  calls: LlmToolCall[];
+  results: FencedToolContent[];
+  chars: number;
+  taintSources: TrustSource[];
+}
+
 export interface HistoryLoaderDeps {
-  storage: Pick<Storage, "messages" | "runs">;
+  storage: Pick<Storage, "messages" | "runs"> &
+    Partial<Pick<Storage, "traceSteps">>;
   attachments: Pick<AttachmentStore, "read"> | undefined;
   historyLimit: number;
+  toolOutputChars?: number;
+  maxToolHistoryChars?: number;
   held: (text: string, found: HoldContext) => string;
+  scrub?: (text: string) => string;
   waitingMessageIds?: (
     conversationId: ConversationId,
   ) => ReadonlySet<MessageId>;
@@ -80,8 +114,161 @@ const imagePartsOf = (loaded: readonly LoadedAttachment[]) =>
       : [],
   );
 
+const rehydratedCallId = (
+  rawCallId: string,
+  runId: RunId,
+  stepIdx: number,
+  seen: Set<string>,
+): string => {
+  const base = SAFE_CALL_ID_RE.test(rawCallId)
+    ? rawCallId
+    : `hist_${contentFence(`${runId}:${stepIdx}:${rawCallId}`)}_${stepIdx}`;
+  if (!seen.has(base)) {
+    seen.add(base);
+    return base;
+  }
+  const unique = `hist_${contentFence(`${runId}:${stepIdx}:${rawCallId}`)}_${stepIdx}`;
+  seen.add(unique);
+  return unique;
+};
+
 export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
-  const { storage, attachments, historyLimit, held, waitingMessageIds } = deps;
+  const {
+    storage,
+    attachments,
+    historyLimit,
+    toolOutputChars = DEFAULT_TOOL_OUTPUT_CHARS,
+    maxToolHistoryChars = DEFAULT_MAX_TOOL_HISTORY_CHARS,
+    held,
+    scrub = (text: string) => text,
+    waitingMessageIds,
+  } = deps;
+
+  function formatRehydratedResult(
+    userId: UserId,
+    conversationId: ConversationId,
+    run: Run,
+    callStep: ToolCallTraceStep,
+    resStep: ToolResultTraceStep,
+    callId: string,
+  ): { content: FencedToolContent; taintSource?: TrustSource } {
+    const trusted = resStep.trust === "trusted";
+    const source: TrustSource = resStep.source ?? "model";
+    const found: HoldContext = {
+      ownerId: userId,
+      runId: run.id,
+      botId: run.botId,
+      conversationId,
+      source: {
+        kind: "tool",
+        tool: callStep.tool,
+        ...(resStep.deviceId ? { deviceId: resStep.deviceId } : {}),
+      },
+    };
+    const cleanedOutput = held(cleanUntrusted(resStep.output), found);
+    const cleanedErrorMsg =
+      resStep.error?.message !== undefined
+        ? held(cleanUntrusted(resStep.error.message), found)
+        : undefined;
+    const forModel = clipForModel(cleanedOutput, toolOutputChars);
+    const truncated =
+      resStep.truncated || forModel.length < cleanedOutput.length;
+    const body =
+      !trusted && cleanedErrorMsg
+        ? `error: ${cleanUntrusted(cleanedErrorMsg)}\n${forModel}`
+        : forModel;
+    const fence = contentFence(`${run.id}:${callId}:${source}:${body}`);
+    const payload = JSON.stringify({
+      status: resStep.status,
+      ...(resStep.exitCode !== undefined ? { exitCode: resStep.exitCode } : {}),
+      ...(resStep.error
+        ? {
+            error: {
+              code: trusted
+                ? resStep.error.code
+                : safeErrorCode(resStep.error.code),
+            },
+          }
+        : {}),
+      truncated,
+      trust: trusted ? "trusted" : "untrusted",
+      source,
+      output: trusted ? body : fenceUntrusted(source, body, fence),
+    });
+    return {
+      content: hubAuthored(payload),
+      ...(trusted ? {} : { taintSource: source }),
+    };
+  }
+
+  function buildRunToolBatches(
+    userId: UserId,
+    conversationId: ConversationId,
+    run: Run,
+    steps: readonly TraceStep[],
+    seenCallIds: Set<string>,
+  ): RehydratedToolBatch[] {
+    const resultsByCallId = new Map<string, ToolResultTraceStep>();
+    for (const step of steps) {
+      if (step.kind === "tool_result") {
+        resultsByCallId.set(step.callId, step);
+      }
+    }
+    const batches: RehydratedToolBatch[] = [];
+    let pendingCalls: ToolCallTraceStep[] = [];
+
+    const flush = () => {
+      if (pendingCalls.length === 0) return;
+      const calls: LlmToolCall[] = [];
+      const results: FencedToolContent[] = [];
+      const taintSources: TrustSource[] = [];
+      let chars = 0;
+      for (const callStep of pendingCalls) {
+        const resStep = resultsByCallId.get(callStep.callId);
+        if (!resStep) continue;
+        const callId = rehydratedCallId(
+          callStep.callId,
+          run.id,
+          callStep.index,
+          seenCallIds,
+        );
+        const args = scrubDeep(callStep.args, scrub) as Record<string, unknown>;
+        calls.push({ callId, name: callStep.tool, args });
+        const formatted = formatRehydratedResult(
+          userId,
+          conversationId,
+          run,
+          callStep,
+          resStep,
+          callId,
+        );
+        results.push(formatted.content);
+        chars +=
+          callStep.tool.length +
+          JSON.stringify(args).length +
+          formatted.content.length;
+        if (formatted.taintSource) taintSources.push(formatted.taintSource);
+      }
+      pendingCalls = [];
+      if (calls.length > 0) {
+        batches.push({ calls, results, chars, taintSources });
+      }
+    };
+
+    for (const step of steps) {
+      if (step.kind === "tool_call") {
+        // Skip native harness runtime calls and incomplete calls with no persisted result.
+        if (step.runtime !== undefined || !resultsByCallId.has(step.callId)) {
+          continue;
+        }
+        pendingCalls.push(step);
+      } else if (step.kind === "tool_result" && pendingCalls.length > 0) {
+        flush();
+      }
+    }
+    flush();
+    return batches;
+  }
 
   function userText(
     userId: UserId,
@@ -144,6 +331,90 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     for (const m of all) if (m.role === "user") userIds.push(m.id);
     const fromApps = storage.messages.externalAppsFor(userId, userIds);
 
+    // Preload completed runs and their tool trace steps for cross-turn rehydration.
+    const runsByMessage = new Map<MessageId, Run | null>();
+    const eligibleRunIds: RunId[] = [];
+    const seenEligibleRuns = new Set<RunId>();
+    let sawPriorUser = false;
+    for (const m of all) {
+      if (m.boundary) continue;
+      if (m.role === "user" && excluded?.has(m.id)) continue;
+      if (m.role === "user" || m.role === "system") {
+        sawPriorUser = true;
+        continue;
+      }
+      if (m.role === "assistant" && m.final) {
+        const source = m.runId ? storage.runs.get(userId, m.runId) : null;
+        runsByMessage.set(m.id, source);
+        if (
+          sawPriorUser &&
+          storage.traceSteps &&
+          source &&
+          source.conversationId === conversationId &&
+          !seenEligibleRuns.has(source.id)
+        ) {
+          seenEligibleRuns.add(source.id);
+          eligibleRunIds.push(source.id);
+        }
+      }
+    }
+
+    const toolStepsByRun = new Map<RunId, TraceStep[]>();
+    if (storage.traceSteps && eligibleRunIds.length > 0) {
+      if (typeof storage.traceSteps.listToolStepsForRuns === "function") {
+        for (const [rid, list] of storage.traceSteps.listToolStepsForRuns(
+          userId,
+          eligibleRunIds,
+        )) {
+          toolStepsByRun.set(rid, list);
+        }
+      } else {
+        for (const rid of eligibleRunIds) {
+          toolStepsByRun.set(rid, storage.traceSteps.listForRun(userId, rid));
+        }
+      }
+    }
+
+    // Build deterministic tool batches per run and enforce total char ceiling (newest runs kept).
+    const seenCallIds = new Set<string>();
+    const batchesByRun = new Map<
+      RunId,
+      { batches: RehydratedToolBatch[]; totalChars: number }
+    >();
+    for (const m of all) {
+      if (m.boundary || m.role !== "assistant" || !m.final || !m.runId)
+        continue;
+      const source = runsByMessage.get(m.id);
+      if (!source || batchesByRun.has(source.id)) continue;
+      const steps = toolStepsByRun.get(source.id);
+      if (!steps?.length) continue;
+      const batches = buildRunToolBatches(
+        userId,
+        conversationId,
+        source,
+        steps,
+        seenCallIds,
+      );
+      if (batches.length === 0) continue;
+      let totalChars = 0;
+      for (const b of batches) totalChars += b.chars;
+      batchesByRun.set(source.id, { batches, totalChars });
+    }
+
+    const includedToolRuns = new Set<RunId>();
+    let budgetLeft = maxToolHistoryChars;
+    for (let i = eligibleRunIds.length - 1; i >= 0; i--) {
+      const rid = eligibleRunIds[i];
+      if (!rid) continue;
+      const entry = batchesByRun.get(rid);
+      if (!entry) continue;
+      if (entry.totalChars > budgetLeft) break;
+      includedToolRuns.add(rid);
+      budgetLeft -= entry.totalChars;
+    }
+
+    const emittedToolRuns = new Set<RunId>();
+
     for (const m of all) {
       if (m.boundary) continue;
       if (m.role === "user" && excluded?.has(m.id)) continue;
@@ -192,8 +463,36 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
         continue;
       }
       if (m.role === "assistant" && m.final) {
-        const source = m.runId ? storage.runs.get(userId, m.runId) : null;
+        const source = runsByMessage.has(m.id)
+          ? (runsByMessage.get(m.id) ?? null)
+          : m.runId
+            ? storage.runs.get(userId, m.runId)
+            : null;
         addRunTaint(taint, source, false);
+        const runBatches = source ? batchesByRun.get(source.id) : undefined;
+        if (source && runBatches) {
+          for (const batch of runBatches.batches) {
+            for (const t of batch.taintSources) taint.add(t);
+          }
+          if (
+            includedToolRuns.has(source.id) &&
+            !emittedToolRuns.has(source.id)
+          ) {
+            emittedToolRuns.add(source.id);
+            for (const batch of runBatches.batches) {
+              messages.push({
+                role: "assistant",
+                content: "",
+                toolCalls: batch.calls,
+              });
+              appendToolResults(messages, batch.calls, batch.results, {
+                scrub,
+                missing: () =>
+                  refusal("missing_result", "tool result unavailable"),
+              });
+            }
+          }
+        }
         const images = carriesFiles
           ? await loadImages(userId, m.attachments)
           : [];

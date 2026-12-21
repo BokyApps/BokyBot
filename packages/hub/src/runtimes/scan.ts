@@ -15,7 +15,11 @@ import type { RuntimeAccount } from "../storage/runtime-accounts.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
 import { antigravityEnv, antigravitySupported } from "./antigravity.ts";
 import { antigravitySignedIn } from "./antigravity-paths.ts";
-import { type ClaudeAuthMode, claudeSupported } from "./claude-code.ts";
+import {
+  CLAUDE_BWRAP_MISSING_REASON,
+  type ClaudeAuthMode,
+  claudeSupported,
+} from "./claude-code.ts";
 import {
   type CodexAuthMode,
   type CodexSpawn,
@@ -73,6 +77,8 @@ export interface HarnessScanOptions {
   claudeAuth(): ClaudeAuthMode;
   codexAuth?(): CodexAuthMode;
   codexSpawn?: CodexSpawn;
+  bwrap?: () => Promise<string | undefined>;
+  platform?: NodeJS.Platform;
   denyAccounts?: readonly string[];
   systemDirs?: readonly string[];
   timeoutMs?: number;
@@ -199,6 +205,17 @@ export const run = (
 export function harnessScanner(options: HarnessScanOptions) {
   const timeoutMs = options.timeoutMs ?? 5000;
   const denied = new Set(options.denyAccounts?.map((a) => a.toLowerCase()));
+  const isLinux = (options.platform ?? process.platform) === "linux";
+  const checkBwrap =
+    options.bwrap ??
+    (async () =>
+      harnessWhich(
+        "bwrap",
+        options.env,
+        ...(options.systemDirs
+          ? [options.systemDirs]
+          : [["/usr/bin", "/usr/local/bin"]]),
+      ) ?? undefined);
   const childEnv = (id: HarnessId, accountId = "default") =>
     harnessEnv(options.dataDir, options.env, id, accountId);
 
@@ -380,6 +397,13 @@ export function harnessScanner(options: HarnessScanOptions) {
         const first = await one(h);
         if (!options.accounts || !MANAGED.has(h.id)) return first;
         const id = h.id as ManagedRuntimeId;
+        const bwrapMissing =
+          id === "claude-code" &&
+          isLinux &&
+          first.found !== "none" &&
+          !first.tooOld
+            ? !(await checkBwrap())
+            : false;
         const accounts: RuntimeAccountView[] = await Promise.all(
           options.accounts(id).map(async (a) => {
             let status: HarnessView;
@@ -400,7 +424,9 @@ export function harnessScanner(options: HarnessScanOptions) {
                     ? "This account can't be used here"
                     : status.signIn !== "signed-in"
                       ? "Not signed in"
-                      : undefined;
+                      : bwrapMissing
+                        ? CLAUDE_BWRAP_MISSING_REASON
+                        : undefined;
             const email = status.account ?? null;
             options.accountStatus?.(id, a.id, email);
             return {

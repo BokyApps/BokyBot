@@ -192,7 +192,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     storage,
     attachments: options.attachments,
     historyLimit: limits.historyLimit,
+    toolOutputChars: limits.toolOutputChars,
     held: sanitizers.held,
+    scrub: sanitizers.scrub,
     waitingMessageIds: (conversationId) =>
       chat.waitingMessageIds(conversationId),
   });

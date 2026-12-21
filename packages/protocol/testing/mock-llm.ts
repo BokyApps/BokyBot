@@ -82,6 +82,12 @@ export interface LlmRequest {
   /** Reasoning-token budget from the named model, where the provider supports one. */
   thinkingBudget?: number;
   reasoningEffort?: ReasoningEffort;
+  /** Hard cap on output tokens (e.g., for helper calls). */
+  maxTokens?: number;
+  /** Explicitly turn off hidden reasoning/thinking on providers that default it on. */
+  disableReasoning?: boolean;
+  /** Opt-in/opt-out hint to emit prompt-cache breakpoints. */
+  cacheControl?: boolean;
   /** Aborting it stops the stream; the provider ends it with `done: "cancelled"`. */
   signal?: AbortSignal;
 }
@@ -101,6 +107,9 @@ export type LlmEvent =
       inputTokens: number;
       outputTokens: number;
       cachedInputTokens?: number;
+      cacheWriteInputTokens?: number;
+      reasoningTokens?: number;
+      costUsd?: number;
       /** DF-12: the effort the provider says it used, where its response reports one. */
       reasoningEffort?: ReasoningEffort;
     }
@@ -218,7 +227,16 @@ export interface ReplyParts {
       }[]
     | undefined;
   text?: string | undefined;
-  usage?: { inputTokens: number; outputTokens: number } | undefined;
+  usage?:
+    | {
+        inputTokens: number;
+        outputTokens: number;
+        cachedInputTokens?: number;
+        cacheWriteInputTokens?: number;
+        reasoningTokens?: number;
+        costUsd?: number;
+      }
+    | undefined;
 }
 
 /** Builds a turn's events in the usual order: reasoning, tool calls, text, usage. */
@@ -359,6 +377,15 @@ export class MockLlm implements LlmProvider {
         : {}),
       ...(request.thinkingBudget !== undefined
         ? { thinkingBudget: request.thinkingBudget }
+        : {}),
+      ...(request.maxTokens !== undefined
+        ? { maxTokens: request.maxTokens }
+        : {}),
+      ...(request.disableReasoning !== undefined
+        ? { disableReasoning: request.disableReasoning }
+        : {}),
+      ...(request.cacheControl !== undefined
+        ? { cacheControl: request.cacheControl }
         : {}),
       ...(request.signal ? { signal: request.signal } : {}),
     };

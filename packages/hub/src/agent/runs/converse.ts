@@ -33,7 +33,7 @@ import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { clip, errorName } from "../dispatch/util.ts";
 import { withFallback } from "../fallback.ts";
-import { ORDER_PROMPT } from "../order.ts";
+import { ORDER_PROMPT, ORDER_TOOL } from "../order.ts";
 import { buildModelIdentity, buildSystemPrompt } from "../prompt.ts";
 import {
   findSpecialist,
@@ -63,6 +63,42 @@ import {
   type Outcome,
   type ResolvedModel,
 } from "./types.ts";
+
+const MAX_PARALLEL_READ_CALLS = 6;
+
+const NON_PARALLEL_READ_TOOLS: ReadonlySet<string> = new Set([
+  SUBAGENT_TOOL,
+  DELEGATE_TOOL,
+  HANDOFF_TOOL,
+  ORDER_TOOL,
+  "todo",
+  "send_file",
+  "secret_request",
+  "request_permission",
+]);
+
+const NON_PARALLEL_READ_PREFIXES = [
+  "browser",
+  "desktop",
+  "gui",
+  "terminal",
+  "vault_",
+  "mcp_",
+] as const;
+
+function isParallelSafeReadCall(
+  call: LlmToolCall,
+  allowed: readonly ToolSpec[],
+  runTools?: ReadonlyMap<string, { riskFor?: unknown }>,
+): boolean {
+  if (NON_PARALLEL_READ_TOOLS.has(call.name)) return false;
+  if (NON_PARALLEL_READ_PREFIXES.some((prefix) => call.name.startsWith(prefix)))
+    return false;
+  const spec = allowed.find((s) => s.name === call.name);
+  if (spec?.risk !== "read") return false;
+  if (runTools?.get(spec.name)?.riskFor !== undefined) return false;
+  return true;
+}
 
 export interface ExecuteApiConversationParams {
   options: AgentLoopOptions;
@@ -446,6 +482,11 @@ export async function executeApiConversation(
               event.inputTokens,
               event.outputTokens,
               event.cachedInputTokens,
+              {
+                cacheWriteInputTokens: event.cacheWriteInputTokens,
+                reasoningTokens: event.reasoningTokens,
+                costUsd: event.costUsd,
+              },
             );
             reportedEffort = event.reasoningEffort;
           } else {
@@ -525,43 +566,85 @@ export async function executeApiConversation(
 
       if (text.trim()) note("info", text.trim());
       const beforeTurn = msgs.slice();
-      msgs.push({ role: "assistant", content: text, toolCalls: calls });
+      // Pre-tool text was cleared from the live reply stream and never shown to the user,
+      // so omit it from assistant history so the model knows it has not yet answered.
+      msgs.push({ role: "assistant", content: "", toolCalls: calls });
 
-      const results: (FencedToolContent | Promise<FencedToolContent>)[] = [];
+      const results: (FencedToolContent | Promise<FencedToolContent>)[] =
+        new Array(calls.length);
+      let readBatch: { index: number; call: LlmToolCall }[] = [];
+      const flushReadBatch = async (): Promise<void> => {
+        if (readBatch.length === 0) return;
+        const batch = readBatch;
+        readBatch = [];
+        if (batch.length === 1) {
+          const only = batch[0];
+          if (only && !signal.aborted) {
+            results[only.index] = await pipeline.dispatchCall(
+              only.call,
+              stepAllowed,
+              o.depth,
+              emittedBy.get(only.call),
+            );
+          }
+          return;
+        }
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < batch.length && !signal.aborted) {
+            const next = batch[cursor++];
+            if (!next) break;
+            results[next.index] = await pipeline.dispatchCall(
+              next.call,
+              stepAllowed,
+              o.depth,
+              emittedBy.get(next.call),
+            );
+          }
+        };
+        const workers = Math.min(MAX_PARALLEL_READ_CALLS, batch.length);
+        await Promise.all(Array.from({ length: workers }, () => worker()));
+      };
+
+      const stepRunTools =
+        o.depth === 0 && params.access ? params.access.runTools() : undefined;
       let subagents = 0;
       for (const [i, call] of calls.entries()) {
         if (signal.aborted) break;
         if (i >= maxCallsPerTurn) {
-          results.push(tooMany(call.name));
+          await flushReadBatch();
+          results[i] = tooMany(call.name);
           continue;
         }
         if (
           (call.name === SUBAGENT_TOOL || call.name === DELEGATE_TOOL) &&
           o.depth === 0
         ) {
+          await flushReadBatch();
+          if (signal.aborted) break;
           if (
             ++subagents > maxSubagentsPerTurn ||
             state.subagentsStarted >= maxSubagentsPerRun
           ) {
-            results.push(tooManySubagents());
+            results[i] = tooManySubagents();
             pipeline.refusedRow("too_many_calls", call.name);
             continue;
           }
           state.startSubagent();
-          results.push(
-            pipeline
-              .dispatchCall(call, stepAllowed, o.depth, emittedBy.get(call))
-              .catch((e) => {
-                logger.error("a subagent failed", {
-                  runId,
-                  error: errorName(e),
-                });
-                return refusal("subagent_failed", "the subagent failed");
-              }),
-          );
+          results[i] = pipeline
+            .dispatchCall(call, stepAllowed, o.depth, emittedBy.get(call))
+            .catch((e) => {
+              logger.error("a subagent failed", {
+                runId,
+                error: errorName(e),
+              });
+              return refusal("subagent_failed", "the subagent failed");
+            });
           continue;
         }
         if (call.name === HANDOFF_TOOL && o.depth === 0) {
+          await flushReadBatch();
+          if (signal.aborted) break;
           const spec = stepAllowed.find((s) => s.name === HANDOFF_TOOL);
           const valid = spec ? validateArgs(spec, call.args) : undefined;
           const specialist =
@@ -570,13 +653,9 @@ export async function executeApiConversation(
               : undefined;
           if (!spec || !valid?.ok || (!groupHandoff && !specialist)) {
             pipeline.refusedRow("invalid_args", HANDOFF_TOOL);
-            results.push(
-              refusal(
-                "invalid_args",
-                groupHandoff
-                  ? "no such bot in this group"
-                  : "no such specialist",
-              ),
+            results[i] = refusal(
+              "invalid_args",
+              groupHandoff ? "no such bot in this group" : "no such specialist",
             );
             continue;
           }
@@ -586,11 +665,9 @@ export async function executeApiConversation(
               "warn",
               "a handoff was not started: the run's one handoff already happened",
             );
-            results.push(
-              refusal(
-                "too_many_calls",
-                "the conversation was already handed off",
-              ),
+            results[i] = refusal(
+              "too_many_calls",
+              "the conversation was already handed off",
             );
             continue;
           }
@@ -604,7 +681,7 @@ export async function executeApiConversation(
           if (groupHandoff) {
             const output = await executeGroupHandoff(valid.args, auditBase);
             if (handoffs.hasQueued(runId)) throw new HandoffInitiated(output);
-            results.push(output);
+            results[i] = output;
           } else if (specialist) {
             const child = await delegationHandlers.executeChildConversation({
               tool: HANDOFF_TOOL,
@@ -621,20 +698,25 @@ export async function executeApiConversation(
               maxTurns: subagentSteps,
               runStart: o.runStart,
             });
-            results.push(child.text);
+            results[i] = child.text;
             if (child.answer !== undefined) handoffAnswer = child.answer;
           }
           continue;
         }
-        results.push(
-          await pipeline.dispatchCall(
-            call,
-            stepAllowed,
-            o.depth,
-            emittedBy.get(call),
-          ),
+        if (isParallelSafeReadCall(call, stepAllowed, stepRunTools)) {
+          readBatch.push({ index: i, call });
+          continue;
+        }
+        await flushReadBatch();
+        if (signal.aborted) break;
+        results[i] = await pipeline.dispatchCall(
+          call,
+          stepAllowed,
+          o.depth,
+          emittedBy.get(call),
         );
       }
+      await flushReadBatch();
       const settled = await Promise.all(results);
       if (signal.aborted) return { kind: "stopped" };
       appendToolResults(msgs, calls, settled, {

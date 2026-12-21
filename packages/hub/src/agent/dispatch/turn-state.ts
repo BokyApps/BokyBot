@@ -36,12 +36,15 @@ export interface TurnStateInit {
   onTaint?: (sources: readonly TrustSource[]) => void;
 }
 
+const LOCAL_WORKSPACE_SOURCES = new Set<TrustSource>(["file", "shell"]);
+
 export class TurnState {
   readonly provenance: TurnProvenance;
   readonly attachments: Attachment[] = [];
   readonly desktops: MessageDesktop[] = [];
   readonly #taint: Set<TrustSource>;
   #outsideTaint: boolean;
+  #externalTaint: boolean;
   readonly #onTaint: ((sources: readonly TrustSource[]) => void) | undefined;
   #stepIndex = 0;
   #turnsUsed: number;
@@ -60,8 +63,9 @@ export class TurnState {
   constructor(init: TurnStateInit) {
     this.provenance = Object.freeze({ ...init.provenance });
     this.#taint = new Set(init.taintSources ?? []);
-    // OB-68: inherited taint lacks config-only origin metadata, so fail closed as outside.
+    // OB-68: inherited taint lacks config-only/local-only origin metadata, so fail closed as outside & external.
     this.#outsideTaint = this.#taint.size > 0;
+    this.#externalTaint = this.#taint.size > 0;
     this.#turnsUsed = init.turnsUsed ?? 0;
     this.#onTaint = init.onTaint;
   }
@@ -72,19 +76,29 @@ export class TurnState {
   get outsideTaint(): boolean {
     return this.#outsideTaint;
   }
+  get externalTaint(): boolean {
+    return this.#externalTaint;
+  }
   get taintSources(): TrustSource[] {
     return [...this.#taint];
   }
 
   markTainted(
     sources: Iterable<TrustSource>,
-    opts: { fromConfig?: boolean } = {},
+    opts: { fromConfig?: boolean; localWorkspace?: boolean } = {},
   ): boolean {
     const list = [...sources];
     if (!list.length) return false;
     const before = this.#taint.size;
     for (const s of list) this.#taint.add(s);
     if (opts.fromConfig !== true) this.#outsideTaint = true;
+    const allLocalCapable = list.every((s) => LOCAL_WORKSPACE_SOURCES.has(s));
+    if (
+      opts.fromConfig !== true &&
+      !(opts.localWorkspace === true && allLocalCapable)
+    ) {
+      this.#externalTaint = true;
+    }
     if (this.#taint.size === before) return false;
     this.#onTaint?.([...this.#taint]);
     return true;
@@ -92,6 +106,7 @@ export class TurnState {
 
   markOutsideTaint(): void {
     this.#outsideTaint = true;
+    this.#externalTaint = true;
   }
 
   addDesktop(ref: MessageDesktop): void {

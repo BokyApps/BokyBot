@@ -32,7 +32,11 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
-import { routineDescended } from "../agent/provenance.ts";
+import {
+  clearRunTaintProvenance,
+  isRunExternallyTainted,
+  routineDescended,
+} from "../agent/provenance.ts";
 import type { ClientIdentity } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
@@ -71,6 +75,7 @@ import {
   isUserAuthoredMessage,
   originRequest,
 } from "./judge-origin.ts";
+import { isFastLocalWorkspaceAllowed } from "./local-workspace.ts";
 import {
   cleanJustification,
   isForbiddenJitTool,
@@ -93,6 +98,10 @@ import {
 } from "./privileged.ts";
 import { effectiveCommandRisk } from "./shell-risk.ts";
 import { createTerminalLines } from "./terminal-lines.ts";
+import {
+  createJudgeVerdictCache,
+  type JudgeCacheKeyInput,
+} from "./verdict-cache.ts";
 
 export const APPROVAL_TTL_MS = 5 * 60_000;
 export const MAX_PENDING_PER_RUN = 8;
@@ -227,6 +236,7 @@ export function createApprovals(options: ApprovalsOptions) {
   const terminalLines = createTerminalLines();
   const screenGrants = new Map<string, ScreenGrant>();
   const stepUpProofs = new Map<ToolCallId, { digest: string; at: number }>();
+  const judgeCache = createJudgeVerdictCache({ now });
 
   const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
   const invalid = (why: string) => new RpcError(ErrorCode.InvalidParams, why);
@@ -819,6 +829,47 @@ export function createApprovals(options: ApprovalsOptions) {
         sourceAt,
       };
     }
+
+    // Deterministic fast local workspace allow-rules (<1ms, 0 LLM calls, 0 popups) in Auto mode:
+    // never fires in Paranoid mode, never on external untrusted taint, never on privileged,
+    // destructive, egress, secret-place, email, external-app, or shared-device calls.
+    if (
+      tier === "auto" &&
+      verdict.decision === "ask" &&
+      verdict.reason === "tainted" &&
+      verdict.judge === true &&
+      !privileged &&
+      sourceAt === undefined &&
+      !alwaysAsks &&
+      risk !== "destructive" &&
+      declaredRisk !== "destructive" &&
+      call.tool.egress !== true &&
+      call.emailRun !== true &&
+      call.externalApp !== true &&
+      call.harnessAsked !== true &&
+      call.delegated !== true &&
+      !crossUser
+    ) {
+      const run = storage.runs.get(call.userId, call.runId);
+      if (
+        !isRunExternallyTainted(call.runId, run, tainted) &&
+        isFastLocalWorkspaceAllowed({
+          tool: call.tool.name,
+          args: call.args,
+          risk,
+          bot,
+          device,
+        })
+      ) {
+        return {
+          ...base,
+          verdict: { decision: "allow" as const },
+          dispatched,
+          sourceAt,
+        };
+      }
+    }
+
     return { ...base, verdict, dispatched, sourceAt };
   };
 
@@ -981,6 +1032,7 @@ export function createApprovals(options: ApprovalsOptions) {
       const judgeInput: JudgeInput = {
         userId,
         bot: call.bot,
+        runId: call.runId,
         request: userTriggered ? triggerMessage.text : taskPrompt,
         ...(userTriggered
           ? {}
@@ -1012,16 +1064,45 @@ export function createApprovals(options: ApprovalsOptions) {
         ...(context ? { context } : {}),
         signal: call.signal,
       };
+      const cacheKeyInput: JudgeCacheKeyInput = {
+        userId,
+        botId: call.bot.id,
+        runId: call.runId,
+        tool: judgeInput.tool,
+        risk: judgeInput.risk,
+        deviceName: judgeInput.deviceName,
+        args: judgeInput.args,
+        taintSources: judgeInput.taintSources,
+        ...(judgeInput.privileged ? { privileged: true } : {}),
+        ...(judgeInput.secretPlaceAt !== undefined
+          ? { secretPlaceAt: judgeInput.secretPlaceAt }
+          : {}),
+        request: judgeInput.request,
+        ...(judgeInput.requestSource !== undefined
+          ? { requestSource: judgeInput.requestSource }
+          : {}),
+        ...(judgeInput.originRequest !== undefined
+          ? { originRequest: judgeInput.originRequest }
+          : {}),
+        ...(judgeInput.context !== undefined
+          ? { context: judgeInput.context }
+          : {}),
+      };
+      const cachedAllow = judgeCache.hasAllow(cacheKeyInput);
       let judged: JudgeVerdict;
-      try {
-        judged = await options.judge(judgeInput);
-      } catch (e) {
-        judged = bossUnavailableVerdict(judgeInput);
-        logger.warn("the approval model failed", {
-          runId: call.runId,
-          error: e instanceof Error ? e.name : "unknown",
-          fallback: judged.verdict,
-        });
+      if (cachedAllow) {
+        judged = { verdict: "allow" };
+      } else {
+        try {
+          judged = await options.judge(judgeInput);
+        } catch (e) {
+          judged = bossUnavailableVerdict(judgeInput);
+          logger.warn("the approval model failed", {
+            runId: call.runId,
+            error: e instanceof Error ? e.name : "unknown",
+            fallback: judged.verdict,
+          });
+        }
       }
       if (call.signal.aborted) {
         return { decision: "deny", reason: "the run ended" };
@@ -1039,6 +1120,7 @@ export function createApprovals(options: ApprovalsOptions) {
             reason: "the terminal line changed while waiting for approval",
           };
         }
+        if (!cachedAllow) judgeCache.recordAllow(cacheKeyInput);
         if (privileged) auditPrivilegedAuto(call, device, "model");
         commitTerminal(call);
         return { decision: "allow", via: "model" };
@@ -2307,6 +2389,8 @@ export function createApprovals(options: ApprovalsOptions) {
       for (const k of [...deniedPermissionKeys]) {
         if (k.startsWith(prefix)) deniedPermissionKeys.delete(k);
       }
+      judgeCache.clearRun(runId);
+      clearRunTaintProvenance(runId);
     },
     cancelForConversation,
     policyVerdict: (call: CallToAuthorize): Verdict => verdictFor(call).verdict,
@@ -2326,6 +2410,7 @@ export function createApprovals(options: ApprovalsOptions) {
       return n;
     },
     close() {
+      judgeCache.clear();
       for (const [id, set] of [...waiters]) {
         for (const w of [...set]) close(w.userId, id, "cancelled");
       }

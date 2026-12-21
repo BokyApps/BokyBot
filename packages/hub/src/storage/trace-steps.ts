@@ -72,6 +72,14 @@ export function traceStepsRepo(db: Database) {
     `SELECT id, user_id, run_id, conversation_id, step_index, kind, started_at, ended_at, usage, data FROM trace_steps WHERE user_id = ? AND run_id = ?
      ORDER BY step_index, started_at, rowid`,
   );
+  const qListToolStepsForRuns = db.query<StepRow, [string, string]>(
+    `SELECT id, user_id, run_id, conversation_id, step_index, kind, started_at, ended_at, usage, data
+     FROM trace_steps
+     WHERE user_id = ?
+       AND run_id IN (SELECT value FROM json_each(?))
+       AND kind IN ('tool_call', 'tool_result')
+     ORDER BY run_id, step_index, started_at, rowid`,
+  );
   const qDelete = db.query<void, [string, string]>(
     "DELETE FROM trace_steps WHERE id = ? AND user_id = ?",
   );
@@ -119,6 +127,21 @@ export function traceStepsRepo(db: Database) {
 
     listForRun(userId: UserId, runId: RunId): TraceStep[] {
       return qListForRun.all(userId, runId).map(fromRow);
+    },
+
+    listToolStepsForRuns(
+      userId: UserId,
+      runIds: readonly RunId[],
+    ): Map<RunId, TraceStep[]> {
+      const grouped = new Map<RunId, TraceStep[]>();
+      if (runIds.length === 0) return grouped;
+      for (const row of qListToolStepsForRuns.all(userId, json(runIds))) {
+        const step = fromRow(row);
+        const list = grouped.get(step.runId);
+        if (list) list.push(step);
+        else grouped.set(step.runId, [step]);
+      }
+      return grouped;
     },
 
     delete(userId: UserId, id: TraceStepId): boolean {

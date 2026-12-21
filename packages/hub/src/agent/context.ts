@@ -9,6 +9,8 @@ export const DEFAULT_TOOL_OUTPUT_CHARS = 16_000;
 export const KEEP_RECENT_TOOL_RESULTS = 2;
 export const IMAGE_TOKENS = 1600;
 export const SUMMARY_MAX_TOKENS = 1000;
+export const HIGH_WATER_RATIO = 0.85;
+export const COMPACT_TARGET_RATIO = 0.75;
 
 const ELIDED = JSON.stringify({
   status: "elided",
@@ -82,7 +84,30 @@ export interface FitResult {
 export interface FitOptions {
   budgetTokens: number;
   runStart: number;
+  /** Fraction of `budgetTokens` at which compaction triggers (default 0.85). */
+  highWaterRatio?: number | undefined;
   summarize?: ((dropped: LlmMessage[]) => Promise<string | null>) | undefined;
+}
+
+/**
+ * Advance past one complete history turn unit: a user message together with all
+ * immediately following non-user (assistant / tool) messages, or any leading non-user
+ * messages, stopping at `limit`. Guarantees we never leave an orphaned `tool` message
+ * or split an `assistant` tool-call message from its `tool` results.
+ */
+function nextHistoryUnitEnd(
+  messages: readonly LlmMessage[],
+  start: number,
+  limit: number,
+): number {
+  let i = start;
+  if (i < limit && messages[i]?.role === "user") {
+    i++;
+  }
+  while (i < limit && messages[i]?.role !== "user") {
+    i++;
+  }
+  return i;
 }
 
 export async function fitContext(
@@ -93,9 +118,20 @@ export async function fitContext(
   let total = 0;
   for (const t of tokens) total += t;
   const out = messages.slice();
-  if (total <= options.budgetTokens) {
+  const ratio =
+    options.highWaterRatio !== undefined
+      ? Math.min(1, Math.max(0.1, options.highWaterRatio))
+      : HIGH_WATER_RATIO;
+  const triggerTokens = Math.floor(options.budgetTokens * ratio);
+  if (total <= triggerTokens) {
     return { messages: out, dropped: 0, elided: 0, overBudget: false };
   }
+  // Once high-water triggers, compact down to targetTokens (10% hysteresis headroom)
+  // so subsequent steps/turns remain append-only and cache-stable without re-compacting immediately.
+  const targetTokens = Math.min(
+    triggerTokens,
+    Math.floor(options.budgetTokens * COMPACT_TARGET_RATIO),
+  );
 
   // Elide older tool results in this run first, keeping the newest results whole.
   const toolIdx: number[] = [];
@@ -104,7 +140,7 @@ export async function fitContext(
   }
   let elided = 0;
   const stubEnd = Math.max(0, toolIdx.length - KEEP_RECENT_TOOL_RESULTS);
-  for (let k = 0; k < stubEnd && total > options.budgetTokens; k++) {
+  for (let k = 0; k < stubEnd && total > targetTokens; k++) {
     const i = toolIdx[k];
     if (i === undefined) continue;
     const m = out[i];
@@ -121,12 +157,15 @@ export async function fitContext(
     : 0;
   const first = out[0]?.role === "system" ? 1 : 0;
   let cut = first;
-  while (cut < options.runStart && total + reserve > options.budgetTokens) {
-    total -= tokens[cut] ?? 0;
-    cut++;
+  while (cut < options.runStart && total + reserve > targetTokens) {
+    const unitEnd = nextHistoryUnitEnd(out, cut, options.runStart);
+    for (let i = cut; i < unitEnd; i++) {
+      total -= tokens[i] ?? 0;
+    }
+    cut = unitEnd;
   }
-  // Kept history must open on a user turn (Anthropic rejects leading assistant turns).
-  while (cut < options.runStart && out[cut]?.role === "assistant") {
+  // Kept history must open on a user turn (providers reject leading assistant/tool turns).
+  while (cut < options.runStart && out[cut]?.role !== "user") {
     total -= tokens[cut] ?? 0;
     cut++;
   }

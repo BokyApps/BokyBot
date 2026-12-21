@@ -6,6 +6,7 @@ import {
   DEFAULT_ANTHROPIC_BASE_URL,
 } from "./anthropic.ts";
 import {
+  isOpenRouterProvider,
   type OpenAiCompatibleOptions,
   OpenAiCompatibleProvider,
   ProviderConfigError,
@@ -98,6 +99,7 @@ export function createLlmProvider(
         "a provider with auth none must not be given a key",
       );
     return new OpenAiCompatibleProvider({
+      isOpenRouter: isOpenRouterProvider(row, hasKey ? deps.apiKey : undefined),
       ...deps.options,
       baseUrl: row.baseUrl,
       apiKey: hasKey ? deps.apiKey : undefined,

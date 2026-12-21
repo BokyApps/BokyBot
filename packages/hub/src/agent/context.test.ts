@@ -3,6 +3,7 @@ import type { LlmMessage } from "../providers/types.ts";
 import {
   clipForModel,
   fitContext,
+  HIGH_WATER_RATIO,
   IMAGE_TOKENS,
   KEEP_RECENT_TOOL_RESULTS,
   messageTokens,
@@ -169,5 +170,109 @@ describe("H-44 images count toward the budget", () => {
       ],
     });
     expect(withImages - plain).toBe(2 * IMAGE_TOKENS);
+  });
+});
+
+describe("high-water compaction and atomic tool-group dropping", () => {
+  /** Build multi-turn history where every turn includes tool calls and tool results. */
+  function toolTurns(turns: number, outputChars = 400): LlmMessage[] {
+    const ms: LlmMessage[] = [{ role: "system", content: "SYSTEM" }];
+    for (let t = 0; t < turns; t++) {
+      ms.push({ role: "user", content: `turn ${t} prompt` });
+      ms.push({
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          { callId: `t${t}_a`, name: "files_read", args: { path: `a_${t}` } },
+          { callId: `t${t}_b`, name: "files_read", args: { path: `b_${t}` } },
+        ],
+      });
+      ms.push({
+        role: "tool",
+        callId: `t${t}_a`,
+        content: `out_${t}_a ${big(outputChars)}`,
+      });
+      ms.push({
+        role: "tool",
+        callId: `t${t}_b`,
+        content: `out_${t}_b ${big(outputChars)}`,
+      });
+      ms.push({ role: "assistant", content: `final answer ${t}` });
+    }
+    ms.push({ role: "user", content: "current question" });
+    return ms;
+  }
+
+  function assertBalancedToolMessages(msgs: readonly LlmMessage[]): void {
+    const nonSystem = msgs.filter((m) => m.role !== "system");
+    expect(nonSystem[0]?.role).toBe("user");
+    const pending = new Set<string>();
+    for (const m of nonSystem) {
+      if (m.role === "assistant" && m.toolCalls?.length) {
+        expect(pending.size).toBe(0);
+        for (const c of m.toolCalls) pending.add(c.callId);
+      } else if (m.role === "tool") {
+        expect(pending.has(m.callId)).toBe(true);
+        pending.delete(m.callId);
+      } else {
+        expect(pending.size).toBe(0);
+      }
+    }
+    expect(pending.size).toBe(0);
+  }
+
+  test("stays untouched and byte-identical under the ~85% high-water threshold across Turn 1 -> Turn 2 -> Turn 3", async () => {
+    const t1 = toolTurns(1, 300);
+    const t2 = toolTurns(2, 300);
+    const t3 = toolTurns(3, 300);
+    const budget = Math.ceil(tokens(t3) / 0.8); // t3 sits at ~80% (< 85% high-water)
+
+    const r1 = await fitContext(t1, {
+      budgetTokens: budget,
+      runStart: runStartOf(t1),
+    });
+    const r2 = await fitContext(t2, {
+      budgetTokens: budget,
+      runStart: runStartOf(t2),
+    });
+    const r3 = await fitContext(t3, {
+      budgetTokens: budget,
+      runStart: runStartOf(t3),
+    });
+
+    expect(r1).toMatchObject({ dropped: 0, elided: 0, overBudget: false });
+    expect(r2).toMatchObject({ dropped: 0, elided: 0, overBudget: false });
+    expect(r3).toMatchObject({ dropped: 0, elided: 0, overBudget: false });
+    expect(r1.messages).toEqual(t1);
+    expect(r2.messages).toEqual(t2);
+    expect(r3.messages).toEqual(t3);
+    // Prefix up to Turn 1's final answer is byte-for-byte identical across Turn 2 and Turn 3.
+    expect(JSON.stringify(r3.messages.slice(0, r2.messages.length - 1))).toBe(
+      JSON.stringify(r2.messages.slice(0, r2.messages.length - 1)),
+    );
+  });
+
+  test("triggers compaction cleanly once total crosses ~85% high-water and drops complete turn/tool-group units with zero orphans", async () => {
+    const ms = toolTurns(4, 400);
+    const total = tokens(ms);
+    // Put total at ~90% of budget (above 85% HIGH_WATER_RATIO, below 100% hard budget).
+    const budgetTokens = Math.ceil(total / 0.9);
+    expect(total).toBeGreaterThan(Math.floor(budgetTokens * HIGH_WATER_RATIO));
+    expect(total).toBeLessThan(budgetTokens);
+
+    const r = await fitContext(ms, {
+      budgetTokens,
+      runStart: runStartOf(ms),
+    });
+
+    expect(r.dropped).toBeGreaterThan(0);
+    expect(r.dropped % 5).toBe(0); // Each complete turn unit has 5 messages (U + asst + 2 tools + A)
+    expect(r.overBudget).toBe(false);
+    assertBalancedToolMessages(r.messages);
+    // Turn 0 dropped atomically; kept history opens cleanly on a user turn.
+    expect(r.messages.some((m) => m.content.includes("out_0_a"))).toBe(false);
+    expect(r.messages.some((m) => m.content.includes("out_0_b"))).toBe(false);
+    expect(r.messages[1]?.role).toBe("user");
+    expect(r.messages.at(-1)?.content).toBe("current question");
   });
 });

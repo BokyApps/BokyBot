@@ -18,6 +18,7 @@ import {
   safeErrorId,
   streamSseOrJson,
   TurnBase,
+  type UsageInfo,
 } from "./wire.ts";
 
 export {
@@ -129,37 +130,93 @@ export class AnthropicProvider implements LlmProvider {
   }
 
   #requestBody(request: LlmRequest): Json {
+    const cacheControl = request.cacheControl !== false;
     const { system, messages } = toWireMessages(request.messages);
+    if (cacheControl && messages.length >= 2) {
+      applyAnthropicMessageCacheControl(messages);
+    }
+    const requestedMax =
+      request.maxTokens !== undefined &&
+      Number.isInteger(request.maxTokens) &&
+      request.maxTokens > 0
+        ? Math.min(this.#maxTokens, request.maxTokens)
+        : undefined;
     const body: Json = {
       model: request.model,
-      max_tokens: this.#maxTokens,
+      max_tokens: requestedMax ?? this.#maxTokens,
       messages,
       stream: true,
     };
-    if (system !== undefined) body.system = system;
-    const effort = request.reasoningEffort;
-    if (effort !== undefined) body.output_config = { effort };
-    if (
-      ADAPTIVE_ONLY_RE.test(request.model) &&
-      (effort !== undefined || request.thinkingBudget !== undefined)
-    ) {
-      body.thinking = { type: "adaptive" };
-    } else if (request.thinkingBudget !== undefined) {
-      body.thinking = {
-        type: "enabled",
-        budget_tokens: request.thinkingBudget,
-      };
-      body.max_tokens = Math.min(
-        Math.max(this.#maxTokens, request.thinkingBudget + 1024),
-        MAX_TOKENS_LIMIT,
-      );
-    } else if (effort !== undefined && !OPUS_4_5_RE.test(request.model)) {
-      body.thinking = { type: "adaptive" };
-    } else if (request.temperature !== undefined) {
-      body.temperature = request.temperature;
+    if (system !== undefined) {
+      body.system =
+        cacheControl && system !== ""
+          ? [
+              {
+                type: "text",
+                text: system,
+                cache_control: EPHEMERAL_CACHE,
+              },
+            ]
+          : system;
     }
-    if (request.tools?.length) body.tools = request.tools.map(toWireTool);
+    const effort = request.reasoningEffort;
+    if (request.disableReasoning) {
+      if (request.temperature !== undefined)
+        body.temperature = request.temperature;
+    } else {
+      if (effort !== undefined) body.output_config = { effort };
+      if (
+        ADAPTIVE_ONLY_RE.test(request.model) &&
+        (effort !== undefined || request.thinkingBudget !== undefined)
+      ) {
+        body.thinking = { type: "adaptive" };
+      } else if (request.thinkingBudget !== undefined) {
+        body.thinking = {
+          type: "enabled",
+          budget_tokens: request.thinkingBudget,
+        };
+        const boosted = Math.min(
+          Math.max(this.#maxTokens, request.thinkingBudget + 1024),
+          MAX_TOKENS_LIMIT,
+        );
+        body.max_tokens =
+          requestedMax !== undefined
+            ? Math.min(boosted, requestedMax)
+            : boosted;
+      } else if (effort !== undefined && !OPUS_4_5_RE.test(request.model)) {
+        body.thinking = { type: "adaptive" };
+      } else if (request.temperature !== undefined) {
+        body.temperature = request.temperature;
+      }
+    }
+    if (request.tools?.length) {
+      const tools = request.tools.map(toWireTool);
+      if (cacheControl) {
+        const last = tools[tools.length - 1];
+        if (last) last.cache_control = EPHEMERAL_CACHE;
+      }
+      body.tools = tools;
+    }
     return body;
+  }
+}
+
+const EPHEMERAL_CACHE = { type: "ephemeral" } as const;
+
+function applyAnthropicMessageCacheControl(
+  turns: { role: "user" | "assistant"; content: Json[] }[],
+): void {
+  // Mark the last cacheable block in the last stable message before the current trailing turn.
+  for (let i = turns.length - 2; i >= 0; i--) {
+    const turn = turns[i];
+    if (!turn) continue;
+    for (let j = turn.content.length - 1; j >= 0; j--) {
+      const block = turn.content[j];
+      if (!block) continue;
+      if (block.type === "text" && block.text === "") continue;
+      turn.content[j] = { ...block, cache_control: EPHEMERAL_CACHE };
+      return;
+    }
   }
 }
 
@@ -226,9 +283,10 @@ function codeOf(payload: unknown): string | undefined {
 
 class Turn extends TurnBase {
   #stopReason: string | undefined;
-  #inputTokens: number | undefined;
+  #uncachedInputTokens: number | undefined;
   #outputTokens: number | undefined;
   #cachedInputTokens: number | undefined;
+  #cacheWriteInputTokens: number | undefined;
   #sawStop = false;
 
   onDoneMarker(): void {
@@ -314,14 +372,19 @@ class Turn extends TurnBase {
   }
 
   *end(): Generator<LlmEvent> {
-    const usage =
-      this.#inputTokens !== undefined && this.#outputTokens !== undefined
+    const cached = this.#cachedInputTokens ?? 0;
+    const cacheWrite = this.#cacheWriteInputTokens ?? 0;
+    // Anthropic's `input_tokens` excludes cache reads and cache writes. Report total input
+    // tokens (uncached + cacheRead + cacheCreation) consistent with OpenAI/OpenRouter semantics
+    // so downstream cost computation never double-subtracts cached tokens.
+    const usage: UsageInfo | undefined =
+      this.#uncachedInputTokens !== undefined &&
+      this.#outputTokens !== undefined
         ? {
-            inputTokens: this.#inputTokens,
+            inputTokens: this.#uncachedInputTokens + cached + cacheWrite,
             outputTokens: this.#outputTokens,
-            ...(this.#cachedInputTokens !== undefined && {
-              cachedInputTokens: this.#cachedInputTokens,
-            }),
+            ...(cached > 0 && { cachedInputTokens: cached }),
+            ...(cacheWrite > 0 && { cacheWriteInputTokens: cacheWrite }),
           }
         : undefined;
     yield* this.finishTurn(
@@ -356,9 +419,12 @@ class Turn extends TurnBase {
     const input = nonNegInt(raw.input_tokens);
     const output = nonNegInt(raw.output_tokens);
     const cached = nonNegInt(raw.cache_read_input_tokens);
-    if (input !== undefined) this.#inputTokens = input;
+    const cacheWrite = nonNegInt(raw.cache_creation_input_tokens);
+    if (input !== undefined) this.#uncachedInputTokens = input;
     if (output !== undefined) this.#outputTokens = output;
     if (cached !== undefined && cached > 0) this.#cachedInputTokens = cached;
+    if (cacheWrite !== undefined && cacheWrite > 0)
+      this.#cacheWriteInputTokens = cacheWrite;
   }
 
   *#providerError(payload: Json): Generator<LlmEvent> {

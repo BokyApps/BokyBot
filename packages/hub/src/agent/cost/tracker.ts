@@ -39,6 +39,12 @@ export interface CostAccountingOptions {
   prices: PriceTable | undefined;
 }
 
+export interface ExtraUsage {
+  cacheWriteInputTokens?: number | undefined;
+  reasoningTokens?: number | undefined;
+  costUsd?: number | undefined;
+}
+
 export interface RunCostTracker {
   readonly usage: Usage;
   readonly spend: SpendHandle;
@@ -46,6 +52,7 @@ export interface RunCostTracker {
     inputTokens: number,
     outputTokens: number,
     cachedInputTokens?: number,
+    extra?: ExtraUsage,
   ): void;
   recordChildUsage(childUsage: Usage | undefined): void;
   sessionUsage(): Usage;
@@ -80,17 +87,23 @@ export function createCostAccounting(
 ): CostAccounting {
   const { storage, stream, logger, now, sessionBudget, prices } = options;
 
+  const isValidCost = (v: number | undefined): v is number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0;
+
   function costMoney(
     priced: PricedSession | undefined,
     usage: Usage,
     spent: number,
   ): CostMoney | undefined {
     const price = priced && prices ? priceOf(prices, priced.model) : undefined;
-    if (!price || !priced) return undefined;
-    const session = moneyOf(priced.session, price);
+    const hasExactRun = isValidCost(usage.costUsd);
+    const hasExactSession = isValidCost(priced?.session.costUsd);
+    if (!price && !hasExactRun && !hasExactSession) return undefined;
+    const run = moneyOf(usage, price);
+    const session = priced ? moneyOf(priced.session, price) : run;
     const rate = spent > 0 ? session.total / spent : undefined;
     return {
-      run: moneyOf(usage, price),
+      run,
       session,
       ...(sessionBudget > 0 && rate !== undefined
         ? { budget: rate * sessionBudget }
@@ -150,9 +163,23 @@ export function createCostAccounting(
           acc.inputTokens += c.inputTokens;
           acc.outputTokens += c.outputTokens;
           acc.cachedInputTokens += r.usage?.cachedInputTokens ?? 0;
+          acc.cacheWriteInputTokens += r.usage?.cacheWriteInputTokens ?? 0;
+          acc.reasoningTokens += r.usage?.reasoningTokens ?? 0;
+          if (isValidCost(r.usage?.costUsd)) {
+            acc.costUsd += r.usage.costUsd;
+            acc.hasCostUsd = true;
+          }
           return acc;
         },
-        { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 },
+        {
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          reasoningTokens: 0,
+          costUsd: 0,
+          hasCostUsd: false,
+        },
       );
     const earlierTokens = earlier.inputTokens + earlier.outputTokens;
     const delegated = inheritedSpend !== undefined;
@@ -163,10 +190,18 @@ export function createCostAccounting(
 
     const sessionUsage = (): Usage => {
       const cached = earlier.cachedInputTokens + (usage.cachedInputTokens ?? 0);
+      const cacheWrite =
+        earlier.cacheWriteInputTokens + (usage.cacheWriteInputTokens ?? 0);
+      const reasoning = earlier.reasoningTokens + (usage.reasoningTokens ?? 0);
+      const hasCostUsd = earlier.hasCostUsd || isValidCost(usage.costUsd);
+      const costUsd = earlier.costUsd + (usage.costUsd ?? 0);
       return {
         inputTokens: earlier.inputTokens + usage.inputTokens,
         outputTokens: earlier.outputTokens + usage.outputTokens,
         ...(cached > 0 ? { cachedInputTokens: cached } : {}),
+        ...(cacheWrite > 0 ? { cacheWriteInputTokens: cacheWrite } : {}),
+        ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
+        ...(hasCostUsd ? { costUsd } : {}),
       };
     };
     const sessionTokens = (): number =>
@@ -177,12 +212,23 @@ export function createCostAccounting(
     return {
       usage,
       spend,
-      addUsage(inputTokens, outputTokens, cachedInputTokens) {
+      addUsage(inputTokens, outputTokens, cachedInputTokens, extra) {
         usage.inputTokens += inputTokens;
         usage.outputTokens += outputTokens;
         if (cachedInputTokens) {
           usage.cachedInputTokens =
             (usage.cachedInputTokens ?? 0) + cachedInputTokens;
+        }
+        if (extra?.cacheWriteInputTokens) {
+          usage.cacheWriteInputTokens =
+            (usage.cacheWriteInputTokens ?? 0) + extra.cacheWriteInputTokens;
+        }
+        if (extra?.reasoningTokens) {
+          usage.reasoningTokens =
+            (usage.reasoningTokens ?? 0) + extra.reasoningTokens;
+        }
+        if (isValidCost(extra?.costUsd)) {
+          usage.costUsd = (usage.costUsd ?? 0) + extra.costUsd;
         }
       },
       recordChildUsage(childUsage) {

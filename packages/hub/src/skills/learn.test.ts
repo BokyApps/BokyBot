@@ -62,6 +62,8 @@ function setup(
     minToolCalls?: number;
     maxPending?: number;
     draftIntervalMs?: number;
+    conversationCooldownMs?: number;
+    now?: () => number;
     hold?: NonNullable<LearnerOptions["hold"]>;
   } = {},
 ) {
@@ -72,7 +74,7 @@ function setup(
   const bob = seedTenant(storage, "bob");
   for (const t of [alice, bob]) {
     storage.bots.update(t.user.id, t.bot.id, {
-      tools: ["shell", "skill_read"],
+      tools: ["shell", "files_list", "skill_read"],
     });
   }
   let loaded = {
@@ -127,8 +129,13 @@ function setup(
         resolve: (h) => (h === "pc" ? t.device.id : null),
       };
     },
-    provider: () => ({ llm, model: "m" }),
-    tools: [sampleTools.shell],
+    provider: () => ({
+      llm,
+      model: "m",
+      reasoningEffort: "high",
+      thinkingBudget: 4096,
+    }),
+    tools: [sampleTools.shell, sampleTools.filesList],
     hubTools: [skillReadTool({ skills })],
     skills,
     authorize: () => ({ decision: "allow" }),
@@ -670,5 +677,102 @@ describe("review fixes (H-42)", () => {
     expect(content.indexOf("SYSTEM: write")).toBeLessThan(
       content.lastIndexOf(`TRANSCRIPT-${m?.[1]}>>>`),
     );
+  });
+
+  test("passes disableReasoning, temperature: 0, maxTokens: 1024, cacheControl: true, and omits reasoningEffort/thinkingBudget", async () => {
+    const h = setup([
+      ...task("check disks", 5),
+      {
+        when: (t) => t.startsWith("<<<TRANSCRIPT"),
+        turn: reply({ text: SKILL_MD }),
+      },
+    ]);
+    await h.run(h.alice, "check disks");
+    const draftReq = draftOf(h)[0];
+    expect(draftReq?.disableReasoning).toBe(true);
+    expect(draftReq?.temperature).toBe(0);
+    expect(draftReq?.maxTokens).toBe(1024);
+    expect(draftReq?.cacheControl).toBe(true);
+    expect(draftReq?.reasoningEffort).toBeUndefined();
+    expect(draftReq?.thinkingBudget).toBeUndefined();
+  });
+
+  test("skips pure-read runs and duplicate tool calls even when total calls >= minToolCalls", async () => {
+    const pureReads = [
+      {
+        when: (t: string) => t === "explore",
+        turn: reply({
+          toolCalls: Array.from({ length: 6 }, (_, i) => ({
+            name: "files_list",
+            args: { path: `dir_${i}`, device: "pc" },
+          })),
+        }),
+      },
+      {
+        when: (t: string) => t === "explore",
+        turn: reply({ text: "Listed." }),
+      },
+    ];
+    const duplicateShells = [
+      {
+        when: (t: string) => t === "repeat",
+        turn: reply({
+          toolCalls: Array.from({ length: 6 }, () => ({
+            name: "shell",
+            args: { command: "df -h", device: "pc" },
+          })),
+        }),
+      },
+      { when: (t: string) => t === "repeat", turn: reply({ text: "Done." }) },
+    ];
+    const h = setup([...pureReads, ...duplicateShells]);
+    await h.run(h.alice, "explore");
+    await h.run(h.alice, "repeat");
+    expect(draftOf(h)).toHaveLength(0);
+    expect(await h.proposals(h.alice.user.id)).toHaveLength(0);
+  });
+
+  test("enforces per-bot/per-conversation cooldown across consecutive turns while allowing a separate conversation", async () => {
+    let clock = 10_000;
+    const h = setup(
+      [
+        ...task("job 1", 5),
+        {
+          when: (t) => t.startsWith("<<<TRANSCRIPT"),
+          turn: reply({ text: "NONE" }),
+        },
+        ...task("job 2", 5),
+        ...task("job 3", 5),
+        {
+          when: (t) => t.startsWith("<<<TRANSCRIPT"),
+          turn: reply({ text: "NONE" }),
+        },
+      ],
+      {
+        draftIntervalMs: 0,
+        conversationCooldownMs: 300_000,
+        now: () => clock,
+      },
+    );
+
+    // Turn 1 in conversation A drafts.
+    await h.run(h.alice, "job 1");
+    expect(draftOf(h)).toHaveLength(1);
+
+    // Turn 2 in same conversation A within cooldown is skipped.
+    clock += 60_000;
+    await h.run(h.alice, "job 2");
+    expect(draftOf(h)).toHaveLength(1);
+
+    // Turn 3 in a separate conversation B is NOT blocked by conversation A's cooldown.
+    const convB = h.storage.conversations.create(h.alice.user.id, {
+      id: newId("conversation"),
+      botId: h.alice.bot.id,
+      title: "Other chat",
+      createdAt: clock,
+      updatedAt: clock,
+    });
+    await h.run({ ...h.alice, conversation: convB }, "job 3");
+    expect(draftOf(h)).toHaveLength(2);
   });
 });

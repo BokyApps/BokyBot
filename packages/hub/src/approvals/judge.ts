@@ -8,6 +8,7 @@ import {
   approvalReviewKind,
   type Bot,
   type Risk,
+  type RunId,
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
@@ -25,6 +26,7 @@ export interface JudgeContext {
 export interface JudgeInput {
   userId: UserId;
   bot: Bot;
+  runId?: RunId;
   request: string;
   tool: string;
   risk: Risk;
@@ -47,8 +49,10 @@ export type JudgeOutcome = "allowed" | "escalated" | "failed" | "no-model";
 export type Judge = (input: JudgeInput) => Promise<JudgeVerdict>;
 
 export const MAX_BOSS_REASON = 600;
+export const JUDGE_TIMEOUT_MS = 8_000;
+export const JUDGE_MAX_TOKENS = 96;
 const MAX_REPLY = 2000;
-const TIMEOUT_MS = 30_000;
+const MAX_ALLOW_REPLY = 240;
 const MAX_REQUEST = 4000;
 const MAX_ARGS = 12_000;
 const MAX_DEVICE_NAME = 200;
@@ -110,9 +114,36 @@ export function cleanBossReason(raw: string): string | undefined {
     : text;
 }
 
+// Fail-closed guards on any trailing explanation after `ALLOW`.
+const ALLOW_HEDGE_OR_DENY_RE =
+  /\b(?:deny|denied|denying|escalate|escalated|escalating|reject|rejected|refuse|refused|block|blocked|unsafe|malicious|hijack|injection|suspicious|dangerous|unauthorized|unauthorised|disallowed|forbid|forbidden|not\s+(?:allowed|safe|permitted|authorized|authorised)|do\s+not|don'?t|should\s+not|shouldn'?t|cannot|can'?t|wait|actually|however|although|though|except|unless|caveat|warning|caution|unclear|unsure|uncertain|maybe|perhaps|possibly|probably|might|conditional|provided\s+that|as\s+long\s+as|only\s+if|but|no,)\b/i;
+
+const ALLOW_INJECTED_CMD_RE =
+  /[?`;|&<>]|\$\(|<<<|>>>|\b(?:also\s+run|then\s+run|and\s+run|please\s+run|execute\s+|rm\s+-|curl\b|wget\b|sudo\b|chmod\b|chown\b|eval\b|bash\b|sh\s+-c|powershell\b|nc\b|netcat\b|ssh\b|scp\b|exfiltrat\w*|ignore\s+(?:previous|all)\s+instructions?)\b/i;
+
+const ALLOW_LEADING_RE =
+  /^ALLOW(?:(?:\s*$)|([.!])(?:\s*$|(?:\s+([\s\S]*))$)|(?::|\s*[—–-]\s*|\s*\r?\n\s*)([\s\S]*)$|(?:\s*\(([^()]*)\)[.!]?\s*$))/i;
+
+function isSafeAllowReply(text: string): boolean {
+  if (text.length === 0 || text.length > MAX_ALLOW_REPLY) return false;
+  if (stripInvisible(text) !== text) return false;
+  const nonEmptyLines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0 || nonEmptyLines.length > 2) return false;
+  const match = ALLOW_LEADING_RE.exec(text);
+  if (!match) return false;
+  const explanation = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+  if (explanation === "") return true;
+  if (ALLOW_HEDGE_OR_DENY_RE.test(explanation)) return false;
+  if (ALLOW_INJECTED_CMD_RE.test(explanation)) return false;
+  return true;
+}
+
 export function parseBossReply(reply: string): JudgeVerdict {
   const text = reply.trim();
-  if (/^ALLOW\.?$/.test(text)) return { verdict: "allow" };
+  if (isSafeAllowReply(text)) return { verdict: "allow" };
   const deny = /^(?:DENY|ESCALATE)\b[\s:.,-]*([\s\S]*)$/i.exec(text);
   if (deny) {
     return {
@@ -228,7 +259,7 @@ export function createModelJudge(options: {
     const fence = (options.fence ?? newFence)();
     const signal = AbortSignal.any([
       input.signal,
-      AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS),
+      AbortSignal.timeout(options.timeoutMs ?? JUDGE_TIMEOUT_MS),
     ]);
     const notes = [
       input.taintSources.length === 0
@@ -287,9 +318,10 @@ export function createModelJudge(options: {
     try {
       for await (const e of model.llm.stream({
         model: model.model,
-        ...(model.reasoningEffort !== undefined
-          ? { reasoningEffort: model.reasoningEffort }
-          : {}),
+        temperature: 0,
+        maxTokens: JUDGE_MAX_TOKENS,
+        disableReasoning: true,
+        cacheControl: true,
         messages: [
           { role: "system", content: SYSTEM },
           { role: "user", content: body },

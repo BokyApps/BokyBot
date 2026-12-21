@@ -14,6 +14,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { ResolvedModel } from "../agent/loop.ts";
+import { canonicalJson } from "../approvals/verdict-cache.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
@@ -44,8 +45,12 @@ export const DEFAULT_MIN_TOOL_CALLS = 5;
 export const DEFAULT_MAX_PENDING = 20;
 export const MAX_SKILL_CONTENT = 32 * 1024;
 export const DRAFT_INTERVAL_MS = 60_000;
+export const DEFAULT_CONVERSATION_COOLDOWN_MS = 5 * 60_000;
+export const LEARNER_MAX_TOKENS = 1024;
+const MAX_COOLDOWN_ENTRIES = 1024;
 const MAX_LISTED_CALLS = 40;
 const DRAFT_TIMEOUT_MS = 60_000;
+const NON_WORK_TOOLS = new Set(["skill_read", "think", "todo"]);
 
 const NEW_PROMPT = `You turn a finished task into a reusable skill: a SKILL.md file another run can follow.
 
@@ -79,6 +84,7 @@ export interface LearnerOptions {
   minToolCalls?: number;
   maxPending?: number;
   draftIntervalMs?: number;
+  conversationCooldownMs?: number;
   now?: () => number;
 }
 
@@ -112,11 +118,15 @@ export function createLearner(options: LearnerOptions): Learner {
   const minToolCalls = options.minToolCalls ?? DEFAULT_MIN_TOOL_CALLS;
   const maxPending = options.maxPending ?? DEFAULT_MAX_PENDING;
   const draftInterval = options.draftIntervalMs ?? DRAFT_INTERVAL_MS;
+  const conversationCooldown =
+    options.conversationCooldownMs ??
+    (options.draftIntervalMs === 0 ? 0 : DEFAULT_CONVERSATION_COOLDOWN_MS);
   const skillsDir = resolve(options.skillsDir);
   const controller = new AbortController();
   const inFlight = new Set<Promise<void>>();
   const drafting = new Map<UserId, number>();
   const lastDraft = new Map<UserId, number>();
+  const lastConversationDraft = new Map<string, number>();
 
   const qGet = <R>(sql: string, ...args: SQLQueryBindings[]) =>
     db.query<R, SQLQueryBindings[]>(sql).get(...args);
@@ -145,9 +155,28 @@ export function createLearner(options: LearnerOptions): Learner {
       });
       return false;
     }
+    const at = now();
     const last = lastDraft.get(userId);
-    if (last !== undefined && now() - last < draftInterval) return false;
-    lastDraft.set(userId, now());
+    if (last !== undefined && at - last < draftInterval) return false;
+    const convKey = `${userId}:${run.botId}:${run.conversationId}`;
+    const lastConv = lastConversationDraft.get(convKey);
+    if (
+      conversationCooldown > 0 &&
+      lastConv !== undefined &&
+      at - lastConv < conversationCooldown
+    ) {
+      return false;
+    }
+    lastDraft.set(userId, at);
+    if (conversationCooldown > 0) {
+      lastConversationDraft.delete(convKey);
+      while (lastConversationDraft.size >= MAX_COOLDOWN_ENTRIES) {
+        const oldest = lastConversationDraft.keys().next().value;
+        if (oldest === undefined) break;
+        lastConversationDraft.delete(oldest);
+      }
+      lastConversationDraft.set(convKey, at);
+    }
     drafting.set(userId, (drafting.get(userId) ?? 0) + 1);
     return true;
   }
@@ -170,13 +199,21 @@ export function createLearner(options: LearnerOptions): Learner {
       .filter((c) => c.tool === "skill_read" && ok.has(c.callId))
       .map((c) => c.args.name)
       .filter((n): n is string => typeof n === "string");
-    const work = calls.filter((c) => c.tool !== "skill_read").length;
-    if (!read.length && work < minToolCalls) return;
+    const distinctWorkKeys = new Set<string>();
+    let hasNonReadWork = false;
+    for (const c of calls) {
+      if (NON_WORK_TOOLS.has(c.tool) || !ok.has(c.callId)) continue;
+      distinctWorkKeys.add(`${c.tool}:${canonicalJson(c.args)}`);
+      if (c.risk !== "read") hasNonReadWork = true;
+    }
+    const eligibleNewSkill =
+      distinctWorkKeys.size >= minToolCalls && hasNonReadWork;
+    if (!read.length && !eligibleNewSkill) return;
     if (!reserve(userId, run)) return;
     try {
       const mine = await learned();
       const used = read.find((n) => mine.has(n));
-      if (used === undefined && work < minToolCalls) return;
+      if (used === undefined && !eligibleNewSkill) return;
       const model = options.provider(bot, userId);
       if (!model) return;
 
@@ -215,6 +252,12 @@ export function createLearner(options: LearnerOptions): Learner {
         MAX_SKILL_CONTENT + 1024,
         DRAFT_TIMEOUT_MS,
         controller.signal,
+        {
+          disableReasoning: true,
+          temperature: 0,
+          maxTokens: LEARNER_MAX_TOKENS,
+          cacheControl: true,
+        },
       );
       if (drafted === null) return;
       const text = options.hold
