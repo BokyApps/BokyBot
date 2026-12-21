@@ -56,6 +56,13 @@ import type { UsersRepo } from "../storage/users.ts";
 import type { Clock } from "../storage/util.ts";
 import type { Emit, EventInput, EventStream } from "../stream/event-stream.ts";
 import {
+  type BrowserHelpLookup,
+  type DesktopHelpLookup,
+  inspectTaskSnapshot,
+  type TaskInspection,
+  type TaskListSummary,
+} from "./inspect.ts";
+import {
   type ActiveSlotCounts,
   canLaneStart,
   classifyTaskLane,
@@ -153,6 +160,10 @@ export interface TaskServiceOptions {
   quickReserveSlots?: number | undefined;
   /** Optional override for queue aging interval in ms (default 60s). */
   queueAgingStepMs?: number | undefined;
+  desktopHelp?: DesktopHelpLookup | undefined;
+  browserHelp?: BrowserHelpLookup | undefined;
+  stallThresholdMs?: number | undefined;
+  toolStallThresholdMs?: number | undefined;
   startupRecoveryBaseDelayMs?: number | undefined;
   startupRecoveryStaggerMs?: number | undefined;
   orphanGraceMs?: number | undefined;
@@ -221,6 +232,29 @@ export interface HandoffTaskInput {
 export interface RunTaskNowInput {
   taskId: TaskId;
   prompt?: string | undefined;
+}
+export interface SteerTaskInput {
+  taskId: TaskId;
+  message: string;
+  restart?: boolean | undefined;
+}
+export interface SteerTaskCallerMeta {
+  conversationId?: ConversationId | undefined;
+  runId?: RunId | undefined;
+  originDeviceId?: DeviceId | undefined;
+  tainted?: boolean | undefined;
+  taintSources?: readonly TrustSource[] | undefined;
+}
+export interface SteerTaskResult {
+  task: Task;
+  runId: RunId;
+  delivery: "steer" | "started" | "restarted";
+  cancelledRun: boolean;
+  cancelledApprovals: number;
+  cancelledCheckins: number;
+}
+export interface InspectTaskOptions {
+  traceLimit?: number | undefined;
 }
 export interface ScheduleCheckinInput {
   taskId: TaskId;
@@ -1023,8 +1057,17 @@ export function createProjectService(options: TaskServiceOptions) {
   const stopAndAwaitConversation = (
     userId: UserId,
     conversationId: ConversationId,
+    dropWaiting = false,
   ): Promise<void> | undefined => {
-    if (options.stopConversation(userId, conversationId) <= 0) return;
+    if (
+      options.stopConversation(
+        userId,
+        conversationId,
+        dropWaiting ? { dropWaiting: true } : undefined,
+      ) <= 0
+    ) {
+      return;
+    }
     return new Promise<void>((resolve, reject) => {
       const done = (cancelled = false) => {
         clearTimeout(timeout);
@@ -1072,6 +1115,54 @@ export function createProjectService(options: TaskServiceOptions) {
     const task = repo.get(userId, taskId);
     if (!task) throw new RpcError(ErrorCode.NotFound, "Task not found");
     return attachQueuePosition(task);
+  };
+
+  const inspectDeps = () => ({
+    repo,
+    hasActiveRun: options.hasActiveRun,
+    desktopHelp: options.desktopHelp,
+    browserHelp: options.browserHelp,
+    stallThresholdMs: options.stallThresholdMs,
+    toolStallThresholdMs: options.toolStallThresholdMs,
+    now: now(),
+  });
+
+  const inspectTask = (
+    userId: UserId,
+    actor: TaskAuthor,
+    taskId: TaskId,
+    opts?: InspectTaskOptions,
+  ): TaskInspection => {
+    const task = getTask(userId, actor, taskId);
+    const botName = options.bots.get(userId, task.botId)?.name ?? task.botId;
+    return inspectTaskSnapshot(task, botName, inspectDeps(), {
+      ...(opts?.traceLimit !== undefined
+        ? { traceLimit: opts.traceLimit }
+        : {}),
+      includeDetails: true,
+    }).inspection;
+  };
+
+  const listTaskSummaries = (
+    userId: UserId,
+    actor: TaskAuthor,
+    input: ListTasksInput = {},
+  ): Array<{ task: Task; summary: TaskListSummary }> => {
+    const tasks = listTasks(userId, actor, input);
+    if (tasks.length === 0) return [];
+    const deps = inspectDeps();
+    const botNames = new Map(
+      options.bots.list(userId).map((b) => [b.id, b.name]),
+    );
+    return tasks.map((task) => ({
+      task,
+      summary: inspectTaskSnapshot(
+        task,
+        botNames.get(task.botId) ?? task.botId,
+        deps,
+        { includeDetails: false },
+      ).summary,
+    }));
   };
 
   const createTask = async (
@@ -1485,6 +1576,226 @@ export function createProjectService(options: TaskServiceOptions) {
     return requestTaskRun(userId, updated, nextPrompt ?? updated.prompt, {
       kind: "manual",
     });
+  };
+
+  const steerTask = async (
+    userId: UserId,
+    actor: TaskAuthor,
+    input: SteerTaskInput,
+    callerMeta?: SteerTaskCallerMeta,
+  ): Promise<SteerTaskResult> => {
+    assertAuthorizedActor(userId, actor);
+    const message = parseField(
+      taskProse(TASK_NOTE_MAX),
+      input.message,
+      "steer message",
+    );
+    const preCheck = repo.get(userId, input.taskId);
+    if (!preCheck) throw new RpcError(ErrorCode.NotFound, "Task not found");
+    if (
+      callerMeta?.conversationId !== undefined &&
+      callerMeta.conversationId === preCheck.conversationId
+    ) {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        "Cannot steer or restart a background task from inside its own thread",
+      );
+    }
+    requireValidBot(userId, preCheck.botId);
+
+    const runMeta: TaskRunMeta | undefined =
+      callerMeta?.runId || callerMeta?.originDeviceId || callerMeta?.tainted
+        ? {
+            ...(callerMeta.runId ? { sourceRunId: callerMeta.runId } : {}),
+            ...(callerMeta.originDeviceId
+              ? { originDeviceId: callerMeta.originDeviceId }
+              : {}),
+            ...(callerMeta.tainted
+              ? {
+                  tainted: true,
+                  taintSources: callerMeta.taintSources ?? [],
+                }
+              : {}),
+          }
+        : undefined;
+
+    if (input.restart === true) {
+      const hadCheckin =
+        preCheck.checkinAt !== undefined ||
+        pendingCheckinStarts.has(preCheck.id);
+      const cancelledApprovals =
+        options.cancelApprovalsForConversation?.(
+          userId,
+          preCheck.conversationId,
+        ) ?? 0;
+      const wait = stopAndAwaitConversation(
+        userId,
+        preCheck.conversationId,
+        true,
+      );
+      const cancelledRun = wait !== undefined;
+      if (wait) await wait;
+      if (closed) throw new RpcError(ErrorCode.Conflict, "hub is stopping");
+      for (const [runId, entry] of pendingHandoffStarts) {
+        if (entry.taskId !== preCheck.id) continue;
+        pendingHandoffStarts.delete(runId);
+        const t = pendingTimers.get(runId);
+        if (t) {
+          clearTimeout(t);
+          pendingTimers.delete(runId);
+        }
+      }
+      clearKeepOpenForTask(preCheck.id);
+      clearCheckinTrackingForTask(preCheck.id);
+      scheduledBusyRetries.delete(preCheck.id);
+      const reopened = commitTask(userId, preCheck.id, (cur) => {
+        requireValidBot(userId, cur.botId);
+        const taint = mergeTaskTaint(cur, runMeta);
+        const next: Task = {
+          ...cur,
+          state: "working",
+          ...(taint.tainted
+            ? { tainted: true, taintSources: taint.taintSources }
+            : {}),
+          updatedAt: now(),
+        };
+        delete next.scheduledAt;
+        delete next.settledAt;
+        clearCheckinFields(next);
+        return next;
+      });
+      if (!reopened) throw new RpcError(ErrorCode.NotFound, "Task not found");
+      const mergedTaint = mergeTaskTaint(reopened, runMeta);
+      const sent = await options.send(
+        userId,
+        {
+          conversationId: reopened.conversationId,
+          text: message,
+          ...(runMeta?.originDeviceId
+            ? { originDeviceId: runMeta.originDeviceId }
+            : {}),
+        },
+        {
+          task: {
+            taskId: reopened.id,
+            ...(runMeta?.sourceRunId
+              ? { sourceRunId: runMeta.sourceRunId }
+              : {}),
+            ...(mergedTaint.tainted
+              ? { tainted: true, taintSources: mergedTaint.taintSources }
+              : {}),
+            ...(runMeta?.originDeviceId
+              ? { originDeviceId: runMeta.originDeviceId }
+              : {}),
+          },
+        },
+      );
+      const latest = repo.get(userId, reopened.id) ?? reopened;
+      const synced =
+        latest.lastRunId !== sent.runId
+          ? (commitTask(userId, latest.id, (cur) => {
+              if (cur.lastRunId === sent.runId) return null;
+              const next: Task = {
+                ...cur,
+                lastRunId: sent.runId,
+                lastRunStatus: "running",
+                updatedAt: now(),
+              };
+              delete next.scheduledAt;
+              return next;
+            }) ?? latest)
+          : latest;
+      return {
+        task: synced,
+        runId: sent.runId,
+        delivery: "restarted",
+        cancelledRun,
+        cancelledApprovals,
+        cancelledCheckins: hadCheckin ? 1 : 0,
+      };
+    }
+
+    const activeNow =
+      options.hasActiveRun?.(preCheck.conversationId) ??
+      isActiveStatus(preCheck.lastRunStatus);
+    const mergedTaint = mergeTaskTaint(preCheck, runMeta);
+    const prepared = commitTask(userId, preCheck.id, (cur) => {
+      requireValidBot(userId, cur.botId);
+      const taint = mergeTaskTaint(cur, runMeta);
+      const next: Task = {
+        ...cur,
+        state: "working",
+        ...(taint.tainted
+          ? { tainted: true, taintSources: taint.taintSources }
+          : {}),
+        updatedAt: now(),
+      };
+      delete next.settledAt;
+      if (!activeNow) {
+        delete next.scheduledAt;
+        clearCheckinFields(next, false);
+      }
+      return next;
+    });
+    if (!prepared) throw new RpcError(ErrorCode.NotFound, "Task not found");
+    if (!activeNow) clearCheckinTrackingForTask(prepared.id);
+
+    const sent = await options.send(
+      userId,
+      {
+        conversationId: prepared.conversationId,
+        text: message,
+        ...(runMeta?.originDeviceId
+          ? { originDeviceId: runMeta.originDeviceId }
+          : {}),
+      },
+      {
+        task: {
+          taskId: prepared.id,
+          allowSteer: true,
+          ...(runMeta?.sourceRunId ? { sourceRunId: runMeta.sourceRunId } : {}),
+          ...(mergedTaint.tainted
+            ? { tainted: true, taintSources: mergedTaint.taintSources }
+            : {}),
+          ...(runMeta?.originDeviceId
+            ? { originDeviceId: runMeta.originDeviceId }
+            : {}),
+        },
+      },
+    );
+    const latest = repo.get(userId, prepared.id) ?? prepared;
+    if (sent.delivery === "steer") {
+      return {
+        task: latest,
+        runId: sent.runId,
+        delivery: "steer",
+        cancelledRun: false,
+        cancelledApprovals: 0,
+        cancelledCheckins: 0,
+      };
+    }
+    const synced =
+      latest.lastRunId !== sent.runId
+        ? (commitTask(userId, latest.id, (cur) => {
+            if (cur.lastRunId === sent.runId) return null;
+            const next: Task = {
+              ...cur,
+              lastRunId: sent.runId,
+              lastRunStatus: "running",
+              updatedAt: now(),
+            };
+            delete next.scheduledAt;
+            return next;
+          }) ?? latest)
+        : latest;
+    return {
+      task: synced,
+      runId: sent.runId,
+      delivery: "started",
+      cancelledRun: false,
+      cancelledApprovals: 0,
+      cancelledCheckins: 0,
+    };
   };
 
   const scheduleCheckin = (
@@ -2593,13 +2904,16 @@ export function createProjectService(options: TaskServiceOptions) {
     repo,
     handler,
     listTasks,
+    listTaskSummaries,
     getTask,
+    inspectTask,
     createTask,
     updateTask,
     updateTaskWithResult,
     cancelTask,
     handoffTask,
     runTaskNow,
+    steerTask,
     scheduleCheckin,
     captureRuntimeTimer,
     hasPendingCheckin,

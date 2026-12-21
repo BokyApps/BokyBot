@@ -3,7 +3,9 @@ import {
   type BotId,
   type ConversationId,
   DeviceId,
+  type ErrorInfo,
   RunId,
+  type RunStatus,
   Task,
   type TaskId,
   type TaskState,
@@ -45,6 +47,65 @@ export interface EnqueueTaskInput {
   clearSchedule?: boolean | undefined;
   clearCheckin?: boolean | undefined;
   incrementCheckinCount?: boolean | undefined;
+}
+
+export interface PendingApprovalSummaryRow {
+  id: string;
+  tool: string;
+  risk: string;
+  summary: string;
+  reason: string;
+  deviceId: DeviceId | undefined;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface PendingSecretRequestSummaryRow {
+  id: string;
+  label: string;
+  purpose: string;
+  status: string;
+  delivery: string | undefined;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface TaskRunSnapshot {
+  id: RunId;
+  status: RunStatus;
+  startedAt: number;
+  finishedAt: number | undefined;
+  error: ErrorInfo | undefined;
+  waitingUntil: number | undefined;
+}
+
+export interface TaskTraceStepRow {
+  id: string;
+  index: number;
+  kind: string;
+  startedAt: number;
+  endedAt: number | undefined;
+  data: Record<string, unknown>;
+}
+
+export interface TaskMessageRow {
+  id: string;
+  role: string;
+  text: string;
+  final: boolean;
+  createdAt: number;
+}
+
+function parseJsonObject(raw: string | null): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 interface TaskRow {
@@ -477,6 +538,180 @@ export function tasksRepo(db: Database) {
     },
     hasPendingInteractive: (userId: UserId, conversationId: ConversationId) =>
       hasPendingInteractive(db, userId, conversationId),
+    /** Read-only pending approval metadata for a task thread (never selects `args`). */
+    pendingApprovals(
+      userId: UserId,
+      conversationId: ConversationId,
+    ): PendingApprovalSummaryRow[] {
+      return db
+        .query<
+          {
+            id: string;
+            tool: string;
+            risk: string;
+            summary: string;
+            reason: string;
+            device_id: string | null;
+            created_at: number;
+            expires_at: number;
+          },
+          [string, string]
+        >(
+          "SELECT id, tool, risk, summary, reason, device_id, created_at, expires_at FROM approvals WHERE user_id = ? AND conversation_id = ? AND status = 'pending' ORDER BY created_at ASC, rowid ASC LIMIT 20",
+        )
+        .all(userId, conversationId)
+        .map((r) => ({
+          id: r.id,
+          tool: r.tool,
+          risk: r.risk,
+          summary: r.summary,
+          reason: r.reason,
+          deviceId: (r.device_id as DeviceId | null) ?? undefined,
+          createdAt: r.created_at,
+          expiresAt: r.expires_at,
+        }));
+    },
+    /** Read-only pending secret prompt metadata (table never stores secret values). */
+    pendingSecretRequests(
+      userId: UserId,
+      conversationId: ConversationId,
+    ): PendingSecretRequestSummaryRow[] {
+      return db
+        .query<
+          {
+            id: string;
+            label: string;
+            purpose: string;
+            status: string;
+            delivery: string | null;
+            created_at: number;
+            expires_at: number;
+          },
+          [string, string]
+        >(
+          "SELECT id, label, purpose, status, delivery, created_at, expires_at FROM secret_requests WHERE user_id = ? AND conversation_id = ? AND (status = 'pending' OR delivery = 'submitting') ORDER BY created_at ASC, rowid ASC LIMIT 20",
+        )
+        .all(userId, conversationId)
+        .map((r) => ({
+          id: r.id,
+          label: r.label,
+          purpose: r.purpose,
+          status: r.status,
+          delivery: r.delivery ?? undefined,
+          createdAt: r.created_at,
+          expiresAt: r.expires_at,
+        }));
+    },
+    latestRun(
+      userId: UserId,
+      conversationId: ConversationId,
+      runId?: RunId,
+    ): TaskRunSnapshot | null {
+      type RunSnapRow = {
+        id: string;
+        status: string;
+        started_at: number;
+        finished_at: number | null;
+        error: string | null;
+        waiting: string | null;
+      };
+      const row = runId
+        ? db
+            .query<RunSnapRow, [string, string]>(
+              "SELECT id, status, started_at, finished_at, error, waiting FROM runs WHERE user_id = ? AND id = ?",
+            )
+            .get(userId, runId)
+        : db
+            .query<RunSnapRow, [string, string]>(
+              "SELECT id, status, started_at, finished_at, error, waiting FROM runs WHERE user_id = ? AND conversation_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            )
+            .get(userId, conversationId);
+      if (!row) return null;
+      const errObj = parseJsonObject(row.error);
+      const error: ErrorInfo | undefined =
+        typeof errObj.code === "string" && typeof errObj.message === "string"
+          ? { code: errObj.code, message: errObj.message }
+          : undefined;
+      const waitObj = parseJsonObject(row.waiting);
+      const waitingUntil =
+        typeof waitObj.until === "number" && Number.isFinite(waitObj.until)
+          ? waitObj.until
+          : undefined;
+      return {
+        id: row.id as RunId,
+        status: row.status as RunStatus,
+        startedAt: row.started_at,
+        finishedAt: row.finished_at ?? undefined,
+        error,
+        waitingUntil,
+      };
+    },
+    recentTraceSteps(
+      userId: UserId,
+      runId: RunId,
+      limit = 40,
+    ): TaskTraceStepRow[] {
+      const cap = pageSize(limit, 40, 100);
+      return db
+        .query<
+          {
+            id: string;
+            step_index: number;
+            kind: string;
+            started_at: number;
+            ended_at: number | null;
+            data: string;
+          },
+          [string, string, number]
+        >(
+          "SELECT id, step_index, kind, started_at, ended_at, data FROM (SELECT rowid AS rid, id, step_index, kind, started_at, ended_at, data FROM trace_steps WHERE user_id = ? AND run_id = ? ORDER BY step_index DESC, started_at DESC, rid DESC LIMIT ?) ORDER BY step_index ASC, started_at ASC, rid ASC",
+        )
+        .all(userId, runId, cap)
+        .map((r) => ({
+          id: r.id,
+          index: r.step_index,
+          kind: r.kind,
+          startedAt: r.started_at,
+          endedAt: r.ended_at ?? undefined,
+          data: parseJsonObject(r.data),
+        }));
+    },
+    /** Latest substantive step timestamp (ignores periodic Hub progress-check notes). */
+    lastSubstantiveStepAt(userId: UserId, runId: RunId): number | null {
+      const row = db
+        .query<{ last_at: number | null }, [string, string]>(
+          "SELECT MAX(COALESCE(ended_at, started_at)) AS last_at FROM trace_steps WHERE user_id = ? AND run_id = ? AND NOT (kind = 'note' AND COALESCE(json_extract(data, '$.text'), '') LIKE 'Progress check after %')",
+        )
+        .get(userId, runId);
+      return typeof row?.last_at === "number" ? row.last_at : null;
+    },
+    recentMessages(
+      userId: UserId,
+      conversationId: ConversationId,
+      limit = 8,
+    ): TaskMessageRow[] {
+      return db
+        .query<
+          {
+            id: string;
+            role: string;
+            text: string;
+            is_final: number;
+            created_at: number;
+          },
+          [string, string, number]
+        >(
+          "SELECT id, role, text, is_final, created_at FROM messages WHERE user_id = ? AND conversation_id = ? AND boundary_kind IS NULL AND trim(text) != '' ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        )
+        .all(userId, conversationId, pageSize(limit, 8, 25))
+        .map((r) => ({
+          id: r.id,
+          role: r.role,
+          text: r.text,
+          final: r.is_final === 1,
+          createdAt: r.created_at,
+        }));
+    },
     expiredSettled(cutoff: number, limit = 50): Task[] {
       return db
         .query<TaskRow, [number, number]>(

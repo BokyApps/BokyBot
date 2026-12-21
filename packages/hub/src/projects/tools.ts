@@ -29,6 +29,7 @@ import {
   stripInvisible,
   toolError,
 } from "../tools/types.ts";
+import { formatTaskListLine, MAX_INSPECT_TRACE_LIMIT } from "./inspect.ts";
 import { effectiveTaskLane } from "./queue.ts";
 import type { CancelTaskResult, TaskService } from "./service.ts";
 
@@ -123,13 +124,38 @@ export const taskSpawnDef = defineTool({
 export const taskListDef = defineTool({
   name: "task_list",
   description:
-    "List your owner's background tasks, optionally filtered by state ('working'|'settled') or bot id/name.",
+    "List your owner's background tasks with live state (running, queued, waiting_approval, waiting_person, stalled, checkin, scheduled, failed, idle, settled), idle duration, and active blockers. Optionally filter by state or bot.",
   params: z.object({
     state: TaskState.optional(),
     bot: z.string().min(1).max(200).optional(),
   }),
   targetable: false,
   risk: "read",
+});
+
+export const taskInspectDef = defineTool({
+  name: "task_inspect",
+  description:
+    "Inspect a background task's exact live state, idle duration since last step, active pending approvals or user prompts (plain-English summaries, never raw secrets), recent trace steps, and latest message.",
+  params: z.object({
+    taskId: TaskId.optional(),
+    traceLimit: z.number().int().min(1).max(MAX_INSPECT_TRACE_LIMIT).optional(),
+  }),
+  targetable: false,
+  risk: "read",
+});
+
+export const taskSteerDef = defineTool({
+  name: "task_steer",
+  description:
+    "Send a follow-up or steering message to a background task (running, paused, idle, failed, or waiting on check-in). Set restart: true to stop a stalled or stuck run and restart it cleanly with your message.",
+  params: z.object({
+    taskId: TaskId,
+    message: z.string().min(1).max(TASK_NOTE_MAX),
+    restart: z.boolean().optional(),
+  }),
+  targetable: false,
+  risk: "write",
 });
 
 export const taskHandoffDef = defineTool({
@@ -333,42 +359,110 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               if (!res.ok) return toolError("invalid_params", res.error);
               botId = res.bot.id;
             }
-            const tasks = service.listTasks(ctx.userId, actor, {
+            const items = service.listTaskSummaries(ctx.userId, actor, {
               ...(args.state !== undefined ? { state: args.state } : {}),
               ...(botId !== undefined ? { botId } : {}),
             });
-            if (tasks.length === 0) return okText("No tasks found.");
+            if (items.length === 0) return okText("No tasks found.");
             return okText(
-              tasks
-                .map((t) => {
-                  const botLabel = stripInvisible(
-                    botNames.get(t.botId) ?? t.botId,
-                  );
-                  const lane = effectiveTaskLane(t);
-                  const isQueued = t.queuedAt !== undefined;
-                  const active =
-                    !isQueued &&
-                    (t.lastRunStatus === "queued" ||
-                      t.lastRunStatus === "running" ||
-                      t.lastRunStatus === "awaiting_approval");
-                  const runInfo = isQueued
-                    ? `queued:${t.queuePosition !== undefined ? `#${t.queuePosition}` : "pending"} lane:${lane}`
-                    : active
-                      ? `run:${t.lastRunStatus}${lane !== "normal" ? ` lane:${lane}` : ""}`
-                      : t.checkinAt !== undefined
-                        ? `checkin:${new Date(t.checkinAt).toISOString()}`
-                        : t.lastRunStatus
-                          ? `run:${t.lastRunStatus}`
-                          : t.scheduledAt !== undefined
-                            ? `scheduled:${new Date(t.scheduledAt).toISOString()}`
-                            : "idle";
-                  const from = t.handedOffFromBotId
-                    ? ` from:${stripInvisible(botNames.get(t.handedOffFromBotId) ?? t.handedOffFromBotId)}`
-                    : "";
-                  return `- ${t.id} [${t.state}] (${runInfo}) ${stripInvisible(t.title)} | bot: ${botLabel} (${t.botId}) | thread: ${t.conversationId}${from}`;
-                })
+              items
+                .map(({ task, summary }) =>
+                  formatTaskListLine(task, summary, botNames),
+                )
                 .join("\n"),
             );
+          },
+        ),
+    },
+    {
+      def: taskInspectDef,
+      source: "memory",
+      offeredTo: offered,
+      run: (raw, ctx) =>
+        runTool(
+          "task_inspect",
+          taskInspectDef.params,
+          raw,
+          ctx,
+          false,
+          (args, actor) => {
+            const taskId =
+              args.taskId ??
+              (ctx.conversationId
+                ? service.getByConversation(ctx.userId, ctx.conversationId)?.id
+                : undefined);
+            if (!taskId) {
+              return toolError(
+                "invalid_params",
+                "taskId is required outside a background task thread",
+              );
+            }
+            const inspection = service.inspectTask(ctx.userId, actor, taskId, {
+              ...(args.traceLimit !== undefined
+                ? { traceLimit: args.traceLimit }
+                : {}),
+            });
+            return okJson(inspection);
+          },
+        ),
+    },
+    {
+      ...writeBase,
+      def: taskSteerDef,
+      summarize: (a) => {
+        const id = typeof a.taskId === "string" ? ` ${a.taskId}` : "";
+        return a.restart === true
+          ? `Restart background task${id}`
+          : `Steer background task${id}`;
+      },
+      run: (raw, ctx) =>
+        runTool(
+          "task_steer",
+          taskSteerDef.params,
+          raw,
+          ctx,
+          true,
+          async (args, actor) => {
+            const res = await service.steerTask(
+              ctx.userId,
+              actor,
+              {
+                taskId: args.taskId,
+                message: args.message,
+                ...(args.restart !== undefined
+                  ? { restart: args.restart }
+                  : {}),
+              },
+              {
+                ...(ctx.conversationId
+                  ? { conversationId: ctx.conversationId }
+                  : {}),
+                ...(ctx.runId ? { runId: ctx.runId } : {}),
+                ...(ctx.originDeviceId
+                  ? { originDeviceId: ctx.originDeviceId }
+                  : {}),
+                ...(ctx.tainted
+                  ? {
+                      tainted: true,
+                      taintSources: parseTaintSources(ctx.taintSources),
+                    }
+                  : {}),
+              },
+            );
+            return okJson({
+              taskId: res.task.id,
+              conversationId: res.task.conversationId,
+              state: res.task.state,
+              runId: res.runId,
+              delivery: res.delivery,
+              ...(args.restart === true
+                ? {
+                    cancelledRun: res.cancelledRun,
+                    cancelledApprovals: res.cancelledApprovals,
+                    cancelledCheckins: res.cancelledCheckins,
+                  }
+                : {}),
+            });
           },
         ),
     },

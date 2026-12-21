@@ -29,9 +29,11 @@ const COMMON_TOOLS = [
   "wiki_delete",
   // OB-31: hand the user a file they asked for, as a download.
   "send_file",
-  // Background task threads, check-ins, handoffs, and completion.
+  // Background task threads, inspection, steering, check-ins, handoffs, and completion.
   "task_spawn",
   "task_list",
+  "task_inspect",
+  "task_steer",
   "task_checkin",
   "task_handoff",
   "task_settle",

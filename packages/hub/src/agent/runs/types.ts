@@ -379,13 +379,21 @@ export interface TaskRunContext {
   tainted?: boolean;
   taintSources?: TrustSource[];
   originDeviceId?: DeviceId;
+  /** Owner-only `task_steer`: allow steering an already-active task run. */
+  allowSteer?: true;
 }
 
 export type RunOrigin =
   | { routineId: RoutineId; tools?: readonly string[] }
   | { handoff: HandoffContext }
   | { order: OrderContext }
-  | { queued: { messageId: MessageId; isTask?: boolean } }
+  | {
+      queued: {
+        messageId: MessageId;
+        isTask?: boolean;
+        taintSources?: readonly TrustSource[];
+      };
+    }
   | { email: EmailRunContext }
   | { task: TaskRunContext }
   | { proactive: ProactiveRunContext };
@@ -406,6 +414,7 @@ export interface WaitingMessage {
   originDeviceId?: DeviceId;
   automated?: true;
   isTask?: true;
+  taintSources?: readonly TrustSource[];
 }
 
 export type Outcome =

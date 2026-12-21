@@ -4,12 +4,14 @@ import {
   type BrowserHelpCall,
   type BrowserHelpId,
   type ClientToHub,
+  type ConversationId,
   type DeviceId,
   ErrorCode,
   type NodeToHub,
   RpcError,
   type TakeoverFrame,
   type ToolCallId,
+  type UserId,
 } from "@bokybot/protocol";
 import type { ClientConnection, NodeConnection } from "../connection.ts";
 import {
@@ -46,6 +48,10 @@ export interface BrowserHelpService {
   endCall(callId: ToolCallId): void;
   deviceGone(deviceId: DeviceId): void;
   get(helpId: BrowserHelpId): BrowserHelp | undefined;
+  listForConversation(
+    userId: UserId,
+    conversationId: ConversationId,
+  ): BrowserHelp[];
   close(): void;
 }
 

@@ -1,5 +1,6 @@
 import {
   type ClientToHub,
+  type ConversationId,
   type DeviceId,
   ErrorCode,
   type NodeToHub,
@@ -335,6 +336,23 @@ export function createHelpBroker<
     },
     deviceGone: dropDevice,
     get: (id: THelp["id"]): THelp | undefined => sessions.get(id)?.help,
+    listForConversation(
+      userId: UserId,
+      conversationId: ConversationId,
+    ): THelp[] {
+      const out: THelp[] = [];
+      for (const s of sessions.values()) {
+        if (
+          !s.ended &&
+          s.help.userId === userId &&
+          s.call.conversationId === conversationId &&
+          (s.help.status === "waiting" || s.help.status === "watching")
+        ) {
+          out.push(s.help);
+        }
+      }
+      return out;
+    },
     close() {
       for (const s of [...sessions.values()]) {
         if (s.timer !== undefined) clearTimeout(s.timer);
