@@ -965,6 +965,20 @@ export function createChatCoordinator(
             userId,
             params.conversationId,
           );
+          const convTask = options.taskForConversation?.(
+            userId,
+            conversation.id,
+          );
+          if (convTask?.state !== "working") {
+            const removedRepos =
+              storage.permissionGrants?.deleteForConversation(
+                userId,
+                conversation.id,
+              ) ?? [];
+            if (removedRepos.length > 0) {
+              options.onRemovedRepoGrants?.(removedRepos);
+            }
+          }
           const botName =
             storage.bots.getVisible(userId, conversation.botId)?.name ??
             "The bot";

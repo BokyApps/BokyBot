@@ -47,6 +47,7 @@ interface ApprovalRow {
   user_verified: number | null;
   taint_sources: string | null;
   boss_reason: string | null;
+  permission_grant: string | null;
   created_at: number;
   expires_at: number;
   decider_id: string | null;
@@ -91,6 +92,10 @@ export function approvalsRepo(db: Database) {
       taintSources:
         r.taint_sources === null ? null : j("taintSources", r.taint_sources),
       bossReason: r.boss_reason,
+      permissionGrant:
+        r.permission_grant === null
+          ? null
+          : j("permissionGrant", r.permission_grant),
       createdAt: r.created_at,
       expiresAt: r.expires_at,
       deciderId: r.decider_id,
@@ -98,29 +103,29 @@ export function approvalsRepo(db: Database) {
   );
 
   const qGet = db.query<ApprovalRow, [string, string]>(
-    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, created_at, expires_at, decider_id FROM approvals WHERE id = ? AND user_id = ?`,
+    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, permission_grant, created_at, expires_at, decider_id FROM approvals WHERE id = ? AND user_id = ?`,
   );
   const qInsert = db.query<void, Bind[]>(
     `INSERT INTO approvals
        (id, user_id, run_id, conversation_id, call_id, device_id, card_id, tool, risk, summary, args,
         args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources,
-        boss_reason, created_at, expires_at, decider_id)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        boss_reason, permission_grant, created_at, expires_at, decider_id)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const qForDecider = db.query<ApprovalRow, [string, string]>(
-    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, created_at, expires_at, decider_id FROM approvals WHERE id = ? AND COALESCE(decider_id, user_id) = ?`,
+    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, permission_grant, created_at, expires_at, decider_id FROM approvals WHERE id = ? AND COALESCE(decider_id, user_id) = ?`,
   );
   const qList = db.query<ApprovalRow, Bind[]>(
-    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, created_at, expires_at, decider_id FROM approvals
+    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, permission_grant, created_at, expires_at, decider_id FROM approvals
      WHERE user_id = ? AND (? IS NULL OR status = ?) AND (? IS NULL OR run_id = ?)
      ORDER BY created_at DESC, rowid DESC LIMIT ?`,
   );
   const qListPendingConv = db.query<ApprovalRow, [string, string]>(
-    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, created_at, expires_at, decider_id FROM approvals
+    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, permission_grant, created_at, expires_at, decider_id FROM approvals
      WHERE user_id = ? AND conversation_id = ? AND status = 'pending'`,
   );
   const qListPendingDecider = db.query<ApprovalRow, [string, number]>(
-    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, created_at, expires_at, decider_id FROM approvals
+    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, permission_grant, created_at, expires_at, decider_id FROM approvals
      WHERE COALESCE(decider_id, user_id) = ? AND status = 'pending'
      ORDER BY created_at DESC, rowid DESC LIMIT ?`,
   );
@@ -130,13 +135,13 @@ export function approvalsRepo(db: Database) {
      WHERE id = ? AND user_id = ? AND status = 'pending'`,
   );
   const qListAllPending = db.query<ApprovalRow, []>(
-    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, created_at, expires_at, decider_id FROM approvals WHERE status = 'pending'`,
+    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, permission_grant, created_at, expires_at, decider_id FROM approvals WHERE status = 'pending'`,
   );
   const qCancelAllPending = db.query<void, [number]>(
     "UPDATE approvals SET status = 'cancelled', decided_at = ? WHERE status = 'pending'",
   );
   const qForCall = db.query<ApprovalRow, [string, string, string]>(
-    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, created_at, expires_at, decider_id FROM approvals WHERE user_id = ? AND run_id = ? AND call_id = ?
+    `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args, args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources, boss_reason, permission_grant, created_at, expires_at, decider_id FROM approvals WHERE user_id = ? AND run_id = ? AND call_id = ?
      ORDER BY created_at DESC, rowid DESC LIMIT 1`,
   );
   const qClaim = db.query<void, [number, string, string, number]>(
@@ -186,6 +191,7 @@ export function approvalsRepo(db: Database) {
         optBit(a.userVerified),
         a.taintSources === undefined ? null : json(a.taintSources),
         a.bossReason ?? null,
+        a.permissionGrant === undefined ? null : json(a.permissionGrant),
         a.createdAt,
         a.expiresAt,
         deciderId,

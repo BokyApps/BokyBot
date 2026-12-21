@@ -9,10 +9,12 @@
  * on an approval that is no longer waiting.
  */
 import { describe, expect, test } from "bun:test";
+import { needsUserConfirmation } from "@bokybot/client";
 import type { Approval } from "@bokybot/protocol";
 import {
   ApprovalId,
   hashArgs,
+  newId,
   SECRET_WRITE_FILE_TOOL,
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
@@ -28,6 +30,7 @@ import {
   approvalRespondParams,
   approvalRiskBadge,
   approvalRiskKind,
+  approvalShortcutAction,
   argLines,
   BOSS_REASON_HEADING,
   bossWarning,
@@ -36,6 +39,7 @@ import {
   canSelfEnter,
   decisionErrorText,
   isGenuinelyDestructiveCommand,
+  isPermissionApproval,
   REAUTH_UNAVAILABLE,
   selfEntryHint,
 } from "./ApprovalCard.tsx";
@@ -743,5 +747,184 @@ describe("accurate headline and risk badge wording for destructive vs privileged
       <ApprovalCard approval={rmCall} deviceName="Hub (this server)" />,
     );
     expect(html).toContain("rm -f /tmp/demo/.env");
+  });
+});
+
+describe("JIT bot permission approval cards", () => {
+  const { deviceId: _omit, ...baseNoDevice } = f.approval;
+  const taskId = newId("task");
+  const accountId = newId("gitAccount");
+
+  const devicePerm = (over: Partial<Approval> = {}): Approval => ({
+    ...baseNoDevice,
+    tool: "request_permission",
+    risk: "write",
+    reason: "policy",
+    summary: "Allow Coder to use Prod VM for shell",
+    args: { kind: "device", deviceId: f.vm.id, deviceName: "Prod VM" },
+    permissionGrant: {
+      kind: "device",
+      botId: f.boss.id,
+      botName: "Coder",
+      taskId,
+      deviceId: f.vm.id,
+      deviceName: "Prod VM",
+      forTool: "shell",
+      deviceOnline: true,
+      justification: "Inspect nginx error logs on Prod VM.",
+    },
+    ...over,
+  });
+
+  const toolPerm = (over: Partial<Approval> = {}): Approval => ({
+    ...baseNoDevice,
+    tool: "request_permission",
+    risk: "write",
+    reason: "policy",
+    summary: "Allow Coder to use tool web_fetch",
+    args: { kind: "tool", tool: "web_fetch" },
+    permissionGrant: {
+      kind: "tool",
+      botId: f.boss.id,
+      botName: "Coder",
+      tool: "web_fetch",
+      toolSummary: "Fetch a web page by URL.",
+      justification: "Read the latest release notes.",
+    },
+    ...over,
+  });
+
+  const repoPerm = (
+    permission: "read" | "branch_pr" | "write" = "branch_pr",
+  ): Approval => ({
+    ...baseNoDevice,
+    tool: "request_permission",
+    risk: "write",
+    reason: "policy",
+    summary: `Allow Coder ${permission} access to acme/webapp`,
+    args: { kind: "repo", owner: "acme", name: "webapp", permission },
+    permissionGrant: {
+      kind: "repo",
+      botId: f.boss.id,
+      botName: "Coder",
+      taskId,
+      accountId,
+      provider: "github",
+      baseUrl: "https://github.com",
+      owner: "acme",
+      name: "webapp",
+      permission,
+      previousPermission: "read",
+      justification: "Open a PR with the fix.",
+    },
+  });
+
+  test("renders headlines, Permission badge, and three Permanent / This Task / Deny buttons", () => {
+    expect(isPermissionApproval(devicePerm())).toBe(true);
+    expect(approvalHeadline(devicePerm())).toBe("Allow Coder to use Prod VM?");
+    expect(approvalHeadline(toolPerm())).toBe("Allow Coder to use web_fetch?");
+    expect(approvalHeadline(repoPerm("read"))).toBe(
+      "Allow Coder read access to acme/webapp?",
+    );
+    expect(approvalHeadline(repoPerm("branch_pr"))).toBe(
+      "Allow Coder branch & PR access to acme/webapp?",
+    );
+    expect(approvalHeadline(repoPerm("write"))).toBe(
+      "Allow Coder full write access to acme/webapp?",
+    );
+    expect(approvalRiskKind(devicePerm())).toBe("permission");
+    expect(approvalRiskBadge(devicePerm()).label).toBe("Permission");
+    expect(canAlways(devicePerm())).toBe(false);
+    expect(canScreenSession(devicePerm())).toBe(false);
+    expect(needsUserConfirmation(devicePerm(), "approve")).toBe(false);
+
+    const sent: Array<[string, string]> = [];
+    const el = ApprovalCard({
+      approval: devicePerm(),
+      onRespond: (_a, decision, scope) => sent.push([decision, scope]),
+    });
+    const btns = buttons(el);
+    expect(btns.map((b) => b.label.trim())).toEqual([
+      "Permanent (P)",
+      "This Task (T)",
+      "Deny (D)",
+    ]);
+    btns[0]?.click();
+    btns[1]?.click();
+    btns[2]?.click();
+    expect(sent).toEqual([
+      ["approve", "permanent"],
+      ["approve", "task"],
+      ["deny", "once"],
+    ]);
+
+    const taskHtml = render(devicePerm(), { withResponder: true });
+    expect(taskHtml).toContain("This Task lasts until this task finishes");
+    expect(taskHtml).toContain("Permanent saves it to bot settings");
+    expect(taskHtml).not.toContain("Always for this device");
+    expect(taskHtml).not.toContain("<svg");
+
+    const replyHtml = render(toolPerm(), { withResponder: true });
+    expect(replyHtml).toContain("This Task lasts for this reply only");
+  });
+
+  test("escapes untrusted text, shows taint warning banner, maps T/P/D shortcuts, and formats outcomes", () => {
+    const tainted = devicePerm({
+      reason: "tainted",
+      taintSources: ["web", "shell"],
+      permissionGrant: {
+        kind: "device",
+        botId: f.boss.id,
+        botName: '<img src=x onerror="alert(1)">',
+        taskId,
+        deviceId: f.vm.id,
+        deviceName: "<b>Prod</b>",
+        justification: "<script>alert('xss')</script> check logs",
+      },
+    });
+    const html = render(tainted, { withResponder: true });
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<img ");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("Untrusted content in this run");
+    expect(html).toContain("a web page, a shell");
+
+    // Keyboard shortcuts
+    expect(approvalShortcutAction(devicePerm(), { key: "t" })).toEqual({
+      decision: "approve",
+      scope: "task",
+    });
+    expect(approvalShortcutAction(devicePerm(), { key: "y" })).toEqual({
+      decision: "approve",
+      scope: "task",
+    });
+    expect(approvalShortcutAction(devicePerm(), { key: "p" })).toEqual({
+      decision: "approve",
+      scope: "permanent",
+    });
+    expect(approvalShortcutAction(devicePerm(), { key: "a" })).toEqual({
+      decision: "approve",
+      scope: "permanent",
+    });
+    expect(approvalShortcutAction(devicePerm(), { key: "d" })).toEqual({
+      decision: "deny",
+      scope: "once",
+    });
+    expect(approvalShortcutAction(devicePerm(), { key: "n" })).toEqual({
+      decision: "deny",
+      scope: "once",
+    });
+
+    // Resolved outcomes
+    expect(
+      approvalOutcome(devicePerm({ status: "approved", scope: "permanent" })),
+    ).toBe("Approved — granted permanently to this bot.");
+    expect(
+      approvalOutcome(devicePerm({ status: "approved", scope: "task" })),
+    ).toBe("Approved — granted for this task.");
+    expect(
+      approvalOutcome(toolPerm({ status: "approved", scope: "task" })),
+    ).toBe("Approved — granted for this reply.");
+    expect(approvalOutcome(devicePerm({ status: "denied" }))).toBe("Denied.");
   });
 });

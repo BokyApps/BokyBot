@@ -42,6 +42,7 @@ import {
   type Specialist,
 } from "../specialists.ts";
 import { SUBAGENT_TOOL } from "../subagent.ts";
+import type { RunAccess } from "./access.ts";
 import type { ConverseFn, DelegationHandlers } from "./delegation.ts";
 import type { HandoffCoordinator } from "./handoff.ts";
 import {
@@ -100,6 +101,7 @@ export interface ExecuteApiConversationParams {
   finish: FinishRunFn;
   enabled: ToolSpec[];
   llmTools: LlmToolDef[];
+  access?: RunAccess | undefined;
   ownOnline: DeviceHandle[];
   devicePrompt: string;
   reach: string;
@@ -379,6 +381,10 @@ export async function executeApiConversation(
         );
       }
       if (!storage.bots.getVisible(userId, bot.id)) throw notFound();
+      const stepTools =
+        o.depth === 0 && params.access ? params.access.llmTools() : tools;
+      const stepAllowed =
+        o.depth === 0 && params.access ? params.access.enabled() : allowed;
 
       let text = "";
       const calls: LlmToolCall[] = [];
@@ -398,7 +404,7 @@ export async function executeApiConversation(
         .stream({
           model: llm.model,
           messages: fitted.messages,
-          ...(tools.length > 0 ? { tools } : {}),
+          ...(stepTools.length > 0 ? { tools: stepTools } : {}),
           signal,
         })
         [Symbol.asyncIterator]();
@@ -544,7 +550,7 @@ export async function executeApiConversation(
           state.startSubagent();
           results.push(
             pipeline
-              .dispatchCall(call, allowed, o.depth, emittedBy.get(call))
+              .dispatchCall(call, stepAllowed, o.depth, emittedBy.get(call))
               .catch((e) => {
                 logger.error("a subagent failed", {
                   runId,
@@ -556,7 +562,7 @@ export async function executeApiConversation(
           continue;
         }
         if (call.name === HANDOFF_TOOL && o.depth === 0) {
-          const spec = allowed.find((s) => s.name === HANDOFF_TOOL);
+          const spec = stepAllowed.find((s) => s.name === HANDOFF_TOOL);
           const valid = spec ? validateArgs(spec, call.args) : undefined;
           const specialist =
             !groupHandoff && valid?.ok
@@ -623,7 +629,7 @@ export async function executeApiConversation(
         results.push(
           await pipeline.dispatchCall(
             call,
-            allowed,
+            stepAllowed,
             o.depth,
             emittedBy.get(call),
           ),

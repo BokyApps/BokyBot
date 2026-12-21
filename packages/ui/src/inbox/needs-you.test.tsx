@@ -553,4 +553,73 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
       expect(responses).toEqual([["apr_rm_inline", "deny"]]);
     });
   });
+
+  test("NeedsYouInbox renders Permission badge, taint warning, Permanent / This Task / Deny buttons, and T/P/D shortcuts", async () => {
+    const { deviceId: _omit, ...base } = f.approval;
+    const permApproval: Approval = {
+      ...base,
+      id: ApprovalId.parse("apr_perm000001"),
+      runId: f.run.id,
+      conversationId: f.conversation.id,
+      tool: "request_permission",
+      risk: "write",
+      reason: "tainted",
+      taintSources: ["web"],
+      summary: "Allow Boss to use Prod VM",
+      args: { kind: "device", deviceId: f.vm.id },
+      permissionGrant: {
+        kind: "device",
+        botId: f.boss.id,
+        botName: f.boss.name,
+        taskId: TaskId.parse("tsk_perm00000000000000000001"),
+        deviceId: f.vm.id,
+        deviceName: f.vm.name,
+        justification: "Need to check container logs.",
+      },
+      status: "pending",
+      createdAt: NOW - 1000,
+      expiresAt: NOW + 60_000,
+    };
+
+    const items = selectNeedsYouItems({
+      approvals: [permApproval],
+      bots: [f.boss],
+      conversations: [f.conversation],
+      devices: [f.vm],
+      now: NOW,
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0]?.title).toBe(`Allow ${f.boss.name} to use ${f.vm.name}?`);
+    expect(items[0]?.warning).toContain("a web page");
+
+    const responses: Array<[string, string, string]> = [];
+    const view = rtl.render(
+      <NeedsYouInbox
+        items={items}
+        now={NOW}
+        onRespondApproval={async (a, decision, scope) => {
+          responses.push([a.id, decision, scope]);
+        }}
+      />,
+    );
+    expect(view.container.textContent).toContain("Permission");
+    expect(view.container.textContent).toContain("Permanent");
+    expect(view.container.textContent).toContain("This Task");
+    expect(view.container.textContent).toContain("Deny");
+    expect(view.container.textContent).toContain(
+      "Need to check container logs.",
+    );
+
+    const card = view.getByTestId("needs-you-item-approval");
+    rtl.fireEvent.keyDown(card, { key: "t" });
+    rtl.fireEvent.keyDown(card, { key: "p" });
+    rtl.fireEvent.keyDown(card, { key: "d" });
+    await rtl.waitFor(() => {
+      expect(responses).toEqual([
+        ["apr_perm000001", "approve", "task"],
+        ["apr_perm000001", "approve", "permanent"],
+        ["apr_perm000001", "deny", "once"],
+      ]);
+    });
+  });
 });

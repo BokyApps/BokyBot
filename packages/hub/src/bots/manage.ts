@@ -7,6 +7,7 @@ import {
   type BotBrain,
   type BotFields,
   type BotId,
+  type BotPermissionGrant,
   type BotProactive,
   type BotRepoAccess,
   type BotSandbox,
@@ -19,6 +20,7 @@ import {
   type GitAccountId,
   type GitProviderKind,
   hasControlChars,
+  LIMITS,
   ManagedRuntimeId,
   type ModelPresetId,
   type ModelRef,
@@ -33,11 +35,13 @@ import {
 } from "@bokybot/protocol";
 import type { z } from "zod";
 import { brainFieldsChanged, storeBrainBoundaries } from "../agent/boundary.ts";
+import { isForbiddenJitTool } from "../approvals/permission-policy.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import { checkModel, checkModelPreset } from "../providers/manage.ts";
 import { isTimeZone } from "../routines/cron.ts";
 import type { Storage } from "../storage/index.ts";
+import { widerRepoPermission } from "../storage/permission-grants.ts";
 import type { Emit, EventStream } from "../stream/event-stream.ts";
 import { effectiveBrainId } from "./brain.ts";
 import { BOT_AUTHORING_TOOLS } from "./tools.ts";
@@ -112,7 +116,8 @@ export interface BotManagerOptions {
     | "runtimeSessions"
     | "runtimeSettings"
     | "users"
-  >;
+  > &
+    Partial<Pick<Storage, "permissionGrants">>;
   stream: Pick<EventStream, "commit" | "deleteConversation">;
   toolNames: (userId: UserId) => ReadonlySet<string>;
   toolCatalog?: (
@@ -315,6 +320,12 @@ export function botManager(options: BotManagerOptions): ConnectionHandler {
 export function createBotManager(options: BotManagerOptions): {
   handler: ConnectionHandler;
   authoring: BotAuthoring;
+  grantPermission: (
+    emit: Emit,
+    userId: UserId,
+    botId: BotId,
+    grant: BotPermissionGrant,
+  ) => Bot | null;
 } {
   const { storage, stream } = options;
   const now = options.now ?? Date.now;
@@ -709,6 +720,10 @@ export function createBotManager(options: BotManagerOptions): {
       );
     }
     storage.memories.deleteForBot(current.id);
+    const removedGrantRepos =
+      storage.permissionGrants
+        ?.deleteForBot(userId, current.id)
+        .map((r) => r.repo) ?? [];
     if (records.length > 0) {
       storage.bots.update(userId, current.id, { archivedAt: at });
     } else {
@@ -725,10 +740,102 @@ export function createBotManager(options: BotManagerOptions): {
         if (next) startConversation(storage, emit, u, next, at);
       }
     });
-    if (current.repos?.length) {
-      options.onBotReposChange?.(userId, current.id, [], current.repos);
+    const allRemovedRepos = [...(current.repos ?? []), ...removedGrantRepos];
+    if (allRemovedRepos.length) {
+      options.onBotReposChange?.(userId, current.id, [], allRemovedRepos);
     }
     return current;
+  };
+
+  /**
+   * Permanently merges a JIT permission grant into a bot's saved config without
+   * dropping its live runtime session (unlike `bot.update` RPC).
+   */
+  const grantPermission = (
+    emit: Emit,
+    userId: UserId,
+    botId: BotId,
+    grant: BotPermissionGrant,
+  ): Bot | null => {
+    if (!options.isOwner(userId)) return null;
+    const current = storage.bots.get(userId, botId);
+    if (
+      !current ||
+      current.userId !== userId ||
+      current.archivedAt !== undefined
+    ) {
+      return null;
+    }
+    const patch: Record<string, unknown> = {};
+    if (grant.kind === "device") {
+      const device = storage.devices.get(userId, grant.deviceId);
+      if (!device || device.revokedAt !== undefined) return null;
+      if (current.allowedDevices !== "all") {
+        if (!current.allowedDevices.includes(grant.deviceId)) {
+          if (current.allowedDevices.length >= LIMITS.list) return null;
+          patch.allowedDevices = [...current.allowedDevices, grant.deviceId];
+        }
+      }
+    } else if (grant.kind === "tool") {
+      if (isForbiddenJitTool(grant.tool)) return null;
+      const known = options.toolNames(userId);
+      if (
+        !known.has(grant.tool) &&
+        (!MCP_NAME.test(grant.tool) || grant.tool.startsWith("mcp_hub_"))
+      ) {
+        return null;
+      }
+      if (!current.tools.includes(grant.tool)) {
+        if (current.tools.length >= LIMITS.list) return null;
+        patch.tools = [...current.tools, grant.tool];
+      }
+    } else {
+      let normalized: BotRepoAccess[];
+      try {
+        normalized = normalizeRepos(userId, [
+          {
+            accountId: grant.accountId,
+            provider: grant.provider,
+            baseUrl: grant.baseUrl,
+            owner: grant.owner,
+            name: grant.name,
+            ...(grant.defaultBranch
+              ? { defaultBranch: grant.defaultBranch }
+              : {}),
+            permission: grant.permission,
+          },
+        ]);
+      } catch {
+        return null;
+      }
+      const incoming = normalized[0];
+      if (!incoming) return null;
+      const incomingKey = repoKey(incoming);
+      const existing = current.repos ?? [];
+      const idx = existing.findIndex((r) => repoKey(r) === incomingKey);
+      if (idx >= 0) {
+        const prev = existing[idx] as BotRepoAccess;
+        const merged: BotRepoAccess = {
+          ...prev,
+          ...incoming,
+          permission: widerRepoPermission(prev.permission, incoming.permission),
+        };
+        const nextRepos = existing.slice();
+        nextRepos[idx] = merged;
+        patch.repos = nextRepos;
+      } else {
+        if (existing.length >= LIMITS.list) return null;
+        patch.repos = [...existing, incoming];
+      }
+    }
+    if (Object.keys(patch).length === 0) return current;
+    const updated = storage.bots.update(userId, botId, patch);
+    if (!updated) return null;
+    changed(emit, updated);
+    if (grant.kind === "repo") {
+      options.onBotReposChange?.(userId, updated.id, updated.repos ?? [], []);
+    }
+    return updated;
   };
 
   const authoring: BotAuthoring = {
@@ -1364,6 +1471,7 @@ export function createBotManager(options: BotManagerOptions): {
               "safetyPreset",
               "proactive",
             ].some((k) => patch[k] !== undefined);
+          const removedGrantRepos: BotRepoAccess[] = [];
           const bot = stream.commit((emit) => {
             if (sessionResetNeeded) {
               storage.runtimeSessions.dropForBot(botId as BotId);
@@ -1375,7 +1483,64 @@ export function createBotManager(options: BotManagerOptions): {
             if (backup?.enable)
               storage.runtimeSettings.setEnabled(backup.enable, true);
             auditShares(userId, b, current.sharedWith ?? [], b.updatedAt);
-            if (widening) clearAlways(emit, userId, b.id);
+            if (widening) {
+              clearAlways(emit, userId, b.id);
+              for (const r of storage.permissionGrants?.deleteForBot(
+                userId,
+                b.id,
+              ) ?? []) {
+                removedGrantRepos.push(r.repo);
+              }
+            } else if (storage.permissionGrants) {
+              const activeGrants = storage.permissionGrants.listForBot(
+                userId,
+                b.id,
+              );
+              if (
+                patch.allowedDevices !== undefined &&
+                b.allowedDevices !== "all"
+              ) {
+                const kept = new Set<string>(b.allowedDevices);
+                for (const g of activeGrants) {
+                  if (g.kind === "device" && !kept.has(g.targetKey)) {
+                    storage.permissionGrants.deleteMatchingTarget(
+                      userId,
+                      b.id,
+                      "device",
+                      g.targetKey,
+                    );
+                  }
+                }
+              }
+              if (patch.tools !== undefined) {
+                const kept = new Set<string>(b.tools);
+                for (const g of activeGrants) {
+                  if (g.kind === "tool" && !kept.has(g.targetKey)) {
+                    storage.permissionGrants.deleteMatchingTarget(
+                      userId,
+                      b.id,
+                      "tool",
+                      g.targetKey,
+                    );
+                  }
+                }
+              }
+              if (patch.repos !== undefined) {
+                const kept = new Set<string>((b.repos ?? []).map(repoKey));
+                for (const g of activeGrants) {
+                  if (g.kind === "repo" && !kept.has(g.targetKey)) {
+                    for (const r of storage.permissionGrants.deleteMatchingTarget(
+                      userId,
+                      b.id,
+                      "repo",
+                      g.targetKey,
+                    )) {
+                      removedGrantRepos.push(r.repo);
+                    }
+                  }
+                }
+              }
+            }
             changed(emit, b);
             if (brainFieldsChanged(current, b)) {
               storeBrainBoundaries({
@@ -1401,17 +1566,22 @@ export function createBotManager(options: BotManagerOptions): {
             return b;
           });
           if (!bot) throw notFound();
-          if (patch.repos !== undefined) {
+          if (patch.repos !== undefined || removedGrantRepos.length > 0) {
             const nextKeys = new Set((bot.repos ?? []).map(repoKey));
-            const removed = (current.repos ?? []).filter(
-              (r) => !nextKeys.has(repoKey(r)),
-            );
-            options.onBotReposChange?.(
-              userId,
-              bot.id,
-              bot.repos ?? [],
-              removed,
-            );
+            const removed = [
+              ...(patch.repos !== undefined
+                ? (current.repos ?? []).filter((r) => !nextKeys.has(repoKey(r)))
+                : []),
+              ...removedGrantRepos.filter((r) => !nextKeys.has(repoKey(r))),
+            ];
+            if (patch.repos !== undefined || removed.length > 0) {
+              options.onBotReposChange?.(
+                userId,
+                bot.id,
+                bot.repos ?? [],
+                removed,
+              );
+            }
           }
           if (bot.sharedWith?.some((id) => !current.sharedWith?.includes(id))) {
             introduce(bot);
@@ -1484,5 +1654,5 @@ export function createBotManager(options: BotManagerOptions): {
       },
     },
   };
-  return { handler, authoring };
+  return { handler, authoring, grantPermission };
 }

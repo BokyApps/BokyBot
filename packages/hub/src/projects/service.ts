@@ -46,6 +46,10 @@ import { ANTIGRAVITY_AUTH_TRANSIENT } from "../runtimes/antigravity.ts";
 import type { BotsRepo } from "../storage/bots.ts";
 import type { ConversationsRepo } from "../storage/conversations.ts";
 import type { MessagesRepo } from "../storage/messages.ts";
+import type {
+  PermissionGrantsRepo,
+  RemovedRepoGrant,
+} from "../storage/permission-grants.ts";
 import type { Storage } from "../storage/repos.ts";
 import type { RuntimeSessionsRepo } from "../storage/runtime-sessions.ts";
 import type { UsersRepo } from "../storage/users.ts";
@@ -170,6 +174,11 @@ export interface TaskServiceOptions {
   ) => ReturnType<AgentLoop["send"]>;
   stopConversation: AgentLoop["stopConversation"];
   cancelApprovalsForConversation?: Approvals["cancelForConversation"];
+  permissionGrants?: Pick<
+    PermissionGrantsRepo,
+    "deleteForTask" | "deleteForTaskBot"
+  >;
+  onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
   isOwner: (userId: UserId) => boolean;
   isFeatureEnabled?: () => boolean;
   settledSweepMs?: number | undefined;
@@ -1147,6 +1156,11 @@ export function createProjectService(options: TaskServiceOptions) {
     callerMeta?: UpdateTaskCallerMeta,
   ): Omit<CancelTaskResult, "task"> => {
     const { userId, conversationId } = current;
+    const removedRepos =
+      options.permissionGrants?.deleteForTask(userId, current.id) ?? [];
+    if (removedRepos.length > 0) {
+      options.onRemovedRepoGrants?.(removedRepos);
+    }
     const hadCheckin =
       current.checkinAt !== undefined || pendingCheckinStarts.has(current.id);
     const wasQueued = current.queuedAt !== undefined;
@@ -1367,6 +1381,12 @@ export function createProjectService(options: TaskServiceOptions) {
         );
       }
       options.runtimeSessions.clear(userId, cur.conversationId);
+      const removedRepos =
+        options.permissionGrants?.deleteForTaskBot(userId, cur.id, cur.botId) ??
+        [];
+      if (removedRepos.length > 0) {
+        options.onRemovedRepoGrants?.(removedRepos);
+      }
       const at = now();
       const label = sanitizeSingleLine(
         `Handed off from ${sanitizeSingleLine(oldBotName, 80) || "Bot"} to ${sanitizeSingleLine(targetBot.name, 80) || "Bot"}`,
@@ -1804,6 +1824,13 @@ export function createProjectService(options: TaskServiceOptions) {
       }
       const saved = repo.update(run.userId, next);
       if (!saved) return;
+      if (autoSettled) {
+        const removedRepos =
+          options.permissionGrants?.deleteForTask(run.userId, saved.id) ?? [];
+        if (removedRepos.length > 0) {
+          options.onRemovedRepoGrants?.(removedRepos);
+        }
+      }
       if (clearTransientRetries) checkinTransientRetries.delete(saved.id);
       else if (nextCheckinRetryCount !== undefined) {
         checkinTransientRetries.set(saved.id, nextCheckinRetryCount);

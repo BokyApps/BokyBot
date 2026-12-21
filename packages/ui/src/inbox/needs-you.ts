@@ -29,7 +29,11 @@ import type {
   UserId,
 } from "@bokybot/protocol";
 import { TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
-import { approvalHeadline, approvalReason } from "../chat/ApprovalCard.tsx";
+import {
+  approvalHeadline,
+  approvalReason,
+  isPermissionApproval,
+} from "../chat/ApprovalCard.tsx";
 import { humanizeToolSource, isPending } from "../quarantine/quarantine.ts";
 import { secretUseText } from "../vault/SecretCard.tsx";
 import { VAULT_TYPE_TEXT } from "../vault/vault.ts";
@@ -226,26 +230,38 @@ export function selectNeedsYouItems(
     ) {
       continue;
     }
+    const permGrant = approval.permissionGrant;
     const conv = convById.get(approval.conversationId);
     const task = taskByConvId.get(approval.conversationId);
-    const botId = conv?.botId ?? task?.botId;
+    const botId = conv?.botId ?? task?.botId ?? permGrant?.botId;
     const bot = botId ? botById.get(botId) : undefined;
     const device = approval.deviceId
       ? deviceById.get(approval.deviceId)
-      : undefined;
+      : permGrant?.kind === "device"
+        ? deviceById.get(permGrant.deviceId)
+        : undefined;
     conversationsWithInteractivePrompt.add(approval.conversationId);
 
     const headline = approvalHeadline(approval);
     const toolLabel = humanizeToolSource(approval.tool);
-    const summary = approval.summary.trim() || toolLabel;
-    const contextLabel = threadContextLabel(task, conv, bot?.name);
+    const summary =
+      (permGrant?.justification ? `Reason: ${permGrant.justification}` : "") ||
+      approval.summary.trim() ||
+      toolLabel;
+    const contextLabel = threadContextLabel(
+      task,
+      conv,
+      bot?.name ?? permGrant?.botName,
+    );
     const bossFlag = approval.bossReason?.trim();
+    const why = approvalReason(approval);
     const warning = bossFlag
       ? `Boss flagged: ${bossFlag}`
-      : approval.privileged
-        ? "Needs administrator (sudo) access — approved one at a time."
-        : undefined;
-    const why = approvalReason(approval);
+      : isPermissionApproval(approval) && approval.reason === "tainted"
+        ? `Caution: ${why}`
+        : approval.privileged
+          ? "Needs administrator (sudo) access — approved one at a time."
+          : undefined;
 
     items.push({
       id: `approval:${approval.id}`,
@@ -260,8 +276,10 @@ export function selectNeedsYouItems(
       why,
       ...(warning ? { warning } : {}),
       botId,
-      botName: bot?.name,
-      deviceName: device?.name,
+      botName: bot?.name ?? permGrant?.botName,
+      deviceName:
+        device?.name ??
+        (permGrant?.kind === "device" ? permGrant.deviceName : undefined),
       conversationId: approval.conversationId,
       ...(task ? { taskId: task.id, task } : {}),
       ...(conv?.externalApp ? { externalAppName: conv.externalApp.name } : {}),

@@ -17,13 +17,19 @@ import {
   untrustedText,
 } from "./common.ts";
 import { MessageDesktops } from "./desktop.ts";
-import { BotRepoAccess } from "./git.ts";
+import {
+  BotRepoAccess,
+  BotRepoPermission,
+  GitProviderKind,
+  GitRepoSegment,
+} from "./git.ts";
 import {
   ApprovalId,
   AttachmentId,
   BotId,
   ConversationId,
   DeviceId,
+  GitAccountId,
   MemoryWriteId,
   MessageId,
   ModelPresetId,
@@ -32,6 +38,7 @@ import {
   RunId,
   SkillCuratorProposalId,
   SkillProposalId,
+  TaskId,
   ToolCallId,
   TraceStepId,
   UserId,
@@ -1312,13 +1319,64 @@ export type ApprovalStatus = z.infer<typeof ApprovalStatus>;
  * "screen_session" (RA-25) approves GUI control for 10 minutes for one bot, device and
  * conversation: a screenshot-click-type sequence asks once. Only a GUI-tool approval
  * accepts it, and never for a routine.
+ * "permanent" and "task" are for JIT bot permission grants (`Approval.permissionGrant`):
+ * "permanent" persists the grant onto the bot's saved config; "task" grants it only for
+ * the current background task (or current direct-chat reply/run when outside a task).
  */
 export const ApprovalScope = z.enum([
   "once",
   "always_device",
   "screen_session",
+  "permanent",
+  "task",
 ]);
 export type ApprovalScope = z.infer<typeof ApprovalScope>;
+
+const PermissionGrantBase = {
+  botId: BotId,
+  botName: Name,
+  /** Present when raised inside a background task thread; absent in direct chat. */
+  taskId: TaskId.optional(),
+  /** Model-supplied rationale, cleaned/scrubbed by Hub; rendered strictly as text (INV-21). */
+  justification: z.string().max(300).optional(),
+};
+
+/**
+ * Just-In-Time (JIT) permission request payload carried on `Approval.permissionGrant`.
+ * When present, `Approval.deviceId` is always left unset so older clients never offer
+ * `"always_device"`; the verified target lives inside this discriminated union.
+ */
+export const BotPermissionGrant = z.discriminatedUnion("kind", [
+  z.object({
+    ...PermissionGrantBase,
+    kind: z.literal("device"),
+    deviceId: DeviceId,
+    deviceName: Name,
+    /** Present when raised automatically by a targetable device tool call. */
+    forTool: ToolName.optional(),
+    deviceOnline: z.boolean().optional(),
+  }),
+  z.object({
+    ...PermissionGrantBase,
+    kind: z.literal("tool"),
+    tool: ToolName,
+    /** Hub-authored 1-line tool description from catalogue (never model text). */
+    toolSummary: z.string().max(240).optional(),
+  }),
+  z.object({
+    ...PermissionGrantBase,
+    kind: z.literal("repo"),
+    accountId: GitAccountId,
+    provider: GitProviderKind,
+    baseUrl: z.string().min(1).max(2048),
+    owner: GitRepoSegment,
+    name: GitRepoSegment,
+    defaultBranch: z.string().min(1).max(128).optional(),
+    permission: BotRepoPermission,
+    previousPermission: BotRepoPermission.optional(),
+  }),
+]);
+export type BotPermissionGrant = z.infer<typeof BotPermissionGrant>;
 
 export const Approval = z.object({
   id: ApprovalId,
@@ -1364,6 +1422,10 @@ export const Approval = z.object({
    * page" (PR-24). A copy of the run's `taintSources` when the approval was raised.
    */
   taintSources: z.array(TrustSource).max(16).optional(),
+  /**
+   * Present on JIT bot permission approval cards. When set, `deviceId` is always left unset.
+   */
+  permissionGrant: BotPermissionGrant.optional(),
   status: ApprovalStatus,
   decidedBy: UserId.optional(),
   decidedAt: Timestamp.optional(),

@@ -22,6 +22,7 @@ import { needsUserConfirmation } from "@bokybot/client";
 import type {
   Approval,
   ApprovalScope,
+  BotRepoPermission,
   ClientToHub,
   ParamsIn,
 } from "@bokybot/protocol";
@@ -37,12 +38,32 @@ import { visible } from "../shared/text.ts";
 /** A decision the card offers, with the scope it is sent under (H-13). */
 export type ApprovalDecision = "approve" | "deny" | "self_entry";
 
+/** True when this approval is a JIT bot permission grant card (Permanent / This Task / Deny). */
+export function isPermissionApproval(approval: Approval): boolean {
+  return approval.permissionGrant !== undefined;
+}
+
+const REPO_PERMISSION_WORD: Readonly<Record<BotRepoPermission, string>> = {
+  read: "read",
+  branch_pr: "branch & PR",
+  write: "full write",
+};
+
+export function repoPermissionWord(permission: BotRepoPermission): string {
+  return REPO_PERMISSION_WORD[permission];
+}
+
 /**
  * Pure keyboard shortcut mapper for a focused `ApprovalCard`:
- * - `y` -> Allow once (`approve` / `once`)
- * - `a` -> Always for this device (`approve` / `always_device`) when allowed,
- *          or 10-min screen session (`approve` / `screen_session`) for GUI tools
- * - `d` or `n` -> Deny (`deny` / `once`)
+ * - For JIT permission cards:
+ *   - `t` or `y` -> This Task (`approve` / `task`)
+ *   - `p` or `a` -> Permanent (`approve` / `permanent`)
+ *   - `d` or `n` -> Deny (`deny` / `once`)
+ * - For normal tool approvals:
+ *   - `y` -> Allow once (`approve` / `once`)
+ *   - `a` -> Always for this device (`approve` / `always_device`) when allowed,
+ *            or 10-min screen session (`approve` / `screen_session`) for GUI tools
+ *   - `d` or `n` -> Deny (`deny` / `once`)
  */
 export function approvalShortcutAction(
   approval: Approval,
@@ -56,6 +77,13 @@ export function approvalShortcutAction(
   if (approval.status !== "pending") return undefined;
   if (event.metaKey || event.ctrlKey || event.altKey) return undefined;
   const k = event.key.toLowerCase();
+  if (isPermissionApproval(approval)) {
+    if (k === "t" || k === "y") return { decision: "approve", scope: "task" };
+    if (k === "p" || k === "a")
+      return { decision: "approve", scope: "permanent" };
+    if (k === "d" || k === "n") return { decision: "deny", scope: "once" };
+    return undefined;
+  }
   if (k === "y") return { decision: "approve", scope: "once" };
   if (k === "d" || k === "n") return { decision: "deny", scope: "once" };
   if (k === "a") {
@@ -135,7 +163,8 @@ export type ApprovalRiskKind =
   | "exec"
   | "privileged"
   | "review"
-  | "destructive";
+  | "destructive"
+  | "permission";
 
 export interface ApprovalRiskBadge {
   kind: ApprovalRiskKind;
@@ -227,6 +256,7 @@ export function isGenuinelyDestructiveCommand(command: string): boolean {
  * using `"privileged"` for elevated/admin commands and `"review"` for opaque/unverifiable ones.
  */
 export function approvalRiskKind(approval: Approval): ApprovalRiskKind {
+  if (isPermissionApproval(approval)) return "permission";
   const cmd = commandTextOf(approval);
   const commandTool = isCommandTool(approval.tool);
   const destructive =
@@ -292,6 +322,13 @@ export function approvalRiskBadge(approval: Approval): ApprovalRiskBadge {
         toneClass: "text-danger",
         pillClass: "border-danger/40 bg-danger/10 text-danger",
       };
+    case "permission":
+      return {
+        kind,
+        label: "Permission",
+        toneClass: "text-accent",
+        pillClass: "border-accent/40 bg-accent/12 text-accent",
+      };
   }
 }
 
@@ -300,6 +337,16 @@ export function approvalRiskBadge(approval: Approval): ApprovalRiskBadge {
  * assistant is asking to do before expanding technical details.
  */
 export function approvalHeadline(approval: Approval): string {
+  const g = approval.permissionGrant;
+  if (g) {
+    if (g.kind === "device") {
+      return `Allow ${visible(g.botName)} to use ${visible(g.deviceName)}?`;
+    }
+    if (g.kind === "tool") {
+      return `Allow ${visible(g.botName)} to use ${visible(g.tool)}?`;
+    }
+    return `Allow ${visible(g.botName)} ${repoPermissionWord(g.permission)} access to ${visible(g.owner)}/${visible(g.name)}?`;
+  }
   const tool = approval.tool.toLowerCase();
   if (tool === VAULT_FILL_CARD_TOOL) return "Fill payment card?";
   if (tool === SECRET_WRITE_FILE_TOOL) return "Save a secret to a file?";
@@ -368,6 +415,7 @@ export function selfEntryHint(): string {
 /** Whether this card offers "Allow screen control for 10 minutes" (RA-25). */
 export function canScreenSession(approval: Approval): boolean {
   return (
+    !isPermissionApproval(approval) &&
     approval.deviceId !== undefined &&
     approval.privileged !== true &&
     SCREEN_CONTROL_TOOLS.has(approval.tool)
@@ -397,6 +445,25 @@ export const SOURCE_LABEL: Record<string, string> = {
   other_user: "another user",
 };
 
+function permissionGrantDescription(
+  g: NonNullable<Approval["permissionGrant"]>,
+): string {
+  if (g.kind === "device") {
+    return g.deviceOnline === false
+      ? "This device is not currently assigned to this bot (currently offline)."
+      : "This device is not currently assigned to this bot.";
+  }
+  if (g.kind === "tool") {
+    return g.toolSummary
+      ? visible(g.toolSummary)
+      : "This tool is not currently enabled for this bot.";
+  }
+  if (g.previousPermission) {
+    return `Upgrades access from ${repoPermissionWord(g.previousPermission)} to ${repoPermissionWord(g.permission)}.`;
+  }
+  return "This repository is not currently assigned to this bot.";
+}
+
 /** Why the call asks, in one line: the device's policy, or what tainted the run. */
 export function approvalReason(approval: Approval): string {
   if (approval.reason === "tainted") {
@@ -406,6 +473,8 @@ export function approvalReason(approval: Approval): string {
       ? `The bot worked from untrusted content: ${named.join(", ")}.`
       : "The bot worked from untrusted content.";
   }
+  const g = approval.permissionGrant;
+  if (g) return permissionGrantDescription(g);
   const riskKind = approvalRiskKind(approval);
   if (approval.tool.toLowerCase() === VAULT_SSH_TOOL) {
     if (riskKind === "privileged") {
@@ -451,6 +520,7 @@ export function approvalReason(approval: Approval): string {
  */
 export function canAlways(approval: Approval): boolean {
   return (
+    !isPermissionApproval(approval) &&
     approval.reason === "policy" &&
     approval.risk !== "destructive" &&
     approval.privileged !== true &&
@@ -504,6 +574,14 @@ export function decisionErrorText(error: unknown): string | undefined {
 export function approvalOutcome(approval: Approval): string {
   switch (approval.status) {
     case "approved":
+      if (approval.scope === "permanent") {
+        return "Approved — granted permanently to this bot.";
+      }
+      if (approval.scope === "task") {
+        return approval.permissionGrant?.taskId
+          ? "Approved — granted for this task."
+          : "Approved — granted for this reply.";
+      }
       if (approval.scope === "always_device") {
         return "Approved — and always for this device.";
       }
@@ -597,6 +675,13 @@ export function ApprovalCard({
   const commandPreview = approvalCommandPreview(approval);
   const review = bossWarning(approval);
   const deny = review?.kind === "deny";
+  const permGrant = approval.permissionGrant;
+  const isPerm = permGrant !== undefined;
+  const permScopeHelper = permGrant
+    ? permGrant.taskId
+      ? "This Task lasts until this task finishes. Permanent saves it to bot settings."
+      : "This Task lasts for this reply only. Permanent saves it to bot settings."
+    : undefined;
 
   return (
     <section
@@ -634,9 +719,36 @@ export function ApprovalCard({
         </pre>
       ) : null}
       <p className="mt-0.5 text-xs text-muted">
-        {approvalReason(approval)}
-        {deviceName !== undefined ? ` · on ${visible(deviceName)}` : ""}
+        {permGrant
+          ? permissionGrantDescription(permGrant)
+          : approvalReason(approval)}
+        {!isPerm && deviceName !== undefined
+          ? ` · on ${visible(deviceName)}`
+          : ""}
       </p>
+
+      {permGrant?.justification ? (
+        <p
+          className="mt-1.5 whitespace-pre-wrap wrap-anywhere text-xs text-fg"
+          dir="auto"
+        >
+          <span className="font-medium text-muted">Reason: </span>
+          {visible(permGrant.justification)}
+        </p>
+      ) : null}
+
+      {isPerm && approval.reason === "tainted" ? (
+        <div
+          role="note"
+          aria-label="Untrusted content warning"
+          className="mt-2 rounded-card border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs text-fg"
+        >
+          <p className="font-semibold text-warning">
+            ⚠ Untrusted content in this run
+          </p>
+          <p className="mt-0.5">{approvalReason(approval)}</p>
+        </div>
+      ) : null}
 
       <details className="mt-2 rounded-card border border-border bg-bg px-2 py-1 text-xs">
         <summary className="cursor-pointer py-0.5 text-muted">
@@ -704,84 +816,141 @@ export function ApprovalCard({
       ) : null}
 
       {onRespond ? (
-        <>
-          <div className="mt-2 grid grid-cols-2 gap-2 [&>button:nth-child(3)]:col-span-2 md:flex md:flex-wrap">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => act("deny", "once")}
-              className="min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
-            >
-              Deny
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => act("approve", "once")}
-              className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
-            >
-              Approve
-            </button>
-            {canScreenSession(approval) ? (
-              // RA-25: one approval covers this bot's GUI calls on this device and
-              // conversation for 10 minutes. It never widens the device's policy and
-              // never applies to a routine.
+        isPerm ? (
+          <>
+            <div className="mt-2 grid grid-cols-2 gap-2 [&>button:nth-child(3)]:col-span-2 md:flex md:flex-wrap">
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => act("approve", "screen_session")}
+                onClick={() => act("approve", "permanent")}
+                className="min-h-11 rounded-card border border-border bg-bg px-3 text-sm font-medium text-fg disabled:opacity-50"
+              >
+                Permanent
+                <span aria-hidden="true" className="kbd-hint">
+                  {" "}
+                  (P)
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => act("approve", "task")}
+                className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
+              >
+                This Task
+                <span aria-hidden="true" className="kbd-hint">
+                  {" "}
+                  (T)
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => act("deny", "once")}
                 className="min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
               >
-                Allow screen control for {SCREEN_SESSION_MINUTES} minutes
+                Deny
+                <span aria-hidden="true" className="kbd-hint">
+                  {" "}
+                  (D)
+                </span>
+              </button>
+            </div>
+            {permScopeHelper ? (
+              <p className="mt-1.5 text-xs text-muted">{permScopeHelper}</p>
+            ) : null}
+            {busy ? (
+              <p role="status" className="mt-2 text-xs text-muted">
+                Sending your decision…
+              </p>
+            ) : (
+              <p className="kbd-hint mt-2 hidden text-[11px] text-muted md:block">
+                Shortcuts: <kbd className="font-mono">T</kbd> this task ·{" "}
+                <kbd className="font-mono">P</kbd> permanent ·{" "}
+                <kbd className="font-mono">D</kbd> deny
+              </p>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="mt-2 grid grid-cols-2 gap-2 [&>button:nth-child(3)]:col-span-2 md:flex md:flex-wrap">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => act("deny", "once")}
+                className="min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
+              >
+                Deny
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => act("approve", "once")}
+                className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
+              >
+                Approve
+              </button>
+              {canScreenSession(approval) ? (
+                // RA-25: one approval covers this bot's GUI calls on this device and
+                // conversation for 10 minutes. It never widens the device's policy and
+                // never applies to a routine.
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => act("approve", "screen_session")}
+                  className="min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
+                >
+                  Allow screen control for {SCREEN_SESSION_MINUTES} minutes
+                </button>
+              ) : null}
+            </div>
+            {canAlways(approval) ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => act("approve", "always_device")}
+                title={alwaysHint(approval, deviceName)}
+                className="mt-2 min-h-11 w-full rounded-card border border-border px-3 text-left text-sm text-muted disabled:opacity-50"
+              >
+                Always for this device
+                <span className="mt-0.5 block text-xs">
+                  {alwaysHint(approval, deviceName)}
+                </span>
               </button>
             ) : null}
-          </div>
-          {canAlways(approval) ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => act("approve", "always_device")}
-              title={alwaysHint(approval, deviceName)}
-              className="mt-2 min-h-11 w-full rounded-card border border-border px-3 text-left text-sm text-muted disabled:opacity-50"
-            >
-              Always for this device
-              <span className="mt-0.5 block text-xs">
-                {alwaysHint(approval, deviceName)}
-              </span>
-            </button>
-          ) : null}
-          {canSelfEnter(approval) ? (
-            // RD-06: the third choice on a payment card. It fills nothing, approves
-            // nothing and widens nothing, so it says exactly that before it is pressed.
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => act("self_entry", "once")}
-              title={selfEntryHint()}
-              className="mt-2 min-h-11 w-full rounded-card border border-border px-3 text-left text-sm text-muted disabled:opacity-50"
-            >
-              I&apos;ll type it myself
-              <span className="mt-0.5 block text-xs">{selfEntryHint()}</span>
-            </button>
-          ) : null}
-          {busy ? (
-            <p role="status" className="mt-2 text-xs text-muted">
-              Sending your decision…
-            </p>
-          ) : (
-            <p className="kbd-hint mt-2 hidden text-[11px] text-muted md:block">
-              Shortcuts: <kbd className="font-mono">Y</kbd> approve
-              {canAlways(approval) || canScreenSession(approval) ? (
-                <>
-                  {" · "}
-                  <kbd className="font-mono">A</kbd> always
-                </>
-              ) : null}
-              {" · "}
-              <kbd className="font-mono">D</kbd> deny
-            </p>
-          )}
-        </>
+            {canSelfEnter(approval) ? (
+              // RD-06: the third choice on a payment card. It fills nothing, approves
+              // nothing and widens nothing, so it says exactly that before it is pressed.
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => act("self_entry", "once")}
+                title={selfEntryHint()}
+                className="mt-2 min-h-11 w-full rounded-card border border-border px-3 text-left text-sm text-muted disabled:opacity-50"
+              >
+                I&apos;ll type it myself
+                <span className="mt-0.5 block text-xs">{selfEntryHint()}</span>
+              </button>
+            ) : null}
+            {busy ? (
+              <p role="status" className="mt-2 text-xs text-muted">
+                Sending your decision…
+              </p>
+            ) : (
+              <p className="kbd-hint mt-2 hidden text-[11px] text-muted md:block">
+                Shortcuts: <kbd className="font-mono">Y</kbd> approve
+                {canAlways(approval) || canScreenSession(approval) ? (
+                  <>
+                    {" · "}
+                    <kbd className="font-mono">A</kbd> always
+                  </>
+                ) : null}
+                {" · "}
+                <kbd className="font-mono">D</kbd> deny
+              </p>
+            )}
+          </>
+        )
       ) : null}
     </section>
   );

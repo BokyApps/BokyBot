@@ -28,8 +28,10 @@ import {
   type ApprovalDecision,
   approvalCommandPreview,
   approvalRiskBadge,
+  approvalShortcutAction,
   canAlways,
   canScreenSession,
+  isPermissionApproval,
   SCREEN_SESSION_MINUTES,
 } from "../chat/ApprovalCard.tsx";
 import { visible } from "../shared/text.ts";
@@ -229,18 +231,10 @@ export function NeedsYouInbox({
       onRespondApproval &&
       busyApprovalId !== current.approval.id
     ) {
-      if (key === "y") {
+      const action = approvalShortcutAction(current.approval, event);
+      if (action) {
         event.preventDefault();
-        void onRespondApproval(current.approval, "approve", "once");
-      } else if (key === "a" && canAlways(current.approval)) {
-        event.preventDefault();
-        void onRespondApproval(current.approval, "approve", "always_device");
-      } else if (key === "a" && canScreenSession(current.approval)) {
-        event.preventDefault();
-        void onRespondApproval(current.approval, "approve", "screen_session");
-      } else if (key === "d" || key === "n") {
-        event.preventDefault();
-        void onRespondApproval(current.approval, "deny", "once");
+        void onRespondApproval(current.approval, action.decision, action.scope);
       }
     }
   };
@@ -350,14 +344,28 @@ export function NeedsYouInbox({
         <>
           <p className="kbd-hint text-[11px] text-muted">
             Shortcuts: <kbd className="font-mono">↑↓</kbd> select ·{" "}
-            <kbd className="font-mono">Y</kbd> approve ·{" "}
             {visibleItems.some(
-              (i) =>
-                i.approval &&
-                (canAlways(i.approval) || canScreenSession(i.approval)),
+              (i) => i.approval && isPermissionApproval(i.approval),
             ) ? (
               <>
-                <kbd className="font-mono">A</kbd> always ·{" "}
+                <kbd className="font-mono">T</kbd> this task ·{" "}
+                <kbd className="font-mono">P</kbd> permanent ·{" "}
+              </>
+            ) : null}
+            {visibleItems.some(
+              (i) => i.approval && !isPermissionApproval(i.approval),
+            ) ? (
+              <>
+                <kbd className="font-mono">Y</kbd> approve ·{" "}
+                {visibleItems.some(
+                  (i) =>
+                    i.approval &&
+                    (canAlways(i.approval) || canScreenSession(i.approval)),
+                ) ? (
+                  <>
+                    <kbd className="font-mono">A</kbd> always ·{" "}
+                  </>
+                ) : null}
               </>
             ) : null}
             <kbd className="font-mono">D</kbd> deny ·{" "}
@@ -418,7 +426,8 @@ export function NeedsYouInbox({
                       {riskBadge &&
                       (riskBadge.kind === "destructive" ||
                         riskBadge.kind === "privileged" ||
-                        riskBadge.kind === "review") ? (
+                        riskBadge.kind === "review" ||
+                        riskBadge.kind === "permission") ? (
                         <span
                           className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${riskBadge.pillClass}`}
                         >
@@ -502,22 +511,8 @@ export function NeedsYouInbox({
 
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                     {approval && onRespondApproval ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void onRespondApproval(approval, "approve", "once")
-                          }
-                          className="min-h-9 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
-                        >
-                          Approve
-                          <span aria-hidden="true" className="kbd-hint">
-                            {" "}
-                            (Y)
-                          </span>
-                        </button>
-                        {canAlways(approval) ? (
+                      isPermissionApproval(approval) ? (
+                        <>
                           <button
                             type="button"
                             disabled={busy}
@@ -525,18 +520,17 @@ export function NeedsYouInbox({
                               void onRespondApproval(
                                 approval,
                                 "approve",
-                                "always_device",
+                                "permanent",
                               )
                             }
-                            className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
+                            className="min-h-11 rounded-card border border-border bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50 md:min-h-9"
                           >
-                            Always
+                            Permanent
                             <span aria-hidden="true" className="kbd-hint">
                               {" "}
-                              (A)
+                              (P)
                             </span>
                           </button>
-                        ) : canScreenSession(approval) ? (
                           <button
                             type="button"
                             disabled={busy}
@@ -544,33 +538,107 @@ export function NeedsYouInbox({
                               void onRespondApproval(
                                 approval,
                                 "approve",
-                                "screen_session",
+                                "task",
                               )
+                            }
+                            className="min-h-11 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50 md:min-h-9"
+                          >
+                            This Task
+                            <span aria-hidden="true" className="kbd-hint">
+                              {" "}
+                              (T)
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onRespondApproval(approval, "deny", "once")
+                            }
+                            className="min-h-11 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50 md:min-h-9"
+                          >
+                            Deny
+                            <span aria-hidden="true" className="kbd-hint">
+                              {" "}
+                              (D)
+                            </span>
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onRespondApproval(
+                                approval,
+                                "approve",
+                                "once",
+                              )
+                            }
+                            className="min-h-9 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
+                          >
+                            Approve
+                            <span aria-hidden="true" className="kbd-hint">
+                              {" "}
+                              (Y)
+                            </span>
+                          </button>
+                          {canAlways(approval) ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void onRespondApproval(
+                                  approval,
+                                  "approve",
+                                  "always_device",
+                                )
+                              }
+                              className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
+                            >
+                              Always
+                              <span aria-hidden="true" className="kbd-hint">
+                                {" "}
+                                (A)
+                              </span>
+                            </button>
+                          ) : canScreenSession(approval) ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void onRespondApproval(
+                                  approval,
+                                  "approve",
+                                  "screen_session",
+                                )
+                              }
+                              className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
+                            >
+                              Allow {SCREEN_SESSION_MINUTES}m
+                              <span aria-hidden="true" className="kbd-hint">
+                                {" "}
+                                (A)
+                              </span>
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onRespondApproval(approval, "deny", "once")
                             }
                             className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
                           >
-                            Allow {SCREEN_SESSION_MINUTES}m
+                            Deny
                             <span aria-hidden="true" className="kbd-hint">
                               {" "}
-                              (A)
+                              (D)
                             </span>
                           </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void onRespondApproval(approval, "deny", "once")
-                          }
-                          className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
-                        >
-                          Deny
-                          <span aria-hidden="true" className="kbd-hint">
-                            {" "}
-                            (D)
-                          </span>
-                        </button>
-                      </>
+                        </>
+                      )
                     ) : null}
 
                     {item.routine && onRetryRoutine ? (

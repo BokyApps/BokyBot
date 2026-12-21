@@ -138,7 +138,7 @@ export interface HarnessBridgeParams {
   userId: UserId;
   bot: Bot;
   runId: Run["id"];
-  enabled: readonly ToolSpec[];
+  enabled: readonly ToolSpec[] | (() => readonly ToolSpec[]);
   state: TurnState;
   pipeline: Pick<ToolExecutionPipeline, "dispatchCall" | "refusedRow">;
   maxSubagentsPerTurn: number;
@@ -171,10 +171,14 @@ export function buildHarnessCallBridge(
     note,
   } = params;
 
+  const liveEnabled = (): readonly ToolSpec[] =>
+    typeof enabled === "function" ? enabled() : enabled;
+
   return async (name, args) => {
+    const currentEnabled = liveEnabled();
     const call = { name, args, callId: newId("toolCall") };
     if (name === HANDOFF_TOOL) {
-      const spec = enabled.find((s) => s.name === HANDOFF_TOOL);
+      const spec = currentEnabled.find((s) => s.name === HANDOFF_TOOL);
       const valid = spec ? validateArgs(spec, args) : undefined;
       if (!valid?.ok) {
         pipeline.refusedRow("invalid_args", name);
@@ -198,7 +202,8 @@ export function buildHarnessCallBridge(
         tool: name,
       });
     }
-    if (name !== DELEGATE_TOOL) return pipeline.dispatchCall(call, enabled, 0);
+    if (name !== DELEGATE_TOOL)
+      return pipeline.dispatchCall(call, currentEnabled, 0);
     if (
       state.delegating >= maxSubagentsPerTurn ||
       state.subagentsStarted >= maxSubagentsPerRun
@@ -209,7 +214,7 @@ export function buildHarnessCallBridge(
     state.startSubagent();
     state.beginDelegation();
     try {
-      return await pipeline.dispatchCall(call, enabled, 0);
+      return await pipeline.dispatchCall(call, currentEnabled, 0);
     } finally {
       state.endDelegation();
     }
@@ -233,6 +238,9 @@ export interface ExecuteRuntimeContext {
   state: TurnState;
   delegation?: Delegation;
   specs: ToolSpec[];
+  onAddedSpecs?:
+    | ((cb: (added: readonly ToolSpec[]) => void) => () => void)
+    | undefined;
   call: (
     name: string,
     args: Record<string, unknown>,
@@ -450,6 +458,9 @@ export async function executeRuntime(
     expiresAt: Number.POSITIVE_INFINITY,
     now,
     logger,
+  });
+  const unsubAddedSpecs = ctx.onAddedSpecs?.((added) => {
+    mcp.addSpecs(added);
   });
 
   let sessionEnded = false;
@@ -731,6 +742,7 @@ export async function executeRuntime(
     if (maxRunMs !== undefined) mcp.setExpiresAt(now() + maxRunMs);
   } catch (e) {
     sessionEnded = true;
+    unsubAddedSpecs?.();
     mcp.close();
     release?.();
     if (signal.aborted) return stopped();
@@ -1000,6 +1012,7 @@ export async function executeRuntime(
       keep(session.resumeId);
     } finally {
       sessionEnded = true;
+      unsubAddedSpecs?.();
       mcp.close();
       void session
         .close()

@@ -25,6 +25,7 @@ const OWN_TABLES = [
   "runs",
   "trace_steps",
   "approvals",
+  "bot_permission_grants",
   "event_seq",
   "events",
   "audit_log",
@@ -184,6 +185,7 @@ describe("child rows are tied to their parent's user by composite foreign keys (
     ["runs", ["conversation_id", "user_id"], "conversations"],
     ["trace_steps", ["run_id", "conversation_id", "user_id"], "runs"],
     ["approvals", ["run_id", "conversation_id", "user_id"], "runs"],
+    ["bot_permission_grants", ["conversation_id", "user_id"], "conversations"],
     ["tasks", ["conversation_id", "user_id"], "conversations"],
   ];
   for (const [table, from, parent] of composite) {
