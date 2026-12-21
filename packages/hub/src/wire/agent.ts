@@ -7,6 +7,7 @@ import {
   ErrorCode,
   LIMITS,
   ManagedRuntimeId,
+  normalizeBrain,
   RpcError,
   type RunId,
   type UserId,
@@ -39,6 +40,10 @@ import { MCP_NAME } from "../bots/manage.ts";
 import { botTools } from "../bots/tools.ts";
 import { bridgeTools } from "../bridge/index.ts";
 import { BOSS_RECIPE_TOOLS } from "../capabilities/recipes/boss.ts";
+import {
+  augmentComputerUseToolDefs,
+  createComputerUseResolver,
+} from "../computer-use/index.ts";
 import { featureTool } from "../features.ts";
 import { sendFileTool } from "../files/send.ts";
 import { gatewayTools } from "../gateways/index.ts";
@@ -90,11 +95,13 @@ export interface WireAgentDeps extends WireContext {
   modelFor: ModelFor;
   approvals: Approvals;
   progressJudge: WireApprovals["progressJudge"];
+  harnessJudge?: WireApprovals["harnessJudge"];
   nodes: NodeService;
   hubNode: WireNodes["hubNode"];
   hubKey: WireNodes["hubKey"];
   browserHelp: WireNodes["browserHelp"];
   desktopHelp: WireNodes["desktopHelp"];
+  screenPreview?: WireNodes["screenPreview"];
   terminalSessions: WireNodes["terminalSessions"];
   capabilities: WireCapabilities;
   providers: ProviderService;
@@ -129,6 +136,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     hubKey,
     browserHelp,
     desktopHelp,
+    screenPreview,
     providers,
   } = deps;
   const {
@@ -163,7 +171,41 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   const isOwner = (userId: UserId) => userId === BOOTSTRAP_USER_ID;
   const externalAppTools = bridgeTools(bridge);
   const gatewayToolObjects = gatewayTools(gateways);
-  const nodeTools = DEVICE_TOOLS;
+  const nodeTools = augmentComputerUseToolDefs(DEVICE_TOOLS);
+  const computerUse = createComputerUseResolver({
+    storage,
+    ownerUserId: BOOTSTRAP_USER_ID,
+    capabilityFetch: (p) => providers.capabilityFetch(p),
+    resolveApiModel: (providerOwnerId, ref, requester) =>
+      providers.resolveRef(
+        providerOwnerId,
+        ref,
+        undefined,
+        undefined,
+        requester,
+      ),
+    resolveHarnessBrain: (brain) => {
+      const m = deps.harnessJudge?.forBrain(brain);
+      if (!m) return null;
+      const norm = normalizeBrain(brain);
+      return {
+        model: m.model,
+        llm: m.llm,
+        ...(norm.kind === "harness"
+          ? { providerId: `harness:${norm.runtimeId}:${norm.accountId}` }
+          : {}),
+      };
+    },
+    fallbackMainModel: (bot, userId) => {
+      const m = modelFor(bot, userId);
+      if (m) return { model: m.model, llm: m.llm };
+      if (bot.brain) {
+        const h = deps.harnessJudge?.forBrain(bot.brain);
+        if (h) return { model: h.model, llm: h.llm };
+      }
+      return null;
+    },
+  });
 
   const routines = createRoutines({
     storage,
@@ -478,6 +520,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     specialists: DEFAULT_SPECIALISTS,
     handoffs: {},
     onRunEnd: (userId, run) => {
+      screenPreview?.runEnded(userId, run.conversationId);
       projects.onRunSettled(run);
       secrets.clearRun(userId, run.id);
       approvals.clearRun(run.id);
@@ -498,6 +541,11 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       projects.hasPendingCheckin(userId, taskId),
     browserHelp,
     desktopHelp,
+    computerUse,
+    ...(screenPreview ? { screenPreview } : {}),
+    hasActiveScreenSession: (userId, deviceId, conversationId) =>
+      approvals.hasActiveScreenSession(userId, deviceId, conversationId) !==
+      null,
     terminalSessions: deps.terminalSessions,
     runSudo: secrets.runSudo,
     ...(config.sessionTokenBudget

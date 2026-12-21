@@ -19,7 +19,11 @@ import {
 } from "./desktop-box/index.ts";
 import { registerDiagnosticsTool } from "./diagnostics/index.ts";
 import { type FilesToolsOptions, registerFilesTools } from "./files/index.ts";
-import { type GuiToolOptions, registerGuiTools } from "./gui/index.ts";
+import {
+  type GuiToolOptions,
+  registerGuiTools,
+  registerScreenPreviewPublisher,
+} from "./gui/index.ts";
 import type { Node } from "./node.ts";
 import type { Redactor } from "./redact.ts";
 import {
@@ -107,6 +111,7 @@ export function registerBuiltinTools(
   });
   registerCodingCliTool(node, options.codingCli);
   registerGuiTools(node, options.gui);
+  const screenPreview = registerScreenPreviewPublisher(node, options.gui);
   registerDesktopTools(node, options.desktop);
   registerDiagnosticsTool(node, { advertise: false });
   const terminal: TerminalTools = registerTerminalTools(node, options.terminal);
@@ -117,6 +122,7 @@ export function registerBuiltinTools(
   });
   return {
     closeAll: () => {
+      screenPreview.close();
       terminal.closeAll();
       desktopBox?.close();
     },

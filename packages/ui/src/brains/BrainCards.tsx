@@ -52,6 +52,11 @@ export type BrainSettings = {
    * Optional so callers that never show approvals (onboarding, proofs) need not read it.
    */
   approval?: BotBrain | null;
+  /**
+   * The optional Hub-wide Computer Use brain (`brain.computerUse.get`); null means each bot
+   * uses its own brain for screen grounding and visual checks.
+   */
+  computerUse?: BotBrain | null;
 };
 
 /** The harnesses the Hub accepts as the Approval brain (`brain.approval.set` refuses the rest). */

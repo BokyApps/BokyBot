@@ -38,6 +38,7 @@ export const BOTS_COLUMN: ColumnSize = {
   step: 20,
 };
 export function ChatView({
+  client,
   providers,
   onCreateTopic,
   onUpdateTopic,
@@ -557,6 +558,7 @@ export function ChatView({
           </>
         ) : (
           <ConversationPane
+            client={client}
             voice={voice}
             key={selected?.id ?? (draft ? `new:${draft.id}` : "none")}
             visible={desktop || (open && !chatsOpen)}

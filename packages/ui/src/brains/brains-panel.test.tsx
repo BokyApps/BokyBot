@@ -224,6 +224,7 @@ function hub() {
     ] as Bot[],
     presets: [] as ModelPresetView[],
     approval: null as BotBrain | null,
+    computerUse: null as BotBrain | null,
     reauthApprovalOnce: false,
     reauthSwarmOnce: false,
     approvalFail: undefined as RpcError | undefined,
@@ -256,6 +257,11 @@ function hub() {
         return { runtimes: structuredClone(state.runtimes) };
       case "brain.approval.get":
         return { brain: state.approval };
+      case "brain.computerUse.get":
+        return { brain: state.computerUse };
+      case "brain.computerUse.set":
+        state.computerUse = (params.brain ?? null) as BotBrain | null;
+        return { brain: state.computerUse };
       case "brain.approval.set":
         if (state.reauthApprovalOnce) {
           state.reauthApprovalOnce = false;
@@ -1435,6 +1441,96 @@ test("OB-88: an unready harness Approval brain shows as unavailable on its card"
       "This Approval brain is unavailable. Auto will try your other eligible brains.",
     ),
   ).toBeTruthy();
+});
+
+test("Use for computer use toggles any ready brain with accessible recommendation tooltip", async () => {
+  const h = hub();
+  const q = await h.open();
+
+  // Summary row displays Automatic + accessible disclosure note mounted in DOM (no dangling aria-controls).
+  expect(q.getByText("Automatic (each bot uses its own brain)")).toBeTruthy();
+  const tipBtn = q.getAllByRole("button", {
+    name: "About the Computer Use brain",
+  })[0]!;
+  expect(tipBtn.getAttribute("aria-expanded")).toBe("false");
+  const tipId = tipBtn.getAttribute("aria-controls")!;
+  const tipEl = document.getElementById(tipId);
+  expect(tipEl).toBeTruthy();
+  expect(tipEl?.getAttribute("role")).toBe("note");
+  expect(tipEl?.hasAttribute("hidden")).toBe(true);
+  rtl.fireEvent.click(tipBtn);
+  expect(tipBtn.getAttribute("aria-expanded")).toBe("true");
+  expect(tipEl?.hasAttribute("hidden")).toBe(false);
+  expect(tipEl?.textContent).toContain("~typesafe/jev-latest");
+  expect(tipEl?.textContent).toContain("~google/gemini-decision-latest");
+  expect(tipEl?.textContent).toContain("Any vision-capable");
+
+  // Assign an API brain to Computer Use.
+  const api = await open(row(q, "DeepSeek"));
+  await click(api, "Use for computer use");
+  expect(h.state.computerUse).toEqual({
+    kind: "api",
+    providerId: provider.id,
+    model: "deepseek-chat",
+  });
+  expect(api.getByText("Computer use")).toBeTruthy();
+
+  // Assign a ready harness account without gatekeeping.
+  const work = await open(row(q, "Claude Code – Work"));
+  await click(work, "Use for computer use");
+  expect(h.state.computerUse).toEqual({
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "a-work",
+  });
+  expect(work.getByText("Computer use")).toBeTruthy();
+});
+
+test("Settings > Brains Computer Use parity: unavailable harness message, removal impact, default model, and Antigravity exclusion", async () => {
+  const h = hub();
+  const grok = h.state.harnesses.find((x) => x.id === "grok");
+  if (!grok) throw new Error("missing fixture");
+  h.state.harnesses.push({ ...grok, id: "antigravity" });
+  h.state.computerUse = {
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "a-out",
+  };
+  const q = await h.open();
+
+  // Antigravity never offers Use for computer use.
+  const agCard = await open(row(q, "Antigravity – default"));
+  expect(
+    agCard.queryByRole("button", { name: "Use for computer use" }),
+  ).toBeNull();
+
+  // Unavailable harness Computer Use brain renders the danger explanation.
+  const offlineCard = await open(row(q, "Claude Code – Offline"));
+  expect(offlineCard.getByText("Computer use")).toBeTruthy();
+  expect(offlineCard.getByText("Unavailable")).toBeTruthy();
+  expect(
+    offlineCard.getByText(
+      "This Computer Use brain is unavailable. Bots will use their own brain meanwhile.",
+    ),
+  ).toBeTruthy();
+
+  // API provider assigned as Computer Use starts its select on the computerUse model
+  // and warns on removal.
+  await rtl.act(async () => rtl.cleanup());
+  const h2 = hub();
+  h2.state.computerUse = {
+    kind: "api",
+    providerId: provider.id,
+    model: "deepseek-reasoner",
+  };
+  const q2 = await h2.open();
+  const deepseek = await open(row(q2, "DeepSeek"));
+  const select = deepseek.getByLabelText(
+    "Model for DeepSeek",
+  ) as HTMLSelectElement;
+  expect(select.value).toBe("deepseek-reasoner");
+  await click(deepseek, "Remove DeepSeek");
+  expect(deepseek.getByText(/It is the Computer Use brain:/i)).toBeTruthy();
 });
 
 test("Allow swarm toggles per-brain swarm permission on harness and API cards, badges headers, and retries after reauth", async () => {

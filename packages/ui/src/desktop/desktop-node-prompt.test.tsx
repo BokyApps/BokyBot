@@ -248,4 +248,22 @@ describe("DesktopNodePrompt", () => {
 
     bridge.destroy();
   });
+
+  test("is hidden in Local Hub mode while the bundled node silently auto-enrolls", () => {
+    const { bridge } = setupBridge(
+      makeStatus({
+        mode: "local",
+        hubId: "local",
+        hubOrigin: "http://127.0.0.1:18080",
+        node: { state: "installing", serviceMode: "sidecar" },
+      }),
+    );
+    const view = rtl.render(
+      <DesktopBridgeProvider value={bridge}>
+        <DesktopNodePrompt rail={false} />
+      </DesktopBridgeProvider>,
+    );
+    expect(view.container.textContent).toBe("");
+    bridge.destroy();
+  });
 });

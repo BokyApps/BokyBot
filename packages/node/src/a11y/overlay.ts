@@ -453,6 +453,69 @@ export function encodePngRgba(
   return out;
 }
 
+/**
+ * Pure-TS area-averaged box downscaling directly on tightly packed 8-bit RGBA pixels.
+ * Avoids an intermediate full-resolution PNG encode/decode round-trip when scaling
+ * HiDPI captures (e.g. 2880×1800 -> 1734×1084) or preview frames.
+ */
+export function downscaleRgba(
+  srcRgba: Uint8Array,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): Uint8Array {
+  const outW = Math.max(1, Math.round(dstW));
+  const outH = Math.max(1, Math.round(dstH));
+  if (
+    srcW <= 0 ||
+    srcH <= 0 ||
+    srcRgba.byteLength < srcW * srcH * 4 ||
+    outW * outH > MAX_PNG_PIXELS
+  ) {
+    throw new Error("invalid RGBA dimensions for downscaleRgba");
+  }
+  if (outW === srcW && outH === srcH) {
+    return srcRgba.slice(0, srcW * srcH * 4);
+  }
+  const out = new Uint8Array(outW * outH * 4);
+  const scaleX = srcW / outW;
+  const scaleY = srcH / outH;
+  for (let dy = 0; dy < outH; dy++) {
+    const sy0 = Math.floor(dy * scaleY);
+    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.ceil((dy + 1) * scaleY)));
+    for (let dx = 0; dx < outW; dx++) {
+      const sx0 = Math.floor(dx * scaleX);
+      const sx1 = Math.min(
+        srcW,
+        Math.max(sx0 + 1, Math.ceil((dx + 1) * scaleX)),
+      );
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      let count = 0;
+      for (let sy = sy0; sy < sy1; sy++) {
+        const rowOff = sy * srcW * 4;
+        for (let sx = sx0; sx < sx1; sx++) {
+          const p = rowOff + sx * 4;
+          r += srcRgba[p] as number;
+          g += srcRgba[p + 1] as number;
+          b += srcRgba[p + 2] as number;
+          a += srcRgba[p + 3] as number;
+          count++;
+        }
+      }
+      const dst = (dy * outW + dx) * 4;
+      out[dst] = Math.round(r / count);
+      out[dst + 1] = Math.round(g / count);
+      out[dst + 2] = Math.round(b / count);
+      out[dst + 3] = Math.round(a / count);
+    }
+  }
+  return out;
+}
+
 export type DownscalePngResult =
   | { ok: true; png: Uint8Array; width: number; height: number }
   | { ok: false; reason: string };
@@ -486,41 +549,7 @@ export function downscalePng(
     return { ok: true, png: inputPng, width: srcW, height: srcH };
   }
 
-  const out = new Uint8Array(dstW * dstH * 4);
-  const scaleX = srcW / dstW;
-  const scaleY = srcH / dstH;
-  for (let dy = 0; dy < dstH; dy++) {
-    const sy0 = Math.floor(dy * scaleY);
-    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.ceil((dy + 1) * scaleY)));
-    for (let dx = 0; dx < dstW; dx++) {
-      const sx0 = Math.floor(dx * scaleX);
-      const sx1 = Math.min(
-        srcW,
-        Math.max(sx0 + 1, Math.ceil((dx + 1) * scaleX)),
-      );
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let a = 0;
-      let count = 0;
-      for (let sy = sy0; sy < sy1; sy++) {
-        const rowOff = sy * srcW * 4;
-        for (let sx = sx0; sx < sx1; sx++) {
-          const p = rowOff + sx * 4;
-          r += src[p] as number;
-          g += src[p + 1] as number;
-          b += src[p + 2] as number;
-          a += src[p + 3] as number;
-          count++;
-        }
-      }
-      const dst = (dy * dstW + dx) * 4;
-      out[dst] = Math.round(r / count);
-      out[dst + 1] = Math.round(g / count);
-      out[dst + 2] = Math.round(b / count);
-      out[dst + 3] = Math.round(a / count);
-    }
-  }
+  const out = downscaleRgba(src, srcW, srcH, dstW, dstH);
   return {
     ok: true,
     png: encodePngRgba(dstW, dstH, out, {
@@ -875,15 +904,24 @@ export function annotatePng(
 }
 
 /**
- * Safely decodes a PNG and downsamples it into a 16×16 (256-byte) mean luminance grid
- * (`0..255`, Rec. 601 luma) for fast, allocation-light post-action visual change detection.
+ * Downsamples tightly packed 8-bit RGBA pixels directly into a 16×16 (256-byte) mean
+ * luminance grid (`0..255`, Rec. 601 luma) without decoding PNG bytes. Produces the
+ * exact same digest as {@link computeFrameLumaDigest}.
  */
-export function computeFrameLumaDigest(
-  png: Uint8Array,
+export function computeFrameLumaDigestFromRgba(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
 ): Uint8Array | undefined {
-  const decoded = decodePngRgba(png);
-  if (!decoded.ok) return undefined;
-  const { width, height, rgba } = decoded;
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    rgba.byteLength < width * height * 4
+  ) {
+    return undefined;
+  }
   const digest = new Uint8Array(LUMA_GRID_SIZE * LUMA_GRID_SIZE);
 
   for (let gy = 0; gy < LUMA_GRID_SIZE; gy++) {
@@ -920,6 +958,22 @@ export function computeFrameLumaDigest(
   }
 
   return digest;
+}
+
+/**
+ * Safely decodes a PNG and downsamples it into a 16×16 (256-byte) mean luminance grid
+ * (`0..255`, Rec. 601 luma) for fast, allocation-light post-action visual change detection.
+ */
+export function computeFrameLumaDigest(
+  png: Uint8Array,
+): Uint8Array | undefined {
+  const decoded = decodePngRgba(png);
+  if (!decoded.ok) return undefined;
+  return computeFrameLumaDigestFromRgba(
+    decoded.rgba,
+    decoded.width,
+    decoded.height,
+  );
 }
 
 /**

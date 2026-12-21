@@ -535,6 +535,7 @@ export function TasksTab({
   return (
     <>
       <TasksPanel
+        client={client}
         tasks={tasks}
         selectedTaskId={activeTask?.id}
         onSelectTask={(id) => selectTask(id)}

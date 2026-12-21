@@ -1,4 +1,4 @@
-import type { ScreenSessionGrant } from "@bokybot/client";
+import type { HubClient, ScreenSessionGrant } from "@bokybot/client";
 import {
   type Approval,
   type Attachment,
@@ -85,6 +85,7 @@ function visibleProse(text: string): string {
 }
 
 export interface TaskThreadPaneProps {
+  client?: Pick<HubClient, "watchScreenPreview"> | undefined;
   task?: Task | undefined;
   routine?: Routine | undefined;
   bots: readonly Bot[];
@@ -232,6 +233,7 @@ export function TaskThreadPane({
   onSend,
   defaultActivityOpen = false,
   paneVisible = true,
+  client,
 }: TaskThreadPaneProps) {
   const idBase = useId();
   const menuId = `${idBase}-more-menu`;
@@ -1342,6 +1344,8 @@ export function TaskThreadPane({
           onStop={onStopRun}
           stopping={stoppingRunId === trace.runId}
           stopError={stopError}
+          client={client}
+          conversationId={activeConvId}
         />
       ) : null}
 

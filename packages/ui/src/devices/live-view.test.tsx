@@ -410,4 +410,77 @@ describe("U-30: the live view inside the trace", () => {
     }
     expect(view.container.textContent).toContain("data:image/png;base64");
   });
+
+  test("renders ephemeral live preview frame and pauses cleanly on protected or override statuses", () => {
+    const fallbackFrame: LiveFrame = {
+      attachment: f.attachment,
+      deviceId: f.ids.vm,
+      at: f.run.startedAt + 1,
+    };
+    const view = rtl.render(
+      <LiveView
+        frame={undefined}
+        streamFrame={{
+          deviceId: f.ids.vm,
+          conversationId: f.ids.conversation,
+          seq: 1,
+          ts: 1000,
+          status: "frame",
+          mediaType: "image/png",
+          data: "aGVsbG8=",
+          width: 640,
+          height: 360,
+        }}
+        deviceName="Laptop"
+        stopping={false}
+        error={undefined}
+        onStop={() => {}}
+      />,
+    );
+    expect(view.container.querySelector("img")?.getAttribute("src")).toBe(
+      "data:image/png;base64,aGVsbG8=",
+    );
+
+    view.rerender(
+      <LiveView
+        frame={fallbackFrame}
+        streamFrame={{
+          deviceId: f.ids.vm,
+          conversationId: f.ids.conversation,
+          seq: 2,
+          ts: 2000,
+          status: "paused_protected",
+        }}
+        deviceName="Laptop"
+        stopping={false}
+        error={undefined}
+        onStop={() => {}}
+      />,
+    );
+    expect(view.container.querySelector("img")).toBeNull();
+    expect(view.getByRole("status").textContent).toContain(
+      "password manager or banking app",
+    );
+
+    view.rerender(
+      <LiveView
+        frame={fallbackFrame}
+        streamFrame={{
+          deviceId: f.ids.vm,
+          conversationId: f.ids.conversation,
+          seq: 3,
+          ts: 3000,
+          status: "stopped_override",
+        }}
+        deviceName="Laptop"
+        stopping={false}
+        error={undefined}
+        onStop={() => {}}
+      />,
+    );
+    expect(view.container.querySelector("img")).toBeNull();
+    expect(view.getByRole("status").textContent).toContain(
+      "physical override or kill switch",
+    );
+  });
 });

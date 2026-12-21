@@ -6,6 +6,7 @@ import {
   type BrainView,
   ErrorCode,
   type HarnessView,
+  isOpenRouterDecisionModel,
   ManagedRuntimeId,
   modelEnabled,
   normalizeBrain,
@@ -88,7 +89,7 @@ export function createBrains(options: BrainHandlerOptions): {
 
   const audit = (
     userId: UserId,
-    kind: "brain.approval" | "brain.swarm",
+    kind: "brain.approval" | "brain.computer_use" | "brain.swarm",
     detail: Record<string, unknown>,
     ts: number,
   ) => {
@@ -169,6 +170,7 @@ export function createBrains(options: BrainHandlerOptions): {
         used.add(`harness:${n.runtimeId}:${n.accountId}`);
     };
     add(storage.runtimeSettings.approvalBrainRef());
+    add(storage.runtimeSettings.computerUseBrainRef());
     for (const bot of storage.bots.list(userId, { includeArchived: true })) {
       add(bot.brain);
       add(bot.backupBrain);
@@ -332,6 +334,15 @@ export function createBrains(options: BrainHandlerOptions): {
               ErrorCode.InvalidParams,
               "approval brain: choose Claude Code, Codex, Grok, or an API brain",
             );
+          if (
+            brain?.kind === "api" &&
+            brain.model &&
+            isOpenRouterDecisionModel(brain.model)
+          )
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "approval brain: OpenRouter Decision models use /api/v1/decisions and belong in the Computer Use brain slot",
+            );
           let autoEnabled = false;
           storage.db.transaction(() => {
             storage.runtimeSettings.setApprovalBrain(brain);
@@ -350,6 +361,46 @@ export function createBrains(options: BrainHandlerOptions): {
                     : brain?.kind === "api"
                       ? `api:${brain.providerId}`
                       : null,
+              },
+              now(),
+            );
+          })();
+          if (autoEnabled) options.onChange?.();
+          return { brain };
+        },
+        "brain.computerUse.get": (conn) => {
+          owner(conn.identity.userId);
+          return { brain: storage.runtimeSettings.computerUseBrainRef() };
+        },
+        "brain.computerUse.set": async (conn, { brain: sent }) => {
+          const userId = conn.identity.userId;
+          owner(userId);
+          // Antigravity ToS forbids automated background sub-calls (matching brain.approval.set).
+          if (sent && sent.kind !== "api" && sent.runtimeId === "antigravity")
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "computer use brain: using Antigravity as a Computer Use brain risks breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead",
+            );
+          const brain = sent === null ? null : await validBrain(userId, sent);
+          let autoEnabled = false;
+          storage.db.transaction(() => {
+            storage.runtimeSettings.setComputerUseBrain(brain);
+            if (brain?.kind === "harness") {
+              const runtime = ManagedRuntimeId.parse(brain.runtimeId);
+              autoEnabled = !storage.runtimeSettings.enabled(runtime);
+              storage.runtimeSettings.setEnabled(runtime, true);
+            }
+            audit(
+              userId,
+              "brain.computer_use",
+              {
+                brain:
+                  brain?.kind === "harness"
+                    ? `harness:${brain.runtimeId}:${brain.accountId}`
+                    : brain?.kind === "api"
+                      ? `api:${brain.providerId}`
+                      : null,
+                ...(brain?.model ? { model: brain.model } : {}),
               },
               now(),
             );

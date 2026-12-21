@@ -632,6 +632,14 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       router: options.router,
       browserHelp: options.browserHelp,
       desktopHelp: options.desktopHelp,
+      ...(options.computerUse ? { computerUse: options.computerUse } : {}),
+      ...(options.screenPreview
+        ? { screenPreview: options.screenPreview }
+        : {}),
+      ...(options.hasActiveScreenSession
+        ? { hasActiveScreenSession: options.hasActiveScreenSession }
+        : {}),
+      ...(options.attachments ? { attachments: options.attachments } : {}),
       terminalSessions: options.terminalSessions,
       runSudo: options.runSudo,
       sandboxCeiling: options.sandboxCeiling

@@ -40,11 +40,13 @@ import type {
   PermissionRequestResult,
 } from "../../approvals/service.ts";
 import type { AttachmentStore } from "../../attachments/store.ts";
+import type { ComputerUseResolver } from "../../computer-use/resolver.ts";
 import type { ClientConnection } from "../../connection.ts";
 import type { PeerHandler } from "../../handler.ts";
 import type { Logger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
 import type { ToolRouter } from "../../nodes/router.ts";
+import type { ScreenPreviewService } from "../../nodes/screen-preview.ts";
 import type { TerminalSessions } from "../../nodes/terminal-sessions.ts";
 import type { LlmMessage, LlmProvider } from "../../providers/index.ts";
 import type { Quarantine } from "../../quarantine/index.ts";
@@ -255,6 +257,15 @@ export interface AgentLoopOptions {
     registerCall(call: DesktopHelpCall): void;
     endCall(callId: ToolCallId): void;
   };
+  computerUse?: ComputerUseResolver | undefined;
+  screenPreview?: Pick<ScreenPreviewService, "beginScreenCall"> | undefined;
+  hasActiveScreenSession?:
+    | ((
+        userId: UserId,
+        deviceId: DeviceId,
+        conversationId: ConversationId,
+      ) => boolean)
+    | undefined;
   terminalSessions?: Pick<TerminalSessions, "observe" | "redact"> & {
     find?: TerminalSessions["find"];
   };

@@ -2,19 +2,22 @@
  * A minimal D-Bus client for the session bus. RA-11a.
  *
  * The node's GUI helper uses it to reach `org.freedesktop.portal.*` and the compositor's
- * window-list services. It is deliberately small: EXTERNAL authentication, method calls,
- * signals, exported objects and `RequestName`. It does not pass file descriptors.
+ * window-list services. It is deliberately small: EXTERNAL authentication, optional
+ * `NEGOTIATE_UNIX_FD` (`SCM_RIGHTS`) FD receiving for PipeWire `ScreenCast`, method calls,
+ * signals, exported objects and `RequestName`.
  *
  * The wire format lives in `dbus-wire.ts`. That module never touches a socket, so every
  * rule it enforces is testable without a daemon.
  */
 
+import { closeSync } from "node:fs";
 import { createConnection } from "node:net";
 import {
   DBusFrameDecoder,
   type DBusMessageIn,
   type DBusMessageOut,
   type DBusValue,
+  DBusWireError,
   encodeMessage,
   FLAG_NO_REPLY_EXPECTED,
   MESSAGE_TYPE_ERROR,
@@ -28,6 +31,8 @@ export {
   type DBusMessageIn,
   type DBusValue,
   DBusWireError,
+  HEADER_UNIX_FDS,
+  type UnixFdIndex,
   Variant,
 } from "./dbus-wire.ts";
 
@@ -68,6 +73,8 @@ export type DBusMethodHandler = (
 export interface DBusReply {
   readonly signature: string;
   readonly body: DBusValue[];
+  /** UNIX file descriptors transferred with this reply via `SCM_RIGHTS`, if any. */
+  readonly fds?: readonly number[];
 }
 
 export interface DBusMethodCall {
@@ -93,6 +100,8 @@ export interface DBusCallOptions {
 
 export interface DBusConnection {
   readonly uniqueName: string;
+  /** True when the connection negotiated `NEGOTIATE_UNIX_FD` with the bus. */
+  readonly unixFdSupported?: boolean;
   call(message: DBusMethodCall, options?: DBusCallOptions): Promise<DBusReply>;
   onSignal(
     match: DBusSignalMatch,
@@ -110,13 +119,23 @@ export interface DBusConnection {
 /** The socket operations the connection needs. `node:net`'s Socket satisfies it. */
 export interface DuplexLike {
   write(chunk: Uint8Array | string): unknown;
-  on(event: "data", listener: (chunk: Uint8Array) => void): unknown;
+  on(
+    event: "data",
+    listener: (chunk: Uint8Array, fds?: readonly number[]) => void,
+  ): unknown;
   on(event: "error", listener: (error: Error) => void): unknown;
   on(event: "close", listener: () => void): unknown;
-  off(event: "data", listener: (chunk: Uint8Array) => void): unknown;
+  off(
+    event: "data",
+    listener: (chunk: Uint8Array, fds?: readonly number[]) => void,
+  ): unknown;
   off(event: "error", listener: (error: Error) => void): unknown;
   off(event: "close", listener: () => void): unknown;
   destroy(): void;
+  /** True when this socket transport can receive `SCM_RIGHTS` file descriptors. */
+  readonly supportsUnixFd?: boolean;
+  /** Closes an unclaimed received FD. Defaults to `closeSync`. */
+  closeFd?(fd: number): void;
 }
 
 export interface ConnectSessionBusOptions {
@@ -124,6 +143,12 @@ export interface ConnectSessionBusOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly uid?: number;
   readonly connect?: (path: string, abstract: boolean) => Promise<DuplexLike>;
+  /**
+   * When true, negotiates `NEGOTIATE_UNIX_FD` and (when `connect` is omitted on 64-bit
+   * Linux) uses a `libc` `recvmsg` (`SCM_RIGHTS`) socket so calls like
+   * `ScreenCast.OpenPipeWireRemote` receive file descriptors.
+   */
+  readonly unixFd?: boolean;
 }
 
 interface PendingCall {
@@ -221,6 +246,314 @@ function defaultBusAddress(
   return `unix:path=${runtime.replace(/\/+$/, "")}/bus`;
 }
 
+// Linux LP64 (x86_64 & aarch64) UNIX socket & SCM_RIGHTS constants.
+const AF_UNIX = 1;
+const SOCK_STREAM = 1;
+const SOCK_CLOEXEC = 0o2000000;
+const SOL_SOCKET = 1;
+const SCM_RIGHTS = 1;
+const MSG_NOSIGNAL = 0x4000;
+const MSG_DONTWAIT = 0x40;
+const MSG_CMSG_CLOEXEC = 0x40000000;
+const POLLIN = 0x0001;
+const POLLERR = 0x0008;
+const POLLHUP = 0x0010;
+const UNIX_PATH_MAX = 108;
+const MAX_CMSG_BYTES = 256;
+
+/**
+ * Extracts all `SCM_RIGHTS` file descriptors from a Linux LP64 `msghdr.msg_control`
+ * ancillary data buffer. Pure byte parser so it can be deterministically unit-tested.
+ */
+export function parseCmsgRightsFds(
+  controlBuf: Uint8Array,
+  controlLen: number,
+): number[] {
+  const fds: number[] = [];
+  const limit = Math.min(controlLen, controlBuf.byteLength);
+  const view = new DataView(
+    controlBuf.buffer,
+    controlBuf.byteOffset,
+    controlBuf.byteLength,
+  );
+  let offset = 0;
+  // LP64 cmsghdr: u64 cmsg_len (0), i32 cmsg_level (8), i32 cmsg_type (12), payload (16)
+  while (offset + 16 <= limit) {
+    const cmsgLen = Number(view.getBigUint64(offset, true));
+    if (cmsgLen < 16 || offset + cmsgLen > limit) break;
+    const level = view.getInt32(offset + 8, true);
+    const type = view.getInt32(offset + 12, true);
+    if (level === SOL_SOCKET && type === SCM_RIGHTS) {
+      for (let pos = offset + 16; pos + 4 <= offset + cmsgLen; pos += 4) {
+        fds.push(view.getInt32(pos, true));
+      }
+    }
+    const aligned = (cmsgLen + 7) & ~7;
+    if (aligned <= 0) break;
+    offset += aligned;
+  }
+  return fds;
+}
+
+interface LibcDbusFd {
+  socket(domain: number, type: number, protocol: number): number;
+  connect(fd: number, addr: Uint8Array, addrlen: number): number;
+  send(
+    fd: number,
+    buf: Uint8Array,
+    len: number,
+    flags: number,
+  ): number | bigint;
+  recvmsg(fd: number, msg: Uint8Array, flags: number): number | bigint;
+  poll(fds: Uint8Array, nfds: number, timeoutMs: number): number;
+  close(fd: number): number;
+}
+
+interface LoadedLibcDbus {
+  readonly symbols: LibcDbusFd;
+  readonly ptr: typeof import("bun:ffi").ptr;
+}
+
+let cachedLibcDbus: LoadedLibcDbus | null | undefined;
+
+function loadLibcDbus(): LoadedLibcDbus | null {
+  if (cachedLibcDbus !== undefined) return cachedLibcDbus;
+  cachedLibcDbus = null;
+  if (
+    process.platform !== "linux" ||
+    (process.arch !== "x64" && process.arch !== "arm64")
+  ) {
+    return cachedLibcDbus;
+  }
+  try {
+    const ffi = require("bun:ffi") as typeof import("bun:ffi");
+    for (const lib of ["libc.so.6", "libc.so"]) {
+      try {
+        const { symbols } = ffi.dlopen(lib, {
+          socket: { args: ["i32", "i32", "i32"], returns: "i32" },
+          connect: { args: ["i32", "ptr", "u32"], returns: "i32" },
+          send: { args: ["i32", "ptr", "u64", "i32"], returns: "i64" },
+          recvmsg: { args: ["i32", "ptr", "i32"], returns: "i64" },
+          poll: { args: ["ptr", "u64", "i32"], returns: "i32" },
+          close: { args: ["i32"], returns: "i32" },
+        });
+        cachedLibcDbus = {
+          symbols: symbols as unknown as LibcDbusFd,
+          ptr: ffi.ptr,
+        };
+        break;
+      } catch {
+        // Try next libc candidate.
+      }
+    }
+  } catch {
+    cachedLibcDbus = null;
+  }
+  return cachedLibcDbus;
+}
+
+function defaultCloseFd(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // Already closed or invalid fd.
+  }
+}
+
+/**
+ * Connects a UNIX stream socket via `libc.so.6` capable of receiving `SCM_RIGHTS` FDs
+ * using `recvmsg(..., MSG_DONTWAIT | MSG_CMSG_CLOEXEC)` on the JS thread.
+ */
+async function connectLibcUnixFdSocket(
+  path: string,
+  abstract: boolean,
+): Promise<DuplexLike> {
+  const libc = loadLibcDbus();
+  if (libc === null) {
+    return defaultConnect(path, abstract);
+  }
+  const pathBytes = new TextEncoder().encode(path);
+  const needed = abstract ? pathBytes.byteLength + 1 : pathBytes.byteLength + 1;
+  if (needed > UNIX_PATH_MAX) {
+    throw new Error("the session bus socket path is too long");
+  }
+  const fd = libc.symbols.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    throw new Error("failed to create D-Bus UNIX socket");
+  }
+  const addr = new Uint8Array(2 + UNIX_PATH_MAX);
+  new DataView(addr.buffer).setUint16(0, AF_UNIX, true);
+  let addrlen: number;
+  if (abstract) {
+    addr[2] = 0;
+    addr.set(pathBytes, 3);
+    addrlen = 2 + 1 + pathBytes.byteLength;
+  } else {
+    addr.set(pathBytes, 2);
+    addrlen = 2 + pathBytes.byteLength + 1;
+  }
+  if (libc.symbols.connect(fd, addr, addrlen) !== 0) {
+    libc.symbols.close(fd);
+    throw new Error("failed to connect to D-Bus UNIX socket");
+  }
+
+  const dataListeners = new Set<
+    (chunk: Uint8Array, fds?: readonly number[]) => void
+  >();
+  const errorListeners = new Set<(error: Error) => void>();
+  const closeListeners = new Set<() => void>();
+  let destroyed = false;
+
+  const emitClose = (): void => {
+    for (const listener of [...closeListeners]) {
+      try {
+        listener();
+      } catch {
+        // Listener error must not break teardown.
+      }
+    }
+  };
+  const emitError = (error: Error): void => {
+    for (const listener of [...errorListeners]) {
+      try {
+        listener(error);
+      } catch {
+        // Listener error must not break teardown.
+      }
+    }
+  };
+
+  const cleanup = (): void => {
+    if (destroyed) return;
+    destroyed = true;
+    clearInterval(pollTimer);
+    libc.symbols.close(fd);
+    emitClose();
+  };
+
+  const drainReadable = (): void => {
+    if (destroyed) return;
+    const pfd = new Uint8Array(8);
+    const pfdView = new DataView(pfd.buffer);
+    pfdView.setInt32(0, fd, true);
+    pfdView.setInt16(4, POLLIN, true);
+    for (let iter = 0; iter < 64 && !destroyed; iter += 1) {
+      pfdView.setInt16(6, 0, true);
+      const ready = libc.symbols.poll(pfd, 1, 0);
+      if (ready === 0) return;
+      if (ready < 0) {
+        emitError(new Error("D-Bus UNIX socket poll failed"));
+        cleanup();
+        return;
+      }
+      const revents = pfdView.getInt16(6, true);
+      if ((revents & POLLIN) === 0) {
+        if ((revents & (POLLERR | POLLHUP)) !== 0) {
+          cleanup();
+        }
+        return;
+      }
+
+      const dataBuf = new Uint8Array(16_384);
+      const iov = new Uint8Array(16);
+      const iovView = new DataView(iov.buffer);
+      iovView.setBigUint64(0, BigInt(libc.ptr(dataBuf)), true);
+      iovView.setBigUint64(8, BigInt(dataBuf.byteLength), true);
+
+      const cmsg = new Uint8Array(MAX_CMSG_BYTES);
+      const msg = new Uint8Array(56);
+      const msgView = new DataView(msg.buffer);
+      msgView.setBigUint64(16, BigInt(libc.ptr(iov)), true);
+      msgView.setBigUint64(24, 1n, true);
+      msgView.setBigUint64(32, BigInt(libc.ptr(cmsg)), true);
+      msgView.setBigUint64(40, BigInt(cmsg.byteLength), true);
+
+      const n = Number(
+        libc.symbols.recvmsg(fd, msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC),
+      );
+      const controlLen = Number(msgView.getBigUint64(40, true));
+      // Keep all FFI-referenced TypedArrays rooted until after recvmsg returns.
+      void dataBuf.byteLength;
+      void iov.byteLength;
+      void cmsg.byteLength;
+      void msg.byteLength;
+
+      if (n === 0) {
+        cleanup();
+        return;
+      }
+      if (n < 0) {
+        // Non-blocking EAGAIN or transient error when poll was readable.
+        return;
+      }
+      const fds =
+        controlLen > 0 ? parseCmsgRightsFds(cmsg, controlLen) : undefined;
+      const chunk = dataBuf.slice(0, n);
+      if (dataListeners.size === 0 && fds !== undefined) {
+        for (const receivedFd of fds) defaultCloseFd(receivedFd);
+      } else {
+        for (const listener of [...dataListeners]) {
+          listener(chunk, fds && fds.length > 0 ? fds : undefined);
+        }
+      }
+    }
+  };
+
+  const pollTimer = setInterval(drainReadable, 4);
+  pollTimer.unref?.();
+
+  const textEncoder = new TextEncoder();
+  return {
+    supportsUnixFd: true,
+    closeFd: defaultCloseFd,
+    write(chunk: Uint8Array | string) {
+      if (destroyed) throw new Error("D-Bus UNIX socket is closed");
+      const bytes =
+        typeof chunk === "string" ? textEncoder.encode(chunk) : chunk;
+      let offset = 0;
+      while (offset < bytes.byteLength) {
+        const slice = bytes.subarray(offset);
+        const sent = Number(
+          libc.symbols.send(fd, slice, slice.byteLength, MSG_NOSIGNAL),
+        );
+        void slice.byteLength;
+        if (sent <= 0) {
+          const err = new Error("D-Bus UNIX socket write failed");
+          emitError(err);
+          cleanup();
+          throw err;
+        }
+        offset += sent;
+      }
+    },
+    on(event, listener) {
+      if (event === "data") {
+        dataListeners.add(
+          listener as (chunk: Uint8Array, fds?: readonly number[]) => void,
+        );
+      } else if (event === "error") {
+        errorListeners.add(listener as (error: Error) => void);
+      } else if (event === "close") {
+        closeListeners.add(listener as () => void);
+      }
+    },
+    off(event, listener) {
+      if (event === "data") {
+        dataListeners.delete(
+          listener as (chunk: Uint8Array, fds?: readonly number[]) => void,
+        );
+      } else if (event === "error") {
+        errorListeners.delete(listener as (error: Error) => void);
+      } else if (event === "close") {
+        closeListeners.delete(listener as () => void);
+      }
+    },
+    destroy() {
+      cleanup();
+    },
+  };
+}
+
 function defaultConnect(path: string, abstract: boolean): Promise<DuplexLike> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(
@@ -246,15 +579,31 @@ function crlfAt(bytes: Uint8Array): number {
   return -1;
 }
 
+interface AuthResult {
+  readonly rest: Uint8Array;
+  readonly initialFds: number[];
+  readonly unixFdAgreed: boolean;
+}
+
 /**
- * Performs the EXTERNAL handshake and returns any bytes that arrived after the `OK` line
- * (they belong to the message stream once `BEGIN` is sent).
+ * Performs the EXTERNAL handshake (and optional `NEGOTIATE_UNIX_FD`) and returns any bytes
+ * (and FDs) that arrived after the final handshake line.
  */
-function authenticate(socket: DuplexLike, uid: number): Promise<Uint8Array> {
+function authenticate(
+  socket: DuplexLike,
+  uid: number,
+  negotiateUnixFd: boolean,
+): Promise<AuthResult> {
   return new Promise((resolve, reject) => {
     let buffer = new Uint8Array(0);
+    const initialFds: number[] = [];
     let settled = false;
+    let stage: "auth" | "unix_fd" = "auth";
+    const closeFd = socket.closeFd ?? defaultCloseFd;
 
+    const closeInitialFds = (): void => {
+      for (const fd of initialFds.splice(0)) closeFd(fd);
+    };
     const cleanup = (): void => {
       socket.off("data", onData);
       socket.off("error", onError);
@@ -264,6 +613,7 @@ function authenticate(socket: DuplexLike, uid: number): Promise<Uint8Array> {
       if (settled) return;
       settled = true;
       cleanup();
+      closeInitialFds();
       reject(error);
     };
     const onError = (error: Error): void => {
@@ -272,32 +622,75 @@ function authenticate(socket: DuplexLike, uid: number): Promise<Uint8Array> {
     const onClose = (): void => {
       fail(new Error("the session bus closed during authentication"));
     };
-    const onData = (chunk: Uint8Array): void => {
+    const onData = (chunk: Uint8Array, fds?: readonly number[]): void => {
+      if (fds !== undefined && fds.length > 0) {
+        initialFds.push(...fds);
+      }
       const merged = new Uint8Array(buffer.length + chunk.length);
       merged.set(buffer);
       merged.set(chunk, buffer.length);
       buffer = merged;
-      const lineEnd = crlfAt(buffer);
-      if (lineEnd < 0) {
-        if (buffer.length > 1024) {
-          fail(
-            new Error("the session bus sent an oversized authentication reply"),
-          );
+
+      while (!settled) {
+        const lineEnd = crlfAt(buffer);
+        if (lineEnd < 0) {
+          if (buffer.length > 1024) {
+            fail(
+              new Error(
+                "the session bus sent an oversized authentication reply",
+              ),
+            );
+          }
+          return;
         }
+        const line = new TextDecoder().decode(buffer.subarray(0, lineEnd));
+        buffer = buffer.slice(lineEnd + 2);
+
+        if (stage === "auth") {
+          if (!/^OK [0-9A-Fa-f]{32}$/.test(line)) {
+            fail(
+              new Error(
+                "the session bus did not accept EXTERNAL authentication",
+              ),
+            );
+            return;
+          }
+          if (negotiateUnixFd) {
+            stage = "unix_fd";
+            socket.write("NEGOTIATE_UNIX_FD\r\n");
+            continue;
+          }
+          settled = true;
+          cleanup();
+          socket.write("BEGIN\r\n");
+          resolve({
+            rest: buffer,
+            initialFds: initialFds.splice(0),
+            unixFdAgreed: false,
+          });
+          return;
+        }
+
+        // stage === "unix_fd"
+        const agreed = line === "AGREE_UNIX_FD";
+        if (!agreed && !line.startsWith("ERROR")) {
+          fail(
+            new Error(
+              "the session bus sent an unexpected reply to NEGOTIATE_UNIX_FD",
+            ),
+          );
+          return;
+        }
+        settled = true;
+        cleanup();
+        socket.write("BEGIN\r\n");
+        resolve({
+          rest: buffer,
+          initialFds: initialFds.splice(0),
+          unixFdAgreed: agreed,
+        });
         return;
       }
-      const line = new TextDecoder().decode(buffer.subarray(0, lineEnd));
-      if (!/^OK [0-9A-Fa-f]{32}$/.test(line)) {
-        fail(
-          new Error("the session bus did not accept EXTERNAL authentication"),
-        );
-        return;
-      }
-      settled = true;
-      cleanup();
-      const rest = buffer.slice(lineEnd + 2);
-      socket.write("BEGIN\r\n");
-      resolve(rest);
     };
 
     socket.on("data", onData);
@@ -356,6 +749,7 @@ function replyMatches(call: PendingCall, message: DBusMessageIn): boolean {
 
 class Connection implements DBusConnection {
   uniqueName = "";
+  readonly unixFdSupported: boolean;
   private serial = 0;
   private closed = false;
   private readonly decoder = new DBusFrameDecoder();
@@ -364,20 +758,35 @@ class Connection implements DBusConnection {
   private readonly exports = new Map<string, ExportRecord>();
   /** Well-known name to current unique owner, kept fresh by NameOwnerChanged. */
   private readonly nameOwners = new Map<string, string>();
+  /** FIFO queue of received `SCM_RIGHTS` FDs waiting to be claimed by decoded messages. */
+  private readonly pendingFds: number[] = [];
+  private readonly closeFd: (fd: number) => void;
   private busWatch: Promise<void> | undefined;
 
-  constructor(socket: DuplexLike, initial: Uint8Array = new Uint8Array(0)) {
+  constructor(
+    socket: DuplexLike,
+    initial: Uint8Array = new Uint8Array(0),
+    initialFds: readonly number[] = [],
+    unixFdSupported = false,
+  ) {
     this.socket = socket;
+    this.unixFdSupported = unixFdSupported;
+    this.closeFd = socket.closeFd ?? defaultCloseFd;
     socket.on("data", this.onData);
     socket.on("error", this.onError);
     socket.on("close", this.onClose);
-    if (initial.length > 0) this.feed(initial);
+    if (initial.length > 0 || initialFds.length > 0) {
+      this.feed(initial, initialFds);
+    }
   }
 
   private readonly socket: DuplexLike;
 
-  private readonly onData = (chunk: Uint8Array): void => {
-    this.feed(chunk);
+  private readonly onData = (
+    chunk: Uint8Array,
+    fds?: readonly number[],
+  ): void => {
+    this.feed(chunk, fds);
   };
 
   private readonly onError = (error: Error): void => {
@@ -390,11 +799,42 @@ class Connection implements DBusConnection {
     );
   };
 
-  private feed(chunk: Uint8Array): void {
-    if (this.closed) return;
+  private closeFds(fds: readonly number[] | undefined): void {
+    if (fds === undefined || fds.length === 0) return;
+    for (const fd of fds) this.closeFd(fd);
+  }
+
+  private drainPendingFds(): void {
+    if (this.pendingFds.length === 0) return;
+    this.closeFds(this.pendingFds.splice(0));
+  }
+
+  private feed(chunk: Uint8Array, fds?: readonly number[]): void {
+    if (this.closed) {
+      this.closeFds(fds);
+      return;
+    }
+    if (fds !== undefined && fds.length > 0) {
+      this.pendingFds.push(...fds);
+    }
     try {
-      for (const message of this.decoder.push(chunk)) this.dispatch(message);
+      const messages = this.decoder.push(chunk);
+      for (const decoded of messages) {
+        const claimedCount = decoded.unixFds ?? 0;
+        let message: DBusMessageIn = decoded;
+        if (claimedCount > 0) {
+          if (this.pendingFds.length < claimedCount) {
+            throw new DBusWireError(
+              "the message claims more unix fds than were received",
+            );
+          }
+          const msgFds = this.pendingFds.splice(0, claimedCount);
+          message = { ...decoded, fds: msgFds };
+        }
+        this.dispatch(message);
+      }
     } catch (error) {
+      this.drainPendingFds();
       this.fail(asError(error));
     }
   }
@@ -698,6 +1138,7 @@ class Connection implements DBusConnection {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.drainPendingFds();
     this.rejectPending(
       new DBusError(ERROR_DISCONNECTED, "the connection was closed"),
     );
@@ -711,6 +1152,7 @@ class Connection implements DBusConnection {
   private fail(error: Error): void {
     if (this.closed) return;
     this.closed = true;
+    this.drainPendingFds();
     this.rejectPending(error);
     try {
       this.socket.destroy();
@@ -746,16 +1188,31 @@ class Connection implements DBusConnection {
   private dispatch(message: DBusMessageIn): void {
     switch (message.type) {
       case MESSAGE_TYPE_METHOD_RETURN: {
-        if (message.replySerial === undefined) return;
+        if (message.replySerial === undefined) {
+          this.closeFds(message.fds);
+          return;
+        }
         const call = this.pending.get(message.replySerial);
-        if (call === undefined || !replyMatches(call, message)) return;
-        this.takePending(message.replySerial)?.resolve({
+        if (call === undefined || !replyMatches(call, message)) {
+          this.closeFds(message.fds);
+          return;
+        }
+        const pending = this.takePending(message.replySerial);
+        if (pending === undefined) {
+          this.closeFds(message.fds);
+          return;
+        }
+        pending.resolve({
           signature: message.signature,
           body: message.body,
+          ...(message.fds !== undefined && message.fds.length > 0
+            ? { fds: message.fds }
+            : {}),
         });
         return;
       }
       case MESSAGE_TYPE_ERROR: {
+        this.closeFds(message.fds);
         if (message.replySerial === undefined) return;
         const call = this.pending.get(message.replySerial);
         if (call === undefined || !replyMatches(call, message)) return;
@@ -771,15 +1228,19 @@ class Connection implements DBusConnection {
         return;
       }
       case MESSAGE_TYPE_SIGNAL: {
-        for (const subscription of [...this.signals]) {
-          if (!matchesSignal(subscription.match, message, this.nameOwners)) {
-            continue;
+        try {
+          for (const subscription of [...this.signals]) {
+            if (!matchesSignal(subscription.match, message, this.nameOwners)) {
+              continue;
+            }
+            try {
+              subscription.handler(message);
+            } catch {
+              // A subscriber's bug must not take the connection down.
+            }
           }
-          try {
-            subscription.handler(message);
-          } catch {
-            // A subscriber's bug must not take the connection down.
-          }
+        } finally {
+          this.closeFds(message.fds);
         }
         return;
       }
@@ -789,32 +1250,37 @@ class Connection implements DBusConnection {
         });
         return;
       default:
+        this.closeFds(message.fds);
         return;
     }
   }
 
   private async handleCall(message: DBusMessageIn): Promise<void> {
-    const key = `${message.path ?? ""}\u0000${message.interface ?? ""}`;
-    const handler = this.exports.get(key)?.methods[message.member ?? ""];
-    if (handler === undefined) {
-      this.sendError(message, ERROR_UNKNOWN_METHOD, "unknown method");
-      return;
-    }
     try {
-      const reply = await handler(message);
-      if ((message.flags & FLAG_NO_REPLY_EXPECTED) !== 0) return;
-      this.send({
-        type: MESSAGE_TYPE_METHOD_RETURN,
-        serial: this.nextSerial(),
-        replySerial: message.serial,
-        ...(message.sender === undefined
-          ? {}
-          : { destination: message.sender }),
-        signature: reply.signature,
-        body: reply.body,
-      });
-    } catch {
-      this.sendError(message, ERROR_FAILED, "the method failed");
+      const key = `${message.path ?? ""}\u0000${message.interface ?? ""}`;
+      const handler = this.exports.get(key)?.methods[message.member ?? ""];
+      if (handler === undefined) {
+        this.sendError(message, ERROR_UNKNOWN_METHOD, "unknown method");
+        return;
+      }
+      try {
+        const reply = await handler(message);
+        if ((message.flags & FLAG_NO_REPLY_EXPECTED) !== 0) return;
+        this.send({
+          type: MESSAGE_TYPE_METHOD_RETURN,
+          serial: this.nextSerial(),
+          replySerial: message.serial,
+          ...(message.sender === undefined
+            ? {}
+            : { destination: message.sender }),
+          signature: reply.signature,
+          body: reply.body,
+        });
+      } catch {
+        this.sendError(message, ERROR_FAILED, "the method failed");
+      }
+    } finally {
+      this.closeFds(message.fds);
     }
   }
 
@@ -869,7 +1335,9 @@ export async function connectSessionBus(
       ? defaultBusAddress(env)
       : configured);
   const uid = options.uid ?? authenticatedUid();
-  const connect = options.connect ?? defaultConnect;
+  const wantUnixFd = options.unixFd === true;
+  const connect =
+    options.connect ?? (wantUnixFd ? connectLibcUnixFdSocket : defaultConnect);
   const addresses = parseBusAddress(address);
   let lastError: unknown;
 
@@ -878,8 +1346,17 @@ export async function connectSessionBus(
     let connection: Connection | undefined;
     try {
       socket = await connect(candidate.path, candidate.abstract);
-      const rest = await authenticate(socket, uid);
-      connection = new Connection(socket, rest);
+      const auth = await authenticate(
+        socket,
+        uid,
+        wantUnixFd || socket.supportsUnixFd === true,
+      );
+      connection = new Connection(
+        socket,
+        auth.rest,
+        auth.initialFds,
+        auth.unixFdAgreed,
+      );
       await connection.start();
       return connection;
     } catch (error) {

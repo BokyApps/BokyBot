@@ -531,6 +531,7 @@ export function createPairing(options: PairingOptions) {
     poll,
     enroll,
     enrollKey,
+    issueDevice: issue,
     handler,
     pendingCount: () => {
       purge();

@@ -43,6 +43,10 @@ import {
 } from "../memory/index.ts";
 import { knowledgeHandler } from "../memory/knowledge.ts";
 import { folderHandler, mcpClientHandler } from "../nodes/index.ts";
+import {
+  type LocalNodeBootstrapConfig,
+  localNodeBootstrapRoutes,
+} from "../pairing/local-bootstrap.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { runtimeAccountHandler } from "../runtimes/accounts.ts";
 import { runtimeHandler } from "../runtimes/handler.ts";
@@ -103,6 +107,7 @@ export interface WireHandlerDeps extends WireContext {
   nodes: WireNodes["nodes"];
   browserHelp: WireNodes["browserHelp"];
   desktopHelp: WireNodes["desktopHelp"];
+  screenPreview?: WireNodes["screenPreview"];
   hubNode: WireNodes["hubNode"];
   hubKey: WireNodes["hubKey"];
   pairing: WireNodes["pairing"];
@@ -139,6 +144,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     nodes,
     browserHelp,
     desktopHelp,
+    screenPreview,
     hubNode,
     hubKey,
     pairing,
@@ -167,6 +173,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     nodes.handler,
     browserHelp.handler,
     desktopHelp.handler,
+    ...(screenPreview ? [screenPreview.handler] : []),
     folderHandler({
       devices: storage.devices,
       nodes: nodes.registry,
@@ -352,6 +359,9 @@ export interface WireRoutesDeps extends WireContext {
   capabilities: WireCapabilities["capabilities"];
   providers: ProviderService;
   desktop: WireNodes["desktop"];
+  hubKey: WireNodes["hubKey"];
+  pairing: WireNodes["pairing"];
+  localNodeBootstrap?: LocalNodeBootstrapConfig | undefined;
   remoteMcp: WireConnectors["remoteMcp"];
   bridge: WireConnectors["bridge"];
   gateways: WireConnectors["gateways"];
@@ -384,6 +394,18 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
       trustedProxyHops: config.trustedProxyHops ?? 0,
     })(app);
     appLoginRoutes({ accounts, logger, codes: appCodes })(app);
+    if (deps.localNodeBootstrap) {
+      localNodeBootstrapRoutes({
+        bootstrap: deps.localNodeBootstrap,
+        ownerId: BOOTSTRAP_USER_ID,
+        hubKey: deps.hubKey,
+        hubName: "BokyBot Hub",
+        claimed: () => accounts.claimed(),
+        feature,
+        issueDevice: deps.pairing.issueDevice,
+        logger,
+      })(app);
+    }
     app.get("/oauth/callback", (c) => deps.remoteMcp.callback(c.req.raw));
     chatVoiceRoutes({
       sessionUser,

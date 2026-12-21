@@ -7,12 +7,16 @@ import {
   ErrorCode,
   type ErrorInfo,
   enabledModels,
+  isComputerUseHost,
+  isOpenRouterDecisionModel,
+  isTypeSafeJevModel,
   LIMITS,
   type ModelPreset,
   type ModelPresetId,
   type ModelReasoning,
   type ModelRef,
   newId,
+  OPENROUTER_DECISION_MODELS,
   type Provider,
   type ProviderAddParams,
   type ProviderId,
@@ -158,6 +162,24 @@ const apiBase = (p: Provider) =>
     p.baseUrl ?? (p.kind === "anthropic" ? DEFAULT_ANTHROPIC_BASE_URL : "")
   ).replace(/\/+$/, "");
 
+const isOpenRouterProvider = (p: Provider): boolean => {
+  const base = apiBase(p);
+  if (!base) return false;
+  try {
+    return isComputerUseHost(new URL(base).hostname);
+  } catch {
+    return false;
+  }
+};
+
+function assertNotDecisionChatModel(model: string): void {
+  if (isOpenRouterDecisionModel(model)) {
+    throw invalid(
+      "model: OpenRouter Decision models use /api/v1/decisions and belong in the Computer Use brain slot, not a chat bot brain",
+    );
+  }
+}
+
 export function checkModel(
   storage: Pick<Storage, "providers">,
   userId: UserId,
@@ -280,8 +302,8 @@ function parseModelList(
       error: errInfo("bad_response", "the model list had no data array"),
     };
   const models = [
-    ...new Set(
-      list
+    ...new Set([
+      ...list
         .map((m) =>
           cleanModelId(
             typeof m === "object" && m !== null
@@ -295,7 +317,8 @@ function parseModelList(
             !(token && m.includes(token.access)) &&
             !(token?.id && m.includes(token.id)),
         ),
-    ),
+      ...(isOpenRouterProvider(p) ? OPENROUTER_DECISION_MODELS : []),
+    ]),
   ]
     .sort()
     .slice(0, MAX_MODELS);
@@ -683,6 +706,47 @@ export function createProviderService(options: ProviderServiceOptions) {
     return task;
   }
 
+  async function decisionTest(
+    p: Provider,
+    key: string | undefined,
+    model: string,
+    signal: AbortSignal,
+  ) {
+    const started = now();
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      "content-type": "application/json",
+      ...authHeaders(p, key ? { access: key } : undefined),
+      ...(isTypeSafeJevModel(model)
+        ? { "TypeSafe-Danger-Zone-Images": "true" }
+        : {}),
+    };
+    const res = await sendJson(
+      p,
+      `${apiBase(p)}/decisions`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          state: "Ping check: select yes.",
+          questions: {
+            ping: {
+              type: "choice",
+              instructions: "Select yes",
+              criteria: { yes: "Confirm ok", no: "Decline" },
+            },
+          },
+        }),
+      },
+      signal,
+    );
+    const latencyMs = Math.max(0, Math.round(now() - started));
+    if (!(res instanceof Response)) return { ok: false, latencyMs, error: res };
+    void res.body?.cancel().catch(() => {});
+    return { ok: true, latencyMs };
+  }
+
   async function chatTest(
     p: Provider,
     key: string | undefined,
@@ -881,7 +945,9 @@ export function createProviderService(options: ProviderServiceOptions) {
               "the provider refused this subscription; add an API-key provider for it instead",
             )
           : { ok: false, models: [], error: listed.error };
-      const chatty = listed.models.filter((m) => !NOT_CHAT.test(m));
+      const chatty = listed.models.filter(
+        (m) => !NOT_CHAT.test(m) && !isOpenRouterDecisionModel(m),
+      );
       const probeModel =
         chatty.find(isFreeModel) ?? chatty[0] ?? listed.models[0];
       const probe =
@@ -901,7 +967,19 @@ export function createProviderService(options: ProviderServiceOptions) {
         liveReasoning.set(p.id, { at: now(), models: listed.reasoning });
       const reasoning = reasoningView({ ...p, models: listed.models });
       const chat = params.chatModel
-        ? await chatTest(p, token?.access, params.chatModel, controller.signal)
+        ? isOpenRouterDecisionModel(params.chatModel)
+          ? await decisionTest(
+              p,
+              token?.access,
+              params.chatModel,
+              controller.signal,
+            )
+          : await chatTest(
+              p,
+              token?.access,
+              params.chatModel,
+              controller.signal,
+            )
         : undefined;
       const tried = chat ?? (probe?.error ? probe : undefined);
       return {
@@ -1188,6 +1266,7 @@ export function createProviderService(options: ProviderServiceOptions) {
     "bot.setModel": (conn, params) => {
       const u = conn.identity.userId;
       const model = params.model as ModelRef;
+      assertNotDecisionChatModel(model.model);
       checkModel(storage, u, model);
       const current = storage.bots.get(u, params.botId as BotId);
       if (!current || current.archivedAt !== undefined) throw notFound();

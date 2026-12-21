@@ -189,6 +189,12 @@ export interface ApprovalsOptions {
     conversationId: ConversationId,
   ) => { id: TaskId; sourceConversationId?: ConversationId | undefined } | null;
   onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
+  /** Invoked whenever an active screen_session grant is ended or evicted so live preview stops immediately. */
+  onScreenSessionEnded?: (grant: {
+    userId: UserId;
+    deviceId: DeviceId;
+    conversationId: ConversationId;
+  }) => void;
   alwaysAsk?: (deviceId: DeviceId, tool: string) => boolean;
   screenTool?: (tool: string) => boolean;
   /**
@@ -285,6 +291,30 @@ export function createApprovals(options: ApprovalsOptions) {
     return ids;
   };
 
+  const onScreenSessionEndedListeners = new Set<
+    (grant: {
+      userId: UserId;
+      deviceId: DeviceId;
+      conversationId: ConversationId;
+    }) => void
+  >();
+  if (options.onScreenSessionEnded) {
+    onScreenSessionEndedListeners.add(options.onScreenSessionEnded);
+  }
+  const notifyScreenSessionEnded = (grant: ScreenGrant): void => {
+    for (const cb of onScreenSessionEndedListeners) {
+      try {
+        cb({
+          userId: grant.userId,
+          deviceId: grant.deviceId,
+          conversationId: grant.conversationId,
+        });
+      } catch {
+        // Listener errors must never block approval settlement or teardown.
+      }
+    }
+  };
+
   const screenGrantFor = (
     call: CallToAuthorize,
     conversationId: ConversationId,
@@ -296,6 +326,7 @@ export function createApprovals(options: ApprovalsOptions) {
       if (!grant) continue;
       if (grant.expiresAt <= now()) {
         screenGrants.delete(key);
+        notifyScreenSessionEnded(grant);
         continue;
       }
       return grant;
@@ -310,8 +341,11 @@ export function createApprovals(options: ApprovalsOptions) {
     conversationId: ConversationId,
   ): { grant: ScreenGrant; evicted: ScreenGrant[] } => {
     const at = now();
-    for (const [k, g] of screenGrants) {
-      if (g.expiresAt <= at) screenGrants.delete(k);
+    for (const [k, g] of [...screenGrants]) {
+      if (g.expiresAt <= at) {
+        screenGrants.delete(k);
+        notifyScreenSessionEnded(g);
+      }
     }
     const key = screenGrantKey(userId, deviceId, botId, conversationId);
     screenGrants.delete(key);
@@ -329,7 +363,10 @@ export function createApprovals(options: ApprovalsOptions) {
       0,
       Math.max(0, own.length - MAX_SCREEN_SESSIONS_PER_USER),
     );
-    for (const g of evicted) screenGrants.delete(g.key);
+    for (const g of evicted) {
+      screenGrants.delete(g.key);
+      notifyScreenSessionEnded(g);
+    }
     return { grant, evicted };
   };
 
@@ -2181,6 +2218,7 @@ export function createApprovals(options: ApprovalsOptions) {
               });
             } catch (e) {
               screenGrants.delete(grant.key);
+              notifyScreenSessionEnded(grant);
               logger.warn("a screen-control grant couldn't be announced", {
                 error: e instanceof Error ? e.name : "unknown",
               });
@@ -2220,8 +2258,10 @@ export function createApprovals(options: ApprovalsOptions) {
             }
             screenGrants.delete(key);
             if (grant.expiresAt > now()) ended.push(grant);
+            else notifyScreenSessionEnded(grant);
           }
           if (ended.length > 0) {
+            for (const grant of ended) notifyScreenSessionEnded(grant);
             try {
               stream.commit((emit) => {
                 for (const grant of ended) {
@@ -2414,6 +2454,39 @@ export function createApprovals(options: ApprovalsOptions) {
     handler,
     policyForNewDevice,
     modeOf,
+    hasActiveScreenSession(
+      userId: UserId,
+      deviceId: DeviceId,
+      conversationId: ConversationId,
+    ): number | null {
+      const at = now();
+      const targetCids = new Set(linkedConversationIds(userId, conversationId));
+      let best: number | null = null;
+      for (const [key, grant] of screenGrants) {
+        if (grant.expiresAt <= at) {
+          screenGrants.delete(key);
+          notifyScreenSessionEnded(grant);
+          continue;
+        }
+        if (grant.userId !== userId || grant.deviceId !== deviceId) continue;
+        const grantCids = linkedConversationIds(userId, grant.conversationId);
+        if (!grantCids.some((c) => targetCids.has(c))) continue;
+        if (best === null || grant.expiresAt > best) best = grant.expiresAt;
+      }
+      return best;
+    },
+    onScreenSessionEnded(
+      listener: (grant: {
+        userId: UserId;
+        deviceId: DeviceId;
+        conversationId: ConversationId;
+      }) => void,
+    ): () => void {
+      onScreenSessionEndedListeners.add(listener);
+      return () => {
+        onScreenSessionEndedListeners.delete(listener);
+      };
+    },
     get pending() {
       let n = 0;
       for (const set of waiters.values()) n += set.size;

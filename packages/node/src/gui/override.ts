@@ -80,6 +80,7 @@ export class OverrideMonitor {
   private readonly doubleEscWindowMs: number;
   private readonly killSwitchLatchMs: number;
   private readonly onTrip: ((reason: OverrideReason) => void) | undefined;
+  private readonly tripListeners = new Set<(reason: OverrideReason) => void>();
 
   private lastBotPointer: BotPointer | undefined;
   private lastEscAt: number | undefined;
@@ -106,6 +107,14 @@ export class OverrideMonitor {
       options.killSwitchLatchMs ?? DEFAULT_KILL_SWITCH_LATCH_MS,
     );
     this.onTrip = options.onTrip;
+  }
+
+  /** Subscribes a listener invoked whenever an override or kill-switch trip occurs. */
+  addTripListener(listener: (reason: OverrideReason) => void): () => void {
+    this.tripListeners.add(listener);
+    return () => {
+      this.tripListeners.delete(listener);
+    };
   }
 
   /** Records where the helper last placed the pointer. */
@@ -251,5 +260,12 @@ export class OverrideMonitor {
       this.latchUntil = nextUntil;
     }
     this.onTrip?.(this.reason);
+    for (const listener of [...this.tripListeners]) {
+      try {
+        listener(this.reason);
+      } catch {
+        // Listener errors must never disrupt trip handling.
+      }
+    }
   }
 }

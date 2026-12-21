@@ -16,6 +16,7 @@ import { connectSessionBus, type DBusValue, Variant } from "./dbus.ts";
 import {
   type CommandResult,
   createXi2KeyParser,
+  GuiBackendError,
   type KeyWatcherProcess,
   type RunCommand,
   X11Backend,
@@ -28,16 +29,6 @@ const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
-
-/** A PNG with a size in its header, as a capture would be. */
-function png(width: number, height: number): Uint8Array {
-  const bytes = new Uint8Array(24);
-  const view = new DataView(bytes.buffer);
-  view.setUint32(0, 0x89504e47);
-  view.setUint32(16, width);
-  view.setUint32(20, height);
-  return bytes;
-}
 
 const text = (value: string): Uint8Array => new TextEncoder().encode(value);
 
@@ -79,27 +70,61 @@ function forCommand(
 const DISPLAY = ":0";
 
 describe("N-20 the X11 desktop", () => {
-  test("a capture is a PNG and its size comes from the picture", async () => {
-    const { run } = runner(forCommand({ import: { stdout: png(1280, 800) } }));
-    const shot = await new X11Backend({ display: DISPLAY, run }).screenshot();
-    expect(shot.width).toBe(1280);
-    expect(shot.height).toBe(800);
+  test("a native capture encodes PNG in-process and stop() detaches SHM cleanly", async () => {
+    let closed = false;
+    const rgba = new Uint8Array(16 * 12 * 4);
+    rgba.fill(180);
+    const backend = new X11Backend({
+      display: DISPLAY,
+      captureClient: {
+        async capture() {
+          return { rgba, width: 16, height: 12 };
+        },
+        close() {
+          closed = true;
+        },
+      },
+    });
+    const shot = await backend.screenshot();
+    expect(shot.width).toBe(16);
+    expect(shot.height).toBe(12);
     expect(shot.display).toBe("x11-0");
+    // Valid PNG magic header
+    expect(Array.from(shot.png.subarray(0, 4))).toEqual([
+      0x89, 0x50, 0x4e, 0x47,
+    ]);
+    backend.stop();
+    expect(closed).toBe(true);
   });
 
-  test("a desktop without ImageMagick's import is refused, not a crash", async () => {
-    const { run } = runner(
-      forCommand({ import: { missing: true }, magick: { missing: true } }),
-    );
-    const backend = new X11Backend({ display: DISPLAY, run });
+  test("an unreachable X11 display socket is refused with no_backend, not a crash", async () => {
+    const backend = new X11Backend({
+      display: DISPLAY,
+      captureClient: {
+        async capture() {
+          throw new GuiBackendError(
+            "no_backend",
+            "failed to connect to X11 socket",
+          );
+        },
+        close() {},
+      },
+    });
     await expect(backend.screenshot()).rejects.toMatchObject({
       code: "no_backend",
     });
   });
 
   test("a capture of another display is refused", async () => {
-    const { run } = runner(forCommand({ import: { stdout: png(1, 1) } }));
-    const backend = new X11Backend({ display: DISPLAY, run });
+    const backend = new X11Backend({
+      display: DISPLAY,
+      captureClient: {
+        async capture() {
+          return { rgba: new Uint8Array(4), width: 1, height: 1 };
+        },
+        close() {},
+      },
+    });
     await expect(backend.screenshot("x11-1")).rejects.toMatchObject({
       code: "display_not_found",
     });
@@ -490,5 +515,78 @@ describe("N-20 the X11 desktop", () => {
 
     expect(clicks).toEqual(["/btn", "/btn"]);
     expect(vaultQueries).toEqual([]);
+  });
+
+  test("X11Backend.releaseCapture() closes captureClient without killing the xinput double-Escape watcher, and screenshot() zeroes raw RGBA", async () => {
+    const override = new OverrideMonitor();
+    let watcherKilled = false;
+    let captureCloses = 0;
+    let streamController:
+      | ReadableStreamDefaultController<Uint8Array>
+      | undefined;
+    const stdout = new ReadableStream<Uint8Array>({
+      start(c) {
+        streamController = c;
+      },
+    });
+    const rawRgba = new Uint8Array(4 * 4 * 4).fill(123);
+    const backend = new X11Backend({
+      display: DISPLAY,
+      override,
+      spawnKeyWatcher: () => ({
+        stdout,
+        kill() {
+          watcherKilled = true;
+        },
+      }),
+      captureClient: {
+        async capture() {
+          return { rgba: rawRgba, width: 4, height: 4 };
+        },
+        close() {
+          captureCloses += 1;
+        },
+      },
+    });
+    cleanups.push(() => backend.stop());
+
+    backend.start();
+    const unsub = override.addTripListener(() => {
+      backend.releaseCapture();
+    });
+    cleanups.push(unsub);
+
+    const shot = await backend.screenshot();
+    expect(shot.width).toBe(4);
+    expect(rawRgba.every((b) => b === 0)).toBe(true);
+
+    const enc = new TextEncoder();
+    const sendDoubleEsc = () => {
+      streamController?.enqueue(
+        enc.encode(
+          "EVENT type 13 (RawKeyPress)\n    detail: 9\nEVENT type 13 (RawKeyPress)\n    detail: 9\n",
+        ),
+      );
+    };
+
+    // First double-Escape trips override -> releaseCapture() closes captureClient,
+    // but xinput watcher stays alive!
+    sendDoubleEsc();
+    await Bun.sleep(20);
+    expect(override.check()).toEqual({ ok: false, code: "kill_switch" });
+    expect(captureCloses).toBe(1);
+    expect(watcherKilled).toBe(false);
+
+    // Resume and send a SECOND double-Escape -> watcher still trips!
+    override.resume();
+    expect(override.check()).toEqual({ ok: true });
+    sendDoubleEsc();
+    await Bun.sleep(20);
+    expect(override.check()).toEqual({ ok: false, code: "kill_switch" });
+    expect(watcherKilled).toBe(false);
+
+    // stop() kills the watcher cleanly.
+    backend.stop();
+    expect(watcherKilled).toBe(true);
   });
 });

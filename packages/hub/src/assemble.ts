@@ -15,6 +15,7 @@ import type { GatewayAdapterRegistry } from "./gateways/index.ts";
 import { createHubStatus } from "./hub-status.ts";
 import { createNodeCatalog } from "./install/catalog.ts";
 import type { Logger } from "./log.ts";
+import type { LocalNodeBootstrapConfig } from "./pairing/local-bootstrap.ts";
 import type { ProviderService } from "./providers/index.ts";
 import type { PushSender } from "./push/index.ts";
 import type { RemovedRepoGrant } from "./storage/permission-grants.ts";
@@ -52,10 +53,15 @@ export interface AssembleOptions {
   commit?: string | undefined;
   /** Optional getter for the live bound port (handles ephemeral `BOKY_PORT=0`). */
   livePort?: () => number;
+  /** Desktop Local Hub loopback-only one-time node bootstrap credentials (never persisted/logged). */
+  localNodeBootstrap?: LocalNodeBootstrapConfig | undefined;
 }
 
 export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   const { logger } = options;
+  if (options.localNodeBootstrap) {
+    logger.addSecret(options.localNodeBootstrap.secret);
+  }
   const now = options.now ?? Date.now;
   let accounts: Accounts | undefined;
   let providers: ProviderService | undefined;
@@ -240,11 +246,13 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     modelFor,
     approvals: sec.approvals,
     progressJudge: sec.progressJudge,
+    harnessJudge: sec.harnessJudge,
     nodes: nodeW.nodes,
     hubNode: nodeW.hubNode,
     hubKey: nodeW.hubKey,
     browserHelp: nodeW.browserHelp,
     desktopHelp: nodeW.desktopHelp,
+    screenPreview: nodeW.screenPreview,
     terminalSessions: nodeW.terminalSessions,
     capabilities: caps,
     providers: prov.providers,
@@ -311,6 +319,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     nodes: nodeW.nodes,
     browserHelp: nodeW.browserHelp,
     desktopHelp: nodeW.desktopHelp,
+    screenPreview: nodeW.screenPreview,
     hubNode: nodeW.hubNode,
     hubKey: nodeW.hubKey,
     pairing: nodeW.pairing,
@@ -337,6 +346,9 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     capabilities: caps.capabilities,
     providers: prov.providers,
     desktop: nodeW.desktop,
+    hubKey: nodeW.hubKey,
+    pairing: nodeW.pairing,
+    localNodeBootstrap: options.localNodeBootstrap,
     remoteMcp: connW.remoteMcp,
     bridge: connW.bridge,
     gateways: connW.gateways,

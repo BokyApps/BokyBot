@@ -424,4 +424,35 @@ describe("device approval", () => {
     expect(revoked).toContain("Revoked");
     expect(revoked).not.toContain(">Revoke<");
   });
+
+  test("expired or disabled code lookup offers Cancel to exit and distinguishes disabled devices", async () => {
+    let closed = 0;
+    const view = rtl.render(
+      <DeviceApprove
+        client={{
+          deviceLookup: async () => {
+            throw Object.assign(new Error("forbidden"), {
+              code: ErrorCode.Forbidden,
+            });
+          },
+          deviceApprove: never,
+          deviceDeny: never,
+        }}
+        api={api}
+        totp={false}
+        initialCode="BDFG-HJKL"
+        onDone={() => {
+          closed += 1;
+        }}
+      />,
+    );
+    const q = rtl.within(view.container);
+    expect((await q.findByRole("alert")).textContent).toContain(
+      "Devices are turned off in Hub settings.",
+    );
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Cancel" }));
+    });
+    expect(closed).toBe(1);
+  });
 });

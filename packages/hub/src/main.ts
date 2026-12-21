@@ -3,6 +3,7 @@
 import { dropSecretEnv } from "./child-env.ts";
 import { ConfigError, hubPageOrigin, loadConfig } from "./config.ts";
 import { createLogger } from "./log.ts";
+import { parseLocalBootstrapEnv } from "./pairing/local-bootstrap.ts";
 import {
   MigrationError,
   StorageError,
@@ -78,10 +79,14 @@ try {
   throw err;
 }
 
+// Read Desktop Local Hub one-time node bootstrap credentials before stripping secret env vars.
+const localNodeBootstrap = parseLocalBootstrapEnv(process.env);
+
 // Read once, then gone from the process environment (SEC-23).
 dropSecretEnv(process.env);
 
 const logger = createLogger({ level: config.logLevel });
+if (localNodeBootstrap) logger.addSecret(localNodeBootstrap.secret);
 const [{ assembleHub }, { startHub }, { hubNodeUrl }] = await Promise.all([
   import("./assemble.ts"),
   import("./server.ts"),
@@ -90,7 +95,11 @@ const [{ assembleHub }, { startHub }, { hubNodeUrl }] = await Promise.all([
 
 let assembled: Awaited<ReturnType<typeof assembleHub>>;
 try {
-  assembled = await assembleHub(config, { logger, syncLogLevel: true });
+  assembled = await assembleHub(config, {
+    logger,
+    syncLogLevel: true,
+    localNodeBootstrap,
+  });
 } catch (err) {
   if (err instanceof MigrationError) {
     process.stderr.write(
