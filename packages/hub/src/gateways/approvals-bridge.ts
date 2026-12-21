@@ -3,6 +3,7 @@
  * scrubbed card formatting, and 4-wall approval verification.
  */
 import { createHmac, randomBytes as cryptoRandomBytes } from "node:crypto";
+import { COMPUTER_USE_SESSION_TOOLS } from "@bokybot/node/tools";
 import {
   type Approval,
   ApprovalId,
@@ -549,12 +550,21 @@ export function createGatewayApprovalBridge(deps: GatewayApprovalBridgeDeps) {
         return;
       }
       resolving.add(approval.id);
+      const useScreenSession =
+        event.decision === "approve" &&
+        approval.permissionGrant === undefined &&
+        approval.deviceId !== undefined &&
+        approval.privileged !== true &&
+        (COMPUTER_USE_SESSION_TOOLS as readonly string[]).includes(
+          approval.tool,
+        );
+      const scope = useScreenSession ? "screen_session" : "once";
       try {
         await dispatch(row.user_id, "approval.respond", {
           approvalId: approval.id,
           argsHash: approval.argsHash,
           decision: event.decision,
-          scope: "once",
+          scope,
         });
         deps.store.transitionApproval(
           approval.id,
@@ -562,7 +572,13 @@ export function createGatewayApprovalBridge(deps: GatewayApprovalBridgeDeps) {
           deps.now(),
         );
         await event
-          .ack?.(event.decision === "approve" ? "Approved." : "Denied.")
+          .ack?.(
+            event.decision === "approve"
+              ? useScreenSession
+                ? "Approved — screen control for 10 minutes."
+                : "Approved."
+              : "Denied.",
+          )
           .catch(() => {});
       } catch (err) {
         if (err instanceof RpcError && err.code === ErrorCode.ReauthRequired) {

@@ -702,10 +702,18 @@ export const socketTransport: HelperTransport = {
             done(reply);
           },
           error() {
-            settle(new GuiExchangeError("gui_unavailable"));
+            settle(
+              new GuiExchangeError(
+                received > 0 ? "gui_bad_response" : "gui_unavailable",
+              ),
+            );
           },
           close() {
-            settle(new GuiExchangeError("gui_unavailable"));
+            settle(
+              new GuiExchangeError(
+                received > 0 ? "gui_bad_response" : "gui_unavailable",
+              ),
+            );
           },
         },
       }).catch(() => settle(new GuiExchangeError("gui_unavailable")));

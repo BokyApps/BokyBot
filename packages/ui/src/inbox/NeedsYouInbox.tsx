@@ -564,6 +564,55 @@ export function NeedsYouInbox({
                             </span>
                           </button>
                         </>
+                      ) : canScreenSession(approval) ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onRespondApproval(
+                                approval,
+                                "approve",
+                                "screen_session",
+                              )
+                            }
+                            className="min-h-9 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
+                          >
+                            Allow {SCREEN_SESSION_MINUTES}m
+                            <span aria-hidden="true" className="kbd-hint">
+                              {" "}
+                              (Y)
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onRespondApproval(
+                                approval,
+                                "approve",
+                                "once",
+                              )
+                            }
+                            className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
+                          >
+                            Once
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onRespondApproval(approval, "deny", "once")
+                            }
+                            className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
+                          >
+                            Deny
+                            <span aria-hidden="true" className="kbd-hint">
+                              {" "}
+                              (D)
+                            </span>
+                          </button>
+                        </>
                       ) : (
                         <>
                           <button
@@ -598,25 +647,6 @@ export function NeedsYouInbox({
                               className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
                             >
                               Always
-                              <span aria-hidden="true" className="kbd-hint">
-                                {" "}
-                                (A)
-                              </span>
-                            </button>
-                          ) : canScreenSession(approval) ? (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void onRespondApproval(
-                                  approval,
-                                  "approve",
-                                  "screen_session",
-                                )
-                              }
-                              className="min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
-                            >
-                              Allow {SCREEN_SESSION_MINUTES}m
                               <span aria-hidden="true" className="kbd-hint">
                                 {" "}
                                 (A)

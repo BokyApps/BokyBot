@@ -836,4 +836,47 @@ describe("macOS (darwin)", () => {
     expect(failed.error?.code).toBe("launch_failed");
     expect(failed.error?.message).toContain("Unable to find application");
   });
+
+  test("Flatpak exported desktop entries prefer `flatpak run <id>` over `gio launch` when flatpak is installed", async () => {
+    const rec = recorder();
+    const desktopPath =
+      "/var/lib/flatpak/exports/share/applications/com.stremio.Stremio.desktop";
+    const h = harness({
+      platform: "linux",
+      home,
+      env: {},
+      exists: (p) => p === desktopPath,
+      which: (cmd) =>
+        cmd === "flatpak"
+          ? "/usr/bin/flatpak"
+          : cmd === "gio"
+            ? "/usr/bin/gio"
+            : undefined,
+      spawn: rec.spawn,
+      session: async () => WAYLAND,
+      launchGraceMs: 5,
+    });
+    const out = await h.call({ app: "com.stremio.Stremio" });
+    expect(out.status).toBe("ok");
+    expect(rec.calls).toHaveLength(1);
+    expect(rec.calls[0]?.file).toBe("/usr/bin/flatpak");
+    expect(rec.calls[0]?.args).toEqual(["run", "com.stremio.Stremio"]);
+
+    // Falls back to gio launch if flatpak binary is unavailable.
+    const rec2 = recorder();
+    const hFallback = harness({
+      platform: "linux",
+      home,
+      env: {},
+      exists: (p) => p === desktopPath,
+      which: (cmd) => (cmd === "gio" ? "/usr/bin/gio" : undefined),
+      spawn: rec2.spawn,
+      session: async () => WAYLAND,
+      launchGraceMs: 5,
+    });
+    const out2 = await hFallback.call({ app: "com.stremio.Stremio" });
+    expect(out2.status).toBe("ok");
+    expect(rec2.calls[0]?.file).toBe("/usr/bin/gio");
+    expect(rec2.calls[0]?.args).toEqual(["launch", desktopPath]);
+  });
 });
