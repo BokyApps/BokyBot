@@ -47,6 +47,7 @@ import {
   judgeChain,
 } from "../approvals/judge-chain.ts";
 import { type Approvals, createApprovals } from "../approvals/service.ts";
+import { pickFastUtilityModel } from "../approvals/utility-model.ts";
 import { BOOTSTRAP_USER_ID, createTokenAuthenticator } from "../auth.ts";
 import { CHANGE_POWER_TOOL } from "../bots/config-tools.ts";
 import { sweepExpiredTopics } from "../conversations/topics.ts";
@@ -244,6 +245,23 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
             ? { providerId: b.brain.providerId, model: b.brain.model }
             : null));
       if (ref) {
+        if (purpose === "approval" && deps.resolveBrainApi) {
+          const provider = storage.providers.getUsable(userId, ref.providerId);
+          const fast = provider
+            ? pickFastUtilityModel(provider, ref.model)
+            : null;
+          if (fast) {
+            const fastRef: ModelRef = {
+              providerId: ref.providerId,
+              model: fast,
+            };
+            api(source, fastRef, () =>
+              approvalModelUsable(storage, userId, fastRef)
+                ? (deps.resolveBrainApi?.(userId, fastRef, b.id) ?? null)
+                : null,
+            );
+          }
+        }
         api(source, ref, () =>
           approvalModelUsable(storage, userId, ref)
             ? modelFor(b, userId)

@@ -74,6 +74,8 @@ interface Harness {
   sentTo: { userId: UserId; type: Event["type"] }[];
   /** Each event whole, for the tests that read its payload. */
   sent: { userId: UserId; event: EventInput }[];
+  /** Live-only events (such as `run.text` streaming deltas). */
+  live: { userId: UserId; event: EventInput }[];
 }
 
 function harness(
@@ -105,7 +107,11 @@ function harness(
   const events: Event["type"][] = [];
   const sentTo: Harness["sentTo"] = [];
   const sent: Harness["sent"] = [];
+  const live: Harness["live"] = [];
   const stream = {
+    emitLive: (userId: UserId, event: EventInput) => {
+      live.push({ userId, event });
+    },
     commit: <T>(
       fn: (emit: Parameters<Parameters<typeof real.commit>[0]>[0]) => T,
     ) =>
@@ -242,6 +248,7 @@ function harness(
     llm,
     sentTo,
     sent,
+    live,
   };
 }
 
@@ -4829,5 +4836,184 @@ describe("RD-01/RD-05: a hand-over call gets a transport deadline that covers it
     await ask(h);
     // No explicit deadline: the router's default (60 s) applies, as before.
     expect(h.routed[0]?.timeoutMs).toBeUndefined();
+  });
+});
+
+describe("Benchmark improvements: pre-tool text stripping, cross-turn tool history, and parallel read-only calls", () => {
+  test("pre-tool text cleared from live reply stream is omitted from assistant history so the model knows the user saw nothing", async () => {
+    const table =
+      "| Metric | Total |\n|---|---|\n| Revenue | $42,000 |\n| Net | $18,500 |";
+    const h = harness(
+      [
+        reply({
+          text: table,
+          toolCalls: [
+            { name: "files_list", args: { path: "/reports", device: "pc" } },
+          ],
+        }),
+        reply({ text: `Final summary:\n${table}` }),
+      ],
+      { botTools: ["files_list"] },
+    );
+    const { run, messages, steps } = await ask(
+      h,
+      "Summarize and check reports",
+    );
+    expect(run.status).toBe("succeeded");
+    // Live reply streamer emitted pre-tool text, cleared it ("") when the tool call arrived,
+    // and then streamed the final answer.
+    const liveTexts = h.live
+      .filter((e) => e.event.type === "run.text")
+      .map((e) => (e.event.type === "run.text" ? e.event.data.text : ""));
+    expect(liveTexts[0]?.startsWith("| Metric")).toBe(true);
+    expect(liveTexts).toContain("");
+    expect(liveTexts.at(-1)).toBe(`Final summary:\n${table}`);
+    // Trace still records the pre-tool narration as an info note.
+    expect(
+      steps.some(
+        (s) => s.kind === "note" && s.level === "info" && s.text === table,
+      ),
+    ).toBe(true);
+    // On the second LLM request, the assistant tool-call message has content: "" (NOT the hidden table).
+    const secondReq = h.llm.requests[1]?.messages ?? [];
+    const toolCallAsst = secondReq.find(
+      (m) => m.role === "assistant" && (m.toolCalls?.length ?? 0) > 0,
+    );
+    expect(toolCallAsst).toBeDefined();
+    expect(toolCallAsst?.content).toBe("");
+    // User-facing messages hold only the final answer.
+    expect(messages.at(-1)?.text).toBe(`Final summary:\n${table}`);
+  });
+
+  test("cross-turn tool history rehydrates monotonically with byte-identical prefix across Turn 2 and Turn 3 while keeping UI messages clean", async () => {
+    const h = harness(
+      [
+        reply({
+          toolCalls: [
+            { name: "files_list", args: { path: "/alpha", device: "pc" } },
+          ],
+        }),
+        reply({ text: "Alpha has notes/." }),
+        reply({
+          toolCalls: [
+            { name: "files_list", args: { path: "/beta", device: "pc" } },
+          ],
+        }),
+        reply({ text: "Beta has reports/." }),
+        reply({ text: "Both checked." }),
+      ],
+      {
+        botTools: ["files_list"],
+        routerResult: (req) => ({
+          output: req.args.path === "/alpha" ? "alpha-file.md" : "beta-file.md",
+        }),
+      },
+    );
+
+    await ask(h, "Check alpha");
+    await ask(h, "Check beta");
+    const { messages: uiMessages } = await ask(h, "Recap both");
+
+    // Request 2 is the start of Turn 2; Request 4 is the start of Turn 3.
+    const turn2Start = h.llm.requests[2]?.messages ?? [];
+    const turn3Start = h.llm.requests[4]?.messages ?? [];
+
+    // Turn 2 sees Turn 1's rehydrated tool call and tool result.
+    expect(
+      turn2Start.some(
+        (m) => m.role === "tool" && m.content.includes("alpha-file.md"),
+      ),
+    ).toBe(true);
+    // Turn 3 sees BOTH Turn 1 and Turn 2's tool results.
+    expect(
+      turn3Start.some(
+        (m) => m.role === "tool" && m.content.includes("beta-file.md"),
+      ),
+    ).toBe(true);
+    // Byte-for-byte identical prefix between Turn 2 start and Turn 3 start!
+    expect(JSON.stringify(turn3Start.slice(0, turn2Start.length))).toBe(
+      JSON.stringify(turn2Start),
+    );
+    // UI messages table stays clean: only user and final assistant messages.
+    expect(
+      uiMessages.every((m) => m.role === "user" || m.role === "assistant"),
+    ).toBe(true);
+  });
+
+  test("read-only tool calls in a single turn run concurrently in deterministic call order, while exec calls serialize as a barrier", async () => {
+    const order: string[] = [];
+    let inFlightReads = 0;
+    let maxConcurrentReads = 0;
+    const bothReadsStarted = Promise.withResolvers<void>();
+    const releaseFirstRead = Promise.withResolvers<void>();
+
+    const h = harness(
+      [
+        reply({
+          toolCalls: [
+            { name: "files_list", args: { path: "/slow", device: "pc" } },
+            { name: "files_list", args: { path: "/fast", device: "pc" } },
+            { name: "shell", args: { command: "echo after", device: "pc" } },
+            { name: "files_list", args: { path: "/tail", device: "pc" } },
+          ],
+        }),
+        reply({ text: "All four done." }),
+      ],
+      {
+        botTools: ["files_list", "shell"],
+        routerResult: async (req) => {
+          if (req.tool === "files_list") {
+            const p = String(req.args.path);
+            order.push(`start:${p}`);
+            inFlightReads++;
+            if (inFlightReads > maxConcurrentReads) {
+              maxConcurrentReads = inFlightReads;
+            }
+            if (p === "/slow") {
+              // Wait until /fast has started concurrently before finishing /slow.
+              await bothReadsStarted.promise;
+              await releaseFirstRead.promise;
+            } else if (p === "/fast") {
+              bothReadsStarted.resolve();
+              // Yield a microtask then release /slow after /fast finishes.
+              queueMicrotask(() => releaseFirstRead.resolve());
+            }
+            inFlightReads--;
+            order.push(`end:${p}`);
+            return { output: `listed:${p}` };
+          }
+          // Exec call MUST start only after both preceding reads finished!
+          order.push(`start:shell:${String(req.args.command)}`);
+          expect(inFlightReads).toBe(0);
+          order.push(`end:shell:${String(req.args.command)}`);
+          return { output: "ran:echo after" };
+        },
+      },
+    );
+
+    const { run } = await ask(h, "Run mixed read and exec calls");
+    expect(run.status).toBe("succeeded");
+
+    // 1. Both leading read calls ran concurrently!
+    expect(maxConcurrentReads).toBe(2);
+    // 2. Shell ran strictly AFTER both /slow and /fast finished, and BEFORE /tail started!
+    const shellStart = order.indexOf("start:shell:echo after");
+    expect(shellStart).toBeGreaterThan(order.indexOf("end:/slow"));
+    expect(shellStart).toBeGreaterThan(order.indexOf("end:/fast"));
+    expect(order.indexOf("start:/tail")).toBeGreaterThan(
+      order.indexOf("end:shell:echo after"),
+    );
+    // 3. Shell saw tainted: true because preceding read batch completed before shell was authorized!
+    const shellAuth = h.authorized.find((a) => a.tool.name === "shell");
+    expect(shellAuth?.tainted).toBe(true);
+    // 4. Tool results arrived in exact calls[0..3] order despite /fast finishing before /slow!
+    const toolMsgs = (h.llm.requests[1]?.messages ?? []).filter(
+      (m) => m.role === "tool",
+    );
+    expect(toolMsgs).toHaveLength(4);
+    expect(toolMsgs[0]?.content).toContain("listed:/slow");
+    expect(toolMsgs[1]?.content).toContain("listed:/fast");
+    expect(toolMsgs[2]?.content).toContain("ran:echo after");
+    expect(toolMsgs[3]?.content).toContain("listed:/tail");
   });
 });

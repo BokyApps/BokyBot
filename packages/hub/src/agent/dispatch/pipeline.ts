@@ -29,6 +29,11 @@ import {
   validateArgs,
 } from "@bokybot/protocol";
 import { isExternalPrivateReadDenied } from "../../approvals/external-scopes.ts";
+import {
+  isBenignLocalDirectoryListing,
+  isLocalWorkspaceFileOp,
+  isSafeLocalTestCommand,
+} from "../../approvals/local-workspace.ts";
 import { effectiveCommandRisk } from "../../approvals/shell-risk.ts";
 import type { Logger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
@@ -51,6 +56,7 @@ import { clipForModel } from "../context.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AgentLoopOptions, Authorization } from "../loop.ts";
 import { ORDER_TOOL } from "../order.ts";
+import { recordRunTaintProvenance } from "../provenance.ts";
 import { reaches } from "../reach.ts";
 import type { RunAccess } from "../runs/access.ts";
 import {
@@ -334,6 +340,10 @@ export function createToolExecutionPipeline(
       });
     }
     state.markTainted(carried);
+    recordRunTaintProvenance(runId, {
+      tainted: state.tainted,
+      externalTaint: state.externalTaint,
+    });
     ctx.putStep({ ...step, endedAt: now() });
 
     const found = ctx.foundIn(
@@ -618,6 +628,10 @@ export function createToolExecutionPipeline(
     if (ownHubStore) {
       decision = { decision: "allow" };
     } else {
+      recordRunTaintProvenance(runId, {
+        tainted: state.tainted,
+        externalTaint: state.externalTaint,
+      });
       try {
         decision = await ctx.authorize({
           userId,
@@ -1009,7 +1023,43 @@ export function createToolExecutionPipeline(
       );
       if (dropped) ctx.note("warn", SUDO_DROPPED_MESSAGES[dropped]);
     }
-    state.markTainted([sourceOf(spec.name)]);
+    const targetDevice =
+      ctx.directory.handles.find((h) => h.device.id === result.deviceId)
+        ?.device ?? null;
+    const currentBot = liveBot();
+    const ownDevice = targetDevice !== null && targetDevice.userId === userId;
+    const benignLocalListing =
+      ownDevice &&
+      result.status === "ok" &&
+      isBenignLocalDirectoryListing(
+        spec.name,
+        valid.args,
+        currentBot,
+        targetDevice,
+      );
+    const localWorkspaceReadOrTest =
+      ownDevice &&
+      (isLocalWorkspaceFileOp(
+        spec.name,
+        valid.args,
+        currentBot,
+        targetDevice,
+      ) ||
+        (spec.name === "shell" &&
+          typeof valid.args.command === "string" &&
+          isSafeLocalTestCommand(
+            valid.args.command,
+            valid.args.cwd,
+            currentBot,
+            targetDevice,
+            targetDevice?.info?.os,
+          )));
+    const wroteFile = spec.name === "files_write" || spec.name === "files_edit";
+    if (!benignLocalListing) {
+      state.markTainted([sourceOf(spec.name)], {
+        localWorkspace: localWorkspaceReadOrTest,
+      });
+    }
     if (step?.kind === "tool_call") ctx.putStep({ ...step, endedAt: now() });
 
     const [place] =
@@ -1047,6 +1097,16 @@ export function createToolExecutionPipeline(
           ? ctx.untrustedError({ ...raw, message: masked(raw.message) }, found)
           : undefined,
       };
+    });
+    // Defense in depth: if credential quarantine held or redacted a secret in tool output,
+    // immediately escalate taint provenance to external/untrusted.
+    if (cleaned.includes("[secret held:") || cleaned.includes("[redacted]")) {
+      state.markTainted([sourceOf(spec.name)]);
+    }
+    recordRunTaintProvenance(runId, {
+      tainted: state.tainted,
+      externalTaint: state.externalTaint,
+      wroteInRun: wroteFile,
     });
     const output = clip(cleaned, LIMITS.toolOutput);
     if (spec.name.startsWith("terminal_") && !confined) {

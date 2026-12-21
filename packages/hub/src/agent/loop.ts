@@ -192,7 +192,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     storage,
     attachments: options.attachments,
     historyLimit: limits.historyLimit,
+    toolOutputChars: limits.toolOutputChars,
     held: sanitizers.held,
+    scrub: sanitizers.scrub,
     waitingMessageIds: (conversationId) =>
       chat.waitingMessageIds(conversationId),
   });
@@ -521,6 +523,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           userId,
           conversationId,
           run.triggerMessageId,
+          undefined,
+          bot.id,
         );
 
     if (!delegation && !runtimeBrain && run.triggerMessageId) {

@@ -236,7 +236,13 @@ describe("H-24 request: what goes on the wire", () => {
     expect(req?.body).toEqual({
       model: "claude-sonnet-4-5",
       max_tokens: 4096,
-      system: "be brief",
+      system: [
+        {
+          type: "text",
+          text: "be brief",
+          cache_control: { type: "ephemeral" },
+        },
+      ],
       stream: true,
       messages: [
         { role: "user", content: [{ type: "text", text: "list ~ on the vm" }] },
@@ -248,6 +254,7 @@ describe("H-24 request: what goes on the wire", () => {
               id: "toolu_1",
               name: "files_list",
               input: { path: "~" },
+              cache_control: { type: "ephemeral" },
             },
           ],
         },
@@ -267,6 +274,7 @@ describe("H-24 request: what goes on the wire", () => {
           name: "files_list",
           description: "List a directory",
           input_schema: { type: "object", properties: {} },
+          cache_control: { type: "ephemeral" },
         },
       ],
     });
@@ -1135,5 +1143,85 @@ describe("H-24 sse: the shared reader", () => {
       out.push(data);
     }
     expect(out).toEqual(['{"type":"x"}', '{"type":"y"}']);
+  });
+});
+
+describe("Anthropic usage totals, cacheControl opt-out, disableReasoning, and maxTokens cap", () => {
+  test("reports total inputTokens = uncached + cache_read + cache_creation so pricing never double-subtracts", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        {
+          type: "message_start",
+          message: {
+            usage: {
+              input_tokens: 100,
+              cache_read_input_tokens: 800,
+              cache_creation_input_tokens: 250,
+              output_tokens: 1,
+            },
+          },
+        },
+        textStart(),
+        textDelta("cached answer"),
+        blockStop(),
+        messageDelta("end_turn", 42),
+        messageStop,
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toContainEqual({
+      type: "usage",
+      inputTokens: 1150,
+      outputTokens: 42,
+      cachedInputTokens: 800,
+      cacheWriteInputTokens: 250,
+    });
+  });
+
+  test("cacheControl: false leaves system as plain string and omits cache_control breakpoints", async () => {
+    const { fetch, sent } = fakeFetch({
+      parts: sse([start(), textDelta("ok"), messageStop]),
+    });
+    await collect(
+      provider(fetch).stream({
+        model: "claude-sonnet-4-5",
+        cacheControl: false,
+        messages: [
+          { role: "system", content: "be brief" },
+          { role: "user", content: "first" },
+          { role: "assistant", content: "ack" },
+          { role: "user", content: "second" },
+        ],
+        tools: [
+          {
+            name: "ping",
+            description: "Ping",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+      }),
+    );
+    expect(sent[0]?.body.system).toBe("be brief");
+    expect(JSON.stringify(sent[0]?.body)).not.toContain("cache_control");
+  });
+
+  test("disableReasoning skips thinking/output_config, preserves temperature, and maxTokens caps body.max_tokens", async () => {
+    const { fetch, sent } = fakeFetch({
+      parts: sse([start(), textDelta("ok"), messageStop]),
+    });
+    await collect(
+      provider(fetch, { maxTokens: 4096 }).stream({
+        ...ask,
+        thinkingBudget: 2048,
+        reasoningEffort: "high",
+        disableReasoning: true,
+        temperature: 0,
+        maxTokens: 256,
+      }),
+    );
+    expect(sent[0]?.body.thinking).toBeUndefined();
+    expect(sent[0]?.body.output_config).toBeUndefined();
+    expect(sent[0]?.body.temperature).toBe(0);
+    expect(sent[0]?.body.max_tokens).toBe(256);
   });
 });

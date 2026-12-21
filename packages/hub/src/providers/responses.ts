@@ -1,4 +1,5 @@
 // H-17/D-01: Streaming OpenAI Responses API adapter for subscription sign-in providers.
+
 import { randomUUID } from "node:crypto";
 import { ReasoningEffort } from "@bokybot/protocol";
 import type { Logger } from "../log.ts";
@@ -7,6 +8,7 @@ import {
   type ProviderLimits,
   statusCode,
 } from "./openai-compatible.ts";
+import { clampEffort, fallbackReasoning } from "./reasoning.ts";
 import { readSse } from "./sse.ts";
 import type {
   FetchLike,
@@ -27,11 +29,13 @@ import {
   isObject,
   type Json,
   nonNegInt,
+  nonNegNum,
   parseChunkJson,
   readStreamText,
   runWithIdleTimeout,
   safeErrorId,
   TurnBase,
+  type UsageInfo,
 } from "./wire.ts";
 
 export interface ResponsesOptions {
@@ -325,8 +329,28 @@ function requestBody(request: LlmRequest, defaultInstructions?: string): Json {
     stream: true,
     store: false,
   };
-  if (request.reasoningEffort !== undefined)
+  let minReasoningActive = false;
+  if (request.disableReasoning) {
+    const table = fallbackReasoning(
+      { kind: "openai-compatible", baseUrl: "https://api.openai.com/v1" },
+      request.model,
+    );
+    const minEffort = table ? clampEffort("none", table) : undefined;
+    if (minEffort !== undefined) {
+      body.reasoning = { effort: minEffort };
+      if (minEffort !== "none") minReasoningActive = true;
+    }
+  } else if (request.reasoningEffort !== undefined) {
     body.reasoning = { effort: request.reasoningEffort };
+  }
+  if (
+    request.maxTokens !== undefined &&
+    Number.isInteger(request.maxTokens) &&
+    request.maxTokens > 0
+  )
+    body.max_output_tokens = minReasoningActive
+      ? Math.max(request.maxTokens, 1024)
+      : request.maxTokens;
   if (instructions !== "") body.instructions = instructions;
   if (request.tools?.length) body.tools = request.tools.map(toWireTool);
   return body;
@@ -381,7 +405,7 @@ const toWireTool = (tool: LlmToolDef): Json => ({
 
 class ResponseTurn extends TurnBase {
   #finish: LlmFinishReason | undefined;
-  #usage: { inputTokens: number; outputTokens: number } | undefined;
+  #usage: UsageInfo | undefined;
   #effort: ReasoningEffort | undefined;
   finished = false;
 
@@ -426,8 +450,28 @@ class ResponseTurn extends TurnBase {
         if (usage) {
           const inputTokens = nonNegInt(usage.input_tokens);
           const outputTokens = nonNegInt(usage.output_tokens);
-          if (inputTokens !== undefined && outputTokens !== undefined)
-            this.#usage = { inputTokens, outputTokens };
+          if (inputTokens !== undefined && outputTokens !== undefined) {
+            const inputDetails = isObject(usage.input_tokens_details)
+              ? usage.input_tokens_details
+              : undefined;
+            const outputDetails = isObject(usage.output_tokens_details)
+              ? usage.output_tokens_details
+              : undefined;
+            const cachedInputTokens = nonNegInt(inputDetails?.cached_tokens);
+            const reasoningTokens = nonNegInt(outputDetails?.reasoning_tokens);
+            const costUsd = nonNegNum(usage.cost);
+            this.#usage = {
+              inputTokens,
+              outputTokens,
+              ...(cachedInputTokens !== undefined && cachedInputTokens > 0
+                ? { cachedInputTokens }
+                : {}),
+              ...(reasoningTokens !== undefined && reasoningTokens > 0
+                ? { reasoningTokens }
+                : {}),
+              ...(costUsd !== undefined ? { costUsd } : {}),
+            };
+          }
         }
         const reasoning = isObject(response.reasoning)
           ? ReasoningEffort.safeParse(response.reasoning.effort)

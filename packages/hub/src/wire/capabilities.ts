@@ -1,6 +1,7 @@
 /** RF-12: provider, memory, wiki, skill learner/curator, registry, recipes, and capability wiring. */
 import type { Bot, UserId } from "@bokybot/protocol";
 import type { Approvals } from "../approvals/service.ts";
+import { resolveUtilityModelForBot } from "../approvals/utility-model.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import { claudeCapabilityRun } from "../capabilities/claude.ts";
 import { grokCapabilityRun, grokMediaRun } from "../capabilities/grok.ts";
@@ -165,8 +166,15 @@ export async function wireCapabilities(
     logger,
     now,
   };
+  const learnerProvider = resolveUtilityModelForBot({
+    storage,
+    modelFor,
+    resolveRef: (userId, ref, botId) =>
+      deps.providers.resolveRef(userId, ref, botId, undefined, userId),
+  });
   const learner = createLearner({
     ...skillBase,
+    provider: learnerProvider,
     stream,
     hold: quarantine.hold,
   });

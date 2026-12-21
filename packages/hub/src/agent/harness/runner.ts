@@ -337,6 +337,8 @@ export async function executeRuntime(
         userId,
         conversationId,
         run.triggerMessageId,
+        undefined,
+        bot.id,
       );
   markTainted(delegation ? delegation.taint : (past?.taint ?? []));
   if (bot.userId !== userId) markTainted(["other_user"]);
@@ -965,6 +967,21 @@ export async function executeRuntime(
         if (event.cachedInputTokens) {
           usage.cachedInputTokens =
             (usage.cachedInputTokens ?? 0) + event.cachedInputTokens;
+        }
+        if (event.cacheWriteInputTokens) {
+          usage.cacheWriteInputTokens =
+            (usage.cacheWriteInputTokens ?? 0) + event.cacheWriteInputTokens;
+        }
+        if (event.reasoningTokens) {
+          usage.reasoningTokens =
+            (usage.reasoningTokens ?? 0) + event.reasoningTokens;
+        }
+        if (
+          typeof event.costUsd === "number" &&
+          Number.isFinite(event.costUsd) &&
+          event.costUsd >= 0
+        ) {
+          usage.costUsd = (usage.costUsd ?? 0) + event.costUsd;
         }
       } else if (event.type === "image") {
         const mediaType = attachmentMediaType(event.bytes);

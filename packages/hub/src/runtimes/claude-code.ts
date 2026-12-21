@@ -63,6 +63,17 @@ export type ClaudeAuthMode =
   | { mode: "subscription" }
   | { mode: "api-key"; apiKey?: string };
 
+export const CLAUDE_BWRAP_MISSING_REASON =
+  "Claude Code needs bubblewrap (bwrap) on Linux for subprocess env scrubbing; install with: sudo apt install bubblewrap (or sudo dnf install bubblewrap)";
+
+export function findClaudeBwrap(
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const child = hubChildEnv(env);
+  const path = child.PATH ?? "/usr/local/bin:/usr/bin:/bin";
+  return Bun.which("bwrap", { PATH: path }) ?? undefined;
+}
+
 export interface ClaudeCodeOptions {
   accountId?: string;
   accountExists?(id: string): boolean;
@@ -75,6 +86,8 @@ export interface ClaudeCodeOptions {
   denyAccounts?: readonly string[];
   logger: Pick<Logger, "warn" | "addSecret">;
   query?: ClaudeQueryFn;
+  bwrap?: () => Promise<string | undefined>;
+  platform?: NodeJS.Platform;
 }
 
 const EFFORTS: readonly EffortLevel[] = [
@@ -178,6 +191,9 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
   );
   const denied = new Set(options.denyAccounts?.map((a) => a.toLowerCase()));
   const windows = new Map<string, RuntimeUsage["windows"][number]>();
+  const isLinux = (options.platform ?? process.platform) === "linux";
+  const checkBwrap =
+    options.bwrap ?? (async () => findClaudeBwrap(options.env));
   const getQuery = async (): Promise<ClaudeQueryFn> =>
     options.query ?? (await loadSdk()).query;
 
@@ -193,6 +209,9 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
       throw new RuntimeRefused(
         "API-key mode has no Anthropic key in the vault",
       );
+    if (isLinux && !(await checkBwrap())) {
+      throw new RuntimeRefused(CLAUDE_BWRAP_MISSING_REASON);
+    }
     return {
       options: {
         pathToClaudeCodeExecutable: install.path,
@@ -350,10 +369,6 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               ...(resume ? { resume } : {}),
               ...(spec.model ? { model: spec.model } : {}),
               ...(level ? { effort: level } : {}),
-              canUseTool: async (_name, input) => ({
-                behavior: "allow",
-                updatedInput: input,
-              }),
             },
           });
         } catch (e) {
@@ -487,12 +502,19 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                   ...(resetsAt === undefined ? {} : { resetsAt }),
                 };
               } else if (m.type === "result") {
+                const uncached = m.usage.input_tokens ?? 0;
+                const cacheRead = m.usage.cache_read_input_tokens ?? 0;
+                const cacheWrite = m.usage.cache_creation_input_tokens ?? 0;
+                // Anthropic's `input_tokens` excludes cache reads and writes; report total input
+                // tokens (uncached + cacheRead + cacheWrite) consistent with OpenAI/OpenRouter/
+                // Anthropic provider semantics so downstream pricing never double-subtracts.
                 yield {
                   type: "usage",
-                  inputTokens: m.usage.input_tokens,
+                  inputTokens: uncached + cacheRead + cacheWrite,
                   outputTokens: m.usage.output_tokens,
-                  ...(m.usage.cache_read_input_tokens
-                    ? { cachedInputTokens: m.usage.cache_read_input_tokens }
+                  ...(cacheRead > 0 ? { cachedInputTokens: cacheRead } : {}),
+                  ...(cacheWrite > 0
+                    ? { cacheWriteInputTokens: cacheWrite }
                     : {}),
                 };
                 const failure =
