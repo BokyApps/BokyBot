@@ -213,6 +213,7 @@ EOF
 
     systemctl --user daemon-reload
     systemctl --user enable bokybot-node.service >/dev/null
+    systemctl --user try-restart bokybot-gui-helper.service 2>/dev/null || true
     systemctl --user restart bokybot-node.service
 
     # Keeps the user's services running when nobody is logged in (a laptop at the login screen,

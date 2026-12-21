@@ -60,6 +60,9 @@ export const MAX_BINARY_BYTES = 256 * 1024 * 1024;
 export const SELF_CHECK_TIMEOUT_MS = 10_000;
 /** How long to wait for the Hub to acknowledge "restarting" before restarting anyway. */
 export const RESTART_ACK_TIMEOUT_MS = 5_000;
+/** How long to wait when refreshing an active Linux GUI helper unit after a swap. */
+export const HELPER_RESTART_TIMEOUT_MS = 5_000;
+const GUI_HELPER_UNIT = "bokybot-gui-helper.service";
 /** A signed request further in the future than this is refused (the Hub signs for 60 s). */
 const MAX_FUTURE_MS = 5 * 60_000;
 /** Nonces remembered per connection. A connection that fills it is refused further updates. */
@@ -126,6 +129,11 @@ export interface SelfUpdaterOptions {
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   /** Runs `<path> --self-check`; true only for exit 0 and `{"ok":true}`. */
   selfCheck?: (path: string, timeoutMs: number) => Promise<boolean>;
+  /**
+   * Refreshes any active sibling helper process (e.g. `bokybot-gui-helper.service` on Linux)
+   * after the binary is swapped on disk and before the node exits to restart. Best effort.
+   */
+  restartGuiHelper?: () => Promise<void>;
   fs?: Partial<SelfUpdateFs>;
   platform?: NodeJS.Platform;
   env?: Readonly<Record<string, string | undefined>>;
@@ -202,6 +210,40 @@ export function selfCheckPassed(stdout: string): boolean {
   }
 }
 
+/**
+ * Best-effort refresh of the separate Linux `bokybot-gui-helper.service` user unit after
+ * replacing the `bokybot-node` binary. Uses `try-restart` so an inactive or disabled helper
+ * is never started (preserving GUI deny-first opt-in), and swallows errors so an absent
+ * systemd user bus or headless host never blocks the node's own restart.
+ */
+export function tryRestartLinuxGuiHelper(
+  env: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform,
+  timeoutMs: number = HELPER_RESTART_TIMEOUT_MS,
+): Promise<void> {
+  if (platform !== "linux" || restartModeFor(env, platform) !== "service") {
+    return Promise.resolve();
+  }
+  const extra: Record<string, string> = {};
+  if (env.DBUS_SESSION_BUS_ADDRESS) {
+    extra.DBUS_SESSION_BUS_ADDRESS = env.DBUS_SESSION_BUS_ADDRESS;
+  }
+  return new Promise((resolve) => {
+    execFile(
+      "systemctl",
+      ["--user", "try-restart", GUI_HELPER_UNIT],
+      {
+        timeout: timeoutMs,
+        killSignal: "SIGKILL",
+        windowsHide: true,
+        maxBuffer: 64 * 1024,
+        env: childEnv(env, extra, platform),
+      },
+      () => resolve(),
+    );
+  });
+}
+
 export class SelfUpdater {
   private readonly origin: string | undefined;
   private readonly info: () => Promise<SelfUpdateInfo>;
@@ -213,6 +255,7 @@ export class SelfUpdater {
     path: string,
     timeoutMs: number,
   ) => Promise<boolean>;
+  private readonly restartGuiHelper: () => Promise<void>;
   private readonly fs: SelfUpdateFs;
   private readonly platform: NodeJS.Platform;
   private readonly env: Readonly<Record<string, string | undefined>>;
@@ -240,6 +283,9 @@ export class SelfUpdater {
     this.fs = { ...realFs, ...options.fs };
     this.platform = options.platform ?? process.platform;
     this.env = options.env ?? process.env;
+    this.restartGuiHelper =
+      options.restartGuiHelper ??
+      (() => tryRestartLinuxGuiHelper(this.env, this.platform));
     this.now = options.now ?? Date.now;
     this.log = options.logger ?? silentLogger;
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? DOWNLOAD_TIMEOUT_MS;
@@ -413,6 +459,11 @@ export class SelfUpdater {
       await this.swap(temp, binPath);
       swapped = true;
       this.installed = binPath;
+
+      // Refresh an active Linux GUI helper before exiting so it picks up the new binary
+      // (instead of staying on the old deleted executable) and is already listening when
+      // the restarted node connects to the Hub.
+      await this.restartGuiHelper().catch(() => {});
 
       // Await the Hub's acknowledgement (bounded), so it knows to expect a reconnect.
       await report({ stage: "restarting" });

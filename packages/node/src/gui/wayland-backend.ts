@@ -1061,6 +1061,9 @@ export class WaylandBackend implements GuiBackend {
         }
         throw new GuiBackendError("unsupported", "the capture is not a PNG");
       }
+      if (this.lastDisplays.length === 0) {
+        await this.populateDisplaysBestEffort(connection);
+      }
       const normalized = this.normalizeScreenshot(rawBytes, rawSize, display);
       if (normalized.png.byteLength > MAX_PNG_BYTES) {
         throw new GuiBackendError("unsupported", "the screenshot is too large");
@@ -1112,6 +1115,28 @@ export class WaylandBackend implements GuiBackend {
     return { png: bytes, width: size.width, height: size.height };
   }
 
+  /**
+   * Lazily discovers logical display dimensions if `screenshot()` runs before `windows()`,
+   * so cold-start HiDPI captures still normalize to logical coordinates.
+   */
+  private async populateDisplaysBestEffort(
+    connection: DBusConnection,
+  ): Promise<void> {
+    try {
+      if (this.desktopKind === "umbriel") {
+        this.lastDisplays = (await this.umbrielWindows()).displays;
+      } else if (this.desktopKind === "hyprland") {
+        this.lastDisplays = (await this.hyprlandWindows()).displays;
+      } else if (this.desktopKind === "gnome") {
+        this.lastDisplays = (await this.gnomeWindows(connection)).displays;
+      } else if (this.desktopKind === "kde") {
+        this.lastDisplays = (await this.kdeWindows(connection)).displays;
+      }
+    } catch {
+      // Best effort: screenshot still succeeds if display listing is unavailable.
+    }
+  }
+
   private logicalTargetFor(
     size: { width: number; height: number },
     display: string | undefined,
@@ -1123,7 +1148,7 @@ export class WaylandBackend implements GuiBackend {
         ? displays.find((d) => d.id === display)
         : displays.length === 1
           ? displays[0]
-          : undefined;
+          : displays.find((d) => d.primary);
     if (
       candidate !== undefined &&
       candidate.width > 0 &&

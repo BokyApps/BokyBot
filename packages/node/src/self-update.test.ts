@@ -34,6 +34,7 @@ import {
   SelfUpdater,
   type SelfUpdaterOptions,
   selfCheckPassed,
+  tryRestartLinuxGuiHelper,
   type UpdateContext,
   updateOrigin,
 } from "./self-update.ts";
@@ -149,6 +150,7 @@ function updater(
 ) {
   const net = hubFetch(bytes);
   const checks: string[] = [];
+  let helperRestarts = 0;
   const u = new SelfUpdater({
     hub: HUB,
     info: info(bin),
@@ -157,12 +159,22 @@ function updater(
       checks.push(path);
       return true;
     },
+    restartGuiHelper: async () => {
+      helperRestarts++;
+    },
     platform: "linux",
     env: { INVOCATION_ID: "abc" },
     now: () => NOW,
     ...over,
   });
-  return { u, net, checks };
+  return {
+    u,
+    net,
+    checks,
+    get helperRestarts() {
+      return helperRestarts;
+    },
+  };
 }
 
 async function rejected(promise: Promise<unknown>): Promise<RpcError> {
@@ -223,6 +235,53 @@ describe("a valid signed update", () => {
     (await u.accept(await signed(), ctx)).start();
     await u.idle();
     expect(restarts).toEqual(["respawn"]);
+  });
+
+  test("refreshes the active GUI helper after swapping the binary and before restarting the node", async () => {
+    const { bin } = installDir();
+    const events: string[] = [];
+    const { u } = updater(bin, {
+      restartGuiHelper: async () => {
+        // The new binary must already be in place before the helper restarts.
+        expect(new Uint8Array(readFileSync(bin))).toEqual(NEW);
+        events.push("helper");
+      },
+    });
+    const { ctx, restarts } = context({
+      restart: (mode) => {
+        events.push(`node:${mode}`);
+        restarts.push(mode);
+      },
+    });
+    (await u.accept(await signed(), ctx)).start();
+    await u.idle();
+    expect(events).toEqual(["helper", "node:service"]);
+    expect(restarts).toEqual(["service"]);
+  });
+
+  test("a failing GUI helper refresh never blocks the node's own restart", async () => {
+    const { bin } = installDir();
+    const { u } = updater(bin, {
+      restartGuiHelper: async () => {
+        throw new Error("systemctl unavailable");
+      },
+    });
+    const { ctx, restarts } = context();
+    (await u.accept(await signed(), ctx)).start();
+    await u.idle();
+    expect(restarts).toEqual(["service"]);
+  });
+
+  test("tryRestartLinuxGuiHelper is a no-op outside Linux systemd service mode", async () => {
+    await expect(
+      tryRestartLinuxGuiHelper({}, "linux"),
+    ).resolves.toBeUndefined();
+    await expect(
+      tryRestartLinuxGuiHelper({ INVOCATION_ID: "abc" }, "darwin"),
+    ).resolves.toBeUndefined();
+    await expect(
+      tryRestartLinuxGuiHelper({ INVOCATION_ID: "abc" }, "win32"),
+    ).resolves.toBeUndefined();
   });
 
   test("cleanup removes the backup and stray downloads", async () => {
