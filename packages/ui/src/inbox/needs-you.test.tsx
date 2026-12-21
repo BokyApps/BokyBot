@@ -204,6 +204,25 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
     expect(
       approvalShortcutAction(policyApproval, { key: "y", metaKey: true }),
     ).toBeUndefined();
+
+    // Screen-control cards default both `y` and `a` to the 10-minute screen_session grant.
+    const guiApproval: Approval = {
+      ...policyApproval,
+      tool: "gui_windows",
+      risk: "exec",
+    };
+    expect(approvalShortcutAction(guiApproval, { key: "y" })).toEqual({
+      decision: "approve",
+      scope: "screen_session",
+    });
+    expect(approvalShortcutAction(guiApproval, { key: "a" })).toEqual({
+      decision: "approve",
+      scope: "screen_session",
+    });
+    expect(approvalShortcutAction(guiApproval, { key: "d" })).toEqual({
+      decision: "deny",
+      scope: "once",
+    });
   });
 
   test("<NeedsYouInbox /> handles Y/A/D keyboard triage, marks keyboard hints with .kbd-hint, and renders zero <svg>/<img>", () => {

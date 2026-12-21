@@ -30,7 +30,10 @@ More server and deployment options are in [`deploy/README.md`](deploy/README.md)
 
 ### Desktop App (Linux, Windows, macOS)
 
-The desktop app (`apps/desktop/`) is a native Tauri 2 multi-Hub client with system tray support and an optional 1-click installer for the local background control node (`systemd --user` on Linux, `launchd` on macOS, Scheduled Task on Windows).
+The desktop app (`apps/desktop/`) is a dual-mode native Tauri 2 app with system tray controls that lets you choose how to run BokyBot:
+
+- **Run Locally (all-in-one, zero Docker/VPS required):** Bundles the multi-mode `bokybot-runtime` sidecar (Hub + Node) and static Hub UI directly inside the installer. Pick **Run locally on this computer** on first launch to start a private Hub on `127.0.0.1` with optional automatic local computer pairing (**Allow bots to use this computer**) under normal approval guardrails and vault isolation.
+- **Connect to a Remote Hub:** Connect to any existing BokyBot Hub on your VPS, home server, or Tailscale network, switch between multiple saved Hubs from the tray or Hub Manager, and optionally install a persistent per-user background control node (`systemd --user` on Linux, `launchd` on macOS, Scheduled Task on Windows).
 
 #### Download prebuilt installers
 
@@ -46,7 +49,7 @@ Grab the installer for your OS from [GitHub Releases](https://github.com/BokyApp
 
 **Prerequisites:** [Bun](https://bun.sh/) (`1.4.2+`), a recent [Rust toolchain](https://rustup.rs/), and the [Tauri v2 system prerequisites](https://v2.tauri.app/start/prerequisites/) (WebKitGTK on Linux, WebView2 + Visual Studio C++ Build Tools on Windows, or Xcode Command Line Tools on macOS).
 
-1. Clone the repo, install workspace dependencies, and compile the bundled `bokybot-node` sidecar binary:
+1. Clone the repo, install workspace dependencies, and build the bundled `bokybot-runtime` sidecar and static Hub resources:
 
    ```sh
    git clone https://github.com/BokyApps/BokyBot.git
@@ -61,7 +64,7 @@ Grab the installer for your OS from [GitHub Releases](https://github.com/BokyApp
 
    ```sh
    cd apps/desktop
-   BOKY_ALLOW_UNSIGNED_BUILD=1 bunx @tauri-apps/cli@2 build
+   NO_STRIP=true BOKY_ALLOW_UNSIGNED_BUILD=1 bunx @tauri-apps/cli@2 build
    ```
 
    Installers are written to `apps/desktop/src-tauri/target/release/bundle/`:
@@ -87,7 +90,11 @@ Grab the installer for your OS from [GitHub Releases](https://github.com/BokyApp
 
    Open the `.dmg` in `apps/desktop/src-tauri/target/release/bundle/dmg/` and drag **BokyBot** into Applications.
 
-3. **First launch:** Enter your Hub's HTTPS address (or `http://localhost:<port>` for a local Hub) and sign in. The app starts as a pure client; to let bots use this computer, click **Install control node** in the banner or under **Settings → Devices**.
+3. **First launch:** Choose either:
+   - **Run locally on this computer** — starts a private BokyBot Hub inside the app with zero Docker, VPS, or terminal setup. Leave **Allow bots to use this computer** checked to automatically prompt for 1-click local device pairing after you create your admin account.
+   - **Connect to a remote Hub** — enter your Hub's HTTPS address (or `http://localhost:<port>` for an existing local Hub) and sign in. To let bots use this computer with a remote Hub, click **Install control node** in the banner or under **Settings → Devices**.
+
+   Use the system tray menu to open BokyBot, see Local Hub status, start/stop/restart the Local Hub, switch Hubs, or toggle **Keep running in background** and **Launch at login**.
 
 For development (`bunx @tauri-apps/cli@2 dev`) and security details, see [`apps/desktop/README.md`](apps/desktop/README.md).
 

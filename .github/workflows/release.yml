@@ -9,9 +9,10 @@
 #   * `bokybot-node` for bun-linux-x64, bun-linux-arm64, bun-windows-x64, bun-windows-arm64
 #     and bun-darwin-arm64, gzipped (S-03 measured ~85-93 MB uncompressed, so shipping them
 #     raw is wasteful);
-#   * desktop app installers (Tauri 2, unsigned builds until release updater keys are added):
-#     Linux (`.deb`, `.AppImage`), Windows (`.exe` NSIS, `.msi`), and macOS Apple Silicon +
-#     Intel (`.dmg`);
+#   * desktop app installers (Tauri 2, unsigned builds until release updater keys are added)
+#     bundling the multi-mode Local Hub + Node runtime sidecar (`bokybot-runtime`) and static
+#     Hub resources: Linux (`.deb`, `.AppImage`), Windows (`.exe` NSIS, `.msi`), and macOS
+#     Apple Silicon + Intel (`.dmg`);
 #   * Android release APK (`bokybot-android-<version>.apk`), FOSS-guarded and signed with an
 #     ephemeral PKCS12 keystore so it is installable without storing signing keys in CI;
 #   * `bokybot-<version>.tar.gz`, a `git archive` of the tagged commit: what the one-line
@@ -300,24 +301,21 @@ jobs:
       - name: Install workspace dependencies
         shell: bash
         run: bun install --frozen-lockfile
-      - name: Compile the desktop sidecar binary
+      - name: Build bundled Local Hub runtime sidecar and static resources
         shell: bash
         env:
-          VERSION: ${{ github.ref_name }}
+          BOKY_VERSION: ${{ github.ref_name }}
+          BOKY_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          mkdir -p apps/desktop/src-tauri/binaries
-          out="apps/desktop/src-tauri/binaries/bokybot-node-${{ matrix.rust_target }}${{ matrix.ext }}"
-          ver_json="$(bun -e 'process.stdout.write(JSON.stringify(process.env.VERSION ?? "dev"))')"
-          sha_json="$(bun -e 'process.stdout.write(JSON.stringify(process.env.GITHUB_SHA ?? ""))')"
-          bun build --compile --root packages/node/src/files \
-            --target=${{ matrix.bun_target }} \
-            --external playwright --external playwright-core \
-            --define "__BOKY_NODE_VERSION__=${ver_json}" \
-            --define "__BOKY_NODE_COMMIT__=${sha_json}" \
-            --outfile="$out" \
-            packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
+          bun run --cwd apps/desktop sidecar \
+            --target "${{ matrix.rust_target }}" \
+            --bun-target "${{ matrix.bun_target }}"
+          out="apps/desktop/src-tauri/binaries/bokybot-runtime-${{ matrix.rust_target }}${{ matrix.ext }}"
           test -s "$out"
+          test -f "apps/desktop/src-tauri/resources/hub/ui/index.html"
+          test -d "apps/desktop/src-tauri/resources/hub/skills"
+          test -f "apps/desktop/src-tauri/resources/hub/registry/index.json"
           ls -lh "$out"
       - name: Build desktop installers
         shell: bash

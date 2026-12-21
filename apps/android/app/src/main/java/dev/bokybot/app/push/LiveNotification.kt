@@ -17,7 +17,7 @@ import dev.bokybot.app.state.HubState
  */
 object LiveNotification {
   /** The report `projects/service.ts` posts to the main chat when a task ends. */
-  private val TASK_REPORT = Regex("""^\*\*Task (completed|update|failed)\b""")
+  private val TASK_REPORT = Regex("""^\*\*Task (completed|could not be completed|update|failed)\b""")
 
   fun preview(
     event: HubEvent,
@@ -77,6 +77,8 @@ object LiveNotification {
             val title = task?.title?.ifBlank { null }
             if (run.status == "failed") {
               if (title != null) "Task failed: $title" else "Task failed"
+            } else if (task?.outcome == "not_completed") {
+              if (title != null) "Task could not be completed: $title" else "Task could not be completed"
             } else {
               if (title != null) "Task completed: $title" else "Task completed"
             }

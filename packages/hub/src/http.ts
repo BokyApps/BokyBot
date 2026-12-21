@@ -132,9 +132,12 @@ export function createApp(options: AppOptions): HubApp {
   });
   app.notFound(notFound);
 
-  app.get("/healthz", (c) =>
-    c.json({ status: "ok" }, 200, { "cache-control": "no-store" }),
-  );
+  app.get("/healthz", (c) => {
+    const headers: Record<string, string> = { "cache-control": "no-store" };
+    const bootId = process.env.BOKY_DESKTOP_BOOT_ID;
+    if (bootId) headers["x-boky-boot-id"] = bootId;
+    return c.json({ status: "ok" }, 200, headers);
+  });
 
   const socketRoute = (role: ConnectionRole) => (c: Context<HubEnv>) => {
     if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {

@@ -40,6 +40,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { downscalePng } from "../a11y/index.ts";
 import type { AtspiClient } from "./atspi.ts";
 import type { DBusConnection, DBusValue } from "./dbus.ts";
 import { connectSessionBus, DBusError, Variant } from "./dbus.ts";
@@ -55,8 +56,29 @@ import {
   type KeyboardRequest,
   type MouseRequest,
 } from "./helper-backend.ts";
+import {
+  type HyprlandCommand,
+  type HyprlandQuery,
+  type HyprlandSocketInfo,
+  parseHyprlandWindowList,
+  queryHyprlandSocket,
+  resolveHyprlandSocket,
+} from "./hyprland-windows.ts";
 import { renderKwinScript } from "./kwin-script.ts";
 import type { OverrideMonitor } from "./override.ts";
+import {
+  checkUmbrielSocket,
+  parseUmbrielWindowList,
+  queryUmbrielSocket,
+  type UmbrielDisplay,
+  type UmbrielQuery,
+  type UmbrielSocketInfo,
+  umbrielSocketPath,
+} from "./umbriel-windows.ts";
+import {
+  WaylandVirtualInput,
+  type WaylandVirtualInputClient,
+} from "./wayland-input.ts";
 import { parseWindowList } from "./window-list.ts";
 
 const PORTAL_BUS = "org.freedesktop.portal.Desktop";
@@ -81,7 +103,7 @@ const WINDOW_SINK_INTERFACE = "rocks.myburgh.BokyBot.WindowSink";
 const REMOTE_DESKTOP_SESSION_FILE = "remote-desktop-token";
 
 /** The desktop whose window-list source this helper can read. */
-export type DesktopKind = "gnome" | "kde" | "other";
+export type DesktopKind = "gnome" | "kde" | "umbriel" | "hyprland" | "other";
 
 /** Long enough for a person to read the OS's own consent prompt. */
 const DEFAULT_SCREENSHOT_TIMEOUT_MS = 120_000;
@@ -203,6 +225,18 @@ export interface WaylandBackendOptions {
   override?: OverrideMonitor;
   atspi?: AtspiClient;
   denyApps?: readonly string[];
+  /** Injectable Umbriel IPC query (for tests without a real compositor socket). */
+  umbrielQuery?: UmbrielQuery;
+  /** Injectable Umbriel socket `lstat` check (for tests). */
+  umbrielLstat?: (path: string) => Promise<UmbrielSocketInfo>;
+  /** Injectable Hyprland IPC query (for tests without a real compositor socket). */
+  hyprlandQuery?: HyprlandQuery;
+  /** Injectable Hyprland socket `lstat` check (for tests). */
+  hyprlandLstat?: (path: string) => Promise<HyprlandSocketInfo>;
+  /** Injectable Hyprland `$XDG_RUNTIME_DIR/hypr` readdir (for tests). */
+  hyprlandReaddir?: (path: string) => Promise<string[]>;
+  /** Injectable Wayland virtual pointer/keyboard client (used on Umbriel/Hyprland when RemoteDesktop portal is absent). */
+  virtualInput?: WaylandVirtualInputClient;
 }
 
 interface PortalResponse {
@@ -256,9 +290,21 @@ export function portalRequestPath(uniqueName: string, token: string): string {
 export function detectDesktop(
   env: Readonly<Record<string, string | undefined>>,
 ): DesktopKind {
-  const name = (env.XDG_CURRENT_DESKTOP ?? "").toLowerCase();
+  const name = (
+    env.XDG_CURRENT_DESKTOP ||
+    env.XDG_SESSION_DESKTOP ||
+    ""
+  ).toLowerCase();
   if (name.includes("gnome")) return "gnome";
   if (name.includes("kde")) return "kde";
+  if (name.includes("umbriel")) return "umbriel";
+  if (name.includes("hyprland") || name.includes("omarchy")) return "hyprland";
+  if (
+    env.HYPRLAND_INSTANCE_SIGNATURE !== undefined &&
+    env.HYPRLAND_INSTANCE_SIGNATURE !== ""
+  ) {
+    return "hyprland";
+  }
   return "other";
 }
 
@@ -532,6 +578,7 @@ function asBackendError(
   if (error instanceof DBusError) {
     const missing =
       error.name === "org.freedesktop.DBus.Error.ServiceUnknown" ||
+      error.name === "org.freedesktop.DBus.Error.UnknownInterface" ||
       error.name === "org.freedesktop.DBus.Error.UnknownMethod" ||
       error.name === "org.freedesktop.DBus.Error.UnknownObject";
     if (missing) return new GuiBackendError("no_backend", error.name);
@@ -571,6 +618,22 @@ export class WaylandBackend implements GuiBackend {
   private readonly override: OverrideMonitor | undefined;
   /** Wayland portals expose no physical pointer query; override relies on `Session.Closed` & `--panic`. */
   private readonly atspiA11y: ReturnType<typeof createAtspiA11yProvider>;
+  private readonly umbrielQueryImpl: UmbrielQuery | undefined;
+  private readonly umbrielLstatImpl:
+    | ((path: string) => Promise<UmbrielSocketInfo>)
+    | undefined;
+  private readonly hyprlandQueryImpl: HyprlandQuery | undefined;
+  private readonly hyprlandLstatImpl:
+    | ((path: string) => Promise<HyprlandSocketInfo>)
+    | undefined;
+  private readonly hyprlandReaddirImpl:
+    | ((path: string) => Promise<string[]>)
+    | undefined;
+  /** Most recent logical displays from `windows()`, used to align HiDPI portal screenshots. */
+  private lastDisplays: GuiDisplay[] = [];
+  private virtualInput: WaylandVirtualInputClient | undefined;
+  private remoteDesktopUnavailable = false;
+  private lastPositionedDisplays: readonly UmbrielDisplay[] | undefined;
 
   private connectionPromise: Promise<DBusConnection> | undefined;
   private session: PortalSession | undefined;
@@ -615,6 +678,12 @@ export class WaylandBackend implements GuiBackend {
         options.timeouts?.windowListMs ?? DEFAULT_WINDOW_LIST_TIMEOUT_MS,
     };
     this.override = options.override;
+    this.umbrielQueryImpl = options.umbrielQuery;
+    this.umbrielLstatImpl = options.umbrielLstat;
+    this.hyprlandQueryImpl = options.hyprlandQuery;
+    this.hyprlandLstatImpl = options.hyprlandLstat;
+    this.hyprlandReaddirImpl = options.hyprlandReaddir;
+    this.virtualInput = options.virtualInput;
     this.atspiA11y = createAtspiA11yProvider({
       env: this.env,
       ...(options.atspi ? { client: options.atspi } : {}),
@@ -635,41 +704,94 @@ export class WaylandBackend implements GuiBackend {
     );
   }
 
+  private supportsVirtualInputFallback(): boolean {
+    return this.desktopKind === "umbriel" || this.desktopKind === "hyprland";
+  }
+
   async mouse(request: MouseRequest): Promise<{ x: number; y: number }> {
-    return this.serialize(() =>
-      this.withConnection(async (connection) => {
-        try {
-          return await this.doMouse(connection, request);
-        } catch (error) {
-          this.dropSessionOnFailure(error);
-          throw asBackendError(error, "no_consent");
+    return this.serialize(async () => {
+      if (
+        this.supportsVirtualInputFallback() &&
+        this.remoteDesktopUnavailable
+      ) {
+        return await this.doVirtualMouse(request);
+      }
+      try {
+        return await this.withConnection((connection) =>
+          this.doMouse(connection, request),
+        );
+      } catch (error) {
+        this.dropSessionOnFailure(error);
+        const mapped = asBackendError(error, "no_consent");
+        if (
+          this.supportsVirtualInputFallback() &&
+          mapped.code === "no_backend"
+        ) {
+          this.remoteDesktopUnavailable = true;
+          return await this.doVirtualMouse(request);
         }
-      }),
-    );
+        throw mapped;
+      }
+    });
   }
 
   async keyboard(request: KeyboardRequest): Promise<void> {
-    return this.serialize(() =>
-      this.withConnection(async (connection) => {
-        try {
-          await this.doKeyboard(connection, request);
-        } catch (error) {
-          this.dropSessionOnFailure(error);
-          throw asBackendError(error, "no_consent");
+    return this.serialize(async () => {
+      if (
+        this.supportsVirtualInputFallback() &&
+        this.remoteDesktopUnavailable
+      ) {
+        await this.doVirtualKeyboard(request);
+        return;
+      }
+      try {
+        await this.withConnection((connection) =>
+          this.doKeyboard(connection, request),
+        );
+      } catch (error) {
+        this.dropSessionOnFailure(error);
+        const mapped = asBackendError(error, "no_consent");
+        if (
+          this.supportsVirtualInputFallback() &&
+          mapped.code === "no_backend"
+        ) {
+          this.remoteDesktopUnavailable = true;
+          await this.doVirtualKeyboard(request);
+          return;
         }
-      }),
-    );
+        throw mapped;
+      }
+    });
   }
 
   async windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }> {
-    return this.serialize(() =>
-      this.withConnection(async (connection) => {
+    return this.serialize(async () => {
+      if (this.desktopKind === "umbriel" || this.desktopKind === "hyprland") {
+        try {
+          const listed =
+            this.desktopKind === "umbriel"
+              ? await this.umbrielWindows()
+              : await this.hyprlandWindows();
+          this.lastDisplays = listed.displays;
+          return { displays: listed.displays, windows: listed.windows };
+        } catch (error) {
+          throw error instanceof GuiBackendError &&
+            error.code === "no_window_list"
+            ? error
+            : new GuiBackendError("no_window_list", "no window list");
+        }
+      }
+      return this.withConnection(async (connection) => {
         try {
           if (this.desktopKind === "gnome") {
-            return await this.gnomeWindows(connection);
+            const listed = await this.gnomeWindows(connection);
+            this.lastDisplays = listed.displays;
+            return listed;
           }
           if (this.desktopKind === "kde") {
-            return await this.kdeWindows(connection);
+            const listed = await this.kdeWindows(connection);
+            this.lastDisplays = listed.displays;
+            return listed;
           }
           throw new GuiBackendError(
             "no_window_list",
@@ -684,8 +806,8 @@ export class WaylandBackend implements GuiBackend {
         throw error instanceof GuiBackendError
           ? error
           : new GuiBackendError("no_window_list", "no window list");
-      }),
-    );
+      });
+    });
   }
 
   a11yTree = (req: A11yTreeRequest, denyApps?: readonly string[]) =>
@@ -693,9 +815,10 @@ export class WaylandBackend implements GuiBackend {
 
   a11yAct = (req: A11yActRequest) => this.atspiA11y.a11yAct(req);
 
-  /** Closes the bus connection and AT-SPI2 client. */
+  /** Closes the bus connection, virtual input client, and AT-SPI2 client. */
   close(): void {
     this.atspiA11y.close();
+    this.virtualInput?.close();
     this.forgetSession();
     const connection = this.connectionPromise;
     this.connectionPromise = undefined;
@@ -927,18 +1050,25 @@ export class WaylandBackend implements GuiBackend {
       // capture refused below (too large, not a PNG) is still the portal's copy and is
       // gone too.
       await this.unlinkImpl(path).catch(() => {});
-      const bytes = await this.readScreenshot(handle);
-      if (bytes.byteLength > MAX_PNG_BYTES) {
-        throw new GuiBackendError("unsupported", "the screenshot is too large");
-      }
-      const size = pngDimensions(bytes);
-      if (size === null) {
+      const rawBytes = await this.readScreenshot(handle);
+      const rawSize = pngDimensions(rawBytes);
+      if (rawSize === null) {
+        if (rawBytes.byteLength > MAX_PNG_BYTES) {
+          throw new GuiBackendError(
+            "unsupported",
+            "the screenshot is too large",
+          );
+        }
         throw new GuiBackendError("unsupported", "the capture is not a PNG");
       }
+      const normalized = this.normalizeScreenshot(rawBytes, rawSize, display);
+      if (normalized.png.byteLength > MAX_PNG_BYTES) {
+        throw new GuiBackendError("unsupported", "the screenshot is too large");
+      }
       return {
-        png: bytes,
-        width: size.width,
-        height: size.height,
+        png: normalized.png,
+        width: normalized.width,
+        height: normalized.height,
         ...(display !== undefined ? { display } : {}),
       };
     } finally {
@@ -946,9 +1076,77 @@ export class WaylandBackend implements GuiBackend {
     }
   }
 
-  /** At most MAX_PNG_BYTES + 1 bytes, so one byte past the cap proves growth. */
+  /**
+   * Aligns HiDPI physical-pixel portal captures (e.g. 2880×1800 at 1.66× scale) to
+   * the compositor's logical coordinate space (e.g. 1734×1084) so screenshot pixels,
+   * 200px rulers, SoM boxes, and `gui_mouse` coordinates match 1:1 and transfers stay
+   * fast and compact.
+   */
+  private normalizeScreenshot(
+    bytes: Uint8Array,
+    size: { width: number; height: number },
+    display: string | undefined,
+  ): { png: Uint8Array; width: number; height: number } {
+    const target = this.logicalTargetFor(size, display);
+    if (target !== undefined) {
+      const scaled = downscalePng(bytes, target.width, target.height, {
+        level: 3,
+        rgb: true,
+      });
+      if (scaled.ok && scaled.png.byteLength <= MAX_PNG_BYTES) {
+        return { png: scaled.png, width: scaled.width, height: scaled.height };
+      }
+    }
+    if (bytes.byteLength > MAX_PNG_BYTES && size.width > 1280) {
+      const ratio = 1280 / size.width;
+      const fitted = downscalePng(
+        bytes,
+        1280,
+        Math.max(1, Math.round(size.height * ratio)),
+        { level: 3, rgb: true },
+      );
+      if (fitted.ok) {
+        return { png: fitted.png, width: fitted.width, height: fitted.height };
+      }
+    }
+    return { png: bytes, width: size.width, height: size.height };
+  }
+
+  private logicalTargetFor(
+    size: { width: number; height: number },
+    display: string | undefined,
+  ): { width: number; height: number } | undefined {
+    const displays = this.lastDisplays;
+    if (displays.length === 0) return undefined;
+    const candidate =
+      display !== undefined
+        ? displays.find((d) => d.id === display)
+        : displays.length === 1
+          ? displays[0]
+          : undefined;
+    if (
+      candidate !== undefined &&
+      candidate.width > 0 &&
+      candidate.height > 0
+    ) {
+      if (size.width > candidate.width && size.height > candidate.height) {
+        const srcAspect = size.width / size.height;
+        const dstAspect = candidate.width / candidate.height;
+        if (Math.abs(srcAspect - dstAspect) / dstAspect <= 0.03) {
+          return { width: candidate.width, height: candidate.height };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Reads up to 16 MiB of a raw portal PNG so a HiDPI capture (e.g. 2880×1800 or 4K)
+   * can still be downscaled to logical coordinates before enforcing `MAX_PNG_BYTES`.
+   */
   private async readScreenshot(handle: FileHandle): Promise<Uint8Array> {
-    const limit = MAX_PNG_BYTES + 1;
+    const maxRawBytes = Math.max(MAX_PNG_BYTES, 16 * 1024 * 1024);
+    const limit = maxRawBytes + 1;
     const buffer = new Uint8Array(limit);
     let total = 0;
     while (total < limit) {
@@ -1458,6 +1656,154 @@ export class WaylandBackend implements GuiBackend {
       throw error;
     });
     return this.stateDirPromise;
+  }
+
+  // ── Umbriel IPC window list & virtual input fallback ────────────────────────
+
+  private async queryUmbriel(cmd: "windows" | "outputs"): Promise<unknown> {
+    if (this.umbrielQueryImpl !== undefined) {
+      return await this.umbrielQueryImpl(cmd, this.timeouts.windowListMs);
+    }
+    const socketPath = umbrielSocketPath(this.env);
+    if (socketPath === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "no Umbriel IPC socket path in environment",
+      );
+    }
+    const ok = await checkUmbrielSocket(
+      socketPath,
+      this.uid,
+      this.umbrielLstatImpl,
+    );
+    if (!ok) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Umbriel IPC socket is missing or not owned by this user",
+      );
+    }
+    return await queryUmbrielSocket(
+      socketPath,
+      cmd,
+      this.timeouts.windowListMs,
+    );
+  }
+
+  private async umbrielWindows(): Promise<{
+    displays: GuiDisplay[];
+    windows: GuiWindow[];
+    positionedDisplays: UmbrielDisplay[];
+  }> {
+    const [windowsRaw, outputsRaw] = await Promise.all([
+      this.queryUmbriel("windows"),
+      this.queryUmbriel("outputs"),
+    ]);
+    const parsed = parseUmbrielWindowList(windowsRaw, outputsRaw);
+    if (parsed === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Umbriel's window list did not parse",
+      );
+    }
+    this.lastPositionedDisplays = parsed.positionedDisplays;
+    return parsed;
+  }
+
+  private async queryHyprland(
+    socketPath: string | null,
+    cmd: HyprlandCommand,
+  ): Promise<unknown> {
+    if (this.hyprlandQueryImpl !== undefined) {
+      return await this.hyprlandQueryImpl(cmd, this.timeouts.windowListMs);
+    }
+    if (socketPath === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Hyprland IPC socket is missing or not owned by this user",
+      );
+    }
+    return await queryHyprlandSocket(
+      socketPath,
+      cmd,
+      this.timeouts.windowListMs,
+    );
+  }
+
+  private async hyprlandWindows(): Promise<{
+    displays: GuiDisplay[];
+    windows: GuiWindow[];
+    positionedDisplays: UmbrielDisplay[];
+  }> {
+    const socketPath =
+      this.hyprlandQueryImpl !== undefined
+        ? null
+        : await resolveHyprlandSocket(this.env, this.uid, {
+            ...(this.hyprlandLstatImpl !== undefined
+              ? { lstat: this.hyprlandLstatImpl }
+              : {}),
+            ...(this.hyprlandReaddirImpl !== undefined
+              ? { readdir: this.hyprlandReaddirImpl }
+              : {}),
+          });
+    if (this.hyprlandQueryImpl === undefined && socketPath === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Hyprland IPC socket is missing or not owned by this user",
+      );
+    }
+    const [clientsRaw, monitorsRaw, activeRaw] = await Promise.all([
+      this.queryHyprland(socketPath, "j/clients"),
+      this.queryHyprland(socketPath, "j/monitors"),
+      this.queryHyprland(socketPath, "j/activewindow"),
+    ]);
+    const parsed = parseHyprlandWindowList(clientsRaw, monitorsRaw, activeRaw);
+    if (parsed === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Hyprland's window list did not parse",
+      );
+    }
+    this.lastPositionedDisplays = parsed.positionedDisplays;
+    return parsed;
+  }
+
+  private getVirtualInput(): WaylandVirtualInputClient {
+    this.virtualInput ??= new WaylandVirtualInput({
+      env: this.env,
+      now: this.nowImpl,
+      timeoutMs: this.timeouts.callMs,
+    });
+    return this.virtualInput;
+  }
+
+  private async doVirtualMouse(
+    request: MouseRequest,
+  ): Promise<{ x: number; y: number }> {
+    const ov = this.override?.check();
+    if (ov !== undefined && !ov.ok) {
+      throw new GuiBackendError(ov.code, "override active");
+    }
+    let displays = this.lastPositionedDisplays;
+    if (displays === undefined || displays.length === 0) {
+      const listed =
+        this.desktopKind === "umbriel"
+          ? await this.umbrielWindows()
+          : await this.hyprlandWindows();
+      displays = listed.positionedDisplays;
+    }
+    const pos = await this.getVirtualInput().mouse(request, displays);
+    this.pointerX = pos.x;
+    this.pointerY = pos.y;
+    this.override?.recordBotPointer(pos.x, pos.y);
+    return pos;
+  }
+
+  private async doVirtualKeyboard(request: KeyboardRequest): Promise<void> {
+    const ov = this.override?.check();
+    if (ov !== undefined && !ov.ok) {
+      throw new GuiBackendError(ov.code, "override active");
+    }
+    await this.getVirtualInput().keyboard(request);
   }
 
   // ── Window lists ────────────────────────────────────────────────────────────

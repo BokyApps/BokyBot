@@ -3,7 +3,13 @@
  * never comes back out of it. The Hub's own behaviour is proven in tests/security.
  */
 import { describe, expect, test } from "bun:test";
-import { authApi, authError, type WebAuthn } from "./auth-api.ts";
+import {
+  authApi,
+  authError,
+  browserWebAuthn,
+  isIpLiteralHost,
+  type WebAuthn,
+} from "./auth-api.ts";
 
 const PASSWORD = "correct horse battery staple";
 
@@ -247,5 +253,52 @@ test("W-05: a missing, malformed or refused passkey setup check rejects instead 
     url: "/api/auth/passkey/skip",
     method: "POST",
     body: {},
+  });
+});
+
+describe("IP-literal WebAuthn fallback on local loopback", () => {
+  test("isIpLiteralHost identifies IPv4 and IPv6 literals while allowing domain names", () => {
+    expect(isIpLiteralHost("127.0.0.1")).toBe(true);
+    expect(isIpLiteralHost("192.168.1.10")).toBe(true);
+    expect(isIpLiteralHost("::1")).toBe(true);
+    expect(isIpLiteralHost("[::1]")).toBe(true);
+    expect(isIpLiteralHost("localhost")).toBe(false);
+    expect(isIpLiteralHost("boky.example.com")).toBe(false);
+    expect(isIpLiteralHost("")).toBe(false);
+  });
+
+  test("browserWebAuthn returns undefined on 127.0.0.1 even in a secure context", () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevPkc = g.PublicKeyCredential;
+    const prevNav = g.navigator;
+    const prevSecure = g.isSecureContext;
+    const prevLoc = g.location;
+    try {
+      g.PublicKeyCredential = {
+        parseCreationOptionsFromJSON: (o: unknown) => o,
+        parseRequestOptionsFromJSON: (o: unknown) => o,
+      };
+      g.navigator = {
+        credentials: {
+          create: async () => ({ toJSON: () => ({}) }),
+          get: async () => ({ toJSON: () => ({}) }),
+        },
+      };
+      g.isSecureContext = true;
+
+      g.location = { hostname: "127.0.0.1" };
+      expect(browserWebAuthn()).toBeUndefined();
+
+      g.location = { hostname: "[::1]" };
+      expect(browserWebAuthn()).toBeUndefined();
+
+      g.location = { hostname: "boky.example.com" };
+      expect(browserWebAuthn()).toBeDefined();
+    } finally {
+      g.PublicKeyCredential = prevPkc;
+      g.navigator = prevNav;
+      g.isSecureContext = prevSecure;
+      g.location = prevLoc;
+    }
   });
 });

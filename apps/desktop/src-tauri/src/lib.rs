@@ -1,26 +1,28 @@
-//! Desktop shell (Tauri 2): multi-Hub client + optional OS-service node installer.
+//! Desktop shell (Tauri 2): Dual-Mode Local Hub + Remote Multi-Hub client.
 //!
 //! Why the main window loads the Hub rather than a bundled copy of the UI: the UI is same-origin
 //! with its Hub by design (`/api/auth/*`, session cookie, passkeys bound to the Hub's domain,
 //! the Hub's CSP, SEC-11). On first run (or when managing Hubs) a local page (`apps/desktop/ui`)
-//! lets the user add, switch, or remove Hubs.
+//! lets the user run BokyBot locally on this computer or connect to a remote Hub.
 //!
 //! Security boundary (SEC-30, T3.06):
-//! - No capability grants any IPC to remote Hub pages (`capabilities/default.json` is `local: true`).
+//! - No capability grants any IPC to remote or Local Hub web pages (`capabilities/default.json`
+//!   is `local: true`).
 //! - Every `#[tauri::command]` handler enforces `require_app_page(&window)?` first.
-//! - Remote Hub pages receive frozen status via `window.__BOKY_DESKTOP__` and `login --json`
-//!   output via `window.__BOKY_NODE_OUTPUT__` ONLY when the main window's origin matches the active
-//!   Hub's origin.
-//! - Remote Hub pages trigger fixed-enum `bokydesktop://action/<enum>` navigations that are always
+//! - Hub pages receive frozen status via `window.__BOKY_DESKTOP__` and `login --json` output via
+//!   `window.__BOKY_NODE_OUTPUT__` ONLY when the main window's origin matches the active Hub's origin.
+//! - Hub pages trigger fixed-enum `bokydesktop://action/<enum>` navigations that are always
 //!   intercepted (`return false`), origin-verified, and (for OS-modifying actions) confirmed in
 //!   the separate local `confirm` window with a single-use nonce before execution.
 
 mod bridge;
+mod hub_manager;
 mod service;
 mod settings;
 mod sidecar;
 mod tray;
 
+use hub_manager::{HubManager, LocalHubLogsPayload, LocalHubStatusPayload};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +35,22 @@ use tauri::{
 use tauri_plugin_shell::process::CommandChild;
 
 static NEXT_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayLocalHubState {
+    NotConfigured,
+    Stopped,
+    Starting,
+    Running { port: u16 },
+    Stopping,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TraySnapshot {
+    pub settings: settings::Settings,
+    pub local_hub: TrayLocalHubState,
+}
 
 /// Legacy sidecar handle kept for clean shutdown of any child process on exit or upgrade.
 #[derive(Default)]
@@ -48,10 +66,10 @@ impl Sidecar {
 
 /// Active `bokybot-node login --json` child process handle so exit/switch can terminate it cleanly.
 #[derive(Default)]
-struct ActiveLoginProcess(Arc<Mutex<Option<std::process::Child>>>);
+pub(crate) struct ActiveLoginProcess(pub(crate) Arc<Mutex<Option<std::process::Child>>>);
 
 impl ActiveLoginProcess {
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         if let Some(ref mut child) = *self.0.lock().unwrap() {
             let _ = child.kill();
         }
@@ -59,7 +77,7 @@ impl ActiveLoginProcess {
 }
 
 #[derive(Default)]
-pub(crate) struct AppSettings(Mutex<settings::Settings>);
+pub(crate) struct AppSettings(pub(crate) Mutex<settings::Settings>);
 
 impl AppSettings {
     pub(crate) fn snapshot(&self) -> settings::Settings {
@@ -77,7 +95,7 @@ struct CurrentPageOrigin(Mutex<Option<String>>);
 
 /// Current `login` run's stdout output, re-delivered when the Hub page (re)loads.
 #[derive(Default)]
-struct LoginOutput(Mutex<String>);
+pub(crate) struct LoginOutput(pub(crate) Mutex<String>);
 
 #[derive(Default)]
 struct NodeRuntime {
@@ -113,6 +131,7 @@ impl Drop for OperationGuard {
 struct PendingConfirmation(Mutex<Option<bridge::PendingAction>>);
 
 pub fn run() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_autostart::init(
@@ -128,6 +147,7 @@ pub fn run() {
         .manage(NodeStatusState::default())
         .manage(OperationLock::default())
         .manage(PendingConfirmation::default())
+        .manage(HubManager::default())
         .invoke_handler(tauri::generate_handler![
             set_hub,
             list_hubs,
@@ -137,7 +157,14 @@ pub fn run() {
             open_hub_manager,
             get_pending_action,
             confirm_desktop_action,
-            cancel_desktop_action
+            cancel_desktop_action,
+            setup_local_hub,
+            get_local_hub_status,
+            start_local_hub,
+            stop_local_hub,
+            restart_local_hub,
+            set_local_node_enabled,
+            get_local_hub_logs
         ])
         .setup(|app| {
             let env_hub = std::env::var("BOKY_HUB_URL").ok();
@@ -153,10 +180,19 @@ pub fn run() {
                 .unwrap_or_default();
 
             let active = settings::active_hub(&loaded).cloned();
+            let start_local_on_boot = active
+                .as_ref()
+                .is_some_and(|h| h.mode == settings::HubMode::Local);
             *app.state::<AppSettings>().0.lock().unwrap() = loaded;
 
-            let start = match active.as_ref().and_then(|h| sidecar::parse_hub(&h.url)) {
-                Some(url) => WebviewUrl::External(url),
+            let start = match active.as_ref() {
+                Some(h) if h.mode == settings::HubMode::Local => {
+                    WebviewUrl::App("index.html?boot=local".into())
+                }
+                Some(h) => match sidecar::parse_hub(&h.url) {
+                    Some(url) => WebviewUrl::External(url),
+                    None => WebviewUrl::App("index.html".into()),
+                },
                 None => WebviewUrl::App("index.html".into()),
             };
 
@@ -199,6 +235,12 @@ pub fn run() {
             #[cfg(unix)]
             exit_on_signal(app.handle());
 
+            if start_local_on_boot {
+                let _ = app
+                    .state::<HubManager>()
+                    .start_async(app.handle(), true);
+            }
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 refresh_node_status(handle).await;
@@ -208,9 +250,19 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
-                    // Closing the main window keeps the app alive in the tray.
-                    api.prevent_close();
-                    let _ = window.hide();
+                    let keep_in_bg = window
+                        .app_handle()
+                        .state::<AppSettings>()
+                        .snapshot()
+                        .keep_running_in_background;
+                    if keep_in_bg {
+                        // Closing the main window keeps the app alive in the tray.
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        api.prevent_close();
+                        window.app_handle().exit(0);
+                    }
                 } else if window.label() == "confirm" {
                     if let Ok(mut guard) = window
                         .app_handle()
@@ -229,6 +281,8 @@ pub fn run() {
             if let RunEvent::Exit = event {
                 app.state::<Sidecar>().stop();
                 app.state::<ActiveLoginProcess>().stop();
+                app.state::<HubManager>()
+                    .shutdown_blocking(hub_manager::GRACEFUL_SHUTDOWN_TIMEOUT);
             }
         });
 }
@@ -292,7 +346,7 @@ fn remove_hub(
         .map_err(|_| "The app has no data folder.".to_string())?;
 
     let mut next = app.state::<AppSettings>().snapshot();
-    settings::remove_hub(&mut next, &hub_id)
+    let removed = settings::remove_hub(&mut next, &hub_id)
         .ok_or_else(|| "That Hub could not be found.".to_string())?;
     settings::save_settings(&dir, &next)
         .map_err(|_| "The updated Hub list couldn't be saved.".to_string())?;
@@ -306,6 +360,10 @@ fn remove_hub(
         let mut rt = node_state.0.lock().unwrap();
         rt.last_error = None;
         rt.cached = None;
+    }
+
+    if removed.mode == settings::HubMode::Local || removed.id == settings::LOCAL_HUB_ID {
+        let _ = app.state::<HubManager>().stop_async(&app);
     }
 
     tray::rebuild_menu(&app);
@@ -400,20 +458,169 @@ fn cancel_desktop_action(
     Ok(())
 }
 
-fn add_and_open_hub(
-    app: &AppHandle,
-    url: &str,
-    label: Option<&str>,
-) -> Result<settings::HubEntry, String> {
-    let hub_url = sidecar::parse_hub(url)
-        .ok_or_else(|| "Use the Hub's https:// address (http:// only for this computer).".to_string())?;
+#[tauri::command]
+fn setup_local_hub(
+    window: WebviewWindow,
+    app: AppHandle,
+    enable_local_node: bool,
+    label: Option<String>,
+) -> Result<LocalHubStatusPayload, String> {
+    require_app_page(&window)?;
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|_| "The app has no data folder.".to_string())?;
 
     let mut next = app.state::<AppSettings>().snapshot();
-    let entry = settings::add_or_select_hub(&mut next, &hub_url, label, settings::HubMode::Remote, None);
+    next.local_hub.enabled = true;
+    next.local_hub.local_node_enabled = enable_local_node;
+    let port = next.local_hub.preferred_port;
+    settings::upsert_local_hub(&mut next, port, label.as_deref(), true);
+    settings::save_settings(&dir, &next)
+        .map_err(|_| "Local Hub settings couldn't be saved.".to_string())?;
+
+    *app.state::<AppSettings>().0.lock().unwrap() = next;
+    *app.state::<CurrentPageOrigin>().0.lock().unwrap() = None;
+    app.state::<ActiveLoginProcess>().stop();
+    app.state::<LoginOutput>().0.lock().unwrap().clear();
+    *app.state::<PendingConfirmation>().0.lock().unwrap() = None;
+
+    let status = app.state::<HubManager>().start_async(&app, true);
+    app.state::<HubManager>()
+        .sync_local_node(&app, enable_local_node);
+    Ok(status)
+}
+
+#[tauri::command]
+fn get_local_hub_status(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<LocalHubStatusPayload, String> {
+    require_app_page(&window)?;
+    let settings = app.state::<AppSettings>().snapshot();
+    let local_dir = hub_manager::local_storage_dir(&app).ok();
+    Ok(app
+        .state::<HubManager>()
+        .status_payload(&settings, local_dir.as_deref()))
+}
+
+#[tauri::command]
+fn start_local_hub(
+    window: WebviewWindow,
+    app: AppHandle,
+    open_when_ready: Option<bool>,
+) -> Result<LocalHubStatusPayload, String> {
+    require_app_page(&window)?;
+    let open = open_when_ready.unwrap_or(false);
+    ensure_local_hub_configured(&app, open)?;
+    if open {
+        *app.state::<CurrentPageOrigin>().0.lock().unwrap() = None;
+        app.state::<LoginOutput>().0.lock().unwrap().clear();
+        tray::rebuild_menu(&app);
+    }
+    Ok(app.state::<HubManager>().start_async(&app, open))
+}
+
+#[tauri::command]
+fn stop_local_hub(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<LocalHubStatusPayload, String> {
+    require_app_page(&window)?;
+    Ok(app.state::<HubManager>().stop_async(&app))
+}
+
+#[tauri::command]
+fn restart_local_hub(
+    window: WebviewWindow,
+    app: AppHandle,
+    open_when_ready: Option<bool>,
+) -> Result<LocalHubStatusPayload, String> {
+    require_app_page(&window)?;
+    let open = open_when_ready.unwrap_or(false);
+    ensure_local_hub_configured(&app, open)?;
+    if open {
+        *app.state::<CurrentPageOrigin>().0.lock().unwrap() = None;
+        app.state::<LoginOutput>().0.lock().unwrap().clear();
+        tray::rebuild_menu(&app);
+    }
+    Ok(app.state::<HubManager>().restart_async(&app, open))
+}
+
+#[tauri::command]
+fn set_local_node_enabled(
+    window: WebviewWindow,
+    app: AppHandle,
+    enabled: bool,
+) -> Result<LocalHubStatusPayload, String> {
+    require_app_page(&window)?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "The app has no data folder.".to_string())?;
+    let mut next = app.state::<AppSettings>().snapshot();
+    next.local_hub.local_node_enabled = enabled;
+    settings::save_settings(&dir, &next)
+        .map_err(|_| "Local Hub settings couldn't be saved.".to_string())?;
+    *app.state::<AppSettings>().0.lock().unwrap() = next.clone();
+
+    app.state::<HubManager>().sync_local_node(&app, enabled);
+    hub_manager::emit_status_and_rebuild_tray(&app);
+    let local_dir = hub_manager::local_storage_dir(&app).ok();
+    Ok(app
+        .state::<HubManager>()
+        .status_payload(&next, local_dir.as_deref()))
+}
+
+#[tauri::command]
+fn get_local_hub_logs(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<LocalHubLogsPayload, String> {
+    require_app_page(&window)?;
+    let dir = hub_manager::local_storage_dir(&app)?;
+    Ok(app.state::<HubManager>().read_logs(&dir))
+}
+
+fn ensure_local_hub_configured(app: &AppHandle, select_active: bool) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "The app has no data folder.".to_string())?;
+    let mut next = app.state::<AppSettings>().snapshot();
+    let needs_entry = !next.local_hub.enabled || settings::find_local_hub(&next).is_none();
+    let needs_select =
+        select_active && next.active_hub_id.as_deref() != Some(settings::LOCAL_HUB_ID);
+    if needs_entry || needs_select {
+        next.local_hub.enabled = true;
+        let port = settings::find_local_hub(&next)
+            .and_then(|h| h.port)
+            .unwrap_or(next.local_hub.preferred_port);
+        let select = select_active || next.active_hub_id.is_none();
+        settings::upsert_local_hub(&mut next, port, None, select);
+        settings::save_settings(&dir, &next)
+            .map_err(|_| "Local Hub settings couldn't be saved.".to_string())?;
+        *app.state::<AppSettings>().0.lock().unwrap() = next;
+    }
+    Ok(())
+}
+
+fn add_and_open_hub(
+    app: &AppHandle,
+    url: &str,
+    label: Option<&str>,
+) -> Result<settings::HubEntry, String> {
+    let hub_url = sidecar::parse_hub(url).ok_or_else(|| {
+        "Use the Hub's https:// address (http:// only for this computer).".to_string()
+    })?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "The app has no data folder.".to_string())?;
+
+    let mut next = app.state::<AppSettings>().snapshot();
+    let entry =
+        settings::add_or_select_hub(&mut next, &hub_url, label, settings::HubMode::Remote, None);
     settings::save_settings(&dir, &next)
         .map_err(|_| "The Hub's address couldn't be saved.".to_string())?;
 
@@ -457,8 +664,6 @@ fn switch_to_hub_internal(app: &AppHandle, hub_id: &str) -> Result<settings::Hub
     let mut next = app.state::<AppSettings>().snapshot();
     let entry = settings::switch_hub(&mut next, hub_id)
         .ok_or_else(|| "That Hub could not be found.".to_string())?;
-    let target_url = sidecar::parse_hub(&entry.url)
-        .ok_or_else(|| "That Hub's address is invalid.".to_string())?;
 
     settings::save_settings(&dir, &next)
         .map_err(|_| "The selected Hub couldn't be saved.".to_string())?;
@@ -477,13 +682,40 @@ fn switch_to_hub_internal(app: &AppHandle, hub_id: &str) -> Result<settings::Hub
 
     tray::rebuild_menu(app);
 
-    if let Some(main_win) = app.get_webview_window("main") {
-        main_win
-            .navigate(target_url)
-            .map_err(|_| "The Hub's page couldn't be opened.".to_string())?;
-        let _ = main_win.show();
-        let _ = main_win.unminimize();
-        let _ = main_win.set_focus();
+    if entry.mode == settings::HubMode::Local {
+        if let Some(live_url) = app
+            .state::<HubManager>()
+            .active_url()
+            .and_then(|u| sidecar::parse_hub(&u))
+        {
+            if let Some(main_win) = app.get_webview_window("main") {
+                main_win
+                    .navigate(live_url)
+                    .map_err(|_| "The Local Hub page couldn't be opened.".to_string())?;
+                let _ = main_win.show();
+                let _ = main_win.unminimize();
+                let _ = main_win.set_focus();
+            }
+        } else {
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.navigate(sidecar::app_boot_local_url());
+                let _ = main_win.show();
+                let _ = main_win.unminimize();
+                let _ = main_win.set_focus();
+            }
+            let _ = app.state::<HubManager>().start_async(app, true);
+        }
+    } else {
+        let target_url = sidecar::parse_hub(&entry.url)
+            .ok_or_else(|| "That Hub's address is invalid.".to_string())?;
+        if let Some(main_win) = app.get_webview_window("main") {
+            main_win
+                .navigate(target_url)
+                .map_err(|_| "The Hub's page couldn't be opened.".to_string())?;
+            let _ = main_win.show();
+            let _ = main_win.unminimize();
+            let _ = main_win.set_focus();
+        }
     }
 
     let handle = app.clone();
@@ -494,11 +726,80 @@ fn switch_to_hub_internal(app: &AppHandle, hub_id: &str) -> Result<settings::Hub
     Ok(entry)
 }
 
+pub(crate) fn tray_snapshot(app: &AppHandle) -> TraySnapshot {
+    let settings = app.state::<AppSettings>().snapshot();
+    let local_hub = app.state::<HubManager>().tray_state(&settings);
+    TraySnapshot {
+        settings,
+        local_hub,
+    }
+}
+
+pub(crate) fn open_bokybot_from_tray(app: &AppHandle) {
+    let active = app.state::<AppSettings>().active();
+    if let Some(hub) = active {
+        if hub.mode == settings::HubMode::Local {
+            let live_url = app.state::<HubManager>().active_url();
+            if live_url.is_none() {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.navigate(sidecar::app_boot_local_url());
+                }
+                let _ = app.state::<HubManager>().start_async(app, true);
+            } else if let Some(url) = live_url.and_then(|u| sidecar::parse_hub(&u)) {
+                if let Some(window) = app.get_webview_window("main") {
+                    if window.url().ok().is_some_and(|cur| sidecar::is_app_page(&cur)) {
+                        let _ = window.navigate(url);
+                    }
+                }
+            }
+        }
+    }
+    tray::show_main(app);
+}
+
 pub(crate) fn switch_to_hub_from_tray(app: &AppHandle, hub_id: &str) {
     if let Err(err) = switch_to_hub_internal(app, hub_id) {
         eprintln!("bokybot: couldn't switch Hub: {err}");
         tray::rebuild_menu(app);
     }
+}
+
+pub(crate) fn start_local_hub_from_tray(app: &AppHandle) {
+    let snapshot = app.state::<AppSettings>().snapshot();
+    let configured =
+        snapshot.local_hub.enabled || settings::find_local_hub(&snapshot).is_some();
+    if !configured {
+        open_hub_manager_window(app);
+        return;
+    }
+    let open_when_ready = snapshot.active_hub_id.as_deref() == Some(settings::LOCAL_HUB_ID);
+    let _ = app
+        .state::<HubManager>()
+        .start_async(app, open_when_ready);
+}
+
+pub(crate) fn stop_local_hub_from_tray(app: &AppHandle) {
+    let _ = app.state::<HubManager>().stop_async(app);
+}
+
+pub(crate) fn restart_local_hub_from_tray(app: &AppHandle) {
+    let snapshot = app.state::<AppSettings>().snapshot();
+    let open_when_ready = snapshot.active_hub_id.as_deref() == Some(settings::LOCAL_HUB_ID);
+    let _ = app
+        .state::<HubManager>()
+        .restart_async(app, open_when_ready);
+}
+
+pub(crate) fn toggle_keep_in_background_from_tray(app: &AppHandle) {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let mut next = app.state::<AppSettings>().snapshot();
+    next.keep_running_in_background = !next.keep_running_in_background;
+    if settings::save_settings(&dir, &next).is_ok() {
+        *app.state::<AppSettings>().0.lock().unwrap() = next;
+    }
+    tray::rebuild_menu(app);
 }
 
 pub(crate) fn open_hub_manager_window(app: &AppHandle) {
@@ -541,6 +842,7 @@ async fn handle_action_navigation(app: AppHandle, action: bridge::DesktopAction)
     let pending = bridge::PendingAction {
         nonce: next_nonce(),
         action,
+        mode: hub.mode,
         hub_id: hub.id,
         hub_label: hub.label,
         hub_origin: hub.url,
@@ -568,8 +870,7 @@ async fn handle_action_navigation(app: AppHandle, action: bridge::DesktopAction)
     .title("Confirm BokyBot Action")
     .inner_size(460.0, 340.0)
     .min_inner_size(380.0, 280.0)
-    .resizable(false)
-    .on_navigation(|u| sidecar::is_app_page(u))
+    .on_navigation(sidecar::is_app_page)
     .build()
     {
         eprintln!("bokybot: couldn't open confirmation window: {err}");
@@ -612,7 +913,12 @@ fn build_desktop_status(app: &AppHandle) -> Option<bridge::DesktopStatus> {
     let snapshot = app.state::<AppSettings>().snapshot();
     let hub = settings::active_hub(&snapshot)?.clone();
 
-    let node = {
+    let node = if hub.mode == settings::HubMode::Local {
+        let local_dir = hub_manager::local_storage_dir(app).ok();
+        let version = app.package_info().version.to_string();
+        app.state::<HubManager>()
+            .local_node_desktop_status(&snapshot, local_dir.as_deref(), version)
+    } else {
         let node_state = app.state::<NodeStatusState>();
         let rt = node_state.0.lock().unwrap();
         let installing_this_hub = rt.installing_hub_id.as_deref() == Some(hub.id.as_str());
@@ -665,7 +971,7 @@ fn build_desktop_status(app: &AppHandle) -> Option<bridge::DesktopStatus> {
     };
 
     Some(bridge::DesktopStatus {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: app.package_info().version.to_string(),
         os: bridge::normalized_os().to_string(),
         arch: bridge::normalized_arch().to_string(),
         mode: hub.mode,
@@ -698,16 +1004,16 @@ fn deliver(window: &WebviewWindow) {
     }
 
     if let Some(status) = build_desktop_status(app) {
-        let _ = window.eval(&bridge::desktop_status_script(&status));
+        let _ = window.eval(bridge::desktop_status_script(&status));
     }
 
     let text = app.state::<LoginOutput>().0.lock().unwrap().clone();
     if !text.is_empty() {
-        let _ = window.eval(&sidecar::node_output_script(&text));
+        let _ = window.eval(sidecar::node_output_script(&text));
     }
 }
 
-fn deliver_status_to_main(app: &AppHandle) {
+pub(crate) fn deliver_status_to_main(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -727,11 +1033,11 @@ fn deliver_status_to_main(app: &AppHandle) {
         _ => return,
     }
     if let Some(status) = build_desktop_status(app) {
-        let _ = window.eval(&bridge::desktop_status_script(&status));
+        let _ = window.eval(bridge::desktop_status_script(&status));
     }
 }
 
-fn deliver_login_output_to_main(app: &AppHandle, expected_origin: &str) {
+pub(crate) fn deliver_login_output_to_main(app: &AppHandle, expected_origin: &str) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -755,7 +1061,7 @@ fn deliver_login_output_to_main(app: &AppHandle, expected_origin: &str) {
     }
     let text = app.state::<LoginOutput>().0.lock().unwrap().clone();
     if !text.is_empty() {
-        let _ = window.eval(&sidecar::node_output_script(&text));
+        let _ = window.eval(sidecar::node_output_script(&text));
     }
 }
 
@@ -763,6 +1069,10 @@ async fn refresh_node_status(app: AppHandle) {
     let Some(hub) = app.state::<AppSettings>().active() else {
         return;
     };
+    if hub.mode == settings::HubMode::Local {
+        deliver_status_to_main(&app);
+        return;
+    }
     let (installing, last_error) = {
         let node_state = app.state::<NodeStatusState>();
         let rt = node_state.0.lock().unwrap();
@@ -808,38 +1118,11 @@ async fn execute_desktop_action(
     pending: bridge::PendingAction,
     _op_guard: OperationGuard,
 ) {
-    match pending.action {
-        bridge::DesktopAction::OpenHubManager => {
-            open_hub_manager_window(&app);
-            return;
-        }
-        bridge::DesktopAction::NodeUninstall => {
-            app.state::<Sidecar>().stop();
-            app.state::<ActiveLoginProcess>().stop();
-            {
-                let node_state = app.state::<NodeStatusState>();
-                let mut rt = node_state.0.lock().unwrap();
-                rt.last_error = None;
-            }
-            let handle = app.clone();
-            let res = tauri::async_runtime::spawn_blocking(move || service::uninstall_service(&handle))
-                .await
-                .map_err(|e| format!("uninstall task failed: {e}"))
-                .and_then(|r| r);
-            if let Err(err) = res {
-                finish_action_error(&app, &pending.hub_id, err);
-            }
-            refresh_node_status(app).await;
-            return;
-        }
-        _ => {}
+    if matches!(pending.action, bridge::DesktopAction::OpenHubManager) {
+        open_hub_manager_window(&app);
+        return;
     }
 
-    let Some(hub_origin) = sidecar::parse_hub(&pending.hub_origin) else {
-        finish_action_error(&app, &pending.hub_id, "invalid Hub origin".to_string());
-        refresh_node_status(app).await;
-        return;
-    };
     let hub_entry = app
         .state::<AppSettings>()
         .snapshot()
@@ -849,10 +1132,72 @@ async fn execute_desktop_action(
         .unwrap_or(settings::HubEntry {
             id: pending.hub_id.clone(),
             label: pending.hub_label.clone(),
-            mode: settings::HubMode::Remote,
+            mode: pending.mode,
             url: pending.hub_origin.clone(),
             port: None,
         });
+
+    // Local Hub mode uses the bundled `bokybot-runtime --boky-mode=node` sidecar directly
+    // (zero HTTP downloads, zero OS service collision with Remote Hubs).
+    if hub_entry.mode == settings::HubMode::Local {
+        match pending.action {
+            bridge::DesktopAction::NodeInstall | bridge::DesktopAction::NodeUpdate => {
+                if let Ok(dir) = app.path().app_data_dir() {
+                    let mut next = app.state::<AppSettings>().snapshot();
+                    next.local_hub.local_node_enabled = true;
+                    let _ = settings::save_settings(&dir, &next);
+                    *app.state::<AppSettings>().0.lock().unwrap() = next;
+                }
+                app.state::<HubManager>().sync_local_node(&app, true);
+                hub_manager::emit_status_and_rebuild_tray(&app);
+                deliver_status_to_main(&app);
+            }
+            bridge::DesktopAction::NodeRestart => {
+                app.state::<HubManager>().restart_local_node(&app);
+                hub_manager::emit_status_and_rebuild_tray(&app);
+                deliver_status_to_main(&app);
+            }
+            bridge::DesktopAction::NodeUninstall => {
+                if let Ok(dir) = app.path().app_data_dir() {
+                    let mut next = app.state::<AppSettings>().snapshot();
+                    next.local_hub.local_node_enabled = false;
+                    let _ = settings::save_settings(&dir, &next);
+                    *app.state::<AppSettings>().0.lock().unwrap() = next;
+                }
+                app.state::<HubManager>().sync_local_node(&app, false);
+                hub_manager::emit_status_and_rebuild_tray(&app);
+                deliver_status_to_main(&app);
+            }
+            bridge::DesktopAction::OpenHubManager => {}
+        }
+        return;
+    }
+
+    if matches!(pending.action, bridge::DesktopAction::NodeUninstall) {
+        app.state::<Sidecar>().stop();
+        app.state::<ActiveLoginProcess>().stop();
+        {
+            let node_state = app.state::<NodeStatusState>();
+            let mut rt = node_state.0.lock().unwrap();
+            rt.last_error = None;
+        }
+        let handle = app.clone();
+        let res = tauri::async_runtime::spawn_blocking(move || service::uninstall_service(&handle))
+            .await
+            .map_err(|e| format!("uninstall task failed: {e}"))
+            .and_then(|r| r);
+        if let Err(err) = res {
+            finish_action_error(&app, &pending.hub_id, err);
+        }
+        refresh_node_status(app).await;
+        return;
+    }
+
+    let Some(hub_origin) = sidecar::parse_hub(&pending.hub_origin) else {
+        finish_action_error(&app, &pending.hub_id, "invalid Hub origin".to_string());
+        refresh_node_status(app).await;
+        return;
+    };
 
     let Ok(app_data_dir) = app.path().app_data_dir() else {
         finish_action_error(
@@ -1024,7 +1369,7 @@ async fn execute_desktop_action(
 }
 
 /// `kill`, Ctrl-C or a closed terminal would end the app without `RunEvent::Exit`, leaving
-/// any legacy sidecar or login child running on its own. Each signal becomes a normal exit.
+/// the Local Hub or sidecar running on its own. Each signal triggers clean WAL shutdown and exit.
 #[cfg(unix)]
 fn exit_on_signal(app: &AppHandle) {
     use tokio::signal::unix::{signal, SignalKind};
@@ -1037,6 +1382,9 @@ fn exit_on_signal(app: &AppHandle) {
         tauri::async_runtime::spawn(async move {
             if let Ok(mut stream) = signal(kind) {
                 if stream.recv().await.is_some() {
+                    app.state::<ActiveLoginProcess>().stop();
+                    app.state::<HubManager>()
+                        .shutdown_blocking(hub_manager::GRACEFUL_SHUTDOWN_TIMEOUT);
                     app.exit(0);
                 }
             }

@@ -1282,4 +1282,142 @@ describe("createProjectTools", () => {
       "working",
     );
   });
+
+  test("task_settle outcome: not_completed delivers Task could not be completed and surfaces in task_list and task_inspect", async () => {
+    const { storage, owner, service, byName, toolCtx } = setup();
+    const spawn = must(byName.get("task_spawn"), "task_spawn");
+    const settle = must(byName.get("task_settle"), "task_settle");
+    const list = must(byName.get("task_list"), "task_list");
+    const inspect = must(byName.get("task_inspect"), "task_inspect");
+
+    expect(settle.def.spec.description).toContain("outcome: 'not_completed'");
+    expect(settle.def.spec.description).toContain(
+      "Task could not be completed:",
+    );
+
+    // Omitting taskId outside a background task thread returns invalid_params.
+    const missingId = await settle.run(
+      { outcome: "not_completed" },
+      toolCtx({ conversationId: owner.conversation.id }),
+    );
+    expect(missingId.status).toBe("error");
+    expect(missingId.error?.code).toBe("invalid_params");
+
+    // Spawn task and settle inside its own thread without passing taskId explicitly.
+    const sp = await spawn.run(
+      {
+        title: "Open Stremio on Asus",
+        prompt: "Open Stremio and play Arcane.",
+      },
+      toolCtx(),
+    );
+    if (sp.status !== "ok") throw new Error("spawn failed");
+    const { taskId, conversationId } = JSON.parse(sp.output) as {
+      taskId: TaskId;
+      conversationId: ConversationId;
+    };
+    const task = service.getTask(owner.user.id, { kind: "user" }, taskId);
+    const runId = must(task.lastRunId, "task.lastRunId");
+
+    // Reject outcome with state: "working".
+    const badState = await settle.run(
+      { taskId, state: "working", outcome: "not_completed" },
+      toolCtx({ runId, conversationId }),
+    );
+    expect(badState.status).toBe("error");
+    expect(badState.error?.code).toBe("invalid_params");
+
+    const settled = await settle.run(
+      { outcome: "not_completed" },
+      toolCtx({ runId, conversationId }),
+    );
+    expect(settled.status).toBe("ok");
+    if (settled.status === "ok") {
+      expect(JSON.parse(settled.output)).toMatchObject({
+        taskId,
+        state: "settled",
+        outcome: "not_completed",
+      });
+    }
+
+    storage.messages.create(owner.user.id, {
+      id: newId("message"),
+      conversationId,
+      role: "assistant",
+      text: "Couldn't run the GUI check because desktop access is unavailable on Asus.",
+      final: true,
+      runId,
+      createdAt: T0 + 1_100,
+    });
+    service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: runId,
+          userId: owner.user.id,
+          botId: owner.bot.id,
+          conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0 + 1_000,
+          finishedAt: T0 + 1_200,
+        },
+      },
+    });
+
+    expect(
+      storage.messages
+        .listByConversation(owner.user.id, owner.conversation.id)
+        .at(-1)?.text,
+    ).toBe(
+      "**Task could not be completed:** Open Stremio on Asus\n\nCouldn't run the GUI check because desktop access is unavailable on Asus.",
+    );
+
+    const listed = await list.run({ state: "settled" }, toolCtx());
+    expect(listed.status).toBe("ok");
+    if (listed.status === "ok") {
+      expect(listed.output).toContain(
+        `${taskId} [settled] (not_completed) Open Stremio on Asus`,
+      );
+    }
+
+    const inspected = await inspect.run({ taskId }, toolCtx());
+    expect(inspected.status).toBe("ok");
+    if (inspected.status === "ok") {
+      expect(JSON.parse(inspected.output)).toMatchObject({
+        taskId,
+        state: "settled",
+        outcome: "not_completed",
+        liveState: "settled",
+        statusSummary: "Task settled as not completed.",
+      });
+    }
+
+    // Normal settled task (default outcome) still reports outcome: "completed" in task_inspect.
+    const sp2 = await spawn.run(
+      { title: "Check uptime", prompt: "Check uptime" },
+      toolCtx(),
+    );
+    if (sp2.status !== "ok") throw new Error("spawn 2 failed");
+    const { taskId: taskId2, conversationId: conv2 } = JSON.parse(
+      sp2.output,
+    ) as { taskId: TaskId; conversationId: ConversationId };
+    const task2 = service.getTask(owner.user.id, { kind: "user" }, taskId2);
+    const runId2 = must(task2.lastRunId, "task2.lastRunId");
+    await settle.run(
+      { taskId: taskId2 },
+      toolCtx({ runId: runId2, conversationId: conv2 }),
+    );
+    const inspected2 = await inspect.run({ taskId: taskId2 }, toolCtx());
+    expect(inspected2.status).toBe("ok");
+    if (inspected2.status === "ok") {
+      expect(JSON.parse(inspected2.output)).toMatchObject({
+        taskId: taskId2,
+        state: "settled",
+        outcome: "completed",
+      });
+    }
+  });
 });

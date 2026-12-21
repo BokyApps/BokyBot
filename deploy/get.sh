@@ -17,7 +17,7 @@ set -eu
 # The pinned release, and the project key it must be signed with (deploy/release-key.pub). Both
 # are filled in when a release is published (scripts/release.ts); while either is empty this
 # script refuses to run.
-VERSION="v0.8.1"
+VERSION="v0.8.2"
 RELEASE_KEY=""
 RELEASES="https://github.com/BokyApps/BokyBot/releases/download"
 DIR="${BOKY_HUB_DIR:-/opt/bokybot}"

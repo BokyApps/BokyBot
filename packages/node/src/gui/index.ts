@@ -88,6 +88,18 @@ export {
   type HelperServerOptions,
   startHelperServer,
 } from "./helper-server.ts";
+export {
+  checkHyprlandSocket,
+  type HyprlandCommand,
+  type HyprlandQuery,
+  type HyprlandSocketInfo,
+  hyprlandSocketCandidates,
+  type ParsedHyprlandMonitors,
+  parseHyprlandMonitors,
+  parseHyprlandWindowList,
+  queryHyprlandSocket,
+  resolveHyprlandSocket,
+} from "./hyprland-windows.ts";
 export { kwinScriptTemplate, renderKwinScript } from "./kwin-script.ts";
 export {
   DEFAULT_BOT_WINDOW_MS,
@@ -113,6 +125,16 @@ export {
   type UiaTreeResult,
 } from "./uia.ts";
 export {
+  checkUmbrielSocket,
+  parseUmbrielOutputs,
+  parseUmbrielWindowList,
+  queryUmbrielSocket,
+  type UmbrielDisplay,
+  type UmbrielQuery,
+  type UmbrielSocketInfo,
+  umbrielSocketPath,
+} from "./umbriel-windows.ts";
+export {
   type DesktopKind,
   detectDesktop,
   pngDimensions,
@@ -121,6 +143,19 @@ export {
   type WaylandBackendOptions,
   type WaylandTimeouts,
 } from "./wayland-backend.ts";
+export {
+  buildXkbKeymap,
+  decodeWaylandMessages,
+  encodeWaylandMessage,
+  type KeymapBuild,
+  type RawWaylandMessage,
+  type WaylandTransport,
+  type WaylandTransportFactory,
+  WaylandVirtualInput,
+  type WaylandVirtualInputClient,
+  type WaylandVirtualInputOptions,
+  waylandSocketPath,
+} from "./wayland-input.ts";
 export {
   MAX_DISPLAYS,
   MAX_WINDOW_LIST_BYTES,

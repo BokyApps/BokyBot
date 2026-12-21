@@ -198,6 +198,9 @@ if [ "$1" = "inspect" ]; then
   exit 0
 fi
 if [ "$1" = "pull" ]; then
+  if [ -n "\${STUB_PULL_STDERR:-}" ]; then
+    printf '%s\\n' "\${STUB_PULL_STDERR}" >&2
+  fi
   exit "\${STUB_PULL_EXIT:-0}"
 fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
@@ -707,4 +710,133 @@ test("update-agent.sh rejects prebuilt image with mismatched BOKY_COMMIT and fal
   expect(hostAfter.status).toBe("updated");
   expect(hostAfter.error).toBeNull();
   expect(hostAfter.appliedCommit).toBe(originSha);
+});
+
+test("update-agent.sh logs prebuilt GHCR pull error reason and falls back to local build", () => {
+  const f = makeAgentFixture();
+  const originSha = git(f.repo, "rev-parse", "HEAD");
+  const reqPath = join(f.dataDir, "updates", "request.json");
+  mkdirSync(join(f.dataDir, "updates"), { recursive: true });
+  writeFileSync(reqPath, JSON.stringify({ id: "req-unauth-0001" }));
+
+  const res = f.runAgent(
+    [
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      f.repo,
+      "--deploy-dir",
+      f.deployDir,
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    {
+      BOKY_PREBUILT_IMAGE_REPO: "ghcr.io/bokyapps/bokybot",
+      STUB_PULL_EXIT: "1",
+      STUB_PULL_STDERR:
+        "Error: unable to retrieve auth token: invalid username/password: unauthorized",
+    },
+  );
+  expect(res.exitCode).toBe(0);
+
+  const stderr = res.stderr.toString("utf8");
+  expect(stderr).toContain("unavailable");
+  expect(stderr).toContain("unauthorized");
+  expect(stderr).toContain("falling back to local build");
+
+  const podmanCalls = readFileSync(f.podmanLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  expect(podmanCalls.some((line) => line.startsWith("build "))).toBe(true);
+
+  const hostAfter = JSON.parse(
+    readFileSync(join(f.dataDir, "updates", "host.json"), "utf8"),
+  ) as { status: string; appliedCommit: string | null; error: string | null };
+  expect(hostAfter.status).toBe("updated");
+  expect(hostAfter.error).toBeNull();
+  expect(hostAfter.appliedCommit).toBe(originSha);
+});
+
+test("update-agent.sh --watch self-reloads when updated on disk and skips invalid syntax", async () => {
+  const f = makeAgentFixture();
+  const scriptCopy = join(f.root, "update-agent-copy.sh");
+  const reloadedMarker = join(f.root, "reloaded.txt");
+  writeFileSync(scriptCopy, readFileSync(UPDATE_AGENT, "utf8"));
+  chmodSync(scriptCopy, 0o755);
+
+  const proc = Bun.spawn(
+    [
+      "/bin/bash",
+      scriptCopy,
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      f.repo,
+      "--deploy-dir",
+      f.deployDir,
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--watch",
+    ],
+    {
+      cwd: f.root,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        PATH: `${join(f.root, "bin")}:${process.env.PATH ?? ""}`,
+        XDG_RUNTIME_DIR: f.root,
+        XDG_STATE_HOME: join(f.root, "state"),
+        BOKY_WATCH_POLL_SECONDS: "0.1",
+      },
+    },
+  );
+
+  const hostPath = join(f.dataDir, "updates", "host.json");
+  const waitFor = async (predicate: () => boolean, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await Bun.sleep(50);
+    }
+    return false;
+  };
+
+  try {
+    expect(await waitFor(() => existsSync(hostPath), 5000)).toBe(true);
+
+    // Writing broken syntax must not crash or exec-replace the running watcher.
+    writeFileSync(scriptCopy, "#!/usr/bin/env bash\nif true; then\n");
+    await Bun.sleep(350);
+    expect(proc.exitCode).toBeNull();
+
+    // Replacing with a valid updated script triggers in-place exec reload with original args.
+    writeFileSync(
+      scriptCopy,
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" > ${JSON.stringify(reloadedMarker)}\nexit 0\n`,
+    );
+    chmodSync(scriptCopy, 0o755);
+
+    expect(await waitFor(() => existsSync(reloadedMarker), 5000)).toBe(true);
+    expect(await proc.exited).toBe(0);
+
+    const reloadedArgs = readFileSync(reloadedMarker, "utf8").trim();
+    expect(reloadedArgs).toContain("--mode podman-quadlet");
+    expect(reloadedArgs).toContain("--watch");
+
+    const stderr = await new Response(proc.stderr).text();
+    expect(stderr).toContain("failed syntax check; deferring reload");
+  } finally {
+    try {
+      proc.kill();
+    } catch {
+      // already exited
+    }
+  }
 });

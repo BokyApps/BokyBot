@@ -17,9 +17,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { encodePngRgba } from "../a11y/index.ts";
 import { MAX_PNG_BYTES } from "./def.ts";
 import { X11Backend } from "./helper-backend.ts";
 import { backendFor } from "./helper-cli.ts";
+import { OverrideMonitor } from "./override.ts";
 import {
   closeFakeBusFixtures,
   connectToFakeBus,
@@ -236,6 +238,247 @@ describe("RA-11 the Wayland window list", () => {
     const fakeBus = await bus(dir);
     new FakeGnomeShell('{"windows": "not a list"}').install(fakeBus);
     await expect(backend(fakeBus, dir).windows()).rejects.toMatchObject({
+      code: "no_window_list",
+    });
+  });
+
+  test("Umbriel reads windows and outputs via IPC and fails closed on errors", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let failMode = false;
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      umbrielQuery: async (cmd) => {
+        if (failMode) throw new Error("socket closed");
+        if (cmd === "windows") {
+          return [
+            {
+              id: "98a4676b022e7cadb2c39eac9fb5bae6",
+              app_id: "brave-origin",
+              title: "Stremio - Brave Origin",
+              x: 10,
+              y: 44,
+              w: 1714,
+              h: 1030,
+              active: true,
+              focused: true,
+              minimized: false,
+              visible: true,
+            },
+          ];
+        }
+        return [
+          {
+            name: "eDP-1",
+            description: "Panel (eDP-1)",
+            enabled: true,
+            focused: true,
+            position: { x: 0, y: 0 },
+            logical_size: { width: 1734, height: 1084 },
+          },
+        ];
+      },
+    });
+
+    const listed = await client.windows();
+    expect(listed.windows).toHaveLength(1);
+    expect(listed.windows[0]).toMatchObject({
+      app: "brave-origin",
+      title: "Stremio - Brave Origin",
+      focused: true,
+      minimized: false,
+    });
+    expect(listed.displays).toEqual([
+      {
+        id: "eDP-1",
+        name: "Panel (eDP-1)",
+        width: 1734,
+        height: 1084,
+        primary: true,
+      },
+    ]);
+
+    failMode = true;
+    await expect(client.windows()).rejects.toMatchObject({
+      code: "no_window_list",
+    });
+  });
+
+  test("Umbriel falls back to Wayland virtual input when RemoteDesktop portal is absent and honors kill_switch", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    // Do not install RemoteDesktop on fakeBus -> D-Bus returns ServiceUnknown/UnknownMethod.
+    const mouseCalls: Array<{ x: number | undefined; y: number | undefined }> =
+      [];
+    const keyboardCalls: string[] = [];
+    const override = new OverrideMonitor();
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      override,
+      umbrielQuery: async (cmd) =>
+        cmd === "windows"
+          ? []
+          : [
+              {
+                name: "eDP-1",
+                description: "Panel (eDP-1)",
+                enabled: true,
+                focused: true,
+                position: { x: 0, y: 0 },
+                logical_size: { width: 1734, height: 1084 },
+              },
+            ],
+      virtualInput: {
+        async mouse(req) {
+          mouseCalls.push({ x: req.x, y: req.y });
+          return { x: req.x ?? 0, y: req.y ?? 0 };
+        },
+        async keyboard(req) {
+          keyboardCalls.push(req.action);
+        },
+        close() {},
+      },
+    });
+
+    const at = await client.mouse(move(120, 240));
+    expect(at).toEqual({ x: 120, y: 240 });
+    expect(mouseCalls).toEqual([{ x: 120, y: 240 }]);
+
+    await client.keyboard({
+      id: "k1",
+      op: "keyboard",
+      action: "press",
+      key: "enter",
+    });
+    expect(keyboardCalls).toEqual(["press"]);
+
+    // Emergency kill switch must still block virtual input on Umbriel.
+    override.panic();
+    await expect(client.mouse(move(10, 20))).rejects.toMatchObject({
+      code: "kill_switch",
+    });
+    await expect(
+      client.keyboard({ id: "k2", op: "keyboard", action: "press", key: "a" }),
+    ).rejects.toMatchObject({ code: "kill_switch" });
+  });
+
+  test("Hyprland / Omarchy reads windows via IPC, falls back to virtual input, and fails closed", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let failMode = false;
+    const mouseCalls: Array<{ x: number | undefined; y: number | undefined }> =
+      [];
+    const keyboardCalls: string[] = [];
+    const override = new OverrideMonitor();
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "Hyprland",
+        HYPRLAND_INSTANCE_SIGNATURE: "omarchy_123",
+      },
+      override,
+      hyprlandQuery: async (cmd) => {
+        if (failMode) throw new Error("hyprland socket closed");
+        if (cmd === "j/clients") {
+          return [
+            {
+              address: "0x55b73d7be770",
+              class: "Alacritty",
+              title: "Omarchy Terminal",
+              at: [20, 40],
+              size: [1200, 800],
+              workspace: { id: 1, name: "1" },
+              mapped: true,
+              hidden: false,
+              floating: false,
+              pinned: false,
+              fullscreen: 0,
+              focusHistoryID: 0,
+            },
+          ];
+        }
+        if (cmd === "j/monitors") {
+          return [
+            {
+              name: "DP-1",
+              description: "Main Monitor",
+              width: 3840,
+              height: 2160,
+              x: 0,
+              y: 0,
+              scale: 2,
+              transform: 0,
+              focused: true,
+              activeWorkspace: { id: 1, name: "1" },
+              specialWorkspace: { id: 0, name: "" },
+            },
+          ];
+        }
+        return { address: "0x55b73d7be770" };
+      },
+      virtualInput: {
+        async mouse(req) {
+          mouseCalls.push({ x: req.x, y: req.y });
+          return { x: req.x ?? 0, y: req.y ?? 0 };
+        },
+        async keyboard(req) {
+          keyboardCalls.push(req.action);
+        },
+        close() {},
+      },
+    });
+
+    const listed = await client.windows();
+    expect(listed.windows).toHaveLength(1);
+    expect(listed.windows[0]).toMatchObject({
+      app: "Alacritty",
+      title: "Omarchy Terminal",
+      focused: true,
+      minimized: false,
+    });
+    expect(listed.displays).toEqual([
+      {
+        id: "DP-1",
+        name: "Main Monitor",
+        width: 1920,
+        height: 1080,
+        primary: true,
+      },
+    ]);
+
+    const at = await client.mouse(move(150, 300));
+    expect(at).toEqual({ x: 150, y: 300 });
+    expect(mouseCalls).toEqual([{ x: 150, y: 300 }]);
+
+    await client.keyboard({
+      id: "k1",
+      op: "keyboard",
+      action: "press",
+      key: "enter",
+    });
+    expect(keyboardCalls).toEqual(["press"]);
+
+    override.panic();
+    await expect(client.mouse(move(10, 20))).rejects.toMatchObject({
+      code: "kill_switch",
+    });
+
+    failMode = true;
+    await expect(client.windows()).rejects.toMatchObject({
       code: "no_window_list",
     });
   });
@@ -768,6 +1011,54 @@ describe("RA-11 the RemoteDesktop session", () => {
     expect(
       portal.calls.filter((call) => call.member === "CreateSession"),
     ).toHaveLength(2);
+  });
+
+  test("downscales HiDPI portal screenshots to Umbriel logical display dimensions for 1:1 coordinate parity", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    // Build a valid 288×180 PNG representing a 1.66× HiDPI capture of a 173×108 logical display.
+    const rgba = new Uint8Array(288 * 180 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = 40;
+      rgba[i + 1] = 120;
+      rgba[i + 2] = 200;
+      rgba[i + 3] = 255;
+    }
+    const hidpiPng = encodePngRgba(288, 180, rgba);
+    const shotFile = join(dir.runtime, "hidpi.png");
+    writeFileSync(shotFile, hidpiPng);
+
+    const portal = new FakePortal({
+      screenshotUri: pathToFileURL(shotFile).href,
+    });
+    portal.install(fakeBus);
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      umbrielQuery: async (cmd) =>
+        cmd === "windows"
+          ? []
+          : [
+              {
+                name: "eDP-1",
+                description: "Samsung OLED (eDP-1)",
+                enabled: true,
+                focused: true,
+                position: { x: 0, y: 0 },
+                logical_size: { width: 173, height: 108 },
+              },
+            ],
+    });
+
+    await client.windows();
+    const shot = await client.screenshot();
+    expect(shot.width).toBe(173);
+    expect(shot.height).toBe(108);
   });
 });
 

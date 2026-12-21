@@ -1029,7 +1029,7 @@ pub fn probe_node_status(
     }
 }
 
-fn device_hostname() -> String {
+pub(crate) fn device_hostname() -> String {
     let raw = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
@@ -1083,7 +1083,7 @@ pub fn run_node_login_streaming<F>(
     hub_origin: &Url,
     node_home: &Path,
     active_child: &Arc<Mutex<Option<Child>>>,
-    mut on_chunk: F,
+    on_chunk: F,
 ) -> Result<(), String>
 where
     F: FnMut(&str),
@@ -1092,10 +1092,25 @@ where
     let name = device_hostname();
     let args = sidecar::login_json_args(&origin, &name);
     let env = sidecar::node_env(node_home, None);
+    run_login_process_streaming(bin_path, &args, &env, node_home, active_child, on_chunk)
+}
 
+/// Spawns a `login --json` command with explicit argv and env (used both for remote `bokybot-node`
+/// and bundled `bokybot-runtime --boky-mode=node`) and streams stdout chunks as they arrive.
+pub(crate) fn run_login_process_streaming<F>(
+    bin_path: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    node_home: &Path,
+    active_child: &Arc<Mutex<Option<Child>>>,
+    mut on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str),
+{
     let mut child = new_hidden_command(bin_path)
-        .args(&args)
-        .envs(env)
+        .args(args)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

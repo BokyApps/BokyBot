@@ -146,4 +146,29 @@ describe("N-20 the helper's answers", () => {
     });
     expect(answer).toMatchObject({ ok: false });
   });
+
+  test("multi-megabyte screenshot replies flush cleanly over the UNIX socket without truncation", async () => {
+    // 1.5 MiB raw PNG -> ~2 MiB base64 JSON reply, far larger than Linux's ~212 KiB
+    // UNIX socket kernel buffer; verifies backpressure-safe drain writing end-to-end.
+    const bigPng = new Uint8Array(1_500_000);
+    bigPng.set(PNG, 0);
+    for (let i = PNG.length; i < bigPng.length; i++) {
+      bigPng[i] = (i * 31) & 0xff;
+    }
+    const path = helper({
+      async screenshot() {
+        return { png: bigPng, width: 1734, height: 1084, display: "eDP-1" };
+      },
+    });
+    const answer = await call(path, { op: "screenshot" });
+    expect(answer.ok).toBe(true);
+    if (answer.ok && answer.reply.kind === "screenshot") {
+      expect(answer.reply.shot.width).toBe(1734);
+      expect(answer.reply.shot.height).toBe(1084);
+      expect(answer.reply.shot.bytes.byteLength).toBe(bigPng.byteLength);
+      expect(answer.reply.shot.bytes[bigPng.length - 1]).toBe(
+        bigPng[bigPng.length - 1],
+      );
+    }
+  });
 });

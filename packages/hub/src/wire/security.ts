@@ -2,7 +2,10 @@
  * RF-12: quarantine (H-64), composite approvals (H-13), accounts/sessions (R11/H-11),
  * boot sweeps, secret services/Vault items (SV-02…SV-08), and connection authenticator.
  */
-import { SCREEN_TOOL_NAMES } from "@bokybot/node/tools";
+import {
+  COMPUTER_USE_SESSION_TOOLS,
+  SCREEN_TOOL_NAMES,
+} from "@bokybot/node/tools";
 import {
   type Bot,
   type BotBrain,
@@ -112,7 +115,7 @@ export interface WireApprovalsDeps extends WireContext {
   taskForConversation?: (
     userId: UserId,
     conversationId: ConversationId,
-  ) => { id: TaskId } | null;
+  ) => { id: TaskId; sourceConversationId?: ConversationId | undefined } | null;
   onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
   judge?: Judge | null;
   approvalTtlMs?: number;
@@ -336,6 +339,8 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
   });
   const isScreenTool = (tool: string) =>
     (SCREEN_TOOL_NAMES as readonly string[]).includes(tool);
+  const isComputerUseSessionTool = (tool: string) =>
+    (COMPUTER_USE_SESSION_TOOLS as readonly string[]).includes(tool);
   const approvals = createApprovals({
     storage,
     stream,
@@ -358,6 +363,7 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     alwaysAsk: (deviceId, tool) =>
       isScreenTool(tool) || mcpPins.alwaysAsk(deviceId, tool),
     screenTool: isScreenTool,
+    screenSessionTool: isComputerUseSessionTool,
     recordedSource: quarantine.recordedAt,
     alwaysAskTool: (tool) =>
       tool === SECRET_STORE_TOOL || tool === CHANGE_POWER_TOOL,

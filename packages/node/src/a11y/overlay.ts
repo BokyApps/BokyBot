@@ -373,22 +373,55 @@ function makeChunk(type: string, data: Uint8Array): Uint8Array {
   return chunk;
 }
 
+export interface EncodePngOptions {
+  /** Zlib compression level (1..9). Default 3 for fast UI screenshot encoding. */
+  level?: number;
+  /** Encode as 24-bit RGB (colorType 2) when alpha is unused (25% smaller scanlines). */
+  rgb?: boolean;
+}
+
 /** Encodes tightly packed RGBA pixels into a valid 8-bit non-interlaced PNG. */
 export function encodePngRgba(
   width: number,
   height: number,
   rgba: Uint8Array,
+  options?: EncodePngOptions,
 ): Uint8Array {
-  const stride = width * 4;
+  const rgb = options?.rgb === true;
+  const level = options?.level ?? 3;
+  const bpp = rgb ? 3 : 4;
+  const stride = width * bpp;
   const raw = new Uint8Array(height * (1 + stride));
   let pos = 0;
-  for (let y = 0; y < height; y++) {
-    raw[pos++] = 1; // PNG Sub filter for compact output
-    const rowStart = y * stride;
-    for (let x = 0; x < stride; x++) {
-      const cur = rgba[rowStart + x] as number;
-      const left = x >= 4 ? (rgba[rowStart + x - 4] as number) : 0;
-      raw[pos++] = (cur - left) & 0xff;
+  if (rgb) {
+    for (let y = 0; y < height; y++) {
+      raw[pos++] = 1; // PNG Sub filter for compact output
+      const rowStart = y * width * 4;
+      let prevR = 0;
+      let prevG = 0;
+      let prevB = 0;
+      for (let x = 0; x < width; x++) {
+        const s = rowStart + x * 4;
+        const r = rgba[s] as number;
+        const g = rgba[s + 1] as number;
+        const b = rgba[s + 2] as number;
+        raw[pos++] = (r - prevR) & 0xff;
+        raw[pos++] = (g - prevG) & 0xff;
+        raw[pos++] = (b - prevB) & 0xff;
+        prevR = r;
+        prevG = g;
+        prevB = b;
+      }
+    }
+  } else {
+    for (let y = 0; y < height; y++) {
+      raw[pos++] = 1; // PNG Sub filter for compact output
+      const rowStart = y * stride;
+      for (let x = 0; x < stride; x++) {
+        const cur = rgba[rowStart + x] as number;
+        const left = x >= 4 ? (rgba[rowStart + x - 4] as number) : 0;
+        raw[pos++] = (cur - left) & 0xff;
+      }
     }
   }
 
@@ -396,12 +429,12 @@ export function encodePngRgba(
   writeU32BE(ihdr, 0, width);
   writeU32BE(ihdr, 4, height);
   ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr[9] = rgb ? 2 : 6; // RGB or RGBA
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
 
-  const idatData = deflateSync(raw, { level: 6 });
+  const idatData = deflateSync(raw, { level });
   const ihdrChunk = makeChunk("IHDR", ihdr);
   const idatChunk = makeChunk("IDAT", idatData);
   const iendChunk = makeChunk("IEND", new Uint8Array(0));
@@ -418,6 +451,85 @@ export function encodePngRgba(
   outPos += idatChunk.length;
   out.set(iendChunk, outPos);
   return out;
+}
+
+export type DownscalePngResult =
+  | { ok: true; png: Uint8Array; width: number; height: number }
+  | { ok: false; reason: string };
+
+/**
+ * Pure-TS area-averaged downscaling of an 8-bit PNG to `(targetWidth, targetHeight)`.
+ * Used to align HiDPI Wayland portal captures with logical display coordinates and keep
+ * screenshots compact and fast for LLM vision turns. Never upscales; fail-safe.
+ */
+export function downscalePng(
+  inputPng: Uint8Array,
+  targetWidth: number,
+  targetHeight: number,
+  options?: EncodePngOptions,
+): DownscalePngResult {
+  const dstW = Math.round(targetWidth);
+  const dstH = Math.round(targetHeight);
+  if (
+    !Number.isFinite(dstW) ||
+    !Number.isFinite(dstH) ||
+    dstW <= 0 ||
+    dstH <= 0 ||
+    dstW * dstH > MAX_PNG_PIXELS
+  ) {
+    return { ok: false, reason: "invalid target dimensions" };
+  }
+  const decoded = decodePngRgba(inputPng);
+  if (!decoded.ok) return decoded;
+  const { width: srcW, height: srcH, rgba: src } = decoded;
+  if (dstW >= srcW && dstH >= srcH) {
+    return { ok: true, png: inputPng, width: srcW, height: srcH };
+  }
+
+  const out = new Uint8Array(dstW * dstH * 4);
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  for (let dy = 0; dy < dstH; dy++) {
+    const sy0 = Math.floor(dy * scaleY);
+    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.ceil((dy + 1) * scaleY)));
+    for (let dx = 0; dx < dstW; dx++) {
+      const sx0 = Math.floor(dx * scaleX);
+      const sx1 = Math.min(
+        srcW,
+        Math.max(sx0 + 1, Math.ceil((dx + 1) * scaleX)),
+      );
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      let count = 0;
+      for (let sy = sy0; sy < sy1; sy++) {
+        const rowOff = sy * srcW * 4;
+        for (let sx = sx0; sx < sx1; sx++) {
+          const p = rowOff + sx * 4;
+          r += src[p] as number;
+          g += src[p + 1] as number;
+          b += src[p + 2] as number;
+          a += src[p + 3] as number;
+          count++;
+        }
+      }
+      const dst = (dy * dstW + dx) * 4;
+      out[dst] = Math.round(r / count);
+      out[dst + 1] = Math.round(g / count);
+      out[dst + 2] = Math.round(b / count);
+      out[dst + 3] = Math.round(a / count);
+    }
+  }
+  return {
+    ok: true,
+    png: encodePngRgba(dstW, dstH, out, {
+      level: options?.level ?? 3,
+      rgb: options?.rgb ?? true,
+    }),
+    width: dstW,
+    height: dstH,
+  };
 }
 
 // 5×7 bitmap font (7 rows, MSB = bit 4 on left, LSB = bit 0 on right).

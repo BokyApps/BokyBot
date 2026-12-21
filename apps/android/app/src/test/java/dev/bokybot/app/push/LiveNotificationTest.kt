@@ -97,6 +97,14 @@ class LiveNotificationTest {
       report.copy(id = "msg_orphan_failed", runId = null, text = "**Task failed:** Add first-class Wiki\n\nboom"))
     assertNull(LiveNotification.preview(orphanFailed, state, allOn.copy(errors = false)))
     assertTrue(LiveNotification.preview(orphanFailed, state, defaults) != null)
+    val orphanNotCompleted = HubEvent.MessageCreated(6, 105,
+      report.copy(id = "msg_orphan_nc", runId = null,
+        text = "**Task could not be completed:** Add first-class Wiki\n\nMissing permission."))
+    assertNull(LiveNotification.preview(orphanNotCompleted, state, defaults))
+    assertEquals(PushPayload.Kind.NOTE, LiveNotification.preview(orphanNotCompleted, state, tasksOn)!!.kind)
+    val ncState = state.copy(tasks = mapOf(task.id to task.copy(outcome = "not_completed")))
+    val ncRun = LiveNotification.preview(HubEvent.RunFinished(7, 106, taskRun), ncState, tasksOn)!!
+    assertEquals("Task could not be completed: Add first-class Wiki", ncRun.body)
   }
 
   @Test fun `every category gates exactly its own live events`() {

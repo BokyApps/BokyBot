@@ -452,6 +452,7 @@ data class Task(
   val title: String,
   val prompt: String = "",
   val state: String,
+  val outcome: String? = null,
   val scheduledAt: Long? = null,
   val checkinAt: Long? = null,
   val checkinPrompt: String? = null,

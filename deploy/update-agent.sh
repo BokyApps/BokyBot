@@ -16,6 +16,8 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_PATH="$SCRIPT_DIR/$(basename -- "$0")"
+ORIG_ARGS=("$@")
 DEPLOY_DIR="$SCRIPT_DIR"
 REPO_DIR=$(dirname -- "$SCRIPT_DIR")
 REPO_URL=""
@@ -440,18 +442,26 @@ try_pull_prebuilt_image() {
   local short_sha="${expected_commit:0:7}"
 
   write_host_json "applying" "$req_id" "Checking for prebuilt image (${short_sha})..."
+  local pull_log
+  pull_log=$(mktemp)
+  register_cleanup "$pull_log"
   local pull_rc=0
   set +e
   if command -v timeout >/dev/null 2>&1; then
-    timeout 180 "$runtime" pull "$image_ref" >/dev/null 2>&1
+    timeout 180 "$runtime" pull "$image_ref" >"$pull_log" 2>&1
   else
-    "$runtime" pull "$image_ref" >/dev/null 2>&1
+    "$runtime" pull "$image_ref" >"$pull_log" 2>&1
   fi
   pull_rc=$?
   set -e
   if [ "$pull_rc" -ne 0 ]; then
+    local pull_err=""
+    pull_err=$(extract_log_error "$pull_log")
+    rm -f "$pull_log"
+    echo "bokybot-update-agent: prebuilt image $image_ref unavailable${pull_err:+ ($pull_err)}; falling back to local build" >&2
     return 1
   fi
+  rm -f "$pull_log"
 
   local pulled_commit=""
   pulled_commit=$("$runtime" image inspect "$image_ref" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_COMMIT=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
@@ -615,7 +625,7 @@ extract_log_error() {
   local file="$1"
   [ -s "$file" ] || return 0
   local line=""
-  line=$(grep -E 'error|Error|ERROR|FAIL|fatal|denied|not found|unable to|Could not' "$file" 2>/dev/null | tail -n 1 || true)
+  line=$(grep -E 'error|Error|ERROR|FAIL|fatal|denied|unauthorized|Unauthorized|UNAUTHORIZED|not found|unable to|Could not' "$file" 2>/dev/null | tail -n 1 || true)
   if [ -z "$line" ]; then
     line=$(grep -v '^[[:space:]]*$' "$file" 2>/dev/null | tail -n 1 || true)
   fi
@@ -1218,6 +1228,39 @@ process_one_locked() {
   return 0
 }
 
+script_fingerprint() {
+  local file="$1"
+  [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || return 0
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" 2>/dev/null | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" 2>/dev/null | awk '{print $1}'
+  elif command -v cksum >/dev/null 2>&1; then
+    cksum "$file" 2>/dev/null | awk '{print $1 ":" $2}'
+  fi
+}
+
+SCRIPT_FINGERPRINT=$(script_fingerprint "$SCRIPT_PATH")
+BAD_RELOAD_FINGERPRINT=""
+
+maybe_reload_self() {
+  [ -n "$SCRIPT_FINGERPRINT" ] || return 0
+  [ -f "$SCRIPT_PATH" ] && [ ! -L "$SCRIPT_PATH" ] && [ -r "$SCRIPT_PATH" ] || return 0
+  local current_fp=""
+  current_fp=$(script_fingerprint "$SCRIPT_PATH")
+  [ -n "$current_fp" ] && [ "$current_fp" != "$SCRIPT_FINGERPRINT" ] || return 0
+  if ! /bin/bash -n "$SCRIPT_PATH" >/dev/null 2>&1; then
+    if [ "$BAD_RELOAD_FINGERPRINT" != "$current_fp" ]; then
+      echo "bokybot-update-agent: updated script failed syntax check; deferring reload" >&2
+      BAD_RELOAD_FINGERPRINT="$current_fp"
+    fi
+    return 0
+  fi
+  say "bokybot-update-agent: script updated on disk, reloading"
+  exec 8>&-
+  exec /bin/bash "$SCRIPT_PATH" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+}
+
 LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 # Separate singleton daemon lock (held for --watch lifetime) from the active deploy lock
 # shared with cutover-podman.sh so an idle watch daemon never blocks manual cutovers.
@@ -1279,6 +1322,10 @@ EOF
     STOP=0
     PENDING_IDLE_AT=""
     NEEDS_IDLE_INIT=1
+    WATCH_POLL_SECONDS="${BOKY_WATCH_POLL_SECONDS:-3}"
+    if ! printf '%s' "$WATCH_POLL_SECONDS" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+      WATCH_POLL_SECONDS="3"
+    fi
     trap 'STOP=1' INT TERM
     while [ "$STOP" -eq 0 ]; do
       if [ "$NEEDS_IDLE_INIT" -eq 1 ]; then
@@ -1305,7 +1352,10 @@ EOF
           fi
         } 9>"$DEPLOY_LOCK_FILE"
       fi
-      sleep 3 8>&- &
+      if [ "$STOP" -eq 0 ] && [ -z "$PENDING_IDLE_AT" ] && ! has_request; then
+        maybe_reload_self
+      fi
+      sleep "$WATCH_POLL_SECONDS" 8>&- &
       sleep_pid=$!
       wait "$sleep_pid" 2>/dev/null || true
       if [ "$STOP" -ne 0 ]; then

@@ -3,15 +3,22 @@
  * fail-closed abort/reachability checks, and RD-06 vault card self-entry flow.
  */
 import { describe, expect, test } from "bun:test";
-import { deviceDiagnosticsTool, SCREEN_TOOL_NAMES } from "@bokybot/node/tools";
+import {
+  COMPUTER_USE_SESSION_TOOLS,
+  deviceDiagnosticsTool,
+  SCREEN_TOOL_NAMES,
+} from "@bokybot/node/tools";
 import {
   type Approval,
+  type ApprovalScope,
   approvalPolicy,
+  type ConversationId,
   type Device,
   type DeviceId,
   hashArgs,
   newId,
   RpcError,
+  type TaskId,
   type ToolCallId,
   type ToolSpec,
   type UserId,
@@ -329,6 +336,14 @@ function setup(
     logger?: Logger;
     alwaysAsk?: (deviceId: DeviceId, tool: string) => boolean;
     screenTool?: (tool: string) => boolean;
+    screenSessionTool?: (tool: string) => boolean;
+    taskForConversation?: (
+      userId: UserId,
+      conversationId: ConversationId,
+    ) => {
+      id: TaskId;
+      sourceConversationId?: ConversationId | undefined;
+    } | null;
     now?: () => number;
     stepUpCall?: (
       userId: UserId,
@@ -366,6 +381,12 @@ function setup(
     ...(opts.judge ? { judge: opts.judge } : {}),
     ...(opts.alwaysAsk ? { alwaysAsk: opts.alwaysAsk } : {}),
     ...(opts.screenTool ? { screenTool: opts.screenTool } : {}),
+    ...(opts.screenSessionTool
+      ? { screenSessionTool: opts.screenSessionTool }
+      : {}),
+    ...(opts.taskForConversation
+      ? { taskForConversation: opts.taskForConversation }
+      : {}),
     ...(opts.stepUpCall ? { stepUpCall: opts.stepUpCall } : {}),
     ...(opts.stepUp ? { stepUp: opts.stepUp } : {}),
     ...(opts.recordedSource ? { recordedSource: opts.recordedSource } : {}),
@@ -421,6 +442,7 @@ function setup(
     a: Approval,
     decision: "approve" | "deny",
     session?: string,
+    scope: ApprovalScope = "once",
   ) =>
     call(
       userId,
@@ -429,7 +451,7 @@ function setup(
         approvalId: a.id,
         decision,
         argsHash: a.argsHash,
-        scope: "once",
+        scope,
       },
       session,
     ) as Promise<{ status: Approval["status"] }>;
@@ -1325,6 +1347,200 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       expect(card2.summary).not.toContain("on the Hub");
       await h.respond(h.alice.user.id, card2, "deny");
       await withoutSummary;
+
+      h.approvals.close();
+      h.storage.close();
+    });
+  });
+
+  describe("unified computer-use screen_session (max 1 approval)", () => {
+    const isScreen = (tool: string) =>
+      (SCREEN_TOOL_NAMES as readonly string[]).includes(tool);
+    const isSessionTool = (tool: string) =>
+      (COMPUTER_USE_SESSION_TOOLS as readonly string[]).includes(tool);
+
+    test("approving once with screen_session covers app_open, gui_windows, gui_screenshot, gui_mouse, gui_keyboard, and desktop in a tainted background task, and Stop revokes immediately", async () => {
+      let clock = T0;
+      const parentConvId = newId("conversation") as ConversationId;
+      const taskId = newId("task") as TaskId;
+      const h = setup({
+        alwaysAsk: (_d, tool) => isScreen(tool),
+        screenTool: isScreen,
+        screenSessionTool: isSessionTool,
+        taskForConversation: (_uid, cid) =>
+          cid === h.alice.conversation.id
+            ? { id: taskId, sourceConversationId: parentConvId }
+            : null,
+        now: () => clock,
+      });
+      // Paranoid mode ensures every tool (including app_open) would normally prompt without a grant.
+      h.setMode(h.alice.user.id, h.alice.device.id, "paranoid");
+
+      // Step 1: First gui_windows call in a tainted task asks the user ONCE.
+      const firstCall = h.approvals.authorize(
+        h.guiCall(h.alice.user.id, {
+          tool: guiTool("gui_windows"),
+          args: { mode: "tree" },
+          tainted: true,
+        }),
+      );
+      const card = await h.pending(h.alice.user.id);
+      await h.respond(
+        h.alice.user.id,
+        card,
+        "approve",
+        undefined,
+        "screen_session",
+      );
+      expect(await firstCall).toMatchObject({
+        decision: "allow",
+        via: "approval",
+        approvalId: card.id,
+      });
+
+      // Steps 2–7: Full computer-use workflow (app_open + gui_* + desktop) while tainted
+      // must run with ZERO additional approval prompts.
+      const workflowCalls: CallToAuthorize[] = [
+        h.guiCall(h.alice.user.id, {
+          tool: guiTool("app_open"),
+          args: { app: "com.stremio.Stremio" },
+          tainted: true,
+        }),
+        h.guiCall(h.alice.user.id, {
+          tool: guiTool("gui_windows"),
+          args: { mode: "tree", window: "com.stremio.Stremio" },
+          tainted: true,
+        }),
+        h.guiCall(h.alice.user.id, {
+          tool: guiTool("gui_screenshot"),
+          args: { annotate: true },
+          tainted: true,
+        }),
+        h.guiCall(h.alice.user.id, {
+          tool: guiTool("gui_mouse"),
+          args: { action: "click", x: 400, y: 300 },
+          tainted: true,
+        }),
+        h.guiCall(h.alice.user.id, {
+          tool: guiTool("gui_keyboard"),
+          args: { action: "type", text: "Arcane" },
+          tainted: true,
+        }),
+        h.guiCall(h.alice.user.id, {
+          tool: guiTool("desktop"),
+          args: { action: "snapshot" },
+          tainted: true,
+        }),
+      ];
+      expect(COMPUTER_USE_SESSION_TOOLS).toContain("app_open");
+      for (const c of workflowCalls) {
+        expect(await h.approvals.authorize(c)).toEqual({
+          decision: "allow",
+          via: "grant",
+        });
+      }
+      // Exactly ONE approval card was ever created across all 7 tool calls.
+      expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(1);
+
+      // Security invariant: non-screen tools (like destructive shell) still require approval!
+      const shellPending = h.approvals.authorize(
+        shellCall(h, "rm -rf /tmp/test", { tainted: true }),
+      );
+      const shellCard = await h.pending(h.alice.user.id);
+      expect(shellCard.tool).toBe("shell");
+      await h.respond(h.alice.user.id, shellCard, "deny");
+      expect((await shellPending).decision).toBe("deny");
+
+      // Security invariant: explicit device deny policy still denies even during screen_session.
+      h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
+        policy: { ...approvalPolicy("paranoid"), exec: "deny" },
+      });
+      expect(
+        await h.approvals.authorize(
+          h.guiCall(h.alice.user.id, { tool: guiTool("gui_mouse") }),
+        ),
+      ).toMatchObject({ decision: "deny" });
+      h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
+        policy: approvalPolicy("paranoid"),
+      });
+
+      // Security invariant: pressing Stop (`approvals.screenSessionEnd`) immediately revokes.
+      const ended = await h.call(
+        h.alice.user.id,
+        "approvals.screenSessionEnd",
+        {
+          deviceId: h.alice.device.id,
+          conversationId: parentConvId,
+        },
+      );
+      expect(ended).toEqual({ ended: 1 });
+
+      clock += 1000;
+      const afterStop = h.approvals.authorize(
+        h.guiCall(h.alice.user.id, { tool: guiTool("gui_screenshot") }),
+      );
+      const afterStopCard = await h.pending(h.alice.user.id);
+      expect(afterStopCard.tool).toBe("gui_screenshot");
+      await h.respond(h.alice.user.id, afterStopCard, "deny");
+      expect((await afterStop).decision).toBe("deny");
+
+      h.approvals.close();
+      h.storage.close();
+    });
+
+    test("approving one screen-control call with screen_session auto-approves parallel sibling pending screen calls", async () => {
+      const h = setup({
+        alwaysAsk: (_d, tool) => isScreen(tool),
+        screenTool: isScreen,
+        screenSessionTool: isSessionTool,
+      });
+      h.setMode(h.alice.user.id, h.alice.device.id, "auto");
+
+      const first = h.approvals.authorize(
+        h.guiCall(h.alice.user.id, {
+          tool: guiTool("gui_windows"),
+          args: { mode: "tree" },
+        }),
+      );
+      const second = h.approvals.authorize(
+        h.guiCall(h.alice.user.id, {
+          tool: guiTool("gui_screenshot"),
+          args: { annotate: true },
+        }),
+      );
+
+      // Wait until both pending cards exist.
+      let pendingCards: Approval[] = [];
+      for (let i = 0; i < 40; i++) {
+        pendingCards = h.storage.approvals.list(h.alice.user.id, {
+          status: "pending",
+        });
+        if (pendingCards.length === 2) break;
+        await Bun.sleep(5);
+      }
+      expect(pendingCards).toHaveLength(2);
+
+      // User approves only the first card with screen_session — sibling resolves automatically!
+      const firstPending = pendingCards[0];
+      if (!firstPending) throw new Error("expected a pending screen approval");
+      await h.respond(
+        h.alice.user.id,
+        firstPending,
+        "approve",
+        undefined,
+        "screen_session",
+      );
+      expect(await first).toMatchObject({
+        decision: "allow",
+        via: "approval",
+      });
+      expect(await second).toMatchObject({
+        decision: "allow",
+        via: "approval",
+      });
+      expect(
+        h.storage.approvals.list(h.alice.user.id, { status: "pending" }),
+      ).toHaveLength(0);
 
       h.approvals.close();
       h.storage.close();

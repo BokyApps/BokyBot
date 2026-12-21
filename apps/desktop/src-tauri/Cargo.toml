@@ -28,11 +28,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["time"] }
 
 [target.'cfg(unix)'.dependencies]
 # `kill`, Ctrl-C or a closed terminal end the app without `RunEvent::Exit`; catching them is
 # what stops the sidecar with it (lib.rs, `exit_on_signal`). Tauri already runs on tokio.
 tokio = { version = "1", features = ["signal"] }
+libc = "0.2"
 
 [features]
 # Used by `tauri build` to embed the sidecar only for release bundles.

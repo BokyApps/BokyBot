@@ -192,13 +192,25 @@ describe("tasksRepo", () => {
     expect(updated).toEqual(settled);
     expect(updated?.scheduledAt).toBeUndefined();
 
-    const reopened: Task = {
+    const notCompleted: Task = {
       ...settled,
+      outcome: "not_completed",
+      updatedAt: T0 + 650,
+    };
+    const savedNotCompleted = repo.update(alice.user.id, notCompleted);
+    expect(savedNotCompleted?.outcome).toBe("not_completed");
+    expect(repo.get(alice.user.id, task.id)?.outcome).toBe("not_completed");
+
+    const reopened: Task = {
+      ...notCompleted,
       state: "working",
+      outcome: undefined,
       settledAt: undefined,
       updatedAt: T0 + 700,
     };
-    expect(repo.update(alice.user.id, reopened)?.settledAt).toBeUndefined();
+    const savedReopened = repo.update(alice.user.id, reopened);
+    expect(savedReopened?.settledAt).toBeUndefined();
+    expect(savedReopened?.outcome).toBeUndefined();
   });
 
   test("deletes by id and cascades when backing conversation is deleted", () => {
