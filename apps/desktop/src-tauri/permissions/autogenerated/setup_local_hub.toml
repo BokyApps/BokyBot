@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-local-hub"
+description = "Enables the setup_local_hub command without any pre-configured scope."
+commands.allow = ["setup_local_hub"]
+
+[[permission]]
+identifier = "deny-setup-local-hub"
+description = "Denies the setup_local_hub command without any pre-configured scope."
+commands.deny = ["setup_local_hub"]

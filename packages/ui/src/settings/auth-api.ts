@@ -58,10 +58,28 @@ export interface WebAuthn {
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
 /**
+ * Whether `hostname` is an IPv4 or IPv6 literal. Per W3C WebAuthn, IP literals cannot be
+ * Relying Party IDs even though browsers treat `127.0.0.1` as a secure context.
+ */
+export function isIpLiteralHost(hostname: string): boolean {
+  const h = hostname.trim();
+  if (!h) return false;
+  return (
+    /^(\d{1,3}\.){3}\d{1,3}$/.test(h) || h.startsWith("[") || h.includes(":")
+  );
+}
+
+/**
  * The browser's own WebAuthn JSON helpers (Baseline 2025: Chrome/Edge 129, Firefox 119,
- * Safari 18.4), or undefined where they are missing or the page isn't a secure context.
+ * Safari 18.4), or undefined where they are missing, the page isn't a secure context, or the
+ * host is an IP literal (which WebAuthn refuses as an RP ID).
  */
 export function browserWebAuthn(): WebAuthn | undefined {
+  const hostname = (globalThis as { location?: { hostname?: string } }).location
+    ?.hostname;
+  if (hostname && isIpLiteralHost(hostname)) {
+    return undefined;
+  }
   const PKC = (globalThis as { PublicKeyCredential?: unknown })
     .PublicKeyCredential as
     | {

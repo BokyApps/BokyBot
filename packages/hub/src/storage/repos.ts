@@ -124,6 +124,13 @@ export function openStorage(opts: OpenDbOptions & RepoOptions = {}): Storage {
       ...(opts.sharing ? { sharing: opts.sharing } : {}),
     }),
     db,
-    close: () => db.close(true),
+    close: () => {
+      try {
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      } catch {
+        // Ignore checkpoint failures on read-only or in-memory handles.
+      }
+      db.close(true);
+    },
   };
 }

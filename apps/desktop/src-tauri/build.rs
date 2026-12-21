@@ -40,6 +40,13 @@ fn main() {
             "get_pending_action",
             "confirm_desktop_action",
             "cancel_desktop_action",
+            "setup_local_hub",
+            "get_local_hub_status",
+            "start_local_hub",
+            "stop_local_hub",
+            "restart_local_hub",
+            "set_local_node_enabled",
+            "get_local_hub_logs",
         ])),
     )
     .expect("failed to run tauri-build");

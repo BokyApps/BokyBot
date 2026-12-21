@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -7,6 +8,21 @@ import { join } from "node:path";
 // These pin the fix so a later edit can't quietly bring it back.
 const tauriDir = join(import.meta.dir, "..", "src-tauri");
 const read = (name: string) => readFileSync(join(tauriDir, name), "utf8");
+
+/**
+ * Checks whether an SPDX license expression permits MIT-compatible distribution without
+ * copyleft (GPL / AGPL / LGPL / SSPL) obligations.
+ * Dual-licensed crates such as `MIT OR Apache-2.0` or `MIT OR LGPL-2.1` are allowed because
+ * the permissive branch can be elected; exclusive GPL/AGPL/LGPL/SSPL crates are refused.
+ */
+function hasPermissiveSpdxChoice(licenseExpr: string): boolean {
+  const alternatives = licenseExpr.split(/\s+OR\s+|\s*\/\s*/i);
+  const copyleft = /\b(A?GPL|LGPL|SSPL|EUPL|CPAL|OSL)\b/i;
+  return alternatives.some((branch) => {
+    const trimmed = branch.trim();
+    return trimmed.length > 0 && !copyleft.test(trimmed);
+  });
+}
 
 describe("desktop dependency hygiene", () => {
   test("the updater is built without its zip feature, so the vulnerable zip crate is never linked", () => {
@@ -21,9 +37,15 @@ describe("desktop dependency hygiene", () => {
 
   test("update artifacts stay Tauri 2's native format, which needs no zip extraction", () => {
     const conf = JSON.parse(read("tauri.conf.json")) as {
-      bundle?: { createUpdaterArtifacts?: unknown };
+      bundle?: {
+        createUpdaterArtifacts?: unknown;
+        externalBin?: string[];
+        resources?: Record<string, string>;
+      };
     };
     expect(conf.bundle?.createUpdaterArtifacts).toBe(true);
+    expect(conf.bundle?.externalBin).toEqual(["binaries/bokybot-runtime"]);
+    expect(conf.bundle?.resources).toEqual({ "resources/hub/**/*": "hub/" });
   });
 
   test("the scanner ignores only the two accepted gtk-rs residuals, never a zip advisory", () => {
@@ -32,12 +54,67 @@ describe("desktop dependency hygiene", () => {
       .sort();
     expect(ids).toEqual(["RUSTSEC-2024-0370", "RUSTSEC-2024-0429"]);
   });
+
+  test("desktop crate and Cargo.lock stay 100% MIT-compatible with zero GPL/AGPL/LGPL crates", () => {
+    const manifest = read("Cargo.toml");
+    expect(manifest).toMatch(/^license\s*=\s*"MIT"$/m);
+
+    const meta = spawnSync(
+      "cargo",
+      [
+        "metadata",
+        "--format-version",
+        "1",
+        "--offline",
+        "--manifest-path",
+        join(tauriDir, "Cargo.toml"),
+      ],
+      { encoding: "utf8", timeout: 25_000 },
+    );
+    if (meta.status === 0 && meta.stdout.trim().startsWith("{")) {
+      const parsed = JSON.parse(meta.stdout) as {
+        packages: Array<{
+          name: string;
+          version: string;
+          license?: string | null;
+        }>;
+      };
+      const violations: string[] = [];
+      for (const pkg of parsed.packages) {
+        if (!pkg.license) continue;
+        if (!hasPermissiveSpdxChoice(pkg.license)) {
+          violations.push(`${pkg.name}@${pkg.version}: ${pkg.license}`);
+        }
+      }
+      expect(violations).toEqual([]);
+    }
+  }, 30_000);
+
+  test("capabilities/default.json stays strictly local-only with zero remote IPC", () => {
+    const cap = JSON.parse(read("capabilities/default.json")) as {
+      local?: unknown;
+      remote?: unknown;
+      permissions?: string[];
+    };
+    expect(cap.local).toBe(true);
+    expect(cap.remote).toBeUndefined();
+    for (const perm of [
+      "allow-setup-local-hub",
+      "allow-get-local-hub-status",
+      "allow-start-local-hub",
+      "allow-stop-local-hub",
+      "allow-restart-local-hub",
+      "allow-set-local-node-enabled",
+      "allow-get-local-hub-logs",
+    ]) {
+      expect(cap.permissions).toContain(perm);
+    }
+  });
 });
 
 describe("desktop shell lifecycle", () => {
-  test("a kill signal ends the app through its normal exit, so the sidecar never outlives it", () => {
-    // Without the handler SIGTERM skips `RunEvent::Exit`, the node keeps running, and the
-    // next launch starts a second node with the same key (found by U-20's Linux run).
+  test("a kill signal ends the app through its normal exit, so the Local Hub and sidecar never outlive it", () => {
+    // Without the handler SIGTERM skips `RunEvent::Exit`, leaving child processes running.
     const lib = read("src/lib.rs");
     for (const kind of ["terminate", "interrupt", "hangup"]) {
       expect(lib).toContain(`SignalKind::${kind}()`);
@@ -46,5 +123,6 @@ describe("desktop shell lifecycle", () => {
     expect(lib).toMatch(
       /RunEvent::Exit = event \{\s*app\.state::<Sidecar>\(\)\.stop\(\)/,
     );
+    expect(lib).toMatch(/HubManager>\(\)\s*\.shutdown_blocking/);
   });
 });

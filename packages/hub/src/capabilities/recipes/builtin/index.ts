@@ -6,11 +6,20 @@
  * directory is what makes sure none is bad in a release (`builtin.test.ts`).
  */
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { type RecipeEntry, validateRecipe } from "../engine.ts";
 
-/** The directory the JSON files live in, beside this module. */
-export const BUILTIN_RECIPE_DIR = join(import.meta.dir, ".");
+export function resolveBuiltinRecipeDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  if (env.BOKY_RESOURCES_DIR) {
+    return join(resolve(env.BOKY_RESOURCES_DIR), "recipes");
+  }
+  return join(import.meta.dir, ".");
+}
+
+/** The directory the JSON files live in, beside this module (or under `BOKY_RESOURCES_DIR/recipes`). */
+export const BUILTIN_RECIPE_DIR = resolveBuiltinRecipeDir();
 
 export interface BuiltinRecipeLoad {
   recipes: RecipeEntry[];
@@ -20,7 +29,7 @@ export interface BuiltinRecipeLoad {
 
 /** Every `builtin/*.json`, valid ones as entries; the file name is the recipe id. */
 export function loadBuiltinRecipes(
-  dir: string = BUILTIN_RECIPE_DIR,
+  dir: string = resolveBuiltinRecipeDir(),
 ): BuiltinRecipeLoad {
   const recipes: RecipeEntry[] = [];
   const errors: BuiltinRecipeLoad["errors"] = [];

@@ -2,11 +2,21 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { harnessWhich } from "../../runtimes/scan.ts";
 import type { RecallProvider } from "./types.ts";
 
-const REQUIREMENTS = new URL("./mnemosyne.requirements.txt", import.meta.url);
+export function resolveRequirementsUrl(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): URL {
+  if (env.BOKY_RESOURCES_DIR) {
+    return pathToFileURL(
+      join(resolve(env.BOKY_RESOURCES_DIR), "mnemosyne.requirements.txt"),
+    );
+  }
+  return new URL("./mnemosyne.requirements.txt", import.meta.url);
+}
 const PYTHON = "3.12";
 
 export interface MnemosyneHome {
@@ -41,11 +51,19 @@ export function mnemosyneEnv(
   };
 }
 
-let cachedReqHash: Promise<string> | undefined;
-const requirementsHash = () =>
-  (cachedReqHash ??= readFile(REQUIREMENTS).then((buf) =>
-    createHash("sha256").update(buf).digest("hex"),
-  ));
+const cachedReqHash = new Map<string, Promise<string>>();
+const requirementsHash = () => {
+  const url = resolveRequirementsUrl();
+  const key = url.href;
+  let pending = cachedReqHash.get(key);
+  if (!pending) {
+    pending = readFile(url).then((buf) =>
+      createHash("sha256").update(buf).digest("hex"),
+    );
+    cachedReqHash.set(key, pending);
+  }
+  return pending;
+};
 
 const readyBins = new Map<string, string>();
 
@@ -178,7 +196,7 @@ async function install(
     return { ok: false, reason: "could not create Mnemosyne's Python" };
   }
   const requirements = join(home.dir, "requirements.txt");
-  await writeFile(requirements, await readFile(REQUIREMENTS));
+  await writeFile(requirements, await readFile(resolveRequirementsUrl()));
   if (
     !(await exec(
       [

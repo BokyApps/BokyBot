@@ -87,6 +87,7 @@ export interface HubConfig {
   dataDir: string;
   runtimeEnv?: Record<string, string>;
   uiDir: string;
+  resourcesDir?: string | undefined;
   mobileDir?: string | undefined;
   nodeDir?: string | undefined;
   androidDir?: string | undefined;
@@ -466,6 +467,7 @@ const CONFIG_FIELDS = {
   ),
   dataDir: boot("BOKY_DATA_DIR"),
   uiDir: boot("BOKY_UI_DIR"),
+  resourcesDir: boot("BOKY_RESOURCES_DIR"),
   mobileDir: boot("BOKY_MOBILE_DIR"),
   nodeDir: boot("BOKY_NODE_DIR"),
   androidDir: boot("BOKY_ANDROID_DIR"),
@@ -814,6 +816,7 @@ type ParsedBootstrap = Pick<
   | "dataDir"
   | "runtimeEnv"
   | "uiDir"
+  | "resourcesDir"
   | "mobileDir"
   | "nodeDir"
   | "androidDir"
@@ -987,6 +990,7 @@ function buildConfigAndProvenance(
   };
   const optionalFields: Record<string, unknown> = {
     runtimeEnv: bootstrap.runtimeEnv,
+    resourcesDir: bootstrap.resourcesDir,
     mobileDir: bootstrap.mobileDir,
     nodeDir: bootstrap.nodeDir,
     androidDir: bootstrap.androidDir,
@@ -1236,6 +1240,9 @@ export function resolveConfig(input: ResolveConfigInput = {}): ResolvedConfig {
     hubNode: parsed.hubNode !== "off",
     envPresent: bootEnvPresent,
     ...compactObj({
+      resourcesDir: parsed.resourcesDir
+        ? resolve(parsed.resourcesDir as string)
+        : undefined,
       mobileDir: parsed.mobileDir
         ? resolve(parsed.mobileDir as string)
         : undefined,
@@ -1323,6 +1330,7 @@ function bootstrapFromConfig(
     envPresent,
     ...compactObj({
       runtimeEnv: config.runtimeEnv,
+      resourcesDir: config.resourcesDir,
       mobileDir: config.mobileDir,
       nodeDir: config.nodeDir,
       androidDir: config.androidDir,
@@ -1419,6 +1427,7 @@ function originFromConfig(config: HubConfig): ConfigOrigin {
     ["tlsTerminatedUpstream", config.tlsTerminatedUpstream],
     ["trustedProxyHops", config.trustedProxyHops],
     ["recoverOwner", config.recoverOwner],
+    ["resourcesDir", config.resourcesDir !== undefined],
     ["mobileDir", config.mobileDir !== undefined],
     ["nodeDir", config.nodeDir !== undefined],
     ["androidDir", config.androidDir !== undefined],

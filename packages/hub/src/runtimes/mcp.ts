@@ -86,6 +86,14 @@ const result = (text: string, isError = false): McpResult => ({
   ...(isError ? { isError } : {}),
 });
 
+export function isCompiledRuntime(
+  metaUrl: string = import.meta.url,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (env.BOKY_COMPILED_RUNTIME === "1") return true;
+  return metaUrl.includes("/$bunfs/") || /\/[A-Za-z]:\/~BUN\//i.test(metaUrl);
+}
+
 /** DF-34: scoped Hub MCP bridge over a private bearer-protected Unix socket. */
 export function createHubMcp(options: {
   specs: readonly ToolSpec[];
@@ -272,11 +280,13 @@ export function createHubMcp(options: {
     },
     stdio() {
       if (!live()) throw new Error("run_ended");
+      const isWin = process.platform === "win32";
+      const sockName = isWin ? "s" : "bridge.sock";
       if (!bridge) {
-        dir = mkdtempSync(join(tmpdir(), "boky-mcp-"));
-        chmodSync(dir, 0o700);
+        dir = mkdtempSync(join(tmpdir(), isWin ? "bm-" : "boky-mcp-"));
+        if (!isWin) chmodSync(dir, 0o700);
         bridge = Bun.serve({
-          unix: join(dir, "bridge.sock"),
+          unix: join(dir, sockName),
           maxRequestBodySize: LIMITS.frameBytes,
           async fetch(req, srv) {
             srv.timeout(req, 0);
@@ -319,20 +329,23 @@ export function createHubMcp(options: {
           },
         });
       }
+      const socketPath = join(dir as string, sockName);
       return {
         command: process.execPath,
-        args: [
-          fileURLToPath(
-            new URL(
-              import.meta.url.endsWith(".ts")
-                ? "./boky-mcp.ts"
-                : "./boky-mcp.js",
-              import.meta.url,
-            ),
-          ),
-        ],
+        args: isCompiledRuntime()
+          ? ["--boky-mode=mcp"]
+          : [
+              fileURLToPath(
+                new URL(
+                  import.meta.url.endsWith(".ts")
+                    ? "./boky-mcp.ts"
+                    : "./boky-mcp.js",
+                  import.meta.url,
+                ),
+              ),
+            ],
         env: {
-          BOKY_MCP_SOCKET: join(dir as string, "bridge.sock"),
+          BOKY_MCP_SOCKET: socketPath,
           BOKY_MCP_TOKEN: token,
         },
       };
