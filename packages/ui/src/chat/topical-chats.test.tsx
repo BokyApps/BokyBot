@@ -17,7 +17,9 @@ import {
   BotId,
   type Conversation,
   ConversationId,
+  MessageId,
   RunId,
+  TaskId,
 } from "@bokybot/protocol";
 import {
   FakeHub,
@@ -740,7 +742,11 @@ describe("OB-61 in the app against the fake Hub", () => {
   async function chatApp(
     initialEvents: NewEvent[],
     waitForMain = true,
-    opts: { bots?: readonly Bot[]; clock?: () => number } = {},
+    opts: {
+      bots?: readonly Bot[];
+      clock?: () => number;
+      initialBotId?: Bot["id"] | null;
+    } = {},
   ) {
     const appBots = opts.bots ?? [boss];
     const hub = await FakeHub.start({ bots: [...appBots], initialEvents });
@@ -753,11 +759,15 @@ describe("OB-61 in the app against the fake Hub", () => {
     });
     clients.push(client);
     client.botList = async () => ({ bots: [...appBots] });
+    const botProp =
+      opts.initialBotId === null
+        ? {}
+        : { initialBotId: opts.initialBotId ?? boss.id };
     const view = rtl.render(
       <App
         client={client}
         initialTab="chats"
-        initialBotId={boss.id}
+        {...botProp}
         {...(opts.clock ? { clock: opts.clock } : {})}
       />,
     );
@@ -788,31 +798,339 @@ describe("OB-61 in the app against the fake Hub", () => {
   const openChat = (q: ReturnType<typeof rtl.within>) =>
     q.queryByTestId("chat-conversation")?.textContent ?? undefined;
 
-  test("picking a bot opens its main chat, not its newest topical chat", async () => {
+  test("clicking an already-expanded bot header while viewing a topical chat returns to its main chat", async () => {
     const { q, client } = await chatApp(events());
     await until(() => openChat(q) === main.title, "the main chat to open");
-    // A topic is newer than the main chat, so "newest" would have picked it.
+    // A topic is newer than the main chat.
     expect(TOPICS[0]?.updatedAt).toBeGreaterThan(main.updatedAt);
-    // Opening a topic and going back to the bot returns to the main chat.
+    // Opening a topic and clicking the already-expanded bot header returns to the main chat.
     rtl.fireEvent.click(q.getByRole("button", { name: /^Tax question, / }));
     await until(
       () => openChat(q) === "Tax question",
       "the topical chat to open",
     );
-    rtl.fireEvent.click(
-      rtl
-        .within(q.getByRole("list", { name: "Bots" }))
-        .getByRole("button", { name: /^Boss,/ }),
-    );
+    const bossRow = rtl
+      .within(q.getByRole("list", { name: "Bots" }))
+      .getByRole("button", { name: /^Boss,/ });
+    expect(bossRow.getAttribute("title")).toBe("Open main chat");
+    rtl.fireEvent.click(bossRow);
     await until(
       () => openChat(q) === main.title,
-      "the main chat after picking the bot",
+      "the main chat after clicking the expanded bot header",
     );
     expect(
       Object.values(client.store.getState().conversations).some(
         (conversation) => conversation.kind === "main",
       ),
     ).toBe(true);
+  });
+
+  test("clicking a collapsed bot card opens its newest chat (topical or main) matching its preview, and clicking the expanded header switches back to main chat", async () => {
+    const chuck: Bot = {
+      ...boss,
+      id: BotId.parse("bot_chuck00001"),
+      name: "Chuck",
+      primary: undefined,
+    };
+    const chuckMain: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_chuckmain1"),
+      botId: chuck.id,
+      title: "Chuck",
+      kind: "main",
+      expiryDays: undefined,
+      createdAt: T0,
+      updatedAt: T0 + 1_000,
+    };
+    const chuckTopic: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_chuckcmp01"),
+      botId: chuck.id,
+      title: "Comparison",
+      kind: "topic",
+      expiryDays: 7,
+      createdAt: T0 + 2_000,
+      updatedAt: T0 + 5_000,
+    };
+    const coderMain: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_codermain1"),
+      botId: coder.id,
+      title: "Coder",
+      kind: "main",
+      expiryDays: undefined,
+      createdAt: T0,
+      updatedAt: T0 + 9_000,
+    };
+    const coderOldTopic: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_coderold01"),
+      botId: coder.id,
+      title: "Old spike",
+      kind: "topic",
+      expiryDays: 7,
+      createdAt: T0 + 1_000,
+      updatedAt: T0 + 3_000,
+    };
+    // Background task conversation for Chuck with an even newer timestamp: must NOT be
+    // opened when clicking Chuck's bot card (tasks live in Tasks, not the chat sidebar).
+    const chuckTaskConv: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_chucktsk01"),
+      botId: chuck.id,
+      title: "Hidden background task",
+      kind: "topic",
+      expiryDays: 7,
+      createdAt: T0 + 20_000,
+      updatedAt: T0 + 20_000,
+    };
+
+    const { q } = await chatApp(
+      [
+        ...events(),
+        { type: "conversation.created", data: { conversation: chuckMain } },
+        {
+          type: "message.created",
+          data: {
+            message: {
+              ...f.answer,
+              id: MessageId.parse("msg_chuckmain1"),
+              conversationId: chuckMain.id,
+              text: "Earlier main chat message from 7:09 PM",
+              createdAt: T0 + 1_000,
+            },
+          },
+        },
+        { type: "conversation.created", data: { conversation: chuckTopic } },
+        {
+          type: "message.created",
+          data: {
+            message: {
+              ...f.answer,
+              id: MessageId.parse("msg_chuckcmp01"),
+              conversationId: chuckTopic.id,
+              text: "Got the code — I'll finish signing in.",
+              createdAt: T0 + 5_000,
+            },
+          },
+        },
+        { type: "conversation.created", data: { conversation: coderMain } },
+        {
+          type: "message.created",
+          data: {
+            message: {
+              ...f.answer,
+              id: MessageId.parse("msg_codermain1"),
+              conversationId: coderMain.id,
+              text: "Latest update in Coder main chat",
+              createdAt: T0 + 9_000,
+            },
+          },
+        },
+        { type: "conversation.created", data: { conversation: coderOldTopic } },
+        {
+          type: "message.created",
+          data: {
+            message: {
+              ...f.answer,
+              id: MessageId.parse("msg_coderold01"),
+              conversationId: coderOldTopic.id,
+              text: "Older spike notes",
+              createdAt: T0 + 3_000,
+            },
+          },
+        },
+        { type: "conversation.created", data: { conversation: chuckTaskConv } },
+        {
+          type: "task.updated",
+          data: {
+            task: {
+              id: TaskId.parse("tsk_chuck00001"),
+              userId: f.boss.userId,
+              title: "Hidden background task",
+              prompt: "Run a background check",
+              state: "working",
+              conversationId: chuckTaskConv.id,
+              sourceConversationId: chuckMain.id,
+              botId: chuck.id,
+              createdBy: { kind: "bot", botId: chuck.id },
+              createdAt: T0 + 20_000,
+              updatedAt: T0 + 20_000,
+            },
+          },
+        },
+      ],
+      true,
+      { bots: [boss, chuck, coder] },
+    );
+
+    const botsList = () => q.getByRole("list", { name: "Bots" });
+    await until(() => openChat(q) === main.title, "Boss main chat open");
+
+    // Chuck's collapsed card shows the preview from its newest non-task chat ("Comparison").
+    const chuckRow = () =>
+      rtl.within(botsList()).getByRole("button", { name: /^Chuck,/ });
+    await until(
+      () =>
+        chuckRow().textContent?.includes(
+          "Got the code — I'll finish signing in.",
+        ) ?? false,
+      "Chuck preview showing Comparison snippet",
+    );
+
+    // Clicking collapsed Chuck opens Comparison (matching its preview), NOT Chuck's main chat
+    // and NOT its hidden background task conversation.
+    rtl.fireEvent.click(chuckRow());
+    await until(
+      () => openChat(q) === "Comparison",
+      "Chuck's latest topical chat to open",
+    );
+    expect(chuckRow().getAttribute("aria-expanded")).toBe("true");
+    expect(chuckRow().getAttribute("title")).toContain("Open main chat");
+
+    // Clicking the already-expanded Chuck header switches cleanly to Chuck's main chat.
+    rtl.fireEvent.click(chuckRow());
+    await until(
+      () => openChat(q) === "Chuck",
+      "Chuck's main chat after clicking expanded header",
+    );
+
+    // Clicking Chuck's header again while already on Main chat stays on Main chat
+    // (does not jump back into Comparison).
+    rtl.fireEvent.click(chuckRow());
+    expect(openChat(q)).toBe("Chuck");
+
+    // Clicking collapsed Coder whose newest activity is Main chat opens Coder's main chat
+    // and matches its preview snippet.
+    const coderRow = () =>
+      rtl.within(botsList()).getByRole("button", { name: /^Coder,/ });
+    expect(coderRow().textContent).toContain(
+      "Latest update in Coder main chat",
+    );
+    rtl.fireEvent.click(coderRow());
+    await until(
+      () => openChat(q) === "Coder",
+      "Coder's main chat to open as newest chat",
+    );
+
+    // Switching back to Chuck (now collapsed again) opens Comparison again.
+    rtl.fireEvent.click(chuckRow());
+    await until(
+      () => openChat(q) === "Comparison",
+      "Chuck's latest topical chat to reopen when collapsed",
+    );
+  });
+
+  test("mobile root Chats list and Chats drawer open the latest chat on bot tap and switch to main chat on expanded header tap", async () => {
+    const chuck: Bot = {
+      ...boss,
+      id: BotId.parse("bot_chuckmob01"),
+      name: "Chuck",
+      primary: undefined,
+    };
+    const chuckMain: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_mobchmain1"),
+      botId: chuck.id,
+      title: "Chuck",
+      kind: "main",
+      expiryDays: undefined,
+      createdAt: T0,
+      updatedAt: T0 + 1_000,
+    };
+    const chuckTopic: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_mobchcmp01"),
+      botId: chuck.id,
+      title: "Comparison",
+      kind: "topic",
+      expiryDays: 7,
+      createdAt: T0 + 2_000,
+      updatedAt: T0 + 5_000,
+    };
+
+    // Start on mobile root Chats list (no chat open yet: initialBotId = null).
+    const { q } = await chatApp(
+      [
+        ...events(),
+        { type: "conversation.created", data: { conversation: chuckMain } },
+        { type: "conversation.created", data: { conversation: chuckTopic } },
+        {
+          type: "message.created",
+          data: {
+            message: {
+              ...f.answer,
+              id: MessageId.parse("msg_mobchcmp01"),
+              conversationId: chuckTopic.id,
+              text: "Got the code — I'll finish signing in.",
+              createdAt: T0 + 5_000,
+            },
+          },
+        },
+      ],
+      true,
+      { bots: [boss, chuck], initialBotId: null },
+    );
+
+    const botsList = () => q.getByRole("list", { name: "Bots" });
+    expect(openChat(q)).toBeUndefined();
+
+    // 1. Tapping Chuck from the mobile root list opens its latest topical chat (Comparison).
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Chuck,/ }),
+    );
+    await until(
+      () => openChat(q) === "Comparison",
+      "Comparison opened from mobile root list",
+    );
+
+    // 2. Open mobile Chats drawer while viewing Comparison.
+    rtl.fireEvent.click(q.getByRole("button", { name: "Chats" }));
+    await until(
+      () => q.queryByRole("button", { name: "Back to chat" }),
+      "mobile Chats drawer open",
+    );
+
+    // Tapping the already-open Comparison row in the drawer closes the drawer cleanly.
+    rtl.fireEvent.click(q.getByRole("button", { name: /^Comparison, / }));
+    await until(
+      () => q.queryByRole("button", { name: "Back to chat" }) === null,
+      "drawer closed after tapping open topic",
+    );
+    expect(openChat(q)).toBe("Comparison");
+
+    // 3. Re-open mobile Chats drawer and tap the already-expanded Chuck header -> opens Main chat.
+    rtl.fireEvent.click(q.getByRole("button", { name: "Chats" }));
+    await until(
+      () => q.queryByRole("button", { name: "Back to chat" }),
+      "mobile Chats drawer reopened",
+    );
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Chuck,/ }),
+    );
+    await until(
+      () =>
+        openChat(q) === "Chuck" &&
+        q.queryByRole("button", { name: "Back to chat" }) === null,
+      "Chuck main chat opened and drawer closed",
+    );
+
+    // 4. Re-open mobile Chats drawer and tap collapsed Boss (whose newest chat is Tax question)
+    //    -> closes drawer and opens Tax question.
+    rtl.fireEvent.click(q.getByRole("button", { name: "Chats" }));
+    await until(
+      () => q.queryByRole("button", { name: "Back to chat" }),
+      "mobile Chats drawer open from main chat",
+    );
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(
+      () =>
+        openChat(q) === "Tax question" &&
+        q.queryByRole("button", { name: "Back to chat" }) === null,
+      "Boss's latest topical chat opened from mobile drawer",
+    );
   });
 
   test("New chat creates a topic in one click, opens it, and immediately enters edit/rename mode", async () => {
@@ -1046,7 +1364,15 @@ describe("OB-61 in the app against the fake Hub", () => {
       );
     }, "collapsed Boss row showing working");
 
-    // Return to Boss and finish the topical chat run while on Boss's main chat.
+    // Return to Boss (opens its latest chat, Tax question), then click the expanded Boss
+    // header to switch to Boss's main chat and finish the topical chat run while away.
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(
+      () => openChat(q) === "Tax question",
+      "collapsed Boss opens newest topical chat",
+    );
     rtl.fireEvent.click(
       rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
     );
@@ -1086,12 +1412,11 @@ describe("OB-61 in the app against the fake Hub", () => {
       );
     }, "collapsed Boss row showing Task done");
 
-    // Open the finished topical chat, then leave it: it clears cleanly to idle once seen.
+    // Clicking collapsed Boss opens the finished topical chat directly; leaving it for
+    // Boss's main chat clears the topic cleanly to idle once seen.
     rtl.fireEvent.click(
       rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
     );
-    await until(() => openChat(q) === main.title, "Boss reopened");
-    rtl.fireEvent.click(q.getByRole("button", { name: /^Tax question, / }));
     await until(() => openChat(q) === "Tax question", "finished topic opened");
     rtl.fireEvent.click(
       rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
@@ -1127,14 +1452,19 @@ describe("OB-61 in the app against the fake Hub", () => {
     expect(box().value).toBe("");
     rtl.fireEvent.change(box(), { target: { value: "draft for coder fresh" } });
 
-    // Switch back to Boss: Boss's main draft is restored.
+    // Switch back to Boss (opens newest topic Tax question), then click the expanded Boss
+    // header for Boss's main chat: Boss's main draft is restored.
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(() => openChat(q) === "Tax question", "Boss newest topic open");
     rtl.fireEvent.click(
       rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
     );
     await until(() => openChat(q) === main.title, "Boss main chat restored");
     expect(box().value).toBe("draft for boss main");
 
-    // Open a topical chat and type, switch to Coder, then return to the topic.
+    // Open a topical chat and type, switch to Coder, then return to Boss (reopens the topic).
     rtl.fireEvent.click(q.getByRole("button", { name: /^Tax question, / }));
     await until(() => openChat(q) === "Tax question", "topic chat open");
     expect(box().value).toBe("");
@@ -1149,8 +1479,6 @@ describe("OB-61 in the app against the fake Hub", () => {
     rtl.fireEvent.click(
       rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
     );
-    await until(() => openChat(q) === main.title, "back on Boss main");
-    rtl.fireEvent.click(q.getByRole("button", { name: /^Tax question, / }));
     await until(() => openChat(q) === "Tax question", "topic chat restored");
     expect(box().value).toBe("draft for tax topic");
 
@@ -1175,7 +1503,16 @@ describe("OB-61 in the app against the fake Hub", () => {
     rtl.fireEvent.click(
       rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
     );
-    await until(() => openChat(q) === main.title, "return to Boss after send");
+    await until(
+      () => openChat(q) === "Tax question" || openChat(q) === main.title,
+      "return to Boss after send",
+    );
+    if (openChat(q) !== main.title) {
+      rtl.fireEvent.click(
+        rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+      );
+      await until(() => openChat(q) === main.title, "Boss main after send");
+    }
     expect(box().value).toBe("");
 
     // Deleting a topical chat clears its saved draft.

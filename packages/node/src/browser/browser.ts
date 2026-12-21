@@ -41,6 +41,7 @@ import { join, resolve, sep } from "node:path";
 import type { DesktopBoxId, ErrorInfo } from "@bokybot/protocol";
 import { DESKTOP_HELP_DONE, DESKTOP_HELP_TIMEOUT } from "@bokybot/protocol";
 import type { z } from "zod";
+import { RefStore } from "../a11y/index.ts";
 import {
   type DesktopHandoffResult,
   waitForDesktopHandoff,
@@ -49,12 +50,19 @@ import type { Node } from "../node.ts";
 import type { ToolContext, ToolOutput } from "../registry.ts";
 import { type AskPersonResult, askPerson } from "./ask-person.ts";
 import {
+  isExtendedAction,
+  runBrowserBatch,
+  runBrowserExtendedAction,
+  validateExtendedAction,
+} from "./batch.ts";
+import {
   type CardFillOutcome,
   cardNumberGroupings,
   type FillCardOptions,
   fillCard,
   shortCardValues,
 } from "./card.ts";
+import { checkHttpUrl } from "./cdp-actions.ts";
 import {
   type BrowserChoice,
   browserTool,
@@ -79,6 +87,10 @@ import {
   type SignInPasskeyOutcome,
   signInPasskey,
 } from "./passkey.ts";
+import {
+  adaptPageSnapshot,
+  type BrowserSnapshotCapabilities,
+} from "./snapshot.ts";
 import {
   type CdpSession,
   createCdpTakeover,
@@ -108,6 +120,8 @@ export interface BrowserToolOptions {
    * desktop extension; such a call then says so instead of using the node's own browser.
    */
   desktop?: DesktopBrowser;
+  refStore?: RefStore;
+  redact?: (text: string) => string;
 }
 
 /** RD-04: a desktop-box failure the bot can act on, already in fixed words. */
@@ -146,7 +160,7 @@ export interface DesktopBrowser {
 }
 
 /** A page behind the narrow interface the tool drives. */
-export interface BrowserPage {
+export interface BrowserPage extends BrowserSnapshotCapabilities {
   goto(url: string, options: { timeout: number }): Promise<void>;
   click(selector: string, options: { timeout: number }): Promise<void>;
   fill(
@@ -305,6 +319,7 @@ export function adaptPage(page: import("playwright").Page): BrowserPage {
     registerPasskey: (options) => registerPasskey(page, options),
     signInPasskey: (options) => signInPasskey(page, options),
     fillCard: (options) => fillCard(page, options),
+    ...adaptPageSnapshot(page),
     // RD-01: Chrome's own screencast and input events, over the page's CDP session. Not
     // loaded until a person actually takes over, so a normal call never pays for it.
     takeover: async () => {
@@ -477,12 +492,15 @@ export function registerBrowserTool(
   const launch = options.launch ?? defaultLaunch;
   const actionTimeoutMs = options.actionTimeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS;
   const passkeyWaitMs = options.passkeyWaitMs ?? DEFAULT_PASSKEY_WAIT_MS;
+  const refStore = options.refStore ?? new RefStore();
   node.registerTool(browserTool, (args, ctx) =>
     runBrowser(args, ctx, {
       profilesDir,
       launch,
       actionTimeoutMs,
       passkeyWaitMs,
+      refStore,
+      ...(options.redact ? { redact: options.redact } : {}),
       ...(options.desktop ? { desktop: options.desktop } : {}),
     }),
   );
@@ -493,6 +511,8 @@ interface RunDeps {
   launch: BrowserLauncher;
   actionTimeoutMs: number;
   passkeyWaitMs: number;
+  refStore: RefStore;
+  redact?: (text: string) => string;
   desktop?: DesktopBrowser;
 }
 
@@ -504,16 +524,7 @@ function fail(error: ErrorInfo): Promise<ToolOutput> {
 }
 
 function checkUrl(raw: string): string | ErrorInfo {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return { code: "bad_url", message: "url: not a URL" };
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { code: "bad_url", message: "url: http(s) only" };
-  }
-  return url.href;
+  return checkHttpUrl(raw);
 }
 
 async function runBrowser(
@@ -539,12 +550,14 @@ async function runBrowser(
     });
   }
   const needsSelector = args.action === "click" || args.action === "type";
-  if (needsSelector && !args.selector) {
+  if (needsSelector && !args.selector && !args.ref) {
     return fail({
       code: "missing_selector",
       message: `selector: required to ${args.action}`,
     });
   }
+  const extendedErr = validateExtendedAction(args);
+  if (extendedErr !== undefined) return fail(extendedErr);
   if (args.action === "type" && !args.text) {
     return fail({ code: "missing_text", message: "text: required to type" });
   }
@@ -691,8 +704,8 @@ async function runBrowser(
           ctx,
           context,
           url,
-          deps.actionTimeoutMs,
-          deps.passkeyWaitMs,
+          deps,
+          `browser:${bot}:${profile}`,
         );
       } finally {
         await context.close().catch(() => {});
@@ -780,14 +793,8 @@ function runInDesktop(
     }
     ctx.signal.addEventListener("abort", onAbort, { once: true });
     try {
-      return await drive(
-        args,
-        ctx,
-        context,
-        url,
-        deps.actionTimeoutMs,
-        deps.passkeyWaitMs,
-      );
+      const scopeKey = `browser-box:${desktop.handoff.boxId() ?? "default"}`;
+      return await drive(args, ctx, context, url, deps, scopeKey);
     } catch (e) {
       if (ctx.signal.aborted) {
         return { status: "cancelled", output: "" } satisfies ToolOutput;
@@ -935,9 +942,10 @@ async function drive(
   ctx: ToolContext,
   context: BrowserContext,
   url: string | undefined,
-  actionTimeoutMs: number,
-  passkeyWaitMs: number,
+  deps: RunDeps,
+  scopeKey: string,
 ): Promise<ToolOutput> {
+  const { actionTimeoutMs, passkeyWaitMs, refStore, redact } = deps;
   const page = await context.newPage();
   const done = () => page.close().catch(() => {});
   const stop = async (): Promise<ToolOutput> => {
@@ -950,6 +958,29 @@ async function drive(
   };
   ctx.signal.addEventListener("abort", onAbort, { once: true });
   try {
+    if (args.action === "batch") {
+      return await runBrowserBatch({
+        page,
+        ctx,
+        refStore,
+        scopeKey,
+        steps: args.steps ?? [],
+        actionTimeoutMs,
+        ...(url !== undefined ? { url } : {}),
+        ...(redact !== undefined ? { redact } : {}),
+      });
+    }
+    if (isExtendedAction(args)) {
+      return await runBrowserExtendedAction(args, {
+        page,
+        ctx,
+        refStore,
+        scopeKey,
+        actionTimeoutMs,
+        ...(url !== undefined ? { url } : {}),
+        ...(redact !== undefined ? { redact } : {}),
+      });
+    }
     const selector = args.selector;
     switch (args.action) {
       case "navigate": {
@@ -1287,6 +1318,8 @@ async function drive(
           }),
         );
       }
+      default:
+        return unsupported(args.action);
     }
   } catch (e) {
     if (ctx.signal.aborted) return { status: "cancelled", output: "" };

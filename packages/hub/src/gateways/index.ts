@@ -34,7 +34,10 @@ export {
   cleanOneLine,
   createGatewayRateLimiter,
   evaluateInboundAccess,
+  evaluateInboundTrust,
   formatInboundGatewayText,
+  type InboundTrustDecision,
+  isApprovedSender,
   isAuthorizedApprover,
   scrubGatewayOutbound,
 } from "./security.ts";

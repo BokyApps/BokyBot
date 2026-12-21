@@ -306,6 +306,23 @@ export function prepareRunTools(params: {
     enabledNames.add(LIST_BOTS_TOOL);
     enabled.push(listBotsDef.spec);
   }
+  if (!fromRoutine) {
+    const hasTaskReadOrControl =
+      enabledNames.has("task_list") ||
+      enabledNames.has("task_spawn") ||
+      enabledNames.has("task_settle") ||
+      enabledNames.has("task_cancel");
+    if (hasTaskReadOrControl && !enabledNames.has("task_inspect")) {
+      addSpec(catalogue.get("task_inspect"));
+    }
+    const hasTaskControl =
+      enabledNames.has("task_spawn") ||
+      enabledNames.has("task_settle") ||
+      enabledNames.has("task_cancel");
+    if (!unattended && hasTaskControl && !enabledNames.has("task_steer")) {
+      addSpec(catalogue.get("task_steer"));
+    }
+  }
   if (taskContext !== undefined && !runtimeBrain) {
     addSpec(catalogue.get(SUBAGENT_TOOL));
   }

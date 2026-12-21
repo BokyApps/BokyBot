@@ -228,6 +228,11 @@ export function useDesktop(
   );
 }
 
+/** All known devices' desktop states, keyed by device id, kept live by `desktop.updated`. */
+export function useDesktops(): Readonly<Record<string, DesktopDeviceView>> {
+  return useHubSelector((s) => s.desktops);
+}
+
 /** Background tasks: working first, then most recently updated. */
 export function useTasks(): readonly Task[] {
   return useHubSelector(selectTasks);

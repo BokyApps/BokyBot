@@ -213,6 +213,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     hasActiveRun: (conversationId) => loop().hasActiveRun(conversationId),
     activeTaskConversations: () => loop().activeTaskConversations(),
     maxConcurrentTasks,
+    desktopHelp,
+    browserHelp,
     isOwner,
     isFeatureEnabled: () => feature("projects"),
     logger,

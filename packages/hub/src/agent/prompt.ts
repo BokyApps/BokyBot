@@ -157,6 +157,8 @@ function tasksSection(
     !taskContext &&
     !has("task_spawn") &&
     !has("task_list") &&
+    !has("task_inspect") &&
+    !has("task_steer") &&
     !has("task_checkin") &&
     !has("task_handoff") &&
     !has("task_settle") &&
@@ -194,9 +196,37 @@ function tasksSection(
       "Only handle a request inline here when it is pure conversation, something you already know without running checks, or a single trivial lookup taking under ~10 seconds.",
     );
   }
+  if (has("task_list") || has("task_inspect")) {
+    const inspectTools = [
+      has("task_list") ? name("task_list") : "",
+      has("task_inspect") ? name("task_inspect") : "",
+    ]
+      .filter(Boolean)
+      .join(" and ");
+    const recoveryAction = has("task_steer")
+      ? `unstick or restart it yourself with ${name("task_steer")} (params: { taskId, message, restart: true })`
+      : has("task_cancel") && has("task_spawn")
+        ? `cancel it with ${name("task_cancel")} and restart it with ${name("task_spawn")}`
+        : "report the exact blocker clearly";
+    lines.push(
+      `TASK OWNERSHIP: You own every background task you spawn. When the user asks how a task is going or says it seems stuck, ALWAYS inspect it yourself first using ${inspectTools} — never guess whether it is waiting on an approval, and never tell the user to check the Tasks tab or check on the task themselves.`,
+      "Report the real live state plainly: if it is waiting on an approval or a user prompt, tell the user exactly what needs their action (without exposing raw secrets); if it is actively running, queued, or waiting for a check-in, share its latest progress.",
+      `PROACTIVE RECOVERY: If an inspected task is genuinely stalled or failed, diagnose why from its recent steps and latest message, proactively ${recoveryAction}, and tell the user in plain English what happened and what you did.`,
+    );
+  }
   if (has("task_list")) {
     lines.push(
-      `List your owner's background tasks and check their status with ${name("task_list")}. When referring to background tasks in chat, speak plainly and omit internal task/thread IDs unless asked.`,
+      `List your owner's background tasks with live status, idle time, and active blockers using ${name("task_list")}. When referring to background tasks in chat, speak plainly and omit internal task/thread IDs unless asked.`,
+    );
+  }
+  if (has("task_inspect")) {
+    lines.push(
+      `Inspect a background task's exact live state, idle duration, pending approvals/user prompts, recent steps, and latest message with ${name("task_inspect")} (params: { taskId, traceLimit? }).`,
+    );
+  }
+  if (has("task_steer")) {
+    lines.push(
+      `Steer, follow up with, or unstick a background task using ${name("task_steer")} (params: { taskId, message, restart? }). Use restart: true to stop a genuinely stalled or wedged run and restart it cleanly with updated guidance.`,
     );
   }
   if (has("task_handoff")) {

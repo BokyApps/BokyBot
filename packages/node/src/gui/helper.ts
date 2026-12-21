@@ -27,13 +27,30 @@ import { join } from "node:path";
 import type { ErrorInfo } from "@bokybot/protocol";
 import { z } from "zod";
 import {
+  A11yActionKindSchema,
+  type A11yBounds,
+  A11yBoundsSchema,
+  type A11yNode,
+  A11ySourceSchema,
+  isPasswordInput,
+  MAX_REFS_HARD,
+  normalizeRole,
+} from "../a11y/index.ts";
+import {
   type GuiButton,
   type GuiKeyboardAction,
-  type GuiMouseAction,
+  type GuiMouseInjectAction,
   MAX_HELPER_LINE_BYTES,
   MAX_LISTED,
   MAX_PNG_BYTES,
 } from "./def.ts";
+
+/** Handle for a semantic accessibility action on the helper wire. */
+export type GuiA11yHandle =
+  | { kind: "atspi"; busName: string; objectPath: string }
+  | { kind: "uia"; runtimeId: string };
+
+export type GuiA11yAction = "click" | "focus" | "type" | "select";
 
 /**
  * One request to the helper. `id` must come back untouched. The optional fields are
@@ -45,7 +62,7 @@ export type GuiRequest =
   | {
       id: string;
       op: "mouse";
-      action: GuiMouseAction;
+      action: GuiMouseInjectAction;
       x?: number | undefined;
       y?: number | undefined;
       toX?: number | undefined;
@@ -63,7 +80,27 @@ export type GuiRequest =
       key?: string | undefined;
       keys?: string[] | undefined;
     }
-  | { id: string; op: "windows" };
+  | { id: string; op: "windows" }
+  | {
+      id: string;
+      op: "a11y_tree";
+      window?: string | undefined;
+      interactiveOnly?: boolean | undefined;
+      maxNodes?: number | undefined;
+    }
+  | {
+      id: string;
+      op: "a11y_act";
+      handle: GuiA11yHandle;
+      action: GuiA11yAction;
+      text?: string | undefined;
+      childIndex?: number | undefined;
+      windowApp?: string | undefined;
+      windowTitle?: string | undefined;
+      bounds?: A11yBounds | undefined;
+    }
+  | { id: string; op: "panic" }
+  | { id: string; op: "resume" };
 
 export interface HelperTransport {
   /** One exchange: sends `req`, resolves the helper's reply. Rejects with a `GuiExchangeError`. */
@@ -152,6 +189,56 @@ const windowsReply = z.object({
   windows: z.array(windowSchema).max(MAX_LISTED),
 });
 
+/** Shared regex for Windows UIA runtime IDs (including negative signed 32-bit MSAA IDs like `42.198342.4.-4`). */
+export const UIA_RUNTIME_ID_RE = /^-?[0-9]+(?:\.-?[0-9]+)*$/;
+
+export const a11yHandleSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("atspi"),
+    busName: z.string().min(1).max(255),
+    objectPath: z
+      .string()
+      .regex(/^\/[A-Za-z0-9_/]*$/)
+      .max(512),
+  }),
+  z.object({
+    kind: z.literal("uia"),
+    runtimeId: z.string().regex(UIA_RUNTIME_ID_RE).max(128),
+  }),
+]);
+
+const a11yNodeReplySchema = z.object({
+  role: z.string().min(1).max(64),
+  name: z.string().max(400),
+  value: z.string().max(400).optional(),
+  description: z.string().max(400).optional(),
+  isPassword: z.boolean().optional(),
+  disabled: z.boolean().optional(),
+  focused: z.boolean().optional(),
+  checked: z.union([z.boolean(), z.literal("mixed")]).optional(),
+  selected: z.boolean().optional(),
+  expanded: z.boolean().optional(),
+  hidden: z.boolean().optional(),
+  bounds: A11yBoundsSchema.optional(),
+  windowId: z.string().max(64).optional(),
+  windowApp: z.string().max(200).optional(),
+  windowTitle: z.string().max(400).optional(),
+  depth: z.number().int().min(0).max(64).optional(),
+  interactive: z.boolean().optional(),
+  backendHandle: a11yHandleSchema.optional(),
+  actionsSupported: z.array(A11yActionKindSchema).max(8).optional(),
+  source: A11ySourceSchema,
+});
+
+const a11yTreeReply = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(true),
+  available: z.boolean(),
+  nodes: z.array(a11yNodeReplySchema).max(MAX_REFS_HARD),
+});
+
+const simpleOkReply = z.object({ id: REQUEST_ID, ok: z.literal(true) });
+
 /** The helper's refusal: a bounded code, whose message the node does not repeat. */
 const refusal = z.object({
   id: REQUEST_ID,
@@ -193,7 +280,11 @@ export type GuiReply =
   | { kind: "screenshot"; shot: GuiScreenshot }
   | { kind: "mouse"; x: number; y: number }
   | { kind: "keyboard" }
-  | { kind: "windows"; displays: GuiDisplay[]; windows: GuiWindow[] };
+  | { kind: "windows"; displays: GuiDisplay[]; windows: GuiWindow[] }
+  | { kind: "a11y_tree"; available: boolean; nodes: A11yNode[] }
+  | { kind: "a11y_act" }
+  | { kind: "panic" }
+  | { kind: "resume" };
 
 /** The refusals the helper may name, as the one message each becomes. */
 const REFUSALS: Record<string, string> = {
@@ -205,7 +296,23 @@ const REFUSALS: Record<string, string> = {
   display_not_found: "gui: no such display",
   out_of_bounds: "gui: those coordinates are outside every display",
   unsupported: "gui: the helper can't do that on this desktop",
+  user_intervened:
+    "gui: the user moved the pointer or took control; pause and wait for instructions",
+  kill_switch:
+    "gui: the emergency kill switch is active; wait for the user to resume GUI control",
+  stale_ref:
+    "gui: that element changed or is no longer visible; take a fresh snapshot",
+  gui_protected_app:
+    "gui: that control belongs to a password manager or banking app",
 };
+
+/** Safety refusal codes surfaced verbatim as `error.code` (still with fixed rule-only messages). */
+const PASSTHROUGH_REFUSAL_CODES = new Set([
+  "user_intervened",
+  "kill_switch",
+  "stale_ref",
+  "gui_protected_app",
+]);
 
 /**
  * One exchange with the helper, from a validated reply or a rule-only error. Never throws:
@@ -254,12 +361,18 @@ function failure(e: GuiExchangeError): ErrorInfo {
         code: "gui_bad_response",
         message: "gui: the helper's reply didn't match what this node expects",
       };
-    case "gui_refused":
+    case "gui_refused": {
+      const code =
+        e.helperCode !== undefined &&
+        PASSTHROUGH_REFUSAL_CODES.has(e.helperCode)
+          ? e.helperCode
+          : "gui_refused";
       return {
-        code: "gui_refused",
+        code,
         message:
           REFUSALS[e.helperCode ?? ""] ?? "gui: the helper refused the request",
       };
+    }
     case "gui_unavailable":
       return {
         code: "gui_unavailable",
@@ -330,6 +443,75 @@ function parseReply(
           windows: r.data.windows,
         },
       };
+    }
+    case "a11y_tree": {
+      const r = a11yTreeReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      const nodes: A11yNode[] = r.data.nodes.map((node) => {
+        const role = normalizeRole(node.role);
+        const password = isPasswordInput({
+          role,
+          ...(node.isPassword !== undefined
+            ? { isPassword: node.isPassword }
+            : {}),
+        });
+        const out: A11yNode = {
+          role: password ? "password_text" : role,
+          name: node.name,
+          source: node.source,
+          ...(password ? { isPassword: true } : {}),
+          ...(!password && node.value !== undefined
+            ? { value: node.value }
+            : {}),
+          ...(node.description !== undefined
+            ? { description: node.description }
+            : {}),
+          ...(node.disabled !== undefined ? { disabled: node.disabled } : {}),
+          ...(node.focused !== undefined ? { focused: node.focused } : {}),
+          ...(node.checked !== undefined ? { checked: node.checked } : {}),
+          ...(node.selected !== undefined ? { selected: node.selected } : {}),
+          ...(node.expanded !== undefined ? { expanded: node.expanded } : {}),
+          ...(node.hidden !== undefined ? { hidden: node.hidden } : {}),
+          ...(node.bounds !== undefined ? { bounds: node.bounds } : {}),
+          ...(node.windowId !== undefined ? { windowId: node.windowId } : {}),
+          ...(node.windowApp !== undefined
+            ? { windowApp: node.windowApp }
+            : {}),
+          ...(node.windowTitle !== undefined
+            ? { windowTitle: node.windowTitle }
+            : {}),
+          ...(node.depth !== undefined ? { depth: node.depth } : {}),
+          ...(node.interactive !== undefined
+            ? { interactive: node.interactive }
+            : {}),
+          ...(node.backendHandle !== undefined
+            ? { backendHandle: node.backendHandle }
+            : {}),
+          ...(node.actionsSupported !== undefined
+            ? { actionsSupported: node.actionsSupported }
+            : {}),
+        };
+        return out;
+      });
+      return {
+        ok: true,
+        reply: { kind: "a11y_tree", available: r.data.available, nodes },
+      };
+    }
+    case "a11y_act": {
+      const r = simpleOkReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      return { ok: true, reply: { kind: "a11y_act" } };
+    }
+    case "panic": {
+      const r = simpleOkReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      return { ok: true, reply: { kind: "panic" } };
+    }
+    case "resume": {
+      const r = simpleOkReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      return { ok: true, reply: { kind: "resume" } };
     }
   }
 }

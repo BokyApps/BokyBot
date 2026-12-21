@@ -1,9 +1,7 @@
 /**
- * The Devices section of Settings (U-05/U-13/RD-02/RD-03/RA-18): the list in every state,
- * the account-wide approval mode, one device's settings, and the Desktop box's stopped,
- * pulling, running, unsupported and no-runtime states (RF-17 scenario module).
+ * The Devices section of Settings (U-05/U-13/RA-18): the list in every state,
+ * the account-wide approval mode, and one device's settings (RF-17 scenario module).
  */
-import type { DesktopBoxView } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { renderToStaticMarkup } from "react-dom/server";
 import { App } from "../../src/App.tsx";
@@ -54,72 +52,11 @@ export const deviceScreens: readonly Screen[] = [
       }
     },
   },
-  // RD-02: a device's Desktop section, in its stopped, pulling and running states, and on a
-  // device with no container runtime.
-  ...(
-    [
-      ["devices-desktop-stopped", "stopped"],
-      ["devices-desktop-pulling", "pulling"],
-      ["devices-desktop-running", "running"],
-    ] as const
-  ).map(([name, state]) => ({
-    name,
-    tab: "settings" as const,
-    render: () => {
-      const box: DesktopBoxView = {
-        id: f.ids.desktopBox,
-        deviceId: f.pc.id,
-        name: "Desktop",
-        state,
-        ...(state === "pulling" ? { progress: 42 } : {}),
-        createdAt: 1_791_000_000_000,
-      };
-      const c = client(devices, "live", undefined, {
-        deviceId: f.pc.id,
-        online: true,
-        runtime: "podman",
-        boxes: [box],
-      });
-      return renderToStaticMarkup(
-        <App
-          client={c}
-          initialTab="settings"
-          settings={deviceSettings(c, { manage: f.pc.id })}
-        />,
-      );
-    },
-  })),
   {
-    name: "devices-desktop-no-runtime",
+    name: "devices-manage",
     tab: "settings",
     render: () => {
-      const c = client(devices, "live", undefined, {
-        deviceId: f.pc.id,
-        online: true,
-        runtime: null,
-        boxes: [],
-      });
-      return renderToStaticMarkup(
-        <App
-          client={c}
-          initialTab="settings"
-          settings={deviceSettings(c, { manage: f.pc.id })}
-        />,
-      );
-    },
-  },
-  // RD-03: a node from before the desktop box answers MethodNotFound; Devices says update it.
-  {
-    name: "devices-desktop-unsupported",
-    tab: "settings",
-    render: () => {
-      const c = client(devices, "live", undefined, {
-        deviceId: f.pc.id,
-        online: true,
-        runtime: null,
-        boxes: [],
-        supported: false,
-      });
+      const c = client(devices, "live");
       return renderToStaticMarkup(
         <App
           client={c}

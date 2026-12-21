@@ -183,6 +183,8 @@ describe("tasks protocol", () => {
     for (const preset of STARTER_BOT_PRESETS) {
       expect(preset.tools).toContain("task_spawn");
       expect(preset.tools).toContain("task_list");
+      expect(preset.tools).toContain("task_inspect");
+      expect(preset.tools).toContain("task_steer");
       expect(preset.tools).toContain("task_checkin");
       expect(preset.tools).toContain("task_handoff");
       expect(preset.tools).toContain("task_settle");

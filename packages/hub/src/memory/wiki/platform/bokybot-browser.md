@@ -1,7 +1,7 @@
 ---
 title: "The bot's browser"
 summary: "How a bot browses the web for you, and how to step in when a page needs a person"
-updated: "2026-11-22"
+updated: "2026-12-20"
 sources: []
 ---
 # The bot's browser
@@ -15,7 +15,7 @@ nobody sees a window.
 ## The browser in your desktop box
 
 A bot can also use the browser **inside your desktop box** (see [[bokybot-desktop]]): the same
-Chromium window you see when you open the desktop from **Settings > Devices**. That is the
+Chromium window you see when you open the desktop from the **Desktop** button in the chat header. That is the
 browser to use for an errand you may need to join in on, like "find this on a shop and order
 it": you and the bot share one window, one set of logins and one set of cookies, and anything
 signed in there stays signed in across stops.

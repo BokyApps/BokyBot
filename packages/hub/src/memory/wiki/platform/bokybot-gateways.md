@@ -58,12 +58,20 @@ Every new gateway starts **fail-closed**:
 
 ## Tainting, read scopes, and secret protection
 
-Messages arriving through a messaging gateway are always treated as **external / tainted** input:
-
-- Reads of private data (`email`, `calendar`, `memory`, `wiki`, `vault`, `files`, `mcp`, `composio`,
-  `repo`, `device`, `chat`) stay blocked unless you explicitly check them under **Allowed private
-  reads** for that gateway, or approve the call on an approval card.
-- Every reply and approval card sent back to the platform is scrubbed for API keys, tokens, PEM
+- **Telegram (`Allowed senders`)**: Messages from an explicitly allowed Telegram user ID in a DM
+  (or a group turn containing only allowed participants) carry the same trust weight as chatting
+  directly in the Hub — they are **not** auto-tainted and are not restricted by **Allowed private
+  reads**. Keep **Allowed senders** restricted to your own or fully trusted Telegram user IDs.
+  Unapproved Telegram user IDs are still rejected fail-closed, reading external content during the
+  run (web pages, files, shell output, etc.) still taints the run identically to direct Hub chat,
+  and a group turn that includes quoted/replied-to context from a non-allowed participant is still
+  tainted and gated by **Allowed private reads**.
+- **Other platforms (Discord, Slack, WhatsApp, Matrix, and unauthenticated ntfy)**: Messages are
+  treated as **external / tainted** input. Reads of private data (`email`, `calendar`, `memory`,
+  `wiki`, `vault`, `files`, `mcp`, `composio`, `repo`, `device`, `chat`) stay blocked unless you
+  explicitly check them under **Allowed private reads** for that gateway, or approve the call on
+  an approval card.
+- Every reply and approval card sent back to any platform is scrubbed for API keys, tokens, PEM
   blocks, and the gateway's own credentials.
 - Self-hosted **Matrix** and **ntfy** URLs block private/local network ranges unless the Hub owner
   explicitly enables **Allow private/local network host**.

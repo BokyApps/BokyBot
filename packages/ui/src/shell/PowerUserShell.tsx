@@ -33,6 +33,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { latestBotConversation } from "../chat/activity.ts";
 import {
   useApprovalConfirm,
   useApprovalResponder,
@@ -529,6 +530,18 @@ export function PowerUserShell({
         tasksEnabled: projectsOn,
         isOwner,
         onSelectBot: (botId) => {
+          const taskConvIds = new Set<string>(
+            tasks.map((t) => t.conversationId),
+          );
+          const chatConvs =
+            taskConvIds.size === 0
+              ? conversations
+              : conversations.filter((c) => !taskConvIds.has(c.id));
+          const latest = latestBotConversation(chatConvs, botId);
+          if (latest !== undefined && latest.kind !== "main") {
+            jumpToConversation(latest.id, botId);
+            return;
+          }
           onRequestOpen({ botId });
           nav?.push({
             screen: "chats",

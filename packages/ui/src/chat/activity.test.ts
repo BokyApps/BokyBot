@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { BotId, type Conversation, ConversationId } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
-import { avatarState, dominantState, runErrorHint } from "./activity.ts";
+import {
+  avatarState,
+  botLiveConversations,
+  dominantState,
+  latestBotConversation,
+  runErrorHint,
+} from "./activity.ts";
 
 /**
  * RF-16: the activity edges `chat-view.test.tsx` leaves unpinned — an ask that outranks
@@ -49,5 +56,61 @@ describe("what a conversation is doing (U-12, F1)", () => {
     expect(runErrorHint({ code: "timeout", message: "timed out" })).toContain(
       "Retry",
     );
+  });
+
+  test("latestBotConversation picks the newest live chat (topical or main) and ignores archived chats", () => {
+    const otherBotId = BotId.parse("bot_other00001");
+    const mainOld: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_main0001"),
+      kind: "main",
+      updatedAt: 1000,
+      createdAt: 1000,
+    };
+    const topicNewer: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_topic0001"),
+      title: "Comparison",
+      kind: "topic",
+      updatedAt: 2000,
+      createdAt: 1500,
+    };
+    const topicArchivedNewest: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_topic0002"),
+      title: "Archived",
+      kind: "topic",
+      updatedAt: 5000,
+      createdAt: 4000,
+      archivedAt: 5000,
+    };
+    const otherBotChat: Conversation = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_other0001"),
+      botId: otherBotId,
+      kind: "topic",
+      updatedAt: 9000,
+      createdAt: 9000,
+    };
+
+    // Unsorted input: newest live topical chat wins over older main and newer archived chats.
+    const mixed = [mainOld, topicArchivedNewest, topicNewer, otherBotChat];
+    expect(botLiveConversations(mixed, f.boss.id).map((c) => c.id)).toEqual([
+      topicNewer.id,
+      mainOld.id,
+    ]);
+    expect(latestBotConversation(mixed, f.boss.id)?.id).toBe(topicNewer.id);
+
+    // When main chat has the newest activity, main chat wins over older topical chats.
+    const mainNewest: Conversation = { ...mainOld, updatedAt: 3000 };
+    expect(
+      latestBotConversation([topicNewer, mainNewest, otherBotChat], f.boss.id)
+        ?.id,
+    ).toBe(mainNewest.id);
+
+    // A bot with no live chats returns undefined.
+    expect(
+      latestBotConversation([topicArchivedNewest], f.boss.id),
+    ).toBeUndefined();
   });
 });

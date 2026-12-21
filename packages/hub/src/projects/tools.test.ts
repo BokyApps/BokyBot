@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   type ConversationId,
+  type DeviceId,
   MAX_TASK_CHECKINS,
   newId,
   type Run,
@@ -10,14 +11,21 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import {
+  ARGS_HASH,
   memoryStorage,
   seedTenant,
   T0,
 } from "../../testing/storage/testing.ts";
 import type { RunOrigin, SendParams } from "../agent/runs/types.ts";
 import { silentLogger } from "../log.ts";
+import { secretsRepo } from "../secrets/repo.ts";
 import { createEventStream, type EventStream } from "../stream/event-stream.ts";
 import type { HubToolContext } from "../tools/types.ts";
+import type {
+  BrowserHelpLookup,
+  DesktopHelpLookup,
+  TaskInspection,
+} from "./inspect.ts";
 import { createProjectService } from "./service.ts";
 import { createProjectTools, taskSettleDef } from "./tools.ts";
 
@@ -37,8 +45,16 @@ describe("createProjectTools", () => {
     }
   });
 
-  function setup(opts?: { featureEnabled?: boolean }) {
-    const nowMs = T0 + 1_000;
+  function setup(opts?: {
+    featureEnabled?: boolean;
+    hasActiveRun?: (conversationId: ConversationId) => boolean;
+    desktopHelp?: DesktopHelpLookup;
+    browserHelp?: BrowserHelpLookup;
+    cancelApprovals?: () => number;
+    stopCount?: () => number;
+    sendDelivery?: (origin?: RunOrigin) => "run" | "steer" | undefined;
+  }) {
+    let nowMs = T0 + 1_000;
     const storage = memoryStorage(() => nowMs);
     const owner = seedTenant(storage, "Owner", "owner");
     const member = seedTenant(storage, "Member", "member");
@@ -73,27 +89,38 @@ describe("createProjectTools", () => {
       bots: storage.bots,
       conversations: storage.conversations,
       messages: storage.messages,
+      runs: storage.runs,
       runtimeSessions: storage.runtimeSessions,
       users: storage.users,
       runtimeSettings: storage.runtimeSettings,
       modelPresets: storage.modelPresets,
       runtimeAccounts: storage.runtimeAccounts,
+      ...(opts?.hasActiveRun ? { hasActiveRun: opts.hasActiveRun } : {}),
+      ...(opts?.desktopHelp ? { desktopHelp: opts.desktopHelp } : {}),
+      ...(opts?.browserHelp ? { browserHelp: opts.browserHelp } : {}),
+      ...(opts?.cancelApprovals
+        ? {
+            cancelApprovalsForConversation: () => opts.cancelApprovals?.() ?? 0,
+          }
+        : {}),
       isOwner,
       isFeatureEnabled: () => featureEnabled,
       now: () => nowMs,
       stopConversation: (userId, conversationId) => {
         stopped.push({ userId, conversationId });
-        return 0;
+        return opts?.stopCount?.() ?? 0;
       },
       send: async (userId, params, origin) => {
         sent.push({ userId, params, origin });
         const convId = params.conversationId ?? owner.conversation.id;
         const isTask = origin !== undefined && "task" in origin;
         const runId = newId("run");
+        const delivery = opts?.sendDelivery?.(origin);
         return {
           conversationId: convId,
           messageId: newId("message"),
           runId,
+          ...(delivery ? { delivery } : {}),
           done: Promise.resolve({
             id: runId,
             userId,
@@ -141,6 +168,10 @@ describe("createProjectTools", () => {
       setFeatureEnabled: (v: boolean) => {
         featureEnabled = v;
       },
+      setNow: (ms: number) => {
+        nowMs = ms;
+      },
+      getNow: () => nowMs,
     };
   }
 
@@ -149,6 +180,8 @@ describe("createProjectTools", () => {
     expect([...byName.keys()]).toEqual([
       "task_spawn",
       "task_list",
+      "task_inspect",
+      "task_steer",
       "task_checkin",
       "task_handoff",
       "task_settle",
@@ -157,15 +190,25 @@ describe("createProjectTools", () => {
 
     const spawn = must(byName.get("task_spawn"), "task_spawn");
     const list = must(byName.get("task_list"), "task_list");
+    const inspect = must(byName.get("task_inspect"), "task_inspect");
+    const steer = must(byName.get("task_steer"), "task_steer");
     const checkin = must(byName.get("task_checkin"), "task_checkin");
     const handoff = must(byName.get("task_handoff"), "task_handoff");
     const settle = must(byName.get("task_settle"), "task_settle");
-
     const cancel = must(byName.get("task_cancel"), "task_cancel");
+
     expect(cancel.ownProjects).toBe(true);
     expect(cancel.taints).toBe(false);
     expect(cancel.def.spec.risk).toBe("write");
     expect(cancel.def.spec.targetable).toBe(false);
+    expect(steer.ownProjects).toBe(true);
+    expect(steer.taints).toBe(false);
+    expect(steer.def.spec.risk).toBe("write");
+    expect(steer.def.spec.targetable).toBe(false);
+    expect(inspect.def.spec.risk).toBe("read");
+    expect(inspect.def.spec.targetable).toBe(false);
+    expect(inspect.source).toBe("memory");
+    expect(inspect.taints).toBeUndefined();
     expect(spawn.ownProjects).toBe(true);
     expect(checkin.ownProjects).toBe(true);
     expect(handoff.ownProjects).toBe(true);
@@ -177,7 +220,16 @@ describe("createProjectTools", () => {
     expect(handoff.taints).toBe(false);
     expect(settle.taints).toBe(false);
 
-    for (const tool of [spawn, list, checkin, handoff, settle, cancel]) {
+    for (const tool of [
+      spawn,
+      list,
+      inspect,
+      steer,
+      checkin,
+      handoff,
+      settle,
+      cancel,
+    ]) {
       expect(tool.offeredTo?.(owner.user.id, owner.bot)).toBe(true);
       expect(tool.offeredTo?.(member.user.id, member.bot)).toBe(false);
       expect(tool.offeredTo?.(owner.user.id, member.bot)).toBe(false);
@@ -191,6 +243,8 @@ describe("createProjectTools", () => {
     for (const name of [
       "task_spawn",
       "task_list",
+      "task_inspect",
+      "task_steer",
       "task_checkin",
       "task_handoff",
       "task_settle",
@@ -207,6 +261,7 @@ describe("createProjectTools", () => {
     const unattendedCtx = toolCtx({ unattended: true });
     for (const name of [
       "task_spawn",
+      "task_steer",
       "task_checkin",
       "task_handoff",
       "task_settle",
@@ -792,5 +847,439 @@ describe("createProjectTools", () => {
       expect(listed.output).toContain("Quick health check");
     }
     await service.close();
+  });
+
+  test("task_inspect and enriched task_list report running, queued, waiting_approval, waiting_person, and stalled states without leaking secrets", async () => {
+    let activeRunPresent = true;
+    const desktopSessions: Array<{
+      id: string;
+      conversationId: ConversationId;
+      deviceId: DeviceId;
+      reason: string;
+      status: string;
+      createdAt: number;
+      expiresAt: number;
+    }> = [];
+    const browserSessions: Array<{
+      id: string;
+      conversationId: ConversationId;
+      deviceId: DeviceId;
+      host: string;
+      reason: string;
+      status: string;
+      createdAt: number;
+      expiresAt: number;
+    }> = [];
+    const { storage, owner, member, byName, service, toolCtx, setNow, getNow } =
+      setup({
+        hasActiveRun: () => activeRunPresent,
+        desktopHelp: {
+          listForConversation: (_u, cid) =>
+            desktopSessions.filter((s) => s.conversationId === cid),
+        },
+        browserHelp: {
+          listForConversation: (_u, cid) =>
+            browserSessions.filter((s) => s.conversationId === cid),
+        },
+      });
+    const spawn = must(byName.get("task_spawn"), "task_spawn");
+    const list = must(byName.get("task_list"), "task_list");
+    const inspect = must(byName.get("task_inspect"), "task_inspect");
+
+    // Missing taskId outside a task thread fails clearly.
+    const missing = await inspect.run({}, toolCtx());
+    expect(missing).toMatchObject({
+      status: "error",
+      error: { code: "invalid_params" },
+    });
+
+    // Spawn task and create a real run + trace steps + messages.
+    const sp = await spawn.run(
+      {
+        title: "Sign in to LinkedIn on Hilda",
+        prompt: "Sign in using vault login",
+      },
+      toolCtx(),
+    );
+    if (sp.status !== "ok") throw new Error("spawn failed");
+    const { taskId, conversationId } = JSON.parse(sp.output) as {
+      taskId: TaskId;
+      conversationId: ConversationId;
+    };
+    const task = service.getTask(owner.user.id, { kind: "user" }, taskId);
+    const runId = must(task.lastRunId, "lastRunId");
+
+    storage.runs.create(owner.user.id, {
+      id: runId,
+      conversationId,
+      botId: owner.bot.id,
+      status: "running",
+      trigger: "task",
+      startedAt: getNow(),
+    });
+    const callId = newId("toolCall");
+    storage.traceSteps.put(owner.user.id, {
+      id: newId("traceStep"),
+      runId,
+      conversationId,
+      index: 0,
+      kind: "tool_call",
+      callId,
+      tool: "shell",
+      args: { command: "echo SUPER_SECRET_TOKEN_12345" },
+      deviceId: owner.device.id,
+      risk: "exec",
+      startedAt: getNow() + 5_000,
+    });
+    storage.messages.create(owner.user.id, {
+      id: newId("message"),
+      conversationId,
+      role: "assistant",
+      text: "Checking the desktop box on Hilda.",
+      final: true,
+      runId,
+      createdAt: getNow() + 2_000,
+    });
+    storage.messages.create(owner.user.id, {
+      id: newId("message"),
+      conversationId,
+      role: "user",
+      text: "[Check-in 2/12] Waiting for Playwright fix.",
+      final: true,
+      createdAt: getNow() + 4_000,
+    });
+
+    // 1. Actively running with an in-flight tool call (and raw args never leaked!).
+    setNow(getNow() + 30_000);
+    const runningRes = await inspect.run({ taskId }, toolCtx());
+    expect(runningRes.status).toBe("ok");
+    if (runningRes.status !== "ok") throw new Error("inspect running failed");
+    expect(runningRes.output).not.toContain("SUPER_SECRET_TOKEN_12345");
+    const runningData = JSON.parse(runningRes.output) as TaskInspection;
+    expect(runningData.liveState).toBe("running");
+    expect(runningData.idleSeconds).toBe(25);
+    expect(runningData.run?.inFlightTool).toBe("shell");
+    expect(runningData.pendingApprovals).toEqual([]);
+    expect(runningData.pendingPrompts).toEqual([]);
+    expect(runningData.recentSteps).toHaveLength(1);
+    expect(runningData.recentSteps[0]?.summary).toContain("Called shell");
+    expect(runningData.recentSteps[0]?.summary).toContain("[in progress]");
+    expect(runningData.latestMessage?.role).toBe("user");
+    expect(runningData.latestAssistantMessage?.text).toContain(
+      "Checking the desktop box on Hilda.",
+    );
+
+    // Auto-resolves taskId when called inside the task conversation.
+    const autoResolved = await inspect.run({}, toolCtx({ conversationId }));
+    expect(autoResolved.status).toBe("ok");
+
+    // Non-owner / member cannot inspect owner's tasks.
+    const denied = await inspect.run(
+      { taskId },
+      toolCtx({ userId: member.user.id, bot: member.bot }),
+    );
+    expect(denied).toMatchObject({
+      status: "error",
+      error: { code: "forbidden" },
+    });
+
+    // 2. Waiting on approval (plain-English summary, NEVER raw args!).
+    const approval = storage.approvals.create(owner.user.id, {
+      id: newId("approval"),
+      runId,
+      conversationId,
+      callId,
+      deviceId: owner.device.id,
+      tool: "shell",
+      risk: "exec",
+      summary: "Run shell command on hilda",
+      args: { command: "curl -H 'Authorization: Bearer SECRET_XYZ'" },
+      argsHash: ARGS_HASH,
+      reason: "policy",
+      status: "pending",
+      createdAt: getNow() - 12_000,
+      expiresAt: getNow() + 60_000,
+    });
+    const waitApprovalRes = await inspect.run({ taskId }, toolCtx());
+    expect(waitApprovalRes.status).toBe("ok");
+    if (waitApprovalRes.status !== "ok") throw new Error("approval inspect");
+    expect(waitApprovalRes.output).not.toContain("SECRET_XYZ");
+    const waitApproval = JSON.parse(waitApprovalRes.output) as TaskInspection;
+    expect(waitApproval.liveState).toBe("waiting_approval");
+    expect(waitApproval.pendingApprovals).toHaveLength(1);
+    expect(waitApproval.pendingApprovals[0]).toMatchObject({
+      tool: "shell",
+      risk: "exec",
+      summary: "Run shell command on hilda",
+      waitingSeconds: 12,
+    });
+    const listApproval = await list.run({ state: "working" }, toolCtx());
+    expect(listApproval.status).toBe("ok");
+    if (listApproval.status === "ok") {
+      expect(listApproval.output).toContain("waiting_approval");
+      expect(listApproval.output).toContain(
+        "1 approval: Run shell command on hilda",
+      );
+    }
+
+    // Resolve approval -> test waiting_person (desktop_help + browser_help + secret_request).
+    storage.approvals.resolve(owner.user.id, approval.id, {
+      status: "approved",
+      decidedBy: owner.user.id,
+      decidedAt: getNow(),
+    });
+    desktopSessions.push({
+      id: "dsh_1",
+      conversationId,
+      deviceId: owner.device.id,
+      reason: "Complete LinkedIn CAPTCHA",
+      status: "waiting",
+      createdAt: getNow() - 20_000,
+      expiresAt: getNow() + 300_000,
+    });
+    browserSessions.push({
+      id: "brh_1",
+      conversationId,
+      deviceId: owner.device.id,
+      host: "linkedin.com",
+      reason: "Approve 2FA prompt",
+      status: "waiting",
+      createdAt: getNow() - 10_000,
+      expiresAt: getNow() + 300_000,
+    });
+    const secrets = secretsRepo(storage.db);
+    secrets.createRequest({
+      id: newId("secretRequest"),
+      userId: owner.user.id,
+      botId: owner.bot.id,
+      runId,
+      conversationId,
+      callId: newId("toolCall"),
+      label: "Sudo password",
+      purpose: "Install Playwright deps on hilda",
+      use: { kind: "sudo", deviceId: owner.device.id },
+      tainted: false,
+      status: "pending",
+      createdAt: getNow() - 5_000,
+      expiresAt: getNow() + 120_000,
+    });
+    const waitPersonRes = await inspect.run({ taskId }, toolCtx());
+    expect(waitPersonRes.status).toBe("ok");
+    if (waitPersonRes.status !== "ok") throw new Error("person inspect");
+    const waitPerson = JSON.parse(waitPersonRes.output) as TaskInspection;
+    expect(waitPerson.liveState).toBe("waiting_person");
+    expect(waitPerson.pendingPrompts.map((p) => p.kind)).toEqual([
+      "desktop_help",
+      "browser_help",
+      "secret_request",
+    ]);
+    expect(waitPerson.pendingPrompts[0]?.summary).toContain(
+      "Complete LinkedIn CAPTCHA",
+    );
+    expect(waitPerson.pendingPrompts[1]?.summary).toContain("linkedin.com");
+    expect(waitPerson.pendingPrompts[2]?.summary).toContain("Sudo password");
+    const listPerson = await list.run({ state: "working" }, toolCtx());
+    expect(listPerson.status).toBe("ok");
+    if (listPerson.status === "ok") {
+      expect(listPerson.output).toContain("waiting_person");
+      expect(listPerson.output).toContain(
+        "waiting on user: Complete LinkedIn CAPTCHA",
+      );
+    }
+
+    // Clear person prompts -> test queued (rate-limit backoff).
+    desktopSessions.length = 0;
+    browserSessions.length = 0;
+    storage.db.query("DELETE FROM secret_requests").run();
+    storage.runs.update(owner.user.id, runId, {
+      waiting: { runtimeId: "claude-code", until: getNow() + 90_000 },
+    });
+    const queuedRes = await inspect.run({ taskId }, toolCtx());
+    expect(queuedRes.status).toBe("ok");
+    if (queuedRes.status === "ok") {
+      const queued = JSON.parse(queuedRes.output) as TaskInspection;
+      expect(queued.liveState).toBe("queued");
+      expect(queued.run?.waitingUntil).toBeDefined();
+    }
+    storage.runs.update(owner.user.id, runId, { waiting: null });
+
+    // 3. Stalled detection (Alfred's LinkedIn bug!): tool finished, then ONLY
+    // periodic "Progress check after ..." notes for 35 minutes -> MUST be stalled!
+    storage.traceSteps.put(owner.user.id, {
+      id: newId("traceStep"),
+      runId,
+      conversationId,
+      index: 1,
+      kind: "tool_result",
+      callId,
+      status: "ok",
+      output: "ok",
+      truncated: false,
+      trust: "untrusted",
+      startedAt: getNow(),
+      endedAt: getNow(),
+    });
+    const baseAt = getNow();
+    for (let m = 5; m <= 35; m += 5) {
+      storage.traceSteps.put(owner.user.id, {
+        id: newId("traceStep"),
+        runId,
+        conversationId,
+        index: 1 + m / 5,
+        kind: "note",
+        level: "info",
+        text: `Progress check after ${m} minutes: still getting somewhere.`,
+        startedAt: baseAt + m * 60_000,
+        endedAt: baseAt + m * 60_000,
+      });
+    }
+    setNow(baseAt + 37 * 60_000);
+    const stalledRes = await inspect.run({ taskId }, toolCtx());
+    expect(stalledRes.status).toBe("ok");
+    if (stalledRes.status !== "ok") throw new Error("stalled inspect");
+    const stalled = JSON.parse(stalledRes.output) as TaskInspection;
+    expect(stalled.liveState).toBe("stalled");
+    expect(stalled.idleSeconds).toBe(37 * 60);
+    expect(stalled.pendingApprovals).toEqual([]);
+    expect(stalled.pendingPrompts).toEqual([]);
+    expect(stalled.statusSummary).toContain("37m");
+    const listStalled = await list.run({ state: "working" }, toolCtx());
+    expect(listStalled.status).toBe("ok");
+    if (listStalled.status === "ok") {
+      expect(listStalled.output).toContain(
+        "stalled, idle 37m; no active tool call",
+      );
+    }
+
+    // 4. Orphaned running task (hasActiveRun === false even at low idle time) -> stalled.
+    setNow(baseAt + 10_000);
+    activeRunPresent = false;
+    const orphanRes = await inspect.run({ taskId }, toolCtx());
+    expect(orphanRes.status).toBe("ok");
+    if (orphanRes.status === "ok") {
+      const orphan = JSON.parse(orphanRes.output) as TaskInspection;
+      expect(orphan.liveState).toBe("stalled");
+      expect(orphan.statusSummary).toContain("no active worker");
+    }
+  });
+
+  test("task_steer steers active runs, starts idle/settled tasks, restarts stalled runs, and refuses self-steer", async () => {
+    let deliveryMode: "run" | "steer" | undefined = "steer";
+    let approvalsCancelled = 0;
+    let activeStopped = 0;
+    const { owner, byName, sent, stopped, service, toolCtx } = setup({
+      sendDelivery: (origin) =>
+        origin && "task" in origin && origin.task.allowSteer
+          ? deliveryMode
+          : undefined,
+      cancelApprovals: () => {
+        approvalsCancelled += 2;
+        return 2;
+      },
+      stopCount: () => {
+        activeStopped += 1;
+        return 1;
+      },
+    });
+    const spawn = must(byName.get("task_spawn"), "task_spawn");
+    const steer = must(byName.get("task_steer"), "task_steer");
+    const settle = must(byName.get("task_settle"), "task_settle");
+
+    const sp = await spawn.run(
+      { title: "LinkedIn sign-in", prompt: "Sign in to LinkedIn" },
+      toolCtx(),
+    );
+    if (sp.status !== "ok") throw new Error("spawn failed");
+    const { taskId, conversationId } = JSON.parse(sp.output) as {
+      taskId: TaskId;
+      conversationId: ConversationId;
+    };
+
+    // Cannot steer a task from inside its own thread.
+    const selfSteer = await steer.run(
+      { taskId, message: "Keep going" },
+      toolCtx({ conversationId }),
+    );
+    expect(selfSteer).toMatchObject({
+      status: "error",
+      error: { code: "invalid_params" },
+    });
+
+    // Steer active run mid-flight (sets allowSteer: true and forwards taint/device).
+    const steered = await steer.run(
+      { taskId, message: "Skip checking Boss task and try vault_sign_in now." },
+      toolCtx({
+        originDeviceId: owner.device.id,
+        tainted: true,
+        taintSources: ["web"],
+      }),
+    );
+    expect(steered.status).toBe("ok");
+    if (steered.status === "ok") {
+      expect(JSON.parse(steered.output)).toMatchObject({
+        taskId,
+        conversationId,
+        state: "working",
+        delivery: "steer",
+      });
+    }
+    const steerSend = sent.at(-1);
+    expect(steerSend?.params.originDeviceId).toBe(owner.device.id);
+    expect(
+      steerSend?.origin && "task" in steerSend.origin
+        ? steerSend.origin.task
+        : undefined,
+    ).toMatchObject({
+      taskId,
+      allowSteer: true,
+      tainted: true,
+      taintSources: ["web"],
+    });
+
+    // Restart a stalled/stuck task (cancels approvals + stops run + starts fresh turn).
+    const restarted = await steer.run(
+      {
+        taskId,
+        message: "Previous turn wedged; check Hilda desktop and retry cleanly.",
+        restart: true,
+      },
+      toolCtx({ originDeviceId: owner.device.id }),
+    );
+    expect(restarted.status).toBe("ok");
+    if (restarted.status === "ok") {
+      expect(JSON.parse(restarted.output)).toMatchObject({
+        taskId,
+        conversationId,
+        state: "working",
+        delivery: "restarted",
+        cancelledRun: true,
+        cancelledApprovals: 2,
+      });
+    }
+    expect(approvalsCancelled).toBe(2);
+    expect(activeStopped).toBeGreaterThanOrEqual(1);
+    expect(stopped.some((s) => s.conversationId === conversationId)).toBe(true);
+
+    // Steering a settled task reopens it and starts a new run (`delivery: "started"`).
+    await settle.run({ taskId }, toolCtx());
+    expect(service.getTask(owner.user.id, { kind: "user" }, taskId).state).toBe(
+      "settled",
+    );
+    deliveryMode = undefined;
+    const reopened = await steer.run(
+      { taskId, message: "Also summarize the salary range from that listing." },
+      toolCtx(),
+    );
+    expect(reopened.status).toBe("ok");
+    if (reopened.status === "ok") {
+      expect(JSON.parse(reopened.output)).toMatchObject({
+        taskId,
+        state: "working",
+        delivery: "started",
+      });
+    }
+    expect(service.getTask(owner.user.id, { kind: "user" }, taskId).state).toBe(
+      "working",
+    );
   });
 });

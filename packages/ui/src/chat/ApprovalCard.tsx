@@ -380,15 +380,17 @@ export function approvalHeadline(approval: Approval): string {
 }
 
 /**
- * RA-25: the four GUI control tools (N-20). Only these can be granted for a 10-minute
- * screen session; the Hub refuses the scope for anything else. Kept here rather than
- * imported from the node's tool specs: the UI never loads the node package.
+ * RA-25: the screen control tools (N-20 GUI tools + RD-02 `desktop`). Only these can be
+ * granted for a 10-minute screen session; the Hub refuses the scope for anything else.
+ * Kept here rather than imported from the node's tool specs: the UI never loads the node
+ * package.
  */
 export const SCREEN_CONTROL_TOOLS: ReadonlySet<string> = new Set([
   "gui_screenshot",
   "gui_mouse",
   "gui_keyboard",
   "gui_windows",
+  "desktop",
 ]);
 
 /**

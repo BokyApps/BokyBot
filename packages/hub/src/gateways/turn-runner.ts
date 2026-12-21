@@ -20,6 +20,7 @@ import type { GatewayCapabilities } from "./manager.ts";
 import { deliverGatewayRunFinished } from "./routes.ts";
 import {
   evaluateInboundAccess,
+  evaluateInboundTrust,
   formatInboundGatewayText,
   ingestGatewayAttachments,
 } from "./security.ts";
@@ -150,13 +151,14 @@ export function createGatewayTurnRunner(deps: GatewayTurnRunnerDeps) {
       drainNext(convId);
       return;
     }
+    const allowedSenders = parseGatewayStringList(row.allowed_senders_json);
     if (turn.recheckAccess) {
       const access = evaluateInboundAccess(
         {
           platform: row.platform,
           chatMode: row.chat_mode,
           groupTriggerMode: row.group_trigger_mode,
-          allowedSenders: parseGatewayStringList(row.allowed_senders_json),
+          allowedSenders,
           approverSenders: parseGatewayStringList(row.approver_senders_json),
           allowedGroups: parseGatewayGroups(row.allowed_groups_json),
         },
@@ -167,6 +169,10 @@ export function createGatewayTurnRunner(deps: GatewayTurnRunnerDeps) {
         return;
       }
     }
+    const trust = evaluateInboundTrust(
+      { platform: row.platform, allowedSenders },
+      turn.event,
+    );
 
     const active = deps.getSession(row.id);
     if (active?.handle?.sendTyping) {
@@ -198,6 +204,7 @@ export function createGatewayTurnRunner(deps: GatewayTurnRunnerDeps) {
           ...(capabilities ? { capabilities } : {}),
           logger: deps.logger,
           scrubError: (msg) => deps.scrubForRow(row, msg),
+          tainted: !trust.trustedDirectHub,
         });
       const formattedText = formatInboundGatewayText({
         platform: row.platform,
@@ -212,6 +219,10 @@ export function createGatewayTurnRunner(deps: GatewayTurnRunnerDeps) {
         ...(transcripts.length > 0
           ? { voiceTranscript: transcripts.join("\n") }
           : {}),
+        ...(turn.event.contextMessages
+          ? { contextMessages: turn.event.contextMessages }
+          : {}),
+        trustedDirectHub: trust.trustedDirectHub,
       });
 
       pendingConversationMeta.set(convId, meta);
@@ -219,8 +230,12 @@ export function createGatewayTurnRunner(deps: GatewayTurnRunnerDeps) {
         conversationId: convId,
         text: formattedText,
         ...(attachmentIds.length > 0 ? { attachments: attachmentIds } : {}),
-        external: true,
-        externalReadScopes: parseGatewayReadScopes(row.read_scopes_json),
+        ...(trust.trustedDirectHub
+          ? {}
+          : {
+              external: true as const,
+              externalReadScopes: parseGatewayReadScopes(row.read_scopes_json),
+            }),
       });
       pendingConversationMeta.delete(convId);
       if (!earlyFinishedRuns.delete(sent.runId)) {

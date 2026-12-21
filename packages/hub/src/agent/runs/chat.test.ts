@@ -12,6 +12,7 @@ import {
   RpcError,
   type Run,
   type RunId,
+  type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
 import { tools } from "@bokybot/protocol/testing";
@@ -1450,5 +1451,96 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     }
     expect(err).toBeInstanceOf(RpcError);
     expect((err as RpcError).code).toBe(ErrorCode.NotFound);
+  });
+
+  test("task_steer injects into an active task run and propagates caller taint", async () => {
+    const release = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const markedTaint: TrustSource[][] = [];
+    const h = setup({
+      executeChatRun: async (userId, _bot, run): Promise<Run> => {
+        started.resolve();
+        await release.promise;
+        const msgs: LlmMessage[] = [];
+        await h.coordinator.takeSteering({
+          userId,
+          conversationId: run.conversationId,
+          runId: run.id,
+          state: {
+            markTainted: (sources: readonly TrustSource[]) => {
+              markedTaint.push([...sources]);
+            },
+          } as never,
+          foundIn: () => ({
+            ownerId: userId,
+            runId: run.id,
+            botId: h.alice.bot.id,
+            source: { kind: "message" as const },
+          }),
+          msgs,
+        });
+        return h.finish(userId, run.id, "succeeded");
+      },
+    });
+    const { storage, stream, alice, coordinator } = h;
+    const userId = alice.user.id;
+    const isOwner = (id: UserId) => storage.users.get(id)?.role === "owner";
+    const service = createProjectService({
+      db: storage.db,
+      stream,
+      bots: storage.bots,
+      conversations: storage.conversations,
+      messages: storage.messages,
+      runs: storage.runs,
+      runtimeSessions: storage.runtimeSessions,
+      users: storage.users,
+      isOwner,
+      now: () => T0 + 1_000,
+      send: coordinator.send,
+      stopConversation: coordinator.stopConversation,
+      hasActiveRun: (conversationId) =>
+        [...h.active.values()].some((r) => r.conversationId === conversationId),
+    });
+    const tools = createProjectTools({
+      service,
+      isOwner,
+      isFeatureEnabled: () => true,
+    });
+    const steerTool = tools.find((t) => t.def.spec.name === "task_steer");
+    if (!steerTool) throw new Error("missing task_steer tool");
+
+    const task = await service.createTask(
+      userId,
+      { kind: "user" },
+      { title: "Long job", prompt: "Do work", botId: alice.bot.id },
+    );
+    await started.promise;
+
+    const steered = await steerTool.run(
+      { taskId: task.id, message: "Focus on step 2 only." },
+      {
+        userId,
+        bot: alice.bot,
+        conversationId: alice.conversation.id,
+        runId: alice.run.id,
+        signal: new AbortController().signal,
+        tainted: true,
+        taintSources: ["web"],
+      },
+    );
+    expect(steered.status).toBe("ok");
+    if (steered.status === "ok") {
+      expect(JSON.parse(steered.output)).toMatchObject({
+        taskId: task.id,
+        delivery: "steer",
+      });
+    }
+
+    release.resolve();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(markedTaint.flat()).toContain("web");
+
+    await service.close();
+    storage.close();
   });
 });

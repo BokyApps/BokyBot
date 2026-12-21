@@ -10,6 +10,14 @@
  * not exist yet; they are not modelled here.
  */
 
+import {
+  type A11yNode,
+  type A11yViewport,
+  isPasswordInput,
+  MAX_REFS_HARD,
+  sanitizeNode,
+} from "../a11y/index.ts";
+
 /**
  * Apps GUI control refuses to drive even when the model asks, matched case-insensitively on
  * the window's app name or identifier. A curated list, deliberately short: a false positive
@@ -101,4 +109,139 @@ export function windowIsProtected(
   if (appIsDenied(window.app, extraDenyApps)) return true;
   const title = normalizeApp(window.title);
   return title !== "" && onList(title, extraDenyApps);
+}
+
+/** Minimal window geometry and identity needed for protected-window node filtering. */
+export interface ProtectedWindowBox {
+  readonly id: string;
+  readonly app: string;
+  readonly title: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly minimized?: boolean | undefined;
+}
+
+function topVisibleWindowAt(
+  visible: readonly ProtectedWindowBox[],
+  x: number,
+  y: number,
+): ProtectedWindowBox | undefined {
+  return visible.find(
+    (w) => x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height,
+  );
+}
+
+function matchWindowForNode(
+  node: A11yNode,
+  visible: readonly ProtectedWindowBox[],
+  all: readonly ProtectedWindowBox[],
+): ProtectedWindowBox | undefined {
+  if (node.windowId !== undefined) {
+    return all.find((w) => w.id === node.windowId);
+  }
+  if (node.bounds !== undefined) {
+    const cx = Math.max(0, Math.round(node.bounds.x + node.bounds.width / 2));
+    const cy = Math.max(0, Math.round(node.bounds.y + node.bounds.height / 2));
+    const hit = topVisibleWindowAt(visible, cx, cy);
+    if (hit !== undefined) return hit;
+  }
+  if (node.windowApp !== undefined) {
+    const appLower = node.windowApp.toLowerCase();
+    return all.find((w) => w.app.toLowerCase() === appLower);
+  }
+  return undefined;
+}
+
+/**
+ * Canonical protected-window node filter shared by both the helper server and the node.
+ * Drops any node belonging to or covered by a protected app, strips password values,
+ * and sanitizes all fields via `../a11y/index.ts`.
+ */
+export function filterGuiA11yNodes(
+  rawNodes: readonly A11yNode[],
+  windows: readonly ProtectedWindowBox[],
+  denyApps: readonly string[],
+  options: {
+    interactiveOnly?: boolean;
+    viewport?: A11yViewport;
+    targetWindowId?: string;
+    maxNodes?: number;
+  } = {},
+): A11yNode[] {
+  const visible = windows.filter((w) => !w.minimized);
+  const protectedIds = new Set(
+    windows.filter((w) => windowIsProtected(w, denyApps)).map((w) => w.id),
+  );
+  const targetWindow =
+    options.targetWindowId !== undefined
+      ? windows.find((w) => w.id === options.targetWindowId)
+      : undefined;
+  if (
+    options.targetWindowId !== undefined &&
+    (targetWindow === undefined || windowIsProtected(targetWindow, denyApps))
+  ) {
+    return [];
+  }
+
+  const maxNodes = options.maxNodes ?? MAX_REFS_HARD;
+  const out: A11yNode[] = [];
+  for (const raw of rawNodes) {
+    if (raw.windowId !== undefined && protectedIds.has(raw.windowId)) continue;
+    if (
+      raw.windowApp !== undefined &&
+      windowIsProtected(
+        { app: raw.windowApp, title: raw.windowTitle ?? "" },
+        denyApps,
+      )
+    ) {
+      continue;
+    }
+    if (
+      raw.windowApp === undefined &&
+      raw.windowTitle !== undefined &&
+      windowIsProtected({ app: "window", title: raw.windowTitle }, denyApps)
+    ) {
+      continue;
+    }
+    if (raw.bounds !== undefined) {
+      const cx = Math.max(0, Math.round(raw.bounds.x + raw.bounds.width / 2));
+      const cy = Math.max(0, Math.round(raw.bounds.y + raw.bounds.height / 2));
+      const top = topVisibleWindowAt(visible, cx, cy);
+      if (top !== undefined && windowIsProtected(top, denyApps)) continue;
+    }
+
+    const owner = matchWindowForNode(raw, visible, windows);
+    if (owner !== undefined && protectedIds.has(owner.id)) continue;
+    if (targetWindow !== undefined) {
+      if (owner === undefined || owner.id !== targetWindow.id) continue;
+    }
+
+    const withWin: A11yNode = {
+      ...raw,
+      ...(owner !== undefined && raw.windowId === undefined
+        ? { windowId: owner.id }
+        : {}),
+      ...(owner !== undefined && raw.windowApp === undefined
+        ? { windowApp: owner.app }
+        : {}),
+    };
+    const sanitized = sanitizeNode(withWin, {
+      interactiveOnly: options.interactiveOnly ?? true,
+      ...(options.viewport !== undefined ? { viewport: options.viewport } : {}),
+    });
+    if (sanitized === null) continue;
+    if (
+      sanitized.isPassword === true ||
+      isPasswordInput({ role: sanitized.role })
+    ) {
+      const { value: _drop, ...safe } = sanitized;
+      out.push({ ...safe, isPassword: true });
+    } else {
+      out.push(sanitized);
+    }
+    if (out.length >= maxNodes) break;
+  }
+  return out;
 }

@@ -50,12 +50,22 @@ are required.
    - Rejected attempts record only sender/chat IDs, display labels, chat kind, reason, and
      attempt count in `bot_gateway_blocked` (capped at 25 rows, rate-limited per sender/chat).
    - Blocked message text and attachments are never stored, downloaded, or sent to the model.
-3. **Mandatory tainting & read-scope isolation:**
-   - Inbound gateway turns execute through `agent.send(..., { external: true, externalReadScopes })`.
-   - Runs are always marked `tainted: true` (`taintSources: ["model"]`, plus `"file"` on media),
-     never steer active owner runs, and deny private reads outside `readScopes` unless approved.
-   - Inbound text is stripped of invisible/bidi control characters (`cleanUntrusted`) and wrapped
-     in `fenceUntrusted("model", ...)`.
+3. **Trust, tainting, and read-scope isolation:**
+   - **Approved Telegram user IDs (`allowedSenders`):** Messages from an explicitly allowed
+     Telegram user ID in a DM (or in an allowed group with no context from non-allowed
+     participants) carry the same direct-Hub trust weight as chatting directly in the Hub — they
+     start untainted without external read-scope restrictions. Reading external content during the
+     run (web pages, files, shell output, etc.) still taints the run identically to direct Hub
+     chat, and unapproved Telegram user IDs remain blocked fail-closed.
+   - **Telegram group context from non-allowed participants:** If an allowed Telegram sender in a
+     group chat includes quoted/replied-to or recent context from a non-allowed participant, that
+     turn falls back to `external: true` with `externalReadScopes`, runs tainted
+     (`taintSources: ["model"]`), and fences the untrusted content in `fenceUntrusted("model", ...)`.
+   - **Other platforms (including unauthenticated `ntfy`):** Inbound turns on Discord, Slack,
+     WhatsApp, Matrix, and ntfy execute through `agent.send(..., { external: true, externalReadScopes })`,
+     always start `tainted: true` (`taintSources: ["model"]`, plus `"file"` on media), never steer
+     active owner runs, fence inbound text in `fenceUntrusted("model", ...)`, and deny private
+     reads outside `readScopes` unless approved.
 4. **Outbound secret scrubbing:**
    - Every outbound message, approval prompt, card update, and error string passes through
      `scrubGatewayOutbound` (`scrubValues`, `scrubCredentials`, platform token patterns, and

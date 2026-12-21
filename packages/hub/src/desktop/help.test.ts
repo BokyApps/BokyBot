@@ -318,4 +318,20 @@ describe("RD-05 the Hub broker", () => {
     expect(h.requests).toEqual([]);
     h.service.close();
   });
+
+  test("listForConversation returns active waiting sessions scoped to user and conversation", async () => {
+    const h = harness({ ttlMs: 60_000 });
+    expect(h.service.listForConversation(OWNER, CHAT)).toEqual([]);
+    const { helpId } = await h.open();
+    const active = h.service.listForConversation(OWNER, CHAT);
+    expect(active).toHaveLength(1);
+    expect(active[0]?.id).toBe(helpId);
+    expect(h.service.listForConversation(MEMBER, CHAT)).toEqual([]);
+    expect(
+      h.service.listForConversation(OWNER, "cnv_other0001" as ConversationId),
+    ).toEqual([]);
+    h.service.endCall(CALL);
+    expect(h.service.listForConversation(OWNER, CHAT)).toEqual([]);
+    h.service.close();
+  });
 });

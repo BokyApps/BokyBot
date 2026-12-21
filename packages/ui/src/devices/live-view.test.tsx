@@ -125,8 +125,9 @@ function panel(
 }
 
 describe("U-30: picking the live session out of a trace", () => {
-  test("the browser and the GUI-control tools are live tools, a files call is not", () => {
+  test("the browser, desktop box, and GUI-control tools are live tools, a files call is not", () => {
     expect(isLiveTool("browser")).toBe(true);
+    expect(isLiveTool("desktop")).toBe(true);
     expect(isLiveTool("gui_screenshot")).toBe(true);
     expect(isLiveTool("gui_mouse")).toBe(true);
     expect(isLiveTool("gui_keyboard")).toBe(true);
@@ -135,6 +136,34 @@ describe("U-30: picking the live session out of a trace", () => {
     expect(isLiveTool("")).toBe(false);
     // The guessed name of the GUI tool (N-20 landed as `gui_*`), so it is gone.
     expect(isLiveTool("screen")).toBe(false);
+  });
+
+  test("a trace with a desktop tool call has a live session and renders its latest frame", () => {
+    const call = step(0, {
+      kind: "tool_call",
+      callId: f.ids.call1,
+      tool: "desktop",
+      args: { action: "screenshot" },
+      deviceId: f.vm.id,
+      risk: "exec",
+    });
+    const result = step(1, {
+      kind: "tool_result",
+      callId: f.ids.call1,
+      deviceId: f.vm.id,
+      status: "ok",
+      output: "screenshot of the desktop (1280×720)",
+      truncated: false,
+      trust: "untrusted",
+      source: "screen",
+      attachments: [f.attachment],
+      startedAt: f.run.startedAt + 100,
+      endedAt: f.run.startedAt + 150,
+    });
+    expect(hasLiveSession([call])).toBe(true);
+    expect(liveFrame([call, result])?.attachment.id).toBe(f.attachment.id);
+    const view = panel({ steps: [call, result] });
+    expect(view.getByText("Live view")).toBeTruthy();
   });
 
   test("a trace with a live tool call has a session, one without does not", () => {

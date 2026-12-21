@@ -67,6 +67,9 @@ export function BlockedAttemptsCard({
           <p className="text-xs text-muted">
             Rejected before reaching the bot — message bodies and files were
             never read or executed.
+            {platform === "telegram"
+              ? " Allowing a Telegram sender grants them direct-Hub (untainted) trust."
+              : ""}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">

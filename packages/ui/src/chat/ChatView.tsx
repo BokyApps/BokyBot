@@ -19,7 +19,11 @@ import {
 import { useImmersivePaneActive } from "../shell/immersive-pane.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import { usePowerUser } from "../shell/power-user-context.tsx";
-import { avatarState, dominantState } from "./activity.ts";
+import {
+  avatarState,
+  dominantState,
+  latestBotConversation,
+} from "./activity.ts";
 import { BotList } from "./BotList.tsx";
 import { ConversationPane } from "./ConversationPane.tsx";
 import { DEFAULT_TOPIC_DAYS } from "./topics.ts";
@@ -93,6 +97,13 @@ export function ChatView({
   busyQuarantineId,
   quarantineError,
   devices = [],
+  desktops,
+  onDesktopStart,
+  onDesktopStop,
+  onDesktopRefresh,
+  onDesktopOpenBox,
+  openDesktopWindow,
+  initialDesktopOpen,
   stepsByRun = {},
   trace,
   onOpenTrace,
@@ -408,8 +419,16 @@ export function ChatView({
               settleDrawer();
               if (onSelectBot) onSelectBot(id);
               else {
-                const newest = conversations.find((c) => c.botId === id);
-                if (newest) onSelect(newest.id);
+                const target =
+                  pane === undefined && id === activeBotId
+                    ? conversations.find(
+                        (c) =>
+                          c.botId === id &&
+                          c.kind === "main" &&
+                          c.archivedAt === undefined,
+                      )
+                    : latestBotConversation(conversations, id);
+                if (target) onSelect(target.id);
               }
             }}
             activity={activity}
@@ -451,6 +470,10 @@ export function ChatView({
                     topics={topics}
                     selectedId={selected?.id}
                     onSelect={(id) => {
+                      if (chatsOpen && id === selected?.id) {
+                        closeChats();
+                        return;
+                      }
                       settleDrawer();
                       onSelect(id);
                     }}
@@ -580,6 +603,13 @@ export function ChatView({
             busyQuarantineId={busyQuarantineId}
             quarantineError={quarantineError}
             devices={devices}
+            desktops={desktops}
+            onDesktopStart={onDesktopStart}
+            onDesktopStop={onDesktopStop}
+            onDesktopRefresh={onDesktopRefresh}
+            onDesktopOpenBox={onDesktopOpenBox}
+            openDesktopWindow={openDesktopWindow}
+            initialDesktopOpen={initialDesktopOpen}
             stepsByRun={stepsByRun}
             trace={trace}
             onOpenTrace={onOpenTrace}
