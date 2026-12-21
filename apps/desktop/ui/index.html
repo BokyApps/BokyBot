@@ -4,48 +4,377 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <title>BokyBot — Hubs</title>
+    <title>BokyBot — Desktop Setup &amp; Hubs</title>
     <link rel="stylesheet" href="setup.css" />
     <script type="module" src="setup.js"></script>
   </head>
   <body>
-    <main>
-      <h1>BokyBot Hubs</h1>
-      <p>
-        Connect to a Hub or switch between saved Hubs. Each Hub keeps its own
-        session and device identity.
-      </p>
+    <main class="desktop-main">
+      <header class="brand-header">
+        <div class="brand-mark" aria-hidden="true">
+          <svg
+            viewBox="0 0 24 24"
+            width="20"
+            height="20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <title>BokyBot</title>
+            <rect x="4" y="6" width="16" height="12" rx="4" />
+            <circle cx="9.5" cy="12" r="1.25" fill="currentColor" stroke="none" />
+            <circle cx="14.5" cy="12" r="1.25" fill="currentColor" stroke="none" />
+            <path d="M12 3v3" />
+          </svg>
+        </div>
+        <span class="brand-name">BokyBot</span>
+      </header>
 
-      <section id="hubs-section" aria-label="Saved Hubs" hidden>
-        <h2>Saved Hubs</h2>
-        <ul id="hub-list" class="hub-list"></ul>
+      <div id="live-status" class="sr-only" role="status" aria-live="polite"></div>
+
+      <section id="loading-view" class="panel" aria-label="Loading BokyBot">
+        <h1 class="page-title">Loading BokyBot…</h1>
+        <p class="lead">Checking your saved Hubs and local runtime status.</p>
       </section>
 
-      <section aria-label="Add a Hub">
-        <h2>Add a Hub</h2>
-        <form id="hub-form">
-          <label for="label">Label (optional)</label>
-          <input
-            id="label"
-            name="label"
-            type="text"
-            placeholder="Home Hub"
-            maxlength="64"
-            autocomplete="off"
-          />
-          <label for="hub">Hub address</label>
-          <input
-            id="hub"
-            name="hub"
-            type="url"
-            placeholder="https://boky.example.com"
-            autocomplete="url"
-            spellcheck="false"
-            required
-          />
-          <button id="submit-btn" type="submit">Add &amp; Open</button>
-          <p id="error" role="alert" hidden></p>
-        </form>
+      <section id="chooser-view" class="view" aria-labelledby="chooser-heading" hidden>
+        <div class="view-intro">
+          <h1 id="chooser-heading" class="page-title">Welcome to BokyBot</h1>
+          <p class="lead">
+            Choose how you want to run your personal AI assistant. You can switch
+            or add Hubs anytime.
+          </p>
+        </div>
+
+        <div id="chooser-error-panel" class="alert alert-error" role="alert" hidden>
+          <p id="chooser-error-text" class="alert-text"></p>
+          <div class="alert-actions">
+            <button id="chooser-retry-btn" type="button" class="secondary">Retry</button>
+            <button id="chooser-view-logs-btn" type="button" class="secondary">View logs</button>
+            <button id="chooser-use-remote-btn" type="button" class="secondary">
+              Switch to remote Hub
+            </button>
+          </div>
+        </div>
+
+        <div class="choice-grid">
+          <section class="choice-card choice-card-recommended" aria-labelledby="chooser-local-heading">
+            <div class="card-heading-row">
+              <h2 id="chooser-local-heading">Run locally on this computer</h2>
+              <span class="pill pill-accent">Recommended</span>
+            </div>
+            <p class="card-copy">
+              Starts a private BokyBot Hub right inside this app — no VPS, Docker,
+              or terminal needed.
+            </p>
+
+            <div class="toggle-card">
+              <div class="toggle-row">
+                <input
+                  id="chooser-local-node"
+                  type="checkbox"
+                  checked
+                  aria-describedby="chooser-local-node-help"
+                />
+                <label for="chooser-local-node">Allow bots to use this computer</label>
+              </div>
+              <p id="chooser-local-node-help" class="helper-text">
+                Pairs a local device node under your normal approval guardrails.
+                Your Hub vault and keys stay off-limits.
+              </p>
+            </div>
+
+            <div class="card-footer">
+              <button id="chooser-start-local" type="button" class="primary">
+                Start on This Computer
+              </button>
+              <p id="chooser-local-status" class="helper-text" aria-live="polite" hidden></p>
+            </div>
+          </section>
+
+          <section class="choice-card" aria-labelledby="chooser-remote-heading">
+            <div class="card-heading-row">
+              <h2 id="chooser-remote-heading">Connect to a remote Hub</h2>
+            </div>
+            <p class="card-copy">
+              Connect to an existing BokyBot Hub on your VPS, home server, or
+              Tailscale network.
+            </p>
+
+            <form id="chooser-remote-form" class="stacked-form">
+              <div class="field">
+                <label for="chooser-remote-label">Label (optional)</label>
+                <input
+                  id="chooser-remote-label"
+                  name="label"
+                  type="text"
+                  placeholder="Home Hub"
+                  maxlength="64"
+                  autocomplete="off"
+                />
+              </div>
+              <div class="field">
+                <label for="chooser-remote-url">Hub URL</label>
+                <input
+                  id="chooser-remote-url"
+                  name="hub"
+                  type="url"
+                  placeholder="https://boky.example.com"
+                  autocomplete="url"
+                  spellcheck="false"
+                  required
+                />
+              </div>
+              <div class="card-footer">
+                <button id="chooser-remote-submit" type="submit" class="secondary">
+                  Connect &amp; Open
+                </button>
+                <p id="chooser-remote-error" class="inline-error" role="alert" hidden></p>
+              </div>
+            </form>
+          </section>
+        </div>
+      </section>
+
+      <section id="splash-view" class="view splash-view" aria-labelledby="splash-heading" hidden>
+        <div class="panel splash-panel">
+          <div id="splash-spinner" class="spinner" aria-hidden="true"></div>
+          <h1 id="splash-heading" class="page-title">Starting Local BokyBot…</h1>
+          <p id="splash-status" class="lead" role="status" aria-live="polite">
+            Preparing your private Hub on this computer…
+          </p>
+          <div class="status-cluster">
+            <span id="splash-state-pill" class="status-pill status-starting">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="splash-state-text">Starting…</span>
+            </span>
+            <span id="splash-node-pill" class="pill pill-neutral" hidden></span>
+          </div>
+          <div id="splash-error-panel" class="alert alert-error" role="alert" hidden>
+            <p id="splash-error-text" class="alert-text"></p>
+            <div class="alert-actions">
+              <button id="splash-retry-btn" type="button" class="secondary">Retry</button>
+              <button id="splash-error-logs-btn" type="button" class="secondary">
+                View logs
+              </button>
+              <button id="splash-switch-remote-btn" type="button" class="secondary">
+                Switch to remote Hub
+              </button>
+            </div>
+          </div>
+          <div class="splash-actions">
+            <button id="splash-open-btn" type="button" class="primary" hidden>
+              Open BokyBot
+            </button>
+            <button id="splash-start-btn" type="button" class="primary" hidden>
+              Start Local Hub
+            </button>
+            <button id="splash-manager-btn" type="button" class="secondary">
+              Open Hub Manager
+            </button>
+            <button id="splash-logs-btn" type="button" class="ghost">
+              View logs
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section id="manager-view" class="view" aria-labelledby="manager-heading" hidden>
+        <div class="view-intro">
+          <h1 id="manager-heading" class="page-title">BokyBot Hubs</h1>
+          <p class="lead">
+            Manage your local Hub or switch between saved remote Hubs. Each Hub
+            keeps its own session and device identity.
+          </p>
+        </div>
+
+        <div id="local-error-banner" class="alert alert-error" role="alert" hidden>
+          <p id="local-error-text" class="alert-text"></p>
+          <div class="alert-actions">
+            <button id="local-error-retry-btn" type="button" class="secondary">Retry</button>
+            <button id="local-error-logs-btn" type="button" class="secondary">View logs</button>
+            <button id="local-error-remote-btn" type="button" class="secondary">
+              Switch to remote Hub
+            </button>
+          </div>
+        </div>
+
+        <div id="manager-error-banner" class="alert alert-error" role="alert" hidden>
+          <p id="manager-error-text" class="alert-text"></p>
+          <div class="alert-actions">
+            <button id="manager-error-retry-btn" type="button" class="secondary">Retry</button>
+            <button id="manager-error-logs-btn" type="button" class="secondary">View logs</button>
+            <button id="manager-error-remote-btn" type="button" class="secondary">
+              Switch to remote Hub
+            </button>
+          </div>
+        </div>
+
+        <section
+          id="local-hub-configured"
+          class="panel local-card"
+          aria-labelledby="local-hub-heading"
+          hidden
+        >
+          <div class="local-card-header">
+            <div class="hub-title-row">
+              <h2 id="local-hub-heading">Local Hub</h2>
+              <span id="local-active-badge" class="pill pill-accent" hidden>Active</span>
+            </div>
+            <div class="status-cluster">
+              <span id="local-state-pill" class="status-pill status-stopped">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="local-state-text">Stopped</span>
+              </span>
+              <span id="local-node-pill" class="pill pill-neutral">
+                Computer access: Off
+              </span>
+            </div>
+          </div>
+
+          <div id="local-endpoint-row" class="endpoint-row" hidden>
+            <code id="local-hub-url"></code>
+            <span id="local-hub-pid" class="meta-text" hidden></span>
+          </div>
+
+          <div class="controls-row">
+            <button id="local-open-btn" type="button" class="primary">Open BokyBot</button>
+            <button id="local-start-btn" type="button" class="secondary">Start</button>
+            <button id="local-stop-btn" type="button" class="secondary">Stop</button>
+            <button id="local-restart-btn" type="button" class="secondary">Restart</button>
+          </div>
+
+          <div class="toggle-card">
+            <div class="toggle-row">
+              <input
+                id="manager-local-node"
+                type="checkbox"
+                aria-describedby="manager-local-node-help"
+              />
+              <label for="manager-local-node">Allow bots to use this computer</label>
+            </div>
+            <p id="manager-local-node-help" class="helper-text">
+              Pairs a local device node under your normal approval guardrails.
+              Your Hub vault and keys stay off-limits.
+            </p>
+          </div>
+
+          <details id="diagnostics-details" class="diagnostics-panel">
+            <summary class="diagnostics-summary">Diagnostics &amp; Logs</summary>
+            <div class="diagnostics-body">
+              <div class="diagnostics-toolbar">
+                <div class="diagnostics-meta">
+                  <span class="meta-label">Data folder:</span>
+                  <code id="logs-data-dir">—</code>
+                </div>
+                <div class="diagnostics-actions">
+                  <button id="refresh-logs-btn" type="button" class="secondary">
+                    Refresh logs
+                  </button>
+                  <button id="copy-logs-btn" type="button" class="secondary">
+                    Copy logs
+                  </button>
+                </div>
+              </div>
+
+              <div id="logs-error-panel" class="alert alert-error" role="alert" hidden>
+                <p id="logs-error-text" class="alert-text"></p>
+                <div class="alert-actions">
+                  <button id="logs-retry-btn" type="button" class="secondary">Retry</button>
+                </div>
+              </div>
+
+              <div class="log-block">
+                <h3 class="log-heading">Hub log</h3>
+                <pre id="hub-log" class="log-viewer">Open this panel to load logs.</pre>
+              </div>
+              <div class="log-block">
+                <h3 class="log-heading">Local node log</h3>
+                <pre id="node-log" class="log-viewer">Open this panel to load logs.</pre>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <section
+          id="local-hub-setup-card"
+          class="panel setup-local-card"
+          aria-labelledby="setup-local-heading"
+          hidden
+        >
+          <div class="local-card-header">
+            <div class="hub-title-row">
+              <h2 id="setup-local-heading">Local Hub</h2>
+              <span class="pill pill-accent">Recommended</span>
+            </div>
+          </div>
+          <p class="card-copy">
+            Run a private BokyBot Hub right inside this app — no VPS, Docker, or
+            terminal needed.
+          </p>
+          <div class="toggle-card">
+            <div class="toggle-row">
+              <input
+                id="setup-card-local-node"
+                type="checkbox"
+                checked
+                aria-describedby="setup-card-local-node-help"
+              />
+              <label for="setup-card-local-node">Allow bots to use this computer</label>
+            </div>
+            <p id="setup-card-local-node-help" class="helper-text">
+              Pairs a local device node under your normal approval guardrails.
+              Your Hub vault and keys stay off-limits.
+            </p>
+          </div>
+          <div>
+            <button id="setup-card-start-btn" type="button" class="primary">
+              Set up Local Hub on this computer
+            </button>
+          </div>
+        </section>
+
+        <section id="hubs-section" class="manager-section" aria-labelledby="remote-hubs-heading" hidden>
+          <h2 id="remote-hubs-heading">Remote Hubs</h2>
+          <ul id="hub-list" class="hub-list"></ul>
+        </section>
+
+        <section id="add-remote-section" class="panel manager-section" aria-labelledby="add-remote-heading">
+          <h2 id="add-remote-heading">Add a Remote Hub</h2>
+          <form id="hub-form" class="stacked-form">
+            <div class="form-grid">
+              <div class="field">
+                <label for="label">Label (optional)</label>
+                <input
+                  id="label"
+                  name="label"
+                  type="text"
+                  placeholder="Home Hub"
+                  maxlength="64"
+                  autocomplete="off"
+                />
+              </div>
+              <div class="field">
+                <label for="hub">Hub URL</label>
+                <input
+                  id="hub"
+                  name="hub"
+                  type="url"
+                  placeholder="https://boky.example.com"
+                  autocomplete="url"
+                  spellcheck="false"
+                  required
+                />
+              </div>
+            </div>
+            <div class="form-actions">
+              <button id="submit-btn" type="submit" class="secondary">Add &amp; Open</button>
+            </div>
+            <p id="error" class="inline-error" role="alert" hidden></p>
+          </form>
+        </section>
       </section>
     </main>
   </body>
