@@ -365,6 +365,9 @@ describe("the node installer the Hub serves (D-11)", () => {
       let calls = readFileSync(join(home, "calls.log"), "utf8");
       expect(calls).toContain(`fake-node login --hub ${url} --name Steam Deck`);
       expect(calls).toContain("systemctl --user enable bokybot-node.service");
+      expect(calls).toContain(
+        "systemctl --user try-restart bokybot-gui-helper.service",
+      );
       expect(calls).toContain("loginctl enable-linger");
 
       // A second run (an update) keeps the key: no second login.

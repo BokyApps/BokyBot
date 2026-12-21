@@ -1060,6 +1060,52 @@ describe("RA-11 the RemoteDesktop session", () => {
     expect(shot.width).toBe(173);
     expect(shot.height).toBe(108);
   });
+
+  test("downscales cold-start HiDPI portal screenshots on Umbriel even before windows() is called", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    const rgba = new Uint8Array(288 * 180 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = 20;
+      rgba[i + 1] = 160;
+      rgba[i + 2] = 90;
+      rgba[i + 3] = 255;
+    }
+    const hidpiPng = encodePngRgba(288, 180, rgba);
+    const shotFile = join(dir.runtime, "hidpi-cold.png");
+    writeFileSync(shotFile, hidpiPng);
+
+    const portal = new FakePortal({
+      screenshotUri: pathToFileURL(shotFile).href,
+    });
+    portal.install(fakeBus);
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      umbrielQuery: async (cmd) =>
+        cmd === "windows"
+          ? []
+          : [
+              {
+                name: "eDP-1",
+                description: "Samsung OLED (eDP-1)",
+                enabled: true,
+                focused: true,
+                position: { x: 0, y: 0 },
+                logical_size: { width: 173, height: 108 },
+              },
+            ],
+    });
+
+    const shot = await client.screenshot();
+    expect(shot.width).toBe(173);
+    expect(shot.height).toBe(108);
+  });
 });
 
 describe("RA-11 backend selection", () => {
