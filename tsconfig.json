@@ -23,5 +23,10 @@
     }
   },
   "include": ["packages", "apps", "tests", "scripts"],
-  "exclude": ["**/node_modules", "**/dist", "**/.proof"]
+  "exclude": [
+    "**/node_modules",
+    "**/dist",
+    "**/.proof",
+    "apps/desktop/src-tauri/target"
+  ]
 }

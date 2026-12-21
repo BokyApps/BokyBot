@@ -101,8 +101,12 @@ export function DesktopNodePrompt({
 
   const state = desktop?.status.node.state;
   const installing = state === "installing";
+  // In Local Hub mode, the bundled node connects silently in the background — don't flash
+  // an "Add this computer as a control node?" sidebar prompt while it auto-enrolls.
+  const silentLocalConnect = desktop?.status.mode === "local" && installing;
   const visible =
     desktop !== null &&
+    !silentLocalConnect &&
     (installing || (state === "not_installed" && !dismissed));
 
   useEffect(() => {

@@ -137,7 +137,7 @@ impl DesktopAction {
         if mode == HubMode::Local {
             return match self {
                 Self::NodeInstall | Self::NodeUpdate => format!(
-                    "Pair this computer with your local BokyBot Hub ({hub_label}) and start the bundled local control node."
+                    "Enable and automatically connect this computer's local control node to your local BokyBot Hub ({hub_label}) in the background."
                 ),
                 Self::NodeRestart => format!(
                     "Restart the bundled local control node connected to {hub_label} ({hub_origin})."

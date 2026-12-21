@@ -49,6 +49,8 @@ export const SIGNING_PURPOSE = {
   deviceRegister: "bokybot/device.register/v0",
   devicePoll: "bokybot/device.poll/v0",
   deviceEnroll: "bokybot/device.enroll/v0",
+  /** Desktop Local Hub loopback-only one-time bootstrap enrollment proof. */
+  deviceLocalBootstrap: "bokybot/device.local-bootstrap/v0",
   /** RA-02: the Hub's per-connection key the node seals its credentials to. */
   deviceEnrollKey: "bokybot/device.enrollKey/v0",
   deviceCheck: "bokybot/device-check/v0",
@@ -195,6 +197,23 @@ export function deviceEnrollSigningInput(p: {
       "name",
       "loginName",
     ] as const),
+  });
+}
+
+/**
+ * Proof of private-key possession for the Desktop Local Hub loopback-only one-time
+ * bootstrap enrollment. Bound strictly to this Local Hub boot's `bootId` so a proof
+ * can never be replayed across boots or into interactive `device.register`/`device.enroll`.
+ */
+export function deviceLocalBootstrapSigningInput(p: {
+  bootId: string;
+  nodeNonce: string;
+  publicKey: string;
+  name: string;
+}): Uint8Array {
+  return signingInput({
+    purpose: SIGNING_PURPOSE.deviceLocalBootstrap,
+    ...pick(p, ["bootId", "nodeNonce", "publicKey", "name"] as const),
   });
 }
 

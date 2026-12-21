@@ -1007,6 +1007,12 @@ fn deliver(window: &WebviewWindow) {
         let _ = window.eval(bridge::desktop_status_script(&status));
     }
 
+    // Local Hub mode enrolls its bundled node silently in the background — NEVER push
+    // interactive device-code prompts (`__BOKY_NODE_OUTPUT__`) to a Local Hub page.
+    if hub.mode == settings::HubMode::Local {
+        return;
+    }
+
     let text = app.state::<LoginOutput>().0.lock().unwrap().clone();
     if !text.is_empty() {
         let _ = window.eval(sidecar::node_output_script(&text));
@@ -1044,6 +1050,10 @@ pub(crate) fn deliver_login_output_to_main(app: &AppHandle, expected_origin: &st
     let Some(hub) = app.state::<AppSettings>().active() else {
         return;
     };
+    // Local Hub mode enrolls silently via loopback bootstrap; never inject device-code prompts.
+    if hub.mode == settings::HubMode::Local {
+        return;
+    }
     if hub.url != expected_origin {
         return;
     }

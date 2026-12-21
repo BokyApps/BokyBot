@@ -12,8 +12,9 @@
 //!     group + `ppid` poll, Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 //! - Bounded rotating log files (`logs/local-hub.log` 5 MiB, `logs/local-node.log` 2 MiB).
 //! - Crash supervision (immediate stop on exit 2/78; 3 bounded retries for runtime crashes).
-//! - Seamless Local Node auto-pairing (watches `/api/setup/state` -> streams `login --json` into
-//!   `http://127.0.0.1:<port>`) and supervised Local Node sidecar with `BOKY_HUB_DATA_DIR` isolation.
+//! - Silent Local Node auto-enrollment (watches `/api/setup/state` -> completes loopback-only
+//!   one-time bootstrap enrollment without ever prompting the user or showing device codes) and
+//!   supervised Local Node sidecar with `BOKY_HUB_DATA_DIR` isolation.
 
 use crate::bridge::{DesktopNodeStatus, NodeState, ServiceMode};
 use crate::service;
@@ -107,6 +108,60 @@ fn zeroize_string(mut s: String) {
         }
     }
     drop(s);
+}
+
+/// High-entropy secret string zeroized with volatile writes on drop and redacted in `Debug`.
+pub struct ZeroizingSecret(String);
+
+impl ZeroizingSecret {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ZeroizingSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        // SAFETY: zeroing UTF-8 bytes (`0x00` is valid ASCII/UTF-8) before dropping.
+        unsafe {
+            for byte in self.0.as_bytes_mut() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+    }
+}
+
+/// Generates a 256-bit cryptographically random one-time bootstrap secret (64 lowercase hex chars).
+pub fn generate_local_bootstrap_secret() -> Result<ZeroizingSecret, String> {
+    use std::fmt::Write as _;
+
+    let mut raw = [0u8; 32];
+    #[cfg(unix)]
+    {
+        let mut urandom = File::open("/dev/urandom")
+            .map_err(|_| "Could not access system randomness for local node bootstrap.".to_string())?;
+        urandom
+            .read_exact(&mut raw)
+            .map_err(|_| "Could not generate random bytes for local node bootstrap.".to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        win32::fill_random(&mut raw)?;
+    }
+    let mut hex = String::with_capacity(64);
+    for b in &raw {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    for b in &mut raw {
+        // SAFETY: volatile zeroization of stack random buffer.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    Ok(ZeroizingSecret(hex))
 }
 
 /// Standard RFC 4648 base64 encoder (avoids adding an external crate).
@@ -233,6 +288,14 @@ pub fn scrub_log_text(raw: &str) -> String {
                 out.push_str("  [redacted-token]");
                 redact_next_non_blank = false;
             }
+            continue;
+        }
+        if line.contains("BOKY_LOCAL_NODE_BOOTSTRAP_SECRET")
+            || line
+                .to_ascii_lowercase()
+                .contains("x-boky-local-bootstrap")
+        {
+            out.push_str("[redacted-bootstrap-secret]");
             continue;
         }
         if line.contains("BOKY_TOKEN was not set") {
@@ -1059,6 +1122,8 @@ struct HubManagerInner {
     state: LocalHubRunState,
     port: Option<u16>,
     url: Option<String>,
+    boot_id: Option<String>,
+    local_bootstrap_secret: Option<ZeroizingSecret>,
     error: Option<String>,
     hub_child: Option<ManagedChild>,
     node_child: Option<ManagedChild>,
@@ -1078,6 +1143,8 @@ impl Default for HubManagerInner {
             state: LocalHubRunState::Stopped,
             port: None,
             url: None,
+            boot_id: None,
+            local_bootstrap_secret: None,
             error: None,
             hub_child: None,
             node_child: None,
@@ -1293,6 +1360,8 @@ impl HubManager {
             }
             guard.hub_gen = guard.hub_gen.wrapping_add(1);
             guard.state = LocalHubRunState::Starting;
+            guard.boot_id = None;
+            guard.local_bootstrap_secret = None;
             guard.error = None;
             guard.consecutive_crashes = 0;
             guard.hub_gen
@@ -1318,6 +1387,8 @@ impl HubManager {
             guard.hub_gen = guard.hub_gen.wrapping_add(1);
             guard.node_gen = guard.node_gen.wrapping_add(1);
             guard.state = LocalHubRunState::Stopping;
+            guard.boot_id = None;
+            guard.local_bootstrap_secret = None;
             guard.error = None;
             guard.node_installing = false;
             guard.node_error = None;
@@ -1366,6 +1437,8 @@ impl HubManager {
             guard.hub_gen = guard.hub_gen.wrapping_add(1);
             guard.node_gen = guard.node_gen.wrapping_add(1);
             guard.state = LocalHubRunState::Starting;
+            guard.boot_id = None;
+            guard.local_bootstrap_secret = None;
             guard.error = None;
             guard.node_installing = false;
             guard.node_error = None;
@@ -1494,6 +1567,8 @@ impl HubManager {
             guard.hub_gen = guard.hub_gen.wrapping_add(1);
             guard.node_gen = guard.node_gen.wrapping_add(1);
             guard.state = LocalHubRunState::Stopped;
+            guard.boot_id = None;
+            guard.local_bootstrap_secret = None;
             (
                 guard.hub_child.take(),
                 guard.node_child.take(),
@@ -1684,6 +1759,8 @@ async fn run_hub_boot_and_supervise(app: AppHandle, generation: u64, mut open_wh
                 let old_node = {
                     let mut guard = manager.inner.lock().unwrap();
                     guard.node_gen = guard.node_gen.wrapping_add(1);
+                    guard.boot_id = None;
+                    guard.local_bootstrap_secret = None;
                     guard.node_child.take()
                 };
                 if let Some(mut node) = old_node {
@@ -1816,6 +1893,7 @@ async fn spawn_and_wait_healthy(app: &AppHandle, generation: u64) -> Result<(u16
         tried_ports.insert(port);
 
         let boot_id = manager.next_boot_id();
+        let bootstrap_secret = generate_local_bootstrap_secret()?;
         let master_key = ensure_master_key(&app_data_dir)?;
         let vault_key_b64 = base64_encode(master_key.as_bytes());
         drop(master_key);
@@ -1839,6 +1917,10 @@ async fn spawn_and_wait_healthy(app: &AppHandle, generation: u64) -> Result<(u16
             ("BOKY_HUB_NODE".to_string(), "off".to_string()),
             ("BOKY_PARENT_WATCHDOG".to_string(), "stdin".to_string()),
             ("BOKY_DESKTOP_BOOT_ID".to_string(), boot_id.clone()),
+            (
+                "BOKY_LOCAL_NODE_BOOTSTRAP_SECRET".to_string(),
+                bootstrap_secret.as_str().to_string(),
+            ),
             ("BOKY_VAULT_KEY".to_string(), vault_key_b64.clone()),
         ];
         if local_cfg.tls_terminated_upstream {
@@ -1857,10 +1939,10 @@ async fn spawn_and_wait_healthy(app: &AppHandle, generation: u64) -> Result<(u16
             HUB_LOG_MAX_BYTES,
         );
 
-        // Zeroize `BOKY_VAULT_KEY` strings from Rust memory immediately after spawn.
+        // Zeroize `BOKY_VAULT_KEY` and `BOKY_LOCAL_NODE_BOOTSTRAP_SECRET` from Rust memory immediately after spawn.
         zeroize_string(vault_key_b64);
         for (k, v) in env {
-            if k == "BOKY_VAULT_KEY" {
+            if k == "BOKY_VAULT_KEY" || k == "BOKY_LOCAL_NODE_BOOTSTRAP_SECRET" {
                 zeroize_string(v);
             }
         }
@@ -1909,6 +1991,8 @@ async fn spawn_and_wait_healthy(app: &AppHandle, generation: u64) -> Result<(u16
                                 guard.hub_child = Some(child);
                                 guard.port = Some(port);
                                 guard.url = Some(url.clone());
+                                guard.boot_id = Some(boot_id);
+                                guard.local_bootstrap_secret = Some(bootstrap_secret);
                                 None
                             }
                         };
@@ -1984,8 +2068,9 @@ async fn monitor_hub_child(app: &AppHandle, generation: u64) -> Option<i32> {
     }
 }
 
-/// Watches `/api/setup/state`, runs `login --json` if unpaired, and then supervises
-/// `bokybot-runtime --boky-mode=node` against `http://127.0.0.1:<port>`.
+/// Watches `/api/setup/state`, silently enrolls the bundled Local Node over loopback using the
+/// parent-issued one-time bootstrap secret (never prompting the user or showing pairing codes),
+/// and then supervises `bokybot-runtime --boky-mode=node` against `http://127.0.0.1:<port>`.
 async fn run_local_node_lifecycle(app: AppHandle, port: u16, node_gen: u64) {
     let manager = app.state::<HubManager>();
     let Ok(app_data_dir) = local_storage_dir(&app) else {
@@ -2002,8 +2087,8 @@ async fn run_local_node_lifecycle(app: AppHandle, port: u16, node_gen: u64) {
         return;
     };
 
-    // 1. If not yet paired, wait until the Local Hub has an admin account (`state == "claimed"`),
-    //    then stream `login --json` into the Hub WebView so `autoPair()` completes pairing.
+    // 1. If not yet paired, wait until the Local Hub has an owner account (`state == "claimed"`),
+    //    then run silent loopback-only bootstrap enrollment (NEVER pushing login output to the UI).
     if !node_home.join(settings::IDENTITY_FILE).is_file() {
         {
             let mut guard = manager.inner.lock().unwrap();
@@ -2014,6 +2099,7 @@ async fn run_local_node_lifecycle(app: AppHandle, port: u16, node_gen: u64) {
             guard.node_state = NodeState::Installing;
             guard.node_error = None;
         }
+        app.state::<crate::LoginOutput>().0.lock().unwrap().clear();
         emit_status_and_rebuild_tray(&app);
         crate::deliver_status_to_main(&app);
 
@@ -2041,7 +2127,7 @@ async fn run_local_node_lifecycle(app: AppHandle, port: u16, node_gen: u64) {
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
 
@@ -2049,58 +2135,120 @@ async fn run_local_node_lifecycle(app: AppHandle, port: u16, node_gen: u64) {
             return;
         }
 
-        // Run `bokybot-runtime --boky-mode=node login --hub http://127.0.0.1:<port> --name <host> --json`
-        app.state::<crate::LoginOutput>().0.lock().unwrap().clear();
-        let stream_app = app.clone();
-        let bin_clone = runtime_bin.clone();
-        let expected_origin = hub_origin_str.clone();
-        let home_clone = node_home.clone();
-        let data_dir_clone = app_data_dir.clone();
-        let active_child = Arc::clone(&app.state::<crate::ActiveLoginProcess>().0);
+        // Silent loopback-only one-time bootstrap enrollment with bounded retries for
+        // transient `unclaimed` / loopback startup races.
+        let mut enroll_attempts: u32 = 0;
+        loop {
+            if !is_node_gen_current(&manager, node_gen) {
+                return;
+            }
+            let creds: Option<(String, String)> = {
+                let guard = manager.inner.lock().unwrap();
+                if guard.state != LocalHubRunState::Running || guard.port != Some(port) {
+                    return;
+                }
+                match (&guard.boot_id, &guard.local_bootstrap_secret) {
+                    (Some(boot_id), Some(secret)) => {
+                        Some((boot_id.clone(), secret.as_str().to_string()))
+                    }
+                    _ => None,
+                }
+            };
 
-        let login_res = tauri::async_runtime::spawn_blocking(move || {
-            let name = service::device_hostname();
-            let args = sidecar::runtime_login_json_args(&sidecar::canonical_origin(&hub_origin), &name);
-            let env = sidecar::local_node_env(&home_clone, &data_dir_clone, None, false);
-            service::run_login_process_streaming(
-                &bin_clone,
-                &args,
-                &env,
-                &home_clone,
-                &active_child,
-                |chunk| {
-                sidecar::append_output(
-                    &mut stream_app.state::<crate::LoginOutput>().0.lock().unwrap(),
-                    chunk,
+            let Some((boot_id, secret_val)) = creds else {
+                // The one-time bootstrap secret was already consumed on this Hub boot (for example
+                // if `device.json` was removed while the Hub stayed running). Restart the Local Hub
+                // cleanly in the background to mint a fresh one-time bootstrap secret and enroll silently.
+                manager.restart_async(&app, false);
+                return;
+            };
+
+            let bin_clone = runtime_bin.clone();
+            let origin_clone = sidecar::canonical_origin(&hub_origin);
+            let home_clone = node_home.clone();
+            let data_dir_clone = app_data_dir.clone();
+            let active_child = Arc::clone(&app.state::<crate::ActiveLoginProcess>().0);
+
+            let enroll_res = tauri::async_runtime::spawn_blocking(move || {
+                let name = service::device_hostname();
+                let args = sidecar::runtime_local_bootstrap_args(&origin_clone, &name);
+                let mut env = sidecar::local_node_env(&home_clone, &data_dir_clone, None, false);
+                env.push(("BOKY_DESKTOP_BOOT_ID".to_string(), boot_id));
+                env.push(("BOKY_LOCAL_NODE_BOOTSTRAP_SECRET".to_string(), secret_val));
+                let res = service::run_local_bootstrap_enroll(
+                    &bin_clone,
+                    &args,
+                    &env,
+                    &home_clone,
+                    &active_child,
                 );
-                crate::deliver_login_output_to_main(&stream_app, &expected_origin);
+                for (k, v) in env {
+                    if k == "BOKY_LOCAL_NODE_BOOTSTRAP_SECRET" {
+                        zeroize_string(v);
+                    }
+                }
+                res
             })
-        })
-        .await
-        .map_err(|_| "Local node pairing task failed.".to_string())
-        .and_then(|r| r);
+            .await
+            .map_err(|_| service::LocalBootstrapError {
+                code: Some("join_failed".to_string()),
+                message: "Local node enrollment task failed.".to_string(),
+            })
+            .and_then(|r| r);
 
-        app.state::<crate::LoginOutput>().0.lock().unwrap().clear();
-
-        if !is_node_gen_current(&manager, node_gen) {
-            return;
-        }
-
-        if let Err(err) = login_res {
-            {
-                let mut guard = manager.inner.lock().unwrap();
-                guard.node_installing = false;
-                guard.node_state = NodeState::Error;
-                guard.node_error = Some(err);
+            if !is_node_gen_current(&manager, node_gen) {
+                return;
             }
-            emit_status_and_rebuild_tray(&app);
-            crate::deliver_status_to_main(&app);
-            return;
-        }
 
-        {
-            let mut guard = manager.inner.lock().unwrap();
-            guard.node_installing = false;
+            match enroll_res {
+                Ok(()) => {
+                    let mut guard = manager.inner.lock().unwrap();
+                    guard.local_bootstrap_secret = None;
+                    guard.node_installing = false;
+                    guard.node_error = None;
+                    break;
+                }
+                Err(err) => {
+                    if err.code.as_deref() == Some("consumed") {
+                        {
+                            let mut guard = manager.inner.lock().unwrap();
+                            guard.local_bootstrap_secret = None;
+                        }
+                        manager.restart_async(&app, false);
+                        return;
+                    }
+                    if err.code.as_deref() == Some("devices_disabled") {
+                        {
+                            let mut guard = manager.inner.lock().unwrap();
+                            guard.node_installing = false;
+                            guard.node_state = NodeState::Stopped;
+                            guard.node_error =
+                                Some("Devices are turned off in Hub settings.".to_string());
+                        }
+                        emit_status_and_rebuild_tray(&app);
+                        crate::deliver_status_to_main(&app);
+                        return;
+                    }
+                    enroll_attempts = enroll_attempts.saturating_add(1);
+                    let retryable = matches!(
+                        err.code.as_deref(),
+                        Some("unclaimed" | "unreachable")
+                    );
+                    if retryable && enroll_attempts < 10 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    {
+                        let mut guard = manager.inner.lock().unwrap();
+                        guard.node_installing = false;
+                        guard.node_state = NodeState::Error;
+                        guard.node_error = Some(err.message);
+                    }
+                    emit_status_and_rebuild_tray(&app);
+                    crate::deliver_status_to_main(&app);
+                    return;
+                }
+            }
         }
     }
 
@@ -2379,6 +2527,26 @@ mod tests {
         assert!(!scrubbed.contains("super_secret_owner_token_12345"));
         assert!(scrubbed.contains("[redacted-token]"));
         assert!(scrubbed.contains("It is shown once."));
+    }
+
+    #[test]
+    fn scrub_log_text_redacts_local_bootstrap_secret_lines() {
+        let raw = "BOKY_LOCAL_NODE_BOOTSTRAP_SECRET=deadbeef1234567890\nX-Boky-Local-Bootstrap: cafebabe9876543210\nnormal log line\n";
+        let scrubbed = scrub_log_text(raw);
+        assert!(!scrubbed.contains("deadbeef1234567890"));
+        assert!(!scrubbed.contains("cafebabe9876543210"));
+        assert!(scrubbed.contains("[redacted-bootstrap-secret]"));
+        assert!(scrubbed.contains("normal log line"));
+    }
+
+    #[test]
+    fn generate_local_bootstrap_secret_is_high_entropy_hex_and_redacted_in_debug() {
+        let s1 = generate_local_bootstrap_secret().expect("first secret");
+        let s2 = generate_local_bootstrap_secret().expect("second secret");
+        assert_eq!(s1.as_str().len(), 64);
+        assert!(s1.as_str().chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(s1.as_str(), s2.as_str());
+        assert_eq!(format!("{s1:?}"), "[redacted]");
     }
 
     #[test]

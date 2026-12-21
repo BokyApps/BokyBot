@@ -21,13 +21,16 @@ import {
   deviceCertificateSigningInput,
   deviceCheckCode,
   deviceEnrollSigningInput,
+  deviceLocalBootstrapSigningInput,
   devicePollSigningInput,
   deviceRegisterSigningInput,
+  Ed25519PublicKey,
   ErrorCode,
   encodeRequest,
   enrollKeySigningInput,
   exportPublicKey,
   generateSigningKeyPair,
+  KeyFingerprint,
   keyFingerprint,
   NodeToHub,
   newNonce,
@@ -41,8 +44,14 @@ import {
   sign,
   verify,
 } from "@bokybot/protocol";
+import { z } from "zod";
 import type { DeviceIdentity } from "./identity.ts";
-import { resolveHubUrl } from "./url.ts";
+import { isLoopbackHost, resolveHubUrl } from "./url.ts";
+
+export const LOCAL_BOOTSTRAP_PATH = "/api/internal/local-node/enroll";
+export const LOCAL_BOOTSTRAP_HEADER = "x-boky-local-bootstrap";
+export const LOCAL_BOOTSTRAP_SECRET_ENV = "BOKY_LOCAL_NODE_BOOTSTRAP_SECRET";
+export const LOCAL_BOOTSTRAP_BOOT_ID_ENV = "BOKY_DESKTOP_BOOT_ID";
 
 /** Why a join failed, for a caller (the install wizard) that reacts to the reason. */
 export type JoinErrorCode =
@@ -52,6 +61,9 @@ export type JoinErrorCode =
   | "totp_required"
   | "rate_limited"
   | "hub_key_changed"
+  | "unclaimed"
+  | "consumed"
+  | "devices_disabled"
   | "refused";
 
 export class JoinError extends Error {
@@ -520,4 +532,145 @@ export async function enrollHub(
   } finally {
     s.close();
   }
+}
+
+export interface LocalBootstrapOptions
+  extends Pick<JoinOptions, "hub" | "name" | "deviceInfo"> {
+  secret: string;
+  bootId: string;
+  fetch?: typeof globalThis.fetch;
+}
+
+const LocalBootstrapResponse = z.object({
+  deviceId: z.string().min(1),
+  userId: z.string().min(1),
+  deviceName: z.string().max(200),
+  certificate: DeviceCertificate,
+  hub: z.object({
+    name: z.string().max(200),
+    publicKey: Ed25519PublicKey,
+    keyId: KeyFingerprint,
+  }),
+});
+
+/**
+ * Silent loopback-only enrollment for Desktop App Local Hub mode.
+ * Generates the node's own Ed25519 keypair locally, proves private-key possession bound to
+ * this Local Hub boot, authenticates with the parent-issued one-time bootstrap secret, and
+ * verifies the returned Hub-signed device certificate before returning the identity to save.
+ */
+export async function enrollLocalHub(
+  options: LocalBootstrapOptions,
+): Promise<Omit<DeviceIdentity, "deviceId" | "userId">> {
+  const url = resolveHubUrl(options.hub);
+  if (url.protocol !== "ws:" || !isLoopbackHost(url.hostname)) {
+    throw new JoinError(
+      "local bootstrap enrollment is only permitted against a loopback Local Hub",
+      "refused",
+    );
+  }
+  const secret = options.secret.trim();
+  const bootId = options.bootId.trim();
+  if (!secret || !bootId) {
+    throw new JoinError("local bootstrap credentials are missing", "refused");
+  }
+
+  const info = await options.deviceInfo();
+  const keys = await generateSigningKeyPair(true);
+  const publicKey = await exportPublicKey(keys.publicKey);
+  const name = options.name.trim().slice(0, 200) || "node";
+  const nodeNonce = newNonce();
+  const sig = await sign(
+    keys.privateKey,
+    deviceLocalBootstrapSigningInput({ bootId, nodeNonce, publicKey, name }),
+  );
+
+  const enrollUrl = `http://${url.host}${LOCAL_BOOTSTRAP_PATH}`;
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  let resp: Response;
+  try {
+    resp = await fetchImpl(enrollUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [LOCAL_BOOTSTRAP_HEADER]: secret,
+      },
+      body: JSON.stringify({ publicKey, name, nodeNonce, sig, info }),
+      redirect: "error",
+    });
+  } catch {
+    throw new JoinError("could not reach the local Hub", "unreachable");
+  }
+
+  let body: unknown = null;
+  try {
+    body = await resp.json();
+  } catch {
+    body = null;
+  }
+
+  if (!resp.ok) {
+    const errCode =
+      body && typeof body === "object"
+        ? (body as { error?: unknown }).error
+        : undefined;
+    if (resp.status === 409 && errCode === "unclaimed") {
+      throw new JoinError(
+        "waiting for the local Hub owner account to be created",
+        "unclaimed",
+      );
+    }
+    if (resp.status === 410 || errCode === "consumed") {
+      throw new JoinError(
+        "the local Hub bootstrap secret was already used",
+        "consumed",
+      );
+    }
+    if (resp.status === 403 && errCode === "devices_disabled") {
+      throw new JoinError(
+        "devices are turned off in Hub settings",
+        "devices_disabled",
+      );
+    }
+    if (resp.status === 404) {
+      throw new JoinError(
+        "this Hub does not support local bootstrap enrollment",
+        "unsupported",
+      );
+    }
+    throw new JoinError("the local Hub refused device enrollment", "refused");
+  }
+
+  const parsed = LocalBootstrapResponse.safeParse(body);
+  if (!parsed.success) {
+    throw new JoinError("the local Hub returned an invalid certificate");
+  }
+  const res = parsed.data;
+  if ((await keyFingerprint(res.hub.publicKey)) !== res.hub.keyId) {
+    throw new JoinError("the Hub's key doesn't match its fingerprint");
+  }
+  const cert = res.certificate;
+  const { sig: certSig, ...unsigned } = cert;
+  const genuine =
+    cert.publicKey === publicKey &&
+    cert.hubKeyId === res.hub.keyId &&
+    cert.deviceId === res.deviceId &&
+    cert.userId === res.userId &&
+    (await verify(
+      res.hub.publicKey,
+      deviceCertificateSigningInput(unsigned),
+      certSig,
+    ));
+  if (!genuine) {
+    throw new JoinError("the Hub's certificate doesn't check out");
+  }
+  return {
+    hub: options.hub,
+    hubPublicKey: res.hub.publicKey,
+    hubKeyId: res.hub.keyId,
+    publicKey,
+    deviceName: res.deviceName,
+    certificate: cert,
+    privateKey: keys.privateKey,
+  };
 }

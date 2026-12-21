@@ -42,12 +42,18 @@ export {
 export {
   type EnrollOptions,
   enrollHub,
+  enrollLocalHub,
   hubInfo,
   JoinError,
   type JoinErrorCode,
   type JoinOptions,
   type JoinPromptInfo,
   joinHub,
+  LOCAL_BOOTSTRAP_BOOT_ID_ENV,
+  LOCAL_BOOTSTRAP_HEADER,
+  LOCAL_BOOTSTRAP_PATH,
+  LOCAL_BOOTSTRAP_SECRET_ENV,
+  type LocalBootstrapOptions,
 } from "./join.ts";
 export { consoleLogger, type Logger, silentLogger } from "./log.ts";
 export {

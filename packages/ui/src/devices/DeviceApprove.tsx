@@ -157,10 +157,14 @@ export function DeviceApprove({
       setUserCode(normal);
       setRequest(r.request);
       setName(r.request.name);
-    } catch {
-      setMessage(
-        "No device is waiting with that code. It may have expired: run login on the device again.",
-      );
+    } catch (e) {
+      if (codeOf(e) === ErrorCode.Forbidden) {
+        setMessage("Devices are turned off in Hub settings.");
+      } else {
+        setMessage(
+          "No device is waiting with that code. It may have expired: run login on the device again.",
+        );
+      }
     } finally {
       setBusy(false);
     }
@@ -317,9 +321,21 @@ export function DeviceApprove({
             value={userCode}
             onChange={(e) => setUserCode(e.target.value)}
           />
-          <button type="submit" className={primary} disabled={busy}>
-            Continue
-          </button>
+          <div className="flex gap-2">
+            <button type="submit" className={primary} disabled={busy}>
+              Continue
+            </button>
+            {heading ? (
+              <button
+                type="button"
+                className={secondary}
+                disabled={busy}
+                onClick={onDone}
+              >
+                Cancel
+              </button>
+            ) : null}
+          </div>
         </form>
       ) : (
         <form
