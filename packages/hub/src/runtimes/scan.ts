@@ -19,6 +19,7 @@ import {
   CLAUDE_BWRAP_MISSING_REASON,
   type ClaudeAuthMode,
   claudeSupported,
+  findClaudeBwrap,
 } from "./claude-code.ts";
 import {
   type CodexAuthMode,

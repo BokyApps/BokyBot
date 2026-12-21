@@ -268,7 +268,10 @@ describe("AST-verified safe local workspace test/check commands", () => {
 
 describe("committee review security regressions (H1, H2, L3)", () => {
   test("blocks relative dotfile/autostart/config writes and scoped read-only fallthrough", () => {
-    const dev = { id: "dev_1" as never, info: { homeDir: "/home/alice" } };
+    const dev = {
+      id: "dev_1" as never,
+      info: { homeDir: "/home/alice" } as never,
+    };
     const hostBot = { sandbox: { mode: "host" as const, paths: [] } };
     const scopedRoBot = {
       sandbox: {
@@ -311,7 +314,10 @@ describe("committee review security regressions (H1, H2, L3)", () => {
   });
 
   test("blocks dangerous test runner config/exec flags", () => {
-    const dev = { id: "dev_1" as never, info: { homeDir: "/home/alice" } };
+    const dev = {
+      id: "dev_1" as never,
+      info: { homeDir: "/home/alice" } as never,
+    };
     const hostBot = { sandbox: { mode: "host" as const, paths: [] } };
     for (const bad of [
       "vitest --config=/tmp/x.ts",
