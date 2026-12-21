@@ -123,6 +123,7 @@ const requestSchema = z.discriminatedUnion("op", [
     maxWidth: z.number().int().min(240).max(1280).optional(),
     maxBytes: z.number().int().min(16_384).max(393_216).optional(),
   }),
+  z.object({ id: idSchema, op: z.literal("preview_stop") }),
 ]);
 
 export interface HelperA11yProvider {
@@ -167,6 +168,7 @@ interface SocketState {
   answered: boolean;
   pendingWrite: Uint8Array;
   closing: boolean;
+  abort: AbortController;
 }
 
 /** A reply the node understands: one of its shapes, or a rule-only refusal. */
@@ -240,6 +242,7 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
           answered: false,
           pendingWrite: new Uint8Array(0),
           closing: false,
+          abort: new AbortController(),
         };
         state.set(socket, entry);
         if (entry.answered) return;
@@ -264,6 +267,7 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
           denyApps,
           frameBuffer,
           timeoutMs,
+          entry.abort,
           state,
           flushWrite,
         );
@@ -274,9 +278,11 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
         flushWrite(socket, entry);
       },
       close(socket) {
+        state.get(socket)?.abort.abort();
         state.delete(socket);
       },
       error(socket) {
+        state.get(socket)?.abort.abort();
         state.delete(socket);
       },
     },
@@ -287,6 +293,9 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
     override,
     stop() {
       unsubTrip();
+      for (const entry of state.values()) {
+        entry.abort.abort();
+      }
       frameBuffer.purge();
       server.stop(true);
       state.clear();
@@ -303,6 +312,7 @@ async function answer(
   denyApps: readonly string[],
   frameBuffer: FrameBufferManager,
   timeoutMs: number,
+  abort: AbortController,
   state: Map<import("bun").Socket, SocketState>,
   flushWrite: (socket: import("bun").Socket, entry: SocketState) => void,
 ): Promise<void> {
@@ -313,6 +323,7 @@ async function answer(
     denyApps,
     frameBuffer,
     timeoutMs,
+    abort,
   );
   const entry = state.get(socket);
   if (!entry) return; // Client already disconnected while handling the request.
@@ -329,6 +340,7 @@ async function handle(
   denyApps: readonly string[],
   frameBuffer: FrameBufferManager,
   timeoutMs: number,
+  abort: AbortController,
 ): Promise<Reply> {
   let parsed: unknown;
   try {
@@ -347,8 +359,16 @@ async function handle(
   const { id } = request.data;
   try {
     return await withTimeout(
-      dispatch(request.data, options, override, denyApps, frameBuffer),
+      dispatch(
+        request.data,
+        options,
+        override,
+        denyApps,
+        frameBuffer,
+        abort.signal,
+      ),
       timeoutMs,
+      abort,
     );
   } catch (e) {
     if (e instanceof BackendError) {
@@ -403,6 +423,7 @@ async function dispatch(
   override: OverrideMonitor,
   denyApps: readonly string[],
   frameBuffer: FrameBufferManager,
+  signal: AbortSignal,
 ): Promise<Reply> {
   const { backend } = options;
   switch (request.op) {
@@ -542,6 +563,7 @@ async function dispatch(
         pollMs: request.pollMs,
         thresholdPct: request.thresholdPct,
         settleMs: request.settleMs,
+        signal,
       });
       return {
         id: request.id,
@@ -584,23 +606,28 @@ async function dispatch(
         seq: result.seq,
       };
     }
+    case "preview_stop": {
+      frameBuffer.purge();
+      return { id: request.id, ok: true };
+    }
   }
 }
 
 /** A request that never finishes is dropped, so the helper keeps no stuck connection. */
-async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+async function withTimeout<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  abort: AbortController,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       work,
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new BackendError("unsupported", "the desktop did not answer"),
-            ),
-          timeoutMs,
-        );
+        timer = setTimeout(() => {
+          abort.abort();
+          reject(new BackendError("unsupported", "the desktop did not answer"));
+        }, timeoutMs);
       }),
     ]);
   } finally {

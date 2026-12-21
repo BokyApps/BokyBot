@@ -280,54 +280,6 @@ export function createApprovals(options: ApprovalsOptions) {
     return ids;
   };
 
-  const screenGrantFor = (
-    call: CallToAuthorize,
-    conversationId: ConversationId,
-  ): ScreenGrant | undefined => {
-    if (call.deviceId === undefined) return undefined;
-    for (const cid of linkedConversationIds(call.userId, conversationId)) {
-      const key = screenGrantKey(call.userId, call.deviceId, call.bot.id, cid);
-      const grant = screenGrants.get(key);
-      if (!grant) continue;
-      if (grant.expiresAt <= now()) {
-        screenGrants.delete(key);
-        continue;
-      }
-      return grant;
-    }
-    return undefined;
-  };
-
-  const putScreenGrant = (
-    userId: UserId,
-    deviceId: DeviceId,
-    botId: BotId,
-    conversationId: ConversationId,
-  ): { grant: ScreenGrant; evicted: ScreenGrant[] } => {
-    const at = now();
-    for (const [k, g] of screenGrants) {
-      if (g.expiresAt <= at) screenGrants.delete(k);
-    }
-    const key = screenGrantKey(userId, deviceId, botId, conversationId);
-    screenGrants.delete(key);
-    const grant: ScreenGrant = {
-      key,
-      userId,
-      deviceId,
-      botId,
-      conversationId,
-      expiresAt: at + SCREEN_SESSION_MS,
-    };
-    screenGrants.set(key, grant);
-    const own = [...screenGrants.values()].filter((g) => g.userId === userId);
-    const evicted = own.slice(
-      0,
-      Math.max(0, own.length - MAX_SCREEN_SESSIONS_PER_USER),
-    );
-    for (const g of evicted) screenGrants.delete(g.key);
-    return { grant, evicted };
-  };
-
   const onScreenSessionEndedListeners = new Set<
     (grant: {
       userId: UserId;
@@ -350,6 +302,61 @@ export function createApprovals(options: ApprovalsOptions) {
         // Listener errors must never block approval settlement or teardown.
       }
     }
+  };
+
+  const screenGrantFor = (
+    call: CallToAuthorize,
+    conversationId: ConversationId,
+  ): ScreenGrant | undefined => {
+    if (call.deviceId === undefined) return undefined;
+    for (const cid of linkedConversationIds(call.userId, conversationId)) {
+      const key = screenGrantKey(call.userId, call.deviceId, call.bot.id, cid);
+      const grant = screenGrants.get(key);
+      if (!grant) continue;
+      if (grant.expiresAt <= now()) {
+        screenGrants.delete(key);
+        notifyScreenSessionEnded(grant);
+        continue;
+      }
+      return grant;
+    }
+    return undefined;
+  };
+
+  const putScreenGrant = (
+    userId: UserId,
+    deviceId: DeviceId,
+    botId: BotId,
+    conversationId: ConversationId,
+  ): { grant: ScreenGrant; evicted: ScreenGrant[] } => {
+    const at = now();
+    for (const [k, g] of [...screenGrants]) {
+      if (g.expiresAt <= at) {
+        screenGrants.delete(k);
+        notifyScreenSessionEnded(g);
+      }
+    }
+    const key = screenGrantKey(userId, deviceId, botId, conversationId);
+    screenGrants.delete(key);
+    const grant: ScreenGrant = {
+      key,
+      userId,
+      deviceId,
+      botId,
+      conversationId,
+      expiresAt: at + SCREEN_SESSION_MS,
+    };
+    screenGrants.set(key, grant);
+    const own = [...screenGrants.values()].filter((g) => g.userId === userId);
+    const evicted = own.slice(
+      0,
+      Math.max(0, own.length - MAX_SCREEN_SESSIONS_PER_USER),
+    );
+    for (const g of evicted) {
+      screenGrants.delete(g.key);
+      notifyScreenSessionEnded(g);
+    }
+    return { grant, evicted };
   };
 
   const emitScreenGrant = (
@@ -2119,6 +2126,7 @@ export function createApprovals(options: ApprovalsOptions) {
               });
             } catch (e) {
               screenGrants.delete(grant.key);
+              notifyScreenSessionEnded(grant);
               logger.warn("a screen-control grant couldn't be announced", {
                 error: e instanceof Error ? e.name : "unknown",
               });
@@ -2158,6 +2166,7 @@ export function createApprovals(options: ApprovalsOptions) {
             }
             screenGrants.delete(key);
             if (grant.expiresAt > now()) ended.push(grant);
+            else notifyScreenSessionEnded(grant);
           }
           if (ended.length > 0) {
             for (const grant of ended) notifyScreenSessionEnded(grant);

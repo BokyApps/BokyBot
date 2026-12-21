@@ -881,6 +881,23 @@ describe("D-Bus UNIX_FDS ('h') and SCM_RIGHTS FD passing", () => {
                 }),
               ),
             );
+          } else if (
+            msg.member === "AddMatch" ||
+            msg.member === "RemoveMatch"
+          ) {
+            queueMicrotask(() =>
+              emitData(
+                encodeMessage({
+                  type: 2,
+                  serial: nextSerial++,
+                  replySerial: msg.serial,
+                  sender: "org.freedesktop.DBus",
+                  destination: ":1.42",
+                  signature: "",
+                  body: [],
+                }),
+              ),
+            );
           } else if (msg.member === "OpenPipeWireRemote") {
             queueMicrotask(() =>
               emitData(
@@ -994,5 +1011,74 @@ describe("D-Bus UNIX_FDS ('h') and SCM_RIGHTS FD passing", () => {
     fake.emitData(new Uint8Array([0x6c, 2, 0, 1]), [72, 73]);
     conn.close();
     expect(fake.closedFds).toEqual([71, 72, 73]);
+  });
+
+  test("always closes FDs in finally even when a signal subscriber or method handler matches", async () => {
+    const fake = makeFakeFdSocket({ agreeUnixFd: true });
+    const conn = await connectSessionBus({
+      address: "unix:path=/fake/bus",
+      uid: TEST_UID,
+      unixFd: true,
+      connect: async () => fake.socket,
+    });
+
+    let signalSeen = false;
+    await conn.onSignal(
+      {
+        path: "/org/example/Sig",
+        interface: "org.example.Iface",
+        member: "Ping",
+      },
+      () => {
+        signalSeen = true;
+      },
+    );
+
+    let callSeen = false;
+    conn.exportObject("/org/example/Obj", "org.example.Iface", {
+      Echo: async () => {
+        callSeen = true;
+        return { signature: "", body: [] };
+      },
+    });
+
+    // Matched signal carrying an FD must close the FD after dispatch.
+    fake.emitData(
+      encodeMessage({
+        type: 4,
+        serial: 601,
+        sender: ":1.99",
+        path: "/org/example/Sig",
+        interface: "org.example.Iface",
+        member: "Ping",
+        signature: "h",
+        body: [0],
+        unixFds: 1,
+      }),
+      [81],
+    );
+    expect(signalSeen).toBe(true);
+    expect(fake.closedFds).toEqual([81]);
+
+    // Matched method call carrying an FD must close the FD in finally.
+    fake.emitData(
+      encodeMessage({
+        type: 1,
+        serial: 602,
+        sender: ":1.99",
+        destination: ":1.42",
+        path: "/org/example/Obj",
+        interface: "org.example.Iface",
+        member: "Echo",
+        signature: "h",
+        body: [0],
+        unixFds: 1,
+      }),
+      [82],
+    );
+    await Bun.sleep(10);
+    expect(callSeen).toBe(true);
+    expect(fake.closedFds).toEqual([81, 82]);
+    conn.close();
   });
 });

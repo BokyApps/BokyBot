@@ -284,9 +284,12 @@ export interface TasksPanelProps {
   detailOpen?: boolean | undefined;
   /** The thread's phone back row, for a task; a routine just clears its selection. */
   onBack?: (() => void) | undefined;
+  /** Optional Hub client for subscribing to ephemeral live screen preview frames in TracePanel. */
+  client?: ChatViewProps["client"];
 }
 
 export function TasksPanel({
+  client,
   tasks,
   selectedTaskId,
   onSelectTask,
@@ -696,6 +699,7 @@ export function TasksPanel({
 
   const thread = (
     <TaskThreadPane
+      client={client}
       paneVisible={!masterDetail || Boolean(detailOpen)}
       task={selectedTask}
       routine={selectedRoutine}

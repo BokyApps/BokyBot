@@ -252,6 +252,8 @@ function buildJudgeArgv(
   system: string,
   cwd: string,
   answer: string,
+  imagePaths: readonly string[] = [],
+  claudeStreamJson = false,
 ): string[] {
   if (id === "grok") {
     return [
@@ -286,6 +288,7 @@ function buildJudgeArgv(
     return [
       binary,
       "-p",
+      ...(claudeStreamJson ? ["--input-format", "stream-json"] : []),
       "--model",
       candidate.model,
       "--tools",
@@ -315,6 +318,7 @@ function buildJudgeArgv(
     `developer_instructions=${system}`,
     "-m",
     candidate.model,
+    ...imagePaths.flatMap((p) => ["-i", p]),
     "-o",
     answer,
     "-",
@@ -468,10 +472,45 @@ export function harnessJudgeResolver(
           .filter((m) => m.role === role)
           .map((m) => m.content)
           .join("\n");
+      const userImages = request.messages.flatMap((m) =>
+        m.role === "user" && m.images ? m.images : [],
+      );
       const cwd = await mkdtemp(join(tmpdir(), "boky-judge-"));
       try {
         if (signal.aborted) return aborted();
         const answer = join(cwd, "answer.txt");
+        const imagePaths: string[] = [];
+        if (id === "codex" && userImages.length > 0) {
+          for (let i = 0; i < userImages.length; i++) {
+            const img = userImages[i];
+            if (!img) continue;
+            const ext = img.mediaType === "image/jpeg" ? "jpg" : "png";
+            const imgPath = join(cwd, `input-${i}.${ext}`);
+            await writeFile(imgPath, img.data, { mode: 0o600 });
+            imagePaths.push(imgPath);
+          }
+        }
+        const claudeStreamJson = id === "claude-code" && userImages.length > 0;
+        const userText = content("user");
+        const stdin = claudeStreamJson
+          ? `${JSON.stringify({
+              type: "user",
+              message: {
+                role: "user",
+                content: [
+                  ...(userText ? [{ type: "text", text: userText }] : []),
+                  ...userImages.map((img) => ({
+                    type: "image",
+                    source: {
+                      type: "base64",
+                      media_type: img.mediaType,
+                      data: Buffer.from(img.data).toString("base64"),
+                    },
+                  })),
+                ],
+              },
+            })}\n`
+          : userText;
         const baseEnv = options.env(id, accountId);
         const childEnv =
           id === "grok" ? await isolateGrokEnv(cwd, baseEnv) : baseEnv;
@@ -483,10 +522,12 @@ export function harnessJudgeResolver(
             content("system"),
             cwd,
             answer,
+            imagePaths,
+            claudeStreamJson,
           ),
           cwd,
           env: childEnv,
-          stdin: content("user"),
+          stdin,
           signal,
         }).catch(() => null);
         const size =

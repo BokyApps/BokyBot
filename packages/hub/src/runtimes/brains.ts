@@ -375,7 +375,12 @@ export function createBrains(options: BrainHandlerOptions): {
         "brain.computerUse.set": async (conn, { brain: sent }) => {
           const userId = conn.identity.userId;
           owner(userId);
-          // Zero gatekeeping: any ready API provider model or any ready harness account may be assigned.
+          // Antigravity ToS forbids automated background sub-calls (matching brain.approval.set).
+          if (sent && sent.kind !== "api" && sent.runtimeId === "antigravity")
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "computer use brain: using Antigravity as a Computer Use brain risks breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead",
+            );
           const brain = sent === null ? null : await validBrain(userId, sent);
           let autoEnabled = false;
           storage.db.transaction(() => {
@@ -395,6 +400,7 @@ export function createBrains(options: BrainHandlerOptions): {
                     : brain?.kind === "api"
                       ? `api:${brain.providerId}`
                       : null,
+                ...(brain?.model ? { model: brain.model } : {}),
               },
               now(),
             );

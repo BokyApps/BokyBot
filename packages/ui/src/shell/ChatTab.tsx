@@ -1150,6 +1150,7 @@ export function ChatTab({
         </section>
       ) : null}
       <ChatView
+        client={client}
         providers={initialProviders}
         voice={voice}
         conversations={chatConversations}

@@ -38,6 +38,7 @@ import type { ResolvedModel } from "../agent/loop.ts";
 import { createProgressJudge, type ProgressJudge } from "../agent/watchdog.ts";
 import {
   type HarnessJudgeOptions,
+  type HarnessJudgeResolver,
   harnessJudgeResolver,
 } from "../approvals/harness-judge.ts";
 import { createModelJudge, type Judge } from "../approvals/judge.ts";
@@ -125,6 +126,7 @@ export interface WireApprovals {
   quarantine: ReturnType<typeof createQuarantine>;
   approvals: Approvals;
   progressJudge: ProgressJudge | null;
+  harnessJudge: HarnessJudgeResolver;
 }
 
 export function approvalModelUsable(
@@ -394,7 +396,7 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
           provider: (bot, userId) => resolveJudgeModel(bot, userId, "progress"),
         })
       : null;
-  return { quarantine, approvals, progressJudge };
+  return { quarantine, approvals, progressJudge, harnessJudge };
 }
 
 export interface WireAccountsDeps extends WireContext {

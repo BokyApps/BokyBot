@@ -1265,4 +1265,95 @@ describe("3-tier Wayland capture cascade", () => {
     expect(shot.height).toBe(480);
     expect(portal.calls.some((c) => c.member === "Screenshot")).toBe(true);
   });
+
+  test("matches KDE/GNOME display.name for HiDPI downscaling, zeroes raw RGBA, and resets unavailable flags on releaseCapture/close", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let failFirst = true;
+    let scCalls = 0;
+    const rawPixels = new Uint8Array(288 * 180 * 4).fill(200);
+
+    const client = backend(fakeBus, dir, {
+      env: {
+        WAYLAND_DISPLAY: "wayland-1",
+        XDG_CURRENT_DESKTOP: "Hyprland",
+        HYPRLAND_INSTANCE_SIGNATURE: "sig-1",
+      },
+      hyprlandQuery: async (cmd) =>
+        cmd === "j/clients"
+          ? "[]"
+          : JSON.stringify([
+              {
+                id: 0,
+                name: "eDP-1",
+                description: "Built-in OLED",
+                x: 0,
+                y: 0,
+                width: 288,
+                height: 180,
+                scale: 288 / 173,
+                focused: true,
+                disabled: false,
+                transform: 0,
+              },
+            ]),
+      screencopy: {
+        async capture(display) {
+          scCalls += 1;
+          if (failFirst) {
+            failFirst = false;
+            throw new GuiBackendError("no_backend", "transient disconnect");
+          }
+          return {
+            rgba: rawPixels,
+            width: 288,
+            height: 180,
+            display: display ?? "eDP-1",
+          };
+        },
+        close() {},
+      },
+      pipewire: {
+        isAvailable: () => false,
+        async capture() {
+          throw new GuiBackendError("no_backend", "none");
+        },
+        onSessionClosed() {},
+        close() {},
+      },
+    });
+
+    // Seed KDE/GNOME-style display list where id="0" and name="eDP-1"
+    (
+      client as unknown as {
+        lastDisplays: Array<{
+          id: string;
+          name: string;
+          width: number;
+          height: number;
+          primary: boolean;
+        }>;
+      }
+    ).lastDisplays = [
+      { id: "0", name: "eDP-1", width: 173, height: 108, primary: true },
+    ];
+
+    // First call triggers transient no_backend on Tier 1A (would latch screencopyUnavailable).
+    const portal = new FakePortal({
+      screenshotUri: pathToFileURL(join(dir.runtime, "fallback2.png")).href,
+    });
+    writeFileSync(join(dir.runtime, "fallback2.png"), png(32, 32));
+    portal.install(fakeBus);
+    await client.screenshot();
+    expect(scCalls).toBe(1);
+
+    // releaseCapture() resets screencopyUnavailable so Tier 1A runs again!
+    client.releaseCapture();
+    const shot = await client.screenshot();
+    expect(scCalls).toBe(2);
+    expect(shot.width).toBe(173);
+    expect(shot.height).toBe(108);
+    expect(rawPixels.every((b) => b === 0)).toBe(true);
+    client.close();
+  });
 });

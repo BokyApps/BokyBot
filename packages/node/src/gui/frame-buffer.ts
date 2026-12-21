@@ -23,6 +23,7 @@ import { type GuiBackend, GuiBackendError } from "./helper-backend.ts";
 import type { OverrideMonitor } from "./override.ts";
 
 export const MAX_BUFFERED_FRAMES = 4;
+export const DEFAULT_FRAME_TTL_MS = 15_000;
 export const DEFAULT_PREVIEW_MAX_WIDTH = 960;
 export const DEFAULT_PREVIEW_MAX_BYTES = 262_144;
 export const PREVIEW_STATIC_THRESHOLD_PCT = 0.2;
@@ -37,20 +38,45 @@ export interface BufferedFrame {
   readonly lumaDigest: Uint8Array | undefined;
 }
 
-/** Fixed-capacity ring buffer of guarded frames, zeroing pixels on eviction or purge. */
+/** Fixed-capacity ring buffer of guarded frames, zeroing pixels on eviction, expiry, or purge. */
 export class RollingFrameBuffer {
   private readonly maxFrames: number;
+  private readonly ttlMs: number;
+  private readonly now: () => number;
   private frames: BufferedFrame[] = [];
 
-  constructor(maxFrames: number = MAX_BUFFERED_FRAMES) {
+  constructor(
+    maxFrames: number = MAX_BUFFERED_FRAMES,
+    ttlMs: number = DEFAULT_FRAME_TTL_MS,
+    now: () => number = Date.now,
+  ) {
     this.maxFrames = Math.max(1, maxFrames);
+    this.ttlMs = Math.max(1, ttlMs);
+    this.now = now;
   }
 
   get size(): number {
+    this.pruneExpired();
     return this.frames.length;
   }
 
+  /** Zeroes and removes any frame older than `ttlMs`. */
+  pruneExpired(nowMs: number = this.now()): void {
+    if (this.frames.length === 0) return;
+    const kept: BufferedFrame[] = [];
+    for (const f of this.frames) {
+      if (nowMs - f.capturedAt > this.ttlMs) {
+        f.png.fill(0);
+        f.lumaDigest?.fill(0);
+      } else {
+        kept.push(f);
+      }
+    }
+    this.frames = kept;
+  }
+
   push(frame: BufferedFrame): void {
+    this.pruneExpired(frame.capturedAt);
     this.frames.push(frame);
     while (this.frames.length > this.maxFrames) {
       const evicted = this.frames.shift();
@@ -60,6 +86,7 @@ export class RollingFrameBuffer {
   }
 
   latest(display?: string): BufferedFrame | undefined {
+    this.pruneExpired();
     for (let i = this.frames.length - 1; i >= 0; i -= 1) {
       const f = this.frames[i];
       if (f === undefined) continue;
@@ -85,6 +112,7 @@ export interface WaitScreenOptions {
   readonly pollMs?: number | undefined;
   readonly thresholdPct?: number | undefined;
   readonly settleMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface WaitScreenResult {
@@ -122,6 +150,7 @@ export interface FrameBufferManagerOptions {
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly maxFrames?: number;
+  readonly frameTtlMs?: number;
 }
 
 function clamp(n: number, min: number, max: number): number {
@@ -134,10 +163,12 @@ export class FrameBufferManager {
   private readonly denyApps: readonly string[];
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly frameTtlMs: number;
   readonly buffer: RollingFrameBuffer;
 
   private nextSeq = 1;
   private lastPreviewDigest: Uint8Array | undefined;
+  private ttlTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(options: FrameBufferManagerOptions) {
     this.backend = options.backend;
@@ -145,33 +176,68 @@ export class FrameBufferManager {
     this.denyApps = options.denyApps ?? [];
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? ((ms) => Bun.sleep(ms));
-    this.buffer = new RollingFrameBuffer(options.maxFrames);
+    this.frameTtlMs = options.frameTtlMs ?? DEFAULT_FRAME_TTL_MS;
+    this.buffer = new RollingFrameBuffer(
+      options.maxFrames,
+      this.frameTtlMs,
+      this.now,
+    );
   }
 
   /** Zeroes and clears every cached frame and preview luma digest. */
   purge(): void {
+    if (this.ttlTimer !== undefined) {
+      clearTimeout(this.ttlTimer);
+      this.ttlTimer = undefined;
+    }
     this.buffer.clear();
     this.lastPreviewDigest?.fill(0);
     this.lastPreviewDigest = undefined;
   }
 
+  private scheduleTtlPurge(): void {
+    if (this.ttlTimer !== undefined) {
+      clearTimeout(this.ttlTimer);
+    }
+    this.ttlTimer = setTimeout(() => {
+      this.ttlTimer = undefined;
+      this.buffer.pruneExpired();
+      if (this.buffer.size === 0) {
+        this.lastPreviewDigest?.fill(0);
+        this.lastPreviewDigest = undefined;
+      }
+    }, this.frameTtlMs + 50);
+    this.ttlTimer.unref?.();
+  }
+
   /**
    * Captures a single screenshot with mandatory pre-capture AND post-capture TOCTOU
-   * `OverrideMonitor` + `windowIsProtected` checks. Any violation immediately zeroes
-   * raw pixel memory, clears the rolling buffer, and fails closed.
+   * `OverrideMonitor` + `windowIsProtected` + visible window signature checks. Any
+   * violation or mid-capture window change immediately zeroes raw pixel memory, clears
+   * the rolling buffer, and fails closed.
    */
   async captureGuarded(display?: string): Promise<BufferedFrame> {
-    await this.assertSafeToCapture();
+    const preSignature = await this.assertSafeToCapture();
 
     const shot = await this.backend.screenshot(display);
 
     // Post-capture TOCTOU re-verification BEFORE caching or returning any pixel!
+    let postSignature: string;
     try {
-      await this.assertSafeToCapture();
+      postSignature = await this.assertSafeToCapture();
     } catch (error) {
       shot.png.fill(0);
       this.purge();
       throw error;
+    }
+
+    if (preSignature !== postSignature) {
+      shot.png.fill(0);
+      this.purge();
+      throw new GuiBackendError(
+        "gui_protected_app",
+        "visible window list changed during capture",
+      );
     }
 
     if (shot.png.byteLength > MAX_PNG_BYTES) {
@@ -197,7 +263,35 @@ export class FrameBufferManager {
       png: shot.png.slice(),
       lumaDigest: lumaDigest?.slice(),
     });
+    this.scheduleTtlPurge();
     return frame;
+  }
+
+  private async sleepAbortable(
+    ms: number,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (signal === undefined) {
+      await this.sleep(ms);
+      return;
+    }
+    if (signal.aborted) {
+      throw new GuiBackendError("unsupported", "wait_screen aborted");
+    }
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        reject(new GuiBackendError("unsupported", "wait_screen aborted"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      await Promise.race([this.sleep(ms), abortPromise]);
+    } finally {
+      if (onAbort !== undefined) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
   }
 
   /**
@@ -205,6 +299,10 @@ export class FrameBufferManager {
    * using 16×16 luma frame diffs, enforcing the SEC-40 gate on every poll tick.
    */
   async waitScreen(options: WaitScreenOptions): Promise<WaitScreenResult> {
+    const signal = options.signal;
+    if (signal?.aborted) {
+      throw new GuiBackendError("unsupported", "wait_screen aborted");
+    }
     const startMs = this.now();
     const timeoutMs = clamp(options.timeoutMs ?? 3_000, 100, 15_000);
     const pollMs = clamp(options.pollMs ?? 80, 40, 500);
@@ -222,6 +320,10 @@ export class FrameBufferManager {
         ? cachedBase
         : await this.captureGuarded(options.display);
 
+    if (signal?.aborted) {
+      throw new GuiBackendError("unsupported", "wait_screen aborted");
+    }
+
     let latest = baseline;
     let prevDigest = baseline.lumaDigest;
     let changed = false;
@@ -229,6 +331,9 @@ export class FrameBufferManager {
     let stableSince = this.now();
 
     while (true) {
+      if (signal?.aborted) {
+        throw new GuiBackendError("unsupported", "wait_screen aborted");
+      }
       const remaining = deadline - this.now();
       if (remaining <= 0) {
         return {
@@ -239,7 +344,10 @@ export class FrameBufferManager {
           frame: latest,
         };
       }
-      await this.sleep(Math.min(pollMs, remaining));
+      await this.sleepAbortable(Math.min(pollMs, remaining), signal);
+      if (signal?.aborted) {
+        throw new GuiBackendError("unsupported", "wait_screen aborted");
+      }
       const next = await this.captureGuarded(options.display);
       latest = next;
 
@@ -377,7 +485,7 @@ export class FrameBufferManager {
     };
   }
 
-  private async assertSafeToCapture(): Promise<void> {
+  private async assertSafeToCapture(): Promise<string> {
     const ov = this.override.check();
     if (!ov.ok) {
       this.purge();
@@ -407,5 +515,8 @@ export class FrameBufferManager {
         "protected window on screen",
       );
     }
+    return visible
+      .map((w) => `${w.id}\0${w.app}\0${w.title}\0${w.focused ? "1" : "0"}`)
+      .join("\n");
   }
 }

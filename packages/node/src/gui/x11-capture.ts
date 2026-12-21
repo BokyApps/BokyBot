@@ -551,6 +551,11 @@ export function createLibcSysvShmProvider(): SysvShmProvider {
             loaded.symbols.shmctl(shmid, IPC_RMID, 0);
           }
           if (detached) return;
+          try {
+            view.fill(0);
+          } catch {
+            // Ignore if already unmapped.
+          }
           detached = true;
           loaded.symbols.shmdt(ptr);
         },
@@ -613,6 +618,7 @@ export class X11NativeCapture implements X11CaptureClient {
   private readonly timeoutMs: number;
 
   private conn: X11ConnectionState | undefined;
+  private captureQueue: Promise<void> = Promise.resolve();
 
   constructor(options: X11NativeCaptureOptions = {}) {
     this.env = options.env ?? process.env;
@@ -623,7 +629,19 @@ export class X11NativeCapture implements X11CaptureClient {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
-  async capture(): Promise<X11CaptureFrame> {
+  capture(): Promise<X11CaptureFrame> {
+    const run = this.captureQueue.then(
+      () => this.captureUnlocked(),
+      () => this.captureUnlocked(),
+    );
+    this.captureQueue = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
+  private async captureUnlocked(): Promise<X11CaptureFrame> {
     try {
       const conn = await this.ensureConnected();
       const geom = await this.getGeometry(conn);
@@ -986,10 +1004,17 @@ export class X11NativeCapture implements X11CaptureClient {
     sv.setUint16(2, 1, true);
     const syncSeq = this.nextSeq(conn);
 
-    conn.transport.write(attachReq);
-    conn.transport.write(syncReq);
-
-    const res = await this.readReply(conn, syncSeq);
+    let res: Awaited<ReturnType<typeof this.readReply>>;
+    try {
+      conn.transport.write(attachReq);
+      conn.transport.write(syncReq);
+      res = await this.readReply(conn, syncSeq);
+    } catch (error) {
+      segment.markRemoved();
+      segment.detach();
+      conn.shmDisabled = true;
+      throw error;
+    }
     if (!res.ok) {
       // Attach failed (e.g. BadAccess across container IPC namespace):
       // immediately remove + detach SHM and drain the GetInputFocus reply if needed.
@@ -1035,7 +1060,14 @@ export class X11NativeCapture implements X11CaptureClient {
         // Socket may already be closed.
       }
     }
-    seg?.detach();
+    if (seg !== undefined) {
+      try {
+        seg.bytes().fill(0);
+      } catch {
+        // Segment may already be detached.
+      }
+      seg.detach();
+    }
   }
 
   private async tryShmCapture(
@@ -1083,12 +1115,9 @@ export class X11NativeCapture implements X11CaptureClient {
       return null;
     }
 
-    const rgba = decodeX11PixelsToRgba(
-      conn.shmSegment.bytes(),
-      width,
-      height,
-      conn.visual,
-    );
+    const shmBytes = conn.shmSegment.bytes();
+    const rgba = decodeX11PixelsToRgba(shmBytes, width, height, conn.visual);
+    shmBytes.fill(0);
     return { rgba, width, height };
   }
 
@@ -1125,6 +1154,7 @@ export class X11NativeCapture implements X11CaptureClient {
         );
       }
       decodeX11PixelsToRgba(reply.extra, width, bandH, conn.visual, out, y);
+      reply.extra.fill(0);
     }
     return { rgba: out, width, height };
   }

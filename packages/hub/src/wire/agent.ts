@@ -7,6 +7,7 @@ import {
   ErrorCode,
   LIMITS,
   ManagedRuntimeId,
+  normalizeBrain,
   RpcError,
   type RunId,
   type UserId,
@@ -94,6 +95,7 @@ export interface WireAgentDeps extends WireContext {
   modelFor: ModelFor;
   approvals: Approvals;
   progressJudge: WireApprovals["progressJudge"];
+  harnessJudge?: WireApprovals["harnessJudge"];
   nodes: NodeService;
   hubNode: WireNodes["hubNode"];
   hubKey: WireNodes["hubKey"];
@@ -172,11 +174,36 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   const nodeTools = augmentComputerUseToolDefs(DEVICE_TOOLS);
   const computerUse = createComputerUseResolver({
     storage,
+    ownerUserId: BOOTSTRAP_USER_ID,
     capabilityFetch: (p) => providers.capabilityFetch(p),
-    resolveApiModel: (userId, ref) => providers.resolveRef(userId, ref),
+    resolveApiModel: (providerOwnerId, ref, requester) =>
+      providers.resolveRef(
+        providerOwnerId,
+        ref,
+        undefined,
+        undefined,
+        requester,
+      ),
+    resolveHarnessBrain: (brain) => {
+      const m = deps.harnessJudge?.forBrain(brain);
+      if (!m) return null;
+      const norm = normalizeBrain(brain);
+      return {
+        model: m.model,
+        llm: m.llm,
+        ...(norm.kind === "harness"
+          ? { providerId: `harness:${norm.runtimeId}:${norm.accountId}` }
+          : {}),
+      };
+    },
     fallbackMainModel: (bot, userId) => {
       const m = modelFor(bot, userId);
-      return m ? { model: m.model, llm: m.llm } : null;
+      if (m) return { model: m.model, llm: m.llm };
+      if (bot.brain) {
+        const h = deps.harnessJudge?.forBrain(bot.brain);
+        if (h) return { model: h.model, llm: h.llm };
+      }
+      return null;
     },
   });
 
@@ -516,6 +543,9 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     desktopHelp,
     computerUse,
     ...(screenPreview ? { screenPreview } : {}),
+    hasActiveScreenSession: (userId, deviceId, conversationId) =>
+      approvals.hasActiveScreenSession(userId, deviceId, conversationId) !==
+      null,
     terminalSessions: deps.terminalSessions,
     runSudo: secrets.runSudo,
     ...(config.sessionTokenBudget

@@ -118,7 +118,8 @@ export type GuiRequest =
       display?: string | undefined;
       maxWidth?: number | undefined;
       maxBytes?: number | undefined;
-    };
+    }
+  | { id: string; op: "preview_stop" };
 
 export interface HelperTransport {
   /** One exchange: sends `req`, resolves the helper's reply. Rejects with a `GuiExchangeError`. */
@@ -351,7 +352,8 @@ export type GuiReply =
       width?: number;
       height?: number;
       bytes?: Uint8Array;
-    };
+    }
+  | { kind: "preview_stop" };
 
 /** The refusals the helper may name, as the one message each becomes. */
 const REFUSALS: Record<string, string> = {
@@ -579,6 +581,11 @@ function parseReply(
       const r = simpleOkReply.safeParse(raw);
       if (!r.success || r.data.id !== req.id) return bad();
       return { ok: true, reply: { kind: "resume" } };
+    }
+    case "preview_stop": {
+      const r = simpleOkReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      return { ok: true, reply: { kind: "preview_stop" } };
     }
     case "wait_screen": {
       const r = waitScreenReply.safeParse(raw);

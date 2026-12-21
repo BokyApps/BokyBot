@@ -604,11 +604,22 @@ export function createLibcWaylandTransport(
       const pfdView = new DataView(pfd.buffer);
       pfdView.setInt32(0, fd, true);
       pfdView.setInt16(4, POLLIN, true);
-      const ready = libc.symbols.poll(
-        pfd,
-        1,
-        Math.max(1, Math.min(timeoutMs, 60_000)),
-      );
+      const boundedTimeout = Math.max(1, Math.min(timeoutMs, 60_000));
+      const deadline = Date.now() + boundedTimeout;
+      let ready = 0;
+      while (true) {
+        if (closed) {
+          throw new GuiBackendError("no_backend", "Wayland socket is closed");
+        }
+        pfdView.setInt16(6, 0, true);
+        ready = libc.symbols.poll(pfd, 1, 0);
+        if (ready !== 0) break;
+        if (Date.now() >= deadline) break;
+        await Bun.sleep(2);
+      }
+      if (closed) {
+        throw new GuiBackendError("no_backend", "Wayland socket is closed");
+      }
       if (ready <= 0) {
         throw new GuiBackendError(
           "no_backend",

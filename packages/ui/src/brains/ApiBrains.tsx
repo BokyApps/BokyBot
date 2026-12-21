@@ -152,8 +152,13 @@ export function ApiBrainCard({
 
   const state = providerState(p, tested);
   const users = brainUsers(`api:${p.id}`, brains.bots, brains.presets);
-  // The select starts on the model approvals use, when this provider judges them.
-  const picked = defaultModel(p, model, brains.approval ?? null);
+  // The select starts on the model approvals or computer use uses on this provider.
+  const picked = defaultModel(
+    p,
+    model,
+    brains.approval ?? null,
+    brains.computerUse ?? null,
+  );
   const approval = brains.approval;
   const approvalModel =
     approval?.kind === "api" && approval.providerId === p.id
@@ -350,24 +355,22 @@ export function ApiBrainCard({
                 Use {picked} for approvals
               </button>
             ) : null}
-            <span className="inline-flex items-center gap-0.5">
-              <ComputerUseToggle
-                active={isComputerUse}
-                className={button}
-                disabled={busy !== undefined || (!isComputerUse && !picked)}
-                onToggle={() => {
-                  if (isComputerUse) {
-                    setComputerUse(null, "turning off computer use");
-                  } else if (picked) {
-                    setComputerUse(
-                      { kind: "api", providerId: p.id, model: picked },
-                      "using it for computer use",
-                    );
-                  }
-                }}
-              />
-              <ComputerUseTooltip id={`api-${p.id}`} />
-            </span>
+            <ComputerUseToggle
+              active={isComputerUse}
+              className={button}
+              disabled={busy !== undefined || (!isComputerUse && !picked)}
+              onToggle={() => {
+                if (isComputerUse) {
+                  setComputerUse(null, "turning off computer use");
+                } else if (picked) {
+                  setComputerUse(
+                    { kind: "api", providerId: p.id, model: picked },
+                    "using it for computer use",
+                  );
+                }
+              }}
+            />
+            <ComputerUseTooltip id={`api-${p.id}`} />
             {isComputerUse && picked && picked !== computerUseModel ? (
               <button
                 type="button"
@@ -527,11 +530,13 @@ export function ApiBrainCard({
                   const [
                     currentBots,
                     currentApproval,
+                    currentComputerUse,
                     currentCaps,
                     currentPresets,
                   ] = await Promise.all([
                     client.botList(),
                     client.request?.("brain.approval.get", {}),
+                    client.request?.("brain.computerUse.get", {}),
                     client.capabilityList?.(),
                     client.request?.("modelPreset.list", {}),
                   ]);
@@ -576,6 +581,10 @@ export function ApiBrainCard({
                   check(
                     apiModelOf(currentApproval?.brain) ?? undefined,
                     "Approval brain",
+                  );
+                  check(
+                    apiModelOf(currentComputerUse?.brain) ?? undefined,
+                    "Computer use brain",
                   );
                   for (const [slot, ref] of Object.entries(
                     currentCaps?.selections ?? {},

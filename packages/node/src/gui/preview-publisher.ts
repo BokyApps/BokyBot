@@ -33,11 +33,11 @@ import {
   ScreenPreviewFrameParamsSchema,
   type ScreenPreviewStartParams,
   ScreenPreviewStartParamsSchema,
-  ScreenPreviewStartResultSchema,
   type ScreenPreviewStopParams,
-  ScreenPreviewStopParamsSchema,
-  ScreenPreviewStopResultSchema,
 } from "./preview-wire.ts";
+
+/** Node-side bounded preview lease: auto-stops unless renewed by another `screen.preview.start`. */
+export const DEFAULT_PREVIEW_LEASE_MS = 65_000;
 
 export interface ScreenPreviewPublisherHandle {
   /** Stops any active preview stream and unsubscribes disconnect hooks. Idempotent. */
@@ -53,17 +53,22 @@ export interface ScreenPreviewPublisherOptions extends GuiToolOptions {
   tickTimeoutMs?: number;
   /** Override backpressure byte threshold. Default: 512 KiB. */
   maxBufferedBytes?: number;
+  /** Bounded node-side lease duration (ms) before auto-stop. Default: 65_000. */
+  leaseMs?: number;
 }
 
 interface ActiveSession {
   readonly sessionId: string;
-  readonly display: string | undefined;
-  readonly intervalMs: number;
-  readonly maxWidth: number;
-  readonly maxBytes: number;
+  display: string | undefined;
+  intervalMs: number;
+  maxWidth: number;
+  maxBytes: number;
   readonly abort: AbortController;
+  readonly linkSignal: AbortSignal | undefined;
   timer: ReturnType<typeof setTimeout> | undefined;
+  leaseTimer: ReturnType<typeof setTimeout> | undefined;
   inFlight: boolean;
+  polled: boolean;
   stopped: boolean;
   sinceSeq: number | undefined;
   lastEmittedSeq: number;
@@ -79,6 +84,7 @@ interface ResolvedPreviewDeps {
   readonly now: () => number;
   readonly tickTimeoutMs: number;
   readonly maxBufferedBytes: number;
+  readonly leaseMs?: number;
 }
 
 function resolvePreviewDeps(
@@ -112,6 +118,7 @@ function resolvePreviewDeps(
     tickTimeoutMs: options.tickTimeoutMs ?? 4_000,
     maxBufferedBytes:
       options.maxBufferedBytes ?? SCREEN_PREVIEW_MAX_BUFFERED_BYTES,
+    leaseMs: options.leaseMs ?? DEFAULT_PREVIEW_LEASE_MS,
   };
 }
 
@@ -146,6 +153,7 @@ export class ScreenPreviewPublisher implements ScreenPreviewPublisherHandle {
     linkSignal?: AbortSignal,
   ): { ok: boolean } {
     if (this.closed) return { ok: false };
+    if (linkSignal?.aborted) return { ok: false };
     if (
       !this.deps.enabled ||
       !this.deps.present ||
@@ -153,12 +161,30 @@ export class ScreenPreviewPublisher implements ScreenPreviewPublisherHandle {
     ) {
       return { ok: false };
     }
-    this.stopActive();
 
     const intervalMs = Math.max(
       200,
       Math.round(1000 / Math.min(5, Math.max(1, params.maxFps))),
     );
+
+    // Lease renewal for the same active session on the same connection.
+    const existing = this.session;
+    if (
+      existing !== undefined &&
+      !existing.stopped &&
+      existing.sessionId === params.sessionId &&
+      (existing.linkSignal === undefined || existing.linkSignal === linkSignal)
+    ) {
+      existing.display = params.display;
+      existing.intervalMs = intervalMs;
+      existing.maxWidth = params.maxWidth;
+      existing.maxBytes = params.maxBytes;
+      this.armLease(existing);
+      return { ok: true };
+    }
+
+    this.stopActive();
+
     const active: ActiveSession = {
       sessionId: params.sessionId,
       display: params.display,
@@ -166,8 +192,11 @@ export class ScreenPreviewPublisher implements ScreenPreviewPublisherHandle {
       maxWidth: params.maxWidth,
       maxBytes: params.maxBytes,
       abort: new AbortController(),
+      linkSignal,
       timer: undefined,
+      leaseTimer: undefined,
       inFlight: false,
+      polled: false,
       stopped: false,
       sinceSeq: undefined,
       lastEmittedSeq: 0,
@@ -178,9 +207,6 @@ export class ScreenPreviewPublisher implements ScreenPreviewPublisherHandle {
       const onAbort = () => {
         if (this.session === active) this.stopActive();
       };
-      if (linkSignal.aborted) {
-        return { ok: false };
-      }
       linkSignal.addEventListener("abort", onAbort, { once: true });
       active.abort.signal.addEventListener(
         "abort",
@@ -190,12 +216,26 @@ export class ScreenPreviewPublisher implements ScreenPreviewPublisherHandle {
     }
 
     this.session = active;
+    this.armLease(active);
     // Start first tick immediately on next microtask so start() replies { ok: true } first.
     active.timer = setTimeout(() => {
       void this.tick(active);
     }, 0);
     active.timer.unref?.();
     return { ok: true };
+  }
+
+  private armLease(active: ActiveSession): void {
+    if (active.leaseTimer !== undefined) {
+      clearTimeout(active.leaseTimer);
+    }
+    const leaseMs = Math.max(10, this.deps.leaseMs ?? DEFAULT_PREVIEW_LEASE_MS);
+    active.leaseTimer = setTimeout(() => {
+      if (this.session === active) {
+        this.stopActive();
+      }
+    }, leaseMs);
+    active.leaseTimer.unref?.();
   }
 
   stop(params: ScreenPreviewStopParams): { ok: true } {
@@ -217,7 +257,26 @@ export class ScreenPreviewPublisher implements ScreenPreviewPublisherHandle {
       clearTimeout(cur.timer);
       cur.timer = undefined;
     }
+    if (cur.leaseTimer !== undefined) {
+      clearTimeout(cur.leaseTimer);
+      cur.leaseTimer = undefined;
+    }
     cur.abort.abort();
+    if (
+      cur.polled &&
+      this.deps.enabled &&
+      this.deps.check(this.deps.endpoint)
+    ) {
+      void callHelper(
+        { id: randomUUID(), op: "preview_stop" },
+        {
+          endpoint: this.deps.endpoint,
+          timeoutMs: 1_000,
+          signal: new AbortController().signal,
+          transport: this.deps.transport,
+        },
+      ).catch(() => {});
+    }
   }
 
   close(): void {
@@ -258,6 +317,7 @@ export class ScreenPreviewPublisher implements ScreenPreviewPublisherHandle {
         return;
       }
 
+      active.polled = true;
       const res = await callHelper(
         {
           id: randomUUID(),
@@ -420,18 +480,12 @@ export function registerScreenPreviewPublisher(
     node.advertiseFeature(NODE_FEATURE_SCREEN_PREVIEW);
   }
 
-  node.registerCustomHubMethod(
-    SCREEN_PREVIEW_START_METHOD,
-    ScreenPreviewStartParamsSchema,
-    ScreenPreviewStartResultSchema,
-    async (params, link) => publisher.start(params, link.signal),
+  node.onHubRequest(SCREEN_PREVIEW_START_METHOD, async (params, link) =>
+    publisher.start(ScreenPreviewStartParamsSchema.parse(params), link.signal),
   );
 
-  node.registerCustomHubMethod(
-    SCREEN_PREVIEW_STOP_METHOD,
-    ScreenPreviewStopParamsSchema,
-    ScreenPreviewStopResultSchema,
-    async (params) => publisher.stop(params),
+  node.onHubRequest(SCREEN_PREVIEW_STOP_METHOD, async (params) =>
+    publisher.stop(params),
   );
 
   const offDisconnect = node.on("disconnected", () => {

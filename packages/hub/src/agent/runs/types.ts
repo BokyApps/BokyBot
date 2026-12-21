@@ -259,6 +259,13 @@ export interface AgentLoopOptions {
   };
   computerUse?: ComputerUseResolver | undefined;
   screenPreview?: Pick<ScreenPreviewService, "beginScreenCall"> | undefined;
+  hasActiveScreenSession?:
+    | ((
+        userId: UserId,
+        deviceId: DeviceId,
+        conversationId: ConversationId,
+      ) => boolean)
+    | undefined;
   terminalSessions?: Pick<TerminalSessions, "observe" | "redact"> & {
     find?: TerminalSessions["find"];
   };

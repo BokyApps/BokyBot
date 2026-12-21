@@ -303,4 +303,104 @@ describe("FrameBufferManager waitScreen & previewFrame", () => {
     expect(p5.status).toBe("stopped_override");
     expect("png" in p5).toBe(false);
   });
+
+  test("rejects and zeroes frame when visible window list changes mid-capture (short-lived popup TOCTOU)", async () => {
+    const override = new OverrideMonitor();
+    let calls = 0;
+    let capturedPng: Uint8Array | undefined;
+    const secondWindow: GuiWindow = {
+      id: "w3",
+      app: "Browser",
+      title: "Popup",
+      x: 10,
+      y: 10,
+      width: 400,
+      height: 300,
+      focused: true,
+    };
+    const backend: GuiBackend = {
+      async screenshot() {
+        capturedPng = solidPng(16, 16, 80, 90, 100);
+        return { png: capturedPng, width: 16, height: 16 };
+      },
+      async mouse() {
+        return { x: 0, y: 0 };
+      },
+      async keyboard() {},
+      async windows() {
+        calls += 1;
+        return {
+          displays: [],
+          windows:
+            calls % 2 === 1
+              ? [makeSafeWindow()]
+              : [makeSafeWindow(), secondWindow],
+        };
+      },
+    };
+
+    const mgr = new FrameBufferManager({ backend, override });
+    await expect(mgr.captureGuarded()).rejects.toMatchObject({
+      code: "gui_protected_app",
+    });
+    expect(capturedPng?.every((b) => b === 0)).toBe(true);
+    expect(mgr.buffer.size).toBe(0);
+
+    // previewFrame translates mid-capture window change to pixel-free paused_protected.
+    const prev = await mgr.previewFrame();
+    expect(prev.status).toBe("paused_protected");
+    expect("png" in prev).toBe(false);
+  });
+
+  test("expires and zeroes buffered frames after TTL and aborts waitScreen on AbortSignal", async () => {
+    let now = 10_000;
+    let shots = 0;
+    const override = new OverrideMonitor({ now: () => now });
+    const backend: GuiBackend = {
+      async screenshot() {
+        shots += 1;
+        return { png: solidPng(16, 16, 50, 50, 50), width: 16, height: 16 };
+      },
+      async mouse() {
+        return { x: 0, y: 0 };
+      },
+      async keyboard() {},
+      async windows() {
+        return { displays: [], windows: [makeSafeWindow()] };
+      },
+    };
+
+    const mgr = new FrameBufferManager({
+      backend,
+      override,
+      now: () => now,
+      frameTtlMs: 5_000,
+    });
+    await mgr.captureGuarded();
+    const bufferedRef = mgr.buffer.latest()?.png;
+    expect(mgr.buffer.size).toBe(1);
+
+    // Advance clock past TTL -> frame is zeroed and evicted.
+    now += 6_000;
+    expect(mgr.buffer.latest()).toBeUndefined();
+    expect(mgr.buffer.size).toBe(0);
+    expect(bufferedRef?.every((b) => b === 0)).toBe(true);
+
+    // waitScreen aborts immediately when signal fires without continuing to poll.
+    const abort = new AbortController();
+    const shotsBefore = shots;
+    const waitPromise = mgr.waitScreen({
+      mode: "change",
+      timeoutMs: 10_000,
+      pollMs: 200,
+      signal: abort.signal,
+    });
+    await Bun.sleep(20);
+    abort.abort();
+    await expect(waitPromise).rejects.toMatchObject({ code: "unsupported" });
+    const shotsAfterAbort = shots;
+    await Bun.sleep(80);
+    expect(shots).toBe(shotsAfterAbort);
+    expect(shotsAfterAbort - shotsBefore).toBeLessThanOrEqual(2);
+  });
 });

@@ -176,7 +176,7 @@ export function ComputerUseTooltip({ id }: { id: string }) {
   const [open, setOpen] = useState(false);
   const tipId = `${id}-cu-tip`;
   return (
-    <span className="relative inline-flex items-center">
+    <>
       <button
         type="button"
         aria-label="About the Computer Use brain"
@@ -195,22 +195,20 @@ export function ComputerUseTooltip({ id }: { id: string }) {
           ?
         </span>
       </button>
-      {open ? (
-        <div
-          id={tipId}
-          role="tooltip"
-          className="z-20 mt-1 w-72 max-w-[calc(100vw-2rem)] rounded-card border border-border bg-surface p-3 text-xs leading-relaxed text-fg shadow-md"
-        >
-          Fast screen grounding &amp; visual checks (~150–400ms) for GUI and
-          Desktop tools. Recommended: OpenRouter decision/grounding models (
-          <code>~typesafe/jev-latest</code>,{" "}
-          <code>~google/gemini-decision-latest</code>, UI-TARS) or fast vision
-          models (Gemini Flash / Helium, Haiku). Any vision-capable API,
-          harness, or local model works — when unset, each bot uses its own
-          brain.
-        </div>
-      ) : null}
-    </span>
+      <div
+        id={tipId}
+        role="note"
+        hidden={!open}
+        className="mt-1 w-full min-w-0 basis-full rounded-card border border-border bg-surface p-3 text-xs leading-relaxed text-fg shadow-sm"
+      >
+        Fast screen grounding &amp; visual checks (~150–400ms) for GUI and
+        Desktop tools. Recommended: OpenRouter decision/grounding models (
+        <code>~typesafe/jev-latest</code>,{" "}
+        <code>~google/gemini-decision-latest</code>, UI-TARS) or fast vision
+        models (Gemini Flash / Helium, Haiku). Any vision-capable API, harness,
+        or local model works — when unset, each bot uses its own brain.
+      </div>
+    </>
   );
 }
 

@@ -72,7 +72,9 @@ test("enforces owner check, active screen_session, feature flag, ephemeral forwa
 
   // Non-owner receives NotFound (no existence oracle).
   const intruder = fakeClient(otherId);
-  const watch = preview.handler.client?.methods["screen.preview.watch"] as (
+  const clientMethods = preview.handler.client?.methods;
+  if (!clientMethods) throw new Error("missing client methods");
+  const watch = clientMethods["screen.preview.watch"] as (
     conn: ClientConnection,
     params: { deviceId: DeviceId; conversationId: ConversationId },
   ) => Promise<{ ok: boolean; expiresAt: number | null }>;
@@ -109,7 +111,9 @@ test("enforces owner check, active screen_session, feature flag, ephemeral forwa
   const sessionId = nodeRequests[0]!.params.sessionId as string;
 
   // Frame from matching device forwards ephemerally; stale seq is dropped.
-  const onFrame = preview.handler.node?.methods["screen.preview.frame"] as (
+  const nodeMethods = preview.handler.node?.methods;
+  if (!nodeMethods) throw new Error("missing node methods");
+  const onFrame = nodeMethods["screen.preview.frame"] as (
     conn: unknown,
     params: Record<string, unknown>,
   ) => void;
@@ -187,7 +191,9 @@ test("stops stream when stopped_override arrives or when active screen call is o
 
   const endCall = preview.beginScreenCall(ownerId, deviceId, conversationId);
   const owner = fakeClient(ownerId);
-  const watch = preview.handler.client?.methods["screen.preview.watch"] as (
+  const clientMethods = preview.handler.client?.methods;
+  if (!clientMethods) throw new Error("missing client methods");
+  const watch = clientMethods["screen.preview.watch"] as (
     conn: ClientConnection,
     params: { deviceId: DeviceId; conversationId: ConversationId },
   ) => Promise<{ ok: boolean; expiresAt: number | null }>;
@@ -197,7 +203,9 @@ test("stops stream when stopped_override arrives or when active screen call is o
   });
   const sessionId = nodeRequests[0]!.params.sessionId as string;
 
-  const onFrame = preview.handler.node?.methods["screen.preview.frame"] as (
+  const nodeMethods = preview.handler.node?.methods;
+  if (!nodeMethods) throw new Error("missing node methods");
+  const onFrame = nodeMethods["screen.preview.frame"] as (
     conn: unknown,
     params: Record<string, unknown>,
   ) => void;
@@ -208,4 +216,137 @@ test("stops stream when stopped_override arrives or when active screen call is o
   expect(owner.frames.at(-1)?.status).toBe("stopped_override");
   expect(preview.activeSessionCount()).toBe(0);
   endCall();
+});
+
+test("re-checks authorization on every frame, tears down on natural expiry, and handles slow viewers cleanly", async () => {
+  const ownerId = "usr_owner" as UserId;
+  const deviceId = "dev_laptop3" as DeviceId;
+  const conversationId = "cnv_chat3" as ConversationId;
+  let nowMs = 1_000;
+  let sessionExpiresAt: number | null = 1_040;
+  const nodeRequests: Array<{
+    method: string;
+    params: Record<string, unknown>;
+  }> = [];
+
+  const preview = createScreenPreview({
+    storage: {
+      devices: {
+        get: () => ({ id: deviceId, userId: ownerId }) as never,
+      } as never,
+    },
+    registry: {
+      get: () =>
+        ({
+          features: new Set([NODE_FEATURE_SCREEN_PREVIEW]),
+          conn: {
+            request: async (
+              method: string,
+              params: Record<string, unknown>,
+            ) => {
+              nodeRequests.push({ method, params });
+              return { ok: true };
+            },
+          },
+        }) as never,
+    },
+    hasActiveScreenSession: () =>
+      sessionExpiresAt !== null && sessionExpiresAt > nowMs
+        ? sessionExpiresAt
+        : null,
+    logger: silentLogger,
+    now: () => nowMs,
+    leaseRenewMs: 0,
+  });
+
+  const clientMethods = preview.handler.client?.methods;
+  const nodeMethods = preview.handler.node?.methods;
+  if (!clientMethods || !nodeMethods) throw new Error("missing methods");
+  const watch = clientMethods["screen.preview.watch"] as (
+    conn: ClientConnection,
+    params: { deviceId: DeviceId; conversationId: ConversationId },
+  ) => Promise<{ ok: boolean; expiresAt: number | null }>;
+  const onFrame = nodeMethods["screen.preview.frame"] as (
+    conn: unknown,
+    params: Record<string, unknown>,
+  ) => void;
+
+  // 1) Natural expiry timer tears down session when expiresAt passes.
+  const viewer1 = fakeClient(ownerId);
+  expect(await watch(viewer1.conn, { deviceId, conversationId })).toEqual({
+    ok: true,
+    expiresAt: 1_040,
+  });
+  nowMs = 1_050;
+  await Bun.sleep(60);
+  expect(preview.activeSessionCount()).toBe(0);
+  expect(viewer1.frames.at(-1)?.status).toBe("ended");
+  expect(nodeRequests.at(-1)?.method).toBe("screen.preview.stop");
+
+  // 2) Frame handler re-checks authorization and tears down immediately if revoked mid-stream.
+  nowMs = 2_000;
+  sessionExpiresAt = 20_000;
+  const viewer2 = fakeClient(ownerId);
+  expect(await watch(viewer2.conn, { deviceId, conversationId })).toEqual({
+    ok: true,
+    expiresAt: 20_000,
+  });
+  const sid2 = nodeRequests.at(-1)!.params.sessionId as string;
+  sessionExpiresAt = null;
+  onFrame(
+    { identity: { deviceId } },
+    {
+      sessionId: sid2,
+      seq: 1,
+      ts: 2_001,
+      status: "frame",
+      mediaType: "image/png",
+      data: "aGVsbG8=",
+      width: 640,
+      height: 360,
+    },
+  );
+  expect(preview.activeSessionCount()).toBe(0);
+  expect(viewer2.frames.at(-1)?.status).toBe("ended");
+  expect(nodeRequests.at(-1)?.method).toBe("screen.preview.stop");
+
+  // 3) Slow viewer gets drop-oldest tolerance then clean ended notification on persistent failure.
+  nowMs = 3_000;
+  sessionExpiresAt = 30_000;
+  let notifyCalls = 0;
+  const slowFrames: ScreenPreviewClientFrame[] = [];
+  const slowConn = {
+    identity: { userId: ownerId, sessionId: "s-slow" },
+    notify: (_method: string, params: ScreenPreviewClientFrame) => {
+      notifyCalls++;
+      if (params.status === "ended") {
+        slowFrames.push(params);
+        return true;
+      }
+      return false;
+    },
+  } as unknown as ClientConnection;
+  expect(await watch(slowConn, { deviceId, conversationId })).toEqual({
+    ok: true,
+    expiresAt: 30_000,
+  });
+  const sid3 = nodeRequests.at(-1)!.params.sessionId as string;
+  for (let seq = 1; seq <= 3; seq++) {
+    onFrame(
+      { identity: { deviceId } },
+      {
+        sessionId: sid3,
+        seq,
+        ts: 3_000 + seq,
+        status: "frame",
+        mediaType: "image/png",
+        data: "aGVsbG8=",
+        width: 640,
+        height: 360,
+      },
+    );
+  }
+  expect(notifyCalls).toBe(4); // 3 failed frames + 1 ended notification
+  expect(slowFrames.at(-1)?.status).toBe("ended");
+  expect(preview.activeSessionCount()).toBe(0);
 });

@@ -17,6 +17,7 @@ import {
   type Provider,
   type UserId,
 } from "@bokybot/protocol";
+import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import type {
   FetchLike,
   LlmProvider,
@@ -47,10 +48,16 @@ export type ComputerUseBackend =
 export interface ComputerUseResolverDeps {
   storage: Pick<Storage, "providers" | "runtimeSettings">;
   capabilityFetch: (provider: Provider) => FetchLike;
+  /** Owner userId that owns the Hub-wide `computer_use_brain` singleton (defaults to `BOOTSTRAP_USER_ID`). */
+  ownerUserId?: UserId;
   resolveApiModel?: (
     userId: UserId,
     ref: { providerId: Provider["id"]; model: string },
+    requester?: UserId,
   ) => ResolvedProviderModel | null;
+  resolveHarnessBrain?: (
+    brain: BotBrain,
+  ) => { model: string; llm: LlmProvider; providerId?: string } | null;
   fallbackMainModel?: (
     bot: Bot,
     userId: UserId,
@@ -89,16 +96,34 @@ export function createComputerUseResolver(deps: ComputerUseResolverDeps) {
     return client;
   };
 
+  const ownerUserId = deps.ownerUserId ?? BOOTSTRAP_USER_ID;
+
   const resolveFromBrain = (
     userId: UserId,
     brain: BotBrain,
     fromDedicatedSlot: boolean,
   ): ComputerUseBackend | null => {
     const norm = normalizeBrain(brain);
+    if (norm.kind === "harness") {
+      const resolved = deps.resolveHarnessBrain?.(norm);
+      if (!resolved) return null;
+      return {
+        kind: "vision_llm",
+        model: resolved.model,
+        providerId:
+          resolved.providerId ?? `harness:${norm.runtimeId}:${norm.accountId}`,
+        llm: resolved.llm,
+        fromDedicatedSlot,
+      };
+    }
     if (norm.kind !== "api" || !norm.providerId || !norm.model) {
       return null;
     }
-    const p = deps.storage.providers.getUsable(userId, norm.providerId);
+    const providerOwnerId = fromDedicatedSlot ? ownerUserId : userId;
+    const p = deps.storage.providers.getUsable(
+      providerOwnerId,
+      norm.providerId,
+    );
     if (!p) return null;
     if (p.models.length > 0 && !p.models.includes(norm.model)) return null;
     if (!modelEnabled(norm.model, p.modelFilter)) return null;
@@ -113,10 +138,14 @@ export function createComputerUseResolver(deps: ComputerUseResolverDeps) {
       };
     }
 
-    const resolved = deps.resolveApiModel?.(userId, {
-      providerId: norm.providerId,
-      model: norm.model,
-    });
+    const resolved = deps.resolveApiModel?.(
+      providerOwnerId,
+      {
+        providerId: norm.providerId,
+        model: norm.model,
+      },
+      userId,
+    );
     if (!resolved) return null;
     return {
       kind: "vision_llm",
@@ -129,8 +158,10 @@ export function createComputerUseResolver(deps: ComputerUseResolverDeps) {
 
   return {
     resolve(userId: UserId, bot: Bot): ComputerUseBackend | null {
+      const canUseOwnerSlot =
+        userId === ownerUserId || bot.userId === ownerUserId;
       const configured = deps.storage.runtimeSettings.computerUseBrainRef();
-      if (configured) {
+      if (configured && canUseOwnerSlot) {
         const dedicated = resolveFromBrain(userId, configured, true);
         if (dedicated) return dedicated;
       }
@@ -143,6 +174,10 @@ export function createComputerUseResolver(deps: ComputerUseResolverDeps) {
           llm: fallback.llm,
           fromDedicatedSlot: false,
         };
+      }
+      if (bot.brain) {
+        const fromBotBrain = resolveFromBrain(userId, bot.brain, false);
+        if (fromBotBrain) return fromBotBrain;
       }
       return null;
     },

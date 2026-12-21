@@ -764,7 +764,8 @@ export class WaylandBackend implements GuiBackend {
             } catch (error) {
               if (
                 error instanceof GuiBackendError &&
-                (error.code === "no_consent" ||
+                (error.code === "display_not_found" ||
+                  error.code === "no_consent" ||
                   error.code === "kill_switch" ||
                   error.code === "user_intervened")
               ) {
@@ -842,23 +843,40 @@ export class WaylandBackend implements GuiBackend {
     const target = this.logicalTargetFor(
       { width: raw.width, height: raw.height },
       effectiveDisplay,
+      requestedDisplay,
     );
     let rgba = raw.rgba;
     let width = raw.width;
     let height = raw.height;
-    if (target !== undefined) {
-      rgba = downscaleRgba(rgba, width, height, target.width, target.height);
-      width = target.width;
-      height = target.height;
-    }
-    let png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
-    if (png.byteLength > MAX_PNG_BYTES && width > 1280) {
-      const fittedW = 1280;
-      const fittedH = Math.max(1, Math.round((height * fittedW) / width));
-      rgba = downscaleRgba(rgba, width, height, fittedW, fittedH);
-      width = fittedW;
-      height = fittedH;
+    let png: Uint8Array;
+    try {
+      if (target !== undefined) {
+        const scaled = downscaleRgba(
+          rgba,
+          width,
+          height,
+          target.width,
+          target.height,
+        );
+        rgba.fill(0);
+        rgba = scaled;
+        width = target.width;
+        height = target.height;
+      }
       png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
+      if (png.byteLength > MAX_PNG_BYTES && width > 1280) {
+        const fittedW = 1280;
+        const fittedH = Math.max(1, Math.round((height * fittedW) / width));
+        const scaled = downscaleRgba(rgba, width, height, fittedW, fittedH);
+        rgba.fill(0);
+        rgba = scaled;
+        width = fittedW;
+        height = fittedH;
+        png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
+      }
+    } finally {
+      rgba.fill(0);
+      raw.rgba.fill(0);
     }
     if (png.byteLength > MAX_PNG_BYTES) {
       throw new GuiBackendError("unsupported", "the screenshot is too large");
@@ -982,12 +1000,27 @@ export class WaylandBackend implements GuiBackend {
 
   a11yAct = (req: A11yActRequest) => this.atspiA11y.a11yAct(req);
 
+  /** Releases active native capture clients without closing the D-Bus session. */
+  releaseCapture(): void {
+    try {
+      this.screencopy?.close();
+    } catch {
+      // Already closed.
+    }
+    try {
+      this.pipewire?.close();
+    } catch {
+      // Already closed.
+    }
+    this.screencopyUnavailable = false;
+    this.pipewireUnavailable = false;
+  }
+
   /** Closes the bus connection, native capture clients, virtual input client, and AT-SPI2 client. */
   close(): void {
     this.atspiA11y.close();
     this.virtualInput?.close();
-    this.screencopy?.close();
-    this.pipewire?.close();
+    this.releaseCapture();
     this.forgetSession();
     const connection = this.connectionPromise;
     this.connectionPromise = undefined;
@@ -1309,15 +1342,18 @@ export class WaylandBackend implements GuiBackend {
   private logicalTargetFor(
     size: { width: number; height: number },
     display: string | undefined,
+    requestedDisplay: string | undefined = display,
   ): { width: number; height: number } | undefined {
     const displays = this.lastDisplays;
     if (displays.length === 0) return undefined;
-    const candidate =
+    let candidate =
       display !== undefined
-        ? displays.find((d) => d.id === display)
-        : displays.length === 1
-          ? displays[0]
-          : displays.find((d) => d.primary);
+        ? displays.find((d) => d.id === display || d.name === display)
+        : undefined;
+    if (candidate === undefined && requestedDisplay === undefined) {
+      candidate =
+        displays.length === 1 ? displays[0] : displays.find((d) => d.primary);
+    }
     if (
       candidate !== undefined &&
       candidate.width > 0 &&
@@ -1514,7 +1550,7 @@ export class WaylandBackend implements GuiBackend {
         },
         () => {
           if (this.session === session) this.session = undefined;
-          this.pipewire?.onSessionClosed();
+          this.pipewire?.onSessionClosed(handle);
           this.override?.onPortalSessionClosed();
           void session.unsubscribe();
         },

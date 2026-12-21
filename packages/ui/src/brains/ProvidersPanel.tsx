@@ -843,7 +843,11 @@ export function RemovalImpact({
   const approvals =
     brains.approval?.kind === "api" &&
     brains.approval.providerId === provider.id;
-  if (!approvals && affected.length === 0) return <p>No bot uses it.</p>;
+  const computerUse =
+    brains.computerUse?.kind === "api" &&
+    brains.computerUse.providerId === provider.id;
+  if (!approvals && !computerUse && affected.length === 0)
+    return <p>No bot uses it.</p>;
   return (
     <>
       {affected.length > 0 ? (
@@ -862,26 +866,40 @@ export function RemovalImpact({
       {approvals ? (
         <p>It is the Approval brain: pick another brain for approvals.</p>
       ) : null}
+      {computerUse ? (
+        <p>
+          It is the Computer Use brain: pick another brain for computer use, or
+          bots will fall back to their own brain.
+        </p>
+      ) : null}
     </>
   );
 }
 
 /**
  * DF-59: the model a provider card's select shows: the owner's pick, then the given brain's
- * (OB-89: the Approval brain's, where it is on this provider), then the first enabled one. A pick the model filter has since hidden is skipped,
+ * (OB-89: the Approval brain's, or the Computer Use brain's, where it is on this provider),
+ * then the first enabled one. A pick the model filter has since hidden is skipped,
  * so the select and the request never disagree (the Hub refuses a disabled model).
  */
 export function defaultModel(
   p: ProviderView,
   picked: string | undefined,
   current: BotBrain | null,
+  secondary?: BotBrain | null,
 ): string | undefined {
   const enabled = p.models.filter((m) => modelEnabled(m, p.modelFilter));
   const own =
     current?.kind === "api" && current.providerId === p.id
       ? current.model
       : undefined;
-  return [picked, own].find((m) => m && enabled.includes(m)) ?? enabled[0];
+  const second =
+    secondary?.kind === "api" && secondary.providerId === p.id
+      ? secondary.model
+      : undefined;
+  return (
+    [picked, own, second].find((m) => m && enabled.includes(m)) ?? enabled[0]
+  );
 }
 
 /** A failed call, in one sentence that names the action, never an id or the Hub's words. */

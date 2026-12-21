@@ -632,6 +632,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       ...(options.screenPreview
         ? { screenPreview: options.screenPreview }
         : {}),
+      ...(options.hasActiveScreenSession
+        ? { hasActiveScreenSession: options.hasActiveScreenSession }
+        : {}),
       ...(options.attachments ? { attachments: options.attachments } : {}),
       terminalSessions: options.terminalSessions,
       runSudo: options.runSudo,

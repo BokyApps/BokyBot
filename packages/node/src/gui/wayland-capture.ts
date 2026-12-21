@@ -251,6 +251,11 @@ export function createLibcShmBuffer(size: number): WaylandShmBuffer {
     },
     close() {
       if (closed) return;
+      try {
+        view.fill(0);
+      } catch {
+        // Ignore if already unmapped.
+      }
       closed = true;
       libc.symbols.munmap(mapped, BigInt(size));
       libc.symbols.close(fd);
@@ -751,12 +756,13 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
       throw new GuiBackendError("no_backend", "no Wayland outputs available");
     }
     if (display !== undefined) {
-      const exact = this.outputs.find(
-        (o) =>
-          o.name === display ||
-          `wl-output-${o.globalName}` === display ||
-          String(o.globalName) === display,
-      );
+      const exact =
+        this.outputs.find(
+          (o) =>
+            o.name === display ||
+            `wl-output-${o.globalName}` === display ||
+            String(o.globalName) === display,
+        ) ?? this.outputs.find((_o, idx) => String(idx) === display);
       if (exact === undefined) {
         throw new GuiBackendError("display_not_found", display);
       }
@@ -845,6 +851,11 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
         // Transport may already be closed.
       }
     }
+    try {
+      pool.shm.readBytes().fill(0);
+    } catch {
+      // Already closed.
+    }
     pool.shm.close();
   }
 
@@ -878,6 +889,7 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
     const formats: number[] = [];
     let constraintsDone = false;
     let stopped = false;
+    let frameCreated = false;
 
     try {
       await this.readUntil(
@@ -923,6 +935,7 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
           { kind: "u32", value: frameId },
         ]),
       );
+      frameCreated = true;
       this.sendRaw(
         encodeWaylandMessage(frameId, EXT_FRAME_ATTACH_BUFFER, [
           { kind: "u32", value: pool.bufferId },
@@ -973,14 +986,16 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
         );
       }
 
+      const shmBytes = pool.shm.readBytes();
       const normalized = normalizeShmPixelsToRgba(
-        pool.shm.readBytes(),
+        shmBytes,
         width,
         height,
         stride,
         format,
         { transform: frameTransform },
       );
+      shmBytes.fill(0);
       return {
         rgba: normalized.rgba,
         width: normalized.width,
@@ -989,7 +1004,9 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
       };
     } finally {
       try {
-        this.sendRaw(encodeWaylandMessage(frameId, EXT_FRAME_DESTROY, []));
+        if (frameCreated) {
+          this.sendRaw(encodeWaylandMessage(frameId, EXT_FRAME_DESTROY, []));
+        }
         this.sendRaw(encodeWaylandMessage(sessionId, EXT_SESSION_DESTROY, []));
         this.sendRaw(encodeWaylandMessage(sourceId, EXT_SOURCE_DESTROY, []));
       } catch {
@@ -1094,8 +1111,9 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
         throw new GuiBackendError("unsupported", "wlr-screencopy copy failed");
       }
 
+      const shmBytes = pool.shm.readBytes();
       const normalized = normalizeShmPixelsToRgba(
-        pool.shm.readBytes(),
+        shmBytes,
         width,
         height,
         stride,
@@ -1105,6 +1123,7 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
           transform: output.transform,
         },
       );
+      shmBytes.fill(0);
       return {
         rgba: normalized.rgba,
         width: normalized.width,

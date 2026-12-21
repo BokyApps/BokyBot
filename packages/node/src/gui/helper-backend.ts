@@ -406,6 +406,17 @@ export class X11Backend implements GuiBackend {
     })();
   }
 
+  /** Releases active native X11 capture / SHM resources without stopping the `xinput` watcher. */
+  releaseCapture(): void {
+    const client = this.captureClient;
+    this.captureClient = undefined;
+    try {
+      client?.close();
+    } catch {
+      // Already closed.
+    }
+  }
+
   /** Kills the `xinput` key watcher, detaches native X11 SHM, and closes AT-SPI2. */
   stop(): void {
     this.watcherStopped = true;
@@ -416,11 +427,7 @@ export class X11Backend implements GuiBackend {
     } catch {
       // Already exited.
     }
-    try {
-      this.captureClient?.close();
-    } catch {
-      // Already closed.
-    }
+    this.releaseCapture();
     this.atspiA11y.close();
   }
 
@@ -447,14 +454,22 @@ export class X11Backend implements GuiBackend {
     let width = frame.width;
     let height = frame.height;
     let rgba = frame.rgba;
-    let png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
-    if (png.byteLength > MAX_PNG_BYTES && width > 1280) {
-      const fittedW = 1280;
-      const fittedH = Math.max(1, Math.round((height * fittedW) / width));
-      rgba = downscaleRgba(rgba, width, height, fittedW, fittedH);
-      width = fittedW;
-      height = fittedH;
+    let png: Uint8Array;
+    try {
       png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
+      if (png.byteLength > MAX_PNG_BYTES && width > 1280) {
+        const fittedW = 1280;
+        const fittedH = Math.max(1, Math.round((height * fittedW) / width));
+        const scaled = downscaleRgba(rgba, width, height, fittedW, fittedH);
+        rgba.fill(0);
+        rgba = scaled;
+        width = fittedW;
+        height = fittedH;
+        png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
+      }
+    } finally {
+      rgba.fill(0);
+      frame.rgba.fill(0);
     }
     if (png.byteLength > MAX_PNG_BYTES) {
       throw new GuiBackendError("unsupported", "the capture is too large");

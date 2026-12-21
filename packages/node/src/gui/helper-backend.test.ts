@@ -516,4 +516,77 @@ describe("N-20 the X11 desktop", () => {
     expect(clicks).toEqual(["/btn", "/btn"]);
     expect(vaultQueries).toEqual([]);
   });
+
+  test("X11Backend.releaseCapture() closes captureClient without killing the xinput double-Escape watcher, and screenshot() zeroes raw RGBA", async () => {
+    const override = new OverrideMonitor();
+    let watcherKilled = false;
+    let captureCloses = 0;
+    let streamController:
+      | ReadableStreamDefaultController<Uint8Array>
+      | undefined;
+    const stdout = new ReadableStream<Uint8Array>({
+      start(c) {
+        streamController = c;
+      },
+    });
+    const rawRgba = new Uint8Array(4 * 4 * 4).fill(123);
+    const backend = new X11Backend({
+      display: DISPLAY,
+      override,
+      spawnKeyWatcher: () => ({
+        stdout,
+        kill() {
+          watcherKilled = true;
+        },
+      }),
+      captureClient: {
+        async capture() {
+          return { rgba: rawRgba, width: 4, height: 4 };
+        },
+        close() {
+          captureCloses += 1;
+        },
+      },
+    });
+    cleanups.push(() => backend.stop());
+
+    backend.start();
+    const unsub = override.addTripListener(() => {
+      backend.releaseCapture();
+    });
+    cleanups.push(unsub);
+
+    const shot = await backend.screenshot();
+    expect(shot.width).toBe(4);
+    expect(rawRgba.every((b) => b === 0)).toBe(true);
+
+    const enc = new TextEncoder();
+    const sendDoubleEsc = () => {
+      streamController?.enqueue(
+        enc.encode(
+          "EVENT type 13 (RawKeyPress)\n    detail: 9\nEVENT type 13 (RawKeyPress)\n    detail: 9\n",
+        ),
+      );
+    };
+
+    // First double-Escape trips override -> releaseCapture() closes captureClient,
+    // but xinput watcher stays alive!
+    sendDoubleEsc();
+    await Bun.sleep(20);
+    expect(override.check()).toEqual({ ok: false, code: "kill_switch" });
+    expect(captureCloses).toBe(1);
+    expect(watcherKilled).toBe(false);
+
+    // Resume and send a SECOND double-Escape -> watcher still trips!
+    override.resume();
+    expect(override.check()).toEqual({ ok: true });
+    sendDoubleEsc();
+    await Bun.sleep(20);
+    expect(override.check()).toEqual({ ok: false, code: "kill_switch" });
+    expect(watcherKilled).toBe(false);
+
+    // stop() kills the watcher cleanly.
+    backend.stop();
+    expect(watcherKilled).toBe(true);
+  });
 });

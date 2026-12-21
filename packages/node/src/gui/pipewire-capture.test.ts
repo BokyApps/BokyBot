@@ -7,9 +7,13 @@ import { OverrideMonitor } from "./override.ts";
 import {
   buildSpaVideoRawFormatPod,
   convertSpaRawVideoToRgba,
+  createLibPipeWireDriver,
   type PipeWireDriver,
+  type PipeWireFfiAdapter,
   PipeWireScreenCastCapture,
   parseSpaVideoFormatPod,
+  SPA_CHUNK_FLAG_CORRUPTED,
+  SPA_DATA_MemPtr,
   SPA_FORMAT_VIDEO_format,
   SPA_FORMAT_VIDEO_size,
   SPA_PARAM_Format,
@@ -350,5 +354,293 @@ describe("PipeWireScreenCastCapture lifecycle", () => {
     await expect(
       pw.capture({ connection: bus.connection }),
     ).rejects.toMatchObject({ code: "no_backend" });
+  });
+
+  test("selects stream index by display on multi-monitor sessions and rejects out-of-range display", async () => {
+    const bus = makeFakePortalBus({ pwFd: 91 });
+    const openedNodeIds: number[] = [];
+    const driver: PipeWireDriver = {
+      isAvailable: () => true,
+      openStream(_fd, nodeId) {
+        openedNodeIds.push(nodeId);
+        return {
+          async grabFrame() {
+            return {
+              rgba: Uint8Array.of(nodeId & 0xff, 1, 2, 255),
+              width: 1,
+              height: 1,
+            };
+          },
+          close() {},
+        };
+      },
+    };
+
+    const pw = new PipeWireScreenCastCapture({ driver });
+    const multiSession = {
+      handle: "/existing/multi",
+      streams: [
+        { nodeId: 101, width: 1920, height: 1080 },
+        { nodeId: 202, width: 2560, height: 1440 },
+      ],
+    };
+
+    const f1 = await pw.capture({
+      connection: bus.connection,
+      existingSession: multiSession,
+      display: "1",
+    });
+    expect(openedNodeIds).toEqual([202]);
+    expect(f1.display).toBe("1");
+
+    await expect(
+      pw.capture({
+        connection: bus.connection,
+        existingSession: multiSession,
+        display: "5",
+      }),
+    ).rejects.toMatchObject({ code: "display_not_found" });
+
+    pw.close();
+  });
+
+  test("onSessionClosed matches handle before dropping standalone session, sends Session.Close, and close() mid-await never stores dead session", async () => {
+    const stateDir = makeTempDir();
+    const bus = makeFakePortalBus({ pwFd: 66, nodeId: 55 });
+    let streamClosed = 0;
+    const driver: PipeWireDriver = {
+      isAvailable: () => true,
+      openStream() {
+        return {
+          async grabFrame() {
+            return {
+              rgba: Uint8Array.of(1, 2, 3, 255),
+              width: 1,
+              height: 1,
+            };
+          },
+          close() {
+            streamClosed += 1;
+          },
+        };
+      },
+    };
+
+    const pw = new PipeWireScreenCastCapture({
+      driver,
+      stateDir,
+      randomToken: () => "tok_lifecycle",
+    });
+
+    await pw.capture({ connection: bus.connection });
+    // Closing an unrelated RemoteDesktop handle must NOT drop the standalone ScreenCast session.
+    pw.onSessionClosed("/org/freedesktop/portal/desktop/session/other/rd");
+    expect(streamClosed).toBe(0);
+    expect(bus.calls.filter((c) => c.member === "Close")).toHaveLength(0);
+
+    // Calling onSessionClosed() with no handle drops standalone AND sends Session.Close.
+    pw.onSessionClosed();
+    expect(streamClosed).toBe(1);
+    expect(bus.calls.filter((c) => c.member === "Close")).toHaveLength(1);
+
+    // Racing close() during Start await must NOT store a dead standalone session and must close it.
+    let releaseStart: (() => void) | undefined;
+    const origCall = bus.connection.call.bind(bus.connection);
+    const delayedConn: DBusConnection = {
+      ...bus.connection,
+      async call(msg, opts) {
+        if (msg.member === "Start") {
+          await new Promise<void>((resolve) => {
+            releaseStart = resolve;
+          });
+        }
+        return origCall(msg, opts);
+      },
+    };
+
+    const pw2 = new PipeWireScreenCastCapture({
+      driver,
+      stateDir,
+      randomToken: () => "tok_race",
+    });
+    const pending = pw2.capture({ connection: delayedConn });
+    while (releaseStart === undefined) {
+      await Bun.sleep(5);
+    }
+    pw2.close();
+    releaseStart();
+    await expect(pending).rejects.toMatchObject({ code: "no_backend" });
+    // Portal session created during the aborted start must be closed via Session.Close.
+    expect(
+      bus.calls.filter((c) => c.member === "Close").length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("createLibPipeWireDriver spa_buffer layout, bounds, and stale drain", () => {
+  test("reads 24-byte spa_buffer offsets (4 & 16), enforces maxsize/corrupted bounds, drains stale buffers before grab, and picks newest in onProcess", async () => {
+    const memory = new Map<number, Uint8Array>();
+    let nextAddr = 0x1000;
+    const alloc = (bytes: Uint8Array): number => {
+      const addr = nextAddr;
+      nextAddr += 0x1000;
+      memory.set(addr, bytes);
+      return addr;
+    };
+
+    const makeBuffer = (opts: {
+      r: number;
+      g: number;
+      b: number;
+      maxSize?: number;
+      chunkOffset?: number;
+      chunkSize?: number;
+      chunkFlags?: number;
+    }): number => {
+      // 1x1 BGRx pixel = 4 bytes
+      const pixelBuf = Uint8Array.of(opts.b, opts.g, opts.r, 0);
+      const dataPtr = alloc(pixelBuf);
+
+      const chunkBuf = new Uint8Array(16);
+      const cv = new DataView(chunkBuf.buffer);
+      cv.setUint32(0, opts.chunkOffset ?? 0, true);
+      cv.setUint32(4, opts.chunkSize ?? 4, true);
+      cv.setInt32(8, 4, true);
+      cv.setInt32(12, opts.chunkFlags ?? 0, true);
+      const chunkPtr = alloc(chunkBuf);
+
+      const spaDataBuf = new Uint8Array(40);
+      const dv = new DataView(spaDataBuf.buffer);
+      dv.setUint32(0, SPA_DATA_MemPtr, true);
+      dv.setUint32(20, opts.maxSize ?? 4, true);
+      dv.setBigUint64(24, BigInt(dataPtr), true);
+      dv.setBigUint64(32, BigInt(chunkPtr), true);
+      const datasPtr = alloc(spaDataBuf);
+
+      // Exact 24-byte struct spa_buffer: n_metas@0, n_datas@4, metas@8, datas@16.
+      const spaBuf = new Uint8Array(24);
+      const sbv = new DataView(spaBuf.buffer);
+      sbv.setUint32(0, 0, true);
+      sbv.setUint32(4, 1, true);
+      sbv.setBigUint64(8, 0n, true);
+      sbv.setBigUint64(16, BigInt(datasPtr), true);
+      const spaBufPtr = alloc(spaBuf);
+
+      const pwBuf = new Uint8Array(24);
+      new DataView(pwBuf.buffer).setBigUint64(0, BigInt(spaBufPtr), true);
+      return alloc(pwBuf);
+    };
+
+    const formatPod = buildNegotiatedSpaFormatPod(SPA_VIDEO_FORMAT_BGRx, 1, 1);
+    const formatPodPtr = alloc(formatPod);
+
+    const callbacks: Array<(...args: unknown[]) => void> = [];
+    const queuedToStream: number[] = [];
+    const requeued: Array<number | bigint> = [];
+    let iterateStep = 0;
+
+    const staleOldBuf = makeBuffer({ r: 1, g: 1, b: 1 }); // queued BEFORE grabFrame
+    const badMaxSizeBuf = makeBuffer({
+      r: 2,
+      g: 2,
+      b: 2,
+      maxSize: 2,
+      chunkSize: 4,
+    });
+    const corruptedBuf = makeBuffer({
+      r: 3,
+      g: 3,
+      b: 3,
+      chunkFlags: SPA_CHUNK_FLAG_CORRUPTED,
+    });
+    const olderFreshBuf = makeBuffer({ r: 10, g: 20, b: 30 });
+    const newestFreshBuf = makeBuffer({ r: 99, g: 88, b: 77 });
+
+    // Pre-seed stale buffer before grabFrame() starts (simulates SEC-40 pre-check frame).
+    queuedToStream.push(staleOldBuf);
+
+    const adapter: PipeWireFfiAdapter = {
+      symbols: {
+        pw_init: () => {},
+        pw_main_loop_new: () => 1,
+        pw_main_loop_get_loop: () => 2,
+        pw_main_loop_destroy: () => {},
+        pw_context_new: () => 3,
+        pw_context_connect_fd: () => 4,
+        pw_context_destroy: () => {},
+        pw_core_disconnect: () => 0,
+        pw_stream_new: () => 5,
+        pw_stream_add_listener: () => {},
+        pw_stream_connect: () => 0,
+        pw_stream_disconnect: () => 0,
+        pw_stream_destroy: () => {},
+        pw_stream_dequeue_buffer: () => queuedToStream.shift() ?? 0,
+        pw_stream_queue_buffer: (_s, buf) => {
+          requeued.push(buf);
+          return 0;
+        },
+        pw_loop_iterate: () => {
+          iterateStep += 1;
+          const onParamChanged = callbacks[1];
+          const onProcess = callbacks[2];
+          if (iterateStep === 1) {
+            // Drain phase: negotiate format and fire onProcess with staleOldBuf (must be discarded!)
+            onParamChanged?.(0, SPA_PARAM_Format, formatPodPtr);
+            onProcess?.(0);
+            return 1;
+          }
+          if (iterateStep === 2) return 0; // finish drain loop
+          if (iterateStep === 3) {
+            // Invalid chunks (maxsize violation + corrupted) must be skipped safely.
+            queuedToStream.push(badMaxSizeBuf);
+            onProcess?.(0);
+            queuedToStream.push(corruptedBuf);
+            onProcess?.(0);
+            return 1;
+          }
+          if (iterateStep === 4) {
+            // Two fresh buffers arrive together: onProcess must requeue olderFreshBuf and decode newestFreshBuf.
+            queuedToStream.push(olderFreshBuf, newestFreshBuf);
+            onProcess?.(0);
+            return 1;
+          }
+          return 0;
+        },
+      },
+      toArrayBuffer(ptr, byteOffset, byteLength) {
+        const mem = memory.get(Number(ptr));
+        if (mem === undefined) {
+          throw new Error(`invalid pointer 0x${Number(ptr).toString(16)}`);
+        }
+        if (byteOffset + byteLength > mem.byteLength) {
+          throw new Error(
+            `out-of-bounds read: ${byteOffset}+${byteLength} > ${mem.byteLength}`,
+          );
+        }
+        return new Uint8Array(mem.subarray(byteOffset, byteOffset + byteLength))
+          .buffer;
+      },
+      ptr(buf) {
+        return alloc(buf);
+      },
+      createCallback(fn) {
+        const idx = callbacks.push(fn);
+        return { ptr: idx, close() {} };
+      },
+    };
+
+    const driver = createLibPipeWireDriver(() => adapter);
+    const handle = driver.openStream(999, 42);
+    const frame = await handle.grabFrame(500);
+    // Must have skipped staleOldBuf, badMaxSizeBuf, corruptedBuf, and olderFreshBuf -> got newestFreshBuf!
+    expect(Array.from(frame.rgba)).toEqual([99, 88, 77, 255]);
+    expect(requeued).toEqual([
+      staleOldBuf,
+      badMaxSizeBuf,
+      corruptedBuf,
+      olderFreshBuf,
+      newestFreshBuf,
+    ]);
+    handle.close();
   });
 });

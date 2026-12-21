@@ -7,44 +7,23 @@
  * strictly AFTER `ctx.authorize(...)` succeeds and BEFORE `ctx.router.call(...)`, so nodes never
  * receive unknown arguments.
  */
-import type { ToolDef } from "@bokybot/protocol";
-import { z } from "zod";
+import { ComputerUseTargetSchema, type ToolDef } from "@bokybot/protocol";
 
-const TARGET_ZOD = z
-  .string()
-  .min(1)
-  .max(400)
-  .optional()
-  .describe(
-    "Semantic description of the UI element to target (resolved automatically by the Computer Use brain after authorization). Omit if passing ref or x/y.",
-  );
+const TARGET_ZOD = ComputerUseTargetSchema.optional().describe(
+  "Semantic description of the UI element to target (resolved automatically by the Computer Use brain after authorization). Omit if passing ref or x/y.",
+);
 
-const TO_TARGET_ZOD = z
-  .string()
-  .min(1)
-  .max(400)
-  .optional()
-  .describe(
-    "Semantic description of the drag destination element (resolved automatically by the Computer Use brain).",
-  );
+const TO_TARGET_ZOD = ComputerUseTargetSchema.optional().describe(
+  "Semantic description of the drag destination element (resolved automatically by the Computer Use brain).",
+);
 
-const LOCATE_ZOD = z
-  .string()
-  .min(1)
-  .max(400)
-  .optional()
-  .describe(
-    "Optional semantic description to locate on the captured screenshot and return coordinates/ref.",
-  );
+const LOCATE_ZOD = ComputerUseTargetSchema.optional().describe(
+  "Optional semantic description to locate on the captured screenshot and return coordinates/ref.",
+);
 
-const VERIFY_ZOD = z
-  .string()
-  .min(1)
-  .max(400)
-  .optional()
-  .describe(
-    "Optional visual yes/no check to evaluate on the captured screenshot.",
-  );
+const VERIFY_ZOD = ComputerUseTargetSchema.optional().describe(
+  "Optional visual yes/no check to evaluate on the captured screenshot.",
+);
 
 const TARGET_PROP = {
   type: "string",

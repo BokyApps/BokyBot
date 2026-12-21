@@ -1,104 +1,60 @@
 /**
- * Local wire schemas for live screen preview (`screen.preview.*`) matching Section 5 of
- * the verified Stage 1 architecture plan byte-for-byte so Track A (`packages/node/**`)
- * and Track B (`packages/protocol/**`, `packages/hub/**`, `packages/client/**`,
- * `packages/ui/**`) compile independently and interoperate seamlessly on the wire.
+ * Wire schemas for live screen preview (`screen.preview.*`), re-exported directly from
+ * `@bokybot/protocol` so node and Hub always share one authoritative contract (including
+ * `checkFrameFields` validation for `status === "frame"`).
  */
-import { z } from "zod";
+import {
+  NODE_FEATURE_SCREEN_PREVIEW,
+  ScreenPreviewStartParams as ProtocolScreenPreviewStartParams,
+  ScreenPreviewStartResult as ProtocolScreenPreviewStartResult,
+  ScreenPreviewStopParams as ProtocolScreenPreviewStopParams,
+  ScreenPreviewStopReason as ProtocolScreenPreviewStopReason,
+  ScreenPreviewStopResult as ProtocolScreenPreviewStopResult,
+  ScreenPreviewNodeFrame,
+  ScreenPreviewNodeStatus,
+} from "@bokybot/protocol";
+import type { z } from "zod";
 
-/** Advertised in `node.hello.features` when GUI control is enabled and a helper is reachable. */
-export const NODE_FEATURE_SCREEN_PREVIEW = "screen.preview";
+export { NODE_FEATURE_SCREEN_PREVIEW };
 
-export const SCREEN_PREVIEW_START_METHOD = "screen.preview.start";
-export const SCREEN_PREVIEW_STOP_METHOD = "screen.preview.stop";
-export const SCREEN_PREVIEW_FRAME_METHOD = "screen.preview.frame";
+export const SCREEN_PREVIEW_START_METHOD = "screen.preview.start" as const;
+export const SCREEN_PREVIEW_STOP_METHOD = "screen.preview.stop" as const;
+export const SCREEN_PREVIEW_FRAME_METHOD = "screen.preview.frame" as const;
 
 /** Drop preview frames immediately when outbound WS `bufferedAmount` exceeds 512 KiB. */
 export const SCREEN_PREVIEW_MAX_BUFFERED_BYTES = 512 * 1024;
 
-export const ScreenPreviewStartParamsSchema = z.object({
-  sessionId: z.string().min(1).max(64),
-  display: z.string().min(1).max(64).optional(),
-  maxFps: z.number().int().min(1).max(5).default(2),
-  maxWidth: z.number().int().min(240).max(1280).default(960),
-  maxBytes: z.number().int().min(16_384).max(393_216).default(262_144),
-});
+export const ScreenPreviewStartParamsSchema = ProtocolScreenPreviewStartParams;
 export type ScreenPreviewStartParams = z.output<
   typeof ScreenPreviewStartParamsSchema
 >;
 
-export const ScreenPreviewStartResultSchema = z.object({
-  ok: z.boolean(),
-});
+export const ScreenPreviewStartResultSchema = ProtocolScreenPreviewStartResult;
 export type ScreenPreviewStartResult = z.output<
   typeof ScreenPreviewStartResultSchema
 >;
 
-export const ScreenPreviewStopReasonSchema = z.enum([
-  "unwatched",
-  "session_ended",
-  "run_ended",
-  "revoked",
-]);
+export const ScreenPreviewStopReasonSchema = ProtocolScreenPreviewStopReason;
 export type ScreenPreviewStopReason = z.output<
   typeof ScreenPreviewStopReasonSchema
 >;
 
-export const ScreenPreviewStopParamsSchema = z.object({
-  sessionId: z.string().min(1).max(64),
-  reason: ScreenPreviewStopReasonSchema,
-});
+export const ScreenPreviewStopParamsSchema = ProtocolScreenPreviewStopParams;
 export type ScreenPreviewStopParams = z.output<
   typeof ScreenPreviewStopParamsSchema
 >;
 
-export const ScreenPreviewStopResultSchema = z.object({
-  ok: z.literal(true),
-});
+export const ScreenPreviewStopResultSchema = ProtocolScreenPreviewStopResult;
 export type ScreenPreviewStopResult = z.output<
   typeof ScreenPreviewStopResultSchema
 >;
 
-export const ScreenPreviewFrameStatusSchema = z.enum([
-  "frame",
-  "paused_protected",
-  "stopped_override",
-  "stopped_error",
-]);
+export const ScreenPreviewFrameStatusSchema = ScreenPreviewNodeStatus;
 export type ScreenPreviewFrameStatus = z.output<
   typeof ScreenPreviewFrameStatusSchema
 >;
 
-/**
- * Invariant: when `status !== "frame"`, `data`, `mediaType`, `width`, `height` MUST be omitted.
- */
-export const ScreenPreviewFrameParamsSchema = z
-  .object({
-    sessionId: z.string().min(1).max(64),
-    seq: z.number().int().nonnegative(),
-    ts: z.number().int().nonnegative(),
-    status: ScreenPreviewFrameStatusSchema,
-    mediaType: z.enum(["image/png", "image/jpeg"]).optional(),
-    data: z
-      .string()
-      .max(524_288)
-      .regex(/^[A-Za-z0-9+/]*={0,2}$/)
-      .optional(),
-    width: z.number().int().min(1).max(10_000).optional(),
-    height: z.number().int().min(1).max(10_000).optional(),
-  })
-  .refine(
-    (v) =>
-      v.status === "frame" ||
-      (v.data === undefined &&
-        v.mediaType === undefined &&
-        v.width === undefined &&
-        v.height === undefined),
-    {
-      message:
-        "non-frame preview statuses must not carry mediaType, data, width, or height",
-    },
-  );
+export const ScreenPreviewFrameParamsSchema = ScreenPreviewNodeFrame;
 export type ScreenPreviewFrameParams = z.output<
   typeof ScreenPreviewFrameParamsSchema
 >;

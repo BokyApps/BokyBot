@@ -76,6 +76,7 @@ export const SPA_VIDEO_FORMAT_ABGR = 14;
 
 export const SPA_DATA_MemPtr = 1;
 export const SPA_DATA_MemFd = 2;
+export const SPA_CHUNK_FLAG_CORRUPTED = 1;
 
 const PW_VERSION_STREAM_EVENTS = 2;
 const PW_DIRECTION_INPUT = 0;
@@ -505,22 +506,68 @@ function safeCloseFd(fd: number): void {
   }
 }
 
+export interface PipeWireFfiAdapter {
+  readonly symbols: LibPipeWireSymbols;
+  toArrayBuffer(
+    ptr: number | bigint,
+    byteOffset: number,
+    byteLength: number,
+  ): ArrayBuffer;
+  ptr(buf: Uint8Array): number | bigint;
+  createCallback(
+    fn: (...args: unknown[]) => void,
+    def: { args: readonly string[]; returns: string },
+  ): { readonly ptr: number | bigint | null; close(): void };
+}
+
 /**
  * Single-threaded `libpipewire-0.3.so.0` driver using `pw_main_loop` + `pw_loop_iterate(0)`
  * strictly on the JS thread (never `pw_thread_loop`).
  */
-export function createLibPipeWireDriver(): PipeWireDriver {
+export function createLibPipeWireDriver(
+  loadAdapter?: () => PipeWireFfiAdapter | null,
+): PipeWireDriver {
+  const resolveAdapter = (): PipeWireFfiAdapter | null => {
+    if (loadAdapter !== undefined) return loadAdapter();
+    const loaded = loadLibPipeWire();
+    if (loaded === null) return null;
+    const { symbols, ffi } = loaded;
+    return {
+      symbols,
+      toArrayBuffer(ptr, byteOffset, byteLength) {
+        return ffi.toArrayBuffer(
+          Number(ptr) as unknown as import("bun:ffi").Pointer,
+          byteOffset,
+          byteLength,
+        );
+      },
+      ptr(buf) {
+        return ffi.ptr(buf);
+      },
+      createCallback(fn, def) {
+        const cb = new ffi.JSCallback(
+          fn as (...args: never[]) => void,
+          def as unknown as { args: []; returns: "void" },
+        );
+        return {
+          ptr: cb.ptr,
+          close: () => cb.close(),
+        };
+      },
+    };
+  };
+
   return {
     isAvailable(): boolean {
-      return loadLibPipeWire() !== null;
+      return resolveAdapter() !== null;
     },
     openStream(pwRemoteFd: number, nodeId: number): PipeWireStreamHandle {
-      const loaded = loadLibPipeWire();
-      if (loaded === null) {
+      const adapter = resolveAdapter();
+      if (adapter === null) {
         safeCloseFd(pwRemoteFd);
         throw new GuiBackendError("no_backend", "libpipewire-0.3 unavailable");
       }
-      const { symbols, ffi } = loaded;
+      const { symbols } = adapter;
       const ml = symbols.pw_main_loop_new(0);
       if (isNullPtr(ml)) {
         safeCloseFd(pwRemoteFd);
@@ -554,11 +601,12 @@ export function createLibPipeWireDriver(): PipeWireDriver {
       let negotiated: ParsedSpaVideoFormat | null = null;
       let latestFrame: PipeWireVideoFrame | undefined;
       let frameSeq = 0;
+      let discardBuffers = false;
       let streamError = false;
       let closed = false;
 
-      const onStateChanged = new ffi.JSCallback(
-        (_data: number, _old: number, state: number) => {
+      const onStateChanged = adapter.createCallback(
+        (_data: unknown, _old: unknown, state: unknown) => {
           if (state === PW_STREAM_STATE_ERROR) {
             streamError = true;
           }
@@ -566,25 +614,21 @@ export function createLibPipeWireDriver(): PipeWireDriver {
         { args: ["ptr", "i32", "i32", "ptr"], returns: "void" },
       );
 
-      const onParamChanged = new ffi.JSCallback(
-        (_data: number, id: number, paramPtr: number | bigint) => {
-          if (id !== SPA_PARAM_Format || isNullPtr(paramPtr)) return;
+      const onParamChanged = adapter.createCallback(
+        (_data: unknown, id: unknown, paramPtr: unknown) => {
+          if (
+            id !== SPA_PARAM_Format ||
+            (typeof paramPtr !== "number" && typeof paramPtr !== "bigint") ||
+            isNullPtr(paramPtr)
+          ) {
+            return;
+          }
           try {
-            const hdr = new DataView(
-              ffi.toArrayBuffer(
-                paramPtr as unknown as import("bun:ffi").Pointer,
-                0,
-                8,
-              ),
-            );
+            const hdr = new DataView(adapter.toArrayBuffer(paramPtr, 0, 8));
             const podSize = hdr.getUint32(0, true);
             if (podSize === 0 || podSize > 65_536) return;
             const podBytes = new Uint8Array(
-              ffi.toArrayBuffer(
-                paramPtr as unknown as import("bun:ffi").Pointer,
-                0,
-                8 + podSize,
-              ),
+              adapter.toArrayBuffer(paramPtr, 0, 8 + podSize),
             );
             const parsed = parseSpaVideoFormatPod(podBytes);
             if (parsed !== null) negotiated = parsed;
@@ -595,71 +639,91 @@ export function createLibPipeWireDriver(): PipeWireDriver {
         { args: ["ptr", "u32", "ptr"], returns: "void" },
       );
 
-      const onProcess = new ffi.JSCallback(
+      const onProcess = adapter.createCallback(
         () => {
           if (closed) return;
-          const pwBuf = symbols.pw_stream_dequeue_buffer(stream);
-          if (isNullPtr(pwBuf)) return;
+          // Dequeue ALL available buffers until NULL; requeue older ones immediately
+          // and convert ONLY the newest buffer so stale queued frames are never returned.
+          let newestBuf: number | bigint = 0;
+          const staleBufs: Array<number | bigint> = [];
+          while (true) {
+            const dequeued = symbols.pw_stream_dequeue_buffer(stream);
+            if (isNullPtr(dequeued)) break;
+            if (!isNullPtr(newestBuf)) {
+              staleBufs.push(newestBuf);
+            }
+            newestBuf = dequeued;
+          }
+          for (const stale of staleBufs) {
+            symbols.pw_stream_queue_buffer(stream, stale);
+          }
+          if (isNullPtr(newestBuf)) return;
           try {
+            if (discardBuffers) return;
             const fmt = negotiated;
             if (fmt === null) return;
             const pwBufView = new DataView(
-              ffi.toArrayBuffer(
-                pwBuf as unknown as import("bun:ffi").Pointer,
-                0,
-                24,
-              ),
+              adapter.toArrayBuffer(newestBuf, 0, 24),
             );
             const spaBufPtr = pwBufView.getBigUint64(0, true);
             if (spaBufPtr === 0n) return;
+            // struct spa_buffer (24 bytes):
+            //   uint32_t n_metas  @ 0
+            //   uint32_t n_datas  @ 4
+            //   spa_meta *metas   @ 8
+            //   spa_data *datas   @ 16
             const spaBufView = new DataView(
-              ffi.toArrayBuffer(
-                Number(spaBufPtr) as unknown as import("bun:ffi").Pointer,
-                0,
-                32,
-              ),
+              adapter.toArrayBuffer(spaBufPtr, 0, 24),
             );
-            const nDatas = spaBufView.getUint32(12, true);
-            const datasPtr = spaBufView.getBigUint64(24, true);
+            const nDatas = spaBufView.getUint32(4, true);
+            const datasPtr = spaBufView.getBigUint64(16, true);
             if (nDatas === 0 || datasPtr === 0n) return;
+            // struct spa_data (40 bytes):
+            //   uint32_t type      @ 0
+            //   uint32_t flags     @ 4
+            //   int64_t  fd        @ 8
+            //   uint32_t mapoffset @ 16
+            //   uint32_t maxsize   @ 20
+            //   void    *data      @ 24
+            //   spa_chunk *chunk   @ 32
             const spaDataView = new DataView(
-              ffi.toArrayBuffer(
-                Number(datasPtr) as unknown as import("bun:ffi").Pointer,
-                0,
-                40,
-              ),
+              adapter.toArrayBuffer(datasPtr, 0, 40),
             );
             const dataType = spaDataView.getUint32(0, true);
             if (dataType !== SPA_DATA_MemPtr && dataType !== SPA_DATA_MemFd) {
               return;
             }
+            const maxSize = spaDataView.getUint32(20, true);
             const dataPtr = spaDataView.getBigUint64(24, true);
             const chunkPtr = spaDataView.getBigUint64(32, true);
-            if (dataPtr === 0n || chunkPtr === 0n) return;
+            if (dataPtr === 0n || chunkPtr === 0n || maxSize === 0) return;
+            // struct spa_chunk (16 bytes):
+            //   uint32_t offset @ 0
+            //   uint32_t size   @ 4
+            //   int32_t  stride @ 8
+            //   int32_t  flags  @ 12
             const chunkView = new DataView(
-              ffi.toArrayBuffer(
-                Number(chunkPtr) as unknown as import("bun:ffi").Pointer,
-                0,
-                16,
-              ),
+              adapter.toArrayBuffer(chunkPtr, 0, 16),
             );
             const chunkOffset = chunkView.getUint32(0, true);
             const chunkSize = chunkView.getUint32(4, true);
             const rawStride = chunkView.getInt32(8, true);
+            const chunkFlags = chunkView.getInt32(12, true);
+            if ((chunkFlags & SPA_CHUNK_FLAG_CORRUPTED) !== 0) {
+              return;
+            }
+            if (chunkSize === 0 || chunkOffset + chunkSize > maxSize) {
+              return;
+            }
             const stride = rawStride > 0 ? rawStride : fmt.width * 4;
             if (
-              chunkSize === 0 ||
               stride < fmt.width * 4 ||
               chunkSize < stride * (fmt.height - 1) + fmt.width * 4
             ) {
               return;
             }
             const pixels = new Uint8Array(
-              ffi.toArrayBuffer(
-                Number(dataPtr) as unknown as import("bun:ffi").Pointer,
-                chunkOffset,
-                chunkSize,
-              ),
+              adapter.toArrayBuffer(dataPtr, chunkOffset, chunkSize),
             );
             const rgba = convertSpaRawVideoToRgba(
               pixels,
@@ -668,12 +732,13 @@ export function createLibPipeWireDriver(): PipeWireDriver {
               stride,
               fmt.format,
             );
+            latestFrame?.rgba.fill(0);
             latestFrame = { rgba, width: fmt.width, height: fmt.height };
             frameSeq += 1;
           } catch {
             // Keep PipeWire buffer queue intact on unexpected frame layout.
           } finally {
-            symbols.pw_stream_queue_buffer(stream, pwBuf);
+            symbols.pw_stream_queue_buffer(stream, newestBuf);
           }
         },
         { args: ["ptr"], returns: "void" },
@@ -694,7 +759,7 @@ export function createLibPipeWireDriver(): PipeWireDriver {
       const paramsArray = new Uint8Array(8);
       new DataView(paramsArray.buffer).setBigUint64(
         0,
-        BigInt(ffi.ptr(formatPod)),
+        BigInt(adapter.ptr(formatPod)),
         true,
       );
       const rc = symbols.pw_stream_connect(
@@ -748,6 +813,26 @@ export function createLibPipeWireDriver(): PipeWireDriver {
           if (closed) {
             throw new GuiBackendError("no_backend", "PipeWire stream closed");
           }
+          // SEC-40: Zero any previously retained frame and drain all buffers that were
+          // already queued BEFORE grabFrame() started (so stale pre-windows()-check
+          // frames can never bypass the protected-window gate).
+          latestFrame?.rgba.fill(0);
+          latestFrame = undefined;
+          discardBuffers = true;
+          try {
+            for (let i = 0; i < 64 && !closed && !streamError; i += 1) {
+              const r = symbols.pw_loop_iterate(loop, 0);
+              if (r <= 0) break;
+            }
+            while (!closed) {
+              const stale = symbols.pw_stream_dequeue_buffer(stream);
+              if (isNullPtr(stale)) break;
+              symbols.pw_stream_queue_buffer(stream, stale);
+            }
+          } finally {
+            discardBuffers = false;
+          }
+
           const startSeq = frameSeq;
           const deadline = Date.now() + Math.max(50, timeoutMs);
           // Pump non-blocking loop iterations on the JS thread so callbacks run safely.
@@ -756,24 +841,16 @@ export function createLibPipeWireDriver(): PipeWireDriver {
               const r = symbols.pw_loop_iterate(loop, 0);
               if (r <= 0) break;
             }
-            if (frameSeq > startSeq && latestFrame !== undefined) {
-              return {
-                rgba: latestFrame.rgba.slice(),
-                width: latestFrame.width,
-                height: latestFrame.height,
+            const captured = latestFrame as PipeWireVideoFrame | undefined;
+            if (frameSeq > startSeq && captured !== undefined) {
+              const out: PipeWireVideoFrame = {
+                rgba: captured.rgba.slice(),
+                width: captured.width,
+                height: captured.height,
               };
-            }
-            // If we already have a cached frame from a live stream and the desktop is static,
-            // wait a brief window (25ms) for any new damage, then return the latest frame.
-            if (
-              latestFrame !== undefined &&
-              Date.now() + Math.max(50, timeoutMs) - deadline >= 25
-            ) {
-              return {
-                rgba: latestFrame.rgba.slice(),
-                width: latestFrame.width,
-                height: latestFrame.height,
-              };
+              captured.rgba.fill(0);
+              latestFrame = undefined;
+              return out;
             }
             if (Date.now() >= deadline) break;
             await Bun.sleep(5);
@@ -781,13 +858,6 @@ export function createLibPipeWireDriver(): PipeWireDriver {
           if (streamError) {
             teardown();
             throw new GuiBackendError("no_backend", "PipeWire stream error");
-          }
-          if (latestFrame !== undefined) {
-            return {
-              rgba: latestFrame.rgba.slice(),
-              width: latestFrame.width,
-              height: latestFrame.height,
-            };
           }
           throw new GuiBackendError(
             "no_backend",
@@ -818,7 +888,7 @@ export interface PipeWireCaptureClient {
     existingSession?: PipeWireExistingSession;
     display?: string;
   }): Promise<RawRgbaCapture>;
-  onSessionClosed(): void;
+  onSessionClosed(closedHandle?: string): void;
   close(): void;
 }
 
@@ -899,8 +969,39 @@ function parseStreamNodeIds(
 interface StandaloneSession {
   readonly connection: DBusConnection;
   readonly handle: string;
-  readonly nodeId: number;
+  readonly streams: readonly {
+    readonly nodeId: number;
+    readonly width: number;
+    readonly height: number;
+  }[];
   unsubscribe?: () => Promise<void>;
+}
+
+function selectStreamNodeId(
+  streams: readonly {
+    readonly nodeId: number;
+    readonly width: number;
+    readonly height: number;
+  }[],
+  display: string | undefined,
+): number {
+  if (streams.length === 0 || streams[0] === undefined) {
+    throw new GuiBackendError("no_backend", "PipeWire session has no streams");
+  }
+  if (display !== undefined) {
+    if (/^\d+$/.test(display)) {
+      const idx = Number(display);
+      const chosen = streams[idx];
+      if (chosen === undefined) {
+        throw new GuiBackendError("display_not_found", display);
+      }
+      return chosen.nodeId;
+    }
+    if (streams.length > 1) {
+      throw new GuiBackendError("display_not_found", display);
+    }
+  }
+  return streams[0].nodeId;
 }
 
 /**
@@ -928,6 +1029,7 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
   private activeNodeId: number | undefined;
   private stream: PipeWireStreamHandle | undefined;
   private standalone: StandaloneSession | undefined;
+  private generation = 0;
 
   constructor(options: PipeWireCaptureOptions = {}) {
     const env = options.env ?? process.env;
@@ -973,6 +1075,7 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
     }
 
     const { connection, existingSession, display } = options;
+    const gen = this.generation;
     let targetHandle: string;
     let targetNodeId: number;
 
@@ -982,11 +1085,14 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
       existingSession.streams[0] !== undefined
     ) {
       targetHandle = existingSession.handle;
-      targetNodeId = existingSession.streams[0].nodeId;
+      targetNodeId = selectStreamNodeId(existingSession.streams, display);
     } else {
-      const own = await this.ensureStandaloneSession(connection);
+      const own = await this.ensureStandaloneSession(connection, gen);
+      if (this.generation !== gen) {
+        throw new GuiBackendError("no_backend", "PipeWire capture closed");
+      }
       targetHandle = own.handle;
-      targetNodeId = own.nodeId;
+      targetNodeId = selectStreamNodeId(own.streams, display);
     }
 
     if (
@@ -996,6 +1102,10 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
     ) {
       this.closeStreamOnly();
       const pwFd = await this.openPipeWireRemote(connection, targetHandle);
+      if (this.generation !== gen) {
+        safeCloseFd(pwFd);
+        throw new GuiBackendError("no_backend", "PipeWire capture closed");
+      }
       this.stream = this.driver.openStream(pwFd, targetNodeId);
       this.activeSessionHandle = targetHandle;
       this.activeNodeId = targetNodeId;
@@ -1003,6 +1113,10 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
 
     try {
       const frame = await this.stream.grabFrame(this.frameTimeoutMs);
+      if (this.generation !== gen) {
+        frame.rgba.fill(0);
+        throw new GuiBackendError("no_backend", "PipeWire capture closed");
+      }
       return {
         rgba: frame.rgba,
         width: frame.width,
@@ -1015,23 +1129,38 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
     }
   }
 
-  onSessionClosed(): void {
-    this.closeStreamOnly();
-    const own = this.standalone;
-    this.standalone = undefined;
-    if (own?.unsubscribe !== undefined) {
-      void own.unsubscribe().catch(() => {});
+  onSessionClosed(closedHandle?: string): void {
+    const matchesActiveStream =
+      closedHandle === undefined || this.activeSessionHandle === closedHandle;
+    const matchesStandalone =
+      this.standalone !== undefined &&
+      (closedHandle === undefined || this.standalone.handle === closedHandle);
+
+    if (matchesActiveStream || matchesStandalone) {
+      this.generation += 1;
+    }
+    if (matchesActiveStream) {
+      this.closeStreamOnly();
+    }
+    if (matchesStandalone) {
+      this.dropStandaloneSession(true);
     }
   }
 
   close(): void {
+    this.generation += 1;
     this.closeStreamOnly();
+    this.dropStandaloneSession(true);
+  }
+
+  private dropStandaloneSession(sendClose: boolean): void {
     const own = this.standalone;
     this.standalone = undefined;
-    if (own !== undefined) {
-      if (own.unsubscribe !== undefined) {
-        void own.unsubscribe().catch(() => {});
-      }
+    if (own === undefined) return;
+    if (own.unsubscribe !== undefined) {
+      void own.unsubscribe().catch(() => {});
+    }
+    if (sendClose) {
       void own.connection
         .call(
           {
@@ -1100,8 +1229,15 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
 
   private async ensureStandaloneSession(
     connection: DBusConnection,
+    expectedGeneration: number,
   ): Promise<StandaloneSession> {
     if (this.standalone !== undefined) return this.standalone;
+
+    const assertLive = (): void => {
+      if (this.generation !== expectedGeneration) {
+        throw new GuiBackendError("no_backend", "PipeWire capture closed");
+      }
+    };
 
     const created = await this.portalRequest(
       connection,
@@ -1125,8 +1261,11 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
       );
     }
 
+    let unsubscribe: (() => Promise<void>) | undefined;
     try {
+      assertLive();
       const restoreToken = await this.readRestoreToken();
+      assertLive();
       await this.portalRequest(
         connection,
         "SelectSources",
@@ -1147,6 +1286,7 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
         }),
         this.callTimeoutMs,
       );
+      assertLive();
 
       const started = await this.portalRequest(
         connection,
@@ -1163,9 +1303,9 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
         }),
         this.startTimeoutMs,
       );
+      assertLive();
       const streams = parseStreamNodeIds(started.results);
-      const first = streams[0];
-      if (first === undefined) {
+      if (streams.length === 0 || streams[0] === undefined) {
         throw new GuiBackendError(
           "no_backend",
           "ScreenCast.Start returned no PipeWire streams",
@@ -1175,14 +1315,15 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
       if (rotated !== undefined) {
         await this.saveRestoreToken(rotated);
       }
+      assertLive();
 
       const session: StandaloneSession = {
         connection,
         handle,
-        nodeId: first.nodeId,
+        streams,
       };
       try {
-        session.unsubscribe = await connection.onSignal(
+        unsubscribe = await connection.onSignal(
           {
             sender: PORTAL_BUS,
             path: handle,
@@ -1191,17 +1332,22 @@ export class PipeWireScreenCastCapture implements PipeWireCaptureClient {
           },
           () => {
             if (this.standalone === session) {
-              this.onSessionClosed();
+              this.onSessionClosed(session.handle);
               this.override?.onPortalSessionClosed();
             }
           },
         );
+        session.unsubscribe = unsubscribe;
       } catch {
         // Still usable without signal listener.
       }
+      assertLive();
       this.standalone = session;
       return session;
     } catch (error) {
+      if (unsubscribe !== undefined) {
+        void unsubscribe().catch(() => {});
+      }
       void connection
         .call(
           {

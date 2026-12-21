@@ -148,6 +148,14 @@ export function shouldShowHarnessAccount({
   ) {
     return true;
   }
+  const computerUse = settings.computerUse;
+  if (
+    computerUse?.kind === "harness" &&
+    computerUse.runtimeId === runtimeId &&
+    computerUse.accountId === account.id
+  ) {
+    return true;
+  }
   if (brainUsers(key, settings.bots, settings.presets).length > 0) return true;
   if (
     settings.bots.some(
@@ -525,14 +533,19 @@ export function HarnessBrainCard({
     canLogin;
   const canApprove = isApproval || approvalReady;
   const approvalUnavailable = isApproval && !approvalReady;
-  // Zero gatekeeping for Computer Use: any ready harness account may be assigned.
+  // Ready non-Antigravity harness accounts may be assigned to Computer Use
+  // (Antigravity ToS forbids automated background sub-calls).
   const computerUse = settings.computerUse;
   const isComputerUse =
     computerUse?.kind === "harness" &&
     computerUse.runtimeId === runtimeId &&
     computerUse.accountId === account.id;
   const computerUseReady =
-    runtime?.enabled === true && account.ready && !account.refused && canLogin;
+    runtimeId !== "antigravity" &&
+    runtime?.enabled === true &&
+    account.ready &&
+    !account.refused &&
+    canLogin;
   const canComputerUse = isComputerUse || computerUseReady;
   const computerUseUnavailable = isComputerUse && !computerUseReady;
   // A harness with no stored account rows has nothing on the Hub to rename.
@@ -613,6 +626,12 @@ export function HarnessBrainCard({
             eligible brains.
           </p>
         ) : null}
+        {computerUseUnavailable ? (
+          <p className="text-danger">
+            This Computer Use brain is unavailable. Bots will use their own
+            brain meanwhile.
+          </p>
+        ) : null}
         <BrainUsage
           id={`harness:${runtimeId}:${account.id}`}
           bots={settings.bots}
@@ -684,7 +703,7 @@ export function HarnessBrainCard({
             />
           ) : null}
           {canComputerUse ? (
-            <span className="inline-flex items-center gap-0.5">
+            <>
               <ComputerUseToggle
                 active={isComputerUse}
                 className={button}
@@ -711,7 +730,7 @@ export function HarnessBrainCard({
                 }
               />
               <ComputerUseTooltip id={`harness-${runtimeId}-${account.id}`} />
-            </span>
+            </>
           ) : null}
           <SwarmToggle
             active={account.allowSwarm === true}

@@ -433,4 +433,64 @@ describe("X11NativeCapture MIT-SHM & Core GetImage fallback", () => {
     expect(frame.rgba[off260 + 2]).toBe(20);
     cap.close();
   });
+
+  test("cleans up SHM segment immediately when attach round-trip throws mid-flight (zero leak)", async () => {
+    const fake = createFakeX11Env({
+      width: 4,
+      height: 4,
+      shmPresent: true,
+    });
+    let attachSeen = false;
+    const failingTransport: typeof fake.transport = {
+      write(bytes) {
+        // MIT-SHM Attach has major opcode 130 and minor opcode 1
+        if (bytes[0] === 130 && bytes[1] === 1) {
+          attachSeen = true;
+          throw new Error("socket closed mid-attach");
+        }
+        fake.transport.write(bytes);
+      },
+      readExact: (len, ms) => fake.transport.readExact(len, ms),
+      close: () => fake.transport.close(),
+    };
+
+    const cap = new X11NativeCapture({
+      display: ":0",
+      xauth: null,
+      connect: async () => failingTransport,
+      shm: fake.shmProvider,
+    });
+
+    await expect(cap.capture()).rejects.toThrow("socket closed mid-attach");
+    expect(attachSeen).toBe(true);
+    const seg = [...fake.shmSegments.values()][0];
+    expect(seg).toBeDefined();
+    expect(seg?.removed).toBe(true);
+    expect(seg?.detached).toBe(true);
+  });
+
+  test("serializes concurrent capture() calls via mutex and zeroes SHM pixels after decode", async () => {
+    const fake = createFakeX11Env({
+      width: 3,
+      height: 2,
+      shmPresent: true,
+      fillPixel: (x, y) => [10 + x, 20 + y, 30],
+    });
+    const cap = new X11NativeCapture({
+      display: ":0",
+      xauth: null,
+      connect: async () => fake.transport,
+      shm: fake.shmProvider,
+    });
+
+    const [f1, f2] = await Promise.all([cap.capture(), cap.capture()]);
+    expect(f1.width).toBe(3);
+    expect(f2.width).toBe(3);
+    expect(Array.from(f1.rgba.subarray(0, 4))).toEqual([10, 20, 30, 255]);
+    expect(Array.from(f2.rgba.subarray(0, 4))).toEqual([10, 20, 30, 255]);
+    expect(fake.shmSegments.size).toBe(1);
+    const seg = [...fake.shmSegments.values()][0];
+    expect(seg?.data.every((b) => b === 0)).toBe(true);
+    cap.close();
+  });
 });

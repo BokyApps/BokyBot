@@ -246,6 +246,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     modelFor,
     approvals: sec.approvals,
     progressJudge: sec.progressJudge,
+    harnessJudge: sec.harnessJudge,
     nodes: nodeW.nodes,
     hubNode: nodeW.hubNode,
     hubKey: nodeW.hubKey,

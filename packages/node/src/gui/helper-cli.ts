@@ -175,9 +175,10 @@ export async function main(
   };
   const unsubTrip = override.addTripListener(() => {
     // Release active capture streams / SHM segments immediately on physical override
-    // or panic while keeping the helper socket alive for `--resume`.
-    if (backend instanceof WaylandBackend) backend.close();
-    if (backend instanceof X11Backend) backend.stop();
+    // or panic while keeping the helper socket AND the X11 xinput kill-switch watcher
+    // alive for `--resume` and subsequent trips.
+    if (backend instanceof WaylandBackend) backend.releaseCapture();
+    if (backend instanceof X11Backend) backend.releaseCapture();
   });
   const wait = options.waitFor ?? defaultWait;
   await wait(stop);

@@ -38,6 +38,8 @@ export interface ScreenPreviewDeps {
   ) => number | null;
   logger: Logger;
   now?: () => number;
+  /** Interval in ms to renew the node preview lease while watched and authorized (0 disables). */
+  leaseRenewMs?: number;
 }
 
 interface PreviewSession {
@@ -47,14 +49,19 @@ interface PreviewSession {
   deviceId: DeviceId;
   conversationId: ConversationId;
   viewers: Set<ClientConnection>;
+  viewerDrops: Map<ClientConnection, number>;
   lastSeq: number;
   stopped: boolean;
+  expiryTimer?: ReturnType<typeof setTimeout> | undefined;
+  leaseTimer?: ReturnType<typeof setInterval> | undefined;
 }
 
 const MAX_FPS = 2;
 const MAX_WIDTH = 960;
 const MAX_BYTES = 262_144;
 const STOP_TIMEOUT_MS = 2_000;
+const DEFAULT_LEASE_RENEW_MS = 25_000;
+const MAX_SLOW_VIEWER_DROPS = 3;
 
 function sessionKey(
   userId: UserId,
@@ -78,6 +85,22 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
     (activeScreenCalls.get(sessionKey(userId, deviceId, conversationId)) ?? 0) >
     0;
 
+  const isSessionAuthorized = (
+    session: Pick<PreviewSession, "userId" | "deviceId" | "conversationId">,
+  ): { authorized: boolean; expiresAt: number | null } => {
+    const expiresAt = deps.hasActiveScreenSession(
+      session.userId,
+      session.deviceId,
+      session.conversationId,
+    );
+    const inCall = hasActiveScreenCall(
+      session.userId,
+      session.deviceId,
+      session.conversationId,
+    );
+    return { authorized: expiresAt !== null || inCall, expiresAt };
+  };
+
   const stopNodeStream = (
     deviceId: DeviceId,
     sessionId: string,
@@ -96,6 +119,17 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
       });
   };
 
+  const clearSessionTimers = (session: PreviewSession): void => {
+    if (session.expiryTimer !== undefined) {
+      clearTimeout(session.expiryTimer);
+      session.expiryTimer = undefined;
+    }
+    if (session.leaseTimer !== undefined) {
+      clearInterval(session.leaseTimer);
+      session.leaseTimer = undefined;
+    }
+  };
+
   const teardownSession = (
     session: PreviewSession,
     reason: ScreenPreviewStopReason,
@@ -103,6 +137,7 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
   ): void => {
     if (session.stopped) return;
     session.stopped = true;
+    clearSessionTimers(session);
     byKey.delete(session.key);
     bySessionId.delete(session.sessionId);
     if (notifyViewers) {
@@ -122,7 +157,89 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
       }
     }
     session.viewers.clear();
+    session.viewerDrops.clear();
     stopNodeStream(session.deviceId, session.sessionId, reason);
+  };
+
+  const scheduleExpiry = (
+    session: PreviewSession,
+    expiresAt: number | null,
+  ): void => {
+    if (session.expiryTimer !== undefined) {
+      clearTimeout(session.expiryTimer);
+      session.expiryTimer = undefined;
+    }
+    if (expiresAt === null || session.stopped) return;
+    const delay = Math.max(0, expiresAt - now());
+    const timer = setTimeout(() => {
+      session.expiryTimer = undefined;
+      if (session.stopped) return;
+      const auth = isSessionAuthorized(session);
+      if (auth.expiresAt !== null && auth.expiresAt > now()) {
+        scheduleExpiry(session, auth.expiresAt);
+        return;
+      }
+      if (!auth.authorized) {
+        teardownSession(session, "session_ended", true);
+      }
+    }, delay);
+    timer.unref?.();
+    session.expiryTimer = timer;
+  };
+
+  const startLeaseRenewal = (session: PreviewSession): void => {
+    if (session.leaseTimer !== undefined) {
+      clearInterval(session.leaseTimer);
+      session.leaseTimer = undefined;
+    }
+    const intervalMs = deps.leaseRenewMs ?? DEFAULT_LEASE_RENEW_MS;
+    if (intervalMs <= 0 || session.stopped) return;
+    const timer = setInterval(() => {
+      if (session.stopped) {
+        clearSessionTimers(session);
+        return;
+      }
+      if (session.viewers.size === 0) {
+        teardownSession(session, "unwatched", false);
+        return;
+      }
+      const auth = isSessionAuthorized(session);
+      if (!auth.authorized) {
+        teardownSession(session, "session_ended", true);
+        return;
+      }
+      if (auth.expiresAt !== null) {
+        scheduleExpiry(session, auth.expiresAt);
+      }
+      const node = deps.registry.get(session.deviceId);
+      if (!node) {
+        teardownSession(session, "revoked", true);
+        return;
+      }
+      void node.conn
+        .request(
+          "screen.preview.start",
+          {
+            sessionId: session.sessionId,
+            maxFps: MAX_FPS,
+            maxWidth: MAX_WIDTH,
+            maxBytes: MAX_BYTES,
+          },
+          { timeoutMs: 3_000 },
+        )
+        .then((reply) => {
+          if (!reply.ok && !session.stopped) {
+            teardownSession(session, "revoked", true);
+          }
+        })
+        .catch(() => {
+          if (!session.stopped) {
+            teardownSession(session, "revoked", true);
+          }
+        });
+    }, intervalMs);
+    timer.unref?.();
+    session.leaseTimer = timer;
   };
 
   const handler: ConnectionHandler = {
@@ -136,6 +253,12 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
             session.deviceId !== conn.identity.deviceId ||
             params.seq <= session.lastSeq
           ) {
+            return;
+          }
+          // Re-check authorization on every incoming frame so preview can never outlive its grant/call.
+          const auth = isSessionAuthorized(session);
+          if (!auth.authorized) {
+            teardownSession(session, "session_ended", true);
             return;
           }
           session.lastSeq = params.seq;
@@ -155,8 +278,32 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
               : {}),
           };
           for (const viewer of [...session.viewers]) {
-            if (!viewer.notify("screen.preview.frame", out)) {
-              session.viewers.delete(viewer);
+            let ok = false;
+            try {
+              ok = viewer.notify("screen.preview.frame", out);
+            } catch {
+              ok = false;
+            }
+            if (ok) {
+              session.viewerDrops.delete(viewer);
+            } else {
+              const drops = (session.viewerDrops.get(viewer) ?? 0) + 1;
+              session.viewerDrops.set(viewer, drops);
+              if (drops >= MAX_SLOW_VIEWER_DROPS || out.status !== "frame") {
+                session.viewers.delete(viewer);
+                session.viewerDrops.delete(viewer);
+                try {
+                  viewer.notify("screen.preview.frame", {
+                    deviceId: session.deviceId,
+                    conversationId: session.conversationId,
+                    seq: session.lastSeq + 1,
+                    ts: now(),
+                    status: "ended",
+                  });
+                } catch {
+                  // Viewer already closed.
+                }
+              }
             }
           }
           if (
@@ -199,7 +346,7 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
           }
 
           const node = deps.registry.get(params.deviceId);
-          if (!node || !node.features.has(NODE_FEATURE_SCREEN_PREVIEW)) {
+          if (!node?.features.has(NODE_FEATURE_SCREEN_PREVIEW)) {
             return { ok: false, expiresAt };
           }
 
@@ -211,6 +358,7 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
           const existing = byKey.get(key);
           if (existing && !existing.stopped) {
             existing.viewers.add(conn);
+            if (expiresAt !== null) scheduleExpiry(existing, expiresAt);
             return { ok: true, expiresAt };
           }
 
@@ -221,6 +369,7 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
             deviceId: params.deviceId,
             conversationId: params.conversationId,
             viewers: new Set([conn]),
+            viewerDrops: new Map(),
             lastSeq: -1,
             stopped: false,
           };
@@ -244,6 +393,8 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
               }
               return { ok: false, expiresAt };
             }
+            scheduleExpiry(session, expiresAt);
+            startLeaseRenewal(session);
             return { ok: true, expiresAt };
           } catch (e) {
             deps.logger.debug("screen preview start failed", {
@@ -263,6 +414,7 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
           const session = byKey.get(key);
           if (session) {
             session.viewers.delete(conn);
+            session.viewerDrops.delete(conn);
             if (session.viewers.size === 0) {
               teardownSession(session, "unwatched", false);
             }
@@ -273,6 +425,7 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
       onClose: (conn) => {
         for (const session of [...bySessionId.values()]) {
           if (!session.viewers.delete(conn)) continue;
+          session.viewerDrops.delete(conn);
           if (session.viewers.size === 0) {
             teardownSession(session, "unwatched", false);
           }
@@ -295,8 +448,19 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
         if (done) return;
         done = true;
         const next = (activeScreenCalls.get(key) ?? 1) - 1;
-        if (next <= 0) activeScreenCalls.delete(key);
-        else activeScreenCalls.set(key, next);
+        if (next <= 0) {
+          activeScreenCalls.delete(key);
+          const session = byKey.get(key);
+          if (
+            session &&
+            deps.hasActiveScreenSession(userId, deviceId, conversationId) ===
+              null
+          ) {
+            teardownSession(session, "run_ended", true);
+          }
+        } else {
+          activeScreenCalls.set(key, next);
+        }
       };
     },
     endScreenSession(
@@ -304,8 +468,17 @@ export function createScreenPreview(deps: ScreenPreviewDeps) {
       deviceId: DeviceId,
       conversationId: ConversationId,
     ): void {
-      const session = byKey.get(sessionKey(userId, deviceId, conversationId));
-      if (session) teardownSession(session, "session_ended", true);
+      for (const session of [...bySessionId.values()]) {
+        if (session.userId !== userId || session.deviceId !== deviceId) {
+          continue;
+        }
+        if (
+          session.conversationId === conversationId ||
+          !isSessionAuthorized(session).authorized
+        ) {
+          teardownSession(session, "session_ended", true);
+        }
+      }
     },
     runEnded(userId: UserId, conversationId: ConversationId): void {
       for (const session of [...bySessionId.values()]) {

@@ -526,7 +526,20 @@ test("brain.computerUse.get and brain.computerUse.set allow any ready API or har
   expect(decisionErr.code).toBe(ErrorCode.InvalidParams);
   expect(decisionErr.message).toMatch(/Computer Use/i);
 
-  // Decision model IS allowed as Computer Use brain.
+  // Antigravity is refused for Computer Use (ToS parity with brain.approval.set).
+  const agErr = await h.failure(() =>
+    h.call("brain.computerUse.set", {
+      brain: {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "default",
+      },
+    }),
+  );
+  expect(agErr.code).toBe(ErrorCode.InvalidParams);
+  expect(agErr.message).toContain("Terms of Service");
+
+  // Decision model IS allowed as Computer Use brain and includes model in audit log.
   const decisionBrain = {
     kind: "api" as const,
     providerId: h.provider.id,
@@ -535,6 +548,17 @@ test("brain.computerUse.get and brain.computerUse.set allow any ready API or har
   expect(
     await h.call("brain.computerUse.set", { brain: decisionBrain }),
   ).toEqual({ brain: decisionBrain });
+  const cuAudits = h.storage.audit.list(h.owner.user.id, {
+    kind: "brain.computer_use",
+    limit: 10,
+  });
+  expect(
+    cuAudits.some(
+      (row) =>
+        (row.detail as Record<string, unknown> | undefined)?.model ===
+        "~typesafe/jev-latest",
+    ),
+  ).toBe(true);
 
   // Resetting to null restores Automatic.
   expect(await h.call("brain.computerUse.set", { brain: null })).toEqual({

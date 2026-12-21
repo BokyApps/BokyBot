@@ -1228,19 +1228,18 @@ class Connection implements DBusConnection {
         return;
       }
       case MESSAGE_TYPE_SIGNAL: {
-        let delivered = false;
-        for (const subscription of [...this.signals]) {
-          if (!matchesSignal(subscription.match, message, this.nameOwners)) {
-            continue;
+        try {
+          for (const subscription of [...this.signals]) {
+            if (!matchesSignal(subscription.match, message, this.nameOwners)) {
+              continue;
+            }
+            try {
+              subscription.handler(message);
+            } catch {
+              // A subscriber's bug must not take the connection down.
+            }
           }
-          delivered = true;
-          try {
-            subscription.handler(message);
-          } catch {
-            // A subscriber's bug must not take the connection down.
-          }
-        }
-        if (!delivered) {
+        } finally {
           this.closeFds(message.fds);
         }
         return;
@@ -1257,28 +1256,31 @@ class Connection implements DBusConnection {
   }
 
   private async handleCall(message: DBusMessageIn): Promise<void> {
-    const key = `${message.path ?? ""}\u0000${message.interface ?? ""}`;
-    const handler = this.exports.get(key)?.methods[message.member ?? ""];
-    if (handler === undefined) {
-      this.closeFds(message.fds);
-      this.sendError(message, ERROR_UNKNOWN_METHOD, "unknown method");
-      return;
-    }
     try {
-      const reply = await handler(message);
-      if ((message.flags & FLAG_NO_REPLY_EXPECTED) !== 0) return;
-      this.send({
-        type: MESSAGE_TYPE_METHOD_RETURN,
-        serial: this.nextSerial(),
-        replySerial: message.serial,
-        ...(message.sender === undefined
-          ? {}
-          : { destination: message.sender }),
-        signature: reply.signature,
-        body: reply.body,
-      });
-    } catch {
-      this.sendError(message, ERROR_FAILED, "the method failed");
+      const key = `${message.path ?? ""}\u0000${message.interface ?? ""}`;
+      const handler = this.exports.get(key)?.methods[message.member ?? ""];
+      if (handler === undefined) {
+        this.sendError(message, ERROR_UNKNOWN_METHOD, "unknown method");
+        return;
+      }
+      try {
+        const reply = await handler(message);
+        if ((message.flags & FLAG_NO_REPLY_EXPECTED) !== 0) return;
+        this.send({
+          type: MESSAGE_TYPE_METHOD_RETURN,
+          serial: this.nextSerial(),
+          replySerial: message.serial,
+          ...(message.sender === undefined
+            ? {}
+            : { destination: message.sender }),
+          signature: reply.signature,
+          body: reply.body,
+        });
+      } catch {
+        this.sendError(message, ERROR_FAILED, "the method failed");
+      }
+    } finally {
+      this.closeFds(message.fds);
     }
   }
 

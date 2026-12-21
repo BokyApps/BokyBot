@@ -80,7 +80,7 @@ function createFakeWaylandCompositor(opts: FakeCompositorOptions) {
     };
   };
 
-  const sessions = new Map<number, { w: number; h: number }>();
+  const sessions = new Map<number, { width: number; height: number }>();
   const extFrames = new Map<number, { sessionId: number; bufId?: number }>();
   const wlrFrames = new Set<number>();
 
@@ -239,7 +239,7 @@ function createFakeWaylandCompositor(opts: FakeCompositorOptions) {
               height: height0,
             };
             if (shm !== undefined) {
-              opts.fillFrame?.(shm.data, captureCount, dims.w, dims.h);
+              opts.fillFrame?.(shm.data, captureCount, dims.width, dims.height);
             }
             pushReply(
               encodeWaylandMessage(msg.objectId, 0, [
@@ -313,6 +313,7 @@ function createFakeWaylandCompositor(opts: FakeCompositorOptions) {
     transport,
     allocateShm,
     allocatedBuffers,
+    shmBuffers,
     get destroyedBuffers() {
       return destroyedBuffers;
     },
@@ -522,5 +523,128 @@ describe("WaylandScreencopyCapture wire protocols", () => {
       code: "display_not_found",
     });
     cap.close();
+  });
+
+  test("matches 0-based output index display='0', zeroes SHM bytes after capture, and never destroys uncreated ext frame on early stop", async () => {
+    const fake = createFakeWaylandCompositor({
+      protocol: "ext",
+      outputName: "eDP-1",
+      width: 2,
+      height: 2,
+      fillFrame(buf) {
+        buf.fill(0x7f);
+      },
+    });
+    const cap = new WaylandScreencopyCapture({
+      env: { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/user/1000" },
+      connect: () => fake.transport,
+      allocateShm: fake.allocateShm,
+    });
+
+    // KDE/GNOME passes 0-based display id "0" even when wl_output.name is "eDP-1"
+    const shot = await cap.capture("0");
+    expect(shot.width).toBe(2);
+    expect(shot.height).toBe(2);
+    expect(shot.display).toBe("eDP-1");
+    // SHM buffer bytes must be zeroed immediately after copy.
+    const firstFd = fake.allocatedBuffers[0]?.fd;
+    expect(firstFd).toBeDefined();
+    expect(
+      fake.shmBuffers.get(firstFd as number)?.data.every((b) => b === 0),
+    ).toBe(true);
+    cap.close();
+
+    // Verify finally does NOT send EXT_FRAME_DESTROY if session stopped before create_frame.
+    const sentDestroyObjectIds: number[] = [];
+    const createdSessionIds = new Set<number>();
+    const createdSourceIds = new Set<number>();
+    const rxQueue: Uint8Array[] = [];
+    let registryId = 0;
+    let extSrcMgrId = 0;
+    let extCopyMgrId = 0;
+    const stopTransport: WaylandTransport = {
+      send(bytes) {
+        const { messages } = decodeWaylandMessages(bytes);
+        for (const msg of messages) {
+          const view = new DataView(
+            msg.payload.buffer,
+            msg.payload.byteOffset,
+            msg.payload.byteLength,
+          );
+          if (msg.objectId === 1 && msg.opcode === 1) {
+            registryId = view.getUint32(0, true);
+            rxQueue.push(
+              encodeWaylandMessage(registryId, 0, [
+                { kind: "u32", value: 1 },
+                { kind: "string", value: "wl_shm" },
+                { kind: "u32", value: 1 },
+              ]),
+              encodeWaylandMessage(registryId, 0, [
+                { kind: "u32", value: 2 },
+                { kind: "string", value: "wl_output" },
+                { kind: "u32", value: 4 },
+              ]),
+              encodeWaylandMessage(registryId, 0, [
+                { kind: "u32", value: 3 },
+                {
+                  kind: "string",
+                  value: "ext_output_image_capture_source_manager_v1",
+                },
+                { kind: "u32", value: 1 },
+              ]),
+              encodeWaylandMessage(registryId, 0, [
+                { kind: "u32", value: 4 },
+                { kind: "string", value: "ext_image_copy_capture_manager_v1" },
+                { kind: "u32", value: 1 },
+              ]),
+            );
+          } else if (msg.objectId === 1 && msg.opcode === 0) {
+            rxQueue.push(
+              encodeWaylandMessage(view.getUint32(0, true), 0, [
+                { kind: "u32", value: 1 },
+              ]),
+            );
+          } else if (msg.objectId === registryId && msg.opcode === 0) {
+            const name = view.getUint32(0, true);
+            const ifaceLen = view.getUint32(4, true);
+            const padded = (ifaceLen + 3) & ~3;
+            const newId = view.getUint32(4 + 4 + padded + 4, true);
+            if (name === 3) extSrcMgrId = newId;
+            if (name === 4) extCopyMgrId = newId;
+          } else if (msg.objectId === extSrcMgrId && msg.opcode === 0) {
+            createdSourceIds.add(view.getUint32(0, true));
+          } else if (msg.objectId === extCopyMgrId && msg.opcode === 0) {
+            const sessionId = view.getUint32(0, true);
+            createdSessionIds.add(sessionId);
+            // Immediately send EXT_SESSION_EVENT_STOPPED (opcode 5) before create_frame!
+            rxQueue.push(encodeWaylandMessage(sessionId, 5, []));
+          } else if (
+            !createdSessionIds.has(msg.objectId) &&
+            !createdSourceIds.has(msg.objectId) &&
+            msg.opcode === 0
+          ) {
+            sentDestroyObjectIds.push(msg.objectId);
+          }
+        }
+      },
+      async recv() {
+        const next = rxQueue.shift();
+        if (next === undefined) throw new Error("empty");
+        return next;
+      },
+      close() {},
+    };
+
+    const capStopped = new WaylandScreencopyCapture({
+      env: { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/user/1000" },
+      connect: () => stopTransport,
+      allocateShm: fake.allocateShm,
+    });
+    await expect(capStopped.capture()).rejects.toMatchObject({
+      code: "no_consent",
+    });
+    // Must NOT have sent EXT_FRAME_DESTROY on an uncreated frameId!
+    expect(sentDestroyObjectIds).toEqual([]);
+    capStopped.close();
   });
 });

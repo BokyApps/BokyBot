@@ -49,6 +49,15 @@ describe("preview-wire contracts", () => {
       data: "AAAA",
     });
     expect(invalid.success).toBe(false);
+
+    // Frame status missing required image fields must also be rejected (protocol checkFrameFields).
+    const missingFrameFields = ScreenPreviewFrameParamsSchema.safeParse({
+      sessionId: "s1",
+      seq: 1,
+      ts: 1000,
+      status: "frame",
+    });
+    expect(missingFrameFields.success).toBe(false);
   });
 });
 
@@ -219,5 +228,65 @@ describe("ScreenPreviewPublisher", () => {
     expect(enabledPub.activeSessionId()).toBe("s-live");
     abort.abort();
     expect(enabledPub.activeSessionId()).toBeUndefined();
+  });
+
+  test("enforces bounded node-side preview lease, supports renewal, and sends preview_stop purge on stop", async () => {
+    const ops: string[] = [];
+    const transport: HelperTransport = {
+      async request(req: GuiRequest) {
+        ops.push(req.op);
+        if (req.op === "preview_stop") {
+          return { id: req.id, ok: true };
+        }
+        return {
+          id: req.id,
+          ok: true,
+          status: "unchanged",
+          seq: 1,
+        };
+      },
+    };
+    const pub = new ScreenPreviewPublisher(
+      {
+        enabled: true,
+        endpoint: "/fake/gui.sock",
+        present: true,
+        check: () => true,
+        transport,
+        now: Date.now,
+        tickTimeoutMs: 1_000,
+        maxBufferedBytes: SCREEN_PREVIEW_MAX_BUFFERED_BYTES,
+        leaseMs: 60,
+      },
+      { notifyFrame: () => true },
+    );
+    cleanups.push(() => pub.close());
+
+    expect(
+      pub.start({
+        sessionId: "s-lease",
+        maxFps: 5,
+        maxWidth: 960,
+        maxBytes: 262_144,
+      }),
+    ).toEqual({ ok: true });
+    await wait(30);
+    // Renew lease for the same session before expiry.
+    expect(
+      pub.start({
+        sessionId: "s-lease",
+        maxFps: 5,
+        maxWidth: 960,
+        maxBytes: 262_144,
+      }),
+    ).toEqual({ ok: true });
+    await wait(35);
+    expect(pub.activeSessionId()).toBe("s-lease");
+
+    // Let lease expire without renewal -> auto-stops and emits preview_stop purge.
+    await wait(60);
+    expect(pub.activeSessionId()).toBeUndefined();
+    expect(ops).toContain("preview_frame");
+    expect(ops).toContain("preview_stop");
   });
 });

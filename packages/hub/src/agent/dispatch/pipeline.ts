@@ -131,6 +131,9 @@ export interface ToolPipelineContext {
   desktopHelp: AgentLoopOptions["desktopHelp"] | undefined;
   computerUse?: AgentLoopOptions["computerUse"] | undefined;
   screenPreview?: AgentLoopOptions["screenPreview"] | undefined;
+  hasActiveScreenSession?:
+    | AgentLoopOptions["hasActiveScreenSession"]
+    | undefined;
   attachments?: AgentLoopOptions["attachments"] | undefined;
   terminalSessions?: AgentLoopOptions["terminalSessions"] | undefined;
   runSudo?: AgentLoopOptions["runSudo"] | undefined;
@@ -773,7 +776,8 @@ export function createToolExecutionPipeline(
     let confined = false;
     let sudoSentTo: DeviceId | undefined;
 
-    // Semantic Computer Use resolution runs strictly AFTER authorize succeeds.
+    // Semantic Computer Use resolution runs strictly AFTER authorize succeeds,
+    // inside the audited try/catch below so errors never escape unaudited.
     const cuCtx =
       ctx.computerUse && hasComputerUseFields(spec.name, valid.args)
         ? {
@@ -787,42 +791,36 @@ export function createToolExecutionPipeline(
             router: ctx.router,
             resolver: ctx.computerUse,
             attachments: ctx.attachments,
+            hasActiveScreenSession: () => {
+              if (!ctx.hasActiveScreenSession || !policyDeviceId) return false;
+              return ctx.hasActiveScreenSession(
+                userId,
+                policyDeviceId,
+                run.conversationId,
+              );
+            },
           }
         : undefined;
     let outboundArgs = valid.args;
     let postGroundOpts:
       | { locate?: string | undefined; verify?: string | undefined }
       | undefined;
-    if (cuCtx) {
-      const preparedCu = await prepareComputerUseArgs(
-        cuCtx,
-        spec.name,
-        valid.args,
+    let endScreenCall: (() => void) | undefined;
+    const ensureScreenCall = (targetDeviceId: DeviceId) => {
+      if (
+        endScreenCall ||
+        !ctx.screenPreview ||
+        (!spec.name.startsWith("gui_") && spec.name !== "desktop")
+      ) {
+        return;
+      }
+      endScreenCall = ctx.screenPreview.beginScreenCall(
+        userId,
+        targetDeviceId,
+        run.conversationId,
       );
-      if (!preparedCu.ok) {
-        return refusal("target_not_found", preparedCu.message);
-      }
-      outboundArgs = preparedCu.args;
-      if (preparedCu.focusPoint) {
-        await dispatchFocusClick(cuCtx, preparedCu.focusPoint);
-      }
-      if (preparedCu.postLocate || preparedCu.postVerify) {
-        postGroundOpts = {
-          locate: preparedCu.postLocate,
-          verify: preparedCu.postVerify,
-        };
-      }
-    }
-    const endScreenCall =
-      ctx.screenPreview &&
-      deviceId &&
-      (spec.name.startsWith("gui_") || spec.name === "desktop")
-        ? ctx.screenPreview.beginScreenCall(
-            userId,
-            deviceId,
-            run.conversationId,
-          )
-        : undefined;
+    };
+    if (policyDeviceId) ensureScreenCall(policyDeviceId);
 
     const registerHelp = (info: { callId: ToolCallId; deviceId: DeviceId }) => {
       if (!askPerson) return;
@@ -878,8 +876,36 @@ export function createToolExecutionPipeline(
       return null;
     };
 
+    let cuPhase = false;
     try {
       try {
+        if (cuCtx) {
+          cuPhase = true;
+          const preparedCu = await prepareComputerUseArgs(
+            cuCtx,
+            spec.name,
+            valid.args,
+          );
+          if (!preparedCu.ok) {
+            cuPhase = false;
+            const { userId: _u, ...fields } = auditBase;
+            return deny("target_not_found", preparedCu.message, {
+              ...fields,
+              ...(policyDeviceId ? { deviceId: policyDeviceId } : {}),
+            });
+          }
+          outboundArgs = preparedCu.args;
+          if (preparedCu.focusPoint) {
+            await dispatchFocusClick(cuCtx, preparedCu.focusPoint);
+          }
+          if (preparedCu.postLocate || preparedCu.postVerify) {
+            postGroundOpts = {
+              locate: preparedCu.postLocate,
+              verify: preparedCu.postVerify,
+            };
+          }
+          cuPhase = false;
+        }
         dispatched = taint(
           await ctx.router.call({
             userId,
@@ -896,6 +922,7 @@ export function createToolExecutionPipeline(
             signal,
             callId,
             beforeDispatch: (info) => {
+              ensureScreenCall(info.deviceId);
               const liveBot = storage.bots.getVisible(userId, bot.id);
               if (!liveBot) throw ctx.notFound();
               deviceOwner = info.ownerId;
@@ -990,6 +1017,27 @@ export function createToolExecutionPipeline(
         }
       }
     } catch (e) {
+      if (cuPhase) {
+        const { userId: _u, ...fields } = auditBase;
+        if (auditId !== undefined) {
+          storage.audit.close(userId, auditId, {
+            status: "target_not_found",
+            closedAt: now(),
+          });
+        } else {
+          return deny("target_not_found", "computer use grounding failed", {
+            ...fields,
+            ...(policyDeviceId ? { deviceId: policyDeviceId } : {}),
+          });
+        }
+        if (step?.kind === "tool_call")
+          ctx.putStep({ ...step, endedAt: now() });
+        ctx.note(
+          "warn",
+          `${spec.name} was not run: computer use grounding failed`,
+        );
+        return refusal("target_not_found", "computer use grounding failed");
+      }
       const noEngine =
         confined &&
         spec.name === "shell" &&
@@ -1109,16 +1157,25 @@ export function createToolExecutionPipeline(
           : undefined,
       };
     });
-    const groundingNote =
+    const rawGroundingNote =
       cuCtx && postGroundOpts && result.status === "ok"
         ? await runPostCaptureGrounding(
             cuCtx,
-            { attachments: result.attachments },
-            postGroundOpts,
+            { output: cleaned, attachments: result.attachments },
+            {
+              tool: spec.name,
+              ...(typeof valid.args.display === "string"
+                ? { display: valid.args.display }
+                : {}),
+              ...postGroundOpts,
+            },
           ).catch(() => "")
         : "";
+    const groundingNote = rawGroundingNote
+      ? masked(ctx.untrustedText(masked(rawGroundingNote), found))
+      : "";
     const output = clip(
-      groundingNote ? `${cleaned}${groundingNote}` : cleaned,
+      groundingNote ? `${cleaned}\n${groundingNote}` : cleaned,
       LIMITS.toolOutput,
     );
     if (spec.name.startsWith("terminal_") && !confined) {
