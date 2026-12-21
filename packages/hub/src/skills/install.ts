@@ -16,7 +16,16 @@ import { DEFAULT_MAX_FILE_BYTES, readSkillDir } from "./loader.ts";
 import { pinSkillTree, readGitCommit, type SkillSource } from "./lock.ts";
 import { rmRf, statOrNull, walkSkillTree } from "./shared.ts";
 
-export const BUNDLED_DIR = resolve(import.meta.dir, "../../skills");
+export function resolveBundledSkillsDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  if (env.BOKY_BUNDLED_SKILLS_DIR) return resolve(env.BOKY_BUNDLED_SKILLS_DIR);
+  if (env.BOKY_RESOURCES_DIR)
+    return join(resolve(env.BOKY_RESOURCES_DIR), "skills");
+  return resolve(import.meta.dir, "../../skills");
+}
+
+export const BUNDLED_DIR = resolveBundledSkillsDir();
 export const DEFAULT_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_FILES = 512;
 export const DEFAULT_GIT_TIMEOUT_MS = 60_000;
@@ -96,7 +105,7 @@ export const installBundledSkill = (
   options: InstallOptions = {},
 ): Promise<InstallResult> =>
   installFromDirectory(
-    join(BUNDLED_DIR, name),
+    join(resolveBundledSkillsDir(), name),
     root,
     { kind: "bundled" },
     options,
@@ -249,7 +258,9 @@ export async function stageSkill(
     staged = { kind: "git", url: source.url, commit: clone.commit };
   } else {
     src = resolve(
-      source.kind === "bundled" ? join(BUNDLED_DIR, name) : source.path,
+      source.kind === "bundled"
+        ? join(resolveBundledSkillsDir(), name)
+        : source.path,
     );
   }
   try {
@@ -315,13 +326,14 @@ export async function listBundled(): Promise<{
   skills: string[];
   errors: { dir: string; error: string }[];
 }> {
+  const bundledDir = resolveBundledSkillsDir();
   let entries: Dirent[];
   try {
-    entries = await readdir(BUNDLED_DIR, { withFileTypes: true });
+    entries = await readdir(bundledDir, { withFileTypes: true });
   } catch {
     return {
       skills: [],
-      errors: [{ dir: BUNDLED_DIR, error: "the bundled skills are missing" }],
+      errors: [{ dir: bundledDir, error: "the bundled skills are missing" }],
     };
   }
   const skills: string[] = [];
@@ -331,7 +343,7 @@ export async function listBundled(): Promise<{
     .map((e) => e.name)
     .sort()) {
     const meta = await readSkillDir(
-      join(BUNDLED_DIR, name),
+      join(bundledDir, name),
       DEFAULT_MAX_FILE_BYTES,
       false,
     );

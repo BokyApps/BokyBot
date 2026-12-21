@@ -1,4 +1,5 @@
 /target/
 /gen/
-# Built by the release pipeline (S-03/D-12), never committed; see binaries/README.md.
-/binaries/bokybot-node-*
+# Built by `bun run --cwd apps/desktop sidecar` / release pipeline, never committed.
+/binaries/bokybot-*
+/resources/hub/

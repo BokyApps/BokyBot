@@ -25,7 +25,14 @@ import {
 export const SKILL_FILE = "SKILL.md";
 export const DEFAULT_MAX_FILE_BYTES = 256 * 1024;
 export const DEFAULT_MAX_SKILLS = 256;
-const DEFAULT_BUNDLED_DIR = resolve(import.meta.dir, "../../skills");
+function defaultBundledDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  if (env.BOKY_BUNDLED_SKILLS_DIR) return resolve(env.BOKY_BUNDLED_SKILLS_DIR);
+  if (env.BOKY_RESOURCES_DIR)
+    return join(resolve(env.BOKY_RESOURCES_DIR), "skills");
+  return resolve(import.meta.dir, "../../skills");
+}
 
 export interface Skill {
   name: string;
@@ -65,7 +72,7 @@ export async function loadSkills(
   const cap = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const max = options.maxSkills ?? DEFAULT_MAX_SKILLS;
   const bundledDir =
-    options.bundledDir === undefined ? DEFAULT_BUNDLED_DIR : options.bundledDir;
+    options.bundledDir === undefined ? defaultBundledDir() : options.bundledDir;
   const base = resolve(root);
 
   let entries: Dirent[];

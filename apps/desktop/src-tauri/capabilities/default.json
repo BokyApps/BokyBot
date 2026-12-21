@@ -13,6 +13,15 @@
     "allow-open-hub-manager",
     "allow-get-pending-action",
     "allow-confirm-desktop-action",
-    "allow-cancel-desktop-action"
+    "allow-cancel-desktop-action",
+    "allow-setup-local-hub",
+    "allow-get-local-hub-status",
+    "allow-start-local-hub",
+    "allow-stop-local-hub",
+    "allow-restart-local-hub",
+    "allow-set-local-node-enabled",
+    "allow-get-local-hub-logs",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

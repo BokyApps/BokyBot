@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-local-hub-logs"
+description = "Enables the get_local_hub_logs command without any pre-configured scope."
+commands.allow = ["get_local_hub_logs"]
+
+[[permission]]
+identifier = "deny-get-local-hub-logs"
+description = "Denies the get_local_hub_logs command without any pre-configured scope."
+commands.deny = ["get_local_hub_logs"]

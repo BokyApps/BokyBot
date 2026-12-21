@@ -78,6 +78,31 @@ pub fn app_setup_url() -> Url {
     Url::parse("http://tauri.localhost/index.html").expect("valid app setup URL")
 }
 
+/// The URL of the local startup splash view while the bundled Local Hub warms up.
+#[cfg(not(any(windows, target_os = "android")))]
+pub fn app_boot_local_url() -> Url {
+    Url::parse("tauri://localhost/index.html?boot=local").expect("valid app boot URL")
+}
+
+/// The URL of the local startup splash view while the bundled Local Hub warms up.
+#[cfg(any(windows, target_os = "android"))]
+pub fn app_boot_local_url() -> Url {
+    Url::parse("http://tauri.localhost/index.html?boot=local").expect("valid app boot URL")
+}
+
+/// The URL of the local diagnostics & log viewer when the bundled Local Hub hits an error.
+#[cfg(not(any(windows, target_os = "android")))]
+pub fn app_diagnostics_url() -> Url {
+    Url::parse("tauri://localhost/index.html?view=diagnostics").expect("valid app diagnostics URL")
+}
+
+/// The URL of the local diagnostics & log viewer when the bundled Local Hub hits an error.
+#[cfg(any(windows, target_os = "android"))]
+pub fn app_diagnostics_url() -> Url {
+    Url::parse("http://tauri.localhost/index.html?view=diagnostics")
+        .expect("valid app diagnostics URL")
+}
+
 /// The URL of the bundled action-confirmation page, in the form this platform serves it.
 #[cfg(not(any(windows, target_os = "android")))]
 pub fn app_confirm_url() -> Url {
@@ -164,6 +189,22 @@ pub fn login_json_args(hub: &str, name: &str) -> Vec<String> {
     ]
 }
 
+/// Argv for launching the bundled `bokybot-runtime` in `node` daemon mode against a Local Hub.
+pub fn runtime_node_args(hub: &str) -> Vec<String> {
+    vec![
+        "--boky-mode=node".to_string(),
+        "--hub".to_string(),
+        hub.to_string(),
+    ]
+}
+
+/// Argv for launching the bundled `bokybot-runtime` in `node login --json` mode against a Local Hub.
+pub fn runtime_login_json_args(hub: &str, name: &str) -> Vec<String> {
+    let mut args = vec!["--boky-mode=node".to_string()];
+    args.extend(login_json_args(hub, name));
+    args
+}
+
 /// The Hub a device identity belongs to, as the identity file says it, or `None` when the
 /// file doesn't say. Pure: the caller reads the file (the app's own node home).
 ///
@@ -200,6 +241,32 @@ pub fn node_env(home: &Path, token: Option<&str>) -> Vec<(String, String)> {
     )];
     if let Some(value) = token {
         env.push(("BOKY_NODE_TOKEN".to_string(), value.to_string()));
+    }
+    env
+}
+
+/// Environment for the desktop-supervised Local Node sidecar.
+/// Passing `BOKY_HUB_DATA_DIR=<app_data_dir>` ensures `packages/node`'s `protectedPathsFor`
+/// blocks all node file/shell/MCP tools from reading `local-hub.key`, `hub-data/bokybot.db`,
+/// and every `nodes/*/device.json` simultaneously (INV-08, INV-24, T4.13).
+pub fn local_node_env(
+    home: &Path,
+    local_data_dir: &Path,
+    roaming_app_data_dir: Option<&Path>,
+    parent_watchdog: bool,
+) -> Vec<(String, String)> {
+    let mut env = node_env(home, None);
+    env.push((
+        "BOKY_HUB_DATA_DIR".to_string(),
+        local_data_dir.display().to_string(),
+    ));
+    if let Some(roaming) = roaming_app_data_dir {
+        if roaming != local_data_dir {
+            env.push(("BOKY_DATA_DIR".to_string(), roaming.display().to_string()));
+        }
+    }
+    if parent_watchdog {
+        env.push(("BOKY_PARENT_WATCHDOG".to_string(), "stdin".to_string()));
     }
     env
 }
