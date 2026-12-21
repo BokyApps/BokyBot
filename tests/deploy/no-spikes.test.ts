@@ -59,4 +59,11 @@ describe(".dockerignore", () => {
     });
     expect(reincludes).toEqual([]);
   });
+
+  test("excludes desktop Rust/Tauri shell without excluding apps/desktop/src", () => {
+    const trimmed = lines.map((line) => line.trim());
+    expect(trimmed).toContain("apps/desktop/src-tauri");
+    expect(trimmed).not.toContain("apps/desktop");
+    expect(trimmed).not.toContain("apps/desktop/src");
+  });
 });

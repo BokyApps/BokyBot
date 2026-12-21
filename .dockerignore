@@ -29,3 +29,8 @@ apps/android/gradle
 apps/mobile/android
 apps/mobile/ios
 apps/mobile/src
+# Desktop Rust/Tauri shell and build artifacts are never needed in the Hub image
+# (apps/desktop/package.json and apps/desktop/src remain included for workspace/UI builds).
+apps/desktop/src-tauri
+apps/desktop/ui
+apps/desktop/scripts
