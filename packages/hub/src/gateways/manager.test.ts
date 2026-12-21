@@ -445,7 +445,7 @@ describe("GatewayManager lifecycle, RPCs & transport", () => {
 });
 
 describe("GatewayManager inbound/outbound pipeline, dedupe, queueing, media & voice", () => {
-  test("maps chat/thread to one Conversation, deduplicates events, runs tainted without externalApp, and delivers reply + attachments", async () => {
+  test("maps chat/thread to one Conversation, deduplicates events, runs approved Telegram DM with direct-Hub trust, and delivers reply + attachments", async () => {
     const s = setup({ sttOutput: "Please check the server logs" });
     try {
       await s.call(s.alice.user, "gateway.create", {
@@ -507,11 +507,11 @@ describe("GatewayManager inbound/outbound pipeline, dedupe, queueing, media & vo
       expect(s.sentCalls).toHaveLength(1);
       const first = must(s.sentCalls[0]);
       const firstConvId = must(first.params.conversationId);
-      expect(first.params.external).toBe(true);
+      expect(first.params.external).toBeUndefined();
       expect(first.params.externalApp).toBeUndefined();
-      expect(first.params.externalReadScopes).toEqual(["device"]);
+      expect(first.params.externalReadScopes).toBeUndefined();
       expect(first.params.attachments?.length).toBe(2);
-      expect(first.params.text).toContain("<<<UNTRUSTED-");
+      expect(first.params.text).not.toContain("<<<UNTRUSTED-");
       expect(first.params.text).toContain("See attached screenshot");
       expect(first.params.text).toContain("Please check the server logs");
 

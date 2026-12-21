@@ -202,6 +202,14 @@ export function AllowlistEditor({
       >
         <legend className="text-sm font-medium text-fg">Allowed senders</legend>
         <p className="text-xs text-muted">{SENDER_HINTS[platform]}</p>
+        {platform === "telegram" ? (
+          <p className="rounded-card border border-border bg-surface p-2 text-xs text-fg">
+            Messages from allowed Telegram user IDs carry the same direct-Hub
+            trust as chatting in BokyBot (untainted, with normal private read
+            access) — only add user IDs you fully trust. Group messages that
+            include context from non-allowed participants are still tainted.
+          </p>
+        ) : null}
         {platform === "ntfy" ? (
           <p className="rounded-card border border-border bg-surface p-2 text-xs text-fg">
             ntfy topics have no authenticated per-sender identity — anyone who
@@ -577,8 +585,9 @@ export function AllowlistEditor({
           Allowed private reads
         </legend>
         <p className="text-xs text-muted">
-          Gateway turns run tainted. Leave all unchecked to block private data
-          reads unless approved on a card.
+          {platform === "telegram"
+            ? "Approved Telegram user IDs run untainted with direct-Hub access. These read scopes still apply when a Telegram group turn includes untrusted third-party context."
+            : "Gateway turns run tainted. Leave all unchecked to block private data reads unless approved on a card."}
         </p>
         <div className="grid grid-cols-2 gap-1 sm:grid-cols-3">
           {BridgeReadScope.options.map((scope) => (

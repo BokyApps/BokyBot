@@ -900,4 +900,70 @@ describe("BotGatewaysPanel", () => {
     );
     view.unmount();
   });
+
+  test("AllowlistEditor and BlockedAttemptsCard clearly explain direct-Hub trust for Telegram vs tainted ntfy", () => {
+    const tgView = rtl.render(
+      <div>
+        <AllowlistEditor
+          platform="telegram"
+          chatMode="dm_only"
+          groupTriggerMode="mention_or_reply"
+          allowedSenders={["123456789"]}
+          approverSenders={[]}
+          allowedGroups={[]}
+          readScopes={[]}
+          onChatModeChange={() => {}}
+          onGroupTriggerModeChange={() => {}}
+          onAllowedSendersChange={() => {}}
+          onApproverSendersChange={() => {}}
+          onAllowedGroupsChange={() => {}}
+          onReadScopesChange={() => {}}
+        />
+        <BlockedAttemptsCard
+          platform="telegram"
+          blocked={[]}
+          allowedSenders={[]}
+          approverSenders={[]}
+          allowedGroupIds={[]}
+          onRefresh={() => {}}
+          onClear={() => {}}
+          onAllowSender={() => {}}
+          onAllowGroup={() => {}}
+          onAllowApprover={() => {}}
+        />
+      </div>,
+    );
+    expect(tgView.container.textContent).toContain(
+      "same direct-Hub trust as chatting in BokyBot",
+    );
+    expect(tgView.container.textContent).toContain(
+      "Approved Telegram user IDs run untainted",
+    );
+    expect(tgView.container.textContent).toContain(
+      "Allowing a Telegram sender grants them direct-Hub (untainted) trust.",
+    );
+    tgView.unmount();
+
+    const ntfyView = rtl.render(
+      <AllowlistEditor
+        platform="ntfy"
+        chatMode="dm_only"
+        groupTriggerMode="mention_or_reply"
+        allowedSenders={[]}
+        approverSenders={[]}
+        allowedGroups={[]}
+        readScopes={[]}
+        onChatModeChange={() => {}}
+        onGroupTriggerModeChange={() => {}}
+        onAllowedSendersChange={() => {}}
+        onApproverSendersChange={() => {}}
+        onAllowedGroupsChange={() => {}}
+        onReadScopesChange={() => {}}
+      />,
+    );
+    expect(ntfyView.container.textContent).toContain(
+      "Gateway turns run tainted.",
+    );
+    ntfyView.unmount();
+  });
 });

@@ -22,6 +22,15 @@ export interface GatewayInboundAttachment {
   download: (signal: AbortSignal) => Promise<Uint8Array>;
 }
 
+export interface GatewayInboundContextMessage {
+  /** Immutable platform sender ID when known; omit for anonymous/channel/unknown authors. */
+  senderId?: string | undefined;
+  senderLabel?: string | undefined;
+  /** True when the context message was authored by this bot itself. */
+  isBot?: boolean | undefined;
+  text: string;
+}
+
 export interface GatewayInboundMessage {
   kind: "message";
   externalEventId: string;
@@ -37,6 +46,8 @@ export interface GatewayInboundMessage {
   mentionedBot: boolean;
   repliedToBot: boolean;
   replyToExternalMessageId?: string | undefined;
+  /** Optional prior/quoted context messages included alongside a group turn (used for prompt context and third-party taint checks). */
+  contextMessages?: readonly GatewayInboundContextMessage[] | undefined;
   attachments?: readonly GatewayInboundAttachment[] | undefined;
   timestampMs: number;
 }
