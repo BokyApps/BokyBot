@@ -88,6 +88,18 @@ export {
   type HelperServerOptions,
   startHelperServer,
 } from "./helper-server.ts";
+export {
+  checkHyprlandSocket,
+  type HyprlandCommand,
+  type HyprlandQuery,
+  type HyprlandSocketInfo,
+  hyprlandSocketCandidates,
+  type ParsedHyprlandMonitors,
+  parseHyprlandMonitors,
+  parseHyprlandWindowList,
+  queryHyprlandSocket,
+  resolveHyprlandSocket,
+} from "./hyprland-windows.ts";
 export { kwinScriptTemplate, renderKwinScript } from "./kwin-script.ts";
 export {
   DEFAULT_BOT_WINDOW_MS,

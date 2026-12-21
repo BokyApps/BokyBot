@@ -55,6 +55,14 @@ import {
   type KeyboardRequest,
   type MouseRequest,
 } from "./helper-backend.ts";
+import {
+  type HyprlandCommand,
+  type HyprlandQuery,
+  type HyprlandSocketInfo,
+  parseHyprlandWindowList,
+  queryHyprlandSocket,
+  resolveHyprlandSocket,
+} from "./hyprland-windows.ts";
 import { renderKwinScript } from "./kwin-script.ts";
 import type { OverrideMonitor } from "./override.ts";
 import {
@@ -94,7 +102,7 @@ const WINDOW_SINK_INTERFACE = "rocks.myburgh.BokyBot.WindowSink";
 const REMOTE_DESKTOP_SESSION_FILE = "remote-desktop-token";
 
 /** The desktop whose window-list source this helper can read. */
-export type DesktopKind = "gnome" | "kde" | "umbriel" | "other";
+export type DesktopKind = "gnome" | "kde" | "umbriel" | "hyprland" | "other";
 
 /** Long enough for a person to read the OS's own consent prompt. */
 const DEFAULT_SCREENSHOT_TIMEOUT_MS = 120_000;
@@ -220,7 +228,13 @@ export interface WaylandBackendOptions {
   umbrielQuery?: UmbrielQuery;
   /** Injectable Umbriel socket `lstat` check (for tests). */
   umbrielLstat?: (path: string) => Promise<UmbrielSocketInfo>;
-  /** Injectable Wayland virtual pointer/keyboard client (used on Umbriel when RemoteDesktop portal is absent). */
+  /** Injectable Hyprland IPC query (for tests without a real compositor socket). */
+  hyprlandQuery?: HyprlandQuery;
+  /** Injectable Hyprland socket `lstat` check (for tests). */
+  hyprlandLstat?: (path: string) => Promise<HyprlandSocketInfo>;
+  /** Injectable Hyprland `$XDG_RUNTIME_DIR/hypr` readdir (for tests). */
+  hyprlandReaddir?: (path: string) => Promise<string[]>;
+  /** Injectable Wayland virtual pointer/keyboard client (used on Umbriel/Hyprland when RemoteDesktop portal is absent). */
   virtualInput?: WaylandVirtualInputClient;
 }
 
@@ -283,6 +297,13 @@ export function detectDesktop(
   if (name.includes("gnome")) return "gnome";
   if (name.includes("kde")) return "kde";
   if (name.includes("umbriel")) return "umbriel";
+  if (name.includes("hyprland") || name.includes("omarchy")) return "hyprland";
+  if (
+    env.HYPRLAND_INSTANCE_SIGNATURE !== undefined &&
+    env.HYPRLAND_INSTANCE_SIGNATURE !== ""
+  ) {
+    return "hyprland";
+  }
   return "other";
 }
 
@@ -600,9 +621,16 @@ export class WaylandBackend implements GuiBackend {
   private readonly umbrielLstatImpl:
     | ((path: string) => Promise<UmbrielSocketInfo>)
     | undefined;
+  private readonly hyprlandQueryImpl: HyprlandQuery | undefined;
+  private readonly hyprlandLstatImpl:
+    | ((path: string) => Promise<HyprlandSocketInfo>)
+    | undefined;
+  private readonly hyprlandReaddirImpl:
+    | ((path: string) => Promise<string[]>)
+    | undefined;
   private virtualInput: WaylandVirtualInputClient | undefined;
   private remoteDesktopUnavailable = false;
-  private lastUmbrielDisplays: readonly UmbrielDisplay[] | undefined;
+  private lastPositionedDisplays: readonly UmbrielDisplay[] | undefined;
 
   private connectionPromise: Promise<DBusConnection> | undefined;
   private session: PortalSession | undefined;
@@ -649,6 +677,9 @@ export class WaylandBackend implements GuiBackend {
     this.override = options.override;
     this.umbrielQueryImpl = options.umbrielQuery;
     this.umbrielLstatImpl = options.umbrielLstat;
+    this.hyprlandQueryImpl = options.hyprlandQuery;
+    this.hyprlandLstatImpl = options.hyprlandLstat;
+    this.hyprlandReaddirImpl = options.hyprlandReaddir;
     this.virtualInput = options.virtualInput;
     this.atspiA11y = createAtspiA11yProvider({
       env: this.env,
@@ -670,10 +701,17 @@ export class WaylandBackend implements GuiBackend {
     );
   }
 
+  private supportsVirtualInputFallback(): boolean {
+    return this.desktopKind === "umbriel" || this.desktopKind === "hyprland";
+  }
+
   async mouse(request: MouseRequest): Promise<{ x: number; y: number }> {
     return this.serialize(async () => {
-      if (this.desktopKind === "umbriel" && this.remoteDesktopUnavailable) {
-        return await this.doUmbrielMouse(request);
+      if (
+        this.supportsVirtualInputFallback() &&
+        this.remoteDesktopUnavailable
+      ) {
+        return await this.doVirtualMouse(request);
       }
       try {
         return await this.withConnection((connection) =>
@@ -682,9 +720,12 @@ export class WaylandBackend implements GuiBackend {
       } catch (error) {
         this.dropSessionOnFailure(error);
         const mapped = asBackendError(error, "no_consent");
-        if (this.desktopKind === "umbriel" && mapped.code === "no_backend") {
+        if (
+          this.supportsVirtualInputFallback() &&
+          mapped.code === "no_backend"
+        ) {
           this.remoteDesktopUnavailable = true;
-          return await this.doUmbrielMouse(request);
+          return await this.doVirtualMouse(request);
         }
         throw mapped;
       }
@@ -693,8 +734,11 @@ export class WaylandBackend implements GuiBackend {
 
   async keyboard(request: KeyboardRequest): Promise<void> {
     return this.serialize(async () => {
-      if (this.desktopKind === "umbriel" && this.remoteDesktopUnavailable) {
-        await this.doUmbrielKeyboard(request);
+      if (
+        this.supportsVirtualInputFallback() &&
+        this.remoteDesktopUnavailable
+      ) {
+        await this.doVirtualKeyboard(request);
         return;
       }
       try {
@@ -704,9 +748,12 @@ export class WaylandBackend implements GuiBackend {
       } catch (error) {
         this.dropSessionOnFailure(error);
         const mapped = asBackendError(error, "no_consent");
-        if (this.desktopKind === "umbriel" && mapped.code === "no_backend") {
+        if (
+          this.supportsVirtualInputFallback() &&
+          mapped.code === "no_backend"
+        ) {
           this.remoteDesktopUnavailable = true;
-          await this.doUmbrielKeyboard(request);
+          await this.doVirtualKeyboard(request);
           return;
         }
         throw mapped;
@@ -716,9 +763,12 @@ export class WaylandBackend implements GuiBackend {
 
   async windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }> {
     return this.serialize(async () => {
-      if (this.desktopKind === "umbriel") {
+      if (this.desktopKind === "umbriel" || this.desktopKind === "hyprland") {
         try {
-          const listed = await this.umbrielWindows();
+          const listed =
+            this.desktopKind === "umbriel"
+              ? await this.umbrielWindows()
+              : await this.hyprlandWindows();
           return { displays: listed.displays, windows: listed.windows };
         } catch (error) {
           throw error instanceof GuiBackendError &&
@@ -1572,7 +1622,65 @@ export class WaylandBackend implements GuiBackend {
         "Umbriel's window list did not parse",
       );
     }
-    this.lastUmbrielDisplays = parsed.positionedDisplays;
+    this.lastPositionedDisplays = parsed.positionedDisplays;
+    return parsed;
+  }
+
+  private async queryHyprland(
+    socketPath: string | null,
+    cmd: HyprlandCommand,
+  ): Promise<unknown> {
+    if (this.hyprlandQueryImpl !== undefined) {
+      return await this.hyprlandQueryImpl(cmd, this.timeouts.windowListMs);
+    }
+    if (socketPath === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Hyprland IPC socket is missing or not owned by this user",
+      );
+    }
+    return await queryHyprlandSocket(
+      socketPath,
+      cmd,
+      this.timeouts.windowListMs,
+    );
+  }
+
+  private async hyprlandWindows(): Promise<{
+    displays: GuiDisplay[];
+    windows: GuiWindow[];
+    positionedDisplays: UmbrielDisplay[];
+  }> {
+    const socketPath =
+      this.hyprlandQueryImpl !== undefined
+        ? null
+        : await resolveHyprlandSocket(this.env, this.uid, {
+            ...(this.hyprlandLstatImpl !== undefined
+              ? { lstat: this.hyprlandLstatImpl }
+              : {}),
+            ...(this.hyprlandReaddirImpl !== undefined
+              ? { readdir: this.hyprlandReaddirImpl }
+              : {}),
+          });
+    if (this.hyprlandQueryImpl === undefined && socketPath === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Hyprland IPC socket is missing or not owned by this user",
+      );
+    }
+    const [clientsRaw, monitorsRaw, activeRaw] = await Promise.all([
+      this.queryHyprland(socketPath, "j/clients"),
+      this.queryHyprland(socketPath, "j/monitors"),
+      this.queryHyprland(socketPath, "j/activewindow"),
+    ]);
+    const parsed = parseHyprlandWindowList(clientsRaw, monitorsRaw, activeRaw);
+    if (parsed === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Hyprland's window list did not parse",
+      );
+    }
+    this.lastPositionedDisplays = parsed.positionedDisplays;
     return parsed;
   }
 
@@ -1585,16 +1693,19 @@ export class WaylandBackend implements GuiBackend {
     return this.virtualInput;
   }
 
-  private async doUmbrielMouse(
+  private async doVirtualMouse(
     request: MouseRequest,
   ): Promise<{ x: number; y: number }> {
     const ov = this.override?.check();
     if (ov !== undefined && !ov.ok) {
       throw new GuiBackendError(ov.code, "override active");
     }
-    let displays = this.lastUmbrielDisplays;
+    let displays = this.lastPositionedDisplays;
     if (displays === undefined || displays.length === 0) {
-      const listed = await this.umbrielWindows();
+      const listed =
+        this.desktopKind === "umbriel"
+          ? await this.umbrielWindows()
+          : await this.hyprlandWindows();
       displays = listed.positionedDisplays;
     }
     const pos = await this.getVirtualInput().mouse(request, displays);
@@ -1604,7 +1715,7 @@ export class WaylandBackend implements GuiBackend {
     return pos;
   }
 
-  private async doUmbrielKeyboard(request: KeyboardRequest): Promise<void> {
+  private async doVirtualKeyboard(request: KeyboardRequest): Promise<void> {
     const ov = this.override?.check();
     if (ov !== undefined && !ov.ok) {
       throw new GuiBackendError(ov.code, "override active");
