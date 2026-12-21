@@ -156,6 +156,31 @@ WantedBy=graphical-session.target
     expect(out.text()).toContain("KWin");
   });
 
+  test("on Umbriel it skips the GNOME extension and reports Umbriel IPC", async () => {
+    const root = home();
+    const out = io();
+    const runner = recorder();
+    expect(
+      await main([], {
+        home: root,
+        env: { XDG_CURRENT_DESKTOP: "umbriel" },
+        io: out,
+        run: runner.run,
+        execPath: EXE,
+        platform: "linux",
+      }),
+    ).toBe(0);
+    expect(existsSync(extensionDir(root))).toBe(false);
+    expect(existsSync(unitPath(root))).toBe(true);
+    expect(runner.calls.map((cmd) => cmd[0])).toEqual([
+      "systemctl",
+      "systemctl",
+      "systemctl",
+      "systemctl",
+    ]);
+    expect(out.text()).toContain("Umbriel IPC socket");
+  });
+
   test("a failed gnome-extensions prints the exact command and keeps going", async () => {
     const root = home();
     const out = io();

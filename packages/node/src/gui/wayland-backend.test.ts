@@ -20,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import { MAX_PNG_BYTES } from "./def.ts";
 import { X11Backend } from "./helper-backend.ts";
 import { backendFor } from "./helper-cli.ts";
+import { OverrideMonitor } from "./override.ts";
 import {
   closeFakeBusFixtures,
   connectToFakeBus,
@@ -238,6 +239,137 @@ describe("RA-11 the Wayland window list", () => {
     await expect(backend(fakeBus, dir).windows()).rejects.toMatchObject({
       code: "no_window_list",
     });
+  });
+
+  test("Umbriel reads windows and outputs via IPC and fails closed on errors", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let failMode = false;
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      umbrielQuery: async (cmd) => {
+        if (failMode) throw new Error("socket closed");
+        if (cmd === "windows") {
+          return [
+            {
+              id: "98a4676b022e7cadb2c39eac9fb5bae6",
+              app_id: "brave-origin",
+              title: "Stremio - Brave Origin",
+              x: 10,
+              y: 44,
+              w: 1714,
+              h: 1030,
+              active: true,
+              focused: true,
+              minimized: false,
+              visible: true,
+            },
+          ];
+        }
+        return [
+          {
+            name: "eDP-1",
+            description: "Panel (eDP-1)",
+            enabled: true,
+            focused: true,
+            position: { x: 0, y: 0 },
+            logical_size: { width: 1734, height: 1084 },
+          },
+        ];
+      },
+    });
+
+    const listed = await client.windows();
+    expect(listed.windows).toHaveLength(1);
+    expect(listed.windows[0]).toMatchObject({
+      app: "brave-origin",
+      title: "Stremio - Brave Origin",
+      focused: true,
+      minimized: false,
+    });
+    expect(listed.displays).toEqual([
+      {
+        id: "eDP-1",
+        name: "Panel (eDP-1)",
+        width: 1734,
+        height: 1084,
+        primary: true,
+      },
+    ]);
+
+    failMode = true;
+    await expect(client.windows()).rejects.toMatchObject({
+      code: "no_window_list",
+    });
+  });
+
+  test("Umbriel falls back to Wayland virtual input when RemoteDesktop portal is absent and honors kill_switch", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    // Do not install RemoteDesktop on fakeBus -> D-Bus returns ServiceUnknown/UnknownMethod.
+    const mouseCalls: Array<{ x: number | undefined; y: number | undefined }> =
+      [];
+    const keyboardCalls: string[] = [];
+    const override = new OverrideMonitor();
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      override,
+      umbrielQuery: async (cmd) =>
+        cmd === "windows"
+          ? []
+          : [
+              {
+                name: "eDP-1",
+                description: "Panel (eDP-1)",
+                enabled: true,
+                focused: true,
+                position: { x: 0, y: 0 },
+                logical_size: { width: 1734, height: 1084 },
+              },
+            ],
+      virtualInput: {
+        async mouse(req) {
+          mouseCalls.push({ x: req.x, y: req.y });
+          return { x: req.x ?? 0, y: req.y ?? 0 };
+        },
+        async keyboard(req) {
+          keyboardCalls.push(req.action);
+        },
+        close() {},
+      },
+    });
+
+    const at = await client.mouse(move(120, 240));
+    expect(at).toEqual({ x: 120, y: 240 });
+    expect(mouseCalls).toEqual([{ x: 120, y: 240 }]);
+
+    await client.keyboard({
+      id: "k1",
+      op: "keyboard",
+      action: "press",
+      key: "enter",
+    });
+    expect(keyboardCalls).toEqual(["press"]);
+
+    // Emergency kill switch must still block virtual input on Umbriel.
+    override.panic();
+    await expect(client.mouse(move(10, 20))).rejects.toMatchObject({
+      code: "kill_switch",
+    });
+    await expect(
+      client.keyboard({ id: "k2", op: "keyboard", action: "press", key: "a" }),
+    ).rejects.toMatchObject({ code: "kill_switch" });
   });
 });
 

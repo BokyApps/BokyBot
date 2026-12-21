@@ -377,7 +377,9 @@ export async function main(
     io.out(
       desktop === "kde"
         ? "bokybot-node: KDE Plasma 6 needs no window-list install; the helper loads a KWin script per request.\n"
-        : "bokybot-node: this desktop has no window-list source, so screen control stays off until it has one.\n",
+        : desktop === "umbriel"
+          ? "bokybot-node: Umbriel needs no window-list install; the helper queries Umbriel's IPC socket per request.\n"
+          : "bokybot-node: this desktop has no window-list source, so screen control stays off until it has one.\n",
     );
   }
 
@@ -405,7 +407,9 @@ export async function main(
         ? `the ${EXTENSION_UUID} GNOME Shell extension`
         : desktop === "kde"
           ? "KWin scripting (loaded per request)"
-          : "none on this desktop"
+          : desktop === "umbriel"
+            ? "Umbriel IPC socket (queried per request)"
+            : "none on this desktop"
     }\n`,
   );
   if (gnome) {

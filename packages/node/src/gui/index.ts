@@ -113,6 +113,16 @@ export {
   type UiaTreeResult,
 } from "./uia.ts";
 export {
+  checkUmbrielSocket,
+  parseUmbrielOutputs,
+  parseUmbrielWindowList,
+  queryUmbrielSocket,
+  type UmbrielDisplay,
+  type UmbrielQuery,
+  type UmbrielSocketInfo,
+  umbrielSocketPath,
+} from "./umbriel-windows.ts";
+export {
   type DesktopKind,
   detectDesktop,
   pngDimensions,
@@ -121,6 +131,19 @@ export {
   type WaylandBackendOptions,
   type WaylandTimeouts,
 } from "./wayland-backend.ts";
+export {
+  buildXkbKeymap,
+  decodeWaylandMessages,
+  encodeWaylandMessage,
+  type KeymapBuild,
+  type RawWaylandMessage,
+  type WaylandTransport,
+  type WaylandTransportFactory,
+  WaylandVirtualInput,
+  type WaylandVirtualInputClient,
+  type WaylandVirtualInputOptions,
+  waylandSocketPath,
+} from "./wayland-input.ts";
 export {
   MAX_DISPLAYS,
   MAX_WINDOW_LIST_BYTES,

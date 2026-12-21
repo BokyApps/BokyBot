@@ -309,3 +309,131 @@ describe("RA-11 the restore token and the screenshot file", () => {
     expect(existsSync(file)).toBe(true);
   });
 });
+
+describe("Umbriel Wayland fail-closed sensitive-app protection", () => {
+  test("blocks screenshot, mouse on vault, and keyboard when a password manager is open, and fails closed when IPC fails", async () => {
+    const dir = dirs();
+    const fakeBus = await startBus(dir);
+    const shot = join(dir.runtime, "umbriel-shot.png");
+    writeFileSync(shot, png(100, 100));
+    const portal = new FakePortal({ screenshotUri: pathToFileURL(shot).href });
+    portal.install(fakeBus);
+
+    let failIpc = false;
+    let virtualCalls = 0;
+    const wayland = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      umbrielQuery: async (cmd) => {
+        if (failIpc) throw new Error("umbriel socket unreachable");
+        if (cmd === "windows") {
+          return [
+            {
+              id: "vault1",
+              app_id: "bitwarden",
+              title: "Bitwarden",
+              x: 50,
+              y: 50,
+              w: 600,
+              h: 500,
+              active: true,
+              focused: true,
+              minimized: false,
+              visible: true,
+            },
+          ];
+        }
+        return [
+          {
+            name: "eDP-1",
+            description: "Panel",
+            enabled: true,
+            focused: true,
+            position: { x: 0, y: 0 },
+            logical_size: { width: 1734, height: 1084 },
+          },
+        ];
+      },
+      virtualInput: {
+        async mouse(req) {
+          virtualCalls += 1;
+          return { x: req.x ?? 0, y: req.y ?? 0 };
+        },
+        async keyboard() {
+          virtualCalls += 1;
+        },
+        close() {},
+      },
+    });
+    const endpoint = join(dir.socket, "gui.sock");
+    const server = startHelperServer({ endpoint, backend: wayland });
+    chmodSync(endpoint, 0o600);
+    cleanups.push(() => {
+      server.stop();
+      wayland.close();
+    });
+
+    const tools = new Map<string, { def: ToolDef; handler: Handler }>();
+    registerGuiTools(
+      {
+        registerTool(def: ToolDef, handler: Handler) {
+          tools.set(def.spec.name, { def, handler });
+        },
+      } as unknown as Parameters<typeof registerGuiTools>[0],
+      {
+        enabled: true,
+        endpoint,
+        platform: "linux",
+        transport: socketTransport,
+      },
+    );
+    const ctx = {
+      callId: "c1" as ToolCallId,
+      deviceId: "d1" as DeviceId,
+      signal: new AbortController().signal,
+      progress: () => {},
+    };
+    const run = async (name: string, args: unknown) => {
+      const entry = tools.get(name);
+      if (!entry) throw new Error(`missing tool ${name}`);
+      return entry.handler(entry.def.params.parse(args), ctx);
+    };
+
+    const shotOut = await run("gui_screenshot", {});
+    expect(shotOut.status).toBe("error");
+    expect(shotOut.error?.code).toBe("gui_protected_app");
+
+    const clickOut = await run("gui_mouse", {
+      action: "click",
+      x: 200,
+      y: 200,
+    });
+    expect(clickOut.status).toBe("error");
+    expect(clickOut.error?.code).toBe("gui_protected_app");
+
+    const keyOut = await run("gui_keyboard", {
+      action: "type",
+      text: "secret",
+    });
+    expect(keyOut.status).toBe("error");
+    expect(keyOut.error?.code).toBe("gui_protected_app");
+    expect(portal.calls).toHaveLength(0);
+    expect(virtualCalls).toBe(0);
+
+    // IPC failure must fail closed on every tool.
+    failIpc = true;
+    const winOut = await run("gui_windows", {});
+    expect(winOut.status).toBe("error");
+    expect(winOut.error?.code).toBe("gui_refused");
+
+    const shotFail = await run("gui_screenshot", {});
+    expect(shotFail.status).toBe("error");
+    expect(shotFail.error?.code).toBe("gui_refused");
+    expect(portal.calls).toHaveLength(0);
+    expect(virtualCalls).toBe(0);
+  });
+});
