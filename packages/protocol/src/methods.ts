@@ -230,6 +230,7 @@ import {
   TASK_TITLE_MAX,
   Task,
   TaskLane,
+  TaskOutcome,
   TaskState,
   taskProse,
 } from "./projects.ts";
@@ -3668,12 +3669,13 @@ export const ClientToHub = {
     }),
     z.object({ task: Task }),
   ),
-  /** Renames a task, marks it working/settled, changes its lane, or updates a pending scheduled timestamp. */
+  /** Renames a task, marks it working/settled, sets a settled outcome, changes its lane, or updates a pending scheduled timestamp. */
   "task.update": request(
     z.object({
       taskId: TaskId,
       title: modelTextLine(TASK_TITLE_MAX).optional(),
       state: TaskState.optional(),
+      outcome: TaskOutcome.optional(),
       scheduledAt: Timestamp.nullable().optional(),
       lane: TaskLane.optional(),
     }),

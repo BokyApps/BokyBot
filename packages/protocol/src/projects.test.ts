@@ -16,6 +16,7 @@ import {
   TASKS_MAX,
   Task,
   TaskAuthor,
+  TaskOutcome,
   TaskState,
   taskProse,
 } from "./projects.ts";
@@ -71,6 +72,14 @@ describe("tasks protocol", () => {
     ).toMatchObject({ checkinCount: 2, stallRecoveries: 1 });
 
     expect(TaskState.options).toEqual(["working", "settled"]);
+    expect(TaskOutcome.options).toEqual(["completed", "not_completed"]);
+    expect(Task.parse({ ...f.task, outcome: "not_completed" }).outcome).toBe(
+      "not_completed",
+    );
+    expect(Task.parse({ ...f.task, outcome: "completed" }).outcome).toBe(
+      "completed",
+    );
+    expect(Task.safeParse({ ...f.task, outcome: "bogus" }).success).toBe(false);
 
     expect(TaskAuthor.parse({ kind: "user" })).toEqual({ kind: "user" });
     expect(TaskAuthor.parse({ kind: "bot", botId: f.ids.boss })).toEqual({
@@ -111,9 +120,17 @@ describe("tasks protocol", () => {
         taskId: f.ids.task2,
         title: "Updated title",
         state: "settled",
+        outcome: "not_completed",
         scheduledAt: null,
       }).success,
     ).toBe(true);
+    expect(
+      ClientToHub["task.update"].params.safeParse({
+        taskId: f.ids.task2,
+        state: "settled",
+        outcome: "invalid_outcome",
+      }).success,
+    ).toBe(false);
     expect(
       ClientToHub["task.handoff"].params.safeParse({
         taskId: f.ids.task2,

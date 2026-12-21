@@ -740,7 +740,9 @@ export function TaskThreadPane({
                       ? "border border-border bg-surface-2 text-fg"
                       : task.state === "working"
                         ? "bg-accent/15 text-accent"
-                        : "bg-ok/15 text-ok"
+                        : task.outcome === "not_completed"
+                          ? "bg-warning/15 text-warning"
+                          : "bg-ok/15 text-ok"
                 }`}
               >
                 {isQueued
@@ -751,7 +753,9 @@ export function TaskThreadPane({
                     ? "Scheduled"
                     : task.state === "working"
                       ? "Working"
-                      : "Settled"}
+                      : task.outcome === "not_completed"
+                        ? "Not completed"
+                        : "Settled"}
               </li>
             ) : routine ? (
               <li

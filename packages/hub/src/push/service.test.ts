@@ -1950,6 +1950,56 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
       "Task completed: Check DNS — All DNS records look good.",
     );
   });
+
+  test("not_completed settled tasks push Task could not be completed in summary and preview modes", async () => {
+    const ctx = setup();
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      tasks: true,
+    });
+    const summaryEp = "https://push.example/sub/summary-nc";
+    const previewEp = "https://push.example/sub/preview-nc";
+
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: summaryEp,
+      keys: KEYS,
+      content: "summary",
+    });
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: previewEp,
+      keys: KEYS,
+      content: "preview",
+    });
+
+    const { conv, task } = makeTaskWithConv(ctx, "Open Stremio on Asus");
+    tasksRepo(ctx.storage.db).update(ctx.owner.user.id, {
+      ...task,
+      state: "settled",
+      outcome: "not_completed",
+      settledAt: T0 + 25,
+      updatedAt: T0 + 25,
+    });
+    const taskRun = finishRun(ctx, conv.id, {
+      trigger: "task",
+      answerText: "Desktop access is disabled on Asus.",
+    });
+
+    ctx.push.notify(ctx.owner.user.id, [ctx.runEvent(taskRun, 1)]);
+    await ctx.push.close();
+
+    const byEp = new Map(ctx.sends.map((s) => [s.endpoint, s]));
+    const summary = payloadOf(byEp.get(summaryEp));
+    expect(summary?.kind).toBe("task");
+    expect(summary?.title).toBe(
+      `Task could not be completed — ${ctx.owner.bot.name}`,
+    );
+    expect(summary?.body).toBe("Open Stremio on Asus");
+
+    const preview = payloadOf(byEp.get(previewEp));
+    expect(preview?.kind).toBe("note");
+    expect(preview?.body).toBe(
+      "Task could not be completed: Open Stremio on Asus — Desktop access is disabled on Asus.",
+    );
+  });
 });
 
 describe("notification preferences", () => {

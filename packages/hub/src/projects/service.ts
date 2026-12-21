@@ -24,6 +24,7 @@ import {
   type TaskAuthor,
   type TaskId,
   TaskLane,
+  TaskOutcome,
   type TaskState,
   Timestamp,
   type TraceStep,
@@ -214,6 +215,7 @@ export interface UpdateTaskInput {
   taskId: TaskId;
   title?: string | undefined;
   state?: TaskState | undefined;
+  outcome?: TaskOutcome | undefined;
   scheduledAt?: number | null | undefined;
   lane?: TaskLane | undefined;
 }
@@ -381,9 +383,34 @@ function titleFromPrompt(prompt: string): string {
   return "New task";
 }
 
+const BLOCKED_REPLY_OPENER_RE =
+  /^(?:(?:i(?:'m|\s+am)?\s+)?sorry[,.!:\s]+|unfortunately[,.!:\s]+)?(?:(?:this\s+)?task\s+(?:could\s+not|couldn't|cannot|can't)\s+be\s+(?:completed|finished|done)\b|(?:i\s+)?(?:could\s+not|couldn't|cannot|can't|was\s+not\s+able\s+to|wasn't\s+able\s+to|was\s+unable\s+to|am\s+unable\s+to|i'm\s+unable\s+to|unable\s+to)\s+(?:complete|finish|fulfill|carry\s+out|perform|execute|run|do\s+(?:this|that|the\s+task)|open|launch|start|install|deploy|update|access|reach|connect\s+to|proceed)\b)/i;
+
+const BLOCKED_REPLY_RECOVERY_RE =
+  /\b(?:worked\s+around|fixed\s+(?:it|the\s+issue|that)|resolved\s+(?:it|the\s+issue|that)|is\s+now\s+(?:working|running|fixed|ready|healthy|up)|now\s+works|all\s+\d+\s+\w*\s*passed|tests?\s+passed|succeeded\s+instead|completed\s+(?:it|the\s+task)\s+(?:instead|using|via))\b/i;
+
+/**
+ * Conservative fallback for auto-settled turns where the bot did not call
+ * `task_settle` explicitly: only flags replies that open with an unmistakable
+ * inability to carry out the request and contain no recovery/completion pivot.
+ */
+export function inferAutoSettledOutcome(
+  answerText?: string,
+): TaskOutcome | undefined {
+  const trimmed = answerText?.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed
+    .replace(/^[#>*\s_~`-]+/, "")
+    .replace(/\u2019/g, "'");
+  if (!BLOCKED_REPLY_OPENER_RE.test(normalized)) return undefined;
+  if (BLOCKED_REPLY_RECOVERY_RE.test(normalized)) return undefined;
+  return "not_completed";
+}
+
 function formatTaskReport(opts: {
   title: string;
   state: TaskState;
+  outcome?: TaskOutcome | undefined;
   status: "succeeded" | "failed";
   botName?: string | undefined;
   includeBotName: boolean;
@@ -394,7 +421,9 @@ function formatTaskReport(opts: {
     opts.status === "failed"
       ? "Task failed"
       : opts.state === "settled"
-        ? "Task completed"
+        ? opts.outcome === "not_completed"
+          ? "Task could not be completed"
+          : "Task completed"
         : "Task update";
   const bot =
     opts.includeBotName && opts.botName
@@ -405,7 +434,9 @@ function formatTaskReport(opts: {
     opts.answerText?.trim() ||
     (opts.status === "failed"
       ? opts.errorMessage?.trim() || "The background task failed."
-      : "Finished. Open the Tasks tab for full details.");
+      : opts.state === "settled" && opts.outcome === "not_completed"
+        ? "The background task could not be completed. Open the Tasks tab for full details."
+        : "Finished. Open the Tasks tab for full details.");
   const combined = `${header}\n\n${body}`;
   return combined.length <= LIMITS.messageText
     ? combined
@@ -1316,6 +1347,10 @@ export function createProjectService(options: TaskServiceOptions) {
       input.state === undefined
         ? undefined
         : parseField(Task.shape.state, input.state, "task state");
+    const nextOutcome =
+      input.outcome === undefined
+        ? undefined
+        : parseField(TaskOutcome, input.outcome, "task outcome");
     const nextLane =
       input.lane === undefined
         ? undefined
@@ -1339,6 +1374,12 @@ export function createProjectService(options: TaskServiceOptions) {
       }
       const at = now();
       const resolvedState = nextState ?? current.state;
+      if (nextOutcome !== undefined && resolvedState !== "settled") {
+        throw new RpcError(
+          ErrorCode.InvalidParams,
+          "Task outcome can only be set when settling a task",
+        );
+      }
       const next: Task = {
         ...current,
         ...(nextTitle !== undefined ? { title: nextTitle } : {}),
@@ -1351,6 +1392,11 @@ export function createProjectService(options: TaskServiceOptions) {
           current.state === "settled" && current.settledAt !== undefined
             ? current.settledAt
             : at;
+        if (nextOutcome !== undefined) {
+          next.outcome = nextOutcome;
+        } else if (nextState === "settled" && current.state !== "settled") {
+          delete next.outcome;
+        }
         delete next.queuedAt;
         if (current.queuedAt !== undefined && next.lastRunStatus === "queued") {
           next.lastRunStatus = "cancelled";
@@ -1358,6 +1404,7 @@ export function createProjectService(options: TaskServiceOptions) {
         clearCheckinFields(next);
       } else {
         delete next.settledAt;
+        delete next.outcome;
       }
       if (nextState === "settled" || nextScheduledAt === null) {
         delete next.scheduledAt;
@@ -1504,6 +1551,7 @@ export function createProjectService(options: TaskServiceOptions) {
         updatedAt: at,
       };
       delete next.settledAt;
+      delete next.outcome;
       delete next.scheduledAt;
       delete next.queuedAt;
       clearCheckinFields(next);
@@ -1567,6 +1615,7 @@ export function createProjectService(options: TaskServiceOptions) {
       };
       delete next.scheduledAt;
       delete next.settledAt;
+      delete next.outcome;
       delete next.queuedAt;
       clearCheckinFields(next);
       return next;
@@ -1661,6 +1710,7 @@ export function createProjectService(options: TaskServiceOptions) {
         };
         delete next.scheduledAt;
         delete next.settledAt;
+        delete next.outcome;
         clearCheckinFields(next);
         return next;
       });
@@ -1731,6 +1781,7 @@ export function createProjectService(options: TaskServiceOptions) {
         updatedAt: now(),
       };
       delete next.settledAt;
+      delete next.outcome;
       if (!activeNow) {
         delete next.scheduledAt;
         clearCheckinFields(next, false);
@@ -1846,6 +1897,7 @@ export function createProjectService(options: TaskServiceOptions) {
       if (noteText !== undefined) next.checkinPrompt = noteText;
       else delete next.checkinPrompt;
       delete next.settledAt;
+      delete next.outcome;
       return next;
     });
     if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
@@ -2059,6 +2111,18 @@ export function createProjectService(options: TaskServiceOptions) {
         event.type === "run.started" && latest.state === "settled";
       const autoSettled = shouldAutoSettle(latest);
       const settledAt = now();
+      const finalMsg =
+        event.type === "run.finished" &&
+        (run.status === "succeeded" || run.status === "failed")
+          ? options.messages.finalForRun(
+              run.userId,
+              latest.conversationId,
+              run.id,
+            )
+          : null;
+      const inferredOutcome = autoSettled
+        ? inferAutoSettledOutcome(finalMsg?.text)
+        : undefined;
       const mergedTaint = mergeTaskTaint(latest, run);
       const next: Task = {
         ...latest,
@@ -2070,8 +2134,14 @@ export function createProjectService(options: TaskServiceOptions) {
           : {}),
         updatedAt: settledAt,
       };
-      if (reopened) delete next.settledAt;
-      else if (autoSettled) next.settledAt = settledAt;
+      if (reopened) {
+        delete next.settledAt;
+        delete next.outcome;
+      } else if (autoSettled) {
+        next.settledAt = settledAt;
+        if (inferredOutcome !== undefined) next.outcome = inferredOutcome;
+        else delete next.outcome;
+      }
       if (event.type === "run.started") {
         delete next.scheduledAt;
         delete next.queuedAt;
@@ -2182,11 +2252,6 @@ export function createProjectService(options: TaskServiceOptions) {
         );
         const targetConv = resolved?.conversation ?? null;
         if (targetConv && targetConv.id !== saved.conversationId) {
-          const finalMsg = options.messages.finalForRun(
-            run.userId,
-            saved.conversationId,
-            run.id,
-          );
           const reportMsg = options.messages.create(run.userId, {
             id: newId("message"),
             conversationId: targetConv.id,
@@ -2194,6 +2259,7 @@ export function createProjectService(options: TaskServiceOptions) {
             text: formatTaskReport({
               title: saved.title,
               state: saved.state,
+              outcome: saved.outcome,
               status: run.status,
               botName: assignedBot?.name,
               includeBotName: saved.botId !== targetConv.botId,

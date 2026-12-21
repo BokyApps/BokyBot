@@ -43,6 +43,7 @@ export type TaskStatusKind =
   | "queued"
   | "scheduled"
   | "succeeded"
+  | "not_completed"
   | "failed"
   | "idle";
 
@@ -85,6 +86,9 @@ export function taskStatusKind(
     (task.checkinAt !== undefined && task.checkinAt > options.now)
   ) {
     return "scheduled";
+  }
+  if (task.state === "settled" && task.outcome === "not_completed") {
+    return "not_completed";
   }
   if (runStatus === "succeeded") return "succeeded";
   if (runStatus === "failed" || runStatus === "cancelled") return "failed";
@@ -131,6 +135,16 @@ function StatusIndicator({ kind }: { kind: TaskStatusKind }) {
           title="Succeeded"
           data-status="succeeded"
           className="size-2 shrink-0 rounded-full bg-ok"
+        />
+      );
+    case "not_completed":
+      return (
+        <span
+          role="img"
+          aria-label="Not completed"
+          title="Could not be completed"
+          data-status="not_completed"
+          className="size-2 shrink-0 rounded-full bg-warning"
         />
       );
     case "failed":
@@ -564,6 +578,14 @@ export function TasksPanel({
                   {t.queuePosition !== undefined
                     ? `Queued #${t.queuePosition}`
                     : "Queued"}
+                </span>
+              ) : null}
+              {kind === "not_completed" ? (
+                <span
+                  data-testid={`task-not-completed-badge-${t.id}`}
+                  className="shrink-0 whitespace-nowrap rounded-full bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-warning"
+                >
+                  Not completed
                 </span>
               ) : null}
               {laneLabel ? (

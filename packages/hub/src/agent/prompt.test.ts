@@ -964,6 +964,8 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(swarmPrompt).toContain(
       'Only call task_settle with state: "working" when genuinely blocked waiting on the user',
     );
+    expect(swarmPrompt).toContain('outcome: "not_completed"');
+    expect(swarmPrompt).toContain('"Task could not be completed:"');
     expect(swarmPrompt).toContain("Swarm mode is enabled");
 
     const singleRuntime = buildRuntimeInstructions({
@@ -1014,6 +1016,10 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(singleRuntime).toContain(
       'Only call mcp_hub_task_settle with state: "working" when genuinely blocked waiting on the user',
     );
+    expect(singleRuntime).toContain(
+      'settle it with mcp_hub_task_settle using outcome: "not_completed"',
+    );
+    expect(singleRuntime).toContain('"Task could not be completed:"');
     expect(singleRuntime).not.toMatch(/\btask_settle\b/);
     expect(singleRuntime).toContain("Single-subagent mode is active");
 

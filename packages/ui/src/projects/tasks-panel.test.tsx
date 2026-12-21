@@ -1247,3 +1247,72 @@ test("TasksPanel and TaskThreadPane render queued status, queue position, lane b
     "Waiting in the Hub queue (#1 · Quick lane)",
   );
 });
+
+test("TasksPanel and TaskThreadPane show amber Not completed indicator and badge instead of green Completed for not_completed tasks", () => {
+  const { settled } = makeTasks();
+  const completedTask: Task = {
+    ...settled,
+    id: TaskId.parse("tsk_0123456789abcdefghjkmnpqn1"),
+    conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpqn1"),
+    title: "Verify backups",
+    state: "settled",
+    outcome: "completed",
+    lastRunStatus: "succeeded",
+  };
+  const notCompletedTask: Task = {
+    ...settled,
+    id: TaskId.parse("tsk_0123456789abcdefghjkmnpqn2"),
+    conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpqn2"),
+    title: "Open Stremio on Asus",
+    state: "settled",
+    outcome: "not_completed",
+    lastRunStatus: "succeeded",
+  };
+
+  expect(taskStatusKind(completedTask, { now: NOW })).toBe("succeeded");
+  expect(taskStatusKind(notCompletedTask, { now: NOW })).toBe("not_completed");
+
+  const view = rtl.render(
+    <TasksPanel
+      tasks={[notCompletedTask, completedTask]}
+      selectedTaskId={notCompletedTask.id}
+      onSelectTask={() => {}}
+      bots={[fixtures.boss]}
+      clock={() => NOW}
+    />,
+  );
+  const q = rtl.within(view.container);
+
+  // Settled section auto-expands when only settled tasks exist.
+  const settledList = q.getByRole("list", { name: "Settled tasks" });
+  const items = rtl.within(settledList).getAllByRole("listitem");
+  expect(items).toHaveLength(2);
+
+  const notCompletedRow = items.find((el) =>
+    el.textContent?.includes("Open Stremio on Asus"),
+  );
+  const completedRow = items.find((el) =>
+    el.textContent?.includes("Verify backups"),
+  );
+  expect(
+    notCompletedRow?.querySelector('[data-status="not_completed"]'),
+  ).toBeTruthy();
+  expect(
+    notCompletedRow?.querySelector('[data-status="succeeded"]'),
+  ).toBeNull();
+  expect(
+    q.getByTestId(`task-not-completed-badge-${notCompletedTask.id}`)
+      .textContent,
+  ).toBe("Not completed");
+  expect(completedRow?.querySelector('[data-status="succeeded"]')).toBeTruthy();
+  expect(
+    q.queryByTestId(`task-not-completed-badge-${completedTask.id}`),
+  ).toBeNull();
+
+  // Detail pane header shows amber "Not completed" pill instead of green "Settled".
+  const detailsList = q.getByRole("list", { name: "Task details" });
+  const statusPill = rtl.within(detailsList).getAllByRole("listitem")[0];
+  expect(statusPill?.textContent).toBe("Not completed");
+  expect(statusPill?.className).toContain("text-warning");
+  expect(statusPill?.className).not.toContain("text-ok");
+});

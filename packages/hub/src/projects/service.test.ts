@@ -46,6 +46,7 @@ import {
   CHECKIN_TRANSIENT_RETRY_DELAY_MS,
   CHECKIN_TRANSIENT_RETRY_PROMPT,
   createProjectService,
+  inferAutoSettledOutcome,
   MAX_CHECKIN_TRANSIENT_RETRIES,
   type ProjectService,
   resolveBrainSwarm,
@@ -3841,5 +3842,343 @@ describe("createProjectService", () => {
     expect(task.tainted).toBe(true);
     expect(task.taintSources).toEqual(["skill", "memory", "other_user", "hub"]);
     await s.service.close();
+  });
+
+  test("settling with outcome: not_completed delivers Task could not be completed, while completed/failed/update keep their headers", async () => {
+    const s = setup();
+    const userActor = { kind: "user" } as const;
+
+    // 1. Explicit outcome: "not_completed" during a task turn (same bot).
+    const tBlocked = await s.service.createTask(s.owner.user.id, userActor, {
+      title: "Open Stremio on Asus and play ~5GB Arcane episode",
+      prompt: "Open Stremio on Asus and play Arcane.",
+      botId: s.owner.bot.id,
+      sourceConversationId: s.owner.conversation.id,
+    });
+    const runBlockedId = must(tBlocked.lastRunId, "tBlocked.lastRunId");
+    const settledBlocked = s.service.updateTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: tBlocked.id, state: "settled", outcome: "not_completed" },
+      { runId: runBlockedId, conversationId: tBlocked.conversationId },
+    );
+    expect(settledBlocked.state).toBe("settled");
+    expect(settledBlocked.outcome).toBe("not_completed");
+
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: tBlocked.conversationId,
+      role: "assistant",
+      text: "I couldn't run the computer-use test on Asus because GUI tools aren't enabled.",
+      final: true,
+      runId: runBlockedId,
+      createdAt: s.now(),
+    });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: runBlockedId,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: tBlocked.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0,
+          finishedAt: s.now(),
+        },
+      },
+    });
+    const blockedAfter = s.service.getTask(
+      s.owner.user.id,
+      userActor,
+      tBlocked.id,
+    );
+    expect(blockedAfter.state).toBe("settled");
+    expect(blockedAfter.outcome).toBe("not_completed");
+
+    // 2. Explicit outcome: "not_completed" with cross-bot attribution.
+    const tCrossBlocked = await s.service.createTask(
+      s.owner.user.id,
+      userActor,
+      {
+        title: "Open Stremio on Asus",
+        prompt: "Run GUI test on Asus.",
+        botId: s.helperBot.id,
+        sourceConversationId: s.owner.conversation.id,
+      },
+    );
+    const runCrossId = must(tCrossBlocked.lastRunId, "tCrossBlocked.lastRunId");
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.helperBot.id },
+      { taskId: tCrossBlocked.id, state: "settled", outcome: "not_completed" },
+      { runId: runCrossId, conversationId: tCrossBlocked.conversationId },
+    );
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: tCrossBlocked.conversationId,
+      role: "assistant",
+      text: "Asus desktop access was denied.",
+      final: true,
+      runId: runCrossId,
+      createdAt: s.now(),
+    });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: runCrossId,
+          userId: s.owner.user.id,
+          botId: s.helperBot.id,
+          conversationId: tCrossBlocked.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0,
+          finishedAt: s.now(),
+        },
+      },
+    });
+
+    // 3. Explicit outcome: "completed" delivers Task completed even if reply begins with "I couldn't...".
+    const tExplicitDone = await s.service.createTask(
+      s.owner.user.id,
+      userActor,
+      {
+        title: "Verify explicit completed override",
+        prompt: "Check logs.",
+        botId: s.owner.bot.id,
+        sourceConversationId: s.owner.conversation.id,
+      },
+    );
+    const runExplicitDoneId = must(
+      tExplicitDone.lastRunId,
+      "tExplicitDone.lastRunId",
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: tExplicitDone.id, state: "settled", outcome: "completed" },
+      {
+        runId: runExplicitDoneId,
+        conversationId: tExplicitDone.conversationId,
+      },
+    );
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: tExplicitDone.conversationId,
+      role: "assistant",
+      text: "I couldn't open the old cache, which confirms cleanup succeeded.",
+      final: true,
+      runId: runExplicitDoneId,
+      createdAt: s.now(),
+    });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: runExplicitDoneId,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: tExplicitDone.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0,
+          finishedAt: s.now(),
+        },
+      },
+    });
+
+    // 4. Auto-settled conservative fallback catches an unmistakable blocked reply when the bot forgot task_settle.
+    const tAutoBlocked = await s.service.createTask(
+      s.owner.user.id,
+      userActor,
+      {
+        title: "Play Arcane on Asus",
+        prompt: "Play Arcane.",
+        botId: s.owner.bot.id,
+        sourceConversationId: s.owner.conversation.id,
+      },
+    );
+    const runAutoBlockedId = must(
+      tAutoBlocked.lastRunId,
+      "tAutoBlocked.lastRunId",
+    );
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: tAutoBlocked.conversationId,
+      role: "assistant",
+      text: "I couldn\u2019t run the computer-use test on Asus because the desktop session isn\u2019t active.",
+      final: true,
+      runId: runAutoBlockedId,
+      createdAt: s.now(),
+    });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: runAutoBlockedId,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: tAutoBlocked.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0,
+          finishedAt: s.now(),
+        },
+      },
+    });
+    expect(
+      s.service.getTask(s.owner.user.id, userActor, tAutoBlocked.id).outcome,
+    ).toBe("not_completed");
+
+    // 5. Runtime error still delivers Task failed, and keep-open still delivers Task update.
+    const tFailed = await s.service.createTask(s.owner.user.id, userActor, {
+      title: "Crash test",
+      prompt: "Run job.",
+      botId: s.owner.bot.id,
+      sourceConversationId: s.owner.conversation.id,
+    });
+    const runFailedId = must(tFailed.lastRunId, "tFailed.lastRunId");
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: runFailedId,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: tFailed.conversationId,
+          trigger: "task",
+          status: "failed",
+          error: { code: "runtime_error", message: "boom" },
+          tainted: false,
+          taintSources: [],
+          startedAt: T0,
+          finishedAt: s.now(),
+        },
+      },
+    });
+
+    const tUpdate = await s.service.createTask(s.owner.user.id, userActor, {
+      title: "Need user confirmation",
+      prompt: "Ask first.",
+      botId: s.owner.bot.id,
+      sourceConversationId: s.owner.conversation.id,
+    });
+    const runUpdateId = must(tUpdate.lastRunId, "tUpdate.lastRunId");
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: tUpdate.id, state: "working" },
+      { runId: runUpdateId, conversationId: tUpdate.conversationId },
+    );
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: tUpdate.conversationId,
+      role: "assistant",
+      text: "Ready when you confirm.",
+      final: true,
+      runId: runUpdateId,
+      createdAt: s.now(),
+    });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: runUpdateId,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: tUpdate.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0,
+          finishedAt: s.now(),
+        },
+      },
+    });
+
+    const reports = s.storage.messages
+      .listByConversation(s.owner.user.id, s.owner.conversation.id)
+      .map((m) => m.text);
+    expect(reports).toContain(
+      "**Task could not be completed:** Open Stremio on Asus and play ~5GB Arcane episode\n\nI couldn't run the computer-use test on Asus because GUI tools aren't enabled.",
+    );
+    expect(reports).toContain(
+      `**Task could not be completed (${s.helperBot.name}):** Open Stremio on Asus\n\nAsus desktop access was denied.`,
+    );
+    expect(reports).toContain(
+      "**Task completed:** Verify explicit completed override\n\nI couldn't open the old cache, which confirms cleanup succeeded.",
+    );
+    expect(reports).toContain(
+      "**Task could not be completed:** Play Arcane on Asus\n\nI couldn\u2019t run the computer-use test on Asus because the desktop session isn\u2019t active.",
+    );
+    expect(reports).toContain("**Task failed:** Crash test\n\nboom");
+    expect(reports).toContain(
+      "**Task update:** Need user confirmation\n\nReady when you confirm.",
+    );
+
+    // 6. Reopening clears outcome; setting outcome on a working task is rejected.
+    const reopened = s.service.updateTask(s.owner.user.id, userActor, {
+      taskId: tBlocked.id,
+      state: "working",
+    });
+    expect(reopened.outcome).toBeUndefined();
+    expect(() =>
+      s.service.updateTask(s.owner.user.id, userActor, {
+        taskId: tBlocked.id,
+        state: "working",
+        outcome: "not_completed",
+      }),
+    ).toThrow(/outcome can only be set when settling/i);
+
+    await s.service.close();
+  });
+
+  test("inferAutoSettledOutcome conservatively flags blocked openers without false positives", () => {
+    expect(
+      inferAutoSettledOutcome(
+        "I couldn't run the computer-use test on Asus because desktop access is disabled.",
+      ),
+    ).toBe("not_completed");
+    expect(
+      inferAutoSettledOutcome(
+        "Sorry, I cannot complete the deploy because I don't have access to that repo.",
+      ),
+    ).toBe("not_completed");
+    expect(
+      inferAutoSettledOutcome(
+        "This task could not be completed due to missing permissions.",
+      ),
+    ).toBe("not_completed");
+
+    // Non-blocked completions must stay undefined (normal Task completed).
+    expect(
+      inferAutoSettledOutcome(
+        "I couldn't find any errors in the logs — everything looks healthy.",
+      ),
+    ).toBeUndefined();
+    expect(
+      inferAutoSettledOutcome(
+        "I couldn't run tests with npm, so I ran them with bun and all 12 tests passed.",
+      ),
+    ).toBeUndefined();
+    expect(
+      inferAutoSettledOutcome(
+        "Fixed the login bug where users couldn't sign in.",
+      ),
+    ).toBeUndefined();
+    expect(
+      inferAutoSettledOutcome("All checks passed and the service is healthy."),
+    ).toBeUndefined();
   });
 });
