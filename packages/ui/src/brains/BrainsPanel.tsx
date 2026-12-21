@@ -31,7 +31,7 @@ import {
   SCAN_FAILED,
 } from "./BrainCards";
 import { apiModelOf } from "./BrainPicker";
-import { BrainCard, BrainChip } from "./brain-card.tsx";
+import { BrainCard, BrainChip, ComputerUseTooltip } from "./brain-card.tsx";
 import { BrainLogo, BrainMarkGlyph, harnessMark } from "./brain-logos.tsx";
 import {
   accountsOf,
@@ -102,6 +102,7 @@ export function BrainsPanel({
   initialProviders,
   initialExpanded,
   initialApprovalBrain = null,
+  initialComputerUseBrain = null,
 }: {
   client: HubClient;
   api: AuthApi;
@@ -117,11 +118,16 @@ export function BrainsPanel({
   /** OB-79: the card a proof opens, by `brainId` (`harness:<runtime>:<account>`, `api:<id>`). */
   initialExpanded?: string;
   initialApprovalBrain?: BotBrain | null;
+  initialComputerUseBrain?: BotBrain | null;
 }) {
   const [data, setData] = useState<BrainPage | undefined>(
     initialSettings
       ? {
-          settings: { approval: initialApprovalBrain, ...initialSettings },
+          settings: {
+            approval: initialApprovalBrain,
+            computerUse: initialComputerUseBrain,
+            ...initialSettings,
+          },
           providers: initialProviders ?? [],
           extraModels: {},
           uses: [],
@@ -130,10 +136,13 @@ export function BrainsPanel({
       : undefined,
   );
   const load = useCallback(async (): Promise<BrainPage> => {
-    const [bots, approval, runtimes, presets, providers, caps] =
+    const [bots, approval, computerUse, runtimes, presets, providers, caps] =
       await Promise.all([
         client.botList(),
         client.request("brain.approval.get", {}),
+        client
+          .request("brain.computerUse.get", {})
+          .catch(() => ({ brain: null })),
         client.request("runtime.list", {}),
         client.request("modelPreset.list", {}),
         client.providerList(),
@@ -141,8 +150,11 @@ export function BrainsPanel({
       ]);
     const modelPresets = presets.modelPresets;
     const approvalModel = apiModelOf(approval.brain);
+    const computerUseModel = apiModelOf(computerUse.brain);
     const uses: Use[] = [];
     if (approvalModel) uses.push({ ...approvalModel, name: "Approval brain" });
+    if (computerUseModel)
+      uses.push({ ...computerUseModel, name: "Computer use brain" });
     for (const [slot, value] of Object.entries(caps.selections ?? {})) {
       if (!value) continue;
       const source = capabilitySelectionSource(value);
@@ -178,6 +190,7 @@ export function BrainsPanel({
       settings: {
         bots: bots.bots,
         approval: approval.brain,
+        computerUse: computerUse.brain,
         runtimes: runtimes.runtimes,
         // A preset bot thinks with the preset's provider, so it counts there.
         presets: Object.fromEntries(
@@ -238,6 +251,10 @@ export function BrainsPanel({
     setData((prev) =>
       prev ? { ...prev, settings: { ...prev.settings, approval } } : prev,
     );
+  const setComputerUse = (computerUse: BotBrain | null) =>
+    setData((prev) =>
+      prev ? { ...prev, settings: { ...prev.settings, computerUse } } : prev,
+    );
   const entries: Entry[] = [];
   const hiddenHarnesses: ManagedRuntimeId[] = [];
   if (data) {
@@ -288,6 +305,7 @@ export function BrainsPanel({
                   signingIn || revealedOpen === id || initialExpanded === key
                 }
                 onApproval={setApproval}
+                onComputerUse={setComputerUse}
               />
             ),
           });
@@ -316,6 +334,7 @@ export function BrainsPanel({
             defaultOpen={initialExpanded === `api:${provider.id}`}
             onChanged={announce}
             onApproval={setApproval}
+            onComputerUse={setComputerUse}
           />
         ),
       });
@@ -403,6 +422,88 @@ export function BrainsPanel({
         ),
       });
     }
+    const computerUse = settings.computerUse;
+    const missingComputerUse =
+      computerUse?.kind === "api"
+        ? !data.providers.some((p) => p.id === computerUse.providerId)
+        : computerUse?.kind === "harness" &&
+            brains.harnesses !== undefined &&
+            !brains.hidden
+          ? !entries.some(
+              (e) =>
+                e.key ===
+                `harness:${computerUse.runtimeId}:${computerUse.accountId ?? "default"}`,
+            )
+          : false;
+    if (computerUse && missingComputerUse) {
+      const harnessName =
+        computerUse.kind === "harness"
+          ? (HARNESS_NAMES[computerUse.runtimeId as HarnessId] ??
+            computerUse.runtimeId)
+          : undefined;
+      const title =
+        computerUse.kind === "api"
+          ? "Removed API brain"
+          : `${harnessName} – removed account`;
+      const mark =
+        computerUse.kind === "harness"
+          ? harnessMark(computerUse.runtimeId as HarnessId)
+          : { name: "API" };
+      entries.push({
+        key: "computerUse:unavailable",
+        group: -1,
+        name: title,
+        node: (
+          <BrainCard
+            key="computerUse:unavailable"
+            id="brain-computer-use-unavailable"
+            logo={<BrainLogo mark={mark} />}
+            title={title}
+            defaultOpen={true}
+            accent={true}
+            chips={
+              <>
+                <BrainChip tone="computerUse">Computer use</BrainChip>
+                <BrainChip tone="alert">Unavailable</BrainChip>
+              </>
+            }
+          >
+            <div className="flex min-w-0 flex-col gap-2 text-sm">
+              <p className="text-danger">
+                This Computer Use brain is unavailable. Bots will use their own
+                brain for screen grounding meanwhile.
+              </p>
+              {computerUse.kind === "api" && computerUse.model ? (
+                <p className="text-xs text-muted">
+                  Computer use model: {computerUse.model}.
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className={button}
+                  disabled={brains.busy}
+                  onClick={() =>
+                    void brains.call(
+                      async () => {
+                        const r = await client.request(
+                          "brain.computerUse.set",
+                          { brain: null },
+                        );
+                        setComputerUse(r.brain);
+                      },
+                      () => "Couldn't clear the Computer Use brain.",
+                    )
+                  }
+                >
+                  Clear computer use brain
+                </button>
+              </div>
+            </div>
+          </BrainCard>
+        ),
+      });
+    }
   }
   const ordered = orderBrains(entries);
 
@@ -417,6 +518,19 @@ export function BrainsPanel({
         Connect what your bots think with. Each bot picks its own brain in its
         settings.
       </p>
+      {data ? (
+        <div className="flex flex-wrap items-center gap-1 rounded-card border border-border bg-surface px-3 py-1.5 text-sm">
+          <span className="font-medium">Computer Use brain:</span>
+          <span className="text-muted">
+            {data.settings.computerUse
+              ? data.settings.computerUse.kind === "api"
+                ? (data.settings.computerUse.model ?? "API model")
+                : `${HARNESS_NAMES[data.settings.computerUse.runtimeId as HarnessId] ?? data.settings.computerUse.runtimeId} (${data.settings.computerUse.accountId ?? "default"})`
+              : "Automatic (each bot uses its own brain)"}
+          </span>
+          <ComputerUseTooltip id="brains-panel-summary" />
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"

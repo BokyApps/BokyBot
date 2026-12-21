@@ -475,6 +475,73 @@ test("brain.approval.get and brain.approval.set manage the Hub-wide Approval Bra
   expect((await h.call("brain.approval.get", {})).brain).toBeNull();
 });
 
+test("brain.computerUse.get and brain.computerUse.set allow any ready API or harness brain without gatekeeping", async () => {
+  const h = setup([ready("codex"), ready("opencode")]);
+  expect(await h.call("brain.computerUse.get", {})).toEqual({ brain: null });
+
+  // Non-owner is refused.
+  expect(
+    (
+      await h.failure(() =>
+        h.call("brain.computerUse.set", { brain: null }, h.member.user.id),
+      )
+    ).code,
+  ).toBe(ErrorCode.Forbidden);
+
+  // Ready API brain works (including standard models and OpenRouter decision models).
+  const api = {
+    kind: "api" as const,
+    providerId: h.provider.id,
+    model: "deepseek-chat",
+  };
+  expect(await h.call("brain.computerUse.set", { brain: api })).toEqual({
+    brain: api,
+  });
+  expect((await h.call("brain.computerUse.get", {})).brain).toEqual(api);
+
+  // Ready harness account works (zero APPROVAL_RUNTIMES gatekeeping).
+  const codex = {
+    kind: "harness" as const,
+    runtimeId: "codex" as const,
+    accountId: "default",
+  };
+  expect(await h.call("brain.computerUse.set", { brain: codex })).toEqual({
+    brain: codex,
+  });
+  expect(h.storage.runtimeSettings.enabled("codex")).toBe(true);
+
+  // OpenRouter decision model is refused as an approval brain with a clear message.
+  h.storage.providers.update(h.owner.user.id, h.provider.id, {
+    models: ["deepseek-chat", "~typesafe/jev-latest"],
+  });
+  const decisionErr = await h.failure(() =>
+    h.call("brain.approval.set", {
+      brain: {
+        kind: "api",
+        providerId: h.provider.id,
+        model: "~typesafe/jev-latest",
+      },
+    }),
+  );
+  expect(decisionErr.code).toBe(ErrorCode.InvalidParams);
+  expect(decisionErr.message).toMatch(/Computer Use/i);
+
+  // Decision model IS allowed as Computer Use brain.
+  const decisionBrain = {
+    kind: "api" as const,
+    providerId: h.provider.id,
+    model: "~typesafe/jev-latest",
+  };
+  expect(
+    await h.call("brain.computerUse.set", { brain: decisionBrain }),
+  ).toEqual({ brain: decisionBrain });
+
+  // Resetting to null restores Automatic.
+  expect(await h.call("brain.computerUse.set", { brain: null })).toEqual({
+    brain: null,
+  });
+});
+
 test("OB-88: deleting the selected API Approval Brain provider keeps the stale selection", async () => {
   const h = setup();
   const chosen = {

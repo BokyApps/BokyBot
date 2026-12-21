@@ -517,6 +517,11 @@ export const CONFIG_ACTIONS = {
       ? "Reset the Approval brain to Automatic"
       : `Use ${describeBrain(p.brain, s, u)} as the Approval brain`,
   ),
+  "brain.computerUse.set": pwr("brain.computerUse.set", (p, s, u) =>
+    p.brain == null
+      ? "Reset the Computer Use brain to Automatic"
+      : `Use ${describeBrain(p.brain, s, u)} as the Computer Use brain`,
+  ),
   "runtime.install": pwr(
     "runtime.install",
     (p) =>

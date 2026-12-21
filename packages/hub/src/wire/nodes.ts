@@ -16,6 +16,10 @@ import {
 } from "../nodes/hub-device.ts";
 import { createNodeService, type NodeService } from "../nodes/index.ts";
 import {
+  createScreenPreview,
+  type ScreenPreviewService,
+} from "../nodes/screen-preview.ts";
+import {
   createTerminalSessions,
   type TerminalSessions,
 } from "../nodes/terminal-sessions.ts";
@@ -38,6 +42,7 @@ export interface WireNodes {
   nodes: NodeService;
   browserHelp: ReturnType<typeof createBrowserHelp>;
   desktopHelp: ReturnType<typeof createDesktopHelp>;
+  screenPreview: ScreenPreviewService;
   desktop: DesktopService;
   pairing: ReturnType<typeof createPairing>;
   terminalSessions: TerminalSessions;
@@ -69,6 +74,7 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
   });
   let browserHelp: ReturnType<typeof createBrowserHelp> | undefined;
   let desktopHelp: ReturnType<typeof createDesktopHelp> | undefined;
+  let screenPreview: ScreenPreviewService | undefined;
   const nodes = createNodeService({
     devices: storage.devices,
     events: stream,
@@ -76,6 +82,7 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
     onDisconnect: (deviceId) => {
       browserHelp?.deviceGone(deviceId);
       desktopHelp?.deviceGone(deviceId);
+      screenPreview?.deviceGone(deviceId);
     },
     autoEnroll: true,
     signToolCall: (call, sessionId) =>
@@ -105,6 +112,21 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
     registry: nodes.registry,
     logger,
     now,
+  });
+  screenPreview = createScreenPreview({
+    storage,
+    registry: nodes.registry,
+    hasActiveScreenSession: (userId, deviceId, conversationId) =>
+      approvals.hasActiveScreenSession(userId, deviceId, conversationId),
+    logger,
+    now,
+  });
+  approvals.onScreenSessionEnded((grant) => {
+    screenPreview?.endScreenSession(
+      grant.userId,
+      grant.deviceId,
+      grant.conversationId,
+    );
   });
   const desktop = createDesktop({
     devices: storage.devices,
@@ -151,6 +173,7 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
     nodes,
     browserHelp,
     desktopHelp,
+    screenPreview,
     desktop,
     pairing,
     terminalSessions,

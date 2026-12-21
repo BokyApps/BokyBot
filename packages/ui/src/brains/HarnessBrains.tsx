@@ -40,6 +40,8 @@ import {
   BrainCard,
   BrainChip,
   botCount,
+  ComputerUseToggle,
+  ComputerUseTooltip,
   SwarmToggle,
 } from "./brain-card.tsx";
 import { BrainLogo, harnessMark } from "./brain-logos.tsx";
@@ -475,6 +477,7 @@ export function HarnessBrainCard({
   account,
   defaultOpen = false,
   onApproval,
+  onComputerUse,
 }: {
   brains: HarnessBrains;
   runtimeId: ManagedRuntimeId;
@@ -483,6 +486,8 @@ export function HarnessBrainCard({
   defaultOpen?: boolean;
   /** The Hub's Approval brain after this card changed it, so every card's badge follows. */
   onApproval?: (brain: BotBrain | null) => void;
+  /** The Hub's Computer Use brain after this card changed it, so every card's badge follows. */
+  onComputerUse?: (brain: BotBrain | null) => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [label, setLabel] = useState(account.label);
@@ -520,6 +525,16 @@ export function HarnessBrainCard({
     canLogin;
   const canApprove = isApproval || approvalReady;
   const approvalUnavailable = isApproval && !approvalReady;
+  // Zero gatekeeping for Computer Use: any ready harness account may be assigned.
+  const computerUse = settings.computerUse;
+  const isComputerUse =
+    computerUse?.kind === "harness" &&
+    computerUse.runtimeId === runtimeId &&
+    computerUse.accountId === account.id;
+  const computerUseReady =
+    runtime?.enabled === true && account.ready && !account.refused && canLogin;
+  const canComputerUse = isComputerUse || computerUseReady;
+  const computerUseUnavailable = isComputerUse && !computerUseReady;
   // A harness with no stored account rows has nothing on the Hub to rename.
   const stored = !!harness.accounts;
   const users = brainUsers(
@@ -549,7 +564,7 @@ export function HarnessBrainCard({
       logo={<BrainLogo mark={harnessMark(runtimeId)} />}
       title={`${name} – ${account.label}`}
       defaultOpen={loginAccount === account.id || defaultOpen}
-      accent={isApproval}
+      accent={isApproval || isComputerUse}
       chips={
         <>
           <BrainChip>
@@ -557,10 +572,13 @@ export function HarnessBrainCard({
           </BrainChip>
           <BrainChip tone={state.tone}>{state.label}</BrainChip>
           {isApproval ? <BrainChip tone="approval">Approvals</BrainChip> : null}
+          {isComputerUse ? (
+            <BrainChip tone="computerUse">Computer use</BrainChip>
+          ) : null}
           {account.allowSwarm === true ? (
             <BrainChip tone="swarm">Swarm</BrainChip>
           ) : null}
-          {approvalUnavailable ? (
+          {approvalUnavailable || computerUseUnavailable ? (
             <BrainChip tone="alert">Unavailable</BrainChip>
           ) : null}
           <BrainChip>{botCount(users.length)}</BrainChip>
@@ -664,6 +682,36 @@ export function HarnessBrainCard({
                 )
               }
             />
+          ) : null}
+          {canComputerUse ? (
+            <span className="inline-flex items-center gap-0.5">
+              <ComputerUseToggle
+                active={isComputerUse}
+                className={button}
+                disabled={busy}
+                onToggle={() =>
+                  void call(
+                    async () => {
+                      const r = await client.request("brain.computerUse.set", {
+                        brain: isComputerUse
+                          ? null
+                          : {
+                              kind: "harness",
+                              runtimeId,
+                              accountId: account.id,
+                            },
+                      });
+                      onComputerUse?.(r.brain);
+                    },
+                    (code) =>
+                      code === ErrorCode.Conflict
+                        ? "That account isn't ready for computer use."
+                        : "Couldn't change the Computer Use brain.",
+                  )
+                }
+              />
+              <ComputerUseTooltip id={`harness-${runtimeId}-${account.id}`} />
+            </span>
           ) : null}
           <SwarmToggle
             active={account.allowSwarm === true}

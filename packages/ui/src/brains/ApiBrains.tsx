@@ -30,6 +30,8 @@ import {
   BrainCard,
   BrainChip,
   botCount,
+  ComputerUseToggle,
+  ComputerUseTooltip,
   SwarmToggle,
 } from "./brain-card.tsx";
 import { BrainLogo, providerMark } from "./brain-logos.tsx";
@@ -90,6 +92,7 @@ export function ApiBrainCard({
   defaultOpen = false,
   onChanged,
   onApproval,
+  onComputerUse,
 }: {
   client: ProvidersClient;
   api: AuthApi;
@@ -106,6 +109,8 @@ export function ApiBrainCard({
   onChanged: () => void;
   /** The Hub's Approval brain after this card changed it, so every card's badge follows. */
   onApproval?: (brain: BotBrain | null) => void;
+  /** The Hub's Computer Use brain after this card changed it, so every card's badge follows. */
+  onComputerUse?: (brain: BotBrain | null) => void;
 }) {
   const [busy, setBusy] = useState<string>();
   const [message, setMessage] = useState<string>();
@@ -162,6 +167,19 @@ export function ApiBrainCard({
       onApproval?.(r.brain);
       onChanged();
     });
+  const computerUse = brains.computerUse;
+  const computerUseModel =
+    computerUse?.kind === "api" && computerUse.providerId === p.id
+      ? computerUse.model
+      : undefined;
+  const isComputerUse = computerUseModel !== undefined;
+  const setComputerUse = (brain: BotBrain | null, label: string) =>
+    void guarded(`computerUse:${p.id}`, label, async () => {
+      if (!client.request) throw new Error("computer use unavailable");
+      const r = await client.request("brain.computerUse.set", { brain });
+      onComputerUse?.(r.brain);
+      onChanged();
+    });
   const setSwarm = (allowSwarm: boolean) =>
     void guarded(
       `swarm:${p.id}`,
@@ -182,6 +200,12 @@ export function ApiBrainCard({
       tested === false ||
       (!p.hasKey && p.auth === "api_key") ||
       !enabled.includes(approvalModel));
+  const computerUseUnavailable =
+    isComputerUse &&
+    (!p.enabled ||
+      tested === false ||
+      (!p.hasKey && p.auth === "api_key") ||
+      !enabled.includes(computerUseModel));
   const merged = [...new Set([...p.models, ...extraModels])];
   const note = presetOf(p)?.note;
 
@@ -238,16 +262,19 @@ export function ApiBrainCard({
       logo={<BrainLogo mark={providerMark(p)} />}
       title={p.name}
       defaultOpen={defaultOpen}
-      accent={isApproval}
+      accent={isApproval || isComputerUse}
       chips={
         <>
           <BrainChip>API</BrainChip>
           <BrainChip tone={state.tone}>{state.label}</BrainChip>
           {isApproval ? <BrainChip tone="approval">Approvals</BrainChip> : null}
+          {isComputerUse ? (
+            <BrainChip tone="computerUse">Computer use</BrainChip>
+          ) : null}
           {p.allowSwarm === true ? (
             <BrainChip tone="swarm">Swarm</BrainChip>
           ) : null}
-          {approvalUnavailable ? (
+          {approvalUnavailable || computerUseUnavailable ? (
             <BrainChip tone="alert">Unavailable</BrainChip>
           ) : null}
           <BrainChip>{botCount(users.length)}</BrainChip>
@@ -323,25 +350,81 @@ export function ApiBrainCard({
                 Use {picked} for approvals
               </button>
             ) : null}
+            <span className="inline-flex items-center gap-0.5">
+              <ComputerUseToggle
+                active={isComputerUse}
+                className={button}
+                disabled={busy !== undefined || (!isComputerUse && !picked)}
+                onToggle={() => {
+                  if (isComputerUse) {
+                    setComputerUse(null, "turning off computer use");
+                  } else if (picked) {
+                    setComputerUse(
+                      { kind: "api", providerId: p.id, model: picked },
+                      "using it for computer use",
+                    );
+                  }
+                }}
+              />
+              <ComputerUseTooltip id={`api-${p.id}`} />
+            </span>
+            {isComputerUse && picked && picked !== computerUseModel ? (
+              <button
+                type="button"
+                className={button}
+                disabled={busy !== undefined}
+                onClick={() =>
+                  setComputerUse(
+                    { kind: "api", providerId: p.id, model: picked },
+                    "changing the computer use model",
+                  )
+                }
+              >
+                Use {picked} for computer use
+              </button>
+            ) : null}
           </div>
-        ) : isApproval ? (
-          // A provider that stopped offering a model keeps its switch, so it can be turned off.
+        ) : isApproval || isComputerUse ? (
+          // A provider that stopped offering a model keeps its switches, so they can be turned off.
           <div className="flex flex-wrap items-center gap-2">
-            <ApprovalToggle
-              active
-              className={button}
-              disabled={busy !== undefined}
-              onToggle={() => setApproval(null, "turning off approvals")}
-            />
+            {isApproval ? (
+              <ApprovalToggle
+                active
+                className={button}
+                disabled={busy !== undefined}
+                onToggle={() => setApproval(null, "turning off approvals")}
+              />
+            ) : null}
+            {isComputerUse ? (
+              <ComputerUseToggle
+                active
+                className={button}
+                disabled={busy !== undefined}
+                onToggle={() =>
+                  setComputerUse(null, "turning off computer use")
+                }
+              />
+            ) : null}
           </div>
         ) : null}
         {isApproval ? (
           <p className="text-xs text-muted">Approvals use {approvalModel}.</p>
         ) : null}
+        {isComputerUse ? (
+          <p className="text-xs text-muted">
+            Computer use uses {computerUseModel}.
+          </p>
+        ) : null}
         {approvalUnavailable ? (
           <p className="text-danger">
             This Approval brain is unavailable. Auto will try your other
             eligible brains.
+          </p>
+        ) : null}
+        {computerUseUnavailable ? (
+          <p className="text-danger">
+            This Computer Use brain is unavailable. Bots will use their own
+            brain meanwhile.
           </p>
         ) : null}
         <div className="flex flex-wrap items-center gap-2">

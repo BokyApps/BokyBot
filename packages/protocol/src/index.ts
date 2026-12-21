@@ -4,6 +4,7 @@ export * from "./bridge.ts";
 export * from "./browser-help.ts";
 export * from "./capabilities.ts";
 export * from "./common.ts";
+export * from "./computer-use.ts";
 export * from "./connectors.ts";
 export * from "./desktop.ts";
 export * from "./desktop-help.ts";
