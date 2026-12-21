@@ -50,6 +50,11 @@ export type GuiButton = (typeof GUI_BUTTONS)[number];
 export const GUI_KEYBOARD_ACTIONS = ["type", "press", "hotkey"] as const;
 export type GuiKeyboardAction = (typeof GUI_KEYBOARD_ACTIONS)[number];
 
+export const GUI_WAIT_MODES = ["none", "change", "settle"] as const;
+export type GuiWaitMode = (typeof GUI_WAIT_MODES)[number];
+export const MIN_WAIT_TIMEOUT_MS = 100;
+export const MAX_WAIT_TIMEOUT_MS = 15_000;
+
 /**
  * A key name: `enter`, `tab`, `f5`, `pageup`, `arrowleft`. Lowercase, digits and `_` only, so
  * nothing shaped like a command or a path reaches the helper. `+` and `-` are deliberately
@@ -91,6 +96,24 @@ const timeout = {
     .describe("How long to wait for the helper. Default 15 s, max 2 min."),
 };
 
+const waitOptions = {
+  wait: z
+    .enum(GUI_WAIT_MODES)
+    .optional()
+    .describe(
+      "Optional screen wait mode: none (default), change (wait for visual change), or settle (wait until UI stops changing).",
+    ),
+  waitTimeoutMs: z
+    .number()
+    .int()
+    .min(MIN_WAIT_TIMEOUT_MS)
+    .max(MAX_WAIT_TIMEOUT_MS)
+    .optional()
+    .describe(
+      "Maximum time in ms to wait for screen change/settle (100..15000).",
+    ),
+};
+
 const coord = (what: string) =>
   z
     .number()
@@ -123,6 +146,7 @@ export const guiScreenshotTool = defineTool({
     guideRef: RefIdSchema.optional().describe(
       "Highlight one snapshotted element ref (e.g. e3) with a Guide reticle.",
     ),
+    ...waitOptions,
     ...timeout,
   }),
   targetable: true,
@@ -173,6 +197,7 @@ export const guiMouseTool = defineTool({
     invoke: InvokeModeSchema.default("auto").describe(
       "How to act on a ref: auto (semantic then pointer), semantic (cursorless only), or pointer.",
     ),
+    ...waitOptions,
     ...timeout,
   }),
   targetable: true,
@@ -217,6 +242,7 @@ export const guiKeyboardTool = defineTool({
     invoke: InvokeModeSchema.default("auto").describe(
       "How to target a ref: auto (semantic then focus+type), semantic (cursorless only), or pointer.",
     ),
+    ...waitOptions,
     ...timeout,
   }),
   targetable: true,

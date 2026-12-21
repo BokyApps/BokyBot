@@ -892,6 +892,9 @@ function unmarshalBasic(reader: Reader, code: BasicCode): DBusValue {
   }
 }
 
+/** A D-Bus UNIX file descriptor index (`h` on the wire). */
+export type UnixFdIndex = number;
+
 /** A message as it goes out. `serial` is chosen by the connection. */
 export interface DBusMessageOut {
   readonly type: number;
@@ -906,6 +909,8 @@ export interface DBusMessageOut {
   readonly sender?: string;
   readonly signature?: string;
   readonly body?: readonly DBusValue[];
+  /** Number of UNIX FDs attached to this message (header field 9 `UNIX_FDS`). */
+  readonly unixFds?: number;
 }
 
 /** A message as it came in, with its header fields lifted out. */
@@ -922,6 +927,10 @@ export interface DBusMessageIn {
   readonly destination?: string;
   readonly signature: string;
   readonly body: DBusValue[];
+  /** Number of UNIX FDs declared in header field 9 (`UNIX_FDS`), if present. */
+  readonly unixFds?: number;
+  /** UNIX FDs received out-of-band via `SCM_RIGHTS` for this message, if any. */
+  readonly fds?: readonly number[];
 }
 
 interface HeaderField {
@@ -938,7 +947,7 @@ const HEADER_REPLY_SERIAL = 5;
 const HEADER_DESTINATION = 6;
 const HEADER_SENDER = 7;
 const HEADER_SIGNATURE = 8;
-const HEADER_UNIX_FDS = 9;
+export const HEADER_UNIX_FDS = 9;
 
 /** Encodes a whole message, little-endian. */
 export function encodeMessage(message: DBusMessageOut): Uint8Array {
@@ -987,6 +996,13 @@ export function encodeMessage(message: DBusMessageOut): Uint8Array {
       code: HEADER_SIGNATURE,
       signature: "g",
       value: signature,
+    });
+  }
+  if (message.unixFds !== undefined && message.unixFds > 0) {
+    fields.push({
+      code: HEADER_UNIX_FDS,
+      signature: "u",
+      value: message.unixFds,
     });
   }
 
@@ -1102,6 +1118,7 @@ export function decodeMessage(bytes: Uint8Array): DBusMessageIn {
   let destination: string | undefined;
   let sender: string | undefined;
   let bodySignature = "";
+  let unixFds: number | undefined;
   const seen = new Set<number>();
 
   while (reader.pos < fieldsEnd) {
@@ -1151,7 +1168,7 @@ export function decodeMessage(bytes: Uint8Array): DBusMessageIn {
         bodySignature = headerString(field, "g");
         break;
       case HEADER_UNIX_FDS:
-        headerU32(field);
+        unixFds = headerU32(field);
         break;
       default:
         // Unknown header fields must be ignored (spec §"Header fields").
@@ -1188,6 +1205,7 @@ export function decodeMessage(bytes: Uint8Array): DBusMessageIn {
     destination?: string;
     signature: string;
     body: DBusValue[];
+    unixFds?: number;
   } = { type, flags, serial, signature: bodySignature, body };
   if (path !== undefined) message.path = path;
   if (iface !== undefined) message.interface = iface;
@@ -1196,6 +1214,7 @@ export function decodeMessage(bytes: Uint8Array): DBusMessageIn {
   if (replySerial !== undefined) message.replySerial = replySerial;
   if (sender !== undefined) message.sender = sender;
   if (destination !== undefined) message.destination = destination;
+  if (unixFds !== undefined) message.unixFds = unixFds;
   return message;
 }
 

@@ -40,7 +40,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { downscalePng } from "../a11y/index.ts";
+import { downscalePng, downscaleRgba, encodePngRgba } from "../a11y/index.ts";
 import type { AtspiClient } from "./atspi.ts";
 import type { DBusConnection, DBusValue } from "./dbus.ts";
 import { connectSessionBus, DBusError, Variant } from "./dbus.ts";
@@ -67,6 +67,10 @@ import {
 import { renderKwinScript } from "./kwin-script.ts";
 import type { OverrideMonitor } from "./override.ts";
 import {
+  type PipeWireCaptureClient,
+  PipeWireScreenCastCapture,
+} from "./pipewire-capture.ts";
+import {
   checkUmbrielSocket,
   parseUmbrielWindowList,
   queryUmbrielSocket,
@@ -75,6 +79,11 @@ import {
   type UmbrielSocketInfo,
   umbrielSocketPath,
 } from "./umbriel-windows.ts";
+import {
+  type RawRgbaCapture,
+  type WaylandCaptureClient,
+  WaylandScreencopyCapture,
+} from "./wayland-capture.ts";
 import {
   WaylandVirtualInput,
   type WaylandVirtualInputClient,
@@ -237,6 +246,10 @@ export interface WaylandBackendOptions {
   hyprlandReaddir?: (path: string) => Promise<string[]>;
   /** Injectable Wayland virtual pointer/keyboard client (used on Umbriel/Hyprland when RemoteDesktop portal is absent). */
   virtualInput?: WaylandVirtualInputClient;
+  /** Injectable Tier 1A native Wayland screencopy client (`null` disables Tier 1A). */
+  screencopy?: WaylandCaptureClient | null;
+  /** Injectable Tier 1B PipeWire ScreenCast client (`null` disables Tier 1B). */
+  pipewire?: PipeWireCaptureClient | null;
 }
 
 interface PortalResponse {
@@ -634,6 +647,10 @@ export class WaylandBackend implements GuiBackend {
   private virtualInput: WaylandVirtualInputClient | undefined;
   private remoteDesktopUnavailable = false;
   private lastPositionedDisplays: readonly UmbrielDisplay[] | undefined;
+  private screencopy: WaylandCaptureClient | null | undefined;
+  private screencopyUnavailable = false;
+  private pipewire: PipeWireCaptureClient | null | undefined;
+  private pipewireUnavailable = false;
 
   private connectionPromise: Promise<DBusConnection> | undefined;
   private session: PortalSession | undefined;
@@ -646,7 +663,8 @@ export class WaylandBackend implements GuiBackend {
     this.env = options.env ?? process.env;
     this.desktopKind = options.desktop ?? detectDesktop(this.env);
     this.connect =
-      options.connect ?? (() => connectSessionBus({ env: this.env }));
+      options.connect ??
+      (() => connectSessionBus({ env: this.env, unixFd: true }));
     this.readFileImpl = options.readFile ?? ((path) => fsReadFile(path));
     this.writeFileImpl =
       options.writeFile ??
@@ -684,6 +702,8 @@ export class WaylandBackend implements GuiBackend {
     this.hyprlandLstatImpl = options.hyprlandLstat;
     this.hyprlandReaddirImpl = options.hyprlandReaddir;
     this.virtualInput = options.virtualInput;
+    this.screencopy = options.screencopy;
+    this.pipewire = options.pipewire;
     this.atspiA11y = createAtspiA11yProvider({
       env: this.env,
       ...(options.atspi ? { client: options.atspi } : {}),
@@ -693,15 +713,162 @@ export class WaylandBackend implements GuiBackend {
   }
 
   async screenshot(display?: string): Promise<BackendScreenshot> {
-    return this.serialize(() =>
-      this.withConnection(async (connection) => {
+    return this.serialize(async () => {
+      // Tier 1A: Native Wayland screencopy (ext-image-copy-capture-v1 / wlr-screencopy-unstable-v1).
+      if (!this.screencopyUnavailable && this.screencopy !== null) {
+        const sc = this.ensureScreencopy();
+        try {
+          const raw = await sc.capture(display);
+          if (this.lastDisplays.length === 0) {
+            await this.populateDisplaysWithoutBusBestEffort();
+          }
+          return this.encodeNormalizedRgba(raw, display);
+        } catch (error) {
+          if (
+            error instanceof GuiBackendError &&
+            (error.code === "display_not_found" ||
+              error.code === "kill_switch" ||
+              error.code === "user_intervened")
+          ) {
+            throw error;
+          }
+          if (error instanceof GuiBackendError && error.code === "no_backend") {
+            this.screencopyUnavailable = true;
+          }
+          // Fall through to Tier 1B / Tier 1C.
+        }
+      }
+
+      // Tier 1B (PipeWire ScreenCast) -> Tier 1C (portal Screenshot fallback).
+      return this.withConnection(async (connection) => {
+        if (!this.pipewireUnavailable && this.pipewire !== null) {
+          const pw = this.ensurePipeWire();
+          if (pw.isAvailable()) {
+            try {
+              const raw = await pw.capture({
+                connection,
+                ...(this.session !== undefined
+                  ? {
+                      existingSession: {
+                        handle: this.session.handle,
+                        streams: this.session.streams,
+                      },
+                    }
+                  : {}),
+                ...(display !== undefined ? { display } : {}),
+              });
+              if (this.lastDisplays.length === 0) {
+                await this.populateDisplaysBestEffort(connection);
+              }
+              return this.encodeNormalizedRgba(raw, display);
+            } catch (error) {
+              if (
+                error instanceof GuiBackendError &&
+                (error.code === "no_consent" ||
+                  error.code === "kill_switch" ||
+                  error.code === "user_intervened")
+              ) {
+                throw error;
+              }
+              if (
+                error instanceof GuiBackendError &&
+                error.code === "no_backend"
+              ) {
+                this.pipewireUnavailable = true;
+              }
+              // Fall through to Tier 1C portal Screenshot.
+            }
+          } else {
+            this.pipewireUnavailable = true;
+          }
+        }
+
         try {
           return await this.takeScreenshot(connection, display);
         } catch (error) {
           throw asBackendError(error, "unsupported");
         }
-      }),
+      });
+    });
+  }
+
+  private ensureScreencopy(): WaylandCaptureClient {
+    this.screencopy ??= new WaylandScreencopyCapture({
+      env: this.env,
+      timeoutMs: Math.min(this.timeouts.callMs, 5_000),
+    });
+    return this.screencopy;
+  }
+
+  private ensurePipeWire(): PipeWireCaptureClient {
+    this.pipewire ??= new PipeWireScreenCastCapture({
+      env: this.env,
+      stateDir: this.stateDir,
+      ...(this.override !== undefined ? { override: this.override } : {}),
+      randomToken: this.randomToken,
+      readFile: this.readFileImpl,
+      writeFile: this.writeFileImpl,
+      rename: this.renameImpl,
+      callTimeoutMs: this.timeouts.callMs,
+      startTimeoutMs: this.timeouts.startMs,
+    });
+    return this.pipewire;
+  }
+
+  private async populateDisplaysWithoutBusBestEffort(): Promise<void> {
+    try {
+      if (this.desktopKind === "umbriel") {
+        this.lastDisplays = (await this.umbrielWindows()).displays;
+      } else if (this.desktopKind === "hyprland") {
+        this.lastDisplays = (await this.hyprlandWindows()).displays;
+      } else if (this.desktopKind === "gnome" || this.desktopKind === "kde") {
+        const conn = await this.connection();
+        await this.populateDisplaysBestEffort(conn);
+      }
+    } catch {
+      // Best effort: screenshot still succeeds if display listing is unavailable.
+    }
+  }
+
+  /**
+   * Scales raw RGBA directly to logical display coordinates (preserving cold-start HiDPI
+   * scaling without an extra PNG decode round-trip) and encodes a compact RGB PNG.
+   */
+  private encodeNormalizedRgba(
+    raw: RawRgbaCapture,
+    requestedDisplay: string | undefined,
+  ): BackendScreenshot {
+    const effectiveDisplay = requestedDisplay ?? raw.display;
+    const target = this.logicalTargetFor(
+      { width: raw.width, height: raw.height },
+      effectiveDisplay,
     );
+    let rgba = raw.rgba;
+    let width = raw.width;
+    let height = raw.height;
+    if (target !== undefined) {
+      rgba = downscaleRgba(rgba, width, height, target.width, target.height);
+      width = target.width;
+      height = target.height;
+    }
+    let png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
+    if (png.byteLength > MAX_PNG_BYTES && width > 1280) {
+      const fittedW = 1280;
+      const fittedH = Math.max(1, Math.round((height * fittedW) / width));
+      rgba = downscaleRgba(rgba, width, height, fittedW, fittedH);
+      width = fittedW;
+      height = fittedH;
+      png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
+    }
+    if (png.byteLength > MAX_PNG_BYTES) {
+      throw new GuiBackendError("unsupported", "the screenshot is too large");
+    }
+    return {
+      png,
+      width,
+      height,
+      ...(effectiveDisplay !== undefined ? { display: effectiveDisplay } : {}),
+    };
   }
 
   private supportsVirtualInputFallback(): boolean {
@@ -815,10 +982,12 @@ export class WaylandBackend implements GuiBackend {
 
   a11yAct = (req: A11yActRequest) => this.atspiA11y.a11yAct(req);
 
-  /** Closes the bus connection, virtual input client, and AT-SPI2 client. */
+  /** Closes the bus connection, native capture clients, virtual input client, and AT-SPI2 client. */
   close(): void {
     this.atspiA11y.close();
     this.virtualInput?.close();
+    this.screencopy?.close();
+    this.pipewire?.close();
     this.forgetSession();
     const connection = this.connectionPromise;
     this.connectionPromise = undefined;
@@ -1345,6 +1514,7 @@ export class WaylandBackend implements GuiBackend {
         },
         () => {
           if (this.session === session) this.session = undefined;
+          this.pipewire?.onSessionClosed();
           this.override?.onPortalSessionClosed();
           void session.unsubscribe();
         },

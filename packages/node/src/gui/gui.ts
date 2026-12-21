@@ -451,6 +451,61 @@ async function saveCapture(callId: string, bytes: Uint8Array): Promise<string> {
   return file;
 }
 
+const HARD_WAIT_REFUSAL_CODES = new Set([
+  "user_intervened",
+  "kill_switch",
+  "gui_protected_app",
+  "no_window_list",
+]);
+
+function formatWaitSuffix(
+  mode: "change" | "settle",
+  res: Extract<GuiReply, { kind: "wait_screen" }>,
+): string {
+  if (mode === "change") {
+    return res.changed
+      ? `; screen changed in ${res.elapsedMs}ms (${res.diffPct}% diff)`
+      : `; screen unchanged after ${res.elapsedMs}ms`;
+  }
+  return res.settled
+    ? `; screen settled in ${res.elapsedMs}ms`
+    : `; screen did not settle within ${res.elapsedMs}ms`;
+}
+
+async function maybeWaitAfterAction(
+  waitMode: "none" | "change" | "settle" | undefined,
+  waitTimeoutMs: number | undefined,
+  ctx: ToolContext,
+  timeoutMs: number,
+  call: ReturnType<typeof caller>,
+): Promise<{ ok: true; suffix: string } | { ok: false; output: ToolOutput }> {
+  if (waitMode !== "change" && waitMode !== "settle") {
+    return { ok: true, suffix: "" };
+  }
+  const waitBudget = Math.max(timeoutMs, (waitTimeoutMs ?? 3_000) + 2_000);
+  const res = await call(
+    {
+      op: "wait_screen",
+      mode: waitMode,
+      ...(waitTimeoutMs !== undefined ? { timeoutMs: waitTimeoutMs } : {}),
+    },
+    ctx,
+    waitBudget,
+    screenshotGuard,
+  );
+  if (!res.ok) {
+    if (ctx.signal.aborted) return { ok: false, output: cancelled() };
+    if (HARD_WAIT_REFUSAL_CODES.has(res.error.code)) {
+      return { ok: false, output: fail(res.error.code, res.error.message) };
+    }
+    return { ok: true, suffix: "" };
+  }
+  if (res.reply.kind !== "wait_screen") {
+    return { ok: true, suffix: "" };
+  }
+  return { ok: true, suffix: formatWaitSuffix(waitMode, res.reply) };
+}
+
 async function screenshot(
   args: ScreenshotArgs,
   ctx: ToolContext,
@@ -462,7 +517,60 @@ async function screenshot(
   ctx.progress("status", "capturing the screen");
   const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
   const scopeKey = guiA11yScope(ctx.bot);
+  const waitMode =
+    args.wait === "change" || args.wait === "settle" ? args.wait : undefined;
+
+  if (waitMode !== undefined && !args.annotate) {
+    const waitBudget = Math.max(
+      timeoutMs,
+      (args.waitTimeoutMs ?? 3_000) + 2_000,
+    );
+    const r = await call(
+      {
+        op: "wait_screen",
+        mode: waitMode,
+        ...(args.display !== undefined ? { display: args.display } : {}),
+        ...(args.waitTimeoutMs !== undefined
+          ? { timeoutMs: args.waitTimeoutMs }
+          : {}),
+      },
+      ctx,
+      waitBudget,
+      screenshotGuard,
+    );
+    if (!r.ok) {
+      return ctx.signal.aborted
+        ? cancelled()
+        : fail(r.error.code, r.error.message);
+    }
+    if (r.reply.kind !== "wait_screen" || r.reply.bytes === undefined) {
+      return badReply();
+    }
+    const annotated = annotateGuiScreenshot(r.reply.bytes, refStore, {
+      scopeKey,
+      annotate: false,
+      ...(args.guideRef !== undefined ? { guideRef: args.guideRef } : {}),
+    });
+    if (!annotated.ok) return annotated.output;
+    const file = await saveCapture(ctx.callId, annotated.png);
+    return {
+      status: "ok",
+      output: `screenshot of ${clean(r.reply.display ?? "", 64) || "the primary display"} (${r.reply.width}×${r.reply.height})${annotated.note}${formatWaitSuffix(waitMode, r.reply)}, saved to ${file}`,
+      images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
+    };
+  }
+
   if (args.annotate && args.guideRef === undefined) {
+    if (waitMode !== undefined) {
+      const waited = await maybeWaitAfterAction(
+        waitMode,
+        args.waitTimeoutMs,
+        ctx,
+        timeoutMs,
+        call,
+      );
+      if (!waited.ok) return waited.output;
+    }
     return runSlot(ctx, timeoutMs, (exchange) =>
       runAnnotatedScreenshot(exchange, refStore, denyApps, {
         scopeKey,
@@ -571,7 +679,7 @@ async function mouse(
   const injectAction: GuiMouseInjectAction = args.action;
   if (args.ref !== undefined) {
     const targetRef = args.ref;
-    return runSlot(ctx, timeoutMs, (exchange) =>
+    const out = await runSlot(ctx, timeoutMs, (exchange) =>
       runMouseByRef(exchange, refStore, denyApps, {
         scopeKey,
         action: injectAction,
@@ -586,6 +694,18 @@ async function mouse(
         invoke: args.invoke,
       }),
     );
+    if (out.status !== "ok") return out;
+    const waited = await maybeWaitAfterAction(
+      args.wait,
+      args.waitTimeoutMs,
+      ctx,
+      timeoutMs,
+      call,
+    );
+    if (!waited.ok) return waited.output;
+    return waited.suffix
+      ? { ...out, output: `${out.output}${waited.suffix}` }
+      : out;
   }
   const missing = checkMouse(args);
   if (missing) return missing;
@@ -611,9 +731,17 @@ async function mouse(
       ? cancelled()
       : fail(r.error.code, r.error.message);
   if (r.reply.kind !== "mouse") return badReply();
+  const waited = await maybeWaitAfterAction(
+    args.wait,
+    args.waitTimeoutMs,
+    ctx,
+    timeoutMs,
+    call,
+  );
+  if (!waited.ok) return waited.output;
   return {
     status: "ok",
-    output: `${describeMouse({ ...args, action: injectAction })}; pointer now at (${r.reply.x}, ${r.reply.y})`,
+    output: `${describeMouse({ ...args, action: injectAction })}; pointer now at (${r.reply.x}, ${r.reply.y})${waited.suffix}`,
   };
 }
 
@@ -657,7 +785,7 @@ async function keyboard(
   if (args.ref !== undefined) {
     const targetRef = args.ref;
     const scopeKey = guiA11yScope(ctx.bot);
-    return runSlot(ctx, timeoutMs, (exchange) =>
+    const out = await runSlot(ctx, timeoutMs, (exchange) =>
       runKeyboardByRef(exchange, refStore, denyApps, {
         scopeKey,
         action: args.action,
@@ -672,6 +800,18 @@ async function keyboard(
         describe: describeKeyboard(args),
       }),
     );
+    if (out.status !== "ok") return out;
+    const waited = await maybeWaitAfterAction(
+      args.wait,
+      args.waitTimeoutMs,
+      ctx,
+      timeoutMs,
+      call,
+    );
+    if (!waited.ok) return waited.output;
+    return waited.suffix
+      ? { ...out, output: `${out.output}${waited.suffix}` }
+      : out;
   }
   const r = await call(
     {
@@ -690,7 +830,15 @@ async function keyboard(
       ? cancelled()
       : fail(r.error.code, r.error.message);
   if (r.reply.kind !== "keyboard") return badReply();
-  return { status: "ok", output: describeKeyboard(args) };
+  const waited = await maybeWaitAfterAction(
+    args.wait,
+    args.waitTimeoutMs,
+    ctx,
+    timeoutMs,
+    call,
+  );
+  if (!waited.ok) return waited.output;
+  return { status: "ok", output: `${describeKeyboard(args)}${waited.suffix}` };
 }
 
 /** Rows kept from a list before it is cut, and the text budget it is cut to. */

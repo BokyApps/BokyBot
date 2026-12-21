@@ -32,9 +32,9 @@ import {
   MAX_HOTKEY_KEYS,
   MAX_LISTED,
   MAX_MOVE_MS,
-  MAX_PNG_BYTES,
   MAX_SCROLL,
 } from "./def.ts";
+import { FrameBufferManager } from "./frame-buffer.ts";
 import { filterGuiA11yNodes, windowIsProtected } from "./guard.ts";
 import { a11yHandleSchema, type GuiWindow } from "./helper.ts";
 import type {
@@ -105,6 +105,24 @@ const requestSchema = z.discriminatedUnion("op", [
   }),
   z.object({ id: idSchema, op: z.literal("panic") }),
   z.object({ id: idSchema, op: z.literal("resume") }),
+  z.object({
+    id: idSchema,
+    op: z.literal("wait_screen"),
+    mode: z.enum(["change", "settle"]),
+    display: displaySchema.optional(),
+    timeoutMs: z.number().int().min(100).max(15_000).optional(),
+    pollMs: z.number().int().min(40).max(500).optional(),
+    thresholdPct: z.number().min(0.1).max(50).optional(),
+    settleMs: z.number().int().min(100).max(2_000).optional(),
+  }),
+  z.object({
+    id: idSchema,
+    op: z.literal("preview_frame"),
+    sinceSeq: z.number().int().min(0).optional(),
+    display: displaySchema.optional(),
+    maxWidth: z.number().int().min(240).max(1280).optional(),
+    maxBytes: z.number().int().min(16_384).max(393_216).optional(),
+  }),
 ]);
 
 export interface HelperA11yProvider {
@@ -165,6 +183,14 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
   const timeoutMs = options.timeoutMs ?? MAX_HELPER_TIMEOUT_MS;
   const override = options.override ?? new OverrideMonitor();
   const denyApps = options.denyApps ?? [];
+  const frameBuffer = new FrameBufferManager({
+    backend: options.backend,
+    override,
+    denyApps,
+  });
+  const unsubTrip = override.addTripListener(() => {
+    frameBuffer.purge();
+  });
   const state = new Map<import("bun").Socket, SocketState>();
 
   /**
@@ -236,6 +262,7 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
           options,
           override,
           denyApps,
+          frameBuffer,
           timeoutMs,
           state,
           flushWrite,
@@ -259,6 +286,8 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
     endpoint: options.endpoint,
     override,
     stop() {
+      unsubTrip();
+      frameBuffer.purge();
       server.stop(true);
       state.clear();
     },
@@ -272,11 +301,19 @@ async function answer(
   options: HelperServerOptions,
   override: OverrideMonitor,
   denyApps: readonly string[],
+  frameBuffer: FrameBufferManager,
   timeoutMs: number,
   state: Map<import("bun").Socket, SocketState>,
   flushWrite: (socket: import("bun").Socket, entry: SocketState) => void,
 ): Promise<void> {
-  const reply = await handle(line, options, override, denyApps, timeoutMs);
+  const reply = await handle(
+    line,
+    options,
+    override,
+    denyApps,
+    frameBuffer,
+    timeoutMs,
+  );
   const entry = state.get(socket);
   if (!entry) return; // Client already disconnected while handling the request.
   entry.pendingWrite = encoder.encode(`${JSON.stringify(reply)}\n`);
@@ -290,6 +327,7 @@ async function handle(
   options: HelperServerOptions,
   override: OverrideMonitor,
   denyApps: readonly string[],
+  frameBuffer: FrameBufferManager,
   timeoutMs: number,
 ): Promise<Reply> {
   let parsed: unknown;
@@ -309,7 +347,7 @@ async function handle(
   const { id } = request.data;
   try {
     return await withTimeout(
-      dispatch(request.data, options, override, denyApps),
+      dispatch(request.data, options, override, denyApps, frameBuffer),
       timeoutMs,
     );
   } catch (e) {
@@ -364,21 +402,19 @@ async function dispatch(
   options: HelperServerOptions,
   override: OverrideMonitor,
   denyApps: readonly string[],
+  frameBuffer: FrameBufferManager,
 ): Promise<Reply> {
   const { backend } = options;
   switch (request.op) {
     case "screenshot": {
-      const shot = await backend.screenshot(request.display);
-      if (shot.png.byteLength > MAX_PNG_BYTES) {
-        throw new BackendError("unsupported", "the capture is too large");
-      }
+      const frame = await frameBuffer.captureGuarded(request.display);
       return {
         id: request.id,
         ok: true,
-        ...(shot.display !== undefined ? { display: shot.display } : {}),
-        width: shot.width,
-        height: shot.height,
-        png: Buffer.from(shot.png).toString("base64"),
+        ...(frame.display !== undefined ? { display: frame.display } : {}),
+        width: frame.width,
+        height: frame.height,
+        png: Buffer.from(frame.png).toString("base64"),
       };
     }
     case "mouse": {
@@ -491,11 +527,62 @@ async function dispatch(
     }
     case "panic": {
       override.panic();
+      frameBuffer.purge();
       return { id: request.id, ok: true };
     }
     case "resume": {
       override.resume();
       return { id: request.id, ok: true };
+    }
+    case "wait_screen": {
+      const result = await frameBuffer.waitScreen({
+        mode: request.mode,
+        display: request.display,
+        timeoutMs: request.timeoutMs,
+        pollMs: request.pollMs,
+        thresholdPct: request.thresholdPct,
+        settleMs: request.settleMs,
+      });
+      return {
+        id: request.id,
+        ok: true,
+        settled: result.settled,
+        changed: result.changed,
+        diffPct: result.diffPct,
+        elapsedMs: result.elapsedMs,
+        seq: result.frame.seq,
+        width: result.frame.width,
+        height: result.frame.height,
+        ...(result.frame.display !== undefined
+          ? { display: result.frame.display }
+          : {}),
+        png: Buffer.from(result.frame.png).toString("base64"),
+      };
+    }
+    case "preview_frame": {
+      const result = await frameBuffer.previewFrame({
+        sinceSeq: request.sinceSeq,
+        display: request.display,
+        maxWidth: request.maxWidth,
+        maxBytes: request.maxBytes,
+      });
+      if (result.status === "frame") {
+        return {
+          id: request.id,
+          ok: true,
+          status: "frame",
+          seq: result.seq,
+          width: result.width,
+          height: result.height,
+          png: Buffer.from(result.png).toString("base64"),
+        };
+      }
+      return {
+        id: request.id,
+        ok: true,
+        status: result.status,
+        seq: result.seq,
+      };
     }
   }
 }
