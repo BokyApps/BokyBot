@@ -167,11 +167,18 @@ export async function main(
   });
 
   const stop = () => {
+    unsubTrip();
     server.stop();
     if (backend instanceof WaylandBackend) backend.close();
     if (backend instanceof X11Backend) backend.stop();
     rmSync(socket, { force: true });
   };
+  const unsubTrip = override.addTripListener(() => {
+    // Release active capture streams / SHM segments immediately on physical override
+    // or panic while keeping the helper socket alive for `--resume`.
+    if (backend instanceof WaylandBackend) backend.close();
+    if (backend instanceof X11Backend) backend.stop();
+  });
   const wait = options.waitFor ?? defaultWait;
   await wait(stop);
   return 0;

@@ -100,7 +100,25 @@ export type GuiRequest =
       bounds?: A11yBounds | undefined;
     }
   | { id: string; op: "panic" }
-  | { id: string; op: "resume" };
+  | { id: string; op: "resume" }
+  | {
+      id: string;
+      op: "wait_screen";
+      mode: "change" | "settle";
+      display?: string | undefined;
+      timeoutMs?: number | undefined;
+      pollMs?: number | undefined;
+      thresholdPct?: number | undefined;
+      settleMs?: number | undefined;
+    }
+  | {
+      id: string;
+      op: "preview_frame";
+      sinceSeq?: number | undefined;
+      display?: string | undefined;
+      maxWidth?: number | undefined;
+      maxBytes?: number | undefined;
+    };
 
 export interface HelperTransport {
   /** One exchange: sends `req`, resolves the helper's reply. Rejects with a `GuiExchangeError`. */
@@ -239,6 +257,35 @@ const a11yTreeReply = z.object({
 
 const simpleOkReply = z.object({ id: REQUEST_ID, ok: z.literal(true) });
 
+const waitScreenReply = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(true),
+  settled: z.boolean(),
+  changed: z.boolean(),
+  diffPct: z.number().min(0).max(100),
+  elapsedMs: z.number().int().min(0),
+  seq: z.number().int().min(0),
+  width: coord,
+  height: coord,
+  display: z.string().max(64).optional(),
+  png: pngSchema.optional(),
+});
+
+const previewFrameReply = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(true),
+  status: z.enum([
+    "frame",
+    "unchanged",
+    "paused_protected",
+    "stopped_override",
+  ]),
+  seq: z.number().int().min(0),
+  width: coord.optional(),
+  height: coord.optional(),
+  png: pngSchema.optional(),
+});
+
 /** The helper's refusal: a bounded code, whose message the node does not repeat. */
 const refusal = z.object({
   id: REQUEST_ID,
@@ -284,7 +331,27 @@ export type GuiReply =
   | { kind: "a11y_tree"; available: boolean; nodes: A11yNode[] }
   | { kind: "a11y_act" }
   | { kind: "panic" }
-  | { kind: "resume" };
+  | { kind: "resume" }
+  | {
+      kind: "wait_screen";
+      settled: boolean;
+      changed: boolean;
+      diffPct: number;
+      elapsedMs: number;
+      seq: number;
+      width: number;
+      height: number;
+      display?: string;
+      bytes?: Uint8Array;
+    }
+  | {
+      kind: "preview_frame";
+      status: "frame" | "unchanged" | "paused_protected" | "stopped_override";
+      seq: number;
+      width?: number;
+      height?: number;
+      bytes?: Uint8Array;
+    };
 
 /** The refusals the helper may name, as the one message each becomes. */
 const REFUSALS: Record<string, string> = {
@@ -512,6 +579,67 @@ function parseReply(
       const r = simpleOkReply.safeParse(raw);
       if (!r.success || r.data.id !== req.id) return bad();
       return { ok: true, reply: { kind: "resume" } };
+    }
+    case "wait_screen": {
+      const r = waitScreenReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      let bytes: Uint8Array | undefined;
+      if (r.data.png !== undefined) {
+        const decoded = decodePng(r.data.png);
+        if (decoded === null) return bad();
+        bytes = decoded;
+      }
+      return {
+        ok: true,
+        reply: {
+          kind: "wait_screen",
+          settled: r.data.settled,
+          changed: r.data.changed,
+          diffPct: r.data.diffPct,
+          elapsedMs: r.data.elapsedMs,
+          seq: r.data.seq,
+          width: r.data.width,
+          height: r.data.height,
+          ...(r.data.display !== undefined ? { display: r.data.display } : {}),
+          ...(bytes !== undefined ? { bytes } : {}),
+        },
+      };
+    }
+    case "preview_frame": {
+      const r = previewFrameReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      if (r.data.status === "frame") {
+        if (
+          r.data.png === undefined ||
+          r.data.width === undefined ||
+          r.data.height === undefined
+        ) {
+          return bad();
+        }
+        const bytes = decodePng(r.data.png);
+        if (bytes === null) return bad();
+        return {
+          ok: true,
+          reply: {
+            kind: "preview_frame",
+            status: "frame",
+            seq: r.data.seq,
+            width: r.data.width,
+            height: r.data.height,
+            bytes,
+          },
+        };
+      }
+      // Invariant: non-frame statuses MUST NOT carry pixels.
+      if (r.data.png !== undefined) return bad();
+      return {
+        ok: true,
+        reply: {
+          kind: "preview_frame",
+          status: r.data.status,
+          seq: r.data.seq,
+        },
+      };
     }
   }
 }

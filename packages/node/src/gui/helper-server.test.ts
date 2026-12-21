@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { encodePngRgba } from "../a11y/index.ts";
 import { MAX_LISTED } from "./def.ts";
 import { callHelper, type GuiRequest, socketTransport } from "./helper.ts";
 import {
@@ -170,5 +171,86 @@ describe("N-20 the helper's answers", () => {
         bigPng[bigPng.length - 1],
       );
     }
+  });
+
+  test("enforces SEC-40 windowIsProtected directly inside helper-server on screenshot, wait_screen, and preview_frame", async () => {
+    let protectedVisible = true;
+    const solid = (v: number) =>
+      encodePngRgba(16, 16, new Uint8Array(16 * 16 * 4).fill(v), {
+        level: 1,
+        rgb: true,
+      });
+    let frameVal = 40;
+    const path = helper({
+      async screenshot() {
+        return {
+          png: solid(frameVal),
+          width: 16,
+          height: 16,
+          display: "x11-0",
+        };
+      },
+      async windows() {
+        return {
+          displays: [],
+          windows: protectedVisible
+            ? [
+                {
+                  id: "w1",
+                  app: "Bitwarden",
+                  title: "Vault",
+                  x: 0,
+                  y: 0,
+                  width: 500,
+                  height: 400,
+                  focused: true,
+                },
+              ]
+            : [],
+        };
+      },
+    });
+
+    // Protected window blocks direct screenshot inside helper
+    const denied = await call(path, { op: "screenshot" });
+    expect(denied).toMatchObject({
+      ok: false,
+      error: { code: "gui_protected_app" },
+    });
+
+    // preview_frame returns pixel-free paused_protected
+    const paused = await call(path, { op: "preview_frame" });
+    expect(paused).toMatchObject({
+      ok: true,
+      reply: { kind: "preview_frame", status: "paused_protected" },
+    });
+
+    // Unprotect -> preview_frame emits frame, wait_screen detects change
+    protectedVisible = false;
+    const live = await call(path, { op: "preview_frame", maxWidth: 320 });
+    expect(live).toMatchObject({
+      ok: true,
+      reply: { kind: "preview_frame", status: "frame", width: 16, height: 16 },
+    });
+
+    frameVal = 230;
+    const waited = await call(path, {
+      op: "wait_screen",
+      mode: "change",
+      timeoutMs: 500,
+      pollMs: 40,
+    });
+    expect(waited).toMatchObject({
+      ok: true,
+      reply: { kind: "wait_screen", changed: true },
+    });
+
+    // Panic trips override -> preview_frame returns stopped_override
+    await call(path, { op: "panic" });
+    const stopped = await call(path, { op: "preview_frame" });
+    expect(stopped).toMatchObject({
+      ok: true,
+      reply: { kind: "preview_frame", status: "stopped_override" },
+    });
   });
 });

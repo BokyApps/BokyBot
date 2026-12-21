@@ -35,6 +35,7 @@ import {
   type UserId,
   verify,
 } from "@bokybot/protocol";
+import type { z } from "zod";
 import type { AuditSink } from "./audit.ts";
 import {
   Backoff,
@@ -99,6 +100,13 @@ interface HubHandler {
   readonly name: string;
   run(params: unknown, link: NodeLink): Promise<unknown>;
   encode(id: RpcId, result: unknown): string;
+}
+
+interface CustomHubHandler {
+  readonly name: string;
+  readonly paramsSchema: z.ZodTypeAny;
+  readonly resultSchema: z.ZodTypeAny;
+  run(params: unknown, link: NodeLink): Promise<unknown>;
 }
 
 export type NodeState =
@@ -255,6 +263,8 @@ export class Node {
   private readonly calls: CallManager;
   /** RD-02: Hub→node methods an extension owns (they are in `HubToNode`). */
   private readonly hubHandlers = new Map<string, HubHandler>();
+  /** Schema-validated custom Hub→node methods not yet in `@bokybot/protocol`'s `HubToNode`. */
+  private readonly customHubHandlers = new Map<string, CustomHubHandler>();
   private readonly extraFeatures = new Set<string>();
   private readonly log: Logger;
   private readonly authProvider: AuthProvider;
@@ -465,7 +475,7 @@ export class Node {
       link: NodeLink,
     ) => Promise<ResultOf<typeof HubToNode, M>>,
   ): void {
-    if (this.hubHandlers.has(method)) {
+    if (this.hubHandlers.has(method) || this.customHubHandlers.has(method)) {
       throw new Error(`a handler for ${method} is already registered`);
     }
     this.hubHandlers.set(method, {
@@ -480,6 +490,58 @@ export class Node {
           result as ResultIn<typeof HubToNode, M>,
         ),
     });
+  }
+
+  /**
+   * Registers a schema-validated custom Hub→node request handler (e.g. `screen.preview.start`)
+   * checked before `parseInbound(HubToNode, ...)`. Register before `start()`.
+   */
+  registerCustomHubMethod<P extends z.ZodTypeAny, R extends z.ZodTypeAny>(
+    method: string,
+    paramsSchema: P,
+    resultSchema: R,
+    handler: (
+      params: z.output<P>,
+      link: NodeLink,
+    ) => Promise<z.input<R>> | z.input<R>,
+  ): void {
+    if (this.started) {
+      throw new Error("register custom hub methods before start()");
+    }
+    if (this.hubHandlers.has(method) || this.customHubHandlers.has(method)) {
+      throw new Error(`a handler for ${method} is already registered`);
+    }
+    this.customHubHandlers.set(method, {
+      name: method,
+      paramsSchema,
+      resultSchema,
+      run: async (params, link) => handler(params as z.output<P>, link),
+    });
+  }
+
+  /**
+   * Sends an ephemeral JSON-RPC 2.0 notification to the Hub on the active authenticated
+   * connection, dropping immediately when `ws.bufferedAmount > maxBufferedBytes`.
+   */
+  notifyCustomHub(
+    method: string,
+    params: unknown,
+    maxBufferedBytes: number = this.maxBufferedBytes,
+  ): boolean {
+    const conn = this.conn;
+    if (!conn?.authed || conn.closed || conn.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    if (conn.ws.bufferedAmount > maxBufferedBytes) {
+      return false;
+    }
+    let text: string;
+    try {
+      text = JSON.stringify({ jsonrpc: "2.0", method, params });
+    } catch {
+      return false;
+    }
+    return this.sendText(conn, text);
   }
 
   /**
@@ -1098,6 +1160,49 @@ export class Node {
     conn: Conn,
     frame: Extract<DecodedFrame, { kind: "request" }>,
   ): void {
+    const custom = this.customHubHandlers.get(frame.method);
+    if (custom !== undefined) {
+      if (!conn.authed) {
+        this.sendText(
+          conn,
+          encodeError(
+            frame.id,
+            rpcError(ErrorCode.Unauthenticated, "not authenticated yet"),
+          ),
+        );
+        this.strike(conn);
+        return;
+      }
+      const checked = custom.paramsSchema.safeParse(frame.params);
+      if (!checked.success) {
+        this.sendText(
+          conn,
+          encodeError(
+            frame.id,
+            rpcError(ErrorCode.InvalidParams, "invalid params"),
+          ),
+        );
+        this.strike(conn);
+        return;
+      }
+      void this.runHubHandler(
+        conn,
+        frame.id,
+        {
+          name: custom.name,
+          run: custom.run,
+          encode: (id, result) =>
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              result: custom.resultSchema.parse(result),
+            }),
+        },
+        checked.data,
+      );
+      return;
+    }
+
     const parsed = parseInbound(HubToNode, frame);
     if (!parsed.ok) {
       this.sendText(conn, encodeError(frame.id, parsed.error));
