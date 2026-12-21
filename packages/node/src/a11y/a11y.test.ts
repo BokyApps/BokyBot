@@ -10,6 +10,7 @@ import {
   decodePngRgba,
   diffFrameLuma,
   diffSnapshots,
+  downscalePng,
   encodePngRgba,
   formatSnapshot,
   InvokeModeSchema,
@@ -963,5 +964,42 @@ describe("a11y/overlay", () => {
     const rCorrupt = annotatePng(corrupted, { mode: "som", boxes: [] });
     expect(rCorrupt.annotated).toBe(false);
     expect(rCorrupt.reason).toContain("crc");
+  });
+
+  test("downscalePng resamples HiDPI captures to logical dimensions cleanly and fast", () => {
+    const srcW = 288;
+    const srcH = 180;
+    const rgba = new Uint8Array(srcW * srcH * 4);
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const i = (y * srcW + x) * 4;
+        rgba[i] = x < srcW / 2 ? 220 : 20;
+        rgba[i + 1] = y < srcH / 2 ? 180 : 40;
+        rgba[i + 2] = 90;
+        rgba[i + 3] = 255;
+      }
+    }
+    const big = encodePngRgba(srcW, srcH, rgba);
+    const res = downscalePng(big, 173, 108);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.width).toBe(173);
+      expect(res.height).toBe(108);
+      const decoded = decodePngRgba(res.png);
+      expect(decoded.ok).toBe(true);
+      if (decoded.ok) {
+        expect(decoded.width).toBe(173);
+        expect(decoded.height).toBe(108);
+        // Top-left quadrant should retain bright red/green color.
+        const tl = (10 * 173 + 10) * 4;
+        expect(decoded.rgba[tl]).toBeGreaterThan(200);
+        expect(decoded.rgba[tl + 1]).toBeGreaterThan(160);
+        // Bottom-right quadrant should retain dark red/green color.
+        const br = (95 * 173 + 150) * 4;
+        expect(decoded.rgba[br]).toBeLessThan(40);
+        expect(decoded.rgba[br + 1]).toBeLessThan(60);
+      }
+    }
+    expect(downscalePng(big, 0, 100).ok).toBe(false);
   });
 });

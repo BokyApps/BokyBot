@@ -84,7 +84,11 @@ export function approvalShortcutAction(
     if (k === "d" || k === "n") return { decision: "deny", scope: "once" };
     return undefined;
   }
-  if (k === "y") return { decision: "approve", scope: "once" };
+  if (k === "y") {
+    return canScreenSession(approval)
+      ? { decision: "approve", scope: "screen_session" }
+      : { decision: "approve", scope: "once" };
+  }
   if (k === "d" || k === "n") return { decision: "deny", scope: "once" };
   if (k === "a") {
     if (canAlways(approval))
@@ -429,6 +433,12 @@ export function canScreenSession(approval: Approval): boolean {
  * Hub's `SCREEN_SESSION_MS`.
  */
 export const SCREEN_SESSION_MINUTES = 10;
+
+/** Plain-English explanation of what the single screen-control approval grants. */
+export function screenSessionHint(deviceName?: string): string {
+  const where = deviceName ? visible(deviceName) : "this device";
+  return `Allows screen control on ${where} for this task (${SCREEN_SESSION_MINUTES} minutes) — covers opening apps, reading the screen, clicking, and typing. Press Stop or Esc+Esc anytime to end.`;
+}
 
 /** What a source is called in prose, for "the bot read a web page" (PR-24). */
 export const SOURCE_LABEL: Record<string, string> = {
@@ -884,28 +894,44 @@ export function ApprovalCard({
               >
                 Deny
               </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => act("approve", "once")}
-                className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
-              >
-                Approve
-              </button>
               {canScreenSession(approval) ? (
-                // RA-25: one approval covers this bot's GUI calls on this device and
-                // conversation for 10 minutes. It never widens the device's policy and
-                // never applies to a routine.
+                // RA-25: primary action on screen-control cards grants one unified
+                // 10-minute computer-use session so the user is asked at most once.
+                <>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => act("approve", "screen_session")}
+                    title={screenSessionHint(deviceName)}
+                    className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
+                  >
+                    Allow screen control ({SCREEN_SESSION_MINUTES}m)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => act("approve", "once")}
+                    className="min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
+                  >
+                    Once only
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => act("approve", "screen_session")}
-                  className="min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
+                  onClick={() => act("approve", "once")}
+                  className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
                 >
-                  Allow screen control for {SCREEN_SESSION_MINUTES} minutes
+                  Approve
                 </button>
-              ) : null}
+              )}
             </div>
+            {canScreenSession(approval) ? (
+              <p className="mt-1.5 text-xs text-muted">
+                {screenSessionHint(deviceName)}
+              </p>
+            ) : null}
             {canAlways(approval) ? (
               <button
                 type="button"

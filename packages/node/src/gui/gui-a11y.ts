@@ -294,6 +294,49 @@ export async function runAnnotatedScreenshot(
   };
 }
 
+function pngPixelSize(
+  png: Uint8Array,
+): { width: number; height: number } | undefined {
+  if (png.length < 24) return undefined;
+  const width =
+    (((png[16] as number) << 24) |
+      ((png[17] as number) << 16) |
+      ((png[18] as number) << 8) |
+      (png[19] as number)) >>>
+    0;
+  const height =
+    (((png[20] as number) << 24) |
+      ((png[21] as number) << 16) |
+      ((png[22] as number) << 8) |
+      (png[23] as number)) >>>
+    0;
+  if (width === 0 || height === 0) return undefined;
+  return { width, height };
+}
+
+function scaleBoundsForGuiPng(
+  bounds: A11yBounds,
+  viewport: A11yViewport | undefined,
+  png: Uint8Array,
+): A11yBounds {
+  if (viewport === undefined || viewport.width <= 0 || viewport.height <= 0) {
+    return bounds;
+  }
+  const size = pngPixelSize(png);
+  if (size === undefined) return bounds;
+  if (size.width === viewport.width && size.height === viewport.height) {
+    return bounds;
+  }
+  const scaleX = size.width / viewport.width;
+  const scaleY = size.height / viewport.height;
+  return {
+    x: bounds.x * scaleX,
+    y: bounds.y * scaleY,
+    width: bounds.width * scaleX,
+    height: bounds.height * scaleY,
+  };
+}
+
 /** Annotates screenshot PNG bytes with SoM boxes (or 200px grid fallback) or a Guide reticle. */
 export function annotateGuiScreenshot(
   png: Uint8Array,
@@ -303,6 +346,7 @@ export function annotateGuiScreenshot(
   | { ok: true; png: Uint8Array; note: string }
   | { ok: false; output: ToolOutput } {
   const scopeKey = options.scopeKey ?? GUI_A11Y_SCOPE;
+  const latest = refStore.getLatest(scopeKey);
   if (options.guideRef !== undefined) {
     const resolved = refStore.resolveRef(scopeKey, options.guideRef);
     if (!resolved.ok) {
@@ -317,9 +361,14 @@ export function annotateGuiScreenshot(
         ),
       };
     }
+    const scaledBounds = scaleBoundsForGuiPng(
+      resolved.entry.bounds,
+      resolved.snapshot.viewport,
+      png,
+    );
     const annotated = annotatePng(png, {
       mode: "guide",
-      box: { ref: resolved.entry.ref, bounds: resolved.entry.bounds },
+      box: { ref: resolved.entry.ref, bounds: scaledBounds },
       label: `[${resolved.entry.ref}]`,
     });
     const finalPng =
@@ -334,12 +383,14 @@ export function annotateGuiScreenshot(
   }
 
   if (options.annotate) {
-    const latest = refStore.getLatest(scopeKey);
     const boxes: OverlayBox[] = [];
     if (latest !== undefined) {
       for (const entry of latest.entries) {
         if (entry.bounds !== undefined) {
-          boxes.push({ ref: entry.ref, bounds: entry.bounds });
+          boxes.push({
+            ref: entry.ref,
+            bounds: scaleBoundsForGuiPng(entry.bounds, latest.viewport, png),
+          });
         }
       }
     }

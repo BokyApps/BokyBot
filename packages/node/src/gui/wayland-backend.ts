@@ -40,6 +40,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { downscalePng } from "../a11y/index.ts";
 import type { AtspiClient } from "./atspi.ts";
 import type { DBusConnection, DBusValue } from "./dbus.ts";
 import { connectSessionBus, DBusError, Variant } from "./dbus.ts";
@@ -628,6 +629,8 @@ export class WaylandBackend implements GuiBackend {
   private readonly hyprlandReaddirImpl:
     | ((path: string) => Promise<string[]>)
     | undefined;
+  /** Most recent logical displays from `windows()`, used to align HiDPI portal screenshots. */
+  private lastDisplays: GuiDisplay[] = [];
   private virtualInput: WaylandVirtualInputClient | undefined;
   private remoteDesktopUnavailable = false;
   private lastPositionedDisplays: readonly UmbrielDisplay[] | undefined;
@@ -769,6 +772,7 @@ export class WaylandBackend implements GuiBackend {
             this.desktopKind === "umbriel"
               ? await this.umbrielWindows()
               : await this.hyprlandWindows();
+          this.lastDisplays = listed.displays;
           return { displays: listed.displays, windows: listed.windows };
         } catch (error) {
           throw error instanceof GuiBackendError &&
@@ -780,10 +784,14 @@ export class WaylandBackend implements GuiBackend {
       return this.withConnection(async (connection) => {
         try {
           if (this.desktopKind === "gnome") {
-            return await this.gnomeWindows(connection);
+            const listed = await this.gnomeWindows(connection);
+            this.lastDisplays = listed.displays;
+            return listed;
           }
           if (this.desktopKind === "kde") {
-            return await this.kdeWindows(connection);
+            const listed = await this.kdeWindows(connection);
+            this.lastDisplays = listed.displays;
+            return listed;
           }
           throw new GuiBackendError(
             "no_window_list",
@@ -1042,18 +1050,25 @@ export class WaylandBackend implements GuiBackend {
       // capture refused below (too large, not a PNG) is still the portal's copy and is
       // gone too.
       await this.unlinkImpl(path).catch(() => {});
-      const bytes = await this.readScreenshot(handle);
-      if (bytes.byteLength > MAX_PNG_BYTES) {
-        throw new GuiBackendError("unsupported", "the screenshot is too large");
-      }
-      const size = pngDimensions(bytes);
-      if (size === null) {
+      const rawBytes = await this.readScreenshot(handle);
+      const rawSize = pngDimensions(rawBytes);
+      if (rawSize === null) {
+        if (rawBytes.byteLength > MAX_PNG_BYTES) {
+          throw new GuiBackendError(
+            "unsupported",
+            "the screenshot is too large",
+          );
+        }
         throw new GuiBackendError("unsupported", "the capture is not a PNG");
       }
+      const normalized = this.normalizeScreenshot(rawBytes, rawSize, display);
+      if (normalized.png.byteLength > MAX_PNG_BYTES) {
+        throw new GuiBackendError("unsupported", "the screenshot is too large");
+      }
       return {
-        png: bytes,
-        width: size.width,
-        height: size.height,
+        png: normalized.png,
+        width: normalized.width,
+        height: normalized.height,
         ...(display !== undefined ? { display } : {}),
       };
     } finally {
@@ -1061,9 +1076,77 @@ export class WaylandBackend implements GuiBackend {
     }
   }
 
-  /** At most MAX_PNG_BYTES + 1 bytes, so one byte past the cap proves growth. */
+  /**
+   * Aligns HiDPI physical-pixel portal captures (e.g. 2880×1800 at 1.66× scale) to
+   * the compositor's logical coordinate space (e.g. 1734×1084) so screenshot pixels,
+   * 200px rulers, SoM boxes, and `gui_mouse` coordinates match 1:1 and transfers stay
+   * fast and compact.
+   */
+  private normalizeScreenshot(
+    bytes: Uint8Array,
+    size: { width: number; height: number },
+    display: string | undefined,
+  ): { png: Uint8Array; width: number; height: number } {
+    const target = this.logicalTargetFor(size, display);
+    if (target !== undefined) {
+      const scaled = downscalePng(bytes, target.width, target.height, {
+        level: 3,
+        rgb: true,
+      });
+      if (scaled.ok && scaled.png.byteLength <= MAX_PNG_BYTES) {
+        return { png: scaled.png, width: scaled.width, height: scaled.height };
+      }
+    }
+    if (bytes.byteLength > MAX_PNG_BYTES && size.width > 1280) {
+      const ratio = 1280 / size.width;
+      const fitted = downscalePng(
+        bytes,
+        1280,
+        Math.max(1, Math.round(size.height * ratio)),
+        { level: 3, rgb: true },
+      );
+      if (fitted.ok) {
+        return { png: fitted.png, width: fitted.width, height: fitted.height };
+      }
+    }
+    return { png: bytes, width: size.width, height: size.height };
+  }
+
+  private logicalTargetFor(
+    size: { width: number; height: number },
+    display: string | undefined,
+  ): { width: number; height: number } | undefined {
+    const displays = this.lastDisplays;
+    if (displays.length === 0) return undefined;
+    const candidate =
+      display !== undefined
+        ? displays.find((d) => d.id === display)
+        : displays.length === 1
+          ? displays[0]
+          : undefined;
+    if (
+      candidate !== undefined &&
+      candidate.width > 0 &&
+      candidate.height > 0
+    ) {
+      if (size.width > candidate.width && size.height > candidate.height) {
+        const srcAspect = size.width / size.height;
+        const dstAspect = candidate.width / candidate.height;
+        if (Math.abs(srcAspect - dstAspect) / dstAspect <= 0.03) {
+          return { width: candidate.width, height: candidate.height };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Reads up to 16 MiB of a raw portal PNG so a HiDPI capture (e.g. 2880×1800 or 4K)
+   * can still be downscaled to logical coordinates before enforcing `MAX_PNG_BYTES`.
+   */
   private async readScreenshot(handle: FileHandle): Promise<Uint8Array> {
-    const limit = MAX_PNG_BYTES + 1;
+    const maxRawBytes = Math.max(MAX_PNG_BYTES, 16 * 1024 * 1024);
+    const limit = maxRawBytes + 1;
     const buffer = new Uint8Array(limit);
     let total = 0;
     while (total < limit) {

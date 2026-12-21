@@ -210,6 +210,14 @@ export function appLauncher(
   desktopFile: string,
   which: (command: string) => string | undefined,
 ): LaunchSpec | ErrorInfo {
+  // Flatpak desktop entries often set `DBusActivatable=true` pointing at a
+  // `--gapplication-service` D-Bus service that exits without opening a window
+  // under Wayland compositors (e.g. Stremio on Umbriel). Running `flatpak run <id>`
+  // directly launches the app inside the live desktop session environment.
+  if (desktopFile.includes("/flatpak/exports/share/applications/")) {
+    const flatpak = which("flatpak");
+    if (flatpak) return { file: flatpak, args: ["run", id] };
+  }
   const gio = which("gio");
   if (gio) return { file: gio, args: ["launch", desktopFile] };
   const gtk = which("gtk-launch");

@@ -141,6 +141,15 @@ export interface HelperServer {
 }
 
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+interface SocketState {
+  buffer: string;
+  bytes: number;
+  answered: boolean;
+  pendingWrite: Uint8Array;
+  closing: boolean;
+}
 
 /** A reply the node understands: one of its shapes, or a rule-only refusal. */
 type Reply = Record<string, unknown>;
@@ -156,10 +165,44 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
   const timeoutMs = options.timeoutMs ?? MAX_HELPER_TIMEOUT_MS;
   const override = options.override ?? new OverrideMonitor();
   const denyApps = options.denyApps ?? [];
-  const state = new Map<
-    import("bun").Socket,
-    { buffer: string; bytes: number; answered: boolean }
-  >();
+  const state = new Map<import("bun").Socket, SocketState>();
+
+  /**
+   * Flushes buffered reply bytes to a Bun UNIX socket and only closes the socket
+   * once every byte has been accepted by the kernel. Large screenshot replies
+   * (multi-MB base64 PNGs) exceed the ~212 KiB Linux UNIX socket buffer and
+   * would otherwise be truncated by an immediate `socket.end()`.
+   */
+  const flushWrite = (
+    socket: import("bun").Socket,
+    entry: SocketState,
+  ): void => {
+    try {
+      while (entry.pendingWrite.byteLength > 0) {
+        const wrote = socket.write(entry.pendingWrite);
+        if (wrote < 0) {
+          state.delete(socket);
+          socket.end();
+          return;
+        }
+        if (wrote === 0) {
+          return;
+        }
+        entry.pendingWrite = entry.pendingWrite.subarray(wrote);
+      }
+      if (entry.closing) {
+        state.delete(socket);
+        socket.end();
+      }
+    } catch {
+      state.delete(socket);
+      try {
+        socket.end();
+      } catch {
+        // Already closed.
+      }
+    }
+  };
 
   const server = Bun.listen({
     unix: options.endpoint,
@@ -169,6 +212,8 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
           buffer: "",
           bytes: 0,
           answered: false,
+          pendingWrite: new Uint8Array(0),
+          closing: false,
         };
         state.set(socket, entry);
         if (entry.answered) return;
@@ -185,9 +230,26 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
         if (line < 0) return;
         entry.answered = true;
         const text = entry.buffer.slice(0, line);
-        void answer(socket, text, options, override, denyApps, timeoutMs);
+        void answer(
+          socket,
+          text,
+          options,
+          override,
+          denyApps,
+          timeoutMs,
+          state,
+          flushWrite,
+        );
+      },
+      drain(socket) {
+        const entry = state.get(socket);
+        if (!entry || entry.pendingWrite.byteLength === 0) return;
+        flushWrite(socket, entry);
       },
       close(socket) {
+        state.delete(socket);
+      },
+      error(socket) {
         state.delete(socket);
       },
     },
@@ -203,7 +265,7 @@ export function startHelperServer(options: HelperServerOptions): HelperServer {
   };
 }
 
-/** One request in, one line out. */
+/** One request in, one line out (backpressure-safe for multi-MB screenshots). */
 async function answer(
   socket: import("bun").Socket,
   line: string,
@@ -211,14 +273,15 @@ async function answer(
   override: OverrideMonitor,
   denyApps: readonly string[],
   timeoutMs: number,
+  state: Map<import("bun").Socket, SocketState>,
+  flushWrite: (socket: import("bun").Socket, entry: SocketState) => void,
 ): Promise<void> {
   const reply = await handle(line, options, override, denyApps, timeoutMs);
-  try {
-    socket.write(`${JSON.stringify(reply)}\n`);
-    socket.end();
-  } catch {
-    // The node gave up and closed the connection: nothing left to say.
-  }
+  const entry = state.get(socket);
+  if (!entry) return; // Client already disconnected while handling the request.
+  entry.pendingWrite = encoder.encode(`${JSON.stringify(reply)}\n`);
+  entry.closing = true;
+  flushWrite(socket, entry);
 }
 
 /** The request's answer, or the refusal that replaces it. */

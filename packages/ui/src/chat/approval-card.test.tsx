@@ -339,7 +339,7 @@ describe("what its buttons decide", () => {
     expect(html.match(/<button/g)?.length).toBe(2);
   });
 
-  test("a GUI card offers the 10-minute screen session instead of an 'always', and sends its scope (RA-25)", () => {
+  test("a GUI card makes the 10-minute screen session the primary approval action, and sends its scope (RA-25)", () => {
     const approval = policyAsk({ tool: "gui_mouse", risk: "exec" });
     expect(canScreenSession(approval)).toBe(true);
     // The Hub refuses `always_device` for a GUI tool, so the card must not offer it.
@@ -349,23 +349,27 @@ describe("what its buttons decide", () => {
     const found = buttons(
       ApprovalCard({
         approval,
+        deviceName: "Asus",
         onRespond: (a, decision, scope) => sent.push([a.id, decision, scope]),
       }),
     );
     expect(found.map((b) => b.label)).toEqual([
       "Deny",
-      "Approve",
-      "Allow screen control for 10 minutes",
+      "Allow screen control (10m)",
+      "Once only",
     ]);
     for (const b of found) b.click();
     expect(sent).toEqual([
       [approval.id, "deny", "once"],
-      [approval.id, "approve", "once"],
       [approval.id, "approve", "screen_session"],
+      [approval.id, "approve", "once"],
     ]);
+    const html = render(approval, { withResponder: true, deviceName: "Asus" });
+    expect(html).toContain("Allows screen control on Asus");
+    expect(html).toContain("Esc+Esc");
   });
 
-  test("a desktop box card offers the 10-minute screen session instead of an 'always', matching Hub SCREEN_TOOL_NAMES", () => {
+  test("a desktop box card makes the 10-minute screen session the primary approval action, matching Hub SCREEN_TOOL_NAMES", () => {
     const approval = policyAsk({ tool: "desktop", risk: "exec" });
     expect(canScreenSession(approval)).toBe(true);
     expect(canAlways(approval)).toBe(false);
@@ -380,14 +384,14 @@ describe("what its buttons decide", () => {
     );
     expect(found.map((b) => b.label)).toEqual([
       "Deny",
-      "Approve",
-      "Allow screen control for 10 minutes",
+      "Allow screen control (10m)",
+      "Once only",
     ]);
     for (const b of found) b.click();
     expect(sent).toEqual([
       [approval.id, "deny", "once"],
-      [approval.id, "approve", "once"],
       [approval.id, "approve", "screen_session"],
+      [approval.id, "approve", "once"],
     ]);
   });
 

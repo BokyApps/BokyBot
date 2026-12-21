@@ -177,10 +177,15 @@ export interface ApprovalsOptions {
   taskForConversation?: (
     userId: UserId,
     conversationId: ConversationId,
-  ) => { id: TaskId } | null;
+  ) => { id: TaskId; sourceConversationId?: ConversationId | undefined } | null;
   onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
   alwaysAsk?: (deviceId: DeviceId, tool: string) => boolean;
   screenTool?: (tool: string) => boolean;
+  /**
+   * Tools covered by an active 10-minute computer-use `screen_session` grant
+   * (e.g. `gui_*`, `desktop`, and `app_open`). Defaults to `screenTool`.
+   */
+  screenSessionTool?: (tool: string) => boolean;
   recordedSource?: RecordedSourceProbe;
   alwaysAskTool?: (tool: string) => boolean;
   stepUpCall?: (
@@ -250,24 +255,41 @@ export function createApprovals(options: ApprovalsOptions) {
     conversationId: ConversationId,
   ): string => `${userId}:${deviceId}:${botId}:${conversationId}`;
 
+  const isScreenSessionTool = (tool: string): boolean =>
+    options.screenSessionTool?.(tool) === true ||
+    options.screenTool?.(tool) === true;
+
+  const linkedConversationIds = (
+    userId: UserId,
+    conversationId: ConversationId,
+  ): ConversationId[] => {
+    const ids: ConversationId[] = [conversationId];
+    const task = options.taskForConversation?.(userId, conversationId);
+    if (
+      task?.sourceConversationId !== undefined &&
+      task.sourceConversationId !== conversationId
+    ) {
+      ids.push(task.sourceConversationId);
+    }
+    return ids;
+  };
+
   const screenGrantFor = (
     call: CallToAuthorize,
     conversationId: ConversationId,
   ): ScreenGrant | undefined => {
     if (call.deviceId === undefined) return undefined;
-    const key = screenGrantKey(
-      call.userId,
-      call.deviceId,
-      call.bot.id,
-      conversationId,
-    );
-    const grant = screenGrants.get(key);
-    if (!grant) return undefined;
-    if (grant.expiresAt <= now()) {
-      screenGrants.delete(key);
-      return undefined;
+    for (const cid of linkedConversationIds(call.userId, conversationId)) {
+      const key = screenGrantKey(call.userId, call.deviceId, call.bot.id, cid);
+      const grant = screenGrants.get(key);
+      if (!grant) continue;
+      if (grant.expiresAt <= now()) {
+        screenGrants.delete(key);
+        continue;
+      }
+      return grant;
     }
-    return grant;
+    return undefined;
   };
 
   const putScreenGrant = (
@@ -738,19 +760,24 @@ export function createApprovals(options: ApprovalsOptions) {
           !(yolo && options.screenTool?.(call.tool.name) === true)
         : options.alwaysAskTool?.(call.tool.name) === true);
 
-    if (sourceAt !== undefined || alwaysAsks) {
+    const screenSessionEligible =
+      sourceAt === undefined &&
+      !privileged &&
+      risk !== "destructive" &&
+      declaredRisk !== "destructive" &&
+      device !== null &&
+      isScreenSessionTool(call.tool.name) &&
+      call.unattended !== true &&
+      call.externalApp !== true &&
+      call.emailRun !== true &&
+      current !== null;
+
+    if (screenSessionEligible) {
       const run = storage.runs.get(call.userId, call.runId);
       const granted =
-        sourceAt === undefined &&
-        device !== null &&
-        options.screenTool?.(call.tool.name) === true &&
-        options.alwaysAsk?.(device.id, call.tool.name) === true &&
-        call.unattended !== true &&
-        call.externalApp !== true &&
         run !== null &&
         run.trigger !== "routine" &&
         run.routineId === undefined &&
-        current !== null &&
         !routineDescended(storage.runs, call.userId, run) &&
         screenGrantFor(call, run.conversationId) !== undefined;
       if (granted) {
@@ -762,6 +789,9 @@ export function createApprovals(options: ApprovalsOptions) {
           sourceAt,
         };
       }
+    }
+
+    if (sourceAt !== undefined || alwaysAsks) {
       return {
         ...base,
         verdict: {
@@ -1852,7 +1882,7 @@ export function createApprovals(options: ApprovalsOptions) {
             }
             if (
               approval.deviceId === undefined ||
-              options.screenTool?.(approval.tool) !== true
+              !isScreenSessionTool(approval.tool)
             ) {
               throw invalid("a screen session is only for GUI control");
             }
@@ -1980,6 +2010,7 @@ export function createApprovals(options: ApprovalsOptions) {
               screenGrant.botId,
               screenGrant.conversationId,
             );
+            const siblingSettled: Approval[] = [];
             try {
               stream.commit((emit) => {
                 for (const gone of evicted) emitScreenGrant(emit, gone, null);
@@ -2004,12 +2035,68 @@ export function createApprovals(options: ApprovalsOptions) {
                     },
                   });
                 }
+                // Auto-approve any sibling pending screen-session approvals from the same
+                // bot/device/conversation (or linked task) so parallel tool calls never
+                // force a second approval click.
+                const grantedScopeCids = new Set(
+                  linkedConversationIds(owner, grant.conversationId),
+                );
+                const pending = storage.approvals.list(owner, {
+                  status: "pending",
+                });
+                for (const other of pending) {
+                  if (other.id === approval.id) continue;
+                  if (other.permissionGrant !== undefined) continue;
+                  if (other.deviceId !== grant.deviceId) continue;
+                  if (other.privileged || other.risk === "destructive")
+                    continue;
+                  if (!isScreenSessionTool(other.tool)) continue;
+                  if ((waiters.get(other.id)?.size ?? 0) === 0) continue;
+                  if (now() >= other.expiresAt) continue;
+                  if (hasRecordedSecret(other, device)) continue;
+                  const otherRun = storage.runs.get(owner, other.runId);
+                  if (!otherRun || otherRun.botId !== grant.botId) continue;
+                  if (
+                    otherRun.trigger === "routine" ||
+                    otherRun.routineId !== undefined ||
+                    routineDescended(storage.runs, owner, otherRun)
+                  ) {
+                    continue;
+                  }
+                  const otherCids = linkedConversationIds(
+                    owner,
+                    other.conversationId,
+                  );
+                  if (!otherCids.some((c) => grantedScopeCids.has(c))) continue;
+                  const resolvedOther = storage.approvals.resolve(
+                    owner,
+                    other.id,
+                    {
+                      status: "approved",
+                      decidedBy: userId,
+                      decidedAt: now(),
+                      scope: "screen_session",
+                    },
+                  );
+                  if (resolvedOther) {
+                    emit(userId, {
+                      type: "approval.resolved",
+                      data: { approval: resolvedOther },
+                    });
+                    siblingSettled.push(resolvedOther);
+                  }
+                }
               });
             } catch (e) {
               screenGrants.delete(grant.key);
               logger.warn("a screen-control grant couldn't be announced", {
                 error: e instanceof Error ? e.name : "unknown",
               });
+            }
+            for (const other of siblingSettled) {
+              for (const w of [...(waiters.get(other.id) ?? [])]) {
+                w.settle(other.status, other.scope);
+              }
             }
           }
 
@@ -2021,16 +2108,23 @@ export function createApprovals(options: ApprovalsOptions) {
 
         "approvals.screenSessionEnd": (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
+          const targetCids =
+            p.conversationId !== undefined
+              ? new Set(linkedConversationIds(userId, p.conversationId))
+              : undefined;
           const ended: ScreenGrant[] = [];
           for (const [key, grant] of [...screenGrants]) {
             if (grant.userId !== userId || grant.deviceId !== p.deviceId) {
               continue;
             }
-            if (
-              p.conversationId !== undefined &&
-              grant.conversationId !== p.conversationId
-            ) {
-              continue;
+            if (targetCids !== undefined) {
+              const grantCids = linkedConversationIds(
+                userId,
+                grant.conversationId,
+              );
+              if (!grantCids.some((c) => targetCids.has(c))) {
+                continue;
+              }
             }
             screenGrants.delete(key);
             if (grant.expiresAt > now()) ended.push(grant);

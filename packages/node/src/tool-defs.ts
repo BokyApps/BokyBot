@@ -118,3 +118,14 @@ export const SCREEN_TOOL_NAMES = [
   ...GUI_TOOL_NAMES,
   DESKTOP_TOOL_NAME,
 ] as const;
+
+/**
+ * All tools covered by one unified computer-use `screen_session` approval (10 min):
+ * the four host GUI tools, the desktop box, and `app_open`. `app_open` stays out of
+ * `SCREEN_TOOL_NAMES` so it is not forced to always-ask in Auto mode, yet once screen
+ * control is approved for a task/conversation, launching apps never triggers a second prompt.
+ */
+export const COMPUTER_USE_SESSION_TOOLS = [
+  ...SCREEN_TOOL_NAMES,
+  "app_open",
+] as const;

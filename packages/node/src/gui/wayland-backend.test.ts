@@ -17,6 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { encodePngRgba } from "../a11y/index.ts";
 import { MAX_PNG_BYTES } from "./def.ts";
 import { X11Backend } from "./helper-backend.ts";
 import { backendFor } from "./helper-cli.ts";
@@ -1010,6 +1011,54 @@ describe("RA-11 the RemoteDesktop session", () => {
     expect(
       portal.calls.filter((call) => call.member === "CreateSession"),
     ).toHaveLength(2);
+  });
+
+  test("downscales HiDPI portal screenshots to Umbriel logical display dimensions for 1:1 coordinate parity", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    // Build a valid 288×180 PNG representing a 1.66× HiDPI capture of a 173×108 logical display.
+    const rgba = new Uint8Array(288 * 180 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = 40;
+      rgba[i + 1] = 120;
+      rgba[i + 2] = 200;
+      rgba[i + 3] = 255;
+    }
+    const hidpiPng = encodePngRgba(288, 180, rgba);
+    const shotFile = join(dir.runtime, "hidpi.png");
+    writeFileSync(shotFile, hidpiPng);
+
+    const portal = new FakePortal({
+      screenshotUri: pathToFileURL(shotFile).href,
+    });
+    portal.install(fakeBus);
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      umbrielQuery: async (cmd) =>
+        cmd === "windows"
+          ? []
+          : [
+              {
+                name: "eDP-1",
+                description: "Samsung OLED (eDP-1)",
+                enabled: true,
+                focused: true,
+                position: { x: 0, y: 0 },
+                logical_size: { width: 173, height: 108 },
+              },
+            ],
+    });
+
+    await client.windows();
+    const shot = await client.screenshot();
+    expect(shot.width).toBe(173);
+    expect(shot.height).toBe(108);
   });
 });
 
