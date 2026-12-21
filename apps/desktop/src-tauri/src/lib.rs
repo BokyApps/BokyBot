@@ -497,10 +497,10 @@ fn get_local_hub_status(
 ) -> Result<LocalHubStatusPayload, String> {
     require_app_page(&window)?;
     let settings = app.state::<AppSettings>().snapshot();
-    let app_data_dir = app.path().app_data_dir().ok();
+    let local_dir = hub_manager::local_storage_dir(&app).ok();
     Ok(app
         .state::<HubManager>()
-        .status_payload(&settings, app_data_dir.as_deref()))
+        .status_payload(&settings, local_dir.as_deref()))
 }
 
 #[tauri::command]
@@ -510,10 +510,14 @@ fn start_local_hub(
     open_when_ready: Option<bool>,
 ) -> Result<LocalHubStatusPayload, String> {
     require_app_page(&window)?;
-    ensure_local_hub_configured(&app)?;
-    Ok(app
-        .state::<HubManager>()
-        .start_async(&app, open_when_ready.unwrap_or(false)))
+    let open = open_when_ready.unwrap_or(false);
+    ensure_local_hub_configured(&app, open)?;
+    if open {
+        *app.state::<CurrentPageOrigin>().0.lock().unwrap() = None;
+        app.state::<LoginOutput>().0.lock().unwrap().clear();
+        tray::rebuild_menu(&app);
+    }
+    Ok(app.state::<HubManager>().start_async(&app, open))
 }
 
 #[tauri::command]
@@ -532,10 +536,14 @@ fn restart_local_hub(
     open_when_ready: Option<bool>,
 ) -> Result<LocalHubStatusPayload, String> {
     require_app_page(&window)?;
-    ensure_local_hub_configured(&app)?;
-    Ok(app
-        .state::<HubManager>()
-        .restart_async(&app, open_when_ready.unwrap_or(false)))
+    let open = open_when_ready.unwrap_or(false);
+    ensure_local_hub_configured(&app, open)?;
+    if open {
+        *app.state::<CurrentPageOrigin>().0.lock().unwrap() = None;
+        app.state::<LoginOutput>().0.lock().unwrap().clear();
+        tray::rebuild_menu(&app);
+    }
+    Ok(app.state::<HubManager>().restart_async(&app, open))
 }
 
 #[tauri::command]
@@ -557,9 +565,10 @@ fn set_local_node_enabled(
 
     app.state::<HubManager>().sync_local_node(&app, enabled);
     hub_manager::emit_status_and_rebuild_tray(&app);
+    let local_dir = hub_manager::local_storage_dir(&app).ok();
     Ok(app
         .state::<HubManager>()
-        .status_payload(&next, Some(&dir)))
+        .status_payload(&next, local_dir.as_deref()))
 }
 
 #[tauri::command]
@@ -568,23 +577,25 @@ fn get_local_hub_logs(
     app: AppHandle,
 ) -> Result<LocalHubLogsPayload, String> {
     require_app_page(&window)?;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "The app has no data folder.".to_string())?;
+    let dir = hub_manager::local_storage_dir(&app)?;
     Ok(app.state::<HubManager>().read_logs(&dir))
 }
 
-fn ensure_local_hub_configured(app: &AppHandle) -> Result<(), String> {
+fn ensure_local_hub_configured(app: &AppHandle, select_active: bool) -> Result<(), String> {
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|_| "The app has no data folder.".to_string())?;
     let mut next = app.state::<AppSettings>().snapshot();
-    if !next.local_hub.enabled || settings::find_local_hub(&next).is_none() {
+    let needs_entry = !next.local_hub.enabled || settings::find_local_hub(&next).is_none();
+    let needs_select =
+        select_active && next.active_hub_id.as_deref() != Some(settings::LOCAL_HUB_ID);
+    if needs_entry || needs_select {
         next.local_hub.enabled = true;
-        let port = next.local_hub.preferred_port;
-        let select = next.active_hub_id.is_none();
+        let port = settings::find_local_hub(&next)
+            .and_then(|h| h.port)
+            .unwrap_or(next.local_hub.preferred_port);
+        let select = select_active || next.active_hub_id.is_none();
         settings::upsert_local_hub(&mut next, port, None, select);
         settings::save_settings(&dir, &next)
             .map_err(|_| "Local Hub settings couldn't be saved.".to_string())?;
@@ -858,7 +869,6 @@ async fn handle_action_navigation(app: AppHandle, action: bridge::DesktopAction)
     .title("Confirm BokyBot Action")
     .inner_size(460.0, 340.0)
     .min_inner_size(380.0, 280.0)
-    .resizable(false)
     .on_navigation(sidecar::is_app_page)
     .build()
     {
@@ -903,9 +913,10 @@ fn build_desktop_status(app: &AppHandle) -> Option<bridge::DesktopStatus> {
     let hub = settings::active_hub(&snapshot)?.clone();
 
     let node = if hub.mode == settings::HubMode::Local {
-        let app_data_dir = app.path().app_data_dir().ok();
+        let local_dir = hub_manager::local_storage_dir(app).ok();
+        let version = app.package_info().version.to_string();
         app.state::<HubManager>()
-            .local_node_desktop_status(&snapshot, app_data_dir.as_deref())
+            .local_node_desktop_status(&snapshot, local_dir.as_deref(), version)
     } else {
         let node_state = app.state::<NodeStatusState>();
         let rt = node_state.0.lock().unwrap();
@@ -959,7 +970,7 @@ fn build_desktop_status(app: &AppHandle) -> Option<bridge::DesktopStatus> {
     };
 
     Some(bridge::DesktopStatus {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: app.package_info().version.to_string(),
         os: bridge::normalized_os().to_string(),
         arch: bridge::normalized_arch().to_string(),
         mode: hub.mode,

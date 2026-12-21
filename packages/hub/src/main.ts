@@ -204,7 +204,7 @@ if (!assembled.accounts.claimed()) {
   );
 }
 
-if (config.tokenSource === "generated") {
+if (config.tokenSource === "generated" && !process.env.BOKY_DESKTOP_BOOT_ID) {
   process.stdout.write(
     [
       "",

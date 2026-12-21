@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { withDom } from "@bokybot/client/testing/rtl";
+import { mountDesktopUi } from "./setup.js";
 
 withDom();
 
@@ -241,15 +242,8 @@ function mountApp(options: HarnessOptions = {}): Harness {
     writable: true,
   });
 
-  // Execute the real setup.js script against this isolated happy-dom window.
-  const run = new Function(
-    "window",
-    "document",
-    "navigator",
-    "URLSearchParams",
-    SETUP_JS,
-  );
-  run(window, document, navigator, URLSearchParams);
+  // Mount the real setup.js module directly against this isolated happy-dom window.
+  mountDesktopUi({ window, document, navigator, URLSearchParams });
 
   const cleanup = () => {
     window.dispatchEvent(new window.Event("pagehide"));

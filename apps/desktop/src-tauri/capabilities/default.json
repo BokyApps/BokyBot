@@ -20,6 +20,8 @@
     "allow-stop-local-hub",
     "allow-restart-local-hub",
     "allow-set-local-node-enabled",
-    "allow-get-local-hub-logs"
+    "allow-get-local-hub-logs",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

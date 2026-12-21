@@ -353,7 +353,18 @@ async fn check_for_updates(app: AppHandle) {
     match updater.check().await {
         Ok(Some(update)) => {
             status(&app, update_status(UpdateOutcome::Installing));
-            match update.download_and_install(|_, _| {}, || {}).await {
+            let app_for_exit = app.clone();
+            match update
+                .download_and_install(
+                    |_, _| {},
+                    move || {
+                        app_for_exit
+                            .state::<crate::hub_manager::HubManager>()
+                            .shutdown_blocking(crate::hub_manager::GRACEFUL_SHUTDOWN_TIMEOUT);
+                    },
+                )
+                .await
+            {
                 Ok(()) => app.restart(),
                 Err(error) => {
                     eprintln!("bokybot: the update didn't install: {error}");

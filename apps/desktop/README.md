@@ -61,7 +61,7 @@ release updater keys are configured in `tauri.conf.json`:
 
 ```sh
 # Linux / macOS
-cd apps/desktop && BOKY_ALLOW_UNSIGNED_BUILD=1 bunx @tauri-apps/cli@2 build
+cd apps/desktop && NO_STRIP=true BOKY_ALLOW_UNSIGNED_BUILD=1 bunx @tauri-apps/cli@2 build
 
 # Windows (PowerShell)
 cd apps/desktop; $env:BOKY_ALLOW_UNSIGNED_BUILD = "1"; bunx @tauri-apps/cli@2 build

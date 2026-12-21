@@ -799,9 +799,7 @@ code {
     padding: 1rem;
   }
 
-  .controls-row button,
-  .alert-actions button,
-  .splash-actions button {
+  button {
     white-space: normal;
     text-align: center;
   }

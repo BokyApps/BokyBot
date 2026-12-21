@@ -145,7 +145,13 @@ export function compileArgs(params: {
   for (const pkg of EXTERNAL_PACKAGES) {
     args.push("--external", pkg);
   }
+  const nodeVer = JSON.stringify(process.env.BOKY_VERSION ?? "dev");
+  const nodeCommit = JSON.stringify(process.env.BOKY_COMMIT ?? "");
   args.push(
+    "--define",
+    `__BOKY_NODE_VERSION__=${nodeVer}`,
+    "--define",
+    `__BOKY_NODE_COMMIT__=${nodeCommit}`,
     "--outfile",
     params.outFile,
     "packages/hub/src/runtime-cli.ts",
@@ -355,7 +361,18 @@ export function buildSidecar(options: SidecarBuildOptions = {}): string {
     rmSync(stagedWasmDir, { recursive: true, force: true });
   }
 
-  if (!options.skipSmoke && hostTriple && triple === hostTriple) {
+  const bunTargetMatchesHost =
+    !options.bunTarget ||
+    (options.bunTarget.includes(
+      process.platform === "win32" ? "windows" : process.platform,
+    ) &&
+      options.bunTarget.includes(process.arch === "arm64" ? "arm64" : "x64"));
+  if (
+    !options.skipSmoke &&
+    hostTriple &&
+    triple === hostTriple &&
+    bunTargetMatchesHost
+  ) {
     runSmokeProbe(out);
   }
 

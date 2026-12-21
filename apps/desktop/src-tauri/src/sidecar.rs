@@ -251,14 +251,20 @@ pub fn node_env(home: &Path, token: Option<&str>) -> Vec<(String, String)> {
 /// and every `nodes/*/device.json` simultaneously (INV-08, INV-24, T4.13).
 pub fn local_node_env(
     home: &Path,
-    app_data_dir: &Path,
+    local_data_dir: &Path,
+    roaming_app_data_dir: Option<&Path>,
     parent_watchdog: bool,
 ) -> Vec<(String, String)> {
     let mut env = node_env(home, None);
     env.push((
         "BOKY_HUB_DATA_DIR".to_string(),
-        app_data_dir.display().to_string(),
+        local_data_dir.display().to_string(),
     ));
+    if let Some(roaming) = roaming_app_data_dir {
+        if roaming != local_data_dir {
+            env.push(("BOKY_DATA_DIR".to_string(), roaming.display().to_string()));
+        }
+    }
     if parent_watchdog {
         env.push(("BOKY_PARENT_WATCHDOG".to_string(), "stdin".to_string()));
     }

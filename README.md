@@ -64,7 +64,7 @@ Grab the installer for your OS from [GitHub Releases](https://github.com/BokyApp
 
    ```sh
    cd apps/desktop
-   BOKY_ALLOW_UNSIGNED_BUILD=1 bunx @tauri-apps/cli@2 build
+   NO_STRIP=true BOKY_ALLOW_UNSIGNED_BUILD=1 bunx @tauri-apps/cli@2 build
    ```
 
    Installers are written to `apps/desktop/src-tauri/target/release/bundle/`:

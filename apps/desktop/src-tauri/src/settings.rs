@@ -29,7 +29,7 @@ const MAX_LABEL_LEN: usize = 64;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum HubMode {
     Remote,
@@ -166,9 +166,14 @@ pub fn validate_and_normalize_local_hub(local: &mut LocalHubSettings) -> Result<
         changed = true;
     }
 
-    let loopback = is_loopback_bind_host(&local.bind_host);
-    if local.bind_mode == LocalBindMode::Loopback && !loopback {
-        return Err("loopback bindMode requires a loopback bindHost (127.0.0.1, ::1, or localhost)");
+    let is_v4_loopback = local.bind_host == "127.0.0.1";
+    let is_wildcard = local.bind_host == "0.0.0.0" || local.bind_host == "::";
+    let loopback = is_v4_loopback;
+    if local.bind_mode == LocalBindMode::Loopback && !is_v4_loopback {
+        return Err("loopback bindMode requires bindHost 127.0.0.1");
+    }
+    if local.bind_mode == LocalBindMode::Custom && !is_wildcard {
+        return Err("custom bindMode requires a wildcard bindHost (0.0.0.0 or ::) so 127.0.0.1 remains reachable");
     }
 
     let mut normalized_origins = Vec::with_capacity(local.allowed_origins.len());
@@ -333,7 +338,7 @@ fn normalize_hub_entries(raw_hubs: Vec<HubEntry>) -> Option<(Vec<HubEntry>, bool
     let mut changed = false;
     let mut hubs = Vec::with_capacity(raw_hubs.len());
     let mut seen_ids = HashSet::new();
-    let mut seen_origins = HashSet::new();
+    let mut seen_origins: HashSet<(HubMode, String)> = HashSet::new();
 
     for entry in raw_hubs {
         if !is_valid_hub_id(&entry.id) {
@@ -348,7 +353,9 @@ fn normalize_hub_entries(raw_hubs: Vec<HubEntry>) -> Option<(Vec<HubEntry>, bool
         if clean_label != entry.label {
             changed = true;
         }
-        if !seen_ids.insert(entry.id.clone()) || !seen_origins.insert(canonical_url.clone()) {
+        if !seen_ids.insert(entry.id.clone())
+            || !seen_origins.insert((entry.mode, canonical_url.clone()))
+        {
             changed = true;
             continue;
         }
@@ -393,7 +400,13 @@ pub fn parse_or_migrate(text: &str) -> Option<(Settings, bool)> {
                 return None;
             }
             let mut local_hub = raw.local_hub;
-            let mut changed = validate_and_normalize_local_hub(&mut local_hub).ok()?;
+            let mut changed = match validate_and_normalize_local_hub(&mut local_hub) {
+                Ok(normalized) => normalized,
+                Err(_) => {
+                    local_hub = LocalHubSettings::default();
+                    true
+                }
+            };
             let (hubs, hubs_changed) = normalize_hub_entries(raw.hubs)?;
             changed |= hubs_changed;
             let active_hub_id = normalize_active_hub_id(raw.active_hub_id, &hubs, &mut changed);
@@ -449,7 +462,10 @@ pub fn add_or_select_hub(
     port: Option<u16>,
 ) -> HubEntry {
     let canonical = sidecar::canonical_origin(url);
-    if let Some(existing) = settings.hubs.iter_mut().find(|h| h.url == canonical) {
+    if let Some(existing) = settings.hubs.iter_mut().find(|h| {
+        h.url == canonical
+            && (mode == HubMode::Local || (h.id != LOCAL_HUB_ID && h.mode != HubMode::Local))
+    }) {
         if let Some(raw_label) = label {
             let clean = clean_single_line(raw_label);
             if !clean.is_empty() {
@@ -804,7 +820,7 @@ mod tests {
         assert_eq!(json["hubs"][0]["mode"], "local");
         assert_eq!(json["hubs"][0]["port"], 18080);
 
-        // Non-loopback bind without tlsTerminatedUpstream is refused.
+        // Non-loopback bind without tlsTerminatedUpstream resets localHub to defaults while preserving hubs.
         let unsafe_lan = r#"{
           "version": 3,
           "activeHubId": null,
@@ -813,14 +829,17 @@ mod tests {
             "enabled": true,
             "preferredPort": 18080,
             "bindMode": "custom",
-            "bindHost": "100.64.0.1",
+            "bindHost": "0.0.0.0",
             "tlsTerminatedUpstream": false,
             "allowedOrigins": ["https://my-mac.ts.net"],
             "localNodeEnabled": false
           },
-          "hubs": []
+          "hubs": [{"id":"remote1","label":"VPS","mode":"remote","url":"https://hub.example"}]
         }"#;
-        assert!(parse_or_migrate(unsafe_lan).is_none());
+        let (recovered_lan, lan_changed) = parse_or_migrate(unsafe_lan).unwrap();
+        assert!(lan_changed);
+        assert_eq!(recovered_lan.local_hub, LocalHubSettings::default());
+        assert_eq!(recovered_lan.hubs.len(), 1);
 
         // Non-loopback bind with http:// allowedOrigin is refused.
         let http_origin = r#"{
@@ -831,14 +850,17 @@ mod tests {
             "enabled": true,
             "preferredPort": 18080,
             "bindMode": "custom",
-            "bindHost": "100.64.0.1",
+            "bindHost": "0.0.0.0",
             "tlsTerminatedUpstream": true,
             "allowedOrigins": ["http://100.64.0.1:18080"],
             "localNodeEnabled": false
           },
-          "hubs": []
+          "hubs": [{"id":"remote1","label":"VPS","mode":"remote","url":"https://hub.example"}]
         }"#;
-        assert!(parse_or_migrate(http_origin).is_none());
+        let (recovered, changed) = parse_or_migrate(http_origin).unwrap();
+        assert!(changed);
+        assert_eq!(recovered.local_hub, LocalHubSettings::default());
+        assert_eq!(recovered.hubs.len(), 1);
 
         // Non-loopback bind WITH tlsTerminatedUpstream + https:// allowedOrigins is accepted.
         let valid_tailscale = r#"{
@@ -849,7 +871,7 @@ mod tests {
             "enabled": true,
             "preferredPort": 18080,
             "bindMode": "custom",
-            "bindHost": "100.64.0.1",
+            "bindHost": "0.0.0.0",
             "tlsTerminatedUpstream": true,
             "allowedOrigins": ["https://my-mac.ts.net/"],
             "localNodeEnabled": true

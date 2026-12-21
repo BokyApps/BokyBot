@@ -109,7 +109,11 @@ function byId(id) {
   return document.getElementById(id);
 }
 
-function mountDesktopUi() {
+export function mountDesktopUi(env = globalThis) {
+  const window = env.window ?? globalThis.window;
+  const document = env.document ?? globalThis.document;
+  const navigator = env.navigator ?? globalThis.navigator;
+  const URLSearchParams = env.URLSearchParams ?? globalThis.URLSearchParams;
   const loadingView = byId("loading-view");
   const chooserView = byId("chooser-view");
   const splashView = byId("splash-view");
@@ -811,6 +815,7 @@ function mountDesktopUi() {
         schedulePollIfNeeded();
       }
     } catch (reason) {
+      renderLocalCard();
       const msg = errorMessage(reason, fallbackError);
       if (viewMode === "splash") {
         setBanner(splashErrorPanel, splashErrorText, msg);
@@ -1080,4 +1085,9 @@ function mountDesktopUi() {
   void loadInitialState();
 }
 
-mountDesktopUi();
+if (
+  typeof document !== "undefined" &&
+  document.getElementById("chooser-view")
+) {
+  mountDesktopUi();
+}

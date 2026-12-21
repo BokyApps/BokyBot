@@ -17,7 +17,7 @@
 
 use crate::bridge::{DesktopNodeStatus, NodeState, ServiceMode};
 use crate::service;
-use crate::settings::{self, LocalBindMode, LocalHubSettings, Settings};
+use crate::settings::{self, LocalHubSettings, Settings};
 use crate::sidecar;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -41,7 +41,7 @@ pub const HUB_LOG_TAIL_BYTES: usize = 48 * 1024;
 pub const NODE_LOG_TAIL_BYTES: usize = 16 * 1024;
 
 pub const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-const HEALTHZ_TIMEOUT: Duration = Duration::from_secs(20);
+const HEALTHZ_TIMEOUT: Duration = Duration::from_secs(45);
 const HEALTHZ_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_PORT_BIND_ATTEMPTS: usize = 3;
 const MAX_CRASH_RETRIES: u32 = 3;
@@ -211,13 +211,34 @@ fn open_private_append(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-/// Strips ASCII/Unicode control characters (keeping `\n` and `\t`) before returning logs to the UI.
+/// Strips ASCII/Unicode control characters (keeping `\n` and `\t`) and redacts any generated
+/// owner token banner lines before returning logs to the UI.
 pub fn scrub_log_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch == '\n' || ch == '\t' || !ch.is_control() {
-            out.push(ch);
+            cleaned.push(ch);
         }
+    }
+    let mut out = String::with_capacity(cleaned.len());
+    let mut redact_next_non_blank = false;
+    for (idx, line) in cleaned.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if redact_next_non_blank {
+            if line.trim().is_empty() {
+                out.push_str(line);
+            } else {
+                out.push_str("  [redacted-token]");
+                redact_next_non_blank = false;
+            }
+            continue;
+        }
+        if line.contains("BOKY_TOKEN was not set") {
+            redact_next_non_blank = true;
+        }
+        out.push_str(line);
     }
     out
 }
@@ -388,9 +409,40 @@ fn ensure_master_key_unix(app_data_dir: &Path) -> Result<ZeroizingKey, String> {
             urandom
                 .read_exact(&mut key)
                 .map_err(|_| "Could not generate random bytes for local-hub.key.".to_string())?;
-            settings::write_atomic(&key_path, &key, 0o600)
-                .map_err(|_| "Could not save local-hub.key.".to_string())?;
-            Ok(ZeroizingKey(key))
+            let tmp_path = app_data_dir.join(format!(".local-hub.key.tmp.{}", std::process::id()));
+            let _ = std::fs::remove_file(&tmp_path);
+            let mut tmp_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|_| "Could not create temporary local-hub.key.".to_string())?;
+            tmp_file
+                .write_all(&key)
+                .and_then(|_| tmp_file.sync_all())
+                .map_err(|_| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    "Could not write local-hub.key.".to_string()
+                })?;
+            drop(tmp_file);
+            match std::fs::hard_link(&tmp_path, &key_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    if let Ok(dir_file) = File::open(app_data_dir) {
+                        let _ = dir_file.sync_all();
+                    }
+                    Ok(ZeroizingKey(key))
+                }
+                Err(link_err) if link_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    // Another process raced and created the key first; read and use theirs.
+                    ensure_master_key_unix(app_data_dir)
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    Err("Could not link local-hub.key.".to_string())
+                }
+            }
         }
         Err(_) => Err("Could not inspect local-hub.key.".to_string()),
     }
@@ -420,9 +472,18 @@ fn ensure_master_key_windows(app_data_dir: &Path) -> Result<ZeroizingKey, String
     let mut key = [0u8; 32];
     win32::fill_random(&mut key)?;
     let sealed = win32::dpapi_protect(&key)?;
-    settings::write_atomic(&key_path, &sealed, 0o600)
-        .map_err(|_| "Could not save local-hub.key.dpapi.".to_string())?;
-    Ok(ZeroizingKey(key))
+    match OpenOptions::new().write(true).create_new(true).open(&key_path) {
+        Ok(mut f) => {
+            f.write_all(&sealed)
+                .and_then(|_| f.sync_all())
+                .map_err(|_| "Could not save local-hub.key.dpapi.".to_string())?;
+            Ok(ZeroizingKey(key))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure_master_key_windows(app_data_dir)
+        }
+        Err(_) => Err("Could not save local-hub.key.dpapi.".to_string()),
+    }
 }
 
 #[cfg(windows)]
@@ -661,13 +722,67 @@ mod win32 {
     }
 }
 
+/// OS-enforced exclusive lock file preventing two BokyBot desktop instances from sharing one
+/// local Hub SQLite database simultaneously. Automatically released by the kernel on exit/crash.
+pub struct InstanceLock {
+    _file: File,
+}
+
+impl InstanceLock {
+    pub fn acquire(dir: &Path, filename: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(dir)
+            .map_err(|_| "Could not create local BokyBot data folder.".to_string())?;
+        let path = dir.join(filename);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|_| "Could not open local Hub lock file.".to_string())?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return Err(
+                    "Another BokyBot Local Hub instance is already using this data folder."
+                        .to_string(),
+                );
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&path)
+                .map_err(|_| {
+                    "Another BokyBot Local Hub instance is already using this data folder."
+                        .to_string()
+                })?;
+            Ok(Self { _file: file })
+        }
+    }
+}
+
 /// A supervised child process protected by Layer 1 (`ChildStdin` lifeline) and Layer 2 (OS kill).
 pub struct ManagedChild {
     child: Child,
     stdin: Option<ChildStdin>,
     pid: u32,
+    reaped: bool,
     #[cfg(unix)]
     pgid: i32,
+    #[cfg(windows)]
+    job: Option<win32::JobObject>,
 }
 
 impl ManagedChild {
@@ -676,12 +791,31 @@ impl ManagedChild {
     }
 
     pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        self.child.try_wait()
+        let res = self.child.try_wait();
+        if matches!(res, Ok(Some(_))) {
+            self.reaped = true;
+        }
+        res
     }
 
-    /// Sends `"shutdown\n"` over the lifeline pipe, closes stdin (triggering EOF), sends `SIGTERM`
-    /// on Unix, waits up to `timeout` for clean exit/reap, and escalates to OS hard kill.
-    pub fn stop_graceful(&mut self, timeout: Duration) {
+    /// Kills any surviving grandchild processes in the child's process group / Windows Job Object.
+    pub fn kill_process_tree(&mut self) {
+        #[cfg(unix)]
+        {
+            if self.pgid > 0 {
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        if let Some(ref job) = self.job {
+            job.terminate();
+        }
+    }
+
+    /// Initiates graceful shutdown without blocking (used to signal Hub + Node in parallel).
+    pub fn signal_stop(&mut self) {
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.write_all(b"shutdown\n");
             let _ = stdin.flush();
@@ -695,10 +829,19 @@ impl ManagedChild {
                 }
             }
         }
+    }
+
+    /// Sends `"shutdown\n"` over the lifeline pipe, closes stdin (triggering EOF), sends `SIGTERM`
+    /// on Unix, waits up to `timeout` for clean exit/reap, and escalates to OS hard kill.
+    pub fn stop_graceful(&mut self, timeout: Duration) {
+        self.signal_stop();
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
+            match self.try_wait() {
+                Ok(Some(_)) => {
+                    self.kill_process_tree();
+                    return;
+                }
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                 Err(_) => break,
             }
@@ -708,16 +851,23 @@ impl ManagedChild {
 
     pub fn force_kill(&mut self) {
         self.stdin = None;
-        #[cfg(unix)]
-        {
-            if self.pgid > 0 {
-                unsafe {
-                    libc::kill(-self.pgid, libc::SIGKILL);
-                }
-            }
-        }
+        self.kill_process_tree();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.reaped = true;
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.force_kill();
+            } else {
+                self.kill_process_tree();
+                self.reaped = true;
+            }
+        }
     }
 }
 
@@ -728,6 +878,8 @@ fn configure_child_lifecycle(cmd: &mut Command) {
         cmd.process_group(0);
         #[cfg(target_os = "linux")]
         {
+            // Note: PR_SET_PDEATHSIG fires when the spawning thread exits, so callers MUST spawn
+            // from a long-lived Tokio worker thread (never a short-lived spawn_blocking thread).
             let parent_pid = unsafe { libc::getpid() };
             // SAFETY: `prctl`, `getppid`, and `_exit` are async-signal-safe syscalls.
             unsafe {
@@ -751,26 +903,37 @@ fn spawn_managed_child(
     bin: &Path,
     args: &[String],
     env: &[(String, String)],
+    work_dir: &Path,
     log_path: PathBuf,
     log_max_bytes: u64,
-    #[cfg(windows)] job: Option<&win32::JobObject>,
 ) -> Result<ManagedChild, String> {
     let mut cmd = service::new_hidden_command(bin);
     cmd.args(args)
+        .current_dir(work_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Strip inherited BOKY_* variables from the user's shell so external env cannot override
+    // Local Hub security settings, paths, or vault configuration.
+    for (k, _) in std::env::vars() {
+        if k.starts_with("BOKY_") {
+            cmd.env_remove(k);
+        }
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
     configure_child_lifecycle(&mut cmd);
+
+    #[cfg(windows)]
+    let job = win32::JobObject::create();
 
     let mut child = cmd
         .spawn()
         .map_err(|_| "Could not start the bundled BokyBot runtime process.".to_string())?;
 
     #[cfg(windows)]
-    if let Some(j) = job {
+    if let Some(ref j) = job {
         j.assign(&child);
     }
 
@@ -793,8 +956,11 @@ fn spawn_managed_child(
         child,
         stdin,
         pid,
+        reaped: false,
         #[cfg(unix)]
         pgid: pid as i32,
+        #[cfg(windows)]
+        job,
     })
 }
 
@@ -812,24 +978,27 @@ pub fn resolve_runtime_binary() -> Result<PathBuf, String> {
         return Ok(direct);
     }
 
-    // Tauri dev/test fallback: look for `bokybot-runtime-<triple>[.exe]` beside exe or in `src-tauri/binaries`.
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if s.starts_with("bokybot-runtime") && entry.path().is_file() {
-                return Ok(entry.path());
+    // Tauri dev/test fallback only (never active in release bundles to prevent binary planting).
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("bokybot-runtime") && entry.path().is_file() {
+                    return Ok(entry.path());
+                }
             }
         }
-    }
 
-    let dev_binaries = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
-    if let Ok(entries) = std::fs::read_dir(&dev_binaries) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if s.starts_with("bokybot-runtime-") && entry.path().is_file() {
-                return Ok(entry.path());
+        let dev_binaries = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        if let Ok(entries) = std::fs::read_dir(&dev_binaries) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("bokybot-runtime-") && entry.path().is_file() {
+                    return Ok(entry.path());
+                }
             }
         }
     }
@@ -845,11 +1014,14 @@ pub fn resolve_hub_resources_dir(app: &AppHandle) -> Result<PathBuf, String> {
             return Ok(candidate);
         }
     }
-    let dev_res = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("resources")
-        .join("hub");
-    if dev_res.join("ui").join("index.html").is_file() {
-        return Ok(dev_res);
+    #[cfg(debug_assertions)]
+    {
+        let dev_res = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("hub");
+        if dev_res.join("ui").join("index.html").is_file() {
+            return Ok(dev_res);
+        }
     }
     Err("Bundled BokyBot Hub resources are missing from this installation.".to_string())
 }
@@ -896,6 +1068,7 @@ struct HubManagerInner {
     node_gen: u64,
     consecutive_crashes: u32,
     started_at: Option<Instant>,
+    instance_lock: Option<InstanceLock>,
 }
 
 impl Default for HubManagerInner {
@@ -914,16 +1087,24 @@ impl Default for HubManagerInner {
             node_gen: 0,
             consecutive_crashes: 0,
             started_at: None,
+            instance_lock: None,
         }
     }
+}
+
+/// Returns the local (non-roaming on Windows) data directory for Local Hub SQLite DB, logs, keys,
+/// and node identities. Identical to `app_data_dir()` on Linux and macOS.
+pub fn local_storage_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_local_data_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|_| "BokyBot has no local application data folder.".to_string())
 }
 
 pub struct HubManager {
     inner: Arc<Mutex<HubManagerInner>>,
     shutting_down: Arc<AtomicBool>,
     next_boot_seq: AtomicU64,
-    #[cfg(windows)]
-    job: Option<Arc<win32::JobObject>>,
 }
 
 impl Default for HubManager {
@@ -932,8 +1113,6 @@ impl Default for HubManager {
             inner: Arc::new(Mutex::new(HubManagerInner::default())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             next_boot_seq: AtomicU64::new(1),
-            #[cfg(windows)]
-            job: win32::JobObject::create().map(Arc::new),
         }
     }
 }
@@ -1010,6 +1189,7 @@ impl HubManager {
         &self,
         settings: &Settings,
         app_data_dir: Option<&Path>,
+        app_version: String,
     ) -> DesktopNodeStatus {
         let guard = self.inner.lock().unwrap();
         let device_id = app_data_dir
@@ -1034,7 +1214,7 @@ impl HubManager {
             },
             installed: enabled,
             paired,
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            version: Some(app_version),
             device_id,
             error: guard.node_error.clone(),
         }
@@ -1092,7 +1272,7 @@ impl HubManager {
     /// Returns immediately with the current `LocalHubStatusPayload` (`Starting` or `Running`).
     pub fn start_async(&self, app: &AppHandle, open_when_ready: bool) -> LocalHubStatusPayload {
         let settings = app.state::<crate::AppSettings>().snapshot();
-        let app_data_dir = app.path().app_data_dir().ok();
+        let app_data_dir = local_storage_dir(app).ok();
 
         let generation = {
             let mut guard = self.inner.lock().unwrap();
@@ -1130,7 +1310,7 @@ impl HubManager {
     /// Stops the Local Hub and Local Node sidecar gracefully in the background.
     pub fn stop_async(&self, app: &AppHandle) -> LocalHubStatusPayload {
         let settings = app.state::<crate::AppSettings>().snapshot();
-        let app_data_dir = app.path().app_data_dir().ok();
+        let app_data_dir = local_storage_dir(app).ok();
 
         let (hub_child, node_child) = {
             let mut guard = self.inner.lock().unwrap();
@@ -1165,6 +1345,7 @@ impl HubManager {
                     guard.state = LocalHubRunState::Stopped;
                     guard.url = None;
                     guard.node_state = NodeState::Stopped;
+                    guard.instance_lock = None;
                 }
             }
             emit_status_and_rebuild_tray(&app_clone);
@@ -1177,7 +1358,7 @@ impl HubManager {
     /// Restarts the Local Hub cleanly in the background.
     pub fn restart_async(&self, app: &AppHandle, open_when_ready: bool) -> LocalHubStatusPayload {
         let settings = app.state::<crate::AppSettings>().snapshot();
-        let app_data_dir = app.path().app_data_dir().ok();
+        let app_data_dir = local_storage_dir(app).ok();
 
         let (generation, hub_child, node_child) = {
             let mut guard = self.inner.lock().unwrap();
@@ -1283,14 +1464,21 @@ impl HubManager {
     }
 
     fn start_local_node_supervisor(&self, app: &AppHandle, port: u16) {
-        let node_gen = {
+        let (node_gen, old_node) = {
             let mut guard = self.inner.lock().unwrap();
             guard.node_gen = guard.node_gen.wrapping_add(1);
             guard.node_error = None;
-            guard.node_gen
+            (guard.node_gen, guard.node_child.take())
         };
+        app.state::<crate::ActiveLoginProcess>().stop();
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move {
+            if let Some(mut node) = old_node {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    node.stop_graceful(Duration::from_secs(3));
+                })
+                .await;
+            }
             run_local_node_lifecycle(app_clone, port, node_gen).await;
         });
     }
@@ -1300,22 +1488,52 @@ impl HubManager {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (hub_child, node_child) = {
+        let (mut hub_child, mut node_child, _lock) = {
             let mut guard = self.inner.lock().unwrap();
             guard.hub_gen = guard.hub_gen.wrapping_add(1);
             guard.node_gen = guard.node_gen.wrapping_add(1);
             guard.state = LocalHubRunState::Stopped;
-            (guard.hub_child.take(), guard.node_child.take())
+            (
+                guard.hub_child.take(),
+                guard.node_child.take(),
+                guard.instance_lock.take(),
+            )
         };
-        if let Some(mut node) = node_child {
-            node.stop_graceful(timeout.min(Duration::from_secs(2)));
+        // Signal both processes first so they shut down in parallel within one shared deadline.
+        if let Some(ref mut node) = node_child {
+            node.signal_stop();
         }
-        if let Some(mut hub) = hub_child {
-            hub.stop_graceful(timeout);
+        if let Some(ref mut hub) = hub_child {
+            hub.signal_stop();
         }
-        #[cfg(windows)]
-        if let Some(ref job) = self.job {
-            job.terminate();
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let node_done = node_child
+                .as_mut()
+                .map(|n| !matches!(n.try_wait(), Ok(None)))
+                .unwrap_or(true);
+            let hub_done = hub_child
+                .as_mut()
+                .map(|h| !matches!(h.try_wait(), Ok(None)))
+                .unwrap_or(true);
+            if node_done && hub_done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(ref mut node) = node_child {
+            if matches!(node.try_wait(), Ok(None)) {
+                node.force_kill();
+            } else {
+                node.kill_process_tree();
+            }
+        }
+        if let Some(ref mut hub) = hub_child {
+            if matches!(hub.try_wait(), Ok(None)) {
+                hub.force_kill();
+            } else {
+                hub.kill_process_tree();
+            }
         }
     }
 }
@@ -1349,14 +1567,14 @@ fn compute_local_node_state(
 /// and rebuilds the tray menu to reflect the latest Local Hub state.
 pub fn emit_status_and_rebuild_tray(app: &AppHandle) {
     let settings = app.state::<crate::AppSettings>().snapshot();
-    let app_data_dir = app.path().app_data_dir().ok();
+    let app_data_dir = local_storage_dir(app).ok();
     let payload = app
         .state::<HubManager>()
         .status_payload(&settings, app_data_dir.as_deref());
 
     if let Some(window) = app.get_webview_window("main") {
         if window.url().ok().is_some_and(|u| sidecar::is_app_page(&u)) {
-            let _ = window.emit(LOCAL_HUB_STATUS_EVENT, &payload);
+            let _ = app.emit_to("main", LOCAL_HUB_STATUS_EVENT, &payload);
         }
     }
     crate::tray::rebuild_menu(app);
@@ -1517,6 +1735,19 @@ async fn run_hub_boot_and_supervise(app: AppHandle, generation: u64, mut open_wh
                     return;
                 };
 
+                let prev_url = manager.inner.lock().unwrap().url.clone();
+                if let Some(window) = app.get_webview_window("main") {
+                    if let Ok(current) = window.url() {
+                        let on_local = prev_url
+                            .as_deref()
+                            .and_then(sidecar::parse_hub)
+                            .is_some_and(|local| local.origin() == current.origin());
+                        if on_local {
+                            open_when_ready = true;
+                            let _ = window.navigate(sidecar::app_boot_local_url());
+                        }
+                    }
+                }
                 emit_status_and_rebuild_tray(&app);
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
@@ -1552,10 +1783,13 @@ pub fn non_retryable_exit_message(code: Option<i32>) -> Option<&'static str> {
 
 async fn spawn_and_wait_healthy(app: &AppHandle, generation: u64) -> Result<(u16, String), String> {
     let manager = app.state::<HubManager>();
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "BokyBot has no application data folder.".to_string())?;
+    let app_data_dir = local_storage_dir(app)?;
+    {
+        let mut guard = manager.inner.lock().unwrap();
+        if guard.instance_lock.is_none() {
+            guard.instance_lock = Some(InstanceLock::acquire(&app_data_dir, "local-hub.lock")?);
+        }
+    }
     let runtime_bin = resolve_runtime_binary()?;
     let resources_dir = resolve_hub_resources_dir(app)?;
     let hub_data_dir = app_data_dir.join("hub-data");
@@ -1586,7 +1820,9 @@ async fn spawn_and_wait_healthy(app: &AppHandle, generation: u64) -> Result<(u16
         drop(master_key);
 
         let origins = build_allowed_origins(&local_cfg, port);
+        let app_version = app.package_info().version.to_string();
         let mut env = vec![
+            ("BOKY_VERSION".to_string(), app_version),
             ("BOKY_HOST".to_string(), local_cfg.bind_host.clone()),
             ("BOKY_PORT".to_string(), port.to_string()),
             ("BOKY_DATA_DIR".to_string(), hub_data_dir.display().to_string()),
@@ -1604,7 +1840,7 @@ async fn spawn_and_wait_healthy(app: &AppHandle, generation: u64) -> Result<(u16
             ("BOKY_DESKTOP_BOOT_ID".to_string(), boot_id.clone()),
             ("BOKY_VAULT_KEY".to_string(), vault_key_b64.clone()),
         ];
-        if local_cfg.tls_terminated_upstream || local_cfg.bind_mode == LocalBindMode::Custom {
+        if local_cfg.tls_terminated_upstream {
             env.push(("BOKY_TLS_TERMINATED_UPSTREAM".to_string(), "1".to_string()));
         }
 
@@ -1615,10 +1851,9 @@ async fn spawn_and_wait_healthy(app: &AppHandle, generation: u64) -> Result<(u16
             &runtime_bin,
             &args,
             &env,
+            &app_data_dir,
             log_path,
             HUB_LOG_MAX_BYTES,
-            #[cfg(windows)]
-            manager.job.as_deref(),
         );
 
         // Zeroize `BOKY_VAULT_KEY` strings from Rust memory immediately after spawn.
@@ -1732,11 +1967,13 @@ async fn monitor_hub_child(app: &AppHandle, generation: u64) -> Option<i32> {
             let child = guard.hub_child.as_mut()?;
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    child.kill_process_tree();
                     guard.hub_child = None;
                     return status.code();
                 }
                 Ok(None) => {}
                 Err(_) => {
+                    child.force_kill();
                     guard.hub_child = None;
                     return None;
                 }
@@ -1750,7 +1987,7 @@ async fn monitor_hub_child(app: &AppHandle, generation: u64) -> Option<i32> {
 /// `bokybot-runtime --boky-mode=node` against `http://127.0.0.1:<port>`.
 async fn run_local_node_lifecycle(app: AppHandle, port: u16, node_gen: u64) {
     let manager = app.state::<HubManager>();
-    let Ok(app_data_dir) = app.path().app_data_dir() else {
+    let Ok(app_data_dir) = local_storage_dir(&app) else {
         return;
     };
     let Ok(runtime_bin) = resolve_runtime_binary() else {
@@ -1823,7 +2060,7 @@ async fn run_local_node_lifecycle(app: AppHandle, port: u16, node_gen: u64) {
         let login_res = tauri::async_runtime::spawn_blocking(move || {
             let name = service::device_hostname();
             let args = sidecar::runtime_login_json_args(&sidecar::canonical_origin(&hub_origin), &name);
-            let env = sidecar::local_node_env(&home_clone, &data_dir_clone, false);
+            let env = sidecar::local_node_env(&home_clone, &data_dir_clone, None, false);
             service::run_login_process_streaming(
                 &bin_clone,
                 &args,
@@ -1883,17 +2120,17 @@ async fn run_local_node_lifecycle(app: AppHandle, port: u16, node_gen: u64) {
         let _ = sync_local_node_identity_port(&node_home, port);
 
         let args = sidecar::runtime_node_args(&hub_origin_str);
-        let env = sidecar::local_node_env(&node_home, &app_data_dir, true);
+        let roaming_dir = app.path().app_data_dir().ok();
+        let env = sidecar::local_node_env(&node_home, &app_data_dir, roaming_dir.as_deref(), true);
         let log_path = app_data_dir.join("logs").join(NODE_LOG_FILE);
 
         let spawned = spawn_managed_child(
             &runtime_bin,
             &args,
             &env,
+            &app_data_dir,
             log_path,
             NODE_LOG_MAX_BYTES,
-            #[cfg(windows)]
-            manager.job.as_deref(),
         );
 
         let started_at = Instant::now();
@@ -2132,5 +2369,30 @@ mod tests {
         assert!(non_retryable_exit_message(Some(78)).is_some());
         assert!(non_retryable_exit_message(Some(1)).is_none());
         assert!(non_retryable_exit_message(None).is_none());
+    }
+
+    #[test]
+    fn scrub_log_text_redacts_generated_owner_token_banner() {
+        let raw = "BOKY_TOKEN was not set, so this run generated a token for clients and nodes:\n\n  super_secret_owner_token_12345\n\nIt is shown once.\n";
+        let scrubbed = scrub_log_text(raw);
+        assert!(!scrubbed.contains("super_secret_owner_token_12345"));
+        assert!(scrubbed.contains("[redacted-token]"));
+        assert!(scrubbed.contains("It is shown once."));
+    }
+
+    #[test]
+    fn instance_lock_prevents_concurrent_local_hub_on_same_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "boky-instance-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = InstanceLock::acquire(&dir, "local-hub.lock").expect("first lock");
+        let second = InstanceLock::acquire(&dir, "local-hub.lock");
+        assert!(second.is_err());
+        drop(first);
+        let third = InstanceLock::acquire(&dir, "local-hub.lock").expect("re-acquire after drop");
+        drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

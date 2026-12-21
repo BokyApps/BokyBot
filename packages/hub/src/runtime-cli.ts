@@ -38,6 +38,10 @@ function attachNodeParentWatchdog(): void {
     stopping = true;
     const failsafe = setTimeout(() => process.exit(0), 4_500);
     failsafe.unref();
+    if (process.platform === "win32") {
+      process.exit(0);
+      return;
+    }
     try {
       process.kill(process.pid, "SIGTERM");
     } catch {
