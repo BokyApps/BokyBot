@@ -58,7 +58,24 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const WINDOWS_SYS_RE =
   /^[a-z]:\/(?:windows|program files|programdata|system32)(?:\/|$)/i;
 const WINDOWS_DRIVE_RE = /^[a-z]:\//i;
+const WINDOWS_DRIVE_REL_RE = /^[a-z]:[^/]/i;
 const URL_ARG_RE = /^(?:https?|ftp|ftps|ssh|sftp|file|ldap|gopher):\/\//i;
+
+const WRITE_BLOCKED_SEGMENTS = wordSet(`
+  library appdata bin sbin autostart launchagents startup
+`);
+const WRITE_BLOCKED_FILENAMES = wordSet(`
+  package.json package-lock.json pnpm-lock.yaml yarn.lock bun.lock bunfig.toml
+  cargo.toml build.rs conftest.py pyproject.toml setup.py setup.cfg makefile
+  gnumakefile justfile rakefile taskfile.yml taskfile.yaml
+`);
+const WRITE_BLOCKED_FILE_RE = /(?:^\.|\.config\.[a-z0-9]+$|rc$)/i;
+const SAFE_TEST_FLAGS = wordSet(`
+  -v --verbose -q --quiet -t --test-name-pattern --filter --bail --timeout
+  --run --no-color --color --json -s -x --nocapture --workspace --all-targets
+  --check --noEmit --no-emit --pretty --watch=false --tb=short --tb=line --tb=no -k -m --release --lib
+  --bins --tests --examples --no-fail-fast --list --short --race --count=1
+`);
 
 const SAFE_TEST_ENV_VARS = wordSet(
   "CI NODE_ENV TZ NO_COLOR FORCE_COLOR RUST_BACKTRACE",
@@ -153,28 +170,53 @@ export function isInsideLocalWorkspace(
   if (isSensitiveOrExternalPath(rawPath)) return false;
   const norm = normalizeRawPath(rawPath);
 
-  // Scoped bots must stay within their configured folder roots for this device.
-  if (bot.sandbox.mode === "scoped" && device) {
-    const roots = bot.sandbox.paths.filter(
-      (p) => p.device === device.id && (mode === "read" || !p.ro),
-    );
-    if (roots.length > 0) {
-      const isRelative =
-        !norm.startsWith("/") &&
-        !norm.startsWith("~/") &&
-        !WINDOWS_DRIVE_RE.test(norm);
-      if (isRelative) return true;
-      const expanded = expandHome(norm, device.info?.homeDir);
-      return roots.some((r) => insideFolder(r.path, expanded));
+  if (WINDOWS_DRIVE_REL_RE.test(norm)) return false;
+
+  // In write mode, block hidden dotfiles/dotdirs, autostart/bin/Library/AppData paths,
+  // and executable build/test config files so prompt injection cannot gain persistence or RCE.
+  if (mode === "write") {
+    const segs = splitSegments(norm);
+    const leaf = segs.at(-1)?.toLowerCase() ?? "";
+    if (
+      segs.some(
+        (seg) =>
+          seg.startsWith(".") || WRITE_BLOCKED_SEGMENTS.has(seg.toLowerCase()),
+      ) ||
+      WRITE_BLOCKED_FILENAMES.has(leaf) ||
+      WRITE_BLOCKED_FILE_RE.test(leaf)
+    ) {
+      return false;
     }
   }
 
-  // Relative workspace paths (already checked against `..`, sensitive dotfiles, mail, etc.).
   const isRelative =
     !norm.startsWith("/") &&
     !norm.startsWith("~/") &&
     !WINDOWS_DRIVE_RE.test(norm);
-  if (isRelative) return true;
+
+  // Scoped bots must stay strictly within their configured folder roots for this device
+  // (never fall through to unscoped rules when roots are missing or read-only).
+  if (bot.sandbox.mode === "scoped") {
+    if (!device) return false;
+    const roots = bot.sandbox.paths.filter(
+      (p) => p.device === device.id && (mode === "read" || !p.ro),
+    );
+    if (roots.length === 0) return false;
+    if (isRelative) return false;
+    const expanded = expandHome(norm, device.info?.homeDir);
+    return roots.some((r) => insideFolder(r.path, expanded));
+  }
+
+  // Never fast-allow unanchored relative paths for writes (node tools resolve against $HOME).
+  // For reads, require a nested non-hidden project path (e.g. "src/ledger.ts"), never "." or dotfiles.
+  if (isRelative) {
+    if (mode === "write") return false;
+    const segs = splitSegments(norm);
+    if (segs.length === 0 || segs.some((seg) => seg.startsWith("."))) {
+      return false;
+    }
+    return true;
+  }
 
   // Reject system root directories (e.g. /etc, /tmp, /var, /usr, /srv, /).
   if (isSystemRootPath(norm)) return false;
@@ -315,7 +357,12 @@ function isSafeCommandArg(
   ) {
     return false;
   }
-  if (p.startsWith("-")) return true;
+  if (p.startsWith("-")) {
+    if (SAFE_TEST_FLAGS.has(p)) return true;
+    // Allow simple numeric timeout/jobs flags like --timeout=5000 or -j4, never config/exec flags.
+    if (/^(?:--timeout=\d+|--maxfail=\d+|-j\d+)$/.test(p)) return true;
+    return false;
+  }
   // Reject any path-like argument referencing sensitive/external/system locations.
   if (
     p.includes("/") ||

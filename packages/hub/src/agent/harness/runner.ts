@@ -337,6 +337,8 @@ export async function executeRuntime(
         userId,
         conversationId,
         run.triggerMessageId,
+        undefined,
+        bot.id,
       );
   markTainted(delegation ? delegation.taint : (past?.taint ?? []));
   if (bot.userId !== userId) markTainted(["other_user"]);

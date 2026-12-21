@@ -104,8 +104,7 @@ export function pickFastUtilityModel(
 
   if (currentVendor !== null) {
     const sameVendor = pool.filter((m) => vendorPrefix(m) === currentVendor);
-    const hit = candidates(sameVendor);
-    if (hit) return hit;
+    return candidates(sameVendor);
   }
   return candidates(pool);
 }

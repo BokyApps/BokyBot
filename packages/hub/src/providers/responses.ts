@@ -1,4 +1,5 @@
 // H-17/D-01: Streaming OpenAI Responses API adapter for subscription sign-in providers.
+
 import { randomUUID } from "node:crypto";
 import { ReasoningEffort } from "@bokybot/protocol";
 import type { Logger } from "../log.ts";
@@ -7,6 +8,7 @@ import {
   type ProviderLimits,
   statusCode,
 } from "./openai-compatible.ts";
+import { clampEffort, fallbackReasoning } from "./reasoning.ts";
 import { readSse } from "./sse.ts";
 import type {
   FetchLike,
@@ -327,14 +329,28 @@ function requestBody(request: LlmRequest, defaultInstructions?: string): Json {
     stream: true,
     store: false,
   };
-  if (!request.disableReasoning && request.reasoningEffort !== undefined)
+  let minReasoningActive = false;
+  if (request.disableReasoning) {
+    const table = fallbackReasoning(
+      { kind: "openai-compatible", baseUrl: "https://api.openai.com/v1" },
+      request.model,
+    );
+    const minEffort = table ? clampEffort("none", table) : undefined;
+    if (minEffort !== undefined) {
+      body.reasoning = { effort: minEffort };
+      if (minEffort !== "none") minReasoningActive = true;
+    }
+  } else if (request.reasoningEffort !== undefined) {
     body.reasoning = { effort: request.reasoningEffort };
+  }
   if (
     request.maxTokens !== undefined &&
     Number.isInteger(request.maxTokens) &&
     request.maxTokens > 0
   )
-    body.max_output_tokens = request.maxTokens;
+    body.max_output_tokens = minReasoningActive
+      ? Math.max(request.maxTokens, 1024)
+      : request.maxTokens;
   if (instructions !== "") body.instructions = instructions;
   if (request.tools?.length) body.tools = request.tools.map(toWireTool);
   return body;

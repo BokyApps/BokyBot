@@ -420,7 +420,11 @@ class Turn extends TurnBase {
     const output = nonNegInt(raw.output_tokens);
     const cached = nonNegInt(raw.cache_read_input_tokens);
     const cacheWrite = nonNegInt(raw.cache_creation_input_tokens);
-    if (input !== undefined) this.#uncachedInputTokens = input;
+    if (
+      input !== undefined &&
+      (input > 0 || this.#uncachedInputTokens === undefined)
+    )
+      this.#uncachedInputTokens = input;
     if (output !== undefined) this.#outputTokens = output;
     if (cached !== undefined && cached > 0) this.#cachedInputTokens = cached;
     if (cacheWrite !== undefined && cacheWrite > 0)

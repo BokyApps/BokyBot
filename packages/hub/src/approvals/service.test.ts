@@ -1591,7 +1591,7 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
             mkCall({
               tool: { ...tools.shell.spec, name: "files_edit", risk: "write" },
               risk: "write",
-              args: { path: "src/ledger.ts", edits: [] },
+              args: { path: "/workspace/app/src/ledger.ts", edits: [] },
             }),
           ),
         ).toEqual({ decision: "allow" });
@@ -1621,7 +1621,7 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
           mkCall({
             tool: { ...tools.shell.spec, name: "files_edit", risk: "write" },
             risk: "write",
-            args: { path: "src/ledger.ts", edits: [] },
+            args: { path: "/workspace/app/src/ledger.ts", edits: [] },
           }),
         );
         const secretCard = await h.pending(u);

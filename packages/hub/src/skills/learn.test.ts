@@ -679,7 +679,7 @@ describe("review fixes (H-42)", () => {
     );
   });
 
-  test("passes disableReasoning, temperature: 0, maxTokens: 1024, cacheControl: true, and omits reasoningEffort/thinkingBudget", async () => {
+  test("passes disableReasoning, temperature: 0, maxTokens: 2048, cacheControl: true, and omits reasoningEffort/thinkingBudget", async () => {
     const h = setup([
       ...task("check disks", 5),
       {
@@ -691,7 +691,7 @@ describe("review fixes (H-42)", () => {
     const draftReq = draftOf(h)[0];
     expect(draftReq?.disableReasoning).toBe(true);
     expect(draftReq?.temperature).toBe(0);
-    expect(draftReq?.maxTokens).toBe(1024);
+    expect(draftReq?.maxTokens).toBe(2048);
     expect(draftReq?.cacheControl).toBe(true);
     expect(draftReq?.reasoningEffort).toBeUndefined();
     expect(draftReq?.thinkingBudget).toBeUndefined();

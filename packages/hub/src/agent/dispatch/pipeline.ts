@@ -1027,7 +1027,9 @@ export function createToolExecutionPipeline(
       ctx.directory.handles.find((h) => h.device.id === result.deviceId)
         ?.device ?? null;
     const currentBot = liveBot();
+    const ownDevice = targetDevice !== null && targetDevice.userId === userId;
     const benignLocalListing =
+      ownDevice &&
       result.status === "ok" &&
       isBenignLocalDirectoryListing(
         spec.name,
@@ -1036,16 +1038,23 @@ export function createToolExecutionPipeline(
         targetDevice,
       );
     const localWorkspaceReadOrTest =
-      isLocalWorkspaceFileOp(spec.name, valid.args, currentBot, targetDevice) ||
-      (spec.name === "shell" &&
-        typeof valid.args.command === "string" &&
-        isSafeLocalTestCommand(
-          valid.args.command,
-          valid.args.cwd,
-          currentBot,
-          targetDevice,
-          targetDevice?.info?.os,
-        ));
+      ownDevice &&
+      (isLocalWorkspaceFileOp(
+        spec.name,
+        valid.args,
+        currentBot,
+        targetDevice,
+      ) ||
+        (spec.name === "shell" &&
+          typeof valid.args.command === "string" &&
+          isSafeLocalTestCommand(
+            valid.args.command,
+            valid.args.cwd,
+            currentBot,
+            targetDevice,
+            targetDevice?.info?.os,
+          )));
+    const wroteFile = spec.name === "files_write" || spec.name === "files_edit";
     if (!benignLocalListing) {
       state.markTainted([sourceOf(spec.name)], {
         localWorkspace: localWorkspaceReadOrTest,
@@ -1089,14 +1098,15 @@ export function createToolExecutionPipeline(
           : undefined,
       };
     });
-    // Defense in depth: if credential quarantine held a secret in tool output,
+    // Defense in depth: if credential quarantine held or redacted a secret in tool output,
     // immediately escalate taint provenance to external/untrusted.
-    if (cleaned.includes("[secret held:")) {
+    if (cleaned.includes("[secret held:") || cleaned.includes("[redacted]")) {
       state.markTainted([sourceOf(spec.name)]);
     }
     recordRunTaintProvenance(runId, {
       tainted: state.tainted,
       externalTaint: state.externalTaint,
+      wroteInRun: wroteFile,
     });
     const output = clip(cleaned, LIMITS.toolOutput);
     if (spec.name.startsWith("terminal_") && !confined) {

@@ -59,6 +59,7 @@ const LOCAL_WORKSPACE_CAPABLE_SOURCES: ReadonlySet<TrustSource> = new Set([
 export interface RunTaintProvenance {
   readonly tainted: boolean;
   readonly externalTaint: boolean;
+  readonly wroteInRun?: boolean;
 }
 
 const MAX_TAINT_PROVENANCE_ENTRIES = 1024;
@@ -73,6 +74,7 @@ export function recordRunTaintProvenance(
   const next: RunTaintProvenance = {
     tainted: (prev?.tainted ?? false) || provenance.tainted,
     externalTaint: (prev?.externalTaint ?? false) || provenance.externalTaint,
+    wroteInRun: (prev?.wroteInRun ?? false) || (provenance.wroteInRun ?? false),
   };
   runTaintProvenance.delete(runId);
   while (runTaintProvenance.size >= MAX_TAINT_PROVENANCE_ENTRIES) {
@@ -87,6 +89,10 @@ export function getRunTaintProvenance(
   runId: RunId,
 ): RunTaintProvenance | undefined {
   return runTaintProvenance.get(runId);
+}
+
+export function hasRunWrittenFiles(runId: RunId): boolean {
+  return runTaintProvenance.get(runId)?.wroteInRun === true;
 }
 
 export function clearRunTaintProvenance(runId: RunId): void {

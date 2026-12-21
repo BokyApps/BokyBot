@@ -54,7 +54,12 @@ describe("local workspace path classification", () => {
 
   test("recognizes benign local workspace directory listings and file ops", () => {
     expect(
-      isBenignLocalDirectoryListing("files_list", { path: "." }, hostBot, dev),
+      isBenignLocalDirectoryListing(
+        "files_list",
+        { path: "/workspace/app" },
+        hostBot,
+        dev,
+      ),
     ).toBe(true);
     expect(
       isBenignLocalDirectoryListing(
@@ -113,7 +118,7 @@ describe("local workspace path classification", () => {
     expect(
       isLocalWorkspaceFileOp(
         "files_edit",
-        { path: "src/ledger.ts" },
+        { path: "/workspace/app/src/ledger.ts" },
         hostBot,
         dev,
       ),
@@ -258,5 +263,66 @@ describe("AST-verified safe local workspace test/check commands", () => {
         device: dev,
       }),
     ).toBe(true);
+  });
+});
+
+describe("committee review security regressions (H1, H2, L3)", () => {
+  test("blocks relative dotfile/autostart/config writes and scoped read-only fallthrough", () => {
+    const dev = { id: "dev_1" as never, info: { homeDir: "/home/alice" } };
+    const hostBot = { sandbox: { mode: "host" as const, paths: [] } };
+    const scopedRoBot = {
+      sandbox: {
+        mode: "scoped" as const,
+        paths: [
+          { device: "dev_1" as never, path: "/home/alice/proj", ro: true },
+        ],
+      },
+    };
+    for (const bad of [
+      ".config/autostart/x.desktop",
+      ".zshenv",
+      ".envrc",
+      "src/app.ts",
+      "/home/alice/Library/LaunchAgents/x.plist",
+      "/home/alice/bin/git",
+      "/workspace/app/package.json",
+      "/workspace/app/conftest.py",
+      "/workspace/app/vitest.config.ts",
+      "C:foo.ts",
+    ]) {
+      expect(isInsideLocalWorkspace(bad, hostBot, dev, "write")).toBe(false);
+    }
+    expect(
+      isInsideLocalWorkspace(
+        "/home/alice/proj/src/app.ts",
+        scopedRoBot,
+        dev,
+        "write",
+      ),
+    ).toBe(false);
+    expect(
+      isInsideLocalWorkspace(
+        "/workspace/app/src/app.ts",
+        scopedRoBot,
+        dev,
+        "write",
+      ),
+    ).toBe(false);
+  });
+
+  test("blocks dangerous test runner config/exec flags", () => {
+    const dev = { id: "dev_1" as never, info: { homeDir: "/home/alice" } };
+    const hostBot = { sandbox: { mode: "host" as const, paths: [] } };
+    for (const bad of [
+      "vitest --config=/tmp/x.ts",
+      "jest --config=/tmp/evil.js",
+      "go test -toolexec=/tmp/evil ./...",
+      "mypy --python-executable=/tmp/evil",
+      "npm test --userconfig=/tmp/evil",
+    ]) {
+      expect(isSafeLocalTestCommand(bad, "/workspace/app", hostBot, dev)).toBe(
+        false,
+      );
+    }
   });
 });

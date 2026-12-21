@@ -209,13 +209,9 @@ export function harnessScanner(options: HarnessScanOptions) {
   const checkBwrap =
     options.bwrap ??
     (async () =>
-      harnessWhich(
-        "bwrap",
-        options.env,
-        ...(options.systemDirs
-          ? [options.systemDirs]
-          : [["/usr/bin", "/usr/local/bin"]]),
-      ) ?? undefined);
+      options.systemDirs
+        ? (harnessWhich("bwrap", options.env, options.systemDirs) ?? undefined)
+        : findClaudeBwrap(options.env));
   const childEnv = (id: HarnessId, accountId = "default") =>
     harnessEnv(options.dataDir, options.env, id, accountId);
 

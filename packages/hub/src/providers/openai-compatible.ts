@@ -1,6 +1,6 @@
 // H-04: OpenAI-compatible POST /chat/completions streaming adapter.
 import { randomUUID } from "node:crypto";
-import { fallbackReasoning } from "./reasoning.ts";
+import { clampEffort, fallbackReasoning } from "./reasoning.ts";
 import type {
   FetchLike,
   LlmErrorCode,
@@ -56,7 +56,6 @@ export class ProviderConfigError extends Error {
 }
 
 export const OPENROUTER_HOST_RE = /(^|\.)openrouter\.ai$/i;
-const OPENROUTER_WORD_RE = /\bopenrouter\b/i;
 const OPENROUTER_CACHE_MODEL_RE = /^(anthropic|google)\//i;
 const OPENCODE_HOST = /(^|\.)opencode\.ai$/i;
 const REASONING_GPT_RE = /^(openai\/)?(gpt-([5-9]|\d{2,})|o[134])/;
@@ -81,8 +80,6 @@ export function isOpenRouterProvider(
       /* Ignore malformed URL here; transport validation handles it. */
     }
   }
-  if (row.name && OPENROUTER_WORD_RE.test(row.name)) return true;
-  if (row.secretRef && OPENROUTER_WORD_RE.test(row.secretRef)) return true;
   if (apiKey?.startsWith("sk-or-")) return true;
   return false;
 }
@@ -177,29 +174,41 @@ export class OpenAiCompatibleProvider implements LlmProvider {
     };
     if (this.#streamUsage) body.stream_options = { include_usage: true };
     const effort = request.reasoningEffort;
+    let sentEffort: string | undefined;
     if (request.disableReasoning) {
       if (this.#isOpenRouter) {
         body.reasoning = { enabled: false };
-      } else if (
-        fallbackReasoning(
+        sentEffort = "none";
+      } else {
+        const table = fallbackReasoning(
           { kind: "openai-compatible", baseUrl: this.#t.base.href },
           request.model,
-        )?.levels.includes("none")
-      ) {
-        body.reasoning_effort = "none";
+        );
+        const minEffort = table ? clampEffort("none", table) : undefined;
+        if (minEffort !== undefined) {
+          body.reasoning_effort = minEffort;
+          sentEffort = minEffort;
+        }
       }
     } else if (effort !== undefined) {
+      sentEffort = effort;
       if (this.#isOpenRouter) body.reasoning = { effort };
       else body.reasoning_effort = effort;
     }
+    const isOpenAiReasoningModel =
+      !this.#isOpenRouter && REASONING_GPT_RE.test(request.model);
+    const mandatoryReasoningActive =
+      isOpenAiReasoningModel &&
+      sentEffort !== "none" &&
+      (sentEffort !== undefined || request.disableReasoning === true);
     if (
       request.temperature !== undefined &&
-      (request.disableReasoning ||
-        !(
-          REASONING_GPT_RE.test(request.model) &&
-          effort !== undefined &&
-          effort !== "none"
-        ))
+      !mandatoryReasoningActive &&
+      !(
+        REASONING_GPT_RE.test(request.model) &&
+        sentEffort !== undefined &&
+        sentEffort !== "none"
+      )
     )
       body.temperature = request.temperature;
     if (
@@ -207,14 +216,17 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       Number.isInteger(request.maxTokens) &&
       request.maxTokens > 0
     ) {
+      const effectiveMax = mandatoryReasoningActive
+        ? Math.max(request.maxTokens, 1024)
+        : request.maxTokens;
       if (
         !this.#isOpenRouter &&
         this.#t.base.hostname === "api.openai.com" &&
         REASONING_GPT_RE.test(request.model)
       ) {
-        body.max_completion_tokens = request.maxTokens;
+        body.max_completion_tokens = effectiveMax;
       } else {
-        body.max_tokens = request.maxTokens;
+        body.max_tokens = effectiveMax;
       }
     }
     if (request.tools?.length) body.tools = request.tools.map(toWireTool);

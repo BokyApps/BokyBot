@@ -98,9 +98,24 @@ describe("Boss's review (Auto mode)", () => {
             "The Approval brain thinks approving this would be a bad idea, but gave no details.",
         },
       ],
-      ["allow", { verdict: "allow" }],
-      ["Allow.", { verdict: "allow" }],
-      ["Allow. User asked to run tests.", { verdict: "allow" }],
+      [
+        "allow",
+        {
+          verdict: "escalate",
+          reason:
+            "The Approval brain's reply was unclear or incomplete. Check it before allowing it.",
+        },
+      ],
+      ["**ALLOW**", { verdict: "allow" }],
+      ["ALLOW. User asked to run tests.", { verdict: "allow" }],
+      [
+        "ALLOW. No, ask the user first.",
+        {
+          verdict: "escalate",
+          reason:
+            "The Approval brain's reply was unclear or incomplete. Check it before allowing it.",
+        },
+      ],
       ["ALLOW — safe read of workspace file", { verdict: "allow" }],
       ["ALLOW: user requested editing src/ledger.ts", { verdict: "allow" }],
       ["ALLOW (read-only)", { verdict: "allow" }],

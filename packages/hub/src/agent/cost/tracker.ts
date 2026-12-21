@@ -165,9 +165,13 @@ export function createCostAccounting(
           acc.cachedInputTokens += r.usage?.cachedInputTokens ?? 0;
           acc.cacheWriteInputTokens += r.usage?.cacheWriteInputTokens ?? 0;
           acc.reasoningTokens += r.usage?.reasoningTokens ?? 0;
+          const runTokens =
+            (r.usage?.inputTokens ?? 0) + (r.usage?.outputTokens ?? 0);
           if (isValidCost(r.usage?.costUsd)) {
             acc.costUsd += r.usage.costUsd;
             acc.hasCostUsd = true;
+          } else if (runTokens > 0) {
+            acc.hasUnpriced = true;
           }
           return acc;
         },
@@ -179,6 +183,7 @@ export function createCostAccounting(
           reasoningTokens: 0,
           costUsd: 0,
           hasCostUsd: false,
+          hasUnpriced: false,
         },
       );
     const earlierTokens = earlier.inputTokens + earlier.outputTokens;
@@ -188,12 +193,20 @@ export function createCostAccounting(
       children: 0,
     };
 
+    let runHasUnpriced = false;
     const sessionUsage = (): Usage => {
       const cached = earlier.cachedInputTokens + (usage.cachedInputTokens ?? 0);
       const cacheWrite =
         earlier.cacheWriteInputTokens + (usage.cacheWriteInputTokens ?? 0);
       const reasoning = earlier.reasoningTokens + (usage.reasoningTokens ?? 0);
-      const hasCostUsd = earlier.hasCostUsd || isValidCost(usage.costUsd);
+      const currentTokens = usage.inputTokens + usage.outputTokens;
+      const currentUnpriced =
+        runHasUnpriced || (currentTokens > 0 && !isValidCost(usage.costUsd));
+      const allExact =
+        !earlier.hasUnpriced &&
+        !currentUnpriced &&
+        spend.children === 0 &&
+        (earlier.hasCostUsd || isValidCost(usage.costUsd));
       const costUsd = earlier.costUsd + (usage.costUsd ?? 0);
       return {
         inputTokens: earlier.inputTokens + usage.inputTokens,
@@ -201,7 +214,7 @@ export function createCostAccounting(
         ...(cached > 0 ? { cachedInputTokens: cached } : {}),
         ...(cacheWrite > 0 ? { cacheWriteInputTokens: cacheWrite } : {}),
         ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
-        ...(hasCostUsd ? { costUsd } : {}),
+        ...(allExact ? { costUsd } : {}),
       };
     };
     const sessionTokens = (): number =>
@@ -228,7 +241,12 @@ export function createCostAccounting(
             (usage.reasoningTokens ?? 0) + extra.reasoningTokens;
         }
         if (isValidCost(extra?.costUsd)) {
-          usage.costUsd = (usage.costUsd ?? 0) + extra.costUsd;
+          if (!runHasUnpriced) {
+            usage.costUsd = (usage.costUsd ?? 0) + extra.costUsd;
+          }
+        } else if (inputTokens > 0 || outputTokens > 0) {
+          runHasUnpriced = true;
+          delete usage.costUsd;
         }
       },
       recordChildUsage(childUsage) {

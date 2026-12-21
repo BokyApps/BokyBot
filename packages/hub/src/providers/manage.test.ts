@@ -1915,7 +1915,9 @@ describe("live stream idle timeout and proxy OpenRouter detection", () => {
       },
     });
     try {
-      const { provider } = await h.add(h.alice.user.id);
+      const { provider } = await h.add(h.alice.user.id, {
+        apiKey: "sk-or-v1-proxy-test",
+      });
       h.storage.providers.update(h.alice.user.id, provider.id, {
         models: ["m1"],
       });

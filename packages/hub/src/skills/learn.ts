@@ -46,7 +46,7 @@ export const DEFAULT_MAX_PENDING = 20;
 export const MAX_SKILL_CONTENT = 32 * 1024;
 export const DRAFT_INTERVAL_MS = 60_000;
 export const DEFAULT_CONVERSATION_COOLDOWN_MS = 5 * 60_000;
-export const LEARNER_MAX_TOKENS = 1024;
+export const LEARNER_MAX_TOKENS = 2048;
 const MAX_COOLDOWN_ENTRIES = 1024;
 const MAX_LISTED_CALLS = 40;
 const DRAFT_TIMEOUT_MS = 60_000;
@@ -255,7 +255,15 @@ export function createLearner(options: LearnerOptions): Learner {
         {
           disableReasoning: true,
           temperature: 0,
-          maxTokens: LEARNER_MAX_TOKENS,
+          maxTokens: current
+            ? Math.min(
+                8192,
+                Math.max(
+                  LEARNER_MAX_TOKENS,
+                  Math.ceil(current.length / 2) + 512,
+                ),
+              )
+            : LEARNER_MAX_TOKENS,
           cacheControl: true,
         },
       );

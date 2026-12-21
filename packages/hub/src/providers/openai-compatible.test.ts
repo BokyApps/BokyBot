@@ -1176,8 +1176,8 @@ describe("OpenRouter detection, reasoning disable, maxTokens, cache breakpoints,
     const llm = createLlmProvider(
       {
         ...fixtures.provider,
-        name: "OpenRouter Proxy",
-        baseUrl: "http://127.0.0.1:8787/v1",
+        name: "Local Proxy",
+        baseUrl: "http://127.0.0.1:8787/openrouter/v1",
       },
       { apiKey: KEY, fetch },
     );

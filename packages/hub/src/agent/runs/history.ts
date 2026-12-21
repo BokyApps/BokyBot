@@ -2,6 +2,7 @@
 
 import type {
   Attachment,
+  BotId,
   ConversationExternalApp,
   ConversationId,
   Message,
@@ -85,6 +86,7 @@ export interface HistoryLoader {
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
     excludeMessageIds?: ReadonlySet<MessageId>,
+    botId?: BotId,
   ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }>;
   renderModelUserTurn(
     userId: UserId,
@@ -127,9 +129,14 @@ const rehydratedCallId = (
     seen.add(base);
     return base;
   }
-  const unique = `hist_${contentFence(`${runId}:${stepIdx}:${rawCallId}`)}_${stepIdx}`;
-  seen.add(unique);
-  return unique;
+  const stem = `hist_${contentFence(`${runId}:${stepIdx}:${rawCallId}`)}_${stepIdx}`;
+  let candidate = stem;
+  let suffix = 1;
+  while (seen.has(candidate)) {
+    candidate = `${stem}_${suffix++}`;
+  }
+  seen.add(candidate);
+  return candidate;
 };
 
 export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
@@ -255,7 +262,24 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       }
     };
 
+    // Exclude internal child steps executed inside a parent subagent/handoff call span.
+    const nestedRanges: [number, number][] = [];
     for (const step of steps) {
+      if (
+        step.kind === "tool_call" &&
+        (step.tool === "subagent" || step.tool === "handoff")
+      ) {
+        const res = resultsByCallId.get(step.callId);
+        if (res && res.index > step.index) {
+          nestedRanges.push([step.index, res.index]);
+        }
+      }
+    }
+    const isNestedChild = (idx: number) =>
+      nestedRanges.some(([start, end]) => idx > start && idx < end);
+
+    for (const step of steps) {
+      if (isNestedChild(step.index)) continue;
       if (step.kind === "tool_call") {
         // Skip native harness runtime calls and incomplete calls with no persisted result.
         if (step.runtime !== undefined || !resultsByCallId.has(step.callId)) {
@@ -319,6 +343,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
     excludeMessageIds?: ReadonlySet<MessageId>,
+    botId?: BotId,
   ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }> {
     const all = storage.messages.historySince(userId, conversationId, {
       limit: historyLimit,
@@ -351,6 +376,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
           storage.traceSteps &&
           source &&
           source.conversationId === conversationId &&
+          (botId === undefined || source.botId === botId) &&
           !seenEligibleRuns.has(source.id)
         ) {
           seenEligibleRuns.add(source.id);

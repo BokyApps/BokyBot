@@ -69,11 +69,9 @@ export const CLAUDE_BWRAP_MISSING_REASON =
 export function findClaudeBwrap(
   env: Readonly<Record<string, string | undefined>>,
 ): string | undefined {
-  const path = env.PATH;
-  return (
-    Bun.which("bwrap", path !== undefined ? { PATH: path } : undefined) ??
-    undefined
-  );
+  const child = hubChildEnv(env);
+  const path = child.PATH ?? "/usr/local/bin:/usr/bin:/bin";
+  return Bun.which("bwrap", { PATH: path }) ?? undefined;
 }
 
 export interface ClaudeCodeOptions {
@@ -211,6 +209,9 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
       throw new RuntimeRefused(
         "API-key mode has no Anthropic key in the vault",
       );
+    if (isLinux && !(await checkBwrap())) {
+      throw new RuntimeRefused(CLAUDE_BWRAP_MISSING_REASON);
+    }
     return {
       options: {
         pathToClaudeCodeExecutable: install.path,
@@ -342,13 +343,6 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               : [];
           });
           const { options: shared } = await base(auth);
-          if (
-            isLinux &&
-            shared.env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB === "1" &&
-            !(await checkBwrap())
-          ) {
-            throw new RuntimeRefused(CLAUDE_BWRAP_MISSING_REASON);
-          }
           q = query({
             prompt,
             options: {

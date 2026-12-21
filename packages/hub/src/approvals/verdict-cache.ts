@@ -24,7 +24,9 @@ export interface JudgeCacheKeyInput {
   runId: RunId;
   tool: string;
   risk: Risk;
+  deviceId?: string;
   deviceName: string;
+  declaredRisk?: Risk;
   args: Record<string, unknown>;
   taintSources: readonly (TrustSource | "unknown")[];
   privileged?: boolean;
@@ -70,7 +72,9 @@ export function judgeVerdictCacheKey(input: JudgeCacheKeyInput): string {
     input.runId,
     input.tool,
     input.risk,
+    input.deviceId ?? "",
     input.deviceName,
+    input.declaredRisk ?? input.risk,
     canonicalArgs,
     taintSourcesSorted,
     input.privileged === true,

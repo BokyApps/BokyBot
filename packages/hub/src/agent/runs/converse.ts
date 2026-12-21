@@ -96,6 +96,7 @@ function isParallelSafeReadCall(
     return false;
   const spec = allowed.find((s) => s.name === call.name);
   if (spec?.risk !== "read") return false;
+  if (!spec.targetable && !runTools) return false;
   if (runTools?.get(spec.name)?.riskFor !== undefined) return false;
   return true;
 }
@@ -409,12 +410,20 @@ export async function executeApiConversation(
         runStart: o.runStart,
         summarize: options.summarize && o.depth === 0 ? summaryFor : undefined,
       });
-      if (!trimNoted && (fitted.dropped > 0 || fitted.elided > 0)) {
-        trimNoted = true;
-        note(
-          "info",
-          `to fit the context: ${fitted.dropped} earlier messages left out, ${fitted.elided} tool outputs elided`,
-        );
+      if (fitted.dropped > 0 || fitted.elided > 0) {
+        const prevLen = msgs.length;
+        msgs.splice(0, msgs.length, ...fitted.messages);
+        const delta = prevLen - msgs.length;
+        if (delta > 0) {
+          o.runStart = Math.max(1, o.runStart - delta);
+        }
+        if (!trimNoted) {
+          trimNoted = true;
+          note(
+            "info",
+            `to fit the context: ${fitted.dropped} earlier messages left out, ${fitted.elided} tool outputs elided`,
+          );
+        }
       }
       if (!storage.bots.getVisible(userId, bot.id)) throw notFound();
       const stepTools =
@@ -603,11 +612,16 @@ export async function executeApiConversation(
           }
         };
         const workers = Math.min(MAX_PARALLEL_READ_CALLS, batch.length);
-        await Promise.all(Array.from({ length: workers }, () => worker()));
+        const settled = await Promise.allSettled(
+          Array.from({ length: workers }, () => worker()),
+        );
+        const rejected = settled.find(
+          (r): r is PromiseRejectedResult => r.status === "rejected",
+        );
+        if (rejected) throw rejected.reason;
       };
 
-      const stepRunTools =
-        o.depth === 0 && params.access ? params.access.runTools() : undefined;
+      const stepRunTools = params.access ? params.access.runTools() : undefined;
       let subagents = 0;
       for (const [i, call] of calls.entries()) {
         if (signal.aborted) break;

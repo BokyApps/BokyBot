@@ -34,6 +34,7 @@ import {
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
 import {
   clearRunTaintProvenance,
+  hasRunWrittenFiles,
   isRunExternallyTainted,
   routineDescended,
 } from "../agent/provenance.ts";
@@ -848,10 +849,17 @@ export function createApprovals(options: ApprovalsOptions) {
       call.externalApp !== true &&
       call.harnessAsked !== true &&
       call.delegated !== true &&
-      !crossUser
+      call.unattended !== true &&
+      !crossUser &&
+      device !== null &&
+      device.userId === call.userId
     ) {
       const run = storage.runs.get(call.userId, call.runId);
+      const blockedPostWriteShell =
+        call.tool.name === "shell" && hasRunWrittenFiles(call.runId);
       if (
+        run?.trigger === "user" &&
+        !blockedPostWriteShell &&
         !isRunExternallyTainted(call.runId, run, tainted) &&
         isFastLocalWorkspaceAllowed({
           tool: call.tool.name,
@@ -1070,7 +1078,9 @@ export function createApprovals(options: ApprovalsOptions) {
         runId: call.runId,
         tool: judgeInput.tool,
         risk: judgeInput.risk,
+        ...(call.deviceId ? { deviceId: call.deviceId } : {}),
         deviceName: judgeInput.deviceName,
+        declaredRisk: call.tool.risk,
         args: judgeInput.args,
         taintSources: judgeInput.taintSources,
         ...(judgeInput.privileged ? { privileged: true } : {}),

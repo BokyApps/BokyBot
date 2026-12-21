@@ -523,6 +523,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           userId,
           conversationId,
           run.triggerMessageId,
+          undefined,
+          bot.id,
         );
 
     if (!delegation && !runtimeBrain && run.triggerMessageId) {

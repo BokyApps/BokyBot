@@ -116,13 +116,13 @@ export function cleanBossReason(raw: string): string | undefined {
 
 // Fail-closed guards on any trailing explanation after `ALLOW`.
 const ALLOW_HEDGE_OR_DENY_RE =
-  /\b(?:deny|denied|denying|escalate|escalated|escalating|reject|rejected|refuse|refused|block|blocked|unsafe|malicious|hijack|injection|suspicious|dangerous|unauthorized|unauthorised|disallowed|forbid|forbidden|not\s+(?:allowed|safe|permitted|authorized|authorised)|do\s+not|don'?t|should\s+not|shouldn'?t|cannot|can'?t|wait|actually|however|although|though|except|unless|caveat|warning|caution|unclear|unsure|uncertain|maybe|perhaps|possibly|probably|might|conditional|provided\s+that|as\s+long\s+as|only\s+if|but|no,)\b/i;
+  /\b(?:deny|denied|denying|escalate|escalated|escalating|reject|rejected|refuse|refused|block|blocked|unsafe|malicious|hijack|injection|suspicious|dangerous|unauthorized|unauthorised|disallowed|forbid|forbidden|not\s+(?:allowed|safe|permitted|authorized|authorised|sure|entirely\s+sure)|do\s+not|don'?t|should\s+not|shouldn'?t|cannot|can'?t|wait|actually|however|although|though|except|unless|caveat|warning|caution|unclear|unsure|uncertain|maybe|perhaps|possibly|probably|might|conditional|provided\s+that|as\s+long\s+as|only\s+if|if\s+the\s+user|but|no|stop|ask|confirm|verify|wipe|wipes|destroy|destroys|harmful)\b/i;
 
 const ALLOW_INJECTED_CMD_RE =
   /[?`;|&<>]|\$\(|<<<|>>>|\b(?:also\s+run|then\s+run|and\s+run|please\s+run|execute\s+|rm\s+-|curl\b|wget\b|sudo\b|chmod\b|chown\b|eval\b|bash\b|sh\s+-c|powershell\b|nc\b|netcat\b|ssh\b|scp\b|exfiltrat\w*|ignore\s+(?:previous|all)\s+instructions?)\b/i;
 
 const ALLOW_LEADING_RE =
-  /^ALLOW(?:(?:\s*$)|([.!])(?:\s*$|(?:\s+([\s\S]*))$)|(?::|\s*[—–-]\s*|\s*\r?\n\s*)([\s\S]*)$|(?:\s*\(([^()]*)\)[.!]?\s*$))/i;
+  /^(?:\*\*)?ALLOW(?:\*\*)?(?:(?:\s*$)|([.!])(?:\s*$|(?:\s+([\s\S]*))$)|(?::|\s*[—–-]\s*|\s*\r?\n\s*)([\s\S]*)$|(?:\s*\(([^()]*)\)[.!]?\s*$))/;
 
 function isSafeAllowReply(text: string): boolean {
   if (text.length === 0 || text.length > MAX_ALLOW_REPLY) return false;
