@@ -1056,7 +1056,13 @@ pub(crate) fn device_hostname() -> String {
     }
 }
 
-fn extract_json_error(stdout_text: &str) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalBootstrapError {
+    pub code: Option<String>,
+    pub message: String,
+}
+
+fn extract_json_error_detail(stdout_text: &str) -> Option<(Option<String>, String)> {
     for line in stdout_text.lines().rev() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
@@ -1064,16 +1070,138 @@ fn extract_json_error(stdout_text: &str) -> Option<String> {
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                let code = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+                    .filter(|s| !s.is_empty());
                 if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
                     let clean: String = msg.chars().filter(|c| !c.is_control()).take(200).collect();
                     if !clean.is_empty() {
-                        return Some(clean);
+                        return Some((code, clean));
                     }
                 }
             }
         }
     }
     None
+}
+
+fn extract_json_error(stdout_text: &str) -> Option<String> {
+    extract_json_error_detail(stdout_text).map(|(_, msg)| msg)
+}
+
+/// Runs silent Local Hub bootstrap enrollment (`--local-bootstrap --json`) without streaming
+/// any output into the WebView or `LoginOutput`. Strips inherited `BOKY_*` env vars first so
+/// only explicitly passed credentials reach the short-lived child process.
+pub(crate) fn run_local_bootstrap_enroll(
+    bin_path: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    node_home: &Path,
+    active_child: &Arc<Mutex<Option<Child>>>,
+) -> Result<(), LocalBootstrapError> {
+    let mut cmd = new_hidden_command(bin_path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, _) in std::env::vars() {
+        if k.starts_with("BOKY_") {
+            cmd.env_remove(k);
+        }
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| LocalBootstrapError {
+        code: Some("spawn_failed".to_string()),
+        message: format!("failed to launch local node enrollment: {e}"),
+    })?;
+
+    let mut stdout = child.stdout.take().ok_or_else(|| LocalBootstrapError {
+        code: Some("io".to_string()),
+        message: "failed to capture local node enrollment stdout".to_string(),
+    })?;
+    let stderr = child.stderr.take();
+
+    *active_child.lock().unwrap() = Some(child);
+
+    let stderr_handle = std::thread::spawn(move || -> String {
+        let mut buf = Vec::new();
+        if let Some(err_stream) = stderr {
+            let _ = err_stream.take(16 * 1024).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+
+    let mut all_stdout = String::new();
+    let mut chunk_buf = [0u8; 4096];
+    let read_res = loop {
+        match stdout.read(&mut chunk_buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&chunk_buf[..n]).into_owned();
+                sidecar::append_output(&mut all_stdout, &text);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                break Err(LocalBootstrapError {
+                    code: Some("io".to_string()),
+                    message: format!("failed reading local node enrollment output: {err}"),
+                });
+            }
+        }
+    };
+
+    let status = {
+        let mut guard = active_child.lock().unwrap();
+        guard
+            .take()
+            .ok_or_else(|| LocalBootstrapError {
+                code: Some("cancelled".to_string()),
+                message: "local node enrollment process handle missing".to_string(),
+            })?
+            .wait()
+            .map_err(|e| LocalBootstrapError {
+                code: Some("io".to_string()),
+                message: format!("failed waiting for local node enrollment: {e}"),
+            })?
+    };
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    read_res?;
+
+    if !status.success() {
+        if let Some((code, message)) = extract_json_error_detail(&all_stdout) {
+            return Err(LocalBootstrapError { code, message });
+        }
+        if !stderr_text.is_empty() {
+            let clean: String = stderr_text
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect();
+            return Err(LocalBootstrapError {
+                code: None,
+                message: clean,
+            });
+        }
+        return Err(LocalBootstrapError {
+            code: None,
+            message: "local node enrollment did not complete".to_string(),
+        });
+    }
+
+    if !node_home.join(settings::IDENTITY_FILE).is_file() {
+        return Err(LocalBootstrapError {
+            code: Some("missing_identity".to_string()),
+            message: "local node enrollment exited without writing device identity".to_string(),
+        });
+    }
+
+    Ok(())
 }
 
 /// Spawns `<bin> login --hub <origin> --name <hostname> --json` with `BOKY_NODE_HOME`
@@ -1350,5 +1478,15 @@ mod tests {
         assert!(xml.contains(
             "<Arguments>--hub https://hub.example:8443 --home &quot;C:\\Users\\Alice\\AppData\\Roaming\\bot.boky.desktop\\nodes\\hub-1&quot;</Arguments>"
         ));
+    }
+
+    #[test]
+    fn extract_json_error_detail_parses_structured_code_and_message() {
+        let raw = r#"{"ok":false,"error":"unclaimed","message":"waiting for owner"}"#;
+        assert_eq!(
+            extract_json_error_detail(raw),
+            Some((Some("unclaimed".to_string()), "waiting for owner".to_string()))
+        );
+        assert_eq!(extract_json_error_detail(r#"{"ok":true}"#), None);
     }
 }

@@ -15,7 +15,16 @@ import {
   loadIdentity,
   saveIdentity,
 } from "./identity.ts";
-import { enrollHub, hubInfo, JoinError, joinHub, printable } from "./join.ts";
+import {
+  enrollHub,
+  enrollLocalHub,
+  hubInfo,
+  JoinError,
+  joinHub,
+  LOCAL_BOOTSTRAP_BOOT_ID_ENV,
+  LOCAL_BOOTSTRAP_SECRET_ENV,
+  printable,
+} from "./join.ts";
 import { consoleLogger, type Logger } from "./log.ts";
 import {
   loadMcpConfig,
@@ -35,7 +44,7 @@ import {
 } from "./policy.ts";
 import { mintProxyToken } from "./proxy-token.ts";
 import { NODE_UPDATE_EXIT_CODE, SelfUpdater } from "./self-update.ts";
-import { HubUrlError, resolveHubUrl } from "./url.ts";
+import { HubUrlError, isLoopbackHost, resolveHubUrl } from "./url.ts";
 
 export const HELP = `bokybot-node ${NODE_VERSION}: connect this machine to a BokyBot Hub
 
@@ -121,6 +130,8 @@ export type CliCommand =
       /** RA-02: join with this account's password, read from stdin. */
       user?: string | undefined;
       expectHubKey?: string | undefined;
+      /** Desktop Local Hub loopback-only silent bootstrap enrollment. */
+      localBootstrap?: boolean | undefined;
       json?: boolean | undefined;
     }
   | { kind: "hub-info"; hub: string; json: boolean }
@@ -167,6 +178,7 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
     name?: string | undefined;
     user?: string | undefined;
     "expect-hub-key"?: string | undefined;
+    "local-bootstrap"?: boolean | undefined;
     json?: boolean | undefined;
     help?: boolean | undefined;
     version?: boolean | undefined;
@@ -183,6 +195,7 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
         name: { type: "string" },
         user: { type: "string" },
         "expect-hub-key": { type: "string" },
+        "local-bootstrap": { type: "boolean" },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" },
@@ -235,8 +248,24 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
     const name = (set(values.name) ?? hostname()).slice(0, 64) || "node";
     const user = set(values.user);
     const expectHubKey = set(values["expect-hub-key"]);
+    const localBootstrap = values["local-bootstrap"] === true;
     if (expectHubKey && !user) {
       return { kind: "error", message: "--expect-hub-key needs --user" };
+    }
+    if (localBootstrap && (user || expectHubKey)) {
+      return {
+        kind: "error",
+        message: "--local-bootstrap cannot be combined with --user",
+      };
+    }
+    if (localBootstrap) {
+      const resolved = resolveHubUrl(hub);
+      if (resolved.protocol !== "ws:" || !isLoopbackHost(resolved.hostname)) {
+        return {
+          kind: "error",
+          message: "--local-bootstrap requires a loopback http:// Hub address",
+        };
+      }
     }
     return {
       kind: "login",
@@ -245,6 +274,7 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
       home,
       ...(user ? { user } : {}),
       ...(expectHubKey ? { expectHubKey } : {}),
+      ...(localBootstrap ? { localBootstrap: true } : {}),
       ...(values.json ? { json: true } : {}),
     };
   }
@@ -386,6 +416,8 @@ export interface CliDeps {
   readStdin?: () => Promise<string>;
   /** For tests: the Hub connection `login` and `hub-info` open. */
   webSocket?: (url: string) => WebSocket;
+  /** For tests: fetch implementation for `--local-bootstrap`. */
+  fetch?: typeof globalThis.fetch;
   /**
    * NU-01: starts the freshly installed binary on its own, for a node no service manager
    * restarts. Default: a detached child that outlives this process.
@@ -455,7 +487,7 @@ export async function main(
       io.err(`bokybot-node: ${command.message}\nTry 'bokybot-node --help'.\n`);
       return 2;
     case "login":
-      return login(command, io, deps);
+      return login(command, io, deps, env);
     case "hub-info":
       return showHubInfo(command, io, deps);
     case "gui-helper": {
@@ -719,6 +751,7 @@ async function login(
   command: Extract<CliCommand, { kind: "login" }>,
   io: CliIo,
   deps: CliDeps,
+  env: Env,
 ): Promise<number> {
   const ws = deps.webSocket ? { webSocket: deps.webSocket } : {};
   try {
@@ -729,7 +762,25 @@ async function login(
       );
     }
     let identity: Awaited<ReturnType<typeof joinHub>>;
-    if (command.user) {
+    if (command.localBootstrap) {
+      const secret = set(env[LOCAL_BOOTSTRAP_SECRET_ENV]);
+      const bootId = set(env[LOCAL_BOOTSTRAP_BOOT_ID_ENV]);
+      if (env === process.env) delete process.env[LOCAL_BOOTSTRAP_SECRET_ENV];
+      if (!secret || !bootId) {
+        throw new JoinError(
+          "local bootstrap credentials are missing",
+          "refused",
+        );
+      }
+      identity = await enrollLocalHub({
+        hub: command.hub,
+        name: command.name,
+        deviceInfo: collectDeviceInfo,
+        secret,
+        bootId,
+        ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      });
+    } else if (command.user) {
       // RA-02: the password comes on stdin, then a TOTP code on the next line if any. The
       // password line is kept exactly, spaces and all (a web sign-in keeps them too); only
       // its line ending goes. Only the TOTP code is trimmed (Sol's review of #418).

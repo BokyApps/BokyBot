@@ -28,6 +28,7 @@ import { SkillsPanel } from "./connectors/SkillsPanel";
 import {
   createDesktopBridge,
   DesktopBridgeProvider,
+  useDesktopBridge,
 } from "./desktop/desktop-bridge.ts";
 import { DeviceApprove } from "./devices/DeviceApprove";
 import { DevicesSettingsSection } from "./devices/DevicesSettingsSection.tsx";
@@ -234,10 +235,19 @@ function Root() {
   const [signOutWarning, setSignOutWarning] = useState<{
     retry?: (() => void) | undefined;
   }>();
-  // U-20: in the desktop app, its own node's join request, handed over by the shell. Silent in
-  // a plain browser, where nothing delivers one.
+  // U-20: in Remote Hub desktop mode, its own node's join request, handed over by the shell.
+  // In Local Hub mode, the bundled local node enrolls silently in the background, so never
+  // intercept the UI with the manual "Add this computer" device-code screen.
+  const desktop = useDesktopBridge();
+  const isLocalDesktopHub = desktop?.status.mode === "local";
   const [localJoin, setLocalJoin] = useState<JoinPrompt>();
-  useEffect(() => watchLocalJoinPrompt(window, setLocalJoin), []);
+  useEffect(() => {
+    if (isLocalDesktopHub) {
+      setLocalJoin(undefined);
+      return;
+    }
+    return watchLocalJoinPrompt(window, setLocalJoin);
+  }, [isLocalDesktopHub]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: bumping `generation` is how a sign-in or sign-out asks to decide again
   useEffect(() => {
@@ -383,7 +393,7 @@ function Root() {
       </>
     );
   }
-  if (localJoin && phase.client) {
+  if (localJoin && !isLocalDesktopHub && phase.client) {
     return (
       <HubProvider client={phase.client}>
         <div className="flex min-h-full justify-center bg-bg p-4 pt-12 text-fg">

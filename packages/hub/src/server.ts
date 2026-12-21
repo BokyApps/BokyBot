@@ -237,7 +237,8 @@ export async function startHub(
         headers.set("content-length", String(body.byteLength));
         request = new Request(req.url, { method: req.method, headers, body });
       }
-      return app.fetch(request, { server: srv });
+      const peerAddress = srv.requestIP(req)?.address;
+      return app.fetch(request, { server: srv, peerAddress });
     },
     error: (err) => {
       logger.error("server error", { err });

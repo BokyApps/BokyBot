@@ -255,7 +255,9 @@ export function DesktopNodeCard({
 
       {state === "installing" ? (
         <p role="status" className="text-sm text-accent">
-          Installing and pairing control node…
+          {status.mode === "local"
+            ? "Connecting local control node…"
+            : "Installing and pairing control node…"}
         </p>
       ) : null}
 

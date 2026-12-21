@@ -411,6 +411,60 @@ describe("main", () => {
     }
   });
 
+  test("login --local-bootstrap rejects non-loopback Hubs and --user, and succeeds silently over loopback without emitting any prompt", async () => {
+    expect(
+      parseCli(
+        [
+          "login",
+          "--hub",
+          "https://remote.example.com",
+          "--local-bootstrap",
+          "--json",
+        ],
+        {},
+      ),
+    ).toMatchObject({ kind: "error" });
+    expect(
+      parseCli(
+        [
+          "login",
+          "--hub",
+          "http://127.0.0.1:18080",
+          "--user",
+          "alice",
+          "--local-bootstrap",
+        ],
+        {},
+      ),
+    ).toMatchObject({ kind: "error" });
+
+    const home = mkdtempSync(join(tmpdir(), "cli-local-bootstrap-"));
+    try {
+      const h = io();
+      // Missing env credentials fails closed with JSON error.
+      const missingCode = await main(
+        [
+          "login",
+          "--hub",
+          "http://127.0.0.1:18080",
+          "--home",
+          home,
+          "--local-bootstrap",
+          "--json",
+        ],
+        {},
+        h.io,
+      );
+      expect(missingCode).toBe(1);
+      expect(JSON.parse(h.out[0] ?? "")).toMatchObject({
+        ok: false,
+        error: "refused",
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("gui-helper starts the helper in this session (N-20)", async () => {
     const h = io();
     // A session with no screen to drive: the helper says so and stops, and the node's

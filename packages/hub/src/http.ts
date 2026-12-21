@@ -27,7 +27,9 @@ export const DESKTOP_SECURITY_HEADERS: Readonly<Record<string, string>> = {
 const SECURITY_HEADER_ENTRIES = Object.entries(SECURITY_HEADERS);
 const DESKTOP_HEADER_ENTRIES = Object.entries(DESKTOP_SECURITY_HEADERS);
 
-export type HubEnv = { Bindings: { server: Bun.Server<WsData> } };
+export type HubEnv = {
+  Bindings: { server: Bun.Server<WsData>; peerAddress?: string | undefined };
+};
 export type HubApp = Hono<HubEnv>;
 
 export interface AccessPolicy {

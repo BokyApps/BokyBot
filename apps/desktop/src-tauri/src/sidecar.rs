@@ -198,11 +198,19 @@ pub fn runtime_node_args(hub: &str) -> Vec<String> {
     ]
 }
 
-/// Argv for launching the bundled `bokybot-runtime` in `node login --json` mode against a Local Hub.
-pub fn runtime_login_json_args(hub: &str, name: &str) -> Vec<String> {
-    let mut args = vec!["--boky-mode=node".to_string()];
-    args.extend(login_json_args(hub, name));
-    args
+/// Argv for silent loopback-only Local Hub bootstrap enrollment (`--local-bootstrap --json`).
+/// The one-time bootstrap secret NEVER goes in argv — only in process env (`BOKY_LOCAL_NODE_BOOTSTRAP_SECRET`).
+pub fn runtime_local_bootstrap_args(hub: &str, name: &str) -> Vec<String> {
+    vec![
+        "--boky-mode=node".to_string(),
+        "login".to_string(),
+        "--hub".to_string(),
+        hub.to_string(),
+        "--name".to_string(),
+        name.to_string(),
+        "--local-bootstrap".to_string(),
+        "--json".to_string(),
+    ]
 }
 
 /// The Hub a device identity belongs to, as the identity file says it, or `None` when the
@@ -440,6 +448,25 @@ mod tests {
             ]
         );
         assert!(!args.iter().any(|a| a.contains("TOKEN")));
+    }
+
+    #[test]
+    fn runtime_local_bootstrap_args_enables_silent_loopback_enrollment_without_secrets() {
+        let args = runtime_local_bootstrap_args("http://127.0.0.1:18080", "My Desktop");
+        assert_eq!(
+            args,
+            vec![
+                "--boky-mode=node",
+                "login",
+                "--hub",
+                "http://127.0.0.1:18080",
+                "--name",
+                "My Desktop",
+                "--local-bootstrap",
+                "--json"
+            ]
+        );
+        assert!(!args.iter().any(|a| a.contains("SECRET") || a.contains("TOKEN")));
     }
 
     #[test]
