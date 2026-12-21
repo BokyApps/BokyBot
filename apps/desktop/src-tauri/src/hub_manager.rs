@@ -32,7 +32,6 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const LOCAL_HUB_STATUS_EVENT: &str = "local-hub-status";
-pub const LOCAL_HUB_STATUS_EVENT_COMPAT: &str = "bokybot:local-hub-status";
 
 pub const HUB_LOG_FILE: &str = "local-hub.log";
 pub const NODE_LOG_FILE: &str = "local-node.log";
@@ -1358,7 +1357,6 @@ pub fn emit_status_and_rebuild_tray(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if window.url().ok().is_some_and(|u| sidecar::is_app_page(&u)) {
             let _ = window.emit(LOCAL_HUB_STATUS_EVENT, &payload);
-            let _ = window.emit(LOCAL_HUB_STATUS_EVENT_COMPAT, &payload);
         }
     }
     crate::tray::rebuild_menu(app);
