@@ -15,6 +15,7 @@ import {
   useConnectionState,
   useConversation,
   useConversations,
+  useDesktops,
   useDevices,
   useHubClient,
   useHubSelector,
@@ -231,13 +232,50 @@ export function ChatTab({
   );
   const lastId = runIds?.at(-1);
   const lastRun = lastId === undefined ? undefined : runs[lastId];
+  const devicesOn = useFeature("devices");
   const allDevices = useDevices();
-  const devices = useFeature("devices") ? allDevices : [];
+  const devices = devicesOn ? allDevices : [];
+  const allDesktops = useDesktops();
+  const desktops = devicesOn ? allDesktops : {};
   const traceRun = useRun(traceRunId);
   const traceSteps = useTrace(traceRunId);
   // Every run's steps, so each reply can show the devices it touched (U-15).
   const stepsByRun = useHubSelector((s) => s.steps);
   const connection = useConnectionState();
+  const fetchedDesktopsRef = useRef<{ client: HubClient; ids: Set<string> }>({
+    client,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (connection !== "live") {
+      fetchedDesktopsRef.current.ids.clear();
+      return;
+    }
+    if (!devicesOn || !me || typeof client.desktopList !== "function") return;
+    if (fetchedDesktopsRef.current.client !== client) {
+      fetchedDesktopsRef.current = { client, ids: new Set() };
+    }
+    const onlineOwned = devices.filter(
+      (d) =>
+        d.userId === me &&
+        d.revokedAt === undefined &&
+        d.kind !== "mobile" &&
+        d.status === "online",
+    );
+    const onlineIds = new Set<string>(onlineOwned.map((d) => d.id));
+    for (const id of [...fetchedDesktopsRef.current.ids]) {
+      if (!onlineIds.has(id)) fetchedDesktopsRef.current.ids.delete(id);
+    }
+    for (const d of onlineOwned) {
+      if (fetchedDesktopsRef.current.ids.has(d.id)) continue;
+      fetchedDesktopsRef.current.ids.add(d.id);
+      void client.desktopList(d.id).catch(() => {
+        if (fetchedDesktopsRef.current.client === client) {
+          fetchedDesktopsRef.current.ids.delete(d.id);
+        }
+      });
+    }
+  }, [client, connection, devices, devicesOn, me]);
   const fetchedTracesRef = useRef<{ client: HubClient; ids: Set<string> }>({
     client,
     ids: new Set(),
@@ -1159,6 +1197,28 @@ export function ChatTab({
         busyQuarantineId={quarantine.busyId}
         quarantineError={quarantine.error}
         devices={devices}
+        desktops={desktops}
+        onDesktopStart={
+          devicesOn && typeof client.desktopStart === "function"
+            ? async (deviceId) => {
+                await client.desktopStart(deviceId);
+              }
+            : undefined
+        }
+        onDesktopStop={
+          devicesOn && typeof client.desktopStop === "function"
+            ? async (deviceId, boxId) => {
+                await client.desktopStop(deviceId, boxId);
+              }
+            : undefined
+        }
+        onDesktopRefresh={
+          devicesOn && typeof client.desktopList === "function"
+            ? async (deviceId) => {
+                await client.desktopList(deviceId);
+              }
+            : undefined
+        }
         stepsByRun={stepsByRun}
         trace={
           traceRunId

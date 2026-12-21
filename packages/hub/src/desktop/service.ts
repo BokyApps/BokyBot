@@ -542,12 +542,15 @@ export function createDesktop(options: DesktopServiceOptions): DesktopService {
       },
       node: {
         onOpen: () => {},
-        onClose: (c) =>
-          closeDeviceTunnels(
-            c.identity.deviceId,
-            "the device disconnected",
-            1011,
-          ),
+        onClose: (c) => {
+          const deviceId = c.identity.deviceId;
+          closeDeviceTunnels(deviceId, "the device disconnected", 1011);
+          const owner = owners.get(deviceId);
+          const known = cached.get(deviceId);
+          if (owner && known) {
+            cache(owner, viewFor(deviceId, known.runtime, known.boxes, false));
+          }
+        },
         methods: {
           "desktop.boxes": (conn, p) => {
             const node = live(conn.identity.deviceId);

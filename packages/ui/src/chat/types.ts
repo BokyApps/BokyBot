@@ -13,8 +13,11 @@ import type {
   BotBrain,
   BrowserHelp,
   Conversation,
+  DesktopBoxId,
+  DesktopDeviceView,
   DesktopHelp,
   Device,
+  DeviceId,
   Message,
   ProviderView,
   Run,
@@ -34,6 +37,10 @@ import type { SecretAnswer } from "../vault/SecretCard.tsx";
 import type { Activity } from "./activity.ts";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
+import type {
+  OpenDesktopBoxFn,
+  OpenDesktopWindowFn,
+} from "./DesktopLinkList.tsx";
 import type { TraceView } from "./TracePanel.tsx";
 import type { XPostEmbeds } from "./XPostCard.tsx";
 
@@ -222,6 +229,22 @@ export interface ChatViewProps {
   quarantineError?: { id: string; message: string } | undefined;
   /** The devices, for the device chips in the trace panel. */
   devices?: readonly Device[];
+  /** Live desktop box states by device id, for the persistent chat header Desktop controls. */
+  desktops?: Readonly<Record<string, DesktopDeviceView>> | undefined;
+  /** Starts a desktop box on an owned online device from the chat header. */
+  onDesktopStart?: ((deviceId: DeviceId) => Promise<void>) | undefined;
+  /** Turns off a running desktop box from the chat header. */
+  onDesktopStop?:
+    | ((deviceId: DeviceId, boxId: DesktopBoxId) => Promise<void>)
+    | undefined;
+  /** Refreshes one device's desktop box state from the Hub. */
+  onDesktopRefresh?: ((deviceId: DeviceId) => Promise<void>) | undefined;
+  /** Injectable cookie-mint helper for opening a desktop box from the chat header. */
+  onDesktopOpenBox?: OpenDesktopBoxFn | undefined;
+  /** Injectable `window.open` helper for tests. */
+  openDesktopWindow?: OpenDesktopWindowFn | undefined;
+  /** Opens the chat header's Desktop popover on first paint (for tests/proofs). */
+  initialDesktopOpen?: boolean | undefined;
   /** Trace steps by run id, for the "which device answered" chips on replies. */
   stepsByRun?: Readonly<Record<string, readonly TraceStep[]>>;
   /** The run whose trace is open, if any. */

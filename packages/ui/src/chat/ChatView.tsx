@@ -93,6 +93,13 @@ export function ChatView({
   busyQuarantineId,
   quarantineError,
   devices = [],
+  desktops,
+  onDesktopStart,
+  onDesktopStop,
+  onDesktopRefresh,
+  onDesktopOpenBox,
+  openDesktopWindow,
+  initialDesktopOpen,
   stepsByRun = {},
   trace,
   onOpenTrace,
@@ -580,6 +587,13 @@ export function ChatView({
             busyQuarantineId={busyQuarantineId}
             quarantineError={quarantineError}
             devices={devices}
+            desktops={desktops}
+            onDesktopStart={onDesktopStart}
+            onDesktopStop={onDesktopStop}
+            onDesktopRefresh={onDesktopRefresh}
+            onDesktopOpenBox={onDesktopOpenBox}
+            openDesktopWindow={openDesktopWindow}
+            initialDesktopOpen={initialDesktopOpen}
             stepsByRun={stepsByRun}
             trace={trace}
             onOpenTrace={onOpenTrace}

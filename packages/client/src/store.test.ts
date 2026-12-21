@@ -547,6 +547,41 @@ describe("reducer: every event type", () => {
     expect(removed.desktops[ids.vm]).toBeUndefined();
   });
 
+  test("store.putDesktop updates desktops immediately without overwriting newer stream events", () => {
+    const store = createStore();
+    const initial = {
+      deviceId: ids.vm,
+      online: true,
+      runtime: "podman" as const,
+      boxes: [],
+    };
+    const before = store.getState().desktops;
+    store.putDesktop(initial, before);
+    expect(store.getState().desktops[ids.vm]).toEqual(initial);
+
+    // Simulate a newer stream event arriving before a stale RPC resolves.
+    const beforeStaleRpc = store.getState().desktops;
+    const fromStream = {
+      deviceId: ids.vm,
+      online: true,
+      runtime: "podman" as const,
+      boxes: [
+        {
+          id: "dsb_stream00001" as never,
+          deviceId: ids.vm,
+          name: "Desktop",
+          state: "running" as const,
+          createdAt: 1_791_000_000_000,
+        },
+      ],
+    };
+    store.applyEvents([
+      ev(1, { type: "desktop.updated", data: { desktop: fromStream } }),
+    ]);
+    store.putDesktop({ ...initial, online: false }, beforeStaleRpc);
+    expect(store.getState().desktops[ids.vm]).toEqual(fromStream);
+  });
+
   test("store.pruneDevices drops cached devices missing from server deviceIds", () => {
     const store = createStore();
     store.applyEvents([

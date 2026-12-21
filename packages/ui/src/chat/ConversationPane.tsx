@@ -52,6 +52,7 @@ import { usePowerUser } from "../shell/power-user-context.tsx";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
 import { attachmentUrl } from "./AttachmentList.tsx";
 import { brainLabel } from "./brain-label.ts";
+import { ChatDesktopControl } from "./ChatDesktopControl.tsx";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import { Composer } from "./Composer.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
@@ -132,6 +133,13 @@ export function ConversationPane({
   busyQuarantineId,
   quarantineError,
   devices,
+  desktops,
+  onDesktopStart,
+  onDesktopStop,
+  onDesktopRefresh,
+  onDesktopOpenBox,
+  openDesktopWindow,
+  initialDesktopOpen,
   stepsByRun,
   trace,
   onOpenTrace,
@@ -258,6 +266,13 @@ export function ConversationPane({
   busyQuarantineId: string | undefined;
   quarantineError: { id: string; message: string } | undefined;
   devices: readonly Device[];
+  desktops?: ChatViewProps["desktops"];
+  onDesktopStart?: ChatViewProps["onDesktopStart"];
+  onDesktopStop?: ChatViewProps["onDesktopStop"];
+  onDesktopRefresh?: ChatViewProps["onDesktopRefresh"];
+  onDesktopOpenBox?: ChatViewProps["onDesktopOpenBox"];
+  openDesktopWindow?: ChatViewProps["openDesktopWindow"];
+  initialDesktopOpen?: ChatViewProps["initialDesktopOpen"];
   stepsByRun: Readonly<Record<string, readonly TraceStep[]>>;
   trace: TraceView | undefined;
   onOpenTrace: ((runId: string | undefined) => void) | undefined;
@@ -538,7 +553,8 @@ export function ConversationPane({
         document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
         document.querySelector("dialog[open]") !== null ||
         document.querySelector('[data-testid="composer-brain-popover"]') !==
-          null
+          null ||
+        document.querySelector('[data-testid="chat-desktop-popover"]') !== null
       ) {
         return;
       }
@@ -931,6 +947,21 @@ export function ConversationPane({
                       <path d="M6 13.5V9.5h4v4" />
                     </>
                   }
+                />
+              ) : null}
+              {bot && onDesktopStart && onDesktopStop ? (
+                <ChatDesktopControl
+                  bot={bot}
+                  me={me}
+                  devices={devices}
+                  desktops={desktops ?? {}}
+                  onStart={onDesktopStart}
+                  onStop={onDesktopStop}
+                  onRefresh={onDesktopRefresh}
+                  openBox={onDesktopOpenBox}
+                  openWindow={openDesktopWindow}
+                  resetKey={conversationSwitchKey}
+                  initialOpen={initialDesktopOpen}
                 />
               ) : null}
               {bot && canChangeBrain ? (

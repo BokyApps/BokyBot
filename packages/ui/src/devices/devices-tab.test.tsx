@@ -160,8 +160,11 @@ describe("DevicesTab delete flow", () => {
     window.confirm = () => true;
     const { q, row, deletedCalls } = setup([f.pc, f.vm], f.pc.id);
 
-    // Settings panel for f.pc is open initially.
+    // Settings panel for f.pc is open initially, without the old buried Desktop launcher.
     expect(q.getByRole("button", { name: "Done" })).toBeTruthy();
+    expect(q.queryByRole("button", { name: "Start desktop" })).toBeNull();
+    expect(q.queryByRole("button", { name: "Open desktop" })).toBeNull();
+    expect(q.getByRole("button", { name: "Revoke proxy tokens" })).toBeTruthy();
 
     const delButton = rtl
       .within(row(f.pc.name))

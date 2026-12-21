@@ -1,6 +1,6 @@
 /**
- * Device settings (U-13): who one device is shared with, its proxy tokens (H-18) and its
- * desktop side (RD-02).
+ * Device settings (U-13): who one device is shared with and its proxy tokens (H-18).
+ * Desktop controls live in the bot chat window header instead of here.
  *
  * Security and Approvals (decisions.md 2026-12-16): approval modes are no longer set here.
  * The old risk-by-risk policy grid and the per-device mode picker are gone; the default
@@ -19,14 +19,8 @@
  * Mobile first: no fixed widths, every text box can shrink and names truncate, so a 390 px
  * screen gets a column and not a horizontal scroll.
  */
-import type {
-  DesktopBoxView,
-  DesktopDeviceView,
-  Device,
-  UserId,
-} from "@bokybot/protocol";
+import type { Device, UserId } from "@bokybot/protocol";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
-import { DesktopPanel } from "./DesktopPanel.tsx";
 
 /** One member as the Hub reports them. Only the Hub owner may list members. */
 export interface ShareMember {
@@ -57,14 +51,6 @@ export interface DeviceSettingsProps {
   onShare: (userId: UserId, shared: boolean) => void;
   onRevokeProxyTokens: () => void;
   onClose: () => void;
-  /** RD-02: the device's desktop side; absent means no Desktop section is shown. */
-  desktop?: DesktopDeviceView;
-  desktopMessage?: string;
-  onDesktopRefresh?: () => void;
-  onDesktopStart?: () => void;
-  onDesktopStop?: (box: DesktopBoxView) => void;
-  onDesktopDelete?: (box: DesktopBoxView) => void;
-  onDesktopOpen?: (box: DesktopBoxView) => void;
 }
 
 export function DeviceSettings({
@@ -77,13 +63,6 @@ export function DeviceSettings({
   onShare,
   onRevokeProxyTokens,
   onClose,
-  desktop,
-  desktopMessage,
-  onDesktopRefresh,
-  onDesktopStart,
-  onDesktopStop,
-  onDesktopDelete,
-  onDesktopOpen,
 }: DeviceSettingsProps) {
   // A revoked device is a tombstone. Its key no longer works, so every control here would be
   // refused by the Hub, and offering them implies the device can still do something.
@@ -212,25 +191,6 @@ export function DeviceSettings({
           Revoke proxy tokens
         </button>
       </section>
-
-      {/* RD-02: a desktop box on this device. Only shown when the caller wired it up, so a
-          settings panel without the SDK stays the same panel it was. */}
-      {onDesktopRefresh &&
-      onDesktopStart &&
-      onDesktopStop &&
-      onDesktopDelete &&
-      onDesktopOpen ? (
-        <DesktopPanel
-          desktop={desktop}
-          busy={busy === true}
-          {...(desktopMessage ? { message: desktopMessage } : {})}
-          onRefresh={onDesktopRefresh}
-          onStart={onDesktopStart}
-          onStop={onDesktopStop}
-          onDelete={onDesktopDelete}
-          onOpen={onDesktopOpen}
-        />
-      ) : null}
     </section>
   );
 }
