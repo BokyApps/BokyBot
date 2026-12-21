@@ -18,12 +18,14 @@
  * desktop portals (`wayland-backend.ts`, RA-11). macOS and Windows answer `no_backend`
  * for now: the node refuses a Windows pipe until its server SID can be checked (SEC-40).
  */
-import type { A11yNode } from "../a11y/index.ts";
+import { type A11yNode, downscaleRgba, encodePngRgba } from "../a11y/index.ts";
 import { AtspiClient } from "./atspi.ts";
+import { MAX_PNG_BYTES } from "./def.ts";
 import { windowIsProtected } from "./guard.ts";
 import type { GuiDisplay, GuiRequest, GuiWindow } from "./helper.ts";
 import type { OverrideMonitor } from "./override.ts";
 import type { UiaProvider } from "./uia.ts";
+import { type X11CaptureClient, X11NativeCapture } from "./x11-capture.ts";
 
 /** The refusals the node turns into a message (`helper.ts`'s `REFUSALS`). */
 export type BackendRefusal =
@@ -331,11 +333,13 @@ export interface X11BackendOptions {
   denyApps?: readonly string[];
   /** Injectable `xinput test-xi2 --root` spawner for tests. */
   spawnKeyWatcher?: SpawnKeyWatcher;
+  /** Injectable native X11 capture client (defaults to {@link X11NativeCapture}). */
+  captureClient?: X11CaptureClient;
 }
 
 /**
- * The X11 backend. The desktop's own tools do the work; this class only builds the
- * commands and reads their answers.
+ * The X11 backend. Screen capture runs in-process over pure-TS X11 wire + `MIT-SHM`
+ * (`X11NativeCapture`, zero `import`/`scrot`/`maim` dependency).
  */
 export class X11Backend implements GuiBackend {
   private readonly run: RunCommand;
@@ -344,6 +348,7 @@ export class X11Backend implements GuiBackend {
   private readonly override: OverrideMonitor | undefined;
   private readonly atspiA11y: ReturnType<typeof createAtspiA11yProvider>;
   private readonly spawnKeyWatcher: SpawnKeyWatcher;
+  private captureClient: X11CaptureClient | undefined;
   private keyWatcher: KeyWatcherProcess | undefined;
   private watcherStopped = false;
   private injectingKeyboard = false;
@@ -355,6 +360,7 @@ export class X11Backend implements GuiBackend {
     this.env = options.env ?? process.env;
     this.override = options.override;
     this.spawnKeyWatcher = options.spawnKeyWatcher ?? defaultSpawnKeyWatcher;
+    this.captureClient = options.captureClient;
     this.atspiA11y = createAtspiA11yProvider({
       ...(options.atspi !== undefined ? { client: options.atspi } : {}),
       env: this.env,
@@ -400,7 +406,18 @@ export class X11Backend implements GuiBackend {
     })();
   }
 
-  /** Kills the `xinput` key watcher (if running) and closes the AT-SPI2 client. */
+  /** Releases active native X11 capture / SHM resources without stopping the `xinput` watcher. */
+  releaseCapture(): void {
+    const client = this.captureClient;
+    this.captureClient = undefined;
+    try {
+      client?.close();
+    } catch {
+      // Already closed.
+    }
+  }
+
+  /** Kills the `xinput` key watcher, detaches native X11 SHM, and closes AT-SPI2. */
   stop(): void {
     this.watcherStopped = true;
     const proc = this.keyWatcher;
@@ -410,6 +427,7 @@ export class X11Backend implements GuiBackend {
     } catch {
       // Already exited.
     }
+    this.releaseCapture();
     this.atspiA11y.close();
   }
 
@@ -431,49 +449,45 @@ export class X11Backend implements GuiBackend {
       // different session, which this helper has no business reaching.
       throw new GuiBackendError("display_not_found", display);
     }
-    const png = await this.capture();
-    const size = pngSize(png);
-    if (size === null) {
-      throw new GuiBackendError("unsupported", "the capture is not a PNG");
+    const client = this.ensureCaptureClient();
+    const frame = await client.capture();
+    let width = frame.width;
+    let height = frame.height;
+    let rgba = frame.rgba;
+    let png: Uint8Array;
+    try {
+      png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
+      if (png.byteLength > MAX_PNG_BYTES && width > 1280) {
+        const fittedW = 1280;
+        const fittedH = Math.max(1, Math.round((height * fittedW) / width));
+        const scaled = downscaleRgba(rgba, width, height, fittedW, fittedH);
+        rgba.fill(0);
+        rgba = scaled;
+        width = fittedW;
+        height = fittedH;
+        png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
+      }
+    } finally {
+      rgba.fill(0);
+      frame.rgba.fill(0);
+    }
+    if (png.byteLength > MAX_PNG_BYTES) {
+      throw new GuiBackendError("unsupported", "the capture is too large");
     }
     return {
       png,
-      width: size.width,
-      height: size.height,
+      width,
+      height,
       display: this.displayId,
     };
   }
 
-  /**
-   * A capture of the whole screen. ImageMagick 6 has `import`, ImageMagick 7 has
-   * `magick import`; both write the PNG to stdout, so nothing touches the disk.
-   */
-  private async capture(): Promise<Uint8Array> {
-    const candidates: readonly (readonly string[])[] = [
-      ["import", "-window", "root", "-silent", "png:-"],
-      ["magick", "import", "-window", "root", "-silent", "png:-"],
-    ];
-    let last: GuiBackendError | undefined;
-    for (const cmd of candidates) {
-      try {
-        const result = await this.exec(cmd);
-        if (result.code !== 0 || result.stdout.byteLength === 0) {
-          last = new GuiBackendError(
-            "no_consent",
-            result.stderr.trim().slice(0, 200),
-          );
-          continue;
-        }
-        return result.stdout;
-      } catch (e) {
-        if (e instanceof GuiBackendError && e.code === "no_backend") {
-          last = e;
-          continue;
-        }
-        throw e;
-      }
-    }
-    throw last ?? new GuiBackendError("no_backend", "no capture tool");
+  private ensureCaptureClient(): X11CaptureClient {
+    this.captureClient ??= new X11NativeCapture({
+      ...(this.display !== undefined ? { display: this.display } : {}),
+      env: this.env,
+    });
+    return this.captureClient;
   }
 
   async mouse(request: MouseRequest): Promise<{ x: number; y: number }> {

@@ -4,7 +4,7 @@
  * proof uses. The view stays presentational — data and the send function come in as
  * props, so it renders and tests without a Hub.
  */
-import type { ScreenSessionGrant } from "@bokybot/client";
+import type { HubClient, ScreenSessionGrant } from "@bokybot/client";
 import type {
   Approval,
   ApprovalScope,
@@ -63,6 +63,8 @@ export interface ComposerSeed {
 }
 
 export interface ChatViewProps {
+  /** Optional Hub client for subscribing to ephemeral live screen preview frames in TracePanel. */
+  client?: Pick<HubClient, "watchScreenPreview"> | undefined;
   voice?: ChatVoice | undefined;
   conversations: readonly Conversation[];
   /**

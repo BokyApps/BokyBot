@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { encodePngRgba } from "../a11y/index.ts";
 import { MAX_PNG_BYTES } from "./def.ts";
-import { X11Backend } from "./helper-backend.ts";
+import { GuiBackendError, X11Backend } from "./helper-backend.ts";
 import { backendFor } from "./helper-cli.ts";
 import { OverrideMonitor } from "./override.ts";
 import {
@@ -1124,5 +1124,236 @@ describe("RA-11 backend selection", () => {
   test("X11 is the fallback, and no display at all is nothing", () => {
     expect(backendFor({ DISPLAY: ":0" })).toBeInstanceOf(X11Backend);
     expect(backendFor({})).toBeNull();
+  });
+});
+
+describe("3-tier Wayland capture cascade", () => {
+  test("Tier 1A native screencopy wins on Umbriel and preserves cold-start HiDPI RGBA downscaling", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let scCalls = 0;
+    let pwCalls = 0;
+    let scClosed = false;
+    const rgba = new Uint8Array(288 * 180 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = 30;
+      rgba[i + 1] = 140;
+      rgba[i + 2] = 220;
+      rgba[i + 3] = 255;
+    }
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      umbrielQuery: async (cmd) =>
+        cmd === "windows"
+          ? []
+          : [
+              {
+                name: "eDP-1",
+                description: "OLED",
+                enabled: true,
+                focused: true,
+                position: { x: 0, y: 0 },
+                logical_size: { width: 173, height: 108 },
+              },
+            ],
+      screencopy: {
+        async capture() {
+          scCalls += 1;
+          return { rgba, width: 288, height: 180, display: "eDP-1" };
+        },
+        close() {
+          scClosed = true;
+        },
+      },
+      pipewire: {
+        isAvailable: () => true,
+        async capture() {
+          pwCalls += 1;
+          throw new Error("should not reach Tier 1B");
+        },
+        onSessionClosed() {},
+        close() {},
+      },
+    });
+
+    const shot = await client.screenshot();
+    expect(scCalls).toBe(1);
+    expect(pwCalls).toBe(0);
+    expect(shot.width).toBe(173);
+    expect(shot.height).toBe(108);
+    expect(shot.display).toBe("eDP-1");
+    client.close();
+    expect(scClosed).toBe(true);
+  });
+
+  test("falls back from Tier 1A (no_backend) to Tier 1B PipeWire capture, and closes cleanly", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let scCalls = 0;
+    let pwCalls = 0;
+    let pwClosed = false;
+    const rgba = new Uint8Array(4 * 2 * 4).fill(255);
+
+    const client = backend(fakeBus, dir, {
+      screencopy: {
+        async capture() {
+          scCalls += 1;
+          throw new GuiBackendError("no_backend", "no screencopy on GNOME");
+        },
+        close() {},
+      },
+      pipewire: {
+        isAvailable: () => true,
+        async capture() {
+          pwCalls += 1;
+          return { rgba, width: 4, height: 2 };
+        },
+        onSessionClosed() {},
+        close() {
+          pwClosed = true;
+        },
+      },
+    });
+
+    const shot1 = await client.screenshot();
+    const shot2 = await client.screenshot();
+    expect(shot1.width).toBe(4);
+    expect(shot1.height).toBe(2);
+    expect(shot2.width).toBe(4);
+    // Tier 1A latched unavailable after first no_backend; Tier 1B handled both frames.
+    expect(scCalls).toBe(1);
+    expect(pwCalls).toBe(2);
+    client.close();
+    expect(pwClosed).toBe(true);
+  });
+
+  test("falls back through Tier 1A and Tier 1B to Tier 1C portal Screenshot when both unavailable", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    const shotFile = join(dir.runtime, "fallback.png");
+    writeFileSync(shotFile, png(640, 480));
+    const portal = new FakePortal({
+      screenshotUri: pathToFileURL(shotFile).href,
+    });
+    portal.install(fakeBus);
+
+    const client = backend(fakeBus, dir, {
+      screencopy: {
+        async capture() {
+          throw new GuiBackendError("no_backend", "none");
+        },
+        close() {},
+      },
+      pipewire: {
+        isAvailable: () => false,
+        async capture() {
+          throw new GuiBackendError("no_backend", "none");
+        },
+        onSessionClosed() {},
+        close() {},
+      },
+    });
+
+    const shot = await client.screenshot();
+    expect(shot.width).toBe(640);
+    expect(shot.height).toBe(480);
+    expect(portal.calls.some((c) => c.member === "Screenshot")).toBe(true);
+  });
+
+  test("matches KDE/GNOME display.name for HiDPI downscaling, zeroes raw RGBA, and resets unavailable flags on releaseCapture/close", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let failFirst = true;
+    let scCalls = 0;
+    const rawPixels = new Uint8Array(288 * 180 * 4).fill(200);
+
+    const client = backend(fakeBus, dir, {
+      env: {
+        WAYLAND_DISPLAY: "wayland-1",
+        XDG_CURRENT_DESKTOP: "Hyprland",
+        HYPRLAND_INSTANCE_SIGNATURE: "sig-1",
+      },
+      hyprlandQuery: async (cmd) =>
+        cmd === "j/clients"
+          ? "[]"
+          : JSON.stringify([
+              {
+                id: 0,
+                name: "eDP-1",
+                description: "Built-in OLED",
+                x: 0,
+                y: 0,
+                width: 288,
+                height: 180,
+                scale: 288 / 173,
+                focused: true,
+                disabled: false,
+                transform: 0,
+              },
+            ]),
+      screencopy: {
+        async capture(display) {
+          scCalls += 1;
+          if (failFirst) {
+            failFirst = false;
+            throw new GuiBackendError("no_backend", "transient disconnect");
+          }
+          return {
+            rgba: rawPixels,
+            width: 288,
+            height: 180,
+            display: display ?? "eDP-1",
+          };
+        },
+        close() {},
+      },
+      pipewire: {
+        isAvailable: () => false,
+        async capture() {
+          throw new GuiBackendError("no_backend", "none");
+        },
+        onSessionClosed() {},
+        close() {},
+      },
+    });
+
+    // Seed KDE/GNOME-style display list where id="0" and name="eDP-1"
+    (
+      client as unknown as {
+        lastDisplays: Array<{
+          id: string;
+          name: string;
+          width: number;
+          height: number;
+          primary: boolean;
+        }>;
+      }
+    ).lastDisplays = [
+      { id: "0", name: "eDP-1", width: 173, height: 108, primary: true },
+    ];
+
+    // First call triggers transient no_backend on Tier 1A (would latch screencopyUnavailable).
+    const portal = new FakePortal({
+      screenshotUri: pathToFileURL(join(dir.runtime, "fallback2.png")).href,
+    });
+    writeFileSync(join(dir.runtime, "fallback2.png"), png(32, 32));
+    portal.install(fakeBus);
+    await client.screenshot();
+    expect(scCalls).toBe(1);
+
+    // releaseCapture() resets screencopyUnavailable so Tier 1A runs again!
+    client.releaseCapture();
+    const shot = await client.screenshot();
+    expect(scCalls).toBe(2);
+    expect(shot.width).toBe(173);
+    expect(shot.height).toBe(108);
+    expect(rawPixels.every((b) => b === 0)).toBe(true);
+    client.close();
   });
 });

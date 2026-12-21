@@ -265,9 +265,34 @@ const samples: Record<
       params: { tunnelId: "dtl_abcdefghijklmnopqrstuvwx", reason: "done" },
       result: { ok: true },
     },
+    "screen.preview.frame": {
+      params: {
+        sessionId: "sp_1",
+        seq: 1,
+        ts: 1_791_000_011_000,
+        status: "frame",
+        mediaType: "image/png",
+        data: "aGVsbG8=",
+        width: 640,
+        height: 360,
+      },
+    },
     ping: { params: { t: 1 }, result: { t: 2 } },
   },
   HubToNode: {
+    "screen.preview.start": {
+      params: {
+        sessionId: "sp_1",
+        maxFps: 2,
+        maxWidth: 960,
+        maxBytes: 262_144,
+      },
+      result: { ok: true },
+    },
+    "screen.preview.stop": {
+      params: { sessionId: "sp_1", reason: "unwatched" },
+      result: { ok: true },
+    },
     "node.update": {
       params: {
         updateId: f.deviceUpdate.updateId,
@@ -419,6 +444,22 @@ const samples: Record<
     ping: { params: {}, result: { t: 2 } },
   },
   ClientToHub: {
+    "brain.computerUse.get": {
+      params: {},
+      result: { brain: null },
+    },
+    "brain.computerUse.set": {
+      params: { brain: null },
+      result: { brain: null },
+    },
+    "screen.preview.watch": {
+      params: { deviceId: f.ids.vm, conversationId: f.ids.conversation },
+      result: { ok: true, expiresAt: 1_791_000_611_000 },
+    },
+    "screen.preview.unwatch": {
+      params: { deviceId: f.ids.vm, conversationId: f.ids.conversation },
+      result: { ok: true },
+    },
     "device.update.status": {
       params: {},
       result: {
@@ -3079,6 +3120,19 @@ const samples: Record<
         data: "aGVsbG8=",
         width: 1280,
         height: 800,
+      },
+    },
+    "screen.preview.frame": {
+      params: {
+        deviceId: f.ids.vm,
+        conversationId: f.ids.conversation,
+        seq: 1,
+        ts: 1_791_000_011_000,
+        status: "frame",
+        mediaType: "image/png",
+        data: "aGVsbG8=",
+        width: 640,
+        height: 360,
       },
     },
     "takeover.ended": {

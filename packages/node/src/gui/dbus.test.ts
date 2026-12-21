@@ -2,7 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connectSessionBus, DBusError, type DuplexLike } from "./dbus.ts";
+import {
+  connectSessionBus,
+  DBusError,
+  type DuplexLike,
+  parseCmsgRightsFds,
+} from "./dbus.ts";
 import {
   DBusFrameDecoder,
   type DBusMessageIn,
@@ -752,5 +757,328 @@ describe("RA-11a sender checks", () => {
     expect(
       bus.received.filter((message) => message.member === "Echo"),
     ).toHaveLength(0);
+  });
+});
+
+// ── UNIX FD passing (SCM_RIGHTS) ─────────────────────────────────────────────
+
+describe("D-Bus UNIX_FDS ('h') and SCM_RIGHTS FD passing", () => {
+  test("HEADER_UNIX_FDS (9) and 'h' index round-trip through encodeMessage/decodeMessage", () => {
+    const encoded = encodeMessage({
+      type: 2,
+      serial: 11,
+      replySerial: 3,
+      sender: ":1.9",
+      destination: ":1.1",
+      signature: "h",
+      body: [0],
+      unixFds: 1,
+    });
+    const decoded = decodeMessage(encoded);
+    expect(decoded.signature).toBe("h");
+    expect(decoded.body).toEqual([0]);
+    expect(decoded.unixFds).toBe(1);
+  });
+
+  test("parseCmsgRightsFds extracts LP64 SCM_RIGHTS FDs across aligned cmsghdr entries", () => {
+    // First cmsghdr: SOL_SOCKET (1), SCM_RIGHTS (1), 2 fds (42, 43) => cmsg_len = 24
+    // Second cmsghdr at offset 24: non-rights (ignored), cmsg_len = 20 => aligned 24
+    // Third cmsghdr at offset 48: SOL_SOCKET (1), SCM_RIGHTS (1), 1 fd (99) => cmsg_len = 20
+    const buf = new Uint8Array(72);
+    const view = new DataView(buf.buffer);
+    // #1
+    view.setBigUint64(0, 24n, true);
+    view.setInt32(8, 1, true);
+    view.setInt32(12, 1, true);
+    view.setInt32(16, 42, true);
+    view.setInt32(20, 43, true);
+    // #2 (non-SCM_RIGHTS)
+    view.setBigUint64(24, 20n, true);
+    view.setInt32(32, 1, true);
+    view.setInt32(36, 2, true);
+    view.setInt32(40, 777, true);
+    // #3
+    view.setBigUint64(48, 20n, true);
+    view.setInt32(56, 1, true);
+    view.setInt32(60, 1, true);
+    view.setInt32(64, 99, true);
+
+    expect(parseCmsgRightsFds(buf, 68)).toEqual([42, 43, 99]);
+  });
+
+  function makeFakeFdSocket(options: { agreeUnixFd?: boolean } = {}) {
+    const dataListeners = new Set<
+      (chunk: Uint8Array, fds?: readonly number[]) => void
+    >();
+    const errorListeners = new Set<(err: Error) => void>();
+    const closeListeners = new Set<() => void>();
+    const closedFds: number[] = [];
+    const sentTexts: string[] = [];
+    let rxAuth = "";
+    let begun = false;
+    let nextSerial = 100;
+    const decoder = new DBusFrameDecoder();
+    const decoderText = new TextDecoder();
+
+    const emitData = (chunk: Uint8Array, fds?: readonly number[]) => {
+      for (const l of [...dataListeners]) l(chunk, fds);
+    };
+
+    const socket: DuplexLike = {
+      supportsUnixFd: true,
+      closeFd(fd: number) {
+        closedFds.push(fd);
+      },
+      write(chunk: Uint8Array | string) {
+        const bytes =
+          typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk;
+        if (!begun) {
+          rxAuth += decoderText.decode(bytes);
+          sentTexts.push(decoderText.decode(bytes));
+          if (
+            rxAuth.includes("AUTH EXTERNAL") &&
+            !rxAuth.includes("NEGOTIATE") &&
+            !rxAuth.includes("BEGIN")
+          ) {
+            queueMicrotask(() =>
+              emitData(
+                new TextEncoder().encode(
+                  "OK 0123456789abcdef0123456789abcdef\r\n",
+                ),
+              ),
+            );
+          } else if (
+            rxAuth.includes("NEGOTIATE_UNIX_FD\r\n") &&
+            !rxAuth.includes("BEGIN")
+          ) {
+            queueMicrotask(() =>
+              emitData(
+                new TextEncoder().encode(
+                  options.agreeUnixFd === false
+                    ? "ERROR unix fd unsupported\r\n"
+                    : "AGREE_UNIX_FD\r\n",
+                ),
+              ),
+            );
+          }
+          if (rxAuth.includes("BEGIN\r\n")) {
+            begun = true;
+          }
+          return;
+        }
+        for (const msg of decoder.push(bytes)) {
+          if (msg.member === "Hello") {
+            queueMicrotask(() =>
+              emitData(
+                encodeMessage({
+                  type: 2,
+                  serial: nextSerial++,
+                  replySerial: msg.serial,
+                  sender: "org.freedesktop.DBus",
+                  destination: ":1.42",
+                  signature: "s",
+                  body: [":1.42"],
+                }),
+              ),
+            );
+          } else if (
+            msg.member === "AddMatch" ||
+            msg.member === "RemoveMatch"
+          ) {
+            queueMicrotask(() =>
+              emitData(
+                encodeMessage({
+                  type: 2,
+                  serial: nextSerial++,
+                  replySerial: msg.serial,
+                  sender: "org.freedesktop.DBus",
+                  destination: ":1.42",
+                  signature: "",
+                  body: [],
+                }),
+              ),
+            );
+          } else if (msg.member === "OpenPipeWireRemote") {
+            queueMicrotask(() =>
+              emitData(
+                encodeMessage({
+                  type: 2,
+                  serial: nextSerial++,
+                  replySerial: msg.serial,
+                  sender: ":1.99",
+                  destination: ":1.42",
+                  signature: "h",
+                  body: [0],
+                  unixFds: 1,
+                }),
+                [55],
+              ),
+            );
+          }
+        }
+      },
+      on(event, listener) {
+        if (event === "data") {
+          dataListeners.add(
+            listener as (chunk: Uint8Array, fds?: readonly number[]) => void,
+          );
+        } else if (event === "error") {
+          errorListeners.add(listener as (err: Error) => void);
+        } else if (event === "close") {
+          closeListeners.add(listener as () => void);
+        }
+      },
+      off(event, listener) {
+        if (event === "data") {
+          dataListeners.delete(
+            listener as (chunk: Uint8Array, fds?: readonly number[]) => void,
+          );
+        } else if (event === "error") {
+          errorListeners.delete(listener as (err: Error) => void);
+        } else if (event === "close") {
+          closeListeners.delete(listener as () => void);
+        }
+      },
+      destroy() {
+        for (const l of [...closeListeners]) l();
+      },
+    };
+    return { socket, emitData, closedFds, sentTexts };
+  }
+
+  test("negotiates NEGOTIATE_UNIX_FD and delivers SCM_RIGHTS FDs on DBusReply", async () => {
+    const fake = makeFakeFdSocket({ agreeUnixFd: true });
+    const conn = await connectSessionBus({
+      address: "unix:path=/fake/bus",
+      uid: TEST_UID,
+      unixFd: true,
+      connect: async () => fake.socket,
+    });
+    expect(conn.unixFdSupported).toBe(true);
+    const reply = await conn.call({
+      destination: ":1.99",
+      path: "/org/freedesktop/portal/desktop",
+      interface: "org.freedesktop.portal.ScreenCast",
+      member: "OpenPipeWireRemote",
+      signature: "oa{sv}",
+      body: ["/session/1", new Map()],
+    });
+    expect(reply.signature).toBe("h");
+    expect(reply.body).toEqual([0]);
+    expect(reply.fds).toEqual([55]);
+    expect(fake.closedFds).toEqual([]);
+    conn.close();
+  });
+
+  test("gracefully falls back when bus answers ERROR to NEGOTIATE_UNIX_FD", async () => {
+    const fake = makeFakeFdSocket({ agreeUnixFd: false });
+    const conn = await connectSessionBus({
+      address: "unix:path=/fake/bus",
+      uid: TEST_UID,
+      unixFd: true,
+      connect: async () => fake.socket,
+    });
+    expect(conn.unixFdSupported).toBe(false);
+    conn.close();
+  });
+
+  test("auto-closes unclaimed FDs on unmatched reply, parse error, and connection close", async () => {
+    const fake = makeFakeFdSocket({ agreeUnixFd: true });
+    const conn = await connectSessionBus({
+      address: "unix:path=/fake/bus",
+      uid: TEST_UID,
+      unixFd: true,
+      connect: async () => fake.socket,
+    });
+
+    // 1. Unmatched METHOD_RETURN carrying an FD must auto-close it.
+    fake.emitData(
+      encodeMessage({
+        type: 2,
+        serial: 500,
+        replySerial: 9999,
+        sender: ":1.99",
+        destination: ":1.42",
+        signature: "h",
+        body: [0],
+        unixFds: 1,
+      }),
+      [71],
+    );
+    expect(fake.closedFds).toEqual([71]);
+
+    // 2. FD queued with incomplete message must auto-close on connection.close().
+    fake.emitData(new Uint8Array([0x6c, 2, 0, 1]), [72, 73]);
+    conn.close();
+    expect(fake.closedFds).toEqual([71, 72, 73]);
+  });
+
+  test("always closes FDs in finally even when a signal subscriber or method handler matches", async () => {
+    const fake = makeFakeFdSocket({ agreeUnixFd: true });
+    const conn = await connectSessionBus({
+      address: "unix:path=/fake/bus",
+      uid: TEST_UID,
+      unixFd: true,
+      connect: async () => fake.socket,
+    });
+
+    let signalSeen = false;
+    await conn.onSignal(
+      {
+        path: "/org/example/Sig",
+        interface: "org.example.Iface",
+        member: "Ping",
+      },
+      () => {
+        signalSeen = true;
+      },
+    );
+
+    let callSeen = false;
+    conn.exportObject("/org/example/Obj", "org.example.Iface", {
+      Echo: async () => {
+        callSeen = true;
+        return { signature: "", body: [] };
+      },
+    });
+
+    // Matched signal carrying an FD must close the FD after dispatch.
+    fake.emitData(
+      encodeMessage({
+        type: 4,
+        serial: 601,
+        sender: ":1.99",
+        path: "/org/example/Sig",
+        interface: "org.example.Iface",
+        member: "Ping",
+        signature: "h",
+        body: [0],
+        unixFds: 1,
+      }),
+      [81],
+    );
+    expect(signalSeen).toBe(true);
+    expect(fake.closedFds).toEqual([81]);
+
+    // Matched method call carrying an FD must close the FD in finally.
+    fake.emitData(
+      encodeMessage({
+        type: 1,
+        serial: 602,
+        sender: ":1.99",
+        destination: ":1.42",
+        path: "/org/example/Obj",
+        interface: "org.example.Iface",
+        member: "Echo",
+        signature: "h",
+        body: [0],
+        unixFds: 1,
+      }),
+      [82],
+    );
+    await Bun.sleep(10);
+    expect(callSeen).toBe(true);
+    expect(fake.closedFds).toEqual([81, 82]);
+    conn.close();
   });
 });

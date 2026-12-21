@@ -341,8 +341,11 @@ export function buildXkbKeymap(keysyms: readonly number[]): KeymapBuild {
 // ── Wayland UNIX socket transport (injectable + Linux libc SCM_RIGHTS) ────────
 
 export interface WaylandTransport {
-  /** Sends raw Wayland wire bytes, optionally passing one keymap payload as an SCM_RIGHTS fd. */
-  send(bytes: Uint8Array, keymapPayload?: Uint8Array): void;
+  /**
+   * Sends raw Wayland wire bytes, optionally passing either a keymap payload (converted to
+   * a temporary read-only fd) or an existing caller-owned `fdToSend` via `SCM_RIGHTS`.
+   */
+  send(bytes: Uint8Array, keymapPayload?: Uint8Array, fdToSend?: number): void;
   /** Reads available bytes from the socket, waiting up to `timeoutMs`. */
   recv(timeoutMs: number): Promise<Uint8Array>;
   close(): void;
@@ -393,7 +396,7 @@ const MSG_NOSIGNAL = 0x4000;
 const POLLIN = 0x0001;
 const UNIX_PATH_MAX = 108;
 
-interface LibcWayland {
+export interface LibcWayland {
   socket(domain: number, type: number, protocol: number): number;
   connect(fd: number, addr: Uint8Array, addrlen: number): number;
   sendmsg(fd: number, msg: Uint8Array, flags: number): number | bigint;
@@ -407,14 +410,14 @@ interface LibcWayland {
   close(fd: number): number;
 }
 
-interface LoadedLibc {
+export interface LoadedLibc {
   readonly symbols: LibcWayland;
   readonly ptr: typeof import("bun:ffi").ptr;
 }
 
 let cachedLibc: LoadedLibc | null | undefined;
 
-function loadLibcWayland(): LoadedLibc | null {
+export function loadLibcWayland(): LoadedLibc | null {
   if (cachedLibc !== undefined) return cachedLibc;
   cachedLibc = null;
   if (
@@ -574,11 +577,13 @@ export function createLibcWaylandTransport(
 
   let closed = false;
   return {
-    send(bytes, keymapPayload) {
+    send(bytes, keymapPayload, fdToSend) {
       if (closed) {
         throw new GuiBackendError("no_backend", "Wayland socket is closed");
       }
-      if (keymapPayload !== undefined) {
+      if (fdToSend !== undefined) {
+        sendUnixMessage(libc, fd, bytes, fdToSend);
+      } else if (keymapPayload !== undefined) {
         const keymapFd = createKeymapFd(keymapPayload, runtimeDir);
         try {
           sendUnixMessage(libc, fd, bytes, keymapFd);
@@ -599,11 +604,22 @@ export function createLibcWaylandTransport(
       const pfdView = new DataView(pfd.buffer);
       pfdView.setInt32(0, fd, true);
       pfdView.setInt16(4, POLLIN, true);
-      const ready = libc.symbols.poll(
-        pfd,
-        1,
-        Math.max(1, Math.min(timeoutMs, 60_000)),
-      );
+      const boundedTimeout = Math.max(1, Math.min(timeoutMs, 60_000));
+      const deadline = Date.now() + boundedTimeout;
+      let ready = 0;
+      while (true) {
+        if (closed) {
+          throw new GuiBackendError("no_backend", "Wayland socket is closed");
+        }
+        pfdView.setInt16(6, 0, true);
+        ready = libc.symbols.poll(pfd, 1, 0);
+        if (ready !== 0) break;
+        if (Date.now() >= deadline) break;
+        await Bun.sleep(2);
+      }
+      if (closed) {
+        throw new GuiBackendError("no_backend", "Wayland socket is closed");
+      }
       if (ready <= 0) {
         throw new GuiBackendError(
           "no_backend",

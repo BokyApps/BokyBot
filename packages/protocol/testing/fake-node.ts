@@ -101,6 +101,9 @@ import type {
   ResultOf,
   RpcId,
   SandboxMode,
+  ScreenPreviewNodeFrame,
+  ScreenPreviewStartParams,
+  ScreenPreviewStopParams,
   ToolCallId,
   ToolCallParams,
   ToolDef,
@@ -287,6 +290,8 @@ export interface FakeNodeOptions {
   protocolVersion?: number;
   /** The node's own sandbox ceiling, sent in `node.hello` (SB-03b). Default: not sent. */
   maxSandboxMode?: SandboxMode;
+  /** Optional feature flags sent in `node.hello.features` (e.g. `screen.preview`). */
+  features?: string[];
   /** Give up connecting after this long (default 5000). */
   connectTimeoutMs?: number;
 }
@@ -1079,9 +1084,14 @@ export class FakeNode {
     | undefined;
   private helloResult: ResultOf<typeof NodeToHub, "node.hello"> | undefined;
   private readonly maxSandboxMode: SandboxMode | undefined;
+  private readonly features: string[] | undefined;
+  readonly screenPreviewStarts: ScreenPreviewStartParams[] = [];
+  readonly screenPreviewStops: ScreenPreviewStopParams[] = [];
+  screenPreviewStartOk = true;
 
   private constructor(options: FakeNodeOptions) {
     this.maxSandboxMode = options.maxSandboxMode;
+    this.features = options.features;
     this.url = options.url;
     this.token = options.token ?? DEFAULT_NODE_TOKEN;
     this.device = DeviceInfo.parse(options.device ?? sample.vmInfo);
@@ -1324,6 +1334,12 @@ export class FakeNode {
     this.notify();
   }
 
+  /** One live screen preview frame or status notification from the node. */
+  sendScreenPreviewFrame(frame: ScreenPreviewNodeFrame): void {
+    this.send(encodeNotification(NodeToHub, "screen.preview.frame", frame));
+    this.notify();
+  }
+
   /** Tells the Hub the page wait ended (best effort, once per help). */
   async closeTakeover(
     callId: ToolCallId,
@@ -1432,6 +1448,7 @@ export class FakeNode {
         ...(this.maxSandboxMode === undefined
           ? {}
           : { maxSandboxMode: this.maxSandboxMode }),
+        ...(this.features === undefined ? {} : { features: this.features }),
       });
       if (hello.protocolVersion !== PROTOCOL_VERSION) {
         throw new RpcError(
@@ -1794,6 +1811,20 @@ export class FakeNode {
         this.recordTakeover(msg.params.callId, { kind: "unwatch" });
         this.send(
           encodeResult(HubToNode, "takeover.unwatch", msg.id, { ok: true }),
+        );
+        return;
+      case "screen.preview.start":
+        this.screenPreviewStarts.push(msg.params);
+        this.send(
+          encodeResult(HubToNode, "screen.preview.start", msg.id, {
+            ok: this.screenPreviewStartOk,
+          }),
+        );
+        return;
+      case "screen.preview.stop":
+        this.screenPreviewStops.push(msg.params);
+        this.send(
+          encodeResult(HubToNode, "screen.preview.stop", msg.id, { ok: true }),
         );
         return;
       case "takeover.input":

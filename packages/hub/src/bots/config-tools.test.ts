@@ -212,6 +212,9 @@ const SAMPLE: Record<keyof typeof CONFIG_ACTIONS, Record<string, unknown>> = {
   "brain.approval.set": {
     brain: { kind: "api", providerId: "prv_sample", model: "mock-1" },
   },
+  "brain.computerUse.set": {
+    brain: { kind: "api", providerId: "prv_sample", model: "mock-1" },
+  },
   "runtime.install": { runtimeId: "codex" },
   "runtime.check": {},
   "runtime.account.rename": {
@@ -305,6 +308,7 @@ describe("OB-52: the reviewed action table", () => {
     for (const method of [
       "runtime.enable",
       "brain.approval.set",
+      "brain.computerUse.set",
       "runtime.install",
       "runtime.check",
       "runtime.account.rename",

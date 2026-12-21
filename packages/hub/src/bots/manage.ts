@@ -20,6 +20,7 @@ import {
   type GitAccountId,
   type GitProviderKind,
   hasControlChars,
+  isOpenRouterDecisionModel,
   LIMITS,
   ManagedRuntimeId,
   type ModelPresetId,
@@ -488,6 +489,11 @@ export function createBotManager(options: BotManagerOptions): {
     if (brain.kind === "api") {
       if (!brain.providerId) return { brain: { kind: "api" } };
       if (!brain.model) throw invalid("brain: choose one of its models");
+      if (isOpenRouterDecisionModel(brain.model)) {
+        throw invalid(
+          "brain: OpenRouter Decision models use /api/v1/decisions and belong in the Computer Use brain slot",
+        );
+      }
       return {
         brain: { kind: "api" },
         model: { providerId: brain.providerId, model: brain.model },

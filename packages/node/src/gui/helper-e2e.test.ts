@@ -122,8 +122,8 @@ describe("N-20 GUI control, end to end", () => {
     const { run } = harness(backend);
     const result = await run("gui_screenshot", {});
     expect(result.status).toBe("ok");
-    // The guard reads the window list before any pixel is captured (SEC-40).
-    expect(asked).toEqual(["windows", "screenshot"]);
+    // Both node-side guard and helper-side pre+post TOCTOU gate check windows around capture (SEC-40).
+    expect(asked).toEqual(["windows", "windows", "screenshot", "windows"]);
     const image = result.images?.[0];
     expect(image?.mediaType).toBe("image/png");
     expect(Array.from(readFileSync(image?.path ?? ""))).toEqual(

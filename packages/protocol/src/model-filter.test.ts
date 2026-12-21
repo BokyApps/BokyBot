@@ -63,6 +63,15 @@ test("thirty models start enabled and larger catalogs default to curated chat mo
   expect(filtered.ids).not.toContain("text-embedding-3-large");
   expect(filtered.ids).not.toContain("tts-1");
   expect(filtered.ids.length).toBeLessThanOrEqual(13);
+
+  const withDecision = defaultModelFilter([
+    ...hugeCatalog,
+    "~typesafe/jev-latest",
+    "~google/gemini-decision-latest",
+  ]);
+  expect(withDecision.ids).toContain("~typesafe/jev-latest");
+  expect(withDecision.ids).toContain("~google/gemini-decision-latest");
+  expect(withDecision.ids).toContain("anthropic/claude-sonnet-4-5");
 });
 
 test("filter ids and counts are bounded and control characters are refused", () => {

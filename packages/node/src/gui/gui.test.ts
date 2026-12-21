@@ -558,3 +558,86 @@ describe("N-20 default endpoint", () => {
     ).toBe("\\\\.\\pipe\\bokybot-gui-alice");
   });
 });
+
+describe("GUI tool wait options (change / settle)", () => {
+  test("gui_screenshot(wait='change') delegates to wait_screen and returns the settled image", async () => {
+    const h = harness({
+      reply: (req) => {
+        if (req.op === "windows") {
+          return { id: req.id, ok: true, displays: [], windows: [] };
+        }
+        if (req.op === "wait_screen") {
+          return {
+            id: req.id,
+            ok: true,
+            settled: false,
+            changed: true,
+            diffPct: 14.5,
+            elapsedMs: 120,
+            seq: 2,
+            width: 800,
+            height: 600,
+            display: "eDP-1",
+            png: PNG_B64,
+          };
+        }
+        return { id: req.id, ok: true };
+      },
+    });
+    const out = await h.run("gui_screenshot", {
+      wait: "change",
+      waitTimeoutMs: 2_000,
+    });
+    expect(out.status).toBe("ok");
+    expect(out.output).toContain("screen changed in 120ms (14.5% diff)");
+    expect(out.images).toHaveLength(1);
+    expect(h.requests.map((r) => r.op)).toEqual(["windows", "wait_screen"]);
+  });
+
+  test("gui_mouse and gui_keyboard run follow-up wait_screen when wait='settle'", async () => {
+    const h = harness({
+      reply: (req) => {
+        if (req.op === "windows") {
+          return { id: req.id, ok: true, displays: [], windows: [] };
+        }
+        if (req.op === "mouse") {
+          return { id: req.id, ok: true, x: 50, y: 60 };
+        }
+        if (req.op === "keyboard") {
+          return { id: req.id, ok: true };
+        }
+        if (req.op === "wait_screen") {
+          return {
+            id: req.id,
+            ok: true,
+            settled: true,
+            changed: true,
+            diffPct: 5.0,
+            elapsedMs: 310,
+            seq: 3,
+            width: 800,
+            height: 600,
+          };
+        }
+        return { id: req.id, ok: true };
+      },
+    });
+    const clickOut = await h.run("gui_mouse", {
+      action: "click",
+      x: 50,
+      y: 60,
+      wait: "settle",
+      waitTimeoutMs: 1_500,
+    });
+    expect(clickOut.status).toBe("ok");
+    expect(clickOut.output).toContain("screen settled in 310ms");
+
+    const keyOut = await h.run("gui_keyboard", {
+      action: "press",
+      key: "enter",
+      wait: "settle",
+    });
+    expect(keyOut.status).toBe("ok");
+    expect(keyOut.output).toContain("screen settled in 310ms");
+  });
+});

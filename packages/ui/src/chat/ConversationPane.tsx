@@ -169,6 +169,7 @@ export function ConversationPane({
   onShareApplied,
   onChangeBrain,
   brainClient,
+  client,
   me,
   xPosts,
   taskByConversation,
@@ -197,6 +198,7 @@ export function ConversationPane({
   onShareApplied: ChatViewProps["onShareApplied"];
   onChangeBrain: ChatViewProps["onChangeBrain"];
   brainClient: ChatViewProps["brainClient"];
+  client?: ChatViewProps["client"];
   me: ChatViewProps["me"];
   xPosts: ChatViewProps["xPosts"];
   taskByConversation?: ChatViewProps["taskByConversation"];
@@ -1444,6 +1446,8 @@ export function ConversationPane({
           onStop={onStopRun}
           stopping={stoppingRunId === trace.runId}
           stopError={stopError}
+          client={client}
+          conversationId={selected?.id}
         />
       ) : null}
       {lightbox ? (

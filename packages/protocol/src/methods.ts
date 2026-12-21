@@ -40,6 +40,18 @@ import {
   untrustedText,
 } from "./common.ts";
 import {
+  ScreenPreviewClientFrame,
+  ScreenPreviewNodeFrame,
+  ScreenPreviewStartParams,
+  ScreenPreviewStartResult,
+  ScreenPreviewStopParams,
+  ScreenPreviewStopResult,
+  ScreenPreviewUnwatchParams,
+  ScreenPreviewUnwatchResult,
+  ScreenPreviewWatchParams,
+  ScreenPreviewWatchResult,
+} from "./computer-use.ts";
+import {
   AgentMailStatusView,
   BotEmailPurelymailConnectParams,
   BotEmailPurelymailSyncResult,
@@ -723,6 +735,11 @@ export const NodeToHub = {
    */
   "takeover.frame": notification(TakeoverFrame.extend({ callId: ToolCallId })),
   /**
+   * Ephemeral live screen preview frame sent only while a Hub viewer is watching an
+   * authorized screen session or active screen tool call. Never persisted.
+   */
+  "screen.preview.frame": notification(ScreenPreviewNodeFrame),
+  /**
    * RD-01: the node's page wait ended (Done, Cancel, expiry or the run stopping). A request
    * so the node knows the Hub resolved the card before it reports the tool result.
    */
@@ -877,6 +894,16 @@ export const HubToNode = {
   "takeover.unwatch": request(
     z.object({ callId: ToolCallId, helpId: BrowserHelpId }),
     z.object({ ok: z.literal(true) }),
+  ),
+  /** Start demand-driven live screen preview streaming (requires `screen.preview` feature). */
+  "screen.preview.start": request(
+    ScreenPreviewStartParams,
+    ScreenPreviewStartResult,
+  ),
+  /** Stop live screen preview streaming immediately. */
+  "screen.preview.stop": request(
+    ScreenPreviewStopParams,
+    ScreenPreviewStopResult,
   ),
   /**
    * RD-01: one input event from the person. The node validates it again (normalised points,
@@ -1458,6 +1485,16 @@ export const ClientToHub = {
     z.object({ brain: BotBrain.nullable() }),
     z.object({ brain: BotBrain.nullable() }),
   ),
+  /** Hub-wide Computer Use brain slot for fast screen grounding and visual checks; null means each bot uses its own brain. */
+  "brain.computerUse.get": request(
+    z.object({}),
+    z.object({ brain: BotBrain.nullable() }),
+  ),
+  /** Set or clear the Computer Use brain. Owner only, accepts any ready API or harness brain (no gatekeeping). */
+  "brain.computerUse.set": request(
+    z.object({ brain: BotBrain.nullable() }),
+    z.object({ brain: BotBrain.nullable() }),
+  ),
   /** Toggle whether background tasks on a brain may spawn a swarm of workers. */
   "brain.swarm.set": request(
     z.object({ brain: BrainRef, allowSwarm: z.boolean() }),
@@ -1752,6 +1789,16 @@ export const ClientToHub = {
   "takeover.leave": request(
     z.object({ helpId: BrowserHelpId }),
     z.object({ ok: z.literal(true) }),
+  ),
+  /** Watch ephemeral live screen preview frames for an owned device with an active screen session or screen call. */
+  "screen.preview.watch": request(
+    ScreenPreviewWatchParams,
+    ScreenPreviewWatchResult,
+  ),
+  /** Stop watching live screen preview frames for a device/conversation. */
+  "screen.preview.unwatch": request(
+    ScreenPreviewUnwatchParams,
+    ScreenPreviewUnwatchResult,
   ),
   /**
    * RD-01: the person hands the page back (`done`) or says they could not help (`cancel`).
@@ -3773,6 +3820,8 @@ export const HubToClient = {
    * a late frame is worthless, so it is never retried or logged.
    */
   "takeover.frame": notification(TakeoverFrame),
+  /** Ephemeral live screen preview frame forwarded only to authorized owner watchers. */
+  "screen.preview.frame": notification(ScreenPreviewClientFrame),
   /** RD-01: the session this connection was watching is over (or another took over). */
   "takeover.ended": notification(
     z.object({ helpId: BrowserHelpId, reason: TakeoverEndReason }),
