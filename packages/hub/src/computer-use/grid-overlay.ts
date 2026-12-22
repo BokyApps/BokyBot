@@ -1,6 +1,6 @@
 /**
  * Pure-TS PNG decoder/encoder, proportional resizer (for TypeSafe Jev's [280, 1568] bounds),
- * coarse 12x8 / fine 5x5 labeled-grid annotator (for Gemini Decision 2 and non-box models),
+ * coarse 12x8 / fine 9x9 labeled-grid annotator (for Gemini Decision 2 and non-box models),
  * and 200px coordinate ruler overlay (for standard Vision LLMs).
  *
  * Zero external npm packages — uses only `node:zlib` (MIT-clean).
@@ -496,6 +496,7 @@ function drawLabelBadge(
   cx: number,
   cy: number,
   scale = 1,
+  opts?: { bgAlpha?: number; textAlpha?: number },
 ): void {
   const charW = 5 * scale;
   const gap = scale;
@@ -510,11 +511,15 @@ function drawLabelBadge(
     0,
     Math.min(img.height - boxH, Math.round(cy - boxH / 2)),
   );
+  const bgAlpha = opts?.bgAlpha ?? 0.72;
+  const textAlpha = opts?.textAlpha ?? 0.98;
 
   // Dark translucent pill background for legibility on both light and dark UIs.
-  for (let py = y0; py < y0 + boxH; py++) {
-    for (let px = x0; px < x0 + boxW; px++) {
-      blendPixel(img, px, py, 15, 23, 42, 0.72);
+  if (bgAlpha > 0) {
+    for (let py = y0; py < y0 + boxH; py++) {
+      for (let px = x0; px < x0 + boxW; px++) {
+        blendPixel(img, px, py, 15, 23, 42, bgAlpha);
+      }
     }
   }
   let cursorX = x0 + padX;
@@ -535,7 +540,7 @@ function drawLabelBadge(
                 255,
                 255,
                 255,
-                0.98,
+                textAlpha,
               );
             }
           }
@@ -546,36 +551,53 @@ function drawLabelBadge(
   }
 }
 
-function drawGridLines(
+function drawDualContrastGridLines(
   img: RgbaImage,
   cols: number,
   rows: number,
   color: readonly [number, number, number],
   alpha: number,
+  shadowAlpha = 0.5,
+  bounds?: { x: number; y: number; width: number; height: number },
 ): void {
+  const bx = bounds?.x ?? 0;
+  const by = bounds?.y ?? 0;
+  const bw = bounds?.width ?? img.width;
+  const bh = bounds?.height ?? img.height;
   for (let c = 1; c < cols; c++) {
-    const x = Math.round((c * img.width) / cols);
-    for (let y = 0; y < img.height; y++) {
+    const x = bx + Math.round((c * bw) / cols);
+    const sx = x + 1 < bx + bw ? x + 1 : x - 1;
+    for (let y = by; y < by + bh; y++) {
       blendPixel(img, x, y, color[0], color[1], color[2], alpha);
+      if (sx >= bx && sx < bx + bw) {
+        blendPixel(img, sx, y, 0, 0, 0, shadowAlpha);
+      }
     }
   }
   for (let r = 1; r < rows; r++) {
-    const y = Math.round((r * img.height) / rows);
-    for (let x = 0; x < img.width; x++) {
+    const y = by + Math.round((r * bh) / rows);
+    const sy = y + 1 < by + bh ? y + 1 : y - 1;
+    for (let x = bx; x < bx + bw; x++) {
       blendPixel(img, x, y, color[0], color[1], color[2], alpha);
+      if (sy >= by && sy < by + bh) {
+        blendPixel(img, x, sy, 0, 0, 0, shadowAlpha);
+      }
     }
   }
 }
 
 export const COARSE_GRID_COLS = 12;
 export const COARSE_GRID_ROWS = 8;
-export const FINE_GRID_COLS = 5;
-export const FINE_GRID_ROWS = 5;
+export const COARSE_NEIGHBORHOOD_PAD_CELLS = 0.55;
+export const FINE_GRID_COLS = 9;
+export const FINE_GRID_ROWS = 9;
+export const FINE_GRID_MARGIN = 24;
 
 const COL_LETTERS = "ABCDEFGHIJKL";
 
 /**
- * Overlays a coarse 12x8 grid (`A1..L8`, 96 cells) onto a cloned copy of the image.
+ * Overlays a coarse 12x8 grid (`A1..L8`, 96 cells) onto a cloned copy of the image
+ * with dual-contrast yellow+shadow lines and centered compact `scale = 1` labels.
  * Returns the annotated PNG and exact cell bounds in original logical pixels.
  */
 export function buildCoarseGrid(
@@ -585,12 +607,11 @@ export function buildCoarseGrid(
   const cols = Math.min(12, Math.max(2, opts?.cols ?? COARSE_GRID_COLS));
   const rows = Math.min(12, Math.max(2, opts?.rows ?? COARSE_GRID_ROWS));
   const annotated = cloneRgba(clean);
-  drawGridLines(annotated, cols, rows, [239, 68, 68], 0.55);
+  drawDualContrastGridLines(annotated, cols, rows, [250, 204, 21], 0.75, 0.5);
 
   const cells: GridCell[] = [];
   const cellW = clean.width / cols;
   const cellH = clean.height / rows;
-  const scale = cellW >= 80 && cellH >= 48 ? 2 : 1;
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
@@ -602,7 +623,11 @@ export function buildCoarseGrid(
       const cx = Math.round(x + width / 2);
       const cy = Math.round(y + height / 2);
       cells.push({ label, x, y, width, height, cx, cy });
-      drawLabelBadge(annotated, label, x + 22 * scale, y + 10 * scale, scale);
+      // Center compact scale=1 badges so every point in a cell is closest to its own label.
+      drawLabelBadge(annotated, label, cx, cy, 1, {
+        bgAlpha: 0.55,
+        textAlpha: 0.95,
+      });
     }
   }
   return {
@@ -614,17 +639,21 @@ export function buildCoarseGrid(
 }
 
 /**
- * Computes the 3x3 coarse-cell neighborhood crop clamped to image bounds for fine Pass 2 grounding.
+ * Computes the neighborhood crop around a coarse cell (default `padCells = 0.55`,
+ * i.e. 2.1x2.1 coarse cells) clamped to image bounds for fine Pass 2 grounding.
  */
 export function coarseNeighborhoodCrop(
   clean: RgbaImage,
   cellLabel: string,
   cols = COARSE_GRID_COLS,
   rows = COARSE_GRID_ROWS,
+  padCells = COARSE_NEIGHBORHOOD_PAD_CELLS,
 ): CropRegion | null {
   const upper = cellLabel.trim().toUpperCase();
-  const cIdx = COL_LETTERS.indexOf(upper[0] ?? "");
-  const rIdx = Number.parseInt(upper.slice(1), 10) - 1;
+  const match = /^([A-L])(\d{1,2})$/.exec(upper);
+  if (!match) return null;
+  const cIdx = COL_LETTERS.indexOf(match[1] ?? "");
+  const rIdx = Number.parseInt(match[2] ?? "", 10) - 1;
   if (
     cIdx < 0 ||
     cIdx >= cols ||
@@ -634,10 +663,11 @@ export function coarseNeighborhoodCrop(
   ) {
     return null;
   }
-  const cStart = Math.max(0, cIdx - 1);
-  const cEnd = Math.min(cols, cIdx + 2);
-  const rStart = Math.max(0, rIdx - 1);
-  const rEnd = Math.min(rows, rIdx + 2);
+  const pad = Math.max(0, padCells);
+  const cStart = Math.max(0, cIdx - pad);
+  const cEnd = Math.min(cols, cIdx + 1 + pad);
+  const rStart = Math.max(0, rIdx - pad);
+  const rEnd = Math.min(rows, rIdx + 1 + pad);
   const cellW = clean.width / cols;
   const cellH = clean.height / rows;
   const x = Math.floor(cStart * cellW);
@@ -653,32 +683,144 @@ export function coarseNeighborhoodCrop(
 }
 
 /**
- * Crops `region` from the clean unannotated image, upscales 2x, overlays a 5x5 fine grid
- * (`R1C1..R5C5`, 25 cells), and returns cell centers mapped back to original logical pixels.
+ * Crops `region` from the clean unannotated image, upscales (default 3x, proportionally clamped
+ * so the canvas fits within 1568px), surrounds it with a dark-slate margin gutter carrying
+ * `C1..C9` (top/bottom) and `R1..R9` (left/right) labels with ZERO interior label occlusion,
+ * overlays dual-contrast cyan+shadow grid lines, and maps cell centers back to original pixels.
  */
 export function buildFineGrid(
   clean: RgbaImage,
   region: CropRegion,
-  opts?: { cols?: number; rows?: number; upscale?: number },
-): { png: Uint8Array; cells: GridCell[]; crop: CropRegion } {
+  opts?: { cols?: number; rows?: number; upscale?: number; margin?: number },
+): {
+  png: Uint8Array;
+  cells: GridCell[];
+  crop: CropRegion;
+  cols: number;
+  rows: number;
+  margin: number;
+} {
   const cols = opts?.cols ?? FINE_GRID_COLS;
   const rows = opts?.rows ?? FINE_GRID_ROWS;
-  const upscale = opts?.upscale ?? 2;
-  const cropped = cropRgba(clean, region);
+  const upscale = opts?.upscale ?? 3;
+  const margin = Math.max(0, Math.round(opts?.margin ?? FINE_GRID_MARGIN));
+
+  const actualX = Math.max(0, Math.min(clean.width - 1, Math.floor(region.x)));
+  const actualY = Math.max(0, Math.min(clean.height - 1, Math.floor(region.y)));
+  const actualW = Math.max(
+    1,
+    Math.min(clean.width - actualX, Math.round(region.width)),
+  );
+  const actualH = Math.max(
+    1,
+    Math.min(clean.height - actualY, Math.round(region.height)),
+  );
+  const actualCrop: CropRegion = {
+    x: actualX,
+    y: actualY,
+    width: actualW,
+    height: actualH,
+  };
+
+  const cropped = cropRgba(clean, actualCrop);
   const maxDim = 1568;
-  const targetW = Math.min(maxDim, Math.round(cropped.width * upscale));
-  const targetH = Math.min(maxDim, Math.round(cropped.height * upscale));
+  const innerMaxDim = Math.max(1, maxDim - margin * 2);
+  const scale = Math.min(
+    upscale,
+    innerMaxDim / Math.max(cropped.width, cropped.height),
+  );
+  const targetW = Math.max(1, Math.round(cropped.width * scale));
+  const targetH = Math.max(1, Math.round(cropped.height * scale));
   const zoomed = resizeRgba(cropped, targetW, targetH);
-  drawGridLines(zoomed, cols, rows, [56, 189, 248], 0.65);
+
+  // Compose zoomed crop inside a dark-slate margin gutter so zero pills occlude interior pixels.
+  const canvasW = zoomed.width + margin * 2;
+  const canvasH = zoomed.height + margin * 2;
+  const canvasData = new Uint8Array(canvasW * canvasH * 4);
+  for (let i = 0; i < canvasW * canvasH; i++) {
+    canvasData[i * 4] = 15;
+    canvasData[i * 4 + 1] = 23;
+    canvasData[i * 4 + 2] = 42;
+    canvasData[i * 4 + 3] = 255;
+  }
+  const canvas: RgbaImage = {
+    width: canvasW,
+    height: canvasH,
+    data: canvasData,
+  };
+  for (let y = 0; y < zoomed.height; y++) {
+    const srcOff = y * zoomed.width * 4;
+    const dstOff = ((margin + y) * canvasW + margin) * 4;
+    canvas.data.set(
+      zoomed.data.subarray(srcOff, srcOff + zoomed.width * 4),
+      dstOff,
+    );
+  }
+
+  // Subtle 1px frame on the gutter side to separate image edge from the margin.
+  if (margin > 0) {
+    const frameX0 = margin - 1;
+    const frameX1 = margin + zoomed.width;
+    const frameY0 = margin - 1;
+    const frameY1 = margin + zoomed.height;
+    for (let x = frameX0; x <= frameX1; x++) {
+      blendPixel(canvas, x, frameY0, 71, 85, 105, 0.9);
+      blendPixel(canvas, x, frameY1, 71, 85, 105, 0.9);
+    }
+    for (let y = frameY0; y <= frameY1; y++) {
+      blendPixel(canvas, frameX0, y, 71, 85, 105, 0.9);
+      blendPixel(canvas, frameX1, y, 71, 85, 105, 0.9);
+    }
+  }
+
+  drawDualContrastGridLines(canvas, cols, rows, [56, 189, 248], 0.75, 0.5, {
+    x: margin,
+    y: margin,
+    width: zoomed.width,
+    height: zoomed.height,
+  });
+
+  // Outer-margin labels only (zero pills drawn inside the interior image).
+  if (margin >= 10) {
+    const topCy = Math.floor(margin / 2);
+    const botCy = margin + zoomed.height + Math.floor(margin / 2);
+    for (let c = 0; c < cols; c++) {
+      const colLabel = `C${c + 1}`;
+      const cx = margin + Math.round(((c + 0.5) * zoomed.width) / cols);
+      drawLabelBadge(canvas, colLabel, cx, topCy, 1, {
+        bgAlpha: 0,
+        textAlpha: 0.98,
+      });
+      drawLabelBadge(canvas, colLabel, cx, botCy, 1, {
+        bgAlpha: 0,
+        textAlpha: 0.98,
+      });
+    }
+    const leftCx = Math.floor(margin / 2);
+    const rightCx = margin + zoomed.width + Math.floor(margin / 2);
+    for (let r = 0; r < rows; r++) {
+      const rowLabel = `R${r + 1}`;
+      const cy = margin + Math.round(((r + 0.5) * zoomed.height) / rows);
+      drawLabelBadge(canvas, rowLabel, leftCx, cy, 1, {
+        bgAlpha: 0,
+        textAlpha: 0.98,
+      });
+      drawLabelBadge(canvas, rowLabel, rightCx, cy, 1, {
+        bgAlpha: 0,
+        textAlpha: 0.98,
+      });
+    }
+  }
 
   const cells: GridCell[] = [];
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const label = `R${r + 1}C${c + 1}`;
-      const x = region.x + (c * region.width) / cols;
-      const y = region.y + (r * region.height) / rows;
-      const width = region.width / cols;
-      const height = region.height / rows;
+      // Map cell bounds purely in original crop space (margin gutter never shifts coordinates).
+      const x = actualCrop.x + (c * actualCrop.width) / cols;
+      const y = actualCrop.y + (r * actualCrop.height) / rows;
+      const width = actualCrop.width / cols;
+      const height = actualCrop.height / rows;
       cells.push({
         label,
         x: Math.round(x),
@@ -688,15 +830,15 @@ export function buildFineGrid(
         cx: Math.round(x + width / 2),
         cy: Math.round(y + height / 2),
       });
-      const badgeX = Math.round(((c + 0.5) * zoomed.width) / cols);
-      const badgeY = Math.round(((r + 0.5) * zoomed.height) / rows);
-      drawLabelBadge(zoomed, label, badgeX, badgeY, 1);
     }
   }
   return {
-    png: encodePngRgba(zoomed, { level: 2, rgb: true }),
+    png: encodePngRgba(canvas, { level: 2, rgb: true }),
     cells,
-    crop: region,
+    crop: actualCrop,
+    cols,
+    rows,
+    margin,
   };
 }
 

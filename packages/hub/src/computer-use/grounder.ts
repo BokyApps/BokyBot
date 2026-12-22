@@ -5,9 +5,10 @@
  *    - Decision models with `box` (TypeSafe Jev): paired `noul` presence + `box` in 1 call.
  *      Auto-falls back to 2-pass Labeled-Grid `choice` if `box` returns HTTP 400.
  *    - Decision models without `box` (Gemini Decision 2): pure-TS 2-pass coarse `12x8`
- *      (`A1..L8` + `NONE`) -> cropped zoomed `5x5` (`R1C1..R5C5` + `NONE`) `choice`.
+ *      (`A1..L8` + `NONE`) -> cropped zoomed `9x9` (`R1C1..R9C9` + `NONE`) `choice`
+ *      with outer-margin labels and local `3x3` probability-weighted centroid.
  *    - Standard Vision LLMs (any API / local VLM): 200px coordinate ruler + strict JSON parse
- *      (handles normalized `[0..1000]` coordinates gracefully).
+ *      (handles normalized `[0..1]` and `[0..1000]` coordinates and rejects out-of-range points).
  * 3. `verifyQuestion`: single `noul` check (decision models) or JSON yes/no (VLMs).
  *
  * Prompt-injection invariant (SEC-21 / INV-10):
@@ -27,6 +28,7 @@ import {
   COARSE_GRID_ROWS,
   coarseNeighborhoodCrop,
   decodePngRgba,
+  type GridCell,
   type RgbaImage,
 } from "./grid-overlay.ts";
 import type { ComputerUseBackend } from "./resolver.ts";
@@ -75,7 +77,10 @@ export class GroundingError extends Error {
 
 export const SELECT_REF_MIN_CONFIDENCE = 0.45;
 export const LOCATE_PRESENT_MIN_NOUL = 0.55;
+export const LOCATE_GRID_MIN_CONFIDENCE = 0.2;
 export const VERIFY_MIN_NOUL = 0.6;
+export const FINE_CENTROID_MIN_PROB = 0.08;
+const OUT_OF_RANGE_TOLERANCE_PX = 2;
 const MAX_CHOICE_REFS = 254; // + "__none__" = 255 OpenRouter max
 
 function sanitizeLine(text: string, maxLen = 160): string {
@@ -160,6 +165,149 @@ function scaleToLogical(
     );
   }
   return clampPoint(pt.x, pt.y, imgWidth, imgHeight);
+}
+
+function isNormalized1000(obj: Record<string, unknown>): boolean {
+  return (
+    obj.normalized === 1000 ||
+    obj.normalized === "1000" ||
+    obj.normalized === "0-1000" ||
+    obj.scale === 1000 ||
+    obj.coord_space === "0-1000" ||
+    obj.coordSpace === "0-1000" ||
+    obj.coordinate_space === "0-1000" ||
+    obj.coordinateSpace === "0-1000"
+  );
+}
+
+function isNormalized1(obj: Record<string, unknown>): boolean {
+  return (
+    obj.normalized === true ||
+    obj.normalized === 1 ||
+    obj.normalized === "1" ||
+    obj.normalized === "0-1" ||
+    obj.scale === 1 ||
+    obj.coord_space === "0-1" ||
+    obj.coordSpace === "0-1" ||
+    obj.coordinate_space === "0-1" ||
+    obj.coordinateSpace === "0-1"
+  );
+}
+
+/**
+ * Parses a vision model coordinate object supporting raw pixels, `[0..1]` ratios,
+ * and `[0..1000]` normalized coordinates. Rejects out-of-range coordinates (beyond
+ * a small rounding tolerance) rather than clamping them to screen edges.
+ */
+export function parsePoint(
+  obj: Record<string, unknown>,
+  imgWidth: number,
+  imgHeight: number,
+): { x: number; y: number } | null {
+  if (
+    typeof obj.x !== "number" ||
+    typeof obj.y !== "number" ||
+    !Number.isFinite(obj.x) ||
+    !Number.isFinite(obj.y) ||
+    imgWidth <= 0 ||
+    imgHeight <= 0
+  ) {
+    return null;
+  }
+
+  let x = obj.x;
+  let y = obj.y;
+  const norm1000 = isNormalized1000(obj);
+  const norm1 = isNormalized1(obj);
+  const hasFraction = (x > 0 && x < 1) || (y > 0 && y < 1);
+
+  if (norm1000) {
+    const tol = 2;
+    if (x < -tol || x > 1000 + tol || y < -tol || y > 1000 + tol) {
+      return null;
+    }
+    x = (Math.max(0, Math.min(1000, x)) / 1000) * imgWidth;
+    y = (Math.max(0, Math.min(1000, y)) / 1000) * imgHeight;
+  } else if (norm1) {
+    const tol = 0.005;
+    if (x < -tol || x > 1 + tol || y < -tol || y > 1 + tol) {
+      return null;
+    }
+    x = Math.max(0, Math.min(1, x)) * imgWidth;
+    y = Math.max(0, Math.min(1, y)) * imgHeight;
+  } else if (
+    hasFraction &&
+    x >= 0 &&
+    x <= 1 &&
+    y >= 0 &&
+    y <= 1 &&
+    imgWidth > 10 &&
+    imgHeight > 10
+  ) {
+    // Normalize [0..1] ratios only when explicit fractional values are present,
+    // so integer pixel answers like (1, 1) are never misread as normalized ratios.
+    x *= imgWidth;
+    y *= imgHeight;
+  }
+
+  if (
+    x < -OUT_OF_RANGE_TOLERANCE_PX ||
+    x > imgWidth - 1 + OUT_OF_RANGE_TOLERANCE_PX ||
+    y < -OUT_OF_RANGE_TOLERANCE_PX ||
+    y > imgHeight - 1 + OUT_OF_RANGE_TOLERANCE_PX
+  ) {
+    return null;
+  }
+  return clampPoint(x, y, imgWidth, imgHeight);
+}
+
+function parseFineLabel(label: string): { r: number; c: number } | null {
+  const match = /^R([1-9]\d?)C([1-9]\d?)$/i.exec(label.trim());
+  if (!match) return null;
+  return {
+    r: Number.parseInt(match[1] ?? "", 10),
+    c: Number.parseInt(match[2] ?? "", 10),
+  };
+}
+
+/**
+ * Computes a local probability-weighted centroid across the winning `R{r}C{c}` cell
+ * and its immediate `3x3` neighbors (`|dr| <= 1, |dc| <= 1` with `p >= minProb`).
+ */
+export function computeFineSubcellCentroid(
+  cells: readonly GridCell[],
+  winningLabel: string,
+  probabilities?: Record<string, number>,
+  minProb = FINE_CENTROID_MIN_PROB,
+): { x: number; y: number } | null {
+  const winner = cells.find((cell) => cell.label === winningLabel);
+  if (!winner) return null;
+  const winRc = parseFineLabel(winner.label);
+  if (!probabilities || !winRc) {
+    return { x: winner.cx, y: winner.cy };
+  }
+
+  let weightedX = 0;
+  let weightedY = 0;
+  let totalWeight = 0;
+  for (const cell of cells) {
+    const rc = parseFineLabel(cell.label);
+    if (!rc) continue;
+    if (Math.abs(rc.r - winRc.r) > 1 || Math.abs(rc.c - winRc.c) > 1) continue;
+    const p = probabilities[cell.label];
+    if (typeof p !== "number" || !Number.isFinite(p) || p < minProb) continue;
+    weightedX += cell.cx * p;
+    weightedY += cell.cy * p;
+    totalWeight += p;
+  }
+
+  if (totalWeight <= 0) {
+    return { x: winner.cx, y: winner.cy };
+  }
+  return {
+    x: weightedX / totalWeight,
+    y: weightedY / totalWeight,
+  };
 }
 
 function extractFirstJsonObject(text: string): Record<string, unknown> | null {
@@ -397,6 +545,15 @@ async function locatePointViaGrid(input: {
       reason: "coarse grid did not locate target",
     };
   }
+  const cellConf =
+    cellAns.confidence ?? cellAns.probabilities?.[cellAns.choice] ?? 0;
+  if (cellConf < LOCATE_GRID_MIN_CONFIDENCE) {
+    return {
+      kind: "not_found",
+      confidence: cellConf,
+      reason: `low coarse grid confidence (${cellConf.toFixed(2)})`,
+    };
+  }
 
   const crop = coarseNeighborhoodCrop(
     input.clean,
@@ -405,48 +562,33 @@ async function locatePointViaGrid(input: {
     coarse.rows,
   );
   if (!crop) {
-    const fallbackCell = coarse.cells.find((c) => c.label === cellAns.choice);
-    if (!fallbackCell) {
-      return {
-        kind: "not_found",
-        confidence: 0,
-        reason: "invalid coarse grid cell returned",
-      };
-    }
-    const pt = clampPoint(
-      fallbackCell.cx,
-      fallbackCell.cy,
-      input.clean.width,
-      input.clean.height,
-    );
     return {
-      kind: "point",
-      x: pt.x,
-      y: pt.y,
-      confidence: cellAns.confidence ?? 0.6,
-      method: "decisions_grid",
+      kind: "not_found",
+      confidence: 0,
+      reason: "invalid coarse grid cell returned",
     };
   }
 
-  // Pass 2: Zoomed 3x3 coarse neighborhood with 5x5 fine sub-grid (R1C1..R5C5 + NONE = 26 options).
+  // Pass 2: Zoomed neighborhood with 9x9 fine sub-grid (R1C1..R9C9 + NONE = 82 options)
+  // and outer-margin labels (zero interior label pill occlusion).
   const fine = buildFineGrid(input.clean, crop);
   const fineCriteria: Record<string, string> = {
     NONE: "Target is not inside this zoomed region",
   };
   for (const sub of fine.cells) {
-    fineCriteria[sub.label] = `Fine sub-cell ${sub.label}`;
+    fineCriteria[sub.label] = `Fine grid cell ${sub.label}`;
   }
 
   const pass2 = await input.backend.client.decide({
     model: input.backend.model,
     contextText: fenceScreenData(
-      `Zoomed region around cell ${cellAns.choice}. Locate the exact center of "${safeTarget}" on the 5x5 grid (R1C1..R5C5).`,
+      `Zoomed region around cell ${cellAns.choice}. The ${fine.cols}x${fine.rows} cyan grid has outer margin labels: rows R1-R${fine.rows} along the left/right edges and columns C1-C${fine.cols} along the top/bottom edges. Locate the exact center of "${safeTarget}" as R{row}C{col}.`,
     ),
     imagePng: fine.png,
     questions: {
       subcell: {
         type: "choice",
-        instructions: `Which fine sub-cell (R1C1..R5C5) contains the click center of "${safeTarget}"?`,
+        instructions: `Using the outer margin labels (rows R1-R${fine.rows} on left/right, columns C1-C${fine.cols} on top/bottom), which fine grid cell (R1C1..R${fine.rows}C${fine.cols}) contains the click center of "${safeTarget}"? Choose NONE if absent.`,
         criteria: fineCriteria,
       },
     },
@@ -454,41 +596,38 @@ async function locatePointViaGrid(input: {
   });
 
   const subAns = pass2.subcell;
-  const subCell =
-    subAns?.type === "choice" && subAns.choice !== "NONE"
-      ? fine.cells.find((c) => c.label === subAns.choice)
-      : undefined;
-  if (subCell) {
-    const pt = clampPoint(
-      subCell.cx,
-      subCell.cy,
-      input.clean.width,
-      input.clean.height,
-    );
-    return {
-      kind: "point",
-      x: pt.x,
-      y: pt.y,
-      confidence:
-        subAns?.type === "choice"
-          ? (subAns.confidence ?? cellAns.confidence ?? 0.75)
-          : 0.75,
-      method: "decisions_grid",
-    };
-  }
-
-  // Fallback to coarse cell center if Pass 2 declined.
-  const coarseCell = coarse.cells.find((c) => c.label === cellAns.choice);
-  if (!coarseCell) {
+  if (subAns?.type !== "choice" || subAns.choice === "NONE") {
     return {
       kind: "not_found",
-      confidence: 0,
+      confidence: subAns?.type === "choice" ? (subAns.confidence ?? 0) : 0,
       reason: "fine grid did not locate target",
     };
   }
+  const subConf =
+    subAns.confidence ?? subAns.probabilities?.[subAns.choice] ?? 0;
+  if (subConf < LOCATE_GRID_MIN_CONFIDENCE) {
+    return {
+      kind: "not_found",
+      confidence: subConf,
+      reason: `low fine grid confidence (${subConf.toFixed(2)})`,
+    };
+  }
+
+  const centroid = computeFineSubcellCentroid(
+    fine.cells,
+    subAns.choice,
+    subAns.probabilities,
+  );
+  if (!centroid) {
+    return {
+      kind: "not_found",
+      confidence: 0,
+      reason: "invalid fine grid cell returned",
+    };
+  }
   const pt = clampPoint(
-    coarseCell.cx,
-    coarseCell.cy,
+    centroid.x,
+    centroid.y,
     input.clean.width,
     input.clean.height,
   );
@@ -496,7 +635,7 @@ async function locatePointViaGrid(input: {
     kind: "point",
     x: pt.x,
     y: pt.y,
-    confidence: cellAns.confidence ?? 0.55,
+    confidence: subConf,
     method: "decisions_grid",
   };
 }
@@ -604,7 +743,7 @@ export async function locatePoint(input: {
       `Screenshot pixel size: ${clean.width}x${clean.height} pixels (yellow ruler marks every 200px).`,
     ),
     `Locate the exact center to click for: "${safeTarget}".`,
-    `Reply ONLY with JSON: {"found": true, "x": 420, "y": 180, "confidence": 0.9} or {"found": false, "confidence": 0.0}. Coordinates must be within [0, ${clean.width - 1}] x [0, ${clean.height - 1}].`,
+    `Reply ONLY with JSON: {"found": true, "x": 420, "y": 180, "confidence": 0.9} or {"found": false, "confidence": 0.0}. Coordinates must be pixel coordinates within [0, ${clean.width - 1}] x [0, ${clean.height - 1}] (or include "normalized": 1000 for 0-1000 coordinates).`,
   ].join("\n\n");
   const raw = await runVisionText(
     input.backend.llm,
@@ -621,25 +760,16 @@ export async function locatePoint(input: {
     Number.isFinite(obj.x) &&
     Number.isFinite(obj.y)
   ) {
-    let x = obj.x;
-    let y = obj.y;
-    // Normalize [0..1] ratios only when explicit fractional values or marked normalized,
-    // so integer pixel answers like (1, 1) are never misread as normalized ratios.
-    const hasFraction = (x > 0 && x < 1) || (y > 0 && y < 1);
-    if (
-      (obj.normalized === true || hasFraction) &&
-      x >= 0 &&
-      x <= 1 &&
-      y >= 0 &&
-      y <= 1 &&
-      clean.width > 10 &&
-      clean.height > 10
-    ) {
-      x *= clean.width;
-      y *= clean.height;
+    const parsed = parsePoint(obj, clean.width, clean.height);
+    if (!parsed) {
+      return {
+        kind: "not_found",
+        confidence: 0,
+        reason: "vision model returned out-of-range coordinates",
+      };
     }
     const pt = scaleToLogical(
-      { x, y },
+      parsed,
       clean.width,
       clean.height,
       input.logicalWidth,
