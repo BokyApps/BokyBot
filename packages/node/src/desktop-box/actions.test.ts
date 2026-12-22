@@ -10,7 +10,12 @@ import {
   executeDesktopBatch,
   scopeKeyForBox,
 } from "./actions.ts";
-import { DesktopBatchStepSchema, desktopTool } from "./def.ts";
+import {
+  DesktopBatchStepSchema,
+  desktopTool,
+  MAX_DESKTOP_BATCH_STEPS,
+  MAX_DESKTOP_STROKE_POINTS,
+} from "./def.ts";
 import type { DesktopManager } from "./manager.ts";
 
 const BOX = "dsb_abcdefghijklmnopqrstuvwxyz" as DesktopBoxId;
@@ -32,6 +37,7 @@ interface HarnessOptions {
   actPayload?: () => Record<string, unknown>;
   png?: () => Uint8Array;
   onExec?: (argv: readonly string[]) => void;
+  xdotoolCode?: (argv: readonly string[]) => number;
 }
 
 function makeDeps(opts: HarnessOptions = {}) {
@@ -99,6 +105,13 @@ function makeDeps(opts: HarnessOptions = {}) {
           stderr: "",
         };
       }
+      if (argv.includes("xdotool") && opts.xdotoolCode !== undefined) {
+        return {
+          code: opts.xdotoolCode(argv),
+          stdout: new Uint8Array(0),
+          stderr: "",
+        };
+      }
       return { code: 0, stdout: new Uint8Array(0), stderr: "" };
     },
   } as unknown as DesktopManager;
@@ -119,7 +132,8 @@ function makeDeps(opts: HarnessOptions = {}) {
 }
 
 describe("DesktopBatchStepSchema and desktopTool schema", () => {
-  test("rejects start, open, ask_person, nested batch, and > 8 steps at parse time", () => {
+  test("rejects start, open, ask_person, nested batch, and > 64 steps at parse time", () => {
+    expect(MAX_DESKTOP_BATCH_STEPS).toBe(64);
     for (const forbidden of [
       "start",
       "open",
@@ -138,7 +152,16 @@ describe("DesktopBatchStepSchema and desktopTool schema", () => {
     expect(
       desktopTool.params.safeParse({
         action: "batch",
-        steps: Array.from({ length: 9 }, () => ({
+        steps: Array.from({ length: 64 }, () => ({
+          action: "wait",
+          waitMs: 50,
+        })),
+      }).success,
+    ).toBe(true);
+    expect(
+      desktopTool.params.safeParse({
+        action: "batch",
+        steps: Array.from({ length: 65 }, () => ({
           action: "wait",
           waitMs: 50,
         })),
@@ -148,6 +171,48 @@ describe("DesktopBatchStepSchema and desktopTool schema", () => {
       desktopTool.params.safeParse({
         action: "batch",
         steps: [{ action: "start" }],
+      }).success,
+    ).toBe(false);
+  });
+
+  test("validates drag and bounded polyline stroke step shapes", () => {
+    expect(
+      DesktopBatchStepSchema.safeParse({
+        action: "drag",
+        x: 10,
+        y: 20,
+        toX: 80,
+        toY: 90,
+        button: "left",
+      }).success,
+    ).toBe(true);
+    expect(
+      DesktopBatchStepSchema.safeParse({
+        action: "stroke",
+        points: [
+          { x: 0, y: 0 },
+          { x: 10, y: 15 },
+          { x: 25, y: 30 },
+        ],
+      }).success,
+    ).toBe(true);
+    // Fewer than 2 points or exceeding MAX_DESKTOP_STROKE_POINTS (256) is refused.
+    expect(
+      DesktopBatchStepSchema.safeParse({
+        action: "stroke",
+        points: [{ x: 0, y: 0 }],
+      }).success,
+    ).toBe(false);
+    expect(
+      DesktopBatchStepSchema.safeParse({
+        action: "stroke",
+        points: Array.from(
+          { length: MAX_DESKTOP_STROKE_POINTS + 1 },
+          (_, i) => ({
+            x: i,
+            y: i,
+          }),
+        ),
       }).success,
     ).toBe(false);
   });
@@ -406,5 +471,183 @@ describe("annotate screenshot, read-only guide, wait, and guarded batch", () => 
     expect(hReuse.refStore.getLatest(scopeKeyForBox(BOX))?.snapshotId).toBe(
       "s1",
     );
+  });
+
+  test("coalesces up to 64 consecutive raw pointer/key/drag/stroke steps into one xdotool exec", async () => {
+    const h = makeDeps();
+    const secret = "coalesced-s3cr3t-text; $(whoami)";
+    const res = await executeDesktopBatch(h.deps, [
+      { action: "click", x: 10, y: 20 },
+      { action: "key", key: "ctrl+a" },
+      { action: "drag", x: 15, y: 25, toX: 55, toY: 65, button: "left" },
+      {
+        action: "stroke",
+        button: "right",
+        points: [
+          { x: 1, y: 2 },
+          { x: 3, y: 4 },
+          { x: 5, y: 6 },
+        ],
+      },
+      { action: "scroll", direction: "up", amount: 2 },
+      { action: "hover", x: 30, y: 40 },
+      { action: "type", text: secret },
+    ]);
+    expect(res.status).toBe("ok");
+    expect(res.output).toContain("batch completed (7/7 steps)");
+    expect(res.output).not.toContain(secret);
+    expect(res.output).toContain(`typed ${secret.length} characters`);
+
+    const xdotoolExecs = h.execs.filter((a) => a.includes("xdotool"));
+    expect(xdotoolExecs).toHaveLength(1);
+    const argv = xdotoolExecs[0] as string[];
+    const xIdx = argv.indexOf("xdotool");
+    expect(argv.slice(xIdx + 1)).toEqual([
+      "mousemove",
+      "10",
+      "20",
+      "click",
+      "--repeat",
+      "1",
+      "1",
+      "key",
+      "--clearmodifiers",
+      "ctrl+a",
+      "mousemove",
+      "15",
+      "25",
+      "mousedown",
+      "1",
+      "mousemove",
+      "55",
+      "65",
+      "mouseup",
+      "1",
+      "mousemove",
+      "1",
+      "2",
+      "mousedown",
+      "3",
+      "mousemove",
+      "3",
+      "4",
+      "mousemove",
+      "5",
+      "6",
+      "mouseup",
+      "3",
+      "click",
+      "--repeat",
+      "2",
+      "4",
+      "mousemove",
+      "30",
+      "40",
+      "type",
+      "--clearmodifiers",
+      "--delay",
+      "12",
+      "--",
+      secret,
+    ]);
+    // 64 raw steps also execute in a single coalesced container exec.
+    const h64 = makeDeps();
+    const steps64 = Array.from({ length: 64 }, (_, i) => ({
+      action: "click" as const,
+      x: i * 2,
+      y: i * 3,
+    }));
+    const res64 = await executeDesktopBatch(h64.deps, steps64);
+    expect(res64.status).toBe("ok");
+    expect(res64.output).toContain("batch completed (64/64 steps)");
+    expect(h64.execs.filter((a) => a.includes("xdotool"))).toHaveLength(1);
+
+    // 65 steps is rejected by runtime guard too.
+    const res65 = await executeDesktopBatch(h64.deps, [
+      ...steps64,
+      { action: "click", x: 1, y: 1 },
+    ]);
+    expect(res65.status).toBe("error");
+    expect(res65.error?.code).toBe("invalid_args");
+  });
+
+  test("breaks coalescing cleanly on ref-targeted steps, wait, screenshot, and after type", async () => {
+    const h = makeDeps();
+    await executeDesktopAction(h.deps, { action: "snapshot" });
+    h.execs.length = 0;
+
+    const res = await executeDesktopBatch(h.deps, [
+      { action: "click", x: 10, y: 10 },
+      { action: "type", text: "abc" },
+      { action: "key", key: "Return" },
+      { action: "wait", waitMs: 50 },
+      { action: "hover", x: 20, y: 20 },
+      { action: "click", ref: "e1" },
+      { action: "key", key: "Tab" },
+      { action: "screenshot" },
+      { action: "key", key: "Escape" },
+    ]);
+    expect(res.status).toBe("ok");
+    expect(res.output).toContain("batch completed (9/9 steps)");
+    expect(res.output).not.toContain("abc");
+    expect(res.images).toHaveLength(1);
+
+    const xdotoolExecs = h.execs
+      .filter((a) => a.includes("xdotool"))
+      .map((a) => a.slice(a.indexOf("xdotool") + 1));
+    // Chunk 1: click + type (terminated after type so Return is never eaten by xdotool type)
+    // Chunk 2: key Return (flushed before wait)
+    // Chunk 3: hover (flushed before ref-targeted click [e1], which ran semantically with 0 xdotool)
+    // Chunk 4: key Tab (flushed before screenshot)
+    // Chunk 5: key Escape (final flush)
+    expect(xdotoolExecs).toEqual([
+      [
+        "mousemove",
+        "10",
+        "10",
+        "click",
+        "--repeat",
+        "1",
+        "1",
+        "type",
+        "--clearmodifiers",
+        "--delay",
+        "12",
+        "--",
+        "abc",
+      ],
+      ["key", "--clearmodifiers", "Return"],
+      ["mousemove", "20", "20"],
+      ["key", "--clearmodifiers", "Tab"],
+      ["key", "--clearmodifiers", "Escape"],
+    ]);
+  });
+
+  test("always releases held mouse buttons if a drag or stroke xdotool exec fails", async () => {
+    const h = makeDeps({
+      xdotoolCode: (argv) => (argv.includes("mousedown") ? 1 : 0),
+    });
+    const res = await executeDesktopBatch(h.deps, [
+      {
+        action: "stroke",
+        button: "middle",
+        points: [
+          { x: 5, y: 5 },
+          { x: 20, y: 20 },
+        ],
+      },
+      { action: "key", key: "Return" },
+    ]);
+    expect(res.status).toBe("error");
+    expect(res.error?.code).toBe("stroke_failed");
+
+    const xdotoolExecs = h.execs
+      .filter((a) => a.includes("xdotool"))
+      .map((a) => a.slice(a.indexOf("xdotool") + 1));
+    expect(xdotoolExecs).toHaveLength(2);
+    expect(xdotoolExecs[0]).toContain("mousedown");
+    expect(xdotoolExecs[0]).toContain("mouseup");
+    // Cleanup exec explicitly releases button 2 after failure.
+    expect(xdotoolExecs[1]).toEqual(["mouseup", "2"]);
   });
 });
