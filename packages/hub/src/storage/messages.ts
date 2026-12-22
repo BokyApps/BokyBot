@@ -71,7 +71,7 @@ export interface MessageHistoryHit {
   botName: string;
   role: HistoryMessageRole;
   createdAt: number;
-  snippet: string;
+  text: string;
 }
 
 export interface MessageWindowEntry {
@@ -113,7 +113,7 @@ interface SearchHistoryRow {
   bot_name: string;
   role: string;
   created_at: number;
-  snippet: string;
+  text: string;
 }
 
 interface WindowTargetRow {
@@ -142,29 +142,48 @@ interface ConversationMetaRow {
   bot_name: string;
 }
 
-const MAX_FTS_TERMS = 24;
+const MAX_FTS_TERMS = 8;
 const MAX_FTS_TERM_CHARS = 64;
 
 /**
- * Converts arbitrary user/bot search text into a safe FTS5 MATCH expression.
- * Strips all FTS5 syntax/operator characters and quotes every extracted token
- * with a prefix wildcard so FTS5 keywords (`OR`, `AND`, `NOT`, `NEAR`) and
- * punctuation can never trigger a SQLite syntax error.
+ * Extracts normalized, deduplicated search terms from arbitrary user/bot text.
+ * Uses NFC normalization so combining marks stay attached to their base letters,
+ * drops single-character tokens, and bounds term count to prevent prefix-scan DoS.
  */
-export function buildFtsQuery(raw: string): string | null {
-  const matches = raw.match(/[\p{L}\p{N}]+/gu);
-  if (!matches || matches.length === 0) return null;
+export function extractFtsTerms(raw: string): string[] {
+  const matches = raw.normalize("NFC").match(/[\p{L}\p{N}\p{M}]+/gu);
+  if (!matches || matches.length === 0) return [];
   const seen = new Set<string>();
   const terms: string[] = [];
   for (const rawTerm of matches) {
     const token = rawTerm.slice(0, MAX_FTS_TERM_CHARS);
+    if (token.length < 2) continue;
     const key = token.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    terms.push(`"${token}"*`);
+    terms.push(token);
     if (terms.length >= MAX_FTS_TERMS) break;
   }
-  return terms.length > 0 ? terms.join(" ") : null;
+  return terms;
+}
+
+function formatFtsTerm(token: string): string {
+  return token.length >= 3 ? `"${token}"*` : `"${token}"`;
+}
+
+/**
+ * Converts arbitrary user/bot search text into a safe FTS5 MATCH expression.
+ * Strips all FTS5 syntax/operator characters and quotes every extracted token
+ * (applying prefix wildcards only for terms of length >= 3) so FTS5 keywords
+ * (`OR`, `AND`, `NOT`, `NEAR`) and punctuation can never trigger a SQLite syntax error.
+ */
+export function buildFtsQuery(
+  raw: string,
+  mode: "and" | "or" = "and",
+): string | null {
+  const terms = extractFtsTerms(raw);
+  if (terms.length === 0) return null;
+  return terms.map(formatFtsTerm).join(mode === "or" ? " OR " : " ");
 }
 
 function clampWindowCount(n: number | undefined, fallback: number): number {
@@ -302,7 +321,7 @@ export function messagesRepo(db: Database) {
        COALESCE(b.name, '') AS bot_name,
        m.role AS role,
        m.created_at AS created_at,
-       snippet(messages_fts, 0, '[', ']', '…', 32) AS snippet
+       m.text AS text
      FROM messages_fts
      JOIN messages m ON m.rowid = messages_fts.rowid
      JOIN conversations c ON c.id = m.conversation_id AND c.user_id = m.user_id
@@ -526,21 +545,22 @@ export function messagesRepo(db: Database) {
       query: string,
       opts: MessageHistorySearchOptions = {},
     ): MessageHistoryHit[] {
-      const ftsQuery = buildFtsQuery(query);
-      if (!ftsQuery) return [];
+      const terms = extractFtsTerms(query);
+      if (terms.length === 0) return [];
       const limit = pageSize(opts.limit, 10, 25);
-      const rows = qSearchHistory.all(
-        ftsQuery,
-        userId,
-        opts.conversationId ?? null,
-        opts.respectRestart ? 1 : 0,
-        opts.botId ?? null,
-        opts.sinceMs ?? null,
-        opts.beforeMs ?? null,
-        opts.role ?? null,
-        limit,
-      );
-      return rows.map((r) => ({
+      const runQuery = (ftsQuery: string, rowLimit: number) =>
+        qSearchHistory.all(
+          ftsQuery,
+          userId,
+          opts.conversationId ?? null,
+          opts.respectRestart ? 1 : 0,
+          opts.botId ?? null,
+          opts.sinceMs ?? null,
+          opts.beforeMs ?? null,
+          opts.role ?? null,
+          rowLimit,
+        );
+      const mapRow = (r: SearchHistoryRow): MessageHistoryHit => ({
         messageId: r.message_id as MessageId,
         conversationId: r.conversation_id as ConversationId,
         conversationTitle: r.conversation_title,
@@ -548,8 +568,23 @@ export function messagesRepo(db: Database) {
         botName: r.bot_name,
         role: r.role as HistoryMessageRole,
         createdAt: r.created_at,
-        snippet: r.snippet,
-      }));
+        text: r.text,
+      });
+
+      const andQuery = terms.map(formatFtsTerm).join(" ");
+      const hits = runQuery(andQuery, limit).map(mapRow);
+      if (hits.length < limit && terms.length >= 2) {
+        const seen = new Set<MessageId>(hits.map((h) => h.messageId));
+        const orQuery = terms.map(formatFtsTerm).join(" OR ");
+        for (const r of runQuery(orQuery, limit + hits.length)) {
+          const id = r.message_id as MessageId;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          hits.push(mapRow(r));
+          if (hits.length >= limit) break;
+        }
+      }
+      return hits;
     },
 
     readWindow(

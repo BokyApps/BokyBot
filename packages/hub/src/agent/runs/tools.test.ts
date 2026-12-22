@@ -269,7 +269,7 @@ describe("prepareRunTools task ownership auto-offering", () => {
       expect(extDenied.runTools.has(name)).toBe(false);
     }
 
-    // External app WITH "chat" read scope: allowed.
+    // External app WITH "chat" read scope: allowed, but strictly scoped to current conversation.
     const extAllowed = prepareRunTools({
       options,
       tools,
@@ -291,6 +291,66 @@ describe("prepareRunTools task ownership auto-offering", () => {
       expect(extAllowed.enabled.map((s) => s.name)).toContain(name);
       expect(extAllowed.llmTools.map((s) => s.name)).toContain(name);
       expect(extAllowed.runTools.has(name)).toBe(true);
+    }
+
+    // Routine runs and non-task unattended runs do NOT get history_* tools.
+    const routinePrepared = prepareRunTools({
+      options,
+      tools,
+      userId: owner.user.id,
+      bot,
+      conversationId: owner.conversation.id,
+      allowedDevices: bot.allowedDevices,
+      unattended: true,
+      fromRoutine: true,
+      delegation: undefined,
+      fromHandoff: undefined,
+      handoffDepth: 0,
+      maxHandoffs: 3,
+      runtimeBrain: undefined,
+    });
+    const unattendedPrepared = prepareRunTools({
+      options,
+      tools,
+      userId: owner.user.id,
+      bot,
+      conversationId: owner.conversation.id,
+      allowedDevices: bot.allowedDevices,
+      unattended: true,
+      fromRoutine: false,
+      delegation: undefined,
+      fromHandoff: undefined,
+      handoffDepth: 0,
+      maxHandoffs: 3,
+      runtimeBrain: undefined,
+    });
+    for (const name of historyNames) {
+      expect(routinePrepared.enabled.map((s) => s.name)).not.toContain(name);
+      expect(routinePrepared.runTools.has(name)).toBe(false);
+      expect(unattendedPrepared.enabled.map((s) => s.name)).not.toContain(name);
+      expect(unattendedPrepared.runTools.has(name)).toBe(false);
+    }
+
+    // User-spawned taskContext runs (even if unattended) keep history_* tools, unless fromRoutine.
+    const taskPrepared = prepareRunTools({
+      options,
+      tools,
+      userId: owner.user.id,
+      bot,
+      conversationId: owner.conversation.id,
+      allowedDevices: bot.allowedDevices,
+      unattended: true,
+      fromRoutine: false,
+      delegation: undefined,
+      fromHandoff: undefined,
+      handoffDepth: 0,
+      maxHandoffs: 3,
+      runtimeBrain: undefined,
+      taskContext: { taskId: newId("task"), allowSwarm: false },
+    });
+    for (const name of historyNames) {
+      expect(taskPrepared.enabled.map((s) => s.name)).toContain(name);
+      expect(taskPrepared.runTools.has(name)).toBe(true);
     }
 
     await projects.close();

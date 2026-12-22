@@ -30,14 +30,22 @@ function getHistoryTools(
 }
 
 describe("buildFtsQuery", () => {
-  test("quotes alphanumeric tokens with prefix wildcards and neutralizes FTS5 operators/punctuation", () => {
+  test("quotes normalized tokens (prefix wildcard only for len >= 3, drops 1-char words, max 8 terms) and neutralizes FTS5 operators/punctuation", () => {
     expect(buildFtsQuery("deploy script")).toBe('"deploy"* "script"*');
+    expect(buildFtsQuery("deploy script", "or")).toBe('"deploy"* OR "script"*');
     expect(buildFtsQuery('OR AND NOT NEAR "unclosed (foo:bar) * ^ - +')).toBe(
-      '"OR"* "AND"* "NOT"* "NEAR"* "unclosed"* "foo"* "bar"*',
+      '"OR" "AND"* "NOT"* "NEAR"* "unclosed"* "foo"* "bar"*',
     );
-    expect(buildFtsQuery("foo_bar baz-qux v1.2.3")).toBe(
-      '"foo"* "bar"* "baz"* "qux"* "v1"* "2"* "3"*',
+    expect(buildFtsQuery("foo_bar baz-qux v1.2.3 a b c")).toBe(
+      '"foo"* "bar"* "baz"* "qux"* "v1"',
     );
+    // NFD decomposed accents normalize to NFC instead of splitting around diacritics.
+    expect(buildFtsQuery("cafe\u0301")).toBe('"café"*');
+    // Capped at 8 distinct terms.
+    expect(
+      buildFtsQuery("one two three four five six seven eight nine ten"),
+    ).toBe('"one"* "two"* "three"* "four"* "five"* "six"* "seven"* "eight"*');
+    expect(buildFtsQuery("a b c")).toBeNull();
     expect(buildFtsQuery("??? --- *** ::: ()")).toBeNull();
     expect(buildFtsQuery("   ")).toBeNull();
   });
@@ -149,7 +157,8 @@ describe("cross-chat history_search, history_read, history_list", () => {
         botName: "Coder",
         role: "assistant",
       });
-      expect(hits[0]?.snippet).toContain("[Postgres]");
+      expect(hits[0]?.snippet).toContain("Postgres");
+      expect(hits[0]?.snippet).not.toContain("[Postgres]");
       expect(res.output).not.toContain(bobMsg.id);
 
       // Backwards-compatible history_read({ id }) works across conversations for owner's bots.
@@ -277,11 +286,22 @@ describe("cross-chat history_search, history_read, history_list", () => {
       ) as Array<{ id: string }>;
       expect(sinceOct10.map((h) => h.id)).toEqual([recentAssistant.id]);
 
-      // Invalid calendar date in `since` returns invalid_args.
+      // Invalid calendar date in `since` or `before` returns invalid_args.
       expect(
         (await search.run({ query: "staging", since: "2026-02-30" }, ctx)).error
           ?.code,
       ).toBe("invalid_args");
+      expect(
+        (await search.run({ query: "staging", before: "2026-02-30" }, ctx))
+          .error?.code,
+      ).toBe("invalid_args");
+
+      // `before` filter bounds upper date inclusively.
+      const beforeOct05 = JSON.parse(
+        (await search.run({ query: "staging", before: "2026-10-05" }, ctx))
+          .output,
+      ) as Array<{ id: string }>;
+      expect(beforeOct05.map((h) => h.id)).toEqual([oldUser.id]);
 
       // Tricky FTS5 operator/punctuation queries never throw.
       const opQuery = JSON.parse(
@@ -469,12 +489,147 @@ describe("cross-chat history_search, history_read, history_list", () => {
         (await list.run({ bot: "writer", days: 3 }, ctx)).output,
       ) as Array<{ id: string }>;
       expect(recentWriter.map((c) => c.id)).toEqual([convRecent.id]);
+
+      // `since` and `before` date filters on history_list.
+      const recentDay = new Date(nowMs - DAY).toISOString().slice(0, 10);
+      const olderDay = new Date(nowMs - 5 * DAY).toISOString().slice(0, 10);
+      const sinceRecent = JSON.parse(
+        (await list.run({ since: recentDay }, ctx)).output,
+      ) as Array<{ id: string }>;
+      expect(sinceRecent.map((c) => c.id)).toEqual([convRecent.id]);
+      const beforeOlder = JSON.parse(
+        (await list.run({ before: olderDay, includeArchived: true }, ctx))
+          .output,
+      ) as Array<{ id: string }>;
+      expect(beforeOlder.map((c) => c.id)).not.toContain(convRecent.id);
+      expect(beforeOlder.map((c) => c.id)).toContain(convArchived.id);
+      expect((await list.run({ before: "2026-02-30" }, ctx)).error?.code).toBe(
+        "invalid_args",
+      );
     } finally {
       storage.close();
     }
   });
 
-  test("OB-62: the history tools stop at the newest restart line, and refuse an id above it", async () => {
+  test("searchHistory ranks strict AND hits first and fills remaining limit with OR fallback", async () => {
+    const storage = memoryStorage();
+    try {
+      const alice = seedTenant(storage, "alice", "owner");
+      const both = storage.messages.create(alice.user.id, {
+        id: newId("message"),
+        conversationId: alice.conversation.id,
+        role: "user",
+        text: "Configuring wireguard tunnel on mikrotik router",
+        final: true,
+        createdAt: T0 + 10,
+      });
+      const onlyOne = storage.messages.create(alice.user.id, {
+        id: newId("message"),
+        conversationId: alice.conversation.id,
+        role: "user",
+        text: "Updated mikrotik firmware yesterday",
+        final: true,
+        createdAt: T0 + 20,
+      });
+      const hits = storage.messages.searchHistory(
+        alice.user.id,
+        "wireguard mikrotik",
+        { limit: 5 },
+      );
+      expect(hits.map((h) => h.messageId)).toEqual([both.id, onlyOne.id]);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("history_read budgets long messages before serialization, always returns valid JSON under 16k chars, and never drops targetMessageId", async () => {
+    const storage = memoryStorage();
+    try {
+      const alice = seedTenant(storage, "alice", "owner");
+      const conv = storage.conversations.create(alice.user.id, {
+        id: newId("conversation"),
+        botId: alice.bot.id,
+        title: "Long Window",
+        createdAt: T0 + 10,
+        updatedAt: T0 + 60,
+      });
+      const ids: MessageId[] = [];
+      for (let i = 0; i < 15; i++) {
+        const m = storage.messages.create(alice.user.id, {
+          id: newId("message"),
+          conversationId: conv.id,
+          role: i % 2 === 0 ? "user" : "assistant",
+          text:
+            i === 7
+              ? `TARGET_MARKER ${"T".repeat(9_000)}`
+              : `NEIGHBOR_${i} ${"N".repeat(4_000)}`,
+          final: true,
+          createdAt: T0 + 10 + i,
+        });
+        ids.push(m.id);
+      }
+
+      const ctx: HubToolContext = {
+        userId: alice.user.id,
+        bot: alice.bot,
+        conversationId: alice.conversation.id,
+        tainted: false,
+        signal: new AbortController().signal,
+      };
+      const { read } = getHistoryTools(storage);
+      const targetId = ids[7];
+      if (!targetId) throw new Error("missing target");
+
+      const res = await read.run({ id: targetId, before: 7, after: 7 }, ctx);
+      expect(res.status).toBe("ok");
+      expect(res.truncated).toBe(true);
+      expect(res.output.length).toBeLessThanOrEqual(16_000);
+
+      // Must parse as valid JSON and preserve targetMessageId capped at 6,000 chars.
+      const parsed = JSON.parse(res.output) as {
+        targetMessageId: string;
+        messages: Array<{
+          id: string;
+          text: string;
+          target?: boolean;
+          truncated?: boolean;
+        }>;
+      };
+      expect(parsed.targetMessageId).toBe(targetId);
+      const targetMsg = parsed.messages.find((m) => m.id === targetId);
+      expect(targetMsg).toBeDefined();
+      expect(targetMsg?.target).toBe(true);
+      expect(targetMsg?.truncated).toBe(true);
+      expect(targetMsg?.text.length).toBeLessThanOrEqual(6_000);
+      for (const m of parsed.messages) {
+        if (m.id !== targetId) {
+          expect(m.text.length).toBeLessThanOrEqual(1_500);
+          expect(m.truncated).toBe(true);
+        }
+      }
+
+      // Recent conversation mode also returns valid JSON under 16k chars.
+      const recent = await read.run(
+        { conversationId: conv.id, limit: 15 },
+        ctx,
+      );
+      expect(recent.status).toBe("ok");
+      expect(recent.truncated).toBe(true);
+      expect(recent.output.length).toBeLessThanOrEqual(16_000);
+      const parsedRecent = JSON.parse(recent.output) as {
+        messages: Array<{ text: string; truncated?: boolean }>;
+      };
+      expect(parsedRecent.messages.length).toBeGreaterThan(0);
+      for (const m of parsedRecent.messages) {
+        expect(m.text.length).toBeLessThanOrEqual(1_500);
+        expect(m.truncated).toBe(true);
+      }
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("OB-62: shared/restricted history tools stop at the newest restart line while owner's own bots can recall pre-restart history", async () => {
     const storage = memoryStorage();
     try {
       const alice = seedTenant(storage, "alice", "owner");
@@ -503,20 +658,25 @@ describe("cross-chat history_search, history_read, history_list", () => {
         final: true,
         createdAt: T0 + 11,
       });
-      const { search, read } = getHistoryTools(storage);
 
-      // Nothing above the line is found, not even by its exact text.
-      const found = await search.run({ query: before.text }, ctx);
-      expect(found.output).toBe("[]");
-      expect((await read.run({ id: before.id }, ctx)).error?.code).toBe(
-        "not_found",
-      );
-      expect((await read.run({ id: divider.id }, ctx)).error?.code).toBe(
-        "not_found",
-      );
+      // Restricted / external / shared runs respect the restart boundary strictly.
+      const restricted = getHistoryTools(storage, {
+        restrictToConversation: true,
+      });
+      expect(
+        (await restricted.search.run({ query: before.text }, ctx)).output,
+      ).toBe("[]");
+      expect(
+        (await restricted.read.run({ id: before.id }, ctx)).error?.code,
+      ).toBe("not_found");
+      expect(
+        (await restricted.read.run({ id: divider.id }, ctx)).error?.code,
+      ).toBe("not_found");
 
-      // What came after it is readable, and its window does NOT pull messages above the line.
-      const readAfter = await read.run({ id: after.id, before: 5 }, ctx);
+      const readAfter = await restricted.read.run(
+        { id: after.id, before: 5 },
+        ctx,
+      );
       expect(readAfter.status).toBe("ok");
       const win = JSON.parse(readAfter.output) as {
         messages: Array<{ id: string; text: string }>;
@@ -524,11 +684,25 @@ describe("cross-chat history_search, history_read, history_list", () => {
       expect(win.messages.map((m) => m.id)).toEqual([after.id]);
       expect(win.messages[0]?.text).toBe(after.text);
 
-      expect((await search.run({ query: "fresh line" }, ctx)).output).toContain(
-        after.id,
-      );
+      expect(
+        (await restricted.search.run({ query: "fresh line" }, ctx)).output,
+      ).toContain(after.id);
       // The divider itself is never a result, even for a query that matches its label.
-      expect((await search.run({ query: "restarted" }, ctx)).output).toBe("[]");
+      expect(
+        (await restricted.search.run({ query: "restarted" }, ctx)).output,
+      ).toBe("[]");
+
+      // Owner's own interactive bot CAN recall pre-restart main-chat history (while still hiding the divider).
+      const ownerTools = getHistoryTools(storage);
+      expect(
+        (await ownerTools.search.run({ query: before.text }, ctx)).output,
+      ).toContain(before.id);
+      expect((await ownerTools.read.run({ id: before.id }, ctx)).status).toBe(
+        "ok",
+      );
+      expect(
+        (await ownerTools.read.run({ id: divider.id }, ctx)).error?.code,
+      ).toBe("not_found");
     } finally {
       storage.close();
     }

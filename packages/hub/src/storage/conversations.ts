@@ -48,6 +48,7 @@ export interface ConversationHistoryListOptions {
   conversationId?: ConversationId;
   query?: string;
   sinceMs?: number;
+  beforeMs?: number;
   includeArchived?: boolean;
   limit?: number;
 }
@@ -226,8 +227,9 @@ export function conversationsRepo(
        AND (?4 IS NULL OR c.id = ?4)
        AND (?5 IS NULL OR instr(lower(c.title), lower(?5)) > 0)
        AND (?6 IS NULL OR c.updated_at >= ?6)
+       AND (?7 IS NULL OR c.updated_at <= ?7)
      ORDER BY c.updated_at DESC, c.rowid DESC
-     LIMIT ?7`,
+     LIMIT ?8`,
   );
 
   const participantsOf = (userId: string, conversationId: string): BotId[] =>
@@ -417,6 +419,7 @@ export function conversationsRepo(
         opts.conversationId ?? null,
         query,
         opts.sinceMs ?? null,
+        opts.beforeMs ?? null,
         limit,
       );
       return rows.map((r) => ({

@@ -418,10 +418,11 @@ export function prepareRunTools(params: {
   }
 
   const runTools = new Map(runHubTools);
-  if (!delegation) {
+  if (!delegation && !fromRoutine && (!unattended || Boolean(taskContext))) {
     const historyTools = runtimeHistoryTools(storage, {
       scrub: options.logger.scrub,
       ...(options.now ? { now: options.now } : {}),
+      ...(external ? { restrictToConversation: true } : {}),
     });
     for (const tool of historyTools) {
       const spec = tool.def.spec;
