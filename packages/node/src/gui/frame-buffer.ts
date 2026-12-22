@@ -293,12 +293,14 @@ export class FrameBufferManager {
       postSignature = await this.assertSafeToCapture();
     } catch (error) {
       shot.png.fill(0);
+      shot.lumaDigest?.fill(0);
       this.purge();
       throw error;
     }
 
     if (preSignature !== postSignature) {
       shot.png.fill(0);
+      shot.lumaDigest?.fill(0);
       this.purge();
       throw new GuiBackendError(
         "gui_protected_app",
@@ -308,11 +310,17 @@ export class FrameBufferManager {
 
     if (shot.png.byteLength > MAX_PNG_BYTES) {
       shot.png.fill(0);
+      shot.lumaDigest?.fill(0);
       throw new GuiBackendError("unsupported", "the capture is too large");
     }
 
     const seq = this.nextSeq++;
-    const lumaDigest = computeFrameLumaDigest(shot.png);
+    // A backend that still had the raw RGBA computed the digest there; decoding our own
+    // PNG again would only cost an inflate of every pixel (Skydive latency).
+    const lumaDigest =
+      shot.lumaDigest !== undefined && shot.lumaDigest.byteLength === 256
+        ? shot.lumaDigest
+        : computeFrameLumaDigest(shot.png);
     const frame: BufferedFrame = {
       seq,
       capturedAt: this.now(),
@@ -584,7 +592,7 @@ export class FrameBufferManager {
     if (width > maxWidth) {
       const targetH = Math.max(1, Math.round((height * maxWidth) / width));
       const scaled = downscalePng(png, maxWidth, targetH, {
-        level: 3,
+        level: 2,
         rgb: true,
       });
       if (scaled.ok) {

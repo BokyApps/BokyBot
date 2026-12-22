@@ -629,3 +629,151 @@ describe("WaylandVirtualInput", () => {
     });
   }
 });
+
+describe("virtual pointer polyline stroke (gui_batch)", () => {
+  const env = {
+    XDG_RUNTIME_DIR: "/run/user/1000",
+    WAYLAND_DISPLAY: "wayland-0",
+  };
+  /** Pointer events in send order: `down`/`up` for buttons, `x,y` for motion. */
+  const pointerEvents = (sent: readonly SentPacket[]): string[] =>
+    sent
+      .filter((p) => p.msg.objectId > 2)
+      .flatMap((p) => {
+        const view = new DataView(
+          p.msg.payload.buffer,
+          p.msg.payload.byteOffset,
+          p.msg.payload.byteLength,
+        );
+        if (p.msg.opcode === 2 && p.msg.payload.byteLength === 12) {
+          return [view.getUint32(8, true) === 1 ? "down" : "up"];
+        }
+        if (p.msg.opcode === 1 && p.msg.payload.byteLength === 20) {
+          return [`${view.getUint32(4, true)},${view.getUint32(8, true)}`];
+        }
+        return [];
+      });
+
+  test("move → down → stream points → up, with the press hold and step delay", async () => {
+    const fake = createFakeWaylandServer();
+    const sleeps: number[] = [];
+    const input = new WaylandVirtualInput({
+      env,
+      connect: () => fake.transport,
+      now: () => 1000,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    const after: string[] = [];
+    const pos = await input.stroke(
+      {
+        points: [
+          { x: 100, y: 100 },
+          { x: 110, y: 100 },
+          { x: 120, y: 105 },
+        ],
+        button: "left",
+        stepMs: 8,
+      },
+      DISPLAYS,
+      { afterPoint: (x, y) => after.push(`${x},${y}`) },
+      { pace: "fast" },
+    );
+    expect(pos).toEqual({ x: 120, y: 105 });
+    expect(pointerEvents(fake.sent)).toEqual([
+      "100,100",
+      "down",
+      "110,100",
+      "120,105",
+      "up",
+    ]);
+    expect(after).toEqual(["100,100", "110,100", "120,105"]);
+    // Fast press hold, then one step delay per streamed point.
+    expect(sleeps).toEqual([12, 8, 8]);
+  });
+
+  test("a hook that refuses mid-stroke still releases the button", async () => {
+    const fake = createFakeWaylandServer();
+    const input = new WaylandVirtualInput({
+      env,
+      connect: () => fake.transport,
+      now: () => 1000,
+      sleep: async () => {},
+    });
+    await expect(
+      input.stroke(
+        {
+          points: [
+            { x: 100, y: 100 },
+            { x: 110, y: 100 },
+            { x: 120, y: 100 },
+          ],
+          button: "left",
+          stepMs: 0,
+        },
+        DISPLAYS,
+        {
+          beforePoint: async (_x, _y, i) => {
+            if (i === 2) throw new Error("protected window appeared");
+          },
+        },
+      ),
+    ).rejects.toThrow("protected window appeared");
+    expect(pointerEvents(fake.sent)).toEqual([
+      "100,100",
+      "down",
+      "110,100",
+      "up",
+    ]);
+  });
+
+  test("points outside every display are refused before the button goes down", async () => {
+    const fake = createFakeWaylandServer();
+    const input = new WaylandVirtualInput({
+      env,
+      connect: () => fake.transport,
+      now: () => 1000,
+      sleep: async () => {},
+    });
+    await expect(
+      input.stroke(
+        {
+          points: [
+            { x: 100, y: 100 },
+            { x: 99_999, y: 100 },
+          ],
+          button: "left",
+          stepMs: 0,
+        },
+        DISPLAYS,
+      ),
+    ).rejects.toMatchObject({ code: "out_of_bounds" });
+    expect(pointerEvents(fake.sent)).not.toContain("down");
+  });
+
+  test("pace fast trims click settle and press hold", async () => {
+    const fake = createFakeWaylandServer();
+    const sleeps: number[] = [];
+    const input = new WaylandVirtualInput({
+      env,
+      connect: () => fake.transport,
+      now: () => 1000,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    await input.mouse(
+      { id: "m1", op: "mouse", action: "click", x: 50, y: 50, button: "left" },
+      DISPLAYS,
+      { pace: "fast" },
+    );
+    expect(sleeps).toEqual([6, 12]);
+    sleeps.length = 0;
+    await input.mouse(
+      { id: "m2", op: "mouse", action: "click", x: 50, y: 50, button: "left" },
+      DISPLAYS,
+    );
+    expect(sleeps).toEqual([20, 35]);
+  });
+});

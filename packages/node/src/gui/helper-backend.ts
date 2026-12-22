@@ -18,9 +18,20 @@
  * desktop portals (`wayland-backend.ts`, RA-11). macOS and Windows answer `no_backend`
  * for now: the node refuses a Windows pipe until its server SID can be checked (SEC-40).
  */
-import { type A11yNode, downscaleRgba, encodePngRgba } from "../a11y/index.ts";
+import {
+  type A11yNode,
+  computeFrameLumaDigestFromRgba,
+  downscaleRgba,
+  encodePngRgba,
+} from "../a11y/index.ts";
 import { AtspiClient } from "./atspi.ts";
-import { MAX_PNG_BYTES } from "./def.ts";
+import {
+  BATCH_WINDOW_RECHECK_MS,
+  type GuiArrangeState,
+  type GuiButton,
+  type GuiPace,
+  MAX_PNG_BYTES,
+} from "./def.ts";
 import { windowIsProtected } from "./guard.ts";
 import type { GuiDisplay, GuiRequest, GuiWindow } from "./helper.ts";
 import type { OverrideMonitor } from "./override.ts";
@@ -39,7 +50,9 @@ export type BackendRefusal =
   | "user_intervened"
   | "kill_switch"
   | "stale_ref"
-  | "gui_protected_app";
+  | "gui_protected_app"
+  | "window_offscreen"
+  | "target_occluded";
 
 export class GuiBackendError extends Error {
   constructor(
@@ -64,6 +77,53 @@ export interface BackendScreenshot {
   height: number;
   /** The display's id, as `gui_windows` named it. */
   display?: string;
+  /**
+   * The 16×16 luma digest of the encoded pixels, when the backend still had raw RGBA in
+   * hand: the frame buffer then skips decoding its own PNG again (`frame-buffer.ts`).
+   */
+  lumaDigest?: Uint8Array;
+}
+
+/** How fast injected input may go. */
+export interface InputOptions {
+  readonly pace?: GuiPace | undefined;
+}
+
+/** One polyline with the button held from the first point to the last. */
+export interface StrokeRequest {
+  readonly points: readonly { readonly x: number; readonly y: number }[];
+  readonly button: GuiButton;
+  /** Delay between two points, ms. */
+  readonly stepMs: number;
+}
+
+export type WindowListing = { displays: GuiDisplay[]; windows: GuiWindow[] };
+
+/**
+ * Per-point hooks the helper's batch runner uses to keep SEC-40 live during a stroke.
+ * `beforePoint` may throw to abort; the backend then releases the button (`finally`).
+ * `listWindows` reads the window list without re-entering the backend's own queue.
+ */
+export interface StrokeHooks {
+  beforePoint?(
+    x: number,
+    y: number,
+    index: number,
+    listWindows: () => Promise<WindowListing>,
+  ): Promise<void>;
+  afterPoint?(x: number, y: number, index: number): void;
+}
+
+/** A window's own box as the compositor reports it, before any clipping. */
+export interface RawWindowGeometry {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly minimized?: boolean;
+  readonly fullscreen?: boolean;
+  readonly floating?: boolean;
 }
 
 export interface BackendScreenshotOptions {
@@ -80,9 +140,32 @@ export interface GuiBackend {
     display?: string,
     options?: BackendScreenshotOptions,
   ): Promise<BackendScreenshot>;
-  mouse(request: MouseRequest): Promise<{ x: number; y: number }>;
-  keyboard(request: KeyboardRequest): Promise<void>;
+  mouse(
+    request: MouseRequest,
+    options?: InputOptions,
+  ): Promise<{ x: number; y: number }>;
+  keyboard(request: KeyboardRequest, options?: InputOptions): Promise<void>;
   windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }>;
+  /**
+   * Optional polyline stroke with a button held throughout (`gui_batch`). The button is
+   * always released in `finally`, whatever a hook or the desktop throws.
+   */
+  stroke?(
+    request: StrokeRequest,
+    hooks?: StrokeHooks,
+    options?: InputOptions,
+  ): Promise<{ x: number; y: number }>;
+  /**
+   * Optional canonical geometry: focus the (non-protected) window, then maximize or
+   * fullscreen it idempotently, wait for the geometry to settle and re-check SEC-40.
+   */
+  arrangeWindow?(
+    windowId: string,
+    state: GuiArrangeState,
+    denyApps?: readonly string[],
+  ): Promise<GuiWindow>;
+  /** Optional raw (unclipped) window boxes, for window-relative batch coordinates. */
+  rawWindows?(): Promise<RawWindowGeometry[]>;
   /**
    * Optional SEC-40-guarded window focus action: validates the target window against the
    * fresh raw compositor window list, refuses protected/missing/duplicate IDs fail-closed,
@@ -343,6 +426,23 @@ export function createAtspiA11yProvider(options: AtspiProviderOptions = {}): {
 export const X11_WINDOW_ID_RE = /^0x[0-9a-fA-F]{1,16}$/;
 const X11_FOCUS_SETTLE_TIMEOUT_MS = 400;
 const X11_FOCUS_POLL_INTERVAL_MS = 40;
+/** Geometry may take a compositor animation to settle after maximize/fullscreen. */
+const X11_ARRANGE_SETTLE_TIMEOUT_MS = 800;
+/**
+ * Most stroke points per `xdotool` invocation (chained `mousemove`s), so 4096 points ≠
+ * 4096 spawns. Fewer when `stepMs` is large: one chunk never plays for longer than
+ * {@link BATCH_WINDOW_RECHECK_MS}, so the hooks still run at least that often.
+ */
+const X11_STROKE_CHUNK = 16;
+
+/** Points per `xdotool` invocation for a stroke paced at `stepMs`. */
+export function x11StrokeChunk(stepMs: number): number {
+  if (stepMs <= 0) return X11_STROKE_CHUNK;
+  return Math.max(
+    1,
+    Math.min(X11_STROKE_CHUNK, Math.floor(BATCH_WINDOW_RECHECK_MS / stepMs)),
+  );
+}
 
 export interface X11BackendOptions {
   /** The X display, e.g. ":0". Default: `$DISPLAY`. */
@@ -491,6 +591,7 @@ export class X11Backend implements GuiBackend {
     let height = frame.height;
     let rgba = frame.rgba;
     let png: Uint8Array;
+    let lumaDigest: Uint8Array | undefined;
     try {
       png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
       if (png.byteLength > MAX_PNG_BYTES && width > 1280) {
@@ -503,11 +604,13 @@ export class X11Backend implements GuiBackend {
         height = fittedH;
         png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
       }
+      lumaDigest = computeFrameLumaDigestFromRgba(rgba, width, height);
     } finally {
       rgba.fill(0);
       frame.rgba.fill(0);
     }
     if (png.byteLength > MAX_PNG_BYTES) {
+      lumaDigest?.fill(0);
       throw new GuiBackendError("unsupported", "the capture is too large");
     }
     return {
@@ -515,6 +618,7 @@ export class X11Backend implements GuiBackend {
       width,
       height,
       display: this.displayId,
+      ...(lumaDigest !== undefined ? { lumaDigest } : {}),
     };
   }
 
@@ -526,15 +630,12 @@ export class X11Backend implements GuiBackend {
     return this.captureClient;
   }
 
-  async mouse(request: MouseRequest): Promise<{ x: number; y: number }> {
+  async mouse(
+    request: MouseRequest,
+    options?: InputOptions,
+  ): Promise<{ x: number; y: number }> {
     this.checkOverride();
-    if (this.override !== undefined) {
-      const live = await this.pointer();
-      const drift = this.override.checkPointerDrift(live.x, live.y);
-      if (!drift.ok) {
-        throw new GuiBackendError("user_intervened", "pointer moved by user");
-      }
-    }
+    await this.checkDrift();
     const button = BUTTONS[request.button];
     // The node's schema requires a position for these actions; a helper that is asked
     // anyway acts at the top left rather than at nothing.
@@ -557,7 +658,7 @@ export class X11Backend implements GuiBackend {
           "--repeat",
           String(repeat),
           "--delay",
-          "120",
+          options?.pace === "fast" ? "60" : "120",
           String(which),
         ]);
         break;
@@ -594,6 +695,70 @@ export class X11Backend implements GuiBackend {
     const after = await this.pointer();
     this.override?.recordBotPointer(after.x, after.y);
     return after;
+  }
+
+  private async checkDrift(): Promise<void> {
+    if (this.override === undefined) return;
+    const live = await this.pointer();
+    const drift = this.override.checkPointerDrift(live.x, live.y);
+    if (!drift.ok) {
+      throw new GuiBackendError("user_intervened", "pointer moved by user");
+    }
+  }
+
+  /**
+   * A polyline with the button held: press at the first point, chained `mousemove`s in
+   * chunks (one `xdotool` per {@link x11StrokeChunk} points, each hook-checked before
+   * the chunk runs), and the button released in `finally` whatever happened.
+   */
+  async stroke(
+    request: StrokeRequest,
+    hooks?: StrokeHooks,
+    options?: InputOptions,
+  ): Promise<{ x: number; y: number }> {
+    this.checkOverride();
+    await this.checkDrift();
+    const points = request.points;
+    const first = points[0];
+    if (first === undefined) {
+      throw new GuiBackendError("unsupported", "empty stroke");
+    }
+    const button = String(BUTTONS[request.button] ?? 1);
+    const list = () => this.windows();
+    await hooks?.beforePoint?.(first.x, first.y, 0, list);
+    await this.movePointer(first.x, first.y);
+    this.override?.recordBotPointer(first.x, first.y);
+    hooks?.afterPoint?.(first.x, first.y, 0);
+    let last = first;
+    const size = x11StrokeChunk(request.stepMs);
+    try {
+      // Pressed inside the `try`: a press that times out after landing is still released.
+      await this.exec(["xdotool", "mousedown", button]);
+      await this.sleepImpl(options?.pace === "fast" ? 12 : 16);
+      const pause =
+        request.stepMs > 0 ? (request.stepMs / 1000).toFixed(3) : undefined;
+      for (let i = 1; i < points.length; i += size) {
+        const chunk = points.slice(i, i + size);
+        for (const [j, p] of chunk.entries()) {
+          await hooks?.beforePoint?.(p.x, p.y, i + j, list);
+        }
+        const argv = ["xdotool"];
+        for (const p of chunk) {
+          argv.push("mousemove", String(p.x), String(p.y));
+          if (pause !== undefined) argv.push("sleep", pause);
+        }
+        await this.exec(argv);
+        for (const [j, p] of chunk.entries()) {
+          this.override?.recordBotPointer(p.x, p.y);
+          hooks?.afterPoint?.(p.x, p.y, i + j);
+          last = p;
+        }
+      }
+    } finally {
+      // A stroke that failed half-way must never leave the button held down.
+      await this.exec(["xdotool", "mouseup", button]).catch(() => {});
+    }
+    return { x: last.x, y: last.y };
   }
 
   /**
@@ -663,8 +828,13 @@ export class X11Backend implements GuiBackend {
     return { x: Number(x ?? 0), y: Number(y ?? 0) };
   }
 
-  async keyboard(request: KeyboardRequest): Promise<void> {
+  async keyboard(
+    request: KeyboardRequest,
+    _options?: InputOptions,
+  ): Promise<void> {
     this.checkOverride();
+    // Set for this one keyboard exchange only, never across pointer steps: the watcher
+    // must still see the user's own double-Escape between batch steps.
     this.injectingKeyboard = true;
     try {
       switch (request.action) {
@@ -729,13 +899,7 @@ export class X11Backend implements GuiBackend {
     extraDenyApps: readonly string[] = [],
   ): Promise<GuiWindow> {
     this.checkOverride();
-    if (this.override !== undefined) {
-      const live = await this.pointer();
-      const drift = this.override.checkPointerDrift(live.x, live.y);
-      if (!drift.ok) {
-        throw new GuiBackendError("user_intervened", "pointer moved by user");
-      }
-    }
+    await this.checkDrift();
     if (!X11_WINDOW_ID_RE.test(windowId)) {
       throw new GuiBackendError("unsupported", "invalid X11 window id");
     }
@@ -768,8 +932,99 @@ export class X11Backend implements GuiBackend {
     }
 
     await this.exec(["wmctrl", "-i", "-a", windowId]);
+    return await this.settleWindow(windowId, deny, X11_FOCUS_SETTLE_TIMEOUT_MS);
+  }
 
-    const deadline = this.nowImpl() + X11_FOCUS_SETTLE_TIMEOUT_MS;
+  /**
+   * Canonical geometry via EWMH `_NET_WM_STATE` (`wmctrl -b`), idempotent by nature: `add`
+   * on a state already set is a no-op. Maximize first leaves fullscreen.
+   */
+  async arrangeWindow(
+    windowId: string,
+    state: GuiArrangeState,
+    extraDenyApps: readonly string[] = [],
+  ): Promise<GuiWindow> {
+    // Validates the id, refuses protected targets fail-closed, focuses and settles.
+    await this.focusWindow(windowId, extraDenyApps);
+    this.checkOverride();
+    const deny =
+      extraDenyApps.length > 0
+        ? [...this.denyApps, ...extraDenyApps]
+        : this.denyApps;
+    if (state === "fullscreen") {
+      await this.exec(["wmctrl", "-i", "-r", windowId, "-b", "add,fullscreen"]);
+    } else {
+      await this.exec([
+        "wmctrl",
+        "-i",
+        "-r",
+        windowId,
+        "-b",
+        "remove,fullscreen",
+      ]);
+      await this.exec([
+        "wmctrl",
+        "-i",
+        "-r",
+        windowId,
+        "-b",
+        "add,maximized_vert,maximized_horz",
+      ]);
+    }
+    const settled = await this.settleWindow(
+      windowId,
+      deny,
+      X11_ARRANGE_SETTLE_TIMEOUT_MS,
+    );
+    const fullscreen = await this.isFullscreen(windowId);
+    return fullscreen === undefined ? settled : { ...settled, fullscreen };
+  }
+
+  /** `_NET_WM_STATE_FULLSCREEN` on the window, or undefined when unreadable. */
+  private async isFullscreen(windowId: string): Promise<boolean | undefined> {
+    try {
+      const result = await this.exec([
+        "xprop",
+        "-id",
+        windowId,
+        "_NET_WM_STATE",
+      ]);
+      return text(result.stdout).includes("_NET_WM_STATE_FULLSCREEN");
+    } catch {
+      return undefined;
+    }
+  }
+
+  async rawWindows(): Promise<RawWindowGeometry[]> {
+    const listing = await this.windowList();
+    const out: RawWindowGeometry[] = [];
+    for (const line of text(listing.stdout).split("\n")) {
+      const raw = parseRawWmctrlLine(line);
+      if (raw === null) continue;
+      if (![raw.x, raw.y, raw.width, raw.height].every(Number.isFinite)) {
+        continue;
+      }
+      out.push({
+        id: raw.id,
+        x: raw.x,
+        y: raw.y,
+        width: raw.width,
+        height: raw.height,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Polls until the window is focused and its geometry is the same on two reads, re-checking
+   * SEC-40 on every read: a window that moves can reveal a protected one.
+   */
+  private async settleWindow(
+    windowId: string,
+    deny: readonly string[],
+    timeoutMs: number,
+  ): Promise<GuiWindow> {
+    const deadline = this.nowImpl() + timeoutMs;
     let prevGeom: string | undefined;
     let stableReads = 0;
     let lastTarget: GuiWindow | undefined;
@@ -907,9 +1162,15 @@ export class X11Backend implements GuiBackend {
 /** X11's pointer buttons: left, middle, right. */
 const BUTTONS: Record<string, number> = { left: 1, middle: 2, right: 3 };
 
-function parseRawWmctrlLine(
-  line: string,
-): { id: string; app: string; title: string } | null {
+function parseRawWmctrlLine(line: string): {
+  id: string;
+  app: string;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} | null {
   const fields = line.trim().split(/\s+/);
   if (fields.length < 8) return null;
   const id = fields[0];
@@ -920,6 +1181,10 @@ function parseRawWmctrlLine(
     id,
     app: app.split(".").pop() ?? app,
     title: title.slice(0, 400),
+    x: Number(fields[2]),
+    y: Number(fields[3]),
+    width: Number(fields[4]),
+    height: Number(fields[5]),
   };
 }
 
@@ -1002,11 +1267,29 @@ export function withUiaProvider(
 ): GuiBackend {
   const pointerPosition = base.pointerPosition;
   const focusWindow = base.focusWindow;
+  const stroke = base.stroke;
+  const arrangeWindow = base.arrangeWindow;
+  const rawWindows = base.rawWindows;
   return {
     screenshot: (display, options) => base.screenshot(display, options),
-    mouse: (req) => base.mouse(req),
-    keyboard: (req) => base.keyboard(req),
+    mouse: (req, options) => base.mouse(req, options),
+    keyboard: (req, options) => base.keyboard(req, options),
     windows: () => base.windows(),
+    ...(stroke !== undefined
+      ? {
+          stroke: (req, hooks, options) =>
+            stroke.call(base, req, hooks, options),
+        }
+      : {}),
+    ...(arrangeWindow !== undefined
+      ? {
+          arrangeWindow: (windowId, state, denyApps) =>
+            arrangeWindow.call(base, windowId, state, denyApps),
+        }
+      : {}),
+    ...(rawWindows !== undefined
+      ? { rawWindows: () => rawWindows.call(base) }
+      : {}),
     ...(focusWindow !== undefined
       ? {
           focusWindow: (windowId, denyApps) =>

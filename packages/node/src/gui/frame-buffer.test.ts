@@ -652,3 +652,63 @@ describe("FrameBufferManager waitScreen & previewFrame", () => {
     expect(waited.diffPct).toBeGreaterThan(50);
   });
 });
+
+describe("FrameBufferManager luma digest reuse", () => {
+  const backendWith = (digest: Uint8Array | undefined): GuiBackend => ({
+    async screenshot() {
+      return {
+        png: solidPng(32, 32, 10, 10, 10),
+        width: 32,
+        height: 32,
+        ...(digest !== undefined ? { lumaDigest: digest } : {}),
+      };
+    },
+    async mouse() {
+      return { x: 0, y: 0 };
+    },
+    async keyboard() {},
+    async windows() {
+      return { displays: [], windows: [makeSafeWindow()] };
+    },
+  });
+
+  test("a backend-supplied digest is used as-is (no PNG decode)", async () => {
+    const marker = new Uint8Array(256).fill(77);
+    const fb = new FrameBufferManager({
+      backend: backendWith(marker),
+      override: new OverrideMonitor(),
+    });
+    const frame = await fb.captureGuarded();
+    expect(frame.lumaDigest).toBe(marker);
+  });
+
+  test("without one the digest is still computed from the PNG", async () => {
+    const fb = new FrameBufferManager({
+      backend: backendWith(undefined),
+      override: new OverrideMonitor(),
+    });
+    const frame = await fb.captureGuarded();
+    expect(frame.lumaDigest?.[0]).toBe(10);
+  });
+
+  test("a protected window revealed mid-capture zeroes the supplied digest too", async () => {
+    const marker = new Uint8Array(256).fill(77);
+    let calls = 0;
+    const backend = backendWith(marker);
+    backend.windows = async () => {
+      calls += 1;
+      return {
+        displays: [],
+        windows: calls === 1 ? [makeSafeWindow()] : [makeProtectedWindow()],
+      };
+    };
+    const fb = new FrameBufferManager({
+      backend,
+      override: new OverrideMonitor(),
+    });
+    await expect(fb.captureGuarded()).rejects.toMatchObject({
+      code: "gui_protected_app",
+    });
+    expect(marker.every((b) => b === 0)).toBe(true);
+  });
+});

@@ -362,3 +362,121 @@ describe("N-20 the helper's answers", () => {
     expect(focusCalls).toEqual([]);
   });
 });
+
+describe("gui_batch over the socket", () => {
+  test("a batch round-trips: the helper's reply parses on the node, counts only", async () => {
+    const strokes: number[] = [];
+    const path = helper({
+      async windows() {
+        return {
+          displays: [
+            { id: "d1", name: "D", width: 1920, height: 1080, primary: true },
+          ],
+          windows: [
+            {
+              id: "w1",
+              title: "Notes",
+              app: "gedit",
+              x: 0,
+              y: 0,
+              width: 1920,
+              height: 1080,
+              focused: true,
+            },
+          ],
+        };
+      },
+      async stroke(req, hooks) {
+        try {
+          for (const [i, p] of req.points.entries()) {
+            await hooks?.beforePoint?.(p.x, p.y, i, async () => ({
+              displays: [],
+              windows: [],
+            }));
+            hooks?.afterPoint?.(p.x, p.y, i);
+          }
+        } finally {
+          strokes.push(req.points.length);
+        }
+        return req.points.at(-1) ?? { x: 0, y: 0 };
+      },
+    });
+    const answer = await call(path, {
+      op: "batch",
+      steps: [
+        { do: "click", x: 5, y: 5 },
+        { do: "type", text: "pa55word" },
+        {
+          do: "stroke",
+          points: [
+            [1, 1],
+            [2, 2],
+            [3, 3],
+          ],
+        },
+      ],
+      pace: "fast",
+    } as Partial<GuiRequest> & { op: string });
+    expect(answer).toMatchObject({
+      ok: true,
+      reply: {
+        kind: "batch",
+        total: 3,
+        completed: 3,
+        counts: { clicks: 1, typedChars: 8, strokes: 1, strokePoints: 3 },
+      },
+    });
+    expect(JSON.stringify(answer)).not.toContain("pa55word");
+    expect(strokes).toEqual([3]);
+  });
+
+  test("a batch with mouse_down steps or over-cap sleep is refused by the helper itself", async () => {
+    const path = helper();
+    for (const steps of [
+      [{ do: "mouse_down", x: 1, y: 1 }],
+      [{ do: "sleep", ms: 10_001 }],
+    ]) {
+      const answer = await call(path, {
+        op: "batch",
+        steps,
+      } as unknown as Partial<GuiRequest> & { op: string });
+      expect(answer).toMatchObject({ ok: false });
+    }
+  });
+
+  test("arrange_window refuses a protected target before the backend is asked", async () => {
+    const asked: string[] = [];
+    const path = helper({
+      async windows() {
+        return {
+          displays: [],
+          windows: [
+            {
+              id: "w9",
+              title: "Vault",
+              app: "keepassxc",
+              x: 0,
+              y: 0,
+              width: 10,
+              height: 10,
+            },
+          ],
+        };
+      },
+      async arrangeWindow(id) {
+        asked.push(id);
+        throw new Error("must not be reached");
+      },
+    });
+    const answer = await call(path, {
+      op: "arrange_window",
+      window: "w9",
+      state: "maximize",
+    } as Partial<GuiRequest> & { op: string });
+    expect(answer).toMatchObject({
+      ok: false,
+      error: { code: "gui_protected_app" },
+    });
+    expect(asked).toEqual([]);
+  });
+});

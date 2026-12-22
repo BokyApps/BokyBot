@@ -40,11 +40,16 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { downscalePng, downscaleRgba, encodePngRgba } from "../a11y/index.ts";
+import {
+  computeFrameLumaDigestFromRgba,
+  downscalePng,
+  downscaleRgba,
+  encodePngRgba,
+} from "../a11y/index.ts";
 import type { AtspiClient } from "./atspi.ts";
 import type { DBusConnection, DBusValue } from "./dbus.ts";
 import { connectSessionBus, DBusError, Variant } from "./dbus.ts";
-import { MAX_PNG_BYTES } from "./def.ts";
+import { type GuiArrangeState, MAX_PNG_BYTES } from "./def.ts";
 import { windowIsProtected } from "./guard.ts";
 import type { GuiDisplay, GuiWindow } from "./helper.ts";
 import {
@@ -55,16 +60,24 @@ import {
   createAtspiA11yProvider,
   type GuiBackend,
   GuiBackendError,
+  type InputOptions,
   type KeyboardRequest,
   type MouseRequest,
+  type RawWindowGeometry,
+  type StrokeHooks,
+  type StrokeRequest,
+  type WindowListing,
 } from "./helper-backend.ts";
 import {
   focusHyprlandWindow,
   HYPRLAND_ADDRESS_RE,
   type HyprlandCommand,
   type HyprlandFocusWindow,
+  type HyprlandFullscreen,
   type HyprlandQuery,
   type HyprlandSocketInfo,
+  hyprlandFullscreen,
+  hyprlandFullscreenMode,
   parseHyprlandRawClients,
   parseHyprlandWindowList,
   queryHyprlandSocket,
@@ -82,10 +95,13 @@ import {
   parseUmbrielRawWindows,
   parseUmbrielWindowList,
   queryUmbrielSocket,
+  toggleUmbrielWindow,
   type UmbrielDisplay,
   type UmbrielFocusWindow,
   type UmbrielQuery,
   type UmbrielSocketInfo,
+  type UmbrielToggleWindow,
+  type UmbrielWindowAction,
   umbrielSocketPath,
 } from "./umbriel-windows.ts";
 import {
@@ -122,6 +138,10 @@ const REMOTE_DESKTOP_SESSION_FILE = "remote-desktop-token";
 const SCREENCAST_TOKEN_FILE = "screencast-token";
 const FOCUS_SETTLE_TIMEOUT_MS = 400;
 const FOCUS_POLL_INTERVAL_MS = 40;
+/** Maximize/fullscreen can animate; geometry gets longer to settle than a plain focus. */
+const ARRANGE_SETTLE_TIMEOUT_MS = 900;
+/** A window spanning this much of its output in both axes already counts as maximized. */
+const MAXIMIZED_SPAN = 0.95;
 
 /** The desktop whose window-list source this helper can read. */
 export type DesktopKind = "gnome" | "kde" | "umbriel" | "hyprland" | "other";
@@ -250,12 +270,16 @@ export interface WaylandBackendOptions {
   umbrielQuery?: UmbrielQuery;
   /** Injectable Umbriel typed window-focus IPC action (for tests). */
   umbrielFocusWindow?: UmbrielFocusWindow;
+  /** Injectable Umbriel typed maximize/fullscreen toggle (for tests). */
+  umbrielToggleWindow?: UmbrielToggleWindow;
   /** Injectable Umbriel socket `lstat` check (for tests). */
   umbrielLstat?: (path: string) => Promise<UmbrielSocketInfo>;
   /** Injectable Hyprland IPC query (for tests without a real compositor socket). */
   hyprlandQuery?: HyprlandQuery;
   /** Injectable Hyprland typed focuswindow IPC action (for tests). */
   hyprlandFocusWindow?: HyprlandFocusWindow;
+  /** Injectable Hyprland typed `dispatch fullscreen` action (for tests). */
+  hyprlandFullscreen?: HyprlandFullscreen;
   /** Injectable Hyprland socket `lstat` check (for tests). */
   hyprlandLstat?: (path: string) => Promise<HyprlandSocketInfo>;
   /** Injectable Hyprland `$XDG_RUNTIME_DIR/hypr` readdir (for tests). */
@@ -653,11 +677,13 @@ export class WaylandBackend implements GuiBackend {
   private readonly atspiA11y: ReturnType<typeof createAtspiA11yProvider>;
   private readonly umbrielQueryImpl: UmbrielQuery | undefined;
   private readonly umbrielFocusWindowImpl: UmbrielFocusWindow | undefined;
+  private readonly umbrielToggleWindowImpl: UmbrielToggleWindow | undefined;
   private readonly umbrielLstatImpl:
     | ((path: string) => Promise<UmbrielSocketInfo>)
     | undefined;
   private readonly hyprlandQueryImpl: HyprlandQuery | undefined;
   private readonly hyprlandFocusWindowImpl: HyprlandFocusWindow | undefined;
+  private readonly hyprlandFullscreenImpl: HyprlandFullscreen | undefined;
   private readonly hyprlandLstatImpl:
     | ((path: string) => Promise<HyprlandSocketInfo>)
     | undefined;
@@ -723,9 +749,11 @@ export class WaylandBackend implements GuiBackend {
     this.denyApps = options.denyApps ?? [];
     this.umbrielQueryImpl = options.umbrielQuery;
     this.umbrielFocusWindowImpl = options.umbrielFocusWindow;
+    this.umbrielToggleWindowImpl = options.umbrielToggleWindow;
     this.umbrielLstatImpl = options.umbrielLstat;
     this.hyprlandQueryImpl = options.hyprlandQuery;
     this.hyprlandFocusWindowImpl = options.hyprlandFocusWindow;
+    this.hyprlandFullscreenImpl = options.hyprlandFullscreen;
     this.hyprlandLstatImpl = options.hyprlandLstat;
     this.hyprlandReaddirImpl = options.hyprlandReaddir;
     this.virtualInput = options.virtualInput;
@@ -981,6 +1009,7 @@ export class WaylandBackend implements GuiBackend {
     let width = raw.width;
     let height = raw.height;
     let png: Uint8Array;
+    let lumaDigest: Uint8Array | undefined;
     try {
       if (target !== undefined) {
         const scaled = downscaleRgba(
@@ -1006,11 +1035,15 @@ export class WaylandBackend implements GuiBackend {
         height = fittedH;
         png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
       }
+      // Digest from the pixels we already hold, so the frame buffer never inflates this
+      // PNG again just to diff it.
+      lumaDigest = computeFrameLumaDigestFromRgba(rgba, width, height);
     } finally {
       rgba.fill(0);
       raw.rgba.fill(0);
     }
     if (png.byteLength > MAX_PNG_BYTES) {
+      lumaDigest?.fill(0);
       throw new GuiBackendError("unsupported", "the screenshot is too large");
     }
     return {
@@ -1018,6 +1051,7 @@ export class WaylandBackend implements GuiBackend {
       width,
       height,
       ...(effectiveDisplay !== undefined ? { display: effectiveDisplay } : {}),
+      ...(lumaDigest !== undefined ? { lumaDigest } : {}),
     };
   }
 
@@ -1025,13 +1059,16 @@ export class WaylandBackend implements GuiBackend {
     return this.desktopKind === "umbriel" || this.desktopKind === "hyprland";
   }
 
-  async mouse(request: MouseRequest): Promise<{ x: number; y: number }> {
+  async mouse(
+    request: MouseRequest,
+    options?: InputOptions,
+  ): Promise<{ x: number; y: number }> {
     return this.serialize(async () => {
       if (
         this.supportsVirtualInputFallback() &&
         this.remoteDesktopUnavailable
       ) {
-        return await this.doVirtualMouse(request);
+        return await this.doVirtualMouse(request, options);
       }
       try {
         return await this.withConnection((connection) =>
@@ -1045,14 +1082,17 @@ export class WaylandBackend implements GuiBackend {
           mapped.code === "no_backend"
         ) {
           this.remoteDesktopUnavailable = true;
-          return await this.doVirtualMouse(request);
+          return await this.doVirtualMouse(request, options);
         }
         throw mapped;
       }
     });
   }
 
-  async keyboard(request: KeyboardRequest): Promise<void> {
+  async keyboard(
+    request: KeyboardRequest,
+    _options?: InputOptions,
+  ): Promise<void> {
     return this.serialize(async () => {
       if (
         this.supportsVirtualInputFallback() &&
@@ -1082,48 +1122,51 @@ export class WaylandBackend implements GuiBackend {
   }
 
   async windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }> {
-    return this.serialize(async () => {
-      if (this.desktopKind === "umbriel" || this.desktopKind === "hyprland") {
-        try {
-          const listed =
-            this.desktopKind === "umbriel"
-              ? await this.umbrielWindows()
-              : await this.hyprlandWindows();
-          this.lastDisplays = listed.displays;
-          return { displays: listed.displays, windows: listed.windows };
-        } catch (error) {
-          throw error instanceof GuiBackendError &&
-            error.code === "no_window_list"
-            ? error
-            : new GuiBackendError("no_window_list", "no window list");
-        }
-      }
-      return this.withConnection(async (connection) => {
-        try {
-          if (this.desktopKind === "gnome") {
-            const listed = await this.gnomeWindows(connection);
-            this.lastDisplays = listed.displays;
-            return listed;
-          }
-          if (this.desktopKind === "kde") {
-            const listed = await this.kdeWindows(connection);
-            this.lastDisplays = listed.displays;
-            return listed;
-          }
-          throw new GuiBackendError(
-            "no_window_list",
-            "this desktop has no window-list source",
-          );
-        } catch (error) {
-          throw asBackendError(error, "unsupported");
-        }
-      }).catch((error: unknown) => {
-        // Every way out of a window list is a refusal, never an empty list: the
-        // deny-list reads this list, and an empty one would switch it off.
-        throw error instanceof GuiBackendError
+    return this.serialize(() => this.listWindowsNow());
+  }
+
+  /** The window list, without taking the backend queue (callers already hold it). */
+  private async listWindowsNow(): Promise<WindowListing> {
+    if (this.desktopKind === "umbriel" || this.desktopKind === "hyprland") {
+      try {
+        const listed =
+          this.desktopKind === "umbriel"
+            ? await this.umbrielWindows()
+            : await this.hyprlandWindows();
+        this.lastDisplays = listed.displays;
+        return { displays: listed.displays, windows: listed.windows };
+      } catch (error) {
+        throw error instanceof GuiBackendError &&
+          error.code === "no_window_list"
           ? error
           : new GuiBackendError("no_window_list", "no window list");
-      });
+      }
+    }
+    return this.withConnection(async (connection) => {
+      try {
+        if (this.desktopKind === "gnome") {
+          const listed = await this.gnomeWindows(connection);
+          this.lastDisplays = listed.displays;
+          return listed;
+        }
+        if (this.desktopKind === "kde") {
+          const listed = await this.kdeWindows(connection);
+          this.lastDisplays = listed.displays;
+          return listed;
+        }
+        throw new GuiBackendError(
+          "no_window_list",
+          "this desktop has no window-list source",
+        );
+      } catch (error) {
+        throw asBackendError(error, "unsupported");
+      }
+    }).catch((error: unknown) => {
+      // Every way out of a window list is a refusal, never an empty list: the
+      // deny-list reads this list, and an empty one would switch it off.
+      throw error instanceof GuiBackendError
+        ? error
+        : new GuiBackendError("no_window_list", "no window list");
     });
   }
 
@@ -1131,7 +1174,15 @@ export class WaylandBackend implements GuiBackend {
     windowId: string,
     extraDenyApps: readonly string[] = [],
   ): Promise<GuiWindow> {
-    return this.serialize(async () => {
+    return this.serialize(() => this.focusWindowNow(windowId, extraDenyApps));
+  }
+
+  /** `focusWindow` without taking the backend queue (callers already hold it). */
+  private async focusWindowNow(
+    windowId: string,
+    extraDenyApps: readonly string[],
+  ): Promise<GuiWindow> {
+    {
       const checkOv = () => {
         const ov = this.override?.check();
         if (ov !== undefined && !ov.ok) {
@@ -1267,7 +1318,31 @@ export class WaylandBackend implements GuiBackend {
 
       // Poll until focused and geometry stabilizes across 2 consecutive reads (~400ms),
       // re-checking for protected windows (scrolling a tiling WM can reveal one!).
-      const deadline = this.nowImpl() + FOCUS_SETTLE_TIMEOUT_MS;
+      return await this.settleCompositorWindow(
+        windowId,
+        deny,
+        FOCUS_SETTLE_TIMEOUT_MS,
+      );
+    }
+  }
+
+  /**
+   * Polls the compositor list until `windowId` is focused with the same geometry on two
+   * reads, re-checking SEC-40 on every read; the last seen target after the deadline.
+   */
+  private async settleCompositorWindow(
+    windowId: string,
+    deny: readonly string[],
+    timeoutMs: number,
+  ): Promise<GuiWindow> {
+    const checkOv = () => {
+      const ov = this.override?.check();
+      if (ov !== undefined && !ov.ok) {
+        throw new GuiBackendError(ov.code, "override active");
+      }
+    };
+    {
+      const deadline = this.nowImpl() + timeoutMs;
       let prevGeom: string | undefined;
       let stableReads = 0;
       let lastTarget: GuiWindow | undefined;
@@ -1324,7 +1399,430 @@ export class WaylandBackend implements GuiBackend {
         return lastTarget;
       }
       throw new GuiBackendError("window_not_found", "window not found");
+    }
+  }
+
+  // ── gui_batch: strokes, canonical geometry, raw boxes ───────────────────────
+
+  /**
+   * A polyline with the button held: the virtual pointer on Umbriel/Hyprland (no portal),
+   * the RemoteDesktop portal elsewhere. The button is released in `finally` either way.
+   */
+  async stroke(
+    request: StrokeRequest,
+    hooks?: StrokeHooks,
+    options?: InputOptions,
+  ): Promise<{ x: number; y: number }> {
+    return this.serialize(async () => {
+      const ov = this.override?.check();
+      if (ov !== undefined && !ov.ok) {
+        throw new GuiBackendError(ov.code, "override active");
+      }
+      const list = () => this.listWindowsNow();
+      // A refusal thrown by the caller's hooks (a batch stop) is the caller's answer, not
+      // a portal failure: it must neither drop the session nor be relabelled no_consent.
+      let hookError: unknown;
+      const guarded: StrokeHooks | undefined =
+        hooks === undefined
+          ? undefined
+          : {
+              beforePoint: async (x, y, index, listWindows) => {
+                try {
+                  await hooks.beforePoint?.(x, y, index, listWindows);
+                } catch (error) {
+                  hookError = error;
+                  throw error;
+                }
+              },
+              afterPoint: (x, y, index) => hooks.afterPoint?.(x, y, index),
+            };
+      const boundHooks =
+        guarded === undefined ? undefined : { hooks: guarded, list };
+      if (
+        this.supportsVirtualInputFallback() &&
+        this.remoteDesktopUnavailable
+      ) {
+        return await this.doVirtualStroke(request, boundHooks, options);
+      }
+      let started = false;
+      try {
+        return await this.withConnection((connection) =>
+          this.doPortalStroke(connection, request, boundHooks, () => {
+            started = true;
+          }),
+        );
+      } catch (error) {
+        if (hookError !== undefined && error === hookError) throw error;
+        if (error instanceof GuiBackendError && started) throw error;
+        this.dropSessionOnFailure(error);
+        const mapped = asBackendError(error, "no_consent");
+        if (
+          !started &&
+          this.supportsVirtualInputFallback() &&
+          mapped.code === "no_backend"
+        ) {
+          this.remoteDesktopUnavailable = true;
+          return await this.doVirtualStroke(request, boundHooks, options);
+        }
+        throw mapped;
+      }
     });
+  }
+
+  private async doPortalStroke(
+    connection: DBusConnection,
+    request: StrokeRequest,
+    bound:
+      | { hooks: StrokeHooks; list: () => Promise<WindowListing> }
+      | undefined,
+    onStart: () => void,
+  ): Promise<{ x: number; y: number }> {
+    const session = await this.ensureSession(connection);
+    if (session.pointerRefusal !== undefined) {
+      throw new GuiBackendError("unsupported", session.pointerRefusal);
+    }
+    const first = request.points[0];
+    if (first === undefined) {
+      throw new GuiBackendError("unsupported", "empty stroke");
+    }
+    for (const p of request.points) {
+      if (streamAt(session.streams, p.x, p.y) === undefined) {
+        throw new GuiBackendError(
+          "out_of_bounds",
+          "a stroke point is outside every screen",
+        );
+      }
+    }
+    const button = EVDEV_BUTTON[request.button];
+    await bound?.hooks.beforePoint?.(first.x, first.y, 0, bound.list);
+    onStart();
+    await this.notifyPointerMotion(connection, session, first.x, first.y);
+    bound?.hooks.afterPoint?.(first.x, first.y, 0);
+    try {
+      // Pressed inside the `try`: a press that errors after landing is still released.
+      await this.notifyButton(connection, session, button, 1);
+      for (let i = 1; i < request.points.length; i += 1) {
+        const p = request.points[i];
+        if (p === undefined) continue;
+        await bound?.hooks.beforePoint?.(p.x, p.y, i, bound.list);
+        if (request.stepMs > 0) await this.sleepImpl(request.stepMs);
+        await this.notifyPointerMotion(connection, session, p.x, p.y);
+        bound?.hooks.afterPoint?.(p.x, p.y, i);
+      }
+    } finally {
+      // A failed stroke must not leave the button held down.
+      await this.notifyButton(connection, session, button, 0).catch(() => {});
+    }
+    return { x: this.pointerX, y: this.pointerY };
+  }
+
+  private async doVirtualStroke(
+    request: StrokeRequest,
+    bound:
+      | { hooks: StrokeHooks; list: () => Promise<WindowListing> }
+      | undefined,
+    options: InputOptions | undefined,
+  ): Promise<{ x: number; y: number }> {
+    let displays = this.lastPositionedDisplays;
+    if (displays === undefined || displays.length === 0) {
+      const listed =
+        this.desktopKind === "umbriel"
+          ? await this.umbrielWindows()
+          : await this.hyprlandWindows();
+      displays = listed.positionedDisplays;
+    }
+    const client = this.getVirtualInput();
+    if (client.stroke === undefined) {
+      throw new GuiBackendError("unsupported", "virtual stroke unavailable");
+    }
+    const pos = await client.stroke(
+      request,
+      displays,
+      bound === undefined
+        ? undefined
+        : {
+            beforePoint: (x, y, index) =>
+              bound.hooks.beforePoint?.(x, y, index, bound.list) ??
+              Promise.resolve(),
+            afterPoint: (x, y, index) => {
+              this.override?.recordBotPointer(x, y);
+              bound.hooks.afterPoint?.(x, y, index);
+            },
+          },
+      options,
+    );
+    this.pointerX = pos.x;
+    this.pointerY = pos.y;
+    this.override?.recordBotPointer(pos.x, pos.y);
+    return pos;
+  }
+
+  /** Raw (unclipped) compositor boxes for window-relative batch coordinates. */
+  async rawWindows(): Promise<RawWindowGeometry[]> {
+    return this.serialize(async () => {
+      if (this.desktopKind === "umbriel") {
+        const raw = parseUmbrielRawWindows(await this.queryUmbriel("windows"));
+        if (raw === null) {
+          throw new GuiBackendError("no_window_list", "raw list did not parse");
+        }
+        return raw.map((w) => ({
+          id: w.id,
+          x: w.x,
+          y: w.y,
+          width: w.w,
+          height: w.h,
+          minimized:
+            w.minimized === true ||
+            w.tab_hidden === true ||
+            w.visible === false,
+          ...(w.fullscreen !== undefined ? { fullscreen: w.fullscreen } : {}),
+          ...(w.floating !== undefined ? { floating: w.floating } : {}),
+        }));
+      }
+      if (this.desktopKind === "hyprland") {
+        const socketPath = await this.hyprlandSocketForQuery();
+        const raw = parseHyprlandRawClients(
+          await this.queryHyprland(socketPath, "j/clients"),
+        );
+        if (raw === null) {
+          throw new GuiBackendError("no_window_list", "raw list did not parse");
+        }
+        return raw.map((c) => ({
+          id: c.address,
+          x: c.at[0],
+          y: c.at[1],
+          width: c.size[0],
+          height: c.size[1],
+          minimized: c.mapped === false || c.hidden === true,
+          fullscreen: hyprlandFullscreenMode(c.fullscreen) === 2,
+          ...(c.floating !== undefined ? { floating: c.floating } : {}),
+        }));
+      }
+      throw new GuiBackendError(
+        "unsupported",
+        "raw window geometry is not available on this compositor",
+      );
+    });
+  }
+
+  private async hyprlandSocketForQuery(): Promise<string | null> {
+    if (this.hyprlandQueryImpl !== undefined) return null;
+    const socketPath = await resolveHyprlandSocket(this.env, this.uid, {
+      ...(this.hyprlandLstatImpl !== undefined
+        ? { lstat: this.hyprlandLstatImpl }
+        : {}),
+      ...(this.hyprlandReaddirImpl !== undefined
+        ? { readdir: this.hyprlandReaddirImpl }
+        : {}),
+    });
+    if (socketPath === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Hyprland IPC socket is missing or not owned by this user",
+      );
+    }
+    return socketPath;
+  }
+
+  /**
+   * Canonical geometry, idempotent: focus the target (refusing protected windows), read its
+   * current state and output, and only toggle what differs. Umbriel's and Hyprland's IPC
+   * toggles act on the focused window, so the focus is re-verified right before each one.
+   */
+  async arrangeWindow(
+    windowId: string,
+    state: GuiArrangeState,
+    extraDenyApps: readonly string[] = [],
+  ): Promise<GuiWindow> {
+    return this.serialize(async () => {
+      if (this.desktopKind !== "umbriel" && this.desktopKind !== "hyprland") {
+        throw new GuiBackendError(
+          "unsupported",
+          "window arrange is not supported on this Wayland compositor",
+        );
+      }
+      const deny =
+        extraDenyApps.length > 0
+          ? [...this.denyApps, ...extraDenyApps]
+          : this.denyApps;
+      await this.focusWindowNow(windowId, extraDenyApps);
+
+      if (state === "fullscreen") {
+        const cur = await this.arrangeState(windowId, deny);
+        if (cur.mode === 1 && this.desktopKind === "hyprland") {
+          // Hyprland's maximize and fullscreen are separate toggles: leave maximize first.
+          await this.toggleGeometry(windowId, deny, "maximize");
+          const again = await this.arrangeState(windowId, deny);
+          if (again.mode !== 2) {
+            await this.toggleGeometry(windowId, deny, "fullscreen");
+          }
+        } else if (cur.mode !== 2) {
+          await this.toggleGeometry(windowId, deny, "fullscreen");
+        }
+      } else {
+        let cur = await this.arrangeState(windowId, deny);
+        if (cur.mode === 2) {
+          await this.toggleGeometry(windowId, deny, "fullscreen");
+          cur = await this.settledArrangeState(windowId, deny);
+        }
+        const spans =
+          cur.spanW >= MAXIMIZED_SPAN && cur.spanH >= MAXIMIZED_SPAN;
+        if (!spans && cur.mode !== 1) {
+          await this.toggleGeometry(windowId, deny, "maximize");
+        }
+      }
+      const settled = await this.settleCompositorWindow(
+        windowId,
+        deny,
+        ARRANGE_SETTLE_TIMEOUT_MS,
+      );
+      const finalState = await this.arrangeState(windowId, deny);
+      return { ...settled, fullscreen: finalState.mode === 2 };
+    });
+  }
+
+  /** Reads the state after a toggle once the geometry stopped moving. */
+  private async settledArrangeState(
+    windowId: string,
+    deny: readonly string[],
+  ): Promise<{ mode: 0 | 1 | 2; spanW: number; spanH: number }> {
+    await this.settleCompositorWindow(
+      windowId,
+      deny,
+      ARRANGE_SETTLE_TIMEOUT_MS,
+    );
+    return await this.arrangeState(windowId, deny);
+  }
+
+  /**
+   * The target's raw state: fullscreen/maximize mode and how much of its output it spans.
+   * Fails closed when the target is gone, protected, or not the focused window.
+   */
+  private async arrangeState(
+    windowId: string,
+    deny: readonly string[],
+  ): Promise<{ mode: 0 | 1 | 2; spanW: number; spanH: number }> {
+    const ov = this.override?.check();
+    if (ov !== undefined && !ov.ok) {
+      throw new GuiBackendError(ov.code, "override active");
+    }
+    let box: { x: number; y: number; w: number; h: number };
+    let mode: 0 | 1 | 2;
+    let app: string;
+    let title: string;
+    let focused: boolean;
+    let displays: readonly UmbrielDisplay[];
+    if (this.desktopKind === "umbriel") {
+      const [windowsRaw, listed] = await Promise.all([
+        this.queryUmbriel("windows"),
+        this.umbrielWindows(),
+      ]);
+      const raw = parseUmbrielRawWindows(windowsRaw);
+      if (raw === null) {
+        throw new GuiBackendError("no_window_list", "raw list did not parse");
+      }
+      const t = raw.filter((w) => w.id === windowId);
+      if (t.length !== 1 || t[0] === undefined) {
+        throw new GuiBackendError("window_not_found", "window not found");
+      }
+      const w = t[0];
+      box = { x: w.x, y: w.y, w: w.w, h: w.h };
+      mode = w.fullscreen === true ? 2 : 0;
+      app = w.app_id;
+      title = w.title;
+      focused = w.active ?? w.focused ?? false;
+      displays = listed.positionedDisplays;
+    } else {
+      const socketPath = await this.hyprlandSocketForQuery();
+      const [clientsRaw, listed] = await Promise.all([
+        this.queryHyprland(socketPath, "j/clients"),
+        this.hyprlandWindows(),
+      ]);
+      const raw = parseHyprlandRawClients(clientsRaw);
+      if (raw === null) {
+        throw new GuiBackendError("no_window_list", "raw list did not parse");
+      }
+      const t = raw.filter((c) => c.address === windowId);
+      if (t.length !== 1 || t[0] === undefined) {
+        throw new GuiBackendError("window_not_found", "window not found");
+      }
+      const c = t[0];
+      box = { x: c.at[0], y: c.at[1], w: c.size[0], h: c.size[1] };
+      mode = hyprlandFullscreenMode(c.fullscreen);
+      app = c.class !== "" ? c.class : (c.initialClass ?? "");
+      title = c.title !== "" ? c.title : (c.initialTitle ?? "");
+      focused = listed.windows.find((w) => w.id === windowId)?.focused === true;
+      displays = listed.positionedDisplays;
+    }
+    if (windowIsProtected({ app, title }, deny)) {
+      throw new GuiBackendError("gui_protected_app", "target is protected");
+    }
+    if (!focused) {
+      // The toggles act on the focused window: never toggle anything else.
+      throw new GuiBackendError("unsupported", "target lost focus");
+    }
+    const cx = box.x + box.w / 2;
+    const cy = box.y + box.h / 2;
+    const output =
+      displays.find(
+        (d) =>
+          cx >= d.x && cx < d.x + d.width && cy >= d.y && cy < d.y + d.height,
+      ) ??
+      displays.find((d) => d.primary) ??
+      displays[0];
+    if (output === undefined || output.width <= 0 || output.height <= 0) {
+      return { mode, spanW: 0, spanH: 0 };
+    }
+    return {
+      mode,
+      spanW: box.w / output.width,
+      spanH: box.h / output.height,
+    };
+  }
+
+  /** One typed geometry toggle on the (verified) focused window. */
+  private async toggleGeometry(
+    windowId: string,
+    deny: readonly string[],
+    what: GuiArrangeState,
+  ): Promise<void> {
+    // Re-verify: the target is still there, not protected, and is what the toggle hits.
+    await this.arrangeState(windowId, deny);
+    if (this.desktopKind === "umbriel") {
+      const action: UmbrielWindowAction =
+        what === "fullscreen"
+          ? "window-toggle-fullscreen"
+          : "window-toggle-maximize";
+      if (this.umbrielToggleWindowImpl !== undefined) {
+        await this.umbrielToggleWindowImpl(action, this.timeouts.windowListMs);
+        return;
+      }
+      const socketPath = umbrielSocketPath(this.env);
+      if (
+        socketPath === null ||
+        !(await checkUmbrielSocket(socketPath, this.uid, this.umbrielLstatImpl))
+      ) {
+        throw new GuiBackendError(
+          "no_window_list",
+          "Umbriel IPC socket is missing or not owned by this user",
+        );
+      }
+      await toggleUmbrielWindow(socketPath, action, this.timeouts.windowListMs);
+      return;
+    }
+    const mode: 0 | 1 = what === "fullscreen" ? 0 : 1;
+    if (this.hyprlandFullscreenImpl !== undefined) {
+      await this.hyprlandFullscreenImpl(mode, this.timeouts.windowListMs);
+      return;
+    }
+    const socketPath = await this.hyprlandSocketForQuery();
+    if (socketPath === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Hyprland IPC socket unavailable",
+      );
+    }
+    await hyprlandFullscreen(socketPath, mode, this.timeouts.windowListMs);
   }
 
   a11yTree = (req: A11yTreeRequest, denyApps?: readonly string[]) =>
@@ -2367,6 +2865,7 @@ export class WaylandBackend implements GuiBackend {
 
   private async doVirtualMouse(
     request: MouseRequest,
+    options?: InputOptions,
   ): Promise<{ x: number; y: number }> {
     const ov = this.override?.check();
     if (ov !== undefined && !ov.ok) {
@@ -2380,7 +2879,7 @@ export class WaylandBackend implements GuiBackend {
           : await this.hyprlandWindows();
       displays = listed.positionedDisplays;
     }
-    const pos = await this.getVirtualInput().mouse(request, displays);
+    const pos = await this.getVirtualInput().mouse(request, displays, options);
     this.pointerX = pos.x;
     this.pointerY = pos.y;
     this.override?.recordBotPointer(pos.x, pos.y);

@@ -57,6 +57,22 @@ export type UmbrielFocusWindow = (
   timeoutMs: number,
 ) => Promise<void>;
 
+/**
+ * The geometry toggles Umbriel's IPC exposes (`{"cmd":"action","action":...}`), acting on
+ * the focused window. Toggles, so callers must check the current state first.
+ */
+export const UMBRIEL_WINDOW_ACTIONS = [
+  "window-toggle-maximize",
+  "window-toggle-fullscreen",
+] as const;
+export type UmbrielWindowAction = (typeof UMBRIEL_WINDOW_ACTIONS)[number];
+
+/** Injectable typed Umbriel geometry toggle (never widens `UmbrielQuery`). */
+export type UmbrielToggleWindow = (
+  action: UmbrielWindowAction,
+  timeoutMs: number,
+) => Promise<void>;
+
 const geometrySchema = z.number().int().min(-MAX_GEOMETRY).max(MAX_GEOMETRY);
 
 const umbrielWindowSchema = z.object({
@@ -296,6 +312,43 @@ export function focusUmbrielWindow(
       new GuiBackendError("unsupported", "invalid Umbriel window id"),
     );
   }
+  return sendUmbrielAction(
+    socketPath,
+    { cmd: "action", action: "window-focus", window: windowId },
+    "focus",
+    timeoutMs,
+  );
+}
+
+/**
+ * Sends one typed geometry toggle (`window-toggle-maximize` / `window-toggle-fullscreen`)
+ * for the focused window over Umbriel's verified user-owned UNIX IPC socket.
+ */
+export function toggleUmbrielWindow(
+  socketPath: string,
+  action: UmbrielWindowAction,
+  timeoutMs: number,
+): Promise<void> {
+  if (!(UMBRIEL_WINDOW_ACTIONS as readonly string[]).includes(action)) {
+    return Promise.reject(
+      new GuiBackendError("unsupported", "invalid Umbriel window action"),
+    );
+  }
+  return sendUmbrielAction(
+    socketPath,
+    { cmd: "action", action },
+    "toggle",
+    timeoutMs,
+  );
+}
+
+/** One fixed action line; Umbriel answers `{"ok": ...}` or `{"err": ...}`. */
+function sendUmbrielAction(
+  socketPath: string,
+  command: Readonly<Record<string, string>>,
+  what: string,
+  timeoutMs: number,
+): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     let settled = false;
     let received = 0;
@@ -322,7 +375,7 @@ export function focusUmbrielWindow(
         reject(
           new GuiBackendError(
             "unsupported",
-            "Umbriel IPC focus reply was invalid JSON",
+            `Umbriel IPC ${what} reply was invalid JSON`,
           ),
         );
         return;
@@ -336,7 +389,7 @@ export function focusUmbrielWindow(
         reject(
           new GuiBackendError(
             "unsupported",
-            "Umbriel IPC focus action returned an error",
+            `Umbriel IPC ${what} action returned an error`,
           ),
         );
         return;
@@ -345,18 +398,16 @@ export function focusUmbrielWindow(
     };
 
     const timer = setTimeout(() => {
-      fail("Umbriel IPC focus timed out");
+      fail(`Umbriel IPC ${what} timed out`);
     }, timeoutMs);
 
-    const payload = encoder.encode(
-      `${JSON.stringify({ cmd: "action", action: "window-focus", window: windowId })}\n`,
-    );
+    const payload = encoder.encode(`${JSON.stringify(command)}\n`);
     let pending: Uint8Array = payload;
     const flush = (s: import("bun").Socket<undefined>) => {
       if (pending.byteLength === 0) return;
       const wrote = s.write(pending);
       if (wrote < 0) {
-        fail("Umbriel IPC focus write failed");
+        fail(`Umbriel IPC ${what} write failed`);
         return;
       }
       pending = pending.subarray(wrote);
@@ -379,7 +430,7 @@ export function focusUmbrielWindow(
         data(_s, chunk) {
           received += chunk.byteLength;
           if (received > MAX_WINDOW_LIST_BYTES) {
-            fail("Umbriel IPC focus reply exceeded size cap");
+            fail(`Umbriel IPC ${what} reply exceeded size cap`);
             return;
           }
           buffer += decoder.decode(chunk, { stream: true });
@@ -387,13 +438,13 @@ export function focusUmbrielWindow(
           if (nl < 0) return;
           const line = buffer.slice(0, nl);
           if (buffer.slice(nl + 1).trim() !== "") {
-            fail("Umbriel IPC focus sent trailing data");
+            fail(`Umbriel IPC ${what} sent trailing data`);
             return;
           }
           succeed(line);
         },
         error() {
-          fail("Umbriel IPC focus socket error");
+          fail(`Umbriel IPC ${what} socket error`);
         },
         close() {
           if (!settled) {
@@ -401,7 +452,7 @@ export function focusUmbrielWindow(
             if (trimmed !== "") {
               succeed(trimmed);
             } else {
-              fail("Umbriel IPC focus closed without replying");
+              fail(`Umbriel IPC ${what} closed without replying`);
             }
           }
         },
@@ -534,6 +585,8 @@ export function parseUmbrielWindowList(
         w.tab_hidden === true ||
         w.visible === false ||
         offScreen,
+      ...(w.fullscreen !== undefined ? { fullscreen: w.fullscreen } : {}),
+      ...(w.floating !== undefined ? { floating: w.floating } : {}),
       stack: ordered.length - 1 - position,
     };
   });

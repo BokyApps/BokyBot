@@ -20,6 +20,7 @@ import {
   type KeyWatcherProcess,
   type RunCommand,
   X11Backend,
+  x11StrokeChunk,
 } from "./helper-backend.ts";
 import { OverrideMonitor } from "./override.ts";
 import { FakeBus, TEST_UID } from "./testing/fake-bus.ts";
@@ -679,5 +680,144 @@ describe("N-20 the X11 desktop", () => {
     expect(
       safeRun.calls.some((c) => c.cmd.join(" ") === "wmctrl -i -a 0x00400001"),
     ).toBe(true);
+  });
+});
+
+describe("X11 gui_batch primitives", () => {
+  const listing = [
+    "0x00400024  0 0 0  1280  800   gedit.Gedit     homelab notes",
+    "0x00400025  0 -10 0  200  100  keepass.KeePassXC      homelab vault",
+  ].join("\n");
+  const answers = forCommand({
+    "wmctrl -lxG": { stdout: text(listing) },
+    "xprop -root _NET_ACTIVE_WINDOW": {
+      stdout: text("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x400024\n"),
+    },
+    "xdotool getdisplaygeometry": { stdout: text("1280 800\n") },
+    "xdotool getmouselocation --shell": { stdout: text("X=0\nY=0\n") },
+    "xprop -id 0x00400024 _NET_WM_STATE": {
+      stdout: text("_NET_WM_STATE(ATOM) = _NET_WM_STATE_MAXIMIZED_VERT\n"),
+    },
+  });
+  const xdotool = (calls: { cmd: readonly string[] }[]) =>
+    calls
+      .map((c) => c.cmd.join(" "))
+      .filter(
+        (c) =>
+          c.startsWith("xdotool mouse") || c.startsWith("xdotool mousemove"),
+      );
+
+  test("a stroke chains moves per chunk and always releases the button", async () => {
+    const { run, calls } = runner(answers);
+    const backend = new X11Backend({
+      display: DISPLAY,
+      run,
+      sleep: async () => {},
+    });
+    const points = Array.from({ length: 20 }, (_, i) => ({ x: 10 + i, y: 50 }));
+    const at = await backend.stroke(
+      { points, button: "left", stepMs: 8 },
+      undefined,
+      { pace: "fast" },
+    );
+    expect(at).toEqual({ x: 29, y: 50 });
+    const cmds = xdotool(calls);
+    expect(cmds[0]).toBe("xdotool mousemove --sync 10 50");
+    expect(cmds[1]).toBe("xdotool mousedown 1");
+    // 19 remaining points: one chained invocation of 16, then one of 3.
+    expect(cmds[2]?.split(" mousemove ").length).toBe(17);
+    expect(cmds[2]).toContain(" sleep 0.008");
+    expect(cmds[3]?.split(" mousemove ").length).toBe(4);
+    expect(cmds.at(-1)).toBe("xdotool mouseup 1");
+  });
+
+  test("a hook refusal mid-stroke sends no further moves and still releases", async () => {
+    const { run, calls } = runner(answers);
+    const backend = new X11Backend({
+      display: DISPLAY,
+      run,
+      sleep: async () => {},
+    });
+    const points = Array.from({ length: 20 }, (_, i) => ({ x: 10 + i, y: 50 }));
+    await expect(
+      backend.stroke(
+        { points, button: "right", stepMs: 0 },
+        {
+          beforePoint: async (_x, _y, i) => {
+            if (i === 5) throw new GuiBackendError("gui_protected_app", "test");
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ code: "gui_protected_app" });
+    expect(xdotool(calls)).toEqual([
+      "xdotool mousemove --sync 10 50",
+      "xdotool mousedown 3",
+      "xdotool mouseup 3",
+    ]);
+  });
+
+  test("arrange maximize uses EWMH state via wmctrl, after the guarded focus", async () => {
+    const { run, calls } = runner((cmd, call) =>
+      cmd.join(" ") === "wmctrl -lxG"
+        ? { stdout: text(listing.split("\n")[0] ?? "") }
+        : answers(cmd, call),
+    );
+    let now = 0;
+    const backend = new X11Backend({
+      display: DISPLAY,
+      run,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    const w = await backend.arrangeWindow("0x00400024", "maximize");
+    const wm = calls
+      .map((c) => c.cmd.join(" "))
+      .filter((c) => c.startsWith("wmctrl -i"));
+    expect(wm).toEqual([
+      "wmctrl -i -a 0x00400024",
+      "wmctrl -i -r 0x00400024 -b remove,fullscreen",
+      "wmctrl -i -r 0x00400024 -b add,maximized_vert,maximized_horz",
+    ]);
+    expect(w).toMatchObject({ id: "0x00400024", fullscreen: false });
+  });
+
+  test("arrange refuses a protected window before any wmctrl action", async () => {
+    const { run, calls } = runner(answers);
+    const backend = new X11Backend({ display: DISPLAY, run });
+    await expect(
+      backend.arrangeWindow("0x00400025", "fullscreen"),
+    ).rejects.toMatchObject({ code: "gui_protected_app" });
+    expect(
+      calls.filter((c) => c.cmd.join(" ").startsWith("wmctrl -i")),
+    ).toEqual([]);
+  });
+
+  test("raw window boxes keep their unclipped geometry", async () => {
+    const { run } = runner(answers);
+    const raw = await new X11Backend({ display: DISPLAY, run }).rawWindows();
+    expect(raw).toContainEqual({
+      id: "0x00400025",
+      x: -10,
+      y: 0,
+      width: 200,
+      height: 100,
+    });
+  });
+});
+
+describe("x11StrokeChunk", () => {
+  test("one xdotool chunk never plays longer than the 250 ms window re-check", () => {
+    expect(x11StrokeChunk(0)).toBe(16);
+    expect(x11StrokeChunk(8)).toBe(16);
+    expect(x11StrokeChunk(16)).toBe(15);
+    expect(x11StrokeChunk(100)).toBe(2);
+    expect(x11StrokeChunk(200)).toBe(1);
+    for (const stepMs of [1, 8, 15, 16, 17, 50, 125, 126, 200]) {
+      expect(x11StrokeChunk(stepMs) * stepMs).toBeLessThanOrEqual(
+        Math.max(250, stepMs),
+      );
+    }
   });
 });

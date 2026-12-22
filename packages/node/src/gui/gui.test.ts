@@ -108,9 +108,10 @@ function harness(
 }
 
 describe("N-20 registration", () => {
-  test("all four tools are registered exec-risk and targetable", () => {
+  test("all five tools are registered exec-risk and targetable", () => {
     const h = harness();
     expect([...h.tools.keys()].sort()).toEqual([
+      "gui_batch",
       "gui_keyboard",
       "gui_mouse",
       "gui_screenshot",
@@ -825,5 +826,261 @@ describe("GUI tool wait options (change / settle)", () => {
     });
     expect(keyOut.status).toBe("ok");
     expect(keyOut.output).toContain("screen settled in 310ms");
+  });
+});
+
+describe("gui_batch on the node", () => {
+  const counts = {
+    moves: 0,
+    clicks: 10,
+    strokes: 4,
+    strokePoints: 180,
+    scrolls: 0,
+    keys: 3,
+    typedChars: 4,
+    sleeps: 0,
+    waits: 0,
+    focuses: 0,
+    arranges: 0,
+  };
+  const batchReply = (
+    req: GuiRequest,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    id: req.id,
+    ok: true,
+    total: req.op === "batch" ? req.steps.length : 1,
+    completed: req.op === "batch" ? req.steps.length : 1,
+    counts,
+    elapsedMs: 620,
+    ...extra,
+  });
+  const steps = [
+    { do: "click", x: 10, y: 10 },
+    { do: "type", text: "s3cr" },
+  ];
+
+  test("one exchange; the result reports counts and never the typed text", async () => {
+    const h = harness({
+      reply: (req) =>
+        req.op === "batch"
+          ? batchReply(req, {
+              final: { mode: "settle", settled: true, elapsedMs: 140 },
+            })
+          : undefined,
+    });
+    const out = await h.run("gui_batch", {
+      steps,
+      final: { wait: "settle" },
+    });
+    expect(out.status).toBe("ok");
+    expect(out.output).toBe(
+      "ran 2/2 steps (10 clicks, 4 strokes/180 pts, 3 keys, typed 4 chars) in 620ms; screen settled in 140ms",
+    );
+    expect(out.output).not.toContain("s3cr");
+    expect(h.requests.map((r) => r.op)).toEqual(["batch"]);
+    const sent = h.requests[0];
+    expect(sent?.op === "batch" && sent.final).toEqual({ wait: "settle" });
+  });
+
+  test("the node refuses a protected point before the helper sees the batch", async () => {
+    const h = harness({
+      reply: (req) =>
+        req.op === "windows"
+          ? {
+              id: req.id,
+              ok: true,
+              displays: [],
+              windows: [
+                {
+                  id: "w1",
+                  title: "Vault",
+                  app: "bitwarden",
+                  x: 0,
+                  y: 0,
+                  width: 500,
+                  height: 500,
+                },
+              ],
+            }
+          : batchReply(req),
+    });
+    const out = await h.run("gui_batch", {
+      steps: [{ do: "click", x: 5, y: 5 }],
+    });
+    expect(out).toMatchObject({
+      status: "error",
+      error: { code: "gui_protected_app" },
+    });
+    expect(h.requests.filter((r) => r.op !== "windows")).toEqual([]);
+  });
+
+  test("whole-batch caps are checked on the node too", async () => {
+    const h = harness();
+    const out = await h.run("gui_batch", {
+      steps: [
+        { do: "key", key: "escape" },
+        { do: "key", key: "escape" },
+      ],
+    });
+    expect(out).toMatchObject({
+      status: "error",
+      error: { code: "escape_burst" },
+    });
+    expect(h.requests).toEqual([]);
+  });
+
+  test("a stop mid-batch is an error naming the step and code", async () => {
+    const h = harness({
+      reply: (req) =>
+        req.op === "batch"
+          ? batchReply(req, {
+              completed: 1,
+              stopped: { step: 2, code: "user_intervened" },
+            })
+          : undefined,
+    });
+    const out = await h.run("gui_batch", { steps });
+    expect(out.status).toBe("error");
+    expect(out.error?.code).toBe("user_intervened");
+    expect(out.error?.message).toContain(
+      "stopped at step 2/2: user_intervened",
+    );
+  });
+
+  test("final.screenshot returns the PNG as an image in the same call", async () => {
+    const h = harness({
+      reply: (req) =>
+        req.op === "batch"
+          ? batchReply(req, {
+              final: { width: 1920, height: 1080, png: PNG_B64 },
+            })
+          : undefined,
+    });
+    const out = await h.run("gui_batch", {
+      steps,
+      final: { screenshot: true },
+    });
+    expect(out.status).toBe("ok");
+    expect(out.images).toHaveLength(1);
+    const path = out.images?.[0]?.path ?? "";
+    written.push(path);
+    expect(readFileSync(path)).toEqual(Buffer.from(PNG));
+    expect(out.output).toContain("(screenshot 1920×1080 attached)");
+  });
+});
+
+describe("screenshot: true on input tools", () => {
+  test("gui_mouse reuses the wait_screen frame instead of a second capture", async () => {
+    const h = harness({
+      reply: (req) => {
+        if (req.op === "mouse") return { id: req.id, ok: true, x: 3, y: 4 };
+        if (req.op === "wait_screen") {
+          return {
+            id: req.id,
+            ok: true,
+            settled: true,
+            changed: true,
+            diffPct: 4,
+            elapsedMs: 90,
+            seq: 2,
+            width: 800,
+            height: 600,
+            png: PNG_B64,
+          };
+        }
+        return undefined;
+      },
+    });
+    const out = await h.run("gui_mouse", {
+      action: "click",
+      x: 3,
+      y: 4,
+      wait: "settle",
+      screenshot: true,
+    });
+    expect(out.status).toBe("ok");
+    expect(out.images).toHaveLength(1);
+    written.push(out.images?.[0]?.path ?? "");
+    expect(h.requests.map((r) => r.op)).toEqual(["mouse", "wait_screen"]);
+  });
+
+  test("gui_keyboard without a wait takes one guarded screenshot", async () => {
+    const h = harness({
+      reply: (req) =>
+        req.op === "screenshot"
+          ? { id: req.id, ok: true, width: 10, height: 10, png: PNG_B64 }
+          : undefined,
+    });
+    const out = await h.run("gui_keyboard", {
+      action: "type",
+      text: "hello",
+      screenshot: true,
+    });
+    expect(out.output).toBe("typed 5 characters (screenshot 10×10 attached)");
+    written.push(out.images?.[0]?.path ?? "");
+    expect(h.requests.map((r) => r.op)).toEqual(["keyboard", "screenshot"]);
+  });
+});
+
+describe("gui_windows mode=arrange", () => {
+  const listed = (req: GuiRequest) => ({
+    id: req.id,
+    ok: true,
+    displays: [],
+    windows: [
+      {
+        id: "w1",
+        title: "Canvas",
+        app: "krita",
+        x: 0,
+        y: 0,
+        width: 900,
+        height: 600,
+      },
+    ],
+  });
+
+  test("requires a state", async () => {
+    const h = harness();
+    const out = await h.run("gui_windows", { mode: "arrange", window: "w1" });
+    expect(out.error?.code).toBe("missing_state");
+  });
+
+  test("arranges and reports the final bounds and state", async () => {
+    const h = harness({
+      reply: (req) =>
+        req.op === "windows"
+          ? listed(req)
+          : req.op === "arrange_window"
+            ? {
+                id: req.id,
+                ok: true,
+                window: {
+                  id: "w1",
+                  title: "Canvas",
+                  app: "krita",
+                  x: 0,
+                  y: 0,
+                  width: 1920,
+                  height: 1080,
+                  focused: true,
+                  fullscreen: true,
+                },
+              }
+            : undefined,
+    });
+    const out = await h.run("gui_windows", {
+      mode: "arrange",
+      window: "w1",
+      state: "fullscreen",
+    });
+    expect(out.status).toBe("ok");
+    expect(out.output).toBe(
+      "arranged (fullscreen) [w1] krita — Canvas (fullscreen) at (0, 0), 1920×1080",
+    );
+    expect(
+      h.requests.map((r) => r.op).filter((op) => op !== "windows"),
+    ).toEqual(["arrange_window"]);
   });
 });
