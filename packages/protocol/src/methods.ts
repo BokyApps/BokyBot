@@ -117,7 +117,6 @@ import {
   MAX_GROUP_BOTS,
   MemoryBotDoc,
   MemoryDoc,
-  MemoryExtraction,
   MemoryRevision,
   Message,
   ModelPreset,
@@ -125,9 +124,6 @@ import {
   NodeUpdateCatalog,
   PendingMemoryWrite,
   Provider,
-  RecallBotView,
-  RecallMemoryId,
-  RecallMemoryView,
   Run,
   SafetyPreset,
   SandboxMode,
@@ -3051,15 +3047,12 @@ export const ClientToHub = {
    * bot they can see. Notes are one per line; a document with no notes yet is `""`. A shared
    * bot's document is the one everyone who uses it reads (H-20's shared-memory setting).
    * `base` is the revision the text was read at: it goes back with `memory.set`.
-   * `extraction` (M-06) names the model long-term memory extracts facts with, when the
-   * provider has its own (Hindsight); absent otherwise.
    */
   "memory.list": request(
     z.object({}),
     z.object({
       user: MemoryDoc,
       bots: z.array(MemoryBotDoc).max(LIMITS.list),
-      extraction: MemoryExtraction.optional(),
     }),
   ),
   /**
@@ -3175,50 +3168,6 @@ export const ClientToHub = {
   "wiki.discard": request(
     z.object({ id: WikiWriteId }).strict(),
     z.object({ discarded: z.boolean() }),
-  ),
-  /**
-   * OB-30: the caller's own long-term memory bank (Mnemosyne), newest first. `editable` is
-   * false when the Hub's provider can't list or change memories (Hindsight, SQLite);
-   * `provider` is null when long-term memory is off. Update and forget act on the caller's
-   * bank only, by id; an unknown id is NotFound.
-   *
-   * OB-60: the bank can be filtered and paged, all in the Hub and only over the caller's
-   * own bank. `query` (at most 200 characters) searches the provider for those words;
-   * `botId` keeps the exchanges with one bot; `limit` is 1…100 (50 by default); and
-   * `cursor` is the opaque `nextCursor` of the page before. A cursor that was not issued
-   * by this Hub for the same filters is InvalidParams. `{}` is a valid first page, so an
-   * older client keeps working. A page says whether more follows (`nextCursor`), how many
-   * memories match in all (`total`, when the provider can count), and which bots appear
-   * as sources (`bots`, for the filter). `botId` and `importance` on a memory are display
-   * aids; authorization is always the authenticated bank (INV-03, INV-04).
-   */
-  "recall.list": request(
-    z
-      .object({
-        query: z.string().max(200).optional(),
-        botId: BotId.optional(),
-        cursor: z.string().min(1).max(200).optional(),
-        limit: z.number().int().min(1).max(100).optional(),
-      })
-      .strict(),
-    z.object({
-      provider: z.string().max(32).nullable(),
-      editable: z.boolean(),
-      memories: z.array(RecallMemoryView).max(500),
-      nextCursor: z.string().max(200).optional(),
-      total: z.number().int().min(0).optional(),
-      bots: z.array(RecallBotView).max(LIMITS.list).optional(),
-    }),
-  ),
-  "recall.update": request(
-    z
-      .object({ id: RecallMemoryId, content: z.string().min(1).max(4000) })
-      .strict(),
-    z.object({ ok: z.literal(true) }),
-  ),
-  "recall.forget": request(
-    z.object({ id: RecallMemoryId }).strict(),
-    z.object({ ok: z.literal(true) }),
   ),
   /**
    * Sets how calls on one of the caller's own devices are decided (H-13): a mode preset, or

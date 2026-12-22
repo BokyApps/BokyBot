@@ -13,14 +13,13 @@ const FILE_TOOLS = [
 const WEB_TOOLS = ["web_search", "web_fetch"] as const;
 /**
  * What every default bot can do besides its speciality: reason, keep a plan, read its skills,
- * search what the user's bots remember, and keep the user's knowledge wiki (OB-21). What a
- * bot learns goes in the wiki (OB-59); profile memory's `memory_update` is gone.
+ * and keep the user's knowledge wiki (OB-21). What a bot learns goes in the wiki (OB-59);
+ * profile memory's `memory_update` is gone.
  */
 const COMMON_TOOLS = [
   "think",
   "todo",
   "skill_read",
-  "memory_search",
   "wiki_search",
   "wiki_read",
   "wiki_write",

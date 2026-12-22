@@ -72,7 +72,7 @@ export const ToolSpec = z.object({
   params: ToolParamsSchema,
   /**
    * True if the tool runs on a node and takes a `device` argument. False for tools that
-   * run on the Hub itself (`web_fetch`, `memory_search`...).
+   * run on the Hub itself (`web_fetch`, `wiki_search`...).
    */
   targetable: z.boolean(),
   /**
