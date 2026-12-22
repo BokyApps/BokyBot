@@ -9,6 +9,8 @@ export type {
 export type { BotDeviceApprovalModesRepo } from "./bot-device-approval-modes.ts";
 export type { BotPatch, BotsRepo, NewBot } from "./bots.ts";
 export type {
+  ConversationHistoryListOptions,
+  ConversationHistorySummary,
   ConversationPatch,
   ConversationsRepo,
   NewConversation,
@@ -37,7 +39,19 @@ export {
   hubConfigSettingsRepo,
   type StoredConfigSetting,
 } from "./hub-config-settings.ts";
-export type { MessagePatch, MessagesRepo, NewMessage } from "./messages.ts";
+export {
+  buildFtsQuery,
+  type ConversationWindow,
+  type HistoryMessageRole,
+  type MessageHistoryHit,
+  type MessageHistorySearchOptions,
+  type MessagePatch,
+  type MessageReadWindowOptions,
+  type MessagesRepo,
+  type MessageWindow,
+  type MessageWindowEntry,
+  type NewMessage,
+} from "./messages.ts";
 export {
   checksum,
   type MigrationPreflightResult,
