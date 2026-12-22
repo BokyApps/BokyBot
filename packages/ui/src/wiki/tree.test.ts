@@ -11,6 +11,7 @@ import {
   backlinksOf,
   buildTree,
   folderError,
+  pinnedPagesOf,
   treeRows,
 } from "./tree.ts";
 
@@ -175,5 +176,25 @@ describe("OB-55 a page's name from its title", () => {
     expect(slugOf("Café")).toBe("cafe");
     expect(slugOf("../../etc/passwd")).toBe("etc-passwd");
     expect(slugOf("!!!")).toBe("");
+  });
+});
+
+describe("pinnedPagesOf", () => {
+  test("returns pinned user pages sorted by title then slug, excluding platform pages, and respects query", () => {
+    const pages = [
+      page("zeta", "Zeta", "Projects", { pinned: true }),
+      page("alpha", "Alpha", undefined, {
+        pinned: true,
+        summary: "Core notes",
+      }),
+      page("unpinned", "Unpinned"),
+      page("bokybot-overview", "BokyBot overview", "BokyBot", {
+        platform: true,
+        pinned: true,
+      }),
+    ];
+    expect(pinnedPagesOf(pages).map((p) => p.slug)).toEqual(["alpha", "zeta"]);
+    expect(pinnedPagesOf(pages, "core").map((p) => p.slug)).toEqual(["alpha"]);
+    expect(pinnedPagesOf(pages, "missing")).toEqual([]);
   });
 });
