@@ -270,6 +270,26 @@ function parseFineLabel(label: string): { r: number; c: number } | null {
   };
 }
 
+function fineNeighborhoodMass(
+  cells: readonly GridCell[],
+  winningLabel: string,
+  probabilities?: Record<string, number>,
+  minProb = FINE_CENTROID_MIN_PROB,
+): number {
+  const winRc = parseFineLabel(winningLabel);
+  if (!probabilities || !winRc) return 0;
+  let totalWeight = 0;
+  for (const cell of cells) {
+    const rc = parseFineLabel(cell.label);
+    if (!rc) continue;
+    if (Math.abs(rc.r - winRc.r) > 1 || Math.abs(rc.c - winRc.c) > 1) continue;
+    const p = probabilities[cell.label];
+    if (typeof p !== "number" || !Number.isFinite(p) || p < minProb) continue;
+    totalWeight += p;
+  }
+  return Math.min(1, totalWeight);
+}
+
 /**
  * Computes a local probability-weighted centroid across the winning `R{r}C{c}` cell
  * and its immediate `3x3` neighbors (`|dr| <= 1, |dc| <= 1` with `p >= minProb`).
@@ -279,12 +299,12 @@ export function computeFineSubcellCentroid(
   winningLabel: string,
   probabilities?: Record<string, number>,
   minProb = FINE_CENTROID_MIN_PROB,
-): { x: number; y: number; neighborhoodMass: number } | null {
+): { x: number; y: number } | null {
   const winner = cells.find((cell) => cell.label === winningLabel);
   if (!winner) return null;
   const winRc = parseFineLabel(winner.label);
   if (!probabilities || !winRc) {
-    return { x: winner.cx, y: winner.cy, neighborhoodMass: 0 };
+    return { x: winner.cx, y: winner.cy };
   }
 
   let weightedX = 0;
@@ -302,12 +322,11 @@ export function computeFineSubcellCentroid(
   }
 
   if (totalWeight <= 0) {
-    return { x: winner.cx, y: winner.cy, neighborhoodMass: 0 };
+    return { x: winner.cx, y: winner.cy };
   }
   return {
     x: weightedX / totalWeight,
     y: weightedY / totalWeight,
-    neighborhoodMass: Math.min(1, totalWeight),
   };
 }
 
@@ -618,7 +637,7 @@ async function locatePointViaGrid(input: {
   }
   const subConf = Math.max(
     subAns.confidence ?? subAns.probabilities?.[subAns.choice] ?? 0,
-    centroid.neighborhoodMass,
+    fineNeighborhoodMass(fine.cells, subAns.choice, subAns.probabilities),
   );
   if (subConf < LOCATE_GRID_MIN_CONFIDENCE) {
     return {
