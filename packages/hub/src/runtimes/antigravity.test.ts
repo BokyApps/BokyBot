@@ -1305,6 +1305,12 @@ describe("antigravityRuntime ACP lifecycle", () => {
     const session = await rt.openSession(
       makeSpec(cwd, {
         roots: [workspace],
+        // The session's own folder is already its cwd; other read-only folders are listed.
+        sandbox: {
+          writableRoots: [workspace],
+          deny: [],
+          readOnly: [cwd, "/data/bots/b/run-media/run_1"],
+        },
         hostAccess: true,
         approvals: () => "auto",
         approve: async (req) => {
@@ -1317,7 +1323,10 @@ describe("antigravityRuntime ACP lifecycle", () => {
     expect(bwrapLookedUp).toBe(false);
     expect(spawned[0]?.path).toBe("/usr/bin/agy");
     expect(spawned[0]?.args).toContain("--dangerously-skip-permissions");
-    expect(newParams?.additionalDirectories).toEqual([workspace]);
+    expect(newParams?.additionalDirectories).toEqual([
+      workspace,
+      "/data/bots/b/run-media/run_1",
+    ]);
     // Fresh session already starts in "default" -> never switched to "auto" (sbox)
     expect(setConfigs).toEqual([]);
 

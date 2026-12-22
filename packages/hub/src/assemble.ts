@@ -4,6 +4,7 @@
  */
 import type { Event, RunId, UserId } from "@bokybot/protocol";
 import type { Accounts } from "./accounts/index.ts";
+import { sweepStaleRunMedia } from "./agent/dispatch/tool-images.ts";
 import type { ResolvedModel } from "./agent/index.ts";
 import type { Judge } from "./approvals/judge.ts";
 import { BOOTSTRAP_USER_ID } from "./auth.ts";
@@ -238,6 +239,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   runtimes = rt;
   invalidateHarnesses = rt.harnesses.invalidate;
 
+  await sweepStaleRunMedia(boot.config.dataDir, logger);
   const agentW = wireAgent({
     ...ctx,
     boot,

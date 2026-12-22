@@ -75,6 +75,8 @@ export async function runtimeSandbox(folders: {
   home?: string;
   workspace?: string;
   rules?: string;
+  /** This run's Hub-written screenshots: readable, never writable. Must exist. */
+  runMedia?: string;
 }): Promise<RuntimeSandbox> {
   const dataDir = await canonical(resolve(folders.dataDir));
   const roots = await Promise.all(
@@ -86,6 +88,10 @@ export async function runtimeSandbox(folders: {
   const rules = folders.rules
     ? await canonical(resolve(folders.rules))
     : undefined;
+  const readOnly = [
+    ...(rules ? [rules] : []),
+    ...(folders.runMedia ? [await canonical(resolve(folders.runMedia))] : []),
+  ];
   const deny = [
     ...new Set([
       resolve(folders.dataDir),
@@ -100,19 +106,16 @@ export async function runtimeSandbox(folders: {
         (!inside(r, dataDir) && !inside(dataDir, r) && !overlaps(r, rules)),
     ),
     deny,
-    ...(workspace || rules
+    ...(workspace || readOnly.length > 0
       ? {
-          allowRead: [
-            ...(workspace ? [workspace] : []),
-            ...(rules ? [rules] : []),
-          ],
+          allowRead: [...(workspace ? [workspace] : []), ...readOnly],
           denyWrite: [
             ...(workspace ? deny.filter((d) => !inside(workspace, d)) : deny),
-            ...(rules ? [rules] : []),
+            ...readOnly,
           ],
         }
       : {}),
-    ...(rules ? { readOnly: [rules] } : {}),
+    ...(readOnly.length > 0 ? { readOnly } : {}),
   };
 }
 
@@ -126,6 +129,7 @@ export async function runtimeApprovalPolicy(
     home?: string;
     workspace?: string;
     rules?: string;
+    runMedia?: string;
     hostAccess?: boolean;
   },
 ): Promise<{
@@ -133,6 +137,11 @@ export async function runtimeApprovalPolicy(
   readInsideRoots: boolean;
   ownFiles: boolean;
   risk: Risk;
+  /**
+   * Set when a read touches this run's screenshots. They are untrusted `"screen"` data, so such
+   * a read is never `ownFiles`. `"only"` means every path is a screenshot of this run.
+   */
+  runMedia?: "only" | "mixed";
 }> {
   const tool = req.tool.toLowerCase();
   const read = req.risk === "read" && reads.has(tool);
@@ -163,7 +172,15 @@ export async function runtimeApprovalPolicy(
     const ownReal = ownLexical ? await canonical(ownLexical) : undefined;
     const rulesLexical = folders.rules ? resolve(folders.rules) : undefined;
     const rulesReal = rulesLexical ? await canonical(rulesLexical) : undefined;
+    // Only plain read tools may reach the screenshots; for anything else they stay Hub data.
+    const mediaLexical =
+      read && folders.runMedia ? resolve(folders.runMedia) : undefined;
+    const mediaReal = mediaLexical ? await canonical(mediaLexical) : undefined;
+    const isMedia = (p: string) =>
+      (mediaLexical !== undefined && inside(p, mediaLexical)) ||
+      (mediaReal !== undefined && inside(p, mediaReal));
     const own = (p: string) =>
+      isMedia(p) ||
       (ownLexical !== undefined && inside(p, ownLexical)) ||
       (ownReal !== undefined && inside(p, ownReal)) ||
       (rulesLexical !== undefined && inside(p, rulesLexical)) ||
@@ -199,7 +216,14 @@ export async function runtimeApprovalPolicy(
         )
           throw new Error("protected_path");
         let rest = value;
-        for (const w of [ownLexical, ownReal, rulesLexical, rulesReal])
+        for (const w of [
+          ownLexical,
+          ownReal,
+          rulesLexical,
+          rulesReal,
+          mediaLexical,
+          mediaReal,
+        ])
           if (w) rest = rest.split(w).join("");
         if (rest.includes(folders.dataDir) || rest.includes(dataDir))
           throw new Error("protected_path");
@@ -221,6 +245,8 @@ export async function runtimeApprovalPolicy(
     visit(req.args, 0);
 
     const edit = writes.has(tool) || edits.has(tool);
+    let touchesMedia = false;
+    let onlyMedia = true;
     for (const word of words) {
       const lexical = resolve(folders.cwd, word);
       const real = host
@@ -234,6 +260,8 @@ export async function runtimeApprovalPolicy(
           : refused(lexical, folders.dataDir) || refused(real, dataDir)
       )
         return denyResult;
+      if (isMedia(real)) touchesMedia = true;
+      if (word.split(/[\\/]/).includes("..")) onlyMedia = false;
     }
     if (paths.length === 0)
       return {
@@ -241,12 +269,14 @@ export async function runtimeApprovalPolicy(
         readInsideRoots: false,
         ownFiles: false,
         risk,
+        ...(touchesMedia ? { runMedia: "mixed" } : {}),
       };
     let scoped = true;
     for (const path of paths) {
       if (host) {
         if (path.startsWith("~") || path.includes("$")) {
           scoped = false;
+          onlyMedia = false;
           continue;
         }
         const lexical = resolve(folders.cwd, path);
@@ -257,7 +287,11 @@ export async function runtimeApprovalPolicy(
           (edit && (isRules(lexical) || isRules(real)))
         )
           return denyResult;
-        if (!roots.some((r) => inside(real, r))) scoped = false;
+        if (isMedia(real)) touchesMedia = true;
+        else {
+          onlyMedia = false;
+          if (!roots.some((r) => inside(real, r))) scoped = false;
+        }
         continue;
       }
       if (
@@ -270,14 +304,26 @@ export async function runtimeApprovalPolicy(
       const real = await canonical(lexical);
       if (refused(lexical, folders.dataDir) || refused(real, dataDir))
         return denyResult;
+      if (isMedia(real)) {
+        touchesMedia = true;
+        continue;
+      }
+      onlyMedia = false;
       if (!roots.some((r) => inside(real, r))) {
         if (edit) return denyResult;
         scoped = false;
       }
     }
     const ownFiles =
-      (read && scoped) || (edit && req.risk === "write" && scoped);
-    return { denied: false, readInsideRoots: read && scoped, ownFiles, risk };
+      !touchesMedia &&
+      ((read && scoped) || (edit && req.risk === "write" && scoped));
+    return {
+      denied: false,
+      readInsideRoots: read && scoped,
+      ownFiles,
+      risk,
+      ...(touchesMedia ? { runMedia: onlyMedia ? "only" : "mixed" } : {}),
+    };
   } catch {
     return denyResult;
   }

@@ -1,8 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type AttachmentId,
   type Bot,
   defineTool,
   newId,
@@ -16,6 +23,7 @@ import {
   seedTenant,
   T0,
 } from "../../../testing/storage/testing.ts";
+import { encodePngRgba } from "../../computer-use/grid-overlay.ts";
 import { silentLogger } from "../../log.ts";
 import {
   type RuntimeAdapter,
@@ -2172,6 +2180,188 @@ describe("harness/runner: executeRuntime", () => {
       } finally {
         rmSync(dataDir, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe("run-media: screenshots for a runtime that drops MCP images", () => {
+    async function shoot(
+      runtimeId: "antigravity" | "claude",
+      body: (
+        spec: SessionSpec,
+        result: Awaited<ReturnType<SessionSpec["mcp"]["callTool"]>>,
+        env: ReturnType<typeof setupRuntimeEnv>,
+      ) => Promise<void> | void,
+      over: { openFails?: boolean } = {},
+    ) {
+      const dataDir = mkdtempSync(join(tmpdir(), "runner-run-media-"));
+      const bytes = Buffer.from(
+        encodePngRgba({
+          width: 4,
+          height: 4,
+          data: new Uint8Array(64).fill(255),
+        }),
+      );
+      let closed = false;
+      let failure: unknown;
+      let env!: ReturnType<typeof setupRuntimeEnv>;
+      const adapter: RuntimeAdapter = {
+        ...makeFakeAdapter(async (spec) => {
+          if (over.openFails) throw new Error("no session");
+          return {
+            ...makeFakeSession("sess_media", async function* () {
+              try {
+                const result = await spec.mcp.callTool("tool_call", {
+                  name: "mcp_hub_gui_screenshot",
+                  args: {},
+                });
+                await body(spec, result, env);
+                const { localImagePaths } = JSON.parse(
+                  (result.content[0] as { text: string }).text,
+                );
+                yield {
+                  type: "tool_call",
+                  id: "view",
+                  tool: "read",
+                  args: { AbsolutePath: localImagePaths?.[0] ?? "/none" },
+                  risk: "read",
+                };
+                yield {
+                  type: "tool_result",
+                  id: "view",
+                  status: "ok",
+                  output: "an image",
+                };
+              } catch (e) {
+                failure = e;
+              }
+              yield { type: "text", text: "seen" };
+              yield { type: "done" };
+            }),
+            close: async () => {
+              await Bun.sleep(5);
+              closed = true;
+            },
+          };
+        }),
+        id: runtimeId,
+      };
+      env = setupRuntimeEnv({
+        adapter,
+        dataDir,
+        authorize: async () => ({ decision: "deny", reason: "asked" }),
+      });
+      const runtimes = env.deps.options.runtimes;
+      if (!runtimes) throw new Error("expected runtimes");
+      env.deps.options.runtimes = {
+        ...runtimes,
+        registry: { get: () => adapter, list: () => [adapter] },
+      };
+      const id = "att_shot" as AttachmentId;
+      env.deps.options.attachments = {
+        read: async () => ({ row: {}, bytes }),
+      } as unknown as NonNullable<AgentLoopOptions["attachments"]>;
+      try {
+        const ended = await executeRuntime(
+          env.deps,
+          env.alice.user.id,
+          env.bot,
+          { ...env.activeBrain, runtimeId },
+          env.alice.run,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: env.state,
+            specs: [makeToolSpec("gui_screenshot")],
+            call: async (_name, _args, callId) => {
+              env.state.recordCallAttachments(callId ?? "", [
+                {
+                  id,
+                  mediaType: "image/png",
+                  size: bytes.byteLength,
+                  name: "../x.sh",
+                },
+              ]);
+              return hubAuthored('{"status":"ok","output":"shot"}');
+            },
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+          },
+        );
+        if (failure) throw failure;
+        const parent = join(dataDir, "bots", env.bot.id, "run-media");
+        for (let i = 0; i < 100; i++) {
+          if (!existsSync(parent) || readdirSync(parent).length === 0) break;
+          await Bun.sleep(5);
+        }
+        return {
+          ended,
+          state: env.state,
+          closed: () => closed,
+          left: existsSync(parent) ? readdirSync(parent) : undefined,
+        };
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    }
+
+    test("Antigravity gets a readable file path in the envelope, reads it as screen data without a prompt, and nothing is left", async () => {
+      const done = await shoot("antigravity", async (spec, result, env) => {
+        expect(result.content[1]).toMatchObject({ type: "image" });
+        const envelope = JSON.parse(
+          (result.content[0] as { text: string }).text,
+        );
+        expect(envelope).toMatchObject({ status: "ok", output: "shot" });
+        const [path] = envelope.localImagePaths as string[];
+        if (!path) throw new Error("expected a path");
+        expect(existsSync(path)).toBe(true);
+        expect(path.endsWith("-0.png")).toBe(true);
+        const [dir] = (spec.sandbox.readOnly ?? []).filter((d) =>
+          path.startsWith(`${d}/`),
+        );
+        expect(dir).toContain("/run-media/");
+        expect(spec.sandbox.writableRoots).not.toContain(dir);
+
+        // Even with approvals sent to the Hub, viewing the screenshot asks nobody.
+        env.storage.bots.update(env.alice.user.id, env.bot.id, {
+          safetyPreset: "cautious",
+        });
+        expect(env.state.taintSources).toEqual([]);
+        expect(
+          await spec.approve({
+            tool: "read",
+            risk: "read",
+            args: { AbsolutePath: path },
+            ask: "person",
+          }),
+        ).toBe("allow");
+        expect(env.state.taintSources).toEqual(["screen"]);
+      });
+      expect(done.ended.status).toBe("succeeded");
+      expect(done.state.taintSources).toEqual(["screen"]);
+      expect(done.closed()).toBe(true);
+      expect(done.left).toEqual([]);
+    });
+
+    test("a runtime that shows MCP images gets no files and an unchanged envelope", async () => {
+      const done = await shoot("claude", (spec, result) => {
+        expect(result.content[0]).toEqual({
+          type: "text",
+          text: '{"status":"ok","output":"shot"}',
+        });
+        expect(result.content[1]).toMatchObject({ type: "image" });
+        expect(spec.sandbox.readOnly).toHaveLength(1);
+      });
+      expect(done.ended.status).toBe("succeeded");
+      expect(done.left).toBeUndefined();
+    });
+
+    test("a session that fails to open leaves no folder", async () => {
+      const done = await shoot("antigravity", () => {}, { openFails: true });
+      expect(done.ended.status).toBe("failed");
+      expect(done.left).toEqual([]);
     });
   });
 });
