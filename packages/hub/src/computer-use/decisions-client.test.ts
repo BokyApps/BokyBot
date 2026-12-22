@@ -55,7 +55,7 @@ test("sends TypeSafe-Danger-Zone-Images header and resizes out-of-bounds PNGs fo
     type: "box",
     instructions: "Bounding box of Save",
   });
-  expect("criteria" in questions.target_box!).toBe(false);
+  expect("criteria" in (questions.target_box ?? {})).toBe(false);
 
   // Image in state was proportionally resized into [280, 1568].
   const state = capturedBody?.state as Array<{

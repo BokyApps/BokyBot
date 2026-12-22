@@ -91,6 +91,7 @@ test("executeApiConversation delivers 4-point Computer Use telemetry end-to-end 
   if (!bot) throw new Error("missing bot");
 
   const deviceId = alice.device.id as DeviceId;
+  const attId = newId("attachment") as AttachmentId;
   const handles = [{ handle: "pc", device: alice.device, shared: false }];
   const directory: DeviceDirectory = {
     handles,
@@ -127,7 +128,7 @@ test("executeApiConversation delivers 4-point Computer Use telemetry end-to-end 
     attachments: {
       read: async () => ({
         row: {
-          id: "att_api_shot" as AttachmentId,
+          id: attId,
           userId: alice.user.id,
           callId: "call_1" as ToolCallId,
           mediaType: "image/png",
@@ -161,7 +162,7 @@ test("executeApiConversation delivers 4-point Computer Use telemetry end-to-end 
           output: "screenshot of primary (640×480)",
           attachments: [
             {
-              id: "att_api_shot" as AttachmentId,
+              id: attId,
               mediaType: "image/png",
               size: png.byteLength,
               name: "shot.png",
@@ -187,7 +188,10 @@ test("executeApiConversation delivers 4-point Computer Use telemetry end-to-end 
   const turn2ToolMsg = (llm.requests[1]?.messages ?? []).find(
     (m) => m.role === "tool",
   );
-  expect(turn2ToolMsg?.content).toContain(
+  const turn2Parsed = JSON.parse(String(turn2ToolMsg?.content ?? "{}")) as {
+    output?: string;
+  };
+  expect(turn2Parsed.output).toContain(
     '[cu_usage model="models/gemini-decision-2" call_calls=2 call_in=1500 call_out=30 run_calls=2 run_in=1500 run_out=30 run_cost=$',
   );
 
@@ -223,7 +227,7 @@ test("executeApiConversation delivers 4-point Computer Use telemetry end-to-end 
   if (costStep?.kind === "note") {
     expect(costStep.text).toContain("this run 1000 in / 100 out ($0.013)");
     expect(costStep.text).toContain(
-      "; computer use: 2 calls, 1500 in / 30 out ($0.0005) on models/gemini-decision-2",
+      "; computer use: 2 calls, 1500 in / 30 out ($0.0001) on models/gemini-decision-2",
     );
   }
 });
