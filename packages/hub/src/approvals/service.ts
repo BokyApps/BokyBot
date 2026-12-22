@@ -32,7 +32,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
-import { routineDescended } from "../agent/provenance.ts";
+import { isRoutineOriginatedRun } from "../agent/provenance.ts";
 import type { ClientIdentity } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
@@ -678,6 +678,7 @@ export function createApprovals(options: ApprovalsOptions) {
           userId: call.userId,
           bot,
           deviceId: device?.id ?? null,
+          devicePolicy: device?.policy,
           ownerRequest,
           tool: call.tool.name,
         });
@@ -815,7 +816,7 @@ export function createApprovals(options: ApprovalsOptions) {
         run !== null &&
         run.trigger !== "routine" &&
         run.routineId === undefined &&
-        !routineDescended(storage.runs, call.userId, run) &&
+        !isRoutineOriginatedRun(storage.runs, call.userId, run) &&
         screenGrantFor(call, run.conversationId) !== undefined;
       if (granted) {
         return {
@@ -1940,7 +1941,7 @@ export function createApprovals(options: ApprovalsOptions) {
             }
             const run = storage.runs.get(owner, approval.runId);
             if (!run) throw invalid("the run ended");
-            if (routineDescended(storage.runs, owner, run)) {
+            if (isRoutineOriginatedRun(storage.runs, owner, run)) {
               throw invalid("a routine's run can't grant screen control");
             }
             screenGrant = {
@@ -2096,7 +2097,7 @@ export function createApprovals(options: ApprovalsOptions) {
                   if (
                     otherRun.trigger === "routine" ||
                     otherRun.routineId !== undefined ||
-                    routineDescended(storage.runs, owner, otherRun)
+                    isRoutineOriginatedRun(storage.runs, owner, otherRun)
                   ) {
                     continue;
                   }

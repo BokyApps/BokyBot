@@ -238,6 +238,11 @@ const SAMPLE: Record<keyof typeof CONFIG_ACTIONS, Record<string, unknown>> = {
     shared: true,
   },
   "user.setApprovalMode": { mode: "paranoid" },
+  "approval.setBotDeviceMode": {
+    botId: "bot_sample",
+    deviceId: "dev_sample",
+    mode: "yolo",
+  },
   "usage.setBudget": { targetUserId: "usr_sample", dailyTokens: 1000 },
   "mcp.approve": {
     deviceId: "dev_sample",
@@ -321,6 +326,7 @@ describe("OB-52: the reviewed action table", () => {
       "device.setBotOnly",
       "device.share",
       "user.setApprovalMode",
+      "approval.setBotDeviceMode",
       "usage.setBudget",
       "mcp.approve",
       "mcp.setServer",

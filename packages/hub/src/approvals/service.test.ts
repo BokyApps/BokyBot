@@ -1545,5 +1545,162 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       h.approvals.close();
       h.storage.close();
     });
+
+    test("background task check-in / steer runs (trigger='task', no parentRunId) can grant and reuse 10m screen_session, while routine-descended tasks stay blocked", async () => {
+      const h = setup({
+        alwaysAsk: (_d, tool) => isScreen(tool),
+        screenTool: isScreen,
+        screenSessionTool: isSessionTool,
+      });
+      h.setMode(h.alice.user.id, h.alice.device.id, "auto");
+
+      // Background task check-in / steer run: trigger='task', parentRunId=undefined
+      const taskCheckinRun = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: h.alice.conversation.id,
+        botId: h.alice.bot.id,
+        status: "running",
+        startedAt: T0,
+        trigger: "task",
+      });
+
+      const first = h.approvals.authorize(
+        h.guiCall(h.alice.user.id, {
+          runId: taskCheckinRun.id,
+          tool: guiTool("gui_windows"),
+          args: { mode: "list" },
+          tainted: true,
+        }),
+      );
+      const card = await h.pending(h.alice.user.id);
+      await h.respond(
+        h.alice.user.id,
+        card,
+        "approve",
+        undefined,
+        "screen_session",
+      );
+      expect(await first).toMatchObject({
+        decision: "allow",
+        via: "approval",
+        approvalId: card.id,
+      });
+
+      // Subsequent tainted gui_screenshot in the same check-in run (and next check-in run)
+      // must reuse the 10m screen_session grant with ZERO additional approval cards.
+      const nextCheckinRun = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: h.alice.conversation.id,
+        botId: h.alice.bot.id,
+        status: "running",
+        startedAt: T0 + 10_000,
+        trigger: "task",
+      });
+      for (const rid of [taskCheckinRun.id, nextCheckinRun.id]) {
+        expect(
+          await h.approvals.authorize(
+            h.guiCall(h.alice.user.id, {
+              runId: rid,
+              tool: guiTool("gui_screenshot"),
+              args: {},
+              tainted: true,
+            }),
+          ),
+        ).toEqual({ decision: "allow", via: "grant" });
+      }
+      expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(1);
+
+      // Security invariant: a task spawned by a routine MUST still be rejected.
+      const routineRun = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: h.alice.conversation.id,
+        botId: h.alice.bot.id,
+        status: "running",
+        startedAt: T0 + 20_000,
+        trigger: "routine",
+      });
+      const routineTaskRun = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: h.alice.conversation.id,
+        botId: h.alice.bot.id,
+        status: "running",
+        startedAt: T0 + 21_000,
+        trigger: "task",
+        parentRunId: routineRun.id,
+      });
+      const routineGui = h.approvals.authorize(
+        h.guiCall(h.alice.user.id, {
+          runId: routineTaskRun.id,
+          tool: guiTool("gui_screenshot"),
+          args: {},
+          tainted: true,
+        }),
+      );
+      const routineCard = await h.pending(h.alice.user.id);
+      await expect(
+        h.respond(
+          h.alice.user.id,
+          routineCard,
+          "approve",
+          undefined,
+          "screen_session",
+        ),
+      ).rejects.toThrow("a routine's run can't grant screen control");
+      await h.respond(h.alice.user.id, routineCard, "deny");
+      expect((await routineGui).decision).toBe("deny");
+
+      h.approvals.close();
+      h.storage.close();
+    });
+
+    test("device.setPolicy(mode: 'yolo') runs tainted gui_* calls unattended without prompts, while explicit overrides and denies stay enforced", async () => {
+      const { seen, judge } = judging(() => ({ verdict: "escalate" }));
+      const h = setup({
+        judge,
+        alwaysAsk: (_d, tool) => isScreen(tool),
+        screenTool: isScreen,
+        screenSessionTool: isSessionTool,
+      });
+      const u = h.alice.user.id;
+      h.storage.users.update(u, { approvalMode: "auto" });
+      await h.call(u, "device.setPolicy", {
+        deviceId: h.alice.device.id,
+        mode: "yolo",
+      });
+
+      for (const toolName of [
+        "gui_windows",
+        "gui_screenshot",
+        "gui_mouse",
+        "gui_keyboard",
+      ]) {
+        expect(
+          await h.approvals.authorize(
+            h.guiCall(u, {
+              tool: guiTool(toolName),
+              tainted: true,
+            }),
+          ),
+        ).toEqual({ decision: "allow" });
+      }
+      expect(seen).toHaveLength(0);
+      expect(h.storage.approvals.list(u, {})).toHaveLength(0);
+
+      // Explicit per-(bot, device) override back to auto still prompts on gui_*.
+      await h.call(u, "approval.setBotDeviceMode", {
+        botId: h.alice.bot.id,
+        deviceId: h.alice.device.id,
+        mode: "auto",
+      });
+      const gated = h.approvals.authorize(
+        h.guiCall(u, { tool: guiTool("gui_screenshot"), tainted: true }),
+      );
+      const card = await h.pending(u);
+      await h.respond(u, card, "deny");
+      expect((await gated).decision).toBe("deny");
+
+      h.approvals.close();
+      h.storage.close();
+    });
   });
 });

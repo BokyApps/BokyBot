@@ -795,6 +795,9 @@ export function createToolExecutionPipeline(
             resolver: ctx.computerUse,
             attachments: ctx.attachments,
             hasActiveScreenSession: () => {
+              if (decision.via === undefined && spec.name === "gui_keyboard") {
+                return true;
+              }
               if (!ctx.hasActiveScreenSession || !policyDeviceId) return false;
               return ctx.hasActiveScreenSession(
                 userId,

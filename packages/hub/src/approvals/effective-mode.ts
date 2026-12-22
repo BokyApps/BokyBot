@@ -7,7 +7,9 @@ import {
   DEFAULT_APPROVAL_MODE,
   type Device,
   type DeviceId,
+  type DevicePolicy,
   effectiveApprovalMode,
+  policyMode,
   type UserId,
 } from "@bokybot/protocol";
 import {
@@ -77,6 +79,7 @@ export function resolveEffectiveApprovalMode(
     userId: UserId;
     bot: Pick<Bot, "id" | "sandbox"> & Partial<Pick<Bot, "userId">>;
     deviceId: DeviceId | null;
+    devicePolicy?: DevicePolicy | undefined;
     ownerRequest: boolean;
     tool?: string | undefined;
   },
@@ -102,9 +105,20 @@ export function resolveEffectiveApprovalMode(
     input.tool !== undefined &&
     (input.tool === VAULT_SSH_TOOL ||
       (input.deviceId === null && HUB_CONFIG_CHANGE_TOOLS.has(input.tool)));
+  // Honor an explicit device-level Yolo policy (e.g. set via `device.setPolicy`)
+  // when no per-(bot, device) override is set and the call is an owner request.
+  // Legacy risk-by-risk `ask` / `paranoid` device policies never override Auto/Yolo.
+  const effectiveOverride =
+    override ??
+    (!leavesSandbox &&
+    input.deviceId !== null &&
+    input.devicePolicy !== undefined &&
+    policyMode(input.devicePolicy) === "yolo"
+      ? "yolo"
+      : null);
   return effectiveApprovalMode({
     sandboxMode: leavesSandbox ? "host" : input.bot.sandbox?.mode,
-    override,
+    override: effectiveOverride,
     defaultMode,
   });
 }

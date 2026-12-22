@@ -616,6 +616,16 @@ export const CONFIG_ACTIONS = {
       ? `Set ${nameOf(who)}'s approval mode to ${words}`
       : `Set your approval mode to ${words}`;
   }),
+  "approval.setBotDeviceMode": pwr("approval.setBotDeviceMode", (p, s, u) => {
+    const bot = s.bot(u, String(p.botId ?? "") as BotId);
+    const botName = nameOf(bot?.name ?? String(p.botId ?? "a bot"));
+    const devName = deviceNameOf(s, u, p.deviceId);
+    if (p.mode == null) {
+      return `Reset ${botName}'s approval mode on "${devName}" to your default`;
+    }
+    const words = modeWords(p.mode) ?? "another mode";
+    return `Set ${botName}'s approval mode on "${devName}" to ${words}`;
+  }),
   "usage.setBudget": pwr("usage.setBudget", (p, s) => {
     const who = nameOf(
       s.person(String(p.targetUserId ?? "") as UserId)?.displayName ?? "a user",

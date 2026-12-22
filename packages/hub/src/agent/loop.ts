@@ -30,7 +30,7 @@ import { harnessOf, waitForRuntimeLimit } from "./harness/helpers.ts";
 import { buildHarnessCallBridge, executeRuntime } from "./harness/runner.ts";
 import { LIST_BOTS_TOOL } from "./list-bots.ts";
 import { buildSystemPrompt } from "./prompt.ts";
-import { emailDescended, routineDescended } from "./provenance.ts";
+import { emailDescended, isRoutineOriginatedRun } from "./provenance.ts";
 import { createRunAccess } from "./runs/access.ts";
 import { createChatCoordinator } from "./runs/chat.ts";
 import { executeApiConversation } from "./runs/converse.ts";
@@ -394,11 +394,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       emailDescended(storage.runs, userId, run) ||
       delegation?.emailRun === true ||
       fromHandoff?.emailRun === true;
-    const fromRoutine =
-      run.trigger === "task"
-        ? run.parentRunId !== undefined &&
-          routineDescended(storage.runs, userId, run)
-        : routineDescended(storage.runs, userId, run);
+    const fromRoutine = isRoutineOriginatedRun(storage.runs, userId, run);
     const personTyped =
       run.trigger === "user" &&
       !unattended &&
