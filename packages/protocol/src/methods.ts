@@ -3118,12 +3118,32 @@ export const ClientToHub = {
          * where it is (a new one goes to the top level), so an older client never moves one.
          */
         folder: WikiFolder.optional(),
+        /** Pin or unpin the page; omitted keeps an existing page's pin state (false on create). */
+        pinned: z.boolean().optional(),
       })
       .strict(),
     z.object({
       slug: WikiSlug,
       revision: MemoryRevision,
       created: z.boolean(),
+    }),
+  ),
+  /**
+   * Pin or unpin one of the caller's user pages. Refuses platform/reserved pages with
+   * InvalidParams; optional `base` enforces optimistic concurrency.
+   */
+  "wiki.pin": request(
+    z
+      .object({
+        slug: WikiSlug,
+        pinned: z.boolean(),
+        base: MemoryRevision.optional(),
+      })
+      .strict(),
+    z.object({
+      slug: WikiSlug,
+      pinned: z.boolean(),
+      revision: MemoryRevision,
     }),
   ),
   /**

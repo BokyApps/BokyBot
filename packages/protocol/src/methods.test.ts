@@ -490,7 +490,13 @@ const samples: Record<
       params: {},
       result: {
         pages: [
-          { slug: "solar", title: "Solar", summary: "", updated: "2026-11-05" },
+          {
+            slug: "solar",
+            title: "Solar",
+            summary: "",
+            updated: "2026-11-05",
+            pinned: true,
+          },
         ],
       },
     },
@@ -502,6 +508,7 @@ const samples: Record<
           title: "Solar",
           summary: "",
           updated: "2026-11-05",
+          pinned: true,
           body: "12 panels.",
           sources: [],
         },
@@ -516,8 +523,13 @@ const samples: Record<
         body: "14 panels.",
         base: MEMORY_REVISION,
         folder: "Home/Energy",
+        pinned: true,
       },
       result: { slug: "solar", revision: MEMORY_REVISION, created: false },
+    },
+    "wiki.pin": {
+      params: { slug: "solar", pinned: true, base: MEMORY_REVISION },
+      result: { slug: "solar", pinned: true, revision: MEMORY_REVISION },
     },
     "wiki.delete": {
       params: { slug: "solar", base: MEMORY_REVISION },

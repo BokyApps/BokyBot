@@ -1701,6 +1701,8 @@ export const WikiPageMetaView = z.object({
   folder: WikiFolder.optional(),
   /** OB-54: the distinct `[[slug]]` links in its body, in order, for backlinks. */
   links: z.array(WikiSlug).max(100).optional(),
+  /** Pinned user page auto-loaded into bots' compact hot cache. Absent when unpinned. */
+  pinned: z.literal(true).optional(),
 });
 export type WikiPageMetaView = z.infer<typeof WikiPageMetaView>;
 export const WikiPageView = WikiPageMetaView.extend({
