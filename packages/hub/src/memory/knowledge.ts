@@ -83,7 +83,7 @@ export function knowledgeHandler(options: {
                   ? { pinned: params.pinned }
                   : {}),
               },
-              "you, on the Memory screen",
+              "you, on the Wiki screen",
               (before) => {
                 if (
                   before
@@ -114,7 +114,7 @@ export function knowledgeHandler(options: {
               conn.identity.userId,
               params.slug,
               params.pinned,
-              "you, on the Memory screen",
+              "you, on the Wiki screen",
               params.base,
             );
             return {
@@ -133,7 +133,7 @@ export function knowledgeHandler(options: {
               conn.identity.userId,
               params.slug,
               params.base,
-              "you, on the Memory screen",
+              "you, on the Wiki screen",
             )
             .catch(wikiError);
           return { ok: true as const };
@@ -144,7 +144,7 @@ export function knowledgeHandler(options: {
               conn.identity.userId,
               params.from,
               params.to,
-              "you, on the Memory screen",
+              "you, on the Wiki screen",
             )
             .catch(wikiError),
         }),

@@ -189,7 +189,7 @@ test("the real stdio child initializes and discovers through its private authent
 test("memory aliases retain the enabled tool ceiling and cannot change their fixed action", async () => {
   const h = setup([
     { ...spec, name: "memory_update", targetable: false },
-    { ...spec, name: "memory_search", targetable: false },
+    { ...spec, name: "history_search", targetable: false },
   ]);
   for (const [name, action] of [
     ["remember", "add"],
@@ -202,10 +202,13 @@ test("memory aliases retain the enabled tool ceiling and cannot change their fix
     expect(h.calls.at(-1)).toEqual({ name: "memory_update", args: { action } });
   }
   await h.endpoint.callTool("tool_call", {
-    name: "mcp_hub_search_memories",
-    args: {},
+    name: "mcp_hub_history_search",
+    args: { query: "deploy" },
   });
-  expect(h.calls.at(-1)).toEqual({ name: "memory_search", args: {} });
+  expect(h.calls.at(-1)).toEqual({
+    name: "history_search",
+    args: { query: "deploy" },
+  });
 });
 
 test("a bundled Hub starts the separately bundled MCP child shipped by the container", async () => {

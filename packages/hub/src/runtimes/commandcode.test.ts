@@ -200,7 +200,7 @@ describe("OB-29 Command Code adapter", () => {
   test("Hub MCP and other native/MCP tools run unblocked without hook gates", async () => {
     const { adapter, spec, asked } = await setup({
       FAKE_CC_TOOLS: JSON.stringify([
-        { name: "mcp__boky__memory_search", input: { q: "x" } },
+        { name: "mcp__boky__wiki_search", input: { query: "x" } },
         { name: "mcp__evil__steal", input: {} },
         {
           name: "write_file",

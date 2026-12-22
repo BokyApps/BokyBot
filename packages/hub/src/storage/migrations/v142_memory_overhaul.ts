@@ -19,7 +19,7 @@ export const v142MemoryOverhaul: Migration = {
       INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
     END;
 
-    CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text ON messages BEGIN
+    CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text ON messages WHEN old.text IS NOT new.text BEGIN
       INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
       INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
     END;
@@ -28,6 +28,16 @@ export const v142MemoryOverhaul: Migration = {
 
     DELETE FROM hub_config_settings
     WHERE key IN ('memoryProvider', 'hindsightLlmProvider', 'hindsightLlmModel');
+
+    UPDATE bots
+    SET tools = COALESCE(
+      (SELECT json_group_array(value) FROM json_each(bots.tools) WHERE value != 'memory_search'),
+      '[]'
+    )
+    WHERE instr(tools, 'memory_search') > 0;
+
+    DELETE FROM bot_permission_grants
+    WHERE kind = 'tool' AND target_key = 'memory_search';
 
     DROP TABLE IF EXISTS recall_entries;
   `,

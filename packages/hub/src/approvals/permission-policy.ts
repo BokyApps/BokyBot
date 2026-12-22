@@ -47,7 +47,6 @@ export const FORBIDDEN_JIT_TOOLS: ReadonlySet<string> = new Set([
 const HARNESS_HUB_TOOL_ALIASES: Readonly<Record<string, string>> = {
   remember: "memory_update",
   forget: "memory_update",
-  search_memories: "memory_search",
 };
 
 /**

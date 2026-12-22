@@ -1882,22 +1882,28 @@ provider-only media URLs remain ordinary links and never autoplay remote media.
 Every user's own, picked from the session; no parameter names another user (INV-03, INV-04).
 
 - `wiki.list` (`{}` → `{pages}`): the caller's wiki pages (`slug`, `title`, `summary`,
-  `updated`, and `platform: true` on the Hub's own read-only BokyBot pages). OB-54 adds
+  `updated`, `pinned?: true` when pinned for hot-cache auto-loading, and `platform: true` on
+  the Hub's own read-only BokyBot pages). OB-54 adds
   `folder` (names joined by `/`, at most 4 deep and 40 characters a name; absent is the top
   level; the platform pages are in `BokyBot`, and no other page may be) and `links` (the
   distinct `[[slug]]` links in the body, for backlinks). A folder is a label in the page's
   frontmatter, not a directory: slugs stay unique across the wiki, so links survive a move. The Hub's own
   `index`, `log` and `schema` are not pages. The `bokybot-*` pages ship with the Hub; they
   appear in the list and in search, and `wiki.read` returns them with `platform: true`.
-- `wiki.read` (`{slug}` → `{page, revision}`): one page with its `body` (markdown) and
-  `sources`; NotFound for a page that doesn't exist. A `platform: true` page is a Hub-written
-  BokyBot page; its content is trusted and read-only.
-- `wiki.write` (`{slug, title, summary, body, base?}` → `{slug, revision, created}`): `base`
+- `wiki.read` (`{slug}` → `{page, revision}`): one page with its `body` (markdown),
+  `sources`, and `pinned?: true` when pinned; NotFound for a page that doesn't exist. A
+  `platform: true` page is a Hub-written BokyBot page; its content is trusted and read-only.
+- `wiki.write` (`{slug, title, summary, body, folder?, pinned?, base?}` → `{slug, revision, created}`): `base`
   is the revision the page was read at. A stale `base` is Conflict and stores nothing; with
   no `base` only a new page can be made. A reserved name is InvalidParams, and so is any
   `bokybot-*` name: the Hub's BokyBot pages cannot be written or shadowed. OB-54's optional
   `folder` files the page there (`""` is the top level); omitted, an existing page stays where
-  it is and a new one goes to the top level. The `BokyBot` folder is InvalidParams.
+  it is and a new one goes to the top level. The `BokyBot` folder is InvalidParams. Optional
+  `pinned` sets or clears the page's pinned hot-cache flag (omitted keeps the existing state).
+- `wiki.pin` (`{slug, pinned, base?}` → `{slug, pinned, revision}`): toggle whether a user
+  wiki page is pinned into bots' auto-loaded hot cache (at most 25 pages pinned per user).
+  Optional `base` enforces optimistic concurrency (Conflict when stale). Platform/reserved
+  names are InvalidParams; missing or other users' pages are NotFound.
 - `wiki.delete` (`{slug, base}` → `{ok}`): delete one page; a stale `base` is Conflict and the
   page stays, a platform page InvalidParams, a missing one NotFound.
 - `wiki.folder.rename` (`{from, to}` → `{moved}`): refile every page in `from` or below it

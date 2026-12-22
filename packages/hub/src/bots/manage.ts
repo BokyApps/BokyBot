@@ -856,8 +856,10 @@ export function createBotManager(options: BotManagerOptions): {
       if (creator.userId !== userId || creator.archivedAt !== undefined) {
         throw notFound();
       }
+      const known = options.toolNames(userId);
       const inheritable = creator.tools.filter(
-        (t) => !BOT_AUTHORING_TOOLS.has(t),
+        (t) =>
+          !BOT_AUTHORING_TOOLS.has(t) && (known.has(t) || MCP_NAME.test(t)),
       );
       const tools = [...new Set(profile.tools ?? inheritable)];
       if (tools.some((t) => !inheritable.includes(t))) {

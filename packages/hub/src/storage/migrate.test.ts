@@ -1168,15 +1168,10 @@ test("OB-59 creates the profile-migration ledger and takes memory_update out of 
         )
         .get(id)?.tools ?? "null",
     );
-  // OB-97 (v105) adds wiki_delete to a bot that can write the wiki.
-  expect(tools("bot_with")).toEqual([
-    "shell",
-    "memory_search",
-    "wiki_write",
-    "wiki_delete",
-  ]);
+  // OB-97 (v105) adds wiki_delete to a bot that can write the wiki; v142 strips legacy memory_search.
+  expect(tools("bot_with")).toEqual(["shell", "wiki_write", "wiki_delete"]);
   expect(tools("bot_only")).toEqual([]);
-  expect(tools("bot_without")).toEqual(["shell", "memory_search"]);
+  expect(tools("bot_without")).toEqual(["shell"]);
   // The ledger exists and is empty until a Hub start moves a user's notes.
   expect(db.query("SELECT * FROM profile_migrations").all()).toEqual([]);
   expect(migrate(db).applied).toEqual([]);
@@ -1332,18 +1327,10 @@ test("OB-31 lets attachments be sent files up to 1 GiB, keeps every row, and giv
         )
         .get(id)?.tools ?? "null",
     );
-  expect(tools("bot_memory")).toEqual([
-    "shell",
-    "memory_search",
-    "send_file",
-    "vault_list",
-  ]);
+  // v142 strips legacy memory_search from bots.tools after OB-31 gave send_file.
+  expect(tools("bot_memory")).toEqual(["shell", "send_file", "vault_list"]);
   expect(tools("bot_plain")).toEqual(["shell", "vault_list"]);
-  expect(tools("bot_has")).toEqual([
-    "memory_search",
-    "send_file",
-    "vault_list",
-  ]);
+  expect(tools("bot_has")).toEqual(["send_file", "vault_list"]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -5602,14 +5589,20 @@ describe("v142_memory_overhaul", () => {
     );
     expect(schemaVersion(db)).toBe(141);
 
-    // Seed pre-v142 messages, memories, legacy hub_config_settings, and legacy recall_entries.
+    // Seed pre-v142 messages, memories, legacy bots.tools / grants, hub_config_settings, and recall_entries.
     db.exec(`
       INSERT INTO users (id, display_name, role, created_at, disabled)
         VALUES ('usr_m1', 'Owner', 'owner', 1, 0);
       INSERT INTO bots (id, user_id, name, avatar, instructions, model, tools, skills, allowed_devices, visibility, created_at, updated_at, is_primary)
-        VALUES ('bot_m1', 'usr_m1', 'Boss', 'preset:boss', 'Help', '{}', '[]', '[]', '"all"', 'personal', 1, 1, 1);
+        VALUES
+          ('bot_m1', 'usr_m1', 'Boss', 'preset:boss', 'Help', '{}', '["wiki_read","memory_search","shell"]', '[]', '"all"', 'personal', 1, 1, 1),
+          ('bot_m2', 'usr_m1', 'Legacy', 'preset:worker', 'Help', '{}', '["memory_search"]', '[]', '"all"', 'personal', 2, 2, NULL);
       INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at)
         VALUES ('cnv_m1', 'usr_m1', 'bot_m1', 'Deploy Notes', 1, 10);
+      INSERT INTO bot_permission_grants (id, user_id, bot_id, conversation_id, run_id, kind, target_key, payload, approval_id, created_at)
+        VALUES
+          ('bpg_1', 'usr_m1', 'bot_m1', 'cnv_m1', 'run_m1', 'tool', 'memory_search', '{"kind":"tool","tool":"memory_search"}', 'apr_m1', 10),
+          ('bpg_2', 'usr_m1', 'bot_m1', 'cnv_m1', 'run_m1', 'tool', 'shell', '{"kind":"tool","tool":"shell"}', 'apr_m2', 11);
       INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at)
         VALUES
           ('msg_m1', 'usr_m1', 'cnv_m1', 'user', 'Remember the kubernetes canary rollback checklist', 1, 100),
@@ -5637,6 +5630,32 @@ describe("v142_memory_overhaul", () => {
     expect(migrate(db).applied).toEqual([142]);
     expect(schemaVersion(db)).toBe(142);
 
+    // Legacy "memory_search" is stripped from bots.tools and bot_permission_grants.
+    expect(db.query("SELECT id, tools FROM bots ORDER BY id").all()).toEqual([
+      { id: "bot_m1", tools: '["wiki_read","shell"]' },
+      { id: "bot_m2", tools: "[]" },
+    ]);
+    expect(
+      db
+        .query("SELECT kind, target_key FROM bot_permission_grants ORDER BY id")
+        .all(),
+    ).toEqual([{ kind: "tool", target_key: "shell" }]);
+
+    // All three FTS5 sync triggers exist at latest version.
+    const triggers = db
+      .query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'messages' ORDER BY name",
+      )
+      .all()
+      .map((r) => r.name);
+    expect(triggers).toEqual(
+      expect.arrayContaining([
+        "messages_fts_ad",
+        "messages_fts_ai",
+        "messages_fts_au",
+      ]),
+    );
+
     // Legacy recall_entries table is dropped; memories table is completely untouched.
     const tableNames = db
       .query<{ name: string }, []>(
@@ -5660,13 +5679,16 @@ describe("v142_memory_overhaul", () => {
       .map((r) => r.key);
     expect(configKeys).toEqual(["logLevel"]);
 
-    // Backfilled rows are immediately searchable through FTS5.
+    // Backfilled rows are immediately searchable through FTS5 (AND hit ranked first, OR fallback second).
     const repo = messagesRepo(db);
     const backfilled = repo.searchHistory(
       "usr_m1" as UserId,
       "kubernetes canary",
     );
-    expect(backfilled.map((h) => String(h.messageId))).toEqual(["msg_m1"]);
+    expect(backfilled.map((h) => String(h.messageId))).toEqual([
+      "msg_m1",
+      "msg_m2",
+    ]);
 
     // Sync triggers keep messages_fts up to date on INSERT, UPDATE OF text, and DELETE.
     db.exec(`
@@ -5678,6 +5700,9 @@ describe("v142_memory_overhaul", () => {
         .searchHistory("usr_m1" as UserId, "terraform")
         .map((h) => String(h.messageId)),
     ).toEqual(["msg_m3"]);
+
+    // No-op text update triggers WHEN guard cleanly without corrupting FTS5.
+    db.exec("UPDATE messages SET text = text WHERE id = 'msg_m3'");
 
     db.exec(
       "UPDATE messages SET text = 'Updated ansible playbook notes' WHERE id = 'msg_m3'",

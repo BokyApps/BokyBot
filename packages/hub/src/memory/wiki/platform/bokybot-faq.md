@@ -14,7 +14,7 @@ can act on any device it is allowed to reach. See [[bokybot-overview]].
 
 ## Where does my data live?
 
-On your Hub: SQLite (conversations, long-term memory and the old profile notes kept for
+On your Hub: SQLite (conversations, full-text chat history and the old profile notes kept for
 rollback), the wiki's markdown files, the vault and the event log, in the Hub's data directory
 or its `hub-data` volume. Your prompts and the answers go to the model providers you connect;
 BokyBot does not run a project cloud relay. Device keys stay on the devices.
@@ -109,8 +109,8 @@ route, so a device can install or replace its node there.
 
 Back up the Hub's data directory (the `hub-data` volume in the Docker install) and
 `deploy/.env`. The wiki is ordinary markdown files in that data directory, and that is where
-what the bots know about you and your systems lives now. Long-term memory lives in the Hub's
-SQLite database.
+what the bots know about you and your systems lives now. Conversations and searchable chat
+history live in the Hub's SQLite database.
 
 ## What are Tasks?
 
