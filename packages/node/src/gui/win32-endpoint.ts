@@ -10,12 +10,17 @@
  *    `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` -> `OpenProcessToken` ->
  *    `GetTokenInformation(TokenUser)`) ALSO matches the current process's user SID.
  *
+ * Note: An elevated helper running under a split admin token owns its pipe as
+ * `BUILTIN\Administrators` and therefore fails closed as `"other"` against a standard-user
+ * node; both the node and helper must run at the same non-elevated user level.
+ *
  * Uses lazy `bun:ffi` (`kernel32.dll` + `advapi32.dll`) on `win32` — zero external deps,
  * zero process spawns, synchronous (< 0.2 ms), and fail-closed on every error path.
  */
 
-/** Strictly local Windows named pipe (`\\.\pipe\<safe-name>`), never a UNC server path. */
-export const WIN32_PIPE_RE = /^\\\\\.\\pipe\\[A-Za-z0-9._-]{1,120}$/i;
+/** Strictly local Windows named pipe (`\\.\pipe\<alnum...>`), never UNC or `.`/`..`. */
+export const WIN32_PIPE_RE =
+  /^\\\\\.\\pipe\\[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/i;
 
 const INVALID_HANDLE_VALUE = -1n;
 const ERROR_PIPE_BUSY = 231;
@@ -100,6 +105,7 @@ export function encodeWin32Utf16Z(text: string): Uint8Array {
 
 function readTokenUserSid(
   syms: Win32PipeFfiSymbols,
+  ptrOf: typeof import("bun:ffi").ptr,
   processHandle: bigint,
 ): { sid: bigint; backing: Uint8Array } | null {
   const tokenOut = new BigInt64Array(1);
@@ -113,7 +119,11 @@ function readTokenUserSid(
     syms.GetTokenInformation(hToken, TOKEN_USER_INFO_CLASS, null, 0, needed);
     const size = needed[0] ?? 0;
     if (size < 16 || size > 65_536) return null;
-    const buf = new Uint8Array(size);
+    // Allocate via explicit ArrayBuffer BEFORE the native call so JSC never relocates
+    // small fast-typed-array storage when reading the self-referential TOKEN_USER.Sid ptr.
+    const backingAb = new ArrayBuffer(size);
+    const buf = new Uint8Array(backingAb);
+    const view = new DataView(backingAb);
     if (
       syms.GetTokenInformation(
         hToken,
@@ -125,11 +135,11 @@ function readTokenUserSid(
     ) {
       return null;
     }
-    const sidPtr = new DataView(buf.buffer, buf.byteOffset, 8).getBigUint64(
-      0,
-      true,
-    );
-    if (sidPtr === 0n) return null;
+    const basePtr = BigInt(ptrOf(buf));
+    const sidPtr = view.getBigUint64(0, true);
+    if (sidPtr === 0n || sidPtr < basePtr || sidPtr >= basePtr + BigInt(size)) {
+      return null;
+    }
     return { sid: sidPtr, backing: buf };
   } finally {
     syms.CloseHandle(hToken);
@@ -196,7 +206,11 @@ function loadWin32PipeOps(): Win32PipeSecurityOps | null {
     cachedOps = {
       inspectPipe(endpoint: string): Win32PipeOwnership {
         if (!WIN32_PIPE_RE.test(endpoint)) return "error";
-        const selfUser = readTokenUserSid(syms, syms.GetCurrentProcess());
+        const selfUser = readTokenUserSid(
+          syms,
+          ffi.ptr,
+          syms.GetCurrentProcess(),
+        );
         if (selfUser === null) return "error";
 
         const pathUtf16 = encodeWin32Utf16Z(endpoint);
@@ -226,7 +240,6 @@ function loadWin32PipeOps(): Win32PipeSecurityOps | null {
             }
           }
           if (hPipe === INVALID_HANDLE_VALUE) {
-            // ERROR_FILE_NOT_FOUND (2) -> pipe doesn't exist; ERROR_ACCESS_DENIED (5) -> foreign pipe.
             const finalErr = syms.GetLastError();
             return finalErr === 2
               ? "missing"
@@ -270,12 +283,10 @@ function loadWin32PipeOps(): Win32PipeSecurityOps | null {
             serverPid,
           );
           if (hServerProc === 0n || hServerProc === INVALID_HANDLE_VALUE) {
-            // Cannot open server process token -> likely elevated or another user: fail closed.
             return "other";
           }
-          const serverUser = readTokenUserSid(syms, hServerProc);
+          const serverUser = readTokenUserSid(syms, ffi.ptr, hServerProc);
           if (serverUser === null) return "other";
-          // Keep `selfUser.backing` and `serverUser.backing` alive across EqualSid.
           const matched = syms.EqualSid(serverUser.sid, selfUser.sid) !== 0;
           if (
             selfUser.backing.byteLength === 0 ||

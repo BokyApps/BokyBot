@@ -9,10 +9,10 @@
  * - Atomic `gui_batch` + smooth polyline `stroke` with per-point SEC-40 hooks and
  *   button-release `finally` guarantee.
  * - Canonical window geometry (`arrangeWindow("maximize" | "fullscreen")`, idempotent)
- *   using Accessibility `AXFullScreen` and `AXPosition`/`AXSize`.
+ *   using Accessibility `AXFullScreen` and `AXPosition`/`AXSize` matched by title/bounds.
  * - macOS TCC permission checks (`AXIsProcessTrusted` / `CGPreflightScreenCaptureAccess`)
- *   returning `no_consent`, physical user cursor-drift yield (`> 24px`), and `Esc+Esc`
- *   kill-switch latching.
+ *   returning `no_consent`, fail-closed cursor-drift yield (`> 24px`), `Esc+Esc`
+ *   kill-switch latching, and SEC-40 elevated-layer protection (`SecurityAgent`/`CoreAuthUI`).
  */
 import {
   computeFrameLumaDigestFromRgba,
@@ -99,12 +99,19 @@ function clipWindowBox(
   return { x: left, y: top, width: clippedW, height: clippedH };
 }
 
-function toGuiWindow(raw: DarwinRawWindow): GuiWindow | null {
-  const box = clipWindowBox(raw.x, raw.y, raw.width, raw.height);
-  if (box === null) return null;
+function toGuiWindow(raw: DarwinRawWindow): GuiWindow {
+  // Never drop an on-screen window on a negative-origin secondary monitor: emit a
+  // zero-area sentinel so screenshotGuard / keyboardGuard / SEC-40 still see it.
+  const box = clipWindowBox(raw.x, raw.y, raw.width, raw.height) ?? {
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+  };
   return {
     id: raw.id,
-    app: raw.app.slice(0, 200) || "app",
+    // Keep empty app name empty so guard.ts `appIsDenied("")` fails closed (SEC-40).
+    app: raw.app.slice(0, 200),
     title: raw.title.slice(0, 400),
     x: box.x,
     y: box.y,
@@ -230,6 +237,12 @@ export class DarwinBackend implements GuiBackend {
   private async checkDrift(api: DarwinNativeApi): Promise<void> {
     if (this.override === undefined) return;
     const live = await api.getCursorPos();
+    if (live === null) {
+      throw new GuiBackendError(
+        "unsupported",
+        "unable to read live macOS cursor position",
+      );
+    }
     const drift = this.override.checkPointerDrift(live.x, live.y);
     if (!drift.ok) {
       throw new GuiBackendError("user_intervened", "pointer moved by user");
@@ -237,7 +250,14 @@ export class DarwinBackend implements GuiBackend {
   }
 
   async pointerPosition(): Promise<{ x: number; y: number }> {
-    return this.requireApi().getCursorPos();
+    const pos = await this.requireApi().getCursorPos();
+    if (pos === null) {
+      throw new GuiBackendError(
+        "unsupported",
+        "unable to read live macOS cursor position",
+      );
+    }
+    return pos;
   }
 
   async windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }> {
@@ -254,8 +274,7 @@ export class DarwinBackend implements GuiBackend {
       }));
     const windows: GuiWindow[] = [];
     for (const raw of api.listWindows()) {
-      const converted = toGuiWindow(raw);
-      if (converted !== null) windows.push(converted);
+      windows.push(toGuiWindow(raw));
       if (windows.length >= MAX_LISTED) break;
     }
     return { displays, windows };
@@ -332,6 +351,7 @@ export class DarwinBackend implements GuiBackend {
       }
       png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
       if (png.byteLength > MAX_PNG_BYTES && width > 1280) {
+        png.fill(0);
         const fittedW = 1280;
         const fittedH = Math.max(1, Math.round((height * fittedW) / width));
         const scaled = downscaleRgba(rgba, width, height, fittedW, fittedH);
@@ -347,6 +367,7 @@ export class DarwinBackend implements GuiBackend {
       frame.rgba.fill(0);
     }
     if (png.byteLength > MAX_PNG_BYTES) {
+      png.fill(0);
       lumaDigest?.fill(0);
       throw new GuiBackendError("unsupported", "the capture is too large");
     }
@@ -398,6 +419,7 @@ export class DarwinBackend implements GuiBackend {
         const { down, up, drag } = buttonKinds(request.button);
         api.postMouseEvent("move", x, y);
         api.postMouseEvent(down, x, y, 1);
+        this.override?.recordBotPointer(x, y);
         try {
           const steps = Math.min(
             20,
@@ -405,9 +427,11 @@ export class DarwinBackend implements GuiBackend {
           );
           for (let s = 1; s <= steps; s += 1) {
             this.checkOverride();
+            await this.checkDrift(api);
             const px = Math.round(x + ((toX - x) * s) / steps);
             const py = Math.round(y + ((toY - y) * s) / steps);
             api.postMouseEvent(drag, px, py);
+            this.override?.recordBotPointer(px, py);
             if (request.durationMs !== undefined && request.durationMs > 0) {
               await this.sleepImpl(Math.max(1, request.durationMs / steps));
             }
@@ -430,7 +454,6 @@ export class DarwinBackend implements GuiBackend {
         if (request.x !== undefined && request.y !== undefined) {
           api.postMouseEvent("move", request.x, request.y);
         }
-        // CoreGraphics pixel scroll: negative Y scrolls down (matches wheel convention).
         api.postScrollEvent(-vertical, -horizontal);
         break;
       }
@@ -439,7 +462,7 @@ export class DarwinBackend implements GuiBackend {
       request.action === "scroll" &&
       request.x === undefined &&
       request.y === undefined
-        ? await api.getCursorPos()
+        ? ((await api.getCursorPos()) ?? { x: 0, y: 0 })
         : request.action === "drag"
           ? { x: request.toX ?? x, y: request.toY ?? y }
           : { x, y };
@@ -502,6 +525,29 @@ export class DarwinBackend implements GuiBackend {
     return { x: last.x, y: last.y };
   }
 
+  private assertSafeFocusedWindow(
+    api: DarwinNativeApi,
+    denyApps: readonly string[],
+  ): void {
+    const visible = api.listWindows().filter((w) => !w.minimized);
+    const focused = visible.find((w) => w.focused);
+    if (focused !== undefined) {
+      if (windowIsProtected(focused, denyApps)) {
+        throw new GuiBackendError(
+          "gui_protected_app",
+          "focused window is protected",
+        );
+      }
+      return;
+    }
+    if (visible.some((w) => windowIsProtected(w, denyApps))) {
+      throw new GuiBackendError(
+        "gui_protected_app",
+        "protected window visible without safe focus",
+      );
+    }
+  }
+
   async keyboard(
     request: KeyboardRequest,
     _options?: InputOptions,
@@ -515,39 +561,50 @@ export class DarwinBackend implements GuiBackend {
         case "type": {
           const text = request.text ?? "";
           let segment = "";
-          const flushSegment = (): void => {
+          const flushSegment = async (): Promise<void> => {
             if (segment.length === 0) return;
             this.checkOverride();
+            this.assertSafeFocusedWindow(api, this.baseDenyApps);
             api.postUnicodeText(segment);
             segment = "";
+            this.injectingKeyboard = false;
+            await this.sleepImpl(0);
+            this.injectingKeyboard = true;
           };
           for (let i = 0; i < text.length; i += 1) {
             const ch = text[i] ?? "";
             if (ch === "\n") {
-              flushSegment();
+              await flushSegment();
               api.postKeyEvent(0x24, true, 0n);
               api.postKeyEvent(0x24, false, 0n);
             } else if (ch === "\r") {
               if (text[i + 1] !== "\n") {
-                flushSegment();
+                await flushSegment();
                 api.postKeyEvent(0x24, true, 0n);
                 api.postKeyEvent(0x24, false, 0n);
               }
             } else if (ch === "\t") {
-              flushSegment();
+              await flushSegment();
               api.postKeyEvent(0x30, true, 0n);
               api.postKeyEvent(0x30, false, 0n);
             } else {
               segment += ch;
+              if (segment.length >= 64) {
+                await flushSegment();
+              }
             }
           }
-          flushSegment();
+          await flushSegment();
           break;
         }
         case "press": {
           const code = resolveKeycode(request.key ?? "");
           api.postKeyEvent(code, true, 0n);
-          api.postKeyEvent(code, false, 0n);
+          try {
+            // Paired key-up guaranteed even if interrupted.
+          } finally {
+            api.postKeyEvent(code, false, 0n);
+          }
           break;
         }
         case "hotkey": {
@@ -578,7 +635,15 @@ export class DarwinBackend implements GuiBackend {
             }
             for (const code of primaries) {
               api.postKeyEvent(code, true, flags);
-              api.postKeyEvent(code, false, flags);
+              try {
+                // Guaranteed paired key-up.
+              } finally {
+                try {
+                  api.postKeyEvent(code, false, flags);
+                } catch {
+                  // Always release primary key.
+                }
+              }
             }
           } finally {
             for (const m of [...pressedMods].reverse()) {
@@ -623,15 +688,23 @@ export class DarwinBackend implements GuiBackend {
     const api = this.requireApi();
     this.requireAccessibility(api);
     this.checkOverride();
+    await this.checkDrift(api);
     const deny = [...this.baseDenyApps, ...denyApps];
     const target = this.findRawTarget(api, windowId, deny);
-    await api.focusWindow(target.pid, target.title);
+    await api.focusWindow(target.pid, target.title, {
+      x: target.x,
+      y: target.y,
+      width: target.width,
+      height: target.height,
+    });
 
     const deadline = this.nowImpl() + FOCUS_SETTLE_TIMEOUT_MS;
     let latest: DarwinRawWindow = target;
     let prevSig = `${target.x},${target.y},${target.width},${target.height}`;
     while (this.nowImpl() < deadline) {
       await this.sleepImpl(FOCUS_POLL_INTERVAL_MS);
+      this.checkOverride();
+      await this.checkDrift(api);
       const cur = api.listWindows().find((w) => w.id === windowId);
       if (cur === undefined) break;
       if (windowIsProtected(cur, deny)) {
@@ -645,11 +718,10 @@ export class DarwinBackend implements GuiBackend {
       if (cur.focused && sig === prevSig) break;
       prevSig = sig;
     }
-    const converted = toGuiWindow(latest);
-    if (converted === null) {
-      throw new GuiBackendError("window_offscreen", windowId);
+    if (!latest.focused) {
+      throw new GuiBackendError("unsupported", "window did not take focus");
     }
-    return converted;
+    return toGuiWindow(latest);
   }
 
   async arrangeWindow(
@@ -663,16 +735,45 @@ export class DarwinBackend implements GuiBackend {
     const deny = [...this.baseDenyApps, ...denyApps];
     await this.focusWindow(windowId, denyApps);
     const before = this.findRawTarget(api, windowId, deny);
+    const beforeBounds = {
+      x: before.x,
+      y: before.y,
+      width: before.width,
+      height: before.height,
+    };
     const displays = await api.listDisplays();
     const targetDisplay = containingDisplay(before, displays);
     const curFullScreen =
-      api.getWindowFullScreen(before.pid, before.title) ?? before.fullscreen;
+      api.getWindowFullScreen(before.pid, before.title, beforeBounds) ??
+      before.fullscreen;
+
+    const assertCanSendGlobalToggle = (): void => {
+      const visible = api.listWindows().filter((w) => !w.minimized);
+      if (visible.some((w) => windowIsProtected(w, deny))) {
+        throw new GuiBackendError(
+          "gui_protected_app",
+          "protected window visible before fullscreen toggle",
+        );
+      }
+      const focusedNow = visible.find((w) => w.id === windowId);
+      if (focusedNow === undefined || !focusedNow.focused) {
+        throw new GuiBackendError(
+          "unsupported",
+          "target window lost focus before arrange toggle",
+        );
+      }
+    };
 
     if (state === "fullscreen") {
       if (!curFullScreen) {
-        const setOk = api.setWindowFullScreen(before.pid, before.title, true);
+        const setOk = api.setWindowFullScreen(
+          before.pid,
+          before.title,
+          true,
+          beforeBounds,
+        );
         if (!setOk) {
-          // Fallback to standard macOS Control+Command+F fullscreen shortcut.
+          assertCanSendGlobalToggle();
           await this.keyboard({
             id: "arrange",
             op: "keyboard",
@@ -683,8 +784,14 @@ export class DarwinBackend implements GuiBackend {
       }
     } else {
       if (curFullScreen) {
-        const exited = api.setWindowFullScreen(before.pid, before.title, false);
+        const exited = api.setWindowFullScreen(
+          before.pid,
+          before.title,
+          false,
+          beforeBounds,
+        );
         if (!exited) {
+          assertCanSendGlobalToggle();
           await this.keyboard({
             id: "arrange",
             op: "keyboard",
@@ -709,6 +816,12 @@ export class DarwinBackend implements GuiBackend {
             targetDisplay.visibleY,
             targetDisplay.visibleWidth,
             targetDisplay.visibleHeight,
+            {
+              x: afterExit.x,
+              y: afterExit.y,
+              width: afterExit.width,
+              height: afterExit.height,
+            },
           );
         }
       }
@@ -720,6 +833,8 @@ export class DarwinBackend implements GuiBackend {
     let stableTicks = 0;
     while (this.nowImpl() < deadline) {
       await this.sleepImpl(FOCUS_POLL_INTERVAL_MS);
+      this.checkOverride();
+      await this.checkDrift(api);
       const cur = api.listWindows().find((w) => w.id === windowId);
       if (cur === undefined) break;
       if (windowIsProtected(cur, deny)) {
@@ -730,7 +845,12 @@ export class DarwinBackend implements GuiBackend {
       }
       latest = cur;
       const fsNow =
-        api.getWindowFullScreen(cur.pid, cur.title) ?? cur.fullscreen;
+        api.getWindowFullScreen(cur.pid, cur.title, {
+          x: cur.x,
+          y: cur.y,
+          width: cur.width,
+          height: cur.height,
+        }) ?? cur.fullscreen;
       const sig = `${cur.x},${cur.y},${cur.width},${cur.height},${fsNow}`;
       const desiredMet = state === "fullscreen" ? fsNow : !fsNow;
       if (sig === prevSig) {
@@ -742,11 +862,12 @@ export class DarwinBackend implements GuiBackend {
       }
     }
     const finalFs =
-      api.getWindowFullScreen(latest.pid, latest.title) ?? latest.fullscreen;
-    const converted = toGuiWindow({ ...latest, fullscreen: finalFs });
-    if (converted === null) {
-      throw new GuiBackendError("window_offscreen", windowId);
-    }
-    return converted;
+      api.getWindowFullScreen(latest.pid, latest.title, {
+        x: latest.x,
+        y: latest.y,
+        width: latest.width,
+        height: latest.height,
+      }) ?? latest.fullscreen;
+    return toGuiWindow({ ...latest, fullscreen: finalFs });
   }
 }

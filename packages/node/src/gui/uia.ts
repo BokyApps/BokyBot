@@ -9,8 +9,8 @@
  * Security invariants:
  * - `IsPassword === true` values are redacted INSIDE PowerShell before writing stdout,
  *   and stripped a second time during TypeScript Zod parsing + `sanitizeNode`.
- * - Wired behind `GuiBackend` ONLY: `checkGuiEndpoint` on `win32` stays refused until
- *   named-pipe server SID verification is implemented (SEC-40).
+ * - Wired into `Win32Backend` (with SEC-40 named-pipe owner SID verification in
+ *   `win32-endpoint.ts`).
  */
 import { z } from "zod";
 import {
@@ -33,9 +33,10 @@ export { UIA_RUNTIME_ID_RE } from "./helper.ts";
 /** Fixed PowerShell script for UIA tree extraction. Zero dynamic interpolation. */
 export const UIA_TREE_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
+  // Override process manifest DPI awareness for this thread BEFORE loading UIAutomationClient
+  // so UIA BoundingRectangle matches Win32Backend BitBlt/SendInput 1:1 on mixed-DPI displays.
+  'try { Add-Type -Namespace BokyDpi -Name Native -MemberDefinition \'[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SetThreadDpiAwarenessContext(System.IntPtr dpiContext); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr dpiContext);\' -ErrorAction SilentlyContinue; [void][BokyDpi.Native]::SetThreadDpiAwarenessContext([System.IntPtr](-4)); [void][BokyDpi.Native]::SetProcessDpiAwarenessContext([System.IntPtr](-4)) } catch {}',
   "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes",
-  // Enable Per-Monitor V2 DPI Awareness so UIA BoundingRectangle matches Win32 BitBlt/SendInput 1:1 on 125%/150%/200% displays.
-  'try { Add-Type -Namespace BokyDpi -Name Native -MemberDefinition \'[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr dpiContext); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();\' -ErrorAction SilentlyContinue; if (-not [BokyDpi.Native]::SetProcessDpiAwarenessContext([System.IntPtr](-4))) { [void][BokyDpi.Native]::SetProcessDPIAware() } } catch {}',
   "$raw = [Console]::In.ReadToEnd()",
   "$cfg = if ($raw) { $raw | ConvertFrom-Json } else { [pscustomobject]@{} }",
   "$maxNodes = if ($cfg.maxNodes) { [int]$cfg.maxNodes } else { 200 }",

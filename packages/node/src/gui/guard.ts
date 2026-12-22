@@ -48,6 +48,7 @@ export const DEFAULT_DENY_APPS: readonly string[] = [
   "authenticator", // broad: any app calling itself an authenticator
   "credentialuibroker", // Windows Hello / Credential Manager system prompt
   "securityagent", // macOS SecurityAgent system authentication dialog
+  "coreauthui", // macOS Touch ID / LocalAuthentication system dialog
   // Banking and payment apps.
   "bank", // broad: matches "banker", "banking" — acceptable false positive
   "paypal",

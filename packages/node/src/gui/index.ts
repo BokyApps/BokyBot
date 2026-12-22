@@ -35,7 +35,9 @@ export {
   type DarwinNativeApi,
   type DarwinRawDisplay,
   type DarwinRawWindow,
+  type DarwinWindowBounds,
   loadDarwinNativeApi,
+  shouldIncludeDarwinWindow,
 } from "./darwin-native.ts";
 export {
   BATCH_ESCAPE_GAP_MS,

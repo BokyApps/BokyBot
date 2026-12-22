@@ -1,14 +1,15 @@
 /**
  * Native Windows (`win32`) GUI backend implementing full Skydive-speed parity with Linux:
- * - Zero per-step process spawns (`SendInput`, `BitBlt`, `GetCursorPos`, `ShowWindow`,
+ * - Zero per-step process spawns (`SendInput`, `BitBlt`, `GetCursorPos`, `ShowWindowAsync`,
  *   `SetForegroundWindow` via `win32-native.ts`).
  * - Atomic `gui_batch` + smooth polyline `stroke` with per-point SEC-40 hooks and
  *   button-release `finally` guarantee.
  * - Canonical window geometry (`arrangeWindow("maximize" | "fullscreen")`, idempotent)
- *   and `focusWindow` with foreground-lock handling.
+ *   and `focusWindow` with foreground-lock handling and focus verification before toggles.
  * - Per-Monitor V2 DPI Awareness so displays, window boxes, UIA bounds, screenshots,
  *   and pointer coordinates match 1:1 across 100%/125%/150%/200% HiDPI scaling.
- * - SEC-40 protected-app filtering, physical user cursor-drift yield (`> 24px`),
+ * - SEC-40 protected-app filtering (including negative-origin secondary monitors and
+ *   fail-closed unnamed windows), physical user cursor-drift yield (`> 24px`),
  *   background `Esc+Esc` kill-switch polling, and Windows UI Automation (`UiaProvider`).
  */
 import {
@@ -115,7 +116,9 @@ function clipWindowBox(
   return { x: left, y: top, width: clippedW, height: clippedH };
 }
 
-function toGuiWindow(raw: Win32RawWindow): GuiWindow | null {
+function toGuiWindow(raw: Win32RawWindow): GuiWindow {
+  // Never drop an unminimized window on a negative-offset secondary monitor: emit a
+  // zero-area sentinel so screenshotGuard / keyboardGuard / SEC-40 still see it.
   const box = raw.minimized
     ? {
         x: Math.max(0, Math.round(raw.x)),
@@ -123,11 +126,16 @@ function toGuiWindow(raw: Win32RawWindow): GuiWindow | null {
         width: Math.max(0, Math.round(raw.width)),
         height: Math.max(0, Math.round(raw.height)),
       }
-    : clipWindowBox(raw.x, raw.y, raw.width, raw.height);
-  if (box === null) return null;
+    : (clipWindowBox(raw.x, raw.y, raw.width, raw.height) ?? {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+      });
   return {
     id: raw.id,
-    app: raw.app.slice(0, 200) || "app",
+    // Keep empty app name empty so guard.ts `appIsDenied("")` fails closed (SEC-40).
+    app: raw.app.slice(0, 200),
     title: raw.title.slice(0, 400),
     x: box.x,
     y: box.y,
@@ -264,8 +272,7 @@ export class Win32Backend implements GuiBackend {
       }));
     const windows: GuiWindow[] = [];
     for (const raw of api.listWindows()) {
-      const converted = toGuiWindow(raw);
-      if (converted !== null) windows.push(converted);
+      windows.push(toGuiWindow(raw));
       if (windows.length >= MAX_LISTED) break;
     }
     return { displays, windows };
@@ -317,6 +324,7 @@ export class Win32Backend implements GuiBackend {
     try {
       png = encodePngRgba(width, height, rgba, { level: 2, rgb: true });
       if (png.byteLength > MAX_PNG_BYTES && width > 1280) {
+        png.fill(0);
         const fittedW = 1280;
         const fittedH = Math.max(1, Math.round((height * fittedW) / width));
         const scaled = downscaleRgba(rgba, width, height, fittedW, fittedH);
@@ -332,6 +340,7 @@ export class Win32Backend implements GuiBackend {
       rawOriginal.fill(0);
     }
     if (png.byteLength > MAX_PNG_BYTES) {
+      png.fill(0);
       lumaDigest?.fill(0);
       throw new GuiBackendError("unsupported", "the capture is too large");
     }
@@ -409,6 +418,7 @@ export class Win32Backend implements GuiBackend {
           },
           { dx: startAbs.dx, dy: startAbs.dy, mouseData: 0, flags: down },
         ]);
+        this.override?.recordBotPointer(x, y);
         try {
           const steps = Math.min(
             20,
@@ -416,9 +426,11 @@ export class Win32Backend implements GuiBackend {
           );
           for (let s = 1; s <= steps; s += 1) {
             this.checkOverride();
+            this.checkDrift(api);
             const px = Math.round(x + ((toX - x) * s) / steps);
             const py = Math.round(y + ((toY - y) * s) / steps);
             api.sendMouseInput([moveTo(px, py)]);
+            this.override?.recordBotPointer(px, py);
             if (request.durationMs !== undefined && request.durationMs > 0) {
               await this.sleepImpl(Math.max(1, request.durationMs / steps));
             }
@@ -446,7 +458,6 @@ export class Win32Backend implements GuiBackend {
           events.push(moveTo(request.x, request.y));
         }
         if (vertical !== 0) {
-          // Win32 WHEEL: positive delta scrolls UP; BokyBot positive dy scrolls DOWN.
           const notches = Math.min(
             20,
             Math.max(1, Math.round(Math.abs(vertical) / 100)),
@@ -549,6 +560,29 @@ export class Win32Backend implements GuiBackend {
     return { x: last.x, y: last.y };
   }
 
+  private assertSafeFocusedWindow(
+    api: Win32NativeApi,
+    denyApps: readonly string[],
+  ): void {
+    const visible = api.listWindows().filter((w) => !w.minimized);
+    const focused = visible.find((w) => w.focused);
+    if (focused !== undefined) {
+      if (windowIsProtected(focused, denyApps)) {
+        throw new GuiBackendError(
+          "gui_protected_app",
+          "focused window is protected",
+        );
+      }
+      return;
+    }
+    if (visible.some((w) => windowIsProtected(w, denyApps))) {
+      throw new GuiBackendError(
+        "gui_protected_app",
+        "protected window visible without safe focus",
+      );
+    }
+  }
+
   async keyboard(
     request: KeyboardRequest,
     _options?: InputOptions,
@@ -566,7 +600,6 @@ export class Win32Backend implements GuiBackend {
             if (unit === 0x0a) {
               events.push(keyEvent(0x0d, false), keyEvent(0x0d, true));
             } else if (unit === 0x0d) {
-              // Skip CR in CRLF; lone CR sends Enter.
               if (text.charCodeAt(i + 1) !== 0x0a) {
                 events.push(keyEvent(0x0d, false), keyEvent(0x0d, true));
               }
@@ -584,12 +617,17 @@ export class Win32Backend implements GuiBackend {
             }
             if (events.length >= MAX_WIN32_TYPE_CHUNK * 2) {
               this.checkOverride();
+              this.assertSafeFocusedWindow(api, this.baseDenyApps);
               api.sendKeyInput(events);
               events.length = 0;
+              this.injectingKeyboard = false;
+              await this.sleepImpl(0);
+              this.injectingKeyboard = true;
             }
           }
           if (events.length > 0) {
             this.checkOverride();
+            this.assertSafeFocusedWindow(api, this.baseDenyApps);
             api.sendKeyInput(events);
           }
           break;
@@ -658,6 +696,7 @@ export class Win32Backend implements GuiBackend {
   ): Promise<GuiWindow> {
     const api = this.requireApi();
     this.checkOverride();
+    this.checkDrift(api);
     const deny = [...this.baseDenyApps, ...denyApps];
     const target = this.findRawTarget(api, windowId, deny);
     api.focusWindow(target.hwnd);
@@ -667,6 +706,8 @@ export class Win32Backend implements GuiBackend {
     let prevSig = `${target.x},${target.y},${target.width},${target.height}`;
     while (this.nowImpl() < deadline) {
       await this.sleepImpl(FOCUS_POLL_INTERVAL_MS);
+      this.checkOverride();
+      this.checkDrift(api);
       const cur = api.listWindows().find((w) => w.id === windowId);
       if (cur === undefined) break;
       if (windowIsProtected(cur, deny)) {
@@ -680,11 +721,10 @@ export class Win32Backend implements GuiBackend {
       if (cur.focused && !cur.minimized && sig === prevSig) break;
       prevSig = sig;
     }
-    const converted = toGuiWindow(latest);
-    if (converted === null) {
-      throw new GuiBackendError("window_offscreen", windowId);
+    if (!latest.focused) {
+      throw new GuiBackendError("unsupported", "window did not take focus");
     }
-    return converted;
+    return toGuiWindow(latest);
   }
 
   async arrangeWindow(
@@ -697,9 +737,26 @@ export class Win32Backend implements GuiBackend {
     const deny = [...this.baseDenyApps, ...denyApps];
     await this.focusWindow(windowId, denyApps);
     const before = this.findRawTarget(api, windowId, deny);
+    const assertCanSendGlobalToggle = (): void => {
+      const visible = api.listWindows().filter((w) => !w.minimized);
+      if (visible.some((w) => windowIsProtected(w, deny))) {
+        throw new GuiBackendError(
+          "gui_protected_app",
+          "protected window visible before fullscreen toggle",
+        );
+      }
+      const focusedNow = visible.find((w) => w.id === windowId);
+      if (focusedNow === undefined || !focusedNow.focused) {
+        throw new GuiBackendError(
+          "unsupported",
+          "target window lost focus before arrange toggle",
+        );
+      }
+    };
 
     if (state === "maximize") {
       if (before.fullscreen) {
+        assertCanSendGlobalToggle();
         await this.keyboard({
           id: "arrange",
           op: "keyboard",
@@ -713,8 +770,8 @@ export class Win32Backend implements GuiBackend {
         api.maximizeWindow(afterExit.hwnd);
       }
     } else {
-      // fullscreen: idempotent if already covering the monitor borderlessly.
       if (!before.fullscreen) {
+        assertCanSendGlobalToggle();
         await this.keyboard({
           id: "arrange",
           op: "keyboard",
@@ -730,6 +787,8 @@ export class Win32Backend implements GuiBackend {
     let stableTicks = 0;
     while (this.nowImpl() < deadline) {
       await this.sleepImpl(FOCUS_POLL_INTERVAL_MS);
+      this.checkOverride();
+      this.checkDrift(api);
       const cur = api.listWindows().find((w) => w.id === windowId);
       if (cur === undefined) break;
       if (windowIsProtected(cur, deny)) {
@@ -752,11 +811,7 @@ export class Win32Backend implements GuiBackend {
         prevSig = sig;
       }
     }
-    const converted = toGuiWindow(latest);
-    if (converted === null) {
-      throw new GuiBackendError("window_offscreen", windowId);
-    }
-    return converted;
+    return toGuiWindow(latest);
   }
 
   private ensureUia(): UiaProvider {
@@ -774,10 +829,7 @@ export class Win32Backend implements GuiBackend {
         ? { interactiveOnly: request.interactiveOnly }
         : {}),
       ...(request.maxNodes !== undefined ? { maxNodes: request.maxNodes } : {}),
-      allowWindow: (app, title) => {
-        if (app === "" && title === "") return true;
-        return !windowIsProtected({ app: app || "window", title }, deny);
-      },
+      allowWindow: (app, title) => !windowIsProtected({ app, title }, deny),
     });
     return { available: res.available, nodes: res.nodes };
   }

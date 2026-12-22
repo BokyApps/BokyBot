@@ -32,6 +32,8 @@ describe("SEC-40 Windows named-pipe endpoint verification", () => {
     expect(WIN32_PIPE_RE.test("C:\\Users\\alice\\gui.sock")).toBe(false);
     expect(WIN32_PIPE_RE.test("/tmp/gui.sock")).toBe(false);
     expect(WIN32_PIPE_RE.test("\\\\.\\pipe\\")).toBe(false);
+    expect(WIN32_PIPE_RE.test("\\\\.\\pipe\\.")).toBe(false);
+    expect(WIN32_PIPE_RE.test("\\\\.\\pipe\\..")).toBe(false);
   });
 
   test("verifyWin32PipeOwner accepts only pipes owned by the current user SID", () => {

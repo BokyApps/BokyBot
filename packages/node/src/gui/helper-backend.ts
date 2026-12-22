@@ -856,11 +856,19 @@ export class X11Backend implements GuiBackend {
           break;
         }
         case "press": {
-          await this.exec(["xdotool", "key", request.key ?? ""]);
+          await this.exec([
+            "xdotool",
+            "key",
+            normalizeX11Key(request.key ?? ""),
+          ]);
           break;
         }
         case "hotkey": {
-          await this.exec(["xdotool", "key", (request.keys ?? []).join("+")]);
+          await this.exec([
+            "xdotool",
+            "key",
+            (request.keys ?? []).map(normalizeX11Key).join("+"),
+          ]);
           break;
         }
       }
@@ -1257,9 +1265,24 @@ function sameWindow(a: string, b: string): boolean {
   return Number.isFinite(left) && left === right;
 }
 
+/** Normalizes cross-platform BokyBot key aliases onto X11/xdotool keysym names. */
+function normalizeX11Key(key: string): string {
+  switch (key.toLowerCase()) {
+    case "cmd":
+    case "command":
+    case "win":
+    case "meta":
+    case "super":
+      return "Super_L";
+    case "option":
+      return "Alt_L";
+    default:
+      return key;
+  }
+}
+
 /**
  * Wires a Windows `UiaProvider` behind `GuiBackend` (a11yTree / a11yAct).
- * Note: `checkGuiEndpoint` on `win32` remains refused until pipe SID checks land (SEC-40).
  */
 export function withUiaProvider(
   base: GuiBackend,

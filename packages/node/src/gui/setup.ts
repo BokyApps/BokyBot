@@ -299,6 +299,7 @@ const DARWIN_HELPER_LABEL = "rocks.myburgh.bokybot.gui-helper";
 
 const WIN32_SETUP_ON_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
+  "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
   "$raw = [Console]::In.ReadToEnd()",
   "$cfg = $raw | ConvertFrom-Json",
   "$exe = [string]$cfg.executable",
@@ -399,9 +400,11 @@ async function runWindowsSetup(
     ],
     { stdin: JSON.stringify({ executable }) },
   );
-  io.out(
-    `bokybot-node: installed Windows GUI control for this user.\n  helper task:    ${WIN32_HELPER_TASK}\n  screen control: BOKY_GUI=on (User environment)\n`,
-  );
+  if (ok) {
+    io.out(
+      `bokybot-node: installed Windows GUI control for this user.\n  helper task:    ${WIN32_HELPER_TASK}\n  screen control: BOKY_GUI=on (User environment)\n`,
+    );
+  }
   return ok ? 0 : 1;
 }
 
@@ -441,9 +444,11 @@ async function runDarwinSetup(
   let ok = true;
   ok = (await step(run, io, ["launchctl", "setenv", "BOKY_GUI", "on"])) && ok;
   ok = (await step(run, io, ["launchctl", "load", "-w", plistPath])) && ok;
-  io.out(
-    `bokybot-node: installed macOS GUI control for this user.\n  LaunchAgent:    ${plistPath}\n  screen control: BOKY_GUI=on (launchd)\n  Grant Accessibility and Screen Recording permissions in System Settings > Privacy & Security.\n`,
-  );
+  if (ok) {
+    io.out(
+      `bokybot-node: installed macOS GUI control for this user.\n  LaunchAgent:    ${plistPath}\n  screen control: BOKY_GUI=on (launchd)\n  Grant Accessibility and Screen Recording permissions in System Settings > Privacy & Security.\n`,
+    );
+  }
   return ok ? 0 : 1;
 }
 

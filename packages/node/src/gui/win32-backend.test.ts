@@ -534,6 +534,33 @@ describe("Win32Backend Skydive-speed parity", () => {
     expect(capturedAllow?.("CredentialUIBroker", "Windows Security")).toBe(
       false,
     );
+    expect(capturedAllow?.("", "")).toBe(false);
     expect(capturedAllow?.("notepad", "Notes.txt")).toBe(true);
+  });
+
+  test("preserves unminimized negative-origin secondary-monitor protected windows as zero-area sentinels", async () => {
+    const fake = makeFakeWin32Api({
+      windows: [
+        {
+          hwnd: 0x3003n,
+          id: "0x3003",
+          app: "1Password",
+          title: "Vault",
+          x: -1800,
+          y: 100,
+          width: 800,
+          height: 600,
+          focused: true,
+          minimized: false,
+          maximized: false,
+          fullscreen: false,
+        },
+      ],
+    });
+    const backend = new Win32Backend({ api: fake.api, sleep: async () => {} });
+    const listed = await backend.windows();
+    expect(listed.windows).toHaveLength(1);
+    expect(listed.windows[0]?.app).toBe("1Password");
+    expect(listed.windows[0]?.focused).toBe(true);
   });
 });

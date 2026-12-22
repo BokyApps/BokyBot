@@ -158,10 +158,14 @@ export async function main(
       return 2;
     }
     const existing = inspectWin32PipeEndpoint(socket, options.win32PipeOps);
-    if (existing === "other") {
-      io.err(
-        `bokybot-gui-helper: cannot use ${socket}: that pipe belongs to another user\n`,
-      );
+    if (existing !== "missing") {
+      const reason =
+        existing === "other"
+          ? "that pipe belongs to another user"
+          : existing === "self"
+            ? "a helper is already listening on that pipe"
+            : "unable to verify pipe ownership";
+      io.err(`bokybot-gui-helper: cannot use ${socket}: ${reason}\n`);
       return 2;
     }
   } else {

@@ -9,6 +9,7 @@ import {
   type DarwinNativeApi,
   type DarwinRawDisplay,
   type DarwinRawWindow,
+  shouldIncludeDarwinWindow,
 } from "./darwin-native.ts";
 import { FrameBufferManager } from "./frame-buffer.ts";
 import { runBatch } from "./helper-batch.ts";
@@ -422,5 +423,42 @@ describe("DarwinBackend Skydive-speed parity", () => {
 
     backend.stop();
     expect(fake.isClosed()).toBe(true);
+  });
+
+  test("shouldIncludeDarwinWindow retains elevated-layer SecurityAgent, CoreAuthUI, and floating password managers while skipping system chrome", () => {
+    expect(shouldIncludeDarwinWindow(1000, "SecurityAgent", "")).toBe(true);
+    expect(shouldIncludeDarwinWindow(25, "CoreAuthUI", "Touch ID")).toBe(true);
+    expect(shouldIncludeDarwinWindow(8, "1Password", "Quick Access")).toBe(
+      true,
+    );
+    expect(shouldIncludeDarwinWindow(25, "Window Server", "Menubar")).toBe(
+      false,
+    );
+    expect(shouldIncludeDarwinWindow(20, "Dock", "")).toBe(false);
+    expect(shouldIncludeDarwinWindow(0, "Krita", "Canvas")).toBe(true);
+  });
+
+  test("getCursorPos returning null fails closed on cursor-drift check", async () => {
+    const fake = makeFakeDarwinApi();
+    const failClosedApi: DarwinNativeApi = {
+      ...fake.api,
+      getCursorPos: async () => null,
+    };
+    const override = new OverrideMonitor();
+    const backend = new DarwinBackend({
+      api: failClosedApi,
+      override,
+      sleep: async () => {},
+    });
+    await expect(
+      backend.mouse({
+        id: "m1",
+        op: "mouse",
+        action: "click",
+        x: 50,
+        y: 50,
+        button: "left",
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
   });
 });

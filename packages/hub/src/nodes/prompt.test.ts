@@ -619,15 +619,9 @@ describe("device handles", () => {
           device: device({
             name: "MacBook",
             info: {
+              ...INFO,
               os: "darwin",
               arch: "arm64",
-              hostname: "macbook.local",
-              username: "sarel",
-              homeDir: "/Users/sarel",
-              shells: ["zsh"],
-              tools: [],
-              memoryMb: 16_384,
-              cpuCount: 8,
               desktop: { session: "macos" },
             },
           }),

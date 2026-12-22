@@ -522,7 +522,7 @@ function isUnsafeMacApp(app: string): boolean {
   return false;
 }
 
-const MACOS_SESSION: DesktopSession = { session: "none", env: {} };
+const MACOS_SESSION: DesktopSession = { session: "macos", env: {} };
 
 /**
  * macOS (RA-20): the node runs in the user's launchd GUI/background session and launches

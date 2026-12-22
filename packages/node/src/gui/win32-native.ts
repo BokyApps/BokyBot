@@ -1,6 +1,6 @@
 /**
  * Pure `bun:ffi` Win32 native desktop driver (`user32.dll`, `gdi32.dll`, `kernel32.dll`,
- * `dwmapi.dll`, `shcore.dll`) for `Win32Backend`.
+ * `dwmapi.dll`) for `Win32Backend`.
  *
  * Design invariants:
  * - **Zero per-step process spawns:** every mouse click, polyline stroke point, scroll,
@@ -9,12 +9,15 @@
  * - **Zero C callbacks:** uses `GetTopWindow` + `GetWindow(GW_HWNDNEXT)` for exact
  *   topmost-first Z-order enumeration and `EnumDisplayDevicesW` + `EnumDisplaySettingsW`
  *   for display enumeration.
- * - **Per-Monitor V2 DPI Awareness:** enabled once on driver init so display sizes,
+ * - **Per-Monitor V2 DPI Awareness:** enabled on thread + process init so display sizes,
  *   `DWMWA_EXTENDED_FRAME_BOUNDS`, `BitBlt` captures, `GetCursorPos`, and `SendInput`
  *   all operate in a single 1:1 physical pixel coordinate space at 100%/125%/150%/200%.
+ * - **Non-blocking window state changes:** uses `ShowWindowAsync` so hung windows never
+ *   stall the event loop or `Esc+Esc` kill switch.
  * - **100% MIT / zero dependencies:** lazy `require("bun:ffi")` guarded by `win32` +
  *   64-bit (`x64`/`arm64`), so importing on Linux or macOS never touches DLLs.
  */
+import { windowIsProtected } from "./guard.ts";
 import { encodeWin32Utf16Z } from "./win32-endpoint.ts";
 
 export interface Win32RawDisplay {
@@ -137,7 +140,6 @@ const BI_RGB = 0;
 
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4n;
-const ASFW_ANY = 0xffff_ffff;
 const VK_ESCAPE = 0x1b;
 
 // ── Virtual-Key mapping ───────────────────────────────────────────────────────
@@ -329,10 +331,10 @@ export function sanitizeWin32DisplayId(rawName: string, index: number): string {
   return cleaned.length > 0 ? cleaned : `display-${index + 1}`;
 }
 
-/** Extracts the process basename without `.exe` from a full Windows executable path. */
+/** Extracts the process basename without `.exe` from a full Windows executable path, or `""` when unknown. */
 export function extractWin32AppName(fullPath: string): string {
   const base = fullPath.split(/[\\/]/).pop()?.trim() ?? "";
-  return base.replace(/\.exe$/i, "") || "app";
+  return base.replace(/\.exe$/i, "");
 }
 
 /**
@@ -385,6 +387,7 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
     const ffi = require("bun:ffi") as typeof import("bun:ffi");
     const user32 = ffi.dlopen("user32.dll", {
       SetProcessDpiAwarenessContext: { args: ["i64"], returns: "i32" },
+      SetThreadDpiAwarenessContext: { args: ["i64"], returns: "i64" },
       SetProcessDPIAware: { args: [], returns: "i32" },
       GetSystemMetrics: { args: ["i32"], returns: "i32" },
       GetTopWindow: { args: ["i64"], returns: "i64" },
@@ -411,11 +414,10 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
       GetCursorPos: { args: ["ptr"], returns: "i32" },
       SendInput: { args: ["u32", "ptr", "i32"], returns: "u32" },
       GetAsyncKeyState: { args: ["i32"], returns: "i16" },
-      ShowWindow: { args: ["i64", "i32"], returns: "i32" },
+      ShowWindowAsync: { args: ["i64", "i32"], returns: "i32" },
       SetForegroundWindow: { args: ["i64"], returns: "i32" },
       BringWindowToTop: { args: ["i64"], returns: "i32" },
       AttachThreadInput: { args: ["u32", "u32", "i32"], returns: "i32" },
-      AllowSetForegroundWindow: { args: ["u32"], returns: "i32" },
     });
     const gdi32 = ffi.dlopen("gdi32.dll", {
       CreateCompatibleDC: { args: ["i64"], returns: "i64" },
@@ -464,6 +466,7 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
 
     const u = user32.symbols as unknown as {
       SetProcessDpiAwarenessContext(ctx: bigint): number;
+      SetThreadDpiAwarenessContext(ctx: bigint): bigint;
       SetProcessDPIAware(): number;
       GetSystemMetrics(idx: number): number;
       GetTopWindow(hwnd: bigint): bigint;
@@ -493,7 +496,7 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
       GetCursorPos(pt: Int32Array): number;
       SendInput(count: number, inputs: Uint8Array, cbSize: number): number;
       GetAsyncKeyState(vk: number): number;
-      ShowWindow(hwnd: bigint, cmd: number): number;
+      ShowWindowAsync(hwnd: bigint, cmd: number): number;
       SetForegroundWindow(hwnd: bigint): number;
       BringWindowToTop(hwnd: bigint): number;
       AttachThreadInput(
@@ -501,7 +504,6 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
         attachTo: number,
         fAttach: number,
       ): number;
-      AllowSetForegroundWindow(pid: number): number;
     };
     const g = gdi32.symbols as unknown as {
       CreateCompatibleDC(hdc: bigint): bigint;
@@ -543,14 +545,14 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
     };
 
     const readProcessApp = (pid: number): string => {
-      if (pid <= 0) return "app";
+      if (pid <= 0) return "";
       const hProc = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-      if (hProc === 0n || hProc === -1n) return "app";
+      if (hProc === 0n || hProc === -1n) return "";
       try {
         const buf = new Uint8Array(1024);
         const lenOut = new Uint32Array([512]);
         if (k.QueryFullProcessImageNameW(hProc, 0, buf, lenOut) === 0) {
-          return "app";
+          return "";
         }
         const chars = Math.min(512, lenOut[0] ?? 0);
         return extractWin32AppName(decodeWin32Utf16Z(buf, 0, chars));
@@ -625,6 +627,13 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
     cachedNative = {
       enableDpiAwareness() {
         try {
+          u.SetThreadDpiAwarenessContext(
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+          );
+        } catch {
+          // Best-effort.
+        }
+        try {
           if (
             u.SetProcessDpiAwarenessContext(
               DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -672,11 +681,10 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
 
         let hwnd = u.GetTopWindow(0n);
         let guard = 0;
-        while (hwnd !== 0n && guard < 1024) {
+        while (hwnd !== 0n && guard < 2048) {
           guard += 1;
           const next = u.GetWindow(hwnd, GW_HWNDNEXT);
           if (u.IsWindowVisible(hwnd) !== 0) {
-            // Skip UWP / virtual-desktop cloaked windows.
             let cloaked = false;
             if (dwmGetWindowAttribute !== undefined) {
               cloakedView.setUint32(0, 0, true);
@@ -696,18 +704,19 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
               const titleLen = u.GetWindowTextLengthW(hwnd);
               const minimized = u.IsIconic(hwnd) !== 0;
               const focused = hwnd === fg;
-              if (!isToolWindow || focused) {
-                let title = "";
-                if (titleLen > 0) {
-                  const maxChars = Math.min(511, titleLen + 1);
-                  const readChars = u.GetWindowTextW(hwnd, titleBuf, maxChars);
-                  title = decodeWin32Utf16Z(
-                    titleBuf,
-                    0,
-                    Math.max(0, readChars),
-                  );
-                }
-                if (title !== "" || focused) {
+              let title = "";
+              if (titleLen > 0) {
+                const maxChars = Math.min(511, titleLen + 1);
+                const readChars = u.GetWindowTextW(hwnd, titleBuf, maxChars);
+                title = decodeWin32Utf16Z(titleBuf, 0, Math.max(0, readChars));
+              }
+              pidOut[0] = 0;
+              u.GetWindowThreadProcessId(hwnd, pidOut);
+              const app = readProcessApp(pidOut[0] ?? 0);
+              // Never skip a protected window (e.g. CredentialUIBroker or floating vault popup).
+              const protectedWin = windowIsProtected({ app, title });
+              if (!isToolWindow || focused || protectedWin) {
+                if (title !== "" || focused || protectedWin) {
                   let left = 0;
                   let top = 0;
                   let right = 0;
@@ -739,9 +748,6 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
                   const width = Math.max(0, right - left);
                   const height = Math.max(0, bottom - top);
                   if (gotRect && (minimized || (width > 1 && height > 1))) {
-                    pidOut[0] = 0;
-                    u.GetWindowThreadProcessId(hwnd, pidOut);
-                    const app = readProcessApp(pidOut[0] ?? 0);
                     const style = u.GetWindowLongW(hwnd, GWL_STYLE);
                     const maximized = u.IsZoomed(hwnd) !== 0;
                     const fullscreen =
@@ -812,6 +818,10 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
           ) {
             throw new Error("BitBlt failed");
           }
+          // Win32 GDI requires deselecting `bmp` from `memDc` before calling `GetDIBits`.
+          g.SelectObject(memDc, prevObj);
+          prevObj = 0n;
+
           const bmi = new Uint8Array(40);
           const bmiView = new DataView(bmi.buffer);
           bmiView.setUint32(0, 40, true);
@@ -870,7 +880,7 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
 
       focusWindow(hwnd: bigint): boolean {
         if (u.IsIconic(hwnd) !== 0) {
-          u.ShowWindow(hwnd, SW_RESTORE);
+          u.ShowWindowAsync(hwnd, SW_RESTORE);
         }
         const fg = u.GetForegroundWindow();
         if (fg === hwnd) return true;
@@ -878,7 +888,6 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
         const pidTmp = new Uint32Array(1);
         const fgTid = fg !== 0n ? u.GetWindowThreadProcessId(fg, pidTmp) : 0;
         const targetTid = u.GetWindowThreadProcessId(hwnd, pidTmp);
-        u.AllowSetForegroundWindow(ASFW_ANY);
 
         let attachedFg = false;
         let attachedTarget = false;
@@ -901,11 +910,11 @@ export function loadWin32NativeApi(): Win32NativeApi | null {
       },
 
       maximizeWindow(hwnd: bigint): boolean {
-        return u.ShowWindow(hwnd, SW_MAXIMIZE) !== 0;
+        return u.ShowWindowAsync(hwnd, SW_MAXIMIZE) !== 0;
       },
 
       restoreWindow(hwnd: bigint): boolean {
-        return u.ShowWindow(hwnd, SW_RESTORE) !== 0;
+        return u.ShowWindowAsync(hwnd, SW_RESTORE) !== 0;
       },
     };
   } catch {

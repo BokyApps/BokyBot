@@ -4,27 +4,28 @@
  *
  * Design invariants:
  * - **Zero per-step process spawns:** `CGEvent` mouse clicks, smooth polyline strokes,
- *   scroll wheel events, keyboard typing/hotkeys, `CGWindowListCopyWindowInfo` Z-order
- *   window listing, `AXUIElement` focus/maximize/fullscreen, TCC permission checks, and
- *   `CGEventSourceKeyState` Esc+Esc checks all run directly in-process via system frameworks.
- * - **Zero C struct-return FFI hazards:** every FFI binding uses scalar/pointer returns
- *   (`CGRectMakeWithDictionaryRepresentation` and `AXValueGetValue` write into caller-owned
- *   `Float64Array` buffers; `CGPoint` args pass as two `f64`s which matches both ARM64
- *   AAPCS64 HFA `d0,d1` and x86_64 SysV `xmm0,xmm1` ABIs).
- * - **Persistent JXA micro-worker (spawned once, reused across calls):** handles only the
- *   two Cocoa/CG calls that return structs (`CGEventGetLocation` for live cursor drift and
- *   `NSScreen` visible-frame bounds for multi-monitor Retina origins), with zero per-step
- *   process spawn overhead.
- * - **macOS 15+ ScreenCaptureKit compatibility:** tries in-process `CGDisplayCreateImage`
- *   first, and seamlessly falls back to `/usr/sbin/screencapture -x -t png` (which uses
- *   ScreenCaptureKit internally) when `CGDisplayCreateImage` is unavailable or returns NULL.
+ *   fixed-arg `CGEventCreateScrollWheelEvent2` scrolling (Apple Silicon arm64 ABI-safe),
+ *   keyboard typing/hotkeys, `CGWindowListCopyWindowInfo` Z-order listing, `AXUIElement`
+ *   focus/maximize/fullscreen (with 150 ms Mach IPC timeout), TCC checks, and
+ *   `CGEventSourceKeyState` Esc+Esc checks all run directly in-process.
+ * - **SEC-40 elevated-layer visibility:** never drops `SecurityAgent`, `CoreAuthUI`
+ *   (Touch ID / Keychain prompts), or floating password-manager panels at non-zero layers.
+ * - **Zero C struct-return FFI hazards:** every FFI binding uses scalar/pointer returns;
+ *   `CGPoint` args pass as two `f64`s (exact HFA on arm64 & x64).
+ * - **Persistent JXA micro-worker (with per-request `NSAutoreleasePool` + `CFRelease`):**
+ *   handles `CGEventGetLocation` (returning `null` fail-closed on timeout/error), `NSScreen`
+ *   visible frames, and `NSRunningApplication.activateWithOptions` with zero per-step spawns.
+ * - **macOS 15+ ScreenCaptureKit compatibility:** tries in-process 32bpp/8bpc
+ *   `CGDisplayCreateImage` first, and falls back to timed `/usr/sbin/screencapture -x -t png`
+ *   (overwriting and deleting the 0700 temp file in `finally`) on macOS 15+ or 10-bit/16-bit XDR.
  * - **100% MIT / zero dependencies:** lazy `require("bun:ffi")` guarded by `darwin` +
  *   64-bit (`arm64`/`x64`).
  */
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decodePngRgba } from "../a11y/index.ts";
+import { windowIsProtected } from "./guard.ts";
 
 export interface DarwinRawDisplay {
   readonly displayId: number;
@@ -45,6 +46,13 @@ export interface DarwinRawDisplay {
   readonly scale: number;
   /** 1-based display index for `screencapture -D`. */
   readonly index: number;
+}
+
+export interface DarwinWindowBounds {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
 }
 
 export interface DarwinRawWindow {
@@ -88,7 +96,8 @@ export interface DarwinNativeApi {
   listDisplays(): Promise<DarwinRawDisplay[]>;
   listWindows(): DarwinRawWindow[];
   captureDisplay(display: DarwinRawDisplay): Promise<DarwinCapturedFrame>;
-  getCursorPos(): Promise<{ x: number; y: number }>;
+  /** Returns live logical cursor position, or `null` when unreadable (fail-closed). */
+  getCursorPos(): Promise<{ x: number; y: number } | null>;
   postMouseEvent(
     kind: DarwinMouseEventKind,
     x: number,
@@ -99,12 +108,21 @@ export interface DarwinNativeApi {
   postKeyEvent(keycode: number, keyDown: boolean, flags: bigint): void;
   postUnicodeText(text: string): void;
   isEscapePressed(): boolean;
-  focusWindow(pid: number, windowTitle: string): Promise<boolean>;
-  getWindowFullScreen(pid: number, windowTitle: string): boolean | undefined;
+  focusWindow(
+    pid: number,
+    windowTitle: string,
+    bounds?: DarwinWindowBounds,
+  ): Promise<boolean>;
+  getWindowFullScreen(
+    pid: number,
+    windowTitle: string,
+    bounds?: DarwinWindowBounds,
+  ): boolean | undefined;
   setWindowFullScreen(
     pid: number,
     windowTitle: string,
     fullscreen: boolean,
+    bounds?: DarwinWindowBounds,
   ): boolean;
   setWindowFrame(
     pid: number,
@@ -113,6 +131,7 @@ export interface DarwinNativeApi {
     y: number,
     width: number,
     height: number,
+    bounds?: DarwinWindowBounds,
   ): boolean;
   close(): void;
 }
@@ -263,9 +282,21 @@ const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM = 1;
 const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY = 1 << 0;
 const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS = 1 << 4;
 const K_CF_STRING_ENCODING_UTF8 = 0x0800_0100;
-const K_CF_NUMBER_SINT64_TYPE = 4;
+const K_CF_NUMBER_SINT64_TYPE = 4n;
 const K_AX_VALUE_TYPE_CGPOINT = 1;
 const K_AX_VALUE_TYPE_CGSIZE = 2;
+const AX_MESSAGING_TIMEOUT_SEC = 0.15;
+const SCREENCAPTURE_TIMEOUT_MS = 5_000;
+
+/** Known non-protected macOS system UI chrome owners skipped when `layer !== 0`. */
+const DARWIN_SYSTEM_CHROME_OWNERS = new Set([
+  "window server",
+  "dock",
+  "systemuiserver",
+  "control center",
+  "notification center",
+  "spotlight",
+]);
 
 const CG_EVENT_TYPE: Record<
   DarwinMouseEventKind,
@@ -283,7 +314,25 @@ const CG_EVENT_TYPE: Record<
   other_drag: { type: 27, button: 2 }, // kCGEventOtherMouseDragged
 };
 
-/** Converts CoreGraphics BGRA/BGRX (little-endian 32bpp) bytes into opaque RGBA bytes. */
+/**
+ * Decides whether an on-screen macOS `CGWindow` at `layer` should be included in the
+ * window listing. Protected windows (`SecurityAgent`, `CoreAuthUI`, floating password
+ * manager panels) are ALWAYS kept at any layer (`layer >= 0`) so SEC-40 never blinds itself.
+ */
+export function shouldIncludeDarwinWindow(
+  layer: number,
+  app: string,
+  title: string,
+): boolean {
+  if (layer < 0) return false;
+  if (windowIsProtected({ app, title })) return true;
+  if (layer === 0) return true;
+  if (DARWIN_SYSTEM_CHROME_OWNERS.has(app.trim().toLowerCase())) return false;
+  // Keep floating/modal app panels (e.g. sheet dialogs) at low non-zero layers.
+  return layer <= 10;
+}
+
+/** Converts CoreGraphics 32bpp BGRA/RGBA bytes into packed opaque RGBA bytes. */
 export function cgImageBytesToRgba(
   src: Uint8Array,
   width: number,
@@ -317,9 +366,8 @@ export function cgImageBytesToRgba(
 
 /**
  * Fixed, zero-interpolation JXA script kept resident over stdin/stdout NDJSON.
- * Handles ONLY `cursor` (`CGEventGetLocation`), `screens` (`NSScreen.screens` logical
- * origins + visible frames), and `activate` (`NSRunningApplication.activateWithOptions`)
- * so `bun:ffi` never touches struct-return ABIs and zero processes are spawned per step.
+ * Drains an `NSAutoreleasePool` per request and explicitly `CFRelease`s `CGEventRef`
+ * so long sessions leak zero CF/ObjC objects.
  */
 const JXA_WORKER_SCRIPT = [
   "ObjC.import('Cocoa');",
@@ -334,64 +382,74 @@ const JXA_WORKER_SCRIPT = [
   "}",
   "var buf = '';",
   "while (true) {",
-  "  var chunk = stdin.availableData;",
-  "  if (!chunk || chunk.length === 0) break;",
-  "  var str = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(chunk, $.NSUTF8StringEncoding));",
-  "  if (!str) continue;",
-  "  buf += str;",
-  "  var nl;",
-  "  while ((nl = buf.indexOf('\\n')) >= 0) {",
-  "    var line = buf.slice(0, nl).trim();",
-  "    buf = buf.slice(nl + 1);",
-  "    if (!line) continue;",
-  "    try {",
-  "      var req = JSON.parse(line);",
-  "      if (req.op === 'cursor') {",
-  "        var ev = $.CGEventCreate(null);",
-  "        var loc = $.CGEventGetLocation(ev);",
-  "        writeLine({ ok: true, x: Math.round(loc.x), y: Math.round(loc.y) });",
-  "      } else if (req.op === 'screens') {",
-  "        var screens = $.NSScreen.screens;",
-  "        var n = screens.count;",
-  "        var mainFrame = n > 0 ? screens.objectAtIndex(0).frame : { origin: { x: 0, y: 0 }, size: { width: 0, height: 0 } };",
-  "        var primaryH = mainFrame.size.height;",
-  "        var out = [];",
-  "        for (var i = 0; i < n; i++) {",
-  "          var sc = screens.objectAtIndex(i);",
-  "          var f = sc.frame;",
-  "          var vf = sc.visibleFrame;",
-  "          var desc = sc.deviceDescription;",
-  "          var num = desc.objectForKey('NSScreenNumber');",
-  "          var did = num ? num.unsignedIntValue : (i + 1);",
-  "          var scale = sc.backingScaleFactor || 1;",
-  "          var cgY = primaryH - (f.origin.y + f.size.height);",
-  "          var cgVisY = primaryH - (vf.origin.y + vf.size.height);",
-  "          out.push({",
-  "            displayId: did,",
-  "            x: Math.round(f.origin.x),",
-  "            y: Math.round(cgY),",
-  "            width: Math.round(f.size.width),",
-  "            height: Math.round(f.size.height),",
-  "            visibleX: Math.round(vf.origin.x),",
-  "            visibleY: Math.round(cgVisY),",
-  "            visibleWidth: Math.round(vf.size.width),",
-  "            visibleHeight: Math.round(vf.size.height),",
-  "            scale: scale,",
-  "            primary: i === 0,",
-  "            index: i + 1",
-  "          });",
+  "  var pool = $.NSAutoreleasePool.alloc.init;",
+  "  try {",
+  "    var chunk = stdin.availableData;",
+  "    if (!chunk || chunk.length === 0) break;",
+  "    var str = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(chunk, $.NSUTF8StringEncoding));",
+  "    if (!str) continue;",
+  "    buf += str;",
+  "    var nl;",
+  "    while ((nl = buf.indexOf('\\n')) >= 0) {",
+  "      var line = buf.slice(0, nl).trim();",
+  "      buf = buf.slice(nl + 1);",
+  "      if (!line) continue;",
+  "      try {",
+  "        var req = JSON.parse(line);",
+  "        if (req.op === 'cursor') {",
+  "          var ev = $.CGEventCreate(null);",
+  "          try {",
+  "            var loc = $.CGEventGetLocation(ev);",
+  "            writeLine({ ok: true, x: Math.round(loc.x), y: Math.round(loc.y) });",
+  "          } finally {",
+  "            if (ev) $.CFRelease(ev);",
+  "          }",
+  "        } else if (req.op === 'screens') {",
+  "          $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.001));",
+  "          var screens = $.NSScreen.screens;",
+  "          var n = screens.count;",
+  "          var mainFrame = n > 0 ? screens.objectAtIndex(0).frame : { origin: { x: 0, y: 0 }, size: { width: 0, height: 0 } };",
+  "          var primaryH = mainFrame.size.height;",
+  "          var out = [];",
+  "          for (var i = 0; i < n; i++) {",
+  "            var sc = screens.objectAtIndex(i);",
+  "            var f = sc.frame;",
+  "            var vf = sc.visibleFrame;",
+  "            var desc = sc.deviceDescription;",
+  "            var num = desc.objectForKey('NSScreenNumber');",
+  "            var did = num ? num.unsignedIntValue : (i + 1);",
+  "            var scale = sc.backingScaleFactor || 1;",
+  "            var cgY = primaryH - (f.origin.y + f.size.height);",
+  "            var cgVisY = primaryH - (vf.origin.y + vf.size.height);",
+  "            out.push({",
+  "              displayId: did,",
+  "              x: Math.round(f.origin.x),",
+  "              y: Math.round(cgY),",
+  "              width: Math.round(f.size.width),",
+  "              height: Math.round(f.size.height),",
+  "              visibleX: Math.round(vf.origin.x),",
+  "              visibleY: Math.round(cgVisY),",
+  "              visibleWidth: Math.round(vf.size.width),",
+  "              visibleHeight: Math.round(vf.size.height),",
+  "              scale: scale,",
+  "              primary: i === 0,",
+  "              index: i + 1",
+  "            });",
+  "          }",
+  "          writeLine({ ok: true, screens: out });",
+  "        } else if (req.op === 'activate') {",
+  "          var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(req.pid | 0);",
+  "          var ok = app ? Boolean(app.activateWithOptions(1 << 1)) : false;",
+  "          writeLine({ ok: ok });",
+  "        } else {",
+  "          writeLine({ ok: false });",
   "        }",
-  "        writeLine({ ok: true, screens: out });",
-  "      } else if (req.op === 'activate') {",
-  "        var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(req.pid | 0);",
-  "        var ok = app ? Boolean(app.activateWithOptions(1 << 1)) : false;",
-  "        writeLine({ ok: ok });",
-  "      } else {",
+  "      } catch (e) {",
   "        writeLine({ ok: false });",
   "      }",
-  "    } catch (e) {",
-  "      writeLine({ ok: false });",
   "    }",
+  "  } finally {",
+  "    pool.release;",
   "  }",
   "}",
 ].join("\n");
@@ -472,11 +530,7 @@ class PersistentJxaWorker {
         ]).finally(() => {
           if (timer !== undefined) clearTimeout(timer);
         });
-        if (readResult === null) {
-          this.close();
-          return null;
-        }
-        if (readResult.done) {
+        if (readResult === null || readResult.done) {
           this.close();
           return null;
         }
@@ -540,13 +594,14 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
           args: ["u64", "ptr", "i64", "u32"],
           returns: "i8",
         },
-        CFNumberGetValue: { args: ["u64", "i32", "ptr"], returns: "i8" },
+        CFNumberGetValue: { args: ["u64", "i64", "ptr"], returns: "i8" },
         CFBooleanGetValue: { args: ["u64"], returns: "i8" },
-        CFDataGetBytePtr: { args: ["u64"], returns: "u64" },
+        CFDataGetBytePtr: { args: ["u64"], returns: "ptr" },
         CFDataGetLength: { args: ["u64"], returns: "i64" },
         CFGetTypeID: { args: ["u64"], returns: "u64" },
         CFBooleanGetTypeID: { args: [], returns: "u64" },
         CFStringGetTypeID: { args: [], returns: "u64" },
+        CFNumberGetTypeID: { args: [], returns: "u64" },
         CFArrayGetTypeID: { args: [], returns: "u64" },
       },
     );
@@ -555,7 +610,10 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
       {
         CGPreflightScreenCaptureAccess: { args: [], returns: "i8" },
         CGMainDisplayID: { args: [], returns: "u32" },
-        CGGetActiveDisplayList: { args: ["u32", "ptr", "ptr"], returns: "i32" },
+        CGGetActiveDisplayList: {
+          args: ["u32", "ptr", "ptr"],
+          returns: "i32",
+        },
         CGDisplayCopyDisplayMode: { args: ["u32"], returns: "u64" },
         CGDisplayModeGetWidth: { args: ["u64"], returns: "u64" },
         CGDisplayModeGetHeight: { args: ["u64"], returns: "u64" },
@@ -565,6 +623,9 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
         CGImageGetWidth: { args: ["u64"], returns: "u64" },
         CGImageGetHeight: { args: ["u64"], returns: "u64" },
         CGImageGetBytesPerRow: { args: ["u64"], returns: "u64" },
+        CGImageGetBitsPerPixel: { args: ["u64"], returns: "u64" },
+        CGImageGetBitsPerComponent: { args: ["u64"], returns: "u64" },
+        CGImageGetBitmapInfo: { args: ["u64"], returns: "u32" },
         CGImageGetDataProvider: { args: ["u64"], returns: "u64" },
         CGDataProviderCopyData: { args: ["u64"], returns: "u64" },
         CGWindowListCopyWindowInfo: { args: ["u32", "u32"], returns: "u64" },
@@ -576,8 +637,9 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
           args: ["u64", "u32", "f64", "f64", "u32"],
           returns: "u64",
         },
-        CGEventCreateScrollWheelEvent: {
-          args: ["u64", "u32", "u32", "i32", "i32"],
+        // Non-variadic fixed-arg scroll event (macOS 10.13+, Apple Silicon arm64 ABI-safe).
+        CGEventCreateScrollWheelEvent2: {
+          args: ["u64", "u32", "u32", "i32", "i32", "i32"],
           returns: "u64",
         },
         CGEventCreateKeyboardEvent: {
@@ -601,8 +663,11 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
       "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
       {
         AXIsProcessTrusted: { args: [], returns: "i8" },
-        AXUIElementCreateSystemWide: { args: [], returns: "u64" },
         AXUIElementCreateApplication: { args: ["i32"], returns: "u64" },
+        AXUIElementSetMessagingTimeout: {
+          args: ["u64", "f32"],
+          returns: "i32",
+        },
         AXUIElementCopyAttributeValue: {
           args: ["u64", "u64", "ptr"],
           returns: "i32",
@@ -613,6 +678,7 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
         },
         AXUIElementPerformAction: { args: ["u64", "u64"], returns: "i32" },
         AXValueCreate: { args: ["i32", "ptr"], returns: "u64" },
+        AXValueGetValue: { args: ["u64", "i32", "ptr"], returns: "i8" },
       },
     );
 
@@ -632,13 +698,14 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
         bufSize: bigint,
         enc: number,
       ): number;
-      CFNumberGetValue(ref: bigint, type: number, out: BigInt64Array): number;
+      CFNumberGetValue(ref: bigint, type: bigint, out: BigInt64Array): number;
       CFBooleanGetValue(ref: bigint): number;
-      CFDataGetBytePtr(ref: bigint): bigint;
+      CFDataGetBytePtr(ref: bigint): number;
       CFDataGetLength(ref: bigint): bigint;
       CFGetTypeID(ref: bigint): bigint;
       CFBooleanGetTypeID(): bigint;
       CFStringGetTypeID(): bigint;
+      CFNumberGetTypeID(): bigint;
       CFArrayGetTypeID(): bigint;
     };
     const cgS = cg.symbols as unknown as {
@@ -658,6 +725,9 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
       CGImageGetWidth(img: bigint): bigint;
       CGImageGetHeight(img: bigint): bigint;
       CGImageGetBytesPerRow(img: bigint): bigint;
+      CGImageGetBitsPerPixel(img: bigint): bigint;
+      CGImageGetBitsPerComponent(img: bigint): bigint;
+      CGImageGetBitmapInfo(img: bigint): number;
       CGImageGetDataProvider(img: bigint): bigint;
       CGDataProviderCopyData(provider: bigint): bigint;
       CGWindowListCopyWindowInfo(opt: number, rel: number): bigint;
@@ -672,12 +742,13 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
         y: number,
         button: number,
       ): bigint;
-      CGEventCreateScrollWheelEvent(
+      CGEventCreateScrollWheelEvent2(
         src: bigint,
         units: number,
         count: number,
         wheel1: number,
         wheel2: number,
+        wheel3: number,
       ): bigint;
       CGEventCreateKeyboardEvent(
         src: bigint,
@@ -696,8 +767,8 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
     };
     const axS = appSvc.symbols as unknown as {
       AXIsProcessTrusted(): number;
-      AXUIElementCreateSystemWide(): bigint;
       AXUIElementCreateApplication(pid: number): bigint;
+      AXUIElementSetMessagingTimeout(el: bigint, seconds: number): number;
       AXUIElementCopyAttributeValue(
         el: bigint,
         attr: bigint,
@@ -710,6 +781,7 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
       ): number;
       AXUIElementPerformAction(el: bigint, action: bigint): number;
       AXValueCreate(type: number, valPtr: Float64Array): bigint;
+      AXValueGetValue(val: bigint, type: number, outPtr: Float64Array): number;
     };
 
     const enc = new TextEncoder();
@@ -728,11 +800,16 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
       return ref;
     };
 
+    const cfBoolType = cfS.CFBooleanGetTypeID();
+    const cfStrType = cfS.CFStringGetTypeID();
+    const cfNumType = cfS.CFNumberGetTypeID();
+    const cfArrType = cfS.CFArrayGetTypeID();
+
     const readCfString = (ref: bigint): string => {
-      if (ref === 0n) return "";
-      const buf = new Uint8Array(1024);
+      if (ref === 0n || cfS.CFGetTypeID(ref) !== cfStrType) return "";
+      const buf = new Uint8Array(4096);
       if (
-        cfS.CFStringGetCString(ref, buf, 1024n, K_CF_STRING_ENCODING_UTF8) === 0
+        cfS.CFStringGetCString(ref, buf, 4096n, K_CF_STRING_ENCODING_UTF8) === 0
       ) {
         return "";
       }
@@ -741,7 +818,7 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
     };
 
     const readCfInt = (ref: bigint): number | undefined => {
-      if (ref === 0n) return undefined;
+      if (ref === 0n || cfS.CFGetTypeID(ref) !== cfNumType) return undefined;
       const out = new BigInt64Array(1);
       if (cfS.CFNumberGetValue(ref, K_CF_NUMBER_SINT64_TYPE, out) === 0) {
         return undefined;
@@ -749,61 +826,84 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
       return Number(out[0] ?? 0n);
     };
 
-    // Retrieve kCFBooleanTrue / kCFBooleanFalse lazily from a CFBoolean probe or AX.
-    const cfBoolType = cfS.CFBooleanGetTypeID();
-    const cfStrType = cfS.CFStringGetTypeID();
-    const cfArrType = cfS.CFArrayGetTypeID();
-
     const copyAxAttr = (el: bigint, attr: string): bigint => {
       const out = new BigUint64Array(1);
       const err = axS.AXUIElementCopyAttributeValue(el, cfStr(attr), out);
       return err === 0 ? (out[0] ?? 0n) : 0n;
     };
 
+    const readAxBounds = (winEl: bigint): DarwinWindowBounds | undefined => {
+      const posRef = copyAxAttr(winEl, "AXPosition");
+      const sizeRef = copyAxAttr(winEl, "AXSize");
+      try {
+        if (posRef === 0n || sizeRef === 0n) return undefined;
+        const pt = new Float64Array(2);
+        const sz = new Float64Array(2);
+        if (axS.AXValueGetValue(posRef, K_AX_VALUE_TYPE_CGPOINT, pt) === 0) {
+          return undefined;
+        }
+        if (axS.AXValueGetValue(sizeRef, K_AX_VALUE_TYPE_CGSIZE, sz) === 0) {
+          return undefined;
+        }
+        return {
+          x: Math.round(pt[0] ?? 0),
+          y: Math.round(pt[1] ?? 0),
+          width: Math.round(sz[0] ?? 0),
+          height: Math.round(sz[1] ?? 0),
+        };
+      } finally {
+        if (posRef !== 0n) cfS.CFRelease(posRef);
+        if (sizeRef !== 0n) cfS.CFRelease(sizeRef);
+      }
+    };
+
     const withAxWindow = <T>(
       pid: number,
       title: string,
+      bounds: DarwinWindowBounds | undefined,
       fn: (appEl: bigint, winEl: bigint) => T,
     ): T | undefined => {
       const appEl = axS.AXUIElementCreateApplication(pid);
       if (appEl === 0n) return undefined;
+      axS.AXUIElementSetMessagingTimeout(appEl, AX_MESSAGING_TIMEOUT_SEC);
       const winsRef = copyAxAttr(appEl, "AXWindows");
       try {
         let winEl = 0n;
         if (winsRef !== 0n && cfS.CFGetTypeID(winsRef) === cfArrType) {
           const count = Number(cfS.CFArrayGetCount(winsRef));
-          let first = 0n;
+          let singleWin = 0n;
+          let boundsMatch = 0n;
           for (let i = 0; i < count; i += 1) {
             const w = cfS.CFArrayGetValueAtIndex(winsRef, BigInt(i));
             if (w === 0n) continue;
-            if (first === 0n) first = w;
-            const tRef = copyAxAttr(w, "AXTitle");
-            try {
+            if (count === 1) singleWin = w;
+            if (bounds !== undefined && boundsMatch === 0n) {
+              const b = readAxBounds(w);
               if (
-                tRef !== 0n &&
-                cfS.CFGetTypeID(tRef) === cfStrType &&
-                readCfString(tRef) === title
+                b !== undefined &&
+                Math.abs(b.x - bounds.x) <= 4 &&
+                Math.abs(b.y - bounds.y) <= 4 &&
+                Math.abs(b.width - bounds.width) <= 8 &&
+                Math.abs(b.height - bounds.height) <= 8
               ) {
-                winEl = w;
-                break;
+                boundsMatch = w;
               }
-            } finally {
-              if (tRef !== 0n) cfS.CFRelease(tRef);
+            }
+            if (title !== "") {
+              const tRef = copyAxAttr(w, "AXTitle");
+              try {
+                if (tRef !== 0n && readCfString(tRef) === title) {
+                  winEl = w;
+                  break;
+                }
+              } finally {
+                if (tRef !== 0n) cfS.CFRelease(tRef);
+              }
             }
           }
-          if (winEl === 0n) winEl = first;
+          if (winEl === 0n) winEl = boundsMatch || singleWin;
         }
-        if (winEl === 0n) {
-          const focused = copyAxAttr(appEl, "AXFocusedWindow");
-          if (focused !== 0n) {
-            try {
-              return fn(appEl, focused);
-            } finally {
-              cfS.CFRelease(focused);
-            }
-          }
-          return undefined;
-        }
+        if (winEl === 0n) return undefined;
         return fn(appEl, winEl);
       } finally {
         if (winsRef !== 0n) cfS.CFRelease(winsRef);
@@ -816,18 +916,18 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
     let kCFBooleanFalseRef = 0n;
     try {
       const libSys = ffi.dlopen("/usr/lib/libSystem.B.dylib", {
-        dlsym: { args: ["i64", "ptr"], returns: "u64" },
+        dlsym: { args: ["i64", "ptr"], returns: "ptr" },
       });
       const dlsym = libSys.symbols.dlsym as unknown as (
         handle: bigint,
         sym: Uint8Array,
-      ) => bigint;
+      ) => number;
       const RTLD_DEFAULT = -2n;
       const readGlobalCfRef = (name: string): bigint => {
         const addr = dlsym(RTLD_DEFAULT, enc.encode(`${name}\0`));
-        if (addr === 0n) return 0n;
+        if (!addr) return 0n;
         const ab = ffi.toArrayBuffer(
-          Number(addr) as Parameters<typeof ffi.toArrayBuffer>[0],
+          addr as Parameters<typeof ffi.toArrayBuffer>[0],
           0,
           8,
         );
@@ -841,7 +941,6 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
     }
 
     const jxa = new PersistentJxaWorker();
-    let lastKnownCursor = { x: 0, y: 0 };
 
     cachedNative = {
       isAccessibilityTrusted(): boolean {
@@ -878,9 +977,7 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
           return jxaRes.screens.map((s) => ({
             displayId: s.displayId,
             id: `display-${s.displayId}`,
-            name: s.primary
-              ? `Display ${s.index} (primary)`
-              : `Display ${s.index}`,
+            name: `Display ${s.index}`,
             x: s.x,
             y: s.y,
             width: s.width,
@@ -894,7 +991,6 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
             index: s.index,
           }));
         }
-        // Fallback purely via CoreGraphics FFI (no JXA needed).
         const mainId = cgS.CGMainDisplayID();
         const ids = new Uint32Array(16);
         const countOut = new Uint32Array(1);
@@ -916,7 +1012,7 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
             displays.push({
               displayId: did,
               id: `display-${did}`,
-              name: primary ? `Display ${i + 1} (primary)` : `Display ${i + 1}`,
+              name: `Display ${i + 1}`,
               x: 0,
               y: 0,
               width: logicalW,
@@ -953,14 +1049,17 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
         const kBounds = cfStr("kCGWindowBounds");
         try {
           const count = Number(cfS.CFArrayGetCount(listRef));
-          let sawFirstNormalWindow = false;
+          let sawFirstWindow = false;
           for (let i = 0; i < count; i += 1) {
             const dict = cfS.CFArrayGetValueAtIndex(listRef, BigInt(i));
             if (dict === 0n) continue;
             const layer =
               readCfInt(cfS.CFDictionaryGetValue(dict, kLayer)) ?? 0;
-            // Layer 0 is normal application windows (skip menu bar / Dock / cursor overlays).
-            if (layer !== 0) continue;
+            const app = readCfString(
+              cfS.CFDictionaryGetValue(dict, kOwnerName),
+            );
+            const title = readCfString(cfS.CFDictionaryGetValue(dict, kName));
+            if (!shouldIncludeDarwinWindow(layer, app, title)) continue;
             const winNum = readCfInt(cfS.CFDictionaryGetValue(dict, kNumber));
             const pid = readCfInt(cfS.CFDictionaryGetValue(dict, kOwnerPid));
             if (winNum === undefined || pid === undefined) continue;
@@ -979,28 +1078,8 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
             const width = Math.round(rectOut[2] ?? 0);
             const height = Math.round(rectOut[3] ?? 0);
             if (width <= 1 || height <= 1) continue;
-            const app =
-              readCfString(cfS.CFDictionaryGetValue(dict, kOwnerName)) || "app";
-            const title = readCfString(cfS.CFDictionaryGetValue(dict, kName));
-            const focused = !sawFirstNormalWindow;
-            sawFirstNormalWindow = true;
-            // Query AXFullScreen best-effort only for topmost/focused or full-size windows.
-            let fullscreen = false;
-            if (y <= 1) {
-              const axFs = withAxWindow(pid, title, (_app, win) => {
-                const fsRef = copyAxAttr(win, "AXFullScreen");
-                if (fsRef === 0n) return false;
-                try {
-                  return (
-                    cfS.CFGetTypeID(fsRef) === cfBoolType &&
-                    cfS.CFBooleanGetValue(fsRef) !== 0
-                  );
-                } finally {
-                  cfS.CFRelease(fsRef);
-                }
-              });
-              if (axFs === true) fullscreen = true;
-            }
+            const focused = !sawFirstWindow;
+            sawFirstWindow = true;
             windows.push({
               windowNumber: winNum,
               id: `cg-${winNum}`,
@@ -1013,7 +1092,7 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
               height,
               focused,
               minimized: false,
-              fullscreen,
+              fullscreen: false,
             });
           }
         } finally {
@@ -1025,7 +1104,8 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
       async captureDisplay(
         display: DarwinRawDisplay,
       ): Promise<DarwinCapturedFrame> {
-        // Fast path: in-process CGDisplayCreateImage (zero spawns).
+        // Fast path: in-process 32bpp/8bpc CGDisplayCreateImage (zero spawns).
+        // Skip directly to screencapture for 10-bit/16-bit XDR or macOS 15+ NULL returns.
         const imgRef = cgS.CGDisplayCreateImage(display.displayId);
         if (imgRef !== 0n) {
           let dataRef = 0n;
@@ -1033,18 +1113,26 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
             const width = Number(cgS.CGImageGetWidth(imgRef));
             const height = Number(cgS.CGImageGetHeight(imgRef));
             const bytesPerRow = Number(cgS.CGImageGetBytesPerRow(imgRef));
+            const bpp = Number(cgS.CGImageGetBitsPerPixel(imgRef));
+            const bpc = Number(cgS.CGImageGetBitsPerComponent(imgRef));
+            const bitmapInfo = cgS.CGImageGetBitmapInfo(imgRef);
+            const byteOrder = bitmapInfo & 0x7000; // kCGBitmapByteOrderMask
+            const is32Little = byteOrder === 0x2000; // kCGBitmapByteOrder32Little
             const provider = cgS.CGImageGetDataProvider(imgRef);
-            if (provider !== 0n && width > 0 && height > 0) {
+            if (
+              provider !== 0n &&
+              width > 0 &&
+              height > 0 &&
+              bpp === 32 &&
+              bpc === 8
+            ) {
               dataRef = cgS.CGDataProviderCopyData(provider);
               if (dataRef !== 0n) {
-                const bytePtr =
-                  cgS.CGDataProviderCopyData !== undefined
-                    ? cfS.CFDataGetBytePtr(dataRef)
-                    : 0n;
+                const bytePtr = cfS.CFDataGetBytePtr(dataRef);
                 const byteLen = Number(cfS.CFDataGetLength(dataRef));
-                if (bytePtr !== 0n && byteLen >= height * bytesPerRow) {
+                if (bytePtr && byteLen >= height * bytesPerRow) {
                   const ab = ffi.toArrayBuffer(
-                    Number(bytePtr) as Parameters<typeof ffi.toArrayBuffer>[0],
+                    bytePtr as Parameters<typeof ffi.toArrayBuffer>[0],
                     0,
                     byteLen,
                   );
@@ -1053,7 +1141,7 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
                     width,
                     height,
                     bytesPerRow,
-                    true,
+                    is32Little,
                   );
                   return { rgba, width, height };
                 }
@@ -1065,7 +1153,7 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
           }
         }
 
-        // Fallback (macOS 15+ Sequoia ScreenCaptureKit): `/usr/sbin/screencapture -x -t png -D <index>`.
+        // Fallback (macOS 15+ Sequoia ScreenCaptureKit / 10-bit XDR): bounded screencapture.
         const dir = mkdtempSync(join(tmpdir(), "boky-mac-cap-"));
         const file = join(dir, "shot.png");
         try {
@@ -1081,9 +1169,24 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
             ],
             stdin: "ignore",
             stdout: "ignore",
-            stderr: "pipe",
+            stderr: "ignore",
           });
-          const code = await proc.exited;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const code = await Promise.race([
+            proc.exited,
+            new Promise<number>((resolve) => {
+              timer = setTimeout(() => {
+                try {
+                  proc.kill();
+                } catch {
+                  // Ignore.
+                }
+                resolve(-1);
+              }, SCREENCAPTURE_TIMEOUT_MS);
+            }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
           if (code !== 0) {
             throw new Error(`screencapture exited ${code}`);
           }
@@ -1101,18 +1204,24 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
             height: decoded.height,
           };
         } finally {
+          try {
+            writeFileSync(file, new Uint8Array(0));
+          } catch {
+            // Best-effort overwrite before unlink.
+          }
           rmSync(dir, { recursive: true, force: true });
         }
       },
 
-      async getCursorPos(): Promise<{ x: number; y: number }> {
+      async getCursorPos(): Promise<{ x: number; y: number } | null> {
         const res = await jxa.request<{ ok: boolean; x?: number; y?: number }>({
           op: "cursor",
         });
         if (res?.ok && typeof res.x === "number" && typeof res.y === "number") {
-          lastKnownCursor = { x: res.x, y: res.y };
+          return { x: res.x, y: res.y };
         }
-        return lastKnownCursor;
+        // Fail closed: never return stale bot coordinates when live cursor cannot be read.
+        return null;
       },
 
       postMouseEvent(
@@ -1139,21 +1248,21 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
             );
           }
           cgS.CGEventPost(K_CG_HID_EVENT_TAP, ev);
-          lastKnownCursor = { x: Math.round(x), y: Math.round(y) };
         } finally {
           cfS.CFRelease(ev);
         }
       },
 
       postScrollEvent(deltaY: number, deltaX: number): void {
-        const ev = cgS.CGEventCreateScrollWheelEvent(
+        const ev = cgS.CGEventCreateScrollWheelEvent2(
           0n,
           K_CG_SCROLL_EVENT_UNIT_PIXEL,
           2,
           Math.trunc(deltaY),
           Math.trunc(deltaX),
+          0,
         );
-        if (ev === 0n) throw new Error("CGEventCreateScrollWheelEvent failed");
+        if (ev === 0n) throw new Error("CGEventCreateScrollWheelEvent2 failed");
         try {
           cgS.CGEventPost(K_CG_HID_EVENT_TAP, ev);
         } finally {
@@ -1177,7 +1286,6 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
       },
 
       postUnicodeText(text: string): void {
-        // CoreGraphics caps a single CGEventKeyboardSetUnicodeString buffer around 20 UTF-16 units.
         const CHUNK = 16;
         for (let offset = 0; offset < text.length; offset += CHUNK) {
           const slice = text.slice(offset, offset + CHUNK);
@@ -1193,6 +1301,8 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
             throw new Error("CGEventCreateKeyboardEvent unicode failed");
           }
           try {
+            cgS.CGEventSetFlags(down, 0n);
+            cgS.CGEventSetFlags(up, 0n);
             cgS.CGEventKeyboardSetUnicodeString(
               down,
               BigInt(units.length),
@@ -1221,9 +1331,13 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
         );
       },
 
-      async focusWindow(pid: number, windowTitle: string): Promise<boolean> {
+      async focusWindow(
+        pid: number,
+        windowTitle: string,
+        bounds?: DarwinWindowBounds,
+      ): Promise<boolean> {
         const axOk =
-          withAxWindow(pid, windowTitle, (appEl, winEl) => {
+          withAxWindow(pid, windowTitle, bounds, (appEl, winEl) => {
             if (kCFBooleanTrueRef !== 0n) {
               axS.AXUIElementSetAttributeValue(
                 appEl,
@@ -1248,8 +1362,9 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
       getWindowFullScreen(
         pid: number,
         windowTitle: string,
+        bounds?: DarwinWindowBounds,
       ): boolean | undefined {
-        return withAxWindow(pid, windowTitle, (_appEl, winEl) => {
+        return withAxWindow(pid, windowTitle, bounds, (_appEl, winEl) => {
           const fsRef = copyAxAttr(winEl, "AXFullScreen");
           if (fsRef === 0n) return undefined;
           try {
@@ -1265,11 +1380,12 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
         pid: number,
         windowTitle: string,
         fullscreen: boolean,
+        bounds?: DarwinWindowBounds,
       ): boolean {
         const boolRef = fullscreen ? kCFBooleanTrueRef : kCFBooleanFalseRef;
         if (boolRef === 0n) return false;
         return (
-          withAxWindow(pid, windowTitle, (_appEl, winEl) => {
+          withAxWindow(pid, windowTitle, bounds, (_appEl, winEl) => {
             const err = axS.AXUIElementSetAttributeValue(
               winEl,
               cfStr("AXFullScreen"),
@@ -1287,9 +1403,10 @@ export function loadDarwinNativeApi(): DarwinNativeApi | null {
         y: number,
         width: number,
         height: number,
+        bounds?: DarwinWindowBounds,
       ): boolean {
         return (
-          withAxWindow(pid, windowTitle, (_appEl, winEl) => {
+          withAxWindow(pid, windowTitle, bounds, (_appEl, winEl) => {
             const ptBuf = new Float64Array([x, y]);
             const szBuf = new Float64Array([width, height]);
             const posVal = axS.AXValueCreate(K_AX_VALUE_TYPE_CGPOINT, ptBuf);

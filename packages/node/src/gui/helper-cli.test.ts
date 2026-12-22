@@ -64,6 +64,28 @@ describe("N-20 the helper's entry point", () => {
       }),
     ).toBe(2);
     expect(outOther.text()).toContain("another user");
+
+    const outSelf = io();
+    expect(
+      await main(["--socket", "\\\\.\\pipe\\bokybot-gui-alice"], {
+        env: {},
+        io: outSelf,
+        platform: "win32",
+        win32PipeOps: { inspectPipe: () => "self" },
+      }),
+    ).toBe(2);
+    expect(outSelf.text()).toContain("already listening");
+
+    const outErr = io();
+    expect(
+      await main(["--socket", "\\\\.\\pipe\\bokybot-gui-alice"], {
+        env: {},
+        io: outErr,
+        platform: "win32",
+        win32PipeOps: { inspectPipe: () => "error" },
+      }),
+    ).toBe(2);
+    expect(outErr.text()).toContain("unable to verify");
   });
 
   test("backendFor selects Win32Backend on win32 and DarwinBackend on darwin", async () => {
