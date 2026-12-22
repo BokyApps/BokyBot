@@ -789,3 +789,74 @@ test("SecurityApprovalsPanel preserves `this` binding when calling class-based c
     expect(q.getByText(/Automatic/)).toBeTruthy();
   });
 });
+
+test("SecurityApprovalsPanel displays the chosen Approval model for both harness and API brains, plus Auto (recommended)", async () => {
+  // Harness brain with explicit model resolved against brain.list label + model display name.
+  const h1 = hub();
+  h1.client.request = async (method) => {
+    if (String(method) === "brain.approval.get") {
+      return {
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "a-work",
+          model: "haiku",
+        },
+      } as never;
+    }
+    if (String(method) === "brain.list") {
+      return {
+        brains: [
+          {
+            id: "harness:claude-code:a-work",
+            ref: {
+              kind: "harness",
+              runtimeId: "claude-code",
+              accountId: "a-work",
+            },
+            label: "Claude Code – Claude Work",
+            ready: true,
+            models: [{ id: "haiku", label: "Haiku", reasoning: [] }],
+          },
+        ],
+      } as never;
+    }
+    return {} as never;
+  };
+  const q1 = await mount(h1);
+  await rtl.waitFor(() => {
+    expect(q1.getByText("Claude Code – Claude Work · Haiku")).toBeTruthy();
+  });
+
+  // API brain with Auto (recommended) model omitted.
+  await rtl.act(async () => rtl.cleanup());
+  const h2 = hub();
+  h2.client.request = async (method) => {
+    if (String(method) === "brain.approval.get") {
+      return {
+        brain: {
+          kind: "api",
+          providerId: "prv_gemini00001",
+        },
+      } as never;
+    }
+    if (String(method) === "brain.list") {
+      return {
+        brains: [
+          {
+            id: "api:prv_gemini00001",
+            ref: { kind: "api", providerId: "prv_gemini00001" },
+            label: "Google Gemini",
+            ready: true,
+            models: [{ id: "models/gemini-3.5-flash-lite", reasoning: [] }],
+          },
+        ],
+      } as never;
+    }
+    return {} as never;
+  };
+  const q2 = await mount(h2);
+  await rtl.waitFor(() => {
+    expect(q2.getByText("Google Gemini · Auto (recommended)")).toBeTruthy();
+  });
+});

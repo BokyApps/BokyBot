@@ -1478,8 +1478,9 @@ export const ClientToHub = {
   ),
   /**
    * OB-88: set or clear the Approval brain. Owner only, needs a recent sign-in. Accepts a
-   * ready Claude Code or Codex account, or a tested API provider with one of its enabled
-   * models; other harnesses are refused. null resets to Automatic.
+   * ready Claude Code, Codex or Grok account, or a tested API provider, each with an optional
+   * specific chat model (omitting `model` uses Auto/recommended); other harnesses and
+   * non-chat/decision/retired models are refused. null resets to Automatic.
    */
   "brain.approval.set": request(
     z.object({ brain: BotBrain.nullable() }),

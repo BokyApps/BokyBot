@@ -238,13 +238,22 @@ function describePolicyChange(
 
 function describeBrain(raw: unknown, s: ConfigState, u: UserId): string {
   const b = objectOf(raw);
+  const model =
+    typeof b.model === "string" && b.model.trim() !== ""
+      ? nameOf(b.model)
+      : undefined;
   if (b.kind === "api") {
-    return `${providerNameOf(s, u, b.providerId)} · ${String(b.model ?? "")}`;
+    const provider = providerNameOf(s, u, b.providerId);
+    return model ? `${provider} · ${model}` : `${provider} (Auto)`;
   }
   const rt = runtimeName(b.runtimeId);
   const { aid, label } = acctLabelOf(s, b.runtimeId, b.accountId);
-  if (label) return `${rt} (${nameOf(label)})`;
-  return aid !== "" && aid !== "default" ? `${rt} (${nameOf(aid)})` : rt;
+  const base = label
+    ? `${rt} (${nameOf(label)})`
+    : aid !== "" && aid !== "default"
+      ? `${rt} (${nameOf(aid)})`
+      : rt;
+  return model ? `${base} · ${model}` : base;
 }
 
 const PRESET_RANK = { cautious: 0, balanced: 1, full_access: 2 } as const;
@@ -862,9 +871,11 @@ async function snapshot(
       call("reasoning.default.get"),
     ]);
     const ab = objectOf(approval).brain;
+    const approvalBrain = ab == null ? null : (ab as BotBrain);
     out.settings = {
       approvalMode: options.user(userId)?.approvalMode ?? DEFAULT_APPROVAL_MODE,
-      approvalBrain: ab == null ? null : brainId(ab as BotBrain),
+      approvalBrain: approvalBrain == null ? null : brainId(approvalBrain),
+      approvalModel: approvalBrain?.model ?? null,
       defaultReasoning: objectOf(reasoning).effort ?? null,
       hub: hub as HubSettings,
     };

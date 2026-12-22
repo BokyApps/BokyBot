@@ -845,4 +845,101 @@ describe("Option 1: multi-brain Automatic fallback, hilda repro, user-api fallba
     h.sec.approvals.close();
     h.storage.close();
   });
+
+  test("explicit Claude Code Approval Brain passes the exact pinned model to the harness runner", async () => {
+    const runs: HarnessRun[] = [];
+    const h = setup({
+      noModels: true,
+      managed: async (id) => `/managed/${id}`,
+      harnessScan: async () => [
+        {
+          id: "claude-code",
+          adapter: "ready",
+          accounts: [{ id: "default", ready: true, refused: false }],
+        },
+      ],
+      harnessRun: async (r) => {
+        runs.push(r);
+        return { code: 0, stdout: "ALLOW" };
+      },
+    });
+    h.storage.runtimeSettings.setEnabled("claude-code", true);
+    h.storage.runtimeSettings.setApprovalBrain({
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+      model: "haiku",
+    });
+
+    const verdict = await h.sec.approvals.authorize(h.destructiveCall());
+    expect(verdict).toEqual({ decision: "allow", via: "model" });
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.argv[0]).toBe("/managed/claude-code");
+    expect(runs[0]?.argv[runs[0].argv.indexOf("--model") + 1]).toBe("haiku");
+
+    h.sec.approvals.close();
+    h.storage.close();
+  });
+
+  test("explicit API Approval Brain with Auto (model omitted) picks the recommended eligible chat model", async () => {
+    const h = setup({
+      approvalScript: [reply({ text: "ALLOW" })],
+      botScript: [reply({ text: "DENY: should not ask bot" })],
+    });
+    h.storage.providers.update(h.alice.user.id, h.alice.provider.id, {
+      models: [
+        "models/gemini-4-argon",
+        "models/gemini-decision-2",
+        "models/gemini-flash-latest",
+      ],
+      modelFilter: {
+        mode: "only",
+        ids: [
+          "models/gemini-4-argon",
+          "models/gemini-decision-2",
+          "models/gemini-flash-latest",
+        ],
+      },
+    });
+    h.storage.runtimeSettings.setApprovalBrain({
+      kind: "api",
+      providerId: h.alice.provider.id,
+    });
+
+    const verdict = await h.sec.approvals.authorize(h.destructiveCall());
+    expect(verdict).toEqual({ decision: "allow", via: "model" });
+    expect(h.approvalRefs).toEqual([
+      {
+        providerId: h.alice.provider.id,
+        model: "models/gemini-flash-latest",
+      },
+    ]);
+
+    h.sec.approvals.close();
+    h.storage.close();
+  });
+
+  test("stale retired or decision Approval Brain model in storage is skipped fail-closed", async () => {
+    const h = setup({
+      noModels: true,
+      approvalScript: [reply({ text: "ALLOW" })],
+    });
+    h.storage.runtimeSettings.setApprovalBrain({
+      kind: "api",
+      providerId: h.alice.provider.id,
+      model: "models/gemini-4-argon",
+    });
+
+    const waiting = h.sec.approvals.authorize(h.destructiveCall());
+    await new Promise((r) => setTimeout(r, 20));
+    const pending = h.storage.approvals.list(h.alice.user.id, {
+      status: "pending",
+    });
+    expect(pending).toHaveLength(1);
+    expect(h.approvalRefs).toEqual([]);
+
+    h.sec.approvals.close();
+    expect((await waiting).decision).toBe("deny");
+    h.storage.close();
+  });
 });

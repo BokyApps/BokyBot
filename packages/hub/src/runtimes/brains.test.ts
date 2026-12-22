@@ -933,3 +933,117 @@ test("brain.list hides harnesses that are neither installed nor configured, whil
     [`api:${h.provider.id}`, true, undefined],
   ]);
 });
+
+test("brain.approval.set saves and clears specific models on both harness and API brains, rejecting non-chat/decision/retired/flag models", async () => {
+  const h = setup([ready("claude-code"), ready("codex"), ready("grok")]);
+  h.storage.providers.update(h.owner.user.id, h.provider.id, {
+    models: [
+      "deepseek-chat",
+      "deepseek-reasoner",
+      "text-embedding-3-large",
+      "models/gemini-4-argon",
+      "models/gemini-2.5-flash-image",
+      "~typesafe/jev-latest",
+      "models/gemini-decision-2",
+    ],
+  });
+
+  // Pin a specific Claude Code model, verify persistence & audit log, then clear back to Auto.
+  const pinnedClaude: BotBrain = {
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "default",
+    model: "haiku",
+  };
+  expect(await h.call("brain.approval.set", { brain: pinnedClaude })).toEqual({
+    brain: pinnedClaude,
+  });
+  expect((await h.call("brain.approval.get", {})).brain).toEqual(pinnedClaude);
+  const audits = h.storage.audit.list(h.owner.user.id, {
+    kind: "brain.approval",
+    limit: 10,
+  });
+  expect(
+    audits.some(
+      (row) =>
+        (row.detail as Record<string, unknown> | undefined)?.model === "haiku",
+    ),
+  ).toBe(true);
+
+  const autoClaude: BotBrain = {
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "default",
+  };
+  expect(await h.call("brain.approval.set", { brain: autoClaude })).toEqual({
+    brain: autoClaude,
+  });
+  expect((await h.call("brain.approval.get", {})).brain).toEqual(autoClaude);
+
+  // Pin a specific API model, then clear back to Auto (recommended) on the same provider.
+  const pinnedApi: BotBrain = {
+    kind: "api",
+    providerId: h.provider.id,
+    model: "deepseek-reasoner",
+  };
+  expect(await h.call("brain.approval.set", { brain: pinnedApi })).toEqual({
+    brain: pinnedApi,
+  });
+  const autoApi: BotBrain = {
+    kind: "api",
+    providerId: h.provider.id,
+  };
+  expect(await h.call("brain.approval.set", { brain: autoApi })).toEqual({
+    brain: autoApi,
+  });
+  expect((await h.call("brain.approval.get", {})).brain).toEqual(autoApi);
+
+  // Reject non-chat, retired, decision-only, and flag-shaped models for both API and harness brains.
+  for (const badModel of [
+    "text-embedding-3-large",
+    "models/gemini-4-argon",
+    "models/gemini-2.5-flash-image",
+    "~typesafe/jev-latest",
+    "models/gemini-decision-2",
+  ]) {
+    const err = await h.failure(() =>
+      h.call("brain.approval.set", {
+        brain: { kind: "api", providerId: h.provider.id, model: badModel },
+      }),
+    );
+    expect(err.code).toBe(ErrorCode.InvalidParams);
+  }
+  for (const badHarnessModel of [
+    "--evil-flag",
+    "bad model",
+    "gemini-4-argon",
+    "~typesafe/jev-latest",
+    "text-embedding-3-large",
+  ]) {
+    const err = await h.failure(() =>
+      h.call("brain.approval.set", {
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: badHarnessModel,
+        },
+      }),
+    );
+    expect(err.code).toBe(ErrorCode.InvalidParams);
+  }
+
+  // Reject Auto on an API provider that has ONLY non-chat / decision models enabled.
+  h.storage.providers.update(h.owner.user.id, h.provider.id, {
+    modelFilter: {
+      mode: "only",
+      ids: ["~typesafe/jev-latest", "models/gemini-4-argon"],
+    },
+  });
+  const noEligibleErr = await h.failure(() =>
+    h.call("brain.approval.set", {
+      brain: { kind: "api", providerId: h.provider.id },
+    }),
+  );
+  expect(noEligibleErr.code).toBe(ErrorCode.InvalidParams);
+});

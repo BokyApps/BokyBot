@@ -13,6 +13,7 @@ import { join } from "node:path";
 import {
   type Bot,
   type BotBrain,
+  isApprovalChatModel,
   type ManagedRuntimeId,
   normalizeBrain,
   ReasoningEffort,
@@ -136,6 +137,7 @@ function candidateForBrain(
   if (rawModel.startsWith("-")) return null;
   const model = rawModel.trim();
   if (!MODEL_ID.test(model)) return null;
+  if (brain.model && !isApprovalChatModel(model)) return null;
   const reasoning = brain.reasoning
     ? ReasoningEffort.safeParse(brain.reasoning)
     : null;
@@ -332,7 +334,7 @@ const USAGE =
 const TRANSIENT =
   /(ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|network error|socket hang up|service unavailable|bad gateway|gateway timeout|\b502\b|\b503\b|\b504\b)/i;
 const MODEL_UNAVAILABLE =
-  /(model_not_found|model_not_in_accessible_catalog|not supported when using Codex)/i;
+  /(model_not_found|model_not_in_accessible_catalog|not supported when using Codex|invalid model|unknown model|model ['"`]?[^\n'"`]+['"`]? (?:not found|does not exist|is not available))/i;
 
 function infraFailure(
   stdout: string,

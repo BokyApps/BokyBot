@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { hasControlChars, LIMITS } from "./common.ts";
-import { OPENROUTER_DECISION_MODELS } from "./computer-use.ts";
+import {
+  isGoogleGeminiDecisionModel,
+  isOpenRouterDecisionModel,
+  OPENROUTER_DECISION_MODELS,
+} from "./computer-use.ts";
 
 export const ModelFilter = z.object({
   mode: z.enum(["all_except", "only"]),
@@ -59,8 +63,39 @@ const LEGACY_GEMINI_CHAT_PATTERNS: readonly RegExp[] = [
 const NON_CHAT_MODEL =
   /(?:^|[/._-])(?:embed|embeddings|embedding|tts|whisper|dall-e|imagen|moderation|rerank|realtime|audio|transcribe|speech|sora|veo|image|live|lyria|robotics|aqa|deep-research|antigravity|computer-use|decision|nano-banana|genie)(?:$|[/._-])/i;
 
+const RETIRED_APPROVAL_MODEL = /(?:^|[/._-])gemini-4-argon(?:$|[/._-])/i;
+
 export function isChatModel(model: string): boolean {
   return !NON_CHAT_MODEL.test(model);
+}
+
+export function isRetiredApprovalModel(model: string): boolean {
+  return RETIRED_APPROVAL_MODEL.test(model.trim());
+}
+
+/**
+ * Returns a plain-English rejection reason when a model must not be used for the
+ * Approval brain (decision-only, non-chat, or retired models), or `null` when eligible.
+ */
+export function approvalModelRejectionReason(model: string): string | null {
+  const trimmed = model.trim();
+  if (isOpenRouterDecisionModel(trimmed)) {
+    return "approval brain: OpenRouter Decision models use /api/v1/decisions and belong in the Computer Use brain slot";
+  }
+  if (isGoogleGeminiDecisionModel(trimmed)) {
+    return "approval brain: Gemini Decision models do not support chat completions and belong in the Computer Use brain slot";
+  }
+  if (!isChatModel(trimmed)) {
+    return "approval brain: only chat models can be used as the Approval brain";
+  }
+  if (isRetiredApprovalModel(trimmed)) {
+    return "approval brain: retired models cannot be used as the Approval brain";
+  }
+  return null;
+}
+
+export function isApprovalChatModel(model: string): boolean {
+  return approvalModelRejectionReason(model) === null;
 }
 
 export function curatedChatModels(

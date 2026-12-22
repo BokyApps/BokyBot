@@ -955,4 +955,44 @@ describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, 
     const judge = createModelJudge({ provider: () => resolver.anyManaged() });
     expect(await judge(input(codexBot))).toEqual({ verdict: "allow" });
   });
+
+  test("explicit Grok model is enforced and decision/non-chat/retired models fail closed in forBrain", async () => {
+    const runs: HarnessRun[] = [];
+    const resolver = harnessJudgeResolver({
+      binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+      enabled: () => true,
+      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+      run: async (r) => {
+        runs.push(r);
+        return { code: 0, stdout: "ALLOW" };
+      },
+    });
+    const judge = createModelJudge({
+      provider: () =>
+        resolver.forBrain({
+          kind: "harness",
+          runtimeId: "grok",
+          accountId: "default",
+          model: "grok-4.6",
+        }),
+    });
+    expect(await judge(input(claudeBot))).toEqual({ verdict: "allow" });
+    expect(runs[0]?.argv[runs[0].argv.indexOf("--model") + 1]).toBe("grok-4.6");
+
+    // Non-chat, decision-only, and retired explicit models are refused fail-closed.
+    for (const model of [
+      "gemini-4-argon",
+      "text-embedding-3-large",
+      "gemini-decision-2",
+    ]) {
+      expect(
+        resolver.forBrain({
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model,
+        }),
+      ).toBeNull();
+    }
+  });
 });

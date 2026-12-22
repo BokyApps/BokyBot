@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 import {
+  approvalModelRejectionReason,
   curatedChatModels,
   defaultModelFilter,
   enabledModels,
+  isApprovalChatModel,
   isChatModel,
+  isRetiredApprovalModel,
   ModelFilter,
 } from "./model-filter.ts";
 
@@ -139,5 +142,40 @@ test("Google Gemini API catalogs curate working modern chat models and exclude r
   expect(filtered.ids).not.toContain("models/gemini-decision-2");
   expect(curatedChatModels(geminiCatalog)[0]).toBe(
     "models/gemini-flash-latest",
+  );
+});
+
+test("approval model eligibility rejects decision-only, non-chat, and retired models while allowing chat models", () => {
+  for (const ok of [
+    "haiku",
+    "sonnet",
+    "opus",
+    "claude-haiku-4-5-20251001",
+    "gpt-5.6-luna",
+    "grok-4.7",
+    "models/gemini-3.5-flash-lite",
+    "anthropic/claude-haiku-4-5",
+  ]) {
+    expect(isApprovalChatModel(ok)).toBe(true);
+    expect(approvalModelRejectionReason(ok)).toBeNull();
+  }
+
+  expect(isApprovalChatModel("~typesafe/jev-latest")).toBe(false);
+  expect(approvalModelRejectionReason("~typesafe/jev-latest")).toMatch(
+    /Computer Use/i,
+  );
+  expect(isApprovalChatModel("models/gemini-decision-2")).toBe(false);
+  expect(approvalModelRejectionReason("models/gemini-decision-2")).toMatch(
+    /Computer Use/i,
+  );
+  expect(isApprovalChatModel("text-embedding-3-large")).toBe(false);
+  expect(approvalModelRejectionReason("models/gemini-2.5-flash-image")).toMatch(
+    /chat models/i,
+  );
+  expect(isApprovalChatModel("models/antigravity-preview-05-2026")).toBe(false);
+  expect(isRetiredApprovalModel("models/gemini-4-argon")).toBe(true);
+  expect(isApprovalChatModel("models/gemini-4-argon")).toBe(false);
+  expect(approvalModelRejectionReason("models/gemini-4-argon")).toMatch(
+    /retired/i,
   );
 });
