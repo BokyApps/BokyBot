@@ -53,6 +53,103 @@ export const priceOf = (
   model: string,
 ): ModelPrice | undefined => table[model];
 
+const GEMINI_DECISION_PRICE: ModelPrice = {
+  input: 0.3,
+  output: 2.5,
+  cachedInput: 0.03,
+};
+
+const TYPESAFE_JEV_PRICE: ModelPrice = {
+  input: 0.2,
+  output: 0.8,
+  cachedInput: 0.02,
+};
+
+/** Built-in per-million-token USD pricing for Computer Use / Decisions API models. */
+export const COMPUTER_USE_MODEL_PRICES: PriceTable = {
+  "gemini-decision-2": GEMINI_DECISION_PRICE,
+  "models/gemini-decision-2": GEMINI_DECISION_PRICE,
+  "google/gemini-decision-2": GEMINI_DECISION_PRICE,
+  "~google/gemini-decision-2": GEMINI_DECISION_PRICE,
+  "gemini-decision-latest": GEMINI_DECISION_PRICE,
+  "models/gemini-decision-latest": GEMINI_DECISION_PRICE,
+  "google/gemini-decision-latest": GEMINI_DECISION_PRICE,
+  "~google/gemini-decision-latest": GEMINI_DECISION_PRICE,
+  "typesafe/jev-1.16": TYPESAFE_JEV_PRICE,
+  "~typesafe/jev-1.16": TYPESAFE_JEV_PRICE,
+  "typesafe/jev-latest": TYPESAFE_JEV_PRICE,
+  "~typesafe/jev-latest": TYPESAFE_JEV_PRICE,
+  "jev-1.16": TYPESAFE_JEV_PRICE,
+  "jev-latest": TYPESAFE_JEV_PRICE,
+};
+
+/**
+ * Looks up a Computer Use model price from an optional operator price table first,
+ * falling back to built-in Decisions API model pricing (`gemini-decision-*`, `jev-*`).
+ */
+export function computerUsePriceOf(
+  model: string,
+  table?: PriceTable,
+): ModelPrice | undefined {
+  const id = model.trim();
+  if (!id) return undefined;
+  if (table?.[id]) return table[id];
+  const lower = id.toLowerCase();
+  if (COMPUTER_USE_MODEL_PRICES[lower]) return COMPUTER_USE_MODEL_PRICES[lower];
+  const stripped = lower
+    .replace(/^~/, "")
+    .replace(/^(?:models|google|typesafe)\//, "");
+  if (table?.[stripped]) return table[stripped];
+  if (COMPUTER_USE_MODEL_PRICES[stripped]) {
+    return COMPUTER_USE_MODEL_PRICES[stripped];
+  }
+  if (/^gemini-decision-[a-z0-9._-]+$/.test(stripped)) {
+    return GEMINI_DECISION_PRICE;
+  }
+  if (/^jev-[a-z0-9._-]+$/.test(stripped)) {
+    return TYPESAFE_JEV_PRICE;
+  }
+  return undefined;
+}
+
+/**
+ * Resolves USD cost for a Computer Use usage record: prefers an explicit provider-reported
+ * `costUsd` when present, otherwise computes cost from token counts via `computerUsePriceOf`.
+ */
+export function computerUseCostUsd(
+  usage:
+    | {
+        model: string;
+        inputTokens: number;
+        outputTokens: number;
+        cachedInputTokens?: number | undefined;
+        costUsd?: number | undefined;
+      }
+    | undefined,
+  table?: PriceTable,
+): number | undefined {
+  if (!usage) return undefined;
+  if (
+    typeof usage.costUsd === "number" &&
+    Number.isFinite(usage.costUsd) &&
+    usage.costUsd >= 0
+  ) {
+    return usage.costUsd;
+  }
+  const price = computerUsePriceOf(usage.model, table);
+  if (!price) return undefined;
+  return moneyOf(
+    {
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      ...(usage.cachedInputTokens !== undefined
+        ? { cachedInputTokens: usage.cachedInputTokens }
+        : {}),
+    },
+    price,
+  ).total;
+}
+
 export interface RunMoney {
   input: number;
   output: number;
@@ -80,7 +177,8 @@ export function moneyOf(usage: Usage | undefined, price: ModelPrice): RunMoney {
 
 export function formatMoney(usd: number): string {
   if (!(usd > 0)) return "$0";
-  const fixed = usd.toFixed(4);
+  const decimals = usd < 0.0001 ? 6 : 4;
+  const fixed = usd.toFixed(decimals);
   const trimmed = fixed.includes(".")
     ? fixed.replace(TRAILING_ZEROS_RE, "").replace(TRAILING_DOT_RE, "")
     : fixed;

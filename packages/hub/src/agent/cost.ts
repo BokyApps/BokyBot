@@ -25,11 +25,21 @@ export function costOf(usage: Usage | undefined): RunCost {
   return { inputTokens, outputTokens, total: inputTokens + outputTokens };
 }
 
+function cleanModelLabel(model: string): string {
+  let out = "";
+  for (let i = 0; i < model.length; i++) {
+    const c = model.charCodeAt(i);
+    out += c <= 0x1f || c === 0x7f ? " " : model[i];
+  }
+  return out.replace(/\s+/g, " ").trim() || "unknown";
+}
+
 export function costNote(
   run: RunCost,
   sessionTotal: number,
   budget: number,
   money?: CostMoney,
+  computerUse?: Usage["computerUse"],
 ): string {
   const runPart = `${run.inputTokens} in / ${run.outputTokens} out${money ? ` (${formatMoney(money.run.total)})` : ""}`;
   const session =
@@ -41,7 +51,11 @@ export function costNote(
       ? `${session} (${formatMoney(money.session.total)} of ~${formatMoney(money.budget)})`
       : `${session} (${formatMoney(money.session.total)})`
     : session;
-  return `cost: this run ${runPart}; ${sessionPart}`;
+  const cuPart =
+    computerUse && positiveInt(computerUse.calls) > 0
+      ? `; computer use: ${positiveInt(computerUse.calls)} calls, ${positiveInt(computerUse.inputTokens)} in / ${positiveInt(computerUse.outputTokens)} out (${formatMoney(computerUse.costUsd ?? 0)}) on ${cleanModelLabel(computerUse.model)}`
+      : "";
+  return `cost: this run ${runPart}; ${sessionPart}${cuPart}`;
 }
 
 export const budgetExhausted = (budget: number) => ({

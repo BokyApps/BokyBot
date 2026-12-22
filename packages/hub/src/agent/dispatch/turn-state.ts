@@ -2,11 +2,68 @@
 import {
   type Attachment,
   type BridgeReadScope,
+  type ComputerUseUsage,
   MAX_MESSAGE_DESKTOPS,
   type MessageDesktop,
   type Run,
   type TrustSource,
 } from "@bokybot/protocol";
+
+export interface LogicalDisplaySize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export function mergeComputerUseUsage(
+  current: ComputerUseUsage | undefined,
+  delta: ComputerUseUsage,
+): ComputerUseUsage | undefined {
+  const calls = Math.max(0, Math.trunc(delta.calls));
+  const inputTokens = Math.max(0, Math.trunc(delta.inputTokens));
+  const outputTokens = Math.max(0, Math.trunc(delta.outputTokens));
+  const cached =
+    delta.cachedInputTokens !== undefined && delta.cachedInputTokens > 0
+      ? Math.trunc(delta.cachedInputTokens)
+      : 0;
+  const cost =
+    typeof delta.costUsd === "number" &&
+    Number.isFinite(delta.costUsd) &&
+    delta.costUsd >= 0
+      ? delta.costUsd
+      : undefined;
+  if (
+    calls === 0 &&
+    inputTokens === 0 &&
+    outputTokens === 0 &&
+    !(cost !== undefined && cost > 0)
+  ) {
+    return current ? { ...current } : undefined;
+  }
+  const model = delta.model.trim() || current?.model || "unknown";
+  if (!current) {
+    return {
+      model,
+      calls,
+      inputTokens,
+      outputTokens,
+      ...(cached > 0 ? { cachedInputTokens: cached } : {}),
+      ...(cost !== undefined ? { costUsd: cost } : {}),
+    };
+  }
+  const nextCached = (current.cachedInputTokens ?? 0) + cached;
+  const nextCost =
+    current.costUsd !== undefined || cost !== undefined
+      ? (current.costUsd ?? 0) + (cost ?? 0)
+      : undefined;
+  return {
+    model,
+    calls: current.calls + calls,
+    inputTokens: current.inputTokens + inputTokens,
+    outputTokens: current.outputTokens + outputTokens,
+    ...(nextCached > 0 ? { cachedInputTokens: nextCached } : {}),
+    ...(nextCost !== undefined ? { costUsd: nextCost } : {}),
+  };
+}
 
 export interface TurnProvenance {
   readonly trigger: Run["trigger"];
@@ -49,6 +106,8 @@ export class TurnState {
   #subagentsStarted = 0;
   #delegating = 0;
   #handoffStarted = false;
+  #computerUseUsage: ComputerUseUsage | undefined;
+  readonly #displaySizes = new Map<string, LogicalDisplaySize>();
   readonly #decisions: Record<CallDecision, number> = {
     allowed: 0,
     approved: 0,
@@ -162,5 +221,45 @@ export class TurnState {
   }
   get decisions(): Readonly<Record<CallDecision, number>> {
     return { ...this.#decisions };
+  }
+
+  recordComputerUseUsage(delta: ComputerUseUsage): void {
+    this.#computerUseUsage = mergeComputerUseUsage(
+      this.#computerUseUsage,
+      delta,
+    );
+  }
+
+  get computerUseUsage(): ComputerUseUsage | undefined {
+    return this.#computerUseUsage ? { ...this.#computerUseUsage } : undefined;
+  }
+
+  getLogicalDisplaySize(
+    deviceKey: string,
+    display?: string,
+  ): LogicalDisplaySize | undefined {
+    const key = `${deviceKey}::${display?.trim() || "__primary__"}`;
+    const found = this.#displaySizes.get(key);
+    return found ? { width: found.width, height: found.height } : undefined;
+  }
+
+  setLogicalDisplaySize(
+    deviceKey: string,
+    display: string | undefined,
+    size: LogicalDisplaySize,
+  ): void {
+    if (
+      !Number.isFinite(size.width) ||
+      !Number.isFinite(size.height) ||
+      size.width <= 0 ||
+      size.height <= 0
+    ) {
+      return;
+    }
+    const key = `${deviceKey}::${display?.trim() || "__primary__"}`;
+    this.#displaySizes.set(key, {
+      width: Math.round(size.width),
+      height: Math.round(size.height),
+    });
   }
 }

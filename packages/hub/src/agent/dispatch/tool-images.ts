@@ -108,7 +108,10 @@ function fitPng(bytes: Uint8Array): Fitted {
         edge === longest
           ? decoded
           : resizeRgba(decoded, width * scale, height * scale);
-      const encoded = encodePngRgba(image, { level: 6, rgb: true });
+      let encoded = encodePngRgba(image, { level: 2, rgb: true });
+      if (encoded.byteLength > MAX_IMAGE_BYTES) {
+        encoded = encodePngRgba(image, { level: 6, rgb: true });
+      }
       if (encoded.byteLength <= MAX_IMAGE_BYTES) {
         return {
           bytes: encoded,

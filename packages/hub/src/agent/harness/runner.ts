@@ -305,6 +305,10 @@ export async function executeRuntime(
   const { runtimeId } = brain;
   const { state, delegation } = ctx;
   const usage: Usage = { inputTokens: 0, outputTokens: 0 };
+  const runUsage = (): Usage =>
+    state.computerUseUsage
+      ? { ...usage, computerUse: state.computerUseUsage }
+      : usage;
   const { putStep: put, note } = createRunTraceWriters({
     storage,
     stream,
@@ -321,7 +325,7 @@ export async function executeRuntime(
   };
   const fail = (code: string, message: string) => {
     note("error", message);
-    return finish(userId, runId, "failed", { code, message }, usage);
+    return finish(userId, runId, "failed", { code, message }, runUsage());
   };
   const stopped = () =>
     timedOut()
@@ -333,9 +337,9 @@ export async function executeRuntime(
             code: "timeout",
             message: `the run took longer than ${maxRunMs} ms`,
           },
-          usage,
+          runUsage(),
         )
-      : finish(userId, runId, "cancelled", undefined, usage);
+      : finish(userId, runId, "cancelled", undefined, runUsage());
 
   const runtimeOptions = options.runtimes;
   const adapter = runtimeOptions?.registry.get(runtimeId);
@@ -1112,14 +1116,14 @@ export async function executeRuntime(
   }
   const rawAnswer = text.trim();
   if (rawAnswer === "" && hasQueuedHandoff(runId)) {
-    return finish(userId, runId, "succeeded", undefined, usage);
+    return finish(userId, runId, "succeeded", undefined, runUsage());
   }
   if (
     !delegation &&
     (run.trigger === "proactive" || run.trigger === "routine") &&
     isSilentReply(rawAnswer)
   ) {
-    return finish(userId, runId, "succeeded", undefined, usage);
+    return finish(userId, runId, "succeeded", undefined, runUsage());
   }
   const hasScheduledCheckin =
     !delegation &&
@@ -1151,7 +1155,7 @@ export async function executeRuntime(
     state,
     maxAttachments: MAX_ATTACHMENTS,
     finishOk: (ans) =>
-      finish(userId, runId, "succeeded", undefined, usage, ans),
+      finish(userId, runId, "succeeded", undefined, runUsage(), ans),
     logger,
     afterRun: options.afterRun,
   });

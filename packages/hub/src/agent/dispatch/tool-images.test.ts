@@ -190,6 +190,35 @@ test("H1: a screenshot over the byte cap shrinks to fit it and reports its scale
   expect(imageScaleNote([image])).toContain("1300x900");
 });
 
+test("fitPng re-encodes bloated PNGs at level 2 first (falling back to level 6 only over MAX_IMAGE_BYTES) without unnecessary shrinking", async () => {
+  const width = 1600;
+  const height = 900;
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const o = (y * width + x) * 4;
+      data[o] = (x >> 2) & 0xff;
+      data[o + 1] = (y >> 2) & 0xff;
+      data[o + 2] = ((x + y) >> 3) & 0xff;
+      data[o + 3] = 255;
+    }
+  }
+  const bloatedPng = encodePngRgba({ width, height, data }, { level: 0 });
+  const level2Png = encodePngRgba(
+    { width, height, data },
+    { level: 2, rgb: true },
+  );
+  expect(bloatedPng.byteLength).toBeGreaterThan(MAX_IMAGE_BYTES);
+  expect(level2Png.byteLength).toBeLessThanOrEqual(MAX_IMAGE_BYTES);
+
+  const image = await load(bloatedPng);
+  if (!image) throw new Error("expected fitted image");
+  expect(image.bytes.byteLength).toBe(level2Png.byteLength);
+  expect(image.width).toBe(width);
+  expect(image.height).toBe(height);
+  expect(imageScaleNote([image])).toBe("");
+});
+
 const loaded = (over: Partial<LoadedToolImage> = {}): LoadedToolImage => {
   const bytes = makePng(8, 8);
   return {

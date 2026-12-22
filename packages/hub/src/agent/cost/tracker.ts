@@ -18,7 +18,12 @@ import {
   costOf,
 } from "../cost.ts";
 import { errorName } from "../dispatch/util.ts";
-import { moneyOf, type PriceTable, priceOf } from "../prices.ts";
+import {
+  computerUseCostUsd,
+  moneyOf,
+  type PriceTable,
+  priceOf,
+} from "../prices.ts";
 
 export interface SpendHandle {
   parent: () => number;
@@ -109,6 +114,17 @@ export function createCostAccounting(
       const run = storage.runs.get(userId, runId);
       if (!run) return;
       const index = storage.traceSteps.listForRun(userId, runId).at(-1)?.index;
+      const cuCost =
+        usage.computerUse && usage.computerUse.calls > 0
+          ? computerUseCostUsd(usage.computerUse, prices)
+          : undefined;
+      const cuForNote =
+        usage.computerUse && usage.computerUse.calls > 0
+          ? {
+              ...usage.computerUse,
+              ...(cuCost !== undefined ? { costUsd: cuCost } : {}),
+            }
+          : undefined;
       stream.commit((emit) => {
         const step = storage.traceSteps.put(userId, {
           id: newId("traceStep"),
@@ -120,6 +136,7 @@ export function createCostAccounting(
             spent,
             sessionBudget,
             costMoney(priced, usage, spent),
+            cuForNote,
           ),
           runId,
           conversationId: run.conversationId,

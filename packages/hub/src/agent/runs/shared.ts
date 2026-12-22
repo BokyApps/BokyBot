@@ -23,7 +23,7 @@ import type { Storage } from "../../storage/index.ts";
 import type { Emit, EventStream } from "../../stream/index.ts";
 import { clipForModel } from "../context.ts";
 import type { CostAccounting } from "../cost/tracker.ts";
-import { costOf } from "../cost.ts";
+import { COST_RUNS, costOf } from "../cost.ts";
 import type { AuditBase, StepInput } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, fenceForModel } from "../dispatch/tainted.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
@@ -585,8 +585,28 @@ export function createRunFinisher(deps: {
     sessionTotal,
     priced,
   ): Run {
-    if (usage && sessionTotal !== undefined && costOf(usage).total > 0) {
-      cost.noteCost(userId, runId, usage, sessionTotal, priced);
+    const hasMainCost =
+      usage !== undefined &&
+      sessionTotal !== undefined &&
+      costOf(usage).total > 0;
+    const hasCuCost = (usage?.computerUse?.calls ?? 0) > 0;
+    if (usage && (hasMainCost || hasCuCost)) {
+      let effectiveSessionTotal = sessionTotal;
+      if (effectiveSessionTotal === undefined) {
+        const current = storage.runs.get(userId, runId);
+        effectiveSessionTotal = current
+          ? storage.runs
+              .list(userId, {
+                conversationId: current.conversationId,
+                limit: COST_RUNS,
+              })
+              .reduce(
+                (sum, r) => sum + (r.id === runId ? 0 : costOf(r.usage).total),
+                0,
+              ) + costOf(usage).total
+          : costOf(usage).total;
+      }
+      cost.noteCost(userId, runId, usage, effectiveSessionTotal, priced);
     }
     return stream.commit((emit) => {
       const current = storage.runs.get(userId, runId);

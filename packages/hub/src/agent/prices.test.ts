@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { formatMoney, moneyOf, parsePriceTable, priceOf } from "./prices.ts";
+import {
+  computerUseCostUsd,
+  computerUsePriceOf,
+  formatMoney,
+  moneyOf,
+  parsePriceTable,
+  priceOf,
+} from "./prices.ts";
 
 describe("DA-07 the model price table", () => {
   test("an operator's JSON table is read, and an omitted cached rate falls back to input", () => {
@@ -66,5 +73,59 @@ describe("DA-07 the model price table", () => {
     expect(formatMoney(0)).toBe("$0");
     expect(formatMoney(0.5)).toBe("$0.5");
     expect(formatMoney(0.0105)).toBe("$0.0105");
+    expect(formatMoney(0.000042)).toBe("$0.000042");
+  });
+
+  test("Computer Use model pricing resolves Gemini Decision 2 and TypeSafe Jev without billing main-brain moneyOf", () => {
+    for (const id of [
+      "gemini-decision-2",
+      "models/gemini-decision-2",
+      "google/gemini-decision-2",
+      "~google/gemini-decision-latest",
+      "typesafe/jev-1.16",
+      "~typesafe/jev-latest",
+      "jev-latest",
+    ]) {
+      expect(computerUsePriceOf(id)).toBeDefined();
+    }
+    const cost = computerUseCostUsd({
+      model: "models/gemini-decision-2",
+      inputTokens: 1_000,
+      outputTokens: 20,
+      cachedInputTokens: 200,
+    });
+    expect(cost).toBeGreaterThan(0);
+
+    // Explicit provider-reported costUsd wins when present.
+    expect(
+      computerUseCostUsd({
+        model: "typesafe/jev-1.16",
+        inputTokens: 1_000,
+        outputTokens: 20,
+        costUsd: 0.00077,
+      }),
+    ).toBe(0.00077);
+
+    // Nested `usage.computerUse` is NEVER billed by main-brain `moneyOf`.
+    const mainBrainPrice = { input: 15, output: 75, cachedInput: 1.5 };
+    const mainOnly = moneyOf(
+      { inputTokens: 1_000, outputTokens: 500 },
+      mainBrainPrice,
+    );
+    const withNestedCu = moneyOf(
+      {
+        inputTokens: 1_000,
+        outputTokens: 500,
+        computerUse: {
+          model: "models/gemini-decision-2",
+          calls: 4,
+          inputTokens: 8_000,
+          outputTokens: 120,
+          costUsd: 0.0027,
+        },
+      },
+      mainBrainPrice,
+    );
+    expect(withNestedCu).toEqual(mainOnly);
   });
 });

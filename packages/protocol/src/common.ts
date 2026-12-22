@@ -119,13 +119,26 @@ export const ErrorInfo = z.object({
 });
 export type ErrorInfo = z.infer<typeof ErrorInfo>;
 
+export const ComputerUseUsage = z.object({
+  model: z.string().min(1).max(LIMITS.name),
+  calls: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative().optional(),
+  costUsd: z.number().nonnegative().optional(),
+});
+export type ComputerUseUsage = z.infer<typeof ComputerUseUsage>;
+export const ComputerUseUsageSchema = ComputerUseUsage;
+
 export const Usage = z.object({
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
   reasoningTokens: z.number().int().nonnegative().optional(),
   cachedInputTokens: z.number().int().nonnegative().optional(),
+  computerUse: ComputerUseUsageSchema.optional(),
 });
 export type Usage = z.infer<typeof Usage>;
+export const UsageSchema = Usage;
 
 /** How dangerous a tool call is. Ordered from least to most dangerous. */
 export const Risk = z.enum(["read", "write", "exec", "destructive"]);

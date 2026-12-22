@@ -7,6 +7,7 @@ import {
   type Bot,
   type BotPermissionGrant,
   BROWSER_HELP_CALL_TIMEOUT_MS,
+  type ComputerUseUsage,
   DESKTOP_HELP_CALL_TIMEOUT_MS,
   DEVICE_ARG,
   type DeviceId,
@@ -65,6 +66,7 @@ import { SUBAGENT_TOOL } from "../subagent.ts";
 import { cleanUntrusted, safeErrorCode } from "../untrusted.ts";
 import {
   dispatchFocusClick,
+  formatComputerUseUsageLine,
   formatGroundingError,
   hasComputerUseFields,
   prepareComputerUseArgs,
@@ -79,7 +81,11 @@ import {
   type Tainted,
   taint,
 } from "./tainted.ts";
-import type { CallDecision, TurnState } from "./turn-state.ts";
+import {
+  type CallDecision,
+  mergeComputerUseUsage,
+  type TurnState,
+} from "./turn-state.ts";
 import { clip, errorName, sourceOf } from "./util.ts";
 
 export type StepInput = DistributiveOmit<
@@ -199,6 +205,86 @@ const DECISION_MAP: Record<string, CallDecision> = {
   model: "model_allowed",
   grant: "grant_allowed",
 };
+
+const SAFE_BATCH_STEP_KIND = /^[a-z][a-z0-9_]{0,31}$/;
+const SAFE_BATCH_META_KEYS = new Set([
+  "display",
+  "snapshotId",
+  "screenshot",
+  "annotate",
+  "wait",
+  "waitTimeoutMs",
+  "timeoutMs",
+]);
+const SAFE_BATCH_HANDLE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+/**
+ * Builds a safe approval/trace summary and redacted preview `args` for `gui_batch`
+ * so batches containing `{ do: "type", text: "..." }` steps summarize step counts ONLY
+ * and NEVER expose raw typed text in approval cards, judge prompts, or trace steps.
+ */
+export function prepareGuiBatchPreview(args: Record<string, unknown>): {
+  previewArgs: Record<string, unknown>;
+  summary?: string;
+} {
+  if (!Array.isArray(args.steps)) {
+    return { previewArgs: args };
+  }
+  const steps = args.steps;
+  const counts = new Map<string, number>();
+  let hasTypedStep = false;
+  for (const step of steps) {
+    if (typeof step === "object" && step !== null && !Array.isArray(step)) {
+      const rec = step as Record<string, unknown>;
+      const rawKind =
+        typeof rec.do === "string"
+          ? rec.do
+          : typeof rec.action === "string"
+            ? rec.action
+            : "";
+      const kind = SAFE_BATCH_STEP_KIND.test(rawKind) ? rawKind : "step";
+      counts.set(kind, (counts.get(kind) ?? 0) + 1);
+      if (rec.do === "type" || rec.action === "type" || "text" in rec) {
+        hasTypedStep = true;
+      }
+    } else {
+      counts.set("step", (counts.get("step") ?? 0) + 1);
+    }
+  }
+  const total = steps.length;
+  const breakdown = [...counts.entries()]
+    .map(([k, n]) => `${n} ${k}`)
+    .join(", ");
+  const stepsSummary =
+    total === 0
+      ? "0 steps"
+      : `${total} ${total === 1 ? "step" : "steps"} (${breakdown})`;
+  const summary = `gui_batch: ${stepsSummary}`;
+
+  if (!hasTypedStep) {
+    return { previewArgs: args, summary };
+  }
+
+  const safeMeta: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(args)) {
+    if (!SAFE_BATCH_META_KEYS.has(key)) continue;
+    if (
+      typeof val === "boolean" ||
+      (typeof val === "number" && Number.isFinite(val)) ||
+      (typeof val === "string" && SAFE_BATCH_HANDLE.test(val))
+    ) {
+      safeMeta[key] = val;
+    }
+  }
+  return {
+    previewArgs: {
+      ...safeMeta,
+      stepCount: total,
+      stepsSummary,
+    },
+    summary,
+  };
+}
 
 export function createToolExecutionPipeline(
   ctx: ToolPipelineContext,
@@ -492,7 +578,15 @@ export function createToolExecutionPipeline(
       deviceId = id;
     }
 
-    const argsHash = await hashArgs(valid.args);
+    const guiBatchPreview =
+      spec.name === "gui_batch"
+        ? prepareGuiBatchPreview(valid.args)
+        : undefined;
+    const previewArgs = guiBatchPreview
+      ? guiBatchPreview.previewArgs
+      : valid.args;
+
+    const argsHash = await hashArgs(previewArgs);
     const liveDefaultDeviceId = ctx.access
       ? ctx.access.prepared().defaultDeviceId
       : ctx.defaultDeviceId;
@@ -501,7 +595,7 @@ export function createToolExecutionPipeline(
     const policyDeviceId = spec.targetable
       ? (deviceId ?? effectiveDefaultDeviceId)
       : undefined;
-    let summary: string | undefined;
+    let summary: string | undefined = guiBatchPreview?.summary;
     if (!spec.targetable && hubTool?.summarize) {
       try {
         summary = hubTool.summarize(valid.args, userId);
@@ -639,7 +733,7 @@ export function createToolExecutionPipeline(
           bot: liveBot(),
           runId,
           tool: spec,
-          args: valid.args,
+          args: previewArgs,
           deviceId: policyDeviceId,
           risk: askPerson ? "read" : risk,
           ...(!askPerson && declaredRisk !== risk ? { declaredRisk } : {}),
@@ -781,6 +875,8 @@ export function createToolExecutionPipeline(
 
     // Semantic Computer Use resolution runs strictly AFTER authorize succeeds,
     // inside the audited try/catch below so errors never escape unaudited.
+    // Note: the `decision.via === undefined` shortcut applies ONLY to `gui_keyboard`, NEVER `gui_batch`.
+    let callCuUsage: ComputerUseUsage | undefined;
     const cuCtx =
       ctx.computerUse && hasComputerUseFields(spec.name, valid.args)
         ? {
@@ -794,6 +890,9 @@ export function createToolExecutionPipeline(
             router: ctx.router,
             resolver: ctx.computerUse,
             attachments: ctx.attachments,
+            onUsage: (delta: ComputerUseUsage) => {
+              callCuUsage = mergeComputerUseUsage(callCuUsage, delta);
+            },
             hasActiveScreenSession: () => {
               if (decision.via === undefined && spec.name === "gui_keyboard") {
                 return true;
@@ -809,7 +908,10 @@ export function createToolExecutionPipeline(
         : undefined;
     let outboundArgs = valid.args;
     let postGroundOpts:
-      | { locate?: string | undefined; verify?: string | undefined }
+      | {
+          locate?: string | readonly string[] | undefined;
+          verify?: string | undefined;
+        }
       | undefined;
     let endScreenCall: (() => void) | undefined;
     const ensureScreenCall = (targetDeviceId: DeviceId) => {
@@ -969,7 +1071,7 @@ export function createToolExecutionPipeline(
                 kind: "tool_call" as const,
                 callId: info.callId,
                 tool: spec.name,
-                args: valid.args,
+                args: previewArgs,
                 deviceId: info.deviceId,
                 risk: askPerson ? "read" : risk,
                 startedAt: now(),
@@ -1202,10 +1304,19 @@ export function createToolExecutionPipeline(
     const groundingNote = rawGroundingNote
       ? masked(ctx.untrustedText(masked(rawGroundingNote), found))
       : "";
-    const output = clip(
-      groundingNote ? `${cleaned}\n${groundingNote}` : cleaned,
-      LIMITS.toolOutput,
-    );
+    const cuUsageLine =
+      callCuUsage && callCuUsage.calls > 0
+        ? formatComputerUseUsageLine(
+            callCuUsage,
+            state.computerUseUsage ?? callCuUsage,
+          )
+        : "";
+    const bodyWithGrounding = groundingNote
+      ? `${cleaned}\n${groundingNote}`
+      : cleaned;
+    const output = cuUsageLine
+      ? `${clip(bodyWithGrounding, Math.max(0, LIMITS.toolOutput - cuUsageLine.length - 1))}\n${cuUsageLine}`
+      : clip(bodyWithGrounding, LIMITS.toolOutput);
     if (spec.name.startsWith("terminal_") && !confined) {
       ctx.terminalSessions?.observe({
         userId,
@@ -1243,6 +1354,13 @@ export function createToolExecutionPipeline(
         }
       }
     }
+    const stepUsage =
+      callCuUsage && callCuUsage.calls > 0
+        ? { inputTokens: 0, outputTokens: 0, computerUse: callCuUsage }
+        : undefined;
+    const bodyClipped = cuUsageLine
+      ? output.length < bodyWithGrounding.length + 1 + cuUsageLine.length
+      : output.length < bodyWithGrounding.length;
     ctx.putStep({
       id: newId("traceStep"),
       index: state.nextStepIndex(),
@@ -1251,25 +1369,31 @@ export function createToolExecutionPipeline(
       deviceId: result.deviceId,
       status: result.status,
       output,
-      truncated: result.truncated || output.length < cleaned.length,
+      truncated: result.truncated || bodyClipped,
       ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
       ...(error ? { error } : {}),
       ...(result.attachments ? { attachments: result.attachments } : {}),
+      ...(stepUsage ? { usage: stepUsage } : {}),
       trust: "untrusted",
       source: sourceOf(spec.name),
       startedAt: now(),
       endedAt: now(),
     });
-    const forModel = clipForModel(output, ctx.toolOutputChars);
+    const forModel = cuUsageLine
+      ? `${clipForModel(
+          bodyWithGrounding,
+          ctx.toolOutputChars !== undefined
+            ? Math.max(64, ctx.toolOutputChars - cuUsageLine.length - 1)
+            : undefined,
+        )}\n${cuUsageLine}`
+      : clipForModel(output, ctx.toolOutputChars);
     return fenceForModel({
       source: sourceOf(spec.name),
       status: result.status,
       ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
       ...(error ? { error } : {}),
       truncated:
-        result.truncated ||
-        output.length < cleaned.length ||
-        forModel.length < output.length,
+        result.truncated || bodyClipped || forModel.length < output.length,
       output: forModel,
     });
   }

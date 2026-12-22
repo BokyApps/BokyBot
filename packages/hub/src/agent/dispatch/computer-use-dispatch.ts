@@ -12,6 +12,7 @@
 import type {
   Attachment,
   Bot,
+  ComputerUseUsage,
   DeviceId,
   Risk,
   ToolCallId,
@@ -24,7 +25,9 @@ import {
   extractA11yCandidates,
   GroundingError,
   type GroundResult,
+  locateManyPoints,
   locatePoint,
+  MAX_LOCATE_TARGETS,
   selectRef,
   stripComputerUseFields,
   type VerifyResult,
@@ -32,6 +35,7 @@ import {
 } from "../../computer-use/index.ts";
 import type { ComputerUseResolver } from "../../computer-use/resolver.ts";
 import type { ToolResult } from "../../nodes/router.ts";
+import { computerUseCostUsd, formatMoney, type PriceTable } from "../prices.ts";
 import type { TurnState } from "./turn-state.ts";
 
 export interface ComputerUseDispatchCtx {
@@ -62,6 +66,34 @@ export interface ComputerUseDispatchCtx {
     | undefined;
   /** Whether an active `screen_session` grant covers this device and conversation. */
   hasActiveScreenSession?: (() => boolean) | boolean | undefined;
+  /** Optional model price table for computing fallback Vision LLM costs. */
+  prices?: PriceTable | undefined;
+  /** Optional per-call CU usage sink invoked alongside `state.recordComputerUseUsage`. */
+  onUsage?: ((usage: ComputerUseUsage) => void) | undefined;
+}
+
+function recordCuUsage(
+  ctx: ComputerUseDispatchCtx,
+  delta: ComputerUseUsage,
+): void {
+  const costUsd = computerUseCostUsd(delta, ctx.prices);
+  const enriched: ComputerUseUsage =
+    costUsd !== undefined ? { ...delta, costUsd } : delta;
+  ctx.state.recordComputerUseUsage(enriched);
+  ctx.onUsage?.(enriched);
+}
+
+/** Formats the compact single-line Hub-authored CU usage summary appended to tool output. */
+export function formatComputerUseUsageLine(
+  callUsage: ComputerUseUsage,
+  runUsage: ComputerUseUsage,
+): string {
+  const safeModel = sanitizeNoteLabel(
+    runUsage.model || callUsage.model || "unknown",
+    120,
+  ).replaceAll('"', "'");
+  const runCost = formatMoney(runUsage.costUsd ?? 0);
+  return `[cu_usage model="${safeModel}" call_calls=${callUsage.calls} call_in=${callUsage.inputTokens} call_out=${callUsage.outputTokens} run_calls=${runUsage.calls} run_in=${runUsage.inputTokens} run_out=${runUsage.outputTokens} run_cost=${runCost}]`;
 }
 
 function isScreenSessionActive(ctx: ComputerUseDispatchCtx): boolean {
@@ -208,31 +240,44 @@ async function resolveLogicalDimensions(
   const pngDims = readPngDimensions(png);
   if (!pngDims) return {};
   const meta = shotOutput ? parseScreenshotOutputMeta(shotOutput) : {};
+  const deviceKey = ctx.deviceId ?? ctx.defaultDeviceId ?? "__default__";
+  const displayKey = requestedDisplay ?? meta.display;
   if (
     meta.width !== undefined &&
     meta.height !== undefined &&
     (meta.width > pngDims.width || meta.height > pngDims.height)
   ) {
+    ctx.state.setLogicalDisplaySize(deviceKey, displayKey, {
+      width: meta.width,
+      height: meta.height,
+    });
     return { logicalWidth: meta.width, logicalHeight: meta.height };
   }
   // Native capture backends downscale oversized PNGs to 1280px wide before upload.
-  // Query gui_windows(mode="list") to recover the true logical display dimensions.
+  // Check turn-cached display dimensions first so we don't call gui_windows(mode="list") repeatedly.
   if (tool !== "desktop" && pngDims.width === 1280) {
+    const matchesPngAspect = (dims: { width: number; height: number }) => {
+      if (dims.width <= pngDims.width && dims.height <= pngDims.height) {
+        return false;
+      }
+      const pngAspect = pngDims.width / pngDims.height;
+      const logicalAspect = dims.width / dims.height;
+      return Math.abs(pngAspect - logicalAspect) <= 0.05;
+    };
+    const cached = ctx.state.getLogicalDisplaySize(deviceKey, displayKey);
+    if (cached && matchesPngAspect(cached)) {
+      return { logicalWidth: cached.width, logicalHeight: cached.height };
+    }
     try {
       const listed = await subCall(ctx, "gui_windows", { mode: "list" });
       if (listed.status === "ok") {
-        const displayDims = parseDisplayLogicalSize(
-          listed.output,
-          requestedDisplay ?? meta.display,
-        );
-        if (
-          displayDims &&
-          (displayDims.width > pngDims.width ||
-            displayDims.height > pngDims.height)
-        ) {
-          const pngAspect = pngDims.width / pngDims.height;
-          const logicalAspect = displayDims.width / displayDims.height;
-          if (Math.abs(pngAspect - logicalAspect) <= 0.05) {
+        const displayDims = parseDisplayLogicalSize(listed.output, displayKey);
+        if (displayDims) {
+          ctx.state.setLogicalDisplaySize(deviceKey, displayKey, displayDims);
+          if (!requestedDisplay && displayKey !== undefined) {
+            ctx.state.setLogicalDisplaySize(deviceKey, undefined, displayDims);
+          }
+          if (matchesPngAspect(displayDims)) {
             return {
               logicalWidth: displayDims.width,
               logicalHeight: displayDims.height,
@@ -263,6 +308,8 @@ export function hasComputerUseFields(
     typeof args.target === "string" ||
     typeof args.toTarget === "string" ||
     typeof args.locate === "string" ||
+    (Array.isArray(args.locate) &&
+      args.locate.some((v) => typeof v === "string" && v.trim().length > 0)) ||
     typeof args.verify === "string"
   );
 }
@@ -309,6 +356,35 @@ async function subCall(
   });
 }
 
+async function captureTemporaryGroundingScreenshot(
+  ctx: ComputerUseDispatchCtx,
+  tool: string,
+  boxId: unknown,
+  display: string | undefined,
+): Promise<{ png?: Uint8Array; output?: string }> {
+  try {
+    const shot =
+      tool === "desktop"
+        ? await subCall(ctx, "desktop", {
+            action: "screenshot",
+            ...(typeof boxId === "string" ? { boxId } : {}),
+          })
+        : await subCall(ctx, "gui_screenshot", {
+            ...(display ? { display } : {}),
+          });
+    if (shot.status !== "ok") return {};
+    const png = await readFirstImagePng(ctx, shot, {
+      removeAfterRead: true,
+    });
+    return {
+      ...(png ? { png } : {}),
+      ...(shot.output ? { output: shot.output } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 async function groundSemanticTarget(
   ctx: ComputerUseDispatchCtx,
   tool: string,
@@ -325,11 +401,25 @@ async function groundSemanticTarget(
     };
   }
 
+  const display = typeof opts.display === "string" ? opts.display : undefined;
+  const onUsage = (delta: ComputerUseUsage) => recordCuUsage(ctx, delta);
+
   // Step 1: fast a11y-tree ref selection (1 call, ~120-250ms), bypassed when pixel
   // coordinates are strictly required (e.g. gui_mouse drag/scroll and toTarget).
-  let screenshotPng: Uint8Array | undefined;
-  let shotOutput: string | undefined;
+  // When attachments are available, launch screenshot capture concurrently so Electron/Qt
+  // apps (0 a11y candidates) or ref misses pay zero sequential capture latency.
+  let parallelShotPromise:
+    | Promise<{ png?: Uint8Array; output?: string }>
+    | undefined;
   if (!opts.forcePoint) {
+    if (ctx.attachments) {
+      parallelShotPromise = captureTemporaryGroundingScreenshot(
+        ctx,
+        tool,
+        boxId,
+        display,
+      );
+    }
     let treeText = "";
     try {
       if (tool === "desktop") {
@@ -348,44 +438,32 @@ async function groundSemanticTarget(
 
     const candidates = extractA11yCandidates(treeText);
     if (candidates.length > 0) {
-      const refRes = await selectRef({
-        backend,
-        target,
-        candidates,
-        signal: ctx.signal,
-      });
-      if (refRes.kind === "ref") return refRes;
+      let refRes: GroundResult;
+      try {
+        refRes = await selectRef({
+          backend,
+          target,
+          candidates,
+          signal: ctx.signal,
+          onUsage,
+        });
+      } catch (err) {
+        if (parallelShotPromise) await parallelShotPromise.catch(() => {});
+        throw err;
+      }
+      if (refRes.kind === "ref") {
+        if (parallelShotPromise) await parallelShotPromise.catch(() => {});
+        return refRes;
+      }
     }
   }
 
   // Step 2: visual coordinate grounding on clean screenshot (temporary attachment removed in finally).
-  const display = typeof opts.display === "string" ? opts.display : undefined;
-  try {
-    if (tool === "desktop") {
-      const shot = await subCall(ctx, "desktop", {
-        action: "screenshot",
-        ...(typeof boxId === "string" ? { boxId } : {}),
-      });
-      if (shot.status === "ok") {
-        shotOutput = shot.output;
-        screenshotPng = await readFirstImagePng(ctx, shot, {
-          removeAfterRead: true,
-        });
-      }
-    } else {
-      const shot = await subCall(ctx, "gui_screenshot", {
-        ...(display ? { display } : {}),
-      });
-      if (shot.status === "ok") {
-        shotOutput = shot.output;
-        screenshotPng = await readFirstImagePng(ctx, shot, {
-          removeAfterRead: true,
-        });
-      }
-    }
-  } catch {
-    screenshotPng = undefined;
-  }
+  const captured = parallelShotPromise
+    ? await parallelShotPromise
+    : await captureTemporaryGroundingScreenshot(ctx, tool, boxId, display);
+  const screenshotPng = captured.png;
+  const shotOutput = captured.output;
 
   if (!screenshotPng) {
     return {
@@ -407,6 +485,7 @@ async function groundSemanticTarget(
     imagePng: screenshotPng,
     ...logical,
     signal: ctx.signal,
+    onUsage,
   });
 }
 
@@ -416,7 +495,7 @@ export interface PrepareArgsOutcome {
   /** Optional focus click coordinates to send before `gui_keyboard` when target resolved to a point. */
   focusPoint?: { x: number; y: number };
   /** Retained post-capture `locate` / `verify` queries to run on the resulting screenshot. */
-  postLocate?: string;
+  postLocate?: string | string[];
   postVerify?: string;
 }
 
@@ -445,10 +524,19 @@ export async function prepareComputerUseArgs(
     typeof rawArgs.toTarget === "string" && rawArgs.toTarget.trim().length > 0
       ? rawArgs.toTarget.trim()
       : undefined;
-  const postLocate =
+  const postLocate: string | string[] | undefined =
     typeof rawArgs.locate === "string" && rawArgs.locate.trim().length > 0
       ? rawArgs.locate.trim()
-      : undefined;
+      : Array.isArray(rawArgs.locate)
+        ? (() => {
+            const list = rawArgs.locate
+              .filter((v): v is string => typeof v === "string")
+              .map((v) => v.trim())
+              .filter((v) => v.length > 0)
+              .slice(0, MAX_LOCATE_TARGETS);
+            return list.length > 0 ? list : undefined;
+          })()
+        : undefined;
   const postVerify =
     typeof rawArgs.verify === "string" && rawArgs.verify.trim().length > 0
       ? rawArgs.verify.trim()
@@ -543,7 +631,23 @@ export async function dispatchFocusClick(
   );
 }
 
-/** Runs optional post-capture `locate` and/or `verify` on the returned screenshot attachment. */
+function formatLocatedResultLine(
+  safeLocate: string,
+  located: GroundResult,
+): string {
+  if (located.kind === "point") {
+    return `[grounding locate="${safeLocate}"]: point (${located.x}, ${located.y}) confidence=${located.confidence.toFixed(2)} method=${located.method}`;
+  }
+  if (located.kind === "ref") {
+    return `[grounding locate="${safeLocate}"]: ref [${located.ref}] confidence=${located.confidence.toFixed(2)} method=${located.method}`;
+  }
+  const why = located.reason
+    ? ` (${sanitizeNoteLabel(located.reason, 120)})`
+    : "";
+  return `[grounding locate="${safeLocate}"]: not_found${why}`;
+}
+
+/** Runs optional post-capture `locate` (single or 1..6 array) and/or `verify` on the returned screenshot attachment. */
 export async function runPostCaptureGrounding(
   ctx: ComputerUseDispatchCtx,
   result: {
@@ -553,19 +657,38 @@ export async function runPostCaptureGrounding(
   opts: {
     tool?: string | undefined;
     display?: string | undefined;
-    locate?: string | undefined;
+    locate?: string | readonly string[] | undefined;
     verify?: string | undefined;
   },
 ): Promise<string> {
-  if (!opts.locate && !opts.verify) return "";
+  const locateTargets: string[] =
+    typeof opts.locate === "string"
+      ? opts.locate.trim().length > 0
+        ? [sanitizeNoteLabel(opts.locate, 200)]
+        : []
+      : Array.isArray(opts.locate)
+        ? opts.locate
+            .filter((v): v is string => typeof v === "string")
+            .map((v) => sanitizeNoteLabel(v, 200))
+            .filter((v) => v.length > 0)
+            .slice(0, MAX_LOCATE_TARGETS)
+        : [];
+  const safeVerify =
+    typeof opts.verify === "string" && opts.verify.trim().length > 0
+      ? sanitizeNoteLabel(opts.verify, 200)
+      : undefined;
+
+  if (locateTargets.length === 0 && !safeVerify) return "";
   const backend = ctx.resolver.resolve(ctx.userId, ctx.bot);
   if (!backend) return "";
   const png = await readFirstImagePng(ctx, result, { removeAfterRead: false });
   if (!png) return "";
 
+  const onUsage = (delta: ComputerUseUsage) => recordCuUsage(ctx, delta);
   const tasks: Promise<string>[] = [];
-  if (opts.locate) {
-    const safeLocate = sanitizeNoteLabel(opts.locate, 200);
+
+  if (locateTargets.length === 1) {
+    const safeLocate = locateTargets[0] ?? "";
     tasks.push(
       (async () => {
         try {
@@ -582,25 +705,57 @@ export async function runPostCaptureGrounding(
             imagePng: png,
             ...logical,
             signal: ctx.signal,
+            onUsage,
           });
-          if (located.kind === "point") {
-            return `[grounding locate="${safeLocate}"]: point (${located.x}, ${located.y}) confidence=${located.confidence.toFixed(2)} method=${located.method}`;
-          }
-          if (located.kind === "ref") {
-            return `[grounding locate="${safeLocate}"]: ref [${located.ref}] confidence=${located.confidence.toFixed(2)} method=${located.method}`;
-          }
-          const why = located.reason
-            ? ` (${sanitizeNoteLabel(located.reason, 120)})`
-            : "";
-          return `[grounding locate="${safeLocate}"]: not_found${why}`;
+          return formatLocatedResultLine(safeLocate, located);
         } catch (err) {
           return `[grounding locate="${safeLocate}"]: error (${formatGroundingError(err)})`;
         }
       })(),
     );
+  } else if (locateTargets.length > 1) {
+    tasks.push(
+      (async () => {
+        try {
+          const logical = await resolveLogicalDimensions(
+            ctx,
+            opts.tool ?? "gui_screenshot",
+            png,
+            result.output,
+            opts.display,
+          );
+          const results = await locateManyPoints({
+            backend,
+            targets: locateTargets,
+            imagePng: png,
+            ...logical,
+            signal: ctx.signal,
+            onUsage,
+          });
+          return locateTargets
+            .map((safeLocate, idx) => {
+              const res = results[idx] ?? {
+                kind: "not_found" as const,
+                confidence: 0,
+                reason: "missing grounding result",
+              };
+              return formatLocatedResultLine(safeLocate, res);
+            })
+            .join("\n");
+        } catch (err) {
+          const formattedErr = formatGroundingError(err);
+          return locateTargets
+            .map(
+              (safeLocate) =>
+                `[grounding locate="${safeLocate}"]: error (${formattedErr})`,
+            )
+            .join("\n");
+        }
+      })(),
+    );
   }
-  if (opts.verify) {
-    const safeVerify = sanitizeNoteLabel(opts.verify, 200);
+
+  if (safeVerify) {
     tasks.push(
       (async () => {
         try {
@@ -609,6 +764,7 @@ export async function runPostCaptureGrounding(
             question: safeVerify,
             imagePng: png,
             signal: ctx.signal,
+            onUsage,
           });
           return `[grounding verify="${safeVerify}"]: ${verified.yes ? "YES" : "NO"} confidence=${verified.confidence.toFixed(2)} method=${verified.method}`;
         } catch (err) {

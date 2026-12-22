@@ -8,6 +8,7 @@ import {
 import { silentLogger } from "../../log.ts";
 import { createEventStream } from "../../stream/index.ts";
 import { parsePriceTable } from "../prices.ts";
+import { createRunFinisher } from "../runs/shared.ts";
 import { createCostAccounting } from "./tracker.ts";
 
 describe("cost/tracker: RunCostTracker and CostAccounting (DA-06, DA-07)", () => {
@@ -180,6 +181,64 @@ describe("cost/tracker: RunCostTracker and CostAccounting (DA-06, DA-07)", () =>
     expect(events).toHaveLength(1);
     if (events[0]?.type === "trace.step") {
       expect(events[0].data.step.index).toBe(3);
+    }
+  });
+
+  test("appends Computer Use calls, tokens, cost, and model to costNote and records CU-only harness runs via createRunFinisher", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const accounting = createCostAccounting({
+      storage,
+      stream,
+      logger: silentLogger,
+      now: () => T0 + 5_000,
+      sessionBudget: 0,
+      prices: undefined,
+    });
+    const finish = createRunFinisher({
+      storage,
+      stream,
+      now: () => T0 + 5_000,
+      scrubFit: () => (s) => s,
+      cost: accounting,
+      orderedBy: new Map(),
+    });
+
+    // Harness runtime reported 0 native tokens, but ran 3 Computer Use calls.
+    const ended = finish(
+      alice.user.id,
+      alice.run.id,
+      "succeeded",
+      undefined,
+      {
+        inputTokens: 0,
+        outputTokens: 0,
+        computerUse: {
+          model: "models/gemini-decision-2",
+          calls: 3,
+          inputTokens: 2_400,
+          outputTokens: 45,
+          costUsd: 0.0008,
+        },
+      },
+      { text: "Done", conversationId: alice.conversation.id },
+    );
+
+    expect(ended.usage?.computerUse).toEqual({
+      model: "models/gemini-decision-2",
+      calls: 3,
+      inputTokens: 2_400,
+      outputTokens: 45,
+      costUsd: 0.0008,
+    });
+    const steps = storage.traceSteps.listForRun(alice.user.id, alice.run.id);
+    const note = steps.at(-1);
+    expect(note?.kind).toBe("note");
+    if (note?.kind === "note") {
+      expect(note.text).toBe(
+        "cost: this run 0 in / 0 out; this conversation 0 tokens; computer use: 3 calls, 2400 in / 45 out ($0.0008) on models/gemini-decision-2",
+      );
     }
   });
 });

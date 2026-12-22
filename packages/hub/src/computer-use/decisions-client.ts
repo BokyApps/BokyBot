@@ -12,11 +12,13 @@
  * - Tracks per-model `supportsBox = false` fallback cache if an unknown decision model returns HTTP 400.
  */
 import {
+  type ComputerUseUsage,
   type DecisionsApiDialect,
   decisionModelSupportsBox,
   isTypeSafeJevModel,
   resolveDecisionsEndpoint,
 } from "@bokybot/protocol";
+import { computerUseCostUsd } from "../agent/prices.ts";
 import {
   decodePngRgba,
   encodePngRgba,
@@ -109,6 +111,12 @@ export interface DecisionsRequestInput {
   imageHeight?: number | undefined;
   questions: Record<string, DecisionQuestion>;
   signal?: AbortSignal | undefined;
+  onUsage?: ((usage: ComputerUseUsage) => void) | undefined;
+}
+
+export interface DecisionsResponseWithUsage {
+  answers: Record<string, DecisionAnswer>;
+  usage: ComputerUseUsage;
 }
 
 export interface DecisionsClientOptions {
@@ -227,6 +235,120 @@ function parseAnswer(raw: unknown): DecisionAnswer | null {
   return null;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : undefined;
+}
+
+function nonNegNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+/**
+ * Extracts normalized token counts and USD cost from either:
+ * - Google Gemini `/v1beta/decisions`: `root.usageMetadata` (`promptTokenCount`, `candidatesTokenCount`,
+ *   `cachedContentTokenCount`, `totalTokenCount`) and `root.usage`.
+ * - OpenRouter `/api/v1/decisions`: `root.usage` (`prompt_tokens`/`input_tokens`,
+ *   `completion_tokens`/`output_tokens`, `cost`, `prompt_tokens_details.cached_tokens`,
+ *   `input_tokens_details.cached_tokens`).
+ */
+export function extractDecisionsUsage(
+  model: string,
+  root: Record<string, unknown>,
+): ComputerUseUsage {
+  const meta = isRecord(root.usageMetadata)
+    ? root.usageMetadata
+    : isRecord(root.usage_metadata)
+      ? root.usage_metadata
+      : undefined;
+  const usage = isRecord(root.usage) ? root.usage : undefined;
+  const promptDetails = isRecord(usage?.prompt_tokens_details)
+    ? usage.prompt_tokens_details
+    : undefined;
+  const inputDetails = isRecord(usage?.input_tokens_details)
+    ? usage.input_tokens_details
+    : undefined;
+
+  const inputTokens =
+    nonNegInt(
+      meta?.promptTokenCount ??
+        meta?.prompt_token_count ??
+        meta?.inputTokenCount ??
+        meta?.input_tokens ??
+        usage?.prompt_tokens ??
+        usage?.input_tokens ??
+        usage?.promptTokenCount ??
+        usage?.inputTokens,
+    ) ?? 0;
+
+  const explicitOutput = nonNegInt(
+    meta?.candidatesTokenCount ??
+      meta?.candidates_token_count ??
+      meta?.outputTokenCount ??
+      meta?.output_tokens ??
+      usage?.completion_tokens ??
+      usage?.output_tokens ??
+      usage?.candidatesTokenCount ??
+      usage?.outputTokens,
+  );
+  const totalTokens = nonNegInt(
+    meta?.totalTokenCount ??
+      meta?.total_token_count ??
+      usage?.total_tokens ??
+      usage?.totalTokenCount,
+  );
+  const outputTokens =
+    explicitOutput ??
+    (totalTokens !== undefined && totalTokens >= inputTokens
+      ? totalTokens - inputTokens
+      : 0);
+
+  const rawCached = nonNegInt(
+    meta?.cachedContentTokenCount ??
+      meta?.cached_content_token_count ??
+      promptDetails?.cached_tokens ??
+      inputDetails?.cached_tokens ??
+      usage?.cached_tokens ??
+      usage?.cachedInputTokens ??
+      usage?.cachedContentTokenCount,
+  );
+  const cachedInputTokens =
+    rawCached !== undefined && rawCached > 0
+      ? Math.min(rawCached, inputTokens > 0 ? inputTokens : rawCached)
+      : undefined;
+
+  const explicitCost = nonNegNumber(
+    usage?.cost ??
+      usage?.total_cost ??
+      usage?.costUsd ??
+      meta?.cost ??
+      root.cost,
+  );
+  const costUsd = computerUseCostUsd({
+    model,
+    inputTokens,
+    outputTokens,
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(explicitCost !== undefined ? { costUsd: explicitCost } : {}),
+  });
+
+  return {
+    model,
+    calls: 1,
+    inputTokens,
+    outputTokens,
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
+}
+
 /** Converts a normalized `[0..1]` box to a clamped integer center point in original logical pixels. */
 export function boxCenterToLogical(
   box: NormalizedBox,
@@ -257,9 +379,9 @@ export function createDecisionsClient(options: DecisionsClientOptions) {
     boxUnsupported.add(model);
   };
 
-  async function decide(
+  async function decideWithUsage(
     input: DecisionsRequestInput,
-  ): Promise<Record<string, DecisionAnswer>> {
+  ): Promise<DecisionsResponseWithUsage> {
     const hasImage = input.imagePng !== undefined && input.imagePng.length > 0;
     const hasBoxQuestion = Object.values(input.questions).some(
       (q) => q.type === "box",
@@ -411,15 +533,25 @@ export function createDecisionsClient(options: DecisionsClientOptions) {
         const ans = parseAnswer(container[key]);
         if (ans) out[key] = ans;
       }
-      return out;
+      const usage = extractDecisionsUsage(input.model, root);
+      input.onUsage?.(usage);
+      return { answers: out, usage };
     } finally {
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", onAbort);
     }
   }
 
+  async function decide(
+    input: DecisionsRequestInput,
+  ): Promise<Record<string, DecisionAnswer>> {
+    const { answers } = await decideWithUsage(input);
+    return answers;
+  }
+
   return {
     decide,
+    decideWithUsage,
     supportsBox,
     markBoxUnsupported,
   };

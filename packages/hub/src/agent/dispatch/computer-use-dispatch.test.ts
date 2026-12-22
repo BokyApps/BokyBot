@@ -532,3 +532,200 @@ test("runPostCaptureGrounding surfaces Decisions API / Grounding errors clearly 
     '[grounding verify="Is Stremio open?"]: error (Decisions API HTTP 401: Invalid API key header)',
   );
 });
+
+test("multi-target locate array, turn-cached logical display dimensions, parallel a11y+screenshot probe cleanup, and TurnState CU usage accumulation", async () => {
+  const png = makePng(1280, 720);
+  const removed: AttachmentId[] = [];
+  let listCalls = 0;
+  let decisionsCalls = 0;
+
+  const decisions = createDecisionsClient({
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    fetch: async (_url, init) => {
+      decisionsCalls++;
+      const body = JSON.parse(String(init.body)) as {
+        questions: Record<string, { type: string }>;
+      };
+      if ("element" in body.questions) {
+        return new Response(
+          JSON.stringify({
+            answers: {
+              element: { type: "choice", choice: "e1", confidence: 0.96 },
+            },
+            usageMetadata: { promptTokenCount: 250, candidatesTokenCount: 6 },
+          }),
+          { status: 200 },
+        );
+      }
+      if ("q_0" in body.questions) {
+        return new Response(
+          JSON.stringify({
+            answers: {
+              q_0: { type: "choice", choice: "B2", confidence: 0.92 },
+              q_1: { type: "choice", choice: "NONE", confidence: 0.94 },
+            },
+            usageMetadata: { promptTokenCount: 900, candidatesTokenCount: 16 },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          answers: {
+            subcell: { type: "choice", choice: "R3C3", confidence: 0.9 },
+          },
+          usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 8 },
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  const state = new TurnState({
+    provenance: {
+      trigger: "user",
+      unattended: false,
+      emailRun: false,
+      fromRoutine: false,
+      delegated: false,
+      fromHandoff: false,
+    },
+  });
+
+  let tempShotCounter = 0;
+  const ctx: ComputerUseDispatchCtx = {
+    userId: "usr_owner" as UserId,
+    bot: { id: "bot_1" as Bot["id"], allowedDevices: "all" } as Bot,
+    deviceId: "dev_1" as DeviceId,
+    allowedDevices: "all",
+    signal: new AbortController().signal,
+    state,
+    resolver: {
+      resolve: () => ({
+        kind: "decisions",
+        model: "models/gemini-decision-2",
+        providerId: "prv_google",
+        client: decisions,
+        fromDedicatedSlot: true,
+      }),
+      clearCache() {},
+    },
+    router: {
+      call: async (req) => {
+        if (req.tool === "gui_windows" && req.args.mode === "list") {
+          listCalls++;
+          return {
+            callId: "call_list" as ToolCallId,
+            deviceId: "dev_1" as DeviceId,
+            status: "ok",
+            output: "Displays:\n- 0: eDP-1 (primary) 1920×1080\nWindows:",
+            truncated: false,
+            durationMs: 2,
+          };
+        }
+        if (req.tool === "gui_windows" && req.args.mode === "tree") {
+          return {
+            callId: "call_tree" as ToolCallId,
+            deviceId: "dev_1" as DeviceId,
+            status: "ok",
+            output: '[e1] button "Confirm"',
+            truncated: false,
+            durationMs: 2,
+          };
+        }
+        const attId = `att_parallel_${++tempShotCounter}` as AttachmentId;
+        return {
+          callId: "call_shot" as ToolCallId,
+          deviceId: "dev_1" as DeviceId,
+          status: "ok",
+          output: "screenshot of eDP-1 (1280×720)",
+          attachments: [
+            {
+              id: attId,
+              mediaType: "image/png",
+              size: png.byteLength,
+              name: "shot.png",
+            },
+          ],
+          truncated: false,
+          durationMs: 4,
+        };
+      },
+    },
+    attachments: {
+      read: async (_uid, id) => ({
+        row: {
+          id,
+          userId: "usr_owner" as UserId,
+          callId: "call_shot" as ToolCallId,
+          mediaType: "image/png",
+          size: png.byteLength,
+          name: "shot.png",
+          createdAt: 1,
+          claimedAt: null,
+        },
+        bytes: png,
+      }),
+      remove: async (_uid, id) => {
+        removed.push(id);
+        return true;
+      },
+    },
+  };
+
+  // 1) Parallel a11y + screenshot probe removes temporary screenshot attachment cleanly even when selectRef hits!
+  const prep = await prepareComputerUseArgs(ctx, "gui_mouse", {
+    action: "click",
+    target: "Confirm",
+  });
+  expect(prep.ok).toBe(true);
+  if (prep.ok) {
+    expect(prep.args).toEqual({ action: "click", ref: "e1" });
+  }
+  expect(removed).toEqual(["att_parallel_1" as AttachmentId]);
+
+  // 2) Two post-capture multi-target locate calls reuse turn-cached display dimensions (listCalls === 1, not 2!).
+  const note1 = await runPostCaptureGrounding(
+    ctx,
+    {
+      output: "screenshot of eDP-1 (1280×720)",
+      attachments: [
+        {
+          id: "att_keep_1" as AttachmentId,
+          mediaType: "image/png",
+          size: png.byteLength,
+          name: "keep1.png",
+        },
+      ],
+    },
+    { locate: ["Search bar", "Missing badge"] },
+  );
+  const note2 = await runPostCaptureGrounding(
+    ctx,
+    {
+      output: "screenshot of eDP-1 (1280×720)",
+      attachments: [
+        {
+          id: "att_keep_2" as AttachmentId,
+          mediaType: "image/png",
+          size: png.byteLength,
+          name: "keep2.png",
+        },
+      ],
+    },
+    { locate: ["Search bar", "Missing badge"] },
+  );
+
+  expect(listCalls).toBe(1);
+  expect(note1.split("\n")).toHaveLength(2);
+  expect(note1).toContain('[grounding locate="Search bar"]: point (');
+  expect(note1).toContain('[grounding locate="Missing badge"]: not_found');
+  expect(note2).toBe(note1);
+
+  // Total CU calls: 1 (selectRef) + 2 * (1 coarse batch + 1 fine crop) = 5 calls
+  expect(decisionsCalls).toBe(5);
+  expect(state.computerUseUsage?.calls).toBe(5);
+  expect(state.computerUseUsage?.inputTokens).toBe(250 + 2 * (900 + 400));
+  expect(state.computerUseUsage?.outputTokens).toBe(6 + 2 * (16 + 8));
+  expect(state.computerUseUsage?.costUsd).toBeGreaterThan(0);
+});

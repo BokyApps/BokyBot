@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type AttachmentId,
   type DeviceId,
   defineTool,
   type ErrorInfo,
@@ -15,6 +16,11 @@ import {
   seedTenant,
   T0,
 } from "../../../testing/storage/testing.ts";
+import {
+  augmentComputerUseToolDefs,
+  createDecisionsClient,
+  encodePngRgba,
+} from "../../computer-use/index.ts";
 import { silentLogger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
 import {
@@ -514,5 +520,417 @@ describe("ToolExecutionPipeline: Hub tools (MCP, vault and mail tools run this w
     } finally {
       removeSecret();
     }
+  });
+});
+
+describe("ToolExecutionPipeline: gui_batch redaction & Computer Use 4-point telemetry", () => {
+  test("gui_batch is treated as a screen tool, summarizes step counts ONLY without exposing typed text in approval/trace previews, and does not inherit gui_keyboard decision.via shortcut", async () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const guiBatchDef = defineTool({
+      name: "gui_batch",
+      description: "Batch GUI actions",
+      params: z.object({
+        steps: z.array(
+          z.object({
+            do: z.string(),
+            x: z.number().optional(),
+            y: z.number().optional(),
+            text: z.string().optional(),
+            key: z.string().optional(),
+          }),
+        ),
+        screenshot: z.boolean().optional(),
+      }),
+      targetable: true,
+      risk: "exec",
+    });
+    const bot = storage.bots.update(alice.user.id, alice.bot.id, {
+      tools: ["gui_batch"],
+      sandbox: { mode: "host" },
+    });
+    if (!bot) throw new Error("no bot");
+
+    const authorized: CallToAuthorize[] = [];
+    const routed: ToolCallRequest[] = [];
+    const steps: StepInput[] = [];
+    let screenPreviewCalls = 0;
+    const deviceId = alice.device.id as DeviceId;
+    const state = new TurnState({
+      provenance: {
+        trigger: "user",
+        unattended: false,
+        emailRun: false,
+        fromRoutine: false,
+        delegated: false,
+        fromHandoff: false,
+      },
+    });
+    const pipeline = createToolExecutionPipeline({
+      userId: alice.user.id,
+      bot,
+      run: alice.run,
+      state,
+      signal: new AbortController().signal,
+      storage: { audit: storage.audit, bots: storage.bots },
+      logger: silentLogger,
+      now: () => T0 + 5_000,
+      authorize: (call) => {
+        authorized.push(call);
+        return { decision: "allow" };
+      },
+      router: {
+        call: async (req) => {
+          routed.push(req);
+          const callId = (req.callId ?? newId("toolCall")) as ToolCallId;
+          await req.beforeDispatch?.({
+            callId,
+            deviceId,
+            ownerId: req.userId,
+            tool: req.tool,
+            risk: req.risk,
+            issuedAt: T0,
+            expiresAt: T0 + 60_000,
+            timeoutMs: 1_000,
+          });
+          return {
+            callId,
+            deviceId,
+            status: "ok",
+            output: "executed 3 steps",
+            truncated: false,
+            durationMs: 5,
+          };
+        },
+      },
+      browserHelp: undefined,
+      desktopHelp: undefined,
+      screenPreview: {
+        beginScreenCall: () => {
+          screenPreviewCalls++;
+          return () => {};
+        },
+      },
+      sandboxCeiling: undefined,
+      modelInUse: () => "m1",
+      ceiling: undefined,
+      allowedDevices: "all",
+      defaultDeviceId: deviceId,
+      directory: {
+        handles: [{ handle: "laptop", device: alice.device }],
+        online: [{ handle: "laptop", device: alice.device }],
+        prompt: () => "",
+        resolve: () => deviceId,
+      } as unknown as DeviceDirectory,
+      enabled: [guiBatchDef.spec],
+      runTools: new Map(),
+      deviceToolNames: ["gui_batch"],
+      presetTools: () => [],
+      toolOutputChars: 10_000,
+      putStep: (step) => {
+        steps.push(step);
+        return step as TraceStep;
+      },
+      note: () => {},
+      foundIn: (source) => ({
+        ownerId: alice.user.id,
+        runId: alice.run.id,
+        source,
+      }),
+      untrustedText: (t) => cleanUntrusted(t),
+      untrustedError: (e) => e,
+      held: (t) => t,
+      scrub: (t) => t,
+      notFound: () => new Error("not found"),
+      special: {
+        subagent: async () => {
+          throw new Error("unused");
+        },
+        delegate: async () => {
+          throw new Error("unused");
+        },
+        order: async () => {
+          throw new Error("unused");
+        },
+      },
+    });
+
+    const typedSecret = "top-secret-typed-query-98765";
+    const out = parse(
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "gui_batch",
+          args: {
+            screenshot: true,
+            steps: [
+              { do: "click", x: 120, y: 240 },
+              { do: "type", text: typedSecret },
+              { do: "press", key: "enter" },
+            ],
+          },
+        },
+        [guiBatchDef.spec],
+        0,
+      ),
+    );
+
+    // 1) Treated as a screen tool (screenPreview + source="screen" + screen taint)
+    expect(screenPreviewCalls).toBe(1);
+    expect(out.source).toBe("screen");
+    expect(state.taintSources).toContain("screen");
+
+    // 2) Approval summary & preview args summarize step counts ONLY and NEVER expose typed text
+    expect(authorized).toHaveLength(1);
+    expect(authorized[0]?.summary).toBe(
+      "gui_batch: 3 steps (1 click, 1 type, 1 press)",
+    );
+    expect(JSON.stringify(authorized[0]?.args)).not.toContain(typedSecret);
+    expect(authorized[0]?.args).toEqual({
+      screenshot: true,
+      stepCount: 3,
+      stepsSummary: "3 steps (1 click, 1 type, 1 press)",
+    });
+
+    // 3) TraceStep `tool_call` args also NEVER expose typed text
+    const toolCallStep = steps.find((s) => s.kind === "tool_call");
+    expect(JSON.stringify(toolCallStep)).not.toContain(typedSecret);
+    if (toolCallStep?.kind === "tool_call") {
+      expect(toolCallStep.args).toEqual({
+        screenshot: true,
+        stepCount: 3,
+        stepsSummary: "3 steps (1 click, 1 type, 1 press)",
+      });
+    }
+
+    // 4) Canonical router.call to the node still receives full unredacted steps
+    expect(routed).toHaveLength(1);
+    expect(JSON.stringify(routed[0]?.args)).toContain(typedSecret);
+  });
+
+  test("attaches ToolResultStep.usage.computerUse and appends [cu_usage ...] line to tool output when Computer Use brain runs", async () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const [guiShotDef] = augmentComputerUseToolDefs([
+      defineTool({
+        name: "gui_screenshot",
+        description: "Take screenshot",
+        params: z.object({}),
+        targetable: true,
+        risk: "exec",
+      }),
+    ]);
+    if (!guiShotDef) throw new Error("missing augmented gui_screenshot");
+
+    const bot = storage.bots.update(alice.user.id, alice.bot.id, {
+      tools: ["gui_screenshot"],
+      sandbox: { mode: "host" },
+    });
+    if (!bot) throw new Error("no bot");
+
+    const png = encodePngRgba(
+      { width: 640, height: 480, data: new Uint8Array(640 * 480 * 4).fill(90) },
+      { level: 1, rgb: true },
+    );
+    const decisions = createDecisionsClient({
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init.body)) as {
+          questions: Record<string, unknown>;
+        };
+        if ("q_0" in body.questions) {
+          return new Response(
+            JSON.stringify({
+              answers: {
+                q_0: { type: "choice", choice: "C3", confidence: 0.9 },
+                q_1: { type: "choice", choice: "NONE", confidence: 0.95 },
+              },
+              usageMetadata: {
+                promptTokenCount: 1_000,
+                candidatesTokenCount: 20,
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            answers: {
+              subcell: { type: "choice", choice: "R3C3", confidence: 0.91 },
+            },
+            usageMetadata: {
+              promptTokenCount: 500,
+              candidatesTokenCount: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const steps: StepInput[] = [];
+    const deviceId = alice.device.id as DeviceId;
+    const state = new TurnState({
+      provenance: {
+        trigger: "user",
+        unattended: false,
+        emailRun: false,
+        fromRoutine: false,
+        delegated: false,
+        fromHandoff: false,
+      },
+    });
+
+    const pipeline = createToolExecutionPipeline({
+      userId: alice.user.id,
+      bot,
+      run: alice.run,
+      state,
+      signal: new AbortController().signal,
+      storage: { audit: storage.audit, bots: storage.bots },
+      logger: silentLogger,
+      now: () => T0 + 5_000,
+      authorize: () => ({ decision: "allow" }),
+      computerUse: {
+        resolve: () => ({
+          kind: "decisions",
+          model: "models/gemini-decision-2",
+          providerId: "prv_google",
+          client: decisions,
+          fromDedicatedSlot: true,
+        }),
+        clearCache() {},
+      },
+      attachments: {
+        read: async () => ({
+          row: {
+            id: "att_shot" as AttachmentId,
+            userId: alice.user.id,
+            callId: "call_1" as ToolCallId,
+            mediaType: "image/png",
+            size: png.byteLength,
+            name: "shot.png",
+            createdAt: 1,
+            claimedAt: null,
+          },
+          bytes: png,
+        }),
+        claimUploads: () => [],
+        remove: async () => true,
+      },
+      router: {
+        call: async (req) => {
+          const callId = (req.callId ?? newId("toolCall")) as ToolCallId;
+          await req.beforeDispatch?.({
+            callId,
+            deviceId,
+            ownerId: req.userId,
+            tool: req.tool,
+            risk: req.risk,
+            issuedAt: T0,
+            expiresAt: T0 + 60_000,
+            timeoutMs: 1_000,
+          });
+          return {
+            callId,
+            deviceId,
+            status: "ok",
+            output: "screenshot of primary (640×480)",
+            attachments: [
+              {
+                id: "att_shot" as AttachmentId,
+                mediaType: "image/png",
+                size: png.byteLength,
+                name: "shot.png",
+              },
+            ],
+            truncated: false,
+            durationMs: 4,
+          };
+        },
+      },
+      browserHelp: undefined,
+      desktopHelp: undefined,
+      sandboxCeiling: undefined,
+      modelInUse: () => "m1",
+      ceiling: undefined,
+      allowedDevices: "all",
+      defaultDeviceId: deviceId,
+      directory: {
+        handles: [{ handle: "laptop", device: alice.device }],
+        online: [{ handle: "laptop", device: alice.device }],
+        prompt: () => "",
+        resolve: () => deviceId,
+      } as unknown as DeviceDirectory,
+      enabled: [guiShotDef.spec],
+      runTools: new Map(),
+      deviceToolNames: ["gui_screenshot"],
+      presetTools: () => [],
+      toolOutputChars: 10_000,
+      putStep: (step) => {
+        steps.push(step);
+        return step as TraceStep;
+      },
+      note: () => {},
+      foundIn: (source) => ({
+        ownerId: alice.user.id,
+        runId: alice.run.id,
+        source,
+      }),
+      untrustedText: (t) => cleanUntrusted(t),
+      untrustedError: (e) => e,
+      held: (t) => t,
+      scrub: (t) => t,
+      notFound: () => new Error("not found"),
+      special: {
+        subagent: async () => {
+          throw new Error("unused");
+        },
+        delegate: async () => {
+          throw new Error("unused");
+        },
+        order: async () => {
+          throw new Error("unused");
+        },
+      },
+    });
+
+    const fenced = parse(
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "gui_screenshot",
+          args: { locate: ["Play button", "Missing button"] },
+        },
+        [guiShotDef.spec],
+        0,
+      ),
+    );
+
+    expect(fenced.output).toContain(
+      '[grounding locate="Play button"]: point (',
+    );
+    expect(fenced.output).toContain(
+      '[cu_usage model="models/gemini-decision-2" call_calls=2 call_in=1500 call_out=30 run_calls=2 run_in=1500 run_out=30 run_cost=$',
+    );
+
+    const resultStep = steps.find((s) => s.kind === "tool_result");
+    expect(resultStep?.kind).toBe("tool_result");
+    if (resultStep?.kind === "tool_result") {
+      expect(resultStep.output).toContain("[cu_usage model=");
+      expect(resultStep.usage?.computerUse).toMatchObject({
+        model: "models/gemini-decision-2",
+        calls: 2,
+        inputTokens: 1_500,
+        outputTokens: 30,
+      });
+      expect(resultStep.usage?.computerUse?.costUsd).toBeGreaterThan(0);
+    }
+    expect(state.computerUseUsage).toMatchObject({
+      model: "models/gemini-decision-2",
+      calls: 2,
+      inputTokens: 1_500,
+      outputTokens: 30,
+    });
   });
 });

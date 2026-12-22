@@ -2364,4 +2364,66 @@ describe("harness/runner: executeRuntime", () => {
       expect(done.left).toEqual([]);
     });
   });
+
+  test("persists Computer Use telemetry into runs.usage.computerUse and closing costNote on harness runs", async () => {
+    const adapter = makeFakeAdapter(async () =>
+      makeFakeSession("sess_cu", async function* () {
+        yield { type: "text", text: "Finished desktop workflow." };
+        yield { type: "done" };
+      }),
+    );
+    const env = setupRuntimeEnv({ adapter });
+    env.state.recordComputerUseUsage({
+      model: "models/gemini-decision-2",
+      calls: 2,
+      inputTokens: 1_600,
+      outputTokens: 32,
+      costUsd: 0.00056,
+    });
+
+    const ended = await executeRuntime(
+      env.deps,
+      env.alice.user.id,
+      env.bot,
+      env.activeBrain,
+      env.alice.run,
+      new AbortController().signal,
+      () => false,
+      {
+        unattended: false,
+        state: env.state,
+        specs: [],
+        call: async () => hubAuthored("ok"),
+        devices: [],
+        roster: [],
+        devicePrompt: { list: "", reach: "" },
+        allowedDevices: "all",
+      },
+    );
+
+    expect(ended.status).toBe("succeeded");
+    expect(ended.usage?.computerUse).toEqual({
+      model: "models/gemini-decision-2",
+      calls: 2,
+      inputTokens: 1_600,
+      outputTokens: 32,
+      costUsd: 0.00056,
+    });
+    const storedRun = env.storage.runs.get(env.alice.user.id, env.alice.run.id);
+    expect(storedRun?.usage?.computerUse).toEqual(ended.usage?.computerUse);
+
+    const steps = env.storage.traceSteps.listForRun(
+      env.alice.user.id,
+      env.alice.run.id,
+    );
+    const costStep = steps.find(
+      (s) => s.kind === "note" && s.text.startsWith("cost: "),
+    );
+    expect(costStep?.kind).toBe("note");
+    if (costStep?.kind === "note") {
+      expect(costStep.text).toContain(
+        "; computer use: 2 calls, 1600 in / 32 out ($0.0006) on models/gemini-decision-2",
+      );
+    }
+  });
 });

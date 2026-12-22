@@ -7,6 +7,7 @@ import {
   extractA11yCandidates,
   fenceScreenData,
   GroundingError,
+  locateManyPoints,
   locatePoint,
   parsePoint,
   selectRef,
@@ -708,4 +709,195 @@ test("fine grid uses 3x3 neighborhood probability mass so wide UI elements are n
   if (res.kind === "point") {
     expect(res.confidence).toBeGreaterThanOrEqual(0.5);
   }
+});
+
+test("locateManyPoints runs ONE single 12x8 coarse pass for all N targets + concurrent 5x5 fine crops, and propagates usage", async () => {
+  const httpCalls: Array<{
+    questions: Record<
+      string,
+      { type: string; instructions: string; criteria?: Record<string, string> }
+    >;
+  }> = [];
+  const client = createDecisionsClient({
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init.body)) as {
+        questions: Record<
+          string,
+          {
+            type: string;
+            instructions: string;
+            criteria?: Record<string, string>;
+          }
+        >;
+      };
+      httpCalls.push({ questions: body.questions });
+
+      // Pass 1: single batch request containing q_0, q_1, q_2
+      if ("q_0" in body.questions) {
+        return new Response(
+          JSON.stringify({
+            answers: {
+              q_0: { type: "choice", choice: "B2", confidence: 0.91 },
+              q_1: { type: "choice", choice: "NONE", confidence: 0.95 },
+              q_2: { type: "choice", choice: "J6", confidence: 0.87 },
+            },
+            usageMetadata: {
+              promptTokenCount: 900,
+              candidatesTokenCount: 24,
+              cachedContentTokenCount: 100,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      // Pass 2: concurrent 5x5 fine grid crop (25 cells + NONE = 26 options)
+      expect(Object.keys(body.questions.subcell?.criteria ?? {}).length).toBe(
+        26,
+      );
+      return new Response(
+        JSON.stringify({
+          answers: {
+            subcell: { type: "choice", choice: "R3C3", confidence: 0.89 },
+          },
+          usageMetadata: {
+            promptTokenCount: 450,
+            candidatesTokenCount: 8,
+          },
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  const usages: Array<{
+    calls: number;
+    inputTokens: number;
+    outputTokens: number;
+  }> = [];
+  const results = await locateManyPoints({
+    backend: {
+      kind: "decisions",
+      model: "models/gemini-decision-2",
+      providerId: "prv_google",
+      client,
+      fromDedicatedSlot: true,
+    },
+    targets: ["Search box", "Absent modal", "Play button"],
+    imagePng: makePng(1280, 720),
+    logicalWidth: 1920,
+    logicalHeight: 1080,
+    onUsage: (u) =>
+      usages.push({
+        calls: u.calls,
+        inputTokens: u.inputTokens,
+        outputTokens: u.outputTokens,
+      }),
+  });
+
+  // Total HTTP calls = 1 coarse batch + 2 fine crops (Absent modal skipped Pass 2!) = 3 calls
+  expect(httpCalls).toHaveLength(3);
+  expect(Object.keys(httpCalls[0]?.questions ?? {})).toEqual([
+    "q_0",
+    "q_1",
+    "q_2",
+  ]);
+  expect(results).toHaveLength(3);
+  expect(results[0]?.kind).toBe("point");
+  expect(results[1]?.kind).toBe("not_found");
+  expect(results[2]?.kind).toBe("point");
+  if (results[0]?.kind === "point" && results[2]?.kind === "point") {
+    expect(results[0].method).toBe("decisions_grid");
+    expect(results[2].method).toBe("decisions_grid");
+    expect(results[0].x).toBeLessThan(results[2].x);
+    expect(results[0].y).toBeLessThan(results[2].y);
+  }
+  expect(usages).toHaveLength(3);
+  expect(usages.reduce((s, u) => s + u.inputTokens, 0)).toBe(1_800);
+  expect(usages.reduce((s, u) => s + u.outputTokens, 0)).toBe(40);
+});
+
+test("vision_llm captures ev.type === 'usage' and propagates onUsage across selectRef, locateManyPoints, and verifyQuestion", async () => {
+  const visionLlm: LlmProvider = {
+    async *stream(req) {
+      const content =
+        req.messages.find((m) => m.role === "user")?.content ?? "";
+      if (content.includes("Elements:")) {
+        yield {
+          type: "text",
+          text: '{"found": true, "ref": "e1", "confidence": 0.92}',
+        };
+      } else if (content.includes("Question:")) {
+        yield {
+          type: "text",
+          text: '{"yes": true, "confidence": 0.95}',
+        };
+      } else {
+        yield {
+          type: "text",
+          text: '{"found": true, "x": 200, "y": 150, "confidence": 0.88}',
+        };
+      }
+      yield {
+        type: "usage",
+        inputTokens: 320,
+        outputTokens: 16,
+        cachedInputTokens: 64,
+      };
+      yield { type: "done", reason: "stop" };
+    },
+  };
+  const backend: ComputerUseBackend = {
+    kind: "vision_llm",
+    model: "google/gemini-2.5-flash",
+    providerId: "prv_or",
+    llm: visionLlm,
+    fromDedicatedSlot: true,
+  };
+  const png = makePng(640, 480);
+  const seen: Array<{
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens?: number | undefined;
+  }> = [];
+  const onUsage = (u: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens?: number | undefined;
+  }) => {
+    seen.push(u);
+  };
+
+  const refRes = await selectRef({
+    backend,
+    target: "Play",
+    candidates: [{ ref: "e1", description: 'button "Play"' }],
+    onUsage,
+  });
+  expect(refRes.kind).toBe("ref");
+
+  const pts = await locateManyPoints({
+    backend,
+    targets: ["First", "Second"],
+    imagePng: png,
+    onUsage,
+  });
+  expect(pts).toHaveLength(2);
+  expect(pts[0]?.kind).toBe("point");
+  expect(pts[1]?.kind).toBe("point");
+
+  const ver = await verifyQuestion({
+    backend,
+    question: "Is playback active?",
+    imagePng: png,
+    onUsage,
+  });
+  expect(ver.yes).toBe(true);
+  expect(seen).toHaveLength(4);
+  expect(seen[0]).toMatchObject({
+    inputTokens: 320,
+    outputTokens: 16,
+    cachedInputTokens: 64,
+  });
 });

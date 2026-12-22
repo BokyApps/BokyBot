@@ -220,3 +220,98 @@ test("uses Google Gemini /v1beta/decisions dialect (input + type:image) when tar
     confidence: 0.91,
   });
 });
+
+test("decideWithUsage extracts token counts and computes/preserves costUsd across Google Gemini and OpenRouter dialects", async () => {
+  // 1. Google Gemini /v1beta/decisions with usageMetadata (no dollar cost field returned by API)
+  const geminiClient = createDecisionsClient({
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          answers: {
+            verified: { type: "noul", noul: 0.95 },
+          },
+          usageMetadata: {
+            promptTokenCount: 1_000,
+            candidatesTokenCount: 20,
+            cachedContentTokenCount: 200,
+            totalTokenCount: 1_020,
+          },
+        }),
+        { status: 200 },
+      ),
+  });
+
+  const geminiCallbacks: unknown[] = [];
+  const geminiRes = await geminiClient.decideWithUsage({
+    model: "models/gemini-decision-2",
+    contextText: "Verify modal",
+    questions: { verified: { type: "noul", instructions: "Is modal open?" } },
+    onUsage: (u) => geminiCallbacks.push(u),
+  });
+  expect(geminiRes.answers.verified).toEqual({ type: "noul", noul: 0.95 });
+  expect(geminiRes.usage.model).toBe("models/gemini-decision-2");
+  expect(geminiRes.usage.calls).toBe(1);
+  expect(geminiRes.usage.inputTokens).toBe(1_000);
+  expect(geminiRes.usage.outputTokens).toBe(20);
+  expect(geminiRes.usage.cachedInputTokens).toBe(200);
+  expect(geminiRes.usage.costUsd).toBeGreaterThan(0);
+  expect(geminiCallbacks).toEqual([geminiRes.usage]);
+
+  // 2. Google Gemini totalTokenCount fallback when candidatesTokenCount is omitted
+  const geminiTotalOnly = createDecisionsClient({
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          answers: { verified: { type: "noul", noul: 0.7 } },
+          usageMetadata: {
+            promptTokenCount: 500,
+            totalTokenCount: 515,
+          },
+        }),
+        { status: 200 },
+      ),
+  });
+  const totalFallback = await geminiTotalOnly.decideWithUsage({
+    model: "gemini-decision-2",
+    contextText: "Verify",
+    questions: { verified: { type: "noul", instructions: "Ready?" } },
+  });
+  expect(totalFallback.usage.inputTokens).toBe(500);
+  expect(totalFallback.usage.outputTokens).toBe(15);
+  expect(totalFallback.usage.costUsd).toBeGreaterThan(0);
+
+  // 3. OpenRouter /api/v1/decisions with usage + explicit cost + cached_tokens
+  const openRouterClient = createDecisionsClient({
+    baseUrl: "https://openrouter.ai/api/v1",
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          decisions: {
+            verified: { type: "noul", noul: 0.88 },
+          },
+          usage: {
+            prompt_tokens: 800,
+            completion_tokens: 12,
+            cost: 0.00042,
+            prompt_tokens_details: { cached_tokens: 150 },
+          },
+        }),
+        { status: 200 },
+      ),
+  });
+  const orRes = await openRouterClient.decideWithUsage({
+    model: "typesafe/jev-1.16",
+    contextText: "Verify",
+    questions: { verified: { type: "noul", instructions: "Visible?" } },
+  });
+  expect(orRes.usage).toEqual({
+    model: "typesafe/jev-1.16",
+    calls: 1,
+    inputTokens: 800,
+    outputTokens: 12,
+    cachedInputTokens: 150,
+    costUsd: 0.00042,
+  });
+});

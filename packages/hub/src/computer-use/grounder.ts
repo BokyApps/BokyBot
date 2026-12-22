@@ -17,7 +17,8 @@
  * validated to `A11yRefIdSchema`, clamped integer `(x, y)`, or numeric `[0..1]` scores.
  */
 import { randomBytes } from "node:crypto";
-import { A11yRefIdSchema } from "@bokybot/protocol";
+import { A11yRefIdSchema, type ComputerUseUsage } from "@bokybot/protocol";
+import { computerUseCostUsd } from "../agent/prices.ts";
 import type { LlmProvider } from "../providers/index.ts";
 import { boxCenterToLogical, DecisionsApiError } from "./decisions-client.ts";
 import {
@@ -32,6 +33,9 @@ import {
   type RgbaImage,
 } from "./grid-overlay.ts";
 import type { ComputerUseBackend } from "./resolver.ts";
+import { MAX_LOCATE_TARGETS } from "./tool-specs.ts";
+
+export type ComputerUseUsageCallback = (usage: ComputerUseUsage) => void;
 
 export interface A11yCandidate {
   ref: string;
@@ -351,6 +355,7 @@ async function runVisionText(
   prompt: string,
   imagePng: Uint8Array | undefined,
   signal?: AbortSignal,
+  onUsage?: ComputerUseUsageCallback,
 ): Promise<string> {
   const images = imagePng
     ? [
@@ -361,6 +366,9 @@ async function runVisionText(
       ]
     : undefined;
   let text = "";
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedInputTokens = 0;
   for await (const ev of llm.stream({
     model,
     messages: [
@@ -378,13 +386,52 @@ async function runVisionText(
     ...(signal ? { signal } : {}),
   })) {
     if (ev.type === "text") text += ev.text;
-    if (ev.type === "error") {
+    else if (ev.type === "usage") {
+      inputTokens += Math.max(0, Math.trunc(ev.inputTokens));
+      outputTokens += Math.max(0, Math.trunc(ev.outputTokens));
+      if (ev.cachedInputTokens && ev.cachedInputTokens > 0) {
+        cachedInputTokens += Math.trunc(ev.cachedInputTokens);
+      }
+    } else if (ev.type === "error") {
+      if (onUsage && (inputTokens > 0 || outputTokens > 0)) {
+        const costUsd = computerUseCostUsd({
+          model,
+          inputTokens,
+          outputTokens,
+          ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+        });
+        onUsage({
+          model,
+          calls: 1,
+          inputTokens,
+          outputTokens,
+          ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+          ...(costUsd !== undefined ? { costUsd } : {}),
+        });
+      }
       throw new GroundingError(
         ev.code ?? "vision_error",
         sanitizeLine(ev.message || "vision model error", 200),
       );
+    } else if (ev.type === "done") {
+      break;
     }
-    if (ev.type === "done") break;
+  }
+  if (onUsage) {
+    const costUsd = computerUseCostUsd({
+      model,
+      inputTokens,
+      outputTokens,
+      ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+    });
+    onUsage({
+      model,
+      calls: 1,
+      inputTokens,
+      outputTokens,
+      ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+      ...(costUsd !== undefined ? { costUsd } : {}),
+    });
   }
   return text.trim();
 }
@@ -395,6 +442,7 @@ export async function selectRef(input: {
   candidates: readonly A11yCandidate[];
   imagePng?: Uint8Array | undefined;
   signal?: AbortSignal | undefined;
+  onUsage?: ComputerUseUsageCallback | undefined;
 }): Promise<GroundResult> {
   const safeTarget = sanitizeLine(input.target, 300);
   const valid = input.candidates
@@ -438,6 +486,7 @@ export async function selectRef(input: {
         },
       },
       signal: input.signal,
+      onUsage: input.onUsage,
     });
     const ans = answers.element;
     if (ans?.type === "choice") {
@@ -484,6 +533,7 @@ export async function selectRef(input: {
     prompt,
     input.imagePng,
     input.signal,
+    input.onUsage,
   );
   const obj = extractFirstJsonObject(raw);
   if (
@@ -510,76 +560,23 @@ export async function selectRef(input: {
   };
 }
 
-async function locatePointViaGrid(input: {
+async function runFineGridCropPass(input: {
   backend: Extract<ComputerUseBackend, { kind: "decisions" }>;
-  target: string;
+  safeTarget: string;
   clean: RgbaImage;
+  coarseChoice: string;
+  coarseCols: number;
+  coarseRows: number;
+  fineCols?: number | undefined;
+  fineRows?: number | undefined;
   signal?: AbortSignal | undefined;
+  onUsage?: ComputerUseUsageCallback | undefined;
 }): Promise<GroundResult> {
-  const safeTarget = sanitizeLine(input.target, 300);
-  const coarse = buildCoarseGrid(input.clean, {
-    cols: COARSE_GRID_COLS,
-    rows: COARSE_GRID_ROWS,
-  });
-  const coarseCriteria: Record<string, string> = {
-    NONE: "Target is not visible anywhere on the screen",
-  };
-  for (const cell of coarse.cells) {
-    coarseCriteria[cell.label] = `Grid cell ${cell.label}`;
-  }
-
-  const pass1 = await input.backend.client.decide({
-    model: input.backend.model,
-    contextText: fenceScreenData(
-      `Locate "${safeTarget}" on the ${coarse.cols}x${coarse.rows} labeled grid (columns A-L, rows 1-8).`,
-    ),
-    imagePng: coarse.png,
-    questions: {
-      present: {
-        type: "noul",
-        instructions: `Is "${safeTarget}" currently visible on this screen?`,
-      },
-      cell: {
-        type: "choice",
-        instructions: `Which labeled grid cell (A1..L8) contains the center of "${safeTarget}"? Choose NONE if absent.`,
-        criteria: coarseCriteria,
-      },
-    },
-    signal: input.signal,
-  });
-
-  const present = pass1.present;
-  if (present?.type === "noul" && present.noul < LOCATE_PRESENT_MIN_NOUL) {
-    return {
-      kind: "not_found",
-      confidence: present.noul,
-      reason: "target not visible on screen",
-    };
-  }
-
-  const cellAns = pass1.cell;
-  if (cellAns?.type !== "choice" || cellAns.choice === "NONE") {
-    return {
-      kind: "not_found",
-      confidence: cellAns?.type === "choice" ? (cellAns.confidence ?? 0) : 0,
-      reason: "coarse grid did not locate target",
-    };
-  }
-  const cellConf =
-    cellAns.confidence ?? cellAns.probabilities?.[cellAns.choice] ?? 0;
-  if (cellConf < LOCATE_GRID_MIN_CONFIDENCE) {
-    return {
-      kind: "not_found",
-      confidence: cellConf,
-      reason: `low coarse grid confidence (${cellConf.toFixed(2)})`,
-    };
-  }
-
   const crop = coarseNeighborhoodCrop(
     input.clean,
-    cellAns.choice,
-    coarse.cols,
-    coarse.rows,
+    input.coarseChoice,
+    input.coarseCols,
+    input.coarseRows,
   );
   if (!crop) {
     return {
@@ -589,9 +586,16 @@ async function locatePointViaGrid(input: {
     };
   }
 
-  // Pass 2: Zoomed neighborhood with 9x9 fine sub-grid (R1C1..R9C9 + NONE = 82 options)
-  // and outer-margin labels (zero interior label pill occlusion).
-  const fine = buildFineGrid(input.clean, crop);
+  const fine = buildFineGrid(
+    input.clean,
+    crop,
+    input.fineCols !== undefined || input.fineRows !== undefined
+      ? {
+          ...(input.fineCols !== undefined ? { cols: input.fineCols } : {}),
+          ...(input.fineRows !== undefined ? { rows: input.fineRows } : {}),
+        }
+      : undefined,
+  );
   const fineCriteria: Record<string, string> = {
     NONE: "Target is not inside this zoomed region",
   };
@@ -602,17 +606,18 @@ async function locatePointViaGrid(input: {
   const pass2 = await input.backend.client.decide({
     model: input.backend.model,
     contextText: fenceScreenData(
-      `Zoomed region around cell ${cellAns.choice}. The ${fine.cols}x${fine.rows} cyan grid has outer margin labels: rows R1-R${fine.rows} along the left/right edges and columns C1-C${fine.cols} along the top/bottom edges. Locate the exact center of "${safeTarget}" as R{row}C{col}.`,
+      `Zoomed region around cell ${input.coarseChoice}. The ${fine.cols}x${fine.rows} cyan grid has outer margin labels: rows R1-R${fine.rows} along the left/right edges and columns C1-C${fine.cols} along the top/bottom edges. Locate the exact center of "${input.safeTarget}" as R{row}C{col}.`,
     ),
     imagePng: fine.png,
     questions: {
       subcell: {
         type: "choice",
-        instructions: `Using the outer margin labels (rows R1-R${fine.rows} on left/right, columns C1-C${fine.cols} on top/bottom), which fine grid cell (R1C1..R${fine.rows}C${fine.cols}) contains the click center of "${safeTarget}"? Choose NONE if absent.`,
+        instructions: `Using the outer margin labels (rows R1-R${fine.rows} on left/right, columns C1-C${fine.cols} on top/bottom), which fine grid cell (R1C1..R${fine.rows}C${fine.cols}) contains the click center of "${input.safeTarget}"? Choose NONE if absent.`,
         criteria: fineCriteria,
       },
     },
     signal: input.signal,
+    onUsage: input.onUsage,
   });
 
   const subAns = pass2.subcell;
@@ -661,6 +666,156 @@ async function locatePointViaGrid(input: {
   };
 }
 
+async function locatePointViaGrid(input: {
+  backend: Extract<ComputerUseBackend, { kind: "decisions" }>;
+  target: string;
+  clean: RgbaImage;
+  signal?: AbortSignal | undefined;
+  onUsage?: ComputerUseUsageCallback | undefined;
+}): Promise<GroundResult> {
+  const safeTarget = sanitizeLine(input.target, 300);
+  const coarse = buildCoarseGrid(input.clean, {
+    cols: COARSE_GRID_COLS,
+    rows: COARSE_GRID_ROWS,
+  });
+  const coarseCriteria: Record<string, string> = {
+    NONE: "Target is not visible anywhere on the screen",
+  };
+  for (const cell of coarse.cells) {
+    coarseCriteria[cell.label] = `Grid cell ${cell.label}`;
+  }
+
+  const pass1 = await input.backend.client.decide({
+    model: input.backend.model,
+    contextText: fenceScreenData(
+      `Locate "${safeTarget}" on the ${coarse.cols}x${coarse.rows} labeled grid (columns A-L, rows 1-8).`,
+    ),
+    imagePng: coarse.png,
+    questions: {
+      present: {
+        type: "noul",
+        instructions: `Is "${safeTarget}" currently visible on this screen?`,
+      },
+      cell: {
+        type: "choice",
+        instructions: `Which labeled grid cell (A1..L8) contains the center of "${safeTarget}"? Choose NONE if absent.`,
+        criteria: coarseCriteria,
+      },
+    },
+    signal: input.signal,
+    onUsage: input.onUsage,
+  });
+
+  const present = pass1.present;
+  if (present?.type === "noul" && present.noul < LOCATE_PRESENT_MIN_NOUL) {
+    return {
+      kind: "not_found",
+      confidence: present.noul,
+      reason: "target not visible on screen",
+    };
+  }
+
+  const cellAns = pass1.cell;
+  if (cellAns?.type !== "choice" || cellAns.choice === "NONE") {
+    return {
+      kind: "not_found",
+      confidence: cellAns?.type === "choice" ? (cellAns.confidence ?? 0) : 0,
+      reason: "coarse grid did not locate target",
+    };
+  }
+  const cellConf =
+    cellAns.confidence ?? cellAns.probabilities?.[cellAns.choice] ?? 0;
+  if (cellConf < LOCATE_GRID_MIN_CONFIDENCE) {
+    return {
+      kind: "not_found",
+      confidence: cellConf,
+      reason: `low coarse grid confidence (${cellConf.toFixed(2)})`,
+    };
+  }
+
+  return runFineGridCropPass({
+    backend: input.backend,
+    safeTarget,
+    clean: input.clean,
+    coarseChoice: cellAns.choice,
+    coarseCols: coarse.cols,
+    coarseRows: coarse.rows,
+    signal: input.signal,
+    onUsage: input.onUsage,
+  });
+}
+
+async function locatePointViaVisionLlm(input: {
+  backend: Extract<ComputerUseBackend, { kind: "vision_llm" }>;
+  safeTarget: string;
+  clean: RgbaImage;
+  ruledPng: Uint8Array;
+  logicalWidth?: number | undefined;
+  logicalHeight?: number | undefined;
+  signal?: AbortSignal | undefined;
+  onUsage?: ComputerUseUsageCallback | undefined;
+}): Promise<GroundResult> {
+  const prompt = [
+    fenceScreenData(
+      `Screenshot pixel size: ${input.clean.width}x${input.clean.height} pixels (yellow ruler marks every 200px).`,
+    ),
+    `Locate the exact center to click for: "${input.safeTarget}".`,
+    `Reply ONLY with JSON: {"found": true, "x": 420, "y": 180, "confidence": 0.9} or {"found": false, "confidence": 0.0}. Coordinates must be pixel coordinates within [0, ${input.clean.width - 1}] x [0, ${input.clean.height - 1}] (or include "normalized": 1000 for 0-1000 coordinates).`,
+  ].join("\n\n");
+  const raw = await runVisionText(
+    input.backend.llm,
+    input.backend.model,
+    prompt,
+    input.ruledPng,
+    input.signal,
+    input.onUsage,
+  );
+  const obj = extractFirstJsonObject(raw);
+  if (
+    obj?.found === true &&
+    typeof obj.x === "number" &&
+    typeof obj.y === "number" &&
+    Number.isFinite(obj.x) &&
+    Number.isFinite(obj.y)
+  ) {
+    const parsed = parsePoint(obj, input.clean.width, input.clean.height);
+    if (!parsed) {
+      return {
+        kind: "not_found",
+        confidence: 0,
+        reason: "vision model returned out-of-range coordinates",
+      };
+    }
+    const pt = scaleToLogical(
+      parsed,
+      input.clean.width,
+      input.clean.height,
+      input.logicalWidth,
+      input.logicalHeight,
+    );
+    const conf =
+      typeof obj.confidence === "number" && Number.isFinite(obj.confidence)
+        ? Math.max(0, Math.min(1, obj.confidence))
+        : 0.75;
+    return {
+      kind: "point",
+      x: pt.x,
+      y: pt.y,
+      confidence: conf,
+      method: "vision_llm",
+    };
+  }
+  return {
+    kind: "not_found",
+    confidence: 0,
+    reason: !raw
+      ? "vision model returned an empty response"
+      : !obj
+        ? "vision model returned a non-JSON response"
+        : "vision model did not locate target on screen",
+  };
+}
+
 export async function locatePoint(input: {
   backend: ComputerUseBackend;
   target: string;
@@ -668,6 +823,7 @@ export async function locatePoint(input: {
   logicalWidth?: number | undefined;
   logicalHeight?: number | undefined;
   signal?: AbortSignal | undefined;
+  onUsage?: ComputerUseUsageCallback | undefined;
 }): Promise<GroundResult> {
   const safeTarget = sanitizeLine(input.target, 300);
   const clean = decodePngRgba(input.imagePng);
@@ -703,6 +859,7 @@ export async function locatePoint(input: {
             },
           },
           signal: input.signal,
+          onUsage: input.onUsage,
         });
         const present = answers.present;
         if (
@@ -743,6 +900,7 @@ export async function locatePoint(input: {
       target: safeTarget,
       clean,
       signal: input.signal,
+      onUsage: input.onUsage,
     });
     if (gridRes.kind === "point") {
       const scaled = scaleToLogical(
@@ -759,64 +917,305 @@ export async function locatePoint(input: {
 
   // Standard Vision LLM: stamp 200px coordinate ruler and parse strict JSON.
   const ruledPng = buildCoordinateRulerPng(clean, 200);
-  const prompt = [
-    fenceScreenData(
-      `Screenshot pixel size: ${clean.width}x${clean.height} pixels (yellow ruler marks every 200px).`,
-    ),
-    `Locate the exact center to click for: "${safeTarget}".`,
-    `Reply ONLY with JSON: {"found": true, "x": 420, "y": 180, "confidence": 0.9} or {"found": false, "confidence": 0.0}. Coordinates must be pixel coordinates within [0, ${clean.width - 1}] x [0, ${clean.height - 1}] (or include "normalized": 1000 for 0-1000 coordinates).`,
-  ].join("\n\n");
-  const raw = await runVisionText(
-    input.backend.llm,
-    input.backend.model,
-    prompt,
+  return locatePointViaVisionLlm({
+    backend: input.backend,
+    safeTarget,
+    clean,
     ruledPng,
-    input.signal,
-  );
-  const obj = extractFirstJsonObject(raw);
-  if (
-    obj?.found === true &&
-    typeof obj.x === "number" &&
-    typeof obj.y === "number" &&
-    Number.isFinite(obj.x) &&
-    Number.isFinite(obj.y)
-  ) {
-    const parsed = parsePoint(obj, clean.width, clean.height);
-    if (!parsed) {
-      return {
-        kind: "not_found",
-        confidence: 0,
-        reason: "vision model returned out-of-range coordinates",
-      };
+    logicalWidth: input.logicalWidth,
+    logicalHeight: input.logicalHeight,
+    signal: input.signal,
+    onUsage: input.onUsage,
+  });
+}
+
+const MULTI_TARGET_FINE_GRID_SIZE = 5;
+
+async function locateManyPointsViaGrid(input: {
+  backend: Extract<ComputerUseBackend, { kind: "decisions" }>;
+  safeTargets: readonly string[];
+  clean: RgbaImage;
+  logicalWidth?: number | undefined;
+  logicalHeight?: number | undefined;
+  signal?: AbortSignal | undefined;
+  onUsage?: ComputerUseUsageCallback | undefined;
+}): Promise<GroundResult[]> {
+  const activeIndices: number[] = [];
+  for (let i = 0; i < input.safeTargets.length; i++) {
+    if ((input.safeTargets[i] ?? "").length > 0) activeIndices.push(i);
+  }
+  if (activeIndices.length === 0) {
+    return input.safeTargets.map(() => ({
+      kind: "not_found" as const,
+      confidence: 0,
+      reason: "empty target description",
+    }));
+  }
+
+  // Pass 1: Build the 12x8 coarse grid ONCE and send ONE single `decide` HTTP call
+  // containing ALL N questions (`q_0`..`q_{N-1}`) against the SAME image.
+  const coarse = buildCoarseGrid(input.clean, {
+    cols: COARSE_GRID_COLS,
+    rows: COARSE_GRID_ROWS,
+  });
+  const coarseCriteria: Record<string, string> = {
+    NONE: "Target is not visible anywhere on the screen",
+  };
+  for (const cell of coarse.cells) {
+    coarseCriteria[cell.label] = `Grid cell ${cell.label}`;
+  }
+
+  const questions: Record<
+    string,
+    {
+      type: "choice";
+      instructions: string;
+      criteria: Record<string, string>;
     }
-    const pt = scaleToLogical(
-      parsed,
-      clean.width,
-      clean.height,
-      input.logicalWidth,
-      input.logicalHeight,
-    );
-    const conf =
-      typeof obj.confidence === "number" && Number.isFinite(obj.confidence)
-        ? Math.max(0, Math.min(1, obj.confidence))
-        : 0.75;
-    return {
-      kind: "point",
-      x: pt.x,
-      y: pt.y,
-      confidence: conf,
-      method: "vision_llm",
+  > = {};
+  const targetLines: string[] = [];
+  for (const idx of activeIndices) {
+    const target = input.safeTargets[idx] ?? "";
+    const qKey = `q_${idx}`;
+    targetLines.push(`${qKey}: "${target}"`);
+    questions[qKey] = {
+      type: "choice",
+      instructions: `Which labeled grid cell (A1..L8) contains the center of "${target}"? Choose NONE if absent.`,
+      criteria: coarseCriteria,
     };
   }
-  return {
-    kind: "not_found",
-    confidence: 0,
-    reason: !raw
-      ? "vision model returned an empty response"
-      : !obj
-        ? "vision model returned a non-JSON response"
-        : "vision model did not locate target on screen",
-  };
+
+  const pass1 = await input.backend.client.decide({
+    model: input.backend.model,
+    contextText: fenceScreenData(
+      `Locate each target below on the ${coarse.cols}x${coarse.rows} labeled grid (columns A-L, rows 1-8):\n${targetLines.join("\n")}`,
+    ),
+    imagePng: coarse.png,
+    questions,
+    signal: input.signal,
+    onUsage: input.onUsage,
+  });
+
+  // Pass 2: Run all N 5x5 fine-crop `decide` calls concurrently with `Promise.all`.
+  return Promise.all(
+    input.safeTargets.map(async (safeTarget, idx): Promise<GroundResult> => {
+      if (!safeTarget) {
+        return {
+          kind: "not_found",
+          confidence: 0,
+          reason: "empty target description",
+        };
+      }
+      const cellAns = pass1[`q_${idx}`];
+      if (cellAns?.type !== "choice" || cellAns.choice === "NONE") {
+        return {
+          kind: "not_found",
+          confidence:
+            cellAns?.type === "choice" ? (cellAns.confidence ?? 0) : 0,
+          reason: "coarse grid did not locate target",
+        };
+      }
+      const cellConf =
+        cellAns.confidence ?? cellAns.probabilities?.[cellAns.choice] ?? 0;
+      if (cellConf < LOCATE_GRID_MIN_CONFIDENCE) {
+        return {
+          kind: "not_found",
+          confidence: cellConf,
+          reason: `low coarse grid confidence (${cellConf.toFixed(2)})`,
+        };
+      }
+      const fineRes = await runFineGridCropPass({
+        backend: input.backend,
+        safeTarget,
+        clean: input.clean,
+        coarseChoice: cellAns.choice,
+        coarseCols: coarse.cols,
+        coarseRows: coarse.rows,
+        fineCols: MULTI_TARGET_FINE_GRID_SIZE,
+        fineRows: MULTI_TARGET_FINE_GRID_SIZE,
+        signal: input.signal,
+        onUsage: input.onUsage,
+      });
+      if (fineRes.kind === "point") {
+        const scaled = scaleToLogical(
+          fineRes,
+          input.clean.width,
+          input.clean.height,
+          input.logicalWidth,
+          input.logicalHeight,
+        );
+        return { ...fineRes, x: scaled.x, y: scaled.y };
+      }
+      return fineRes;
+    }),
+  );
+}
+
+/**
+ * Multi-target visual coordinate grounding (up to `MAX_LOCATE_TARGETS = 6` targets):
+ * - On non-box Decisions models (e.g. Gemini Decision 2): builds the 12x8 coarse grid ONCE,
+ *   sends ONE single `decide` pass with all `q_0..q_{N-1}` questions, and runs all N 5x5
+ *   fine-crop `decide` calls concurrently via `Promise.all`.
+ * - On `box` Decisions models (e.g. TypeSafe Jev) or `vision_llm`: runs bounded parallel
+ *   lookups with `Promise.all` (reusing the decoded screenshot & ruler overlay).
+ */
+export async function locateManyPoints(input: {
+  backend: ComputerUseBackend;
+  targets: readonly string[];
+  imagePng: Uint8Array;
+  logicalWidth?: number | undefined;
+  logicalHeight?: number | undefined;
+  signal?: AbortSignal | undefined;
+  onUsage?: ComputerUseUsageCallback | undefined;
+}): Promise<GroundResult[]> {
+  const capped = input.targets.slice(0, MAX_LOCATE_TARGETS);
+  if (capped.length === 0) return [];
+  const safeTargets = capped.map((t) => sanitizeLine(t, 300));
+  const clean = decodePngRgba(input.imagePng);
+
+  if (input.backend.kind === "decisions") {
+    const decisionsBackend = input.backend;
+    if (!decisionsBackend.client.supportsBox(decisionsBackend.model)) {
+      return locateManyPointsViaGrid({
+        backend: decisionsBackend,
+        safeTargets,
+        clean,
+        logicalWidth: input.logicalWidth,
+        logicalHeight: input.logicalHeight,
+        signal: input.signal,
+        onUsage: input.onUsage,
+      });
+    }
+
+    const targetWidth =
+      input.logicalWidth !== undefined && input.logicalWidth > 0
+        ? input.logicalWidth
+        : clean.width;
+    const targetHeight =
+      input.logicalHeight !== undefined && input.logicalHeight > 0
+        ? input.logicalHeight
+        : clean.height;
+
+    try {
+      return await Promise.all(
+        safeTargets.map(async (safeTarget): Promise<GroundResult> => {
+          if (!safeTarget) {
+            return {
+              kind: "not_found",
+              confidence: 0,
+              reason: "empty target description",
+            };
+          }
+          const answers = await decisionsBackend.client.decide({
+            model: decisionsBackend.model,
+            contextText: fenceScreenData(
+              `Target to locate on screen (${clean.width}x${clean.height}): ${safeTarget}`,
+            ),
+            imagePng: input.imagePng,
+            imageWidth: clean.width,
+            imageHeight: clean.height,
+            questions: {
+              present: {
+                type: "noul",
+                instructions: `Is "${safeTarget}" currently visible on this screen?`,
+              },
+              target_box: {
+                type: "box",
+                instructions: `Bounding box of "${safeTarget}"`,
+              },
+            },
+            signal: input.signal,
+            onUsage: input.onUsage,
+          });
+          const present = answers.present;
+          if (
+            present?.type === "noul" &&
+            present.noul < LOCATE_PRESENT_MIN_NOUL
+          ) {
+            return {
+              kind: "not_found",
+              confidence: present.noul,
+              reason: "target not visible on screen",
+            };
+          }
+          const boxAns = answers.target_box;
+          if (boxAns?.type === "box") {
+            const pt = boxCenterToLogical(
+              boxAns.box,
+              targetWidth,
+              targetHeight,
+            );
+            return {
+              kind: "point",
+              x: pt.x,
+              y: pt.y,
+              confidence:
+                present?.type === "noul"
+                  ? present.noul
+                  : (boxAns.confidence ?? 0.8),
+              method: "decisions_box",
+            };
+          }
+          const fallback = await locatePointViaGrid({
+            backend: decisionsBackend,
+            target: safeTarget,
+            clean,
+            signal: input.signal,
+            onUsage: input.onUsage,
+          });
+          if (fallback.kind === "point") {
+            const scaled = scaleToLogical(
+              fallback,
+              clean.width,
+              clean.height,
+              input.logicalWidth,
+              input.logicalHeight,
+            );
+            return { ...fallback, x: scaled.x, y: scaled.y };
+          }
+          return fallback;
+        }),
+      );
+    } catch (err) {
+      if (err instanceof DecisionsApiError && err.status === 400) {
+        decisionsBackend.client.markBoxUnsupported(decisionsBackend.model);
+        return locateManyPointsViaGrid({
+          backend: decisionsBackend,
+          safeTargets,
+          clean,
+          logicalWidth: input.logicalWidth,
+          logicalHeight: input.logicalHeight,
+          signal: input.signal,
+          onUsage: input.onUsage,
+        });
+      }
+      throw err;
+    }
+  }
+
+  const visionBackend = input.backend;
+  const ruledPng = buildCoordinateRulerPng(clean, 200);
+  return Promise.all(
+    safeTargets.map(async (safeTarget): Promise<GroundResult> => {
+      if (!safeTarget) {
+        return {
+          kind: "not_found",
+          confidence: 0,
+          reason: "empty target description",
+        };
+      }
+      return locatePointViaVisionLlm({
+        backend: visionBackend,
+        safeTarget,
+        clean,
+        ruledPng,
+        logicalWidth: input.logicalWidth,
+        logicalHeight: input.logicalHeight,
+        signal: input.signal,
+        onUsage: input.onUsage,
+      });
+    }),
+  );
 }
 
 export async function verifyQuestion(input: {
@@ -824,6 +1223,7 @@ export async function verifyQuestion(input: {
   question: string;
   imagePng: Uint8Array;
   signal?: AbortSignal | undefined;
+  onUsage?: ComputerUseUsageCallback | undefined;
 }): Promise<VerifyResult> {
   const safeQuestion = sanitizeLine(input.question, 300);
   if (input.backend.kind === "decisions") {
@@ -840,6 +1240,7 @@ export async function verifyQuestion(input: {
         },
       },
       signal: input.signal,
+      onUsage: input.onUsage,
     });
     const ans = answers.verified;
     const score = ans?.type === "noul" ? ans.noul : 0;
@@ -864,6 +1265,7 @@ export async function verifyQuestion(input: {
     prompt,
     input.imagePng,
     input.signal,
+    input.onUsage,
   );
   const obj = extractFirstJsonObject(raw);
   if (!obj || typeof obj.yes !== "boolean") {

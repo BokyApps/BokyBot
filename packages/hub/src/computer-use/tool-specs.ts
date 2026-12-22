@@ -8,6 +8,14 @@
  * receive unknown arguments.
  */
 import { ComputerUseTargetSchema, type ToolDef } from "@bokybot/protocol";
+import { z } from "zod";
+
+export const MAX_LOCATE_TARGETS = 6;
+
+export const ComputerUseLocateSchema = z.union([
+  ComputerUseTargetSchema,
+  z.array(ComputerUseTargetSchema).min(1).max(MAX_LOCATE_TARGETS),
+]);
 
 const TARGET_ZOD = ComputerUseTargetSchema.optional().describe(
   "Semantic description of the UI element to target (resolved automatically by the Computer Use brain after authorization). Omit if passing ref or x/y.",
@@ -17,8 +25,8 @@ const TO_TARGET_ZOD = ComputerUseTargetSchema.optional().describe(
   "Semantic description of the drag destination element (resolved automatically by the Computer Use brain).",
 );
 
-const LOCATE_ZOD = ComputerUseTargetSchema.optional().describe(
-  "Optional semantic description to locate on the captured screenshot and return coordinates/ref.",
+const LOCATE_ZOD = ComputerUseLocateSchema.optional().describe(
+  "Optional semantic description (or array of 1..6 descriptions) to locate on the captured screenshot and return coordinates/ref.",
 );
 
 const VERIFY_ZOD = ComputerUseTargetSchema.optional().describe(
@@ -42,11 +50,18 @@ const TO_TARGET_PROP = {
 };
 
 const LOCATE_PROP = {
-  type: "string",
+  type: ["string", "array"],
   minLength: 1,
   maxLength: 400,
+  minItems: 1,
+  maxItems: MAX_LOCATE_TARGETS,
+  items: {
+    type: "string",
+    minLength: 1,
+    maxLength: 400,
+  },
   description:
-    "Optional semantic description to locate on the captured screenshot and return coordinates/ref.",
+    "Optional semantic description (or array of 1..6 descriptions) to locate on the captured screenshot and return coordinates/ref.",
 };
 
 const VERIFY_PROP = {

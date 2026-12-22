@@ -135,4 +135,56 @@ describe("TurnState counters and provenance", () => {
       (state.provenance as { unattended: boolean }).unattended = true;
     }).toThrow();
   });
+
+  test("accumulates Computer Use usage immutably and caches logical display dimensions per (device, display)", () => {
+    const { state } = fresh();
+    expect(state.computerUseUsage).toBeUndefined();
+
+    state.recordComputerUseUsage({
+      model: "models/gemini-decision-2",
+      calls: 1,
+      inputTokens: 900,
+      outputTokens: 16,
+      cachedInputTokens: 100,
+      costUsd: 0.0003,
+    });
+    state.recordComputerUseUsage({
+      model: "models/gemini-decision-2",
+      calls: 2,
+      inputTokens: 1_100,
+      outputTokens: 24,
+      costUsd: 0.0004,
+    });
+
+    const snap = state.computerUseUsage;
+    expect(snap).toEqual({
+      model: "models/gemini-decision-2",
+      calls: 3,
+      inputTokens: 2_000,
+      outputTokens: 40,
+      cachedInputTokens: 100,
+      costUsd: 0.0007,
+    });
+    if (snap) snap.calls = 999;
+    expect(state.computerUseUsage?.calls).toBe(3);
+
+    expect(state.getLogicalDisplaySize("dev_1", "eDP-1")).toBeUndefined();
+    state.setLogicalDisplaySize("dev_1", "eDP-1", {
+      width: 1920,
+      height: 1080,
+    });
+    state.setLogicalDisplaySize("dev_1", "HDMI-A-1", {
+      width: 2560,
+      height: 1440,
+    });
+    expect(state.getLogicalDisplaySize("dev_1", "eDP-1")).toEqual({
+      width: 1920,
+      height: 1080,
+    });
+    expect(state.getLogicalDisplaySize("dev_1", "HDMI-A-1")).toEqual({
+      width: 2560,
+      height: 1440,
+    });
+    expect(state.getLogicalDisplaySize("dev_2", "eDP-1")).toBeUndefined();
+  });
 });

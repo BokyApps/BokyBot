@@ -8,6 +8,7 @@ import {
   type Run,
   type ToolSpec,
   type TraceStep,
+  type Usage,
   type UserId,
   validateArgs,
 } from "@bokybot/protocol";
@@ -251,6 +252,10 @@ export async function executeApiConversation(
         .join("\n\n"),
   );
   setModelInUse(() => llm.model);
+  const runUsage = (): Usage =>
+    state.computerUseUsage
+      ? { ...costTracker.usage, computerUse: state.computerUseUsage }
+      : costTracker.usage;
   const endRun = (
     status: Run["status"],
     error?: { code: string; message: string },
@@ -266,7 +271,7 @@ export async function executeApiConversation(
       runId,
       status,
       error,
-      costTracker.usage,
+      runUsage(),
       answer,
       costTracker.sessionTokens(),
       costTracker.pricedFor(llm.model),
