@@ -33,6 +33,7 @@ export type BackendRefusal =
   | "no_consent"
   | "no_window_list"
   | "display_not_found"
+  | "window_not_found"
   | "out_of_bounds"
   | "unsupported"
   | "user_intervened"
@@ -65,12 +66,32 @@ export interface BackendScreenshot {
   display?: string;
 }
 
+export interface BackendScreenshotOptions {
+  /**
+   * When true (e.g. live preview ticks), backends MUST NOT open interactive OS portal
+   * consent dialogs (such as PipeWire ScreenCast share pickers).
+   */
+  readonly nonInteractive?: boolean;
+}
+
 /** What the helper can do to the desktop. The server owns the protocol, not the desktop. */
 export interface GuiBackend {
-  screenshot(display?: string): Promise<BackendScreenshot>;
+  screenshot(
+    display?: string,
+    options?: BackendScreenshotOptions,
+  ): Promise<BackendScreenshot>;
   mouse(request: MouseRequest): Promise<{ x: number; y: number }>;
   keyboard(request: KeyboardRequest): Promise<void>;
   windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }>;
+  /**
+   * Optional SEC-40-guarded window focus action: validates the target window against the
+   * fresh raw compositor window list, refuses protected/missing/duplicate IDs fail-closed,
+   * focuses the window, polls until geometry stabilizes, and re-checks for protected apps.
+   */
+  focusWindow?(
+    windowId: string,
+    denyApps?: readonly string[],
+  ): Promise<GuiWindow>;
   /** Optional accessibility tree provider (AT-SPI2 on Linux, UIA on Windows). */
   a11yTree?(
     request: A11yTreeRequest,
@@ -318,6 +339,11 @@ export function createAtspiA11yProvider(options: AtspiProviderOptions = {}): {
   };
 }
 
+/** Strict X11 window ID format passed to `wmctrl -i -a`. */
+export const X11_WINDOW_ID_RE = /^0x[0-9a-fA-F]{1,16}$/;
+const X11_FOCUS_SETTLE_TIMEOUT_MS = 400;
+const X11_FOCUS_POLL_INTERVAL_MS = 40;
+
 export interface X11BackendOptions {
   /** The X display, e.g. ":0". Default: `$DISPLAY`. */
   display?: string | undefined;
@@ -335,6 +361,10 @@ export interface X11BackendOptions {
   spawnKeyWatcher?: SpawnKeyWatcher;
   /** Injectable native X11 capture client (defaults to {@link X11NativeCapture}). */
   captureClient?: X11CaptureClient;
+  /** Injectable clock for deterministic focus settle tests. */
+  now?: () => number;
+  /** Injectable sleep for deterministic focus settle tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -346,8 +376,11 @@ export class X11Backend implements GuiBackend {
   private readonly display: string | undefined;
   private readonly env: Record<string, string | undefined>;
   private readonly override: OverrideMonitor | undefined;
+  private readonly denyApps: readonly string[];
   private readonly atspiA11y: ReturnType<typeof createAtspiA11yProvider>;
   private readonly spawnKeyWatcher: SpawnKeyWatcher;
+  private readonly nowImpl: () => number;
+  private readonly sleepImpl: (ms: number) => Promise<void>;
   private captureClient: X11CaptureClient | undefined;
   private keyWatcher: KeyWatcherProcess | undefined;
   private watcherStopped = false;
@@ -359,7 +392,10 @@ export class X11Backend implements GuiBackend {
       options.display ?? (options.env ?? process.env).DISPLAY ?? undefined;
     this.env = options.env ?? process.env;
     this.override = options.override;
+    this.denyApps = options.denyApps ?? [];
     this.spawnKeyWatcher = options.spawnKeyWatcher ?? defaultSpawnKeyWatcher;
+    this.nowImpl = options.now ?? Date.now;
+    this.sleepImpl = options.sleep ?? ((ms) => Bun.sleep(ms));
     this.captureClient = options.captureClient;
     this.atspiA11y = createAtspiA11yProvider({
       ...(options.atspi !== undefined ? { client: options.atspi } : {}),
@@ -688,6 +724,106 @@ export class X11Backend implements GuiBackend {
     return { displays, windows };
   }
 
+  async focusWindow(
+    windowId: string,
+    extraDenyApps: readonly string[] = [],
+  ): Promise<GuiWindow> {
+    this.checkOverride();
+    if (this.override !== undefined) {
+      const live = await this.pointer();
+      const drift = this.override.checkPointerDrift(live.x, live.y);
+      if (!drift.ok) {
+        throw new GuiBackendError("user_intervened", "pointer moved by user");
+      }
+    }
+    if (!X11_WINDOW_ID_RE.test(windowId)) {
+      throw new GuiBackendError("unsupported", "invalid X11 window id");
+    }
+    const deny =
+      extraDenyApps.length > 0
+        ? [...this.denyApps, ...extraDenyApps]
+        : this.denyApps;
+
+    // Fetch fresh RAW wmctrl window list BEFORE any off-screen clipBox filtering.
+    const rawListing = await this.windowList();
+    const rawMatches: Array<{ id: string; app: string; title: string }> = [];
+    for (const line of text(rawListing.stdout).split("\n")) {
+      const raw = parseRawWmctrlLine(line);
+      if (raw !== null && raw.id === windowId) {
+        rawMatches.push(raw);
+      }
+    }
+    if (rawMatches.length === 0) {
+      throw new GuiBackendError("window_not_found", "window not found");
+    }
+    if (rawMatches.length > 1) {
+      throw new GuiBackendError("unsupported", "duplicate window id");
+    }
+    const targetRaw = rawMatches[0];
+    if (targetRaw === undefined || windowIsProtected(targetRaw, deny)) {
+      throw new GuiBackendError(
+        "gui_protected_app",
+        "target window is protected",
+      );
+    }
+
+    await this.exec(["wmctrl", "-i", "-a", windowId]);
+
+    const deadline = this.nowImpl() + X11_FOCUS_SETTLE_TIMEOUT_MS;
+    let prevGeom: string | undefined;
+    let stableReads = 0;
+    let lastTarget: GuiWindow | undefined;
+
+    while (true) {
+      this.checkOverride();
+      const listed = await this.windows();
+      const visible = listed.windows.filter((w) => !w.minimized);
+      if (visible.some((w) => windowIsProtected(w, deny))) {
+        throw new GuiBackendError(
+          "gui_protected_app",
+          "protected window revealed after focus",
+        );
+      }
+      const target = listed.windows.find((w) => w.id === windowId);
+      if (target !== undefined) {
+        if (windowIsProtected(target, deny)) {
+          throw new GuiBackendError(
+            "gui_protected_app",
+            "target window is protected",
+          );
+        }
+        lastTarget = target;
+      }
+      if (
+        target !== undefined &&
+        target.focused === true &&
+        !target.minimized
+      ) {
+        const geom = `${target.x},${target.y},${target.width},${target.height}`;
+        if (geom === prevGeom) {
+          stableReads += 1;
+        } else {
+          prevGeom = geom;
+          stableReads = 1;
+        }
+        if (stableReads >= 2) {
+          return target;
+        }
+      } else {
+        prevGeom = undefined;
+        stableReads = 0;
+      }
+      const remaining = deadline - this.nowImpl();
+      if (remaining <= 0) break;
+      await this.sleepImpl(Math.min(X11_FOCUS_POLL_INTERVAL_MS, remaining));
+    }
+
+    if (lastTarget !== undefined) {
+      return lastTarget;
+    }
+    throw new GuiBackendError("window_not_found", "window not found");
+  }
+
   /**
    * The window list. A desktop that will not list its windows (no window manager) cannot
    * be guarded: the deny-list reads this list, so the helper refuses rather than act on
@@ -771,6 +907,22 @@ export class X11Backend implements GuiBackend {
 /** X11's pointer buttons: left, middle, right. */
 const BUTTONS: Record<string, number> = { left: 1, middle: 2, right: 3 };
 
+function parseRawWmctrlLine(
+  line: string,
+): { id: string; app: string; title: string } | null {
+  const fields = line.trim().split(/\s+/);
+  if (fields.length < 8) return null;
+  const id = fields[0];
+  const app = fields[6];
+  if (id === undefined || app === undefined) return null;
+  const title = fields.slice(8).join(" ");
+  return {
+    id,
+    app: app.split(".").pop() ?? app,
+    title: title.slice(0, 400),
+  };
+}
+
 /**
  * One line of `wmctrl -lxG`: the window id, the desktop it is on, the geometry (x, y,
  * width, height), the WM_CLASS, the host and the title (the rest of the line). A line
@@ -849,11 +1001,18 @@ export function withUiaProvider(
   uia: UiaProvider,
 ): GuiBackend {
   const pointerPosition = base.pointerPosition;
+  const focusWindow = base.focusWindow;
   return {
-    screenshot: (display) => base.screenshot(display),
+    screenshot: (display, options) => base.screenshot(display, options),
     mouse: (req) => base.mouse(req),
     keyboard: (req) => base.keyboard(req),
     windows: () => base.windows(),
+    ...(focusWindow !== undefined
+      ? {
+          focusWindow: (windowId, denyApps) =>
+            focusWindow.call(base, windowId, denyApps),
+        }
+      : {}),
     ...(pointerPosition !== undefined
       ? { pointerPosition: () => pointerPosition.call(base) }
       : {}),

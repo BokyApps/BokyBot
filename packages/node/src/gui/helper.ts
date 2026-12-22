@@ -81,6 +81,7 @@ export type GuiRequest =
       keys?: string[] | undefined;
     }
   | { id: string; op: "windows" }
+  | { id: string; op: "focus_window"; window: string }
   | {
       id: string;
       op: "a11y_tree";
@@ -110,6 +111,7 @@ export type GuiRequest =
       pollMs?: number | undefined;
       thresholdPct?: number | undefined;
       settleMs?: number | undefined;
+      baselineSeq?: number | undefined;
     }
   | {
       id: string;
@@ -206,6 +208,12 @@ const windowsReply = z.object({
   ok: z.literal(true),
   displays: z.array(displaySchema).max(MAX_LISTED),
   windows: z.array(windowSchema).max(MAX_LISTED),
+});
+
+const focusWindowReply = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(true),
+  window: windowSchema,
 });
 
 /** Shared regex for Windows UIA runtime IDs (including negative signed 32-bit MSAA IDs like `42.198342.4.-4`). */
@@ -329,6 +337,7 @@ export type GuiReply =
   | { kind: "mouse"; x: number; y: number }
   | { kind: "keyboard" }
   | { kind: "windows"; displays: GuiDisplay[]; windows: GuiWindow[] }
+  | { kind: "focus_window"; window: GuiWindow }
   | { kind: "a11y_tree"; available: boolean; nodes: A11yNode[] }
   | { kind: "a11y_act" }
   | { kind: "panic" }
@@ -363,6 +372,7 @@ const REFUSALS: Record<string, string> = {
   no_window_list:
     "gui: this desktop doesn't tell BokyBot which windows are open, so screen control stays off (on GNOME, run `bokybot-node gui-setup` and sign out and in again)",
   display_not_found: "gui: no such display",
+  window_not_found: "gui: no such window",
   out_of_bounds: "gui: those coordinates are outside every display",
   unsupported: "gui: the helper can't do that on this desktop",
   user_intervened:
@@ -510,6 +520,17 @@ function parseReply(
           kind: "windows",
           displays: r.data.displays,
           windows: r.data.windows,
+        },
+      };
+    }
+    case "focus_window": {
+      const r = focusWindowReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      return {
+        ok: true,
+        reply: {
+          kind: "focus_window",
+          window: r.data.window,
         },
       };
     }

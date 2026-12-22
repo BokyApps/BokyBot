@@ -289,7 +289,7 @@ export async function runAnnotatedScreenshot(
   const file = await options.savePng(annotated.png);
   return {
     status: "ok",
-    output: `screenshot of ${options.cleanDisplay(shot.display ?? "") || "the primary display"} (${shot.width}×${shot.height})${annotated.note}, saved to ${file}`,
+    output: `screenshot of ${options.cleanDisplay(shot.display ?? "") || "the primary display"} (${shot.width}×${shot.height})${annotated.note}`,
     images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
   };
 }

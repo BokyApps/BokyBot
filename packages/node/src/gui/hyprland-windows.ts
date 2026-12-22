@@ -35,6 +35,8 @@ import {
 const MAX_GEOMETRY = 100_000;
 const MAX_PID = 2_147_483_647;
 const HANDLE_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+export const HYPRLAND_ADDRESS_RE = /^0x[0-9a-fA-F]{1,32}$/;
+const MAX_FOCUS_REPLY_BYTES = 65_536;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -45,6 +47,12 @@ export type HyprlandQuery = (
   cmd: HyprlandCommand,
   timeoutMs: number,
 ) => Promise<unknown>;
+
+/** Injectable typed Hyprland `dispatch focuswindow` IPC action. */
+export type HyprlandFocusWindow = (
+  address: string,
+  timeoutMs: number,
+) => Promise<void>;
 
 /** Narrowed `lstat` info checked before connecting to Hyprland's IPC socket. */
 export interface HyprlandSocketInfo {
@@ -98,7 +106,7 @@ const hyprlandMonitorSchema = z.object({
   specialWorkspace: workspaceRefSchema.optional(),
 });
 
-type RawHyprlandClient = z.infer<typeof hyprlandClientSchema>;
+export type RawHyprlandClient = z.infer<typeof hyprlandClientSchema>;
 type RawHyprlandMonitor = z.infer<typeof hyprlandMonitorSchema>;
 
 function hasControlChar(value: string): boolean {
@@ -335,6 +343,130 @@ export function queryHyprlandSocket(
   });
 }
 
+/**
+ * Dispatches `dispatch focuswindow address:<addr>` over Hyprland's verified UNIX socket.
+ * Strictly validates `address` against `HYPRLAND_ADDRESS_RE` before touching the socket.
+ */
+export function focusHyprlandWindow(
+  socketPath: string,
+  address: string,
+  timeoutMs: number,
+): Promise<void> {
+  if (!HYPRLAND_ADDRESS_RE.test(address)) {
+    return Promise.reject(
+      new GuiBackendError("unsupported", "invalid Hyprland window address"),
+    );
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let received = 0;
+    const chunks: Uint8Array[] = [];
+    let socket: import("bun").Socket<undefined> | undefined;
+
+    const fail = (detail: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket?.end();
+      reject(new GuiBackendError("unsupported", detail));
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket?.end();
+      const combined = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const reply = decoder.decode(combined).trim();
+      if (reply !== "ok") {
+        reject(
+          new GuiBackendError(
+            "unsupported",
+            "Hyprland focuswindow dispatch failed",
+          ),
+        );
+        return;
+      }
+      resolve();
+    };
+
+    const timer = setTimeout(() => {
+      fail("Hyprland focuswindow timed out");
+    }, timeoutMs);
+
+    let pending: Uint8Array = encoder.encode(
+      `dispatch focuswindow address:${address}`,
+    );
+    const flush = (s: import("bun").Socket<undefined>) => {
+      if (pending.byteLength === 0) return;
+      const wrote = s.write(pending);
+      if (wrote < 0) {
+        fail("Hyprland focuswindow write failed");
+        return;
+      }
+      pending = pending.subarray(wrote);
+    };
+
+    Bun.connect({
+      unix: socketPath,
+      socket: {
+        open(s) {
+          if (settled) {
+            s.end();
+            return;
+          }
+          socket = s;
+          flush(s);
+        },
+        drain(s) {
+          flush(s);
+        },
+        data(_s, chunk) {
+          received += chunk.byteLength;
+          if (received > MAX_FOCUS_REPLY_BYTES) {
+            fail("Hyprland focuswindow reply exceeded size cap");
+            return;
+          }
+          chunks.push(new Uint8Array(chunk));
+        },
+        error() {
+          fail("Hyprland focuswindow socket error");
+        },
+        close() {
+          finish();
+        },
+      },
+    }).catch(() => {
+      fail("could not connect to Hyprland IPC socket");
+    });
+  });
+}
+
+/**
+ * Validates raw Hyprland `j/clients` before any off-screen clipping or filtering,
+ * failing closed (`null`) on malformed clients or `> MAX_WINDOWS`.
+ */
+export function parseHyprlandRawClients(
+  clientsRaw: unknown,
+): RawHyprlandClient[] | null {
+  if (!Array.isArray(clientsRaw)) return null;
+  // Never truncate: a dropped window could be a password manager.
+  if (clientsRaw.length > MAX_WINDOWS) return null;
+
+  const rawClients: RawHyprlandClient[] = [];
+  for (const item of clientsRaw) {
+    const parsed = hyprlandClientSchema.safeParse(item);
+    if (!parsed.success) return null;
+    rawClients.push(parsed.data);
+  }
+  return rawClients;
+}
+
 export interface ParsedHyprlandMonitors {
   readonly displays: UmbrielDisplay[];
   readonly activeWorkspaceIds: ReadonlySet<number>;
@@ -464,16 +596,8 @@ export function parseHyprlandWindowList(
   displays: GuiDisplay[];
   positionedDisplays: UmbrielDisplay[];
 } | null {
-  if (!Array.isArray(clientsRaw)) return null;
-  // Never truncate: a dropped window could be a password manager.
-  if (clientsRaw.length > MAX_WINDOWS) return null;
-
-  const rawClients: RawHyprlandClient[] = [];
-  for (const item of clientsRaw) {
-    const parsed = hyprlandClientSchema.safeParse(item);
-    if (!parsed.success) return null;
-    rawClients.push(parsed.data);
-  }
+  const rawClients = parseHyprlandRawClients(clientsRaw);
+  if (rawClients === null) return null;
 
   const monitors = parseHyprlandMonitors(monitorsRaw);
   if (monitors === null) return null;

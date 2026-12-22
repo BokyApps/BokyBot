@@ -153,9 +153,12 @@ describe("N-20 screenshot", () => {
     const out = await h.run("gui_screenshot", {});
     expect(out.status).toBe("ok");
     expect(out.output).toContain("DP-1");
+    // Must not include misleading remote /tmp path in text output while preserving image attachment.
+    expect(out.output).not.toContain("saved to");
     const image = out.images?.[0];
     expect(image?.mediaType).toBe("image/png");
     expect(image?.path).toBeDefined();
+    expect(out.output).not.toContain(image?.path ?? "NEVER");
     written.push(image?.path ?? "");
     expect(existsSync(image?.path ?? "")).toBe(true);
     // The file on disk is exactly the helper's bytes.
@@ -300,12 +303,195 @@ describe("N-20 windows", () => {
     });
     const out = await h.run("gui_windows", {});
     expect(out.status).toBe("ok");
+    expect(out.output).toContain("- [w1] editor —");
     expect(out.output).not.toContain("\u0007");
     expect(out.output).not.toContain("\u2028");
     // Newlines survive as line separators, but the forged fence is inside one line's text.
     expect(
       out.output.split("\n").every((line) => !line.startsWith("====")),
     ).toBe(true);
+  });
+
+  test("gui_windows(mode='list') shows [id] for safe windows and hides id+title for protected windows", async () => {
+    const h = harness({
+      reply: (req) => ({
+        id: req.id,
+        ok: true,
+        displays: [
+          {
+            id: "eDP-1",
+            name: "OLED",
+            width: 1734,
+            height: 1084,
+            primary: true,
+          },
+        ],
+        windows: [
+          {
+            id: "win_safe_1",
+            app: "firefox",
+            title: "Docs",
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+          },
+          {
+            id: "win_secret_2",
+            app: "1Password",
+            title: "Bank Passwords",
+            x: 100,
+            y: 100,
+            width: 500,
+            height: 400,
+          },
+        ],
+      }),
+    });
+    const out = await h.run("gui_windows", { mode: "list" });
+    expect(out.status).toBe("ok");
+    expect(out.output).toContain("- [win_safe_1] firefox — Docs (focused)");
+    expect(out.output).toContain(
+      "- 1Password — (protected app: title hidden, not controllable)",
+    );
+    expect(out.output).not.toContain("win_secret_2");
+    expect(out.output).not.toContain("Bank Passwords");
+  });
+
+  test("gui_windows(mode='focus') enforces SEC-40 before IPC, focuses safe window, and invalidates RefStore", async () => {
+    const { RefStore } = await import("../a11y/index.ts");
+    const refStore = new RefStore();
+    const ops: GuiRequest[] = [];
+    const tools = new Map<string, Registered>();
+    const transport: HelperTransport = {
+      async request(req) {
+        ops.push(req);
+        if (req.op === "windows") {
+          return {
+            id: req.id,
+            ok: true,
+            displays: [
+              {
+                id: "eDP-1",
+                name: "OLED",
+                width: 1734,
+                height: 1084,
+                primary: true,
+              },
+            ],
+            windows: [
+              {
+                id: "w_safe",
+                app: "firefox",
+                title: "Docs",
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                minimized: true,
+              },
+              {
+                id: "w_vault",
+                app: "Bitwarden",
+                title: "Vault",
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 500,
+                minimized: true,
+              },
+            ],
+          };
+        }
+        if (req.op === "focus_window") {
+          return {
+            id: req.id,
+            ok: true,
+            window: {
+              id: req.window,
+              app: "firefox",
+              title: "Docs",
+              x: 10,
+              y: 44,
+              width: 1714,
+              height: 1030,
+              focused: true,
+            },
+          };
+        }
+        return { id: req.id, ok: true };
+      },
+    };
+    registerGuiTools(
+      {
+        registerTool(def: ToolDef, handler: Handler) {
+          tools.set(def.spec.name, { def, handler, advertise: true });
+        },
+      } as unknown as Parameters<typeof registerGuiTools>[0],
+      {
+        enabled: true,
+        endpoint: "/tmp/bokybot-focus-test/gui.sock",
+        checkEndpoint: () => true,
+        transport,
+        refStore,
+      },
+    );
+    const run = (name: string, args: Record<string, unknown>) => {
+      const tool = tools.get(name);
+      if (!tool) throw new Error(`missing ${name}`);
+      return tool.handler(tool.def.params.parse(args), {
+        callId: "call_focus00001" as ToolCallId,
+        deviceId: "dev_focus00001" as DeviceId,
+        risk: "exec",
+        signal: new AbortController().signal,
+        progress: () => {},
+      });
+    };
+
+    // Seed a snapshot in RefStore to verify focus invalidates it.
+    refStore.putSnapshot({
+      scopeKey: "gui:host:default",
+      nodes: [{ role: "button", name: "Old", source: "atspi" }],
+    });
+    expect(refStore.getLatest("gui:host:default")).toBeDefined();
+
+    // Missing window param refused before IPC.
+    expect(await run("gui_windows", { mode: "focus" })).toMatchObject({
+      status: "error",
+      error: { code: "missing_window" },
+    });
+    expect(ops).toHaveLength(0);
+
+    // Protected window refused with ZERO focus_window IPC sent!
+    expect(
+      await run("gui_windows", { mode: "focus", window: "w_vault" }),
+    ).toMatchObject({
+      status: "error",
+      error: { code: "gui_protected_app" },
+    });
+    expect(ops.map((o) => o.op)).toEqual(["windows"]);
+
+    // Unknown window refused with ZERO focus_window IPC sent!
+    ops.length = 0;
+    expect(
+      await run("gui_windows", { mode: "focus", window: "w_unknown" }),
+    ).toMatchObject({
+      status: "error",
+      error: { code: "window_not_found" },
+    });
+    expect(ops.map((o) => o.op)).toEqual(["windows"]);
+
+    // Safe window focused, output includes [id], and RefStore scope invalidated!
+    ops.length = 0;
+    const focused = await run("gui_windows", {
+      mode: "focus",
+      window: "w_safe",
+    });
+    expect(focused.status).toBe("ok");
+    expect(focused.output).toContain("focused [w_safe] firefox — Docs");
+    expect(ops.map((o) => o.op)).toEqual(["windows", "focus_window"]);
+    expect(refStore.getLatest("gui:host:default")).toBeUndefined();
   });
 
   test("a long list is cut at the row cap and flagged", async () => {

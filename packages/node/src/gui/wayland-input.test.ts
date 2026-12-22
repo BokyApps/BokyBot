@@ -96,7 +96,7 @@ function createFakeWaylandServer(
             );
           }
         }
-        // wl_display.sync -> wl_callback.done
+        // wl_display.sync -> wl_callback.done + wl_display.delete_id
         if (msg.objectId === 1 && msg.opcode === 0) {
           const cbId = new DataView(
             msg.payload.buffer,
@@ -104,6 +104,7 @@ function createFakeWaylandServer(
             msg.payload.byteLength,
           ).getUint32(0, true);
           enqueue(encodeWaylandMessage(cbId, 0, [{ kind: "u32", value: 1 }]));
+          enqueue(encodeWaylandMessage(1, 1, [{ kind: "u32", value: cbId }]));
         }
       }
     },
@@ -193,9 +194,64 @@ describe("buildXkbKeymap", () => {
     expect(text).toContain("0x1002192");
     expect(text).toContain("modifier_map Control");
     expect(built.evdevBySym.size).toBe(4);
-    for (const code of built.evdevBySym.values()) {
-      expect(code).toBeGreaterThanOrEqual(1);
-    }
+    expect(built.evdevBySym.get(0x61)).toBe(30); // KEY_A
+    expect(built.evdevBySym.get(0xffe3)).toBe(29); // KEY_LEFTCTRL
+    expect(built.evdevBySym.get(0xff0d)).toBe(28); // KEY_ENTER
+    // Unmapped Unicode keysym uses spare evdev pool 190..247 (never KEY_ESC=1).
+    const unicodeCode = built.evdevBySym.get(0x01002192) ?? 0;
+    expect(unicodeCode).toBeGreaterThanOrEqual(190);
+    expect(unicodeCode).toBeLessThanOrEqual(247);
+  });
+
+  test("maps real Linux evdev keycodes (never KEY_ESC=1 for Space/Enter/Arrows/letters) and XKB = evdev + 8", () => {
+    const built = buildXkbKeymap([
+      0xff1b, // Escape -> 1
+      0x20, // Space -> 57
+      0xff0d, // Return -> 28
+      0xff08, // BackSpace -> 14
+      0xff09, // Tab -> 15
+      0xff51, // Left -> 105
+      0xff52, // Up -> 103
+      0xff53, // Right -> 106
+      0xff54, // Down -> 108
+      0xffbe, // F1 -> 59
+      0xffc9, // F12 -> 88
+      0xffe1, // Shift_L -> 42
+      0xffe3, // Control_L -> 29
+      0xffe9, // Alt_L -> 56
+      0xffeb, // Super_L -> 125
+      0x71, // q -> 16
+      0x31, // 1 -> 2
+      0x30, // 0 -> 11
+    ]);
+    expect(built.evdevBySym.get(0xff1b)).toBe(1);
+    expect(built.evdevBySym.get(0x20)).toBe(57);
+    expect(built.evdevBySym.get(0xff0d)).toBe(28);
+    expect(built.evdevBySym.get(0xff08)).toBe(14);
+    expect(built.evdevBySym.get(0xff09)).toBe(15);
+    expect(built.evdevBySym.get(0xff51)).toBe(105);
+    expect(built.evdevBySym.get(0xff52)).toBe(103);
+    expect(built.evdevBySym.get(0xff53)).toBe(106);
+    expect(built.evdevBySym.get(0xff54)).toBe(108);
+    expect(built.evdevBySym.get(0xffbe)).toBe(59);
+    expect(built.evdevBySym.get(0xffc9)).toBe(88);
+    expect(built.evdevBySym.get(0xffe1)).toBe(42);
+    expect(built.evdevBySym.get(0xffe3)).toBe(29);
+    expect(built.evdevBySym.get(0xffe9)).toBe(56);
+    expect(built.evdevBySym.get(0xffeb)).toBe(125);
+    expect(built.evdevBySym.get(0x71)).toBe(16);
+    expect(built.evdevBySym.get(0x31)).toBe(2);
+    expect(built.evdevBySym.get(0x30)).toBe(11);
+
+    const text = new TextDecoder().decode(
+      built.bytes.subarray(0, built.bytes.byteLength - 1),
+    );
+    // Space evdev 57 -> XKB keycode 65
+    expect(text).toContain("<K57> = 65;");
+    // Return evdev 28 -> XKB keycode 36
+    expect(text).toContain("<K28> = 36;");
+    // Left evdev 105 -> XKB keycode 113
+    expect(text).toContain("<K105> = 113;");
   });
 });
 
@@ -310,6 +366,184 @@ describe("WaylandVirtualInput", () => {
       }),
     ).rejects.toMatchObject({ code: "unsupported" });
 
+    input.close();
+  });
+
+  test("single-key presses send real evdev keycodes (Space=57, Left=105, Enter=28, never Escape=1)", async () => {
+    const fake = createFakeWaylandServer();
+    const input = new WaylandVirtualInput({
+      env: { XDG_RUNTIME_DIR: "/run/user/1000", WAYLAND_DISPLAY: "wayland-0" },
+      connect: () => fake.transport,
+      now: () => 500,
+    });
+
+    await input.keyboard({
+      id: "k1",
+      op: "keyboard",
+      action: "press",
+      key: "space",
+    });
+    await input.keyboard({
+      id: "k2",
+      op: "keyboard",
+      action: "press",
+      key: "left",
+    });
+    await input.keyboard({
+      id: "k3",
+      op: "keyboard",
+      action: "press",
+      key: "enter",
+    });
+
+    // VK_KEY is opcode 1 with 12-byte payload (time, key, state)
+    const keyEvents = fake.sent
+      .filter(
+        (p) =>
+          p.msg.objectId > 2 &&
+          p.msg.opcode === 1 &&
+          p.msg.payload.byteLength === 12,
+      )
+      .map((p) => {
+        const v = new DataView(
+          p.msg.payload.buffer,
+          p.msg.payload.byteOffset,
+          p.msg.payload.byteLength,
+        );
+        return [v.getUint32(4, true), v.getUint32(8, true)];
+      });
+    expect(keyEvents).toEqual([
+      [57, 1],
+      [57, 0],
+      [105, 1],
+      [105, 0],
+      [28, 1],
+      [28, 0],
+    ]);
+    input.close();
+  });
+
+  test("applies move settle, press hold, and double-click gap timing with roundtrips and boundary clamping", async () => {
+    const fake = createFakeWaylandServer();
+    const sleeps: number[] = [];
+    const input = new WaylandVirtualInput({
+      env: { XDG_RUNTIME_DIR: "/run/user/1000", WAYLAND_DISPLAY: "wayland-0" },
+      connect: () => fake.transport,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      moveSettleMs: 20,
+      pressHoldMs: 35,
+      doubleClickGapMs: 50,
+    });
+
+    await input.mouse(
+      {
+        id: "dc1",
+        op: "mouse",
+        action: "double_click",
+        x: 3653, // exact right edge (1920 + 1734 - 1)
+        y: 1083, // exact bottom edge (1084 - 1)
+        button: "left",
+      },
+      DISPLAYS,
+    );
+    expect(sleeps).toEqual([20, 35, 50, 35]);
+
+    const motion = fake.sent.find(
+      (p) =>
+        p.msg.objectId > 2 &&
+        p.msg.opcode === 1 &&
+        p.msg.payload.byteLength === 20,
+    );
+    expect(motion).toBeDefined();
+    if (motion !== undefined) {
+      const v = new DataView(
+        motion.msg.payload.buffer,
+        motion.msg.payload.byteOffset,
+        motion.msg.payload.byteLength,
+      );
+      expect(v.getUint32(4, true)).toBe(3653);
+      expect(v.getUint32(8, true)).toBe(1083);
+      expect(v.getUint32(12, true)).toBe(3654);
+      expect(v.getUint32(16, true)).toBe(1084);
+    }
+    input.close();
+  });
+
+  test("chunks long text typing into 32-char batches with roundtrips and recycles delete_id", async () => {
+    const fake = createFakeWaylandServer();
+    const input = new WaylandVirtualInput({
+      env: { XDG_RUNTIME_DIR: "/run/user/1000", WAYLAND_DISPLAY: "wayland-0" },
+      connect: () => fake.transport,
+    });
+
+    const text70 = "a".repeat(32) + "b".repeat(32) + "c".repeat(6);
+    await input.keyboard({
+      id: "t1",
+      op: "keyboard",
+      action: "type",
+      text: text70,
+    });
+
+    // Each of the 3 batches issues a keymap + roundtrip; callback IDs get recycled via delete_id!
+    const syncCallbackIds = fake.sent
+      .filter((p) => p.msg.objectId === 1 && p.msg.opcode === 0)
+      .map((p) =>
+        new DataView(
+          p.msg.payload.buffer,
+          p.msg.payload.byteOffset,
+          p.msg.payload.byteLength,
+        ).getUint32(0, true),
+      );
+    expect(syncCallbackIds.length).toBeGreaterThanOrEqual(6);
+    // Recycling prevents unbounded callback ID growth.
+    expect(Math.max(...syncCallbackIds)).toBeLessThanOrEqual(10);
+
+    // 70 characters -> 140 key press/release events.
+    const keyEvents = fake.sent.filter(
+      (p) =>
+        p.msg.objectId > 2 &&
+        p.msg.opcode === 1 &&
+        p.msg.payload.byteLength === 12,
+    );
+    expect(keyEvents).toHaveLength(140);
+    input.close();
+  });
+
+  test("resets dead connection on Wayland protocol error and reconnects cleanly on next call", async () => {
+    let connections = 0;
+    const input = new WaylandVirtualInput({
+      env: { XDG_RUNTIME_DIR: "/run/user/1000", WAYLAND_DISPLAY: "wayland-0" },
+      connect: () => {
+        connections += 1;
+        return createFakeWaylandServer(
+          connections === 1
+            ? { protocolErrorOn: { opcode: 1, message: "bad pointer op" } }
+            : {},
+        ).transport;
+      },
+      sleep: async () => {},
+    });
+
+    await expect(
+      input.mouse(
+        { id: "m1", op: "mouse", action: "move", x: 10, y: 10, button: "left" },
+        DISPLAYS,
+      ),
+    ).rejects.toMatchObject({
+      code: "unsupported",
+      detail: expect.stringContaining("message=bad pointer op"),
+    });
+    expect(connections).toBe(1);
+
+    // Connection was reset on protocol error, so next action reconnects on a fresh socket and succeeds!
+    const pos = await input.mouse(
+      { id: "m2", op: "mouse", action: "move", x: 20, y: 30, button: "left" },
+      DISPLAYS,
+    );
+    expect(pos).toEqual({ x: 20, y: 30 });
+    expect(connections).toBe(2);
     input.close();
   });
 

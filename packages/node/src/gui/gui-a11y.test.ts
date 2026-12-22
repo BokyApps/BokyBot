@@ -223,6 +223,8 @@ describe("Host GUI accessibility, SoM/Guide overlays, and semantic actions", () 
     const somShot = await h.run("gui_screenshot", { annotate: true });
     expect(somShot.status).toBe("ok");
     expect(somShot.output).toContain("annotated 1 refs");
+    expect(somShot.output).not.toContain("saved to");
+    expect(somShot.images?.[0]?.path).toBeDefined();
     expect(h.ops.map((o) => o.op)).toEqual([
       "windows",
       "a11y_tree",

@@ -13,6 +13,7 @@ import { windowIsProtected } from "./guard.ts";
 import { windowAt } from "./gui.ts";
 import {
   checkHyprlandSocket,
+  focusHyprlandWindow,
   hyprlandSocketCandidates,
   parseHyprlandMonitors,
   parseHyprlandWindowList,
@@ -465,5 +466,41 @@ describe("queryHyprlandSocket", () => {
     await expect(
       queryHyprlandSocket(sockPath, "j/clients", 50),
     ).rejects.toMatchObject({ code: "no_window_list" });
+  });
+
+  test("focusHyprlandWindow dispatches focuswindow with strictly validated hex address", async () => {
+    const dir = tempDir("boky-hypr-focus-");
+    const sockPath = join(dir, ".socket.sock");
+    const commands: string[] = [];
+    let reply = "ok";
+
+    const server = Bun.listen({
+      unix: sockPath,
+      socket: {
+        data(socket, chunk) {
+          commands.push(new TextDecoder().decode(chunk));
+          socket.write(reply);
+          socket.end();
+        },
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    await focusHyprlandWindow(sockPath, "0x55b73d7be770", 1000);
+    expect(commands).toEqual(["dispatch focuswindow address:0x55b73d7be770"]);
+
+    // Non-hex / injection attempts rejected before touching socket.
+    await expect(
+      focusHyprlandWindow(sockPath, "title:firefox", 1000),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    await expect(
+      focusHyprlandWindow(sockPath, "0x123;exec evil", 1000),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    expect(commands).toHaveLength(1);
+
+    reply = "Window not found";
+    await expect(
+      focusHyprlandWindow(sockPath, "0xdeadbeef", 1000),
+    ).rejects.toMatchObject({ code: "unsupported" });
   });
 });

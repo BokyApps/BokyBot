@@ -51,6 +51,12 @@ export type UmbrielQuery = (
   timeoutMs: number,
 ) => Promise<unknown>;
 
+/** Injectable typed Umbriel window-focus IPC action (never widens `UmbrielQuery`). */
+export type UmbrielFocusWindow = (
+  windowId: string,
+  timeoutMs: number,
+) => Promise<void>;
+
 const geometrySchema = z.number().int().min(-MAX_GEOMETRY).max(MAX_GEOMETRY);
 
 const umbrielWindowSchema = z.object({
@@ -89,7 +95,7 @@ const umbrielOutputSchema = z.object({
   }),
 });
 
-type RawUmbrielWindow = z.infer<typeof umbrielWindowSchema>;
+export type RawUmbrielWindow = z.infer<typeof umbrielWindowSchema>;
 type RawUmbrielOutput = z.infer<typeof umbrielOutputSchema>;
 
 function hasControlChar(value: string): boolean {
@@ -277,6 +283,156 @@ export function queryUmbrielSocket(
 }
 
 /**
+ * Sends a dedicated typed `window-focus` action (`{"cmd":"action","action":"window-focus","window":id}\n`)
+ * over Umbriel's verified user-owned UNIX IPC socket. Never widens `UmbrielQuery` to arbitrary commands.
+ */
+export function focusUmbrielWindow(
+  socketPath: string,
+  windowId: string,
+  timeoutMs: number,
+): Promise<void> {
+  if (!HANDLE_RE.test(windowId)) {
+    return Promise.reject(
+      new GuiBackendError("unsupported", "invalid Umbriel window id"),
+    );
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let received = 0;
+    let buffer = "";
+    let socket: import("bun").Socket<undefined> | undefined;
+
+    const fail = (detail: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket?.end();
+      reject(new GuiBackendError("unsupported", detail));
+    };
+
+    const succeed = (line: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket?.end();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line) as unknown;
+      } catch {
+        reject(
+          new GuiBackendError(
+            "unsupported",
+            "Umbriel IPC focus reply was invalid JSON",
+          ),
+        );
+        return;
+      }
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed) ||
+        !("ok" in parsed)
+      ) {
+        reject(
+          new GuiBackendError(
+            "unsupported",
+            "Umbriel IPC focus action returned an error",
+          ),
+        );
+        return;
+      }
+      resolve();
+    };
+
+    const timer = setTimeout(() => {
+      fail("Umbriel IPC focus timed out");
+    }, timeoutMs);
+
+    const payload = encoder.encode(
+      `${JSON.stringify({ cmd: "action", action: "window-focus", window: windowId })}\n`,
+    );
+    let pending: Uint8Array = payload;
+    const flush = (s: import("bun").Socket<undefined>) => {
+      if (pending.byteLength === 0) return;
+      const wrote = s.write(pending);
+      if (wrote < 0) {
+        fail("Umbriel IPC focus write failed");
+        return;
+      }
+      pending = pending.subarray(wrote);
+    };
+
+    Bun.connect({
+      unix: socketPath,
+      socket: {
+        open(s) {
+          if (settled) {
+            s.end();
+            return;
+          }
+          socket = s;
+          flush(s);
+        },
+        drain(s) {
+          flush(s);
+        },
+        data(_s, chunk) {
+          received += chunk.byteLength;
+          if (received > MAX_WINDOW_LIST_BYTES) {
+            fail("Umbriel IPC focus reply exceeded size cap");
+            return;
+          }
+          buffer += decoder.decode(chunk, { stream: true });
+          const nl = buffer.indexOf("\n");
+          if (nl < 0) return;
+          const line = buffer.slice(0, nl);
+          if (buffer.slice(nl + 1).trim() !== "") {
+            fail("Umbriel IPC focus sent trailing data");
+            return;
+          }
+          succeed(line);
+        },
+        error() {
+          fail("Umbriel IPC focus socket error");
+        },
+        close() {
+          if (!settled) {
+            const trimmed = buffer.trim();
+            if (trimmed !== "") {
+              succeed(trimmed);
+            } else {
+              fail("Umbriel IPC focus closed without replying");
+            }
+          }
+        },
+      },
+    }).catch(() => {
+      fail("could not connect to Umbriel IPC socket");
+    });
+  });
+}
+
+/**
+ * Validates the raw Umbriel `windows` payload before any off-screen clipping or
+ * filtering, failing closed (`null`) on malformed entries or `> MAX_WINDOWS`.
+ */
+export function parseUmbrielRawWindows(
+  windowsRaw: unknown,
+): RawUmbrielWindow[] | null {
+  if (!Array.isArray(windowsRaw)) return null;
+  // Never truncate: a dropped window could be a password manager.
+  if (windowsRaw.length > MAX_WINDOWS) return null;
+
+  const rawWindows: RawUmbrielWindow[] = [];
+  for (const item of windowsRaw) {
+    const parsed = umbrielWindowSchema.safeParse(item);
+    if (!parsed.success) return null;
+    rawWindows.push(parsed.data);
+  }
+  return rawWindows;
+}
+
+/**
  * Validates and converts Umbriel's `outputs` payload into enabled positioned displays.
  * Disabled outputs (e.g. a toggled-off second panel with 0×0 logical size) are skipped.
  * Returns `null` on any invalid shape, non-positive enabled output size, or overflow.
@@ -335,16 +491,8 @@ export function parseUmbrielWindowList(
   displays: GuiDisplay[];
   positionedDisplays: UmbrielDisplay[];
 } | null {
-  if (!Array.isArray(windowsRaw)) return null;
-  // Never truncate: a dropped window could be a password manager.
-  if (windowsRaw.length > MAX_WINDOWS) return null;
-
-  const rawWindows: RawUmbrielWindow[] = [];
-  for (const item of windowsRaw) {
-    const parsed = umbrielWindowSchema.safeParse(item);
-    if (!parsed.success) return null;
-    rawWindows.push(parsed.data);
-  }
+  const rawWindows = parseUmbrielRawWindows(windowsRaw);
+  if (rawWindows === null) return null;
 
   const positionedDisplays = parseUmbrielOutputs(outputsRaw);
   if (positionedDisplays === null) return null;
@@ -362,20 +510,33 @@ export function parseUmbrielWindowList(
     .map((w, index) => ({ w, index, rank: umbrielLayerRank(w) }))
     .sort((a, b) => b.rank - a.rank || a.index - b.index);
 
-  const wireWindows = ordered.map(({ w }, position) => ({
-    id: w.id,
-    app: w.app_id,
-    title: w.title,
-    ...(w.pid !== undefined && w.pid >= 0 ? { pid: w.pid } : {}),
-    x: w.x,
-    y: w.y,
-    width: w.w,
-    height: w.h,
-    focused: hasActiveField ? w.active === true : w.focused === true,
-    minimized:
-      w.minimized === true || w.tab_hidden === true || w.visible === false,
-    stack: ordered.length - 1 - position,
-  }));
+  const wireWindows = ordered.map(({ w }, position) => {
+    // Umbriel is a scrolling WM: windows scrolled completely off-screen to the left
+    // (`x + w <= 0`) or above (`y + h <= 0`) must stay listed as `minimized: true`
+    // with valid non-zero dimensions so they remain visible in `gui_windows` and
+    // caught by protected-window checks rather than being dropped to null by clip().
+    const scrolledOffLeft = w.w > 0 && w.x + w.w <= 0;
+    const scrolledOffTop = w.h > 0 && w.y + w.h <= 0;
+    const offScreen = scrolledOffLeft || scrolledOffTop;
+    return {
+      id: w.id,
+      app: w.app_id,
+      title: w.title,
+      ...(w.pid !== undefined && w.pid >= 0 ? { pid: w.pid } : {}),
+      x: scrolledOffLeft ? 0 : w.x,
+      y: scrolledOffTop ? 0 : w.y,
+      width: w.w,
+      height: w.h,
+      focused:
+        !offScreen && (hasActiveField ? w.active === true : w.focused === true),
+      minimized:
+        w.minimized === true ||
+        w.tab_hidden === true ||
+        w.visible === false ||
+        offScreen,
+      stack: ordered.length - 1 - position,
+    };
+  });
 
   const wireDisplays = positionedDisplays.map((d) => ({
     id: d.id,

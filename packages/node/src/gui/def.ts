@@ -252,16 +252,16 @@ export const guiKeyboardTool = defineTool({
 export const guiWindowsTool = defineTool({
   name: "gui_windows",
   description:
-    "List the user's displays and open windows, or inspect the desktop accessibility tree (mode='tree') with stable element refs. Returns no raw screen pixels.",
+    "List the user's displays and open windows, inspect the desktop accessibility tree (mode='tree') with stable element refs, or focus a non-protected window by id (mode='focus'). Returns no raw screen pixels.",
   params: z.object({
     mode: z
-      .enum(["list", "tree"])
+      .enum(["list", "tree", "focus"])
       .default("list")
       .describe(
-        "list: displays and open windows (default); tree: accessibility controls with refs.",
+        "list: displays and open windows (default); tree: accessibility controls with refs; focus: focus a non-protected window by id (requires window).",
       ),
     window: handle(
-      "Optional window id from gui_windows to filter mode='tree'.",
+      "Window id from gui_windows(mode='list'). Optional filter for mode='tree'; required for mode='focus'.",
     ).optional(),
     interactiveOnly: z
       .boolean()

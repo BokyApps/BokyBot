@@ -253,4 +253,112 @@ describe("N-20 the helper's answers", () => {
       reply: { kind: "preview_frame", status: "stopped_override" },
     });
   });
+
+  test("focus_window enforces SEC-40 in helper-server, blocks protected target/revealed window, and purges cached frames", async () => {
+    const focusCalls: string[] = [];
+    let revealVaultAfterFocus = false;
+    let focusedSafe = false;
+    const solid = (v: number) =>
+      encodePngRgba(16, 16, new Uint8Array(16 * 16 * 4).fill(v), {
+        level: 1,
+        rgb: true,
+      });
+
+    const path = helper({
+      async screenshot() {
+        return { png: solid(120), width: 16, height: 16, display: "x11-0" };
+      },
+      async windows() {
+        const wins = [
+          {
+            id: "w_safe",
+            app: "Firefox",
+            title: "Docs",
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: focusedSafe,
+            minimized: !focusedSafe,
+          },
+          {
+            id: "w_vault",
+            app: "1Password",
+            title: "Secret Vault",
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+            minimized: !revealVaultAfterFocus,
+          },
+        ];
+        return { displays: [], windows: wins };
+      },
+      async focusWindow(windowId) {
+        focusCalls.push(windowId);
+        focusedSafe = true;
+        return {
+          id: windowId,
+          app: "Firefox",
+          title: "Docs",
+          x: 0,
+          y: 0,
+          width: 800,
+          height: 600,
+          focused: true,
+          minimized: false,
+        };
+      },
+    });
+
+    // Protected target refused BEFORE backend.focusWindow is ever called!
+    const deniedTarget = await call(path, {
+      op: "focus_window",
+      window: "w_vault",
+    });
+    expect(deniedTarget).toMatchObject({
+      ok: false,
+      error: { code: "gui_protected_app" },
+    });
+    expect(focusCalls).toEqual([]);
+
+    // Safe target succeeds.
+    const okFocus = await call(path, {
+      op: "focus_window",
+      window: "w_safe",
+    });
+    expect(okFocus).toMatchObject({
+      ok: true,
+      reply: {
+        kind: "focus_window",
+        window: { id: "w_safe", app: "Firefox", focused: true },
+      },
+    });
+    expect(focusCalls).toEqual(["w_safe"]);
+
+    // If focusing reveals a protected window, helper-server fails closed!
+    revealVaultAfterFocus = true;
+    const revealed = await call(path, {
+      op: "focus_window",
+      window: "w_safe",
+    });
+    expect(revealed).toMatchObject({
+      ok: false,
+      error: { code: "gui_protected_app" },
+    });
+
+    // Panic active blocks focus_window before calling backend!
+    revealVaultAfterFocus = false;
+    await call(path, { op: "panic" });
+    focusCalls.length = 0;
+    const panicked = await call(path, {
+      op: "focus_window",
+      window: "w_safe",
+    });
+    expect(panicked).toMatchObject({
+      ok: false,
+      error: { code: "kill_switch" },
+    });
+    expect(focusCalls).toEqual([]);
+  });
 });

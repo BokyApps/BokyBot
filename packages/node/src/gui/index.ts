@@ -89,6 +89,7 @@ export {
   type AtspiProviderOptions,
   type BackendRefusal,
   type BackendScreenshot,
+  type BackendScreenshotOptions,
   createAtspiA11yProvider,
   createXi2KeyParser,
   type GuiBackend,
@@ -97,6 +98,7 @@ export {
   type SpawnKeyWatcher,
   withUiaProvider,
   X11_ESCAPE_KEYCODE,
+  X11_WINDOW_ID_RE,
   X11Backend,
   type X11BackendOptions,
 } from "./helper-backend.ts";
@@ -108,14 +110,19 @@ export {
 } from "./helper-server.ts";
 export {
   checkHyprlandSocket,
+  focusHyprlandWindow,
+  HYPRLAND_ADDRESS_RE,
   type HyprlandCommand,
+  type HyprlandFocusWindow,
   type HyprlandQuery,
   type HyprlandSocketInfo,
   hyprlandSocketCandidates,
   type ParsedHyprlandMonitors,
   parseHyprlandMonitors,
+  parseHyprlandRawClients,
   parseHyprlandWindowList,
   queryHyprlandSocket,
+  type RawHyprlandClient,
   resolveHyprlandSocket,
 } from "./hyprland-windows.ts";
 export { kwinScriptTemplate, renderKwinScript } from "./kwin-script.ts";
@@ -186,10 +193,14 @@ export {
 } from "./uia.ts";
 export {
   checkUmbrielSocket,
+  focusUmbrielWindow,
   parseUmbrielOutputs,
+  parseUmbrielRawWindows,
   parseUmbrielWindowList,
   queryUmbrielSocket,
+  type RawUmbrielWindow,
   type UmbrielDisplay,
+  type UmbrielFocusWindow,
   type UmbrielQuery,
   type UmbrielSocketInfo,
   umbrielSocketPath,

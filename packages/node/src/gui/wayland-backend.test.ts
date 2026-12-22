@@ -1356,4 +1356,379 @@ describe("3-tier Wayland capture cascade", () => {
     expect(rawPixels.every((b) => b === 0)).toBe(true);
     client.close();
   });
+
+  test("zero-popup policy: never latches permanent lockout on transient timeout, rethrows no_consent, never invokes PipeWire on Umbriel/Hyprland or when native screencopy advertised, and skips portal on nonInteractive preview", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    const portal = new FakePortal();
+    portal.install(fakeBus);
+
+    // 1. Transient timeout on Tier 1A does NOT permanently set screencopyUnavailable,
+    //    and nativeAdvertised=true prevents interactive PipeWire & portal fallback.
+    let scCalls = 0;
+    let pwCalls = 0;
+    const rgba = new Uint8Array(4 * 4 * 4).fill(180);
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      screencopy: {
+        hasNativeScreencopy: true,
+        async capture() {
+          scCalls += 1;
+          if (scCalls === 1) {
+            throw new GuiBackendError(
+              "no_backend",
+              "Wayland screencopy timed out waiting for compositor",
+            );
+          }
+          if (scCalls === 2) {
+            throw new GuiBackendError(
+              "no_consent",
+              "ext-image-copy-capture session stopped",
+            );
+          }
+          return { rgba: rgba.slice(), width: 4, height: 4, display: "eDP-1" };
+        },
+        close() {},
+      },
+      pipewire: {
+        isAvailable: () => true,
+        async capture() {
+          pwCalls += 1;
+          throw new Error(
+            "PipeWire MUST NOT be invoked when native screencopy is advertised",
+          );
+        },
+        onSessionClosed() {},
+        close() {},
+      },
+    });
+
+    // Call 1: transient timeout -> rethrows without PipeWire or portal Screenshot!
+    await expect(client.screenshot()).rejects.toMatchObject({
+      code: "no_backend",
+    });
+    expect(pwCalls).toBe(0);
+    expect(portal.calls.some((c) => c.member === "Screenshot")).toBe(false);
+
+    // Call 2: still tries Tier 1A (NOT permanently locked out!), rethrows no_consent immediately!
+    await expect(client.screenshot()).rejects.toMatchObject({
+      code: "no_consent",
+    });
+    expect(scCalls).toBe(2);
+    expect(pwCalls).toBe(0);
+
+    // Call 3: Tier 1A recovers and succeeds with zero portal/PipeWire popups!
+    const okShot = await client.screenshot();
+    expect(okShot.width).toBe(4);
+    expect(scCalls).toBe(3);
+    expect(pwCalls).toBe(0);
+    client.close();
+
+    // 2. Non-interactive preview tick on GNOME without session or restore token NEVER invokes interactive PipeWire or portal Screenshot.
+    let gnomePwCalls = 0;
+    const gnomeClient = backend(fakeBus, dir, {
+      desktop: "gnome",
+      screencopy: {
+        async capture() {
+          throw new GuiBackendError("no_backend", "no screencopy on GNOME");
+        },
+        close() {},
+      },
+      pipewire: {
+        isAvailable: () => true,
+        async capture() {
+          gnomePwCalls += 1;
+          return { rgba: rgba.slice(), width: 4, height: 4 };
+        },
+        onSessionClosed() {},
+        close() {},
+      },
+    });
+
+    await expect(
+      gnomeClient.screenshot(undefined, { nonInteractive: true }),
+    ).rejects.toMatchObject({ code: "no_backend" });
+    expect(gnomePwCalls).toBe(0);
+    expect(portal.calls.some((c) => c.member === "Screenshot")).toBe(false);
+    gnomeClient.close();
+  });
+
+  test("multi-monitor primary display alignment prefers primary display id and falls back to undefined on display_not_found", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    const requestedDisplays: Array<string | undefined> = [];
+    const rgba = new Uint8Array(8 * 4 * 4).fill(99);
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      umbrielQuery: async (cmd) =>
+        cmd === "windows"
+          ? []
+          : [
+              {
+                name: "HDMI-A-1",
+                description: "External",
+                enabled: true,
+                focused: false,
+                position: { x: 0, y: 0 },
+                logical_size: { width: 1920, height: 1080 },
+              },
+              {
+                name: "eDP-1",
+                description: "Internal Primary",
+                enabled: true,
+                focused: true,
+                position: { x: 1920, y: 0 },
+                logical_size: { width: 1734, height: 1084 },
+              },
+            ],
+      screencopy: {
+        hasNativeScreencopy: true,
+        async capture(display) {
+          requestedDisplays.push(display);
+          if (display === "eDP-1" && requestedDisplays.length > 1) {
+            throw new GuiBackendError("display_not_found", display);
+          }
+          return {
+            rgba: rgba.slice(),
+            width: 8,
+            height: 4,
+            display: display ?? "HDMI-A-1",
+          };
+        },
+        close() {},
+      },
+    });
+
+    await client.windows();
+    // Call 1: display=undefined -> selects primary "eDP-1"
+    const s1 = await client.screenshot();
+    expect(s1.display).toBe("eDP-1");
+    expect(requestedDisplays).toEqual(["eDP-1"]);
+
+    // Call 2: primary "eDP-1" throws display_not_found -> falls back to undefined cleanly!
+    const s2 = await client.screenshot();
+    expect(s2.display).toBe("HDMI-A-1");
+    expect(requestedDisplays).toEqual(["eDP-1", "eDP-1", undefined]);
+    client.close();
+  });
+});
+
+describe("SEC-40 guarded WaylandBackend.focusWindow (Umbriel & Hyprland)", () => {
+  test("Umbriel focusWindow checks raw window list, refuses protected/missing/duplicate with zero IPC, polls until 2 stable reads, and aborts if protected window revealed", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let now = 1_000;
+    const focusedIds: string[] = [];
+    let pollStep = 0;
+    let revealVault = false;
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "umbriel",
+      },
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      umbrielQuery: async (cmd) => {
+        if (cmd === "outputs") {
+          return [
+            {
+              name: "eDP-1",
+              description: "OLED",
+              enabled: true,
+              focused: true,
+              position: { x: 0, y: 0 },
+              logical_size: { width: 1734, height: 1084 },
+            },
+          ];
+        }
+        if (focusedIds.length === 0) {
+          return [
+            {
+              id: "win-safe",
+              app_id: "firefox",
+              title: "Docs",
+              x: -1800, // scrolled off-screen to the left!
+              y: 44,
+              w: 1714,
+              h: 1030,
+              active: false,
+              visible: true,
+            },
+            {
+              id: "win-vault",
+              app_id: "1password",
+              title: "Personal Vault",
+              x: -3600,
+              y: 44,
+              w: 800,
+              h: 600,
+              active: false,
+              visible: true,
+            },
+          ];
+        }
+        pollStep += 1;
+        // Step 1: still animating scroll (x=500); Steps 2 & 3: settled at x=10!
+        const x = pollStep === 1 ? 500 : 10;
+        const list = [
+          {
+            id: "win-safe",
+            app_id: "firefox",
+            title: "Docs",
+            x,
+            y: 44,
+            w: 1714,
+            h: 1030,
+            active: true,
+            visible: true,
+          },
+        ];
+        if (revealVault) {
+          list.push({
+            id: "win-vault",
+            app_id: "1password",
+            title: "Vault",
+            x: 100,
+            y: 44,
+            w: 800,
+            h: 600,
+            active: false,
+            visible: true,
+          });
+        }
+        return list;
+      },
+      umbrielFocusWindow: async (id) => {
+        focusedIds.push(id);
+      },
+    });
+
+    // Protected left-scrolled window refused fail-closed with ZERO IPC focus sent!
+    await expect(client.focusWindow("win-vault")).rejects.toMatchObject({
+      code: "gui_protected_app",
+    });
+    expect(focusedIds).toEqual([]);
+
+    // Missing window refused fail-closed with ZERO IPC focus sent!
+    await expect(client.focusWindow("win-missing")).rejects.toMatchObject({
+      code: "window_not_found",
+    });
+    expect(focusedIds).toEqual([]);
+
+    // Safe left-scrolled window focuses and settles after 2 consecutive identical geometry reads!
+    const settled = await client.focusWindow("win-safe");
+    expect(focusedIds).toEqual(["win-safe"]);
+    expect(pollStep).toBe(3); // 1 animating read + 2 consecutive stable reads
+    expect(settled).toMatchObject({
+      id: "win-safe",
+      app: "firefox",
+      x: 10,
+      focused: true,
+      minimized: false,
+    });
+
+    // If scrolling reveals a protected window, focusWindow fails closed with gui_protected_app!
+    revealVault = true;
+    await expect(client.focusWindow("win-safe")).rejects.toMatchObject({
+      code: "gui_protected_app",
+    });
+    client.close();
+  });
+
+  test("Hyprland focusWindow strictly validates 0x hex address and refuses protected windows with zero IPC", async () => {
+    const dir = dirs();
+    const fakeBus = await bus(dir);
+    let now = 1_000;
+    const focusedAddrs: string[] = [];
+
+    const client = new WaylandBackend({
+      connect: () => connectToFakeBus(fakeBus),
+      env: {
+        XDG_RUNTIME_DIR: dir.runtime,
+        XDG_STATE_HOME: dir.state,
+        XDG_CURRENT_DESKTOP: "Hyprland",
+        HYPRLAND_INSTANCE_SIGNATURE: "sig-1",
+      },
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      hyprlandQuery: async (cmd) => {
+        if (cmd === "j/monitors") {
+          return [
+            {
+              name: "DP-1",
+              description: "Monitor",
+              width: 1920,
+              height: 1080,
+              x: 0,
+              y: 0,
+              scale: 1,
+              focused: true,
+              activeWorkspace: { id: 1, name: "1" },
+            },
+          ];
+        }
+        if (cmd === "j/activewindow") {
+          return focusedAddrs.length > 0
+            ? { address: "0xabc123" }
+            : { address: "" };
+        }
+        return [
+          {
+            address: "0xabc123",
+            class: "Alacritty",
+            title: "Shell",
+            at: [10, 10],
+            size: [900, 700],
+            workspace: { id: 1, name: "1" },
+          },
+          {
+            address: "0xdeadbeef",
+            class: "Bitwarden",
+            title: "Vault",
+            at: [100, 100],
+            size: [600, 500],
+            workspace: { id: 2, name: "2" },
+          },
+        ];
+      },
+      hyprlandFocusWindow: async (addr) => {
+        focusedAddrs.push(addr);
+      },
+    });
+
+    await expect(client.focusWindow("not-hex")).rejects.toMatchObject({
+      code: "unsupported",
+    });
+    await expect(client.focusWindow("0xdeadbeef")).rejects.toMatchObject({
+      code: "gui_protected_app",
+    });
+    expect(focusedAddrs).toEqual([]);
+
+    const win = await client.focusWindow("0xabc123");
+    expect(focusedAddrs).toEqual(["0xabc123"]);
+    expect(win).toMatchObject({
+      id: "0xabc123",
+      app: "Alacritty",
+      focused: true,
+    });
+    client.close();
+  });
 });

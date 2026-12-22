@@ -589,4 +589,95 @@ describe("N-20 the X11 desktop", () => {
     backend.stop();
     expect(watcherKilled).toBe(true);
   });
+
+  test("X11Backend.focusWindow enforces SEC-40 on raw wmctrl list, validates 0x hex id, runs wmctrl -i -a, and settles geometry", async () => {
+    let now = 1_000;
+    let activeHex = "0x00400001";
+    let focusedOnce = false;
+    const listing = [
+      "0x00400001  0 10  20  800  600  firefox.Firefox       host Docs",
+      "0x00400002  0 50  50  500  400  keepass.KeePassXC     host Vault",
+    ].join("\n");
+
+    const { run, calls } = runner((cmd) => {
+      const joined = cmd.join(" ");
+      if (joined === "wmctrl -lxG") return { stdout: text(listing) };
+      if (joined === "xdotool getdisplaygeometry") {
+        return { stdout: text("1920 1080\n") };
+      }
+      if (joined === "xprop -root _NET_ACTIVE_WINDOW") {
+        return {
+          stdout: text(
+            `_NET_ACTIVE_WINDOW(WINDOW): window id # ${activeHex}\n`,
+          ),
+        };
+      }
+      if (joined === "wmctrl -i -a 0x00400001") {
+        focusedOnce = true;
+        activeHex = "0x00400001";
+        return {};
+      }
+      return {};
+    });
+
+    const backend = new X11Backend({
+      display: DISPLAY,
+      run,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+
+    // Invalid non-hex ID refused without calling wmctrl -i -a.
+    await expect(backend.focusWindow("not-hex")).rejects.toMatchObject({
+      code: "unsupported",
+    });
+
+    // Protected window refused fail-closed without calling wmctrl -i -a.
+    await expect(backend.focusWindow("0x00400002")).rejects.toMatchObject({
+      code: "gui_protected_app",
+    });
+    expect(calls.some((c) => c.cmd.includes("-a"))).toBe(false);
+
+    // Safe window is focused, but because KeePassXC is visible on screen, post-focus check refuses!
+    await expect(backend.focusWindow("0x00400001")).rejects.toMatchObject({
+      code: "gui_protected_app",
+    });
+    expect(focusedOnce).toBe(true);
+
+    // When no protected window is on screen, focusWindow settles and returns the window.
+    const safeListing =
+      "0x00400001  0 10  20  800  600  firefox.Firefox       host Docs\n";
+    const safeRun = runner((cmd) => {
+      const joined = cmd.join(" ");
+      if (joined === "wmctrl -lxG") return { stdout: text(safeListing) };
+      if (joined === "xdotool getdisplaygeometry") {
+        return { stdout: text("1920 1080\n") };
+      }
+      if (joined === "xprop -root _NET_ACTIVE_WINDOW") {
+        return {
+          stdout: text("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x00400001\n"),
+        };
+      }
+      return {};
+    });
+    const safeBackend = new X11Backend({
+      display: DISPLAY,
+      run: safeRun.run,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    const settled = await safeBackend.focusWindow("0x00400001");
+    expect(settled).toMatchObject({
+      id: "0x00400001",
+      app: "Firefox",
+      focused: true,
+    });
+    expect(
+      safeRun.calls.some((c) => c.cmd.join(" ") === "wmctrl -i -a 0x00400001"),
+    ).toBe(true);
+  });
 });

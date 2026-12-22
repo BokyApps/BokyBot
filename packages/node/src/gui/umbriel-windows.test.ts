@@ -6,6 +6,7 @@ import { windowIsProtected } from "./guard.ts";
 import { windowAt } from "./gui.ts";
 import {
   checkUmbrielSocket,
+  focusUmbrielWindow,
   parseUmbrielOutputs,
   parseUmbrielWindowList,
   queryUmbrielSocket,
@@ -333,6 +334,72 @@ describe("parseUmbrielWindowList", () => {
     ).toBeNull();
   });
 
+  test("preserves left-scrolled off-screen windows (x + w <= 0) as minimized with valid non-zero dimensions", () => {
+    const parsed = parseUmbrielWindowList(
+      [
+        umbrielWindow({
+          id: "left-safe",
+          app_id: "firefox",
+          title: "Docs",
+          x: -1800,
+          y: 44,
+          w: 1714,
+          h: 1030,
+          active: false,
+          visible: true,
+          minimized: false,
+        }),
+        umbrielWindow({
+          id: "left-vault",
+          app_id: "1password",
+          title: "My Vault",
+          x: -900,
+          y: 44,
+          w: 800,
+          h: 600,
+          active: false,
+          visible: true,
+          minimized: false,
+        }),
+        umbrielWindow({
+          id: "onscreen",
+          app_id: "ghostty",
+          title: "Shell",
+          x: 10,
+          y: 44,
+          w: 1714,
+          h: 1030,
+          active: true,
+          visible: true,
+        }),
+      ],
+      [umbrielOutput()],
+    );
+    expect(parsed).not.toBeNull();
+    const byId = new Map(parsed?.windows.map((w) => [w.id, w]));
+    const leftSafe = byId.get("left-safe");
+    const leftVault = byId.get("left-vault");
+    expect(leftSafe).toMatchObject({
+      id: "left-safe",
+      x: 0,
+      width: 1714,
+      height: 1030,
+      minimized: true,
+      focused: false,
+    });
+    expect(leftVault).toMatchObject({
+      id: "left-vault",
+      minimized: true,
+      width: 800,
+      height: 600,
+    });
+    expect(leftVault !== undefined && windowIsProtected(leftVault)).toBe(true);
+    // On-screen visible hit-testing does NOT see left-scrolled minimized windows.
+    const visible = parsed?.windows.filter((w) => !w.minimized) ?? [];
+    expect(visible.map((w) => w.id)).toEqual(["onscreen"]);
+    expect(windowAt(visible, 100, 100)?.id).toBe("onscreen");
+  });
+
   test("fails closed (null) on malformed window/output shapes and bad ids", () => {
     expect(
       parseUmbrielWindowList("not-an-array", [umbrielOutput()]),
@@ -415,5 +482,48 @@ describe("queryUmbrielSocket and checkUmbrielSocket", () => {
     await expect(
       queryUmbrielSocket(sockPath, "windows", 50),
     ).rejects.toMatchObject({ code: "no_window_list" });
+  });
+
+  test("focusUmbrielWindow sends typed window-focus action over UNIX socket and handles ok:null / err / invalid ids", async () => {
+    const dir = tempDir("boky-umbriel-focus-");
+    const sockPath = join(dir, "umbriel-wayland-0.sock");
+    const received: unknown[] = [];
+    let replyLine = '{"ok":null}\n';
+
+    const server = Bun.listen({
+      unix: sockPath,
+      socket: {
+        data(socket, chunk) {
+          const line = new TextDecoder().decode(chunk).trim();
+          received.push(JSON.parse(line));
+          socket.write(replyLine);
+          socket.end();
+        },
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    await focusUmbrielWindow(
+      sockPath,
+      "98a4676b022e7cadb2c39eac9fb5bae6",
+      1000,
+    );
+    expect(received).toEqual([
+      {
+        cmd: "action",
+        action: "window-focus",
+        window: "98a4676b022e7cadb2c39eac9fb5bae6",
+      },
+    ]);
+
+    replyLine = '{"err":"window not found"}\n';
+    await expect(
+      focusUmbrielWindow(sockPath, "win123", 1000),
+    ).rejects.toMatchObject({ code: "unsupported" });
+
+    // Invalid window ID rejected before touching socket.
+    await expect(
+      focusUmbrielWindow(sockPath, "bad id\n", 1000),
+    ).rejects.toMatchObject({ code: "unsupported" });
   });
 });

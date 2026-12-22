@@ -15,7 +15,7 @@ import {
 } from "./wayland-input.ts";
 
 interface FakeCompositorOptions {
-  protocol: "ext" | "wlr" | "none";
+  protocol: "ext" | "wlr" | "both" | "none";
   wlrVersion?: number;
   width?: number;
   height?: number;
@@ -25,6 +25,10 @@ interface FakeCompositorOptions {
   outputName?: string;
   fillFrame?: (buf: Uint8Array, call: number, w: number, h: number) => void;
   resizeOnSecondCall?: { width: number; height: number };
+  resizeEvery?: { interval: number; alt: { width: number; height: number } };
+  extFailOnceReason?: number;
+  extFailFatalError?: boolean;
+  disconnectOnCaptureCall?: number;
 }
 
 function createFakeWaylandCompositor(opts: FakeCompositorOptions) {
@@ -32,30 +36,32 @@ function createFakeWaylandCompositor(opts: FakeCompositorOptions) {
   const allocatedBuffers: Array<{ fd: number; size: number; closed: boolean }> =
     [];
   let nextFd = 100;
-  const rxQueue: Uint8Array[] = [];
-  let registryId = 0;
-  let shmId = 0;
-  const poolToFd = new Map<number, number>();
-  const bufToFd = new Map<number, number>();
-  let outputId = 0;
-  let extSrcMgrId = 0;
-  let extCopyMgrId = 0;
-  let wlrCopyMgrId = 0;
   let captureCount = 0;
+  let extCaptureCount = 0;
+  let wlrCaptureCount = 0;
   let destroyedBuffers = 0;
   let destroyedPools = 0;
   let transportClosed = false;
+  let connectCount = 0;
+  let maxAllocatedId = 0;
+  let deletedIdCount = 0;
+  let extSrcMgrBoundCount = 0;
+  let wlrCopyMgrBoundCount = 0;
+  const protocolViolations: string[] = [];
 
   const width0 = opts.width ?? 4;
   const height0 = opts.height ?? 3;
   const format = opts.format ?? WL_SHM_FORMAT_XRGB8888;
   const wlrVersion = opts.wlrVersion ?? 3;
 
-  const pushReply = (...msgs: Uint8Array[]) => {
-    for (const m of msgs) rxQueue.push(m);
-  };
-
   const currentDims = () => {
+    if (
+      opts.resizeEvery !== undefined &&
+      captureCount > 0 &&
+      Math.floor((captureCount - 1) / opts.resizeEvery.interval) % 2 === 1
+    ) {
+      return opts.resizeEvery.alt;
+    }
     if (captureCount >= 2 && opts.resizeOnSecondCall !== undefined) {
       return opts.resizeOnSecondCall;
     }
@@ -80,237 +86,411 @@ function createFakeWaylandCompositor(opts: FakeCompositorOptions) {
     };
   };
 
-  const sessions = new Map<number, { width: number; height: number }>();
-  const extFrames = new Map<number, { sessionId: number; bufId?: number }>();
-  const wlrFrames = new Set<number>();
+  const createTransport = (): WaylandTransport => {
+    connectCount += 1;
+    const rxQueue: Uint8Array[] = [];
+    let registryId = 0;
+    let shmId = 0;
+    const poolToFd = new Map<number, number>();
+    const bufToFd = new Map<number, number>();
+    let outputId = 0;
+    let extSrcMgrId = 0;
+    let extCopyMgrId = 0;
+    let wlrCopyMgrId = 0;
+    const extSources = new Set<number>();
+    const sessions = new Map<number, { width: number; height: number }>();
+    const extFrames = new Map<number, { sessionId: number; bufId?: number }>();
+    const wlrFrames = new Set<number>();
 
-  const transport: WaylandTransport = {
-    send(bytes, _keymap, fdToSend) {
-      const { messages } = decodeWaylandMessages(bytes);
-      for (const msg of messages) {
-        const view = new DataView(
-          msg.payload.buffer,
-          msg.payload.byteOffset,
-          msg.payload.byteLength,
+    // Enforce libwayland-server contiguous new_id allocation rules!
+    let nextExpectedId = 2;
+    const liveIds = new Set<number>([1]);
+    const freeIds = new Set<number>();
+    let fatalErrorSent = false;
+
+    const pushReply = (...msgs: Uint8Array[]) => {
+      for (const m of msgs) rxQueue.push(m);
+    };
+
+    const failProtocol = (objId: number, code: number, message: string) => {
+      protocolViolations.push(message);
+      fatalErrorSent = true;
+      pushReply(
+        encodeWaylandMessage(1, 0, [
+          { kind: "u32", value: objId },
+          { kind: "u32", value: code },
+          { kind: "string", value: message },
+        ]),
+      );
+    };
+
+    const allocateServerId = (
+      parentId: number,
+      newId: number,
+      what: string,
+    ): boolean => {
+      if (fatalErrorSent) return false;
+      if (newId < 2 || liveIds.has(newId)) {
+        failProtocol(
+          parentId,
+          1,
+          `invalid or duplicate new_id ${newId} for ${what}`,
         );
-        // wl_display
-        if (msg.objectId === 1 && msg.opcode === 1) {
-          registryId = view.getUint32(0, true);
-          pushReply(
-            encodeWaylandMessage(registryId, 0, [
-              { kind: "u32", value: 1 },
-              { kind: "string", value: "wl_shm" },
-              { kind: "u32", value: 1 },
-            ]),
-            encodeWaylandMessage(registryId, 0, [
-              { kind: "u32", value: 2 },
-              { kind: "string", value: "wl_output" },
-              { kind: "u32", value: 4 },
-            ]),
+        return false;
+      }
+      if (freeIds.has(newId)) {
+        freeIds.delete(newId);
+        liveIds.add(newId);
+      } else if (newId === nextExpectedId) {
+        nextExpectedId += 1;
+        liveIds.add(newId);
+      } else {
+        failProtocol(
+          parentId,
+          1,
+          `out-of-order new_id ${newId} (expected ${nextExpectedId}) for ${what}`,
+        );
+        return false;
+      }
+      if (newId > maxAllocatedId) maxAllocatedId = newId;
+      return true;
+    };
+
+    const deleteServerId = (id: number) => {
+      if (!liveIds.delete(id)) return;
+      freeIds.add(id);
+      deletedIdCount += 1;
+      pushReply(encodeWaylandMessage(1, 1, [{ kind: "u32", value: id }]));
+    };
+
+    let closedThis = false;
+
+    return {
+      send(bytes, _keymap, fdToSend) {
+        if (closedThis) {
+          throw new Error("socket closed");
+        }
+        const { messages } = decodeWaylandMessages(bytes);
+        for (const msg of messages) {
+          if (fatalErrorSent) return;
+          const view = new DataView(
+            msg.payload.buffer,
+            msg.payload.byteOffset,
+            msg.payload.byteLength,
           );
-          if (opts.protocol === "ext") {
+          // wl_display.get_registry
+          if (msg.objectId === 1 && msg.opcode === 1) {
+            const newId = view.getUint32(0, true);
+            if (!allocateServerId(1, newId, "wl_registry")) return;
+            registryId = newId;
             pushReply(
               encodeWaylandMessage(registryId, 0, [
-                { kind: "u32", value: 3 },
-                {
-                  kind: "string",
-                  value: "ext_output_image_capture_source_manager_v1",
-                },
+                { kind: "u32", value: 1 },
+                { kind: "string", value: "wl_shm" },
                 { kind: "u32", value: 1 },
               ]),
               encodeWaylandMessage(registryId, 0, [
+                { kind: "u32", value: 2 },
+                { kind: "string", value: "wl_output" },
                 { kind: "u32", value: 4 },
-                { kind: "string", value: "ext_image_copy_capture_manager_v1" },
-                { kind: "u32", value: 1 },
               ]),
             );
-          } else if (opts.protocol === "wlr") {
-            pushReply(
-              encodeWaylandMessage(registryId, 0, [
-                { kind: "u32", value: 5 },
-                { kind: "string", value: "zwlr_screencopy_manager_v1" },
-                { kind: "u32", value: wlrVersion },
-              ]),
-            );
-          }
-          continue;
-        }
-        if (msg.objectId === 1 && msg.opcode === 0) {
-          const cbId = view.getUint32(0, true);
-          pushReply(encodeWaylandMessage(cbId, 0, [{ kind: "u32", value: 1 }]));
-          continue;
-        }
-        // wl_registry.bind
-        if (msg.objectId === registryId && msg.opcode === 0) {
-          const name = view.getUint32(0, true);
-          const strLen = view.getUint32(4, true);
-          const padded = (strLen + 3) & ~3;
-          const newId = view.getUint32(8 + padded + 4, true);
-          if (name === 1) shmId = newId;
-          else if (name === 2) {
-            outputId = newId;
-            pushReply(
-              encodeWaylandMessage(outputId, 0, [
-                { kind: "i32", value: 0 },
-                { kind: "i32", value: 0 },
-                { kind: "i32", value: 300 },
-                { kind: "i32", value: 200 },
-                { kind: "i32", value: 0 },
-                { kind: "string", value: "Fake" },
-                { kind: "string", value: "Display" },
-                { kind: "i32", value: opts.transform ?? 0 },
-              ]),
-              encodeWaylandMessage(outputId, 1, [
-                { kind: "u32", value: 1 },
-                { kind: "i32", value: width0 },
-                { kind: "i32", value: height0 },
-                { kind: "i32", value: 60000 },
-              ]),
-              encodeWaylandMessage(outputId, 4, [
-                { kind: "string", value: opts.outputName ?? "eDP-1" },
-              ]),
-              encodeWaylandMessage(outputId, 2, []),
-            );
-          } else if (name === 3) extSrcMgrId = newId;
-          else if (name === 4) extCopyMgrId = newId;
-          else if (name === 5) wlrCopyMgrId = newId;
-          continue;
-        }
-        // wl_shm.create_pool
-        if (msg.objectId === shmId && msg.opcode === 0) {
-          const poolId = view.getUint32(0, true);
-          if (fdToSend !== undefined) poolToFd.set(poolId, fdToSend);
-          continue;
-        }
-        // wl_shm_pool.create_buffer / destroy
-        if (poolToFd.has(msg.objectId)) {
-          if (msg.opcode === 0) {
-            const bufId = view.getUint32(0, true);
-            const fd = poolToFd.get(msg.objectId);
-            if (fd !== undefined) bufToFd.set(bufId, fd);
-          } else if (msg.opcode === 1) {
-            destroyedPools += 1;
-            poolToFd.delete(msg.objectId);
-          }
-          continue;
-        }
-        if (bufToFd.has(msg.objectId) && msg.opcode === 0) {
-          destroyedBuffers += 1;
-          bufToFd.delete(msg.objectId);
-          continue;
-        }
-        // ext_image_copy_capture_manager_v1.create_session
-        if (msg.objectId === extCopyMgrId && msg.opcode === 0) {
-          captureCount += 1;
-          const sessionId = view.getUint32(0, true);
-          const dims = currentDims();
-          sessions.set(sessionId, dims);
-          pushReply(
-            encodeWaylandMessage(sessionId, 0, [
-              { kind: "u32", value: dims.width },
-              { kind: "u32", value: dims.height },
-            ]),
-            encodeWaylandMessage(sessionId, 1, [
-              { kind: "u32", value: format },
-            ]),
-            encodeWaylandMessage(sessionId, 4, []),
-          );
-          continue;
-        }
-        // ext session create_frame
-        if (sessions.has(msg.objectId) && msg.opcode === 0) {
-          const frameId = view.getUint32(0, true);
-          extFrames.set(frameId, { sessionId: msg.objectId });
-          continue;
-        }
-        // ext frame requests
-        const extFrame = extFrames.get(msg.objectId);
-        if (extFrame !== undefined) {
-          if (msg.opcode === 1) {
-            extFrame.bufId = view.getUint32(0, true);
-          } else if (msg.opcode === 3) {
-            const fd =
-              extFrame.bufId !== undefined
-                ? bufToFd.get(extFrame.bufId)
-                : undefined;
-            const shm = fd !== undefined ? shmBuffers.get(fd) : undefined;
-            const dims = sessions.get(extFrame.sessionId) ?? {
-              width: width0,
-              height: height0,
-            };
-            if (shm !== undefined) {
-              opts.fillFrame?.(shm.data, captureCount, dims.width, dims.height);
+            if (opts.protocol === "ext" || opts.protocol === "both") {
+              pushReply(
+                encodeWaylandMessage(registryId, 0, [
+                  { kind: "u32", value: 3 },
+                  {
+                    kind: "string",
+                    value: "ext_output_image_capture_source_manager_v1",
+                  },
+                  { kind: "u32", value: 1 },
+                ]),
+                encodeWaylandMessage(registryId, 0, [
+                  { kind: "u32", value: 4 },
+                  {
+                    kind: "string",
+                    value: "ext_image_copy_capture_manager_v1",
+                  },
+                  { kind: "u32", value: 1 },
+                ]),
+              );
             }
+            if (opts.protocol === "wlr" || opts.protocol === "both") {
+              pushReply(
+                encodeWaylandMessage(registryId, 0, [
+                  { kind: "u32", value: 5 },
+                  { kind: "string", value: "zwlr_screencopy_manager_v1" },
+                  { kind: "u32", value: wlrVersion },
+                ]),
+              );
+            }
+            continue;
+          }
+          // wl_display.sync
+          if (msg.objectId === 1 && msg.opcode === 0) {
+            const cbId = view.getUint32(0, true);
+            if (!allocateServerId(1, cbId, "wl_callback")) return;
             pushReply(
-              encodeWaylandMessage(msg.objectId, 0, [
-                { kind: "u32", value: opts.transform ?? 0 },
-              ]),
-              encodeWaylandMessage(msg.objectId, 3, []),
+              encodeWaylandMessage(cbId, 0, [{ kind: "u32", value: 1 }]),
             );
-          } else if (msg.opcode === 0) {
-            extFrames.delete(msg.objectId);
+            deleteServerId(cbId);
+            continue;
           }
-          continue;
-        }
-        // zwlr_screencopy_manager_v1.capture_output
-        if (msg.objectId === wlrCopyMgrId && msg.opcode === 0) {
-          captureCount += 1;
-          const frameId = view.getUint32(0, true);
-          wlrFrames.add(frameId);
-          const dims = currentDims();
-          pushReply(
-            encodeWaylandMessage(frameId, 0, [
-              { kind: "u32", value: format },
-              { kind: "u32", value: dims.width },
-              { kind: "u32", value: dims.height },
-              { kind: "u32", value: dims.width * 4 },
-            ]),
-            encodeWaylandMessage(frameId, 1, [
-              { kind: "u32", value: opts.yInvert ? 1 : 0 },
-            ]),
-          );
-          if (wlrVersion >= 3) {
-            pushReply(encodeWaylandMessage(frameId, 6, []));
+          // wl_registry.bind
+          if (msg.objectId === registryId && msg.opcode === 0) {
+            const name = view.getUint32(0, true);
+            const strLen = view.getUint32(4, true);
+            const padded = (strLen + 3) & ~3;
+            const newId = view.getUint32(8 + padded + 4, true);
+            if (!allocateServerId(registryId, newId, `global_${name}`)) return;
+            if (name === 1) shmId = newId;
+            else if (name === 2) {
+              outputId = newId;
+              pushReply(
+                encodeWaylandMessage(outputId, 0, [
+                  { kind: "i32", value: 0 },
+                  { kind: "i32", value: 0 },
+                  { kind: "i32", value: 300 },
+                  { kind: "i32", value: 200 },
+                  { kind: "i32", value: 0 },
+                  { kind: "string", value: "Fake" },
+                  { kind: "string", value: "Display" },
+                  { kind: "i32", value: opts.transform ?? 0 },
+                ]),
+                encodeWaylandMessage(outputId, 1, [
+                  { kind: "u32", value: 1 },
+                  { kind: "i32", value: width0 },
+                  { kind: "i32", value: height0 },
+                  { kind: "i32", value: 60000 },
+                ]),
+                encodeWaylandMessage(outputId, 4, [
+                  { kind: "string", value: opts.outputName ?? "eDP-1" },
+                ]),
+                encodeWaylandMessage(outputId, 2, []),
+              );
+            } else if (name === 3) {
+              extSrcMgrId = newId;
+              extSrcMgrBoundCount += 1;
+            } else if (name === 4) {
+              extCopyMgrId = newId;
+            } else if (name === 5) {
+              wlrCopyMgrId = newId;
+              wlrCopyMgrBoundCount += 1;
+            }
+            continue;
           }
-          continue;
-        }
-        // wlr frame copy
-        if (wlrFrames.has(msg.objectId)) {
-          if (msg.opcode === 0) {
-            const bufId = view.getUint32(0, true);
-            const fd = bufToFd.get(bufId);
-            const shm = fd !== undefined ? shmBuffers.get(fd) : undefined;
+          // wl_shm.create_pool
+          if (msg.objectId === shmId && msg.opcode === 0) {
+            const poolId = view.getUint32(0, true);
+            if (!allocateServerId(shmId, poolId, "wl_shm_pool")) return;
+            if (fdToSend !== undefined) poolToFd.set(poolId, fdToSend);
+            continue;
+          }
+          // wl_shm_pool.create_buffer / destroy
+          if (poolToFd.has(msg.objectId)) {
+            if (msg.opcode === 0) {
+              const bufId = view.getUint32(0, true);
+              if (!allocateServerId(msg.objectId, bufId, "wl_buffer")) return;
+              const fd = poolToFd.get(msg.objectId);
+              if (fd !== undefined) bufToFd.set(bufId, fd);
+            } else if (msg.opcode === 1) {
+              destroyedPools += 1;
+              poolToFd.delete(msg.objectId);
+              deleteServerId(msg.objectId);
+            }
+            continue;
+          }
+          if (bufToFd.has(msg.objectId) && msg.opcode === 0) {
+            destroyedBuffers += 1;
+            bufToFd.delete(msg.objectId);
+            deleteServerId(msg.objectId);
+            continue;
+          }
+          // ext_output_image_capture_source_manager_v1.create_source
+          if (msg.objectId === extSrcMgrId && msg.opcode === 0) {
+            const sourceId = view.getUint32(0, true);
+            if (!allocateServerId(extSrcMgrId, sourceId, "ext_source")) return;
+            extSources.add(sourceId);
+            continue;
+          }
+          if (extSources.has(msg.objectId) && msg.opcode === 0) {
+            extSources.delete(msg.objectId);
+            deleteServerId(msg.objectId);
+            continue;
+          }
+          // ext_image_copy_capture_manager_v1.create_session
+          if (msg.objectId === extCopyMgrId && msg.opcode === 0) {
+            captureCount += 1;
+            extCaptureCount += 1;
+            if (
+              opts.disconnectOnCaptureCall !== undefined &&
+              captureCount === opts.disconnectOnCaptureCall
+            ) {
+              closedThis = true;
+              throw new Error("compositor disconnected transiently");
+            }
+            const sessionId = view.getUint32(0, true);
+            if (!allocateServerId(extCopyMgrId, sessionId, "ext_session")) {
+              return;
+            }
+            if (opts.extFailFatalError) {
+              failProtocol(sessionId, 7, "compositor ext capture rejected");
+              return;
+            }
             const dims = currentDims();
-            if (shm !== undefined) {
-              opts.fillFrame?.(shm.data, captureCount, dims.width, dims.height);
-            }
+            sessions.set(sessionId, dims);
             pushReply(
-              encodeWaylandMessage(msg.objectId, 2, [
-                { kind: "u32", value: 0 },
-                { kind: "u32", value: 1 },
-                { kind: "u32", value: 0 },
+              encodeWaylandMessage(sessionId, 0, [
+                { kind: "u32", value: dims.width },
+                { kind: "u32", value: dims.height },
+              ]),
+              encodeWaylandMessage(sessionId, 1, [
+                { kind: "u32", value: format },
+              ]),
+              encodeWaylandMessage(sessionId, 4, []),
+            );
+            continue;
+          }
+          // ext session requests
+          if (sessions.has(msg.objectId)) {
+            if (msg.opcode === 0) {
+              const frameId = view.getUint32(0, true);
+              if (!allocateServerId(msg.objectId, frameId, "ext_frame")) return;
+              extFrames.set(frameId, { sessionId: msg.objectId });
+            } else if (msg.opcode === 1) {
+              sessions.delete(msg.objectId);
+              deleteServerId(msg.objectId);
+            }
+            continue;
+          }
+          // ext frame requests
+          const extFrame = extFrames.get(msg.objectId);
+          if (extFrame !== undefined) {
+            if (msg.opcode === 1) {
+              extFrame.bufId = view.getUint32(0, true);
+            } else if (msg.opcode === 3) {
+              if (
+                opts.extFailOnceReason !== undefined &&
+                extCaptureCount === 1
+              ) {
+                pushReply(
+                  encodeWaylandMessage(msg.objectId, 4, [
+                    { kind: "u32", value: opts.extFailOnceReason },
+                  ]),
+                );
+                continue;
+              }
+              const fd =
+                extFrame.bufId !== undefined
+                  ? bufToFd.get(extFrame.bufId)
+                  : undefined;
+              const shm = fd !== undefined ? shmBuffers.get(fd) : undefined;
+              const dims = sessions.get(extFrame.sessionId) ?? {
+                width: width0,
+                height: height0,
+              };
+              if (shm !== undefined) {
+                opts.fillFrame?.(
+                  shm.data,
+                  captureCount,
+                  dims.width,
+                  dims.height,
+                );
+              }
+              pushReply(
+                encodeWaylandMessage(msg.objectId, 0, [
+                  { kind: "u32", value: opts.transform ?? 0 },
+                ]),
+                encodeWaylandMessage(msg.objectId, 3, []),
+              );
+            } else if (msg.opcode === 0) {
+              extFrames.delete(msg.objectId);
+              deleteServerId(msg.objectId);
+            }
+            continue;
+          }
+          // zwlr_screencopy_manager_v1.capture_output
+          if (msg.objectId === wlrCopyMgrId && msg.opcode === 0) {
+            captureCount += 1;
+            wlrCaptureCount += 1;
+            if (
+              opts.disconnectOnCaptureCall !== undefined &&
+              captureCount === opts.disconnectOnCaptureCall
+            ) {
+              closedThis = true;
+              throw new Error("compositor disconnected transiently");
+            }
+            const frameId = view.getUint32(0, true);
+            if (!allocateServerId(wlrCopyMgrId, frameId, "wlr_frame")) return;
+            wlrFrames.add(frameId);
+            const dims = currentDims();
+            pushReply(
+              encodeWaylandMessage(frameId, 0, [
+                { kind: "u32", value: format },
+                { kind: "u32", value: dims.width },
+                { kind: "u32", value: dims.height },
+                { kind: "u32", value: dims.width * 4 },
+              ]),
+              encodeWaylandMessage(frameId, 1, [
+                { kind: "u32", value: opts.yInvert ? 1 : 0 },
               ]),
             );
-          } else if (msg.opcode === 1) {
-            wlrFrames.delete(msg.objectId);
+            if (wlrVersion >= 3) {
+              pushReply(encodeWaylandMessage(frameId, 6, []));
+            }
+            continue;
+          }
+          // wlr frame requests
+          if (wlrFrames.has(msg.objectId)) {
+            if (msg.opcode === 0) {
+              const bufId = view.getUint32(0, true);
+              const fd = bufToFd.get(bufId);
+              const shm = fd !== undefined ? shmBuffers.get(fd) : undefined;
+              const dims = currentDims();
+              if (shm !== undefined) {
+                opts.fillFrame?.(
+                  shm.data,
+                  captureCount,
+                  dims.width,
+                  dims.height,
+                );
+              }
+              pushReply(
+                encodeWaylandMessage(msg.objectId, 2, [
+                  { kind: "u32", value: 0 },
+                  { kind: "u32", value: 1 },
+                  { kind: "u32", value: 0 },
+                ]),
+              );
+            } else if (msg.opcode === 1) {
+              wlrFrames.delete(msg.objectId);
+              deleteServerId(msg.objectId);
+            }
           }
         }
-      }
-    },
-    async recv() {
-      const next = rxQueue.shift();
-      if (next === undefined) {
-        throw new Error("no queued compositor replies");
-      }
-      return next;
-    },
-    close() {
-      transportClosed = true;
-    },
+      },
+      async recv() {
+        const next = rxQueue.shift();
+        if (next === undefined) {
+          throw new Error("no queued compositor replies");
+        }
+        return next;
+      },
+      close() {
+        closedThis = true;
+        transportClosed = true;
+      },
+    };
   };
 
+  let defaultTransport: WaylandTransport | undefined;
+
   return {
-    transport,
+    get transport() {
+      defaultTransport ??= createTransport();
+      return defaultTransport;
+    },
+    connect: () => createTransport(),
     allocateShm,
     allocatedBuffers,
     shmBuffers,
@@ -323,8 +503,29 @@ function createFakeWaylandCompositor(opts: FakeCompositorOptions) {
     get transportClosed() {
       return transportClosed;
     },
+    get connectCount() {
+      return connectCount;
+    },
+    get extCaptureCount() {
+      return extCaptureCount;
+    },
+    get wlrCaptureCount() {
+      return wlrCaptureCount;
+    },
     get extSrcMgrBound() {
-      return extSrcMgrId !== 0;
+      return extSrcMgrBoundCount > 0;
+    },
+    get wlrCopyMgrBound() {
+      return wlrCopyMgrBoundCount > 0;
+    },
+    get maxAllocatedId() {
+      return maxAllocatedId;
+    },
+    get deletedIdCount() {
+      return deletedIdCount;
+    },
+    get protocolViolations() {
+      return protocolViolations;
     },
   };
 }
@@ -646,5 +847,146 @@ describe("WaylandScreencopyCapture wire protocols", () => {
     // Must NOT have sent EXT_FRAME_DESTROY on an uncreated frameId!
     expect(sentDestroyObjectIds).toEqual([]);
     capStopped.close();
+  });
+
+  test("strict libwayland contiguous new_id rules pass and delete_id recycles IDs over 60 frames + resizes", async () => {
+    const fake = createFakeWaylandCompositor({
+      protocol: "ext",
+      width: 2,
+      height: 2,
+      resizeEvery: { interval: 10, alt: { width: 3, height: 2 } },
+      outputName: "eDP-1",
+      fillFrame(buf, call) {
+        buf.fill(call & 0xff);
+      },
+    });
+    const cap = new WaylandScreencopyCapture({
+      env: { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/user/1000" },
+      connect: fake.connect,
+      allocateShm: fake.allocateShm,
+    });
+
+    for (let i = 0; i < 60; i += 1) {
+      const frame = await cap.capture("eDP-1");
+      expect(frame.height).toBe(2);
+      expect(frame.width === 2 || frame.width === 3).toBe(true);
+    }
+
+    expect(fake.protocolViolations).toEqual([]);
+    expect(fake.deletedIdCount).toBeGreaterThan(150);
+    // Strict ID recycling keeps max Wayland object ID bounded instead of growing linearly.
+    expect(fake.maxAllocatedId).toBeLessThanOrEqual(25);
+    expect(cap.hasNativeScreencopy).toBe(true);
+    cap.close();
+  });
+
+  test("retries ext-image-copy-capture once on reason 1 (buffer_constraints) with a fresh session", async () => {
+    const fake = createFakeWaylandCompositor({
+      protocol: "ext",
+      width: 2,
+      height: 2,
+      extFailOnceReason: 1,
+      outputName: "eDP-1",
+      fillFrame(buf) {
+        buf.set([10, 20, 30, 0], 0);
+      },
+    });
+    const cap = new WaylandScreencopyCapture({
+      env: { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/user/1000" },
+      connect: fake.connect,
+      allocateShm: fake.allocateShm,
+    });
+
+    const shot = await cap.capture("eDP-1");
+    expect(shot.width).toBe(2);
+    expect(fake.extCaptureCount).toBe(2);
+    expect(fake.protocolViolations).toEqual([]);
+    cap.close();
+  });
+
+  test("binds both ext and wlr independently and falls back to wlr on a fresh socket when ext fails fatally", async () => {
+    const fake = createFakeWaylandCompositor({
+      protocol: "both",
+      width: 2,
+      height: 2,
+      extFailFatalError: true,
+      outputName: "eDP-1",
+      fillFrame(buf) {
+        buf.set([40, 80, 120, 0], 0);
+      },
+    });
+    const cap = new WaylandScreencopyCapture({
+      env: { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/user/1000" },
+      connect: fake.connect,
+      allocateShm: fake.allocateShm,
+    });
+
+    // First capture attempts ext -> fatal protocol error -> drops dead socket -> fresh socket -> wlr succeeds!
+    const f1 = await cap.capture("eDP-1");
+    expect(f1.width).toBe(2);
+    expect(Array.from(f1.rgba.subarray(0, 4))).toEqual([120, 80, 40, 255]);
+    expect(fake.extSrcMgrBound).toBe(true);
+    expect(fake.wlrCopyMgrBound).toBe(true);
+    expect(fake.connectCount).toBe(2);
+    expect(fake.extCaptureCount).toBe(1);
+    expect(fake.wlrCaptureCount).toBe(1);
+    expect(cap.hasNativeScreencopy).toBe(true);
+
+    // Subsequent capture stays on wlr on the existing fresh socket without touching ext again.
+    const f2 = await cap.capture("eDP-1");
+    expect(f2.width).toBe(2);
+    expect(fake.connectCount).toBe(2);
+    expect(fake.extCaptureCount).toBe(1);
+    expect(fake.wlrCaptureCount).toBe(2);
+    cap.close();
+  });
+
+  test("parses WL_DISPLAY_EVENT_ERROR (object, code, message) into GuiBackendError.detail", async () => {
+    const fake = createFakeWaylandCompositor({
+      protocol: "ext",
+      extFailFatalError: true,
+    });
+    const cap = new WaylandScreencopyCapture({
+      env: { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/user/1000" },
+      connect: fake.connect,
+      allocateShm: fake.allocateShm,
+    });
+
+    await expect(cap.capture()).rejects.toMatchObject({
+      code: "no_backend",
+      detail: expect.stringContaining(
+        "code=7, message=compositor ext capture rejected",
+      ),
+    });
+    cap.close();
+  });
+
+  test("reconnects once automatically when a previously working socket disconnects transiently", async () => {
+    const fake = createFakeWaylandCompositor({
+      protocol: "wlr",
+      width: 2,
+      height: 2,
+      disconnectOnCaptureCall: 2,
+      outputName: "eDP-1",
+      fillFrame(buf, call) {
+        buf.fill(call * 10);
+      },
+    });
+    const cap = new WaylandScreencopyCapture({
+      env: { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/user/1000" },
+      connect: fake.connect,
+      allocateShm: fake.allocateShm,
+    });
+
+    const f1 = await cap.capture("eDP-1");
+    expect(f1.width).toBe(2);
+    expect(fake.connectCount).toBe(1);
+
+    // Capture 2 hits transient disconnect -> drops socket, reconnects once, and succeeds on call 3!
+    const f2 = await cap.capture("eDP-1");
+    expect(f2.width).toBe(2);
+    expect(fake.connectCount).toBe(2);
+    expect(fake.protocolViolations).toEqual([]);
+    cap.close();
   });
 });

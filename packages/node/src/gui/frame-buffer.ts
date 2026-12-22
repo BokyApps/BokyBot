@@ -19,7 +19,11 @@ import {
 } from "../a11y/index.ts";
 import { MAX_PNG_BYTES } from "./def.ts";
 import { windowIsProtected } from "./guard.ts";
-import { type GuiBackend, GuiBackendError } from "./helper-backend.ts";
+import {
+  type BackendScreenshotOptions,
+  type GuiBackend,
+  GuiBackendError,
+} from "./helper-backend.ts";
 import type { OverrideMonitor } from "./override.ts";
 
 export const MAX_BUFFERED_FRAMES = 4;
@@ -27,6 +31,8 @@ export const DEFAULT_FRAME_TTL_MS = 15_000;
 export const DEFAULT_PREVIEW_MAX_WIDTH = 960;
 export const DEFAULT_PREVIEW_MAX_BYTES = 262_144;
 export const PREVIEW_STATIC_THRESHOLD_PCT = 0.2;
+const WINDOW_LIST_CHANGED_DETAIL = "visible window list changed during capture";
+const MAX_TRANSIENT_WINDOW_CHANGE_TICKS = 3;
 
 export interface BufferedFrame {
   readonly seq: number;
@@ -95,6 +101,17 @@ export class RollingFrameBuffer {
     return undefined;
   }
 
+  /** Returns the latest non-expired frame with `seq <= maxSeq` matching `display`. */
+  atOrBefore(maxSeq: number, display?: string): BufferedFrame | undefined {
+    this.pruneExpired();
+    for (let i = this.frames.length - 1; i >= 0; i -= 1) {
+      const f = this.frames[i];
+      if (f === undefined || f.seq > maxSeq) continue;
+      if (display === undefined || f.display === display) return f;
+    }
+    return undefined;
+  }
+
   /** Zeroes every buffered pixel and luma array and drops all references. */
   clear(): void {
     for (const f of this.frames) {
@@ -112,6 +129,7 @@ export interface WaitScreenOptions {
   readonly pollMs?: number | undefined;
   readonly thresholdPct?: number | undefined;
   readonly settleMs?: number | undefined;
+  readonly baselineSeq?: number | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -168,6 +186,7 @@ export class FrameBufferManager {
 
   private nextSeq = 1;
   private lastPreviewDigest: Uint8Array | undefined;
+  private pendingActionBaseline: BufferedFrame | undefined;
   private ttlTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(options: FrameBufferManagerOptions) {
@@ -184,12 +203,56 @@ export class FrameBufferManager {
     );
   }
 
-  /** Zeroes and clears every cached frame and preview luma digest. */
+  /**
+   * Snapshots the latest buffered frame right before a mutating action (`mouse`, `keyboard`,
+   * `a11y_act`) so concurrent live-preview ticks cannot advance the rolling buffer past the
+   * pre-action frame and mask a real screen change during `wait: "change"`.
+   */
+  markActionBaseline(display?: string): number | undefined {
+    this.clearPendingActionBaseline();
+    const current = this.buffer.latest(display);
+    if (current === undefined) return undefined;
+    this.pendingActionBaseline = {
+      ...current,
+      png: current.png.slice(),
+      lumaDigest: current.lumaDigest?.slice(),
+    };
+    return current.seq;
+  }
+
+  private clearPendingActionBaseline(): void {
+    const pending = this.pendingActionBaseline;
+    this.pendingActionBaseline = undefined;
+    if (pending !== undefined) {
+      pending.png.fill(0);
+      pending.lumaDigest?.fill(0);
+    }
+  }
+
+  private consumePendingActionBaseline(
+    display?: string,
+  ): BufferedFrame | undefined {
+    const pending = this.pendingActionBaseline;
+    this.pendingActionBaseline = undefined;
+    if (pending === undefined) return undefined;
+    if (
+      this.now() - pending.capturedAt > this.frameTtlMs ||
+      (display !== undefined && pending.display !== display)
+    ) {
+      pending.png.fill(0);
+      pending.lumaDigest?.fill(0);
+      return undefined;
+    }
+    return pending;
+  }
+
+  /** Zeroes and clears every cached frame, pending action baseline, and preview luma digest. */
   purge(): void {
     if (this.ttlTimer !== undefined) {
       clearTimeout(this.ttlTimer);
       this.ttlTimer = undefined;
     }
+    this.clearPendingActionBaseline();
     this.buffer.clear();
     this.lastPreviewDigest?.fill(0);
     this.lastPreviewDigest = undefined;
@@ -216,10 +279,13 @@ export class FrameBufferManager {
    * violation or mid-capture window change immediately zeroes raw pixel memory, clears
    * the rolling buffer, and fails closed.
    */
-  async captureGuarded(display?: string): Promise<BufferedFrame> {
+  async captureGuarded(
+    display?: string,
+    options?: BackendScreenshotOptions,
+  ): Promise<BufferedFrame> {
     const preSignature = await this.assertSafeToCapture();
 
-    const shot = await this.backend.screenshot(display);
+    const shot = await this.backend.screenshot(display, options);
 
     // Post-capture TOCTOU re-verification BEFORE caching or returning any pixel!
     let postSignature: string;
@@ -236,7 +302,7 @@ export class FrameBufferManager {
       this.purge();
       throw new GuiBackendError(
         "gui_protected_app",
-        "visible window list changed during capture",
+        WINDOW_LIST_CHANGED_DETAIL,
       );
     }
 
@@ -314,13 +380,35 @@ export class FrameBufferManager {
     const settleMs = clamp(options.settleMs ?? 300, 100, 2_000);
     const deadline = startMs + timeoutMs;
 
-    const cachedBase = this.buffer.latest(options.display);
-    const baseline =
-      cachedBase !== undefined
-        ? cachedBase
+    // Capture baseline sequence synchronously at wait start BEFORE any await so
+    // concurrent preview ticks cannot advance the baseline and mask a real screen change.
+    const baselineFromBuffer =
+      options.baselineSeq !== undefined
+        ? this.buffer.atOrBefore(options.baselineSeq, options.display)
+        : undefined;
+    const pendingBase =
+      options.mode === "change" && options.baselineSeq === undefined
+        ? this.consumePendingActionBaseline(options.display)
+        : undefined;
+    const latestCached =
+      baselineFromBuffer ?? pendingBase ?? this.buffer.latest(options.display);
+
+    // Clone cached frames so ring-buffer eviction or transient purge() cannot zero
+    // our local baseline luma digest mid-wait.
+    const baseline: BufferedFrame =
+      latestCached !== undefined
+        ? latestCached === pendingBase
+          ? latestCached
+          : {
+              ...latestCached,
+              png: latestCached.png.slice(),
+              lumaDigest: latestCached.lumaDigest?.slice(),
+            }
         : await this.captureGuarded(options.display);
 
     if (signal?.aborted) {
+      baseline.png.fill(0);
+      baseline.lumaDigest?.fill(0);
       throw new GuiBackendError("unsupported", "wait_screen aborted");
     }
 
@@ -329,63 +417,109 @@ export class FrameBufferManager {
     let changed = false;
     let lastDiffPct = 0;
     let stableSince = this.now();
+    let consecutiveWindowChangeTicks = 0;
 
-    while (true) {
-      if (signal?.aborted) {
-        throw new GuiBackendError("unsupported", "wait_screen aborted");
-      }
-      const remaining = deadline - this.now();
-      if (remaining <= 0) {
-        return {
-          settled: false,
-          changed,
-          diffPct: lastDiffPct,
-          elapsedMs: Math.max(0, this.now() - startMs),
-          frame: latest,
-        };
-      }
-      await this.sleepAbortable(Math.min(pollMs, remaining), signal);
-      if (signal?.aborted) {
-        throw new GuiBackendError("unsupported", "wait_screen aborted");
-      }
-      const next = await this.captureGuarded(options.display);
-      latest = next;
-
-      const baseDiff = diffFrameLuma(baseline.lumaDigest, next.lumaDigest) ?? 0;
-      const stepDiff = diffFrameLuma(prevDigest, next.lumaDigest) ?? 0;
-      prevDigest = next.lumaDigest;
-
-      if (baseDiff >= thresholdPct) {
-        changed = true;
-      }
-
-      if (options.mode === "change") {
-        lastDiffPct = baseDiff;
-        if (changed) {
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          throw new GuiBackendError("unsupported", "wait_screen aborted");
+        }
+        const remaining = deadline - this.now();
+        if (remaining <= 0) {
+          if (latest !== baseline) {
+            baseline.png.fill(0);
+            baseline.lumaDigest?.fill(0);
+          }
           return {
             settled: false,
-            changed: true,
-            diffPct: baseDiff,
+            changed,
+            diffPct: lastDiffPct,
             elapsedMs: Math.max(0, this.now() - startMs),
             frame: latest,
           };
         }
-      } else {
-        // mode === "settle"
-        lastDiffPct = stepDiff;
-        const now = this.now();
-        if (stepDiff >= thresholdPct) {
-          stableSince = now;
-        } else if (now - stableSince >= settleMs) {
-          return {
-            settled: true,
-            changed,
-            diffPct: baseDiff,
-            elapsedMs: Math.max(0, now - startMs),
-            frame: latest,
-          };
+        await this.sleepAbortable(Math.min(pollMs, remaining), signal);
+        if (signal?.aborted) {
+          throw new GuiBackendError("unsupported", "wait_screen aborted");
+        }
+
+        let next: BufferedFrame;
+        try {
+          next = await this.captureGuarded(options.display);
+          consecutiveWindowChangeTicks = 0;
+        } catch (error) {
+          // Allow up to 3 consecutive harmless mid-capture window-transition ticks
+          // (resetting `stableSince` and retrying), while still aborting IMMEDIATELY
+          // on any real protected window, override, kill switch, or missing window list.
+          if (
+            error instanceof GuiBackendError &&
+            error.code === "gui_protected_app" &&
+            error.detail === WINDOW_LIST_CHANGED_DETAIL &&
+            consecutiveWindowChangeTicks < MAX_TRANSIENT_WINDOW_CHANGE_TICKS
+          ) {
+            consecutiveWindowChangeTicks += 1;
+            stableSince = this.now();
+            continue;
+          }
+          throw error;
+        }
+
+        const baseDiff =
+          diffFrameLuma(baseline.lumaDigest, next.lumaDigest) ?? 0;
+        const stepDiff = diffFrameLuma(prevDigest, next.lumaDigest) ?? 0;
+        if (latest !== baseline) {
+          latest.png.fill(0);
+          latest.lumaDigest?.fill(0);
+        }
+        latest = next;
+        prevDigest = next.lumaDigest;
+
+        if (baseDiff >= thresholdPct) {
+          changed = true;
+        }
+
+        if (options.mode === "change") {
+          lastDiffPct = baseDiff;
+          if (changed) {
+            baseline.png.fill(0);
+            baseline.lumaDigest?.fill(0);
+            return {
+              settled: false,
+              changed: true,
+              diffPct: baseDiff,
+              elapsedMs: Math.max(0, this.now() - startMs),
+              frame: latest,
+            };
+          }
+        } else {
+          // mode === "settle"
+          lastDiffPct = stepDiff;
+          const now = this.now();
+          if (stepDiff >= thresholdPct) {
+            stableSince = now;
+          } else if (now - stableSince >= settleMs) {
+            if (latest !== baseline) {
+              baseline.png.fill(0);
+              baseline.lumaDigest?.fill(0);
+            }
+            return {
+              settled: true,
+              changed,
+              diffPct: baseDiff,
+              elapsedMs: Math.max(0, now - startMs),
+              frame: latest,
+            };
+          }
         }
       }
+    } catch (error) {
+      baseline.png.fill(0);
+      baseline.lumaDigest?.fill(0);
+      if (latest !== baseline) {
+        latest.png.fill(0);
+        latest.lumaDigest?.fill(0);
+      }
+      throw error;
     }
   }
 
@@ -409,7 +543,10 @@ export class FrameBufferManager {
 
     let frame: BufferedFrame;
     try {
-      frame = await this.captureGuarded(options.display);
+      // Live preview ticks MUST NEVER open an interactive portal consent dialog.
+      frame = await this.captureGuarded(options.display, {
+        nonInteractive: true,
+      });
     } catch (error) {
       if (error instanceof GuiBackendError) {
         if (error.code === "kill_switch" || error.code === "user_intervened") {
@@ -515,8 +652,14 @@ export class FrameBufferManager {
         "protected window on screen",
       );
     }
+    // Compare window IDs, app, focus, geometry, and protected status — NOT volatile
+    // `title` strings — so a media playback timer or changing tab title does not falsely
+    // discard safe frames. Protected-title checks still run above via `windowIsProtected`.
     return visible
-      .map((w) => `${w.id}\0${w.app}\0${w.title}\0${w.focused ? "1" : "0"}`)
+      .map((w) => {
+        const prot = windowIsProtected(w, this.denyApps) ? "1" : "0";
+        return `${w.id}\0${w.app}\0${w.focused ? "1" : "0"}\0${w.x},${w.y},${w.width},${w.height}\0${prot}`;
+      })
       .join("\n");
   }
 }

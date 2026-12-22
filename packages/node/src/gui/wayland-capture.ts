@@ -26,6 +26,7 @@ const WL_DISPLAY_ID = 1;
 const WL_DISPLAY_SYNC = 0;
 const WL_DISPLAY_GET_REGISTRY = 1;
 const WL_DISPLAY_EVENT_ERROR = 0;
+const WL_DISPLAY_EVENT_DELETE_ID = 1;
 
 const WL_REGISTRY_BIND = 0;
 const WL_REGISTRY_EVENT_GLOBAL = 0;
@@ -480,6 +481,7 @@ export interface RawRgbaCapture {
 }
 
 export interface WaylandCaptureClient {
+  readonly hasNativeScreencopy?: boolean;
   capture(display?: string): Promise<RawRgbaCapture>;
   close(): void;
 }
@@ -534,12 +536,16 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
   private transport: WaylandTransport | undefined;
   private rxTail: Uint8Array = new Uint8Array(0);
   private nextId = 2;
+  private freeIds: number[] = [];
   private registryId = 0;
   private shmId = 0;
   private extSourceMgrId = 0;
   private extCopyMgrId = 0;
   private wlrCopyMgrId = 0;
   private wlrCopyMgrVersion = 0;
+  private extDisabled = false;
+  private _hasNativeScreencopy = false;
+  private hadSuccessfulCapture = false;
   private globals: DiscoveredGlobal[] = [];
   private outputs: BoundOutput[] = [];
   private cachedPool: CachedShmPool | undefined;
@@ -554,34 +560,81 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
   }
 
+  get hasNativeScreencopy(): boolean {
+    return this._hasNativeScreencopy;
+  }
+
   async capture(display?: string): Promise<RawRgbaCapture> {
+    return await this.captureAttempt(display, true);
+  }
+
+  private async captureAttempt(
+    display: string | undefined,
+    allowReconnect: boolean,
+  ): Promise<RawRgbaCapture> {
+    const wasConnected = this.transport !== undefined;
     try {
       await this.ensureConnected();
       const output = this.selectOutput(display);
-      if (this.extSourceMgrId !== 0 && this.extCopyMgrId !== 0) {
-        return await this.captureExtImageCopy(output);
+      if (
+        !this.extDisabled &&
+        this.extSourceMgrId !== 0 &&
+        this.extCopyMgrId !== 0
+      ) {
+        const hasWlr = this.wlrCopyMgrId !== 0;
+        try {
+          const shot = await this.captureExtImageCopy(output);
+          this.hadSuccessfulCapture = true;
+          return shot;
+        } catch (extErr) {
+          if (
+            extErr instanceof GuiBackendError &&
+            (extErr.code === "display_not_found" ||
+              extErr.code === "no_consent")
+          ) {
+            throw extErr;
+          }
+          if (hasWlr) {
+            this.extDisabled = true;
+            this.disconnect();
+            await this.ensureConnected();
+            const freshOutput = this.selectOutput(display);
+            const shot = await this.captureWlrScreencopy(freshOutput);
+            this.hadSuccessfulCapture = true;
+            return shot;
+          }
+          throw extErr;
+        }
       }
       if (this.wlrCopyMgrId !== 0) {
-        return await this.captureWlrScreencopy(output);
+        const shot = await this.captureWlrScreencopy(output);
+        this.hadSuccessfulCapture = true;
+        return shot;
       }
       throw new GuiBackendError(
         "no_backend",
         "compositor exposes neither ext-image-copy-capture-v1 nor wlr-screencopy",
       );
     } catch (error) {
-      if (!(error instanceof GuiBackendError) || error.code === "no_backend") {
-        this.close();
+      const isTransient =
+        !(error instanceof GuiBackendError) || error.code === "no_backend";
+      if (isTransient) {
+        this.disconnect();
+        if (allowReconnect && (wasConnected || this.hadSuccessfulCapture)) {
+          return await this.captureAttempt(display, false);
+        }
       }
       throw error;
     }
   }
 
-  close(): void {
+  private disconnect(): void {
     this.destroyCachedPool(true);
     const transport = this.transport;
     this.transport = undefined;
     this.rxTail = new Uint8Array(0);
     this.nextId = 2;
+    this.freeIds = [];
     this.registryId = 0;
     this.shmId = 0;
     this.extSourceMgrId = 0;
@@ -597,9 +650,17 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
     }
   }
 
+  close(): void {
+    this.disconnect();
+    this.extDisabled = false;
+    this.hadSuccessfulCapture = false;
+  }
+
   // ── Connection & global discovery ───────────────────────────────────────────
 
   private allocId(): number {
+    const recycled = this.freeIds.pop();
+    if (recycled !== undefined) return recycled;
     const id = this.nextId;
     this.nextId += 1;
     return id;
@@ -614,6 +675,7 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
     this.transport = this.connectImpl(path);
     this.rxTail = new Uint8Array(0);
     this.nextId = 2;
+    this.freeIds = [];
     this.globals = [];
     this.outputs = [];
 
@@ -646,9 +708,16 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
     if (extSrc !== undefined && extCopy !== undefined) {
       this.extSourceMgrId = this.bindGlobal(extSrc, 1);
       this.extCopyMgrId = this.bindGlobal(extCopy, 1);
-    } else if (wlrCopy !== undefined) {
+    }
+    if (wlrCopy !== undefined) {
       this.wlrCopyMgrVersion = Math.min(wlrCopy.version, 3);
       this.wlrCopyMgrId = this.bindGlobal(wlrCopy, this.wlrCopyMgrVersion);
+    }
+    if (
+      (this.extSourceMgrId !== 0 && this.extCopyMgrId !== 0) ||
+      this.wlrCopyMgrId !== 0
+    ) {
+      this._hasNativeScreencopy = true;
     } else {
       throw new GuiBackendError(
         "no_backend",
@@ -798,9 +867,10 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
 
     const size = stride * height;
     const shm = this.allocateShmImpl(size);
-    const poolId = this.allocId();
-    const bufferId = this.allocId();
+    let poolId = 0;
+    let bufferId = 0;
     try {
+      poolId = this.allocId();
       this.sendRaw(
         encodeWaylandMessage(this.shmId, WL_SHM_CREATE_POOL, [
           { kind: "u32", value: poolId },
@@ -808,6 +878,7 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
         ]),
         shm.fd,
       );
+      bufferId = this.allocId();
       this.sendRaw(
         encodeWaylandMessage(poolId, WL_SHM_POOL_CREATE_BUFFER, [
           { kind: "u32", value: bufferId },
@@ -864,34 +935,60 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
   private async captureExtImageCopy(
     output: BoundOutput,
   ): Promise<RawRgbaCapture> {
-    const sourceId = this.allocId();
-    const sessionId = this.allocId();
-    const frameId = this.allocId();
-
-    this.sendRaw(
-      encodeWaylandMessage(this.extSourceMgrId, EXT_OUTPUT_SOURCE_CREATE, [
-        { kind: "u32", value: sourceId },
-        { kind: "u32", value: output.id },
-      ]),
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const res = await this.captureExtImageCopyOnce(output);
+      if (res.ok) return res.capture;
+      if (attempt === 1) {
+        throw new GuiBackendError(
+          "unsupported",
+          "ext-image-copy-capture frame failed (buffer_constraints)",
+        );
+      }
+    }
+    throw new GuiBackendError(
+      "unsupported",
+      "ext-image-copy-capture frame failed",
     );
-    // Create a fresh session per capture so the compositor never blocks waiting
-    // for screen damage on subsequent static frames (per ext_image_copy_capture_v1 spec).
-    this.sendRaw(
-      encodeWaylandMessage(this.extCopyMgrId, EXT_COPY_CREATE_SESSION, [
-        { kind: "u32", value: sessionId },
-        { kind: "u32", value: sourceId },
-        { kind: "u32", value: 0 },
-      ]),
-    );
+  }
 
-    let width = 0;
-    let height = 0;
-    const formats: number[] = [];
-    let constraintsDone = false;
-    let stopped = false;
+  private async captureExtImageCopyOnce(
+    output: BoundOutput,
+  ): Promise<{ ok: true; capture: RawRgbaCapture } | { ok: false }> {
+    let sourceId = 0;
+    let sessionId = 0;
+    let frameId = 0;
+    let sourceCreated = false;
+    let sessionCreated = false;
     let frameCreated = false;
 
     try {
+      sourceId = this.allocId();
+      this.sendRaw(
+        encodeWaylandMessage(this.extSourceMgrId, EXT_OUTPUT_SOURCE_CREATE, [
+          { kind: "u32", value: sourceId },
+          { kind: "u32", value: output.id },
+        ]),
+      );
+      sourceCreated = true;
+
+      // Create a fresh session per capture so the compositor never blocks waiting
+      // for screen damage on subsequent static frames (per ext_image_copy_capture_v1 spec).
+      sessionId = this.allocId();
+      this.sendRaw(
+        encodeWaylandMessage(this.extCopyMgrId, EXT_COPY_CREATE_SESSION, [
+          { kind: "u32", value: sessionId },
+          { kind: "u32", value: sourceId },
+          { kind: "u32", value: 0 },
+        ]),
+      );
+      sessionCreated = true;
+
+      let width = 0;
+      let height = 0;
+      const formats: number[] = [];
+      let constraintsDone = false;
+      let stopped = false;
+
       await this.readUntil(
         () => constraintsDone || stopped,
         (msg) => {
@@ -930,6 +1027,9 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
       const stride = width * 4;
       const pool = this.ensureShmBuffer(width, height, stride, format);
 
+      // Allocate frameId ONLY immediately before EXT_SESSION_CREATE_FRAME so
+      // libwayland-server sees strictly contiguous new_id allocation after SHM pool/buffer.
+      frameId = this.allocId();
       this.sendRaw(
         encodeWaylandMessage(sessionId, EXT_SESSION_CREATE_FRAME, [
           { kind: "u32", value: frameId },
@@ -980,6 +1080,9 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
       );
 
       if (!ready) {
+        if (!stopped && failedReason === 1) {
+          return { ok: false };
+        }
         throw new GuiBackendError(
           stopped || failedReason === 2 ? "no_consent" : "unsupported",
           `ext-image-copy-capture frame failed (${failedReason ?? "stopped"})`,
@@ -997,18 +1100,27 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
       );
       shmBytes.fill(0);
       return {
-        rgba: normalized.rgba,
-        width: normalized.width,
-        height: normalized.height,
-        ...(output.name !== undefined ? { display: output.name } : {}),
+        ok: true,
+        capture: {
+          rgba: normalized.rgba,
+          width: normalized.width,
+          height: normalized.height,
+          ...(output.name !== undefined ? { display: output.name } : {}),
+        },
       };
     } finally {
       try {
-        if (frameCreated) {
+        if (frameCreated && frameId !== 0) {
           this.sendRaw(encodeWaylandMessage(frameId, EXT_FRAME_DESTROY, []));
         }
-        this.sendRaw(encodeWaylandMessage(sessionId, EXT_SESSION_DESTROY, []));
-        this.sendRaw(encodeWaylandMessage(sourceId, EXT_SOURCE_DESTROY, []));
+        if (sessionCreated && sessionId !== 0) {
+          this.sendRaw(
+            encodeWaylandMessage(sessionId, EXT_SESSION_DESTROY, []),
+          );
+        }
+        if (sourceCreated && sourceId !== 0) {
+          this.sendRaw(encodeWaylandMessage(sourceId, EXT_SOURCE_DESTROY, []));
+        }
       } catch {
         // Ignore cleanup send failure if socket already disconnected.
       }
@@ -1206,7 +1318,26 @@ export class WaylandScreencopyCapture implements WaylandCaptureClient {
           msg.objectId === WL_DISPLAY_ID &&
           msg.opcode === WL_DISPLAY_EVENT_ERROR
         ) {
-          throw new GuiBackendError("no_backend", "Wayland protocol error");
+          let detail = "Wayland protocol error";
+          if (msg.payload.byteLength >= 12) {
+            const errObjId = u32At(msg.payload, 0);
+            const errCode = u32At(msg.payload, 4);
+            const errMsg = readWaylandString(msg.payload, 8)?.value ?? "";
+            detail = `Wayland protocol error (object=${errObjId}, code=${errCode}${errMsg ? `, message=${errMsg}` : ""})`;
+          }
+          throw new GuiBackendError("no_backend", detail);
+        }
+        if (
+          msg.objectId === WL_DISPLAY_ID &&
+          msg.opcode === WL_DISPLAY_EVENT_DELETE_ID
+        ) {
+          if (msg.payload.byteLength >= 4) {
+            const deletedId = u32At(msg.payload, 0);
+            if (deletedId >= 2 && !this.freeIds.includes(deletedId)) {
+              this.freeIds.push(deletedId);
+            }
+          }
+          continue;
         }
         onMessage(msg);
       }

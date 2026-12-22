@@ -45,11 +45,13 @@ import type { AtspiClient } from "./atspi.ts";
 import type { DBusConnection, DBusValue } from "./dbus.ts";
 import { connectSessionBus, DBusError, Variant } from "./dbus.ts";
 import { MAX_PNG_BYTES } from "./def.ts";
+import { windowIsProtected } from "./guard.ts";
 import type { GuiDisplay, GuiWindow } from "./helper.ts";
 import {
   type A11yActRequest,
   type A11yTreeRequest,
   type BackendScreenshot,
+  type BackendScreenshotOptions,
   createAtspiA11yProvider,
   type GuiBackend,
   GuiBackendError,
@@ -57,9 +59,13 @@ import {
   type MouseRequest,
 } from "./helper-backend.ts";
 import {
+  focusHyprlandWindow,
+  HYPRLAND_ADDRESS_RE,
   type HyprlandCommand,
+  type HyprlandFocusWindow,
   type HyprlandQuery,
   type HyprlandSocketInfo,
+  parseHyprlandRawClients,
   parseHyprlandWindowList,
   queryHyprlandSocket,
   resolveHyprlandSocket,
@@ -72,9 +78,12 @@ import {
 } from "./pipewire-capture.ts";
 import {
   checkUmbrielSocket,
+  focusUmbrielWindow,
+  parseUmbrielRawWindows,
   parseUmbrielWindowList,
   queryUmbrielSocket,
   type UmbrielDisplay,
+  type UmbrielFocusWindow,
   type UmbrielQuery,
   type UmbrielSocketInfo,
   umbrielSocketPath,
@@ -110,6 +119,9 @@ const WINDOW_SINK_PATH = "/rocks/myburgh/BokyBot/WindowSink";
 const WINDOW_SINK_INTERFACE = "rocks.myburgh.BokyBot.WindowSink";
 
 const REMOTE_DESKTOP_SESSION_FILE = "remote-desktop-token";
+const SCREENCAST_TOKEN_FILE = "screencast-token";
+const FOCUS_SETTLE_TIMEOUT_MS = 400;
+const FOCUS_POLL_INTERVAL_MS = 40;
 
 /** The desktop whose window-list source this helper can read. */
 export type DesktopKind = "gnome" | "kde" | "umbriel" | "hyprland" | "other";
@@ -236,14 +248,20 @@ export interface WaylandBackendOptions {
   denyApps?: readonly string[];
   /** Injectable Umbriel IPC query (for tests without a real compositor socket). */
   umbrielQuery?: UmbrielQuery;
+  /** Injectable Umbriel typed window-focus IPC action (for tests). */
+  umbrielFocusWindow?: UmbrielFocusWindow;
   /** Injectable Umbriel socket `lstat` check (for tests). */
   umbrielLstat?: (path: string) => Promise<UmbrielSocketInfo>;
   /** Injectable Hyprland IPC query (for tests without a real compositor socket). */
   hyprlandQuery?: HyprlandQuery;
+  /** Injectable Hyprland typed focuswindow IPC action (for tests). */
+  hyprlandFocusWindow?: HyprlandFocusWindow;
   /** Injectable Hyprland socket `lstat` check (for tests). */
   hyprlandLstat?: (path: string) => Promise<HyprlandSocketInfo>;
   /** Injectable Hyprland `$XDG_RUNTIME_DIR/hypr` readdir (for tests). */
   hyprlandReaddir?: (path: string) => Promise<string[]>;
+  /** Injectable sleep for deterministic focus settle polling in tests. */
+  sleep?: (ms: number) => Promise<void>;
   /** Injectable Wayland virtual pointer/keyboard client (used on Umbriel/Hyprland when RemoteDesktop portal is absent). */
   virtualInput?: WaylandVirtualInputClient;
   /** Injectable Tier 1A native Wayland screencopy client (`null` disables Tier 1A). */
@@ -626,16 +644,20 @@ export class WaylandBackend implements GuiBackend {
   private readonly stateDir: string;
   private readonly uid: number | undefined;
   private readonly nowImpl: () => number;
+  private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly randomToken: () => string;
   private readonly timeouts: Required<WaylandTimeouts>;
   private readonly override: OverrideMonitor | undefined;
+  private readonly denyApps: readonly string[];
   /** Wayland portals expose no physical pointer query; override relies on `Session.Closed` & `--panic`. */
   private readonly atspiA11y: ReturnType<typeof createAtspiA11yProvider>;
   private readonly umbrielQueryImpl: UmbrielQuery | undefined;
+  private readonly umbrielFocusWindowImpl: UmbrielFocusWindow | undefined;
   private readonly umbrielLstatImpl:
     | ((path: string) => Promise<UmbrielSocketInfo>)
     | undefined;
   private readonly hyprlandQueryImpl: HyprlandQuery | undefined;
+  private readonly hyprlandFocusWindowImpl: HyprlandFocusWindow | undefined;
   private readonly hyprlandLstatImpl:
     | ((path: string) => Promise<HyprlandSocketInfo>)
     | undefined;
@@ -650,6 +672,7 @@ export class WaylandBackend implements GuiBackend {
   private screencopy: WaylandCaptureClient | null | undefined;
   private screencopyUnavailable = false;
   private pipewire: PipeWireCaptureClient | null | undefined;
+  private readonly pipewireInjected: boolean;
   private pipewireUnavailable = false;
 
   private connectionPromise: Promise<DBusConnection> | undefined;
@@ -685,6 +708,7 @@ export class WaylandBackend implements GuiBackend {
           : undefined;
     this.stateDir = options.stateDir ?? defaultStateDir(this.env);
     this.nowImpl = options.now ?? Date.now;
+    this.sleepImpl = options.sleep ?? ((ms) => Bun.sleep(ms));
     this.randomToken =
       options.randomToken ?? (() => randomBytes(16).toString("hex"));
     this.timeouts = {
@@ -696,14 +720,18 @@ export class WaylandBackend implements GuiBackend {
         options.timeouts?.windowListMs ?? DEFAULT_WINDOW_LIST_TIMEOUT_MS,
     };
     this.override = options.override;
+    this.denyApps = options.denyApps ?? [];
     this.umbrielQueryImpl = options.umbrielQuery;
+    this.umbrielFocusWindowImpl = options.umbrielFocusWindow;
     this.umbrielLstatImpl = options.umbrielLstat;
     this.hyprlandQueryImpl = options.hyprlandQuery;
+    this.hyprlandFocusWindowImpl = options.hyprlandFocusWindow;
     this.hyprlandLstatImpl = options.hyprlandLstat;
     this.hyprlandReaddirImpl = options.hyprlandReaddir;
     this.virtualInput = options.virtualInput;
     this.screencopy = options.screencopy;
     this.pipewire = options.pipewire;
+    this.pipewireInjected = options.pipewire !== undefined;
     this.atspiA11y = createAtspiA11yProvider({
       env: this.env,
       ...(options.atspi ? { client: options.atspi } : {}),
@@ -712,36 +740,73 @@ export class WaylandBackend implements GuiBackend {
     });
   }
 
-  async screenshot(display?: string): Promise<BackendScreenshot> {
+  async screenshot(
+    display?: string,
+    options?: BackendScreenshotOptions,
+  ): Promise<BackendScreenshot> {
+    const nonInteractive = options?.nonInteractive === true;
     return this.serialize(async () => {
+      let lastScreencopyError: unknown;
+      let nativeAdvertised = this.screencopy?.hasNativeScreencopy === true;
+
       // Tier 1A: Native Wayland screencopy (ext-image-copy-capture-v1 / wlr-screencopy-unstable-v1).
       if (!this.screencopyUnavailable && this.screencopy !== null) {
         const sc = this.ensureScreencopy();
         try {
-          const raw = await sc.capture(display);
+          const raw = await this.captureScreencopyWithPrimary(sc, display);
           if (this.lastDisplays.length === 0) {
             await this.populateDisplaysWithoutBusBestEffort();
           }
           return this.encodeNormalizedRgba(raw, display);
         } catch (error) {
+          nativeAdvertised = sc.hasNativeScreencopy === true;
           if (
             error instanceof GuiBackendError &&
             (error.code === "display_not_found" ||
+              error.code === "no_consent" ||
               error.code === "kill_switch" ||
               error.code === "user_intervened")
           ) {
             throw error;
           }
           if (error instanceof GuiBackendError && error.code === "no_backend") {
-            this.screencopyUnavailable = true;
+            const isTimeout = /timed?\s*out/i.test(error.detail);
+            // Never permanently latch screencopyUnavailable on a single transient timeout
+            // or when the compositor advertised native screencopy.
+            if (!isTimeout && !nativeAdvertised) {
+              this.screencopyUnavailable = true;
+            }
           }
-          // Fall through to Tier 1B / Tier 1C.
+          lastScreencopyError = error;
+          // Fall through to Tier 1B / Tier 1C only when allowed by the zero-popup policy.
         }
+      }
+
+      const hasSavedToken = await this.hasSavedScreenCastToken();
+      const allowPipeWire = this.shouldUsePipeWire({
+        nonInteractive,
+        nativeAdvertised,
+        hasSavedToken,
+      });
+
+      if (
+        !allowPipeWire &&
+        (nonInteractive || (nativeAdvertised && this.session === undefined))
+      ) {
+        if (lastScreencopyError instanceof GuiBackendError) {
+          throw lastScreencopyError;
+        }
+        throw new GuiBackendError(
+          "no_backend",
+          nonInteractive
+            ? "non-interactive preview capture unavailable without portal prompt"
+            : "native Wayland screencopy failed",
+        );
       }
 
       // Tier 1B (PipeWire ScreenCast) -> Tier 1C (portal Screenshot fallback).
       return this.withConnection(async (connection) => {
-        if (!this.pipewireUnavailable && this.pipewire !== null) {
+        if (allowPipeWire) {
           const pw = this.ensurePipeWire();
           if (pw.isAvailable()) {
             try {
@@ -777,11 +842,18 @@ export class WaylandBackend implements GuiBackend {
               ) {
                 this.pipewireUnavailable = true;
               }
-              // Fall through to Tier 1C portal Screenshot.
+              // Fall through to Tier 1C portal Screenshot only when interactive.
             }
           } else {
             this.pipewireUnavailable = true;
           }
+        }
+
+        if (nonInteractive) {
+          throw new GuiBackendError(
+            "no_backend",
+            "non-interactive preview skipped interactive portal Screenshot",
+          );
         }
 
         try {
@@ -791,6 +863,66 @@ export class WaylandBackend implements GuiBackend {
         }
       });
     });
+  }
+
+  private async captureScreencopyWithPrimary(
+    sc: WaylandCaptureClient,
+    display: string | undefined,
+  ): Promise<RawRgbaCapture> {
+    if (display !== undefined) {
+      return await sc.capture(display);
+    }
+    if (this.lastDisplays.length > 1) {
+      const primary = this.lastDisplays.find((d) => d.primary);
+      if (primary !== undefined) {
+        try {
+          return await sc.capture(primary.id);
+        } catch (error) {
+          if (
+            error instanceof GuiBackendError &&
+            error.code === "display_not_found"
+          ) {
+            return await sc.capture(undefined);
+          }
+          throw error;
+        }
+      }
+    }
+    return await sc.capture(undefined);
+  }
+
+  private shouldUsePipeWire(ctx: {
+    nonInteractive: boolean;
+    nativeAdvertised: boolean;
+    hasSavedToken: boolean;
+  }): boolean {
+    if (this.pipewireUnavailable || this.pipewire === null) return false;
+    // Active RemoteDesktop session already has consent & streams (zero popup).
+    if (this.session !== undefined) return true;
+    // If native screencopy was advertised by the compositor, NEVER invoke interactive PipeWire.
+    if (ctx.nativeAdvertised) return false;
+    // Live preview ticks MUST NEVER open an interactive portal consent dialog.
+    if (ctx.nonInteractive) {
+      return ctx.hasSavedToken;
+    }
+    if (this.pipewireInjected) return true;
+    // On Umbriel/Hyprland, never open interactive PipeWire ScreenCast without a saved token.
+    if (this.desktopKind === "umbriel" || this.desktopKind === "hyprland") {
+      return ctx.hasSavedToken;
+    }
+    return this.desktopKind === "gnome" || this.desktopKind === "kde";
+  }
+
+  private async hasSavedScreenCastToken(): Promise<boolean> {
+    try {
+      const bytes = await this.readFileImpl(
+        join(this.stateDir, SCREENCAST_TOKEN_FILE),
+      );
+      const token = decoder.decode(bytes).trim();
+      return token.length > 0 && token.length <= 256;
+    } catch {
+      return false;
+    }
   }
 
   private ensureScreencopy(): WaylandCaptureClient {
@@ -992,6 +1124,206 @@ export class WaylandBackend implements GuiBackend {
           ? error
           : new GuiBackendError("no_window_list", "no window list");
       });
+    });
+  }
+
+  async focusWindow(
+    windowId: string,
+    extraDenyApps: readonly string[] = [],
+  ): Promise<GuiWindow> {
+    return this.serialize(async () => {
+      const checkOv = () => {
+        const ov = this.override?.check();
+        if (ov !== undefined && !ov.ok) {
+          throw new GuiBackendError(ov.code, "override active");
+        }
+      };
+      checkOv();
+      const deny =
+        extraDenyApps.length > 0
+          ? [...this.denyApps, ...extraDenyApps]
+          : this.denyApps;
+
+      if (this.desktopKind === "umbriel") {
+        // Fetch fresh RAW compositor window list BEFORE any off-screen filtering.
+        const windowsRaw = await this.queryUmbriel("windows");
+        const rawWindows = parseUmbrielRawWindows(windowsRaw);
+        if (rawWindows === null) {
+          throw new GuiBackendError(
+            "no_window_list",
+            "Umbriel's raw window list did not parse",
+          );
+        }
+        const matches = rawWindows.filter((w) => w.id === windowId);
+        if (matches.length === 0) {
+          throw new GuiBackendError("window_not_found", "window not found");
+        }
+        if (matches.length > 1) {
+          throw new GuiBackendError("unsupported", "duplicate window id");
+        }
+        const targetRaw = matches[0];
+        if (
+          targetRaw === undefined ||
+          windowIsProtected(
+            { app: targetRaw.app_id, title: targetRaw.title },
+            deny,
+          )
+        ) {
+          throw new GuiBackendError(
+            "gui_protected_app",
+            "target window is protected",
+          );
+        }
+        await this.doUmbrielFocusWindow(windowId);
+      } else if (this.desktopKind === "hyprland") {
+        if (!HYPRLAND_ADDRESS_RE.test(windowId)) {
+          throw new GuiBackendError(
+            "unsupported",
+            "invalid Hyprland window address",
+          );
+        }
+        const socketPath =
+          this.hyprlandQueryImpl !== undefined &&
+          this.hyprlandFocusWindowImpl !== undefined
+            ? null
+            : await resolveHyprlandSocket(this.env, this.uid, {
+                ...(this.hyprlandLstatImpl !== undefined
+                  ? { lstat: this.hyprlandLstatImpl }
+                  : {}),
+                ...(this.hyprlandReaddirImpl !== undefined
+                  ? { readdir: this.hyprlandReaddirImpl }
+                  : {}),
+              });
+        if (
+          (this.hyprlandQueryImpl === undefined ||
+            this.hyprlandFocusWindowImpl === undefined) &&
+          socketPath === null
+        ) {
+          throw new GuiBackendError(
+            "no_window_list",
+            "Hyprland IPC socket is missing or not owned by this user",
+          );
+        }
+        const clientsRaw = await this.queryHyprland(socketPath, "j/clients");
+        const rawClients = parseHyprlandRawClients(clientsRaw);
+        if (rawClients === null) {
+          throw new GuiBackendError(
+            "no_window_list",
+            "Hyprland's raw client list did not parse",
+          );
+        }
+        const matches = rawClients.filter((c) => c.address === windowId);
+        if (matches.length === 0) {
+          throw new GuiBackendError("window_not_found", "window not found");
+        }
+        if (matches.length > 1) {
+          throw new GuiBackendError("unsupported", "duplicate window id");
+        }
+        const targetRaw = matches[0];
+        if (
+          targetRaw === undefined ||
+          windowIsProtected(
+            {
+              app:
+                targetRaw.class !== ""
+                  ? targetRaw.class
+                  : (targetRaw.initialClass ?? ""),
+              title:
+                targetRaw.title !== ""
+                  ? targetRaw.title
+                  : (targetRaw.initialTitle ?? ""),
+            },
+            deny,
+          )
+        ) {
+          throw new GuiBackendError(
+            "gui_protected_app",
+            "target window is protected",
+          );
+        }
+        if (this.hyprlandFocusWindowImpl !== undefined) {
+          await this.hyprlandFocusWindowImpl(
+            windowId,
+            this.timeouts.windowListMs,
+          );
+        } else if (socketPath !== null) {
+          await focusHyprlandWindow(
+            socketPath,
+            windowId,
+            this.timeouts.windowListMs,
+          );
+        } else {
+          throw new GuiBackendError(
+            "no_window_list",
+            "Hyprland IPC socket unavailable",
+          );
+        }
+      } else {
+        throw new GuiBackendError(
+          "unsupported",
+          "window focus is not supported on this Wayland compositor",
+        );
+      }
+
+      // Poll until focused and geometry stabilizes across 2 consecutive reads (~400ms),
+      // re-checking for protected windows (scrolling a tiling WM can reveal one!).
+      const deadline = this.nowImpl() + FOCUS_SETTLE_TIMEOUT_MS;
+      let prevGeom: string | undefined;
+      let stableReads = 0;
+      let lastTarget: GuiWindow | undefined;
+
+      while (true) {
+        checkOv();
+        const listed =
+          this.desktopKind === "umbriel"
+            ? await this.umbrielWindows()
+            : await this.hyprlandWindows();
+        this.lastDisplays = listed.displays;
+        const visible = listed.windows.filter((w) => !w.minimized);
+        if (visible.some((w) => windowIsProtected(w, deny))) {
+          throw new GuiBackendError(
+            "gui_protected_app",
+            "protected window revealed after focus",
+          );
+        }
+        const target = listed.windows.find((w) => w.id === windowId);
+        if (target !== undefined) {
+          if (windowIsProtected(target, deny)) {
+            throw new GuiBackendError(
+              "gui_protected_app",
+              "target window is protected",
+            );
+          }
+          lastTarget = target;
+        }
+        if (
+          target !== undefined &&
+          target.focused === true &&
+          !target.minimized
+        ) {
+          const geom = `${target.x},${target.y},${target.width},${target.height}`;
+          if (geom === prevGeom) {
+            stableReads += 1;
+          } else {
+            prevGeom = geom;
+            stableReads = 1;
+          }
+          if (stableReads >= 2) {
+            return target;
+          }
+        } else {
+          prevGeom = undefined;
+          stableReads = 0;
+        }
+        const remaining = deadline - this.nowImpl();
+        if (remaining <= 0) break;
+        await this.sleepImpl(Math.min(FOCUS_POLL_INTERVAL_MS, remaining));
+      }
+
+      if (lastTarget !== undefined) {
+        return lastTarget;
+      }
+      throw new GuiBackendError("window_not_found", "window not found");
     });
   }
 
@@ -1920,6 +2252,32 @@ export class WaylandBackend implements GuiBackend {
     );
   }
 
+  private async doUmbrielFocusWindow(windowId: string): Promise<void> {
+    if (this.umbrielFocusWindowImpl !== undefined) {
+      await this.umbrielFocusWindowImpl(windowId, this.timeouts.windowListMs);
+      return;
+    }
+    const socketPath = umbrielSocketPath(this.env);
+    if (socketPath === null) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "no Umbriel IPC socket path in environment",
+      );
+    }
+    const ok = await checkUmbrielSocket(
+      socketPath,
+      this.uid,
+      this.umbrielLstatImpl,
+    );
+    if (!ok) {
+      throw new GuiBackendError(
+        "no_window_list",
+        "Umbriel IPC socket is missing or not owned by this user",
+      );
+    }
+    await focusUmbrielWindow(socketPath, windowId, this.timeouts.windowListMs);
+  }
+
   private async umbrielWindows(): Promise<{
     displays: GuiDisplay[];
     windows: GuiWindow[];
@@ -2001,7 +2359,7 @@ export class WaylandBackend implements GuiBackend {
   private getVirtualInput(): WaylandVirtualInputClient {
     this.virtualInput ??= new WaylandVirtualInput({
       env: this.env,
-      now: this.nowImpl,
+      sleep: this.sleepImpl,
       timeoutMs: this.timeouts.callMs,
     });
     return this.virtualInput;

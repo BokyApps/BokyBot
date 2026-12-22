@@ -62,8 +62,12 @@ const VK_DESTROY = 3;
 
 const XKB_KEYMAP_FORMAT_V1 = 1;
 const MAX_KEYMAP_SLOTS = 200;
+const TYPE_CHUNK_SIZE = 32;
 const MAX_RECV_BYTES = 1024 * 1024;
 const DEFAULT_ROUNDTRIP_TIMEOUT_MS = 5_000;
+const DEFAULT_MOVE_SETTLE_MS = 20;
+const DEFAULT_PRESS_HOLD_MS = 35;
+const DEFAULT_DOUBLE_CLICK_GAP_MS = 50;
 
 /** Evdev pointer button codes matching `wayland-backend.ts`. */
 const EVDEV_BUTTON: Record<"left" | "right" | "middle", number> = {
@@ -134,6 +138,114 @@ const MODIFIER_BIT: Record<number, { bit: number; mapName: string }> = {
   65513: { bit: 1 << 3, mapName: "Mod1" }, // Alt_L
   65515: { bit: 1 << 6, mapName: "Mod4" }, // Super_L
 };
+
+/**
+ * Canonical Linux `input-event-codes.h` evdev keycodes for known keys and standard
+ * unshifted ASCII characters so apps inspecting hardware `event.code` (WebKitGTK,
+ * Chromium, Electron) receive genuine physical keycodes instead of KEY_ESC (1).
+ * XKB keycode = evdev + 8.
+ */
+const EVDEV_BY_KEYSYM: ReadonlyMap<number, number> = new Map<number, number>([
+  [0xff1b, 1], // Escape (KEY_ESC)
+  [0x31, 2], // 1
+  [0x32, 3], // 2
+  [0x33, 4], // 3
+  [0x34, 5], // 4
+  [0x35, 6], // 5
+  [0x36, 7], // 6
+  [0x37, 8], // 7
+  [0x38, 9], // 8
+  [0x39, 10], // 9
+  [0x30, 11], // 0
+  [0x2d, 12], // minus
+  [0x3d, 13], // equal
+  [0xff08, 14], // BackSpace
+  [0xff09, 15], // Tab
+  [0x71, 16], // q
+  [0x77, 17], // w
+  [0x65, 18], // e
+  [0x72, 19], // r
+  [0x74, 20], // t
+  [0x79, 21], // y
+  [0x75, 22], // u
+  [0x69, 23], // i
+  [0x6f, 24], // o
+  [0x70, 25], // p
+  [0x5b, 26], // bracketleft
+  [0x5d, 27], // bracketright
+  [0xff0d, 28], // Return
+  [0xffe3, 29], // Control_L
+  [0x61, 30], // a
+  [0x73, 31], // s
+  [0x64, 32], // d
+  [0x66, 33], // f
+  [0x67, 34], // g
+  [0x68, 35], // h
+  [0x6a, 36], // j
+  [0x6b, 37], // k
+  [0x6c, 38], // l
+  [0x3b, 39], // semicolon
+  [0x27, 40], // apostrophe
+  [0x60, 41], // grave
+  [0xffe1, 42], // Shift_L
+  [0x5c, 43], // backslash
+  [0x7a, 44], // z
+  [0x78, 45], // x
+  [0x63, 46], // c
+  [0x76, 47], // v
+  [0x62, 48], // b
+  [0x6e, 49], // n
+  [0x6d, 50], // m
+  [0x2c, 51], // comma
+  [0x2e, 52], // period
+  [0x2f, 53], // slash
+  [0xffe2, 54], // Shift_R
+  [0xffe9, 56], // Alt_L
+  [0x20, 57], // space
+  [0xffbe, 59], // F1
+  [0xffbf, 60], // F2
+  [0xffc0, 61], // F3
+  [0xffc1, 62], // F4
+  [0xffc2, 63], // F5
+  [0xffc3, 64], // F6
+  [0xffc4, 65], // F7
+  [0xffc5, 66], // F8
+  [0xffc6, 67], // F9
+  [0xffc7, 68], // F10
+  [0xffc8, 87], // F11
+  [0xffc9, 88], // F12
+  [0xffe4, 97], // Control_R
+  [0xffea, 100], // Alt_R
+  [0xff50, 102], // Home
+  [0xff52, 103], // Up
+  [0xff55, 104], // Page_Up
+  [0xff51, 105], // Left
+  [0xff53, 106], // Right
+  [0xff57, 107], // End
+  [0xff54, 108], // Down
+  [0xff56, 109], // Page_Down
+  [0xff63, 110], // Insert
+  [0xffff, 111], // Delete
+  [0xffeb, 125], // Super_L
+  [0xffec, 126], // Super_R
+]);
+
+const RESERVED_EVDEV_CODES = new Set<number>(EVDEV_BY_KEYSYM.values());
+
+/** Spare unused evdev keycodes (`190..247` first) for arbitrary shifted/Unicode keysyms. */
+const SPARE_EVDEV_CODES: readonly number[] = (() => {
+  const spares: number[] = [];
+  for (let code = 190; code <= 247; code += 1) {
+    if (!RESERVED_EVDEV_CODES.has(code)) spares.push(code);
+  }
+  for (let code = 128; code < 190; code += 1) {
+    if (!RESERVED_EVDEV_CODES.has(code)) spares.push(code);
+  }
+  for (let code = 69; code < 125; code += 1) {
+    if (!RESERVED_EVDEV_CODES.has(code)) spares.push(code);
+  }
+  return spares;
+})();
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -296,12 +408,25 @@ export function buildXkbKeymap(keysyms: readonly number[]): KeymapBuild {
   const keycodes: string[] = [];
   const symbols: string[] = [];
   const modLines: string[] = [];
+  let spareIdx = 0;
+  let maxXkbCode = 9;
 
-  for (let idx = 0; idx < unique.length; idx += 1) {
-    const sym = unique[idx] ?? 0x20;
-    const xkbCode = 9 + idx;
-    const evdevCode = xkbCode - 8;
-    const name = `<K${idx + 1}>`;
+  for (const sym of unique) {
+    const canonical = EVDEV_BY_KEYSYM.get(sym);
+    let evdevCode: number;
+    if (canonical !== undefined) {
+      evdevCode = canonical;
+    } else {
+      const spare = SPARE_EVDEV_CODES[spareIdx];
+      if (spare === undefined) {
+        throw new GuiBackendError("unsupported", "keymap batch too large");
+      }
+      spareIdx += 1;
+      evdevCode = spare;
+    }
+    const xkbCode = evdevCode + 8;
+    if (xkbCode > maxXkbCode) maxXkbCode = xkbCode;
+    const name = `<K${evdevCode}>`;
     evdevBySym.set(sym, evdevCode);
     keycodes.push(`  ${name} = ${xkbCode};`);
     const hex = `0x${sym.toString(16).padStart(4, "0")}`;
@@ -312,12 +437,11 @@ export function buildXkbKeymap(keysyms: readonly number[]): KeymapBuild {
     }
   }
 
-  const maxCode = 8 + unique.length + 1;
   const text = [
     "xkb_keymap {",
     'xkb_keycodes "(unnamed)" {',
     "  minimum = 8;",
-    `  maximum = ${maxCode};`,
+    `  maximum = ${maxXkbCode};`,
     ...keycodes,
     "};",
     'xkb_types "(unnamed)" { include "complete" };',
@@ -739,7 +863,11 @@ export interface WaylandVirtualInputOptions {
   env?: Readonly<Record<string, string | undefined>>;
   connect?: WaylandTransportFactory;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
   timeoutMs?: number;
+  moveSettleMs?: number;
+  pressHoldMs?: number;
+  doubleClickGapMs?: number;
 }
 
 interface DiscoveredGlobal {
@@ -755,11 +883,16 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly connectImpl: WaylandTransportFactory;
   private readonly nowImpl: () => number;
+  private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly timeoutMs: number;
+  private readonly moveSettleMs: number;
+  private readonly pressHoldMs: number;
+  private readonly doubleClickGapMs: number;
 
   private transport: WaylandTransport | undefined;
   private rxTail: Uint8Array = new Uint8Array(0);
   private nextId = 2;
+  private freeIds: number[] = [];
   private registryId = 0;
   private seatId = 0;
   private vpManagerId = 0;
@@ -778,8 +911,13 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
       options.connect ??
       ((socketPath) =>
         createLibcWaylandTransport(socketPath, this.env.XDG_RUNTIME_DIR));
-    this.nowImpl = options.now ?? Date.now;
+    this.nowImpl = options.now ?? (() => Math.floor(performance.now()));
+    this.sleepImpl = options.sleep ?? ((ms) => Bun.sleep(ms));
     this.timeoutMs = options.timeoutMs ?? DEFAULT_ROUNDTRIP_TIMEOUT_MS;
+    this.moveSettleMs = options.moveSettleMs ?? DEFAULT_MOVE_SETTLE_MS;
+    this.pressHoldMs = options.pressHoldMs ?? DEFAULT_PRESS_HOLD_MS;
+    this.doubleClickGapMs =
+      options.doubleClickGapMs ?? DEFAULT_DOUBLE_CLICK_GAP_MS;
   }
 
   async mouse(
@@ -812,11 +950,23 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
               : EVDEV_BUTTON[request.button];
           const repeat = request.action === "double_click" ? 2 : 1;
           this.sendPointerMove(x, y, displays, bounds);
-          for (let i = 0; i < repeat; i += 1) {
-            this.sendPointerButton(button, 1);
-            this.sendPointerButton(button, 0);
+          await this.roundtrip();
+          if (this.moveSettleMs > 0) {
+            await this.sleepImpl(this.moveSettleMs);
           }
-          break;
+          for (let i = 0; i < repeat; i += 1) {
+            if (i > 0 && this.doubleClickGapMs > 0) {
+              await this.sleepImpl(this.doubleClickGapMs);
+            }
+            this.sendPointerButton(button, 1);
+            await this.roundtrip();
+            if (this.pressHoldMs > 0) {
+              await this.sleepImpl(this.pressHoldMs);
+            }
+            this.sendPointerButton(button, 0);
+            await this.roundtrip();
+          }
+          return { x: this.pointerX, y: this.pointerY };
         }
         case "drag": {
           const toX = request.toX ?? x;
@@ -844,7 +994,7 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
                 : 0;
             for (let step = 1; step <= steps; step += 1) {
               if (intervalMs > 0) {
-                await new Promise((r) => setTimeout(r, intervalMs));
+                await this.sleepImpl(intervalMs);
               }
               const t = step / steps;
               const curX = Math.round(x + (toX - x) * t);
@@ -888,7 +1038,12 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
         case "type": {
           const syms = [...textKeySyms(request.text ?? "")];
           if (syms.length === 0) break;
-          for (const batch of chunkByUnique(syms, MAX_KEYMAP_SLOTS)) {
+          for (
+            let offset = 0;
+            offset < syms.length;
+            offset += TYPE_CHUNK_SIZE
+          ) {
+            const batch = syms.slice(offset, offset + TYPE_CHUNK_SIZE);
             const evdevBySym = await this.ensureKeymap(batch);
             for (const sym of batch) {
               const code = evdevBySym.get(sym);
@@ -1003,6 +1158,7 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
     this.transport = undefined;
     this.rxTail = new Uint8Array(0);
     this.nextId = 2;
+    this.freeIds = [];
     this.registryId = 0;
     this.seatId = 0;
     this.vpManagerId = 0;
@@ -1016,13 +1172,15 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
   }
 
   private allocId(): number {
+    const recycled = this.freeIds.pop();
+    if (recycled !== undefined) return recycled;
     const id = this.nextId;
     this.nextId += 1;
     return id;
   }
 
   private timestamp(): number {
-    return this.nowImpl() >>> 0;
+    return (Math.floor(this.nowImpl()) & 0xffffffff) >>> 0;
   }
 
   private async ensureConnected(): Promise<WaylandTransport> {
@@ -1184,11 +1342,11 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
     }
     const relX = Math.max(
       0,
-      Math.min(bounds.width, Math.round(x - bounds.minX)),
+      Math.min(bounds.width - 1, Math.round(x - bounds.minX)),
     );
     const relY = Math.max(
       0,
-      Math.min(bounds.height, Math.round(y - bounds.minY)),
+      Math.min(bounds.height - 1, Math.round(y - bounds.minY)),
     );
     transport.send(
       encodeWaylandMessage(this.pointerId, VP_MOTION_ABSOLUTE, [
@@ -1322,19 +1480,37 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
           msg.objectId === WL_DISPLAY_ID &&
           msg.opcode === WL_DISPLAY_EVENT_ERROR
         ) {
-          const text =
-            msg.payload.byteLength >= 12
-              ? readWaylandString(msg.payload, 8)?.value
-              : undefined;
-          throw new GuiBackendError(
-            "unsupported",
-            `Wayland protocol error${text ? `: ${text}` : ""}`,
-          );
+          let detail = "Wayland protocol error";
+          if (msg.payload.byteLength >= 12) {
+            const view = new DataView(
+              msg.payload.buffer,
+              msg.payload.byteOffset,
+              msg.payload.byteLength,
+            );
+            const errObjId = view.getUint32(0, true);
+            const errCode = view.getUint32(4, true);
+            const errMsg = readWaylandString(msg.payload, 8)?.value ?? "";
+            detail = `Wayland protocol error (object=${errObjId}, code=${errCode}${errMsg ? `, message=${errMsg}` : ""})`;
+          }
+          // Wayland protocol errors are fatal: reset the dead connection immediately
+          // so the next action reconnects cleanly instead of reusing a dead socket.
+          this.resetConnection();
+          throw new GuiBackendError("unsupported", detail);
         }
         if (
           msg.objectId === WL_DISPLAY_ID &&
           msg.opcode === WL_DISPLAY_EVENT_DELETE_ID
         ) {
+          if (msg.payload.byteLength >= 4) {
+            const deletedId = new DataView(
+              msg.payload.buffer,
+              msg.payload.byteOffset,
+              msg.payload.byteLength,
+            ).getUint32(0, true);
+            if (deletedId >= 2 && !this.freeIds.includes(deletedId)) {
+              this.freeIds.push(deletedId);
+            }
+          }
           continue;
         }
         if (
@@ -1369,22 +1545,4 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
       this.globals.set(iface.value, { name, version });
     }
   }
-}
-
-/** Splits a keysym stream into ordered batches, each having at most `maxUnique` distinct keysyms. */
-function chunkByUnique(syms: readonly number[], maxUnique: number): number[][] {
-  const batches: number[][] = [];
-  let current: number[] = [];
-  const seen = new Set<number>();
-  for (const sym of syms) {
-    if (!seen.has(sym) && seen.size >= maxUnique) {
-      batches.push(current);
-      current = [];
-      seen.clear();
-    }
-    seen.add(sym);
-    current.push(sym);
-  }
-  if (current.length > 0) batches.push(current);
-  return batches;
 }

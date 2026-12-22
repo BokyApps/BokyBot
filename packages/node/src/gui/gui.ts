@@ -555,7 +555,7 @@ async function screenshot(
     const file = await saveCapture(ctx.callId, annotated.png);
     return {
       status: "ok",
-      output: `screenshot of ${clean(r.reply.display ?? "", 64) || "the primary display"} (${r.reply.width}×${r.reply.height})${annotated.note}${formatWaitSuffix(waitMode, r.reply)}, saved to ${file}`,
+      output: `screenshot of ${clean(r.reply.display ?? "", 64) || "the primary display"} (${r.reply.width}×${r.reply.height})${annotated.note}${formatWaitSuffix(waitMode, r.reply)}`,
       images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
     };
   }
@@ -605,7 +605,7 @@ async function screenshot(
   return {
     status: "ok",
     // The display name is the helper's (screen-side) text, cleaned like a window title.
-    output: `screenshot of ${clean(shot.display ?? "", 64) || "the primary display"} (${shot.width}×${shot.height})${annotated.note}, saved to ${file}`,
+    output: `screenshot of ${clean(shot.display ?? "", 64) || "the primary display"} (${shot.width}×${shot.height})${annotated.note}`,
     // The node uploads this file and the result references the Hub's id (U-23): the screen
     // reaches the model and the user as an image, not as a path in the text.
     images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
@@ -853,8 +853,8 @@ async function windows(
   denyApps: readonly string[],
 ): Promise<ToolOutput> {
   const timeoutMs = args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS;
+  const scopeKey = guiA11yScope(ctx.bot);
   if (args.mode === "tree") {
-    const scopeKey = guiA11yScope(ctx.bot);
     return runSlot(ctx, timeoutMs, (exchange) =>
       runWindowsTree(exchange, refStore, denyApps, {
         scopeKey,
@@ -862,6 +862,57 @@ async function windows(
         interactiveOnly: args.interactiveOnly,
       }),
     );
+  }
+  if (args.mode === "focus") {
+    const targetId = args.window;
+    if (targetId === undefined) {
+      return fail(
+        "missing_window",
+        "window: mode='focus' requires a window id from gui_windows(mode='list')",
+      );
+    }
+    return runSlot(ctx, timeoutMs, async (exchange) => {
+      // SEC-40 node-side pre-check in the same serialized slot before issuing focus_window.
+      const listed = await callHelper(
+        { id: randomUUID(), op: "windows" },
+        exchange,
+      );
+      if (!listed.ok) return fail(listed.error.code, listed.error.message);
+      if (listed.reply.kind !== "windows") return badReply();
+      const matches = listed.reply.windows.filter((w) => w.id === targetId);
+      if (matches.length === 0) {
+        return fail("window_not_found", "gui: no such window");
+      }
+      if (matches.length > 1) {
+        return fail("gui_refused", "gui: ambiguous window id");
+      }
+      const target = matches[0];
+      if (target === undefined || windowIsProtected(target, denyApps)) {
+        return fail(
+          "gui_protected_app",
+          "gui: that window belongs to a password manager or banking app",
+        );
+      }
+      const focused = await callHelper(
+        { id: randomUUID(), op: "focus_window", window: targetId },
+        exchange,
+      );
+      // Focusing/scrolling invalidates all snapshotted element refs for this bot scope.
+      refStore.clearScope(scopeKey);
+      if (!focused.ok) return fail(focused.error.code, focused.error.message);
+      if (focused.reply.kind !== "focus_window") return badReply();
+      const w = focused.reply.window;
+      if (windowIsProtected(w, denyApps)) {
+        return fail(
+          "gui_protected_app",
+          "gui: that window belongs to a password manager or banking app",
+        );
+      }
+      return {
+        status: "ok",
+        output: `focused [${clean(w.id, 64)}] ${clean(w.app, 120) || "app"} — ${clean(w.title, 300) || "(untitled)"} at (${w.x}, ${w.y}), ${w.width}×${w.height}`,
+      };
+    });
   }
   const r = await call({ op: "windows" }, ctx, timeoutMs);
   if (!r.ok)
@@ -881,12 +932,14 @@ async function windows(
   for (const w of listed) {
     // SEC-40: a protected window's title can name a vault entry or an account; it is not
     // repeated, only that the window is there and is off limits.
-    const title = windowIsProtected(w, denyApps)
+    const isProtected = windowIsProtected(w, denyApps);
+    const title = isProtected
       ? "(protected app: title hidden, not controllable)"
       : clean(w.title, 300) || "(untitled)";
     const state = `${w.focused ? " (focused)" : ""}${w.minimized ? " (minimized)" : ""}`;
+    const idPrefix = isProtected ? "" : `[${clean(w.id, 64)}] `;
     lines.push(
-      `- ${clean(w.app, 120) || "app"} — ${title}${state} at (${w.x}, ${w.y}), ${w.width}×${w.height}`,
+      `- ${idPrefix}${clean(w.app, 120) || "app"} — ${title}${state} at (${w.x}, ${w.y}), ${w.width}×${w.height}`,
     );
   }
   let text = lines.join("\n");

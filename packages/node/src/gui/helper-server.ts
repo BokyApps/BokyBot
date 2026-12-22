@@ -87,6 +87,11 @@ const requestSchema = z.discriminatedUnion("op", [
   z.object({ id: idSchema, op: z.literal("windows") }),
   z.object({
     id: idSchema,
+    op: z.literal("focus_window"),
+    window: displaySchema,
+  }),
+  z.object({
+    id: idSchema,
     op: z.literal("a11y_tree"),
     window: displaySchema.optional(),
     interactiveOnly: z.boolean().optional(),
@@ -114,6 +119,7 @@ const requestSchema = z.discriminatedUnion("op", [
     pollMs: z.number().int().min(40).max(500).optional(),
     thresholdPct: z.number().min(0.1).max(50).optional(),
     settleMs: z.number().int().min(100).max(2_000).optional(),
+    baselineSeq: z.number().int().min(0).optional(),
   }),
   z.object({
     id: idSchema,
@@ -440,12 +446,14 @@ async function dispatch(
     }
     case "mouse": {
       await checkPointerOverride(backend, override);
+      frameBuffer.markActionBaseline();
       const at = await backend.mouse(request);
       override.recordBotPointer(at.x, at.y);
       return { id: request.id, ok: true, x: at.x, y: at.y };
     }
     case "keyboard": {
       assertOverrideAllowed(override);
+      frameBuffer.markActionBaseline();
       await backend.keyboard(request);
       return { id: request.id, ok: true };
     }
@@ -456,6 +464,57 @@ async function dispatch(
         ok: true,
         displays: listed.displays.slice(0, MAX_LISTED),
         windows: listed.windows.slice(0, MAX_LISTED),
+      };
+    }
+    case "focus_window": {
+      await checkPointerOverride(backend, override);
+      if (backend.focusWindow === undefined) {
+        throw new BackendError("unsupported", "focus_window unavailable");
+      }
+      // SEC-40 helper-side pre-check before touching backend focus IPC.
+      const listed = await backend.windows();
+      const matches = listed.windows.filter((w) => w.id === request.window);
+      if (matches.length === 0) {
+        throw new BackendError("window_not_found", "window not found");
+      }
+      if (matches.length > 1) {
+        throw new BackendError("unsupported", "duplicate window id");
+      }
+      const target = matches[0];
+      if (target === undefined || windowIsProtected(target, denyApps)) {
+        throw new BackendError(
+          "gui_protected_app",
+          "target window is protected",
+        );
+      }
+      let focused: GuiWindow;
+      try {
+        focused = await backend.focusWindow(request.window, denyApps);
+      } finally {
+        // Focusing/scrolling invalidates all cached frames unconditionally.
+        frameBuffer.purge();
+      }
+      if (windowIsProtected(focused, denyApps)) {
+        throw new BackendError(
+          "gui_protected_app",
+          "focused window is protected",
+        );
+      }
+      const after = await backend.windows();
+      if (
+        after.windows
+          .filter((w) => !w.minimized)
+          .some((w) => windowIsProtected(w, denyApps))
+      ) {
+        throw new BackendError(
+          "gui_protected_app",
+          "protected window revealed after focus",
+        );
+      }
+      return {
+        id: request.id,
+        ok: true,
+        window: focused,
       };
     }
     case "a11y_tree": {
@@ -543,6 +602,7 @@ async function dispatch(
       if (actFn === undefined) {
         throw new BackendError("unsupported", "a11y_act unavailable");
       }
+      frameBuffer.markActionBaseline();
       await actFn(request);
       return { id: request.id, ok: true };
     }
@@ -563,6 +623,7 @@ async function dispatch(
         pollMs: request.pollMs,
         thresholdPct: request.thresholdPct,
         settleMs: request.settleMs,
+        baselineSeq: request.baselineSeq,
         signal,
       });
       return {
