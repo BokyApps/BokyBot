@@ -107,6 +107,7 @@ export interface ExecuteApiConversationParams {
   devicePrompt: string;
   reach: string;
   skillsSection: string;
+  pinnedWiki?: string;
   groupHandoff: boolean;
   pastMessages: LlmMessage[];
   now: () => number;
@@ -149,6 +150,7 @@ export async function executeApiConversation(
     devicePrompt,
     reach,
     skillsSection,
+    pinnedWiki,
     groupHandoff,
     pastMessages,
     now,
@@ -297,6 +299,7 @@ export async function executeApiConversation(
         conversationId,
         state.provenance.externalApp === true,
       ) ?? "",
+    ...(pinnedWiki ? { pinnedWiki } : {}),
     tools: enabled.map((s) => s.name),
     ...(primaryBotName ? { primaryBotName } : {}),
   });

@@ -494,6 +494,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     quarantine,
     attachments,
     skills,
+    pinnedWiki: (userId) => wiki.listPinned(userId),
     primaryBotName: (userId) =>
       storage.bots.list(userId).find((b) => b.primary)?.name ?? null,
     authorize: approvals.authorize,

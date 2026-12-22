@@ -33,6 +33,7 @@ export interface WikiIndexRow {
   summary: string;
   folder?: string;
   platform?: true;
+  pinned?: true;
 }
 export interface WikiIndex {
   search(
@@ -53,6 +54,7 @@ export interface WikiIndex {
     userId: string,
     opts?: { skipSync?: boolean },
   ): Promise<WikiIndexRow[]>;
+  listPinnedSlugs(userId: string): Promise<string[]>;
   isCached(userId: string): boolean;
   sync(userId: string): Promise<{ changed: boolean }>;
   upsertPage(userId: string, page: WikiPage, stat?: PageStat): void;
@@ -70,6 +72,7 @@ interface PageRow {
   sources_json: string;
   links_json: string;
   is_platform: number;
+  pinned: number;
 }
 type SearchRow = PageRow & { heading: string; rank: number; snip: string };
 type SecRow = { slug: string; heading: string; rank: number; snip: string };
@@ -164,9 +167,10 @@ export function createWikiIndex(options: {
   function writePageRows(db: Database, page: WikiPage) {
     const parsed = parseSections(page.body);
     const isPlatform = page.platform === true ? 1 : 0;
+    const isPinned = isPlatform === 0 && page.pinned === true ? 1 : 0;
     const folder = page.folder ?? "";
     db.query(
-      "INSERT OR REPLACE INTO pages (slug,title,summary,folder,updated,sources_json,is_platform,char_count,outline_json,links_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      "INSERT OR REPLACE INTO pages (slug,title,summary,folder,updated,sources_json,is_platform,pinned,char_count,outline_json,links_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
     ).run(
       page.slug,
       page.title,
@@ -175,6 +179,7 @@ export function createWikiIndex(options: {
       page.updated,
       JSON.stringify(page.sources),
       isPlatform,
+      isPinned,
       page.body.length,
       JSON.stringify(extractOutline(page.body)),
       JSON.stringify(page.links),
@@ -217,7 +222,7 @@ export function createWikiIndex(options: {
   function buildUserDb(userPages: readonly WikiPage[]): Database {
     const db = new Database(":memory:");
     db.exec(`
-      CREATE TABLE pages (slug TEXT PRIMARY KEY, title TEXT NOT NULL, summary TEXT NOT NULL, folder TEXT NOT NULL, updated TEXT NOT NULL, sources_json TEXT NOT NULL, is_platform INTEGER NOT NULL, char_count INTEGER NOT NULL, outline_json TEXT NOT NULL, links_json TEXT NOT NULL);
+      CREATE TABLE pages (slug TEXT PRIMARY KEY, title TEXT NOT NULL, summary TEXT NOT NULL, folder TEXT NOT NULL, updated TEXT NOT NULL, sources_json TEXT NOT NULL, is_platform INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, char_count INTEGER NOT NULL, outline_json TEXT NOT NULL, links_json TEXT NOT NULL);
       CREATE TABLE links (from_slug TEXT NOT NULL, to_slug TEXT NOT NULL, from_platform INTEGER NOT NULL, PRIMARY KEY (from_slug, to_slug));
       CREATE INDEX idx_links_to ON links (to_slug, from_platform);
       CREATE VIRTUAL TABLE sections_fts USING fts5(slug, title, folder, heading, body, is_platform UNINDEXED, tokenize='porter unicode61');
@@ -344,10 +349,10 @@ export function createWikiIndex(options: {
         .query<
           Pick<
             PageRow,
-            "slug" | "title" | "summary" | "folder" | "is_platform"
+            "slug" | "title" | "summary" | "folder" | "is_platform" | "pinned"
           >,
           []
-        >("SELECT slug, title, summary, folder, is_platform FROM pages")
+        >("SELECT slug, title, summary, folder, is_platform, pinned FROM pages")
         .all()
         .map((r) => ({
           slug: r.slug,
@@ -355,12 +360,27 @@ export function createWikiIndex(options: {
           summary: r.summary,
           ...(r.folder ? { folder: r.folder } : {}),
           ...(r.is_platform === 1 ? { platform: true as const } : {}),
+          ...(r.pinned === 1 && r.is_platform === 0
+            ? { pinned: true as const }
+            : {}),
         })),
+
+    listPinnedSlugs: async (userId) =>
+      (await ensureDb(userId)).db
+        .query<{ slug: string; title: string }, []>(
+          "SELECT slug, title FROM pages WHERE pinned = 1 AND is_platform = 0",
+        )
+        .all()
+        .sort(
+          (a, b) =>
+            a.title.localeCompare(b.title) || a.slug.localeCompare(b.slug),
+        )
+        .map((r) => r.slug),
 
     listMeta: async (userId, opts) =>
       (await dbFor(userId, opts?.skipSync))
         .query<PageRow, []>(
-          "SELECT slug, title, summary, folder, updated, sources_json, links_json, is_platform FROM pages",
+          "SELECT slug, title, summary, folder, updated, sources_json, links_json, is_platform, pinned FROM pages",
         )
         .all()
         .map(
@@ -373,6 +393,9 @@ export function createWikiIndex(options: {
             ...(r.folder ? { folder: r.folder } : {}),
             links: parseJsonArray(r.links_json),
             ...(r.is_platform === 1 ? { platform: true as const } : {}),
+            ...(r.pinned === 1 && r.is_platform === 0
+              ? { pinned: true as const }
+              : {}),
           }),
         )
         .sort(
@@ -405,7 +428,7 @@ export function createWikiIndex(options: {
             `SELECT f.slug, f.heading, f.is_platform,
                bm25(sections_fts, 8.0, 10.0, 3.0, 6.0, 1.0, 0.0) AS rank,
                snippet(sections_fts, 4, '', '', '…', 18) AS snip,
-               p.title, p.summary, p.folder, p.updated, p.sources_json, p.links_json
+               p.title, p.summary, p.folder, p.updated, p.sources_json, p.links_json, p.pinned
              FROM sections_fts f JOIN pages p ON p.slug = f.slug
              WHERE sections_fts MATCH ? ${scopeClause}
              ORDER BY rank ASC LIMIT ${folderFilter ? 2000 : 500}`,
@@ -519,6 +542,9 @@ export function createWikiIndex(options: {
             sources: parseJsonArray(first.sources_json),
             links: parseJsonArray(first.links_json),
             ...(first.is_platform === 1 ? { platform: true as const } : {}),
+            ...(first.pinned === 1 && first.is_platform === 0
+              ? { pinned: true as const }
+              : {}),
             matchedSections,
             snippet: rawSnip ? collapseLine(rawSnip, 140) : "",
           },

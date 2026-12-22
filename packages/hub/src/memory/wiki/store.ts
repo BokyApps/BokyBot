@@ -149,10 +149,12 @@ export function wikiRevision(page: {
   summary: string;
   body: string;
   folder?: string | undefined;
+  pinned?: boolean | undefined;
 }): MemoryRevision {
-  const seen = page.folder
+  const seen: (string | boolean)[] = page.folder
     ? [page.title, page.summary, page.body, page.folder]
     : [page.title, page.summary, page.body];
+  if (page.pinned === true) seen.push(true);
   return `sha256:${sha256(JSON.stringify(seen))}` as MemoryRevision;
 }
 
@@ -165,6 +167,7 @@ export interface WikiPageMeta {
   folder?: string;
   links: string[];
   platform?: true;
+  pinned?: true;
 }
 export interface WikiPage extends WikiPageMeta {
   body: string;
@@ -182,6 +185,7 @@ export interface WikiPatchSectionInput {
   summary?: string | undefined;
   folder?: string | undefined;
   sources?: readonly string[] | undefined;
+  pinned?: boolean | undefined;
 }
 export interface WikiPatchSectionResult {
   slug: string;
@@ -198,10 +202,11 @@ export interface WikiCompactIndexOptions {
 
 export const COMPACT_SCHEMA = `# Wiki quick reference
 
-- Slugs: \`a-z0-9-\` (max 80), one page per subject. \`index\`, \`log\`, \`schema\`, \`bokybot-*\` are reserved.
+- Slugs: \`a-z0-9-\` (max 80), 1 page/subject. Reserved: \`index\`, \`log\`, \`schema\`, \`bokybot-*\`.
 - Folders: \`People\`, \`Projects\`, \`Places\`, \`Systems\`, \`How-to\`, \`Reference\`, \`Journal\` (Title Case, max 4 deep; \`BokyBot\` reserved).
-- Sections by kind: person (Summary, Relationship, Notes); place (Summary, Where, Notes); device (Summary, Access, Notes); system (Summary, Reach it, Services, Go there for); project (Summary, State, Decisions); topic (Summary, Facts, Open questions); how-to (When, Steps, Verify); decision (Decision, Why, Date); incident (What happened, Cause, Fix, Date).
-- Updates: prefer \`wiki_write\` section patches (\`section\`, \`sectionAction\`: replace|append|delete) over full rewrites. Use \`[[slug]]\` links, \`YYYY-MM-DD\` dates, \`sources: ["raw/<id>"]\`, and NEVER write passwords/keys/secrets (use Secret Vault).
+- Sections: person (Summary, Relationship, Notes); place (Summary, Where, Notes); device (Summary, Access, Notes); system (Summary, Reach it, Services, Go there for); project (Summary, State, Decisions); topic (Summary, Facts, Open questions); how-to (When, Steps, Verify); decision (Decision, Why, Date); incident (What happened, Cause, Fix, Date).
+- Updates: prefer \`wiki_write\` section patches (\`section\`, \`sectionAction\`). Use \`[[slug]]\` links, \`YYYY-MM-DD\`, \`sources: ["raw/<id>"]\`; NEVER write secrets (use Secret Vault).
+- Pins: set \`pinned: true\` sparingly for short, evergreen hot-cache pages.
 `;
 
 export type WikiDoc =
@@ -232,6 +237,9 @@ sources: []
   index, at most 200 characters.
 - \`folder\` is optional: the folder the page is filed in, such as \`Places\` or
   \`Projects/Home server\`. Leave it out for the top level. See **Folders** below.
+- \`pinned\` is optional: set \`pinned: true\` to auto-load the page into your bots' compact hot
+  cache on every turn. Omit it for ordinary pages (unpinned is the default). See **Pinned
+  pages** below.
 - \`updated\` is an absolute date, \`YYYY-MM-DD\`. Never write "today", "yesterday" or "last
   week"; a reader may open the page months later.
 - \`sources\` lists the ingested sources the page draws on, as \`raw/<id>\`. Use \`[]\` when the
@@ -328,6 +336,17 @@ grows past a few screens into linked pages rather than letting it become a dumpi
   it touches and cite it in \`sources\`. Don't paste a whole source into a page body.
 - After a change, tell the user what you added or corrected, in one line.
 
+## Pinned pages
+
+Pinned pages (\`pinned: true\` in frontmatter) are auto-loaded into every bot's context as a
+compact hot cache, so bots always have core facts at hand without calling \`wiki_search\` first.
+
+- Pin sparingly: reserve pins for a handful of short, evergreen, high-signal pages (such as
+  the user's core preferences, active priorities, or a key systems overview).
+- Keep pinned pages compact: each pinned page is budgeted and truncated if long, and there is
+  a cap on how many pinned pages load into context at once.
+- Unpin pages once they are no longer needed on every turn; they stay searchable in the wiki.
+
 ## Housekeeping
 
 - \`index.md\` and \`log.md\` are kept by the Hub: the index lists every page with its summary,
@@ -344,12 +363,13 @@ export const PREVIOUS_DEFAULT_SCHEMA_HASHES: ReadonlySet<string> = new Set([
   "7069b6b66222cd548379b3b617008d31bf2c76ec63efda9274cd12537583601d",
   "0af3a3412c076ccc05f78f3bc534a19e1aa23f8091f29f96519d47534bdcb2be",
   "320a4585b6ec8c332fb040e9cb1143c75f8abb20af3510adad6146b53e61bbca",
+  "5987faeccb4e222613680cc815b69604925ca392500ea82798ac884eb54bc9cd",
 ]);
 
 const CUSTOMIZED_SCHEMA_NOTE =
   "\n---\n\nThis guide has been customized on this Hub. The Hub's standard guide is the read-only [[bokybot-wiki-guide]] page.\n";
 
-const frontmatter = (meta: Record<string, string | string[]>) =>
+const frontmatter = (meta: Record<string, string | string[] | boolean>) =>
   `---\n${Object.entries(meta)
     .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
     .join("\n")}\n---\n`;
@@ -392,6 +412,11 @@ function toPage(slug: string, text: string, platform = false): WikiPage {
       ? meta.folder
       : "";
   const folder = platform || !isPlatformFolder(filed) ? filed : "";
+  const pinned =
+    !platform &&
+    (meta.pinned === true ||
+      (typeof meta.pinned === "string" &&
+        meta.pinned.trim().toLowerCase() === "true"));
   return {
     slug,
     title: wikiLine(
@@ -411,6 +436,7 @@ function toPage(slug: string, text: string, platform = false): WikiPage {
     links: pageLinks(rest),
     body: rest,
     ...(platform ? { platform: true as const } : {}),
+    ...(pinned ? { pinned: true as const } : {}),
   };
 }
 
@@ -575,12 +601,21 @@ export interface WikiStore {
       body: string;
       sources?: readonly string[];
       folder?: string;
+      pinned?: boolean;
     },
     by: string,
     guard?: (
       current: WikiPage | null,
     ) => { sources?: readonly string[] } | undefined,
   ): Promise<{ slug: string; created: boolean; page: WikiPage }>;
+  setPinned(
+    userId: string,
+    slug: string,
+    pinned: boolean,
+    by: string,
+    base?: MemoryRevision,
+  ): Promise<{ slug: string; pinned: boolean; page: WikiPage }>;
+  listPinned(userId: string): Promise<WikiPage[]>;
   delete(
     userId: string,
     slug: string,
@@ -768,6 +803,7 @@ export function createWikiStore(options: {
       folder: string;
       sources: readonly string[];
       body: string;
+      pinned?: boolean;
     },
   ): Promise<WikiPage> {
     const file = join(dir, "pages", `${params.slug}.md`);
@@ -780,6 +816,7 @@ export function createWikiStore(options: {
         title: params.title,
         summary: params.summary,
         ...(params.folder ? { folder: params.folder } : {}),
+        ...(params.pinned ? { pinned: true } : {}),
         updated: day(),
         sources: [...new Set(params.sources.filter(isWikiSource))].slice(
           0,
@@ -891,6 +928,8 @@ export function createWikiStore(options: {
         }
         const folder =
           page.folder === undefined ? (before?.folder ?? "") : page.folder;
+        const pinned =
+          page.pinned === undefined ? before?.pinned === true : page.pinned;
         const moved = !created && (before?.folder ?? "") !== folder;
         const title = wikiLine(page.title, WIKI_LIMITS.title) || page.slug;
         const saved = await savePage(userId, dir, {
@@ -900,6 +939,7 @@ export function createWikiStore(options: {
           folder,
           sources,
           body: text,
+          pinned,
         });
         await log(
           dir,
@@ -909,6 +949,61 @@ export function createWikiStore(options: {
         );
         return { slug: page.slug, created, page: saved };
       }),
+
+    setPinned: (userId, slug, pinned, by, base) =>
+      serial(userId, async () => {
+        const dir = await home(userId, "pages");
+        validateTarget(slug);
+        const file = join(dir, "pages", `${slug}.md`);
+        const beforeText = await readPlain(file);
+        if (beforeText === null) {
+          throw new WikiError("not_found", "wiki: no such page");
+        }
+        const before = toPage(slug, beforeText);
+        if (base !== undefined && wikiRevision(before) !== base) {
+          throw new WikiError(
+            "conflict",
+            "wiki: the page changed since it was read",
+          );
+        }
+        if ((before.pinned === true) === pinned) {
+          return { slug, pinned, page: before };
+        }
+        const saved = await savePage(userId, dir, {
+          slug,
+          title: before.title,
+          summary: before.summary,
+          folder: before.folder ?? "",
+          sources: before.sources,
+          body: before.body,
+          pinned,
+        });
+        await log(
+          dir,
+          pinned ? "pin" : "unpin",
+          `${before.title} (${slug})`,
+          by,
+        );
+        return { slug, pinned, page: saved };
+      }),
+
+    listPinned: async (userId) => {
+      const dir = await home(userId);
+      const pinnedSlugs = await idx.listPinnedSlugs(userId);
+      if (!pinnedSlugs.length) return [];
+      const pages: WikiPage[] = [];
+      for (const slug of pinnedSlugs) {
+        if (slug.startsWith(PLATFORM_PREFIX)) continue;
+        const text = await readPlain(join(dir, "pages", `${slug}.md`));
+        if (text === null) continue;
+        const page = toPage(slug, text);
+        if (page.pinned === true && !page.platform) pages.push(page);
+      }
+      return pages.sort(
+        (a, b) =>
+          a.title.localeCompare(b.title) || a.slug.localeCompare(b.slug),
+      );
+    },
 
     delete: (userId, slug, base, by = "a bot") =>
       serial(userId, async () => {
@@ -1067,6 +1162,8 @@ export function createWikiStore(options: {
               ? [...before.sources, ...input.sources]
               : before.sources,
           body: nextBody,
+          pinned:
+            input.pinned === undefined ? before.pinned === true : input.pinned,
         });
         await log(
           dir,

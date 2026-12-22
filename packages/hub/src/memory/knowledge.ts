@@ -20,6 +20,7 @@ const metaView = (p: WikiPageMeta) => ({
   updated: p.updated.slice(0, 10),
   ...(p.platform ? { platform: true as const } : {}),
   ...(p.folder ? { folder: p.folder } : {}),
+  ...(p.pinned ? { pinned: true as const } : {}),
   links: p.links.slice(0, 100),
 });
 
@@ -78,6 +79,9 @@ export function knowledgeHandler(options: {
                 ...(params.folder !== undefined
                   ? { folder: params.folder }
                   : {}),
+                ...(params.pinned !== undefined
+                  ? { pinned: params.pinned }
+                  : {}),
               },
               "you, on the Memory screen",
               (before) => {
@@ -98,6 +102,25 @@ export function knowledgeHandler(options: {
               slug: written.slug,
               revision: wikiRevision(written.page),
               created: written.created,
+            };
+          } catch (err) {
+            if (err instanceof RpcError) throw err;
+            return wikiError(err);
+          }
+        },
+        "wiki.pin": async (conn, params) => {
+          try {
+            const out = await wiki.setPinned(
+              conn.identity.userId,
+              params.slug,
+              params.pinned,
+              "you, on the Memory screen",
+              params.base,
+            );
+            return {
+              slug: out.slug,
+              pinned: out.pinned,
+              revision: wikiRevision(out.page),
             };
           } catch (err) {
             if (err instanceof RpcError) throw err;

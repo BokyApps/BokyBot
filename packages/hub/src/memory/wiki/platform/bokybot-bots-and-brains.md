@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "What a bot is, what a brain is, and how to change either"
-updated: "2026-12-16"
+updated: "2026-12-22"
 sources: []
 ---
 # Bots and brains
@@ -101,8 +101,9 @@ Codex and Grok sign-ins behind a bundled proxy; that was removed on 2026-12-09.)
 ### How a harness brain gets its rules
 
 A harness brain reads the bot's rules the same way it reads a project's own: from a rules file.
-At the start of every session the Hub writes the bot's instructions, personality, tools, devices
-and knowledge hints into `AGENTS.md`. It also writes a `CLAUDE.md` that points to it, both in
+At the start of every session the Hub writes the bot's instructions, personality, tools, devices,
+knowledge hints, and any user-pinned wiki pages (as a compact, fenced hot cache for your own
+bots) into `AGENTS.md`. It also writes a `CLAUDE.md` that points to it, both in
 a folder kept for that bot and that person. The harness starts in that
 folder and works in the bot's own folders beside it. The folder is read-only to the bot. Any
 change to it is replaced at the next session, so a bot can't rewrite its own rules: edit the
@@ -114,8 +115,8 @@ rules. It should `cd` into its workspace, or give files their full path there. A
 `AGENTS.md` or `CLAUDE.md` in the bot's folder is not loaded automatically any more: the bot
 is told to read it before it works on that project. If a chat can't
 pick up where its harness left off (for example a chat from before this change), the bot starts
-a fresh session with a summary of the earlier messages, and `history_search` and `history_read`
-have the rest. A Grok chat that resumes keeps the rules it started with, so a changed bot shows
+a fresh session with a summary of the earlier messages, and `history_search`, `history_list`
+and `history_read` have the rest (including across past conversations). A Grok chat that resumes keeps the rules it started with, so a changed bot shows
 up there in a new chat.
 
 ## What a bot may do

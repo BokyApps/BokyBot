@@ -529,3 +529,144 @@ describe("OB-54 (Sol, #465): a move makes an older revision stale", () => {
     );
   });
 });
+
+describe("Pinned wiki pages RPCs", () => {
+  test("wiki.pin toggles pinned state, updates revision, and exposes pinned on wiki.list and wiki.read", async () => {
+    const { wiki, call } = await setup();
+    await wiki.write(
+      "usr_owner",
+      {
+        slug: "preferences",
+        title: "Preferences",
+        summary: "Core preferences",
+        body: "# Preferences\n\nLikes concise replies.",
+      },
+      "Boss",
+    );
+    const before = await call<Read & { page: { pinned?: true } }>("wiki.read", {
+      slug: "preferences",
+    });
+    expect(before.page.pinned).toBeUndefined();
+
+    const pinned = await call<{
+      slug: string;
+      pinned: boolean;
+      revision: string;
+    }>("wiki.pin", {
+      slug: "preferences",
+      pinned: true,
+      base: before.revision,
+    });
+    expect(pinned.slug).toBe("preferences");
+    expect(pinned.pinned).toBe(true);
+    expect(pinned.revision).not.toBe(before.revision);
+
+    const listed = await call<{
+      pages: { slug: string; pinned?: true }[];
+    }>("wiki.list", {});
+    expect(listed.pages.find((p) => p.slug === "preferences")?.pinned).toBe(
+      true,
+    );
+    const readPinned = await call<Read & { page: { pinned?: true } }>(
+      "wiki.read",
+      { slug: "preferences" },
+    );
+    expect(readPinned.page.pinned).toBe(true);
+    expect(readPinned.revision).toBe(pinned.revision);
+
+    // Stale base from before pin is rejected with Conflict.
+    await expect(
+      call("wiki.pin", {
+        slug: "preferences",
+        pinned: false,
+        base: before.revision,
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.Conflict });
+
+    // Unpinning with the current revision succeeds and removes pinned.
+    const unpinned = await call<{
+      slug: string;
+      pinned: boolean;
+      revision: string;
+    }>("wiki.pin", {
+      slug: "preferences",
+      pinned: false,
+      base: pinned.revision,
+    });
+    expect(unpinned.pinned).toBe(false);
+    expect(unpinned.revision).toBe(before.revision);
+    const readUnpinned = await call<Read & { page: { pinned?: true } }>(
+      "wiki.read",
+      { slug: "preferences" },
+    );
+    expect(readUnpinned.page.pinned).toBeUndefined();
+  });
+
+  test("wiki.write supports pinned on create, preserves pinned when omitted, and unpins on false", async () => {
+    const { call } = await setup();
+    const created = await call<{
+      slug: string;
+      revision: string;
+      created: boolean;
+    }>("wiki.write", {
+      slug: "priorities",
+      title: "Priorities",
+      summary: "Top focus",
+      body: "# Priorities\n\nShip v1.",
+      pinned: true,
+    });
+    expect(created.created).toBe(true);
+    const firstRead = await call<Read & { page: { pinned?: true } }>(
+      "wiki.read",
+      { slug: "priorities" },
+    );
+    expect(firstRead.page.pinned).toBe(true);
+
+    // Omitting pinned preserves pinned: true.
+    const updated = await call<{ revision: string }>("wiki.write", {
+      slug: "priorities",
+      title: "Priorities",
+      summary: "Top focus",
+      body: "# Priorities\n\nShip v2.",
+      base: firstRead.revision,
+    });
+    const secondRead = await call<Read & { page: { pinned?: true } }>(
+      "wiki.read",
+      { slug: "priorities" },
+    );
+    expect(secondRead.page.pinned).toBe(true);
+
+    // Passing pinned: false unpins.
+    await call("wiki.write", {
+      slug: "priorities",
+      title: "Priorities",
+      summary: "Top focus",
+      body: "# Priorities\n\nShip v2.",
+      base: updated.revision,
+      pinned: false,
+    });
+    const thirdRead = await call<Read & { page: { pinned?: true } }>(
+      "wiki.read",
+      { slug: "priorities" },
+    );
+    expect(thirdRead.page.pinned).toBeUndefined();
+  });
+
+  test("wiki.pin refuses platform pages, missing pages, and other users' pages", async () => {
+    const { wiki, call } = await setup();
+    await wiki.write(
+      "usr_other",
+      { slug: "theirs", title: "Theirs", summary: "", body: "# Theirs" },
+      "Bot",
+    );
+    await expect(
+      call("wiki.pin", { slug: "bokybot-overview", pinned: true }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    await expect(
+      call("wiki.pin", { slug: "missing-page", pinned: true }),
+    ).rejects.toMatchObject({ code: ErrorCode.NotFound });
+    await expect(
+      call("wiki.pin", { slug: "theirs", pinned: true }),
+    ).rejects.toMatchObject({ code: ErrorCode.NotFound });
+  });
+});

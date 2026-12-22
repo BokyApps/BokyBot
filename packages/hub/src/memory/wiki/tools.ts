@@ -79,7 +79,7 @@ export const wikiReadDef = defineTool({
 export const wikiWriteDef = defineTool({
   name: "wiki_write",
   description:
-    "Save durable knowledge to the user's wiki: either create/replace a whole page (`title`, `summary`, `content`) or patch one ## section of an existing page (`page`, `section`, `sectionAction`: 'replace' | 'append' | 'delete', `content`). Prefer section patches when updating an existing page so unchanged sections stay untouched and output tokens stay small. page: lowercase-with-dashes (omit only on new full-page create to derive from title). folder: optional path like 'Projects/Home server' (omit to keep existing; '' moves to top level). sources: optional raw/<id> citations. The index and log update themselves; no approval is needed. bokybot-* pages and the BokyBot folder are reserved/read-only.",
+    "Save durable knowledge to the user's wiki: create/replace a whole page (`title`, `summary`, `content`), patch one ## section of an existing page (`page`, `section`, `sectionAction`: 'replace' | 'append' | 'delete', `content`), or pin/unpin an existing page (`page`, `pinned`: true | false). Prefer section patches when updating an existing page so unchanged sections stay untouched and output tokens stay small. page: lowercase-with-dashes (omit only on new full-page create to derive from title). folder: optional path like 'Projects/Home server' (omit to keep existing; '' moves to top level). pinned: optional boolean — pin sparingly only for compact, evergreen high-signal pages that should auto-load into bots' hot cache; omit to keep current pin state. sources: optional raw/<id> citations. The index and log update themselves; no approval is needed. bokybot-* pages and the BokyBot folder are reserved/read-only.",
   params: z.object({
     page: z.string().min(1).max(80).optional(),
     title: z.string().min(1).max(WIKI_LIMITS.title).optional(),
@@ -89,6 +89,12 @@ export const wikiWriteDef = defineTool({
     sectionAction: z.enum(["replace", "append", "delete"]).optional(),
     sources: z.array(z.string().max(120)).max(WIKI_LIMITS.sources).optional(),
     folder: z.string().max(500).optional(),
+    pinned: z
+      .boolean()
+      .describe(
+        "Set true to pin this page as an auto-loaded hot cache page, false to unpin; omit to keep current pin state.",
+      )
+      .optional(),
   }),
   targetable: false,
   risk: "write",
@@ -151,7 +157,7 @@ const parseEnum = <T extends string>(
 ): T | undefined => (allowed.includes(v as T) ? (v as T) : undefined);
 
 const pageHeader = (p: WikiPage) =>
-  `${p.platform ? "BokyBot page (read-only, trusted)" : "Page"} [[${p.slug}]]${p.folder ? `, folder: ${p.folder}` : ", top level"}${p.updated ? `, updated ${p.updated}` : ""}${p.sources.length ? `, sources: ${p.sources.join(", ")}` : ""}`;
+  `${p.platform ? "BokyBot page (read-only, trusted)" : "Page"} [[${p.slug}]]${p.pinned ? " [pinned]" : ""}${p.folder ? `, folder: ${p.folder}` : ", top level"}${p.updated ? `, updated ${p.updated}` : ""}${p.sources.length ? `, sources: ${p.sources.join(", ")}` : ""}`;
 
 const formatOutline = (outline: readonly SectionOutlineEntry[]) =>
   outline
@@ -280,7 +286,7 @@ export function wikiTools(store: WikiStore): HubTool[] {
         parts.push(`Length: ${page.body.length} chars`);
       } else {
         parts.push(
-          `[[${page.slug}]] ${page.title}${page.platform ? " (BokyBot, read-only, trusted)" : ""}`,
+          `[[${page.slug}]] ${page.title}${page.pinned ? " [pinned]" : ""}${page.platform ? " (BokyBot, read-only, trusted)" : ""}`,
         );
       }
       if (has("outline")) {
@@ -357,7 +363,7 @@ export function wikiTools(store: WikiStore): HubTool[] {
                     ...(h.folder ? [h.folder] : []),
                     ...(h.updated ? [`updated ${h.updated}`] : []),
                   ];
-                  const header = `${i + 1}. [[${h.slug}]] ${h.title}${meta.length ? ` [${meta.join(", ")}]` : ""}`;
+                  const header = `${i + 1}. [[${h.slug}]] ${h.title}${h.pinned ? " [pinned]" : ""}${meta.length ? ` [${meta.join(", ")}]` : ""}`;
                   const details = [
                     ...(h.matchedSections.length
                       ? [`Sections: ${h.matchedSections.join(", ")}`]
@@ -486,15 +492,24 @@ export function wikiTools(store: WikiStore): HubTool[] {
       offeredTo,
       summarize: (args) => {
         const sec = str(args.section);
-        if (!sec)
-          return `Write the wiki page "${str(args.title).slice(0, 80)}"`;
-        const verb =
-          args.sectionAction === "delete"
-            ? "Remove"
-            : args.sectionAction === "append"
-              ? "Append to"
-              : "Update";
-        return `${verb} section "${sec.slice(0, 60)}" on wiki page "${str(args.page).slice(0, 80)}"`;
+        if (sec) {
+          const verb =
+            args.sectionAction === "delete"
+              ? "Remove"
+              : args.sectionAction === "append"
+                ? "Append to"
+                : "Update";
+          return `${verb} section "${sec.slice(0, 60)}" on wiki page "${str(args.page).slice(0, 80)}"`;
+        }
+        if (
+          typeof args.pinned === "boolean" &&
+          args.title === undefined &&
+          args.summary === undefined &&
+          args.content === undefined
+        ) {
+          return `${args.pinned ? "Pin" : "Unpin"} wiki page "${str(args.page).slice(0, 80)}"`;
+        }
+        return `Write the wiki page "${str(args.title).slice(0, 80)}"`;
       },
       run: guarded("wiki_write", async (args, ctx) => {
         for (const raw of [
@@ -519,6 +534,8 @@ export function wikiTools(store: WikiStore): HubTool[] {
         const sources = Array.isArray(args.sources)
           ? strArray(args.sources)
           : undefined;
+        const pinned =
+          typeof args.pinned === "boolean" ? args.pinned : undefined;
         const sectionArg =
           args.section === undefined ? undefined : str(args.section);
 
@@ -564,6 +581,7 @@ export function wikiTools(store: WikiStore): HubTool[] {
                 : {}),
               ...(folder !== undefined ? { folder } : {}),
               ...(sources !== undefined ? { sources } : {}),
+              ...(pinned !== undefined ? { pinned } : {}),
             },
             by(ctx),
           );
@@ -586,6 +604,28 @@ export function wikiTools(store: WikiStore): HubTool[] {
             "wiki_write: section is required when sectionAction is set",
           );
         }
+
+        if (
+          pinned !== undefined &&
+          args.title === undefined &&
+          args.summary === undefined &&
+          args.content === undefined &&
+          folder === undefined &&
+          sources === undefined
+        ) {
+          const slug = str(args.page).trim();
+          if (!slug) {
+            return toolError(
+              "invalid_args",
+              "wiki_write: page is required when pinning or unpinning",
+            );
+          }
+          const out = await store.setPinned(ctx.userId, slug, pinned, by(ctx));
+          return okResult(
+            `${out.pinned ? "Pinned" : "Unpinned"} [[${out.slug}]]. ${out.pinned ? "It will auto-load into bots' compact hot cache." : "It will no longer auto-load into context."} The index and log are up to date.`,
+          );
+        }
+
         const title = str(args.title);
         const content = str(args.content);
         if (!title.trim())
@@ -604,6 +644,7 @@ export function wikiTools(store: WikiStore): HubTool[] {
             body: content,
             sources: sources ?? [],
             ...(folder !== undefined ? { folder } : {}),
+            ...(pinned !== undefined ? { pinned } : {}),
           },
           by(ctx),
         );

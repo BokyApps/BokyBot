@@ -1,7 +1,7 @@
 ---
 title: "Wiki guide"
 summary: "The Hub's standard guide every wiki page follows, and the copy to read when yours is customized"
-updated: "2026-11-13"
+updated: "2026-12-22"
 sources: []
 ---
 # Wiki guide
@@ -28,6 +28,9 @@ sources: []
   index, at most 200 characters.
 - `folder` is optional: the folder the page is filed in, such as `Places` or
   `Projects/Home server`. Leave it out for the top level. See **Folders** below.
+- `pinned` is optional: set `pinned: true` to auto-load the page into your bots' compact hot
+  cache on every turn. Omit it for ordinary pages (unpinned is the default). See **Pinned
+  pages** below.
 - `updated` is an absolute date, `YYYY-MM-DD`. Never write "today", "yesterday" or "last
   week"; a reader may open the page months later.
 - `sources` lists the ingested sources the page draws on, as `raw/<id>`. Use `[]` when the
@@ -123,6 +126,17 @@ grows past a few screens into linked pages rather than letting it become a dumpi
 - To fold in an article or document, keep it first with `wiki_ingest`, then update every page
   it touches and cite it in `sources`. Don't paste a whole source into a page body.
 - After a change, tell the user what you added or corrected, in one line.
+
+## Pinned pages
+
+Pinned pages (`pinned: true` in frontmatter) are auto-loaded into every bot's context as a
+compact hot cache, so bots always have core facts at hand without calling `wiki_search` first.
+
+- Pin sparingly: reserve pins for a handful of short, evergreen, high-signal pages (such as
+  the user's core preferences, active priorities, or a key systems overview).
+- Keep pinned pages compact: each pinned page is budgeted and truncated if long, and there is
+  a cap on how many pinned pages load into context at once.
+- Unpin pages once they are no longer needed on every turn; they stay searchable in the wiki.
 
 ## Housekeeping
 
