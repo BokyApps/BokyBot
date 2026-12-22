@@ -371,6 +371,8 @@ describe("RA-21 working on a device", () => {
     });
     expect(prompt).toContain(line);
     expect(prompt).toContain('mode: "tree"');
+    expect(prompt).toContain('mode: "focus"');
+    expect(prompt).toContain("window `id`");
     expect(prompt).toContain("[e1]");
     expect(prompt).toContain("annotate: true");
     expect(prompt).toContain("guide");

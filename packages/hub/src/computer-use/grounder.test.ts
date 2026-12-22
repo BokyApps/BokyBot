@@ -3,10 +3,12 @@ import type { LlmProvider } from "../providers/index.ts";
 import { createDecisionsClient } from "./decisions-client.ts";
 import { encodePngRgba } from "./grid-overlay.ts";
 import {
+  computeFineSubcellCentroid,
   extractA11yCandidates,
   fenceScreenData,
   GroundingError,
   locatePoint,
+  parsePoint,
   selectRef,
   verifyQuestion,
 } from "./grounder.ts";
@@ -131,16 +133,23 @@ test("locatePoint uses paired noul+box for Jev and respects noul presence thresh
   expect(missing.kind).toBe("not_found");
 });
 
-test("locatePoint uses 2-pass coarse 12x8 -> fine 5x5 grid choice for Gemini Decision 2", async () => {
+test("locatePoint uses 2-pass coarse 12x8 -> fine 9x9 grid choice with outer-margin labels for Gemini Decision 2", async () => {
   let pass = 0;
+  let pass2Context = "";
+  let pass2Instructions = "";
   const client = createDecisionsClient({
     baseUrl: "https://openrouter.ai/api/v1",
     fetch: async (_url, init) => {
       pass++;
       const body = JSON.parse(String(init.body)) as {
+        state: Array<{ type: string; text?: string }>;
         questions: Record<
           string,
-          { type: string; criteria?: Record<string, string> }
+          {
+            type: string;
+            instructions: string;
+            criteria?: Record<string, string>;
+          }
         >;
       };
       if (pass === 1) {
@@ -155,11 +164,13 @@ test("locatePoint uses 2-pass coarse 12x8 -> fine 5x5 grid choice for Gemini Dec
           { status: 200 },
         );
       }
-      expect(Object.keys(body.questions.subcell!.criteria!).length).toBe(26); // 25 + NONE
+      pass2Context = body.state[0]?.text ?? "";
+      pass2Instructions = body.questions.subcell!.instructions;
+      expect(Object.keys(body.questions.subcell!.criteria!).length).toBe(82); // 81 + NONE
       return new Response(
         JSON.stringify({
           decisions: {
-            subcell: { type: "choice", choice: "R3C3", confidence: 0.9 },
+            subcell: { type: "choice", choice: "R5C5", confidence: 0.9 },
           },
         }),
         { status: 200 },
@@ -179,6 +190,10 @@ test("locatePoint uses 2-pass coarse 12x8 -> fine 5x5 grid choice for Gemini Dec
     imagePng: makePng(600, 400),
   });
   expect(pass).toBe(2);
+  expect(pass2Context).toContain("outer margin labels");
+  expect(pass2Context).toContain("R1-R9");
+  expect(pass2Context).toContain("C1-C9");
+  expect(pass2Instructions).toContain("outer margin labels");
   expect(pt.kind).toBe("point");
   if (pt.kind === "point") {
     expect(pt.method).toBe("decisions_grid");
@@ -187,6 +202,261 @@ test("locatePoint uses 2-pass coarse 12x8 -> fine 5x5 grid choice for Gemini Dec
     expect(pt.y).toBeGreaterThan(100);
     expect(pt.y).toBeLessThan(250);
   }
+});
+
+test("G2: grid Pass 2 returning NONE returns not_found and never clicks coarse center", async () => {
+  let pass = 0;
+  const client = createDecisionsClient({
+    baseUrl: "https://openrouter.ai/api/v1",
+    fetch: async () => {
+      pass++;
+      if (pass === 1) {
+        return new Response(
+          JSON.stringify({
+            decisions: {
+              present: { type: "noul", noul: 0.92 },
+              cell: { type: "choice", choice: "K3", confidence: 0.85 },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          decisions: {
+            subcell: { type: "choice", choice: "NONE", confidence: 0.78 },
+          },
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  const backend: ComputerUseBackend = {
+    kind: "decisions",
+    model: "google/gemini-decision-2",
+    providerId: "prv_or",
+    client,
+    fromDedicatedSlot: true,
+  };
+  const res = await locatePoint({
+    backend,
+    target: "Close X",
+    imagePng: makePng(1734, 1084),
+  });
+  expect(pass).toBe(2);
+  expect(res.kind).toBe("not_found");
+});
+
+test("G4: grid path rejects very-low-confidence picks on Pass 1 and Pass 2", async () => {
+  // Low Pass 1 confidence skips Pass 2 completely.
+  let pass1Calls = 0;
+  const lowPass1Client = createDecisionsClient({
+    baseUrl: "https://openrouter.ai/api/v1",
+    fetch: async () => {
+      pass1Calls++;
+      return new Response(
+        JSON.stringify({
+          decisions: {
+            present: { type: "noul", noul: 0.8 },
+            cell: { type: "choice", choice: "F4", confidence: 0.05 },
+          },
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  const lowPass1Res = await locatePoint({
+    backend: {
+      kind: "decisions",
+      model: "google/gemini-decision-2",
+      providerId: "prv_or",
+      client: lowPass1Client,
+      fromDedicatedSlot: true,
+    },
+    target: "Tiny icon",
+    imagePng: makePng(800, 600),
+  });
+  expect(pass1Calls).toBe(1);
+  expect(lowPass1Res.kind).toBe("not_found");
+
+  // Low Pass 2 confidence returns not_found.
+  let pass2Step = 0;
+  const lowPass2Client = createDecisionsClient({
+    baseUrl: "https://openrouter.ai/api/v1",
+    fetch: async () => {
+      pass2Step++;
+      if (pass2Step === 1) {
+        return new Response(
+          JSON.stringify({
+            decisions: {
+              present: { type: "noul", noul: 0.85 },
+              cell: { type: "choice", choice: "F4", confidence: 0.72 },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          decisions: {
+            subcell: { type: "choice", choice: "R5C5", confidence: 0.08 },
+          },
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  const lowPass2Res = await locatePoint({
+    backend: {
+      kind: "decisions",
+      model: "google/gemini-decision-2",
+      providerId: "prv_or",
+      client: lowPass2Client,
+      fromDedicatedSlot: true,
+    },
+    target: "Tiny icon",
+    imagePng: makePng(800, 600),
+  });
+  expect(pass2Step).toBe(2);
+  expect(lowPass2Res.kind).toBe("not_found");
+});
+
+test("1734x1084 close X regression: <= 16px from neighbor K4 and <= 6px with 3x3 probability-weighted centroid", async () => {
+  const targetX = 1585;
+  const targetY = 366;
+  const png = makePng(1734, 1084);
+
+  const runGrid = async (probabilities?: Record<string, number>) => {
+    let pass = 0;
+    const client = createDecisionsClient({
+      baseUrl: "https://openrouter.ai/api/v1",
+      fetch: async () => {
+        pass++;
+        if (pass === 1) {
+          return new Response(
+            JSON.stringify({
+              decisions: {
+                present: { type: "noul", noul: 0.94 },
+                cell: { type: "choice", choice: "K4", confidence: 0.81 },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            decisions: {
+              subcell: {
+                type: "choice",
+                choice: "R2C7",
+                confidence: 0.52,
+                ...(probabilities ? { probabilities } : {}),
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    return locatePoint({
+      backend: {
+        kind: "decisions",
+        model: "google/gemini-decision-2",
+        providerId: "prv_or",
+        client,
+        fromDedicatedSlot: true,
+      },
+      target: "Stremio close X button",
+      imagePng: png,
+    });
+  };
+
+  // Single subcell center from Pass 1 picking wrong neighbor K4 is within 16px.
+  const single = await runGrid();
+  expect(single.kind).toBe("point");
+  if (single.kind === "point") {
+    expect(
+      Math.hypot(single.x - targetX, single.y - targetY),
+    ).toBeLessThanOrEqual(16);
+  }
+
+  // With neighbor probability mass across R2C7 (cy=379) and R1C7 (cy=347),
+  // plus distant noise and below-threshold neighbor (< 0.08) ignored: error <= 6px.
+  const weighted = await runGrid({
+    R2C7: 0.52,
+    R1C7: 0.35,
+    R2C8: 0.05, // ignored (< 0.08)
+    R9C1: 0.25, // ignored (outside 3x3 neighborhood)
+  });
+  expect(weighted.kind).toBe("point");
+  if (weighted.kind === "point") {
+    expect(
+      Math.hypot(weighted.x - targetX, weighted.y - targetY),
+    ).toBeLessThanOrEqual(6);
+  }
+
+  // Direct centroid helper check.
+  expect(
+    computeFineSubcellCentroid(
+      [
+        { label: "R1C1", x: 0, y: 0, width: 10, height: 10, cx: 5, cy: 5 },
+        { label: "R1C2", x: 10, y: 0, width: 10, height: 10, cx: 15, cy: 5 },
+        { label: "R5C5", x: 40, y: 40, width: 10, height: 10, cx: 45, cy: 45 },
+      ],
+      "R1C1",
+      { R1C1: 0.6, R1C2: 0.4, R5C5: 0.9 },
+    ),
+  ).toEqual({ x: 9, y: 5 });
+});
+
+test("G5 & G6: parsePoint supports 0-1000 normalized coords and rejects out-of-range coords", async () => {
+  expect(parsePoint({ x: 500, y: 250, normalized: 1000 }, 1734, 1084)).toEqual({
+    x: 867,
+    y: 271,
+  });
+  expect(
+    parsePoint({ x: 1000, y: 500, coord_space: "0-1000" }, 640, 480),
+  ).toEqual({
+    x: 639,
+    y: 240,
+  });
+  expect(parsePoint({ x: 250, y: 750, scale: 1000 }, 800, 400)).toEqual({
+    x: 200,
+    y: 300,
+  });
+  // Small 1-2px rounding tolerance is accepted and clamped cleanly.
+  expect(parsePoint({ x: 641, y: -1 }, 640, 480)).toEqual({ x: 639, y: 0 });
+  // Out-of-range coordinates are rejected rather than clamped to screen edges.
+  expect(parsePoint({ x: 900, y: 800 }, 640, 480)).toBeNull();
+  expect(parsePoint({ x: -10, y: 100 }, 640, 480)).toBeNull();
+  expect(parsePoint({ x: 645, y: 100 }, 640, 480)).toBeNull();
+  expect(
+    parsePoint({ x: 1500, y: 500, normalized: 1000 }, 640, 480),
+  ).toBeNull();
+  expect(parsePoint({ x: 1.5, y: 0.5, normalized: true }, 640, 480)).toBeNull();
+
+  // Verify locatePoint surfaces out-of-range vision LLM coordinates as not_found.
+  const outOfRangeLlm: LlmProvider = {
+    async *stream() {
+      yield {
+        type: "text",
+        text: '{"found": true, "x": 9999, "y": -50, "confidence": 0.9}',
+      };
+      yield { type: "done", reason: "stop" };
+    },
+  };
+  const res = await locatePoint({
+    backend: {
+      kind: "vision_llm",
+      model: "google/gemini-2.5-flash",
+      providerId: "prv_or",
+      llm: outOfRangeLlm,
+      fromDedicatedSlot: true,
+    },
+    target: "Offscreen",
+    imagePng: makePng(640, 480),
+  });
+  expect(res.kind).toBe("not_found");
 });
 
 test("locatePoint and verifyQuestion work seamlessly with standard vision LLMs", async () => {
