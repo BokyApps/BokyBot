@@ -112,7 +112,7 @@ describe("the Hub container cannot escalate or reach the host", () => {
   });
 });
 
-describe("the proxies, tunnels and memory service keep the same floor", () => {
+describe("the proxies and tunnels keep the same floor", () => {
   test("Caddy, the tunnel sidecars: no capabilities but binding, a read-only root, a capped /tmp", () => {
     // Caddy sees every token and cookie in the clear; it runs as root in its image, so
     // dropping capabilities is what takes root's powers away. Binding 80/443 is the only one
@@ -142,15 +142,6 @@ describe("the proxies, tunnels and memory service keep the same floor", () => {
       expect(tmpfs.some((t) => t.startsWith("/tmp:size="))).toBe(true);
       for (const mount of tmpfs) expect(mount).toMatch(/:size=\d+[mMgG]$/);
     }
-  });
-
-  test("Hindsight drops every capability", () => {
-    const hindsight = mapping(
-      services("docker-compose.yml").hindsight,
-      "services.hindsight",
-    );
-    expect(strings(hindsight.cap_drop)).toEqual(["ALL"]);
-    expect(hindsight.cap_add).toBeUndefined();
   });
 
   test("only Caddy opens a host port, and only for the TLS it terminates itself", () => {

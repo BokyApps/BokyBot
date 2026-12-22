@@ -232,21 +232,7 @@ export function stageHubResources(
     }
   }
 
-  // 6. Mnemosyne requirements lock
-  cpSync(
-    join(
-      repoRoot,
-      "packages",
-      "hub",
-      "src",
-      "memory",
-      "recall",
-      "mnemosyne.requirements.txt",
-    ),
-    join(resourcesDir, "mnemosyne.requirements.txt"),
-  );
-
-  // 7. baileys-core third-party license notice
+  // 6. baileys-core third-party license notice
   const baileysCoreDir = resolveBaileysCoreDir(repoRoot);
   const wasmNoticeDst = join(resourcesDir, "wasm");
   mkdirSync(wasmNoticeDst, { recursive: true });

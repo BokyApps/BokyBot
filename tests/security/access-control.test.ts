@@ -1079,12 +1079,6 @@ const NO_TARGET: Record<string, string> = {
     "applies only the caller's own waiting change; another user's id is NotFound, tested in wiki-staging.test (OB-64)",
   "wiki.discard":
     "drops only the caller's own waiting change; another user's id is false, tested in wiki-staging.test (OB-64)",
-  "recall.list":
-    "the caller's own memory bank, from the session (INV-04); cross-user paging via a cursor or botId tested in memory-screen.test (OB-30, OB-60)",
-  "recall.update":
-    "an id outside the caller's own bank is NotFound; tested in memory-screen.test (OB-30)",
-  "recall.forget":
-    "an id outside the caller's own bank is NotFound; tested in memory-screen.test (OB-30)",
   "usage.subscriptions":
     "owner-only usage of the owner's own subscriptions, a read with no target; tested in usage.test (OB-28)",
   "runtime.list":

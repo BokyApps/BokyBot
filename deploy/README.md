@@ -72,7 +72,7 @@ The Hub container runs with a **read-only root filesystem**, **all capabilities 
 and a publish on **127.0.0.1 only**; it never mounts the Docker socket. The only writable places are the
 `hub-data` volume and two size-capped tmpfs mounts (`/tmp`, a scratch home). Caddy and the tunnel sidecars
 drop every capability (Caddy keeps only the one that binds ports 80 and 443) and use a read-only root
-filesystem with a capped `/tmp`. Hindsight drops every capability.
+filesystem with a capped `/tmp`.
 
 Every download the installer makes (`get.docker.com` and the signed release) uses `curl --proto '=https'`,
 which every supported distro's curl has (since 7.21.0, 2010).

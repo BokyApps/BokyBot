@@ -494,11 +494,9 @@ function Root() {
                     </>
                   ) : null,
                   // OB-59: profile memory moved into the wiki, so Settings → Memory is the
-                  // pointer to the Wiki tab and long-term memory. U-13's USER.md/MEMORY.md
-                  // editors and SEC-25's pending list are gone.
-                  memory: phase.client ? (
-                    <MemorySection client={phase.client} />
-                  ) : null,
+                  // pointer to the Wiki tab. U-13's USER.md/MEMORY.md editors and SEC-25's
+                  // pending list are gone.
+                  memory: phase.client ? <MemorySection /> : null,
                   devices: phase.client ? (
                     // OB-44: the whole Devices screen, at the top of its Settings section,
                     // gated by the same feature switch that used to hide the tab.

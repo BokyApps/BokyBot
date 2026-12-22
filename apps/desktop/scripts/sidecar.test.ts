@@ -92,7 +92,7 @@ describe("sidecar CLI flags and compile arguments", () => {
 });
 
 describe("stageHubResources", () => {
-  test("stages UI, skills, platform wiki, registry, recipes, mnemosyne requirements, and WASM notices", () => {
+  test("stages UI, skills, platform wiki, registry, recipes, and WASM notices", () => {
     const uiDist = join(REPO, "packages", "ui", "dist");
     const createdStubUi = !existsSync(join(uiDist, "index.html"));
     if (createdStubUi) {
@@ -108,7 +108,6 @@ describe("stageHubResources", () => {
       stageHubResources(REPO, out);
       expect(existsSync(join(out, "ui", "index.html"))).toBe(true);
       expect(existsSync(join(out, "registry", "index.json"))).toBe(true);
-      expect(existsSync(join(out, "mnemosyne.requirements.txt"))).toBe(true);
       expect(existsSync(join(out, "wasm", "THIRD_PARTY_LICENSES.md"))).toBe(
         true,
       );

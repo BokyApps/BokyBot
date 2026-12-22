@@ -126,7 +126,6 @@ function fakeHub(overrides: Record<string, (params: unknown) => unknown> = {}) {
       pages: [{ slug: "home", title: "Home", summary: HOSTILE }],
     }),
     "wiki.pending": () => ({ writes: [] }),
-    "recall.list": () => ({ provider: null, editable: false, memories: [] }),
     "registry.list": () => ({
       entries: [
         {

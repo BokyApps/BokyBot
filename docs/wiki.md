@@ -27,7 +27,7 @@ is yours to edit; it starts with sensible defaults.
 | `wiki_write` | Creates or replaces a page. The index and log update themselves. |
 | `wiki_ingest` | Keeps a source as given; the bot then folds it into the pages it touches. |
 
-Every bot that has `memory_search` has these tools, and the starter bots have them by default.
+The starter bots have these tools by default.
 They are only offered to the user's own bots: a bot someone shared with you can't read or
 write your wiki.
 
