@@ -365,3 +365,90 @@ describe("RA-11 gui-setup escapes the unit's values for systemd", () => {
     expect(runner.calls).toEqual([]);
   });
 });
+
+describe("Windows and macOS gui-setup", () => {
+  test("Windows gui-setup passes executable over stdin JSON to EncodedCommand PowerShell (zero interpolation)", async () => {
+    const out = io();
+    const calls: Array<{ cmd: readonly string[]; stdin?: string }> = [];
+    const code = await main([], {
+      home: home(),
+      env: {},
+      io: out,
+      platform: "win32",
+      execPath: "C:\\Users\\Alice\\AppData\\Local\\BokyBot\\bokybot-node.exe",
+      run: async (cmd, opts) => {
+        calls.push({
+          cmd,
+          ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
+        });
+        return { code: 0 };
+      },
+    });
+    expect(code).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.cmd[0]).toBe("powershell.exe");
+    expect(calls[0]?.cmd).toContain("-EncodedCommand");
+    expect(JSON.parse(calls[0]?.stdin ?? "{}")).toEqual({
+      executable: "C:\\Users\\Alice\\AppData\\Local\\BokyBot\\bokybot-node.exe",
+    });
+    expect(out.text()).toContain("BokyBotGuiHelper");
+
+    const offCalls: (readonly string[])[] = [];
+    const offCode = await main(["--off"], {
+      home: home(),
+      env: {},
+      io: io(),
+      platform: "win32",
+      run: async (cmd) => {
+        offCalls.push(cmd);
+        return { code: 0 };
+      },
+    });
+    expect(offCode).toBe(0);
+    expect(offCalls[0]?.[0]).toBe("powershell.exe");
+  });
+
+  test("macOS gui-setup writes XML-escaped LaunchAgent plist and supports --off", async () => {
+    const root = home();
+    const out = io();
+    const runner = recorder();
+    const code = await main([], {
+      home: root,
+      env: {},
+      io: out,
+      platform: "darwin",
+      execPath: "/Applications/BokyBot & Co/bokybot-node",
+      run: runner.run,
+    });
+    expect(code).toBe(0);
+    const plist = join(
+      root,
+      "Library",
+      "LaunchAgents",
+      "rocks.myburgh.bokybot.gui-helper.plist",
+    );
+    expect(existsSync(plist)).toBe(true);
+    const xml = readFileSync(plist, "utf8");
+    expect(xml).toContain("/Applications/BokyBot &amp; Co/bokybot-node");
+    expect(xml).toContain("<string>gui-helper</string>");
+    expect(runner.calls).toEqual([
+      ["launchctl", "setenv", "BOKY_GUI", "on"],
+      ["launchctl", "load", "-w", plist],
+    ]);
+
+    const offRunner = recorder();
+    const offCode = await main(["--off"], {
+      home: root,
+      env: {},
+      io: io(),
+      platform: "darwin",
+      run: offRunner.run,
+    });
+    expect(offCode).toBe(0);
+    expect(existsSync(plist)).toBe(false);
+    expect(offRunner.calls).toEqual([
+      ["launchctl", "unload", "-w", plist],
+      ["launchctl", "unsetenv", "BOKY_GUI"],
+    ]);
+  });
+});

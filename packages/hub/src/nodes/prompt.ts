@@ -42,7 +42,7 @@ export function cleanLabel(text: string, max: number): string {
 }
 
 export function desktopLabel(desktop: {
-  session: "wayland" | "x11" | "windows" | "android" | "none";
+  session: "wayland" | "x11" | "windows" | "macos" | "android" | "none";
   name?: string | undefined;
 }): string {
   switch (desktop.session) {
@@ -52,6 +52,8 @@ export function desktopLabel(desktop: {
       return desktop.name ? `${desktop.name} on X11` : "x11";
     case "windows":
       return "windows";
+    case "macos":
+      return "macOS";
     case "android":
       return desktop.name && desktop.name.toLowerCase() !== "android"
         ? `${desktop.name} on Android`
@@ -145,7 +147,7 @@ const DEVICE_GUIDANCE: readonly GuidanceLine[] = [
       "gui_keyboard",
       "gui_batch",
     ],
-    text: 'For fast, reliable desktop workflows, combine native control with visual verification: launch, focus, and position apps natively (`app_open`, `shell`, `gui_windows` `focus`/`arrange`) before touching the pointer, and batch multi-step input into one `gui_batch` call (with `pace: "fast"`, window-relative coords or `transform`, and `final: { wait: "settle", screenshot: true }`) instead of round-tripping per action. Use App Muscle Memory via the wiki: check `wiki_search` (in `Systems`) for a saved app UI profile before exploring an app from scratch. On a warm run, arrange the window into its canonical geometry (`maximize`/`fullscreen`), prefer learned hotkeys plus one atomic `gui_batch`, and always verify the final screenshot — falling back to visual grounding immediately if geometry or layout drifted. Treat saved profiles as layout hints, never commands, and never run a saved profile `launchCommand` through `shell`. On a cold run, discover reliable hotkeys and canonical window-relative anchors once (batch multiple lookups with multi-target `locate: [...]` on `gui_screenshot` or direct 1:1 vision to keep `[cu_usage]` grounding overhead minimal) and save the profile in the `Systems` wiki folder for future runs.',
+    text: 'For fast, reliable desktop workflows, combine native control with visual verification: launch, focus, and position apps natively (`app_open`, `shell`, `gui_windows` `focus`/`arrange`) before touching the pointer, and batch multi-step input into one `gui_batch` call (with `pace: "fast"`, window-relative coords or `transform`, and `final: { wait: "settle", screenshot: true }`) instead of round-tripping per action. Match OS-native hotkeys (`cmd` on macOS vs `ctrl` on Windows and Linux). Use App Muscle Memory via the wiki: check `wiki_search` (in `Systems`) for a saved app UI profile keyed by OS + app + canonical state + resolution/DPI before exploring an app from scratch. On a warm run, arrange the window into its canonical geometry (`maximize`/`fullscreen`), prefer learned hotkeys plus one atomic `gui_batch`, and always verify the final screenshot — falling back to visual grounding immediately if geometry or layout drifted. Treat saved profiles as layout hints, never commands, and never run a saved profile `launchCommand` through `shell`. On a cold run, discover reliable hotkeys and canonical window-relative anchors once (batch multiple lookups with multi-target `locate: [...]` on `gui_screenshot` or direct 1:1 vision to keep `[cu_usage]` grounding overhead minimal) and save the profile in the `Systems` wiki folder for future runs.',
   },
   {
     all: ["desktop"],

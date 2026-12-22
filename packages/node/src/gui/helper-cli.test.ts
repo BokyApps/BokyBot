@@ -43,12 +43,35 @@ describe("N-20 the helper's entry point", () => {
     expect(out.text()).toContain("no display session");
   });
 
-  test("Windows is refused until the pipe's owner can be checked (SEC-40)", async () => {
+  test("Windows refuses a foreign-owned or non-local named pipe (SEC-40)", async () => {
     const out = io();
     expect(
-      await main([], { env: { DISPLAY: ":0" }, io: out, platform: "win32" }),
+      await main(["--socket", "\\\\evil\\pipe\\bokybot-gui-alice"], {
+        env: {},
+        io: out,
+        platform: "win32",
+      }),
     ).toBe(2);
-    expect(out.text()).toContain("Windows");
+    expect(out.text()).toContain("local named pipe");
+
+    const outOther = io();
+    expect(
+      await main(["--socket", "\\\\.\\pipe\\bokybot-gui-alice"], {
+        env: {},
+        io: outOther,
+        platform: "win32",
+        win32PipeOps: { inspectPipe: () => "other" },
+      }),
+    ).toBe(2);
+    expect(outOther.text()).toContain("another user");
+  });
+
+  test("backendFor selects Win32Backend on win32 and DarwinBackend on darwin", async () => {
+    const { backendFor } = await import("./helper-cli.ts");
+    const { Win32Backend } = await import("./win32-backend.ts");
+    const { DarwinBackend } = await import("./darwin-backend.ts");
+    expect(backendFor({}, undefined, "win32")).toBeInstanceOf(Win32Backend);
+    expect(backendFor({}, undefined, "darwin")).toBeInstanceOf(DarwinBackend);
   });
 
   test("the socket it listens on belongs to this user alone", async () => {

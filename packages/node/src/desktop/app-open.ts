@@ -206,6 +206,8 @@ export function sessionLabel(session: DesktopSession): string {
       return session.name ? `${session.name} on X11` : "X11";
     case "windows":
       return "Windows";
+    case "macos":
+      return "macOS";
     case "none":
       return "no desktop";
   }

@@ -25,6 +25,9 @@ export const CanonicalWindowStateSchema = z.enum([
 ]);
 export type CanonicalWindowState = z.infer<typeof CanonicalWindowStateSchema>;
 
+export const AppMemoryOsSchema = z.enum(["linux", "windows", "darwin"]);
+export type AppMemoryOs = z.infer<typeof AppMemoryOsSchema>;
+
 export const DisplaySizeSchema = z.object({
   width: z.number().int().positive().max(MAX_DIMENSION_PX),
   height: z.number().int().positive().max(MAX_DIMENSION_PX),
@@ -83,6 +86,7 @@ export const AppHotkeyChordSchema = z
 export const AppMuscleMemorySchema = z.object({
   appId: z.string().trim().min(1).max(120),
   displayName: z.string().trim().min(1).max(160),
+  os: AppMemoryOsSchema.optional(),
   launchCommand: z.array(z.string().min(1).max(256)).min(1).max(32).optional(),
   canonicalState: CanonicalWindowStateSchema,
   displaySize: DisplaySizeSchema.optional(),
@@ -113,6 +117,8 @@ export interface GeometryMatchOptions {
   displayTolerancePx?: number;
   /** Allowed DPI scale delta when both scales are known. Default 0.01. */
   scaleTolerance?: number;
+  /** Current host OS (`"linux" | "windows" | "darwin"`), checked when profile sets `os`. */
+  os?: AppMemoryOs;
 }
 
 export interface GeometryMatchResult {
@@ -120,8 +126,11 @@ export interface GeometryMatchResult {
   reason?: string;
 }
 
-/** Derives a clean, lowercase wiki page slug for an app UI profile. */
-export function appMemoryWikiSlug(appId: string): string {
+/**
+ * Derives a clean, lowercase wiki page slug for an app UI profile, optionally scoped by OS
+ * (`app-ui-<os>-<slug>`) so Linux, Windows, and macOS layouts/hotkeys never collide.
+ */
+export function appMemoryWikiSlug(appId: string, os?: AppMemoryOs): string {
   const slug = appId
     .normalize("NFKC")
     .toLowerCase()
@@ -129,7 +138,8 @@ export function appMemoryWikiSlug(appId: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 64)
     .replace(/-+$/, "");
-  return `app-ui-${slug || "app"}`;
+  const cleanApp = slug || "app";
+  return os !== undefined ? `app-ui-${os}-${cleanApp}` : `app-ui-${cleanApp}`;
 }
 
 function sanitizeLine(value: string): string {
@@ -160,6 +170,7 @@ export function formatAppMuscleMemoryMarkdown(
     "",
     "## Overview",
     `- App ID: \`${sanitizeLine(profile.appId)}\``,
+    ...(profile.os !== undefined ? [`- OS: \`${profile.os}\``] : []),
     `- Canonical window state: \`${profile.canonicalState}\``,
   ];
 
@@ -331,6 +342,17 @@ export function isProfileGeometryMatch(
     return { match: false, reason: "invalid window bounds" };
   }
   const b = validBounds.data;
+
+  if (
+    profile.os !== undefined &&
+    options.os !== undefined &&
+    profile.os !== options.os
+  ) {
+    return {
+      match: false,
+      reason: `OS changed (expected ${profile.os}, got ${options.os})`,
+    };
+  }
 
   const windowTol = options.windowTolerancePx ?? DEFAULT_WINDOW_TOLERANCE_PX;
   const displayTol = options.displayTolerancePx ?? DEFAULT_DISPLAY_TOLERANCE_PX;

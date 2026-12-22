@@ -63,6 +63,7 @@ export interface SetupCommandResult {
 /** Runs one command without a shell. Injected so a test never touches systemd. */
 export type SetupRunner = (
   cmd: readonly string[],
+  options?: { stdin?: string },
 ) => Promise<SetupCommandResult>;
 
 export interface SetupIo {
@@ -91,11 +92,12 @@ export interface SetupOptions {
 
 const encoder = new TextEncoder();
 
-const defaultRun: SetupRunner = async (cmd) => {
+const defaultRun: SetupRunner = async (cmd, options) => {
   try {
     const proc = Bun.spawn({
       cmd: [...cmd],
-      stdin: "ignore",
+      stdin:
+        options?.stdin === undefined ? "ignore" : encoder.encode(options.stdin),
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -280,14 +282,169 @@ async function step(
   run: SetupRunner,
   io: SetupIo,
   cmd: readonly string[],
+  options?: { stdin?: string },
 ): Promise<boolean> {
-  const result = await run(cmd);
+  const result = await run(cmd, options);
   if (result.code === 0) return true;
   const detail = (result.stderr ?? "").trim().slice(0, 400);
   io.err(
     `bokybot-node: \`${cmd.join(" ")}\` failed${detail === "" ? "" : `: ${detail}`}\n`,
   );
   return false;
+}
+
+const WIN32_HELPER_TASK = "BokyBotGuiHelper";
+const WIN32_NODE_TASK = "BokyBotNode";
+const DARWIN_HELPER_LABEL = "rocks.myburgh.bokybot.gui-helper";
+
+const WIN32_SETUP_ON_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$raw = [Console]::In.ReadToEnd()",
+  "$cfg = $raw | ConvertFrom-Json",
+  "$exe = [string]$cfg.executable",
+  "[Environment]::SetEnvironmentVariable('BOKY_GUI', 'on', 'User')",
+  "$action = New-ScheduledTaskAction -Execute $exe -Argument 'gui-helper'",
+  "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME",
+  "$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited",
+  "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)",
+  `Register-ScheduledTask -TaskName '${WIN32_HELPER_TASK}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'BokyBot per-user GUI helper' -Force | Out-Null`,
+  `Start-ScheduledTask -TaskName '${WIN32_HELPER_TASK}'`,
+  `if (Get-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '${WIN32_NODE_TASK}' }`,
+].join("\n");
+
+const WIN32_SETUP_OFF_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "[Environment]::SetEnvironmentVariable('BOKY_GUI', $null, 'User')",
+  `if (Get-ScheduledTask -TaskName '${WIN32_HELPER_TASK}' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName '${WIN32_HELPER_TASK}' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName '${WIN32_HELPER_TASK}' -Confirm:$false }`,
+  `if (Get-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '${WIN32_NODE_TASK}' }`,
+].join("\n");
+
+function encodePsUtf16(script: string): string {
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+function xmlEscape(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function darwinHelperPlist(executable: string): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${DARWIN_HELPER_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xmlEscape(executable)}</string>
+    <string>gui-helper</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+`;
+}
+
+async function runWindowsSetup(
+  off: boolean,
+  options: SetupOptions,
+  run: SetupRunner,
+  io: SetupIo,
+): Promise<number> {
+  if (off) {
+    const ok = await step(run, io, [
+      "powershell.exe",
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      encodePsUtf16(WIN32_SETUP_OFF_SCRIPT),
+    ]);
+    io.out(
+      `bokybot-node: turned off Windows GUI control.\n  removed task: ${WIN32_HELPER_TASK}\n  cleared user env: BOKY_GUI\n`,
+    );
+    return ok ? 0 : 1;
+  }
+  const executable = installedBinary(options);
+  if (executable === undefined) {
+    io.err(
+      "bokybot-node: gui-setup must run from the installed binary, so the scheduled task can start it; run 'bokybot-node gui-setup' instead of a source checkout\n",
+    );
+    return 2;
+  }
+  if (hasControlCharacter(executable)) {
+    io.err(
+      "bokybot-node: the installed binary's path contains a control character; nothing was written\n",
+    );
+    return 2;
+  }
+  const ok = await step(
+    run,
+    io,
+    [
+      "powershell.exe",
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      encodePsUtf16(WIN32_SETUP_ON_SCRIPT),
+    ],
+    { stdin: JSON.stringify({ executable }) },
+  );
+  io.out(
+    `bokybot-node: installed Windows GUI control for this user.\n  helper task:    ${WIN32_HELPER_TASK}\n  screen control: BOKY_GUI=on (User environment)\n`,
+  );
+  return ok ? 0 : 1;
+}
+
+async function runDarwinSetup(
+  off: boolean,
+  home: string,
+  options: SetupOptions,
+  run: SetupRunner,
+  io: SetupIo,
+): Promise<number> {
+  const agentsDir = join(home, "Library", "LaunchAgents");
+  const plistPath = join(agentsDir, `${DARWIN_HELPER_LABEL}.plist`);
+  if (off) {
+    await step(run, io, ["launchctl", "unload", "-w", plistPath]);
+    await rm(plistPath, { force: true });
+    const ok = await step(run, io, ["launchctl", "unsetenv", "BOKY_GUI"]);
+    io.out(
+      `bokybot-node: turned off macOS GUI control.\n  removed ${plistPath}\n  unset BOKY_GUI in launchd.\n`,
+    );
+    return ok ? 0 : 1;
+  }
+  const executable = installedBinary(options);
+  if (executable === undefined) {
+    io.err(
+      "bokybot-node: gui-setup must run from the installed binary, so launchd can start it; run 'bokybot-node gui-setup' instead of a source checkout\n",
+    );
+    return 2;
+  }
+  if (hasControlCharacter(executable)) {
+    io.err(
+      "bokybot-node: the installed binary's path contains a control character; nothing was written\n",
+    );
+    return 2;
+  }
+  await mkdir(agentsDir, { recursive: true, mode: 0o755 });
+  await write(plistPath, darwinHelperPlist(executable), 0o644);
+  let ok = true;
+  ok = (await step(run, io, ["launchctl", "setenv", "BOKY_GUI", "on"])) && ok;
+  ok = (await step(run, io, ["launchctl", "load", "-w", plistPath])) && ok;
+  io.out(
+    `bokybot-node: installed macOS GUI control for this user.\n  LaunchAgent:    ${plistPath}\n  screen control: BOKY_GUI=on (launchd)\n  Grant Accessibility and Screen Recording permissions in System Settings > Privacy & Security.\n`,
+  );
+  return ok ? 0 : 1;
 }
 
 /**
@@ -318,12 +475,18 @@ export async function main(
     );
     return 2;
   }
+  const home = options.home ?? homedir();
+  if (platform === "win32") {
+    return runWindowsSetup(off, options, run, io);
+  }
+  if (platform === "darwin") {
+    return runDarwinSetup(off, home, options, run, io);
+  }
   if (platform !== "linux") {
-    io.err("bokybot-node: gui-setup is for Linux desktops\n");
+    io.err("bokybot-node: gui-setup is not supported on this platform\n");
     return 2;
   }
 
-  const home = options.home ?? homedir();
   const paths = pathsFor(home, env);
   const desktop: DesktopKind = detectDesktop(env);
   const gnome = desktop === "gnome";

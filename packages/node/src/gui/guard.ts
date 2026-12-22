@@ -46,6 +46,8 @@ export const DEFAULT_DENY_APPS: readonly string[] = [
   "passwordmanager",
   "keychain",
   "authenticator", // broad: any app calling itself an authenticator
+  "credentialuibroker", // Windows Hello / Credential Manager system prompt
+  "securityagent", // macOS SecurityAgent system authentication dialog
   // Banking and payment apps.
   "bank", // broad: matches "banker", "banking" — acceptable false positive
   "paypal",

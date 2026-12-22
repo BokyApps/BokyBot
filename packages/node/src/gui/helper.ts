@@ -49,6 +49,10 @@ import {
   MAX_LISTED,
   MAX_PNG_BYTES,
 } from "./def.ts";
+import {
+  verifyWin32PipeOwner,
+  type Win32PipeSecurityOps,
+} from "./win32-endpoint.ts";
 
 /** Handle for a semantic accessibility action on the helper wire. */
 export type GuiA11yHandle =
@@ -932,16 +936,20 @@ export function defaultGuiEndpoint(deps: EndpointEnv): string {
  * Whether this node may talk to whatever is listening at `endpoint` (S-05 §2: "checks the
  * peer's uid"). A local socket anyone may open is root-equivalent input for this machine, so
  * on POSIX the file must be a socket, owned by this very uid, with no group or other access,
- * in a directory nobody else can write. On Windows a pipe name is global, so any local
- * process could create it first and be sent what the model types; until the node can check
- * the pipe server's SID (SEC-40) it is refused, and GUI control stays off there.
+ * in a directory nobody else can write. On Windows (`win32`) a pipe name is machine-wide,
+ * so SEC-40 verifies BOTH the pipe object owner SID (`GetSecurityInfo`) and the pipe server
+ * process token user SID (`GetNamedPipeServerProcessId` + `EqualSid`) match the current user,
+ * failing closed on any foreign pipe, UNC path, or missing server.
  */
 export function checkGuiEndpoint(
   endpoint: string,
   platform: NodeJS.Platform,
   uid: number | undefined,
+  win32PipeOps?: Win32PipeSecurityOps | null,
 ): boolean {
-  if (platform === "win32") return false;
+  if (platform === "win32") {
+    return verifyWin32PipeOwner(endpoint, win32PipeOps);
+  }
   if (uid === undefined) return false;
   let info: ReturnType<typeof statSync>;
   try {

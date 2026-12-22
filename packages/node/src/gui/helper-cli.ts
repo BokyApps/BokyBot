@@ -19,6 +19,7 @@ import { chmodSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { consoleLogger } from "../log.ts";
+import { DarwinBackend } from "./darwin-backend.ts";
 import {
   callHelper,
   defaultGuiEndpoint,
@@ -30,6 +31,12 @@ import { X11Backend } from "./helper-backend.ts";
 import { startHelperServer } from "./helper-server.ts";
 import { OverrideMonitor } from "./override.ts";
 import { WaylandBackend } from "./wayland-backend.ts";
+import { Win32Backend } from "./win32-backend.ts";
+import {
+  inspectWin32PipeEndpoint,
+  WIN32_PIPE_RE,
+  type Win32PipeSecurityOps,
+} from "./win32-endpoint.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -73,6 +80,10 @@ export interface HelperCliOptions {
   waitFor?: (stop: () => void) => Promise<void>;
   /** Injectable transport for `--panic` / `--resume` subcommands. */
   transport?: HelperTransport;
+  /** Injectable Windows named-pipe ownership checker (for tests). */
+  win32PipeOps?: Win32PipeSecurityOps | null;
+  /** Injectable backend override (for tests). */
+  backend?: GuiBackend;
 }
 
 /**
@@ -96,12 +107,6 @@ export async function main(
   if (argv.includes("-h") || argv.includes("--help")) {
     io.out(HELP);
     return 0;
-  }
-  if (platform === "win32") {
-    // The node refuses a Windows pipe until it can check the server's SID (SEC-40),
-    // so a helper here would be a socket nobody may talk to.
-    io.err("bokybot-gui-helper: Windows is not supported yet (SEC-40)\n");
-    return 2;
   }
 
   const isPanic = argv.includes("--panic");
@@ -135,7 +140,7 @@ export async function main(
   }
 
   const override = new OverrideMonitor();
-  const backend = backendFor(env, override);
+  const backend = options.backend ?? backendFor(env, override, platform);
   if (backend === null) {
     io.err(
       "bokybot-gui-helper: no display session: set WAYLAND_DISPLAY (Wayland) or DISPLAY (X11)\n",
@@ -144,26 +149,54 @@ export async function main(
   }
 
   const socket = socketPath(argv, env, platform, uid);
-  try {
-    prepare(socket, uid);
-  } catch (e) {
-    io.err(`bokybot-gui-helper: cannot use ${socket}: ${message(e)}\n`);
-    return 2;
+  const isWin32Pipe = platform === "win32";
+  if (isWin32Pipe) {
+    if (!WIN32_PIPE_RE.test(socket)) {
+      io.err(
+        `bokybot-gui-helper: cannot use ${socket}: Windows endpoint must be a local named pipe (\\\\.\\pipe\\...)\n`,
+      );
+      return 2;
+    }
+    const existing = inspectWin32PipeEndpoint(socket, options.win32PipeOps);
+    if (existing === "other") {
+      io.err(
+        `bokybot-gui-helper: cannot use ${socket}: that pipe belongs to another user\n`,
+      );
+      return 2;
+    }
+  } else {
+    try {
+      prepare(socket, uid);
+    } catch (e) {
+      io.err(`bokybot-gui-helper: cannot use ${socket}: ${message(e)}\n`);
+      return 2;
+    }
   }
 
   const logger = consoleLogger("info");
   if (backend instanceof X11Backend) backend.start();
+  if (backend instanceof Win32Backend) backend.start();
+  if (backend instanceof DarwinBackend) backend.start();
   const server = startHelperServer({
     endpoint: socket,
     backend,
     override,
   });
-  // The node's own check refuses a socket anyone but this uid may open.
-  chmodSync(socket, 0o600);
+  // On POSIX, the node's own check refuses a socket anyone but this uid may open.
+  if (!isWin32Pipe) {
+    chmodSync(socket, 0o600);
+  }
   io.out(`bokybot-gui-helper: listening on ${socket}\n`);
   logger.info("gui helper started", {
     socket,
-    backend: backend instanceof WaylandBackend ? "wayland" : "x11",
+    backend:
+      backend instanceof WaylandBackend
+        ? "wayland"
+        : backend instanceof Win32Backend
+          ? "win32"
+          : backend instanceof DarwinBackend
+            ? "darwin"
+            : "x11",
   });
 
   const stop = () => {
@@ -171,14 +204,20 @@ export async function main(
     server.stop();
     if (backend instanceof WaylandBackend) backend.close();
     if (backend instanceof X11Backend) backend.stop();
-    rmSync(socket, { force: true });
+    if (backend instanceof Win32Backend) backend.stop();
+    if (backend instanceof DarwinBackend) backend.stop();
+    if (!isWin32Pipe) {
+      rmSync(socket, { force: true });
+    }
   };
   const unsubTrip = override.addTripListener(() => {
     // Release active capture streams / SHM segments immediately on physical override
-    // or panic while keeping the helper socket AND the X11 xinput kill-switch watcher
+    // or panic while keeping the helper socket AND the kill-switch watcher
     // alive for `--resume` and subsequent trips.
     if (backend instanceof WaylandBackend) backend.releaseCapture();
     if (backend instanceof X11Backend) backend.releaseCapture();
+    if (backend instanceof Win32Backend) backend.releaseCapture();
+    if (backend instanceof DarwinBackend) backend.releaseCapture();
   });
   const wait = options.waitFor ?? defaultWait;
   await wait(stop);
@@ -186,13 +225,25 @@ export async function main(
 }
 
 /**
- * The backend for this session: Wayland whenever the session has one, even with
- * `DISPLAY` set (on Ubuntu GNOME that is XWayland), then X11, then nothing.
+ * The backend for this session: native Win32 on Windows, native CoreGraphics/AX on macOS,
+ * Wayland whenever a Linux session has one (even with `DISPLAY` set — on GNOME that is
+ * XWayland), then X11, then nothing.
  */
 export function backendFor(
   env: Env,
   override?: OverrideMonitor,
+  platform: NodeJS.Platform = process.platform,
 ): GuiBackend | null {
+  if (platform === "win32") {
+    return new Win32Backend({
+      ...(override !== undefined ? { override } : {}),
+    });
+  }
+  if (platform === "darwin") {
+    return new DarwinBackend({
+      ...(override !== undefined ? { override } : {}),
+    });
+  }
   const wayland =
     (env.WAYLAND_DISPLAY !== undefined && env.WAYLAND_DISPLAY !== "") ||
     (env.XDG_SESSION_TYPE ?? "").toLowerCase() === "wayland";

@@ -32,7 +32,12 @@ export const DESKTOP_ENV_NAMES = [
   "XDG_DATA_DIRS",
 ] as const;
 
-export type DesktopSessionKind = "wayland" | "x11" | "windows" | "none";
+export type DesktopSessionKind =
+  | "wayland"
+  | "x11"
+  | "windows"
+  | "macos"
+  | "none";
 
 export interface DesktopSession {
   /** How (and whether) a window can reach a screen. */
@@ -165,6 +170,7 @@ async function discover(
   // logon with `LogonType Interactive` (install/node.ps1), so it is already in the user's
   // session and a child it starts can show a window.
   if (platform === "win32") return { session: "windows", env: {} };
+  if (platform === "darwin") return { session: "macos", env: {} };
   if (platform !== "linux") return { session: "none", env: {} };
 
   const source = options.env ?? process.env;

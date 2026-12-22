@@ -609,4 +609,43 @@ describe("device handles", () => {
     const twice = [...handles, ...handles];
     expect(resolveDeviceHandle(twice, "alpha-box")).toBeNull();
   });
+
+  test("desktopLabel formats macOS and GUI guidance includes OS-native hotkey and OS-keyed profile hints", () => {
+    expect(desktopLabel({ session: "macos" })).toBe("macOS");
+    const prompt = renderDevicePrompt(
+      [
+        {
+          handle: "macbook",
+          device: device({
+            name: "MacBook",
+            info: {
+              os: "darwin",
+              arch: "arm64",
+              hostname: "macbook.local",
+              username: "sarel",
+              homeDir: "/Users/sarel",
+              shells: ["zsh"],
+              tools: [],
+              memoryMb: 16_384,
+              cpuCount: 8,
+              desktop: { session: "macos" },
+            },
+          }),
+          shared: false,
+        },
+      ],
+      {
+        tools: new Set([
+          "gui_windows",
+          "gui_screenshot",
+          "gui_mouse",
+          "gui_keyboard",
+          "gui_batch",
+        ]),
+      },
+    );
+    expect(prompt).toContain('"desktop":"macOS"');
+    expect(prompt).toContain("`cmd` on macOS vs `ctrl` on Windows and Linux");
+    expect(prompt).toContain("OS + app + canonical state + resolution/DPI");
+  });
 });

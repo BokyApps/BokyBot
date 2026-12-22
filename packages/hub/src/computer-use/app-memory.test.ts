@@ -264,4 +264,37 @@ describe("isProfileGeometryMatch", () => {
       ).match,
     ).toBe(false);
   });
+
+  test("keys wiki slugs and validates OS match across linux, windows, and darwin", () => {
+    expect(appMemoryWikiSlug("krita", "windows")).toBe("app-ui-windows-krita");
+    expect(appMemoryWikiSlug("krita", "darwin")).toBe("app-ui-darwin-krita");
+    expect(appMemoryWikiSlug("krita", "linux")).toBe("app-ui-linux-krita");
+
+    const macProfile = AppMuscleMemorySchema.parse({
+      ...SAMPLE_PROFILE,
+      os: "darwin",
+      hotkeys: { save: ["cmd", "s"] },
+    });
+    const md = formatAppMuscleMemoryMarkdown(macProfile);
+    expect(md).toContain("- OS: `darwin`");
+    expect(parseAppMuscleMemory(md)).toEqual(macProfile);
+
+    expect(
+      isProfileGeometryMatch(
+        macProfile,
+        { x: 0, y: 0, width: 1920, height: 1040 },
+        { width: 1920, height: 1080, scale: 1 },
+        { os: "darwin" },
+      ),
+    ).toEqual({ match: true });
+
+    const osMismatch = isProfileGeometryMatch(
+      macProfile,
+      { x: 0, y: 0, width: 1920, height: 1040 },
+      { width: 1920, height: 1080, scale: 1 },
+      { os: "windows" },
+    );
+    expect(osMismatch.match).toBe(false);
+    expect(osMismatch.reason).toContain("OS changed");
+  });
 });

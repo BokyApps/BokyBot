@@ -34,6 +34,8 @@ export { UIA_RUNTIME_ID_RE } from "./helper.ts";
 export const UIA_TREE_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes",
+  // Enable Per-Monitor V2 DPI Awareness so UIA BoundingRectangle matches Win32 BitBlt/SendInput 1:1 on 125%/150%/200% displays.
+  'try { Add-Type -Namespace BokyDpi -Name Native -MemberDefinition \'[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr dpiContext); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();\' -ErrorAction SilentlyContinue; if (-not [BokyDpi.Native]::SetProcessDpiAwarenessContext([System.IntPtr](-4))) { [void][BokyDpi.Native]::SetProcessDPIAware() } } catch {}',
   "$raw = [Console]::In.ReadToEnd()",
   "$cfg = if ($raw) { $raw | ConvertFrom-Json } else { [pscustomobject]@{} }",
   "$maxNodes = if ($cfg.maxNodes) { [int]$cfg.maxNodes } else { 200 }",

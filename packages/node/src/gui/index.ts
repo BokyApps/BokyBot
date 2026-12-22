@@ -18,6 +18,26 @@ export {
   resolveWindowPoint,
 } from "./batch.ts";
 export {
+  DarwinBackend,
+  type DarwinBackendOptions,
+} from "./darwin-backend.ts";
+export {
+  cgImageBytesToRgba,
+  DARWIN_ESCAPE_KEYCODE,
+  DARWIN_FLAG_ALTERNATE,
+  DARWIN_FLAG_COMMAND,
+  DARWIN_FLAG_CONTROL,
+  DARWIN_FLAG_SHIFT,
+  DARWIN_KEYCODES,
+  DARWIN_MODIFIER_FLAGS,
+  type DarwinCapturedFrame,
+  type DarwinMouseEventKind,
+  type DarwinNativeApi,
+  type DarwinRawDisplay,
+  type DarwinRawWindow,
+  loadDarwinNativeApi,
+} from "./darwin-native.ts";
+export {
   BATCH_ESCAPE_GAP_MS,
   BATCH_WINDOW_RECHECK_MS,
   DEFAULT_BATCH_DEADLINE_MS,
@@ -285,6 +305,38 @@ export {
   type WaylandVirtualInputOptions,
   waylandSocketPath,
 } from "./wayland-input.ts";
+export {
+  Win32Backend,
+  type Win32BackendOptions,
+} from "./win32-backend.ts";
+export {
+  encodeWin32Utf16Z,
+  inspectWin32PipeEndpoint,
+  verifyWin32PipeOwner,
+  WIN32_PIPE_RE,
+  type Win32PipeOwnership,
+  type Win32PipeSecurityOps,
+} from "./win32-endpoint.ts";
+export {
+  bgraToRgbaInPlace,
+  buildWin32KeyInputBuffer,
+  buildWin32MouseInputBuffer,
+  decodeWin32Utf16Z,
+  extractWin32AppName,
+  isWin32WindowFullscreen,
+  loadWin32NativeApi,
+  sanitizeWin32DisplayId,
+  toWin32AbsoluteCoords,
+  WIN32_EXTENDED_VKS,
+  WIN32_INPUT_SIZE,
+  WIN32_VK,
+  type Win32KeyEvent,
+  type Win32MouseEvent,
+  type Win32NativeApi,
+  type Win32RawDisplay,
+  type Win32RawWindow,
+  type Win32Rect,
+} from "./win32-native.ts";
 export {
   MAX_DISPLAYS,
   MAX_WINDOW_LIST_BYTES,

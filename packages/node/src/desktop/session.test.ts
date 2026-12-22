@@ -132,8 +132,15 @@ describe("desktopSession", () => {
     expect(ran).toBe(false);
   });
 
-  test("other platforms are none", async () => {
+  test("macOS reports the macos desktop session", async () => {
     expect(await desktopSession({ platform: "darwin" })).toEqual({
+      session: "macos",
+      env: {},
+    });
+  });
+
+  test("other platforms are none", async () => {
+    expect(await desktopSession({ platform: "freebsd" })).toEqual({
       session: "none",
       env: {},
     });
