@@ -748,6 +748,54 @@ describe("F1 provider.test makes one tiny real call", () => {
     expect(JSON.parse(chat?.body ?? "{}").model).toBe("a");
   });
 
+  test("Google Gemini catalogs probe a curated working chat model instead of non-chat alphabetical entries", async () => {
+    const geminiModels = [
+      "models/antigravity-preview-05-2026",
+      "models/aqa",
+      "models/deep-research-preview-04-2026",
+      "models/gemini-2.5-flash",
+      "models/gemini-2.5-flash-image",
+      "models/gemini-3.5-flash-lite",
+      "models/gemini-decision-2",
+      "models/gemini-flash-latest",
+      ...Array.from({ length: 25 }, (_, i) => `models/extra-${i}`),
+    ];
+    const h = harness({
+      reply: (s) =>
+        s.url.endsWith("/chat/completions")
+          ? {
+              body: JSON.stringify({
+                choices: [{ message: { content: "Hi" } }],
+              }),
+            }
+          : {
+              body: JSON.stringify({
+                data: geminiModels.map((id) => ({ id })),
+              }),
+            },
+    });
+    const { provider } = await h.add(h.alice.user.id, {
+      name: "Google Gemini API",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    });
+    const result = await h.call(h.alice.user.id, "provider.test", {
+      providerId: provider.id,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.chat).toBeUndefined();
+    const chat = h.sent.find((s) => s.url.endsWith("/chat/completions"));
+    expect(JSON.parse(chat?.body ?? "{}").model).toBe(
+      "models/gemini-flash-latest",
+    );
+    expect(result.modelFilter?.mode).toBe("only");
+    expect(result.modelFilter?.ids).toContain("models/gemini-flash-latest");
+    expect(result.modelFilter?.ids).toContain("models/gemini-3.5-flash-lite");
+    expect(result.modelFilter?.ids).not.toContain("models/gemini-2.5-flash");
+    expect(result.modelFilter?.ids).not.toContain(
+      "models/antigravity-preview-05-2026",
+    );
+  });
+
   test("a bad key fails with the provider's status even though the list is public, echoes nothing, and keeps the stored list", async () => {
     const h = harness({
       reply: publicList({
