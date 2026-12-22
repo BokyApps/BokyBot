@@ -337,11 +337,14 @@ export function createBrains(options: BrainHandlerOptions): {
           if (
             brain?.kind === "api" &&
             brain.model &&
-            isOpenRouterDecisionModel(brain.model)
+            (isOpenRouterDecisionModel(brain.model) ||
+              /(?:^|\/)gemini-decision-/i.test(brain.model))
           )
             throw new RpcError(
               ErrorCode.InvalidParams,
-              "approval brain: OpenRouter Decision models use /api/v1/decisions and belong in the Computer Use brain slot",
+              isOpenRouterDecisionModel(brain.model)
+                ? "approval brain: OpenRouter Decision models use /api/v1/decisions and belong in the Computer Use brain slot"
+                : "approval brain: Gemini Decision models do not support chat completions and belong in the Computer Use brain slot",
             );
           let autoEnabled = false;
           storage.db.transaction(() => {

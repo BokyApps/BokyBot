@@ -16,6 +16,8 @@ import {
   type DeviceId,
   ErrorCode,
   type GitAccountId,
+  isChatModel,
+  isOpenRouterDecisionModel,
   type ModelRef,
   modelEnabled,
   NODE_FEATURE_SHELL_SUDO,
@@ -145,9 +147,13 @@ const preferredModels = [
   /gpt-5/i,
   /gpt-4\.1/i,
   /gpt-4o/i,
-  /gemini-2\.5/i,
+  /gemini-flash(?:-lite)?-latest$/i,
+  /gemini-3\.[5-9]-flash/i,
   /gemini-3/i,
-  /gemini-4/i,
+  /gemini-pro-latest$/i,
+  /gemini-4-(?:neon|helium|carbon|hydrogen)/i,
+  /gemini-4(?!-argon)/i,
+  /gemini-2\.5/i,
   /grok/i,
 ];
 
@@ -155,11 +161,15 @@ function approvalModel(provider: Provider): string | undefined {
   const enabled = provider.models.filter(
     (m) => m && modelEnabled(m, provider.modelFilter),
   );
-  const pool = enabled.length
+  const rawPool = enabled.length
     ? enabled
     : provider.modelFilter?.mode === "only"
       ? provider.modelFilter.ids
       : [];
+  const chatPool = rawPool.filter(
+    (m) => isChatModel(m) && !isOpenRouterDecisionModel(m),
+  );
+  const pool = chatPool.length > 0 ? chatPool : rawPool;
   for (const family of preferredModels) {
     const best = pool.find((m) => family.test(m));
     if (best) return best;

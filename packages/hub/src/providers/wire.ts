@@ -42,7 +42,8 @@ export const MAX_ERROR_BODY_BYTES = 16 * 1024;
 export const UTF8_DECODER = new TextDecoder();
 export const UTF8_LOSSY = new TextDecoder("utf-8", { fatal: false });
 export const UTF8_ENCODER = new TextEncoder();
-const RATE_LIMIT_RE = /rate_limit|overloaded|quota|capacity/i;
+const RATE_LIMIT_RE =
+  /rate_limit|overloaded|quota|capacity|resource_exhausted/i;
 export const rateLimitedCode = (code: string | undefined): LlmErrorCode =>
   code !== undefined && RATE_LIMIT_RE.test(code)
     ? "rate_limited"
@@ -80,10 +81,12 @@ export function safeErrorId(...candidates: unknown[]): string | undefined {
   return undefined;
 }
 
-export const errorCodeOf = (payload: unknown): string | undefined =>
-  isObject(payload) && isObject(payload.error)
-    ? safeErrorId(payload.error.code, payload.error.type)
+export const errorCodeOf = (payload: unknown): string | undefined => {
+  const root = Array.isArray(payload) ? payload[0] : payload;
+  return isObject(root) && isObject(root.error)
+    ? safeErrorId(root.error.code, root.error.type, root.error.status)
     : undefined;
+};
 
 export function validateBaseUrl(
   baseUrl: string,
