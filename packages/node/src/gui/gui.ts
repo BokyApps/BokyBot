@@ -1247,7 +1247,9 @@ async function batch(
       c.arranges > 0 ||
       c.clicks > 0 ||
       c.strokes > 0 ||
-      c.scrolls > 0
+      c.scrolls > 0 ||
+      c.keys > 0 ||
+      c.typedChars > 0
     ) {
       // The UI moved under any snapshotted refs: they are stale now.
       refStore.clearScope(scopeKey);

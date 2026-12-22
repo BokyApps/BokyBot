@@ -574,6 +574,11 @@ export async function runBatch(
               beforePoint: async (x, y, _index, listWindows) => {
                 checkAlive();
                 if (now() - listedAt >= BATCH_WINDOW_RECHECK_MS) {
+                  if (backend.pointerPosition !== undefined) {
+                    const live = await backend.pointerPosition();
+                    const drift = override.checkPointerDrift(live.x, live.y);
+                    if (!drift.ok) throw new BatchStop("user_intervened");
+                  }
                   await refresh(listWindows);
                 }
                 checkPoint({ x, y });

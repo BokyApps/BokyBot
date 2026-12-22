@@ -265,8 +265,28 @@ export function prepareGuiBatchPreview(args: Record<string, unknown>): {
     return { previewArgs: args, summary };
   }
 
+  const redactedSteps = steps.map((step) => {
+    if (typeof step !== "object" || step === null || Array.isArray(step)) {
+      return step;
+    }
+    const rec = step as Record<string, unknown>;
+    if (rec.do === "type" || rec.action === "type" || "text" in rec) {
+      const len = typeof rec.text === "string" ? rec.text.length : 0;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rec)) {
+        out[k] = k === "text" ? `[${len} chars]` : v;
+      }
+      return out;
+    }
+    return step;
+  });
   const safeMeta: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(args)) {
+    if (key === "steps") continue;
+    if (key === "final" || key === "pace" || key === "transform") {
+      safeMeta[key] = val;
+      continue;
+    }
     if (!SAFE_BATCH_META_KEYS.has(key)) continue;
     if (
       typeof val === "boolean" ||
@@ -279,6 +299,7 @@ export function prepareGuiBatchPreview(args: Record<string, unknown>): {
   return {
     previewArgs: {
       ...safeMeta,
+      steps: redactedSteps,
       stepCount: total,
       stepsSummary,
     },

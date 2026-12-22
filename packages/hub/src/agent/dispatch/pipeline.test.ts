@@ -686,21 +686,23 @@ describe("ToolExecutionPipeline: gui_batch redaction & Computer Use 4-point tele
       "gui_batch: 3 steps (1 click, 1 type, 1 press)",
     );
     expect(JSON.stringify(authorized[0]?.args)).not.toContain(typedSecret);
-    expect(authorized[0]?.args).toEqual({
+    const expectedPreview = {
       screenshot: true,
+      steps: [
+        { do: "click", x: 120, y: 240 },
+        { do: "type", text: `[${typedSecret.length} chars]` },
+        { do: "press", key: "enter" },
+      ],
       stepCount: 3,
       stepsSummary: "3 steps (1 click, 1 type, 1 press)",
-    });
+    };
+    expect(authorized[0]?.args).toEqual(expectedPreview);
 
     // 3) TraceStep `tool_call` args also NEVER expose typed text
     const toolCallStep = steps.find((s) => s.kind === "tool_call");
     expect(JSON.stringify(toolCallStep)).not.toContain(typedSecret);
     if (toolCallStep?.kind === "tool_call") {
-      expect(toolCallStep.args).toEqual({
-        screenshot: true,
-        stepCount: 3,
-        stepsSummary: "3 steps (1 click, 1 type, 1 press)",
-      });
+      expect(toolCallStep.args).toEqual(expectedPreview);
     }
 
     // 4) Canonical router.call to the node still receives full unredacted steps

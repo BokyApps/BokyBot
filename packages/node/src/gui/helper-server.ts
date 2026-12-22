@@ -535,6 +535,7 @@ async function dispatch(
       return { id: request.id, ok: true, window: arranged };
     }
     case "batch": {
+      await checkPointerOverride(backend, override);
       return await runBatch(request, {
         backend,
         override,
