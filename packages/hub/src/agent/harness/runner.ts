@@ -13,6 +13,7 @@ import {
   MAX_ATTACHMENTS,
   newId,
   type Run,
+  type RuntimeId,
   TASK_CHECKIN_MAX_SECONDS,
   TASK_CHECKIN_MIN_SECONDS,
   type ToolCallId,
@@ -46,7 +47,12 @@ import {
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AuditBase, ToolExecutionPipeline } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
-import { loadToolImagesForModel } from "../dispatch/tool-images.ts";
+import {
+  annotateToolImages,
+  loadToolImagesForModel,
+  openRunMedia,
+  type RunMedia,
+} from "../dispatch/tool-images.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { clip, errorName } from "../dispatch/util.ts";
 import type { RosterEntry } from "../list-bots.ts";
@@ -85,6 +91,18 @@ const NATIVE_SUBAGENT_TOOLS = new Set([
 ]);
 const WRITE_TOOL_RE = /^(write|edit|create|patch|multiedit)/i;
 const HUB_UNTRUSTED_FENCE_RE = /(?:<<<)?UNTRUSTED-[0-9a-f]{8,32}/i;
+
+/** Runtimes that drop MCP `image` blocks, so tool screenshots reach them as files. */
+const FILE_IMAGE_RUNTIMES: ReadonlySet<RuntimeId> = new Set(["antigravity"]);
+
+/** Reads of this run's screenshots are `"screen"` data, whichever tool reads them (OB-23). */
+const nativeTaintSources = (
+  tool: string,
+  runMedia: "only" | "mixed" | undefined,
+): TrustSource[] =>
+  runMedia === "only"
+    ? ["screen"]
+    : [runtimeSourceOf(tool), ...(runMedia ? (["screen"] as const) : [])];
 
 function isHubMcpRuntimeCall(
   tool: string,
@@ -446,6 +464,7 @@ export async function executeRuntime(
   const primaryBotName = options.primaryBotName?.(userId)?.trim() ?? "";
   let lastActivityAt = now();
   let inFlightHubMcpCalls = 0;
+  let runMedia: RunMedia | undefined;
   const mcp = createHubMcp({
     specs: ctx.specs,
     devices: ctx.devices,
@@ -464,8 +483,9 @@ export async function executeRuntime(
             callAtts,
           );
           if (images.length > 0) {
+            const paths = (await runMedia?.save(callId, images)) ?? [];
             return {
-              text,
+              text: annotateToolImages(text, images, paths),
               images: images.map((img) => ({
                 data: img.base64,
                 mimeType: img.mediaType,
@@ -586,12 +606,14 @@ export async function executeRuntime(
         ...effectiveFolders,
         cwd: rulesDir,
         rules: rulesDir,
+        ...(runMedia ? { runMedia: runMedia.dir } : {}),
         dataDir: runtimeOptions.dataDir,
         hostAccess,
       });
       if (scope.denied || signal.aborted || sessionEnded) return "deny";
       mode = approvalsNow();
       if (
+        scope.runMedia === "only" ||
         mode === "yolo" ||
         (mode === "auto" && req.ask === undefined) ||
         (external &&
@@ -601,7 +623,7 @@ export async function executeRuntime(
       ) {
         outcome = "allow";
         if (!scope.ownFiles && !isHubMcpRuntimeCall(req.tool, req.args)) {
-          markTainted([runtimeSourceOf(req.tool)]);
+          markTainted(nativeTaintSources(req.tool, scope.runMedia));
         }
         return "allow";
       }
@@ -641,7 +663,7 @@ export async function executeRuntime(
       if (verdict.decision !== "allow") return "deny";
       outcome = "allow";
       if (!scope.ownFiles && !isHubMcpRuntimeCall(req.tool, req.args)) {
-        markTainted([runtimeSourceOf(req.tool)]);
+        markTainted(nativeTaintSources(req.tool, scope.runMedia));
       }
       return "allow";
     } catch (e) {
@@ -709,6 +731,22 @@ export async function executeRuntime(
       now,
       rulesScope,
     );
+    if (FILE_IMAGE_RUNTIMES.has(runtimeId) && options.attachments) {
+      try {
+        runMedia = await openRunMedia({
+          dataDir: runtimeOptions.dataDir,
+          botId: bot.id,
+          runId,
+          logger,
+        });
+      } catch (e) {
+        logger.warn("a run has no folder for its screenshots", {
+          runId,
+          error: errorName(e),
+        });
+      }
+      signal.throwIfAborted();
+    }
     session = await adapter.openSession({
       accountId: brain.accountId,
       botId: bot.id,
@@ -723,6 +761,7 @@ export async function executeRuntime(
           ? { workspace: effectiveFolders.workspace }
           : {}),
         rules: rulesDir,
+        ...(runMedia ? { runMedia: runMedia.dir } : {}),
       }),
       hostAccess,
       mcp,
@@ -769,6 +808,7 @@ export async function executeRuntime(
     sessionEnded = true;
     unsubAddedSpecs?.();
     mcp.close();
+    void runMedia?.dispose();
     release?.();
     if (signal.aborted) return stopped();
     const reason =
@@ -816,6 +856,7 @@ export async function executeRuntime(
       callId: ToolCallId;
       tool: string;
       source: TrustSource;
+      taint: TrustSource[];
       ownFiles: boolean;
       isHubMcp: boolean;
       sourceDetail?: string;
@@ -912,25 +953,26 @@ export async function executeRuntime(
         const callId = newId("toolCall") as ToolCallId;
         const tool = runtimeToolName(event.tool);
         const callRisk = WRITE_TOOL_RE.test(event.tool) ? "write" : "read";
-        const ownFiles = (
-          await runtimeApprovalPolicy(
-            { tool: event.tool, args: event.args, risk: callRisk },
-            {
-              ...effectiveFolders,
-              cwd: rulesDir,
-              rules: rulesDir,
-              dataDir: runtimeOptions.dataDir,
-              hostAccess,
-            },
-          )
-        ).ownFiles;
+        const scope = await runtimeApprovalPolicy(
+          { tool: event.tool, args: event.args, risk: callRisk },
+          {
+            ...effectiveFolders,
+            cwd: rulesDir,
+            rules: rulesDir,
+            ...(runMedia ? { runMedia: runMedia.dir } : {}),
+            dataDir: runtimeOptions.dataDir,
+            hostAccess,
+          },
+        );
+        const taint = nativeTaintSources(event.tool, scope.runMedia);
         const isHubMcp = isHubMcpRuntimeCall(event.tool, event.args);
         const sourceDetail = safeCommandHint(event.args.command);
         calls.set(event.id, {
           callId,
           tool,
-          source: runtimeSourceOf(event.tool),
-          ownFiles,
+          source: taint[0] ?? runtimeSourceOf(event.tool),
+          taint,
+          ownFiles: scope.ownFiles,
           isHubMcp,
           ...(sourceDetail ? { sourceDetail } : {}),
         });
@@ -953,7 +995,7 @@ export async function executeRuntime(
         // Hub MCP calls (tool_search, tool_describe, tool_call) manage their own exact
         // taint inside the Hub tool pipeline; don't double-taint clean schema lookups.
         if (!call.ownFiles && !call.isHubMcp && event.status !== "denied")
-          markTainted([call.source]);
+          markTainted(call.taint);
         // Hub MCP tools are already scanned & quarantined by the Hub MCP dispatcher under
         // their real device/file/tool source; never double-quarantine their JSON-escaped
         // envelope under `runtime_other`, while still defensively scrubbing every byte.
@@ -1039,10 +1081,9 @@ export async function executeRuntime(
       sessionEnded = true;
       unsubAddedSpecs?.();
       mcp.close();
-      void session
-        .close()
-        .catch(() => {})
-        .finally(() => release?.());
+      const closed = session.close().catch(() => {});
+      void closed.finally(() => release?.());
+      void runMedia?.dispose(closed);
     }
   }
 

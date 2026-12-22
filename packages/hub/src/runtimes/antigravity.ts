@@ -16,6 +16,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   writeFile,
@@ -1597,6 +1598,15 @@ export function antigravityRuntime(
       }
     };
     hold(spec.resumeId);
+    // Also list folders the run may only read (its screenshots). agy has no read-only grant and
+    // runs unsandboxed, so this is visibility, not enforcement: reads stay `"screen"`-tainted.
+    const realCwd = await realpath(spec.cwd).catch(() => spec.cwd);
+    const visibleDirs = [
+      ...spec.roots,
+      ...(spec.sandbox.readOnly ?? []).filter(
+        (d) => d !== spec.cwd && d !== realCwd,
+      ),
+    ];
 
     const timed = (signal = spec.signal) =>
       signal
@@ -1767,8 +1777,8 @@ export function antigravityRuntime(
                   cwd: spec.cwd,
                   ...(init.agentCapabilities?.sessionCapabilities
                     ?.additionalDirectories !== undefined &&
-                  spec.roots.length > 0
-                    ? { additionalDirectories: spec.roots }
+                  visibleDirs.length > 0
+                    ? { additionalDirectories: visibleDirs }
                     : {}),
                   mcpServers: [acpMcpEntry(mcpConfig)],
                   _meta: { antigravity: { eagerMcpServers: ["boky"] } },

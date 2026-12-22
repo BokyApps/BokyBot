@@ -441,3 +441,82 @@ test("hostAccess allows host system inspection, ~, $, .., and edits outside root
     ]).toEqual([tool, args, true]);
   }
 });
+
+test("run-media: this run's screenshots are readable but never own files, writable, or a way to anything else", async () => {
+  const dataDir = await realpath(await mkdtemp(join(tmpdir(), "run-media-")));
+  dirs.push(dataDir);
+  const bot = join(dataDir, "bots", "b1");
+  const workspace = join(bot, "workspace");
+  const runMedia = join(bot, "run-media", "run_1");
+  const other = join(bot, "run-media", "run_2");
+  for (const d of [workspace, runMedia, other])
+    await mkdir(d, { recursive: true });
+  const shot = join(runMedia, "c-0.png");
+  await writeFile(shot, "x");
+  await writeFile(join(other, "c-0.png"), "x");
+  await symlink(shot, join(workspace, "mine.png"));
+  await symlink(join(other, "c-0.png"), join(runMedia, "link.png"));
+
+  for (const hostAccess of [false, true]) {
+    const ask = (
+      args: Record<string, unknown>,
+      tool = "read",
+      risk: "read" | "write" | "exec" = "read",
+      media: string | undefined = runMedia,
+    ) =>
+      runtimeApprovalPolicy(
+        { tool, risk, args },
+        {
+          cwd: workspace,
+          roots: [workspace],
+          workspace,
+          dataDir,
+          hostAccess,
+          ...(media ? { runMedia: media } : {}),
+        },
+      );
+    const only = {
+      denied: false,
+      readInsideRoots: true,
+      ownFiles: false,
+      runMedia: "only" as const,
+    };
+    expect(await ask({ AbsolutePath: shot, locations: [shot] })).toMatchObject(
+      only,
+    );
+    // A workspace symlink does not launder it into an own file.
+    expect(await ask({ file_path: join(workspace, "mine.png") })).toMatchObject(
+      only,
+    );
+    expect(
+      await ask({ paths: [shot, join(workspace, "a.txt")] }),
+    ).toMatchObject({ denied: false, ownFiles: false, runMedia: "mixed" });
+
+    expect(await ask({ path: shot, content: "x" }, "write", "write")).toEqual({
+      denied: true,
+      readInsideRoots: false,
+      ownFiles: false,
+      risk: "write",
+    });
+    for (const denied of [
+      ask({ command: `cp ${shot} .` }, "shell", "exec"),
+      ask({ path: join(other, "c-0.png") }),
+      ask({ path: join(runMedia, "link.png") }),
+      ask({ path: join(bot, "run-media") }),
+      ask({ path: `${runMedia}/../../../../hub.db` }),
+      ask({ path: shot }, "read", "read", other),
+    ])
+      expect((await denied).denied).toBe(true);
+  }
+
+  const sandbox = await runtimeSandbox({
+    roots: [workspace],
+    workspace,
+    dataDir,
+    runMedia,
+  });
+  expect(sandbox.writableRoots).toEqual([workspace]);
+  expect(sandbox.allowRead).toEqual([workspace, runMedia]);
+  expect(sandbox.readOnly).toEqual([runMedia]);
+  expect(sandbox.denyWrite).toContain(runMedia);
+});
