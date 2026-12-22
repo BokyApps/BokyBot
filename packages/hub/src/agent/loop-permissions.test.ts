@@ -558,7 +558,10 @@ describe("mid-run JIT permission activation", () => {
 
       // Immediately discoverable via tool_search, tool_describe, and callable via tool_call!
       const search = await mcp.callTool("tool_search", { query: "web_fetch" });
-      expect(search.content[0]?.text).toContain("mcp_hub_web_fetch");
+      const searchBlock = search.content[0];
+      expect(searchBlock?.type === "text" ? searchBlock.text : "").toContain(
+        "mcp_hub_web_fetch",
+      );
 
       const desc = await mcp.callTool("tool_describe", {
         name: "mcp_hub_web_fetch",
@@ -570,7 +573,10 @@ describe("mid-run JIT permission activation", () => {
         args: { url: "https://example.com" },
       });
       expect(call.isError).toBeUndefined();
-      expect(call.content[0]?.text).toBe("ok:web_fetch");
+      const callBlock = call.content[0];
+      expect(callBlock?.type === "text" ? callBlock.text : "").toBe(
+        "ok:web_fetch",
+      );
       expect(called).toEqual([
         { name: "web_fetch", args: { url: "https://example.com" } },
       ]);

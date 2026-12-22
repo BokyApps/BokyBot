@@ -72,7 +72,12 @@ export function fakeRuntime(turns: FakeStep[][], id: RuntimeId = "fake") {
                 step.method ?? "tool_call",
                 step.method ? step.args : { name: step.name, args: step.args },
               );
-              hubResults.push(res.content.map((c) => c.text).join("\n"));
+              hubResults.push(
+                res.content
+                  .filter((c) => c.type === "text")
+                  .map((c) => c.text)
+                  .join("\n"),
+              );
               continue;
             }
             if (step.type !== "ask") {

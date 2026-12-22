@@ -11,6 +11,8 @@ import {
   type Bot,
   type BotBrain,
   isComputerUseHost,
+  isGoogleGeminiDecisionModel,
+  isGoogleGeminiHost,
   isOpenRouterDecisionModel,
   modelEnabled,
   normalizeBrain,
@@ -74,6 +76,15 @@ function isOpenRouterProvider(p: Provider): boolean {
   }
 }
 
+function isGoogleGeminiProvider(p: Provider): boolean {
+  if (!p.baseUrl) return false;
+  try {
+    return isGoogleGeminiHost(new URL(p.baseUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function createComputerUseResolver(deps: ComputerUseResolverDeps) {
   const clientCache = new Map<string, DecisionsClient>();
 
@@ -128,7 +139,10 @@ export function createComputerUseResolver(deps: ComputerUseResolverDeps) {
     if (p.models.length > 0 && !p.models.includes(norm.model)) return null;
     if (!modelEnabled(norm.model, p.modelFilter)) return null;
 
-    if (isOpenRouterProvider(p) && isOpenRouterDecisionModel(norm.model)) {
+    if (
+      (isOpenRouterProvider(p) && isOpenRouterDecisionModel(norm.model)) ||
+      (isGoogleGeminiProvider(p) && isGoogleGeminiDecisionModel(norm.model))
+    ) {
       return {
         kind: "decisions",
         model: norm.model,

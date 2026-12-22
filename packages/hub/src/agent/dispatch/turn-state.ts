@@ -39,6 +39,7 @@ export interface TurnStateInit {
 export class TurnState {
   readonly provenance: TurnProvenance;
   readonly attachments: Attachment[] = [];
+  readonly #callAttachments = new Map<string, Attachment[]>();
   readonly desktops: MessageDesktop[] = [];
   readonly #taint: Set<TrustSource>;
   #outsideTaint: boolean;
@@ -92,6 +93,23 @@ export class TurnState {
 
   markOutsideTaint(): void {
     this.#outsideTaint = true;
+  }
+
+  recordCallAttachments(
+    callId: string,
+    attachments: readonly Attachment[],
+  ): void {
+    if (attachments.length === 0) return;
+    const existing = this.#callAttachments.get(callId);
+    if (existing) existing.push(...attachments);
+    else this.#callAttachments.set(callId, [...attachments]);
+  }
+
+  takeCallAttachments(callId: string): Attachment[] {
+    const found = this.#callAttachments.get(callId);
+    if (!found) return [];
+    this.#callAttachments.delete(callId);
+    return found;
   }
 
   addDesktop(ref: MessageDesktop): void {

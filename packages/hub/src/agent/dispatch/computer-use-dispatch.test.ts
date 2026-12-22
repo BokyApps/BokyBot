@@ -11,6 +11,7 @@ import {
   encodePngRgba,
 } from "../../computer-use/index.ts";
 import {
+  type ComputerUseDispatchCtx,
   prepareComputerUseArgs,
   runPostCaptureGrounding,
 } from "./computer-use-dispatch.ts";
@@ -439,4 +440,95 @@ test("gui_keyboard refuses unapproved visual focus click without active screen_s
     expect(allowed.focusPoint).toEqual({ x: 320, y: 240 });
     expect(allowed.args).toEqual({ action: "type", text: "hello" });
   }
+});
+
+test("runPostCaptureGrounding surfaces Decisions API / Grounding errors clearly instead of returning silent empty or false NO", async () => {
+  const png = encodePngRgba({
+    width: 320,
+    height: 240,
+    data: new Uint8Array(320 * 240 * 4).fill(200),
+  });
+  const failingClient = createDecisionsClient({
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          error: { code: 401, message: "Invalid API key header" },
+        }),
+        { status: 401 },
+      ),
+  });
+  const ctx: ComputerUseDispatchCtx = {
+    userId: "usr_owner" as UserId,
+    bot: { id: "bot_1" as Bot["id"], allowedDevices: "all" } as Bot,
+    allowedDevices: "all",
+    signal: new AbortController().signal,
+    state: new TurnState({
+      provenance: {
+        trigger: "user",
+        unattended: false,
+        emailRun: false,
+        fromRoutine: false,
+        delegated: false,
+        fromHandoff: false,
+      },
+    }),
+    router: {
+      call: async () => ({
+        callId: "call_x" as ToolCallId,
+        deviceId: "dev_1" as DeviceId,
+        status: "ok",
+        output: "",
+        truncated: false,
+        durationMs: 1,
+      }),
+    },
+    resolver: {
+      resolve: () => ({
+        kind: "decisions",
+        model: "models/gemini-decision-2",
+        providerId: "prv_google",
+        client: failingClient,
+        fromDedicatedSlot: true,
+      }),
+      clearCache() {},
+    },
+    attachments: {
+      read: async () => ({
+        row: {
+          id: "att_err" as AttachmentId,
+          userId: "usr_owner" as UserId,
+          callId: "call_err" as ToolCallId,
+          mediaType: "image/png" as const,
+          size: png.byteLength,
+          name: "screenshot.png",
+          createdAt: 1,
+          claimedAt: null,
+        },
+        bytes: png,
+      }),
+    },
+  };
+
+  const note = await runPostCaptureGrounding(
+    ctx,
+    {
+      output: "screenshot of the primary display (320×240)",
+      attachments: [
+        {
+          id: "att_err" as AttachmentId,
+          mediaType: "image/png",
+          size: png.byteLength,
+          name: "screenshot.png",
+        },
+      ],
+    },
+    { locate: "Search bar", verify: "Is Stremio open?" },
+  );
+  expect(note).toContain(
+    '[grounding locate="Search bar"]: error (Decisions API HTTP 401: Invalid API key header)',
+  );
+  expect(note).toContain(
+    '[grounding verify="Is Stremio open?"]: error (Decisions API HTTP 401: Invalid API key header)',
+  );
 });

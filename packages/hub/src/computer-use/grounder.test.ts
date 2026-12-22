@@ -5,6 +5,7 @@ import { encodePngRgba } from "./grid-overlay.ts";
 import {
   extractA11yCandidates,
   fenceScreenData,
+  GroundingError,
   locatePoint,
   selectRef,
   verifyQuestion,
@@ -333,4 +334,54 @@ test("locatePoint preserves integer (1, 1) pixels, normalizes fractional ratios,
     confidence: 0.9,
     method: "vision_llm",
   });
+});
+
+test("surfaces vision_llm stream errors and unparseable verify responses as GroundingError instead of silent not_found/NO", async () => {
+  const errLlm: LlmProvider = {
+    async *stream() {
+      yield {
+        type: "error",
+        message:
+          "models/gemini-decision-2 is not supported for chat/completions",
+      };
+    },
+  };
+  const errBackend: ComputerUseBackend = {
+    kind: "vision_llm",
+    model: "models/gemini-decision-2",
+    providerId: "prv_google",
+    llm: errLlm,
+    fromDedicatedSlot: true,
+  };
+  const png = makePng(640, 480);
+  await expect(
+    locatePoint({ backend: errBackend, target: "Search", imagePng: png }),
+  ).rejects.toBeInstanceOf(GroundingError);
+  await expect(
+    verifyQuestion({
+      backend: errBackend,
+      question: "Is Stremio visible?",
+      imagePng: png,
+    }),
+  ).rejects.toBeInstanceOf(GroundingError);
+
+  const emptyLlm: LlmProvider = {
+    async *stream() {
+      yield { type: "done", reason: "stop" };
+    },
+  };
+  const emptyBackend: ComputerUseBackend = {
+    kind: "vision_llm",
+    model: "some-model",
+    providerId: "prv_x",
+    llm: emptyLlm,
+    fromDedicatedSlot: true,
+  };
+  await expect(
+    verifyQuestion({
+      backend: emptyBackend,
+      question: "Is Stremio visible?",
+      imagePng: png,
+    }),
+  ).rejects.toBeInstanceOf(GroundingError);
 });

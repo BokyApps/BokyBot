@@ -155,3 +155,68 @@ test("caches supportsBox=false when a model returns HTTP 400 for a box question"
   ).rejects.toBeInstanceOf(DecisionsApiError);
   expect(client.supportsBox("~typesafe/jev-latest")).toBe(false);
 });
+
+test("uses Google Gemini /v1beta/decisions dialect (input + type:image) when targeting generativelanguage.googleapis.com", async () => {
+  let capturedUrl = "";
+  let capturedHeaders: Record<string, string> = {};
+  let capturedBody: Record<string, unknown> = {};
+  const client = createDecisionsClient({
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    fetch: async (url, init) => {
+      capturedUrl = url;
+      capturedHeaders = (init.headers as Record<string, string>) ?? {};
+      capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          answers: {
+            present: { type: "noul", noul: 0.96, confidence: 0.96 },
+            cell: {
+              type: "choice",
+              choice: "F4",
+              probabilities: { F4: 0.91, NONE: 0.09 },
+              confidence: 0.91,
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+  const res = await client.decide({
+    model: "models/gemini-decision-2",
+    contextText: "Locate Stremio search bar",
+    imagePng: png,
+    questions: {
+      present: { type: "noul", instructions: "Is search bar visible?" },
+      cell: {
+        type: "choice",
+        instructions: "Pick grid cell",
+        criteria: { NONE: "Absent", F4: "Grid cell F4" },
+      },
+    },
+  });
+
+  expect(capturedUrl).toBe(
+    "https://generativelanguage.googleapis.com/v1beta/decisions",
+  );
+  expect(capturedHeaders["TypeSafe-Danger-Zone-Images"]).toBeUndefined();
+  expect(capturedBody.state).toBeUndefined();
+  expect(capturedBody.model).toBe("models/gemini-decision-2");
+  expect(capturedBody.input).toEqual([
+    { type: "text", text: "Locate Stremio search bar" },
+    {
+      type: "image",
+      data: Buffer.from(png).toString("base64"),
+      mime_type: "image/png",
+    },
+  ]);
+  expect(res.present).toEqual({ type: "noul", noul: 0.96, confidence: 0.96 });
+  expect(res.cell).toEqual({
+    type: "choice",
+    choice: "F4",
+    probabilities: { F4: 0.91, NONE: 0.09 },
+    confidence: 0.91,
+  });
+});

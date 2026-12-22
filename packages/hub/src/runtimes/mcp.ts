@@ -33,8 +33,20 @@ export interface McpTool {
   description: string;
   inputSchema: Record<string, unknown>;
 }
+export type McpContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+export interface McpImageAttachment {
+  data: string;
+  mimeType: string;
+}
+export interface McpToolCallResult {
+  text: string;
+  images?: readonly McpImageAttachment[] | undefined;
+  isError?: boolean | undefined;
+}
 export interface McpResult {
-  content: { type: "text"; text: string }[];
+  content: McpContentBlock[];
   isError?: boolean;
 }
 export interface HubMcpEndpoint {
@@ -81,10 +93,34 @@ const discovery: McpTool[] = [
     inputSchema: z.toJSONSchema(Call),
   },
 ];
-const result = (text: string, isError = false): McpResult => ({
-  content: [{ type: "text", text }],
-  ...(isError ? { isError } : {}),
-});
+const result = (
+  value: string | McpToolCallResult,
+  isError = false,
+): McpResult => {
+  if (typeof value === "string") {
+    return {
+      content: [{ type: "text", text: value }],
+      ...(isError ? { isError } : {}),
+    };
+  }
+  const content: [{ type: "text"; text: string }, ...McpContentBlock[]] = [
+    { type: "text", text: value.text },
+  ];
+  if (value.images) {
+    for (const img of value.images) {
+      content.push({
+        type: "image",
+        data: img.data,
+        mimeType: img.mimeType,
+      });
+    }
+  }
+  const err = isError || value.isError === true;
+  return {
+    content,
+    ...(err ? { isError: true } : {}),
+  };
+};
 
 export function isCompiledRuntime(
   metaUrl: string = import.meta.url,
@@ -98,7 +134,10 @@ export function isCompiledRuntime(
 export function createHubMcp(options: {
   specs: readonly ToolSpec[];
   devices?: readonly string[];
-  call(name: string, args: Record<string, unknown>): Promise<string>;
+  call(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<string | McpToolCallResult>;
   signal: AbortSignal;
   expiresAt: number;
   now?: () => number;

@@ -8,7 +8,8 @@ import {
   type ErrorInfo,
   enabledModels,
   isComputerUseHost,
-  isOpenRouterDecisionModel,
+  isDecisionModel,
+  isGoogleGeminiHost,
   isTypeSafeJevModel,
   LIMITS,
   type ModelPreset,
@@ -23,6 +24,7 @@ import {
   type ProviderView,
   type ReasoningEffort,
   RpcError,
+  resolveDecisionsEndpoint,
   type UserId,
 } from "@bokybot/protocol";
 import type { z } from "zod";
@@ -171,9 +173,9 @@ const isOpenRouterProvider = (p: Provider): boolean => {
 };
 
 function assertNotDecisionChatModel(model: string): void {
-  if (isOpenRouterDecisionModel(model)) {
+  if (isDecisionModel(model)) {
     throw invalid(
-      "model: OpenRouter Decision models use /api/v1/decisions and belong in the Computer Use brain slot, not a chat bot brain",
+      "model: Decision models use the Decisions API and belong in the Computer Use brain slot, not a chat bot brain",
     );
   }
 }
@@ -705,31 +707,39 @@ export function createProviderService(options: ProviderServiceOptions) {
     signal: AbortSignal,
   ) {
     const started = now();
+    const { endpoint, dialect } = resolveDecisionsEndpoint(apiBase(p));
     const headers: Record<string, string> = {
       accept: "application/json",
       "content-type": "application/json",
-      ...authHeaders(p, key ? { access: key } : undefined),
-      ...(isTypeSafeJevModel(model)
-        ? { "TypeSafe-Danger-Zone-Images": "true" }
-        : {}),
+      ...(dialect === "google_gemini"
+        ? key
+          ? { "x-goog-api-key": key }
+          : {}
+        : {
+            ...authHeaders(p, key ? { access: key } : undefined),
+            ...(isTypeSafeJevModel(model)
+              ? { "TypeSafe-Danger-Zone-Images": "true" }
+              : {}),
+          }),
+    };
+    const questions = {
+      ping: {
+        type: "choice",
+        instructions: "Select yes",
+        criteria: { yes: "Confirm ok", no: "Decline" },
+      },
     };
     const res = await sendJson(
       p,
-      `${apiBase(p)}/decisions`,
+      endpoint,
       {
         method: "POST",
         headers,
-        body: JSON.stringify({
-          model,
-          state: "Ping check: select yes.",
-          questions: {
-            ping: {
-              type: "choice",
-              instructions: "Select yes",
-              criteria: { yes: "Confirm ok", no: "Decline" },
-            },
-          },
-        }),
+        body: JSON.stringify(
+          dialect === "google_gemini"
+            ? { model, input: "Ping check: select yes.", questions }
+            : { model, state: "Ping check: select yes.", questions },
+        ),
       },
       signal,
     );
@@ -938,7 +948,7 @@ export function createProviderService(options: ProviderServiceOptions) {
             )
           : { ok: false, models: [], error: listed.error };
       const chatty = listed.models.filter(
-        (m) => !NOT_CHAT.test(m) && !isOpenRouterDecisionModel(m),
+        (m) => !NOT_CHAT.test(m) && !isDecisionModel(m),
       );
       const probeModel =
         chatty.find(isFreeModel) ?? chatty[0] ?? listed.models[0];
@@ -959,7 +969,7 @@ export function createProviderService(options: ProviderServiceOptions) {
         liveReasoning.set(p.id, { at: now(), models: listed.reasoning });
       const reasoning = reasoningView({ ...p, models: listed.models });
       const chat = params.chatModel
-        ? isOpenRouterDecisionModel(params.chatModel)
+        ? isDecisionModel(params.chatModel)
           ? await decisionTest(
               p,
               token?.access,
@@ -1439,7 +1449,17 @@ export function createProviderService(options: ProviderServiceOptions) {
       if (!p) throw new Error("capability provider unavailable");
       const sendWith = async (key: string | undefined) => {
         const headers = new Headers(init.headers);
-        if (key) headers.set("authorization", `Bearer ${key}`);
+        const useGoogleApiKeyHeader =
+          isGoogleGeminiHost(target.hostname) &&
+          !target.pathname.startsWith("/v1beta/openai/") &&
+          target.pathname !== "/v1beta/openai";
+        if (key) {
+          if (useGoogleApiKeyHeader) {
+            headers.set("x-goog-api-key", key);
+          } else {
+            headers.set("authorization", `Bearer ${key}`);
+          }
+        }
         return guardedFetch(p)(url, {
           ...init,
           headers: Object.fromEntries(headers),

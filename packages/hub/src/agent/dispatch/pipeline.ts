@@ -65,6 +65,7 @@ import { SUBAGENT_TOOL } from "../subagent.ts";
 import { cleanUntrusted, safeErrorCode } from "../untrusted.ts";
 import {
   dispatchFocusClick,
+  formatGroundingError,
   hasComputerUseFields,
   prepareComputerUseArgs,
   runPostCaptureGrounding,
@@ -334,7 +335,9 @@ export function createToolExecutionPipeline(
       taintSources: raw.taintSources,
     }));
     if (!signal.aborted && out.status === "ok" && out.attachments) {
-      state.attachments.push(...out.attachments.slice(0, MAX_ATTACHMENTS));
+      const kept = out.attachments.slice(0, MAX_ATTACHMENTS);
+      state.attachments.push(...kept);
+      state.recordCallAttachments(callId, kept);
     }
     const status = signal.aborted ? "cancelled" : out.status;
     storage.audit.close(userId, auditId, { status, closedAt: now() });
@@ -1018,6 +1021,19 @@ export function createToolExecutionPipeline(
       }
     } catch (e) {
       if (cuPhase) {
+        const safeReason = clip(
+          ctx.scrub(cleanUntrusted(formatGroundingError(e))),
+          ROUTE_MESSAGE_MAX,
+        );
+        const cuMessage = safeReason
+          ? `computer use grounding failed: ${safeReason}`
+          : "computer use grounding failed";
+        logger.warn("computer use grounding failed", {
+          runId,
+          tool: spec.name,
+          error: errorName(e),
+          reason: safeReason,
+        });
         const { userId: _u, ...fields } = auditBase;
         if (auditId !== undefined) {
           storage.audit.close(userId, auditId, {
@@ -1025,18 +1041,15 @@ export function createToolExecutionPipeline(
             closedAt: now(),
           });
         } else {
-          return deny("target_not_found", "computer use grounding failed", {
+          return deny("target_not_found", cuMessage, {
             ...fields,
             ...(policyDeviceId ? { deviceId: policyDeviceId } : {}),
           });
         }
         if (step?.kind === "tool_call")
           ctx.putStep({ ...step, endedAt: now() });
-        ctx.note(
-          "warn",
-          `${spec.name} was not run: computer use grounding failed`,
-        );
-        return refusal("target_not_found", "computer use grounding failed");
+        ctx.note("warn", `${spec.name} was not run: ${cuMessage}`);
+        return refusal("target_not_found", cuMessage);
       }
       const noEngine =
         confined &&
@@ -1169,7 +1182,19 @@ export function createToolExecutionPipeline(
                 : {}),
               ...postGroundOpts,
             },
-          ).catch(() => "")
+          ).catch((e) => {
+            const safeReason = clip(
+              ctx.scrub(cleanUntrusted(formatGroundingError(e))),
+              200,
+            );
+            logger.warn("post-capture grounding failed", {
+              runId,
+              tool: spec.name,
+              error: errorName(e),
+              reason: safeReason,
+            });
+            return `[grounding error]: ${safeReason || "computer use grounding failed"}`;
+          })
         : "";
     const groundingNote = rawGroundingNote
       ? masked(ctx.untrustedText(masked(rawGroundingNote), found))
@@ -1192,7 +1217,10 @@ export function createToolExecutionPipeline(
         errorCode: error?.code,
       });
     }
-    if (result.attachments) state.attachments.push(...result.attachments);
+    if (result.attachments) {
+      state.attachments.push(...result.attachments);
+      state.recordCallAttachments(callId, result.attachments);
+    }
     if (spec.name === "desktop" && result.status === "ok" && !confined) {
       const ownedDevice = storage.devices?.get(userId, result.deviceId);
       if (ownedDevice && ownedDevice.revokedAt === undefined) {
