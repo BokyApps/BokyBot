@@ -167,6 +167,8 @@ function setup() {
     over: {
       bot?: unknown;
       tainted?: boolean;
+      outsideTaint?: boolean;
+      taintSources?: readonly string[];
       allowedDevices?: "all" | DeviceId[];
       unattended?: boolean;
       runId?: RunId;
@@ -184,6 +186,12 @@ function setup() {
       callId: newId("toolCall"),
       conversationId: alice.conversation.id,
       tainted: over.tainted ?? false,
+      ...(over.outsideTaint === undefined
+        ? {}
+        : { outsideTaint: over.outsideTaint }),
+      ...(over.taintSources === undefined
+        ? {}
+        : { taintSources: over.taintSources }),
       signal: new AbortController().signal,
       allowedDevices: over.allowedDevices ?? "all",
       ...(over.unattended === undefined ? {} : { unattended: over.unattended }),
@@ -609,6 +617,28 @@ describe("vault_fill_totp (SV-06)", () => {
     expect(out.error?.code).toBe("denied");
     // Only the sign-in reached the node; the denied fill sent nothing.
     expect(h.routed).toHaveLength(1);
+  });
+
+  test("config-only taint (pinned wiki: tainted=true, outsideTaint=false) preserves vault_fill_totp skipAsk after sign-in approval", async () => {
+    const h = setup();
+    const item = h.login();
+    h.setOutput(JSON.stringify({ filled: ["username"], origin: ORIGIN }));
+    await h.runTool(VAULT_SIGN_IN_TOOL, signInArgs(item.id), {
+      tainted: true,
+      outsideTaint: false,
+      taintSources: ["memory"],
+    });
+    expect(h.asked).toHaveLength(1);
+
+    h.setOutput(JSON.stringify({ filled: ["totp"], origin: ORIGIN }));
+    const totp = await h.runTool(VAULT_FILL_TOTP_TOOL, totpArgs(item.id), {
+      tainted: true,
+      outsideTaint: false,
+      taintSources: ["memory"],
+    });
+    expect(totp.status).toBe("ok");
+    // Reused sign-in approval without re-prompting.
+    expect(h.asked).toHaveLength(1);
   });
 
   test("a TOTP-bearing origin is refused, and the code is in no output, event or audit", async () => {

@@ -538,6 +538,21 @@ export function wikiTools(store: WikiStore): HubTool[] {
           typeof args.pinned === "boolean" ? args.pinned : undefined;
         const sectionArg =
           args.section === undefined ? undefined : str(args.section);
+        const outsideTainted = ctx.outsideTaint ?? ctx.tainted;
+        const isExistingPinned = async (slug: string): Promise<boolean> => {
+          if (!slug) return false;
+          try {
+            const doc = await store.read(ctx.userId, slug);
+            return doc.kind === "page" && doc.page.pinned === true;
+          } catch {
+            return false;
+          }
+        };
+        const pinnedTaintError = () =>
+          toolError(
+            "rejected_unsafe",
+            "wiki_write: pinning or modifying a pinned page is not allowed during a tainted run; use the Wiki screen instead",
+          );
 
         if (sectionArg !== undefined) {
           const slug = str(args.page).trim();
@@ -566,6 +581,12 @@ export function wikiTools(store: WikiStore): HubTool[] {
               "invalid_args",
               "wiki_write: content is required when replacing or appending a section",
             );
+          }
+          if (
+            outsideTainted &&
+            (pinned === true || (await isExistingPinned(slug)))
+          ) {
+            return pinnedTaintError();
           }
           const out = await store.patchSection(
             ctx.userId,
@@ -620,6 +641,9 @@ export function wikiTools(store: WikiStore): HubTool[] {
               "wiki_write: page is required when pinning or unpinning",
             );
           }
+          if (outsideTainted && pinned === true) {
+            return pinnedTaintError();
+          }
           const out = await store.setPinned(ctx.userId, slug, pinned, by(ctx));
           return okResult(
             `${out.pinned ? "Pinned" : "Unpinned"} [[${out.slug}]]. ${out.pinned ? "It will auto-load into bots' compact hot cache." : "It will no longer auto-load into context."} The index and log are up to date.`,
@@ -635,10 +659,17 @@ export function wikiTools(store: WikiStore): HubTool[] {
         if (!content.trim())
           return toolError("invalid_args", "wiki_write: content is required");
 
+        const targetSlug = str(args.page) || slugify(title);
+        if (
+          outsideTainted &&
+          (pinned === true || (await isExistingPinned(targetSlug)))
+        ) {
+          return pinnedTaintError();
+        }
         const out = await store.write(
           ctx.userId,
           {
-            slug: str(args.page) || slugify(title),
+            slug: targetSlug,
             title,
             summary: str(args.summary),
             body: content,

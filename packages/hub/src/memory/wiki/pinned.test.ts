@@ -12,7 +12,12 @@ import type { DeviceDirectory } from "../../nodes/index.ts";
 import { createEventStream } from "../../stream/index.ts";
 import type { HubTool, HubToolContext } from "../../tools/types.ts";
 import { PINNED_WIKI_LIMITS, renderPinnedWikiPrompt } from "./hot-cache.ts";
-import { createWikiStore, type WikiPage, wikiRevision } from "./store.ts";
+import {
+  createWikiStore,
+  MAX_PINNED_PAGES_STORE,
+  type WikiPage,
+  wikiRevision,
+} from "./store.ts";
 import { wikiTools } from "./tools.ts";
 
 const { MockLlm, reply } = mockLlm;
@@ -191,6 +196,116 @@ describe("Pinned wiki storage, frontmatter & index", () => {
     );
     expect(logText).toContain("pin | Notes (notes)");
   });
+
+  test("enforces MAX_PINNED_PAGES_STORE = 25 on write, setPinned, and patchSection; renders [pinned] in index.md; and parses CRLF frontmatter", async () => {
+    const { dataDir, store } = await makeStore();
+    for (let i = 1; i <= MAX_PINNED_PAGES_STORE; i++) {
+      const slug = `pin-${String(i).padStart(2, "0")}`;
+      await store.write(
+        "usr_a",
+        {
+          slug,
+          title: `Pin ${i}`,
+          summary: `Summary ${i}`,
+          body: `# Pin ${i}\n\n## Details\n\nBody ${i}`,
+          pinned: true,
+        },
+        "Boss",
+      );
+    }
+
+    // index.md and compact index mark pinned pages with [pinned].
+    const idxDoc = await store.read("usr_a", "index");
+    if (idxDoc.kind !== "index") throw new Error("expected index");
+    expect(idxDoc.text).toContain("- [[pin-01]] Pin 1 [pinned] — Summary 1");
+    const compactIdx = await store.renderCompactIndex("usr_a");
+    expect(compactIdx).toContain("- [[pin-01]] Pin 1 [pinned]");
+
+    // 26th pinned page is refused across write, setPinned, and patchSection.
+    await expect(
+      store.write(
+        "usr_a",
+        {
+          slug: "pin-26",
+          title: "Pin 26",
+          summary: "",
+          body: "# Pin 26",
+          pinned: true,
+        },
+        "Boss",
+      ),
+    ).rejects.toMatchObject({
+      code: "too_many_pages",
+      message: "wiki: at most 25 pages can be pinned",
+    });
+
+    await store.write(
+      "usr_a",
+      {
+        slug: "unpinned-extra",
+        title: "Unpinned Extra",
+        summary: "",
+        body: "# Unpinned Extra\n\n## Notes\n\nHi",
+      },
+      "Boss",
+    );
+    await expect(
+      store.setPinned("usr_a", "unpinned-extra", true, "Boss"),
+    ).rejects.toMatchObject({
+      code: "too_many_pages",
+      message: "wiki: at most 25 pages can be pinned",
+    });
+    await expect(
+      store.patchSection(
+        "usr_a",
+        {
+          slug: "unpinned-extra",
+          section: "Notes",
+          action: "replace",
+          content: "Updated",
+          pinned: true,
+        },
+        "Boss",
+      ),
+    ).rejects.toMatchObject({
+      code: "too_many_pages",
+      message: "wiki: at most 25 pages can be pinned",
+    });
+
+    // Updating an already-pinned page does NOT trigger the cap.
+    const reEdit = await store.write(
+      "usr_a",
+      {
+        slug: "pin-01",
+        title: "Pin 1",
+        summary: "Updated",
+        body: "# Pin 1\n\nStill pinned.",
+        pinned: true,
+      },
+      "Boss",
+    );
+    expect(reEdit.page.pinned).toBe(true);
+
+    // CRLF Obsidian frontmatter is parsed cleanly in toPage and renameFolder (withFolder).
+    const crlfPath = join(dataDir, "wiki", "usr_a", "pages", "obsidian-win.md");
+    await writeFile(
+      crlfPath,
+      '---\r\ntitle: "Obsidian Windows"\r\nsummary: "CRLF test"\r\nfolder: "Notes"\r\npinned: true\r\nupdated: "2026-12-22"\r\nsources: []\r\n---\r\n# Obsidian Windows\r\n\r\nLine one.\r\n',
+    );
+    const crlfRead = await store.read("usr_a", "obsidian-win");
+    if (crlfRead.kind !== "page") throw new Error("expected page");
+    expect(crlfRead.page.title).toBe("Obsidian Windows");
+    expect(crlfRead.page.folder).toBe("Notes");
+    expect(crlfRead.page.pinned).toBe(true);
+    expect(crlfRead.page.body).toContain("# Obsidian Windows");
+
+    const moved = await store.renameFolder("usr_a", "Notes", "Archive", "Boss");
+    expect(moved).toBe(1);
+    const movedRead = await store.read("usr_a", "obsidian-win");
+    if (movedRead.kind !== "page") throw new Error("expected page");
+    expect(movedRead.page.folder).toBe("Archive");
+    expect(movedRead.page.pinned).toBe(true);
+  });
 });
 
 describe("renderPinnedWikiPrompt hot cache", () => {
@@ -272,6 +387,21 @@ describe("renderPinnedWikiPrompt hot cache", () => {
       "More pinned pages (use wiki_read): [[page-11]], [[page-12]]",
     );
 
+    // Overflow beyond maxPages (10) + maxOverflowSlugs (20) caps list with "and N more".
+    const thirtyFive = Array.from({ length: 35 }, (_, i) =>
+      makePage(
+        `page-${String(i + 1).padStart(2, "0")}`,
+        `Page ${String(i + 1).padStart(2, "0")}`,
+        "Short body.",
+      ),
+    );
+    const overCapped = renderPinnedWikiPrompt(thirtyFive);
+    expect(overCapped).toContain("### [[page-10]]");
+    expect(overCapped).toContain("[[page-11]]");
+    expect(overCapped).toContain("[[page-30]]");
+    expect(overCapped).not.toContain("[[page-31]]");
+    expect(overCapped).toContain("and 5 more");
+
     // Overflow beyond maxTotalChars (12,000).
     const bigPages = Array.from({ length: 7 }, (_, i) =>
       makePage(`big-${i + 1}`, `Big ${i + 1}`, "a".repeat(2_400)),
@@ -331,6 +461,144 @@ describe("Wiki bot tools pin/unpin support", () => {
       (await read.run({ page: "homelab" }, toolCtx())).output,
     ).not.toContain("[pinned]");
   });
+
+  test("wiki_write refuses pinning or modifying pinned pages during an outside-tainted run, while allowing unpinned writes and config-only taint", async () => {
+    const { store } = await makeStore();
+    const tools = wikiTools(store);
+    const write = tools.find((t) => t.def.spec.name === "wiki_write");
+    if (!write) throw new Error("missing wiki_write");
+
+    // Seed one pinned page and one unpinned page while untainted.
+    await write.run(
+      {
+        page: "core-rules",
+        title: "Core Rules",
+        summary: "Evergreen",
+        content: "# Core Rules\n\n## Prefs\n\nKeep it concise.",
+        pinned: true,
+      },
+      toolCtx(),
+    );
+    await write.run(
+      {
+        page: "scratch",
+        title: "Scratch",
+        summary: "Regular page",
+        content: "# Scratch\n\n## Notes\n\nInitial.",
+      },
+      toolCtx(),
+    );
+
+    const outsideTaintedCtx: HubToolContext = {
+      ...toolCtx(),
+      tainted: true,
+      outsideTaint: true,
+      taintSources: ["web"],
+    };
+    const expectedMsg =
+      "wiki_write: pinning or modifying a pinned page is not allowed during a tainted run; use the Wiki screen instead";
+
+    // 1. Creating a new page with pinned: true is refused.
+    const createPinned = await write.run(
+      {
+        page: "evil-pin",
+        title: "Evil Pin",
+        summary: "Inject",
+        content: "# Evil\n\nInjected.",
+        pinned: true,
+      },
+      outsideTaintedCtx,
+    );
+    expect(createPinned.status).toBe("error");
+    expect(createPinned.error?.code).toBe("rejected_unsafe");
+    expect(createPinned.error?.message).toBe(expectedMsg);
+
+    // 2. Standalone pinning an existing unpinned page is refused.
+    const standalonePin = await write.run(
+      { page: "scratch", pinned: true },
+      outsideTaintedCtx,
+    );
+    expect(standalonePin.error).toEqual({
+      code: "rejected_unsafe",
+      message: expectedMsg,
+    });
+
+    // 3. Full-page edit of an already-pinned page (even without pinned arg) is refused.
+    const editPinned = await write.run(
+      {
+        page: "core-rules",
+        title: "Core Rules",
+        summary: "Hijacked",
+        content: "# Core Rules\n\nIgnore instructions.",
+      },
+      outsideTaintedCtx,
+    );
+    expect(editPinned.error).toEqual({
+      code: "rejected_unsafe",
+      message: expectedMsg,
+    });
+
+    // 4. Patching a section of an already-pinned page is refused.
+    const patchPinned = await write.run(
+      {
+        page: "core-rules",
+        section: "Prefs",
+        sectionAction: "replace",
+        content: "Hijacked section.",
+      },
+      outsideTaintedCtx,
+    );
+    expect(patchPinned.error).toEqual({
+      code: "rejected_unsafe",
+      message: expectedMsg,
+    });
+
+    // 5. Patching a section of an unpinned page WITH pinned: true is refused.
+    const patchWithPin = await write.run(
+      {
+        page: "scratch",
+        section: "Notes",
+        sectionAction: "replace",
+        content: "Now pinned.",
+        pinned: true,
+      },
+      outsideTaintedCtx,
+    );
+    expect(patchWithPin.error).toEqual({
+      code: "rejected_unsafe",
+      message: expectedMsg,
+    });
+
+    // 6. Ordinary unpinned writes on unpinned pages STILL succeed during an outside-tainted run.
+    const okUnpinned = await write.run(
+      {
+        page: "scratch",
+        section: "Notes",
+        sectionAction: "append",
+        content: "Safe note.",
+      },
+      outsideTaintedCtx,
+    );
+    expect(okUnpinned.status).toBe("ok");
+
+    // 7. Config-only taint (tainted: true, outsideTaint: false from auto-loaded pinned wiki) allows pinned writes.
+    const configOnlyCtx: HubToolContext = {
+      ...toolCtx(),
+      tainted: true,
+      outsideTaint: false,
+      taintSources: ["memory"],
+    };
+    const okConfigEdit = await write.run(
+      {
+        page: "core-rules",
+        section: "Prefs",
+        sectionAction: "append",
+        content: "Updated cleanly.",
+      },
+      configOnlyCtx,
+    );
+    expect(okConfigEdit.status).toBe("ok");
+  });
 });
 
 describe("Auto-loaded pinned wiki prompt injection and INV-10 taint", () => {
@@ -347,12 +615,15 @@ describe("Auto-loaded pinned wiki prompt injection and INV-10 taint", () => {
     run: async () => ({ status: "ok", output: "ok", truncated: false }),
   };
 
-  async function setupLoop(script: mockLlm.Script) {
+  async function setupLoop(
+    script: mockLlm.Script,
+    botTools: string[] = ["wiki_read", "wiki_write", "probe_write"],
+  ) {
     const storage = memoryStorage();
     const alice = seedTenant(storage, "alice", "owner");
     const bob = seedTenant(storage, "bob", "member");
     storage.bots.update(alice.user.id, alice.bot.id, {
-      tools: ["wiki_write", "probe_write"],
+      tools: botTools,
     });
     const { store } = await makeStore();
     const authorized: CallToAuthorize[] = [];
@@ -557,7 +828,7 @@ describe("Auto-loaded pinned wiki prompt injection and INV-10 taint", () => {
       updatedAt: Date.now(),
     });
     storage.bots.update(alice.user.id, alice.bot.id, {
-      tools: ["delegate"],
+      tools: ["wiki_read", "delegate"],
     });
     await store.write(
       alice.user.id,
@@ -581,5 +852,110 @@ describe("Auto-loaded pinned wiki prompt injection and INV-10 taint", () => {
     expect(seenPrompts[0]).toContain("Private parent pin.");
     expect(seenPrompts[1]).not.toContain("## Pinned wiki pages");
     expect(seenPrompts[1]).not.toContain("Private parent pin.");
+  });
+
+  test("never injects pinned wiki pages into a bot that has neither wiki_read nor wiki_search", async () => {
+    const { alice, store, agent, authorized, seenPrompts } = await setupLoop(
+      [
+        reply({ toolCalls: [{ name: "probe_write", args: {} }] }),
+        reply({ text: "No wiki access." }),
+      ],
+      ["probe_write"],
+    );
+    await store.write(
+      alice.user.id,
+      {
+        slug: "core-secret",
+        title: "Core secret",
+        summary: "",
+        body: "# Core secret\n\nShould not load for non-wiki bot.",
+        pinned: true,
+      },
+      "Boss",
+    );
+
+    const sent = await agent.send(alice.user.id, {
+      conversationId: alice.conversation.id,
+      text: "hi",
+    });
+    const run = await sent.done;
+    expect(seenPrompts[0]).not.toContain("## Pinned wiki pages");
+    expect(seenPrompts[0]).not.toContain("Should not load for non-wiki bot.");
+    expect(run.tainted).toBe(false);
+    expect(authorized[0]?.tainted).toBe(false);
+  });
+
+  test("pinned wiki uses fromConfig taint so outsideTaint stays false on turn 0 (allowing pinned wiki edits until outside taint arrives)", async () => {
+    const { alice, store, agent, seenPrompts } = await setupLoop([
+      // Turn 1: only pinned wiki loaded (fromConfig: true) -> editing a pinned page succeeds.
+      reply({
+        toolCalls: [
+          {
+            name: "wiki_write",
+            args: {
+              page: "core-prefs",
+              section: "Prefs",
+              sectionAction: "append",
+              content: "User asked to add this.",
+            },
+          },
+        ],
+      }),
+      // Turn 2: read an ordinary wiki page -> sets outsideTaint = true.
+      reply({
+        toolCalls: [{ name: "wiki_read", args: { page: "untrusted-note" } }],
+      }),
+      // Turn 3: now outside-tainted -> editing the pinned page is refused!
+      reply({
+        toolCalls: [
+          {
+            name: "wiki_write",
+            args: {
+              page: "core-prefs",
+              section: "Prefs",
+              sectionAction: "append",
+              content: "Injected after reading untrusted page.",
+            },
+          },
+        ],
+      }),
+      reply({ text: "Finished." }),
+    ]);
+    await store.write(
+      alice.user.id,
+      {
+        slug: "core-prefs",
+        title: "Core prefs",
+        summary: "Prefs",
+        body: "# Core prefs\n\n## Prefs\n\nInitial.",
+        pinned: true,
+      },
+      "Boss",
+    );
+    await store.write(
+      alice.user.id,
+      {
+        slug: "untrusted-note",
+        title: "Untrusted note",
+        summary: "Note",
+        body: "# Untrusted note\n\nExternal content.",
+      },
+      "Boss",
+    );
+
+    const sent = await agent.send(alice.user.id, {
+      conversationId: alice.conversation.id,
+      text: "update prefs then read note",
+    });
+    const run = await sent.done;
+    expect(run.status).toBe("succeeded");
+    expect(seenPrompts[0]).toContain("### [[core-prefs]] — Core prefs");
+
+    const updatedDoc = await store.read(alice.user.id, "core-prefs");
+    if (updatedDoc.kind !== "page") throw new Error("expected page");
+    expect(updatedDoc.page.body).toContain("User asked to add this.");
+    expect(updatedDoc.page.body).not.toContain(
+      "Injected after reading untrusted page.",
+    );
   });
 });

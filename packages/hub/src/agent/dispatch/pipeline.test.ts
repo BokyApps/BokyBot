@@ -488,11 +488,19 @@ describe("ToolExecutionPipeline: Hub tools (MCP, vault and mail tools run this w
     await h.call("task_spawn", { q: "clean" });
     expect(h.authorized).toHaveLength(0);
 
-    // Taint the run via web_probe.
+    // Config-only taint (e.g., auto-loaded pinned wiki): still bypasses authorize().
+    h.state.markTainted(["memory"], { fromConfig: true });
+    expect(h.state.tainted).toBe(true);
+    expect(h.state.outsideTaint).toBe(false);
+    await h.call("task_spawn", { q: "pinned-only" });
+    expect(h.authorized).toHaveLength(0);
+
+    // Taint the run via web_probe (outside taint).
     await h.call("web_probe", { q: "fetch" });
     expect(h.state.tainted).toBe(true);
+    expect(h.state.outsideTaint).toBe(true);
 
-    // Tainted: ownProjects MUST pass through authorize().
+    // Outside-tainted: ownProjects MUST pass through authorize().
     await h.call("task_spawn", { q: "tainted" });
     expect(
       h.authorized.some((c) => c.tool.name === "task_spawn" && c.tainted),

@@ -196,7 +196,7 @@ export function createVaultLogins(options: VaultLoginsOptions) {
         : `Fill the MFA code for "${first.item.name}" (${hostList}) on ${deviceName}${inTheBox(desktop)}`;
     const skipAsk =
       mode === "totp" &&
-      !ctx.tainted &&
+      !(ctx.outsideTaint ?? ctx.tainted) &&
       signInApproved(runId, handle, deviceId, desktop === true);
 
     const auth = await authorizeBrowserCall(

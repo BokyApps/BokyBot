@@ -576,6 +576,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       options.pinnedWiki !== undefined &&
       bot.userId === userId &&
       delegation === undefined &&
+      prepared.enabled.some(
+        (s) => s.name === "wiki_read" || s.name === "wiki_search",
+      ) &&
       !(
         state.provenance.externalApp === true &&
         isExternalPrivateReadDenied(
@@ -597,7 +600,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         });
       }
     }
-    if (pinnedWikiPrompt) state.markTainted(["memory"]);
+    if (pinnedWikiPrompt) state.markTainted(["memory"], { fromConfig: true });
 
     let apiCtx: { system: string; converse: ConverseFn } | undefined;
     let modelInUse: () => string = () =>

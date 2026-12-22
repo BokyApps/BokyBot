@@ -612,7 +612,7 @@ export function createToolExecutionPipeline(
       !spec.targetable &&
       !provenance.externalApp &&
       (hubTool?.ownWiki === true ||
-        (hubTool?.ownProjects === true && !state.tainted));
+        (hubTool?.ownProjects === true && !state.outsideTaint));
     const externalPrivateReadBlocked =
       provenance.externalApp === true &&
       isExternalPrivateReadDenied(
