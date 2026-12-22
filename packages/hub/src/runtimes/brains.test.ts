@@ -510,9 +510,14 @@ test("brain.computerUse.get and brain.computerUse.set allow any ready API or har
   });
   expect(h.storage.runtimeSettings.enabled("codex")).toBe(true);
 
-  // OpenRouter decision model is refused as an approval brain with a clear message.
+  // OpenRouter and direct Gemini decision models are refused as an approval brain with a clear message.
   h.storage.providers.update(h.owner.user.id, h.provider.id, {
-    models: ["deepseek-chat", "~typesafe/jev-latest"],
+    models: [
+      "deepseek-chat",
+      "~typesafe/jev-latest",
+      "models/gemini-decision-2",
+      "models/gemini-3.5-flash-lite",
+    ],
   });
   const decisionErr = await h.failure(() =>
     h.call("brain.approval.set", {
@@ -525,6 +530,28 @@ test("brain.computerUse.get and brain.computerUse.set allow any ready API or har
   );
   expect(decisionErr.code).toBe(ErrorCode.InvalidParams);
   expect(decisionErr.message).toMatch(/Computer Use/i);
+
+  const geminiDecisionErr = await h.failure(() =>
+    h.call("brain.approval.set", {
+      brain: {
+        kind: "api",
+        providerId: h.provider.id,
+        model: "models/gemini-decision-2",
+      },
+    }),
+  );
+  expect(geminiDecisionErr.code).toBe(ErrorCode.InvalidParams);
+  expect(geminiDecisionErr.message).toMatch(/Computer Use/i);
+
+  // Direct Gemini chat model IS accepted as an approval brain.
+  const geminiApproval = {
+    kind: "api" as const,
+    providerId: h.provider.id,
+    model: "models/gemini-3.5-flash-lite",
+  };
+  expect(await h.call("brain.approval.set", { brain: geminiApproval })).toEqual(
+    { brain: geminiApproval },
+  );
 
   // Antigravity is refused for Computer Use (ToS parity with brain.approval.set).
   const agErr = await h.failure(() =>

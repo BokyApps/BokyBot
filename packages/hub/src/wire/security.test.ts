@@ -847,4 +847,75 @@ describe("Option 1: multi-brain Automatic fallback, hilda repro, user-api fallba
     h.sec.approvals.close();
     h.storage.close();
   });
+
+  test("user-api approval fallback skips non-chat/retired Gemini models and picks a working modern Gemini model", async () => {
+    const geminiLlm = new MockLlm([reply({ text: "ALLOW" })]);
+    const h = setup({
+      noModels: true,
+      resolveBrainApi: (_userId, ref) => ({ llm: geminiLlm, model: ref.model }),
+    });
+    h.storage.providers.update(h.alice.user.id, h.alice.provider.id, {
+      models: [
+        "models/antigravity-preview-05-2026",
+        "models/gemini-2.5-flash",
+        "models/gemini-2.5-flash-image",
+        "models/gemini-4-argon",
+        "models/gemini-3.5-flash-lite",
+        "models/gemini-decision-2",
+        "models/gemini-flash-latest",
+      ],
+      modelFilter: {
+        mode: "only",
+        ids: [
+          "models/antigravity-preview-05-2026",
+          "models/gemini-2.5-flash",
+          "models/gemini-2.5-flash-image",
+          "models/gemini-4-argon",
+          "models/gemini-3.5-flash-lite",
+          "models/gemini-decision-2",
+          "models/gemini-flash-latest",
+        ],
+      },
+    });
+
+    const verdict = await h.sec.approvals.authorize(h.destructiveCall());
+    expect(verdict).toEqual({ decision: "allow", via: "model" });
+    expect(geminiLlm.requests).toHaveLength(1);
+    expect(geminiLlm.requests[0]?.model).toBe("models/gemini-flash-latest");
+
+    h.sec.approvals.close();
+    h.storage.close();
+  });
+
+  test("explicit Google Gemini API Approval Brain judges approvals with the selected model", async () => {
+    const h = setup({
+      approvalScript: [reply({ text: "ALLOW" })],
+      botScript: [reply({ text: "DENY: should not ask bot" })],
+    });
+    h.storage.providers.update(h.alice.user.id, h.alice.provider.id, {
+      models: ["models/gemini-3.5-flash-lite"],
+      modelFilter: { mode: "only", ids: ["models/gemini-3.5-flash-lite"] },
+    });
+    h.storage.runtimeSettings.setApprovalBrain({
+      kind: "api",
+      providerId: h.alice.provider.id,
+      model: "models/gemini-3.5-flash-lite",
+    });
+
+    const verdict = await h.sec.approvals.authorize(h.destructiveCall());
+    expect(verdict).toEqual({ decision: "allow", via: "model" });
+    expect(h.approvalRefs).toEqual([
+      {
+        providerId: h.alice.provider.id,
+        model: "models/gemini-3.5-flash-lite",
+      },
+    ]);
+    expect(h.approvalLlm.requests).toHaveLength(1);
+    expect(h.approvalLlm.requests[0]?.model).toBe(
+      "models/gemini-3.5-flash-lite",
+    );
+
+    h.sec.approvals.close();
+    h.storage.close();
+  });
 });

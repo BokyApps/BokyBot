@@ -1082,6 +1082,79 @@ describe("H-04 factory: a stored Provider row becomes an LlmProvider", () => {
       expect((caught as Error).message).not.toContain(KEY);
     },
   );
+
+  test("parses Google Gemini OpenAI-compatible SSE stream and array error payloads without leaking the key", async () => {
+    const geminiRow = {
+      ...row,
+      name: "Google Gemini API",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    };
+    const sseBody = [
+      `data: ${JSON.stringify({
+        choices: [{ index: 0, delta: { role: "assistant", content: "ALLOW" } }],
+        usage: { prompt_tokens: 11, completion_tokens: 1, total_tokens: 12 },
+      })}`,
+      "",
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            index: 0,
+            delta: {
+              role: "assistant",
+              extra_content: { google: { thought_signature: "sig-123" } },
+            },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 11, completion_tokens: 1, total_tokens: 12 },
+      })}`,
+      "",
+      "data: [DONE]",
+      "",
+    ].join("\n");
+    const llm = createLlmProvider(geminiRow, {
+      apiKey: KEY,
+      fetch: async () =>
+        new Response(sseBody, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    });
+    const events = await collect(
+      llm.stream({ ...ask, model: "models/gemini-3.5-flash-lite" }),
+    );
+    expect(text(events, "text")).toBe("ALLOW");
+    expect(events.at(-1)).toEqual({ type: "done", reason: "stop" });
+    expectContract(events);
+
+    const quotaLlm = createLlmProvider(geminiRow, {
+      apiKey: KEY,
+      fetch: async () =>
+        new Response(
+          JSON.stringify([
+            {
+              error: {
+                code: 429,
+                status: "RESOURCE_EXHAUSTED",
+                message: `Quota exceeded for ${KEY}`,
+              },
+            },
+          ]),
+          { status: 429, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const errEvents = await collect(
+      quotaLlm.stream({ ...ask, model: "models/gemini-3.5-flash-lite" }),
+    );
+    expect(errEvents).toEqual([
+      {
+        type: "error",
+        code: "rate_limited",
+        message: "the provider answered HTTP 429 (RESOURCE_EXHAUSTED)",
+      },
+    ]);
+    expect(JSON.stringify(errEvents)).not.toContain(KEY);
+  });
 });
 
 describe("OpenRouter detection, reasoning disable, maxTokens, cache breakpoints, and rich usage", () => {

@@ -4,9 +4,11 @@ import {
   type Bot,
   type BotId,
   type BrainView,
+  curatedChatModels,
   ErrorCode,
   type ErrorInfo,
   enabledModels,
+  isChatModel,
   isComputerUseHost,
   isOpenRouterDecisionModel,
   isTypeSafeJevModel,
@@ -130,7 +132,6 @@ const MAX_LIST_CHARS = 512 * 1024;
 const MIN_KEY_LEN = 16;
 const LOOKUP_MS = 5_000;
 const MAX_MODELS_BYTES = 2 * 1024 * 1024;
-const NOT_CHAT = /embed|whisper|moderation|tts|transcribe|dall-e/i;
 const TEST_MS = 15_000;
 const REASONING_TTL_MS = 60 * 60 * 1000;
 const BAD_MODEL_RE =
@@ -162,7 +163,7 @@ const apiBase = (p: Provider) =>
     p.baseUrl ?? (p.kind === "anthropic" ? DEFAULT_ANTHROPIC_BASE_URL : "")
   ).replace(/\/+$/, "");
 
-const isOpenRouterProvider = (p: Provider): boolean => {
+const isOpenRouterDecisionHost = (p: Provider): boolean => {
   const base = apiBase(p);
   if (!base) return false;
   try {
@@ -317,7 +318,7 @@ function parseModelList(
             !(token && m.includes(token.access)) &&
             !(token?.id && m.includes(token.id)),
         ),
-      ...(isOpenRouterProvider(p) ? OPENROUTER_DECISION_MODELS : []),
+      ...(isOpenRouterDecisionHost(p) ? OPENROUTER_DECISION_MODELS : []),
     ]),
   ]
     .sort()
@@ -946,10 +947,11 @@ export function createProviderService(options: ProviderServiceOptions) {
             )
           : { ok: false, models: [], error: listed.error };
       const chatty = listed.models.filter(
-        (m) => !NOT_CHAT.test(m) && !isOpenRouterDecisionModel(m),
+        (m) => isChatModel(m) && !isOpenRouterDecisionModel(m),
       );
+      const curated = curatedChatModels(chatty);
       const probeModel =
-        chatty.find(isFreeModel) ?? chatty[0] ?? listed.models[0];
+        chatty.find(isFreeModel) ?? curated[0] ?? chatty[0] ?? listed.models[0];
       const probe =
         !params.chatModel && p.auth !== "oauth" && token && probeModel
           ? await probeChat(p, token.access, probeModel, controller.signal)

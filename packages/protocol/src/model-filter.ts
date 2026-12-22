@@ -33,23 +33,64 @@ export function enabledModels(
 }
 
 const CURATED_CHAT_PATTERNS: readonly RegExp[] = [
-  /claude-(?:opus|sonnet)-4/i,
-  /claude-haiku-4/i,
+  /claude-(?:opus|sonnet)-[45]/i,
+  /claude-haiku-[45]/i,
   /claude-(?:3\.5|3-5|3\.7|3-7)-(?:sonnet|haiku)/i,
   /\bgpt-5(?:$|[.-])/i,
   /\bgpt-4\.1(?:$|[.-])/i,
   /\bgpt-4o(?:$|[.-])/i,
   /\bo(?:3|4-mini)(?:$|[.-])/i,
-  /gemini-2\.5-pro/i,
-  /gemini-2\.5-flash/i,
+  /gemini-flash(?:-lite)?-latest$/i,
+  /gemini-pro-latest$/i,
+  /gemini-3\.[5-9]-flash(?:-lite)?$/i,
+  /gemini-3(?:\.\d+)?-pro(?:$|-preview$)/i,
+  /gemini-4-(?:neon|helium|carbon|hydrogen)$/i,
   /\bgrok-[34](?:$|[.-])/i,
   /deepseek[-/](?:r1|v3|chat|reasoner)/i,
   /\bqwen[-_]?3(?:$|[.-])/i,
   /\bllama[-_]?4(?:$|[.-])/i,
 ];
 
+const LEGACY_GEMINI_CHAT_PATTERNS: readonly RegExp[] = [
+  /gemini-2\.5-pro/i,
+  /gemini-2\.5-flash/i,
+];
+
 const NON_CHAT_MODEL =
-  /\b(?:embed|embeddings|embedding|tts|whisper|dall-e|imagen|moderation|rerank|realtime|audio|transcribe|speech|sora|veo)\b/i;
+  /(?:^|[/._-])(?:embed|embeddings|embedding|tts|whisper|dall-e|imagen|moderation|rerank|realtime|audio|transcribe|speech|sora|veo|image|live|lyria|robotics|aqa|deep-research|antigravity|computer-use|decision|nano-banana|genie)(?:$|[/._-])/i;
+
+export function isChatModel(model: string): boolean {
+  return !NON_CHAT_MODEL.test(model);
+}
+
+export function curatedChatModels(
+  models: readonly string[],
+  exclude: ReadonlySet<string> = new Set(),
+): string[] {
+  const distinct = [...new Set(models)];
+  const chat = distinct.filter(isChatModel);
+  const pool = chat.length > 0 ? chat : distinct;
+  const curated: string[] = [];
+  const seen = new Set<string>(exclude);
+  const addMatching = (patterns: readonly RegExp[]) => {
+    for (const pat of patterns) {
+      let familyCount = 0;
+      for (const m of pool) {
+        if (seen.has(m) || !pat.test(m)) continue;
+        curated.push(m);
+        seen.add(m);
+        familyCount++;
+        if (familyCount >= 2 || curated.length >= 12) break;
+      }
+      if (curated.length >= 12) break;
+    }
+  };
+  addMatching(CURATED_CHAT_PATTERNS);
+  if (curated.length < 12 && !curated.some((m) => /gemini-/i.test(m))) {
+    addMatching(LEGACY_GEMINI_CHAT_PATTERNS);
+  }
+  return curated;
+}
 
 export function defaultModelFilter(
   models: readonly string[],
@@ -57,21 +98,10 @@ export function defaultModelFilter(
 ): ModelFilter {
   if (models.length <= 30) return { mode: "all_except", ids: [] };
   const distinct = [...new Set(models)];
-  const chat = distinct.filter((m) => !NON_CHAT_MODEL.test(m));
+  const chat = distinct.filter(isChatModel);
   const pool = chat.length > 0 ? chat : distinct;
-  const curated: string[] = [];
   const seen = new Set<string>(inUse);
-  for (const pat of CURATED_CHAT_PATTERNS) {
-    let familyCount = 0;
-    for (const m of pool) {
-      if (seen.has(m) || !pat.test(m)) continue;
-      curated.push(m);
-      seen.add(m);
-      familyCount++;
-      if (familyCount >= 2 || curated.length >= 12) break;
-    }
-    if (curated.length >= 12) break;
-  }
+  const curated = curatedChatModels(pool, seen);
   const decisionModels = OPENROUTER_DECISION_MODELS.filter((m) =>
     distinct.includes(m),
   );

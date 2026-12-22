@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import {
+  curatedChatModels,
   defaultModelFilter,
   enabledModels,
+  isChatModel,
   ModelFilter,
 } from "./model-filter.ts";
 
@@ -81,4 +83,61 @@ test("filter ids and counts are bounded and control characters are refused", () 
   expect(
     ModelFilter.safeParse({ mode: "only", ids: Array(1025).fill("a") }).success,
   ).toBe(false);
+});
+
+test("Google Gemini API catalogs curate working modern chat models and exclude retired 2.5/argon and non-chat models", () => {
+  const geminiCatalog = [
+    "models/antigravity-preview-05-2026",
+    "models/aqa",
+    "models/deep-research-preview-04-2026",
+    "models/gemini-2.5-computer-use-preview-10-2025",
+    "models/gemini-2.5-flash",
+    "models/gemini-2.5-flash-image",
+    "models/gemini-2.5-pro",
+    "models/gemini-3.1-pro-preview",
+    "models/gemini-3.5-flash",
+    "models/gemini-3.5-flash-lite",
+    "models/gemini-3.8-flash",
+    "models/gemini-3.8-flash-tts",
+    "models/gemini-3.8-live",
+    "models/gemini-4-argon",
+    "models/gemini-4-carbon",
+    "models/gemini-4-helium",
+    "models/gemini-4-neon",
+    "models/gemini-decision-2",
+    "models/gemini-embedding-2",
+    "models/gemini-flash-latest",
+    "models/gemini-flash-lite-latest",
+    "models/gemini-nano-banana-3",
+    "models/gemini-pro-latest",
+    "models/gemini-robotics-er-2-preview",
+    "models/genie-4",
+    "models/lyria-4",
+    ...Array.from({ length: 10 }, (_, i) => `models/other-${i}`),
+  ];
+
+  expect(isChatModel("models/gemini-3.5-flash-lite")).toBe(true);
+  expect(isChatModel("models/gemini-flash-latest")).toBe(true);
+  expect(isChatModel("models/antigravity-preview-05-2026")).toBe(false);
+  expect(isChatModel("models/gemini-2.5-flash-image")).toBe(false);
+  expect(isChatModel("models/gemini-decision-2")).toBe(false);
+  expect(isChatModel("models/aqa")).toBe(false);
+
+  const filtered = defaultModelFilter(geminiCatalog);
+  expect(filtered.mode).toBe("only");
+  expect(filtered.ids).toContain("models/gemini-flash-latest");
+  expect(filtered.ids).toContain("models/gemini-flash-lite-latest");
+  expect(filtered.ids).toContain("models/gemini-pro-latest");
+  expect(filtered.ids).toContain("models/gemini-3.5-flash");
+  expect(filtered.ids).toContain("models/gemini-3.5-flash-lite");
+  expect(filtered.ids).toContain("models/gemini-4-carbon");
+  expect(filtered.ids).not.toContain("models/gemini-2.5-flash");
+  expect(filtered.ids).not.toContain("models/gemini-2.5-pro");
+  expect(filtered.ids).not.toContain("models/gemini-2.5-flash-image");
+  expect(filtered.ids).not.toContain("models/gemini-4-argon");
+  expect(filtered.ids).not.toContain("models/antigravity-preview-05-2026");
+  expect(filtered.ids).not.toContain("models/gemini-decision-2");
+  expect(curatedChatModels(geminiCatalog)[0]).toBe(
+    "models/gemini-flash-latest",
+  );
 });
