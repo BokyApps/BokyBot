@@ -107,14 +107,14 @@ test("builds 12x8 coarse grid, tightened neighborhood crop, 9x9 margined fine gr
   expect(centerCell.cx).toBeCloseTo(crop!.x + crop!.width / 2, 0);
   expect(centerCell.cy).toBeCloseTo(crop!.y + crop!.height / 2, 0);
   const fineDec = decodePngRgba(fine.png);
-  expect(fineDec.width).toBe(crop!.width * 3 + FINE_GRID_MARGIN * 2);
-  expect(fineDec.height).toBe(crop!.height * 3 + FINE_GRID_MARGIN * 2);
+  expect(fineDec.width).toBe(crop!.width * 2 + FINE_GRID_MARGIN * 2);
+  expect(fineDec.height).toBe(crop!.height * 2 + FINE_GRID_MARGIN * 2);
 
   // Invalid labels return null
   expect(coarseNeighborhoodCrop(clean, "Z9")).toBeNull();
   expect(coarseNeighborhoodCrop(clean, "A1X")).toBeNull();
 
-  // Large crops clamp proportionally so canvas stays <= 1568px
+  // Large crops clamp proportionally so canvas stays <= 768px
   const huge = solidImage(1600, 1200);
   const hugeFine = buildFineGrid(huge, {
     x: 100,
@@ -123,7 +123,7 @@ test("builds 12x8 coarse grid, tightened neighborhood crop, 9x9 margined fine gr
     height: 600,
   });
   const hugeDec = decodePngRgba(hugeFine.png);
-  expect(Math.max(hugeDec.width, hugeDec.height)).toBeLessThanOrEqual(1568);
+  expect(Math.max(hugeDec.width, hugeDec.height)).toBeLessThanOrEqual(768);
 
   const ruled = buildCoordinateRulerPng(clean, 200);
   const ruledDec = decodePngRgba(ruled);
@@ -155,11 +155,11 @@ test("1734x1084 dark UI close X at (1585, 366): centered coarse labels, unocclud
     }
   }
 
-  // Coarse grid preserves dimensions and centers labels so (1585, 366) is closer to K3 than K4.
+  // Coarse grid downscales to <= 960px for fast API upload while mapping cells to 1734x1084.
   const coarse = buildCoarseGrid(img);
   const coarseDec = decodePngRgba(coarse.png);
-  expect(coarseDec.width).toBe(1734);
-  expect(coarseDec.height).toBe(1084);
+  expect(coarseDec.width).toBe(960);
+  expect(coarseDec.height).toBe(600);
   const k3 = coarse.cells.find((c) => c.label === "K3")!;
   const k4 = coarse.cells.find((c) => c.label === "K4")!;
   const distK3 = Math.hypot(targetX - k3.cx, targetY - k3.cy);
@@ -181,8 +181,8 @@ test("1734x1084 dark UI close X at (1585, 366): centered coarse labels, unocclud
   expect(margin).toBe(24);
   const zoomed = resizeRgba(
     cropRgba(img, crop),
-    crop.width * 3,
-    crop.height * 3,
+    crop.width * 2,
+    crop.height * 2,
   );
   expect(fineDec.width).toBe(zoomed.width + 48);
   expect(fineDec.height).toBe(zoomed.height + 48);
@@ -205,14 +205,14 @@ test("1734x1084 dark UI close X at (1585, 366): centered coarse labels, unocclud
   // (zero dark pill background or text occlusion inside the interior image).
   let checkedPixels = 0;
   for (
-    let y = (targetY - half - crop.y) * 3;
-    y <= (targetY + half - crop.y) * 3;
+    let y = (targetY - half - crop.y) * 2;
+    y <= (targetY + half - crop.y) * 2;
     y++
   ) {
     if (gridYs.has(y)) continue;
     for (
-      let x = (targetX - half - crop.x) * 3;
-      x <= (targetX + half - crop.x) * 3;
+      let x = (targetX - half - crop.x) * 2;
+      x <= (targetX + half - crop.x) * 2;
       x++
     ) {
       if (gridXs.has(x)) continue;
@@ -224,7 +224,7 @@ test("1734x1084 dark UI close X at (1585, 366): centered coarse labels, unocclud
       checkedPixels++;
     }
   }
-  expect(checkedPixels).toBeGreaterThan(2500);
+  expect(checkedPixels).toBeGreaterThan(1000);
 
   // Verify the outer margins actually contain white label glyph pixels.
   let topMarginLabelPixels = 0;

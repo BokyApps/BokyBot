@@ -588,30 +588,49 @@ function drawDualContrastGridLines(
 
 export const COARSE_GRID_COLS = 12;
 export const COARSE_GRID_ROWS = 8;
+export const COARSE_GRID_MAX_EDGE = 960;
 export const COARSE_NEIGHBORHOOD_PAD_CELLS = 0.55;
 export const FINE_GRID_COLS = 9;
 export const FINE_GRID_ROWS = 9;
 export const FINE_GRID_MARGIN = 24;
+export const FINE_GRID_UPSCALE = 2;
+export const FINE_GRID_MAX_DIM = 768;
 
 const COL_LETTERS = "ABCDEFGHIJKL";
 
 /**
- * Overlays a coarse 12x8 grid (`A1..L8`, 96 cells) onto a cloned copy of the image
+ * Overlays a coarse 12x8 grid (`A1..L8`, 96 cells) onto a proportionally downscaled
+ * copy of the image (default `maxEdge = 960` for fast encoding and Decisions upload)
  * with dual-contrast yellow+shadow lines and centered compact `scale = 1` labels.
  * Returns the annotated PNG and exact cell bounds in original logical pixels.
  */
 export function buildCoarseGrid(
   clean: RgbaImage,
-  opts?: { cols?: number; rows?: number },
+  opts?: { cols?: number; rows?: number; maxEdge?: number },
 ): { png: Uint8Array; cells: GridCell[]; cols: number; rows: number } {
   const cols = Math.min(12, Math.max(2, opts?.cols ?? COARSE_GRID_COLS));
   const rows = Math.min(12, Math.max(2, opts?.rows ?? COARSE_GRID_ROWS));
-  const annotated = cloneRgba(clean);
+  const maxEdge = Math.max(
+    128,
+    Math.round(opts?.maxEdge ?? COARSE_GRID_MAX_EDGE),
+  );
+  const longest = Math.max(clean.width, clean.height);
+  const scale = longest > maxEdge ? maxEdge / longest : 1;
+  const annotated =
+    scale < 1
+      ? resizeRgba(
+          clean,
+          Math.max(1, Math.round(clean.width * scale)),
+          Math.max(1, Math.round(clean.height * scale)),
+        )
+      : cloneRgba(clean);
   drawDualContrastGridLines(annotated, cols, rows, [250, 204, 21], 0.75, 0.5);
 
   const cells: GridCell[] = [];
   const cellW = clean.width / cols;
   const cellH = clean.height / rows;
+  const drawCellW = annotated.width / cols;
+  const drawCellH = annotated.height / rows;
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
@@ -624,10 +643,17 @@ export function buildCoarseGrid(
       const cy = Math.round(y + height / 2);
       cells.push({ label, x, y, width, height, cx, cy });
       // Center compact scale=1 badges so every point in a cell is closest to its own label.
-      drawLabelBadge(annotated, label, cx, cy, 1, {
-        bgAlpha: 0.55,
-        textAlpha: 0.95,
-      });
+      drawLabelBadge(
+        annotated,
+        label,
+        Math.round((c + 0.5) * drawCellW),
+        Math.round((r + 0.5) * drawCellH),
+        1,
+        {
+          bgAlpha: 0.55,
+          textAlpha: 0.95,
+        },
+      );
     }
   }
   return {
@@ -702,7 +728,7 @@ export function buildFineGrid(
 } {
   const cols = opts?.cols ?? FINE_GRID_COLS;
   const rows = opts?.rows ?? FINE_GRID_ROWS;
-  const upscale = opts?.upscale ?? 3;
+  const upscale = opts?.upscale ?? FINE_GRID_UPSCALE;
   const margin = Math.max(0, Math.round(opts?.margin ?? FINE_GRID_MARGIN));
 
   const actualX = Math.max(0, Math.min(clean.width - 1, Math.floor(region.x)));
@@ -723,7 +749,7 @@ export function buildFineGrid(
   };
 
   const cropped = cropRgba(clean, actualCrop);
-  const maxDim = 1568;
+  const maxDim = FINE_GRID_MAX_DIM;
   const innerMaxDim = Math.max(1, maxDim - margin * 2);
   const scale = Math.min(
     upscale,

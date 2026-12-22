@@ -563,61 +563,60 @@ export async function runPostCaptureGrounding(
   const png = await readFirstImagePng(ctx, result, { removeAfterRead: false });
   if (!png) return "";
 
-  const notes: string[] = [];
+  const tasks: Promise<string>[] = [];
   if (opts.locate) {
     const safeLocate = sanitizeNoteLabel(opts.locate, 200);
-    try {
-      const logical = await resolveLogicalDimensions(
-        ctx,
-        opts.tool ?? "gui_screenshot",
-        png,
-        result.output,
-        opts.display,
-      );
-      const located = await locatePoint({
-        backend,
-        target: safeLocate,
-        imagePng: png,
-        ...logical,
-        signal: ctx.signal,
-      });
-      if (located.kind === "point") {
-        notes.push(
-          `[grounding locate="${safeLocate}"]: point (${located.x}, ${located.y}) confidence=${located.confidence.toFixed(2)} method=${located.method}`,
-        );
-      } else if (located.kind === "ref") {
-        notes.push(
-          `[grounding locate="${safeLocate}"]: ref [${located.ref}] confidence=${located.confidence.toFixed(2)} method=${located.method}`,
-        );
-      } else {
-        const why = located.reason
-          ? ` (${sanitizeNoteLabel(located.reason, 120)})`
-          : "";
-        notes.push(`[grounding locate="${safeLocate}"]: not_found${why}`);
-      }
-    } catch (err) {
-      notes.push(
-        `[grounding locate="${safeLocate}"]: error (${formatGroundingError(err)})`,
-      );
-    }
+    tasks.push(
+      (async () => {
+        try {
+          const logical = await resolveLogicalDimensions(
+            ctx,
+            opts.tool ?? "gui_screenshot",
+            png,
+            result.output,
+            opts.display,
+          );
+          const located = await locatePoint({
+            backend,
+            target: safeLocate,
+            imagePng: png,
+            ...logical,
+            signal: ctx.signal,
+          });
+          if (located.kind === "point") {
+            return `[grounding locate="${safeLocate}"]: point (${located.x}, ${located.y}) confidence=${located.confidence.toFixed(2)} method=${located.method}`;
+          }
+          if (located.kind === "ref") {
+            return `[grounding locate="${safeLocate}"]: ref [${located.ref}] confidence=${located.confidence.toFixed(2)} method=${located.method}`;
+          }
+          const why = located.reason
+            ? ` (${sanitizeNoteLabel(located.reason, 120)})`
+            : "";
+          return `[grounding locate="${safeLocate}"]: not_found${why}`;
+        } catch (err) {
+          return `[grounding locate="${safeLocate}"]: error (${formatGroundingError(err)})`;
+        }
+      })(),
+    );
   }
   if (opts.verify) {
     const safeVerify = sanitizeNoteLabel(opts.verify, 200);
-    try {
-      const verified: VerifyResult = await verifyQuestion({
-        backend,
-        question: safeVerify,
-        imagePng: png,
-        signal: ctx.signal,
-      });
-      notes.push(
-        `[grounding verify="${safeVerify}"]: ${verified.yes ? "YES" : "NO"} confidence=${verified.confidence.toFixed(2)} method=${verified.method}`,
-      );
-    } catch (err) {
-      notes.push(
-        `[grounding verify="${safeVerify}"]: error (${formatGroundingError(err)})`,
-      );
-    }
+    tasks.push(
+      (async () => {
+        try {
+          const verified: VerifyResult = await verifyQuestion({
+            backend,
+            question: safeVerify,
+            imagePng: png,
+            signal: ctx.signal,
+          });
+          return `[grounding verify="${safeVerify}"]: ${verified.yes ? "YES" : "NO"} confidence=${verified.confidence.toFixed(2)} method=${verified.method}`;
+        } catch (err) {
+          return `[grounding verify="${safeVerify}"]: error (${formatGroundingError(err)})`;
+        }
+      })(),
+    );
   }
+  const notes = await Promise.all(tasks);
   return notes.length > 0 ? notes.join("\n") : "";
 }

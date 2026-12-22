@@ -267,12 +267,31 @@ export function createDecisionsClient(options: DecisionsClientOptions) {
     const isJev = isTypeSafeJevModel(input.model);
 
     let outboundPng = input.imagePng;
-    if (hasImage && isJev && input.imagePng) {
-      // Live-verified Jev constraint: width & height MUST both be within [280, 1568].
-      const decoded = decodePngRgba(input.imagePng);
-      const fitted = fitImageToDimensionBounds(decoded, 280, 1568);
-      if (fitted.resized) {
-        outboundPng = encodePngRgba(fitted.image, { level: 2, rgb: true });
+    if (hasImage && input.imagePng) {
+      if (isJev) {
+        // Live-verified Jev constraint: width & height MUST both be within [280, 1568].
+        const decoded = decodePngRgba(input.imagePng);
+        const fitted = fitImageToDimensionBounds(decoded, 280, 1568);
+        if (fitted.resized) {
+          outboundPng = encodePngRgba(fitted.image, { level: 2, rgb: true });
+        }
+      } else {
+        // Cap oversized screenshots (e.g. raw 1734x1084 verify frames) to <= 1024px edge
+        // so base64 upload and Decisions vision token ingestion stay fast.
+        try {
+          const decoded = decodePngRgba(input.imagePng);
+          if (Math.max(decoded.width, decoded.height) > 1024) {
+            const fitted = fitImageToDimensionBounds(decoded, 1, 1024);
+            if (fitted.resized) {
+              outboundPng = encodePngRgba(fitted.image, {
+                level: 2,
+                rgb: true,
+              });
+            }
+          }
+        } catch {
+          // Leave non-standard or mock test buffers untouched.
+        }
       }
     }
 
