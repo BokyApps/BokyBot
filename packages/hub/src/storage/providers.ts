@@ -103,13 +103,17 @@ export function providersRepo(db: Database) {
   );
   const qUsedModels = db.query<
     { model: string },
-    [string, string, string, string, string, string]
+    [string, string, string, string, string, string, string, string, string]
   >(
     `SELECT json_extract(model, '$.model') AS model FROM bots
        WHERE user_id = ? AND json_extract(model, '$.providerId') = ?
+     UNION SELECT json_extract(backup_brain, '$.model') FROM bots
+       WHERE user_id = ? AND json_extract(backup_brain, '$.kind') = 'api' AND json_extract(backup_brain, '$.providerId') = ? AND json_extract(backup_brain, '$.model') IS NOT NULL
      UNION SELECT json_extract(brain, '$.model') FROM approval_brain
        WHERE json_extract(brain, '$.kind') = 'api' AND json_extract(brain, '$.providerId') = ? AND json_extract(brain, '$.model') IS NOT NULL
      UNION SELECT json_extract(brain, '$.model') FROM computer_use_brain
+       WHERE json_extract(brain, '$.kind') = 'api' AND json_extract(brain, '$.providerId') = ? AND json_extract(brain, '$.model') IS NOT NULL
+     UNION SELECT json_extract(brain, '$.model') FROM backup_brain
        WHERE json_extract(brain, '$.kind') = 'api' AND json_extract(brain, '$.providerId') = ? AND json_extract(brain, '$.model') IS NOT NULL
      UNION SELECT model FROM model_presets WHERE provider_id = ?
      UNION SELECT json_extract(value, '$.model') FROM capability_settings, json_each(selections)
@@ -191,7 +195,7 @@ export function providersRepo(db: Database) {
       const existing = get(userId, id)?.modelFilter;
       if (existing) return existing;
       const used = qUsedModels
-        .all(userId, id, id, id, id, id)
+        .all(userId, id, userId, id, id, id, id, id, id)
         .map((r) => r.model)
         .filter(Boolean);
       for (const row of qBotCaps.all(userId)) {

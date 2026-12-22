@@ -5,6 +5,7 @@ import type {
   Attachment,
   AttachmentId,
   Bot,
+  BotBrain,
   BotId,
   BridgeReadScope,
   BrowserHelpCall,
@@ -155,6 +156,20 @@ export interface AgentLoopOptions {
   router: Pick<ToolRouter, "call">;
   devices: (userId: UserId) => DeviceDirectory;
   provider: (bot: Bot, userId: UserId) => ResolvedModel | null;
+  /** Resolve an explicit API backup brain for `bot` without mutating stored bot fields. */
+  providerForBrain?: (
+    bot: Bot,
+    userId: UserId,
+    brain: Extract<BotBrain, { kind: "api" }>,
+  ) => ResolvedModel | null;
+  /** Resolve an eligible Backup Brain (per-bot or Hub default) for automatic failover. */
+  resolveBackupBrain?: (
+    userId: UserId,
+    bot: Bot,
+    currentBrain: BotBrain | undefined,
+  ) => BotBrain | null;
+  /** Override brief delay (ms) before an in-run interactive self-healing retry (defaults to 2s). */
+  inRunRecoveryDelayMs?: number | undefined;
   sharing?: () => boolean;
   tools: readonly ToolDef[];
   hubTools?: readonly HubTool[];
@@ -392,6 +407,10 @@ export interface TaskRunContext {
   originDeviceId?: DeviceId;
   /** Owner-only `task_steer`: allow steering an already-active task run. */
   allowSteer?: true;
+  /** Hub-internal: run this task turn on a resolved Backup Brain without relaxing permissions. */
+  brainOverride?: BotBrain;
+  /** Hub-internal: force a fresh runtime session (drop stored resumeId) before opening the harness. */
+  resetRuntimeSession?: true;
 }
 
 export type RunOrigin =

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
   type Bot,
+  type BotBrain,
   type BotId,
   type Conversation,
   type ConversationId,
@@ -8,7 +9,10 @@ import {
   ErrorCode,
   type Event,
   LIMITS,
+  MAX_TASK_BACKUP_ERROR_RETRIES,
   MAX_TASK_CHECKINS,
+  MAX_TASK_ERROR_RECOVERIES,
+  MAX_TASK_PRIMARY_ERROR_RETRIES,
   MAX_TASK_STALL_RECOVERIES,
   newId,
   RpcError,
@@ -32,6 +36,18 @@ import {
   taskProse,
   type UserId,
 } from "@bokybot/protocol";
+import {
+  BACKUP_FAILOVER_DELAY_MS,
+  BACKUP_RETRY_DELAY_MS,
+  brainDisplayLabel,
+  buildRecoveryContinuationPrompt,
+  classifyRunError,
+  detectRunBloatSignals,
+  ERROR_RECOVERY_BACKOFF_MS,
+  effectivePrimaryBrain,
+  isAutoRecoveryPrompt,
+  recoveryBackoffMs,
+} from "../agent/error-recovery.ts";
 import {
   HUB_RESTART_ERROR,
   HUB_RESTART_ERROR_CODE,
@@ -60,6 +76,7 @@ import {
   type BrowserHelpLookup,
   type DesktopHelpLookup,
   inspectTaskSnapshot,
+  summarizeTraceStep,
   type TaskInspection,
   type TaskListSummary,
 } from "./inspect.ts";
@@ -171,6 +188,16 @@ export interface TaskServiceOptions {
   restartCrashBackoffMs?: readonly number[] | undefined;
   restartRapidWindowMs?: number | undefined;
   restartProgressMinRuntimeMs?: number | undefined;
+  /** Resolve an eligible Backup Brain (per-bot or Hub default) for automatic task failover. */
+  resolveBackupBrain?: (
+    userId: UserId,
+    bot: Bot,
+    currentBrain: BotBrain | undefined,
+  ) => BotBrain | null;
+  /** Optional test overrides for auto-recovery delays (ms). */
+  errorRecoveryBackoffMs?: readonly number[] | undefined;
+  backupFailoverDelayMs?: number | undefined;
+  backupRetryDelayMs?: number | undefined;
   runtimeSessions: Pick<RuntimeSessionsRepo, "clear">;
   users: Pick<UsersRepo, "get">;
   runtimeSettings?: Pick<
@@ -272,6 +299,7 @@ export interface TaskRunMeta {
   tainted?: boolean | undefined;
   taintSources?: readonly TrustSource[] | undefined;
   originDeviceId?: DeviceId | undefined;
+  resetRuntimeSession?: true | undefined;
 }
 export interface HandoffCallerMeta {
   inTaskConversation?: boolean | undefined;
@@ -416,6 +444,7 @@ function formatTaskReport(opts: {
   includeBotName: boolean;
   answerText?: string | undefined;
   errorMessage?: string | undefined;
+  backupBrainLabel?: string | undefined;
 }): string {
   const label =
     opts.status === "failed"
@@ -430,13 +459,18 @@ function formatTaskReport(opts: {
       ? sanitizeSingleLine(opts.botName, 80)
       : "";
   const header = `**${label}${bot ? ` (${bot})` : ""}:** ${sanitizeSingleLine(opts.title, 200) || "Background task"}`;
-  const body =
+  const rawBody =
     opts.answerText?.trim() ||
     (opts.status === "failed"
       ? opts.errorMessage?.trim() || "The background task failed."
       : opts.state === "settled" && opts.outcome === "not_completed"
         ? "The background task could not be completed. Open the Tasks tab for full details."
         : "Finished. Open the Tasks tab for full details.");
+  const backupNote =
+    opts.backupBrainLabel && opts.status === "succeeded"
+      ? `\n\n_Recovered automatically using backup brain: ${sanitizeSingleLine(opts.backupBrainLabel, 80)}._`
+      : "";
+  const body = `${rawBody}${backupNote}`;
   const combined = `${header}\n\n${body}`;
   return combined.length <= LIMITS.messageText
     ? combined
@@ -452,6 +486,7 @@ function clearCheckinFields(task: Task, clearCounters = true): void {
   if (clearCounters) {
     delete task.checkinCount;
     delete task.stallRecoveries;
+    delete task.errorRecoveries;
   }
 }
 
@@ -484,6 +519,12 @@ export function createProjectService(options: TaskServiceOptions) {
   const orphanGraceMs = options.orphanGraceMs ?? ORPHAN_TASK_GRACE_MS;
   const crashBackoffStepsMs =
     options.restartCrashBackoffMs ?? RESTART_CRASH_BACKOFF_MS;
+  const errorBackoffStepsMs =
+    options.errorRecoveryBackoffMs ?? ERROR_RECOVERY_BACKOFF_MS;
+  const backupFailoverDelayMs =
+    options.backupFailoverDelayMs ?? BACKUP_FAILOVER_DELAY_MS;
+  const backupRetryDelayMs =
+    options.backupRetryDelayMs ?? BACKUP_RETRY_DELAY_MS;
   const restartRapidWindowMs =
     options.restartRapidWindowMs ?? RESTART_RAPID_WINDOW_MS;
   const restartProgressMinRuntimeMs =
@@ -528,6 +569,7 @@ export function createProjectService(options: TaskServiceOptions) {
   >();
   const checkinRuns = new Map<RunId, CheckinRunMeta>();
   const checkinTransientRetries = new Map<TaskId, number>();
+  const backupErrorRetries = new Map<TaskId, number>();
   const scheduledBusyRetries = new Map<TaskId, number>();
   const checkinBusyRetries = new Map<TaskId, number>();
   const pendingTimers = new Map<RunId, ReturnType<typeof setTimeout>>();
@@ -764,7 +806,8 @@ export function createProjectService(options: TaskServiceOptions) {
     retryContext?:
       | { kind: "scheduled" }
       | { kind: "checkin"; note?: string | undefined }
-      | { kind: "restart_recovery" },
+      | { kind: "restart_recovery" }
+      | { kind: "error_recovery"; resetSession?: boolean | undefined },
     queueContext?: {
       kind: QueuedTaskKind;
       note?: string | undefined;
@@ -783,6 +826,10 @@ export function createProjectService(options: TaskServiceOptions) {
       lane,
     });
     const mergedTaint = mergeTaskTaint(persisted, runMeta);
+    const shouldResetSession =
+      (retryContext?.kind === "error_recovery" &&
+        retryContext.resetSession === true) ||
+      runMeta?.resetRuntimeSession === true;
     try {
       const sent = await options.send(
         userId,
@@ -804,6 +851,12 @@ export function createProjectService(options: TaskServiceOptions) {
               : {}),
             ...(runMeta?.originDeviceId
               ? { originDeviceId: runMeta.originDeviceId }
+              : {}),
+            ...(persisted.activeBackupBrain
+              ? { brainOverride: persisted.activeBackupBrain }
+              : {}),
+            ...(shouldResetSession
+              ? { resetRuntimeSession: true as const }
               : {}),
           },
         },
@@ -883,6 +936,9 @@ export function createProjectService(options: TaskServiceOptions) {
               } else if (retryContext.kind === "restart_recovery") {
                 next.checkinAt = at + delayMs;
                 next.checkinPrompt = RESTART_RECOVERY_PROMPT;
+              } else if (retryContext.kind === "error_recovery") {
+                next.checkinAt = at + delayMs;
+                next.checkinPrompt = text;
               } else {
                 next.checkinAt = at + delayMs;
                 if (retryContext.note !== undefined)
@@ -1711,9 +1767,11 @@ export function createProjectService(options: TaskServiceOptions) {
         delete next.scheduledAt;
         delete next.settledAt;
         delete next.outcome;
+        delete next.activeBackupBrain;
         clearCheckinFields(next);
         return next;
       });
+      backupErrorRetries.delete(preCheck.id);
       if (!reopened) throw new RpcError(ErrorCode.NotFound, "Task not found");
       const mergedTaint = mergeTaskTaint(reopened, runMeta);
       const sent = await options.send(
@@ -1873,7 +1931,8 @@ export function createProjectService(options: TaskServiceOptions) {
     if (
       noteText !== undefined &&
       (noteText.trim() === RESTART_RECOVERY_PROMPT ||
-        noteText.trim() === STALL_RECOVERY_PROMPT)
+        noteText.trim() === STALL_RECOVERY_PROMPT ||
+        isAutoRecoveryPrompt(noteText))
     ) {
       throw new RpcError(
         ErrorCode.InvalidParams,
@@ -1924,7 +1983,8 @@ export function createProjectService(options: TaskServiceOptions) {
     const noteText =
       candidate !== undefined &&
       (candidate.trim() === RESTART_RECOVERY_PROMPT ||
-        candidate.trim() === STALL_RECOVERY_PROMPT)
+        candidate.trim() === STALL_RECOVERY_PROMPT ||
+        isAutoRecoveryPrompt(candidate))
         ? undefined
         : candidate;
     return commitTask(userId, taskId, (cur) => {
@@ -2028,8 +2088,10 @@ export function createProjectService(options: TaskServiceOptions) {
     if (!current) return;
 
     if (event.type === "run.started") {
-      if (run.trigger === "user") checkinTransientRetries.delete(current.id);
-      else {
+      if (run.trigger === "user") {
+        checkinTransientRetries.delete(current.id);
+        backupErrorRetries.delete(current.id);
+      } else {
         const pc = pendingCheckinStarts.get(current.id);
         if (pc) {
           pendingCheckinStarts.delete(current.id);
@@ -2097,6 +2159,9 @@ export function createProjectService(options: TaskServiceOptions) {
     }
 
     let reportedRunId: RunId | undefined;
+    let clearSessionForConv:
+      | { userId: UserId; conversationId: ConversationId }
+      | undefined;
     options.stream.commit((emit) => {
       const latest = repo.get(run.userId, current.id);
       if (
@@ -2150,13 +2215,24 @@ export function createProjectService(options: TaskServiceOptions) {
       let autoRecovering = false;
       let clearTransientRetries = false;
       let nextCheckinRetryCount: number | undefined;
+      let nextBackupRetryCount: number | undefined;
+      const reportBackupBrainLabel =
+        event.type === "run.finished" &&
+        run.status === "succeeded" &&
+        latest.activeBackupBrain
+          ? brainDisplayLabel(latest.activeBackupBrain)
+          : undefined;
       const checkinRun =
         event.type === "run.finished" ? checkinRuns.get(run.id) : undefined;
       if (event.type === "run.finished") {
         if (run.status === "succeeded") {
           clearTransientRetries = true;
           delete next.stallRecoveries;
-          if (next.state === "settled") clearCheckinFields(next);
+          delete next.errorRecoveries;
+          if (next.state === "settled") {
+            clearCheckinFields(next);
+            delete next.activeBackupBrain;
+          }
         } else if (isHubRestart(run)) {
           if (!inOrphanSweep) delete next.stallRecoveries;
         } else if (run.status === "cancelled") {
@@ -2181,6 +2257,12 @@ export function createProjectService(options: TaskServiceOptions) {
             next.stallRecoveries = prevStall + 1;
             next.checkinAt = next.updatedAt + STALL_RECOVERY_DELAY_MS;
             next.checkinPrompt = STALL_RECOVERY_PROMPT;
+            if (prevStall >= 1) {
+              clearSessionForConv = {
+                userId: run.userId,
+                conversationId: latest.conversationId,
+              };
+            }
             autoRecovering = true;
           }
         } else if (
@@ -2201,6 +2283,150 @@ export function createProjectService(options: TaskServiceOptions) {
             ? RESTART_RECOVERY_PROMPT
             : (checkinRun.note ?? CHECKIN_TRANSIENT_RETRY_PROMPT);
           autoRecovering = true;
+        } else if (
+          run.status === "failed" &&
+          latest.state === "working" &&
+          latest.checkinAt === undefined &&
+          (latest.errorRecoveries ?? 0) < MAX_TASK_ERROR_RECOVERIES
+        ) {
+          const rawSteps = repo.recentTraceSteps(run.userId, run.id, 40);
+          const bloat = detectRunBloatSignals(run, rawSteps);
+          const prevRecoveries = latest.errorRecoveries ?? 0;
+          const classification = classifyRunError({
+            status: run.status,
+            error: run.error,
+            stepCount: bloat.stepCount,
+            inputTokens: bloat.inputTokens,
+            hadImageRead: bloat.hadImageRead,
+            attempt: prevRecoveries,
+            isTask: true,
+          });
+          if (classification.category !== "non_retryable") {
+            const completedCalls = new Set<string>();
+            for (const s of rawSteps) {
+              if (
+                s.kind === "tool_result" &&
+                typeof s.data.callId === "string"
+              ) {
+                completedCalls.add(s.data.callId);
+              }
+            }
+            const recentSteps = rawSteps
+              .slice(-10)
+              .map((s) => summarizeTraceStep(s, completedCalls).summary);
+            const assignedBot = options.bots.get(run.userId, latest.botId);
+
+            if (!latest.activeBackupBrain) {
+              const exhaustedPrimary =
+                prevRecoveries >= MAX_TASK_PRIMARY_ERROR_RETRIES;
+              const checkInSessionOpenExhausted =
+                checkinRun?.taskId === latest.id &&
+                isTransientSessionOpenError(run.error);
+              const wantBackupFailover =
+                classification.immediateBackupFailover ||
+                exhaustedPrimary ||
+                checkInSessionOpenExhausted;
+              if (wantBackupFailover) {
+                const backup =
+                  assignedBot && options.resolveBackupBrain
+                    ? options.resolveBackupBrain(
+                        run.userId,
+                        assignedBot,
+                        effectivePrimaryBrain(assignedBot),
+                      )
+                    : null;
+                if (backup) {
+                  next.activeBackupBrain = backup;
+                  next.errorRecoveries = prevRecoveries + 1;
+                  next.checkinAt = next.updatedAt + backupFailoverDelayMs;
+                  next.checkinPrompt = buildRecoveryContinuationPrompt({
+                    errorReason: classification.reason,
+                    sessionReset: true,
+                    switchedToBackup: backup,
+                    recentSteps,
+                    isTask: true,
+                  });
+                  clearSessionForConv = {
+                    userId: run.userId,
+                    conversationId: latest.conversationId,
+                  };
+                  autoRecovering = true;
+                  options.logger?.warn(
+                    "failing over background task to backup brain",
+                    {
+                      taskId: latest.id,
+                      runId: run.id,
+                      category: classification.category,
+                      backupBrain: brainDisplayLabel(backup),
+                      errorRecoveries: next.errorRecoveries,
+                    },
+                  );
+                }
+              } else {
+                const delayMs =
+                  errorBackoffStepsMs[
+                    Math.min(prevRecoveries, errorBackoffStepsMs.length - 1)
+                  ] ?? recoveryBackoffMs(prevRecoveries);
+                next.errorRecoveries = prevRecoveries + 1;
+                next.checkinAt = next.updatedAt + delayMs;
+                next.checkinPrompt = buildRecoveryContinuationPrompt({
+                  errorReason: classification.reason,
+                  sessionReset: classification.shouldResetSession,
+                  recentSteps,
+                  isTask: true,
+                });
+                if (classification.shouldResetSession) {
+                  clearSessionForConv = {
+                    userId: run.userId,
+                    conversationId: latest.conversationId,
+                  };
+                }
+                autoRecovering = true;
+                options.logger?.warn(
+                  "scheduling automatic error recovery for background task",
+                  {
+                    taskId: latest.id,
+                    runId: run.id,
+                    category: classification.category,
+                    resetSession: classification.shouldResetSession,
+                    attempt: next.errorRecoveries,
+                    delayMs,
+                  },
+                );
+              }
+            } else {
+              const backupAttempts = backupErrorRetries.get(latest.id) ?? 0;
+              if (
+                classification.category !== "big_error" &&
+                backupAttempts < MAX_TASK_BACKUP_ERROR_RETRIES
+              ) {
+                nextBackupRetryCount = backupAttempts + 1;
+                next.errorRecoveries = prevRecoveries + 1;
+                next.checkinAt = next.updatedAt + backupRetryDelayMs;
+                next.checkinPrompt = buildRecoveryContinuationPrompt({
+                  errorReason: classification.reason,
+                  sessionReset: true,
+                  recentSteps,
+                  isTask: true,
+                });
+                clearSessionForConv = {
+                  userId: run.userId,
+                  conversationId: latest.conversationId,
+                };
+                autoRecovering = true;
+                options.logger?.warn(
+                  "scheduling bounded backup-brain retry for background task",
+                  {
+                    taskId: latest.id,
+                    runId: run.id,
+                    category: classification.category,
+                    backupRetry: nextBackupRetryCount,
+                    delayMs: backupRetryDelayMs,
+                  },
+                );
+              }
+            }
+          }
         }
       }
       const saved = repo.update(run.userId, next);
@@ -2212,20 +2438,27 @@ export function createProjectService(options: TaskServiceOptions) {
           options.onRemovedRepoGrants?.(removedRepos);
         }
       }
-      if (clearTransientRetries) checkinTransientRetries.delete(saved.id);
-      else if (nextCheckinRetryCount !== undefined) {
-        checkinTransientRetries.set(saved.id, nextCheckinRetryCount);
-        options.logger?.warn(
-          "deferring scheduled check-in after transient session-open failure",
-          {
-            taskId: saved.id,
-            runId: run.id,
-            retryAttempt: nextCheckinRetryCount,
-            maxRetries: MAX_CHECKIN_TRANSIENT_RETRIES,
-            checkinAt: saved.checkinAt,
-            checkinCount: saved.checkinCount ?? 0,
-          },
-        );
+      if (clearTransientRetries) {
+        checkinTransientRetries.delete(saved.id);
+        backupErrorRetries.delete(saved.id);
+      } else {
+        if (nextCheckinRetryCount !== undefined) {
+          checkinTransientRetries.set(saved.id, nextCheckinRetryCount);
+          options.logger?.warn(
+            "deferring scheduled check-in after transient session-open failure",
+            {
+              taskId: saved.id,
+              runId: run.id,
+              retryAttempt: nextCheckinRetryCount,
+              maxRetries: MAX_CHECKIN_TRANSIENT_RETRIES,
+              checkinAt: saved.checkinAt,
+              checkinCount: saved.checkinCount ?? 0,
+            },
+          );
+        }
+        if (nextBackupRetryCount !== undefined) {
+          backupErrorRetries.set(saved.id, nextBackupRetryCount);
+        }
       }
       emit(run.userId, { type: "task.updated", data: { task: saved } });
       const waitingForCheckin =
@@ -2265,6 +2498,9 @@ export function createProjectService(options: TaskServiceOptions) {
               includeBotName: saved.botId !== targetConv.botId,
               answerText: finalMsg?.text,
               errorMessage: run.error?.message,
+              ...(reportBackupBrainLabel
+                ? { backupBrainLabel: reportBackupBrainLabel }
+                : {}),
             }),
             final: true,
             runId: run.id,
@@ -2295,6 +2531,12 @@ export function createProjectService(options: TaskServiceOptions) {
         }
       }
     });
+    if (clearSessionForConv) {
+      options.runtimeSessions.clear(
+        clearSessionForConv.userId,
+        clearSessionForConv.conversationId,
+      );
+    }
     if (reportedRunId !== undefined) rememberReported(reportedRunId);
     if (event.type === "run.finished") {
       trackedActiveTasks.delete(current.id);
@@ -2755,7 +2997,8 @@ export function createProjectService(options: TaskServiceOptions) {
     retryContext:
       | { kind: "scheduled" }
       | { kind: "checkin"; note?: string | undefined }
-      | { kind: "restart_recovery" },
+      | { kind: "restart_recovery" }
+      | { kind: "error_recovery"; resetSession?: boolean | undefined },
   ) => {
     firing.add(task.id);
     track(
@@ -2816,22 +3059,34 @@ export function createProjectService(options: TaskServiceOptions) {
       if (!canStartNow) {
         const isRestartRecovery =
           task.checkinPrompt === RESTART_RECOVERY_PROMPT;
-        const nextCount = isRestartRecovery
+        const isErrorRecovery = isAutoRecoveryPrompt(task.checkinPrompt);
+        const skipCheckinCount = isRestartRecovery || isErrorRecovery;
+        const nextCount = skipCheckinCount
           ? (task.checkinCount ?? 0)
           : (task.checkinCount ?? 0) + 1;
         const dispatchPrompt = isRestartRecovery
           ? RESTART_RECOVERY_PROMPT
-          : formatCheckinPrompt(nextCount, task.checkinPrompt);
+          : isErrorRecovery && task.checkinPrompt
+            ? task.checkinPrompt
+            : formatCheckinPrompt(nextCount, task.checkinPrompt);
+        const resetSession =
+          isErrorRecovery &&
+          (task.checkinPrompt?.includes("Started a fresh session") ?? false);
         const queued = enqueueTask(task.userId, task.id, {
           prompt: dispatchPrompt,
-          kind: isRestartRecovery ? "restart_recovery" : "checkin",
+          kind: isRestartRecovery
+            ? "restart_recovery"
+            : isErrorRecovery
+              ? "error_recovery"
+              : "checkin",
           ...(isRestartRecovery
             ? { note: RESTART_RECOVERY_PROMPT }
             : task.checkinPrompt !== undefined
               ? { note: task.checkinPrompt }
               : {}),
+          ...(resetSession ? { meta: { resetRuntimeSession: true } } : {}),
           clearCheckin: true,
-          incrementCheckinCount: !isRestartRecovery,
+          incrementCheckinCount: !skipCheckinCount,
         });
         if (queued) dispatched += 1;
         continue;
@@ -2839,6 +3094,8 @@ export function createProjectService(options: TaskServiceOptions) {
       let dispatchPrompt: string | undefined;
       let checkinNote: string | undefined;
       let isRestartRecovery = false;
+      let isErrorRecovery = false;
+      let resetSession = false;
       const updated = commitTask(task.userId, task.id, (cur) => {
         if (
           cur.state !== "working" ||
@@ -2850,10 +3107,17 @@ export function createProjectService(options: TaskServiceOptions) {
           return null;
         }
         isRestartRecovery = cur.checkinPrompt === RESTART_RECOVERY_PROMPT;
+        isErrorRecovery = isAutoRecoveryPrompt(cur.checkinPrompt);
+        resetSession =
+          isErrorRecovery &&
+          (cur.checkinPrompt?.includes("Started a fresh session") ?? false);
         const next: Task = { ...cur, updatedAt: at };
         if (isRestartRecovery) {
           checkinNote = RESTART_RECOVERY_PROMPT;
           dispatchPrompt = RESTART_RECOVERY_PROMPT;
+        } else if (isErrorRecovery && cur.checkinPrompt) {
+          checkinNote = cur.checkinPrompt;
+          dispatchPrompt = cur.checkinPrompt;
         } else {
           const nextCount = (cur.checkinCount ?? 0) + 1;
           checkinNote = cur.checkinPrompt;
@@ -2882,7 +3146,9 @@ export function createProjectService(options: TaskServiceOptions) {
         false,
         isRestartRecovery
           ? { kind: "restart_recovery" }
-          : { kind: "checkin", note: checkinNote },
+          : isErrorRecovery
+            ? { kind: "error_recovery", resetSession }
+            : { kind: "checkin", note: checkinNote },
       );
     }
     drainQueue();
@@ -3020,6 +3286,7 @@ export function createProjectService(options: TaskServiceOptions) {
       pendingCheckinStarts.clear();
       checkinRuns.clear();
       checkinTransientRetries.clear();
+      backupErrorRetries.clear();
       scheduledBusyRetries.clear();
       checkinBusyRetries.clear();
       dispatchingSlots.clear();

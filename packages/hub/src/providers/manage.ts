@@ -1435,6 +1435,37 @@ export function createProviderService(options: ProviderServiceOptions) {
     };
   }
 
+  function resolveBrainModel(
+    u: UserId,
+    bot: Bot,
+    brain: {
+      kind: "api";
+      providerId?: ProviderId | undefined;
+      model?: string | undefined;
+      reasoning?: ReasoningEffort | undefined;
+    },
+  ): ResolvedProviderModel | null {
+    if (!brain.providerId || !brain.model) return null;
+    const visible = storage.bots.getVisible(u, bot.id);
+    if (!visible) return null;
+    const payer = visible.userId;
+    const ref: ModelRef = { providerId: brain.providerId, model: brain.model };
+    const resolved = resolveRef(payer, ref, visible.id, undefined, u);
+    if (!resolved) return null;
+    const provider = storage.providers.getUsable(payer, ref.providerId);
+    const effort = provider
+      ? clampEffort(
+          brain.reasoning ?? storage.providers.getReasoningDefault(),
+          reasoningFor(provider, resolved.model),
+        )
+      : undefined;
+    const { reasoningEffort: _drop, ...base } = resolved;
+    return {
+      ...base,
+      ...(effort !== undefined ? { reasoningEffort: effort } : {}),
+    };
+  }
+
   function capabilityFetch(provider: Provider): FetchLike {
     const xai = isXaiProvider(provider);
     return async (url, init) => {
@@ -1559,6 +1590,7 @@ export function createProviderService(options: ProviderServiceOptions) {
       return null;
     },
     capabilityFetch,
+    resolveBrainModel,
   };
 }
 

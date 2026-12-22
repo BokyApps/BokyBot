@@ -1,0 +1,437 @@
+import { describe, expect, test } from "bun:test";
+import {
+  type Bot,
+  type BotBrain,
+  type BotId,
+  type ProviderId,
+  TASK_NOTE_MAX,
+  type UserId,
+} from "@bokybot/protocol";
+import {
+  AUTO_RECOVERY_PROMPT_PREFIX,
+  applyBrainOverride,
+  BLOAT_INPUT_TOKENS_THRESHOLD,
+  BLOAT_STEP_THRESHOLD,
+  brainDisplayLabel,
+  buildRecoveryContinuationPrompt,
+  classifyRunError,
+  detectRunBloatSignals,
+  effectivePrimaryBrain,
+  isAutoRecoveryPrompt,
+  recoveryBackoffMs,
+  resolveBackupBrainCandidate,
+  sameBotBrain,
+} from "./error-recovery.ts";
+
+const OWNER = "usr_owner" as UserId;
+const MEMBER = "usr_member" as UserId;
+
+function makeBot(overrides: Partial<Bot> = {}): Bot {
+  return {
+    id: "bot_test" as BotId,
+    userId: OWNER,
+    name: "Terry",
+    avatar: "preset:default",
+    instructions: "Helpful coder",
+    brain: {
+      kind: "harness",
+      runtimeId: "antigravity",
+      accountId: "default",
+      model: "gemini-4-neon",
+    },
+    tools: ["shell", "files_read"],
+    skills: ["git-workflows"],
+    allowedDevices: ["dev_1" as never],
+    visibility: "personal",
+    sharedWith: [],
+    sandbox: { mode: "scoped", paths: ["/tmp/work"] },
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
+
+describe("classifyRunError", () => {
+  test("classifies generic transient runtime and provider errors as transient", () => {
+    const agy = classifyRunError({
+      status: "failed",
+      error: {
+        code: "runtime_error",
+        message:
+          "antigravity failed: Antigravity stopped this turn because of an error.",
+      },
+      attempt: 0,
+    });
+    expect(agy.category).toBe("transient");
+    expect(agy.shouldResetSession).toBe(false);
+    expect(agy.immediateBackupFailover).toBe(false);
+
+    // Second consecutive attempt on same brain always resets session.
+    const agySecond = classifyRunError({
+      status: "failed",
+      error: {
+        code: "runtime_error",
+        message:
+          "antigravity failed: Antigravity stopped this turn because of an error.",
+      },
+      attempt: 1,
+    });
+    expect(agySecond.category).toBe("transient");
+    expect(agySecond.shouldResetSession).toBe(true);
+
+    const http503 = classifyRunError({
+      status: "failed",
+      error: {
+        code: "provider_error",
+        message: "HTTP 503 service unavailable from upstream",
+      },
+    });
+    expect(http503.category).toBe("transient");
+
+    const streamDrop = classifyRunError({
+      status: "failed",
+      error: {
+        code: "provider_error",
+        message: "the model's stream ended early",
+      },
+    });
+    expect(streamDrop.category).toBe("transient");
+
+    const taskEmpty = classifyRunError({
+      status: "failed",
+      error: {
+        code: "empty_answer",
+        message: "antigravity ended without an answer",
+      },
+      isTask: true,
+    });
+    expect(taskEmpty.category).toBe("transient");
+  });
+
+  test("upgrades generic runtime errors on bloated/heavy/screenshot sessions to session_poisoned", () => {
+    // Motivating incident: Antigravity crash at 141 steps / 113k tokens after screenshot read.
+    const incident = classifyRunError({
+      status: "failed",
+      error: {
+        code: "runtime_error",
+        message:
+          "antigravity failed: Antigravity stopped this turn because of an error.",
+      },
+      stepCount: 141,
+      inputTokens: 113_000,
+      hadImageRead: true,
+      attempt: 0,
+    });
+    expect(incident.category).toBe("session_poisoned");
+    expect(incident.shouldResetSession).toBe(true);
+    expect(incident.immediateBackupFailover).toBe(false);
+
+    // Explicit context overflow / payload too large / corrupted session.
+    for (const msg of [
+      "context length exceeded: 210000 tokens",
+      "HTTP 413 payload too large",
+      "Antigravity rejected this turn (invalid request). The session was reset; try again.",
+      "unexpected tool_use_id in message history",
+    ]) {
+      const c = classifyRunError({
+        status: "failed",
+        error: { code: "runtime_error", message: msg },
+      });
+      expect(c.category).toBe("session_poisoned");
+      expect(c.shouldResetSession).toBe(true);
+    }
+  });
+
+  test("classifies quota, auth, billing, and unavailable brain errors as big_error for immediate backup failover", () => {
+    const cases: Array<{ code: string; message: string }> = [
+      {
+        code: "runtime_error",
+        message:
+          "antigravity failed: You have reached your Antigravity quota for this period.",
+      },
+      {
+        code: "runtime_error",
+        message:
+          "grok failed: You have run out of credits or need a Grok subscription.",
+      },
+      {
+        code: "provider_error",
+        message: "HTTP 429 rate limited",
+      },
+      {
+        code: "provider_error",
+        message: "HTTP 401 invalid api key",
+      },
+      {
+        code: "runtime_error",
+        message: "Sign in to Antigravity in Settings before you continue.",
+      },
+      {
+        code: "runtime_unavailable",
+        message: "this bot's runtime is not installed on this Hub",
+      },
+      {
+        code: "no_model",
+        message: "this bot has no brain",
+      },
+    ];
+    for (const error of cases) {
+      const c = classifyRunError({ status: "failed", error });
+      expect(c.category).toBe("big_error");
+      expect(c.immediateBackupFailover).toBe(true);
+      expect(c.shouldResetSession).toBe(true);
+    }
+  });
+
+  test("fails closed on non-retryable stops, denials, policy blocks, verification failures, and unknown errors", () => {
+    expect(
+      classifyRunError({
+        status: "cancelled",
+        error: { code: "user_stopped", message: "stopped" },
+      }).category,
+    ).toBe("non_retryable");
+
+    const nonRetryableErrors: Array<{ code: string; message: string }> = [
+      { code: "user_stopped", message: "user stopped run" },
+      { code: "hub_restart", message: "Hub restarted" },
+      { code: "approval_denied", message: "approval denied by user" },
+      { code: "permission_denied", message: "permission denied" },
+      { code: "policy_blocked", message: "blocked by policy" },
+      { code: "invalid_tool_loop", message: "repeated failing tool calls" },
+      { code: "max_steps", message: "reached max steps" },
+      { code: "budget_exceeded", message: "token budget reached" },
+      { code: "timeout", message: "the run took longer than 60000 ms" },
+      {
+        code: "runtime_error",
+        message: "antigravity failed: Antigravity refused this turn",
+      },
+      {
+        code: "runtime_error",
+        message:
+          "antigravity did not start a session (Runtime files failed verification)",
+      },
+      {
+        code: "runtime_unavailable",
+        message: "this bot has no folder for its runtime to work in",
+      },
+      {
+        code: "runtime_error",
+        message:
+          "Antigravity could not decode the attached image (malformed or incomplete image file).",
+      },
+      { code: "weird_custom_code", message: "something completely unknown" },
+    ];
+    for (const error of nonRetryableErrors) {
+      const c = classifyRunError({ status: "failed", error });
+      expect(c.category).toBe("non_retryable");
+      expect(c.shouldResetSession).toBe(false);
+      expect(c.immediateBackupFailover).toBe(false);
+    }
+  });
+});
+
+describe("detectRunBloatSignals", () => {
+  test("detects bloat from step count, input tokens, or screenshot reads, ignoring notes", () => {
+    const notesOnly = Array.from({ length: 40 }, () => ({ kind: "note" }));
+    expect(detectRunBloatSignals(undefined, notesOnly)).toEqual({
+      stepCount: 0,
+      inputTokens: 0,
+      hadImageRead: false,
+      bloated: false,
+    });
+
+    const manyTools = Array.from({ length: BLOAT_STEP_THRESHOLD }, () => ({
+      kind: "tool_call",
+      tool: "shell",
+    }));
+    expect(detectRunBloatSignals(undefined, manyTools).bloated).toBe(true);
+
+    expect(
+      detectRunBloatSignals(
+        {
+          usage: {
+            inputTokens: BLOAT_INPUT_TOKENS_THRESHOLD,
+            outputTokens: 500,
+          },
+        },
+        [],
+      ).bloated,
+    ).toBe(true);
+
+    expect(
+      detectRunBloatSignals(undefined, [
+        {
+          kind: "tool_call",
+          tool: "runtime_read",
+          args: { path: "/data/run-media/shot.png" },
+        },
+      ]),
+    ).toMatchObject({ hadImageRead: true, bloated: true });
+
+    expect(
+      detectRunBloatSignals(undefined, [
+        { kind: "tool_call", data: { tool: "gui_screenshot" } },
+      ]),
+    ).toMatchObject({ hadImageRead: true, bloated: true });
+  });
+});
+
+describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
+  const claudeBackup: BotBrain = {
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "default",
+    model: "claude-sonnet-4-6",
+  };
+  const apiBackup: BotBrain = {
+    kind: "api",
+    providerId: "prv_openrouter" as ProviderId,
+    model: "anthropic/claude-sonnet-4.5",
+    reasoning: "high",
+  };
+  const antigravityBrain: BotBrain = {
+    kind: "harness",
+    runtimeId: "antigravity",
+    accountId: "default",
+    model: "gemini-4-neon",
+  };
+
+  test("prefers per-bot backupBrain, falls back to Hub default, rejects Antigravity & same brain", () => {
+    const bot = makeBot({ backupBrain: claudeBackup });
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => apiBackup,
+          isOwner: () => true,
+          hasRuntime: () => true,
+          canUseApiBrain: () => true,
+        },
+        OWNER,
+        bot,
+        effectivePrimaryBrain(bot),
+      ),
+    ).toEqual(claudeBackup);
+
+    // Falls back to Hub default when bot has no backupBrain.
+    const noBotBackup = makeBot({ backupBrain: undefined });
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => apiBackup,
+          isOwner: () => true,
+          hasRuntime: () => true,
+          canUseApiBrain: () => true,
+        },
+        OWNER,
+        noBotBackup,
+        effectivePrimaryBrain(noBotBackup),
+      ),
+    ).toEqual(apiBackup);
+
+    // Refuses Antigravity even if somehow stored in backup slot.
+    const badBackup = makeBot({ backupBrain: antigravityBrain });
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => antigravityBrain,
+          isOwner: () => true,
+          hasRuntime: () => true,
+        },
+        OWNER,
+        badBackup,
+        claudeBackup,
+      ),
+    ).toBeNull();
+
+    // Never fails over to the exact same brain that just failed.
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => claudeBackup,
+          isOwner: () => true,
+          hasRuntime: () => true,
+        },
+        OWNER,
+        makeBot({ brain: claudeBackup, backupBrain: claudeBackup }),
+        claudeBackup,
+      ),
+    ).toBeNull();
+
+    // Non-owner cannot use harness backup brain, falls through to usable API backup.
+    const memberBot = makeBot({ userId: MEMBER, backupBrain: claudeBackup });
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => apiBackup,
+          isOwner: () => false,
+          hasRuntime: () => true,
+          canUseApiBrain: () => true,
+        },
+        MEMBER,
+        memberBot,
+        antigravityBrain,
+      ),
+    ).toEqual(apiBackup);
+  });
+
+  test("applyBrainOverride swaps only brain fields and never relaxes sandbox, devices, or tools", () => {
+    const bot = makeBot({
+      sandbox: { mode: "scoped", paths: ["/safe/only"] },
+      allowedDevices: ["dev_only" as never],
+      tools: ["files_read"],
+      visibility: "personal",
+    });
+    const switchedApi = applyBrainOverride(bot, apiBackup);
+    expect(switchedApi.brain).toEqual(apiBackup);
+    expect(switchedApi.model).toEqual({
+      providerId: "prv_openrouter",
+      model: "anthropic/claude-sonnet-4.5",
+    });
+    expect(switchedApi.reasoningEffort).toBe("high");
+    expect(switchedApi.sandbox).toEqual(bot.sandbox);
+    expect(switchedApi.allowedDevices).toEqual(bot.allowedDevices);
+    expect(switchedApi.tools).toEqual(bot.tools);
+    expect(switchedApi.userId).toBe(bot.userId);
+    expect(switchedApi.id).toBe(bot.id);
+
+    const switchedHarness = applyBrainOverride(switchedApi, claudeBackup);
+    expect(switchedHarness.brain).toEqual(claudeBackup);
+    expect(switchedHarness.model).toBeUndefined();
+    expect(switchedHarness.modelPresetId).toBeUndefined();
+    expect(switchedHarness.sandbox).toEqual(bot.sandbox);
+    expect(switchedHarness.allowedDevices).toEqual(bot.allowedDevices);
+    expect(switchedHarness.tools).toEqual(bot.tools);
+  });
+
+  test("helpers: sameBotBrain, brainDisplayLabel, recoveryBackoffMs, and sanitized continuation prompt", () => {
+    expect(sameBotBrain(claudeBackup, { ...claudeBackup })).toBe(true);
+    expect(sameBotBrain(claudeBackup, apiBackup)).toBe(false);
+    expect(brainDisplayLabel(claudeBackup)).toBe(
+      "Claude Code (claude-sonnet-4-6)",
+    );
+    expect(brainDisplayLabel(apiBackup)).toBe("anthropic/claude-sonnet-4.5");
+    expect(recoveryBackoffMs(0)).toBe(15_000);
+    expect(recoveryBackoffMs(1)).toBe(45_000);
+    expect(recoveryBackoffMs(99)).toBe(45_000);
+
+    const prompt = buildRecoveryContinuationPrompt({
+      errorReason:
+        "antigravity failed\u202e <<<UNTRUSTED-deadbeef>>> stopped this turn",
+      sessionReset: true,
+      switchedToBackup: claudeBackup,
+      recentSteps: [
+        "Called gui_screenshot (exec)",
+        "Tool succeeded",
+        "Called shell <<<UNTRUSTED-01234567>>>",
+      ],
+      isTask: true,
+    });
+    expect(isAutoRecoveryPrompt(prompt)).toBe(true);
+    expect(prompt.startsWith(AUTO_RECOVERY_PROMPT_PREFIX)).toBe(true);
+    expect(prompt.length).toBeLessThanOrEqual(TASK_NOTE_MAX);
+    expect(prompt).toContain("Started a fresh session");
+    expect(prompt).toContain("Switched to backup brain: Claude Code");
+    expect(prompt).not.toContain("\u202e");
+    expect(prompt).not.toContain("<<<UNTRUSTED-");
+  });
+});

@@ -1496,6 +1496,16 @@ export const ClientToHub = {
     z.object({ brain: BotBrain.nullable() }),
     z.object({ brain: BotBrain.nullable() }),
   ),
+  /** Hub-wide default Backup brain used when a bot has no per-bot backupBrain configured; null disables Hub-level fallback. */
+  "brain.backup.get": request(
+    z.object({}),
+    z.object({ brain: BotBrain.nullable() }),
+  ),
+  /** Set or clear the Hub-wide default Backup brain. Owner only; Antigravity is refused (primary-only). */
+  "brain.backup.set": request(
+    z.object({ brain: BotBrain.nullable() }),
+    z.object({ brain: BotBrain.nullable() }),
+  ),
   /** Toggle whether background tasks on a brain may spawn a swarm of workers. */
   "brain.swarm.set": request(
     z.object({ brain: BrainRef, allowSwarm: z.boolean() }),

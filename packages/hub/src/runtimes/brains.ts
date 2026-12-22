@@ -91,7 +91,11 @@ export function createBrains(options: BrainHandlerOptions): {
 
   const audit = (
     userId: UserId,
-    kind: "brain.approval" | "brain.computer_use" | "brain.swarm",
+    kind:
+      | "brain.approval"
+      | "brain.computer_use"
+      | "brain.backup"
+      | "brain.swarm",
     detail: Record<string, unknown>,
     ts: number,
   ) => {
@@ -173,6 +177,7 @@ export function createBrains(options: BrainHandlerOptions): {
     };
     add(storage.runtimeSettings.approvalBrainRef());
     add(storage.runtimeSettings.computerUseBrainRef());
+    add(storage.runtimeSettings.backupBrainRef());
     for (const bot of storage.bots.list(userId, { includeArchived: true })) {
       add(bot.brain);
       add(bot.backupBrain);
@@ -430,6 +435,45 @@ export function createBrains(options: BrainHandlerOptions): {
             audit(
               userId,
               "brain.computer_use",
+              {
+                brain:
+                  brain?.kind === "harness"
+                    ? `harness:${brain.runtimeId}:${brain.accountId}`
+                    : brain?.kind === "api"
+                      ? `api:${brain.providerId}`
+                      : null,
+                ...(brain?.model ? { model: brain.model } : {}),
+              },
+              now(),
+            );
+          })();
+          if (autoEnabled) options.onChange?.();
+          return { brain };
+        },
+        "brain.backup.get": (conn) => {
+          owner(conn.identity.userId);
+          return { brain: storage.runtimeSettings.backupBrainRef() };
+        },
+        "brain.backup.set": async (conn, { brain: sent }) => {
+          const userId = conn.identity.userId;
+          owner(userId);
+          if (sent && sent.kind !== "api" && sent.runtimeId === "antigravity")
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "backup brain: Antigravity can't be a backup brain; it runs only as a primary brain for the Hub owner",
+            );
+          const brain = sent === null ? null : await validBrain(userId, sent);
+          let autoEnabled = false;
+          storage.db.transaction(() => {
+            storage.runtimeSettings.setBackupBrain(brain);
+            if (brain?.kind === "harness") {
+              const runtime = ManagedRuntimeId.parse(brain.runtimeId);
+              autoEnabled = !storage.runtimeSettings.enabled(runtime);
+              storage.runtimeSettings.setEnabled(runtime, true);
+            }
+            audit(
+              userId,
+              "brain.backup",
               {
                 brain:
                   brain?.kind === "harness"

@@ -6,7 +6,7 @@ import {
   SPOOF_MESSAGE,
   Timestamp,
 } from "./common.ts";
-import { RunStatus } from "./domain.ts";
+import { BotBrain, RunStatus } from "./domain.ts";
 import { BotId, ConversationId, RunId, TaskId, UserId } from "./ids.ts";
 
 /*
@@ -28,6 +28,9 @@ export const TASK_CHECKIN_DEFAULT_SECONDS = 300;
 export const TASK_CHECKIN_MAX_SECONDS = 86_400;
 export const MAX_TASK_CHECKINS = 12;
 export const MAX_TASK_STALL_RECOVERIES = 2;
+export const MAX_TASK_PRIMARY_ERROR_RETRIES = 2;
+export const MAX_TASK_BACKUP_ERROR_RETRIES = 1;
+export const MAX_TASK_ERROR_RECOVERIES = 4;
 
 /**
  * Multi-line prose for task prompts and handoff notes.
@@ -93,6 +96,8 @@ export const Task = z.object({
   checkinPrompt: taskProse(TASK_NOTE_MAX).optional(),
   checkinCount: z.number().int().nonnegative().optional(),
   stallRecoveries: z.number().int().nonnegative().optional(),
+  errorRecoveries: z.number().int().nonnegative().optional(),
+  activeBackupBrain: BotBrain.optional(),
   lastRunId: RunId.optional(),
   lastRunStatus: RunStatus.optional(),
   createdBy: TaskAuthor,

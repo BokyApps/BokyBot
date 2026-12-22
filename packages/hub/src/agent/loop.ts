@@ -6,18 +6,22 @@
 
 import type {
   Bot,
+  BotBrain,
   BotId,
   BridgeReadScope,
   ConversationId,
+  ErrorInfo,
   Run,
   RunId,
   TraceStep,
+  Usage,
   UserId,
 } from "@bokybot/protocol";
 import { resolveBrainSwarm } from "../projects/service.ts";
 import { DEFAULT_MAX_IMAGES } from "../providers/images.ts";
 import type { LlmMessage } from "../providers/index.ts";
 import type { HoldContext } from "../quarantine/index.ts";
+import { sleepAbortable } from "../runtimes/stdio-rpc.ts";
 import { DEFAULT_TOOL_OUTPUT_CHARS } from "./context.ts";
 import { createCostAccounting } from "./cost/tracker.ts";
 import {
@@ -25,6 +29,15 @@ import {
   createToolExecutionPipeline,
 } from "./dispatch/pipeline.ts";
 import { TurnState } from "./dispatch/turn-state.ts";
+import {
+  applyBrainOverride,
+  brainDisplayLabel,
+  buildRecoveryContinuationPrompt,
+  classifyRunError,
+  detectRunBloatSignals,
+  effectivePrimaryBrain,
+  IN_RUN_RECOVERY_DELAY_MS,
+} from "./error-recovery.ts";
 import { DEFAULT_MAX_HANDOFFS } from "./handoff.ts";
 import { harnessOf, waitForRuntimeLimit } from "./harness/helpers.ts";
 import { buildHarnessCallBridge, executeRuntime } from "./harness/runner.ts";
@@ -107,6 +120,33 @@ function hasInFlightToolCall(steps: readonly TraceStep[]): boolean {
   const finished = new Set<string>();
   for (const s of steps) if (s.kind === "tool_result") finished.add(s.callId);
   return steps.some((s) => s.kind === "tool_call" && !finished.has(s.callId));
+}
+
+function addUsage(target: Usage, extra: Usage | undefined): Usage {
+  if (!extra) return target;
+  target.inputTokens += extra.inputTokens;
+  target.outputTokens += extra.outputTokens;
+  if (extra.cachedInputTokens) {
+    target.cachedInputTokens =
+      (target.cachedInputTokens ?? 0) + extra.cachedInputTokens;
+  }
+  return target;
+}
+
+function summarizeRunStepsForRecovery(steps: readonly TraceStep[]): string[] {
+  const out: string[] = [];
+  for (const s of steps) {
+    if (s.kind === "tool_call") {
+      out.push(`Called ${s.tool}`);
+    } else if (s.kind === "tool_result") {
+      out.push(
+        s.status === "ok"
+          ? "Tool succeeded"
+          : `Tool ${s.status}${s.error?.message ? `: ${s.error.message.slice(0, 80)}` : ""}`,
+      );
+    }
+  }
+  return out.slice(-8);
 }
 
 function workStepCount(steps: readonly TraceStep[]): number {
@@ -223,12 +263,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     if (external) externalRuns.set(run.id, externalReadScopes ?? []);
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
+      const effectiveStartBot = fromTask?.brainOverride
+        ? applyBrainOverride(bot, fromTask.brainOverride)
+        : bot;
       const heldRun = await waitForRuntimeLimit({
         storage,
         stream,
         limits: options.runtimes?.limits,
         userId,
-        bot,
+        bot: effectiveStartBot,
         run,
         signal,
       });
@@ -438,12 +481,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       },
     });
 
+    const initialBot = fromTask?.brainOverride
+      ? applyBrainOverride(bot, fromTask.brainOverride)
+      : bot;
     const convTask = !delegation
       ? (options.taskForConversation?.(userId, conversationId) ?? undefined)
       : undefined;
     const taskId = delegation ? undefined : (fromTask?.taskId ?? convTask?.id);
     const taskContext: TaskExecutionContext | undefined = taskId
-      ? { taskId, allowSwarm: resolveBrainSwarm(storage, bot) }
+      ? { taskId, allowSwarm: resolveBrainSwarm(storage, initialBot) }
       : undefined;
     const effectiveLimits: LoopLimits = !taskContext
       ? limits
@@ -479,34 +525,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       conversationId,
       delegation?.spend,
     );
-    const runtimeBrain = harnessOf(bot);
-    const access = createRunAccess({
-      options,
-      tools: toolCatalogue,
-      userId,
-      bot,
-      run,
-      conversationId,
-      ...(taskId ? { taskId } : {}),
-      allowedDevices,
-      unattended,
-      fromRoutine,
-      emailRun,
-      externalApp: state.provenance.externalApp === true,
-      servedProxy: state.provenance.servedProxy === true,
-      ...(state.provenance.externalReadScopes
-        ? { externalReadScopes: state.provenance.externalReadScopes }
-        : {}),
-      delegation,
-      fromHandoff,
-      handoffDepth,
-      maxHandoffs: limits.maxHandoffs,
-      runtimeBrain,
-      taskContext,
-    });
-    const prepared = access.prepared();
-    const effectiveBot = access.bot();
-    const effectiveAllowedDevices = access.allowedDevices();
 
     const past = delegation
       ? {
@@ -519,7 +537,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           run.triggerMessageId,
         );
 
-    if (!delegation && !runtimeBrain && run.triggerMessageId) {
+    const initialRuntimeBrain = harnessOf(initialBot);
+    if (!delegation && !initialRuntimeBrain && run.triggerMessageId) {
       const trigger = storage.messages.get(userId, run.triggerMessageId);
       if (trigger?.role === "user" && (trigger.attachments?.length ?? 0) > 0) {
         const rendered = await historyLoader.renderModelUserTurn(
@@ -545,7 +564,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         }
       }
     }
-    if (!delegation && !runtimeBrain && fromProactive) {
+    if (!delegation && !initialRuntimeBrain && fromProactive) {
       past.messages.push({ role: "user", content: fromProactive.prompt });
     }
     trimImages(past.messages, DEFAULT_MAX_IMAGES);
@@ -562,287 +581,534 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     });
 
     state.markTainted(past.taint);
-    if (prepared.skillsUntrusted) state.markTainted(["skill"]);
-    if (prepared.mcpOffered) state.markTainted(["mcp"]);
     if (bot.userId !== userId) state.markTainted(["other_user"]);
 
-    let apiCtx: { system: string; converse: ConverseFn } | undefined;
-    let modelInUse: () => string = () =>
-      runtimeBrain ? (runtimeBrain.model ?? "runtime default") : "";
+    const accumulatedUsage: Usage = { inputTokens: 0, outputTokens: 0 };
 
-    const delegationHandlers = createDelegationHandlers({
-      userId,
-      bot: effectiveBot,
-      run,
-      signal,
-      timedOut,
-      runtimeMode: runtimeBrain !== undefined,
-      allowedDevices: effectiveAllowedDevices,
-      unattended,
-      helperTurns,
-      subagentSteps: limits.subagentSteps,
-      toolOutputChars: limits.toolOutputChars,
-      specialists,
-      enabled: prepared.enabled,
-      llmTools: prepared.llmTools,
-      state,
-      costTracker,
-      storage,
-      stream,
-      logger,
-      now,
-      pipeline: () => pipeline,
-      putStep,
-      note,
-      foundIn,
-      untrustedText: sanitizers.untrustedText,
-      untrustedError: sanitizers.untrustedError,
-      finish,
-      send: chat.send,
-      executeLoop: executeTurnLoop,
-      getApiContext: () => {
-        if (!apiCtx) throw new Error("API conversation context not bound");
-        return apiCtx;
+    type AttemptResult =
+      | { kind: "done"; run: Run }
+      | { kind: "failed"; error: ErrorInfo; usage?: Usage | undefined };
+
+    const executeAttempt = async (
+      attemptBot: Bot,
+      opts: {
+        brainOverride?: BotBrain | undefined;
+        resetSession?: boolean | undefined;
+        continuationPrompt?: string | undefined;
+        captureFailure: boolean;
       },
-    });
-
-    const pipeline = createToolExecutionPipeline({
-      userId,
-      bot: effectiveBot,
-      run,
-      state,
-      signal,
-      storage,
-      logger,
-      now,
-      authorize: (call) => options.authorize(call),
-      ...(options.requestPermission
-        ? { requestPermission: options.requestPermission }
-        : {}),
-      access,
-      ...(taskId ? { taskId } : {}),
-      router: options.router,
-      browserHelp: options.browserHelp,
-      desktopHelp: options.desktopHelp,
-      ...(options.computerUse ? { computerUse: options.computerUse } : {}),
-      ...(options.screenPreview
-        ? { screenPreview: options.screenPreview }
-        : {}),
-      ...(options.hasActiveScreenSession
-        ? { hasActiveScreenSession: options.hasActiveScreenSession }
-        : {}),
-      ...(options.attachments ? { attachments: options.attachments } : {}),
-      terminalSessions: options.terminalSessions,
-      runSudo: options.runSudo,
-      sandboxCeiling: options.sandboxCeiling
-        ? (deviceId) => options.sandboxCeiling?.(deviceId)
-        : undefined,
-      modelInUse: () => modelInUse(),
-      ceiling,
-      allowedDevices: effectiveAllowedDevices,
-      directory: prepared.directory,
-      ...(prepared.defaultDeviceId
-        ? { defaultDeviceId: prepared.defaultDeviceId }
-        : {}),
-      enabled: prepared.enabled,
-      runTools: prepared.runTools,
-      deviceToolNames: toolCatalogue.deviceToolNames,
-      presetTools: toolCatalogue.presetTools,
-      toolOutputChars: limits.toolOutputChars,
-      putStep,
-      note,
-      foundIn,
-      untrustedText: sanitizers.untrustedText,
-      untrustedError: sanitizers.untrustedError,
-      held: sanitizers.held,
-      scrub: sanitizers.scrub,
-      notFound,
-      special: {
-        subagent: delegationHandlers.executeSubagent,
-        delegate: delegationHandlers.executeDelegation,
-        order: delegationHandlers.executeOrder,
-      },
-    });
-
-    const { tooMany, tooManySubagents } = createTooManyHelpers({
-      maxCallsPerTurn: effectiveLimits.maxCallsPerTurn,
-      maxSubagentsPerTurn: effectiveLimits.maxSubagentsPerTurn,
-      maxSubagentsPerRun: effectiveLimits.maxSubagentsPerRun,
-      note,
-      pipeline,
-    });
-
-    const executeGroupHandoff = (
-      args: Record<string, unknown>,
-      auditBase: AuditBase,
-    ) =>
-      handoffs.executeGroupHandoff({
+    ): Promise<AttemptResult> => {
+      const runtimeBrain = harnessOf(attemptBot);
+      const access = createRunAccess({
+        options,
+        tools: toolCatalogue,
         userId,
-        runId,
-        handoffDepth,
-        stepBudget,
+        bot: attemptBot,
+        run,
+        conversationId,
+        ...(taskId ? { taskId } : {}),
         allowedDevices,
         unattended,
-        runtimeMode: runtimeBrain !== undefined,
-        peers: prepared.peers,
-        state,
-        pipeline,
-        putStep,
-        note,
-        args,
-        auditBase,
+        fromRoutine,
+        emailRun,
+        externalApp: state.provenance.externalApp === true,
+        servedProxy: state.provenance.servedProxy === true,
+        ...(state.provenance.externalReadScopes
+          ? { externalReadScopes: state.provenance.externalReadScopes }
+          : {}),
+        delegation,
+        fromHandoff,
+        handoffDepth,
+        maxHandoffs: limits.maxHandoffs,
+        runtimeBrain,
+        taskContext,
       });
+      const prepared = access.prepared();
+      const effectiveBot = access.bot();
+      const effectiveAllowedDevices = access.allowedDevices();
 
-    let stuckNudge = false;
-    const watchdog =
-      options.progressJudge && !delegation
-        ? watchRun({
-            judge: options.progressJudge,
-            userId,
-            bot,
-            run,
-            note,
-            nudges: !runtimeBrain,
-            onStuck: () => {
-              stuckNudge = true;
-            },
-          })
-        : undefined;
-    try {
-      if (runtimeBrain) {
-        const bots = prepared.enabled.some((s) => s.name === LIST_BOTS_TOOL)
-          ? toolCatalogue.roster(userId, bot)
-          : [];
-        if (bots.some((b) => b.shared)) state.markTainted(["other_user"]);
-        if (
-          prepared.groupHandoff &&
-          prepared.peers.some((p) => p.userId !== userId)
-        ) {
-          state.markTainted(["other_user"]);
+      if (prepared.skillsUntrusted) state.markTainted(["skill"]);
+      if (prepared.mcpOffered) state.markTainted(["mcp"]);
+
+      let apiCtx: { system: string; converse: ConverseFn } | undefined;
+      let modelInUse: () => string = () =>
+        runtimeBrain ? (runtimeBrain.model ?? "runtime default") : "";
+
+      let capturedFailure:
+        | { error: ErrorInfo; usage?: Usage | undefined }
+        | undefined;
+      const attemptFinish: typeof finish = (
+        u,
+        id,
+        status,
+        error,
+        usage,
+        answer,
+        sessionTokens,
+        priced,
+      ) => {
+        if (opts.captureFailure && status === "failed" && error) {
+          capturedFailure = { error, usage };
+          return storage.runs.get(u, id) ?? run;
         }
-        state.countTurn();
-        return await executeRuntime(
-          {
-            options,
-            sanitizers,
-            historyLoader,
-            restarts,
-            hasQueuedHandoff: handoffs.hasQueued,
-            maxRunMs: limits.maxRunMs,
-            flushMs: limits.flushMs,
-            now,
-            finish,
-          },
-          userId,
-          effectiveBot,
-          runtimeBrain,
-          run,
-          signal,
-          timedOut,
-          {
-            unattended,
-            state,
-            ...(delegation ? { delegation } : {}),
-            ...(taskContext ? { taskContext } : {}),
-            ...(fromProactive ? { proactivePrompt: fromProactive.prompt } : {}),
-            specs: prepared.enabled,
-            onAddedSpecs: access.onAdded,
-            devices: prepared.handles,
-            allowedDevices: effectiveAllowedDevices,
-            roster: bots,
-            devicePrompt: {
-              list: prepared.devicePrompt,
-              reach: prepared.reach,
-            },
-            skillsSection: prepared.skillsSection,
-            call: buildHarnessCallBridge({
-              userId,
-              bot: effectiveBot,
-              runId,
-              enabled: () => access.enabled(),
-              state,
-              pipeline,
-              maxSubagentsPerTurn: effectiveLimits.maxSubagentsPerTurn,
-              maxSubagentsPerRun: effectiveLimits.maxSubagentsPerRun,
-              taskContext,
-              hasQueuedHandoff: () => handoffs.hasQueued(runId),
-              executeGroupHandoff,
-              tooManySubagents,
-              note,
-            }),
-          },
+        const mergedUsage = usage
+          ? addUsage({ ...accumulatedUsage }, usage)
+          : accumulatedUsage.inputTokens > 0 ||
+              accumulatedUsage.outputTokens > 0
+            ? { ...accumulatedUsage }
+            : undefined;
+        return finish(
+          u,
+          id,
+          status,
+          error,
+          mergedUsage,
+          answer,
+          sessionTokens,
+          priced,
         );
-      }
+      };
 
-      return await executeApiConversation({
-        options: !taskContext
-          ? options
-          : {
-              ...options,
-              systemPrompt: (ctx) =>
-                (options.systemPrompt ?? buildSystemPrompt)({
-                  ...ctx,
-                  taskContext,
-                }),
-            },
-        limits: effectiveLimits,
-        specialists,
-        sanitizers,
+      const delegationHandlers = createDelegationHandlers({
         userId,
         bot: effectiveBot,
         run,
         signal,
         timedOut,
+        runtimeMode: runtimeBrain !== undefined,
+        allowedDevices: effectiveAllowedDevices,
         unattended,
-        stepBudget,
-        delegation,
         helperTurns,
+        subagentSteps: limits.subagentSteps,
+        toolOutputChars: limits.toolOutputChars,
+        specialists,
+        enabled: prepared.enabled,
+        llmTools: prepared.llmTools,
         state,
         costTracker,
-        pipeline,
-        handoffs,
-        delegationHandlers,
-        bindApiContext: (ctx) => {
-          apiCtx = ctx;
-        },
-        setModelInUse: (getter) => {
-          modelInUse = getter;
-        },
-        tooMany,
-        tooManySubagents,
-        executeGroupHandoff,
-        takeSteering: (msgs) => {
-          if (delegation) return Promise.resolve();
-          if (stuckNudge) {
-            stuckNudge = false;
-            msgs.push({ role: "user", content: STUCK_NUDGE });
-          }
-          return chat.takeSteering({
-            userId,
-            conversationId,
-            runId,
-            state,
-            foundIn,
-            msgs,
-          });
-        },
+        storage,
+        stream,
+        logger,
+        now,
+        pipeline: () => pipeline,
         putStep,
         note,
         foundIn,
-        finish,
-        enabled: prepared.enabled,
-        llmTools: prepared.llmTools,
-        access,
-        ownOnline: prepared.ownOnline,
-        devicePrompt: prepared.devicePrompt,
-        reach: prepared.reach,
-        skillsSection: prepared.skillsSection,
-        groupHandoff: prepared.groupHandoff,
-        pastMessages: past.messages,
-        now,
+        untrustedText: sanitizers.untrustedText,
+        untrustedError: sanitizers.untrustedError,
+        finish: attemptFinish,
+        send: chat.send,
+        executeLoop: executeTurnLoop,
+        getApiContext: () => {
+          if (!apiCtx) throw new Error("API conversation context not bound");
+          return apiCtx;
+        },
       });
-    } finally {
-      watchdog?.stop();
+
+      const pipeline = createToolExecutionPipeline({
+        userId,
+        bot: effectiveBot,
+        run,
+        state,
+        signal,
+        storage,
+        logger,
+        now,
+        authorize: (call) => options.authorize(call),
+        ...(options.requestPermission
+          ? { requestPermission: options.requestPermission }
+          : {}),
+        access,
+        ...(taskId ? { taskId } : {}),
+        router: options.router,
+        browserHelp: options.browserHelp,
+        desktopHelp: options.desktopHelp,
+        ...(options.computerUse ? { computerUse: options.computerUse } : {}),
+        ...(options.screenPreview
+          ? { screenPreview: options.screenPreview }
+          : {}),
+        ...(options.hasActiveScreenSession
+          ? { hasActiveScreenSession: options.hasActiveScreenSession }
+          : {}),
+        ...(options.attachments ? { attachments: options.attachments } : {}),
+        terminalSessions: options.terminalSessions,
+        runSudo: options.runSudo,
+        sandboxCeiling: options.sandboxCeiling
+          ? (deviceId) => options.sandboxCeiling?.(deviceId)
+          : undefined,
+        modelInUse: () => modelInUse(),
+        ceiling,
+        allowedDevices: effectiveAllowedDevices,
+        directory: prepared.directory,
+        ...(prepared.defaultDeviceId
+          ? { defaultDeviceId: prepared.defaultDeviceId }
+          : {}),
+        enabled: prepared.enabled,
+        runTools: prepared.runTools,
+        deviceToolNames: toolCatalogue.deviceToolNames,
+        presetTools: toolCatalogue.presetTools,
+        toolOutputChars: limits.toolOutputChars,
+        putStep,
+        note,
+        foundIn,
+        untrustedText: sanitizers.untrustedText,
+        untrustedError: sanitizers.untrustedError,
+        held: sanitizers.held,
+        scrub: sanitizers.scrub,
+        notFound,
+        special: {
+          subagent: delegationHandlers.executeSubagent,
+          delegate: delegationHandlers.executeDelegation,
+          order: delegationHandlers.executeOrder,
+        },
+      });
+
+      const { tooMany, tooManySubagents } = createTooManyHelpers({
+        maxCallsPerTurn: effectiveLimits.maxCallsPerTurn,
+        maxSubagentsPerTurn: effectiveLimits.maxSubagentsPerTurn,
+        maxSubagentsPerRun: effectiveLimits.maxSubagentsPerRun,
+        note,
+        pipeline,
+      });
+
+      const executeGroupHandoff = (
+        args: Record<string, unknown>,
+        auditBase: AuditBase,
+      ) =>
+        handoffs.executeGroupHandoff({
+          userId,
+          runId,
+          handoffDepth,
+          stepBudget,
+          allowedDevices,
+          unattended,
+          runtimeMode: runtimeBrain !== undefined,
+          peers: prepared.peers,
+          state,
+          pipeline,
+          putStep,
+          note,
+          args,
+          auditBase,
+        });
+
+      let stuckNudge = false;
+      const watchdog =
+        options.progressJudge && !delegation
+          ? watchRun({
+              judge: options.progressJudge,
+              userId,
+              bot: attemptBot,
+              run,
+              note,
+              nudges: !runtimeBrain,
+              onStuck: () => {
+                stuckNudge = true;
+              },
+            })
+          : undefined;
+      try {
+        let finished: Run;
+        if (runtimeBrain) {
+          const bots = prepared.enabled.some((s) => s.name === LIST_BOTS_TOOL)
+            ? toolCatalogue.roster(userId, attemptBot)
+            : [];
+          if (bots.some((b) => b.shared)) state.markTainted(["other_user"]);
+          if (
+            prepared.groupHandoff &&
+            prepared.peers.some((p) => p.userId !== userId)
+          ) {
+            state.markTainted(["other_user"]);
+          }
+          state.countTurn();
+          finished = await executeRuntime(
+            {
+              options,
+              sanitizers,
+              historyLoader,
+              restarts,
+              hasQueuedHandoff: handoffs.hasQueued,
+              maxRunMs: limits.maxRunMs,
+              flushMs: limits.flushMs,
+              now,
+              finish: attemptFinish,
+            },
+            userId,
+            effectiveBot,
+            runtimeBrain,
+            run,
+            signal,
+            timedOut,
+            {
+              unattended,
+              state,
+              ...(delegation ? { delegation } : {}),
+              ...(taskContext ? { taskContext } : {}),
+              ...(fromProactive
+                ? { proactivePrompt: fromProactive.prompt }
+                : {}),
+              ...(opts.resetSession ? { resetSession: true } : {}),
+              ...(opts.continuationPrompt
+                ? { continuationPrompt: opts.continuationPrompt }
+                : {}),
+              specs: prepared.enabled,
+              onAddedSpecs: access.onAdded,
+              devices: prepared.handles,
+              allowedDevices: effectiveAllowedDevices,
+              roster: bots,
+              devicePrompt: {
+                list: prepared.devicePrompt,
+                reach: prepared.reach,
+              },
+              skillsSection: prepared.skillsSection,
+              call: buildHarnessCallBridge({
+                userId,
+                bot: effectiveBot,
+                runId,
+                enabled: () => access.enabled(),
+                state,
+                pipeline,
+                maxSubagentsPerTurn: effectiveLimits.maxSubagentsPerTurn,
+                maxSubagentsPerRun: effectiveLimits.maxSubagentsPerRun,
+                taskContext,
+                hasQueuedHandoff: () => handoffs.hasQueued(runId),
+                executeGroupHandoff,
+                tooManySubagents,
+                note,
+              }),
+            },
+          );
+        } else {
+          const apiOverride =
+            opts.brainOverride?.kind === "api"
+              ? (options.providerForBrain?.(
+                  effectiveBot,
+                  userId,
+                  opts.brainOverride,
+                ) ?? undefined)
+              : undefined;
+          finished = await executeApiConversation({
+            options: !taskContext
+              ? options
+              : {
+                  ...options,
+                  systemPrompt: (ctx) =>
+                    (options.systemPrompt ?? buildSystemPrompt)({
+                      ...ctx,
+                      taskContext,
+                    }),
+                },
+            limits: effectiveLimits,
+            specialists,
+            sanitizers,
+            userId,
+            bot: effectiveBot,
+            run,
+            signal,
+            timedOut,
+            unattended,
+            stepBudget,
+            delegation,
+            helperTurns,
+            state,
+            costTracker,
+            pipeline,
+            handoffs,
+            delegationHandlers,
+            bindApiContext: (ctx) => {
+              apiCtx = ctx;
+            },
+            setModelInUse: (getter) => {
+              modelInUse = getter;
+            },
+            tooMany,
+            tooManySubagents,
+            executeGroupHandoff,
+            takeSteering: (msgs) => {
+              if (delegation) return Promise.resolve();
+              if (stuckNudge) {
+                stuckNudge = false;
+                msgs.push({ role: "user", content: STUCK_NUDGE });
+              }
+              return chat.takeSteering({
+                userId,
+                conversationId,
+                runId,
+                state,
+                foundIn,
+                msgs,
+              });
+            },
+            putStep,
+            note,
+            foundIn,
+            finish: attemptFinish,
+            enabled: prepared.enabled,
+            llmTools: prepared.llmTools,
+            access,
+            ownOnline: prepared.ownOnline,
+            devicePrompt: prepared.devicePrompt,
+            reach: prepared.reach,
+            skillsSection: prepared.skillsSection,
+            groupHandoff: prepared.groupHandoff,
+            pastMessages: past.messages,
+            ...(apiOverride ? { modelOverride: apiOverride } : {}),
+            ...(opts.continuationPrompt
+              ? { continuationPrompt: opts.continuationPrompt }
+              : {}),
+            now,
+          });
+        }
+        if (capturedFailure) {
+          return {
+            kind: "failed",
+            error: capturedFailure.error,
+            usage: capturedFailure.usage,
+          };
+        }
+        return { kind: "done", run: finished };
+      } finally {
+        watchdog?.stop();
+      }
+    };
+
+    // Background tasks handle durable backoff recovery & failover via ProjectService;
+    // delegations are bounded sub-runs managed by their parent run.
+    if (taskContext || delegation) {
+      const res = await executeAttempt(initialBot, {
+        brainOverride: fromTask?.brainOverride,
+        resetSession: fromTask?.resetRuntimeSession,
+        captureFailure: false,
+      });
+      if (res.kind === "done") return res.run;
+      return finish(userId, runId, "failed", res.error, res.usage);
+    }
+
+    // Interactive / non-task runs: bounded in-run self-healing retry (max 1) + automatic Backup Brain failover (max 1).
+    let currentBot = initialBot;
+    let currentBrainOverride: BotBrain | undefined;
+    let currentBrain = effectivePrimaryBrain(currentBot);
+    let primaryRetries = 0;
+    let usedBackup = false;
+    let resetSession = false;
+    let continuationPrompt: string | undefined;
+
+    for (;;) {
+      const res = await executeAttempt(currentBot, {
+        brainOverride: currentBrainOverride,
+        resetSession,
+        continuationPrompt,
+        captureFailure: true,
+      });
+      if (res.kind === "done") return res.run;
+
+      addUsage(accumulatedUsage, res.usage);
+      if (signal.aborted) {
+        return timedOut()
+          ? finish(
+              userId,
+              runId,
+              "failed",
+              {
+                code: "timeout",
+                message: `the run took longer than ${limits.maxRunMs} ms`,
+              },
+              accumulatedUsage,
+            )
+          : finish(userId, runId, "cancelled", undefined, accumulatedUsage);
+      }
+
+      const steps = storage.traceSteps.listForRun(userId, runId);
+      const bloat = detectRunBloatSignals({ usage: accumulatedUsage }, steps);
+      const classification = classifyRunError({
+        status: "failed",
+        error: res.error,
+        stepCount: bloat.stepCount,
+        inputTokens: bloat.inputTokens,
+        hadImageRead: bloat.hadImageRead,
+        attempt: primaryRetries,
+      });
+
+      if (classification.category === "non_retryable") {
+        return finish(userId, runId, "failed", res.error, accumulatedUsage);
+      }
+
+      const recentSteps = summarizeRunStepsForRecovery(steps);
+
+      const canRetryInRun =
+        classification.category === "session_poisoned" ||
+        (classification.category === "transient" && bloat.stepCount > 0);
+
+      if (
+        !usedBackup &&
+        !classification.immediateBackupFailover &&
+        canRetryInRun &&
+        primaryRetries < 1
+      ) {
+        primaryRetries += 1;
+        resetSession = classification.shouldResetSession;
+        note(
+          "warn",
+          `Auto-retrying after ${classification.reason}${resetSession ? " (starting fresh session)" : ""}.`,
+        );
+        const delayMs =
+          options.inRunRecoveryDelayMs ?? IN_RUN_RECOVERY_DELAY_MS;
+        if (delayMs > 0) {
+          const ok = await sleepAbortable(delayMs, signal);
+          if (!ok || signal.aborted) {
+            return timedOut()
+              ? finish(
+                  userId,
+                  runId,
+                  "failed",
+                  {
+                    code: "timeout",
+                    message: `the run took longer than ${limits.maxRunMs} ms`,
+                  },
+                  accumulatedUsage,
+                )
+              : finish(userId, runId, "cancelled", undefined, accumulatedUsage);
+          }
+        }
+        continuationPrompt = buildRecoveryContinuationPrompt({
+          errorReason: classification.reason,
+          sessionReset: resetSession,
+          recentSteps,
+          isTask: false,
+        });
+        continue;
+      }
+
+      if (!usedBackup && options.resolveBackupBrain) {
+        const backup = options.resolveBackupBrain(userId, bot, currentBrain);
+        if (backup) {
+          const apiUsable =
+            backup.kind !== "api" ||
+            !options.providerForBrain ||
+            options.providerForBrain(bot, userId, backup) !== null;
+          if (apiUsable) {
+            usedBackup = true;
+            resetSession = true;
+            currentBrainOverride = backup;
+            currentBot = applyBrainOverride(bot, backup);
+            currentBrain = backup;
+            note(
+              "warn",
+              `Primary brain failed (${classification.reason}); switching to backup brain: ${brainDisplayLabel(backup)}.`,
+            );
+            continuationPrompt = buildRecoveryContinuationPrompt({
+              errorReason: classification.reason,
+              sessionReset: true,
+              switchedToBackup: backup,
+              recentSteps,
+              isTask: false,
+            });
+            continue;
+          }
+        }
+      }
+
+      return finish(userId, runId, "failed", res.error, accumulatedUsage);
     }
   }
 

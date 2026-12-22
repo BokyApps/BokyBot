@@ -13,6 +13,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { type Accounts, assertRecentAuth } from "../accounts/index.ts";
+import { resolveBackupBrainCandidate } from "../agent/error-recovery.ts";
 import {
   createAgentLoop,
   DEFAULT_SPECIALISTS,
@@ -230,6 +231,23 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     deps.runtimes.opencode,
     deps.runtimes.commandcode,
   ]);
+  const resolveBackupBrain = (
+    userId: UserId,
+    bot: Bot,
+    currentBrain: Bot["brain"],
+  ) =>
+    resolveBackupBrainCandidate(
+      {
+        defaultBackupBrain: () => storage.runtimeSettings.backupBrainRef(),
+        isOwner,
+        hasRuntime: (runtimeId) => runtimeRegistry.get(runtimeId) !== undefined,
+        canUseApiBrain: (u, b, brain) =>
+          providers.resolveBrainModel(u, b, brain) !== null,
+      },
+      userId,
+      bot,
+      currentBrain,
+    );
   let agentLoop: ReturnType<typeof createAgentLoop> | undefined;
   const loop = () => wired(agentLoop, "the agent loop");
   const maxConcurrentTasks = resolveMaxConcurrentTasks();
@@ -258,6 +276,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     desktopHelp,
     browserHelp,
     isOwner,
+    resolveBackupBrain,
     isFeatureEnabled: () => feature("projects"),
     logger,
     now,
@@ -471,6 +490,9 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     router: nodes.router,
     devices: (userId) => nodes.deviceDirectory(userId),
     provider: modelFor,
+    providerForBrain: (bot, userId, brain) =>
+      providers.resolveBrainModel(userId, bot, brain),
+    resolveBackupBrain,
     sharing: () => feature("sharing"),
     tools: nodeTools,
     hubTools,

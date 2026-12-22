@@ -113,6 +113,10 @@ export interface ExecuteApiConversationParams {
   skillsSection: string;
   groupHandoff: boolean;
   pastMessages: LlmMessage[];
+  /** Optional explicit resolved model (used for API Backup Brain failover). */
+  modelOverride?: ResolvedModel | undefined;
+  /** Optional continuation handoff appended on in-run self-healing retry / failover. */
+  continuationPrompt?: string | undefined;
   now: () => number;
 }
 
@@ -191,7 +195,8 @@ export async function executeApiConversation(
     patchRun({ model });
   };
 
-  const resolved: ResolvedModel | null = options.provider(bot, userId);
+  const resolved: ResolvedModel | null =
+    params.modelOverride ?? options.provider(bot, userId);
   if (!resolved) {
     logger.warn("a run was refused: its bot has no model", {
       runId,
@@ -318,6 +323,9 @@ export async function executeApiConversation(
           : system,
     },
     ...pastMessages,
+    ...(params.continuationPrompt
+      ? [{ role: "user" as const, content: params.continuationPrompt }]
+      : []),
   ];
   const runStart = Math.max(
     1,

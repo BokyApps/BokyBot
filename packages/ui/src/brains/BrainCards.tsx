@@ -58,6 +58,8 @@ export type BrainSettings = {
    * uses its own brain for screen grounding and visual checks.
    */
   computerUse?: BotBrain | null;
+  /** Hub-wide default Backup brain (`brain.backup.get`); used when a bot has no per-bot backupBrain. */
+  backup?: BotBrain | null;
   /** Available models per brain id (`harness:<runtime>:<account>` or `api:<provider>`) from `brain.list`. */
   brainModels?: Readonly<Record<string, readonly BrainModel[]>>;
 };

@@ -531,6 +531,11 @@ export const CONFIG_ACTIONS = {
       ? "Reset the Computer Use brain to Automatic"
       : `Use ${describeBrain(p.brain, s, u)} as the Computer Use brain`,
   ),
+  "brain.backup.set": pwr("brain.backup.set", (p, s, u) =>
+    p.brain == null
+      ? "Clear the Hub default Backup brain"
+      : `Use ${describeBrain(p.brain, s, u)} as the Hub default Backup brain`,
+  ),
   "runtime.install": pwr(
     "runtime.install",
     (p) =>
@@ -875,17 +880,22 @@ async function snapshot(
       .map((item) => map(objectOf(item)));
 
   if (want("settings")) {
-    const [hub, approval, reasoning] = await Promise.all([
+    const [hub, approval, backup, reasoning] = await Promise.all([
       call("hub.settings.get"),
       call("brain.approval.get"),
+      call("brain.backup.get").catch(() => ({ brain: null })),
       call("reasoning.default.get"),
     ]);
     const ab = objectOf(approval).brain;
     const approvalBrain = ab == null ? null : (ab as BotBrain);
+    const bb = objectOf(backup).brain;
+    const backupBrain = bb == null ? null : (bb as BotBrain);
     out.settings = {
       approvalMode: options.user(userId)?.approvalMode ?? DEFAULT_APPROVAL_MODE,
       approvalBrain: approvalBrain == null ? null : brainId(approvalBrain),
       approvalModel: approvalBrain?.model ?? null,
+      backupBrain: backupBrain == null ? null : brainId(backupBrain),
+      backupModel: backupBrain?.model ?? null,
       defaultReasoning: objectOf(reasoning).effort ?? null,
       hub: hub as HubSettings,
     };

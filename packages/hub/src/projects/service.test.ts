@@ -2372,7 +2372,8 @@ describe("createProjectService", () => {
       kind: "main",
     });
 
-    // 1. Initial (non-check-in) task run failing with transient open error does NOT auto-defer.
+    // 1. Initial (non-check-in) task run failing with transient open error uses auto-recovery
+    //    (not the 120s check-in transient defer), recording errorRecoveries = 1.
     const t1 = await s.service.createTask(
       s.owner.user.id,
       { kind: "user" },
@@ -2404,9 +2405,9 @@ describe("createProjectService", () => {
         },
       },
     });
-    expect(
-      s.service.getTask(s.owner.user.id, { kind: "user" }, t1.id).checkinAt,
-    ).toBeUndefined();
+    const t1After = s.service.getTask(s.owner.user.id, { kind: "user" }, t1.id);
+    expect(t1After.errorRecoveries).toBe(1);
+    expect(t1After.checkinPrompt).toContain("[BokyBot auto-recovery]");
 
     // 2. Check-in failing with non-transient sign-in or verification error does NOT auto-defer.
     for (const nonTransientMsg of [

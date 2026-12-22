@@ -55,6 +55,7 @@ import {
 } from "../dispatch/tool-images.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { clip, errorName } from "../dispatch/util.ts";
+import { classifyRunError } from "../error-recovery.ts";
 import type { RosterEntry } from "../list-bots.ts";
 import { buildRuntimeInstructions } from "../prompt.ts";
 import type { HistoryLoader } from "../runs/history.ts";
@@ -276,6 +277,10 @@ export interface ExecuteRuntimeContext {
   allowedDevices: Bot["allowedDevices"];
   taskContext?: TaskExecutionContext | undefined;
   proactivePrompt?: string | undefined;
+  /** Hub-internal: drop stored runtime session before opening a fresh session. */
+  resetSession?: boolean | undefined;
+  /** Hub-internal: continuation handoff injected on in-run self-healing retry / failover. */
+  continuationPrompt?: string | undefined;
 }
 
 export async function executeRuntime(
@@ -403,20 +408,28 @@ export async function executeRuntime(
 
   const sessionKey =
     `${runtimeId}:${brain.accountId}:${bot.id}` as typeof runtimeId;
-  const resumeId =
-    storage.runtimeSessions.get(userId, conversationId, sessionKey) ??
-    (brain.accountId === "default"
-      ? storage.runtimeSessions.claimLegacy(
-          userId,
-          conversationId,
-          runtimeId,
-          bot.id,
-          sessionKey,
-        )
-      : null) ??
-    undefined;
+  if (ctx.resetSession) {
+    storage.runtimeSessions.clear(userId, conversationId);
+  }
+  const resumeId = ctx.resetSession
+    ? undefined
+    : (storage.runtimeSessions.get(userId, conversationId, sessionKey) ??
+      (brain.accountId === "default"
+        ? storage.runtimeSessions.claimLegacy(
+            userId,
+            conversationId,
+            runtimeId,
+            bot.id,
+            sessionKey,
+          )
+        : null) ??
+      undefined);
 
-  let input = baseInput;
+  let input = ctx.continuationPrompt
+    ? baseInput
+      ? `${baseInput}\n\n${ctx.continuationPrompt}`
+      : ctx.continuationPrompt
+    : baseInput;
   if (!delegation && resumeId && trigger) {
     const rawHistory = storage.messages.historySince(userId, conversationId, {
       limit: options.historyMessages ?? DEFAULT_HISTORY_MESSAGES,
@@ -1078,9 +1091,19 @@ export async function executeRuntime(
     replyStreamer?.flush();
     if (stallTimer) clearInterval(stallTimer);
     void Promise.resolve(iterator.return?.()).catch(() => {});
+    let dropPoisonedSession = false;
     try {
       reasoning.flush(true);
-      keep(session.resumeId);
+      const shouldDrop =
+        stalledSilently ||
+        broken ||
+        !terminal ||
+        (terminal.type === "error" &&
+          classifyRunError({
+            error: { code: "runtime_error", message: terminal.message },
+          }).shouldResetSession);
+      dropPoisonedSession = shouldDrop;
+      keep(shouldDrop ? undefined : session.resumeId);
     } finally {
       sessionEnded = true;
       unsubAddedSpecs?.();
@@ -1088,6 +1111,16 @@ export async function executeRuntime(
       const closed = session.close().catch(() => {});
       void closed.finally(() => release?.());
       void runMedia?.dispose(closed);
+      if (dropPoisonedSession || terminal?.type === "error") {
+        // Ensure wedged harness subprocesses & session locks settle before any retry/failover opens a new session.
+        await Promise.race([
+          closed,
+          new Promise<void>((r) => {
+            const t = setTimeout(r, 5_000);
+            t.unref?.();
+          }),
+        ]);
+      }
     }
   }
 

@@ -31,7 +31,7 @@ import {
   HARNESS_NAMES,
   SCAN_FAILED,
 } from "./BrainCards";
-import { apiModelOf } from "./BrainPicker";
+import { apiModelOf, BrainPicker } from "./BrainPicker";
 import { BrainCard, BrainChip, ComputerUseTooltip } from "./brain-card.tsx";
 import { BrainLogo, BrainMarkGlyph, harnessMark } from "./brain-logos.tsx";
 import {
@@ -104,6 +104,7 @@ export function BrainsPanel({
   initialExpanded,
   initialApprovalBrain = null,
   initialComputerUseBrain = null,
+  initialBackupBrain = null,
 }: {
   client: HubClient;
   api: AuthApi;
@@ -120,6 +121,7 @@ export function BrainsPanel({
   initialExpanded?: string;
   initialApprovalBrain?: BotBrain | null;
   initialComputerUseBrain?: BotBrain | null;
+  initialBackupBrain?: BotBrain | null;
 }) {
   const [data, setData] = useState<BrainPage | undefined>(
     initialSettings
@@ -127,6 +129,7 @@ export function BrainsPanel({
           settings: {
             approval: initialApprovalBrain,
             computerUse: initialComputerUseBrain,
+            backup: initialBackupBrain,
             ...initialSettings,
           },
           providers: initialProviders ?? [],
@@ -141,6 +144,7 @@ export function BrainsPanel({
       bots,
       approval,
       computerUse,
+      backup,
       runtimes,
       presets,
       providers,
@@ -152,6 +156,7 @@ export function BrainsPanel({
       client
         .request("brain.computerUse.get", {})
         .catch(() => ({ brain: null })),
+      client.request("brain.backup.get", {}).catch(() => ({ brain: null })),
       client.request("runtime.list", {}),
       client.request("modelPreset.list", {}),
       client.providerList(),
@@ -163,10 +168,13 @@ export function BrainsPanel({
     const modelPresets = presets.modelPresets;
     const approvalModel = apiModelOf(approval.brain);
     const computerUseModel = apiModelOf(computerUse.brain);
+    const backupModel = apiModelOf(backup.brain);
     const uses: Use[] = [];
     if (approvalModel) uses.push({ ...approvalModel, name: "Approval brain" });
     if (computerUseModel)
       uses.push({ ...computerUseModel, name: "Computer use brain" });
+    if (backupModel)
+      uses.push({ ...backupModel, name: "Default backup brain" });
     for (const [slot, value] of Object.entries(caps.selections ?? {})) {
       if (!value) continue;
       const source = capabilitySelectionSource(value);
@@ -203,6 +211,7 @@ export function BrainsPanel({
         bots: bots.bots,
         approval: approval.brain,
         computerUse: computerUse.brain,
+        backup: backup.brain,
         runtimes: runtimes.runtimes,
         // A preset bot thinks with the preset's provider, so it counts there.
         presets: Object.fromEntries(
@@ -246,6 +255,10 @@ export function BrainsPanel({
   );
   const [revealedOpen, setRevealedOpen] = useState<ManagedRuntimeId>();
   const [notice, setNotice] = useState<string>();
+  const [editingBackup, setEditingBackup] = useState(false);
+  const [backupDraft, setBackupDraft] = useState<BotBrain | null>(null);
+  const [backupSaving, setBackupSaving] = useState(false);
+  const [backupError, setBackupError] = useState<string>();
   // Only an explicit Add click starts login. Reconnects never repeat a mutation.
   // biome-ignore lint/correctness/useExhaustiveDependencies: each request object represents one owner click
   useEffect(() => {
@@ -269,6 +282,10 @@ export function BrainsPanel({
   const setComputerUse = (computerUse: BotBrain | null) =>
     setData((prev) =>
       prev ? { ...prev, settings: { ...prev.settings, computerUse } } : prev,
+    );
+  const setBackup = (backup: BotBrain | null) =>
+    setData((prev) =>
+      prev ? { ...prev, settings: { ...prev.settings, backup } } : prev,
     );
   const entries: Entry[] = [];
   const hiddenHarnesses: ManagedRuntimeId[] = [];
@@ -544,6 +561,92 @@ export function BrainsPanel({
               : "Automatic (each bot uses its own brain)"}
           </span>
           <ComputerUseTooltip id="brains-panel-summary" />
+        </div>
+      ) : null}
+      {data ? (
+        <div className="flex max-w-[45rem] flex-col gap-2 rounded-card border border-border bg-surface px-3 py-2 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="font-medium">Default backup brain:</span>
+              <span className="text-muted">
+                {data.settings.backup
+                  ? data.settings.backup.kind === "api"
+                    ? (data.settings.backup.model ?? "API model")
+                    : `${HARNESS_NAMES[data.settings.backup.runtimeId as HarnessId] ?? data.settings.backup.runtimeId} (${data.settings.backup.accountId ?? "default"})${data.settings.backup.model ? ` · ${data.settings.backup.model}` : ""}`
+                  : "None (bots use their own backup brain only)"}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="rounded-card border border-border px-2.5 py-1 text-xs disabled:opacity-60"
+              disabled={backupSaving}
+              onClick={() => {
+                setBackupError(undefined);
+                setBackupDraft(data.settings.backup ?? null);
+                setEditingBackup((open) => !open);
+              }}
+            >
+              {editingBackup ? "Cancel" : "Change"}
+            </button>
+          </div>
+          {editingBackup ? (
+            <div className="flex flex-col gap-2 pt-1">
+              <p className="text-xs text-muted">
+                Used automatically when a bot&apos;s primary brain fails with a
+                major error or exhausts retries and the bot has no per-bot
+                backup brain.
+              </p>
+              <BrainPicker
+                client={client}
+                value={backupDraft}
+                label="Default backup brain"
+                nullLabel="None"
+                excludeRuntimes={["antigravity"]}
+                explicitReasoning
+                initialProviders={data.providers}
+                disabled={backupSaving}
+                onChange={(next) => {
+                  setBackupDraft(next);
+                  setBackupError(undefined);
+                }}
+              />
+              {backupError ? (
+                <p role="alert" className="text-xs text-danger">
+                  {backupError}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className={button}
+                  disabled={backupSaving}
+                  onClick={() => {
+                    setBackupSaving(true);
+                    setBackupError(undefined);
+                    void client
+                      .request("brain.backup.set", { brain: backupDraft })
+                      .then(
+                        (r) => {
+                          setBackup(r.brain);
+                          setEditingBackup(false);
+                          announce();
+                        },
+                        (err: unknown) => {
+                          setBackupError(
+                            err instanceof Error
+                              ? err.message
+                              : "Couldn't save the default backup brain.",
+                          );
+                        },
+                      )
+                      .finally(() => setBackupSaving(false));
+                  }}
+                >
+                  {backupSaving ? "Saving…" : "Save backup brain"}
+                </button>
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">

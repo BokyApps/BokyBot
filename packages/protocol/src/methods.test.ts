@@ -452,6 +452,14 @@ const samples: Record<
       params: { brain: null },
       result: { brain: null },
     },
+    "brain.backup.get": {
+      params: {},
+      result: { brain: null },
+    },
+    "brain.backup.set": {
+      params: { brain: null },
+      result: { brain: null },
+    },
     "screen.preview.watch": {
       params: { deviceId: f.ids.vm, conversationId: f.ids.conversation },
       result: { ok: true, expiresAt: 1_791_000_611_000 },

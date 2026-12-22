@@ -285,6 +285,7 @@ export interface AuthoredProfile {
   personality?: string | undefined;
   avatar?: string | undefined;
   brain?: BotBrain | undefined;
+  backupBrain?: BotBrain | null | undefined;
 }
 
 export interface AuthoredBy {
@@ -883,6 +884,10 @@ export function createBotManager(options: BotManagerOptions): {
               }
             : undefined);
       const choice = await authoredChoice(inherited);
+      const backup =
+        profile.backupBrain !== undefined
+          ? await backupChoice(userId, profile.backupBrain)
+          : undefined;
       const presetId =
         profile.brain === undefined && !inherited
           ? creator.modelPresetId
@@ -904,7 +909,17 @@ export function createBotManager(options: BotManagerOptions): {
         ...(profile.avatar !== undefined ? { avatar: profile.avatar } : {}),
       };
       const p = choice ? brainFields(base, choice) : base;
-      check(userId, p);
+      const withBackup =
+        backup !== undefined ? { ...p, backupBrain: backup?.brain ?? null } : p;
+      check(userId, withBackup);
+      const mainBrain = choice
+        ? choice.brain
+        : presetId
+          ? undefined
+          : inherited;
+      if (backup?.brain && mainBrain && sameBrain(backup.brain, mainBrain)) {
+        throw invalid("backupBrain: same as the main brain");
+      }
       if (storage.bots.list(userId).length >= MAX_BOTS) {
         throw new RpcError(ErrorCode.Conflict, `at most ${MAX_BOTS} bots`);
       }
@@ -922,6 +937,7 @@ export function createBotManager(options: BotManagerOptions): {
           ...(p.model ? { model: p.model as ModelRef } : {}),
           ...(presetId ? { modelPresetId: presetId } : {}),
           ...(choice?.brain.kind === "harness" ? { brain: choice.brain } : {}),
+          ...(backup?.brain ? { backupBrain: backup.brain } : {}),
           tools,
           skills,
           allowedDevices: (creator.allowedDevices === "all"
@@ -939,7 +955,13 @@ export function createBotManager(options: BotManagerOptions): {
         auditAuthored(userId, "bot.created", created, by, [
           "name",
           ...(
-            ["instructions", "personality", "avatar", "brain"] as const
+            [
+              "instructions",
+              "personality",
+              "avatar",
+              "brain",
+              "backupBrain",
+            ] as const
           ).filter((k) => profile[k] !== undefined),
         ]);
         changed(emit, created);
@@ -955,12 +977,19 @@ export function createBotManager(options: BotManagerOptions): {
       if (current.visibility === "shared") {
         throw invalid("bot: a shared bot is changed in Settings, not by a bot");
       }
-      if (profile.brain !== undefined && current.sandbox.mode !== "sandboxed") {
+      if (
+        (profile.brain !== undefined || profile.backupBrain !== undefined) &&
+        current.sandbox.mode !== "sandboxed"
+      ) {
         throw invalid(
           "brain: this bot has more than a sandbox; the owner changes its brain in Settings",
         );
       }
       const choice = await authoredChoice(profile.brain);
+      const backup =
+        profile.backupBrain !== undefined
+          ? await backupChoice(userId, profile.backupBrain)
+          : undefined;
       const given: Fields = {
         ...(profile.name !== undefined ? { name: profile.name } : {}),
         ...(profile.instructions !== undefined
@@ -972,7 +1001,17 @@ export function createBotManager(options: BotManagerOptions): {
         ...(profile.avatar !== undefined ? { avatar: profile.avatar } : {}),
       };
       const fields = choice ? brainFields(given, choice) : given;
-      check(userId, fields, choice ? withoutModel(current) : current);
+      const withBackup =
+        backup !== undefined
+          ? { ...fields, backupBrain: backup?.brain ?? null }
+          : fields;
+      check(userId, withBackup, choice ? withoutModel(current) : current);
+      const nextMain = choice?.brain ?? current.brain;
+      const nextBackup =
+        backup !== undefined ? backup?.brain : current.backupBrain;
+      if (nextMain && nextBackup && sameBrain(nextMain, nextBackup)) {
+        throw invalid("backupBrain: same as the main brain");
+      }
       const patch: Record<string, unknown> = { ...given };
       if (choice) {
         patch.model = choice.model ?? null;
@@ -980,8 +1019,13 @@ export function createBotManager(options: BotManagerOptions): {
         patch.reasoningEffort = choice.reasoningEffort ?? null;
         patch.brain = choice.brain;
       }
+      if (backup !== undefined) {
+        patch.backupBrain = backup?.brain ?? null;
+      }
       patch.untrustedModelAck = null;
-      const names = Object.keys(given).concat(choice ? ["brain"] : []);
+      const names = Object.keys(given)
+        .concat(choice ? ["brain"] : [])
+        .concat(backup !== undefined ? ["backupBrain"] : []);
       if (names.length === 0) throw invalid("nothing to change");
       const bot = stream.commit((emit) => {
         const fresh = storage.bots.get(userId, botId);

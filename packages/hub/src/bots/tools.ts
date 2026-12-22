@@ -53,6 +53,24 @@ const brainParams = {
     .max(32)
     .describe("One of that model's reasoning levels, from list_brains")
     .optional(),
+  backupBrain: botRef
+    .nullable()
+    .describe(
+      "Optional backup brain id from list_brains (null clears it; Antigravity is not allowed as backup)",
+    )
+    .optional(),
+  backupModel: z
+    .string()
+    .min(1)
+    .max(200)
+    .describe("Model for backupBrain, from list_brains")
+    .optional(),
+  backupReasoning: z
+    .string()
+    .min(1)
+    .max(32)
+    .describe("Reasoning level for backupBrain, from list_brains")
+    .optional(),
 };
 const profileParams = {
   instructions: BotFields.shape.instructions.describe(
@@ -286,10 +304,65 @@ async function resolveBrain(
   ) as BotBrain;
 }
 
+function backupBrainOf(bot: Bot): Record<string, unknown> {
+  if (!bot.backupBrain) return {};
+  if (
+    bot.backupBrain.kind === "harness" ||
+    bot.backupBrain.kind === "runtime"
+  ) {
+    const accountId =
+      "accountId" in bot.backupBrain && bot.backupBrain.accountId
+        ? bot.backupBrain.accountId
+        : "default";
+    return {
+      backupBrain: `harness:${bot.backupBrain.runtimeId}:${accountId}`,
+      ...(bot.backupBrain.model ? { backupModel: bot.backupBrain.model } : {}),
+      ...(bot.backupBrain.reasoning
+        ? { backupReasoning: bot.backupBrain.reasoning }
+        : {}),
+    };
+  }
+  if (bot.backupBrain.kind === "api" && bot.backupBrain.providerId) {
+    return {
+      backupBrain: `api:${bot.backupBrain.providerId}`,
+      ...(bot.backupBrain.model ? { backupModel: bot.backupBrain.model } : {}),
+      ...(bot.backupBrain.reasoning
+        ? { backupReasoning: bot.backupBrain.reasoning }
+        : {}),
+    };
+  }
+  return {};
+}
+
+async function resolveBackupBrainArg(
+  options: BotToolsOptions,
+  userId: UserId,
+  args: {
+    backupBrain?: string | null;
+    backupModel?: string;
+    backupReasoning?: string;
+  },
+): Promise<BotBrain | null | undefined | string> {
+  if (args.backupBrain === undefined) {
+    return args.backupModel || args.backupReasoning
+      ? "backupBrain: name the backup brain the model belongs to"
+      : undefined;
+  }
+  if (args.backupBrain === null) return null;
+  return resolveBrain(options, userId, {
+    brain: args.backupBrain,
+    ...(args.backupModel !== undefined ? { model: args.backupModel } : {}),
+    ...(args.backupReasoning !== undefined
+      ? { reasoning: args.backupReasoning }
+      : {}),
+  });
+}
+
 const summary = (bot: Bot) => ({
   id: bot.id,
   name: bot.name,
   ...brainOf(bot),
+  ...backupBrainOf(bot),
 });
 
 function pickStrings<
@@ -365,6 +438,7 @@ export function botTools(options: BotToolsOptions): HubTool[] {
               ? { personality: bot.personality }
               : {}),
             ...brainOf(bot),
+            ...backupBrainOf(bot),
             tools: bot.tools,
             skills: bot.skills,
             ...(bot.primary ? { primary: true } : {}),
@@ -383,10 +457,17 @@ export function botTools(options: BotToolsOptions): HubTool[] {
         runGuarded(ctx, true, async () => {
           const brain = await resolveBrain(options, ctx.userId, args);
           if (typeof brain === "string") return fail(brain);
+          const backupBrain = await resolveBackupBrainArg(
+            options,
+            ctx.userId,
+            args,
+          );
+          if (typeof backupBrain === "string") return fail(backupBrain);
           const profile: Parameters<BotAuthoring["create"]>[2] = {
             name: String(args.name),
             ...pickStrings(args, ["instructions", "personality", "avatar"]),
             ...(brain !== undefined ? { brain } : {}),
+            ...(backupBrain !== undefined ? { backupBrain } : {}),
             ...(Array.isArray(args.tools)
               ? { tools: args.tools.map(String) }
               : {}),
@@ -422,6 +503,7 @@ export function botTools(options: BotToolsOptions): HubTool[] {
           "personality",
           "avatar",
           "brain",
+          "backupBrain",
         ].filter((f) => args[f] !== undefined);
         return `Change the bot "${String(args.bot)}": ${fields.join(", ") || "nothing"}`;
       },
@@ -435,6 +517,12 @@ export function botTools(options: BotToolsOptions): HubTool[] {
           if (typeof target === "string") return fail(target);
           const brain = await resolveBrain(options, ctx.userId, args);
           if (typeof brain === "string") return fail(brain);
+          const backupBrain = await resolveBackupBrainArg(
+            options,
+            ctx.userId,
+            args,
+          );
+          if (typeof backupBrain === "string") return fail(backupBrain);
           const profile: AuthoredProfile = {
             ...pickStrings(args, [
               "name",
@@ -443,6 +531,7 @@ export function botTools(options: BotToolsOptions): HubTool[] {
               "avatar",
             ]),
             ...(brain !== undefined ? { brain } : {}),
+            ...(backupBrain !== undefined ? { backupBrain } : {}),
           };
           const { bot } = await options
             .authoring()

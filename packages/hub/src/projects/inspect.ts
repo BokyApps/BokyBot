@@ -11,6 +11,10 @@ import {
   type TaskState,
   type UserId,
 } from "@bokybot/protocol";
+import {
+  brainDisplayLabel,
+  isAutoRecoveryPrompt,
+} from "../agent/error-recovery.ts";
 import { stripInvisible } from "../tools/types.ts";
 import { effectiveTaskLane } from "./queue.ts";
 import type { TasksRepo, TaskTraceStepRow } from "./repo.ts";
@@ -82,6 +86,8 @@ export interface TaskInspection {
   settledAt?: string;
   scheduledAt?: string;
   stallRecoveries: number;
+  errorRecoveries: number;
+  activeBackupBrain?: string;
   run?: {
     runId: RunId;
     status: RunStatus;
@@ -197,7 +203,7 @@ function displayToolName(step: TaskTraceStepRow): string {
   return cleanLine(rawTool, 80) || "tool";
 }
 
-function summarizeTraceStep(
+export function summarizeTraceStep(
   step: TaskTraceStepRow,
   completedCalls: ReadonlySet<string>,
 ): TaskRecentStep {
@@ -493,9 +499,16 @@ export function inspectTaskSnapshot(
   } else if (task.checkinAt !== undefined) {
     liveState = "waiting_checkin";
     const iso = new Date(task.checkinAt).toISOString();
-    statusSummary = task.checkinPrompt
-      ? `Waiting for scheduled check-in at ${iso}: ${cleanLine(task.checkinPrompt, 160)}.`
-      : `Waiting for scheduled check-in at ${iso}.`;
+    if (isAutoRecoveryPrompt(task.checkinPrompt)) {
+      const backupNote = task.activeBackupBrain
+        ? ` on backup brain (${brainDisplayLabel(task.activeBackupBrain)})`
+        : "";
+      statusSummary = `Auto-recovering${backupNote} at ${iso} (attempt ${task.errorRecoveries ?? 1}).`;
+    } else {
+      statusSummary = task.checkinPrompt
+        ? `Waiting for scheduled check-in at ${iso}: ${cleanLine(task.checkinPrompt, 160)}.`
+        : `Waiting for scheduled check-in at ${iso}.`;
+    }
   } else if (task.scheduledAt !== undefined) {
     liveState = "scheduled";
     statusSummary = `Scheduled to start at ${new Date(task.scheduledAt).toISOString()}.`;
@@ -577,6 +590,10 @@ export function inspectTaskSnapshot(
       ? { scheduledAt: new Date(task.scheduledAt).toISOString() }
       : {}),
     stallRecoveries: task.stallRecoveries ?? 0,
+    errorRecoveries: task.errorRecoveries ?? 0,
+    ...(task.activeBackupBrain
+      ? { activeBackupBrain: brainDisplayLabel(task.activeBackupBrain) }
+      : {}),
     ...(latestRun
       ? {
           run: {

@@ -42,6 +42,7 @@ import { v138TaskQueueLanes } from "./v138_task_queue_lanes.ts";
 import { v139BotPermissionGrants } from "./v139_bot_permission_grants.ts";
 import { v140TaskOutcome } from "./v140_task_outcome.ts";
 import { v141ComputerUseBrain } from "./v141_computer_use_brain.ts";
+import { v142ErrorRecoveryAndBackupBrain } from "./v142_error_recovery_and_backup_brain.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -89,6 +90,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v139BotPermissionGrants,
   v140TaskOutcome,
   v141ComputerUseBrain,
+  v142ErrorRecoveryAndBackupBrain,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [
