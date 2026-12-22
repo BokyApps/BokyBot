@@ -54,9 +54,9 @@ export const priceOf = (
 ): ModelPrice | undefined => table[model];
 
 const GEMINI_DECISION_PRICE: ModelPrice = {
-  input: 0.3,
-  output: 2.5,
-  cachedInput: 0.03,
+  input: 0.1,
+  output: 0,
+  cachedInput: 0.01,
 };
 
 const TYPESAFE_JEV_PRICE: ModelPrice = {

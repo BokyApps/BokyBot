@@ -276,22 +276,25 @@ export function extractDecisionsUsage(
     ? usage.input_tokens_details
     : undefined;
 
-  const inputTokens =
-    nonNegInt(
-      meta?.promptTokenCount ??
-        meta?.prompt_token_count ??
-        meta?.inputTokenCount ??
-        meta?.input_tokens ??
-        usage?.prompt_tokens ??
-        usage?.input_tokens ??
-        usage?.promptTokenCount ??
-        usage?.inputTokens,
-    ) ?? 0;
+  const explicitInput = nonNegInt(
+    meta?.promptTokenCount ??
+      meta?.prompt_token_count ??
+      meta?.prompt_tokens ??
+      meta?.inputTokenCount ??
+      meta?.input_token_count ??
+      meta?.input_tokens ??
+      usage?.prompt_tokens ??
+      usage?.input_tokens ??
+      usage?.total_input_tokens ??
+      usage?.promptTokenCount ??
+      usage?.inputTokens,
+  );
 
   const explicitOutput = nonNegInt(
     meta?.candidatesTokenCount ??
       meta?.candidates_token_count ??
       meta?.outputTokenCount ??
+      meta?.output_token_count ??
       meta?.output_tokens ??
       usage?.completion_tokens ??
       usage?.output_tokens ??
@@ -301,14 +304,33 @@ export function extractDecisionsUsage(
   const totalTokens = nonNegInt(
     meta?.totalTokenCount ??
       meta?.total_token_count ??
+      meta?.total_tokens ??
       usage?.total_tokens ??
       usage?.totalTokenCount,
   );
-  const outputTokens =
-    explicitOutput ??
-    (totalTokens !== undefined && totalTokens >= inputTokens
-      ? totalTokens - inputTokens
-      : 0);
+
+  let inputTokens = 0;
+  let outputTokens = 0;
+  if (explicitInput !== undefined) {
+    inputTokens = explicitInput;
+    outputTokens =
+      explicitOutput ??
+      (totalTokens !== undefined && totalTokens >= explicitInput
+        ? totalTokens - explicitInput
+        : 0);
+  } else if (explicitOutput !== undefined) {
+    outputTokens = explicitOutput;
+    inputTokens =
+      totalTokens !== undefined && totalTokens >= explicitOutput
+        ? totalTokens - explicitOutput
+        : 0;
+  } else if (totalTokens !== undefined) {
+    // Decisions endpoints produce 0 generated output tokens; when only a
+    // total token count is reported (e.g. Google `/v1beta/decisions` returning
+    // `usage_metadata.total_tokens` or `usage.total_tokens`), all tokens are input.
+    inputTokens = totalTokens;
+    outputTokens = 0;
+  }
 
   const rawCached = nonNegInt(
     meta?.cachedContentTokenCount ??

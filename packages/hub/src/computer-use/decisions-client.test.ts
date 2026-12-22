@@ -314,4 +314,27 @@ test("decideWithUsage extracts token counts and computes/preserves costUsd acros
     cachedInputTokens: 150,
     costUsd: 0.00042,
   });
+
+  // 4. Google Gemini `/v1beta/decisions` reporting total_tokens only (0 output tokens)
+  const geminiTotalOnlyNoPrompt = createDecisionsClient({
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          answers: { verified: { type: "noul", noul: 0.91 } },
+          usage_metadata: {
+            total_tokens: 18_467,
+          },
+        }),
+        { status: 200 },
+      ),
+  });
+  const totalOnlyRes = await geminiTotalOnlyNoPrompt.decideWithUsage({
+    model: "models/gemini-decision-2",
+    contextText: "Verify",
+    questions: { verified: { type: "noul", instructions: "Visible?" } },
+  });
+  expect(totalOnlyRes.usage.inputTokens).toBe(18_467);
+  expect(totalOnlyRes.usage.outputTokens).toBe(0);
+  expect(totalOnlyRes.usage.costUsd).toBeCloseTo(0.0018467, 6);
 });
