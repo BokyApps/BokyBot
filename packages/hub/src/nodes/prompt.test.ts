@@ -379,7 +379,52 @@ describe("RA-21 working on a device", () => {
     expect(prompt).not.toContain("batch");
   });
 
-  test("desktop guidance teaches snapshot refs, guide, annotate, and batch", () => {
+  test("the GUI batch & App Muscle Memory guidance appears only when all five GUI tools (including gui_batch) are offered", () => {
+    const line = "For fast, reliable desktop workflows";
+    // Only gui_batch without the core 4 GUI tools must not show the line.
+    expect(render([device()], { tools: new Set(["gui_batch"]) })).not.toContain(
+      line,
+    );
+    // The 4 original GUI tools alone must not show the line or mention batch.
+    const fourTools = render([device()], {
+      tools: new Set([
+        "gui_windows",
+        "gui_screenshot",
+        "gui_mouse",
+        "gui_keyboard",
+      ]),
+    });
+    expect(fourTools).not.toContain(line);
+    expect(fourTools).not.toContain("batch");
+
+    // All 5 GUI tools enable Hybrid Native + Visual, App Muscle Memory, locate: [...], and [cu_usage] guidance.
+    const fiveTools = render([device()], {
+      tools: new Set([
+        "gui_windows",
+        "gui_screenshot",
+        "gui_mouse",
+        "gui_keyboard",
+        "gui_batch",
+      ]),
+    });
+    expect(fiveTools).toContain("To look at or work the screen yourself");
+    expect(fiveTools).toContain(line);
+    expect(fiveTools).toContain("`app_open`, `shell`, `gui_windows`");
+    expect(fiveTools).toContain("`gui_batch`");
+    expect(fiveTools).toContain('pace: "fast"');
+    expect(fiveTools).toContain("transform");
+    expect(fiveTools).toContain('final: { wait: "settle", screenshot: true }');
+    expect(fiveTools).toContain("App Muscle Memory");
+    expect(fiveTools).toContain("`wiki_search`");
+    expect(fiveTools).toContain("`Systems`");
+    expect(fiveTools).toContain("locate: [...]");
+    expect(fiveTools).toContain("[cu_usage]");
+    expect(fiveTools.indexOf(line)).toBeGreaterThan(
+      fiveTools.indexOf("To look at or work the screen yourself"),
+    );
+  });
+
+  test("desktop guidance teaches snapshot refs, guide, annotate, and 64-step batch", () => {
     const prompt = render([device()], { tools: new Set(["desktop"]) });
     expect(prompt).toContain("A desktop box is a separate Linux desktop");
     expect(prompt).toContain("snapshot");
@@ -387,6 +432,7 @@ describe("RA-21 working on a device", () => {
     expect(prompt).toContain("annotate: true");
     expect(prompt).toContain("guide");
     expect(prompt).toContain("batch");
+    expect(prompt).toContain("64 steps");
   });
 
   test("forwarding with `order` is offered only when the run has `order` and a reach section", () => {
