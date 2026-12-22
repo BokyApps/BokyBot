@@ -394,6 +394,7 @@ export const SCREEN_CONTROL_TOOLS: ReadonlySet<string> = new Set([
   "gui_mouse",
   "gui_keyboard",
   "gui_windows",
+  "gui_batch",
   "desktop",
 ]);
 

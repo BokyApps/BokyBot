@@ -33,6 +33,7 @@ export const LIVE_TOOLS: readonly string[] = [
   "gui_mouse",
   "gui_keyboard",
   "gui_windows",
+  "gui_batch",
 ];
 
 export function isLiveTool(tool: string): boolean {

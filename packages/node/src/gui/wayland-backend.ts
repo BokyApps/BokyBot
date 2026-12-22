@@ -141,7 +141,8 @@ const FOCUS_POLL_INTERVAL_MS = 40;
 /** Maximize/fullscreen can animate; geometry gets longer to settle than a plain focus. */
 const ARRANGE_SETTLE_TIMEOUT_MS = 900;
 /** A window spanning this much of its output in both axes already counts as maximized. */
-const MAXIMIZED_SPAN = 0.95;
+const MAXIMIZED_SPAN_W = 0.9;
+const MAXIMIZED_SPAN_H = 0.88;
 
 /** The desktop whose window-list source this helper can read. */
 export type DesktopKind = "gnome" | "kde" | "umbriel" | "hyprland" | "other";
@@ -1666,7 +1667,7 @@ export class WaylandBackend implements GuiBackend {
           cur = await this.settledArrangeState(windowId, deny);
         }
         const spans =
-          cur.spanW >= MAXIMIZED_SPAN && cur.spanH >= MAXIMIZED_SPAN;
+          cur.spanW >= MAXIMIZED_SPAN_W && cur.spanH >= MAXIMIZED_SPAN_H;
         if (!spans && cur.mode !== 1) {
           await this.toggleGeometry(windowId, deny, "maximize");
         }

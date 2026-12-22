@@ -83,20 +83,27 @@ test("augmentComputerUseToolDefs widens locate on gui_screenshot and desktop to 
       }).success,
     ).toBe(false);
 
-    // MCP cleanMcpSchema preserves type: ["string", "array"] + bounds + items
+    // MCP cleanMcpSchema preserves anyOf string | string[] + bounds + items
     const cleaned = mcpToolSchema(def.spec.params);
     expect(cleaned).not.toBeNull();
     expect(cleaned?.schema.properties?.locate).toEqual({
-      type: ["string", "array"],
-      minLength: 1,
-      maxLength: 400,
-      minItems: 1,
-      maxItems: 6,
-      items: {
-        type: "string",
-        minLength: 1,
-        maxLength: 400,
-      },
+      anyOf: [
+        {
+          type: "string",
+          minLength: 1,
+          maxLength: 400,
+        },
+        {
+          type: "array",
+          minItems: 1,
+          maxItems: 6,
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 400,
+          },
+        },
+      ],
     });
   }
 

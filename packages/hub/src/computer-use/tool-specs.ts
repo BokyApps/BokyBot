@@ -50,16 +50,23 @@ const TO_TARGET_PROP = {
 };
 
 const LOCATE_PROP = {
-  type: ["string", "array"],
-  minLength: 1,
-  maxLength: 400,
-  minItems: 1,
-  maxItems: MAX_LOCATE_TARGETS,
-  items: {
-    type: "string",
-    minLength: 1,
-    maxLength: 400,
-  },
+  anyOf: [
+    {
+      type: "string",
+      minLength: 1,
+      maxLength: 400,
+    },
+    {
+      type: "array",
+      minItems: 1,
+      maxItems: MAX_LOCATE_TARGETS,
+      items: {
+        type: "string",
+        minLength: 1,
+        maxLength: 400,
+      },
+    },
+  ],
   description:
     "Optional semantic description (or array of 1..6 descriptions) to locate on the captured screenshot and return coordinates/ref.",
 };

@@ -62,15 +62,16 @@ export function cleanMcpSchema(
   if (typeof s.additionalProperties === "boolean") {
     out.additionalProperties = s.additionalProperties;
   }
+  const isSafeEnumValue = (v: unknown): boolean =>
+    v === null ||
+    typeof v === "number" ||
+    typeof v === "boolean" ||
+    (typeof v === "string" && v.length <= 100 && cleanMcpText(v) === v);
   if (Array.isArray(s.enum) && s.enum.length <= MAX_ENUM) {
-    const values = s.enum.filter(
-      (v) =>
-        v === null ||
-        typeof v === "number" ||
-        typeof v === "boolean" ||
-        (typeof v === "string" && v.length <= 100 && cleanMcpText(v) === v),
-    );
+    const values = s.enum.filter(isSafeEnumValue);
     if (values.length > 0) out.enum = values;
+  } else if (s.const !== undefined && isSafeEnumValue(s.const)) {
+    out.enum = [s.const];
   }
   if (typeof s.description === "string" && path !== "") {
     const text = cleanMcpText(s.description).replace(WS_RE, " ").trim();
@@ -101,6 +102,15 @@ export function cleanMcpSchema(
     const items = cleanMcpSchema(s.items, depth + 1, `${path}[]`, notes);
     if (items === null) return null;
     out.items = items;
+  }
+  if (Array.isArray(s.anyOf) && s.anyOf.length > 0 && s.anyOf.length <= 16) {
+    const branches: McpSchema[] = [];
+    for (const branch of s.anyOf) {
+      const cleaned = cleanMcpSchema(branch, depth + 1, path, notes);
+      if (cleaned === null) return null;
+      branches.push(cleaned);
+    }
+    if (branches.length > 0) out.anyOf = branches;
   }
   return out;
 }
