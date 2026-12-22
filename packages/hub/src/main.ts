@@ -149,54 +149,6 @@ void assembled
     () => {},
   );
 
-if (
-  effectiveConfig.memory?.provider === "mnemosyne" &&
-  !effectiveConfig.memory.bin
-) {
-  const host = {
-    dataDir: effectiveConfig.dataDir,
-    env: effectiveConfig.runtimeEnv ?? {},
-  };
-  void Promise.all([
-    import("./memory/recall/mnemosyne-install.ts"),
-    import("./memory/recall/select.ts"),
-  ])
-    .then(
-      async ([
-        { importSqliteRecall, installMnemosyne },
-        { recallProvider },
-      ]) => {
-        const outcome = await installMnemosyne(host);
-        if (!outcome.ok) {
-          logger.warn(
-            "mnemosyne could not be installed; memory recall is off",
-            {
-              reason: outcome.reason,
-            },
-          );
-          return;
-        }
-        if (outcome.installed) logger.info("mnemosyne installed");
-        const moved = await importSqliteRecall({
-          ...host,
-          db: assembled.storage.db,
-          provider: recallProvider(
-            effectiveConfig.memory ?? { provider: "mnemosyne" },
-            assembled.storage.db,
-            host,
-          ),
-        });
-        if (moved?.moved || moved?.failed)
-          logger.info("earlier memories moved into mnemosyne", moved);
-      },
-    )
-    .catch((e) =>
-      logger.warn("mnemosyne install failed", {
-        error: e instanceof Error ? e.name : "unknown",
-      }),
-    );
-}
-
 assembled.hubUpdates.start();
 
 if (!assembled.accounts.claimed()) {

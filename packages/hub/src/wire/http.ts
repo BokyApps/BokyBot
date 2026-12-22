@@ -212,18 +212,10 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     memoryClientHandler({
       memory: capabilities.memory,
       bots: storage.bots,
-      ...(capabilities.extraction
-        ? { extraction: capabilities.extraction }
-        : {}),
     }),
     capabilities.memory.handler,
     knowledgeHandler({
       wiki: capabilities.wiki,
-      recall: capabilities.memoryProvider,
-      bots: (userId) =>
-        storage.bots
-          .listVisible(userId)
-          .map((b) => ({ id: b.id as string, name: b.name })),
     }),
     capabilities.wikiStaging.handler,
     mcpClientHandler(mcpPins, storage.devices, (deviceId) => {

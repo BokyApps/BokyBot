@@ -708,8 +708,6 @@ export async function executeApiConversation(
     state,
     maxAttachments: MAX_ATTACHMENTS,
     finishOk: (answer) => endRun("succeeded", undefined, answer),
-    logger,
-    afterRun: options.afterRun,
     sliceFromEnd: true,
   });
 }

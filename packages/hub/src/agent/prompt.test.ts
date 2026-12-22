@@ -20,7 +20,6 @@ import {
 } from "../../testing/storage/testing.ts";
 import { sendFileDef } from "../files/send.ts";
 import { deviceFactsTool } from "../memory/device-facts.ts";
-import { memorySearchDef } from "../memory/recall/service.ts";
 import {
   wikiDeleteDef,
   wikiIngestDef,
@@ -389,7 +388,6 @@ const HUB_TOOLS = new Set([
     webFetchDef,
     webSearchDef,
     skillReadDef,
-    memorySearchDef,
     deviceFactsTool,
     thinkDef,
     todoDef,

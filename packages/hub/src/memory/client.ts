@@ -10,24 +10,17 @@ import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import { StorageError } from "../storage/errors.ts";
 import type { ProfileMemory } from "./profile.ts";
-import { extractionModelLooksReasoning } from "./recall/advice.ts";
 
 export function memoryClientHandler({
   memory,
   bots,
-  extraction,
 }: {
   memory: ProfileMemory;
   bots: {
     listVisible(userId: UserId): Bot[];
     getVisible(userId: UserId, botId: BotId): Bot | null;
   };
-  extraction?: { provider: string; model: string };
 }): ConnectionHandler {
-  const advice = extraction && {
-    ...extraction,
-    recommended: !extractionModelLooksReasoning(extraction.model),
-  };
   return {
     client: {
       methods: {
@@ -41,7 +34,6 @@ export function memoryClientHandler({
               shared: bot.sharedMemory === true,
               ...memory.doc(userId, "bot", bot),
             })),
-            ...(advice ? { extraction: advice } : {}),
           };
         },
         "memory.set": (conn: ClientConnection, p) => {

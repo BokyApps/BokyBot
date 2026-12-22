@@ -201,7 +201,6 @@ export interface AgentLoopOptions {
   }) => string;
   skills?: () => readonly Skill[];
   primaryBotName?: (userId: UserId) => string | null;
-  afterRun?: (userId: UserId, bot: Bot, run: Run, answer: string) => void;
   logger: Logger;
   maxSteps?: number;
   maxCallsPerTurn?: number;

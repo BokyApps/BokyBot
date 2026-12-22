@@ -1111,7 +1111,5 @@ export async function executeRuntime(
     maxAttachments: MAX_ATTACHMENTS,
     finishOk: (ans) =>
       finish(userId, runId, "succeeded", undefined, usage, ans),
-    logger,
-    afterRun: options.afterRun,
   });
 }

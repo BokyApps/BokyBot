@@ -8,7 +8,6 @@ import { CHILD_ENV_ALLOW } from "./child-env.ts";
 import { loadConfig } from "./config.ts";
 import { createApp } from "./http.ts";
 import { createLogger } from "./log.ts";
-import { resolveRequirementsUrl } from "./memory/recall/mnemosyne-install.ts";
 import { resolvePlatformDir } from "./memory/wiki/store.ts";
 import { resolveBundledRegistryFile } from "./registry/index.ts";
 import { extractRuntimeMode } from "./runtime-cli.ts";
@@ -52,7 +51,7 @@ describe("runtime-cli mode dispatch", () => {
 });
 
 describe("read-only BOKY_RESOURCES_DIR resolution", () => {
-  test("all 5 Hub asset resolvers and HubConfig honor BOKY_RESOURCES_DIR", () => {
+  test("all 4 Hub asset resolvers and HubConfig honor BOKY_RESOURCES_DIR", () => {
     const resDir = resolve("/opt/bokybot/resources/hub");
     const env = { BOKY_RESOURCES_DIR: resDir };
 
@@ -70,9 +69,6 @@ describe("read-only BOKY_RESOURCES_DIR resolution", () => {
       join(resDir, "registry", "index.json"),
     );
     expect(resolveBuiltinRecipeDir(env)).toBe(join(resDir, "recipes"));
-    expect(fileURLToPath(resolveRequirementsUrl(env))).toBe(
-      join(resDir, "mnemosyne.requirements.txt"),
-    );
 
     const cfg = loadConfig({ BOKY_RESOURCES_DIR: resDir });
     expect(cfg.resourcesDir).toBe(resDir);

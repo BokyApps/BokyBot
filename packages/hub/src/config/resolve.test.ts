@@ -7,6 +7,7 @@ import { testConfig } from "../../testing/testing.ts";
 import { assembleHub } from "../assemble.ts";
 import { createLogger } from "../log.ts";
 import { openStorage } from "../storage/index.ts";
+import { v100HubConfigSettings } from "../storage/migrations/v100_hub_config_settings.ts";
 import {
   BOOTSTRAP_KEYS,
   CONFIG_SPECS,
@@ -66,8 +67,6 @@ describe("RF-14: exhaustive env var classification", () => {
       expect(bootstrapSet.has(secretKey)).toBe(true);
       expect(runtimeSet.has(secretKey)).toBe(false);
     }
-    expect(bootstrapSet.has("hindsightUrl")).toBe(true);
-    expect(runtimeSet.has("hindsightUrl")).toBe(false);
     expect(bootstrapSet.has("webSearch")).toBe(true);
     expect(runtimeSet.has("webSearch")).toBe(false);
   });
@@ -105,7 +104,6 @@ describe("RF-14: two-layer precedence (env > settings > default)", () => {
         subscriptionsOff: ["xai"],
         xaiClientId: "xai-client-from-db",
         runtimeDenyAccounts: ["Blocked@Example.com"],
-        memoryProvider: "sqlite",
         webSearchUrl: "https://search.example.com",
         modelPrices: { "gpt-5-mini": { input: 0.25, output: 2 } },
       },
@@ -124,7 +122,6 @@ describe("RF-14: two-layer precedence (env > settings > default)", () => {
       "xai-client-from-db",
     );
     expect(fromDb.config.runtimeDenyAccounts).toEqual(["blocked@example.com"]);
-    expect(fromDb.config.memory).toEqual({ provider: "sqlite" });
     expect(fromDb.config.webSearch).toEqual({
       provider: "searxng",
       url: "https://search.example.com",
@@ -217,17 +214,6 @@ describe("RF-14: bootstrap boundary & validation fail-closed", () => {
       }),
     ).toThrow(ConfigError);
 
-    // Layer 2 DB cannot redirect Hindsight (which carries Layer 1 `BOKY_HINDSIGHT_API_KEY`).
-    expect(() =>
-      resolveConfig({
-        env: {
-          BOKY_TOKEN: TOKEN,
-          BOKY_HINDSIGHT_API_KEY: "secret-hindsight-bearer-key",
-        },
-        settings: { hindsightUrl: "https://attacker.example" },
-      }),
-    ).toThrow(ConfigError);
-
     // Layer 2 DB cannot redirect `BOKY_WEB_SEARCH_API_KEY` across providers (Brave <-> Tavily).
     expect(() =>
       resolveConfig({
@@ -311,14 +297,76 @@ describe("RF-14: bootstrap boundary & validation fail-closed", () => {
       validateRuntimeSettingValue("token" as never, "anything"),
     ).toThrow(ConfigError);
     expect(() =>
-      validateRuntimeSettingValue(
-        "hindsightUrl" as never,
-        "https://attacker.example",
-      ),
-    ).toThrow(ConfigError);
-    expect(() =>
       validateRuntimeSettingValue("webSearch" as never, "tavily"),
     ).toThrow(ConfigError);
+  });
+
+  test("silently ignores retired v100 legacy keys in DB rows and settings without crashing startup", async () => {
+    const activeSet = new Set<string>(RUNTIME_CONFIG_KEYS);
+    const retiredKeys = Array.from(
+      v100HubConfigSettings.sql.matchAll(/'([A-Za-z0-9_]+)'/g),
+      (m) => m[1] ?? "",
+    ).filter((k) => k !== "" && !activeSet.has(k));
+    expect(retiredKeys).toContain("memoryProvider");
+    expect(retiredKeys).toContain("cliProxy");
+    expect(retiredKeys.length).toBeGreaterThanOrEqual(4);
+
+    const legacySettings: Record<string, unknown> = { logLevel: "warn" };
+    for (const key of retiredKeys) legacySettings[key] = "legacy-value";
+
+    // Direct resolveConfig and resolveConfigWithDbSettings ignore retired keys cleanly.
+    const resolved = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN, BOKY_MEMORY_PROVIDER: "sqlite" },
+      settings: legacySettings,
+    });
+    expect(resolved.config.logLevel).toBe("warn");
+
+    const base = loadConfig({ BOKY_TOKEN: TOKEN });
+    const merged = resolveConfigWithDbSettings(base, legacySettings);
+    expect(merged.config.logLevel).toBe("warn");
+
+    // Live SQLite database with legacy v100 rows upgrades cleanly without crashing.
+    const dir = mkdtempSync(join(tmpdir(), "rf14-legacy-keys-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const storage = openStorage({ dir });
+    const owner = newId("user");
+    storage.hubConfigSettings.set("projectMaxWorkers", 5, owner, 1000);
+    for (const key of retiredKeys) {
+      storage.db
+        .query(
+          "INSERT INTO hub_config_settings (key, value, updated_at, updated_by) VALUES (?, ?, ?, ?)",
+        )
+        .run(key, '"legacy-value"', 1000, owner);
+    }
+
+    // list() and all() skip retired keys while returning active settings.
+    expect(storage.hubConfigSettings.list().map((r) => r.key)).toEqual([
+      "projectMaxWorkers",
+    ]);
+    expect(storage.hubConfigSettings.all()).toEqual({ projectMaxWorkers: 5 });
+
+    // Strict validation remains on set() / get() / delete().
+    for (const key of retiredKeys) {
+      expect(() => storage.hubConfigSettings.get(key as never)).toThrow();
+      expect(() =>
+        storage.hubConfigSettings.set(key as never, "x", owner, 1001),
+      ).toThrow();
+      expect(() => storage.hubConfigSettings.delete(key as never)).toThrow();
+    }
+    storage.close();
+
+    // assembleHub boots cleanly against the DB containing retired rows.
+    const hub = await assembleHub(
+      loadConfig({
+        BOKY_DATA_DIR: dir,
+        BOKY_PORT: "0",
+        BOKY_TOKEN: TOKEN,
+        BOKY_LOG_LEVEL: "silent",
+      }),
+      { logger: createLogger({ level: "silent" }) },
+    );
+    cleanups.push(() => hub.close());
+    expect(hub.config.projectMaxWorkers).toBe(5);
   });
 });
 
@@ -327,7 +375,6 @@ describe("RF-14: secret-safe provenance and diagnostics", () => {
     const tokenCanary = "CANARY-BOOTSTRAP-TOKEN-DO-NOT-LEAK-987654";
     const vaultKeyCanary = Buffer.alloc(32, 0x31).toString("base64");
     const vaultPrevCanary = Buffer.alloc(32, 0x32).toString("base64");
-    const hindsightKeyCanary = "CANARY-HINDSIGHT-KEY-DO-NOT-LEAK-112233";
     const webSearchKeyCanary = "CANARY-WEB-SEARCH-KEY-DO-NOT-LEAK-445566";
     const extraSecretCanary = "CANARY-EXTERNAL-SECRET-DO-NOT-LEAK-778899";
 
@@ -336,9 +383,6 @@ describe("RF-14: secret-safe provenance and diagnostics", () => {
         BOKY_TOKEN: tokenCanary,
         BOKY_VAULT_KEY: vaultKeyCanary,
         BOKY_VAULT_KEY_PREVIOUS: vaultPrevCanary,
-        BOKY_MEMORY_PROVIDER: "hindsight",
-        BOKY_HINDSIGHT_URL: "https://hindsight.example.com",
-        BOKY_HINDSIGHT_API_KEY: hindsightKeyCanary,
         BOKY_WEB_SEARCH: "brave",
         BOKY_WEB_SEARCH_API_KEY: webSearchKeyCanary,
         BOKY_SECRET_CUSTOM_CANARY: extraSecretCanary,
@@ -356,7 +400,6 @@ describe("RF-14: secret-safe provenance and diagnostics", () => {
       tokenCanary,
       vaultKeyCanary,
       vaultPrevCanary,
-      hindsightKeyCanary,
       webSearchKeyCanary,
       extraSecretCanary,
     ]) {
@@ -376,7 +419,6 @@ describe("RF-14: secret-safe provenance and diagnostics", () => {
     expect(minimal.provenance.token.value).toBe(REDACTED_VALUE);
     expect(minimal.provenance.vaultKey.value).toBeNull();
     expect(minimal.provenance.vaultKeyPrevious.value).toBeNull();
-    expect(minimal.provenance.hindsightApiKey.value).toBeNull();
     expect(minimal.provenance.webSearchApiKey.value).toBeNull();
     expect(JSON.stringify(minimal.provenance)).not.toContain(
       minimal.config.token,
@@ -616,11 +658,6 @@ describe("RF-14: Hub startup DB config merge", () => {
     expect(() =>
       resolveConfigWithDbSettings(base, {
         allowedOrigins: ["https://evil.example"],
-      }),
-    ).toThrow(ConfigError);
-    expect(() =>
-      resolveConfigWithDbSettings(base, {
-        hindsightUrl: "https://attacker.example",
       }),
     ).toThrow(ConfigError);
     expect(() =>

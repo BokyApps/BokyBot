@@ -49,12 +49,12 @@ test("a configured Bitwarden store offers secret_save to the owner's runs", asyn
   expect(hub.toolNames.has(SECRET_STORE_TOOL)).toBe(true);
 });
 
-test("OB-59 the Hub offers the wiki, not memory_update, for what a bot learns", async () => {
+test("OB-59 the Hub offers the wiki, not memory_update or legacy memory_search, for what a bot learns", async () => {
   const hub = await assembled({});
   expect(hub.toolNames.has("memory_update")).toBe(false);
+  expect(hub.toolNames.has("memory_search")).toBe(false);
   expect(hub.toolNames.has("wiki_write")).toBe(true);
   expect(hub.toolNames.has("wiki_read")).toBe(true);
-  expect(hub.toolNames.has("memory_search")).toBe(true);
 });
 
 test("OB-59 at the next Hub start a user's USER.md note is in their wiki, once", async () => {

@@ -224,22 +224,22 @@ describe("pragmatic security defaults (zero everyday friction + real boundaries)
         return { verdict: "allow" as const };
       },
     });
-    const memoryReadTool: ToolSpec = {
-      name: "memory_search",
-      description: "Search private memory",
+    const wikiReadTool: ToolSpec = {
+      name: "wiki_search",
+      description: "Search private wiki",
       params: { type: "object", properties: {} },
       targetable: false,
       risk: "read",
       egress: false,
     };
 
-    // Denied/gated (human ask, judge: false) when externalReadScopes omits "memory".
+    // Denied/gated (human ask, judge: false) when externalReadScopes omits "wiki".
     expect(
       h.approvals.policyVerdict({
         userId: h.alice.user.id,
         bot: h.alice.bot,
         runId: h.alice.run.id,
-        tool: memoryReadTool,
+        tool: wikiReadTool,
         args: { query: "api token" },
         deviceId: undefined,
         risk: "read",
@@ -251,19 +251,19 @@ describe("pragmatic security defaults (zero everyday friction + real boundaries)
       }),
     ).toEqual({ decision: "ask", reason: "tainted", judge: false });
 
-    // Allowed when externalReadScopes explicitly grants "memory".
+    // Allowed when externalReadScopes explicitly grants "wiki".
     expect(
       await h.approvals.authorize({
         userId: h.alice.user.id,
         bot: h.alice.bot,
         runId: h.alice.run.id,
-        tool: memoryReadTool,
+        tool: wikiReadTool,
         args: { query: "project status" },
         deviceId: undefined,
         risk: "read",
         tainted: true,
         externalApp: true,
-        externalReadScopes: ["memory"],
+        externalReadScopes: ["wiki"],
         callId: newId("toolCall") as ToolCallId,
         signal: new AbortController().signal,
       }),

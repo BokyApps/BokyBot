@@ -74,12 +74,18 @@ export function hubConfigSettingsRepo(db: Database, now: Clock = Date.now) {
     },
 
     list(): StoredConfigSetting[] {
-      return qList.all().map(toRecord);
+      const out: StoredConfigSetting[] = [];
+      for (const row of qList.all()) {
+        if (!RuntimeConfigKey.safeParse(row.key).success) continue;
+        out.push(toRecord(row));
+      }
+      return out;
     },
 
     all(): Record<string, unknown> {
       const out: Record<string, unknown> = {};
       for (const row of qAll.all()) {
+        if (!RuntimeConfigKey.safeParse(row.key).success) continue;
         out[row.key] = readJson(
           row.value,
           "hub_config_settings",
