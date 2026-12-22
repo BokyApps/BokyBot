@@ -923,6 +923,61 @@ describe("OB-52: a step-up action through the click and the real handler", () =>
       providerId,
       model: "mock-1",
     });
+
+    // read_settings exposes both approvalBrain and approvalModel.
+    const read1 = await tool(READ_SETTINGS_TOOL).run(
+      { section: "settings" },
+      context(),
+    );
+    expect(read1.status).toBe("ok");
+    expect(JSON.parse(read1.output).settings).toMatchObject({
+      approvalBrain: `api:${providerId}`,
+      approvalModel: "mock-1",
+    });
+
+    // Boss can clear the explicit approval model back to Auto on the same API provider.
+    const autoArgs = {
+      action: "brain.approval.set",
+      params: { brain: { kind: "api", providerId } },
+    };
+    const autoCard = tool(CHANGE_POWER_TOOL).summarize?.(autoArgs, owner) ?? "";
+    expect(autoCard).toContain("Default Co (Auto)");
+    const autoStep = await approvedStepUpCall(autoArgs);
+    const autoResult = await tool(CHANGE_POWER_TOOL).run(
+      autoArgs,
+      context(autoStep),
+    );
+    expect(autoResult.status).toBe("ok");
+    expect(hub.storage.runtimeSettings.approvalBrainRef()).toEqual({
+      kind: "api",
+      providerId,
+    });
+    const read2 = await tool(READ_SETTINGS_TOOL).run(
+      { section: "settings" },
+      context(),
+    );
+    expect(JSON.parse(read2.output).settings).toMatchObject({
+      approvalBrain: `api:${providerId}`,
+      approvalModel: null,
+    });
+
+    // Harness brain summary includes the explicit model on the approval card.
+    const harnessSummary =
+      tool(CHANGE_POWER_TOOL).summarize?.(
+        {
+          action: "brain.approval.set",
+          params: {
+            brain: {
+              kind: "harness",
+              runtimeId: "claude-code",
+              accountId: "default",
+              model: "haiku",
+            },
+          },
+        },
+        owner,
+      ) ?? "";
+    expect(harnessSummary).toContain("Claude Code · haiku");
   });
 
   test("provider.update renames through the handler, and refuses a key or a base URL", async () => {

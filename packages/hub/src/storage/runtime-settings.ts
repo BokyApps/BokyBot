@@ -6,7 +6,10 @@ import {
 } from "@bokybot/protocol";
 
 export function runtimeSettingsRepo(db: Database) {
-  const parseStored = (row: { brain: string } | null): BotBrain | null => {
+  const parseStored = (
+    row: { brain: string } | null,
+    requireApiModel = true,
+  ): BotBrain | null => {
     if (!row) return null;
     let parsed: BotBrain;
     try {
@@ -14,7 +17,10 @@ export function runtimeSettingsRepo(db: Database) {
     } catch {
       return null;
     }
-    if (parsed.kind === "api" && (!parsed.providerId || !parsed.model)) {
+    if (
+      parsed.kind === "api" &&
+      (!parsed.providerId || (requireApiModel && !parsed.model))
+    ) {
       return null;
     }
     return parsed;
@@ -42,6 +48,7 @@ export function runtimeSettingsRepo(db: Database) {
             "SELECT brain FROM approval_brain WHERE singleton = 1",
           )
           .get(),
+        false,
       ),
     setApprovalBrain(next: BotBrain | null) {
       if (next === null) {

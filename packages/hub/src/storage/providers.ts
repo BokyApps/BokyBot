@@ -108,9 +108,9 @@ export function providersRepo(db: Database) {
     `SELECT json_extract(model, '$.model') AS model FROM bots
        WHERE user_id = ? AND json_extract(model, '$.providerId') = ?
      UNION SELECT json_extract(brain, '$.model') FROM approval_brain
-       WHERE json_extract(brain, '$.kind') = 'api' AND json_extract(brain, '$.providerId') = ?
+       WHERE json_extract(brain, '$.kind') = 'api' AND json_extract(brain, '$.providerId') = ? AND json_extract(brain, '$.model') IS NOT NULL
      UNION SELECT json_extract(brain, '$.model') FROM computer_use_brain
-       WHERE json_extract(brain, '$.kind') = 'api' AND json_extract(brain, '$.providerId') = ?
+       WHERE json_extract(brain, '$.kind') = 'api' AND json_extract(brain, '$.providerId') = ? AND json_extract(brain, '$.model') IS NOT NULL
      UNION SELECT model FROM model_presets WHERE provider_id = ?
      UNION SELECT json_extract(value, '$.model') FROM capability_settings, json_each(selections)
        WHERE json_extract(value, '$.providerId') = ?`,

@@ -12,6 +12,7 @@
 import type { HubClient } from "@bokybot/client";
 import {
   type BotBrain,
+  type BrainView,
   capabilitySelectionSource,
   type HarnessId,
   type HarnessView,
@@ -136,18 +137,29 @@ export function BrainsPanel({
       : undefined,
   );
   const load = useCallback(async (): Promise<BrainPage> => {
-    const [bots, approval, computerUse, runtimes, presets, providers, caps] =
-      await Promise.all([
-        client.botList(),
-        client.request("brain.approval.get", {}),
-        client
-          .request("brain.computerUse.get", {})
-          .catch(() => ({ brain: null })),
-        client.request("runtime.list", {}),
-        client.request("modelPreset.list", {}),
-        client.providerList(),
-        client.capabilityList(),
-      ]);
+    const [
+      bots,
+      approval,
+      computerUse,
+      runtimes,
+      presets,
+      providers,
+      caps,
+      brainList,
+    ] = await Promise.all([
+      client.botList(),
+      client.request("brain.approval.get", {}),
+      client
+        .request("brain.computerUse.get", {})
+        .catch(() => ({ brain: null })),
+      client.request("runtime.list", {}),
+      client.request("modelPreset.list", {}),
+      client.providerList(),
+      client.capabilityList(),
+      client
+        .request("brain.list", {})
+        .catch(() => ({ brains: [] as BrainView[] })),
+    ]);
     const modelPresets = presets.modelPresets;
     const approvalModel = apiModelOf(approval.brain);
     const computerUseModel = apiModelOf(computerUse.brain);
@@ -195,6 +207,9 @@ export function BrainsPanel({
         // A preset bot thinks with the preset's provider, so it counts there.
         presets: Object.fromEntries(
           modelPresets.map((p: ModelPresetView) => [p.id, p.providerId]),
+        ),
+        brainModels: Object.fromEntries(
+          (brainList?.brains ?? []).map((b) => [b.id, b.models]),
         ),
       },
       providers: providers.providers,
@@ -392,7 +407,7 @@ export function BrainsPanel({
                 This Approval brain is unavailable. Auto will try your other
                 eligible brains.
               </p>
-              {approval.kind === "api" && approval.model ? (
+              {approval.model ? (
                 <p className="text-xs text-muted">
                   Approvals model: {approval.model}.
                 </p>

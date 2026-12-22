@@ -12,6 +12,7 @@ import {
   type BotBrain,
   capabilitySelectionSource,
   ErrorCode,
+  isApprovalChatModel,
   type ModelFilter,
   modelEnabled,
   PROVIDER_PRESETS,
@@ -26,6 +27,7 @@ import type { BrainSettings } from "./BrainCards.tsx";
 import { apiModelOf } from "./BrainPicker";
 import { BrainUsage, brainUsers } from "./BrainUsage";
 import {
+  ApprovalModelPicker,
   ApprovalToggle,
   BrainCard,
   BrainChip,
@@ -160,11 +162,8 @@ export function ApiBrainCard({
     brains.computerUse ?? null,
   );
   const approval = brains.approval;
-  const approvalModel =
-    approval?.kind === "api" && approval.providerId === p.id
-      ? approval.model
-      : undefined;
-  const isApproval = approvalModel !== undefined;
+  const isApproval = approval?.kind === "api" && approval.providerId === p.id;
+  const approvalModel = isApproval ? approval.model : undefined;
   const setApproval = (brain: BotBrain | null, label: string) =>
     void guarded(`approval:${p.id}`, label, async () => {
       if (!client.request) throw new Error("approval unavailable");
@@ -199,12 +198,16 @@ export function ApiBrainCard({
       },
     );
   const enabled = p.models.filter((m) => modelEnabled(m, p.modelFilter));
+  const approvalEligibleModels = enabled.filter(isApprovalChatModel);
   const approvalUnavailable =
     isApproval &&
     (!p.enabled ||
       tested === false ||
       (!p.hasKey && p.auth === "api_key") ||
-      !enabled.includes(approvalModel));
+      (approvalModel !== undefined
+        ? !enabled.includes(approvalModel) ||
+          !isApprovalChatModel(approvalModel)
+        : approvalEligibleModels.length === 0));
   const computerUseUnavailable =
     isComputerUse &&
     (!p.enabled ||
@@ -324,23 +327,34 @@ export function ApiBrainCard({
                 ))}
               </select>
             </label>
-            {/* The Approval brain judges with the model picked above. */}
+            {/* The Approval brain judges with the model picked above (or Auto when a non-chat model is selected for Computer Use). */}
             <ApprovalToggle
               active={isApproval}
               className={button}
-              disabled={busy !== undefined || (!isApproval && !picked)}
+              disabled={
+                busy !== undefined ||
+                (!isApproval && approvalEligibleModels.length === 0)
+              }
               onToggle={() => {
                 if (isApproval) {
                   setApproval(null, "turning off approvals");
-                } else if (picked) {
+                } else if (picked && isApprovalChatModel(picked)) {
                   setApproval(
                     { kind: "api", providerId: p.id, model: picked },
+                    "using it for approvals",
+                  );
+                } else if (approvalEligibleModels.length > 0) {
+                  setApproval(
+                    { kind: "api", providerId: p.id },
                     "using it for approvals",
                   );
                 }
               }}
             />
-            {isApproval && picked && picked !== approvalModel ? (
+            {isApproval &&
+            picked &&
+            isApprovalChatModel(picked) &&
+            picked !== approvalModel ? (
               <button
                 type="button"
                 className={button}
@@ -410,8 +424,29 @@ export function ApiBrainCard({
             ) : null}
           </div>
         ) : null}
+        {isApproval &&
+        p.enabled &&
+        approvalEligibleModels.length > 0 &&
+        tested !== false ? (
+          <ApprovalModelPicker
+            id={`approval-model-api-${p.id}`}
+            value={approvalModel}
+            options={approvalEligibleModels.map((m) => ({ id: m }))}
+            disabled={busy !== undefined}
+            onSelect={(nextModel) =>
+              setApproval(
+                nextModel
+                  ? { kind: "api", providerId: p.id, model: nextModel }
+                  : { kind: "api", providerId: p.id },
+                "changing the approvals model",
+              )
+            }
+          />
+        ) : null}
         {isApproval ? (
-          <p className="text-xs text-muted">Approvals use {approvalModel}.</p>
+          <p className="text-xs text-muted">
+            Approvals use {approvalModel ?? "Auto (recommended)"}.
+          </p>
         ) : null}
         {isComputerUse ? (
           <p className="text-xs text-muted">

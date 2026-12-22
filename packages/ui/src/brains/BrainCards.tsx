@@ -16,6 +16,7 @@ import {
   type Bot,
   type BotBrain,
   type BotId,
+  type BrainModel,
   ErrorCode,
   type HarnessBrain,
   type HarnessId,
@@ -57,6 +58,8 @@ export type BrainSettings = {
    * uses its own brain for screen grounding and visual checks.
    */
   computerUse?: BotBrain | null;
+  /** Available models per brain id (`harness:<runtime>:<account>` or `api:<provider>`) from `brain.list`. */
+  brainModels?: Readonly<Record<string, readonly BrainModel[]>>;
 };
 
 /** The harnesses the Hub accepts as the Approval brain (`brain.approval.set` refuses the rest). */

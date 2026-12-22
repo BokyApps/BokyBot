@@ -1849,3 +1849,132 @@ test("hides brains that are neither installed nor configured (like OpenCode – 
   const qBackup = await h.open();
   expect(titles(qBackup)).toContain("OpenCode – default");
 });
+
+test("Approval model picker lets the owner pin, customize, or reset to Auto on both harness and API brain cards", async () => {
+  const h = hub();
+  // Add a decision model and a retired model to the API provider so we can verify filtering.
+  h.state.providers[0] = {
+    ...(h.state.providers[0] as ProviderView),
+    models: [
+      "deepseek-chat",
+      "deepseek-reasoner",
+      "~typesafe/jev-latest",
+      "models/gemini-4-argon",
+    ],
+  };
+  const q = await h.open();
+
+  // 1. Harness card (Claude Code – Work): enable approvals, pick Haiku, custom ID, then Auto.
+  const work = await open(row(q, "Claude Code – Work"));
+  expect(work.queryByLabelText("Approval model")).toBeNull();
+
+  await click(work, "Use for approvals");
+  const harnessSelect = work.getByLabelText(
+    "Approval model",
+  ) as HTMLSelectElement;
+  expect(harnessSelect.value).toBe("");
+  expect(Array.from(harnessSelect.options).map((o) => o.textContent)).toContain(
+    "Auto (recommended)",
+  );
+  expect(Array.from(harnessSelect.options).map((o) => o.textContent)).toContain(
+    "Haiku",
+  );
+  expect(work.getByText("Approvals use Auto (recommended).")).toBeTruthy();
+
+  await rtl.act(async () => {
+    rtl.fireEvent.change(harnessSelect, { target: { value: "haiku" } });
+  });
+  expect(h.state.approval).toEqual({
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "a-work",
+    model: "haiku",
+  });
+  expect(work.getByText("Approvals use Haiku.")).toBeTruthy();
+
+  // Custom model ID flow on harness card.
+  await rtl.act(async () => {
+    rtl.fireEvent.change(harnessSelect, {
+      target: { value: "__boky_custom_approval_model__" },
+    });
+  });
+  const customInput = work.getByLabelText(
+    "Custom approval model ID",
+  ) as HTMLInputElement;
+  await rtl.act(async () => {
+    rtl.fireEvent.change(customInput, {
+      target: { value: "claude-haiku-4-5-20251001" },
+    });
+  });
+  await click(work, "Save");
+  expect(h.state.approval).toEqual({
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "a-work",
+    model: "claude-haiku-4-5-20251001",
+  });
+  expect(
+    work.getByText("Approvals use claude-haiku-4-5-20251001."),
+  ).toBeTruthy();
+
+  // Reset back to Auto (recommended) keeps Use for approvals active.
+  await rtl.act(async () => {
+    rtl.fireEvent.change(work.getByLabelText("Approval model"), {
+      target: { value: "" },
+    });
+  });
+  expect(h.state.approval).toEqual({
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "a-work",
+  });
+  expect(work.getByText("Approvals use Auto (recommended).")).toBeTruthy();
+
+  // 2. API card (DeepSeek): decision & retired models are excluded from Approval model picker.
+  const api = await open(row(q, "DeepSeek"));
+  // Even if the shared card select is currently pointed at a Computer Use decision model,
+  // toggling Use for approvals safely falls back to Auto instead of sending the decision model.
+  await rtl.act(async () => {
+    rtl.fireEvent.change(api.getByLabelText("Model for DeepSeek"), {
+      target: { value: "~typesafe/jev-latest" },
+    });
+  });
+  await click(api, "Use for approvals");
+  expect(h.state.approval).toEqual({
+    kind: "api",
+    providerId: provider.id,
+  });
+  const apiApprovalSelect = api.getByLabelText(
+    "Approval model",
+  ) as HTMLSelectElement;
+  const apiOptionValues = Array.from(apiApprovalSelect.options).map(
+    (o) => o.value,
+  );
+  expect(apiOptionValues).toEqual(["", "deepseek-chat", "deepseek-reasoner"]);
+  expect(apiOptionValues).not.toContain("~typesafe/jev-latest");
+  expect(apiOptionValues).not.toContain("models/gemini-4-argon");
+  expect(api.getByText("Approvals use Auto (recommended).")).toBeTruthy();
+
+  // Pinning a specific API chat model updates Approval brain directly.
+  await rtl.act(async () => {
+    rtl.fireEvent.change(apiApprovalSelect, {
+      target: { value: "deepseek-reasoner" },
+    });
+  });
+  expect(h.state.approval).toEqual({
+    kind: "api",
+    providerId: provider.id,
+    model: "deepseek-reasoner",
+  });
+  expect(api.getByText("Approvals use deepseek-reasoner.")).toBeTruthy();
+
+  // Resetting API Approval model back to Auto (recommended).
+  await rtl.act(async () => {
+    rtl.fireEvent.change(apiApprovalSelect, { target: { value: "" } });
+  });
+  expect(h.state.approval).toEqual({
+    kind: "api",
+    providerId: provider.id,
+  });
+  expect(api.getByText("Approvals use Auto (recommended).")).toBeTruthy();
+});

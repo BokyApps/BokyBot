@@ -1,12 +1,13 @@
 /** DF-57 / OB-88: unified brain catalog, Approval brain selection, and swarm toggle RPCs. */
 import {
+  approvalModelRejectionReason,
   type BotBrain,
   type BrainModel,
   type BrainRef,
   type BrainView,
   ErrorCode,
   type HarnessView,
-  isOpenRouterDecisionModel,
+  isApprovalChatModel,
   ManagedRuntimeId,
   modelEnabled,
   normalizeBrain,
@@ -31,6 +32,7 @@ const MODELS_TTL_MS = 5 * 60_000;
 const MODELS_STALE_MS = 30 * 60_000;
 const FAILED_TTL_MS = 60_000;
 const MODELS_TIMEOUT_MS = 15_000;
+const HARNESS_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,127}$/;
 
 export interface BrainHandlerOptions {
   storage: Pick<
@@ -323,29 +325,60 @@ export function createBrains(options: BrainHandlerOptions): {
               ErrorCode.InvalidParams,
               "approval brain: using Antigravity as an approval brain risks breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead",
             );
-          const brain = sent === null ? null : await validBrain(userId, sent);
-          if (
-            brain?.kind === "harness" &&
-            brain.runtimeId !== "claude-code" &&
-            brain.runtimeId !== "codex" &&
-            brain.runtimeId !== "grok"
-          )
-            throw new RpcError(
-              ErrorCode.InvalidParams,
-              "approval brain: choose Claude Code, Codex, Grok, or an API brain",
+          let brain: BotBrain | null;
+          if (sent === null) {
+            brain = null;
+          } else if (sent.kind === "api") {
+            if (!sent.providerId)
+              throw new RpcError(
+                ErrorCode.InvalidParams,
+                "brain: choose a provider",
+              );
+            const provider = storage.providers.getUsable(
+              userId,
+              sent.providerId,
             );
-          if (
-            brain?.kind === "api" &&
-            brain.model &&
-            (isOpenRouterDecisionModel(brain.model) ||
-              /(?:^|\/)gemini-decision-/i.test(brain.model))
-          )
-            throw new RpcError(
-              ErrorCode.InvalidParams,
-              isOpenRouterDecisionModel(brain.model)
-                ? "approval brain: OpenRouter Decision models use /api/v1/decisions and belong in the Computer Use brain slot"
-                : "approval brain: Gemini Decision models do not support chat completions and belong in the Computer Use brain slot",
-            );
+            if (!provider)
+              throw new RpcError(ErrorCode.NotFound, "provider not found");
+            if (sent.model === undefined) {
+              const hasEligible = provider.models.some(
+                (m) =>
+                  modelEnabled(m, provider.modelFilter) &&
+                  isApprovalChatModel(m),
+              );
+              if (!hasEligible)
+                throw new RpcError(
+                  ErrorCode.InvalidParams,
+                  "model: test the provider and enable at least one chat model",
+                );
+              brain = normalizeBrain(sent);
+            } else {
+              const reason = approvalModelRejectionReason(sent.model);
+              if (reason) throw new RpcError(ErrorCode.InvalidParams, reason);
+              brain = await validBrain(userId, sent);
+            }
+          } else {
+            brain = await validBrain(userId, sent);
+            if (
+              brain.kind === "harness" &&
+              brain.runtimeId !== "claude-code" &&
+              brain.runtimeId !== "codex" &&
+              brain.runtimeId !== "grok"
+            )
+              throw new RpcError(
+                ErrorCode.InvalidParams,
+                "approval brain: choose Claude Code, Codex, Grok, or an API brain",
+              );
+            if (brain.kind === "harness" && brain.model !== undefined) {
+              if (!HARNESS_MODEL_ID.test(brain.model))
+                throw new RpcError(
+                  ErrorCode.InvalidParams,
+                  "approval brain: invalid model name",
+                );
+              const reason = approvalModelRejectionReason(brain.model);
+              if (reason) throw new RpcError(ErrorCode.InvalidParams, reason);
+            }
+          }
           let autoEnabled = false;
           storage.db.transaction(() => {
             storage.runtimeSettings.setApprovalBrain(brain);
@@ -364,6 +397,7 @@ export function createBrains(options: BrainHandlerOptions): {
                     : brain?.kind === "api"
                       ? `api:${brain.providerId}`
                       : null,
+                ...(brain?.model ? { model: brain.model } : {}),
               },
               now(),
             );

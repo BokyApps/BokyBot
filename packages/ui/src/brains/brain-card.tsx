@@ -110,6 +110,114 @@ export function ApprovalToggle({
   );
 }
 
+export interface ApprovalModelOption {
+  id: string;
+  label?: string;
+}
+
+const CUSTOM_MODEL_SENTINEL = "__boky_custom_approval_model__";
+
+/**
+ * Clean, mobile-friendly Approval model selector shown inside an active Approval brain card.
+ * Defaults to `Auto (recommended)` (`undefined`) and optionally lets the owner enter a custom
+ * model ID for harness accounts whose CLI supports aliases or newly released models.
+ */
+export function ApprovalModelPicker({
+  id,
+  value,
+  options,
+  disabled,
+  allowCustom = false,
+  onSelect,
+}: {
+  id: string;
+  value: string | undefined;
+  options: readonly ApprovalModelOption[];
+  disabled: boolean;
+  allowCustom?: boolean;
+  onSelect: (model: string | undefined) => void;
+}) {
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customText, setCustomText] = useState("");
+  const known = value ? options.some((opt) => opt.id === value) : true;
+  const controlClass =
+    "min-h-11 rounded-card border border-border px-3 py-1.5 text-sm disabled:opacity-60 sm:min-h-9";
+
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5 rounded-card border border-ok/30 bg-ok/5 p-2.5">
+      <label htmlFor={id} className="text-xs font-medium text-fg">
+        Approval model
+      </label>
+      <select
+        id={id}
+        aria-label="Approval model"
+        disabled={disabled}
+        value={customOpen ? CUSTOM_MODEL_SENTINEL : (value ?? "")}
+        className="min-h-11 w-full min-w-0 max-w-full truncate rounded-card border border-border bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-60 sm:min-h-9"
+        onChange={(e) => {
+          const next = e.currentTarget.value;
+          if (next === CUSTOM_MODEL_SENTINEL) {
+            setCustomText(value ?? "");
+            setCustomOpen(true);
+            return;
+          }
+          setCustomOpen(false);
+          onSelect(next === "" ? undefined : next);
+        }}
+      >
+        <option value="">Auto (recommended)</option>
+        {value && !known ? <option value={value}>{value}</option> : null}
+        {options.map((opt) => (
+          <option key={opt.id} value={opt.id}>
+            {opt.label ?? opt.id}
+          </option>
+        ))}
+        {allowCustom ? (
+          <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
+        ) : null}
+      </select>
+      {allowCustom && customOpen ? (
+        <form
+          className="flex min-w-0 flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const trimmed = customText.trim();
+            if (!trimmed) return;
+            setCustomOpen(false);
+            onSelect(trimmed);
+          }}
+        >
+          <input
+            type="text"
+            aria-label="Custom approval model ID"
+            placeholder="e.g. claude-haiku-4-5-20251001"
+            maxLength={128}
+            disabled={disabled}
+            value={customText}
+            onChange={(e) => setCustomText(e.currentTarget.value)}
+            className="min-h-11 min-w-0 flex-1 rounded-card border border-border bg-bg px-3 py-1.5 text-sm text-fg placeholder:text-muted disabled:opacity-60 sm:min-h-9"
+          />
+          <button
+            type="submit"
+            className={controlClass}
+            disabled={disabled || customText.trim() === ""}
+          >
+            Save
+          </button>
+          <button
+            type="button"
+            className={controlClass}
+            disabled={disabled}
+            onClick={() => setCustomOpen(false)}
+          >
+            Cancel
+          </button>
+        </form>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * The "Allow swarm" switch on a brain card. Pressed means background tasks running on this
  * brain may spawn a swarm of workers; the label stays the same either way so a screen reader

@@ -36,6 +36,7 @@ import {
   type DeviceId,
   ErrorCode,
   type HarnessId,
+  isApprovalChatModel,
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
@@ -98,7 +99,9 @@ function brainSummary(brain: BotBrain | null): string {
     return "Automatic (uses your ready eligible brains; skips Antigravity)";
   }
   if (brain.kind === "api") {
-    return brain.model ? `API brain · ${brain.model}` : "API brain";
+    return brain.model
+      ? `API brain · ${brain.model}`
+      : "API brain · Auto (recommended)";
   }
   const name = HARNESS_NAMES[brain.runtimeId as HarnessId] ?? brain.runtimeId;
   return [
@@ -134,15 +137,26 @@ function ApprovalBrainSetting({ client }: { client: SecurityClient }) {
               ? `api:${brain.providerId}`
               : `harness:${brain.runtimeId}:${brain.accountId}`;
           const match = listed.brains.find((b) => b.id === targetId);
+          const modelLabel = brain.model
+            ? (match?.models.find((m) => m.id === brain.model)?.label ??
+              brain.model)
+            : "Auto (recommended)";
+          const display = match ? `${match.label} · ${modelLabel}` : base;
           const available =
             Boolean(match?.ready) &&
-            (brain.kind !== "api" ||
-              !brain.model ||
-              (match?.models.length ?? 0) === 0 ||
-              match?.models.some((m) => m.id === brain.model) === true);
-          if (!available) {
-            setSummary(`${base} (unavailable — using Automatic fallback)`);
-          }
+            (brain.kind === "api"
+              ? brain.model
+                ? isApprovalChatModel(brain.model) &&
+                  ((match?.models.length ?? 0) === 0 ||
+                    match?.models.some((m) => m.id === brain.model) === true)
+                : (match?.models.length ?? 0) === 0 ||
+                  match?.models.some((m) => isApprovalChatModel(m.id)) === true
+              : !brain.model || isApprovalChatModel(brain.model));
+          setSummary(
+            available
+              ? display
+              : `${display} (unavailable — using Automatic fallback)`,
+          );
         })
         .catch((e: unknown) => {
           if (!current) return;

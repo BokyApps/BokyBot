@@ -12,6 +12,7 @@ import {
   brainId,
   ErrorCode,
   type HarnessView,
+  isApprovalChatModel,
   type ManagedRuntimeId,
   type RuntimeAccountView,
   type RuntimeLogin,
@@ -36,6 +37,8 @@ import {
 } from "./BrainCards.tsx";
 import { BrainUsage, brainUsers } from "./BrainUsage";
 import {
+  type ApprovalModelOption,
+  ApprovalModelPicker,
   ApprovalToggle,
   BrainCard,
   BrainChip,
@@ -49,6 +52,18 @@ import { useProviderRead } from "./useProviderRead";
 
 const button =
   "min-h-11 rounded-card border border-border px-3 py-1.5 text-sm disabled:opacity-60 sm:min-h-9";
+
+const FALLBACK_APPROVAL_MODELS: Partial<
+  Record<ManagedRuntimeId, readonly ApprovalModelOption[]>
+> = {
+  "claude-code": [
+    { id: "haiku", label: "Haiku" },
+    { id: "sonnet", label: "Sonnet" },
+    { id: "opus", label: "Opus" },
+  ],
+  codex: [{ id: "gpt-5.6-luna", label: "gpt-5.6-luna" }],
+  grok: [{ id: "grok-4.7", label: "grok-4.7" }],
+};
 const ENDED = new Set<RuntimeLogin["state"]>([
   "signed-in",
   "refused",
@@ -521,6 +536,25 @@ export function HarnessBrainCard({
     approval?.kind === "harness" &&
     approval.runtimeId === runtimeId &&
     approval.accountId === account.id;
+  const approvalModel = isApproval ? approval.model : undefined;
+  const listedHarnessModels = (
+    settings.brainModels?.[`harness:${runtimeId}:${account.id}`] ?? []
+  )
+    .filter((m) => isApprovalChatModel(m.id))
+    .map(
+      (m): ApprovalModelOption => ({
+        id: m.id,
+        ...(m.label ? { label: m.label } : {}),
+      }),
+    );
+  const approvalOptions =
+    listedHarnessModels.length > 0
+      ? listedHarnessModels
+      : (FALLBACK_APPROVAL_MODELS[runtimeId] ?? []);
+  const approvalModelLabel = approvalModel
+    ? (approvalOptions.find((m) => m.id === approvalModel)?.label ??
+      approvalModel)
+    : undefined;
   // The Hub takes only a ready Claude Code, Grok or Codex account as the Approval brain. A card
   // that already is one keeps its switch even if it stopped being ready, so it can be
   // turned off.
@@ -830,6 +864,41 @@ export function HarnessBrainCard({
             </button>
           ) : null}
         </div>
+        {isApproval && !approvalUnavailable ? (
+          <ApprovalModelPicker
+            id={`approval-model-harness-${runtimeId}-${account.id}`}
+            value={approvalModel}
+            options={approvalOptions}
+            disabled={busy}
+            allowCustom
+            onSelect={(nextModel) =>
+              void call(
+                async () => {
+                  const r = await client.request("brain.approval.set", {
+                    brain: {
+                      kind: "harness",
+                      runtimeId,
+                      accountId: account.id,
+                      ...(nextModel ? { model: nextModel } : {}),
+                    },
+                  });
+                  onApproval?.(r.brain);
+                },
+                (code) =>
+                  code === ErrorCode.Conflict
+                    ? "That account isn't ready to judge approvals."
+                    : code === ErrorCode.InvalidParams
+                      ? "That model can't be used for approvals. Pick a chat model or Auto."
+                      : "Couldn't change the Approval model.",
+              )
+            }
+          />
+        ) : null}
+        {isApproval ? (
+          <p className="text-xs text-muted">
+            Approvals use {approvalModelLabel ?? "Auto (recommended)"}.
+          </p>
+        ) : null}
         {runtime ? (
           <p className="text-xs text-muted">
             Turns {name} on or off for all its accounts.

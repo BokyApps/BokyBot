@@ -16,8 +16,7 @@ import {
   type DeviceId,
   ErrorCode,
   type GitAccountId,
-  isChatModel,
-  isOpenRouterDecisionModel,
+  isApprovalChatModel,
   type ModelRef,
   modelEnabled,
   NODE_FEATURE_SHELL_SUDO,
@@ -166,10 +165,7 @@ function approvalModel(provider: Provider): string | undefined {
     : provider.modelFilter?.mode === "only"
       ? provider.modelFilter.ids
       : [];
-  const chatPool = rawPool.filter(
-    (m) => isChatModel(m) && !isOpenRouterDecisionModel(m),
-  );
-  const pool = chatPool.length > 0 ? chatPool : rawPool;
+  const pool = rawPool.filter(isApprovalChatModel);
   for (const family of preferredModels) {
     const best = pool.find((m) => family.test(m));
     if (best) return best;
@@ -237,14 +233,29 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     const chosen = storage.runtimeSettings.approvalBrainRef();
     if (chosen && isOwner) {
       if (chosen.kind !== "api") harness("approval-brain", chosen);
-      else if (chosen.providerId && chosen.model) {
-        const ref = { providerId: chosen.providerId, model: chosen.model };
-        api("approval-brain", ref, () => {
-          const resolved = deps.resolveApprovalApi?.(ref, userId) ?? null;
-          return resolved && chosen.reasoning
-            ? { ...resolved, reasoningEffort: chosen.reasoning }
-            : resolved;
-        });
+      else if (chosen.providerId) {
+        let modelId = chosen.model;
+        if (modelId) {
+          if (!isApprovalChatModel(modelId)) {
+            modelId = undefined;
+          }
+        } else {
+          const provider = storage.providers.getUsable(
+            userId,
+            chosen.providerId,
+          );
+          const auto = provider ? approvalModel(provider) : undefined;
+          modelId = auto && isApprovalChatModel(auto) ? auto : undefined;
+        }
+        if (modelId) {
+          const ref = { providerId: chosen.providerId, model: modelId };
+          api("approval-brain", ref, () => {
+            const resolved = deps.resolveApprovalApi?.(ref, userId) ?? null;
+            return resolved && chosen.reasoning
+              ? { ...resolved, reasoningEffort: chosen.reasoning }
+              : resolved;
+          });
+        } else unavailable();
       } else unavailable();
     }
     const botModel = (source: "boss-brain" | "requester", b: Bot) => {
