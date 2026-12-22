@@ -980,8 +980,13 @@ export function WikiScreen({
                   <PinIcon filled />
                   Pinned
                 </span>
-                <span>{pinnedPages.length}</span>
+                <span>{pinnedPages.length}/10</span>
               </div>
+              {pinnedPages.length > 10 ? (
+                <p className="px-1 text-xs text-muted">
+                  Only the first 10 pinned pages auto-load into context.
+                </p>
+              ) : null}
               <ul className="flex min-w-0 flex-col gap-0.5">
                 {pinnedPages.map((page) => (
                   <li key={`pinned:${page.slug}`}>
@@ -1242,6 +1247,13 @@ export function WikiScreen({
                     </span>
                   ) : null}
                 </p>
+                {pane.page.pinned && pane.page.body.length > 2_500 ? (
+                  <p className="text-xs text-muted">
+                    Over 2,500 chars ({pane.page.body.length.toLocaleString()}):
+                    only the first 2,500 chars auto-load into context; bots can
+                    still read the full page on demand.
+                  </p>
+                ) : null}
               </header>
 
               {confirmDelete ? (
@@ -1392,6 +1404,13 @@ export function WikiScreen({
                     every turn. Pin sparingly for short, high-signal evergreen
                     pages.
                   </span>
+                  {pane.draft.pinned && pane.draft.body.length > 2_500 ? (
+                    <span className="mt-1 text-xs text-muted">
+                      Over 2,500 chars (
+                      {pane.draft.body.length.toLocaleString()}
+                      ): only the first 2,500 chars auto-load into context.
+                    </span>
+                  ) : null}
                 </span>
               </label>
               <WikiBodyEditor

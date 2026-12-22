@@ -1179,6 +1179,7 @@ describe("Pinned wiki pages UI", () => {
       expect(view.getByRole("region", { name: "Pinned pages" })).toBeTruthy(),
     );
     const pinnedSection = view.getByRole("region", { name: "Pinned pages" });
+    expect(rtl.within(pinnedSection).getByText("2/10")).toBeTruthy();
     expect(
       rtl.within(pinnedSection).getByRole("button", { name: "Pinned: Car" }),
     ).toBeTruthy();
@@ -1369,5 +1370,45 @@ describe("Pinned wiki pages UI", () => {
       folder: "",
       pinned: true,
     });
+  });
+
+  test("shows subtle hints when more than 10 pages are pinned or when a pinned page exceeds 2,500 chars", async () => {
+    const elevenPinned: WikiPageMetaView[] = Array.from(
+      { length: 11 },
+      (_, i) =>
+        meta(`pin-${i + 1}`, `Pin ${i + 1}`, undefined, {
+          pinned: true,
+        }),
+    );
+    const longBody = "x".repeat(2_600);
+    const { client } = hub({
+      "wiki.list": () => ({ pages: elevenPinned }),
+      "wiki.read": (params) => {
+        const found = elevenPinned.find((p) => p.slug === slugParam(params));
+        return pageOf(found as WikiPageMetaView, longBody);
+      },
+    });
+    const view = rtl.render(<WikiScreen client={client} />);
+    await rtl.waitFor(() =>
+      expect(view.getByRole("region", { name: "Pinned pages" })).toBeTruthy(),
+    );
+    const pinnedSection = view.getByRole("region", { name: "Pinned pages" });
+    expect(rtl.within(pinnedSection).getByText("11/10")).toBeTruthy();
+    expect(
+      rtl
+        .within(pinnedSection)
+        .getByText(/Only the first 10 pinned pages auto-load/),
+    ).toBeTruthy();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl
+          .within(pinnedSection)
+          .getByRole("button", { name: "Pinned: Pin 1" }),
+      );
+    });
+    await rtl.waitFor(() =>
+      expect(view.getByText(/Over 2,500 chars/)).toBeTruthy(),
+    );
   });
 });

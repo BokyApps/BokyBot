@@ -13,6 +13,7 @@ export const PINNED_WIKI_LIMITS = {
   maxPages: 10,
   maxPageChars: 2_500,
   maxTotalChars: 12_000,
+  maxOverflowSlugs: 20,
 } as const;
 
 export function renderPinnedWikiPrompt(
@@ -69,8 +70,10 @@ export function renderPinnedWikiPrompt(
   }
 
   if (overflow.length > 0) {
+    const shown = overflow.slice(0, PINNED_WIKI_LIMITS.maxOverflowSlugs);
+    const extra = overflow.length - shown.length;
     blocks.push(
-      `More pinned pages (use wiki_read): ${overflow.map((s) => `[[${s}]]`).join(", ")}`,
+      `More pinned pages (use wiki_read): ${shown.map((s) => `[[${s}]]`).join(", ")}${extra > 0 ? ` and ${extra} more` : ""}`,
     );
   }
 

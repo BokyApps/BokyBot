@@ -41,6 +41,8 @@ export const WIKI_LIMITS = {
   logLines: 200,
 } as const;
 
+export const MAX_PINNED_PAGES_STORE = 25;
+
 export class WikiError extends Error {
   constructor(
     readonly code:
@@ -374,7 +376,8 @@ const frontmatter = (meta: Record<string, string | string[] | boolean>) =>
     .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
     .join("\n")}\n---\n`;
 
-function withFolder(text: string, folder: string): string {
+function withFolder(rawText: string, folder: string): string {
+  const text = rawText.replace(/\r\n?/g, "\n");
   const row = folder ? `folder: ${JSON.stringify(folder)}` : null;
   if (!text.startsWith("---\n"))
     return row ? `---\n${row}\n---\n${text}` : text;
@@ -388,7 +391,8 @@ function withFolder(text: string, folder: string): string {
   return `---\n${rows.join("\n")}\n---\n${text.slice(end + 5)}`;
 }
 
-function toPage(slug: string, text: string, platform = false): WikiPage {
+function toPage(slug: string, rawText: string, platform = false): WikiPage {
+  const text = rawText.replace(/\r\n?/g, "\n");
   const meta: Record<string, unknown> = {};
   let rest = text;
   const end = text.startsWith("---\n") ? text.indexOf("\n---\n", 4) : -1;
@@ -512,7 +516,7 @@ function renderGroupedIndex(
     f.toLowerCase() === folderLower ||
     f.toLowerCase().startsWith(`${folderLower}/`);
   const row = (p: WikiIndexRow) =>
-    `- [[${p.slug}]] ${p.title}${opts.includeSummaries && p.summary ? ` — ${p.summary}` : ""}`;
+    `- [[${p.slug}]] ${p.title}${p.pinned ? " [pinned]" : ""}${opts.includeSummaries && p.summary ? ` — ${p.summary}` : ""}`;
   const byTitle = (a: WikiIndexRow, b: WikiIndexRow) =>
     a.title.localeCompare(b.title) || a.slug.localeCompare(b.slug);
 
@@ -930,6 +934,15 @@ export function createWikiStore(options: {
           page.folder === undefined ? (before?.folder ?? "") : page.folder;
         const pinned =
           page.pinned === undefined ? before?.pinned === true : page.pinned;
+        if (pinned && before?.pinned !== true) {
+          const pinnedSlugs = await idx.listPinnedSlugs(userId);
+          if (pinnedSlugs.length >= MAX_PINNED_PAGES_STORE) {
+            throw new WikiError(
+              "too_many_pages",
+              `wiki: at most ${MAX_PINNED_PAGES_STORE} pages can be pinned`,
+            );
+          }
+        }
         const moved = !created && (before?.folder ?? "") !== folder;
         const title = wikiLine(page.title, WIKI_LIMITS.title) || page.slug;
         const saved = await savePage(userId, dir, {
@@ -969,6 +982,15 @@ export function createWikiStore(options: {
         if ((before.pinned === true) === pinned) {
           return { slug, pinned, page: before };
         }
+        if (pinned) {
+          const pinnedSlugs = await idx.listPinnedSlugs(userId);
+          if (pinnedSlugs.length >= MAX_PINNED_PAGES_STORE) {
+            throw new WikiError(
+              "too_many_pages",
+              `wiki: at most ${MAX_PINNED_PAGES_STORE} pages can be pinned`,
+            );
+          }
+        }
         const saved = await savePage(userId, dir, {
           slug,
           title: before.title,
@@ -989,20 +1011,24 @@ export function createWikiStore(options: {
 
     listPinned: async (userId) => {
       const dir = await home(userId);
-      const pinnedSlugs = await idx.listPinnedSlugs(userId);
+      const pinnedSlugs = (await idx.listPinnedSlugs(userId))
+        .filter((slug) => !slug.startsWith(PLATFORM_PREFIX))
+        .slice(0, 30);
       if (!pinnedSlugs.length) return [];
-      const pages: WikiPage[] = [];
-      for (const slug of pinnedSlugs) {
-        if (slug.startsWith(PLATFORM_PREFIX)) continue;
-        const text = await readPlain(join(dir, "pages", `${slug}.md`));
-        if (text === null) continue;
-        const page = toPage(slug, text);
-        if (page.pinned === true && !page.platform) pages.push(page);
-      }
-      return pages.sort(
-        (a, b) =>
-          a.title.localeCompare(b.title) || a.slug.localeCompare(b.slug),
+      const loaded = await Promise.all(
+        pinnedSlugs.map(async (slug) => {
+          const text = await readPlain(join(dir, "pages", `${slug}.md`));
+          if (text === null) return null;
+          const page = toPage(slug, text);
+          return page.pinned === true && !page.platform ? page : null;
+        }),
       );
+      return loaded
+        .filter((p): p is WikiPage => p !== null)
+        .sort(
+          (a, b) =>
+            a.title.localeCompare(b.title) || a.slug.localeCompare(b.slug),
+        );
     },
 
     delete: (userId, slug, base, by = "a bot") =>
@@ -1148,6 +1174,18 @@ export function createWikiStore(options: {
         if (nextBody.length > WIKI_LIMITS.page)
           throw new WikiError("too_large", "wiki: the page is too long");
 
+        const nextPinned =
+          input.pinned === undefined ? before.pinned === true : input.pinned;
+        if (nextPinned && before.pinned !== true) {
+          const pinnedSlugs = await idx.listPinnedSlugs(userId);
+          if (pinnedSlugs.length >= MAX_PINNED_PAGES_STORE) {
+            throw new WikiError(
+              "too_many_pages",
+              `wiki: at most ${MAX_PINNED_PAGES_STORE} pages can be pinned`,
+            );
+          }
+        }
+
         const saved = await savePage(userId, dir, {
           slug: input.slug,
           title: before.title,
@@ -1162,8 +1200,7 @@ export function createWikiStore(options: {
               ? [...before.sources, ...input.sources]
               : before.sources,
           body: nextBody,
-          pinned:
-            input.pinned === undefined ? before.pinned === true : input.pinned,
+          pinned: nextPinned,
         });
         await log(
           dir,
