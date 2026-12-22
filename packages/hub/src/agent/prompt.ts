@@ -104,21 +104,36 @@ function knowledgeSection(tools: KnowledgeTools): string {
   const search = has("wiki_search");
   const read = has("wiki_read");
   const write = has("wiki_write");
-  const memory = has("memory_search");
+  const historySearch = has("history_search");
+  const historyList = has("history_list");
+  const historyRead = has("history_read");
   const wiki = search || read;
-  if (!wiki && !memory) return "";
+  const history = historySearch || historyList || historyRead;
+  if (!wiki && !history) return "";
   const searchName = name("wiki_search");
   const readName = name("wiki_read");
   const writeName = name("wiki_write");
+  const historyTools = [
+    ...(historySearch ? [name("history_search")] : []),
+    ...(historyList ? [name("history_list")] : []),
+    ...(historyRead ? [name("history_read")] : []),
+  ];
   const first: string[] = [];
   if (search && read)
     first.push(
-      `search the user's wiki with ${searchName} (which returns matching sections), then read only the sections you need with ${readName} (use sections: [...], mode: "outline", or batch pages: [...])`,
+      `search the user's curated wiki with ${searchName} (which returns matching sections), then read only the sections you need with ${readName} (use sections: [...], mode: "outline", or batch pages: [...])`,
     );
-  else if (search) first.push(`search the user's wiki with ${searchName}`);
+  else if (search)
+    first.push(`search the user's curated wiki with ${searchName}`);
   else if (read)
-    first.push(`read the user's wiki with ${readName} (start at "index")`);
-  if (memory) first.push(`search your memory with ${name("memory_search")}`);
+    first.push(
+      `read the user's curated wiki with ${readName} (start at "index")`,
+    );
+  if (history) {
+    first.push(
+      `check cross-chat history (${historyTools.join(", ")}) for past conversations`,
+    );
+  }
   const lines = [
     "## Knowledge",
     `Before answering a question, ${first.join(" and ")} first, then your training. Use the web only after those.`,
@@ -130,11 +145,19 @@ function knowledgeSection(tools: KnowledgeTools): string {
         : `For a question about BokyBot itself, search its read-only bokybot-* pages with ${searchName} before anything else.`,
     );
   }
+  if (history) {
+    lines.push(
+      `Use cross-chat history (${historyTools.join(", ")}) to recall what was said, decided, or done in earlier conversations.`,
+    );
+  }
   if (write) {
     lines.push(
       read
         ? `Keep the wiki current on your own initiative: when you learn something durable, add or update a page with ${writeName} (prefer targeted section patches with \`section\` + \`sectionAction\` on existing pages over full rewrites), following the guide (${readName} "schema" with mode: "compact" when unsure of conventions; the Hub's standard copy is the read-only bokybot-wiki-guide page). Never store passwords, keys or other secrets.`
         : `Keep the wiki current on your own initiative: when you learn something durable, add or update a page with ${writeName} (prefer targeted section patches with \`section\` + \`sectionAction\` on existing pages over full rewrites), following the wiki guide (the read-only bokybot-wiki-guide page). Never store passwords, keys or other secrets.`,
+    );
+    lines.push(
+      `Pinned wiki pages auto-load as a compact hot cache on every turn; pin sparingly with ${writeName} (\`pinned: true\`) only for short, high-signal evergreen pages, and unpin when no longer needed.`,
     );
     if (has("wiki_delete")) {
       lines.push(
@@ -411,6 +434,7 @@ export function buildRuntimeInstructions(ctx: {
   capabilities: string;
   repos?: string;
   externalApps?: string;
+  pinnedWiki?: string;
   skills?: string;
   tools?: readonly HubToolEntry[];
   bots?: readonly RosterEntry[];
@@ -448,6 +472,7 @@ export function buildRuntimeInstructions(ctx: {
     ctx.capabilities,
     ctx.repos?.trim() ?? "",
     ctx.externalApps?.trim() ?? "",
+    ctx.pinnedWiki?.trim() ?? "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -461,6 +486,7 @@ export function buildSystemPrompt(ctx: {
   skills?: string;
   repos?: string;
   externalApps?: string;
+  pinnedWiki?: string;
   tools?: readonly string[];
   primaryBotName?: string;
   taskContext?: TaskExecutionContext;
@@ -489,6 +515,7 @@ export function buildSystemPrompt(ctx: {
     ),
     STYLE,
     SAFETY,
+    ctx.pinnedWiki?.trim() ?? "",
     ctx.now
       ? `Today's date is ${new Date(ctx.now()).toISOString().slice(0, 10)}.`
       : "",

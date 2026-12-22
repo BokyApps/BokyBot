@@ -14,6 +14,8 @@ import type {
   TraceStep,
   UserId,
 } from "@bokybot/protocol";
+import { isExternalPrivateReadDenied } from "../approvals/external-scopes.ts";
+import { renderPinnedWikiPrompt } from "../memory/wiki/hot-cache.ts";
 import { resolveBrainSwarm } from "../projects/service.ts";
 import { DEFAULT_MAX_IMAGES } from "../providers/images.ts";
 import type { LlmMessage } from "../providers/index.ts";
@@ -570,6 +572,33 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     if (prepared.mcpOffered) state.markTainted(["mcp"]);
     if (bot.userId !== userId) state.markTainted(["other_user"]);
 
+    const canLoadPinnedWiki =
+      options.pinnedWiki !== undefined &&
+      bot.userId === userId &&
+      delegation === undefined &&
+      !(
+        state.provenance.externalApp === true &&
+        isExternalPrivateReadDenied(
+          "wiki_read",
+          state.provenance.externalReadScopes,
+        )
+      );
+    let pinnedWikiPrompt = "";
+    if (canLoadPinnedWiki && options.pinnedWiki) {
+      try {
+        const pinnedPages = await options.pinnedWiki(userId);
+        pinnedWikiPrompt = renderPinnedWikiPrompt(pinnedPages, {
+          scrub: sanitizers.scrub,
+        });
+      } catch (e) {
+        logger.warn("failed to load pinned wiki pages", {
+          runId,
+          error: e instanceof Error ? e.name : "unknown",
+        });
+      }
+    }
+    if (pinnedWikiPrompt) state.markTainted(["memory"]);
+
     let apiCtx: { system: string; converse: ConverseFn } | undefined;
     let modelInUse: () => string = () =>
       runtimeBrain ? (runtimeBrain.model ?? "runtime default") : "";
@@ -759,6 +788,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               reach: prepared.reach,
             },
             skillsSection: prepared.skillsSection,
+            ...(pinnedWikiPrompt ? { pinnedWiki: pinnedWikiPrompt } : {}),
             call: buildHarnessCallBridge({
               userId,
               bot: effectiveBot,
@@ -841,6 +871,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         devicePrompt: prepared.devicePrompt,
         reach: prepared.reach,
         skillsSection: prepared.skillsSection,
+        ...(pinnedWikiPrompt ? { pinnedWiki: pinnedWikiPrompt } : {}),
         groupHandoff: prepared.groupHandoff,
         pastMessages: past.messages,
         now,
