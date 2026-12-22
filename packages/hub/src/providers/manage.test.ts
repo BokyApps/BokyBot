@@ -1937,4 +1937,83 @@ describe("per-brain allowSwarm on API providers", () => {
       h.storage.close();
     }
   });
+
+  test("Google Gemini API provider uses x-goog-api-key for /v1beta/decisions via capabilityFetch and provider.test", async () => {
+    const h = harness({
+      reply: (sent) => {
+        if (sent.url.endsWith("/models")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              data: [
+                { id: "models/gemini-2.5-flash" },
+                { id: "models/gemini-decision-2" },
+              ],
+            }),
+          };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({
+            answers: {
+              ping: { type: "choice", choice: "yes", confidence: 0.99 },
+            },
+          }),
+        };
+      },
+    });
+    try {
+      const { provider } = await h.call(h.alice.user.id, "provider.add", {
+        name: "Google Gemini API",
+        kind: "openai-compatible",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        auth: "api_key",
+        apiKey: "AIza-test-gemini-key-12345",
+      });
+      const testRes = await h.call(h.alice.user.id, "provider.test", {
+        providerId: provider.id,
+        chatModel: "models/gemini-decision-2",
+      });
+      expect(testRes.ok).toBe(true);
+      expect(testRes.chat?.ok).toBe(true);
+
+      const decisionTestReq = h.sent.find((r) => r.url.endsWith("/decisions"));
+      expect(decisionTestReq?.url).toBe(
+        "https://generativelanguage.googleapis.com/v1beta/decisions",
+      );
+      expect(decisionTestReq?.headers["x-goog-api-key"]).toBe(
+        "AIza-test-gemini-key-12345",
+      );
+      expect(decisionTestReq?.headers.authorization).toBeUndefined();
+      expect(JSON.parse(decisionTestReq?.body ?? "{}")).toMatchObject({
+        model: "models/gemini-decision-2",
+        input: "Ping check: select yes.",
+      });
+
+      const stored = h.storage.providers.get(h.alice.user.id, provider.id);
+      if (!stored) throw new Error("expected provider");
+      const capFetch = h.service.capabilityFetch(stored);
+      await capFetch(
+        "https://generativelanguage.googleapis.com/v1beta/decisions",
+        { method: "POST", body: "{}" },
+      );
+      const capDecision = h.sent.at(-1);
+      expect(capDecision?.headers["x-goog-api-key"]).toBe(
+        "AIza-test-gemini-key-12345",
+      );
+      expect(capDecision?.headers.authorization).toBeUndefined();
+
+      await capFetch(
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        { method: "POST", body: "{}" },
+      );
+      const capOpenAi = h.sent.at(-1);
+      expect(capOpenAi?.headers.authorization).toBe(
+        "Bearer AIza-test-gemini-key-12345",
+      );
+      expect(capOpenAi?.headers["x-goog-api-key"]).toBeUndefined();
+    } finally {
+      h.storage.close();
+    }
+  });
 });

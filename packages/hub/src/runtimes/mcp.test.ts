@@ -75,8 +75,10 @@ test("discovery exposes only the run ceiling, with node MCP renaming, schema all
     "tool_describe",
     "tool_call",
   ]);
+  const firstText = (r: { content: { type: string; text?: string }[] }) =>
+    r.content[0]?.type === "text" ? (r.content[0].text ?? "") : "";
   const listed = await endpoint.callTool("tool_search", { query: "" });
-  expect(listed.content[0]?.text).toContain("mcp_hub_files_read");
+  expect(firstText(listed)).toContain("mcp_hub_files_read");
   const described = await endpoint.callTool("tool_describe", {
     name: "mcp_hub_files_read",
   });
@@ -94,14 +96,14 @@ test("discovery exposes only the run ceiling, with node MCP renaming, schema all
       },
     ],
   })[0];
-  expect(JSON.parse(described.content[0]?.text ?? "")).toEqual({
+  expect(JSON.parse(firstText(described))).toEqual({
     name: expected?.name,
     description: expected?.description,
     inputSchema: expected ? llmParamsSchema(expected) : undefined,
   });
-  expect(described.content[0]?.text).not.toContain("unsafe");
-  expect(described.content[0]?.text).not.toContain("secret");
-  expect(described.content[0]?.text).not.toContain("\u200b");
+  expect(firstText(described)).not.toContain("unsafe");
+  expect(firstText(described)).not.toContain("secret");
+  expect(firstText(described)).not.toContain("\u200b");
   expect(
     (await endpoint.callTool("tool_call", { name: "mcp_hub_shell", args: {} }))
       .isError,
@@ -260,18 +262,19 @@ test("node MCP tools with 57- to 64-character names stay discoverable and dispat
   );
   names.push(`${names[2]?.slice(0, 63)}b`);
   const h = setup(names.map((name) => ({ ...spec, name })));
+  const listedBlock = (await h.endpoint.callTool("tool_search", { query: "" }))
+    .content[0];
   const listed = JSON.parse(
-    (await h.endpoint.callTool("tool_search", { query: "" })).content[0]
-      ?.text as string,
+    listedBlock?.type === "text" ? listedBlock.text : "",
   ) as { name: string }[];
   expect(listed).toHaveLength(names.length);
   expect(new Set(listed.map((t) => t.name)).size).toBe(names.length);
   const again = setup(names.map((name) => ({ ...spec, name })));
+  const againBlock = (
+    await again.endpoint.callTool("tool_search", { query: "" })
+  ).content[0];
   expect(
-    JSON.parse(
-      (await again.endpoint.callTool("tool_search", { query: "" })).content[0]
-        ?.text as string,
-    ),
+    JSON.parse(againBlock?.type === "text" ? againBlock.text : ""),
   ).toEqual(listed);
   for (const [i, { name }] of listed.entries()) {
     expect(name.length).toBeLessThanOrEqual(64);
@@ -316,13 +319,16 @@ test("DF-64 tool_search lists every tool for an empty, generic or unmatched quer
       targetable: false,
     },
   ]);
-  const names = async (query: string) =>
-    (
-      JSON.parse(
-        (await h.endpoint.callTool("tool_search", { query })).content[0]
-          ?.text as string,
-      ) as { name: string; summary: string }[]
+  const names = async (query: string) => {
+    const block = (await h.endpoint.callTool("tool_search", { query }))
+      .content[0];
+    return (
+      JSON.parse(block?.type === "text" ? block.text : "") as {
+        name: string;
+        summary: string;
+      }[]
     ).map((t) => t.name);
+  };
   const all = ["mcp_hub_files_read", "mcp_hub_list_bots"];
   for (const query of ["", "What can I do?", "list all tools", "zebra"])
     expect(await names(query)).toEqual(all);
@@ -714,4 +720,38 @@ test("setExpiresAt updates bridge liveness window dynamically", async () => {
   // Extending the deadline makes it live again while signal is not aborted.
   endpoint.setExpiresAt(now + 5_000);
   expect(endpoint.listTools().length).toBeGreaterThan(0);
+});
+
+test("createHubMcp returns MCP image content blocks alongside text when a tool call includes images", async () => {
+  const controller = new AbortController();
+  const endpoint = createHubMcp({
+    specs: [
+      {
+        name: "gui_screenshot",
+        description: "Take a screenshot.",
+        params: { type: "object", properties: {} },
+        risk: "read",
+        targetable: true,
+        egress: false,
+      },
+    ],
+    call: async () => ({
+      text: "screenshot of the primary display (1734×1084)",
+      images: [{ data: "iVBORw0KGgo=", mimeType: "image/png" }],
+    }),
+    signal: controller.signal,
+    expiresAt: Date.now() + 60_000,
+  });
+  endpoints.push(endpoint);
+
+  const res = await endpoint.callTool("tool_call", {
+    name: "mcp_hub_gui_screenshot",
+    args: {},
+  });
+  expect(res).toEqual({
+    content: [
+      { type: "text", text: "screenshot of the primary display (1734×1084)" },
+      { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+    ],
+  });
 });

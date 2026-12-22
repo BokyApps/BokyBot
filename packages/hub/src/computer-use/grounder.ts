@@ -63,6 +63,16 @@ export interface VerifyResult {
   method: "decisions_noul" | "vision_llm";
 }
 
+export class GroundingError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "GroundingError";
+    this.code = code;
+  }
+}
+
 export const SELECT_REF_MIN_CONFIDENCE = 0.45;
 export const LOCATE_PRESENT_MIN_NOUL = 0.55;
 export const VERIFY_MIN_NOUL = 0.6;
@@ -200,7 +210,13 @@ async function runVisionText(
     ...(signal ? { signal } : {}),
   })) {
     if (ev.type === "text") text += ev.text;
-    if (ev.type === "done" || ev.type === "error") break;
+    if (ev.type === "error") {
+      throw new GroundingError(
+        ev.code ?? "vision_error",
+        sanitizeLine(ev.message || "vision model error", 200),
+      );
+    }
+    if (ev.type === "done") break;
   }
   return text.trim();
 }
@@ -644,7 +660,11 @@ export async function locatePoint(input: {
   return {
     kind: "not_found",
     confidence: 0,
-    reason: "vision model did not locate target on screen",
+    reason: !raw
+      ? "vision model returned an empty response"
+      : !obj
+        ? "vision model returned a non-JSON response"
+        : "vision model did not locate target on screen",
   };
 }
 
@@ -695,9 +715,17 @@ export async function verifyQuestion(input: {
     input.signal,
   );
   const obj = extractFirstJsonObject(raw);
-  const yes = obj?.yes === true;
+  if (!obj || typeof obj.yes !== "boolean") {
+    throw new GroundingError(
+      "invalid_response",
+      !raw
+        ? "vision model returned an empty verification response"
+        : "vision model returned an unparseable verification response",
+    );
+  }
+  const yes = obj.yes;
   const conf =
-    typeof obj?.confidence === "number" && Number.isFinite(obj.confidence)
+    typeof obj.confidence === "number" && Number.isFinite(obj.confidence)
       ? Math.max(0, Math.min(1, obj.confidence))
       : yes
         ? 0.8

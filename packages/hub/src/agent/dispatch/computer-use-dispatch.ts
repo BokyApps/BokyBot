@@ -20,7 +20,9 @@ import type {
 import { newId as genId } from "@bokybot/protocol";
 import type { AttachmentStore } from "../../attachments/store.ts";
 import {
+  DecisionsApiError,
   extractA11yCandidates,
+  GroundingError,
   type GroundResult,
   locatePoint,
   selectRef,
@@ -75,6 +77,31 @@ function sanitizeNoteLabel(text: string, maxLen = 160): string {
     out += code <= 0x1f || code === 0x7f ? " " : text[i];
   }
   return out.replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+
+/** Formats a Computer Use grounding failure concisely without leaking raw secrets or bodies. */
+export function formatGroundingError(err: unknown): string {
+  if (err instanceof DecisionsApiError) {
+    let detail = "";
+    try {
+      const parsed = JSON.parse(err.body) as {
+        error?: { message?: unknown; status?: unknown };
+      };
+      if (typeof parsed.error?.message === "string") {
+        detail = `: ${sanitizeNoteLabel(parsed.error.message, 120)}`;
+      }
+    } catch {
+      // Keep status-only summary for non-JSON error bodies.
+    }
+    return `Decisions API HTTP ${err.status}${detail}`;
+  }
+  if (err instanceof GroundingError) {
+    return `${sanitizeNoteLabel(err.code, 40)}: ${sanitizeNoteLabel(err.message, 140)}`;
+  }
+  if (err instanceof Error) {
+    return sanitizeNoteLabel(err.message || err.name, 140);
+  }
+  return "unexpected grounding error";
 }
 
 /** Reads width/height directly from a PNG IHDR header without decompressing pixels. */
@@ -439,9 +466,14 @@ export async function prepareComputerUseArgs(
       display: args.display,
     });
     if (resolved.kind === "not_found") {
+      const why = resolved.reason
+        ? sanitizeNoteLabel(resolved.reason, 140)
+        : "";
       return {
         ok: false,
-        message: "Could not locate requested UI target on screen",
+        message: why
+          ? `Could not locate requested UI target on screen (${why})`
+          : "Could not locate requested UI target on screen",
       };
     }
     if (resolved.kind === "ref" && !forcePoint) {
@@ -534,43 +566,58 @@ export async function runPostCaptureGrounding(
   const notes: string[] = [];
   if (opts.locate) {
     const safeLocate = sanitizeNoteLabel(opts.locate, 200);
-    const logical = await resolveLogicalDimensions(
-      ctx,
-      opts.tool ?? "gui_screenshot",
-      png,
-      result.output,
-      opts.display,
-    );
-    const located = await locatePoint({
-      backend,
-      target: safeLocate,
-      imagePng: png,
-      ...logical,
-      signal: ctx.signal,
-    });
-    if (located.kind === "point") {
-      notes.push(
-        `[grounding locate="${safeLocate}"]: point (${located.x}, ${located.y}) confidence=${located.confidence.toFixed(2)} method=${located.method}`,
+    try {
+      const logical = await resolveLogicalDimensions(
+        ctx,
+        opts.tool ?? "gui_screenshot",
+        png,
+        result.output,
+        opts.display,
       );
-    } else if (located.kind === "ref") {
+      const located = await locatePoint({
+        backend,
+        target: safeLocate,
+        imagePng: png,
+        ...logical,
+        signal: ctx.signal,
+      });
+      if (located.kind === "point") {
+        notes.push(
+          `[grounding locate="${safeLocate}"]: point (${located.x}, ${located.y}) confidence=${located.confidence.toFixed(2)} method=${located.method}`,
+        );
+      } else if (located.kind === "ref") {
+        notes.push(
+          `[grounding locate="${safeLocate}"]: ref [${located.ref}] confidence=${located.confidence.toFixed(2)} method=${located.method}`,
+        );
+      } else {
+        const why = located.reason
+          ? ` (${sanitizeNoteLabel(located.reason, 120)})`
+          : "";
+        notes.push(`[grounding locate="${safeLocate}"]: not_found${why}`);
+      }
+    } catch (err) {
       notes.push(
-        `[grounding locate="${safeLocate}"]: ref [${located.ref}] confidence=${located.confidence.toFixed(2)} method=${located.method}`,
+        `[grounding locate="${safeLocate}"]: error (${formatGroundingError(err)})`,
       );
-    } else {
-      notes.push(`[grounding locate="${safeLocate}"]: not_found`);
     }
   }
   if (opts.verify) {
     const safeVerify = sanitizeNoteLabel(opts.verify, 200);
-    const verified: VerifyResult = await verifyQuestion({
-      backend,
-      question: safeVerify,
-      imagePng: png,
-      signal: ctx.signal,
-    });
-    notes.push(
-      `[grounding verify="${safeVerify}"]: ${verified.yes ? "YES" : "NO"} confidence=${verified.confidence.toFixed(2)} method=${verified.method}`,
-    );
+    try {
+      const verified: VerifyResult = await verifyQuestion({
+        backend,
+        question: safeVerify,
+        imagePng: png,
+        signal: ctx.signal,
+      });
+      notes.push(
+        `[grounding verify="${safeVerify}"]: ${verified.yes ? "YES" : "NO"} confidence=${verified.confidence.toFixed(2)} method=${verified.method}`,
+      );
+    } catch (err) {
+      notes.push(
+        `[grounding verify="${safeVerify}"]: error (${formatGroundingError(err)})`,
+      );
+    }
   }
   return notes.length > 0 ? notes.join("\n") : "";
 }

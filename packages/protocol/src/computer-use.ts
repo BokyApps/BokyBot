@@ -18,11 +18,25 @@ export type OpenRouterDecisionModel =
 
 const TYPESAFE_JEV_PATTERN = /^~?typesafe\/jev-[a-z0-9._-]+$/i;
 const GEMINI_DECISION_PATTERN = /^~?google\/gemini-decision-[a-z0-9._-]+$/i;
+const GOOGLE_GEMINI_DECISION_PATTERN =
+  /^(?:models\/)?gemini-decision-[a-z0-9._-]+$/i;
+
+export type DecisionsApiDialect = "openrouter" | "google_gemini";
 
 /** Returns true for OpenRouter models served on `/api/v1/decisions` instead of `/chat/completions`. */
 export function isOpenRouterDecisionModel(model: string): boolean {
   const id = model.trim();
   return TYPESAFE_JEV_PATTERN.test(id) || GEMINI_DECISION_PATTERN.test(id);
+}
+
+/** Returns true for native Google Gemini API decision models (`models/gemini-decision-*` or `gemini-decision-*`). */
+export function isGoogleGeminiDecisionModel(model: string): boolean {
+  return GOOGLE_GEMINI_DECISION_PATTERN.test(model.trim());
+}
+
+/** Returns true for any decision-only model served by a Decisions API rather than `/chat/completions`. */
+export function isDecisionModel(model: string): boolean {
+  return isOpenRouterDecisionModel(model) || isGoogleGeminiDecisionModel(model);
 }
 
 /** Returns true when a decision model natively supports `type: "box"` grounding requests. */
@@ -196,4 +210,46 @@ export type ScreenPreviewClientFrame = z.infer<typeof ScreenPreviewClientFrame>;
 
 export function isComputerUseHost(hostname: string): boolean {
   return hostname.toLowerCase() === "openrouter.ai";
+}
+
+export function isGoogleGeminiHost(hostname: string): boolean {
+  return hostname.toLowerCase() === "generativelanguage.googleapis.com";
+}
+
+export function isDecisionsApiHost(hostname: string): boolean {
+  return isComputerUseHost(hostname) || isGoogleGeminiHost(hostname);
+}
+
+/**
+ * Resolves the Decisions API POST endpoint and wire dialect from a provider's configured `baseUrl`.
+ * - OpenRouter (`https://openrouter.ai/api/v1`) -> `.../api/v1/decisions` (`openrouter`)
+ * - Google Gemini API (`https://generativelanguage.googleapis.com/v1beta/openai` or `/v1beta`)
+ *   -> `https://generativelanguage.googleapis.com/v1beta/decisions` (`google_gemini`)
+ */
+export function resolveDecisionsEndpoint(baseUrl: string): {
+  endpoint: string;
+  dialect: DecisionsApiDialect;
+} {
+  const trimmed = baseUrl.replace(/\/+$/, "");
+  try {
+    const u = new URL(trimmed);
+    if (isGoogleGeminiHost(u.hostname)) {
+      const cleanedPath = u.pathname
+        .replace(/\/+$/, "")
+        .replace(/\/openai$/i, "")
+        .replace(/\/decisions$/i, "");
+      const prefix = cleanedPath || "/v1beta";
+      return {
+        endpoint: `${u.origin}${prefix}/decisions`,
+        dialect: "google_gemini",
+      };
+    }
+  } catch {
+    // Fall back to OpenRouter-style URL construction below.
+  }
+  const withoutSuffix = trimmed.replace(/\/decisions$/i, "");
+  return {
+    endpoint: `${withoutSuffix}/decisions`,
+    dialect: "openrouter",
+  };
 }

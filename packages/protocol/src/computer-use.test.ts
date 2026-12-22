@@ -3,10 +3,15 @@ import {
   A11yRefIdSchema,
   ComputerUseTargetSchema,
   decisionModelSupportsBox,
+  isDecisionModel,
+  isDecisionsApiHost,
+  isGoogleGeminiDecisionModel,
+  isGoogleGeminiHost,
   isOpenRouterDecisionModel,
   isTypeSafeJevModel,
   NODE_FEATURE_SCREEN_PREVIEW,
   OPENROUTER_DECISION_MODELS,
+  resolveDecisionsEndpoint,
   ScreenPreviewClientFrame,
   ScreenPreviewNodeFrame,
   ScreenPreviewStartParams,
@@ -99,4 +104,41 @@ test("validates target text and a11y ref ids", () => {
   expect(A11yRefIdSchema.safeParse("e0").success).toBe(false);
   expect(A11yRefIdSchema.safeParse("e123456").success).toBe(false);
   expect(A11yRefIdSchema.safeParse("btn-1").success).toBe(false);
+});
+
+test("recognizes Google Gemini Decisions models, hosts, and endpoint resolution", () => {
+  expect(isGoogleGeminiHost("generativelanguage.googleapis.com")).toBe(true);
+  expect(isGoogleGeminiHost("openrouter.ai")).toBe(false);
+  expect(isDecisionsApiHost("generativelanguage.googleapis.com")).toBe(true);
+  expect(isDecisionsApiHost("openrouter.ai")).toBe(true);
+  expect(isDecisionsApiHost("api.openai.com")).toBe(false);
+
+  expect(isGoogleGeminiDecisionModel("models/gemini-decision-2")).toBe(true);
+  expect(isGoogleGeminiDecisionModel("gemini-decision-2")).toBe(true);
+  expect(isGoogleGeminiDecisionModel("models/gemini-decision-1")).toBe(true);
+  expect(isGoogleGeminiDecisionModel("models/gemini-2.5-flash")).toBe(false);
+  expect(isDecisionModel("models/gemini-decision-2")).toBe(true);
+  expect(isDecisionModel("~google/gemini-decision-latest")).toBe(true);
+  expect(isDecisionModel("models/gemini-2.5-flash")).toBe(false);
+
+  expect(
+    resolveDecisionsEndpoint(
+      "https://generativelanguage.googleapis.com/v1beta/openai",
+    ),
+  ).toEqual({
+    endpoint: "https://generativelanguage.googleapis.com/v1beta/decisions",
+    dialect: "google_gemini",
+  });
+  expect(
+    resolveDecisionsEndpoint(
+      "https://generativelanguage.googleapis.com/v1beta",
+    ),
+  ).toEqual({
+    endpoint: "https://generativelanguage.googleapis.com/v1beta/decisions",
+    dialect: "google_gemini",
+  });
+  expect(resolveDecisionsEndpoint("https://openrouter.ai/api/v1")).toEqual({
+    endpoint: "https://openrouter.ai/api/v1/decisions",
+    dialect: "openrouter",
+  });
 });

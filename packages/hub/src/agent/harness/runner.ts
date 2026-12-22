@@ -46,6 +46,7 @@ import {
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AuditBase, ToolExecutionPipeline } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
+import { loadToolImagesForModel } from "../dispatch/tool-images.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { clip, errorName } from "../dispatch/util.ts";
 import type { RosterEntry } from "../list-bots.ts";
@@ -155,7 +156,11 @@ export interface HarnessBridgeParams {
 
 export function buildHarnessCallBridge(
   params: HarnessBridgeParams,
-): (name: string, args: Record<string, unknown>) => Promise<FencedToolContent> {
+): (
+  name: string,
+  args: Record<string, unknown>,
+  callId?: ToolCallId,
+) => Promise<FencedToolContent> {
   const {
     userId,
     bot,
@@ -174,9 +179,9 @@ export function buildHarnessCallBridge(
   const liveEnabled = (): readonly ToolSpec[] =>
     typeof enabled === "function" ? enabled() : enabled;
 
-  return async (name, args) => {
+  return async (name, args, providedCallId) => {
     const currentEnabled = liveEnabled();
-    const call = { name, args, callId: newId("toolCall") };
+    const call = { name, args, callId: providedCallId ?? newId("toolCall") };
     if (name === HANDOFF_TOOL) {
       const spec = currentEnabled.find((s) => s.name === HANDOFF_TOOL);
       const valid = spec ? validateArgs(spec, args) : undefined;
@@ -244,6 +249,7 @@ export interface ExecuteRuntimeContext {
   call: (
     name: string,
     args: Record<string, unknown>,
+    callId?: ToolCallId,
   ) => Promise<FencedToolContent>;
   devices: string[];
   roster: RosterEntry[];
@@ -447,8 +453,27 @@ export async function executeRuntime(
     call: async (name, args) => {
       inFlightHubMcpCalls++;
       lastActivityAt = now();
+      const callId = newId("toolCall");
       try {
-        return await ctx.call(name, args);
+        const text = await ctx.call(name, args, callId);
+        const callAtts = state.takeCallAttachments(callId);
+        if (callAtts.length > 0 && options.attachments) {
+          const images = await loadToolImagesForModel(
+            options.attachments,
+            userId,
+            callAtts,
+          );
+          if (images.length > 0) {
+            return {
+              text,
+              images: images.map((img) => ({
+                data: img.base64,
+                mimeType: img.mediaType,
+              })),
+            };
+          }
+        }
+        return text;
       } finally {
         inFlightHubMcpCalls--;
         lastActivityAt = now();

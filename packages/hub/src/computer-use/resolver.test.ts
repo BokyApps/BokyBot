@@ -117,3 +117,63 @@ test("resolves dedicated harness Computer Use brain and falls back to harness-ba
   expect(fallback?.providerId).toBe("harness:claude-code:a-work");
   expect(harnessCalls).toHaveLength(2);
 });
+
+test("resolves Google Gemini API models/gemini-decision-2 to DecisionsClient instead of vision_llm", async () => {
+  const providerId = "prv_google" as ProviderId;
+  const googleProvider = {
+    id: providerId,
+    userId: BOOTSTRAP_USER_ID,
+    name: "Google Gemini API",
+    kind: "openai-compatible",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    models: ["models/gemini-decision-2", "models/gemini-2.5-flash"],
+    enabled: true,
+  } as unknown as Provider;
+
+  let fetchedUrl = "";
+  const resolver = createComputerUseResolver({
+    storage: {
+      providers: {
+        getUsable: (_uid: UserId, pid: ProviderId) =>
+          pid === providerId ? googleProvider : null,
+      } as never,
+      runtimeSettings: {
+        computerUseBrainRef: (): BotBrain => ({
+          kind: "api",
+          providerId,
+          model: "models/gemini-decision-2",
+        }),
+      } as never,
+    },
+    capabilityFetch: () => async (url) => {
+      fetchedUrl = url;
+      return new Response(
+        JSON.stringify({ answers: { ok: { type: "noul", noul: 0.9 } } }),
+        { status: 200 },
+      );
+    },
+    resolveApiModel: () => {
+      throw new Error(
+        "should not fall back to vision_llm for gemini-decision-2",
+      );
+    },
+  });
+
+  const ownerBot = {
+    id: "bot_chuck",
+    userId: BOOTSTRAP_USER_ID,
+  } as unknown as Bot;
+  const backend = resolver.resolve(BOOTSTRAP_USER_ID, ownerBot);
+  expect(backend?.kind).toBe("decisions");
+  if (backend?.kind === "decisions") {
+    const out = await backend.client.decide({
+      model: backend.model,
+      contextText: "check",
+      questions: { ok: { type: "noul", instructions: "ok?" } },
+    });
+    expect(fetchedUrl).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/decisions",
+    );
+    expect(out.ok).toEqual({ type: "noul", noul: 0.9 });
+  }
+});

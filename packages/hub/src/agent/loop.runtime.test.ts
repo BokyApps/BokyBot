@@ -2116,9 +2116,15 @@ describe("DF-64 a harness bot reaches the user's other bots through the Hub", ()
             });
           const first = call("TASK: one");
           await Bun.sleep(5);
-          results.push(text((await call("TASK: two")).content[0]?.text));
+          const secondRes = (await call("TASK: two")).content[0];
+          results.push(
+            text(secondRes?.type === "text" ? secondRes.text : undefined),
+          );
           release();
-          results.unshift(text((await first).content[0]?.text));
+          const firstRes = (await first).content[0];
+          results.unshift(
+            text(firstRes?.type === "text" ? firstRes.text : undefined),
+          );
           yield* session.turn(input, signal);
         },
       };

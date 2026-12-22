@@ -1,15 +1,21 @@
 /**
- * OpenRouter `/api/v1/decisions` client with live-verified model quirks:
- * - Sends `TypeSafe-Danger-Zone-Images: true` whenever sending images or `box` to `~?typesafe/jev-*`.
- * - Proportionally scales images into `[280, 1568]` for TypeSafe Jev and maps returned normalized
- *   `[0..1]` box coordinates cleanly back to the original logical `(width, height)`.
+ * Decisions API client supporting both:
+ * 1. OpenRouter `/api/v1/decisions` (`dialect: "openrouter"`):
+ *    - Sends `state` (`string` or `[{ type: "text" }, { type: "image_url", image_url: { url } }]`).
+ *    - Sends `TypeSafe-Danger-Zone-Images: true` and fits images to `[280, 1568]` for `~?typesafe/jev-*`.
+ * 2. Google Gemini API `/v1beta/decisions` (`dialect: "google_gemini"`):
+ *    - Targets `https://generativelanguage.googleapis.com/v1beta/decisions` (stripping `/openai`
+ *      from OpenAI-compatible provider base URLs; auth uses `x-goog-api-key` via `capabilityFetch`).
+ *    - Sends `input` (`string` or `[{ type: "text", text }, { type: "image", data, mime_type }]`).
  * - Handles both `{ box: { top, bottom, left, right } }` and `{ value: { ymin, xmin, ymax, xmax } }`
  *   box response shapes defensively.
  * - Tracks per-model `supportsBox = false` fallback cache if an unknown decision model returns HTTP 400.
  */
 import {
+  type DecisionsApiDialect,
   decisionModelSupportsBox,
   isTypeSafeJevModel,
+  resolveDecisionsEndpoint,
 } from "@bokybot/protocol";
 import {
   decodePngRgba,
@@ -108,6 +114,7 @@ export interface DecisionsRequestInput {
 export interface DecisionsClientOptions {
   baseUrl: string;
   fetch: DecisionsFetchLike;
+  dialect?: DecisionsApiDialect | undefined;
   timeoutMs?: number;
 }
 
@@ -237,7 +244,9 @@ export function boxCenterToLogical(
 }
 
 export function createDecisionsClient(options: DecisionsClientOptions) {
-  const endpoint = `${options.baseUrl.replace(/\/+$/, "")}/decisions`;
+  const resolved = resolveDecisionsEndpoint(options.baseUrl);
+  const endpoint = resolved.endpoint;
+  const dialect: DecisionsApiDialect = options.dialect ?? resolved.dialect;
   const timeoutMs = options.timeoutMs ?? DEFAULT_DECISIONS_TIMEOUT_MS;
   const boxUnsupported = new Set<string>();
 
@@ -267,23 +276,10 @@ export function createDecisionsClient(options: DecisionsClientOptions) {
       }
     }
 
-    const state =
-      hasImage && outboundPng
-        ? [
-            { type: "text", text: input.contextText },
-            {
-              type: "image_url",
-              image_url: {
-                url: `data:image/png;base64,${toBase64(outboundPng)}`,
-              },
-            },
-          ]
-        : input.contextText;
-
     const headers: Record<string, string> = {
       accept: "application/json",
       "content-type": "application/json",
-      ...(isJev && (hasImage || hasBoxQuestion)
+      ...(dialect === "openrouter" && isJev && (hasImage || hasBoxQuestion)
         ? { "TypeSafe-Danger-Zone-Images": "true" }
         : {}),
     };
@@ -310,6 +306,40 @@ export function createDecisionsClient(options: DecisionsClientOptions) {
       }
     }
 
+    const payload =
+      dialect === "google_gemini"
+        ? {
+            model: input.model,
+            input:
+              hasImage && outboundPng
+                ? [
+                    { type: "text", text: input.contextText },
+                    {
+                      type: "image",
+                      data: toBase64(outboundPng),
+                      mime_type: "image/png",
+                    },
+                  ]
+                : input.contextText,
+            questions: cleanQuestions,
+          }
+        : {
+            model: input.model,
+            state:
+              hasImage && outboundPng
+                ? [
+                    { type: "text", text: input.contextText },
+                    {
+                      type: "image_url",
+                      image_url: {
+                        url: `data:image/png;base64,${toBase64(outboundPng)}`,
+                      },
+                    },
+                  ]
+                : input.contextText,
+            questions: cleanQuestions,
+          };
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const onAbort = () => controller.abort();
@@ -319,11 +349,7 @@ export function createDecisionsClient(options: DecisionsClientOptions) {
       const res = await options.fetch(endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify({
-          model: input.model,
-          state,
-          questions: cleanQuestions,
-        }),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
       const text = await res.text();
