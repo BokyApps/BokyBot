@@ -240,7 +240,29 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       {
         defaultBackupBrain: () => storage.runtimeSettings.backupBrainRef(),
         isOwner,
-        hasRuntime: (runtimeId) => runtimeRegistry.get(runtimeId) !== undefined,
+        hasRuntime: (runtimeId, accountId) => {
+          if (runtimeRegistry.get(runtimeId) === undefined) return false;
+          const managed = ManagedRuntimeId.safeParse(runtimeId);
+          if (!managed.success) return true;
+          if (!storage.runtimeSettings.enabled(managed.data)) return false;
+          return (
+            accountId === "default" ||
+            storage.runtimeAccounts.get(managed.data, accountId) !== null
+          );
+        },
+        resolvePresetBrain: (b) => {
+          if (!b.modelPresetId) return undefined;
+          const preset = storage.modelPresets.getUsable(
+            b.userId,
+            b.modelPresetId,
+          );
+          if (!preset) return undefined;
+          return {
+            kind: "api",
+            providerId: preset.providerId,
+            model: preset.model,
+          };
+        },
         canUseApiBrain: (u, b, brain) =>
           providers.resolveBrainModel(u, b, brain) !== null,
       },

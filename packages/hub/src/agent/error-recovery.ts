@@ -83,6 +83,8 @@ const NON_RETRYABLE_CODES: ReadonlySet<string> = new Set([
   "policy_blocked",
   "safety_blocked",
   "content_policy",
+  "refused",
+  "runtime_verification",
   "invalid_tool_loop",
   "max_steps",
   "budget_exceeded",
@@ -105,35 +107,38 @@ const BIG_ERROR_CODES: ReadonlySet<string> = new Set([
 const SESSION_POISONED_CODES: ReadonlySet<string> = new Set([
   "context_length_exceeded",
   "payload_too_large",
+  "too_large",
   "invalid_request",
   "session_corrupted",
 ]);
 
 const TRANSIENT_CODES: ReadonlySet<string> = new Set([
-  "runtime_error",
-  "provider_error",
+  "unreachable",
   "http_error",
 ]);
 
 const WALL_TIMEOUT_RE = /\bthe run took longer than\b/i;
 
 const NON_RETRYABLE_MSG_RE =
-  /(?:approval denied|permission denied|denied by (?:the )?user|user (?:denied|cancelled|canceled|stopped)|content[_ ]policy|safety (?:policy|filter|block)|blocked by (?:safety|policy)|refused this turn|could not decode the attached image|malformed or incomplete image|invalid tool loop|repeated failing tool calls|cancelled by user|canceled by user|failed verification|no folder for its runtime|only available to the hub owner|owner-only)/i;
+  /(?:approval denied|permission denied|denied by (?:the )?user|user (?:denied|cancelled|canceled|stopped)|content[_ ]policy|content filter|safety (?:policy|filter|block)|blocked by (?:safety|policy)|(?:the )?provider refused|command code refused|refused this turn|could not decode the attached image|malformed or incomplete image|unsupported media type|over the size limit|error_max_turns|maximum turn limit|is off on this hub|invalid tool loop|repeated failing tool calls|cancelled by user|canceled by user|failed verification|did not start a session \(|no folder for its runtime|only available to the hub owner|owner-only)/i;
 
 const BIG_ERROR_QUOTA_RE =
   /(?:reached your [^\n]{0,60}quota|quota(?:_|\s+)exceeded|insufficient_quota|out of credits|no credits|credit balance|payment required|\bHTTP 402\b|billing (?:limit|error|issue|required|exhausted)|usage limit|plan limit|rate[_ ]limit(?:ed| exceeded)?|too many requests|\bHTTP 429\b)/i;
 
 const BIG_ERROR_AUTH_RE =
-  /(?:bad[_ ]key|invalid[_ ]api[_ ]key|incorrect api key|authentication failed|unauthorized|\bHTTP 401\b|\bHTTP 403\b|\bforbidden\b|sign in to [a-z]|not signed in|account suspended|api key[^\n]{0,40}revoked|credentials? (?:invalid|expired|missing))/i;
+  /(?:bad[_ ]key|invalid[_ ]api[_ ]key|incorrect api key|authentication failed|unauthorized|\bHTTP 401\b|\bHTTP 403\b|\bforbidden\b|sign in to [a-z]|subscription sign-in is no longer valid|agent needs a sign-in|not signed in|sign in again|account suspended|api key[^\n]{0,40}revoked|credentials? (?:invalid|expired|missing))/i;
 
 const BIG_ERROR_UNAVAILABLE_RE =
   /(?:runtime is not installed|has no brain|model not found|model[^\n]{0,60}(?:unavailable|does not exist|deprecated|not supported)|\bHTTP 404\b)/i;
 
+const TRANSIENT_UNAVAILABLE_GUARD_RE =
+  /(?:temporarily\s+unavailable|\bHTTP 5\d\d\b|\b50[234]\b|\boverloaded\b)/i;
+
 const SESSION_POISONED_MSG_RE =
-  /(?:context[_ ]length|context window|maximum context|prompt is too long|too many tokens|token limit|input is too long|payload too large|request payload size|\bHTTP 413\b|content_too_large|invalid_argument|invalid request|the session was reset|corrupted session|session (?:expired|not found|corrupt|invalid)|cannot resume|tool_use_id|unexpected tool_use|tool_result[^\n]{0,40}mismatch)/i;
+  /(?:context[_ ]length|context window|maximum context|prompt is too long|too many tokens|token limit|input is too long|payload too large|request payload size|\bHTTP 413\b|content_too_large|invalid_argument|invalid request|the session was reset|saved session can no longer be resumed|saved session database could not be written|corrupted session|session (?:expired|not found|corrupt|invalid)|cannot resume|tool_use_id|unexpected tool_use|tool_result[^\n]{0,40}mismatch)/i;
 
 const TRANSIENT_MSG_RE =
-  /(?:stopped this turn because of an error|failed this turn|ended without finishing|turn failed|did not start a session|authentication timed out|temporary upstream|temporary model output|temporarily out of capacity|lost its connection|stream ended early|stream reading error|connection reset|econnreset|etimedout|socket hang up|overloaded|service unavailable|bad gateway|gateway timeout|\bHTTP 5\d\d\b|\bexited\b|timed out waiting|network issue)/i;
+  /(?:stopped this turn because of an error|failed this turn|ended without finishing|turn failed|did not start(?:\s+(?:a session|the turn))?\b|authentication timed out|temporary upstream|temporary model output|temporary local session storage contention|timed out starting its tool bridge|temporarily out of capacity|temporarily unavailable|the provider sent nothing for|the request to the provider failed|the provider stream failed|the provider stream ended before|the provider sent an empty response|the provider reported an error|lost its connection|stream ended early|stream reading error|connection reset|econnreset|etimedout|socket hang up|overloaded|service unavailable|bad gateway|gateway timeout|\bHTTP 5\d\d\b|\bexited\b|timed out waiting|network issue)/i;
 
 const IMAGE_TOOL_RE =
   /(?:gui_screenshot|browser_screenshot|screenshot|screen_capture)/i;
@@ -145,7 +150,7 @@ const UNTRUSTED_FENCE_RE = /(?:<<<)?UNTRUSTED-[0-9a-f]{4,32}(?:>>>)?/gi;
 
 function sanitizeLine(raw: string, max: number): string {
   const cleaned = cleanUntrusted(stripInvisible(raw))
-    .replace(UNTRUSTED_FENCE_RE, "")
+    .replace(UNTRUSTED_FENCE_RE, "[marker removed]")
     .replace(SPOOFING_RE, "")
     .replace(WS_RE, " ")
     .trim();
@@ -256,11 +261,15 @@ export function classifyRunError(
     };
   }
 
+  const isPermanentUnavailable =
+    BIG_ERROR_UNAVAILABLE_RE.test(message) &&
+    !TRANSIENT_UNAVAILABLE_GUARD_RE.test(message);
+
   if (
     BIG_ERROR_CODES.has(code) ||
     BIG_ERROR_QUOTA_RE.test(message) ||
     BIG_ERROR_AUTH_RE.test(message) ||
-    BIG_ERROR_UNAVAILABLE_RE.test(message)
+    isPermanentUnavailable
   ) {
     const reason =
       BIG_ERROR_QUOTA_RE.test(message) || code === "rate_limited"
@@ -306,9 +315,9 @@ export function classifyRunError(
   }
 
   if (
+    TRANSIENT_CODES.has(code) ||
     TRANSIENT_MSG_RE.test(message) ||
-    (code === "timeout" && !WALL_TIMEOUT_RE.test(message)) ||
-    (TRANSIENT_CODES.has(code) && bloated)
+    (code === "timeout" && !WALL_TIMEOUT_RE.test(message))
   ) {
     if (bloated) {
       return {
@@ -397,7 +406,10 @@ export function brainDisplayLabel(brain: BotBrain): string {
 export interface BackupBrainResolverDeps {
   defaultBackupBrain?: (() => BotBrain | null) | undefined;
   isOwner?: ((userId: UserId) => boolean) | undefined;
-  hasRuntime?: ((runtimeId: RuntimeId) => boolean) | undefined;
+  hasRuntime?:
+    | ((runtimeId: RuntimeId, accountId: string) => boolean)
+    | undefined;
+  resolvePresetBrain?: ((bot: Bot) => BotBrain | undefined) | undefined;
   canUseApiBrain?: (
     userId: UserId,
     bot: Bot,
@@ -419,6 +431,13 @@ export function resolveBackupBrainCandidate(
   bot: Bot,
   currentBrain: BotBrain | undefined,
 ): BotBrain | null {
+  const effectiveCurrent =
+    currentBrain &&
+    currentBrain.kind === "api" &&
+    (!currentBrain.providerId || !currentBrain.model) &&
+    bot.modelPresetId
+      ? (deps.resolvePresetBrain?.(bot) ?? currentBrain)
+      : currentBrain;
   const candidates: Array<BotBrain | null | undefined> = [
     bot.backupBrain,
     deps.defaultBackupBrain?.(),
@@ -428,14 +447,24 @@ export function resolveBackupBrainCandidate(
   for (const raw of candidates) {
     if (!raw) continue;
     const norm = normalizeBrain(raw);
-    if (sameBotBrain(norm, currentBrain)) continue;
+    if (sameBotBrain(norm, effectiveCurrent)) continue;
 
     if (norm.kind === "harness") {
       // ToS parity: Antigravity is primary-only and never a backup brain.
       if (norm.runtimeId === "antigravity") continue;
+      // Security invariant (H2): never escalate an API-only bot into a harness brain with native tools.
+      const primaryKind = effectiveCurrent
+        ? normalizeBrain(effectiveCurrent).kind
+        : undefined;
+      if (primaryKind !== "harness") continue;
       // Harness brains run with host credentials and are owner-only on owner's bots.
       if (!owner || bot.userId !== userId) continue;
-      if (deps.hasRuntime && !deps.hasRuntime(norm.runtimeId)) continue;
+      if (
+        deps.hasRuntime &&
+        !deps.hasRuntime(norm.runtimeId, norm.accountId ?? "default")
+      ) {
+        continue;
+      }
       return norm;
     }
 
@@ -489,6 +518,19 @@ export function recoveryBackoffMs(attempt: number): number {
 
 export function isAutoRecoveryPrompt(prompt: string | undefined): boolean {
   return prompt?.trimStart().startsWith(AUTO_RECOVERY_PROMPT_PREFIX) === true;
+}
+
+/** Checks only the Hub-authored recovery header line for session-reset intent (never tool prose). */
+export function isSessionResetRecoveryPrompt(
+  prompt: string | undefined,
+): boolean {
+  if (!isAutoRecoveryPrompt(prompt) || !prompt) return false;
+  const headerLines = prompt.trimStart().split("\n", 4);
+  return headerLines.some(
+    (line) =>
+      line.startsWith("Recovery action:") &&
+      line.includes("Started a fresh session"),
+  );
 }
 
 export interface RecoveryContinuationPromptInput {

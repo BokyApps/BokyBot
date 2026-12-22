@@ -8,6 +8,7 @@ import {
   ErrorCode,
   type HarnessView,
   isApprovalChatModel,
+  isDecisionModel,
   ManagedRuntimeId,
   modelEnabled,
   normalizeBrain,
@@ -463,6 +464,26 @@ export function createBrains(options: BrainHandlerOptions): {
               "backup brain: Antigravity can't be a backup brain; it runs only as a primary brain for the Hub owner",
             );
           const brain = sent === null ? null : await validBrain(userId, sent);
+          if (
+            brain?.kind === "api" &&
+            brain.model &&
+            isDecisionModel(brain.model)
+          ) {
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "backup brain: decision-only models cannot be used as a backup chat brain",
+            );
+          }
+          if (
+            brain?.kind === "harness" &&
+            brain.model &&
+            !HARNESS_MODEL_ID.test(brain.model)
+          ) {
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "backup brain: model id contains invalid characters",
+            );
+          }
           let autoEnabled = false;
           storage.db.transaction(() => {
             storage.runtimeSettings.setBackupBrain(brain);

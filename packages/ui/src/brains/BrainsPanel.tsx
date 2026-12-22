@@ -563,92 +563,126 @@ export function BrainsPanel({
           <ComputerUseTooltip id="brains-panel-summary" />
         </div>
       ) : null}
-      {data ? (
-        <div className="flex max-w-[45rem] flex-col gap-2 rounded-card border border-border bg-surface px-3 py-2 text-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1">
-              <span className="font-medium">Default backup brain:</span>
-              <span className="text-muted">
-                {data.settings.backup
-                  ? data.settings.backup.kind === "api"
-                    ? (data.settings.backup.model ?? "API model")
-                    : `${HARNESS_NAMES[data.settings.backup.runtimeId as HarnessId] ?? data.settings.backup.runtimeId} (${data.settings.backup.accountId ?? "default"})${data.settings.backup.model ? ` · ${data.settings.backup.model}` : ""}`
-                  : "None (bots use their own backup brain only)"}
-              </span>
-            </div>
-            <button
-              type="button"
-              className="rounded-card border border-border px-2.5 py-1 text-xs disabled:opacity-60"
-              disabled={backupSaving}
-              onClick={() => {
-                setBackupError(undefined);
-                setBackupDraft(data.settings.backup ?? null);
-                setEditingBackup((open) => !open);
-              }}
-            >
-              {editingBackup ? "Cancel" : "Change"}
-            </button>
-          </div>
-          {editingBackup ? (
-            <div className="flex flex-col gap-2 pt-1">
-              <p className="text-xs text-muted">
-                Used automatically when a bot&apos;s primary brain fails with a
-                major error or exhausts retries and the bot has no per-bot
-                backup brain.
-              </p>
-              <BrainPicker
-                client={client}
-                value={backupDraft}
-                label="Default backup brain"
-                nullLabel="None"
-                excludeRuntimes={["antigravity"]}
-                explicitReasoning
-                initialProviders={data.providers}
-                disabled={backupSaving}
-                onChange={(next) => {
-                  setBackupDraft(next);
-                  setBackupError(undefined);
-                }}
-              />
-              {backupError ? (
-                <p role="alert" className="text-xs text-danger">
-                  {backupError}
-                </p>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  className={button}
-                  disabled={backupSaving}
-                  onClick={() => {
-                    setBackupSaving(true);
-                    setBackupError(undefined);
-                    void client
-                      .request("brain.backup.set", { brain: backupDraft })
-                      .then(
-                        (r) => {
-                          setBackup(r.brain);
-                          setEditingBackup(false);
-                          announce();
-                        },
-                        (err: unknown) => {
-                          setBackupError(
-                            err instanceof Error
-                              ? err.message
-                              : "Couldn't save the default backup brain.",
-                          );
-                        },
-                      )
-                      .finally(() => setBackupSaving(false));
-                  }}
-                >
-                  {backupSaving ? "Saving…" : "Save backup brain"}
-                </button>
+      {data
+        ? (() => {
+            const backup = data.settings.backup;
+            const backupUnavailable =
+              backup?.kind === "api"
+                ? !data.providers.some((p) => p.id === backup.providerId)
+                : backup?.kind === "harness" &&
+                    brains.harnesses !== undefined &&
+                    !brains.hidden
+                  ? !entries.some(
+                      (e) =>
+                        e.key ===
+                        `harness:${backup.runtimeId}:${backup.accountId ?? "default"}`,
+                    )
+                  : false;
+            const backupInvalidApi =
+              backupDraft?.kind === "api" && !backupDraft.model;
+            return (
+              <div className="flex max-w-[45rem] flex-col gap-2 rounded-card border border-border bg-surface px-3 py-2 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="font-medium">Default backup brain:</span>
+                    <span className="text-muted">
+                      {backup
+                        ? backup.kind === "api"
+                          ? (backup.model ?? "API model")
+                          : `${HARNESS_NAMES[backup.runtimeId as HarnessId] ?? backup.runtimeId} (${backup.accountId ?? "default"})${backup.model ? ` · ${backup.model}` : ""}`
+                        : "None (bots use their own backup brain only)"}
+                    </span>
+                    {backupUnavailable ? (
+                      <BrainChip tone="alert">Unavailable</BrainChip>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="rounded-card border border-border px-2.5 py-1 text-xs disabled:opacity-60"
+                    disabled={backupSaving || brains.busy}
+                    onClick={() => {
+                      setBackupError(undefined);
+                      setBackupDraft(backup ?? null);
+                      setEditingBackup((open) => !open);
+                    }}
+                  >
+                    {editingBackup ? "Cancel" : "Change"}
+                  </button>
+                </div>
+                {backupUnavailable ? (
+                  <p className="text-xs text-danger">
+                    This default backup brain is unavailable because its
+                    provider or account was removed. Choose another backup brain
+                    or clear it.
+                  </p>
+                ) : null}
+                {editingBackup ? (
+                  <div className="flex flex-col gap-2 pt-1">
+                    <p className="text-xs text-muted">
+                      Used automatically when a bot&apos;s primary brain fails
+                      with a major error or exhausts retries and the bot has no
+                      per-bot backup brain.
+                    </p>
+                    <BrainPicker
+                      client={client}
+                      value={backupDraft}
+                      label="Default backup brain"
+                      nullLabel="None"
+                      excludeRuntimes={["antigravity"]}
+                      explicitReasoning
+                      initialProviders={data.providers}
+                      disabled={backupSaving || brains.busy}
+                      onChange={(next) => {
+                        setBackupDraft(next);
+                        setBackupError(undefined);
+                      }}
+                    />
+                    {backupError ? (
+                      <p role="alert" className="text-xs text-danger">
+                        {backupError}
+                      </p>
+                    ) : null}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        className={button}
+                        disabled={
+                          backupSaving || brains.busy || backupInvalidApi
+                        }
+                        onClick={() => {
+                          setBackupSaving(true);
+                          setBackupError(undefined);
+                          void brains
+                            .call(
+                              async () => {
+                                const r = await client.request(
+                                  "brain.backup.set",
+                                  { brain: backupDraft },
+                                );
+                                setBackup(r.brain);
+                                setEditingBackup(false);
+                                announce();
+                              },
+                              (_code, message) => {
+                                const msg =
+                                  message?.trim() ||
+                                  "Couldn't save the default backup brain.";
+                                setBackupError(msg);
+                                return undefined;
+                              },
+                            )
+                            .finally(() => setBackupSaving(false));
+                        }}
+                      >
+                        {backupSaving ? "Saving…" : "Save backup brain"}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+            );
+          })()
+        : null}
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"

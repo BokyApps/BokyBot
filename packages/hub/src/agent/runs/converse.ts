@@ -323,14 +323,15 @@ export async function executeApiConversation(
           : system,
     },
     ...pastMessages,
-    ...(params.continuationPrompt
-      ? [{ role: "user" as const, content: params.continuationPrompt }]
-      : []),
   ];
+  // Compute runStart BEFORE pushing continuationPrompt so fitContext never evicts the user's actual prompt (Carbon C3).
   const runStart = Math.max(
     1,
     messages.findLastIndex((m) => m.role === "user"),
   );
+  if (params.continuationPrompt) {
+    messages.push({ role: "user", content: params.continuationPrompt });
+  }
 
   let summarized: { dropped: number; text: Promise<string | null> } | undefined;
   const summaryFor = (dropped: LlmMessage[]): Promise<string | null> => {
@@ -502,7 +503,7 @@ export async function executeApiConversation(
         return {
           kind: "failed",
           error: {
-            code: "provider_error",
+            code: terminal.code ?? "provider_error",
             message: clip(terminal.message, 500),
           },
         };

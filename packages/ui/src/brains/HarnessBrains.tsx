@@ -171,6 +171,14 @@ export function shouldShowHarnessAccount({
   ) {
     return true;
   }
+  const backup = settings.backup;
+  if (
+    backup?.kind === "harness" &&
+    backup.runtimeId === runtimeId &&
+    backup.accountId === account.id
+  ) {
+    return true;
+  }
   if (brainUsers(key, settings.bots, settings.presets).length > 0) return true;
   if (
     settings.bots.some(

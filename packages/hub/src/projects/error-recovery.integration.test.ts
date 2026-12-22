@@ -12,6 +12,7 @@ import {
   type RunId,
   type RuntimeId,
   type TraceStepId,
+  type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
@@ -147,7 +148,12 @@ function setupTaskService(opts?: {
       });
       sentCalls.push({ userId, params, origin, runId });
       service.onRunEvent({ type: "run.started", data: { run } });
-      return { conversationId, runId, done: Promise.resolve(run) };
+      return {
+        conversationId,
+        messageId: newId("message"),
+        runId,
+        done: Promise.resolve(run),
+      };
     },
     stopConversation: () => 0,
     logger: silentLogger,
@@ -161,7 +167,7 @@ function setupTaskService(opts?: {
       error?: { code: string; message: string };
       usage?: { inputTokens: number; outputTokens: number };
       tainted?: boolean;
-      taintSources?: string[];
+      taintSources?: TrustSource[];
       answerText?: string;
     },
   ) => {
@@ -553,6 +559,13 @@ describe("Task automatic error recovery, self-healing & Backup Brain failover", 
       {
         status: "failed" as const,
         error: {
+          code: "refused",
+          message: "Provider refused request due to safety filter",
+        },
+      },
+      {
+        status: "failed" as const,
+        error: {
           code: "invalid_tool_loop",
           message: "repeated failing tool calls",
         },
@@ -580,6 +593,165 @@ describe("Task automatic error recovery, self-healing & Backup Brain failover", 
       expect(after.errorRecoveries).toBeUndefined();
       expect(after.activeBackupBrain).toBeUndefined();
     }
+  });
+
+  test("handoff clears activeBackupBrain and stale backup overrides are dropped at dispatch", async () => {
+    const s = setupTaskService({ botBackupBrain: BACKUP_CLAUDE });
+    const bot2 = s.storage.bots.create(s.owner.user.id, {
+      id: newId("bot"),
+      name: "Second Bot",
+      avatar: "preset:default",
+      instructions: "Second helper",
+      allowedDevices: [],
+      brain: {
+        kind: "harness",
+        runtimeId: "codex",
+        accountId: "default",
+        model: "gpt-5.4",
+      },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Handoff clears backup override",
+        prompt: "Continue work",
+        botId: s.owner.bot.id,
+        sourceConversationId: s.owner.conversation.id,
+      },
+    );
+
+    // Trigger immediate failover to BACKUP_CLAUDE on quota exhaustion.
+    s.finishRun(must(task.lastRunId, "runId"), "failed", {
+      error: {
+        code: "runtime_error",
+        message: "429 quota exceeded for antigravity",
+      },
+    });
+    const failedOver = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(failedOver.activeBackupBrain).toEqual(BACKUP_CLAUDE);
+
+    // Handoff to bot2 clears activeBackupBrain so bot2 runs on its own brain.
+    await s.service.handoffTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: task.id, botId: bot2.id, note: "Take over" },
+    );
+    const afterHandoff = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(afterHandoff.activeBackupBrain).toBeUndefined();
+    const handoffSend = s.sentCalls.at(-1);
+    const handoffOrigin = handoffSend?.origin;
+    expect(
+      handoffOrigin && "task" in handoffOrigin
+        ? handoffOrigin.task.brainOverride
+        : undefined,
+    ).toBeUndefined();
+
+    // Now test stale override: trigger failover on a second task, then clear the bot's backupBrain
+    // before the scheduled check-in fires; dispatch must drop the stale override.
+    const task2 = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Stale backup dropped on dispatch",
+        prompt: "Continue work",
+        botId: s.owner.bot.id,
+        sourceConversationId: s.owner.conversation.id,
+      },
+    );
+    s.finishRun(must(task2.lastRunId, "runId"), "failed", {
+      error: {
+        code: "runtime_error",
+        message: "429 quota exceeded for antigravity",
+      },
+    });
+    expect(
+      s.service.getTask(s.owner.user.id, { kind: "user" }, task2.id)
+        .activeBackupBrain,
+    ).toEqual(BACKUP_CLAUDE);
+
+    // Owner removes bot's backupBrain before the failover check-in runs.
+    s.storage.bots.update(s.owner.user.id, s.owner.bot.id, {
+      backupBrain: null,
+    });
+    s.advance(10_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    const dispatchOrigin = s.sentCalls.at(-1)?.origin;
+    expect(
+      dispatchOrigin && "task" in dispatchOrigin
+        ? dispatchOrigin.task.brainOverride
+        : undefined,
+    ).toBeUndefined();
+  });
+
+  test("steerTask (restart: false) preserves activeBackupBrain and runTaskNow clears it", async () => {
+    const s = setupTaskService({ botBackupBrain: BACKUP_CLAUDE });
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Steer & runNow backup lifecycle",
+        prompt: "Initial prompt",
+        botId: s.owner.bot.id,
+        sourceConversationId: s.owner.conversation.id,
+      },
+    );
+
+    // Fail primary with quota error -> fails over to BACKUP_CLAUDE.
+    s.finishRun(must(task.lastRunId, "runId"), "failed", {
+      error: {
+        code: "runtime_error",
+        message: "429 quota exceeded for antigravity",
+      },
+    });
+    expect(
+      s.service.getTask(s.owner.user.id, { kind: "user" }, task.id)
+        .activeBackupBrain,
+    ).toEqual(BACKUP_CLAUDE);
+
+    // Non-restart steer while idle/waiting for check-in must pass activeBackupBrain!
+    await s.service.steerTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: task.id, message: "Keep going with plan B", restart: false },
+    );
+    const steerOrigin = s.sentCalls.at(-1)?.origin;
+    expect(
+      steerOrigin && "task" in steerOrigin
+        ? steerOrigin.task.brainOverride
+        : undefined,
+    ).toEqual(BACKUP_CLAUDE);
+
+    // Finish that run, then manual runTaskNow resets activeBackupBrain back to primary.
+    s.finishRun(must(s.sentCalls.at(-1)?.runId, "runId"), "succeeded", {
+      answerText: "Steered step complete",
+    });
+    await s.service.runTaskNow(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: task.id, prompt: "Fresh manual run" },
+    );
+    expect(
+      s.service.getTask(s.owner.user.id, { kind: "user" }, task.id)
+        .activeBackupBrain,
+    ).toBeUndefined();
+    const manualOrigin = s.sentCalls.at(-1)?.origin;
+    expect(
+      manualOrigin && "task" in manualOrigin
+        ? manualOrigin.task.brainOverride
+        : undefined,
+    ).toBeUndefined();
   });
 });
 
@@ -624,7 +796,7 @@ describe("Interactive AgentLoop in-run failover preserves taint and security pol
     // Backup API brain runs a write tool and answers cleanly.
     const backupScript = new mockLlm.MockLlm([
       mockLlm.reply({
-        toolCalls: [{ id: "tc_backup_1", name: "write_action", args: {} }],
+        toolCalls: [{ callId: "tc_backup_1", name: "write_action", args: {} }],
       }),
       mockLlm.reply({ text: "Finished cleanly on backup API brain." }),
     ]);
@@ -634,7 +806,9 @@ describe("Interactive AgentLoop in-run failover preserves taint and security pol
       storage,
       stream,
       router: {
-        call: async () => ({ status: "ok", output: "ok", truncated: false }),
+        call: async () => {
+          throw new Error("unexpected device call");
+        },
       },
       devices: () => ({
         handles: [],

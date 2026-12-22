@@ -3,6 +3,7 @@ import {
   type Bot,
   type BotBrain,
   type BotId,
+  type DeviceId,
   type ProviderId,
   TASK_NOTE_MAX,
   type UserId,
@@ -18,6 +19,7 @@ import {
   detectRunBloatSignals,
   effectivePrimaryBrain,
   isAutoRecoveryPrompt,
+  isSessionResetRecoveryPrompt,
   recoveryBackoffMs,
   resolveBackupBrainCandidate,
   sameBotBrain,
@@ -41,10 +43,13 @@ function makeBot(overrides: Partial<Bot> = {}): Bot {
     },
     tools: ["shell", "files_read"],
     skills: ["git-workflows"],
-    allowedDevices: ["dev_1" as never],
+    allowedDevices: ["dev_1" as DeviceId],
     visibility: "personal",
     sharedWith: [],
-    sandbox: { mode: "scoped", paths: ["/tmp/work"] },
+    sandbox: {
+      mode: "scoped",
+      paths: [{ device: "dev_1" as DeviceId, path: "/tmp/work", ro: false }],
+    },
     createdAt: 1,
     updatedAt: 1,
     ...overrides,
@@ -106,6 +111,56 @@ describe("classifyRunError", () => {
       isTask: true,
     });
     expect(taskEmpty.category).toBe("transient");
+
+    // Temporarily unavailable / 503 stays transient rather than immediate big_error (Carbon C11).
+    const tempUnavailable = classifyRunError({
+      status: "failed",
+      error: {
+        code: "provider_error",
+        message: "model claude-sonnet-4-6 is temporarily unavailable",
+      },
+    });
+    expect(tempUnavailable.category).toBe("transient");
+    expect(tempUnavailable.immediateBackupFailover).toBe(false);
+
+    // Hub-authored API stream / unreachable / Antigravity contention errors classify cleanly (Carbon C1).
+    for (const err of [
+      { code: "unreachable", message: "the request to the provider failed" },
+      { code: "timeout", message: "the provider sent nothing for 120000 ms" },
+      {
+        code: "provider_error",
+        message: "the provider stream ended before the response finished",
+      },
+      {
+        code: "runtime_error",
+        message: "Antigravity hit temporary local session storage contention",
+      },
+    ]) {
+      expect(classifyRunError({ status: "failed", error: err }).category).toBe(
+        "transient",
+      );
+    }
+
+    // Bloated/screenshot sessions MUST still fail closed on unknown or refusal errors (Carbon C1).
+    for (const err of [
+      { code: "runtime_error", message: "completely unknown custom failure" },
+      { code: "runtime_error", message: "claude-code failed: error_max_turns" },
+      { code: "refused", message: "the provider refused to answer" },
+      {
+        code: "provider_error",
+        message: "an image has an unsupported media type",
+      },
+    ]) {
+      expect(
+        classifyRunError({
+          status: "failed",
+          error: err,
+          hadImageRead: true,
+          stepCount: 40,
+          inputTokens: 90_000,
+        }).category,
+      ).toBe("non_retryable");
+    }
   });
 
   test("upgrades generic runtime errors on bloated/heavy/screenshot sessions to session_poisoned", () => {
@@ -211,6 +266,18 @@ describe("classifyRunError", () => {
           "antigravity did not start a session (Runtime files failed verification)",
       },
       {
+        code: "runtime_error",
+        message: "codex did not start a session (Runtime file escapes install)",
+      },
+      {
+        code: "refused",
+        message: "the provider refused to answer",
+      },
+      {
+        code: "provider_error",
+        message: "the provider's content filter stopped the response",
+      },
+      {
         code: "runtime_unavailable",
         message: "this bot has no folder for its runtime to work in",
       },
@@ -222,7 +289,14 @@ describe("classifyRunError", () => {
       { code: "weird_custom_code", message: "something completely unknown" },
     ];
     for (const error of nonRetryableErrors) {
-      const c = classifyRunError({ status: "failed", error });
+      // Even on a bloated session, non-retryable / refusal / verification errors must stay non_retryable.
+      const c = classifyRunError({
+        status: "failed",
+        error,
+        stepCount: 50,
+        inputTokens: 100_000,
+        hadImageRead: true,
+      });
       expect(c.category).toBe("non_retryable");
       expect(c.shouldResetSession).toBe(false);
       expect(c.immediateBackupFailover).toBe(false);
@@ -372,19 +446,43 @@ describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
         antigravityBrain,
       ),
     ).toEqual(apiBackup);
+
+    // Security invariant (H2): an API-primary bot NEVER escalates to a harness backup brain.
+    const apiPrimaryBot = makeBot({
+      brain: apiBackup,
+      backupBrain: claudeBackup,
+    });
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => claudeBackup,
+          isOwner: () => true,
+          hasRuntime: () => true,
+          canUseApiBrain: () => true,
+        },
+        OWNER,
+        apiPrimaryBot,
+        apiBackup,
+      ),
+    ).toBeNull();
   });
 
   test("applyBrainOverride swaps only brain fields and never relaxes sandbox, devices, or tools", () => {
     const bot = makeBot({
-      sandbox: { mode: "scoped", paths: ["/safe/only"] },
-      allowedDevices: ["dev_only" as never],
+      sandbox: {
+        mode: "scoped",
+        paths: [
+          { device: "dev_only" as DeviceId, path: "/safe/only", ro: true },
+        ],
+      },
+      allowedDevices: ["dev_only" as DeviceId],
       tools: ["files_read"],
       visibility: "personal",
     });
     const switchedApi = applyBrainOverride(bot, apiBackup);
     expect(switchedApi.brain).toEqual(apiBackup);
     expect(switchedApi.model).toEqual({
-      providerId: "prv_openrouter",
+      providerId: "prv_openrouter" as ProviderId,
       model: "anthropic/claude-sonnet-4.5",
     });
     expect(switchedApi.reasoningEffort).toBe("high");
@@ -427,11 +525,18 @@ describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
       isTask: true,
     });
     expect(isAutoRecoveryPrompt(prompt)).toBe(true);
+    expect(isSessionResetRecoveryPrompt(prompt)).toBe(true);
+    expect(
+      isSessionResetRecoveryPrompt(
+        "[BokyBot auto-recovery]\nPrevious attempt stopped: err\nRecovery action: Retrying.\n\n- Started a fresh session",
+      ),
+    ).toBe(false);
     expect(prompt.startsWith(AUTO_RECOVERY_PROMPT_PREFIX)).toBe(true);
     expect(prompt.length).toBeLessThanOrEqual(TASK_NOTE_MAX);
     expect(prompt).toContain("Started a fresh session");
     expect(prompt).toContain("Switched to backup brain: Claude Code");
     expect(prompt).not.toContain("\u202e");
     expect(prompt).not.toContain("<<<UNTRUSTED-");
+    expect(prompt).toContain("[marker removed]");
   });
 });

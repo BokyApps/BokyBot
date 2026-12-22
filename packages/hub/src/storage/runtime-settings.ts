@@ -89,9 +89,18 @@ export function runtimeSettingsRepo(db: Database) {
         db.query("DELETE FROM backup_brain WHERE singleton = 1").run();
         return;
       }
+      const normalized = normalizeBrain(BotBrain.parse(next));
+      if (
+        normalized.kind === "api" &&
+        (!normalized.providerId || !normalized.model)
+      ) {
+        throw new Error(
+          "backup brain API reference must include both providerId and model",
+        );
+      }
       db.query(
         "INSERT INTO backup_brain (singleton, brain) VALUES (1, ?) ON CONFLICT (singleton) DO UPDATE SET brain = excluded.brain",
-      ).run(JSON.stringify(normalizeBrain(BotBrain.parse(next))));
+      ).run(JSON.stringify(normalized));
     },
     allowSwarm(brainId: string): boolean {
       return (

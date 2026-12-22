@@ -130,6 +130,36 @@ function addUsage(target: Usage, extra: Usage | undefined): Usage {
     target.cachedInputTokens =
       (target.cachedInputTokens ?? 0) + extra.cachedInputTokens;
   }
+  if (extra.computerUse) {
+    if (target.computerUse) {
+      target.computerUse = {
+        model: extra.computerUse.model || target.computerUse.model,
+        calls: target.computerUse.calls + extra.computerUse.calls,
+        inputTokens:
+          target.computerUse.inputTokens + extra.computerUse.inputTokens,
+        outputTokens:
+          target.computerUse.outputTokens + extra.computerUse.outputTokens,
+        ...(target.computerUse.cachedInputTokens != null ||
+        extra.computerUse.cachedInputTokens != null
+          ? {
+              cachedInputTokens:
+                (target.computerUse.cachedInputTokens ?? 0) +
+                (extra.computerUse.cachedInputTokens ?? 0),
+            }
+          : {}),
+        ...(target.computerUse.costUsd != null ||
+        extra.computerUse.costUsd != null
+          ? {
+              costUsd:
+                (target.computerUse.costUsd ?? 0) +
+                (extra.computerUse.costUsd ?? 0),
+            }
+          : {}),
+      };
+    } else {
+      target.computerUse = { ...extra.computerUse };
+    }
+  }
   return target;
 }
 
@@ -142,7 +172,7 @@ function summarizeRunStepsForRecovery(steps: readonly TraceStep[]): string[] {
       out.push(
         s.status === "ok"
           ? "Tool succeeded"
-          : `Tool ${s.status}${s.error?.message ? `: ${s.error.message.slice(0, 80)}` : ""}`,
+          : `Tool ${s.status}${s.error?.code ? ` (${s.error.code})` : ""}`,
       );
     }
   }
@@ -520,12 +550,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       ? Math.min(limits.maxSteps, Math.max(1, fromHandoff.remainingTurns))
       : limits.maxSteps;
 
-    const costTracker = cost.createRunTracker(
-      userId,
-      conversationId,
-      delegation?.spend,
-    );
-
     const past = delegation
       ? {
           messages: [{ role: "user", content: delegation.task } as LlmMessage],
@@ -537,37 +561,44 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           run.triggerMessageId,
         );
 
-    const initialRuntimeBrain = harnessOf(initialBot);
-    if (!delegation && !initialRuntimeBrain && run.triggerMessageId) {
-      const trigger = storage.messages.get(userId, run.triggerMessageId);
-      if (trigger?.role === "user" && (trigger.attachments?.length ?? 0) > 0) {
-        const rendered = await historyLoader.renderModelUserTurn(
-          userId,
-          trigger,
-          foundIn({ kind: "message" }),
-        );
-        state.markTainted(rendered.taint);
-        const index = past.messages.findLastIndex((m) => m.role === "user");
-        if (index >= 0) {
-          past.messages[index] = {
-            role: "user",
-            content: rendered.content,
-            ...(rendered.images.length > 0
-              ? {
-                  images: rendered.images.map((img) => ({
-                    mediaType: img.mediaType,
-                    data: img.bytes,
-                  })),
-                }
-              : {}),
-          };
+    let apiHistoryPrepared = false;
+    const ensureApiHistoryPrepared = async (): Promise<void> => {
+      if (apiHistoryPrepared) return;
+      apiHistoryPrepared = true;
+      if (!delegation && run.triggerMessageId) {
+        const trigger = storage.messages.get(userId, run.triggerMessageId);
+        if (
+          trigger?.role === "user" &&
+          (trigger.attachments?.length ?? 0) > 0
+        ) {
+          const rendered = await historyLoader.renderModelUserTurn(
+            userId,
+            trigger,
+            foundIn({ kind: "message" }),
+          );
+          state.markTainted(rendered.taint);
+          const index = past.messages.findLastIndex((m) => m.role === "user");
+          if (index >= 0) {
+            past.messages[index] = {
+              role: "user",
+              content: rendered.content,
+              ...(rendered.images.length > 0
+                ? {
+                    images: rendered.images.map((img) => ({
+                      mediaType: img.mediaType,
+                      data: img.bytes,
+                    })),
+                  }
+                : {}),
+            };
+          }
         }
       }
-    }
-    if (!delegation && !initialRuntimeBrain && fromProactive) {
-      past.messages.push({ role: "user", content: fromProactive.prompt });
-    }
-    trimImages(past.messages, DEFAULT_MAX_IMAGES);
+      if (!delegation && fromProactive) {
+        past.messages.push({ role: "user", content: fromProactive.prompt });
+      }
+      trimImages(past.messages, DEFAULT_MAX_IMAGES);
+    };
 
     const { putStep, note } = createRunTraceWriters({
       storage,
@@ -599,6 +630,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       },
     ): Promise<AttemptResult> => {
       const runtimeBrain = harnessOf(attemptBot);
+      if (!runtimeBrain) await ensureApiHistoryPrepared();
+      // Fresh per-attempt costTracker prevents double-counting usage across retries/failover (Carbon C4).
+      const costTracker = cost.createRunTracker(
+        userId,
+        conversationId,
+        delegation?.spend,
+      );
       const access = createRunAccess({
         options,
         tools: toolCatalogue,
@@ -647,16 +685,38 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         sessionTokens,
         priced,
       ) => {
-        if (opts.captureFailure && status === "failed" && error) {
+        if (
+          opts.captureFailure &&
+          id === runId &&
+          status === "failed" &&
+          error
+        ) {
           capturedFailure = { error, usage };
           return storage.runs.get(u, id) ?? run;
         }
-        const mergedUsage = usage
-          ? addUsage({ ...accumulatedUsage }, usage)
-          : accumulatedUsage.inputTokens > 0 ||
-              accumulatedUsage.outputTokens > 0
-            ? { ...accumulatedUsage }
-            : undefined;
+        const hasPriorUsage =
+          accumulatedUsage.inputTokens > 0 ||
+          accumulatedUsage.outputTokens > 0 ||
+          accumulatedUsage.computerUse !== undefined;
+        const mergedUsage =
+          id !== runId || !hasPriorUsage
+            ? usage
+            : usage
+              ? addUsage(
+                  {
+                    ...accumulatedUsage,
+                    ...(accumulatedUsage.computerUse
+                      ? { computerUse: { ...accumulatedUsage.computerUse } }
+                      : {}),
+                  },
+                  usage,
+                )
+              : {
+                  ...accumulatedUsage,
+                  ...(accumulatedUsage.computerUse
+                    ? { computerUse: { ...accumulatedUsage.computerUse } }
+                    : {}),
+                };
         return finish(
           u,
           id,
@@ -924,13 +984,14 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             tooMany,
             tooManySubagents,
             executeGroupHandoff,
-            takeSteering: (msgs) => {
-              if (delegation) return Promise.resolve();
+            takeSteering: async (msgs) => {
+              if (delegation) return;
               if (stuckNudge) {
                 stuckNudge = false;
                 msgs.push({ role: "user", content: STUCK_NUDGE });
               }
-              return chat.takeSteering({
+              const beforeLen = msgs.length;
+              await chat.takeSteering({
                 userId,
                 conversationId,
                 runId,
@@ -938,6 +999,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
                 foundIn,
                 msgs,
               });
+              // Mirror steered user messages into past.messages so retries/failover never drop them (Carbon C10).
+              for (let i = beforeLen; i < msgs.length; i++) {
+                const steeredMsg = msgs[i];
+                if (steeredMsg) past.messages.push(steeredMsg);
+              }
             },
             putStep,
             note,

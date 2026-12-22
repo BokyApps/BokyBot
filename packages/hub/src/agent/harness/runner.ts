@@ -55,7 +55,7 @@ import {
 } from "../dispatch/tool-images.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { clip, errorName } from "../dispatch/util.ts";
-import { classifyRunError } from "../error-recovery.ts";
+import { classifyRunError, detectRunBloatSignals } from "../error-recovery.ts";
 import type { RosterEntry } from "../list-bots.ts";
 import { buildRuntimeInstructions } from "../prompt.ts";
 import type { HistoryLoader } from "../runs/history.ts";
@@ -454,7 +454,7 @@ export async function executeRuntime(
       }
       if (missedReports.length > 0) {
         missedReports.reverse();
-        input = `[Background task report(s) delivered in this chat since your last turn — already shown to the user:]\n${missedReports.join("\n\n")}\n\n${baseInput}`;
+        input = `[Background task report(s) delivered in this chat since your last turn — already shown to the user:]\n${missedReports.join("\n\n")}\n\n${input}`;
       }
     }
   }
@@ -1088,12 +1088,29 @@ export async function executeRuntime(
     }
   } finally {
     abortRace.dispose();
-    replyStreamer?.flush();
+    const erroredOrAborted =
+      signal.aborted ||
+      stalledSilently ||
+      broken ||
+      !terminal ||
+      terminal.type === "error";
+    if (erroredOrAborted) {
+      replyStreamer?.reset();
+    } else {
+      replyStreamer?.flush();
+    }
     if (stallTimer) clearInterval(stallTimer);
     void Promise.resolve(iterator.return?.()).catch(() => {});
     let dropPoisonedSession = false;
     try {
       reasoning.flush(true);
+      const bloat =
+        terminal?.type === "error"
+          ? detectRunBloatSignals(
+              { usage },
+              storage.traceSteps.listForRun(userId, runId),
+            )
+          : undefined;
       const shouldDrop =
         stalledSilently ||
         broken ||
@@ -1101,6 +1118,13 @@ export async function executeRuntime(
         (terminal.type === "error" &&
           classifyRunError({
             error: { code: "runtime_error", message: terminal.message },
+            ...(bloat
+              ? {
+                  stepCount: bloat.stepCount,
+                  inputTokens: bloat.inputTokens,
+                  hadImageRead: bloat.hadImageRead,
+                }
+              : {}),
           }).shouldResetSession);
       dropPoisonedSession = shouldDrop;
       keep(shouldDrop ? undefined : session.resumeId);

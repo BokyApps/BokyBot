@@ -20,6 +20,7 @@ import {
   type GitAccountId,
   type GitProviderKind,
   hasControlChars,
+  isDecisionModel,
   isOpenRouterDecisionModel,
   LIMITS,
   ManagedRuntimeId,
@@ -527,6 +528,11 @@ export function createBotManager(options: BotManagerOptions): {
         );
       }
       if (!brain.model) throw invalid("backupBrain: choose one of its models");
+      if (isDecisionModel(brain.model)) {
+        throw invalid(
+          "backupBrain: decision-only models cannot be used as a backup chat brain",
+        );
+      }
       checkModel(storage, userId, {
         providerId: brain.providerId,
         model: brain.model,
@@ -888,6 +894,11 @@ export function createBotManager(options: BotManagerOptions): {
         profile.backupBrain !== undefined
           ? await backupChoice(userId, profile.backupBrain)
           : undefined;
+      if (backup?.enable) {
+        throw invalid(
+          "backupBrain: that runtime is turned off; ask the owner to enable it in Settings",
+        );
+      }
       const presetId =
         profile.brain === undefined && !inherited
           ? creator.modelPresetId
@@ -990,6 +1001,11 @@ export function createBotManager(options: BotManagerOptions): {
         profile.backupBrain !== undefined
           ? await backupChoice(userId, profile.backupBrain)
           : undefined;
+      if (backup?.enable) {
+        throw invalid(
+          "backupBrain: that runtime is turned off; ask the owner to enable it in Settings",
+        );
+      }
       const given: Fields = {
         ...(profile.name !== undefined ? { name: profile.name } : {}),
         ...(profile.instructions !== undefined

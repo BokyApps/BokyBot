@@ -1448,17 +1448,26 @@ export function createProviderService(options: ProviderServiceOptions) {
     if (!brain.providerId || !brain.model) return null;
     const visible = storage.bots.getVisible(u, bot.id);
     if (!visible) return null;
+    // Match wire/security.ts: backup API keys are only resolved for the bot owner's own runs.
+    if (visible.userId !== u) return null;
     const payer = visible.userId;
+    const provider = storage.providers.getUsable(payer, brain.providerId);
+    if (!provider) return null;
+    if (
+      provider.models.length > 0 &&
+      !enabledModels(provider.models, provider.modelFilter).includes(
+        brain.model,
+      )
+    ) {
+      return null;
+    }
     const ref: ModelRef = { providerId: brain.providerId, model: brain.model };
     const resolved = resolveRef(payer, ref, visible.id, undefined, u);
     if (!resolved) return null;
-    const provider = storage.providers.getUsable(payer, ref.providerId);
-    const effort = provider
-      ? clampEffort(
-          brain.reasoning ?? storage.providers.getReasoningDefault(),
-          reasoningFor(provider, resolved.model),
-        )
-      : undefined;
+    const effort = clampEffort(
+      brain.reasoning ?? storage.providers.getReasoningDefault(),
+      reasoningFor(provider, resolved.model),
+    );
     const { reasoningEffort: _drop, ...base } = resolved;
     return {
       ...base,
