@@ -1,7 +1,9 @@
 /**
- * The GUI control tools (N-20): `gui_screenshot`, `gui_mouse`, `gui_keyboard` and
- * `gui_windows`. Each one is a single exchange with the per-user helper described in
- * `helper.ts` (S-05: the node itself cannot see or drive the user's session).
+ * The GUI control tools (N-20): `gui_screenshot`, `gui_mouse`, `gui_keyboard`,
+ * `gui_windows` and `gui_batch`. Each one is a single exchange with the per-user helper
+ * described in `helper.ts` (S-05: the node itself cannot see or drive the user's session);
+ * `gui_batch` runs many input steps inside that one exchange, with SEC-40 checked per step
+ * on the helper side (`helper-batch.ts`) and once more up front here.
  *
  * The node's own half of "GUI control is `ask`" (INV-09) is here, and it is a floor the Hub
  * cannot lift:
@@ -31,8 +33,18 @@ import { RefStore } from "../a11y/index.ts";
 import type { Node } from "../node.ts";
 import type { ToolContext, ToolOutput } from "../registry.ts";
 import {
+  checkGuiBatch,
+  isProblem,
+  keyboardBeforeFocusChange,
+  resolveAbsolute,
+  resolveTransform,
+  targetOf,
+} from "./batch.ts";
+import {
+  DEFAULT_BATCH_DEADLINE_MS,
   DEFAULT_HELPER_TIMEOUT_MS,
   type GuiMouseInjectAction,
+  guiBatchTool,
   guiKeyboardTool,
   guiMouseTool,
   guiScreenshotTool,
@@ -43,6 +55,7 @@ import {
   annotateGuiScreenshot,
   guiA11yScope,
   type HelperExchange,
+  refreshGuiSnapshot,
   runAnnotatedScreenshot,
   runKeyboardByRef,
   runMouseByRef,
@@ -53,10 +66,12 @@ import {
   callHelper,
   checkGuiEndpoint,
   defaultGuiEndpoint,
+  type GuiBatchReply,
   type GuiReply,
   type GuiRequest,
   type GuiWindow,
   type HelperTransport,
+  refusalMessage,
   socketTransport,
 } from "./helper.ts";
 
@@ -366,12 +381,18 @@ export function registerGuiTools(
     (args, ctx) => windows(args, ctx, call, runSlot, refStore, deps.denyApps),
     advertise,
   );
+  node.registerTool(
+    guiBatchTool,
+    (args, ctx) => batch(args, ctx, runSlot, refStore, deps.denyApps),
+    advertise,
+  );
 }
 
 type ScreenshotArgs = z.output<typeof guiScreenshotTool.params>;
 type MouseArgs = z.output<typeof guiMouseTool.params>;
 type KeyboardArgs = z.output<typeof guiKeyboardTool.params>;
 type WindowsArgs = z.output<typeof guiWindowsTool.params>;
+type BatchArgs = z.output<typeof guiBatchTool.params>;
 
 /**
  * Screen-derived text: control characters stripped, so it can't forge a fence or a log line,
@@ -472,15 +493,42 @@ function formatWaitSuffix(
     : `; screen did not settle within ${res.elapsedMs}ms`;
 }
 
+type Waited =
+  | { ok: true; suffix: string; images?: ToolOutput["images"] }
+  | { ok: false; output: ToolOutput };
+
+/**
+ * The optional post-action wait, and the optional `screenshot: true`: the wait's own
+ * settled frame is returned instead of being thrown away (no second capture), and without
+ * a wait one guarded screenshot is taken in the same call.
+ */
 async function maybeWaitAfterAction(
   waitMode: "none" | "change" | "settle" | undefined,
   waitTimeoutMs: number | undefined,
   ctx: ToolContext,
   timeoutMs: number,
   call: ReturnType<typeof caller>,
-): Promise<{ ok: true; suffix: string } | { ok: false; output: ToolOutput }> {
+  wantShot = false,
+): Promise<Waited> {
   if (waitMode !== "change" && waitMode !== "settle") {
-    return { ok: true, suffix: "" };
+    if (!wantShot) return { ok: true, suffix: "" };
+    const r = await call({ op: "screenshot" }, ctx, timeoutMs, screenshotGuard);
+    if (!r.ok) {
+      if (ctx.signal.aborted) return { ok: false, output: cancelled() };
+      if (HARD_WAIT_REFUSAL_CODES.has(r.error.code)) {
+        return { ok: false, output: fail(r.error.code, r.error.message) };
+      }
+      return { ok: true, suffix: "; screenshot unavailable" };
+    }
+    if (r.reply.kind !== "screenshot") {
+      return { ok: true, suffix: "; screenshot unavailable" };
+    }
+    const file = await saveCapture(ctx.callId, r.reply.shot.bytes);
+    return {
+      ok: true,
+      suffix: ` (screenshot ${r.reply.shot.width}×${r.reply.shot.height} attached)`,
+      images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
+    };
   }
   const waitBudget = Math.max(timeoutMs, (waitTimeoutMs ?? 3_000) + 2_000);
   const res = await call(
@@ -503,7 +551,30 @@ async function maybeWaitAfterAction(
   if (res.reply.kind !== "wait_screen") {
     return { ok: true, suffix: "" };
   }
-  return { ok: true, suffix: formatWaitSuffix(waitMode, res.reply) };
+  const suffix = formatWaitSuffix(waitMode, res.reply);
+  if (wantShot && res.reply.bytes !== undefined) {
+    const file = await saveCapture(ctx.callId, res.reply.bytes);
+    return {
+      ok: true,
+      suffix: `${suffix} (screenshot ${res.reply.width}×${res.reply.height} attached)`,
+      images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
+    };
+  }
+  return { ok: true, suffix };
+}
+
+/** An action's output with the wait suffix and any screenshot attached. */
+function withWaited(
+  out: ToolOutput,
+  waited: { suffix: string; images?: ToolOutput["images"] },
+): ToolOutput {
+  return {
+    ...out,
+    output: `${out.output}${waited.suffix}`,
+    ...(waited.images !== undefined && waited.images.length > 0
+      ? { images: [...(out.images ?? []), ...waited.images] }
+      : {}),
+  };
 }
 
 async function screenshot(
@@ -701,11 +772,10 @@ async function mouse(
       ctx,
       timeoutMs,
       call,
+      args.screenshot === true,
     );
     if (!waited.ok) return waited.output;
-    return waited.suffix
-      ? { ...out, output: `${out.output}${waited.suffix}` }
-      : out;
+    return withWaited(out, waited);
   }
   const missing = checkMouse(args);
   if (missing) return missing;
@@ -737,12 +807,16 @@ async function mouse(
     ctx,
     timeoutMs,
     call,
+    args.screenshot === true,
   );
   if (!waited.ok) return waited.output;
-  return {
-    status: "ok",
-    output: `${describeMouse({ ...args, action: injectAction })}; pointer now at (${r.reply.x}, ${r.reply.y})${waited.suffix}`,
-  };
+  return withWaited(
+    {
+      status: "ok",
+      output: `${describeMouse({ ...args, action: injectAction })}; pointer now at (${r.reply.x}, ${r.reply.y})`,
+    },
+    waited,
+  );
 }
 
 function checkKeyboard(args: KeyboardArgs): ToolOutput | null {
@@ -807,11 +881,10 @@ async function keyboard(
       ctx,
       timeoutMs,
       call,
+      args.screenshot === true,
     );
     if (!waited.ok) return waited.output;
-    return waited.suffix
-      ? { ...out, output: `${out.output}${waited.suffix}` }
-      : out;
+    return withWaited(out, waited);
   }
   const r = await call(
     {
@@ -836,9 +909,10 @@ async function keyboard(
     ctx,
     timeoutMs,
     call,
+    args.screenshot === true,
   );
   if (!waited.ok) return waited.output;
-  return { status: "ok", output: `${describeKeyboard(args)}${waited.suffix}` };
+  return withWaited({ status: "ok", output: describeKeyboard(args) }, waited);
 }
 
 /** Rows kept from a list before it is cut, and the text budget it is cut to. */
@@ -863,54 +937,54 @@ async function windows(
       }),
     );
   }
-  if (args.mode === "focus") {
+  if (args.mode === "focus" || args.mode === "arrange") {
     const targetId = args.window;
     if (targetId === undefined) {
       return fail(
         "missing_window",
-        "window: mode='focus' requires a window id from gui_windows(mode='list')",
+        `window: mode='${args.mode}' requires a window id from gui_windows(mode='list')`,
+      );
+    }
+    const state = args.state;
+    if (args.mode === "arrange" && state === undefined) {
+      return fail(
+        "missing_state",
+        "state: mode='arrange' requires 'maximize' or 'fullscreen'",
       );
     }
     return runSlot(ctx, timeoutMs, async (exchange) => {
-      // SEC-40 node-side pre-check in the same serialized slot before issuing focus_window.
-      const listed = await callHelper(
-        { id: randomUUID(), op: "windows" },
+      // SEC-40 node-side pre-check in the same serialized slot before issuing the action.
+      const refused = await preCheckTargetWindow(exchange, targetId, denyApps);
+      if (refused !== null) return refused;
+      const acted = await callHelper(
+        args.mode === "arrange" && state !== undefined
+          ? { id: randomUUID(), op: "arrange_window", window: targetId, state }
+          : { id: randomUUID(), op: "focus_window", window: targetId },
         exchange,
       );
-      if (!listed.ok) return fail(listed.error.code, listed.error.message);
-      if (listed.reply.kind !== "windows") return badReply();
-      const matches = listed.reply.windows.filter((w) => w.id === targetId);
-      if (matches.length === 0) {
-        return fail("window_not_found", "gui: no such window");
-      }
-      if (matches.length > 1) {
-        return fail("gui_refused", "gui: ambiguous window id");
-      }
-      const target = matches[0];
-      if (target === undefined || windowIsProtected(target, denyApps)) {
-        return fail(
-          "gui_protected_app",
-          "gui: that window belongs to a password manager or banking app",
-        );
-      }
-      const focused = await callHelper(
-        { id: randomUUID(), op: "focus_window", window: targetId },
-        exchange,
-      );
-      // Focusing/scrolling invalidates all snapshotted element refs for this bot scope.
+      // Focusing/arranging invalidates all snapshotted element refs for this bot scope.
       refStore.clearScope(scopeKey);
-      if (!focused.ok) return fail(focused.error.code, focused.error.message);
-      if (focused.reply.kind !== "focus_window") return badReply();
-      const w = focused.reply.window;
+      if (!acted.ok) return fail(acted.error.code, acted.error.message);
+      if (
+        acted.reply.kind !== "focus_window" &&
+        acted.reply.kind !== "arrange_window"
+      ) {
+        return badReply();
+      }
+      const w = acted.reply.window;
       if (windowIsProtected(w, denyApps)) {
         return fail(
           "gui_protected_app",
           "gui: that window belongs to a password manager or banking app",
         );
       }
+      const verb =
+        acted.reply.kind === "arrange_window"
+          ? `arranged (${state ?? "maximize"})`
+          : "focused";
       return {
         status: "ok",
-        output: `focused [${clean(w.id, 64)}] ${clean(w.app, 120) || "app"} — ${clean(w.title, 300) || "(untitled)"} at (${w.x}, ${w.y}), ${w.width}×${w.height}`,
+        output: `${verb} [${clean(w.id, 64)}] ${clean(w.app, 120) || "app"} — ${clean(w.title, 300) || "(untitled)"}${windowStateNote(w)} at (${w.x}, ${w.y}), ${w.width}×${w.height}`,
       };
     });
   }
@@ -936,7 +1010,7 @@ async function windows(
     const title = isProtected
       ? "(protected app: title hidden, not controllable)"
       : clean(w.title, 300) || "(untitled)";
-    const state = `${w.focused ? " (focused)" : ""}${w.minimized ? " (minimized)" : ""}`;
+    const state = `${w.focused ? " (focused)" : ""}${w.minimized ? " (minimized)" : ""}${windowStateNote(w)}`;
     const idPrefix = isProtected ? "" : `[${clean(w.id, 64)}] `;
     lines.push(
       `- ${idPrefix}${clean(w.app, 120) || "app"} — ${title}${state} at (${w.x}, ${w.y}), ${w.width}×${w.height}`,
@@ -956,4 +1030,307 @@ async function windows(
     output: text,
     ...(truncated ? { truncated: true } : {}),
   };
+}
+
+/** Compositor geometry state, where the source reports it. */
+function windowStateNote(w: GuiWindow): string {
+  return `${w.fullscreen === true ? " (fullscreen)" : ""}${w.floating === true ? " (floating)" : ""}`;
+}
+
+/** SEC-40 node-side check of a window the model names: exactly one, and not protected. */
+async function preCheckTargetWindow(
+  exchange: HelperExchange,
+  targetId: string,
+  denyApps: readonly string[],
+): Promise<ToolOutput | null> {
+  const listed = await callHelper(
+    { id: randomUUID(), op: "windows" },
+    exchange,
+  );
+  if (!listed.ok) return fail(listed.error.code, listed.error.message);
+  if (listed.reply.kind !== "windows") return badReply();
+  const matches = listed.reply.windows.filter((w) => w.id === targetId);
+  if (matches.length === 0) {
+    return fail("window_not_found", "gui: no such window");
+  }
+  if (matches.length > 1) {
+    return fail("gui_refused", "gui: ambiguous window id");
+  }
+  const target = matches[0];
+  if (target === undefined || windowIsProtected(target, denyApps)) {
+    return fail(
+      "gui_protected_app",
+      "gui: that window belongs to a password manager or banking app",
+    );
+  }
+  return null;
+}
+
+// ── gui_batch ──────────────────────────────────────────────────────────────────
+
+/** Extra rule-only messages for codes only a batch stops with. */
+const BATCH_STOP_MESSAGES: Record<string, string> = {
+  batch_deadline: "gui: the batch hit its execution deadline",
+  aborted: "gui: the call was cancelled",
+};
+
+function batchStopMessage(code: string): string {
+  return BATCH_STOP_MESSAGES[code] ?? refusalMessage(code);
+}
+
+const plural = (n: number, one: string, many = `${one}s`) =>
+  `${n} ${n === 1 ? one : many}`;
+
+/** Counts only: typed text is never repeated (H-05 review L4, SEC-40). */
+export function describeBatchCounts(reply: GuiBatchReply): string {
+  const c = reply.counts;
+  const parts: string[] = [];
+  if (c.clicks > 0) parts.push(plural(c.clicks, "click"));
+  if (c.strokes > 0) {
+    parts.push(`${plural(c.strokes, "stroke")}/${c.strokePoints} pts`);
+  }
+  if (c.moves > 0) parts.push(plural(c.moves, "move"));
+  if (c.scrolls > 0) parts.push(plural(c.scrolls, "scroll"));
+  if (c.keys > 0) parts.push(plural(c.keys, "key"));
+  if (c.typedChars > 0) parts.push(`typed ${plural(c.typedChars, "char")}`);
+  if (c.focuses > 0) parts.push(plural(c.focuses, "focus", "focuses"));
+  if (c.arranges > 0) parts.push(plural(c.arranges, "arrange"));
+  if (c.waits > 0) parts.push(plural(c.waits, "wait"));
+  if (c.sleeps > 0) parts.push(plural(c.sleeps, "sleep"));
+  const detail = parts.length > 0 ? ` (${parts.join(", ")})` : "";
+  return `ran ${reply.completed}/${reply.total} steps${detail} in ${reply.elapsedMs}ms`;
+}
+
+function describeBatchFinal(reply: GuiBatchReply): string {
+  const f = reply.final;
+  if (f === undefined || f.error !== undefined) return "";
+  if (f.mode === "change") {
+    return f.changed === true
+      ? `; screen changed in ${f.elapsedMs ?? 0}ms (${f.diffPct ?? 0}% diff)`
+      : `; screen unchanged after ${f.elapsedMs ?? 0}ms`;
+  }
+  if (f.mode === "settle") {
+    return f.settled === true
+      ? `; screen settled in ${f.elapsedMs ?? 0}ms`
+      : `; screen did not settle within ${f.elapsedMs ?? 0}ms`;
+  }
+  return "";
+}
+
+/**
+ * SEC-40 node-side pre-check: every absolute point (after the grid transform) is off
+ * protected windows, named windows are not protected, a position-less scroll and early
+ * keystrokes follow the single-action guards. The helper repeats all of it, plus the
+ * window-relative points, per step.
+ */
+function batchGuard(
+  args: BatchArgs,
+  listed: readonly GuiWindow[],
+  denyApps: readonly string[],
+): { code: string; message: string } | null {
+  const visible = listed.filter((w) => !w.minimized);
+  const isProt = (w: GuiWindow) => windowIsProtected(w, denyApps);
+  const transform = resolveTransform(args.transform);
+  const onProtected = {
+    code: "gui_protected_app",
+    message: "gui: a batch point is on a password manager or banking app",
+  };
+  const offScreen = {
+    code: "out_of_bounds",
+    message: "gui: a batch point is outside the screen",
+  };
+  const hits = (x: number, y: number) => {
+    const top = windowAt(visible, x, y);
+    return top !== undefined && isProt(top);
+  };
+  for (const step of args.steps) {
+    if ("window" in step && typeof step.window === "string") {
+      const named = listed.find((w) => w.id === step.window);
+      if (named !== undefined && isProt(named)) {
+        return {
+          code: "gui_protected_app",
+          message:
+            "gui: that window belongs to a password manager or banking app",
+        };
+      }
+    }
+    if (step.do === "stroke") {
+      if (step.window !== undefined) continue;
+      for (const [x = 0, y = 0] of step.points) {
+        const p = resolveAbsolute(x, y, transform);
+        if (p === null) return offScreen;
+        if (hits(p.x, p.y)) return onProtected;
+      }
+      continue;
+    }
+    if (step.do !== "move" && step.do !== "click" && step.do !== "scroll") {
+      continue;
+    }
+    const spec = targetOf(step, step.do !== "scroll");
+    if (isProblem(spec)) return spec;
+    if (spec.kind === "absolute") {
+      const p = resolveAbsolute(spec.x, spec.y, transform);
+      if (p === null) return offScreen;
+      if (hits(p.x, p.y)) return onProtected;
+    } else if (spec.kind === "none" && visible.some(isProt)) {
+      return { code: "gui_protected_app", message: ON_SCREEN };
+    }
+  }
+  if (keyboardBeforeFocusChange(args.steps)) {
+    const refusal = keyboardGuard(visible, isProt);
+    if (refusal !== null)
+      return { code: "gui_protected_app", message: refusal };
+  }
+  return null;
+}
+
+async function batch(
+  args: BatchArgs,
+  ctx: ToolContext,
+  runSlot: ReturnType<typeof slotRunner>,
+  refStore: RefStore,
+  denyApps: readonly string[],
+): Promise<ToolOutput> {
+  const problem = checkGuiBatch(args.steps);
+  if (problem !== null) return fail(problem.code, problem.message);
+  const scopeKey = guiA11yScope(ctx.bot);
+  const fin = args.final;
+  const finalWait =
+    fin?.wait === "change" || fin?.wait === "settle" ? fin.wait : undefined;
+  const wantShot = fin?.screenshot === true || fin?.annotate === true;
+  const deadlineMs = args.timeoutMs ?? DEFAULT_BATCH_DEADLINE_MS;
+  // The steps' own deadline, the final wait, a capture, and transport headroom.
+  const exchangeMs =
+    deadlineMs +
+    (finalWait !== undefined ? (fin?.waitTimeoutMs ?? 3_000) : 0) +
+    (wantShot ? 5_000 : 0) +
+    5_000;
+  ctx.progress("status", `running ${plural(args.steps.length, "GUI step")}`);
+  return runSlot(ctx, exchangeMs, async (exchange) => {
+    const listed = await callHelper(
+      { id: randomUUID(), op: "windows" },
+      exchange,
+    );
+    if (!listed.ok) return fail(listed.error.code, listed.error.message);
+    if (listed.reply.kind !== "windows") return badReply();
+    const refused = batchGuard(args, listed.reply.windows, denyApps);
+    if (refused !== null) return fail(refused.code, refused.message);
+
+    const r = await callHelper(
+      {
+        id: randomUUID(),
+        op: "batch",
+        steps: args.steps,
+        pace: args.pace,
+        ...(args.transform !== undefined ? { transform: args.transform } : {}),
+        timeoutMs: deadlineMs,
+        ...(finalWait !== undefined || wantShot
+          ? {
+              final: {
+                ...(finalWait !== undefined ? { wait: finalWait } : {}),
+                ...(fin?.waitTimeoutMs !== undefined
+                  ? { waitTimeoutMs: fin.waitTimeoutMs }
+                  : {}),
+                ...(wantShot ? { screenshot: true } : {}),
+              },
+            }
+          : {}),
+      },
+      exchange,
+    );
+    if (!r.ok) return fail(r.error.code, r.error.message);
+    if (r.reply.kind !== "batch") return badReply();
+    const reply = r.reply;
+    const c = reply.counts;
+    if (
+      c.focuses > 0 ||
+      c.arranges > 0 ||
+      c.clicks > 0 ||
+      c.strokes > 0 ||
+      c.scrolls > 0
+    ) {
+      // The UI moved under any snapshotted refs: they are stale now.
+      refStore.clearScope(scopeKey);
+    }
+    const summary = describeBatchCounts(reply);
+    const arranged = reply.arranged
+      .map(
+        (a) =>
+          `; arranged [${clean(a.id, 64)}] ${a.state} at (${a.x}, ${a.y}), ${a.width}×${a.height}`,
+      )
+      .join("");
+    if (reply.stopped !== undefined) {
+      const { step, code } = reply.stopped;
+      return {
+        status: "error",
+        output: `${summary}${arranged}`,
+        error: {
+          code,
+          message: `gui_batch: stopped at step ${step}/${reply.total}: ${code} — ${batchStopMessage(code)}; ${summary}`,
+        },
+      };
+    }
+    const f = reply.final;
+    if (f?.error !== undefined) {
+      if (HARD_WAIT_REFUSAL_CODES.has(f.error)) {
+        return {
+          status: "error",
+          output: `${summary}${arranged}`,
+          error: {
+            code: f.error,
+            message: `${summary}; final screenshot refused: ${batchStopMessage(f.error)}`,
+          },
+        };
+      }
+      return {
+        status: "ok",
+        output: `${summary}${arranged}; final screenshot unavailable`,
+      };
+    }
+    let images: ToolOutput["images"];
+    let note = "";
+    if (wantShot && f?.bytes !== undefined) {
+      let png = f.bytes;
+      if (fin?.annotate === true) {
+        const snap = await refreshGuiSnapshot(
+          exchange,
+          refStore,
+          denyApps,
+          scopeKey,
+        );
+        if (snap !== null) {
+          if (
+            snap.error !== undefined &&
+            HARD_WAIT_REFUSAL_CODES.has(snap.error.code)
+          ) {
+            return {
+              status: "error",
+              output: `${summary}${arranged}`,
+              error: {
+                code: snap.error.code,
+                message: `${summary}; final screenshot refused: ${snap.error.message}`,
+              },
+            };
+          }
+        } else {
+          const annotated = annotateGuiScreenshot(png, refStore, {
+            scopeKey,
+            annotate: true,
+          });
+          if (annotated.ok) {
+            png = annotated.png;
+            note = annotated.note;
+          }
+        }
+      }
+      const file = await saveCapture(ctx.callId, png);
+      images = [{ path: file, mediaType: "image/png", name: "screenshot.png" }];
+      note = ` (screenshot ${f.width ?? 0}×${f.height ?? 0} attached${note})`;
+    }
+    return {
+      status: "ok",
+      output: `${summary}${arranged}${describeBatchFinal(reply)}${note}`,
+      ...(images !== undefined ? { images } : {}),
+    };
+  });
 }

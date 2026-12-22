@@ -21,10 +21,17 @@ import {
   MAX_REFS_HARD,
 } from "../a11y/index.ts";
 import {
+  GUI_ARRANGE_STATES,
   GUI_BUTTONS,
   GUI_KEYBOARD_ACTIONS,
   GUI_MOUSE_INJECT_ACTIONS,
+  GUI_PACES,
+  type GuiArrangeState,
+  GuiBatchStepSchema,
+  GuiBatchTransformSchema,
   KEY_RE,
+  MAX_BATCH_DEADLINE_MS,
+  MAX_BATCH_STEPS,
   MAX_COORD,
   MAX_GUI_TYPE_CHARS,
   MAX_HELPER_LINE_BYTES,
@@ -33,6 +40,8 @@ import {
   MAX_LISTED,
   MAX_MOVE_MS,
   MAX_SCROLL,
+  MAX_WAIT_TIMEOUT_MS,
+  MIN_WAIT_TIMEOUT_MS,
 } from "./def.ts";
 import { FrameBufferManager } from "./frame-buffer.ts";
 import { filterGuiA11yNodes, windowIsProtected } from "./guard.ts";
@@ -44,6 +53,7 @@ import type {
   GuiBackendError,
 } from "./helper-backend.ts";
 import { GuiBackendError as BackendError } from "./helper-backend.ts";
+import { runBatch } from "./helper-batch.ts";
 import { OverrideMonitor } from "./override.ts";
 
 const idSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
@@ -130,6 +140,39 @@ const requestSchema = z.discriminatedUnion("op", [
     maxBytes: z.number().int().min(16_384).max(393_216).optional(),
   }),
   z.object({ id: idSchema, op: z.literal("preview_stop") }),
+  z.object({
+    id: idSchema,
+    op: z.literal("arrange_window"),
+    window: displaySchema,
+    state: z.enum(GUI_ARRANGE_STATES),
+  }),
+  // gui_batch: the caps are the node's own (`def.ts`), and the whole-batch caps
+  // (stroke points, typed characters, sleep, Escape gap) are re-checked by `runBatch`.
+  z.object({
+    id: idSchema,
+    op: z.literal("batch"),
+    steps: z.array(GuiBatchStepSchema).min(1).max(MAX_BATCH_STEPS),
+    pace: z.enum(GUI_PACES).optional(),
+    transform: GuiBatchTransformSchema.optional(),
+    timeoutMs: z
+      .number()
+      .int()
+      .min(1_000)
+      .max(MAX_BATCH_DEADLINE_MS)
+      .optional(),
+    final: z
+      .object({
+        wait: z.enum(["none", "change", "settle"]).optional(),
+        waitTimeoutMs: z
+          .number()
+          .int()
+          .min(MIN_WAIT_TIMEOUT_MS)
+          .max(MAX_WAIT_TIMEOUT_MS)
+          .optional(),
+        screenshot: z.boolean().optional(),
+      })
+      .optional(),
+  }),
 ]);
 
 export interface HelperA11yProvider {
@@ -468,54 +511,51 @@ async function dispatch(
     }
     case "focus_window": {
       await checkPointerOverride(backend, override);
-      if (backend.focusWindow === undefined) {
-        throw new BackendError("unsupported", "focus_window unavailable");
-      }
-      // SEC-40 helper-side pre-check before touching backend focus IPC.
-      const listed = await backend.windows();
-      const matches = listed.windows.filter((w) => w.id === request.window);
-      if (matches.length === 0) {
-        throw new BackendError("window_not_found", "window not found");
-      }
-      if (matches.length > 1) {
-        throw new BackendError("unsupported", "duplicate window id");
-      }
-      const target = matches[0];
-      if (target === undefined || windowIsProtected(target, denyApps)) {
-        throw new BackendError(
-          "gui_protected_app",
-          "target window is protected",
-        );
-      }
-      let focused: GuiWindow;
-      try {
-        focused = await backend.focusWindow(request.window, denyApps);
-      } finally {
-        // Focusing/scrolling invalidates all cached frames unconditionally.
-        frameBuffer.purge();
-      }
-      if (windowIsProtected(focused, denyApps)) {
-        throw new BackendError(
-          "gui_protected_app",
-          "focused window is protected",
-        );
-      }
-      const after = await backend.windows();
-      if (
-        after.windows
-          .filter((w) => !w.minimized)
-          .some((w) => windowIsProtected(w, denyApps))
-      ) {
-        throw new BackendError(
-          "gui_protected_app",
-          "protected window revealed after focus",
-        );
-      }
+      const focused = await guardedFocus(
+        backend,
+        denyApps,
+        frameBuffer,
+        request.window,
+      );
       return {
         id: request.id,
         ok: true,
         window: focused,
       };
+    }
+    case "arrange_window": {
+      await checkPointerOverride(backend, override);
+      const arranged = await guardedArrange(
+        backend,
+        denyApps,
+        frameBuffer,
+        request.window,
+        request.state,
+      );
+      return { id: request.id, ok: true, window: arranged };
+    }
+    case "batch": {
+      return await runBatch(request, {
+        backend,
+        override,
+        denyApps,
+        frameBuffer,
+        signal,
+        focusWindow: async (windowId) => {
+          assertOverrideAllowed(override);
+          return await guardedFocus(backend, denyApps, frameBuffer, windowId);
+        },
+        arrangeWindow: async (windowId, state) => {
+          assertOverrideAllowed(override);
+          return await guardedArrange(
+            backend,
+            denyApps,
+            frameBuffer,
+            windowId,
+            state,
+          );
+        },
+      });
     }
     case "a11y_tree": {
       const listed = await backend.windows();
@@ -672,6 +712,94 @@ async function dispatch(
       return { id: request.id, ok: true };
     }
   }
+}
+
+/** SEC-40 helper-side checks around a window id: exactly one, and not protected. */
+async function assertTargetWindow(
+  backend: GuiBackend,
+  denyApps: readonly string[],
+  windowId: string,
+): Promise<void> {
+  const listed = await backend.windows();
+  const matches = listed.windows.filter((w) => w.id === windowId);
+  if (matches.length === 0) {
+    throw new BackendError("window_not_found", "window not found");
+  }
+  if (matches.length > 1) {
+    throw new BackendError("unsupported", "duplicate window id");
+  }
+  const target = matches[0];
+  if (target === undefined || windowIsProtected(target, denyApps)) {
+    throw new BackendError("gui_protected_app", "target window is protected");
+  }
+}
+
+/** After a focus/arrange: the window itself and everything now visible re-checked. */
+async function assertNothingRevealed(
+  backend: GuiBackend,
+  denyApps: readonly string[],
+  window: GuiWindow,
+): Promise<void> {
+  if (windowIsProtected(window, denyApps)) {
+    throw new BackendError("gui_protected_app", "focused window is protected");
+  }
+  const after = await backend.windows();
+  if (
+    after.windows
+      .filter((w) => !w.minimized)
+      .some((w) => windowIsProtected(w, denyApps))
+  ) {
+    throw new BackendError(
+      "gui_protected_app",
+      "protected window revealed after focus",
+    );
+  }
+}
+
+/** The `focus_window` op's guarded focus, shared with batch `focus` steps. */
+async function guardedFocus(
+  backend: GuiBackend,
+  denyApps: readonly string[],
+  frameBuffer: FrameBufferManager,
+  windowId: string,
+): Promise<GuiWindow> {
+  if (backend.focusWindow === undefined) {
+    throw new BackendError("unsupported", "focus_window unavailable");
+  }
+  // SEC-40 helper-side pre-check before touching backend focus IPC.
+  await assertTargetWindow(backend, denyApps, windowId);
+  let focused: GuiWindow;
+  try {
+    focused = await backend.focusWindow(windowId, denyApps);
+  } finally {
+    // Focusing/scrolling invalidates all cached frames unconditionally.
+    frameBuffer.purge();
+  }
+  await assertNothingRevealed(backend, denyApps, focused);
+  return focused;
+}
+
+/** The `arrange_window` op's guarded canonical geometry, shared with batch `arrange`. */
+async function guardedArrange(
+  backend: GuiBackend,
+  denyApps: readonly string[],
+  frameBuffer: FrameBufferManager,
+  windowId: string,
+  state: GuiArrangeState,
+): Promise<GuiWindow> {
+  if (backend.arrangeWindow === undefined) {
+    throw new BackendError("unsupported", "arrange_window unavailable");
+  }
+  await assertTargetWindow(backend, denyApps, windowId);
+  let arranged: GuiWindow;
+  try {
+    arranged = await backend.arrangeWindow(windowId, state, denyApps);
+  } finally {
+    // A resized window invalidates every cached frame.
+    frameBuffer.purge();
+  }
+  await assertNothingRevealed(backend, denyApps, arranged);
+  return arranged;
 }
 
 /** A request that never finishes is dropped, so the helper keeps no stuck connection. */

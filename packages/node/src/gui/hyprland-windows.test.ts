@@ -288,6 +288,8 @@ describe("parseHyprlandWindowList", () => {
         height: 1028,
         focused: true,
         minimized: false,
+        fullscreen: false,
+        floating: false,
       },
       {
         id: "0x55b73d7be999",
@@ -299,6 +301,8 @@ describe("parseHyprlandWindowList", () => {
         height: 1920,
         focused: false,
         minimized: false,
+        fullscreen: false,
+        floating: false,
       },
     ]);
   });

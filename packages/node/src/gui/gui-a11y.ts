@@ -234,6 +234,51 @@ export async function runAnnotatedScreenshot(
     cleanDisplay: (name: string) => string;
   },
 ): Promise<ToolOutput> {
+  const refreshed = await refreshGuiSnapshot(
+    exchange,
+    refStore,
+    denyApps,
+    options.scopeKey,
+  );
+  if (refreshed !== null) return refreshed;
+
+  const shotRes = await callHelper(
+    {
+      id: randomUUID(),
+      op: "screenshot",
+      ...(options.display !== undefined ? { display: options.display } : {}),
+    },
+    exchange,
+  );
+  if (!shotRes.ok) return fail(shotRes.error.code, shotRes.error.message);
+  if (shotRes.reply.kind !== "screenshot") {
+    return fail("gui_bad_response", BAD_REPLY_MSG);
+  }
+  const { shot } = shotRes.reply;
+  const annotated = annotateGuiScreenshot(shot.bytes, refStore, {
+    scopeKey: options.scopeKey,
+    annotate: true,
+    ...(options.guideRef !== undefined ? { guideRef: options.guideRef } : {}),
+  });
+  if (!annotated.ok) return annotated.output;
+  const file = await options.savePng(annotated.png);
+  return {
+    status: "ok",
+    output: `screenshot of ${options.cleanDisplay(shot.display ?? "") || "the primary display"} (${shot.width}×${shot.height})${annotated.note}`,
+    images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
+  };
+}
+
+/**
+ * Refreshes the scope's accessibility snapshot (fresh refs for Set-of-Mark annotation),
+ * refusing while a protected app is on screen. `null` on success, else the failure.
+ */
+export async function refreshGuiSnapshot(
+  exchange: HelperExchange,
+  refStore: RefStore,
+  denyApps: readonly string[],
+  scopeKey: string,
+): Promise<ToolOutput | null> {
   const listed = await callHelper(
     { id: randomUUID(), op: "windows" },
     exchange,
@@ -261,37 +306,12 @@ export async function runAnnotatedScreenshot(
         })
       : [];
   refStore.putSnapshot({
-    scopeKey: options.scopeKey,
+    scopeKey,
     ...(viewport !== undefined ? { viewport } : {}),
     windows: headers,
     nodes: freshNodes,
   });
-
-  const shotRes = await callHelper(
-    {
-      id: randomUUID(),
-      op: "screenshot",
-      ...(options.display !== undefined ? { display: options.display } : {}),
-    },
-    exchange,
-  );
-  if (!shotRes.ok) return fail(shotRes.error.code, shotRes.error.message);
-  if (shotRes.reply.kind !== "screenshot") {
-    return fail("gui_bad_response", BAD_REPLY_MSG);
-  }
-  const { shot } = shotRes.reply;
-  const annotated = annotateGuiScreenshot(shot.bytes, refStore, {
-    scopeKey: options.scopeKey,
-    annotate: true,
-    ...(options.guideRef !== undefined ? { guideRef: options.guideRef } : {}),
-  });
-  if (!annotated.ok) return annotated.output;
-  const file = await options.savePng(annotated.png);
-  return {
-    status: "ok",
-    output: `screenshot of ${options.cleanDisplay(shot.display ?? "") || "the primary display"} (${shot.width}×${shot.height})${annotated.note}`,
-    images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
-  };
+  return null;
 }
 
 function pngPixelSize(

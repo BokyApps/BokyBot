@@ -835,6 +835,8 @@ describe("a11y/overlay", () => {
     expect(som.annotated).toBe(true);
     expect(som.width).toBe(450);
     expect(som.height).toBe(300);
+    // Opaque screenshots re-encode as 24-bit RGB (IHDR colour type 2), not RGBA.
+    expect(som.png[25]).toBe(2);
 
     const decoded = decodePngRgba(som.png);
     expect(decoded.ok).toBe(true);

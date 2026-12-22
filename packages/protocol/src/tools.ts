@@ -163,6 +163,7 @@ export const DEVICE_TOOL_NAMES = [
   "gui_mouse",
   "gui_keyboard",
   "gui_windows",
+  "gui_batch",
   "app_open",
   "desktop",
   "device_diagnostics",

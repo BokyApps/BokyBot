@@ -187,6 +187,8 @@ describe("parseUmbrielWindowList", () => {
         height: 1030,
         focused: true,
         minimized: false,
+        fullscreen: false,
+        floating: false,
       },
       {
         id: "562b2c98c130fba8d0f93a305dcd124d",
@@ -198,6 +200,8 @@ describe("parseUmbrielWindowList", () => {
         height: 1030,
         focused: false,
         minimized: false,
+        fullscreen: false,
+        floating: false,
       },
     ]);
   });

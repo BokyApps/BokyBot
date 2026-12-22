@@ -54,6 +54,30 @@ export type HyprlandFocusWindow = (
   timeoutMs: number,
 ) => Promise<void>;
 
+/**
+ * Injectable typed Hyprland `dispatch fullscreen <mode>` IPC action, acting on the active
+ * window: `0` toggles real fullscreen, `1` toggles maximize (Hyprland's own numbering).
+ */
+export type HyprlandFullscreen = (
+  mode: 0 | 1,
+  timeoutMs: number,
+) => Promise<void>;
+
+/**
+ * A client's fullscreen state, normalized: 0 none, 1 maximized, 2 fullscreen. Hyprland
+ * >= 0.42 reports the internal mode bitmask (1 maximize, 2 fullscreen, 3 both); older
+ * releases a boolean, read as fullscreen.
+ */
+export function hyprlandFullscreenMode(
+  value: number | boolean | undefined,
+): 0 | 1 | 2 {
+  if (value === undefined || value === false) return 0;
+  if (value === true) return 2;
+  if ((value & 2) !== 0) return 2;
+  if ((value & 1) !== 0) return 1;
+  return 0;
+}
+
 /** Narrowed `lstat` info checked before connecting to Hyprland's IPC socket. */
 export interface HyprlandSocketInfo {
   isSocket(): boolean;
@@ -357,6 +381,43 @@ export function focusHyprlandWindow(
       new GuiBackendError("unsupported", "invalid Hyprland window address"),
     );
   }
+  return dispatchHyprland(
+    socketPath,
+    `dispatch focuswindow address:${address}`,
+    "focuswindow",
+    timeoutMs,
+  );
+}
+
+/**
+ * Dispatches `dispatch fullscreen <0|1>` on the active window over Hyprland's verified
+ * UNIX socket. The mode is a typed literal, so nothing but these two commands is sent.
+ */
+export function hyprlandFullscreen(
+  socketPath: string,
+  mode: 0 | 1,
+  timeoutMs: number,
+): Promise<void> {
+  if (mode !== 0 && mode !== 1) {
+    return Promise.reject(
+      new GuiBackendError("unsupported", "invalid Hyprland fullscreen mode"),
+    );
+  }
+  return dispatchHyprland(
+    socketPath,
+    `dispatch fullscreen ${mode}`,
+    "fullscreen",
+    timeoutMs,
+  );
+}
+
+/** One fixed dispatch command; Hyprland answers `ok` or an error string. */
+function dispatchHyprland(
+  socketPath: string,
+  command: string,
+  what: string,
+  timeoutMs: number,
+): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     let settled = false;
     let received = 0;
@@ -387,7 +448,7 @@ export function focusHyprlandWindow(
         reject(
           new GuiBackendError(
             "unsupported",
-            "Hyprland focuswindow dispatch failed",
+            `Hyprland ${what} dispatch failed`,
           ),
         );
         return;
@@ -396,17 +457,15 @@ export function focusHyprlandWindow(
     };
 
     const timer = setTimeout(() => {
-      fail("Hyprland focuswindow timed out");
+      fail(`Hyprland ${what} timed out`);
     }, timeoutMs);
 
-    let pending: Uint8Array = encoder.encode(
-      `dispatch focuswindow address:${address}`,
-    );
+    let pending: Uint8Array = encoder.encode(command);
     const flush = (s: import("bun").Socket<undefined>) => {
       if (pending.byteLength === 0) return;
       const wrote = s.write(pending);
       if (wrote < 0) {
-        fail("Hyprland focuswindow write failed");
+        fail(`Hyprland ${what} write failed`);
         return;
       }
       pending = pending.subarray(wrote);
@@ -429,13 +488,13 @@ export function focusHyprlandWindow(
         data(_s, chunk) {
           received += chunk.byteLength;
           if (received > MAX_FOCUS_REPLY_BYTES) {
-            fail("Hyprland focuswindow reply exceeded size cap");
+            fail(`Hyprland ${what} reply exceeded size cap`);
             return;
           }
           chunks.push(new Uint8Array(chunk));
         },
         error() {
-          fail("Hyprland focuswindow socket error");
+          fail(`Hyprland ${what} socket error`);
         },
         close() {
           finish();
@@ -635,6 +694,10 @@ export function parseHyprlandWindowList(
       height: c.size[1],
       focused: activeAddress !== undefined && c.address === activeAddress,
       minimized: !isVisible,
+      ...(c.fullscreen !== undefined
+        ? { fullscreen: hyprlandFullscreenMode(c.fullscreen) === 2 }
+        : {}),
+      ...(c.floating !== undefined ? { floating: c.floating } : {}),
       stack: ordered.length - 1 - position,
     };
   });

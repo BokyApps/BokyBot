@@ -24,6 +24,7 @@ import {
 } from "./files/defs.ts";
 import {
   GUI_TOOL_NAMES,
+  guiBatchTool,
   guiKeyboardTool,
   guiMouseTool,
   guiScreenshotTool,
@@ -61,6 +62,7 @@ export {
 } from "./files/defs.ts";
 export {
   GUI_TOOL_NAMES,
+  guiBatchTool,
   guiKeyboardTool,
   guiMouseTool,
   guiScreenshotTool,
@@ -100,6 +102,7 @@ const BY_NAME: Record<DeviceToolName, ToolDef> = {
   gui_mouse: guiMouseTool,
   gui_keyboard: guiKeyboardTool,
   gui_windows: guiWindowsTool,
+  gui_batch: guiBatchTool,
   app_open: appOpenTool,
   desktop: desktopTool,
   device_diagnostics: deviceDiagnosticsTool,
@@ -111,7 +114,7 @@ export const DEVICE_TOOLS: readonly ToolDef[] = DEVICE_TOOL_NAMES.map(
 
 /**
  * RD-02: the tools that ask a person in every approval mode and taint the run as
- * `screen` — N-20's four GUI tools plus the desktop box. A 10-minute screen-control grant
+ * `screen` — N-20's host GUI tools (`gui_batch` included) plus the desktop box. A 10-minute screen-control grant
  * covers them (`approvals/service.ts`); nothing else does.
  */
 export const SCREEN_TOOL_NAMES = [
@@ -121,7 +124,7 @@ export const SCREEN_TOOL_NAMES = [
 
 /**
  * All tools covered by one unified computer-use `screen_session` approval (10 min):
- * the four host GUI tools, the desktop box, and `app_open`. `app_open` stays out of
+ * the host GUI tools (`gui_batch` included), the desktop box, and `app_open`. `app_open` stays out of
  * `SCREEN_TOOL_NAMES` so it is not forced to always-ask in Auto mode, yet once screen
  * control is approved for a task/conversation, launching apps never triggers a second prompt.
  */

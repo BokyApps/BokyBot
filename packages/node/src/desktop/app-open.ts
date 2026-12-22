@@ -161,9 +161,16 @@ export interface DesktopToolOptions {
   session?: () => Promise<DesktopSession>;
   /** Extra options for the default `desktopSession`. */
   sessionOptions?: DesktopSessionOptions;
-  /** How long a launcher may run before it counts as started. Default 1500 ms. */
+  /** How long a launcher may run before it counts as started. Default 500 ms. */
   launchGraceMs?: number;
 }
+
+/**
+ * How long a launcher may run before it counts as started. A launcher that fails (a bad
+ * .desktop file, no display) exits within a few hundred ms; waiting longer only delays every
+ * successful launch (Skydive latency), and the caller verifies the window anyway.
+ */
+export const DEFAULT_LAUNCH_GRACE_MS = 500;
 
 interface LaunchSpec {
   file: string;
@@ -795,7 +802,7 @@ export function registerDesktopTools(
           env: source,
           ...options.sessionOptions,
         })),
-    launchGraceMs: options.launchGraceMs ?? 1500,
+    launchGraceMs: options.launchGraceMs ?? DEFAULT_LAUNCH_GRACE_MS,
   };
   node.registerTool(appOpenTool, (args, ctx) => runAppOpen(args, ctx, deps));
 }

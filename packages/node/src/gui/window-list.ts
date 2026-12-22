@@ -64,6 +64,9 @@ const wireWindow = z.object({
   height: geometry,
   focused: z.boolean().optional(),
   minimized: z.boolean().optional(),
+  /** Compositor-reported state, passed through where the source knows it. */
+  fullscreen: z.boolean().optional(),
+  floating: z.boolean().optional(),
   monitor: z.number().int().min(0).max(1024).optional(),
   /** 0 is the bottom of the stack; a higher number is nearer the top. */
   stack: z.number().int().min(0).max(1_000_000).optional(),
@@ -156,6 +159,10 @@ function toWindow(window: WireWindow): GuiWindow | null {
     height: y.size,
     focused: window.focused === true,
     minimized: window.minimized === true,
+    ...(window.fullscreen !== undefined
+      ? { fullscreen: window.fullscreen }
+      : {}),
+    ...(window.floating !== undefined ? { floating: window.floating } : {}),
   };
 }
 

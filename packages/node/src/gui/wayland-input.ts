@@ -17,8 +17,10 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
   GuiBackendError,
+  type InputOptions,
   type KeyboardRequest,
   type MouseRequest,
+  type StrokeRequest,
 } from "./helper-backend.ts";
 import type { UmbrielDisplay } from "./umbriel-windows.ts";
 
@@ -68,6 +70,14 @@ const DEFAULT_ROUNDTRIP_TIMEOUT_MS = 5_000;
 const DEFAULT_MOVE_SETTLE_MS = 20;
 const DEFAULT_PRESS_HOLD_MS = 35;
 const DEFAULT_DOUBLE_CLICK_GAP_MS = 50;
+/** `pace: "fast"` click timings: just enough for the compositor to see move → press → release. */
+const FAST_MOVE_SETTLE_MS = 6;
+const FAST_PRESS_HOLD_MS = 12;
+/** Hold after a stroke's button press, so the app registers a press before the first motion. */
+const STROKE_PRESS_HOLD_MS = 16;
+const FAST_STROKE_PRESS_HOLD_MS = 12;
+/** Points streamed between two `wl_display.sync` roundtrips during a stroke. */
+const STROKE_ROUNDTRIP_EVERY = 8;
 
 /** Evdev pointer button codes matching `wayland-backend.ts`. */
 const EVDEV_BUTTON: Record<"left" | "right" | "middle", number> = {
@@ -850,10 +860,24 @@ function layoutBounds(
 
 // ── Virtual input client ──────────────────────────────────────────────────────
 
+/** Per-point stroke hooks; `beforePoint` may throw to abort (the button is still released). */
+export interface VirtualStrokeHooks {
+  beforePoint?(x: number, y: number, index: number): Promise<void>;
+  afterPoint?(x: number, y: number, index: number): void;
+}
+
 export interface WaylandVirtualInputClient {
   mouse(
     request: MouseRequest,
     displays: readonly UmbrielDisplay[],
+    options?: InputOptions,
+  ): Promise<{ x: number; y: number }>;
+  /** A polyline with `button` held; released (with a roundtrip) in `finally`. Optional for fakes. */
+  stroke?(
+    request: StrokeRequest,
+    displays: readonly UmbrielDisplay[],
+    hooks?: VirtualStrokeHooks,
+    options?: InputOptions,
   ): Promise<{ x: number; y: number }>;
   keyboard(request: KeyboardRequest): Promise<void>;
   close(): void;
@@ -923,7 +947,15 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
   async mouse(
     request: MouseRequest,
     displays: readonly UmbrielDisplay[],
+    options?: InputOptions,
   ): Promise<{ x: number; y: number }> {
+    const fast = options?.pace === "fast";
+    const moveSettleMs = fast
+      ? Math.min(this.moveSettleMs, FAST_MOVE_SETTLE_MS)
+      : this.moveSettleMs;
+    const pressHoldMs = fast
+      ? Math.min(this.pressHoldMs, FAST_PRESS_HOLD_MS)
+      : this.pressHoldMs;
     const bounds = layoutBounds(displays);
     if (bounds === null) {
       throw new GuiBackendError(
@@ -951,8 +983,8 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
           const repeat = request.action === "double_click" ? 2 : 1;
           this.sendPointerMove(x, y, displays, bounds);
           await this.roundtrip();
-          if (this.moveSettleMs > 0) {
-            await this.sleepImpl(this.moveSettleMs);
+          if (moveSettleMs > 0) {
+            await this.sleepImpl(moveSettleMs);
           }
           for (let i = 0; i < repeat; i += 1) {
             if (i > 0 && this.doubleClickGapMs > 0) {
@@ -960,8 +992,8 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
             }
             this.sendPointerButton(button, 1);
             await this.roundtrip();
-            if (this.pressHoldMs > 0) {
-              await this.sleepImpl(this.pressHoldMs);
+            if (pressHoldMs > 0) {
+              await this.sleepImpl(pressHoldMs);
             }
             this.sendPointerButton(button, 0);
             await this.roundtrip();
@@ -971,40 +1003,30 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
         case "drag": {
           const toX = request.toX ?? x;
           const toY = request.toY ?? y;
-          if (
-            displayAt(displays, x, y) === undefined ||
-            displayAt(displays, toX, toY) === undefined
-          ) {
-            throw new GuiBackendError(
-              "out_of_bounds",
-              "a drag endpoint is outside every display",
-            );
+          // A drag is a two-point stroke, interpolated so the app sees motion.
+          const steps = Math.max(
+            1,
+            Math.min(30, Math.round((request.durationMs ?? 120) / 16)),
+          );
+          const intervalMs =
+            steps > 1 && (request.durationMs ?? 0) > 0
+              ? Math.min(20, Math.round((request.durationMs ?? 0) / steps))
+              : 0;
+          const points = [{ x, y }];
+          for (let step = 1; step <= steps; step += 1) {
+            const t = step / steps;
+            points.push({
+              x: Math.round(x + (toX - x) * t),
+              y: Math.round(y + (toY - y) * t),
+            });
           }
-          const button = EVDEV_BUTTON[request.button];
-          this.sendPointerMove(x, y, displays, bounds);
-          this.sendPointerButton(button, 1);
-          try {
-            const steps = Math.max(
-              1,
-              Math.min(30, Math.round((request.durationMs ?? 120) / 16)),
-            );
-            const intervalMs =
-              steps > 1 && (request.durationMs ?? 0) > 0
-                ? Math.min(20, Math.round((request.durationMs ?? 0) / steps))
-                : 0;
-            for (let step = 1; step <= steps; step += 1) {
-              if (intervalMs > 0) {
-                await this.sleepImpl(intervalMs);
-              }
-              const t = step / steps;
-              const curX = Math.round(x + (toX - x) * t);
-              const curY = Math.round(y + (toY - y) * t);
-              this.sendPointerMoveUnchecked(curX, curY, bounds);
-            }
-          } finally {
-            this.sendPointerButton(button, 0);
-          }
-          break;
+          return await this.runStroke(
+            { points, button: request.button, stepMs: intervalMs },
+            displays,
+            bounds,
+            undefined,
+            options,
+          );
         }
         case "scroll": {
           if (request.x !== undefined && request.y !== undefined) {
@@ -1029,6 +1051,105 @@ export class WaylandVirtualInput implements WaylandVirtualInputClient {
       }
       throw error;
     }
+  }
+
+  async stroke(
+    request: StrokeRequest,
+    displays: readonly UmbrielDisplay[],
+    hooks?: VirtualStrokeHooks,
+    options?: InputOptions,
+  ): Promise<{ x: number; y: number }> {
+    const bounds = layoutBounds(displays);
+    if (bounds === null) {
+      throw new GuiBackendError(
+        "unsupported",
+        "no enabled display for pointer",
+      );
+    }
+    // A refusal thrown by the caller's hooks is not a socket failure: keep the connection.
+    let hookError: unknown;
+    const guarded: VirtualStrokeHooks | undefined =
+      hooks === undefined
+        ? undefined
+        : {
+            beforePoint: async (x, y, index) => {
+              try {
+                await hooks.beforePoint?.(x, y, index);
+              } catch (error) {
+                hookError = error;
+                throw error;
+              }
+            },
+            afterPoint: (x, y, index) => hooks.afterPoint?.(x, y, index),
+          };
+    try {
+      await this.ensurePointer();
+      return await this.runStroke(request, displays, bounds, guarded, options);
+    } catch (error) {
+      if (hookError !== undefined && error === hookError) throw error;
+      if (!(error instanceof GuiBackendError) || error.code === "no_backend") {
+        this.resetConnection();
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Move to the first point → button down → roundtrip → short hold → stream the points at
+   * `stepMs` with a roundtrip every {@link STROKE_ROUNDTRIP_EVERY} → button up + roundtrip
+   * in `finally`, so neither a hook refusal nor a socket error leaves the button held.
+   */
+  private async runStroke(
+    request: StrokeRequest,
+    displays: readonly UmbrielDisplay[],
+    bounds: LayoutBounds,
+    hooks: VirtualStrokeHooks | undefined,
+    options: InputOptions | undefined,
+  ): Promise<{ x: number; y: number }> {
+    const first = request.points[0];
+    if (first === undefined) {
+      throw new GuiBackendError("unsupported", "empty stroke");
+    }
+    for (const p of request.points) {
+      if (displayAt(displays, p.x, p.y) === undefined) {
+        throw new GuiBackendError(
+          "out_of_bounds",
+          "a stroke point is outside every display",
+        );
+      }
+    }
+    const button = EVDEV_BUTTON[request.button];
+    await hooks?.beforePoint?.(first.x, first.y, 0);
+    this.sendPointerMove(first.x, first.y, displays, bounds);
+    await this.roundtrip();
+    hooks?.afterPoint?.(first.x, first.y, 0);
+    this.sendPointerButton(button, 1);
+    try {
+      await this.roundtrip();
+      const hold =
+        options?.pace === "fast"
+          ? FAST_STROKE_PRESS_HOLD_MS
+          : STROKE_PRESS_HOLD_MS;
+      await this.sleepImpl(hold);
+      for (let i = 1; i < request.points.length; i += 1) {
+        const p = request.points[i];
+        if (p === undefined) continue;
+        await hooks?.beforePoint?.(p.x, p.y, i);
+        if (request.stepMs > 0) await this.sleepImpl(request.stepMs);
+        this.sendPointerMoveUnchecked(p.x, p.y, bounds);
+        hooks?.afterPoint?.(p.x, p.y, i);
+        if (i % STROKE_ROUNDTRIP_EVERY === 0) await this.roundtrip();
+      }
+    } finally {
+      try {
+        this.sendPointerButton(button, 0);
+        await this.roundtrip();
+      } catch {
+        // The connection is gone; the compositor drops the virtual pointer's buttons
+        // with it. The caller still sees the original error.
+      }
+    }
+    return { x: this.pointerX, y: this.pointerY };
   }
 
   async keyboard(request: KeyboardRequest): Promise<void> {

@@ -11,6 +11,7 @@ import type {
   ToolDef,
 } from "@bokybot/protocol";
 import {
+  DEFAULT_LAUNCH_GRACE_MS,
   type DesktopSpawn,
   type DesktopSpawnOptions,
   type DesktopToolOptions,
@@ -878,5 +879,11 @@ describe("macOS (darwin)", () => {
     expect(out2.status).toBe("ok");
     expect(rec2.calls[0]?.file).toBe("/usr/bin/gio");
     expect(rec2.calls[0]?.args).toEqual(["launch", desktopPath]);
+  });
+});
+
+describe("launch grace", () => {
+  test("defaults to 500 ms so a successful launch returns quickly", () => {
+    expect(DEFAULT_LAUNCH_GRACE_MS).toBe(500);
   });
 });

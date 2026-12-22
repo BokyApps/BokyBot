@@ -374,7 +374,7 @@ function makeChunk(type: string, data: Uint8Array): Uint8Array {
 }
 
 export interface EncodePngOptions {
-  /** Zlib compression level (1..9). Default 3 for fast UI screenshot encoding. */
+  /** Zlib compression level (1..9). Default 2: UI screenshots compress well even at fast levels. */
   level?: number;
   /** Encode as 24-bit RGB (colorType 2) when alpha is unused (25% smaller scanlines). */
   rgb?: boolean;
@@ -388,7 +388,7 @@ export function encodePngRgba(
   options?: EncodePngOptions,
 ): Uint8Array {
   const rgb = options?.rgb === true;
-  const level = options?.level ?? 3;
+  const level = options?.level ?? 2;
   const bpp = rgb ? 3 : 4;
   const stride = width * bpp;
   const raw = new Uint8Array(height * (1 + stride));
@@ -553,7 +553,7 @@ export function downscalePng(
   return {
     ok: true,
     png: encodePngRgba(dstW, dstH, out, {
-      level: options?.level ?? 3,
+      level: options?.level ?? 2,
       rgb: options?.rgb ?? true,
     }),
     width: dstW,
@@ -892,7 +892,9 @@ export function annotatePng(
     }
 
     return {
-      png: encodePngRgba(width, height, rgba),
+      // Screenshots are opaque: 24-bit RGB at a fast zlib level is 25% fewer bytes to
+      // deflate and noticeably quicker than RGBA at level 3.
+      png: encodePngRgba(width, height, rgba, { level: 2, rgb: true }),
       annotated: true,
       width,
       height,

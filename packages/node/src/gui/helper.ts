@@ -37,9 +37,14 @@ import {
   normalizeRole,
 } from "../a11y/index.ts";
 import {
+  type GuiArrangeState,
+  type GuiBatchStep,
+  type GuiBatchTransform,
   type GuiButton,
   type GuiKeyboardAction,
   type GuiMouseInjectAction,
+  type GuiPace,
+  MAX_BATCH_STEPS,
   MAX_HELPER_LINE_BYTES,
   MAX_LISTED,
   MAX_PNG_BYTES,
@@ -121,7 +126,29 @@ export type GuiRequest =
       maxWidth?: number | undefined;
       maxBytes?: number | undefined;
     }
-  | { id: string; op: "preview_stop" };
+  | { id: string; op: "preview_stop" }
+  | {
+      id: string;
+      op: "arrange_window";
+      window: string;
+      state: GuiArrangeState;
+    }
+  | {
+      id: string;
+      op: "batch";
+      steps: GuiBatchStep[];
+      pace?: GuiPace | undefined;
+      transform?: GuiBatchTransform | undefined;
+      /** Hard execution deadline for the steps, ms. */
+      timeoutMs?: number | undefined;
+      final?:
+        | {
+            wait?: "none" | "change" | "settle" | undefined;
+            waitTimeoutMs?: number | undefined;
+            screenshot?: boolean | undefined;
+          }
+        | undefined;
+    };
 
 export interface HelperTransport {
   /** One exchange: sends `req`, resolves the helper's reply. Rejects with a `GuiExchangeError`. */
@@ -177,6 +204,8 @@ const windowSchema = z.object({
   height: coord,
   focused: z.boolean().optional(),
   minimized: z.boolean().optional(),
+  fullscreen: z.boolean().optional(),
+  floating: z.boolean().optional(),
 });
 
 /** A PNG: base64 only, and no bigger than the Hub will keep (U-23). */
@@ -295,6 +324,69 @@ const previewFrameReply = z.object({
   png: pngSchema.optional(),
 });
 
+const arrangeWindowReply = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(true),
+  window: windowSchema,
+});
+
+const STOP_CODE = z.string().regex(/^[a-z0-9_]{1,32}$/);
+const count = z.number().int().min(0).max(1_000_000);
+
+const batchReply = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(true),
+  total: z.number().int().min(1).max(MAX_BATCH_STEPS),
+  completed: z.number().int().min(0).max(MAX_BATCH_STEPS),
+  stopped: z
+    .object({
+      step: z.number().int().min(1).max(MAX_BATCH_STEPS),
+      code: STOP_CODE,
+    })
+    .optional(),
+  counts: z.object({
+    moves: count,
+    clicks: count,
+    strokes: count,
+    strokePoints: count,
+    scrolls: count,
+    keys: count,
+    typedChars: count,
+    sleeps: count,
+    waits: count,
+    focuses: count,
+    arranges: count,
+  }),
+  elapsedMs: z.number().int().min(0),
+  arranged: z
+    .array(
+      z.object({
+        id: windowSchema.shape.id,
+        state: z.enum(["maximize", "fullscreen"]),
+        x: coord,
+        y: coord,
+        width: coord,
+        height: coord,
+      }),
+    )
+    .max(MAX_BATCH_STEPS)
+    .optional(),
+  final: z
+    .object({
+      settled: z.boolean().optional(),
+      changed: z.boolean().optional(),
+      diffPct: z.number().min(0).max(100).optional(),
+      elapsedMs: z.number().int().min(0).optional(),
+      mode: z.enum(["change", "settle"]).optional(),
+      width: coord.optional(),
+      height: coord.optional(),
+      display: z.string().max(64).optional(),
+      png: pngSchema.optional(),
+      error: STOP_CODE.optional(),
+    })
+    .optional(),
+});
+
 /** The helper's refusal: a bounded code, whose message the node does not repeat. */
 const refusal = z.object({
   id: REQUEST_ID,
@@ -322,6 +414,54 @@ export interface GuiWindow {
   focused?: boolean | undefined;
   /** Not on screen right now: minimized, hidden, or on another workspace or activity. */
   minimized?: boolean | undefined;
+  /** Fullscreen, where the compositor says so. */
+  fullscreen?: boolean | undefined;
+  /** Floating (not tiled), where the compositor says so. */
+  floating?: boolean | undefined;
+}
+
+/** Per-kind step counts a batch reports: counts only, never typed text (H-05 L4). */
+export interface GuiBatchCounts {
+  moves: number;
+  clicks: number;
+  strokes: number;
+  strokePoints: number;
+  scrolls: number;
+  keys: number;
+  typedChars: number;
+  sleeps: number;
+  waits: number;
+  focuses: number;
+  arranges: number;
+}
+
+export interface GuiBatchReply {
+  kind: "batch";
+  total: number;
+  completed: number;
+  stopped?: { step: number; code: string };
+  counts: GuiBatchCounts;
+  elapsedMs: number;
+  arranged: {
+    id: string;
+    state: GuiArrangeState;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }[];
+  final?: {
+    settled?: boolean;
+    changed?: boolean;
+    diffPct?: number;
+    elapsedMs?: number;
+    mode?: "change" | "settle";
+    width?: number;
+    height?: number;
+    display?: string;
+    bytes?: Uint8Array;
+    error?: string;
+  };
 }
 
 export interface GuiScreenshot {
@@ -362,7 +502,9 @@ export type GuiReply =
       height?: number;
       bytes?: Uint8Array;
     }
-  | { kind: "preview_stop" };
+  | { kind: "preview_stop" }
+  | { kind: "arrange_window"; window: GuiWindow }
+  | GuiBatchReply;
 
 /** The refusals the helper may name, as the one message each becomes. */
 const REFUSALS: Record<string, string> = {
@@ -383,7 +525,16 @@ const REFUSALS: Record<string, string> = {
     "gui: that element changed or is no longer visible; take a fresh snapshot",
   gui_protected_app:
     "gui: that control belongs to a password manager or banking app",
+  window_offscreen:
+    "gui: that window is minimized or off-screen; focus or arrange it first",
+  target_occluded:
+    "gui: another window covers that point of the target window; focus it first",
 };
+
+/** The rule-only message for a helper refusal code, for batch stop reports. */
+export function refusalMessage(code: string): string {
+  return REFUSALS[code] ?? "gui: the helper refused the request";
+}
 
 /** Safety refusal codes surfaced verbatim as `error.code` (still with fixed rule-only messages). */
 const PASSTHROUGH_REFUSAL_CODES = new Set([
@@ -391,6 +542,8 @@ const PASSTHROUGH_REFUSAL_CODES = new Set([
   "kill_switch",
   "stale_ref",
   "gui_protected_app",
+  "window_offscreen",
+  "target_occluded",
 ]);
 
 /**
@@ -630,6 +783,55 @@ function parseReply(
           height: r.data.height,
           ...(r.data.display !== undefined ? { display: r.data.display } : {}),
           ...(bytes !== undefined ? { bytes } : {}),
+        },
+      };
+    }
+    case "arrange_window": {
+      const r = arrangeWindowReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      return {
+        ok: true,
+        reply: { kind: "arrange_window", window: r.data.window },
+      };
+    }
+    case "batch": {
+      const r = batchReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      if (r.data.total !== req.steps.length) return bad();
+      if (r.data.completed > r.data.total) return bad();
+      const f = r.data.final;
+      let finalOut: GuiBatchReply["final"];
+      if (f !== undefined) {
+        let bytes: Uint8Array | undefined;
+        if (f.png !== undefined) {
+          const decoded = decodePng(f.png);
+          if (decoded === null) return bad();
+          bytes = decoded;
+        }
+        finalOut = {
+          ...(f.settled !== undefined ? { settled: f.settled } : {}),
+          ...(f.changed !== undefined ? { changed: f.changed } : {}),
+          ...(f.diffPct !== undefined ? { diffPct: f.diffPct } : {}),
+          ...(f.elapsedMs !== undefined ? { elapsedMs: f.elapsedMs } : {}),
+          ...(f.mode !== undefined ? { mode: f.mode } : {}),
+          ...(f.width !== undefined ? { width: f.width } : {}),
+          ...(f.height !== undefined ? { height: f.height } : {}),
+          ...(f.display !== undefined ? { display: f.display } : {}),
+          ...(bytes !== undefined ? { bytes } : {}),
+          ...(f.error !== undefined ? { error: f.error } : {}),
+        };
+      }
+      return {
+        ok: true,
+        reply: {
+          kind: "batch",
+          total: r.data.total,
+          completed: r.data.completed,
+          ...(r.data.stopped !== undefined ? { stopped: r.data.stopped } : {}),
+          counts: r.data.counts,
+          elapsedMs: r.data.elapsedMs,
+          arranged: r.data.arranged ?? [],
+          ...(finalOut !== undefined ? { final: finalOut } : {}),
         },
       };
     }
