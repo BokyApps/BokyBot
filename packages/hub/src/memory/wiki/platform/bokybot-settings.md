@@ -1,7 +1,7 @@
 ---
 title: "Settings"
 summary: "The Settings sections, the overlay they open in, and where each control lives"
-updated: "2026-11-23"
+updated: "2026-12-22"
 sources: []
 ---
 # Settings
@@ -59,13 +59,12 @@ mark a tool as a read. See [[bokybot-connectors]]. You can also view and manage 
 
 ## Memory
 
-The knowledge wiki, and long-term memory. "What bots know about you and your systems now
-lives in the Wiki" with an **Open the wiki** button that goes to the Wiki tab (the book
-button beside Routines and the gear); the old `USER.md` and `MEMORY.md` editors are gone.
-Long-term memory sits below the pointer, stored in **Mnemosyne** by default. It has search,
-a bot filter and date groups (Today, Yesterday, This week, This month, Older), 50 entries at
-a time with **Load more**; click a row to see its source, date and importance and to edit or
-forget it. See [[bokybot-memory-and-wiki]].
+"What bots know about you and your systems lives in the Wiki" with an **Open the wiki** button
+that goes to the Wiki tab (the book button beside Routines and the gear). Your bots use two
+built-in memory layers: the **Knowledge Wiki** (including **Pinned pages** auto-loaded as a
+compact hot cache) for curated durable facts, and **Cross-chat history** (`history_search`,
+`history_list`, `history_read`, backed by built-in SQLite FTS5) for searching past
+conversations. See [[bokybot-memory-and-wiki]].
 
 ## Devices
 
