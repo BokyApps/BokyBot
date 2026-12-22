@@ -724,6 +724,7 @@ test("a delegated runtime gets no history tools, so it cannot read the parent co
   expect(h.fake.inputs).toEqual(["TASK: look"]);
   expect(h.fake.hubResults[0]).not.toContain("history_search");
   expect(h.fake.hubResults[0]).not.toContain("history_read");
+  expect(h.fake.hubResults[0]).not.toContain("history_list");
   expect(h.fake.hubResults[1]).toBe("unknown_tool");
   expect(h.fake.hubResults.join("\n")).not.toContain("parent secret");
 });
