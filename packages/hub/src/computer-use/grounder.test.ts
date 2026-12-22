@@ -655,3 +655,57 @@ test("surfaces vision_llm stream errors and unparseable verify responses as Grou
     }),
   ).rejects.toBeInstanceOf(GroundingError);
 });
+
+test("fine grid uses 3x3 neighborhood probability mass so wide UI elements are not rejected when mass splits across adjacent cells", async () => {
+  let call = 0;
+  const decisions = createDecisionsClient({
+    baseUrl: "https://openrouter.ai/api/v1",
+    fetch: async () => {
+      call++;
+      if (call === 1) {
+        return new Response(
+          JSON.stringify({
+            decisions: {
+              present: { type: "noul", noul: 0.96 },
+              cell: { type: "choice", choice: "G2", confidence: 0.85 },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          decisions: {
+            subcell: {
+              type: "choice",
+              choice: "R5C5",
+              confidence: 0.18,
+              probabilities: {
+                R5C4: 0.16,
+                R5C5: 0.18,
+                R5C6: 0.17,
+              },
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  const backend: ComputerUseBackend = {
+    kind: "decisions",
+    model: "models/gemini-decision-2",
+    providerId: "prv_google",
+    client: decisions,
+    fromDedicatedSlot: true,
+  };
+  const res = await locatePoint({
+    backend,
+    target: "Search bar",
+    imagePng: makePng(1734, 1084),
+  });
+  expect(res.kind).toBe("point");
+  if (res.kind === "point") {
+    expect(res.confidence).toBeGreaterThanOrEqual(0.5);
+  }
+});

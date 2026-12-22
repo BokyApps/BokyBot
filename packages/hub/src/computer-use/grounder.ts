@@ -279,12 +279,12 @@ export function computeFineSubcellCentroid(
   winningLabel: string,
   probabilities?: Record<string, number>,
   minProb = FINE_CENTROID_MIN_PROB,
-): { x: number; y: number } | null {
+): { x: number; y: number; neighborhoodMass: number } | null {
   const winner = cells.find((cell) => cell.label === winningLabel);
   if (!winner) return null;
   const winRc = parseFineLabel(winner.label);
   if (!probabilities || !winRc) {
-    return { x: winner.cx, y: winner.cy };
+    return { x: winner.cx, y: winner.cy, neighborhoodMass: 0 };
   }
 
   let weightedX = 0;
@@ -302,11 +302,12 @@ export function computeFineSubcellCentroid(
   }
 
   if (totalWeight <= 0) {
-    return { x: winner.cx, y: winner.cy };
+    return { x: winner.cx, y: winner.cy, neighborhoodMass: 0 };
   }
   return {
     x: weightedX / totalWeight,
     y: weightedY / totalWeight,
+    neighborhoodMass: Math.min(1, totalWeight),
   };
 }
 
@@ -603,16 +604,6 @@ async function locatePointViaGrid(input: {
       reason: "fine grid did not locate target",
     };
   }
-  const subConf =
-    subAns.confidence ?? subAns.probabilities?.[subAns.choice] ?? 0;
-  if (subConf < LOCATE_GRID_MIN_CONFIDENCE) {
-    return {
-      kind: "not_found",
-      confidence: subConf,
-      reason: `low fine grid confidence (${subConf.toFixed(2)})`,
-    };
-  }
-
   const centroid = computeFineSubcellCentroid(
     fine.cells,
     subAns.choice,
@@ -623,6 +614,17 @@ async function locatePointViaGrid(input: {
       kind: "not_found",
       confidence: 0,
       reason: "invalid fine grid cell returned",
+    };
+  }
+  const subConf = Math.max(
+    subAns.confidence ?? subAns.probabilities?.[subAns.choice] ?? 0,
+    centroid.neighborhoodMass,
+  );
+  if (subConf < LOCATE_GRID_MIN_CONFIDENCE) {
+    return {
+      kind: "not_found",
+      confidence: subConf,
+      reason: `low fine grid confidence (${subConf.toFixed(2)})`,
     };
   }
   const pt = clampPoint(

@@ -1222,7 +1222,7 @@ export function createToolExecutionPipeline(
     }
     if (result.attachments) {
       state.attachments.push(...result.attachments);
-      state.recordCallAttachments(callId, result.attachments);
+      state.recordCallAttachments(call.callId ?? callId, result.attachments);
     }
     if (spec.name === "desktop" && result.status === "ok" && !confined) {
       const ownedDevice = storage.devices?.get(userId, result.deviceId);
