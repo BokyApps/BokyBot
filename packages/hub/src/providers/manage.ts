@@ -166,7 +166,7 @@ const apiBase = (p: Provider) =>
     p.baseUrl ?? (p.kind === "anthropic" ? DEFAULT_ANTHROPIC_BASE_URL : "")
   ).replace(/\/+$/, "");
 
-const isOpenRouterProvider = (p: Provider): boolean => {
+const isOpenRouterDecisionHost = (p: Provider): boolean => {
   const base = apiBase(p);
   if (!base) return false;
   try {
@@ -326,7 +326,7 @@ function parseModelList(
             !(token && m.includes(token.access)) &&
             !(token?.id && m.includes(token.id)),
         ),
-      ...(isOpenRouterProvider(p) ? OPENROUTER_DECISION_MODELS : []),
+      ...(isOpenRouterDecisionHost(p) ? OPENROUTER_DECISION_MODELS : []),
     ]),
   ]
     .sort()

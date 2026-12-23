@@ -873,7 +873,7 @@ export function createApprovals(options: ApprovalsOptions) {
         sourceAt,
       };
     }
-// Deterministic fast local workspace allow-rules (<1ms, 0 LLM calls, 0 popups) in Auto mode:
+    // Deterministic fast local workspace allow-rules (<1ms, 0 LLM calls, 0 popups) in Auto mode:
     // never fires in Paranoid mode, never on external untrusted taint, never on privileged,
     // destructive, egress, secret-place, email, external-app, or shared-device calls.
     if (
@@ -910,7 +910,6 @@ export function createApprovals(options: ApprovalsOptions) {
           bot,
           device,
         })
-
       ) {
         return {
           ...base,
@@ -948,7 +947,6 @@ export function createApprovals(options: ApprovalsOptions) {
         convTask &&
         (convTask.state === undefined || convTask.state === "working") &&
         selfTaskTarget
-
       ) {
         return {
           ...base,

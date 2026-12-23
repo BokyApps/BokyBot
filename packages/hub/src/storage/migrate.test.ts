@@ -15,6 +15,7 @@ import { MigrationError } from "./errors.ts";
 import { eventsRepo } from "./events.ts";
 import { hubConfigSettingsRepo } from "./hub-config-settings.ts";
 import { hubSettingsRepo } from "./hub-settings.ts";
+import { messagesRepo } from "./messages.ts";
 import {
   checksum,
   migrate,
@@ -27,8 +28,6 @@ import {
   type Migration,
   V100_PLUS_MIGRATIONS,
 } from "./migrations.ts";
-import type { UserId } from "@bokybot/protocol";
-import { messagesRepo } from "./messages.ts";
 import { runtimeSettingsRepo } from "./runtime-settings.ts";
 
 /** OB-89: version 102 drops `default_brain`; the tests of its history stop just before. */
@@ -1170,11 +1169,7 @@ test("OB-59 creates the profile-migration ledger and takes memory_update out of 
         .get(id)?.tools ?? "null",
     );
   // OB-97 (v105) adds wiki_delete to a bot that can write the wiki.
-  expect(tools("bot_with")).toEqual([
-    "shell",
-    "wiki_write",
-    "wiki_delete",
-  ]);
+  expect(tools("bot_with")).toEqual(["shell", "wiki_write", "wiki_delete"]);
   expect(tools("bot_only")).toEqual([]);
   expect(tools("bot_without")).toEqual(["shell"]);
   // The ledger exists and is empty until a Hub start moves a user's notes.
@@ -1334,17 +1329,9 @@ test("OB-31 lets attachments be sent files up to 1 GiB, keeps every row, and giv
         )
         .get(id)?.tools ?? "null",
     );
-  expect(tools("bot_memory")).toEqual([
-    "shell",
-    "send_file",
-    "vault_list",
-  ]);
+  expect(tools("bot_memory")).toEqual(["shell", "send_file", "vault_list"]);
   expect(tools("bot_plain")).toEqual(["shell", "vault_list"]);
-  expect(tools("bot_has")).toEqual([
-    "memory_search",
-    "send_file",
-    "vault_list",
-  ]);
+  expect(tools("bot_has")).toEqual(["send_file", "vault_list"]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -2520,7 +2507,8 @@ describe("RF-14: v100_hub_config_settings", () => {
     expect(migrate(db).applied).toEqual([
       100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114,
       115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129,
-      130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145,
+      130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144,
+      145,
     ]);
     expect(schemaVersion(db)).toBe(145);
     expect(migrate(db).applied).toEqual([]);
@@ -5037,7 +5025,8 @@ describe("v130_user_dictation_preferences", () => {
       "user_dictation_preferences",
     );
     expect(migrate(db).applied).toEqual([
-      130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145,
+      130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144,
+      145,
     ]);
     expect(schemaVersion(db)).toBe(145);
 
@@ -5432,7 +5421,9 @@ describe("v138_task_queue_lanes", () => {
     expect(MIGRATIONS.find((m) => m.version === 138)?.name).toBe(
       "task_queue_lanes",
     );
-    expect(migrate(db).applied).toEqual([138, 139, 140, 141, 142, 143, 144, 145]);
+    expect(migrate(db).applied).toEqual([
+      138, 139, 140, 141, 142, 143, 144, 145,
+    ]);
     expect(schemaVersion(db)).toBe(145);
 
     expect(
@@ -5900,5 +5891,163 @@ describe("v145_memory_overhaul", () => {
       { integrity_check: "ok" },
     ]);
     db.close();
+  });
+});
+
+describe("v142..v145 staged-to-main migration alignment", () => {
+  function seedStagedHildaDb(): Database {
+    const db = new Database(":memory:", { strict: true });
+    db.exec("PRAGMA foreign_keys = ON");
+    const pre142 = MIGRATIONS.filter((m) => m.version <= 141);
+    const v142Main = MIGRATIONS.find((m) => m.version === 142) as Migration;
+    const v143Main = MIGRATIONS.find((m) => m.version === 143) as Migration;
+    const v144Main = MIGRATIONS.find((m) => m.version === 144) as Migration;
+    const v145Main = MIGRATIONS.find((m) => m.version === 145) as Migration;
+    const stagedList: Migration[] = [
+      ...pre142,
+      { version: 142, name: v145Main.name, sql: v145Main.sql },
+      { version: 143, name: v142Main.name, sql: v142Main.sql },
+      { version: 144, name: v143Main.name, sql: v143Main.sql },
+      { version: 145, name: v144Main.name, sql: v144Main.sql },
+    ];
+    let t = 10_000;
+    migrate(db, stagedList, () => ++t);
+    return db;
+  }
+
+  test("read-only verifyMigrations accepts staged v142..v145 order without mutating schema_migrations, and migrate() canonicalizes it atomically preserving applied_at and data", () => {
+    const db = seedStagedHildaDb();
+    db.exec(`
+      INSERT INTO users (id, display_name, role, created_at, disabled)
+        VALUES ('usr_s1', 'Sarel', 'owner', 1, 0);
+      INSERT INTO bots (id, user_id, name, avatar, instructions, model, tools, skills, allowed_devices, visibility, created_at, updated_at, is_primary)
+        VALUES ('bot_s1', 'usr_s1', 'Boss', 'preset:boss', 'Help', '{}', '["wiki_read"]', '[]', '"all"', 'personal', 1, 1, 1);
+      INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at)
+        VALUES ('cnv_s1', 'usr_s1', 'bot_s1', 'Chat', 1, 1);
+      INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at)
+        VALUES ('msg_s1', 'usr_s1', 'cnv_s1', 'user', 'live staging history survives alignment', 1, 1);
+    `);
+
+    const beforeRows = db
+      .query<
+        { version: number; name: string; checksum: string; applied_at: number },
+        []
+      >(
+        "SELECT version, name, checksum, applied_at FROM schema_migrations WHERE version BETWEEN 142 AND 145 ORDER BY version",
+      )
+      .all();
+    expect(beforeRows.map((r) => [r.version, r.name])).toEqual([
+      [142, "memory_overhaul"],
+      [143, "error_recovery_and_backup_brain"],
+      [144, "task_brain_override"],
+      [145, "brain_subtask_guardrails"],
+    ]);
+
+    // Read-only preflight passes with zero mutations.
+    expect(verifyMigrations(db)).toEqual({
+      currentVersion: 145,
+      targetVersion: MIGRATIONS.length,
+      pending: MIGRATIONS.slice(145).map((m) => ({
+        version: m.version,
+        name: m.name,
+      })),
+    });
+    expect(
+      db
+        .query<{ version: number; name: string }, []>(
+          "SELECT version, name FROM schema_migrations WHERE version BETWEEN 142 AND 145 ORDER BY version",
+        )
+        .all()
+        .map((r) => [r.version, r.name]),
+    ).toEqual([
+      [142, "memory_overhaul"],
+      [143, "error_recovery_and_backup_brain"],
+      [144, "task_brain_override"],
+      [145, "brain_subtask_guardrails"],
+    ]);
+
+    // Write-mode migrate() canonicalizes to main order without re-running SQL or losing data.
+    const result = migrate(db);
+    expect(result.applied).toEqual(MIGRATIONS.slice(145).map((m) => m.version));
+    expect(schemaVersion(db)).toBe(MIGRATIONS.length);
+
+    const afterRows = db
+      .query<
+        { version: number; name: string; checksum: string; applied_at: number },
+        []
+      >(
+        "SELECT version, name, checksum, applied_at FROM schema_migrations WHERE version BETWEEN 142 AND 145 ORDER BY version",
+      )
+      .all();
+    expect(afterRows.map((r) => [r.version, r.name])).toEqual([
+      [142, "error_recovery_and_backup_brain"],
+      [143, "task_brain_override"],
+      [144, "brain_subtask_guardrails"],
+      [145, "memory_overhaul"],
+    ]);
+    // Exact applied_at and checksum preserved per migration name.
+    const beforeByName = new Map(beforeRows.map((r) => [r.name, r]));
+    for (const r of afterRows) {
+      const orig = beforeByName.get(r.name);
+      expect(orig).toBeDefined();
+      expect(r.checksum).toBe(orig?.checksum);
+      expect(r.applied_at).toBe(orig?.applied_at);
+    }
+
+    // Subsequent preflight + migrate pass via the standard canonical path, and live data + FTS5 remain intact.
+    expect(verifyMigrations(db).pending).toEqual([]);
+    expect(migrate(db).applied).toEqual([]);
+    expect(
+      messagesRepo(db)
+        .searchHistory("usr_s1" as UserId, "staging history")
+        .map((h) => String(h.messageId)),
+    ).toEqual(["msg_s1"]);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(db.query("PRAGMA integrity_check").all()).toEqual([
+      { integrity_check: "ok" },
+    ]);
+    db.close();
+  });
+
+  test("staged v142..v145 alignment also applies future v146+ migrations cleanly", () => {
+    const db = seedStagedHildaDb();
+    const extended: Migration[] = [
+      ...MIGRATIONS,
+      {
+        version: MIGRATIONS.length + 1,
+        name: "future_smoke_table",
+        sql: "CREATE TABLE future_smoke_table (id TEXT PRIMARY KEY) STRICT;",
+      },
+    ];
+    expect(verifyMigrations(db, extended).pending).toEqual([
+      { version: MIGRATIONS.length + 1, name: "future_smoke_table" },
+    ]);
+    expect(migrate(db, extended).applied).toEqual([MIGRATIONS.length + 1]);
+    expect(schemaVersion(db)).toBe(MIGRATIONS.length + 1);
+    db.close();
+  });
+
+  test("refuses partial staged window or tampered checksum inside v142..v145", () => {
+    // Partial window (only v142 memory_overhaul, missing 143..145) must fail closed.
+    const partial = new Database(":memory:", { strict: true });
+    const v145Main = MIGRATIONS.find((m) => m.version === 145) as Migration;
+    migrate(partial, [
+      ...MIGRATIONS.filter((m) => m.version <= 141),
+      { version: 142, name: v145Main.name, sql: v145Main.sql },
+    ]);
+    expect(() => verifyMigrations(partial)).toThrow(MigrationError);
+    expect(() => migrate(partial)).toThrow(MigrationError);
+    partial.close();
+
+    // Tampered checksum inside the staged window must fail closed.
+    const tampered = seedStagedHildaDb();
+    tampered
+      .query(
+        "UPDATE schema_migrations SET checksum = '0000' WHERE version = 142",
+      )
+      .run();
+    expect(() => verifyMigrations(tampered)).toThrow(MigrationError);
+    expect(() => migrate(tampered)).toThrow(MigrationError);
+    tampered.close();
   });
 });

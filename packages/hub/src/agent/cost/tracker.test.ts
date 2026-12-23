@@ -309,6 +309,5 @@ describe("cost/tracker: RunCostTracker and CostAccounting (DA-06, DA-07)", () =>
         "cost: this run 0 in / 0 out; this conversation 0 tokens; computer use: 3 calls, 2400 in / 45 out ($0.0008) on models/gemini-decision-2",
       );
     }
-
   });
 });
