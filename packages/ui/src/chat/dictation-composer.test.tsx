@@ -5,12 +5,16 @@
  * device, socket or network is needed.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { UploadError } from "@bokybot/client";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
+import { type Attachment, AttachmentId } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import { Composer } from "./Composer.tsx";
+import type { Upload } from "./ComposerAttachments.tsx";
 import { NO_SPEECH_MESSAGE } from "./dictation.ts";
 import { resetDictationPreferencesForTests } from "./dictation-preferences.ts";
+import type { ReplyTarget } from "./reply.ts";
 import type {
   AnalyserLike,
   DictationEnv,
@@ -708,5 +712,358 @@ describe("never losing (or inventing) a dictation", () => {
     expect(s.q.getByRole("alert").textContent).toContain("permission");
     expect(s.box().value).toBe("still here");
     expect(s.q.queryByTestId("dictation-strip")).toBeNull();
+  });
+});
+
+describe("native-audio direct voice notes (zero Whisper call)", () => {
+  const NATIVE_VOICE: ChatVoice = {
+    botId: f.boss.id,
+    stt: false,
+    tts: false,
+    nativeAudio: true,
+    nativeAudioMediaTypes: ["audio/webm", "audio/ogg", "audio/mp4"],
+    nativeAudioMaxBytes: 5 * 1024 * 1024,
+  };
+
+  function renderNativeComposer(
+    env: Env,
+    opts: {
+      voice?: ChatVoice | undefined;
+      initialText?: string;
+      upload?: Upload;
+      onSend?: (
+        text: string,
+        attachments?: readonly Attachment["id"][],
+        clientMessageId?: string,
+        replyToMessageId?: typeof f.userMessage.id,
+      ) => Promise<void>;
+      replyTo?: ReplyTarget;
+    } = {},
+  ) {
+    const sentMessages: {
+      text: string;
+      attachments: readonly Attachment["id"][] | undefined;
+      clientMessageId: string | undefined;
+      replyToMessageId: typeof f.userMessage.id | undefined;
+    }[] = [];
+    const uploads: {
+      file: Blob;
+      name: string;
+      signal?: AbortSignal | undefined;
+    }[] = [];
+    let uploadSeq = 0;
+    const defaultUpload: Upload = async (file, name, uploadOpts) => {
+      uploads.push({ file, name, signal: uploadOpts?.signal });
+      uploadSeq += 1;
+      return {
+        id: AttachmentId.parse(`att_voice0000${uploadSeq}`),
+        mediaType:
+          file.type === "audio/mp4"
+            ? "audio/mp4"
+            : file.type === "audio/ogg"
+              ? "audio/ogg"
+              : "audio/webm",
+        size: file.size,
+        name,
+      };
+    };
+    const voice = "voice" in opts ? opts.voice : NATIVE_VOICE;
+    const uploadFn = opts.upload ?? defaultUpload;
+    const sendFn =
+      opts.onSend ??
+      (async (text, attachments, clientMessageId, replyToMessageId) => {
+        sentMessages.push({
+          text,
+          attachments,
+          clientMessageId,
+          replyToMessageId,
+        });
+      });
+    let clearedReply = 0;
+    const makeEl = (nextVoice: ChatVoice | undefined) => (
+      <Composer
+        voice={nextVoice}
+        enabled
+        onSend={sendFn}
+        upload={uploadFn}
+        clock={() => Date.UTC(2026, 11, 23, 11, 42, 5)}
+        devices={[]}
+        onTyping={() => {}}
+        share={undefined}
+        onShareApplied={undefined}
+        dictationEnv={env.env}
+        replyTo={opts.replyTo}
+        onClearReply={() => {
+          clearedReply += 1;
+        }}
+        {...(opts.initialText !== undefined
+          ? { initial: { text: opts.initialText } }
+          : {})}
+      />
+    );
+    const view = rtl.render(makeEl(voice));
+    const q = rtl.within(view.container);
+    const box = () =>
+      q.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    const mic = () => q.getByTestId("composer-mic") as HTMLButtonElement;
+    return {
+      view,
+      q,
+      box,
+      mic,
+      uploads,
+      sentMessages,
+      get clearedReply() {
+        return clearedReply;
+      },
+      setVoice(nextVoice: ChatVoice | undefined) {
+        view.rerender(makeEl(nextVoice));
+      },
+    };
+  }
+
+  test("records and sends raw audio directly with ZERO Whisper call even when STT is unconfigured", async () => {
+    const env = fakeEnv();
+    const s = renderNativeComposer(env);
+    expect(s.mic().getAttribute("data-mic-mode")).toBe("audio");
+    expect(s.mic().getAttribute("aria-label")).toBe("Record voice message");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(s.mic());
+    });
+    await settle();
+    expect(s.q.getByTestId("dictation-strip")).toBeTruthy();
+    expect(s.mic().getAttribute("aria-label")).toBe("Send voice note");
+    expect(s.mic().querySelector(".icon-send")).toBeTruthy();
+
+    env.advance(1400);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(s.mic());
+    });
+    await settle();
+
+    // ZERO Whisper calls; audio uploaded directly and sent as an attachment.
+    expect(env.posts).toHaveLength(0);
+    expect(s.uploads).toHaveLength(1);
+    expect(s.uploads[0]?.name).toBe("voice-note-20261223-114205.webm");
+    expect(s.uploads[0]?.file.type).toBe("audio/webm");
+    expect(s.sentMessages).toHaveLength(1);
+    expect(s.sentMessages[0]?.text).toBe("");
+    expect(s.sentMessages[0]?.attachments).toEqual([
+      AttachmentId.parse("att_voice00001"),
+    ]);
+    expect(env.allStopped()).toBe(true);
+    expect(s.q.queryByTestId("dictation-strip")).toBeNull();
+  });
+
+  test("preserves typed caption text and reply target when sending a native voice note", async () => {
+    const env = fakeEnv();
+    const s = renderNativeComposer(env, {
+      initialText: "Listen to this bug report",
+      replyTo: {
+        messageId: f.userMessage.id,
+        role: "assistant",
+        senderLabel: "Boss",
+        text: "Send details",
+        hasAttachments: false,
+      },
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(s.mic());
+    });
+    await settle();
+    env.advance(1100);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(s.mic());
+    });
+    await settle();
+
+    expect(env.posts).toHaveLength(0);
+    expect(s.uploads).toHaveLength(1);
+    expect(s.sentMessages).toHaveLength(1);
+    expect(s.sentMessages[0]?.text).toBe("Listen to this bug report");
+    expect(s.sentMessages[0]?.attachments).toEqual([
+      AttachmentId.parse("att_voice00001"),
+    ]);
+    expect(s.sentMessages[0]?.replyToMessageId).toBe(f.userMessage.id);
+    expect(s.clearedReply).toBe(1);
+    expect(s.box().value).toBe("");
+  });
+
+  test("cancelling a native voice note discards audio, sends nothing, and keeps caption text", async () => {
+    const env = fakeEnv();
+    const s = renderNativeComposer(env, { initialText: "Keep my caption" });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(s.mic());
+    });
+    await settle();
+    env.advance(1500);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        s.q.getByRole("button", { name: "Cancel recording" }),
+      );
+    });
+    await settle();
+
+    expect(env.posts).toHaveLength(0);
+    expect(s.uploads).toHaveLength(0);
+    expect(s.sentMessages).toHaveLength(0);
+    expect(s.box().value).toBe("Keep my caption");
+    expect(env.allStopped()).toBe(true);
+  });
+
+  test("too-short native recording shows an error and never uploads or calls Whisper", async () => {
+    const env = fakeEnv();
+    const s = renderNativeComposer(env);
+    await shortcut();
+    await settle();
+    env.advance(150);
+    await shortcut();
+    await settle();
+
+    expect(env.posts).toHaveLength(0);
+    expect(s.uploads).toHaveLength(0);
+    expect(s.sentMessages).toHaveLength(0);
+    expect(s.q.getByRole("alert").textContent).toContain(NO_SPEECH_MESSAGE);
+  });
+
+  test("upload failure keeps the clip behind Retry; send failure reuses the uploaded attachment without re-uploading", async () => {
+    const env = fakeEnv();
+    let uploadAttempts = 0;
+    let sendAttempts = 0;
+    const sent: {
+      attachments: readonly Attachment["id"][] | undefined;
+      clientMessageId: string | undefined;
+    }[] = [];
+    const s = renderNativeComposer(env, {
+      upload: async (file, name) => {
+        uploadAttempts += 1;
+        if (uploadAttempts === 1) {
+          throw new UploadError(0, "disconnected", "offline");
+        }
+        return {
+          id: AttachmentId.parse("att_retry00001"),
+          mediaType: "audio/webm",
+          size: file.size,
+          name,
+        };
+      },
+      onSend: async (_text, attachments, clientMessageId) => {
+        sendAttempts += 1;
+        if (sendAttempts === 1) throw new Error("network drop");
+        sent.push({ attachments, clientMessageId });
+      },
+    });
+
+    await shortcut();
+    await settle();
+    env.advance(1000);
+    await shortcut();
+    await settle();
+
+    // First attempt failed during upload.
+    expect(uploadAttempts).toBe(1);
+    expect(sendAttempts).toBe(0);
+    expect(s.q.getByTestId("dictation-failure").textContent).toContain(
+      "Couldn't reach the Hub",
+    );
+
+    // Retry #1 succeeds at upload, then fails at onSend.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(s.q.getByRole("button", { name: "Retry" }));
+    });
+    await settle();
+    expect(uploadAttempts).toBe(2);
+    expect(sendAttempts).toBe(1);
+    expect(s.q.getByTestId("dictation-failure").textContent).toContain(
+      "Couldn't send your voice note",
+    );
+
+    // Retry #2 reuses the already-uploaded attachment (still 2 uploads total!) and succeeds.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(s.q.getByRole("button", { name: "Retry" }));
+    });
+    await settle();
+    expect(uploadAttempts).toBe(2);
+    expect(sendAttempts).toBe(2);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.attachments).toEqual([
+      AttachmentId.parse("att_retry00001"),
+    ]);
+    expect(env.posts).toHaveLength(0);
+    expect(s.q.queryByTestId("dictation-failure")).toBeNull();
+  });
+
+  test("switching models dynamically switches between native audio, Whisper dictation, and setup prompt", async () => {
+    const env = fakeEnv();
+    const s = renderNativeComposer(env, {
+      voice: { ...NATIVE_VOICE, stt: true },
+    });
+    expect(s.mic().getAttribute("data-mic-mode")).toBe("audio");
+
+    // Switch to a text-only model with Whisper configured -> falls back to Whisper dictation.
+    s.setVoice({
+      botId: f.boss.id,
+      stt: true,
+      tts: false,
+      nativeAudio: false,
+      nativeAudioMediaTypes: [],
+      nativeAudioMaxBytes: 0,
+    });
+    expect(s.mic().getAttribute("data-mic-mode")).toBe("dictation");
+
+    await shortcut();
+    await settle();
+    env.advance(900);
+    await shortcut();
+    await settle();
+    expect(env.posts).toHaveLength(1);
+    expect(s.uploads).toHaveLength(0);
+    expect(s.box().value).toBe("hello world");
+
+    // Switch to OpenAI /chat/completions wav/mp3-only audio on a WebM browser -> still Whisper.
+    s.setVoice({
+      botId: f.boss.id,
+      stt: true,
+      tts: false,
+      nativeAudio: true,
+      nativeAudioMediaTypes: ["audio/wav", "audio/mpeg"],
+      nativeAudioMaxBytes: 10 * 1024 * 1024,
+    });
+    expect(s.mic().getAttribute("data-mic-mode")).toBe("dictation");
+
+    // Switch to a text-only model with Whisper unconfigured -> opens setup popover.
+    s.setVoice({
+      botId: f.boss.id,
+      stt: false,
+      tts: false,
+      nativeAudio: false,
+      nativeAudioMediaTypes: [],
+      nativeAudioMaxBytes: 0,
+    });
+    expect(s.mic().getAttribute("data-mic-mode")).toBe("unconfigured");
+    expect(s.mic().getAttribute("aria-label")).toBe("Set up voice dictation");
+  });
+
+  test("Safari/iOS audio/mp4 recording uploads as .m4a with audio/mp4 MIME type", async () => {
+    const env = fakeEnv();
+    env.env.isTypeSupported = (m) => m === "audio/mp4;codecs=mp4a.40.2";
+    const baseCreate = env.env.createRecorder;
+    env.env.createRecorder = (stream, mime) => {
+      const rec = baseCreate?.(stream, mime);
+      if (rec) (rec as { mimeType: string }).mimeType = "audio/mp4";
+      return rec as RecorderLike;
+    };
+    const s = renderNativeComposer(env);
+    await shortcut();
+    await settle();
+    env.advance(900);
+    await shortcut();
+    await settle();
+
+    expect(env.posts).toHaveLength(0);
+    expect(s.uploads).toHaveLength(1);
+    expect(s.uploads[0]?.name).toBe("voice-note-20261223-114205.m4a");
+    expect(s.uploads[0]?.file.type).toBe("audio/mp4");
   });
 });

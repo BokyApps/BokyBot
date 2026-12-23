@@ -725,10 +725,26 @@ export function ChatTab({
     if (fresh.current.has(id)) return;
     nav?.replace({ conversationId: undefined });
   }, [connection, conversations, nav]);
-  const voice = useChatVoice(
-    selected?.botId ?? starting?.id,
-    connection === "live",
-  );
+  const voiceBotId = selected?.botId ?? starting?.id;
+  const voiceBot = voiceBotId
+    ? bots.find((b) => b.id === voiceBotId)
+    : undefined;
+  const voiceTask = selected
+    ? tasks.find((t) => t.conversationId === selected.id)
+    : undefined;
+  const voiceRefreshKey = voiceBot
+    ? JSON.stringify([
+        voiceBot.brain ?? null,
+        voiceBot.modelPresetId ?? null,
+        voiceBot.updatedAt ?? null,
+        voiceTask?.brainOverride ?? null,
+        voiceTask?.activeBackupBrain ?? null,
+      ])
+    : undefined;
+  const voice = useChatVoice(voiceBotId, connection === "live", {
+    conversationId: selected?.id,
+    refreshKey: voiceRefreshKey,
+  });
 
   // U-12: the avatars' states. Closed chats keep their done badge until opened (OB-U3).
   const allConversations = useHubSelector((s) => s.conversations);

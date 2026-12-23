@@ -233,6 +233,15 @@ means the provider's own default. The conversation's title is in the chat list.
   which picture it means.
 - Click a preview, or an image on a sent message, for a full-size popout. Esc, Close or a
   click outside closes it.
+- **Microphone button (native voice notes vs. Whisper dictation):** Whenever the active bot and
+  model natively accept audio in the format your browser records (`WebM`, `Ogg`, or `M4A`), the
+  composer's mic button records and sends raw audio straight through as a playable voice note
+  attachment (including any caption text typed in the box) with **zero Whisper call** — even
+  when Speech to text is not configured. Capability is resolved dynamically from the active
+  brain/model (updating immediately when you switch models in the composer pill). For models
+  that do not support native audio (such as Claude Code, Anthropic API, Command Code, or
+  text-only models), the mic button keeps the Whisper speech-to-text dictation flow so you can
+  still speak your message into text.
 - The bot gets what it can use: an image goes to every brain that accepts images (one that
   cannot gets a line saying so), an audio file (`MP3`, `WAV`, `Ogg`, `WebM`, `M4A`) goes
   natively to every brain/model that supports audio input (Antigravity, Google Gemini,

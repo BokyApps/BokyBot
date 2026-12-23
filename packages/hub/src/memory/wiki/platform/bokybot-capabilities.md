@@ -11,12 +11,13 @@ Capabilities are the things a bot can do besides chat: **Speech to text**, **Tex
 default for each one in Settings → Brains → Capabilities. Bots use those defaults; a bot can be
 given its own choice in Edit bot.
 
-**Speech to text (Whisper) is optional for audio attachments:** brains and models that support
-native audio input (Antigravity, Google Gemini, audio-capable OpenRouter and Codex models, and
-ACP harnesses advertising audio) receive audio attachments and gateway voice notes directly with
-no transcription step. Speech to text is used for composer mic dictation and as an automatic
-fallback for brains/models without native audio input (such as Claude Code, Anthropic API,
-Command Code, and text-only models; see [[bokybot-bots-and-brains]]).
+**Speech to text (Whisper) is only needed for models without native audio:** brains and models
+that support native audio input (Antigravity, Google Gemini, audio-capable OpenRouter and Codex
+models, and ACP harnesses advertising audio) receive chat mic voice notes, audio attachments,
+and gateway voice notes directly with **zero Whisper call**. Speech to text is only used when
+the active model cannot accept raw audio natively (such as Claude Code, Anthropic API, Command
+Code, text-only models, or a Backup Brain failover to a non-audio model; see
+[[bokybot-bots-and-brains]]).
 
 ## Pick a source, not an endpoint
 

@@ -266,10 +266,10 @@ export function DictationSettings() {
           Speech-to-text service: Settings › Capabilities
         </button>
         <p className="text-xs text-muted">
-          Used for mic dictation and as a fallback for audio attachments on
-          brains without native audio support. Audio-capable brains
+          Only used when the active model doesn&apos;t support native audio
+          (such as Claude or text-only models). Audio-capable models
           (Antigravity, Gemini, and audio-capable OpenRouter or Codex models)
-          handle audio files directly.
+          receive mic voice notes and audio files directly without Whisper.
         </p>
       </div>
 

@@ -640,12 +640,14 @@ export function MessageRow({
                 </span>
               </p>
             ) : null}
-            <Markdown
-              text={message.text}
-              // OB-80: a card only for a bot's reply; another person's message
-              // in a shared chat keeps the link it wrote.
-              xPosts={message.role === "assistant" ? xPosts : undefined}
-            />
+            {message.text.trim() !== "" ? (
+              <Markdown
+                text={message.text}
+                // OB-80: a card only for a bot's reply; another person's message
+                // in a shared chat keeps the link it wrote.
+                xPosts={message.role === "assistant" ? xPosts : undefined}
+              />
+            ) : null}
             {message.waiting ? (
               // OB-63: the message is stored and queued for the going run; its next
               // `message.updated` without the flag takes this line away.
@@ -662,7 +664,16 @@ export function MessageRow({
             {/* U-23: images the answer's run produced, fetched by id. OB-48: a person's
             own upload too, as a thumbnail that opens full size. */}
             {message.attachments && message.attachments.length > 0 ? (
-              <div className="mt-2">
+              <div
+                className={
+                  message.text.trim() !== "" ||
+                  message.waiting ||
+                  (!mine && voiceTts) ||
+                  message.requestedBy
+                    ? "mt-2"
+                    : ""
+                }
+              >
                 <AttachmentList
                   attachments={message.attachments}
                   onOpenImage={showAttachment}

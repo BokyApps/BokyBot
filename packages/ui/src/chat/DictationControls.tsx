@@ -63,7 +63,7 @@ export function MicButton({
   shortcut,
 }: {
   dictation: Dictation;
-  /** Speech-to-text is configured for this bot. */
+  /** Either native audio is supported by the active model or speech-to-text is configured. */
   configured: boolean;
   disabled: boolean;
   setupOpen: boolean;
@@ -71,12 +71,14 @@ export function MicButton({
   setupId: string;
   shortcut: string;
 }) {
-  const { phase } = dictation;
+  const { phase, micMode } = dictation;
+  const nativeAudio = micMode === "audio";
   if (!configured) {
     return (
       <button
         type="button"
         data-testid="composer-mic"
+        data-mic-mode="unconfigured"
         aria-label="Set up voice dictation"
         aria-haspopup="dialog"
         aria-expanded={setupOpen}
@@ -91,23 +93,39 @@ export function MicButton({
     );
   }
   const recording = phase === "recording" || phase === "permission";
-  const busy = phase === "transcribing";
-  const label = busy
-    ? "Transcribing"
-    : recording
-      ? "Stop recording"
-      : "Record voice message";
-  const hint = shortcut
-    ? `Tap to dictate, or press and hold to talk (${shortcut})`
-    : "Tap to dictate, or press and hold to talk";
+  const busy = phase === "transcribing" || phase === "sending";
+  const label =
+    phase === "sending"
+      ? "Sending voice note"
+      : phase === "transcribing"
+        ? "Transcribing"
+        : recording
+          ? nativeAudio
+            ? "Send voice note"
+            : "Stop recording"
+          : "Record voice message";
+  const hint = nativeAudio
+    ? shortcut
+      ? `Tap or hold to record a voice note (${shortcut})`
+      : "Tap or hold to record a voice note"
+    : shortcut
+      ? `Tap to dictate, or press and hold to talk (${shortcut})`
+      : "Tap to dictate, or press and hold to talk";
   return (
     <button
       type="button"
       data-testid="composer-mic"
       data-phase={phase}
+      data-mic-mode={micMode}
       aria-label={label}
       aria-pressed={recording}
-      title={recording ? "Stop and transcribe" : hint}
+      title={
+        recording
+          ? nativeAudio
+            ? "Stop and send voice note"
+            : "Stop and transcribe"
+          : hint
+      }
       disabled={disabled || busy}
       {...dictation.micHandlers}
       onContextMenu={(event) => event.preventDefault()}
@@ -123,7 +141,9 @@ export function MicButton({
           busy
             ? "icon-spinner dictation-spin"
             : recording
-              ? "icon-check"
+              ? nativeAudio
+                ? "icon-send"
+                : "icon-check"
               : "icon-mic"
         }`}
       />
@@ -191,10 +211,14 @@ export function DictationStrip({ dictation }: { dictation: Dictation }) {
   const seconds = Math.floor(elapsedMs / 1000);
   const warning = seconds >= WARN_RECORDING_SECONDS;
   const holding = mode === "hold" && !locked && phase === "recording";
+  const isRtl =
+    typeof document !== "undefined" &&
+    (document.dir === "rtl" || document.documentElement?.dir === "rtl");
   return (
     <div
       data-testid="dictation-strip"
-      className={`flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-card border px-1 ${
+      data-mic-mode={dictation.micMode}
+      className={`flex min-h-11 min-w-0 flex-1 items-center gap-1.5 sm:gap-2 rounded-card border px-1 ${
         cancelArmed
           ? "border-danger bg-danger/10"
           : "border-border/80 bg-surface"
@@ -203,7 +227,11 @@ export function DictationStrip({ dictation }: { dictation: Dictation }) {
       <button
         type="button"
         aria-label={
-          phase === "transcribing" ? "Cancel transcription" : "Cancel recording"
+          phase === "sending"
+            ? "Cancel sending voice note"
+            : phase === "transcribing"
+              ? "Cancel transcription"
+              : "Cancel recording"
         }
         title="Cancel (Esc)"
         onClick={dictation.cancel}
@@ -211,7 +239,14 @@ export function DictationStrip({ dictation }: { dictation: Dictation }) {
       >
         <span aria-hidden="true" className="icon-mask icon-x size-5" />
       </button>
-      {phase === "transcribing" ? (
+      {phase === "sending" ? (
+        <span
+          role="status"
+          className="min-w-0 flex-1 truncate text-sm text-muted"
+        >
+          Sending voice note…
+        </span>
+      ) : phase === "transcribing" ? (
         <span
           role="status"
           className="min-w-0 flex-1 truncate text-sm text-muted"
@@ -248,7 +283,7 @@ export function DictationStrip({ dictation }: { dictation: Dictation }) {
               aria-hidden="true"
               className="hidden shrink-0 text-xs text-muted sm:inline"
             >
-              ← cancel · ↑ lock
+              {isRtl ? "→ cancel · ↑ lock" : "← cancel · ↑ lock"}
             </span>
           ) : null}
           {locked ? (
@@ -265,7 +300,7 @@ export function DictationStrip({ dictation }: { dictation: Dictation }) {
             role="timer"
             data-testid="dictation-timer"
             aria-label={`Recording time ${formatElapsed(elapsedMs)} of ${formatElapsed(MAX_RECORDING_SECONDS * 1000)}`}
-            className={`shrink-0 pr-2 font-mono text-sm tabular-nums ${
+            className={`shrink-0 pe-2 font-mono text-sm tabular-nums ${
               warning ? "font-semibold text-warning" : "text-muted"
             }`}
           >
@@ -324,7 +359,7 @@ export function DictationSetupPopover({
       role="dialog"
       aria-labelledby={title}
       data-testid="dictation-setup"
-      className="absolute right-3 bottom-full z-30 mb-2 w-[min(22rem,calc(100vw-1.5rem))] rounded-card border border-border bg-surface p-4 text-sm shadow-lg"
+      className="absolute end-3 bottom-full z-30 mb-2 w-[min(22rem,calc(100vw-1.5rem))] rounded-card border border-border bg-surface p-4 text-sm shadow-lg"
     >
       <div className="mb-2 flex items-start justify-between gap-2">
         <h3 id={title} className="font-semibold text-fg">
@@ -334,16 +369,16 @@ export function DictationSetupPopover({
           type="button"
           aria-label="Close"
           onClick={onClose}
-          className="-mt-2 -mr-2 flex min-h-11 min-w-11 items-center justify-center rounded-card text-muted hover:text-fg"
+          className="-mt-2 -me-2 flex min-h-11 min-w-11 items-center justify-center rounded-card text-muted hover:text-fg"
         >
           <span aria-hidden="true" className="icon-mask icon-x size-4" />
         </button>
       </div>
       <p className="text-muted">
-        Pick a speech-to-text source to turn mic dictation into text (and as a
-        fallback for audio files on brains without native audio support).
-        Audio-capable brains like Antigravity and Gemini can already listen to
-        attached audio files directly.
+        This model doesn&apos;t accept raw audio directly. Pick a speech-to-text
+        source to transcribe mic recordings into text — or switch to an
+        audio-capable model (like Antigravity or Gemini) to send voice notes
+        directly without Whisper.
       </p>
       <ul className="mt-3 flex flex-col gap-2">
         <li className="rounded-card bg-surface-2 px-3 py-2">

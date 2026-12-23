@@ -164,9 +164,13 @@ up there in a new chat.
 
 ## Native audio input and Whisper fallback
 
-Audio attachments (`MP3`, `WAV`, `Ogg`, `WebM`, `M4A`) and inbound gateway voice notes are
-routed natively whenever the active brain and model support raw audio input — no Whisper
-transcription is required or called. Capability is detected dynamically per runtime and per
+Chat composer mic recordings, audio attachments (`MP3`, `WAV`, `Ogg`, `WebM`, `M4A`), and
+inbound gateway voice notes are routed natively whenever the active brain and model support raw
+audio input — no Whisper transcription is required or called. In the web/mobile chat composer,
+the microphone button checks the active bot/model's live capability (including model switches
+and per-task overrides) and sends raw audio straight through as a voice note whenever the
+active model accepts the browser's recorded format; Whisper dictation is only used for models
+that do not accept raw audio natively. Capability is detected dynamically per runtime and per
 model (never from hardcoded static model lists):
 
 - **Antigravity (`agy acp`):** Native audio supported when ACP `promptCapabilities.audio` is

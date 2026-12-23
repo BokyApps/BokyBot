@@ -372,6 +372,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     proxy: agentW.proxy,
     agent: agentW.agent,
     projects: agentW.projects,
+    audioRouting: agentW.audioRouting,
     version: hubVersion,
     commit: hubCommit,
     catalog: nodeCatalog,

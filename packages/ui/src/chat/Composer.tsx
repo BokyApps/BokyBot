@@ -27,7 +27,7 @@ import {
   useState,
 } from "react";
 import { useNav } from "../shell/nav-history.ts";
-import type { ChatVoice } from "./ChatVoice.tsx";
+import { type ChatVoice, canRecordNativeAudio } from "./ChatVoice.tsx";
 import {
   ComposerAttachments,
   DRAFT_LIMIT,
@@ -58,7 +58,7 @@ import {
   MicButton,
   openCapabilitiesSettings,
 } from "./DictationControls.tsx";
-import { insertDictation } from "./dictation.ts";
+import { insertDictation, voiceNoteFilename } from "./dictation.ts";
 import {
   dictationPreferences,
   useDictationPreferences,
@@ -80,7 +80,11 @@ import {
 } from "./prepare-image.ts";
 import { type ReplyTarget, replySnippet } from "./reply.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
-import { type DictationEnv, useDictation } from "./useDictation.ts";
+import {
+  type DictationEnv,
+  type RecordedAudioClip,
+  useDictation,
+} from "./useDictation.ts";
 
 const MAX_MATERIALIZE_BYTES = 30 * 1024 * 1024;
 const materializedBlobs = new WeakSet<Blob>();
@@ -280,8 +284,13 @@ export function Composer({
   // idempotency key for a logical send until it succeeds or the text/files change.
   const draftNow = useRef(draft);
   draftNow.current = draft;
+  const itemsNow = useRef(items);
+  itemsNow.current = items;
   const replyToNow = useRef(replyTo);
   replyToNow.current = replyTo;
+  const uploadedVoiceClip = useRef<
+    { blob: Blob; attachment: Attachment } | undefined
+  >(undefined);
   const lastReplyFocus = useRef<{
     id: string | undefined;
     nonce: number | undefined;
@@ -547,23 +556,196 @@ export function Composer({
     );
   };
 
-  // Voice dictation (Phase 1): the mic sits in the bar whenever this view has a bot to
-  // dictate to. Configured, it records and puts the words at the cursor; not configured, it
-  // opens a short setup note instead of hiding.
+  // Voice mic: when the active bot/model supports native audio (for a format this browser
+  // records), the mic records and sends raw audio straight through like a voice note with
+  // zero Whisper call. When the model does not support native audio, it uses Whisper
+  // speech-to-text dictation (or opens the setup note if Whisper isn't configured).
   const nav = useNav();
   const dictationPrefs = useDictationPreferences();
   const [setupOpen, setSetupOpen] = useState(false);
   const setupId = useId();
+  const browserIsTypeSupported =
+    dictationEnv?.isTypeSupported ??
+    (typeof MediaRecorder !== "undefined" &&
+    typeof MediaRecorder.isTypeSupported === "function"
+      ? (t: string) => MediaRecorder.isTypeSupported(t)
+      : undefined);
+  const nativeAudioReady = canRecordNativeAudio(voice, browserIsTypeSupported);
   const sttConfigured = voice?.stt === true;
-  // Where the cursor goes once the transcript is in and the box is back.
+  const micConfigured = nativeAudioReady || sttConfigured;
+  const micMode = nativeAudioReady ? "audio" : "dictation";
+  useEffect(() => {
+    if (micConfigured) setSetupOpen(false);
+  }, [micConfigured]);
+  // Where the cursor goes once a Whisper transcript is in and the box is back.
   const dictatedCursor = useRef<number | undefined>(undefined);
+  const sendVoiceNote = async (clip: RecordedAudioClip) => {
+    if (!enabled) throw new Error("Choose a conversation first.");
+    const sentItems = itemsNow.current;
+    if (sentItems.some((one) => one.status === "failed")) {
+      throw new Error(
+        "Remove or retry failed attachments before sending a voice note.",
+      );
+    }
+    if (sentItems.length >= DRAFT_LIMIT) {
+      throw new Error(
+        `You can attach up to ${DRAFT_LIMIT} files at a time. Remove one before sending a voice note.`,
+      );
+    }
+    setSending(true);
+    setFailed(false);
+    try {
+      let audioAttachment =
+        uploadedVoiceClip.current?.blob === clip.blob
+          ? uploadedVoiceClip.current.attachment
+          : undefined;
+      if (!audioAttachment) {
+        const usedNames = sentItems.map((one) => one.name);
+        const filename = uniqueName(
+          voiceNoteFilename(clip.extension, getNow()),
+          usedNames,
+        );
+        const audioFile: Blob =
+          typeof File === "function"
+            ? new File([clip.blob], filename, { type: clip.contentType })
+            : clip.blob;
+        audioAttachment = await upload(audioFile, filename, {
+          signal: clip.signal,
+        });
+        uploadedVoiceClip.current = {
+          blob: clip.blob,
+          attachment: audioAttachment,
+        };
+      }
+      if (clip.signal.aborted) return;
+      await Promise.all([...pending.current.values()]);
+      if (clip.signal.aborted) return;
+      const attached: Attachment[] = [];
+      for (const item of sentItems) {
+        const uploaded = ids.current.get(item.key);
+        if (uploaded) attached.push(uploaded);
+      }
+      if (attached.length !== sentItems.length) {
+        const err = new Error(
+          "One of your attached files failed to upload. Retry or remove it before sending.",
+        );
+        err.name = "VoiceNoteValidationError";
+        throw err;
+      }
+      const sentDraft = draftNow.current;
+      const caption = textToSend(sentDraft) ?? "";
+      const attachedIds = [
+        ...attached.map((one) => one.id),
+        audioAttachment.id,
+      ];
+      const sentReplyToId = replyToNow.current?.messageId;
+      const signature = `${caption}\u0000${attachedIds.join(",")}\u0000${sentReplyToId ?? ""}`;
+      const key =
+        retryKey.current?.signature === signature
+          ? retryKey.current.key
+          : newClientMessageId();
+      retryKey.current = { signature, key };
+      if (sentReplyToId !== undefined) {
+        await onSend(caption, attachedIds, key, sentReplyToId);
+      } else {
+        await onSend(caption, attachedIds, key);
+      }
+      retryKey.current = undefined;
+      uploadedVoiceClip.current = undefined;
+      if (
+        sentReplyToId !== undefined &&
+        replyToNow.current?.messageId === sentReplyToId
+      ) {
+        onClearReply?.();
+      }
+      const settled = draftAfterSend(draftNow.current, sentDraft);
+      if (draftKey !== undefined) {
+        const nowMs = (clockRef.current ?? Date.now)();
+        if (settled === "") clearDraft(draftKey, nowMs);
+        else writeDraft(draftKey, settled, nowMs);
+      }
+      setDraft((current) => draftAfterSend(current, sentDraft));
+      if (settled === "") {
+        setCursor(0);
+        nextImage.current = 1;
+      }
+      setNotice(undefined);
+      setDismissed(undefined);
+      if (sentItems.length > 0) {
+        const sentKeys = new Set(sentItems.map((one) => one.key));
+        setItems((prev) =>
+          prev
+            .filter((one) => !sentKeys.has(one.key))
+            .map((one) => {
+              if (one.tokenAt === undefined) return one;
+              const at = movedTokenPosition(one.tokenAt, sentDraft, settled);
+              return at === one.tokenAt ? one : { ...one, tokenAt: at };
+            }),
+        );
+        for (const sent of sentKeys) {
+          ids.current.delete(sent);
+          pending.current.delete(sent);
+        }
+      }
+    } catch (err) {
+      if (
+        clip.signal.aborted ||
+        (err instanceof UploadError && err.code === "aborted")
+      ) {
+        return;
+      }
+      if (err instanceof UploadError) {
+        if (err.status === 413 || err.code === "too_large") {
+          throw new Error(
+            "This voice note is too large to send. Try a shorter one.",
+          );
+        }
+        if (err.status === 401) {
+          throw new Error(
+            "You were signed out. Sign in again and retry sending your voice note.",
+          );
+        }
+        if (err.status === 0 || err.code === "disconnected") {
+          throw new Error(
+            "Couldn't reach the Hub to send your voice note. Your recording is kept.",
+          );
+        }
+        throw new Error(
+          "Couldn't upload your voice note. It's kept, so you can retry.",
+        );
+      }
+      if (
+        err instanceof RpcError &&
+        err.code === ErrorCode.RateLimited &&
+        typeof err.data === "object" &&
+        err.data !== null &&
+        (err.data as { reason?: unknown }).reason === "waiting_cap"
+      ) {
+        throw new Error(
+          `${MAX_WAITING_MESSAGES} messages are already waiting for this bot. Your recording is kept.`,
+        );
+      }
+      if (err instanceof Error && err.name === "VoiceNoteValidationError") {
+        throw err;
+      }
+      throw new Error(
+        "Couldn't send your voice note. It's kept, so you can retry.",
+      );
+    } finally {
+      setSending(false);
+    }
+  };
   const dictation = useDictation({
     botId: voice?.botId,
-    available: sttConfigured && enabled,
+    available: micConfigured && enabled,
+    micMode,
+    acceptedAudioMediaTypes: voice?.nativeAudioMediaTypes,
+    maxAudioBytes: voice?.nativeAudioMaxBytes,
     shortcut: voice !== undefined ? dictationPrefs.dictationShortcut : "",
     onUnavailableShortcut: () => {
-      if (!sttConfigured) setSetupOpen(true);
+      if (!micConfigured) setSetupOpen(true);
     },
+    onAudioClip: sendVoiceNote,
     onTranscript: (text) => {
       const current = draftNow.current;
       const el = box.current;
@@ -876,7 +1058,7 @@ export function Composer({
         }}
       />
       {voice !== undefined ? <DictationNotices dictation={dictation} /> : null}
-      {setupOpen && voice !== undefined && !sttConfigured ? (
+      {setupOpen && voice !== undefined && !micConfigured ? (
         <DictationSetupPopover
           id={setupId}
           onClose={() => setSetupOpen(false)}
@@ -1083,7 +1265,7 @@ export function Composer({
           {voice !== undefined ? (
             <MicButton
               dictation={dictation}
-              configured={sttConfigured}
+              configured={micConfigured}
               disabled={!enabled}
               setupOpen={setupOpen}
               onOpenSetup={() => setSetupOpen((open) => !open)}

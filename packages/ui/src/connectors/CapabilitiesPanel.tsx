@@ -351,10 +351,10 @@ function CapabilityRow({
       {slot === "stt" ? (
         <p className="text-xs text-muted">
           Brains with native audio support (Antigravity, Google Gemini, and
-          audio-capable OpenRouter or Codex models) receive audio attachments
-          and voice notes directly. Speech to text is used for mic dictation and
-          as an automatic fallback for brains without native audio (such as
-          Claude and text-only models).
+          audio-capable OpenRouter or Codex models) receive mic voice notes and
+          audio attachments directly with zero Whisper call. Speech to text is
+          only used when the active model doesn&apos;t accept audio natively
+          (such as Claude and text-only models).
         </p>
       ) : null}
       <div className="flex min-w-0 flex-col gap-2 md:flex-row md:items-start">

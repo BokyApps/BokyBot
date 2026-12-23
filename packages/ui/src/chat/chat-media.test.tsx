@@ -151,3 +151,34 @@ test("OB-31: an image keeps its inline view and gains a Download link", () => {
     'href="/api/attachments/att_png0000000?download=1" download="chart.png"',
   );
 });
+
+test("native audio voice note allows recording even when STT is off and renders playable audio bubble", () => {
+  const html = view({
+    voice: {
+      botId: f.boss.id,
+      stt: false,
+      tts: false,
+      nativeAudio: true,
+      nativeAudioMediaTypes: ["audio/webm", "audio/ogg", "audio/mp4"],
+      nativeAudioMaxBytes: 5 * 1024 * 1024,
+    },
+    messages: [
+      {
+        ...f.userMessage,
+        text: "",
+        attachments: [
+          {
+            id: AttachmentId.parse("att_voice00001"),
+            mediaType: "audio/webm",
+            size: 4096,
+            name: "voice-note-20261223-114205.webm",
+          },
+        ],
+      },
+    ],
+  });
+  expect(html).toContain("Record voice message");
+  expect(html).toContain('data-mic-mode="audio"');
+  expect(html).toContain('preload="metadata"');
+  expect(html).toContain('src="/api/attachments/att_voice00001"');
+});

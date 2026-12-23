@@ -360,6 +360,7 @@ export interface WireRoutesDeps extends WireContext {
   proxy: WireAgent["proxy"];
   agent: WireAgent["agent"];
   projects: WireAgent["projects"];
+  audioRouting?: WireAgent["audioRouting"] | undefined;
   version?: string | undefined;
   commit?: string | undefined;
   catalog?: NodeCatalog | undefined;
@@ -405,6 +406,11 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
       capabilities,
       attachments,
       logger,
+      ...(deps.audioRouting
+        ? { resolveAudioCapability: deps.audioRouting.resolveCapability }
+        : {}),
+      taskForConversation: (userId, conversationId) =>
+        deps.projects.getByConversation(userId, conversationId),
     })(app);
     clientBootstrapRoutes({ sessionUser, storage, projects: deps.projects })(
       app,

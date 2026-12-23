@@ -231,11 +231,24 @@ export function uploadKind(bytes: Uint8Array): UploadKind {
   return "text/plain";
 }
 
-export function uploadMediaType(bytes: Uint8Array): AttachmentMediaType {
+const ISO_BMFF_AUDIO_EXT_RE = /\.(?:m4a|m4b|m4p|aac)$/i;
+
+export function uploadMediaType(
+  bytes: Uint8Array,
+  name?: string,
+): AttachmentMediaType {
   const kind = uploadKind(bytes);
-  return kind === "text/plain" || kind === "application/json"
-    ? "application/octet-stream"
-    : kind;
+  if (kind === "text/plain" || kind === "application/json") {
+    return "application/octet-stream";
+  }
+  // Safari/iOS MediaRecorder writes `audio/mp4` recordings in ISO BMFF containers whose `ftyp`
+  // brand is often `mp42` or `isom` rather than `M4A `. Preserve magic-byte verification (only
+  // already-verified non-image ISO BMFF containers qualify) while classifying `.m4a`/`.aac`
+  // uploads as `audio/mp4` so they render as audio players and flow through native audio routing.
+  if (kind === "video/mp4" && name && ISO_BMFF_AUDIO_EXT_RE.test(name.trim())) {
+    return "audio/mp4";
+  }
+  return kind;
 }
 
 function isUnsafeUploadCp(cp: number): boolean {
@@ -801,7 +814,8 @@ export function createAttachmentStore(
       const size = bytes.byteLength;
       if (size === 0 || size > max || size > LIMITS.fileBytes)
         throw new RpcError(ErrorCode.InvalidParams, "the file is too large");
-      const mediaType = uploadMediaType(bytes);
+      const cleanName = sanitizeUploadName(upload.name);
+      const mediaType = uploadMediaType(bytes, cleanName);
       if (mediaType.startsWith("image/") && size > LIMITS.attachmentBytes)
         throw new RpcError(ErrorCode.InvalidParams, "the image is too large");
       let jpegResult: JpegNormalizeResult | undefined;
@@ -813,7 +827,7 @@ export function createAttachmentStore(
       return persistAndEvict(userId, newId("attachment"), bytes, {
         callId: "upload",
         mediaType,
-        name: sanitizeUploadName(upload.name),
+        name: cleanName,
         claimedAt: null,
         ...(jpegResult !== undefined ? { jpegResult } : {}),
       });

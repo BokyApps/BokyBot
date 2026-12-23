@@ -100,18 +100,22 @@ export function AttachmentList({
             className="max-h-80 max-w-full rounded-card border border-border bg-bg object-contain"
           />
         );
+        const isAudio = attachment.mediaType.startsWith("audio/");
         return (
-          <li key={attachment.id} className="min-w-0 max-w-full">
+          <li
+            key={attachment.id}
+            className={`min-w-0 max-w-full ${isAudio ? "w-full sm:w-auto" : ""}`}
+          >
             {!isMedia(attachment) ? (
               <FileCard attachment={attachment} />
-            ) : attachment.mediaType.startsWith("audio/") ? (
+            ) : isAudio ? (
               // biome-ignore lint/a11y/useMediaCaption: The attachment contract has no caption track; retain native controls and the file link.
               <audio
                 controls
-                preload="none"
+                preload="metadata"
                 src={attachmentUrl(attachment.id)}
-                aria-label={attachment.name ?? "Generated audio"}
-                className="block w-full max-w-full"
+                aria-label={attachment.name ?? "Audio attachment"}
+                className="block w-full min-w-[13rem] max-w-full sm:min-w-[16rem]"
               />
             ) : attachment.mediaType.startsWith("video/") ? (
               // biome-ignore lint/a11y/useMediaCaption: Generated attachments supply no caption track; do not invent captions.
@@ -143,28 +147,25 @@ export function AttachmentList({
               </a>
             )}
             {isMedia(attachment) ? (
-              <a
-                href={downloadUrl(attachment.id)}
-                download={attachment.name ?? true}
-                className="inline-block min-h-11 py-2 pr-3 text-sm text-accent underline"
-              >
-                Download
-              </a>
-            ) : null}
-            {isMedia(attachment) &&
-            !attachment.mediaType.startsWith("image/") ? (
-              <a
-                href={attachmentUrl(attachment.id)}
-                target="_blank"
-                rel="noreferrer"
-                className="block min-h-11 py-2 text-sm text-accent underline"
-              >
-                Open{" "}
-                {attachment.name ??
-                  (attachment.mediaType.startsWith("audio/")
-                    ? "audio"
-                    : "video")}
-              </a>
+              <div className="flex flex-wrap items-center gap-x-3">
+                <a
+                  href={downloadUrl(attachment.id)}
+                  download={attachment.name ?? true}
+                  className="inline-flex min-h-11 items-center py-2 text-sm text-accent underline"
+                >
+                  Download
+                </a>
+                {!attachment.mediaType.startsWith("image/") ? (
+                  <a
+                    href={attachmentUrl(attachment.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex min-h-11 items-center py-2 text-sm text-accent underline"
+                  >
+                    Open {attachment.name ?? (isAudio ? "audio" : "video")}
+                  </a>
+                ) : null}
+              </div>
             ) : null}
           </li>
         );

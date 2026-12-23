@@ -18,6 +18,7 @@ import {
   slideGesture,
   TAP_MAX_MS,
   transcribeFailureMessage,
+  voiceNoteFilename,
   WAVEFORM_BARS,
 } from "./dictation.ts";
 
@@ -250,6 +251,23 @@ describe("voice dictation: failure sentences", () => {
     expect(transcribeFailureMessage(413, undefined)).toContain("too large");
     expect(transcribeFailureMessage(503, undefined)).toContain(
       "isn't configured",
+    );
+  });
+
+  test("RTL slideGesture arms cancel on rightward slide and voiceNoteFilename formats UTC stamps", () => {
+    expect(slideGesture(CANCEL_SLIDE_PX, 0, true)).toEqual({
+      cancelArmed: true,
+      lock: false,
+    });
+    expect(slideGesture(-CANCEL_SLIDE_PX, 0, true)).toEqual({
+      cancelArmed: false,
+      lock: false,
+    });
+    expect(voiceNoteFilename(".webm", Date.UTC(2026, 11, 23, 11, 42, 5))).toBe(
+      "voice-note-20261223-114205.webm",
+    );
+    expect(voiceNoteFilename("m4a", Date.UTC(2026, 0, 5, 3, 4, 9))).toBe(
+      "voice-note-20260105-030409.m4a",
     );
   });
 });

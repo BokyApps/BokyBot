@@ -183,9 +183,10 @@ export interface SlideState {
   lock: boolean;
 }
 
-/** What a hold's slide means: left far enough arms cancel, up far enough locks. */
-export function slideGesture(dx: number, dy: number): SlideState {
-  return { cancelArmed: dx <= -CANCEL_SLIDE_PX, lock: dy <= -LOCK_SLIDE_PX };
+/** What a hold's slide means: sliding away from the mic arms cancel, up locks hands-free. */
+export function slideGesture(dx: number, dy: number, rtl = false): SlideState {
+  const cancelArmed = rtl ? dx >= CANCEL_SLIDE_PX : dx <= -CANCEL_SLIDE_PX;
+  return { cancelArmed, lock: dy <= -LOCK_SLIDE_PX };
 }
 
 export type ReleaseAction = "handsfree" | "stop" | "cancel";
@@ -241,6 +242,18 @@ export function rmsOfBytes(samples: ArrayLike<number>): number {
 export function barScale(level: number): number {
   const scaled = Math.min(1, Math.sqrt(Math.max(0, level)) * 2.2);
   return Math.max(0.08, scaled);
+}
+
+/** Builds a clean, collision-friendly filename for a recorded voice note. */
+export function voiceNoteFilename(
+  extension: string,
+  nowMs: number = Date.now(),
+): string {
+  const d = new Date(nowMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+  const ext = extension.startsWith(".") ? extension : `.${extension}`;
+  return `voice-note-${stamp}${ext}`;
 }
 
 /** The sentence a failed transcription shows beside Retry. */

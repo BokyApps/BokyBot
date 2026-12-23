@@ -1,5 +1,10 @@
 /** DF-28: browser recording and speech use only the bot's configured Hub slots. */
-import { Attachment, type BotId, type MessageId } from "@bokybot/protocol";
+import {
+  Attachment,
+  type BotId,
+  type ConversationId,
+  type MessageId,
+} from "@bokybot/protocol";
 import { useEffect, useRef, useState } from "react";
 import { attachmentUrl } from "./AttachmentList.tsx";
 
@@ -7,7 +12,20 @@ export interface ChatVoice {
   botId: BotId;
   stt: boolean;
   tts: boolean;
+  /** Active bot/model accepts raw audio natively (send voice notes directly without Whisper). */
+  nativeAudio?: boolean | undefined;
+  /** Canonical audio MIME types accepted natively by the active bot/model and upload store. */
+  nativeAudioMediaTypes?: readonly string[] | undefined;
+  /** Max raw audio bytes accepted inline by the active bot/model. */
+  nativeAudioMaxBytes?: number | undefined;
 }
+
+/** Standard browser-recordable audio types accepted by native-audio models when a test omits the list. */
+export const DEFAULT_NATIVE_AUDIO_MEDIA_TYPES = [
+  "audio/webm",
+  "audio/ogg",
+  "audio/mp4",
+] as const;
 
 /**
  * Candidate `MediaRecorder` MIME types probed in priority order:
@@ -54,23 +72,33 @@ export function normalizeRecordedAudioMime(
 
 /**
  * Pure `MediaRecorder` MIME negotiation with graceful Safari/iOS `audio/mp4` fallback.
+ * When `acceptedMediaTypes` is supplied (native audio mode), prefers a browser-supported format
+ * whose canonical MIME type is accepted by the active model.
  */
 export function negotiateVoiceRecordingFormat(
   isTypeSupported?: ((mimeType: string) => boolean) | undefined,
+  acceptedMediaTypes?: readonly string[] | undefined,
 ): NegotiatedAudioFormat {
   if (typeof isTypeSupported === "function") {
+    const allowed =
+      acceptedMediaTypes && acceptedMediaTypes.length > 0
+        ? new Set(acceptedMediaTypes)
+        : undefined;
+    let firstBrowserMatch: NegotiatedAudioFormat | undefined;
     for (const candidate of VOICE_MIME_CANDIDATES) {
       try {
-        if (isTypeSupported(candidate)) {
-          return {
-            recorderMimeType: candidate,
-            ...normalizeRecordedAudioMime(candidate),
-          };
-        }
+        if (!isTypeSupported(candidate)) continue;
+        const format: NegotiatedAudioFormat = {
+          recorderMimeType: candidate,
+          ...normalizeRecordedAudioMime(candidate),
+        };
+        if (!allowed || allowed.has(format.contentType)) return format;
+        firstBrowserMatch ??= format;
       } catch {
         // Ignore non-standard browser throws on unknown codec strings.
       }
     }
+    if (firstBrowserMatch) return firstBrowserMatch;
   }
   // Fallback for Safari/iOS versions where `isTypeSupported` is absent or rejects explicit strings
   // while default `new MediaRecorder(stream)` records native `audio/mp4`.
@@ -81,25 +109,115 @@ export function negotiateVoiceRecordingFormat(
   };
 }
 
-export function useChatVoice(botId: BotId | undefined, connected: boolean) {
+/**
+ * Returns true iff the active bot/model accepts raw audio natively AND this browser can record
+ * an audio container format in the model's supported media types.
+ */
+export function canRecordNativeAudio(
+  voice: ChatVoice | undefined,
+  isTypeSupported?: ((mimeType: string) => boolean) | undefined,
+): boolean {
+  if (!voice?.nativeAudio) return false;
+  if (
+    typeof voice.nativeAudioMaxBytes === "number" &&
+    (!Number.isFinite(voice.nativeAudioMaxBytes) ||
+      voice.nativeAudioMaxBytes <= 0)
+  ) {
+    return false;
+  }
+  const allowed = new Set(
+    voice.nativeAudioMediaTypes ?? DEFAULT_NATIVE_AUDIO_MEDIA_TYPES,
+  );
+  if (allowed.size === 0) return false;
+  if (typeof isTypeSupported === "function") {
+    let anyBrowserSupport = false;
+    for (const candidate of VOICE_MIME_CANDIDATES) {
+      try {
+        if (!isTypeSupported(candidate)) continue;
+        anyBrowserSupport = true;
+        if (allowed.has(normalizeRecordedAudioMime(candidate).contentType)) {
+          return true;
+        }
+      } catch {
+        // Ignore browser throws on unknown codec strings.
+      }
+    }
+    // If the browser reported supported formats and none matched the model (for example,
+    // an OpenAI chat-completions model that only accepts wav/mp3), fall back to Whisper.
+    if (anyBrowserSupport) return false;
+  }
+  // Legacy Safari/iOS WebKit (or SSR) where `isTypeSupported` is absent or empty: default is `audio/mp4`.
+  return allowed.has("audio/mp4");
+}
+
+export interface UseChatVoiceOptions {
+  /** Active conversation id (allows the Hub to account for per-task brain overrides). */
+  conversationId?: ConversationId | undefined;
+  /** Changes whenever the active bot's brain/model/preset changes so capability refreshes live. */
+  refreshKey?: string | undefined;
+}
+
+export function useChatVoice(
+  botId: BotId | undefined,
+  connected: boolean,
+  options?: UseChatVoiceOptions,
+) {
+  const conversationId = options?.conversationId;
+  const refreshKey = options?.refreshKey;
   const [voice, setVoice] = useState<ChatVoice>();
+  const lastBotId = useRef<BotId | undefined>(undefined);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey intentionally triggers a live capability re-fetch
   useEffect(() => {
-    setVoice(undefined);
-    if (!botId || !connected) return;
+    if (!botId || !connected) {
+      lastBotId.current = undefined;
+      setVoice(undefined);
+      return;
+    }
+    // Clear immediately when switching bots; keep the button steady during same-bot model switches.
+    if (lastBotId.current !== botId) {
+      lastBotId.current = botId;
+      setVoice(undefined);
+    }
     const controller = new AbortController();
-    void fetch(`/api/chat/voice/${botId}`, { signal: controller.signal })
+    const url = conversationId
+      ? `/api/chat/voice/${botId}?conversationId=${encodeURIComponent(conversationId)}`
+      : `/api/chat/voice/${botId}`;
+    void fetch(url, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) return;
         const value = (await response.json()) as {
           stt?: unknown;
           tts?: unknown;
+          nativeAudio?: unknown;
+          nativeAudioMediaTypes?: unknown;
+          nativeAudioMaxBytes?: unknown;
         };
-        if (!controller.signal.aborted)
-          setVoice({ botId, stt: value.stt === true, tts: value.tts === true });
+        if (controller.signal.aborted) return;
+        const nativeAudioMediaTypes = Array.isArray(value.nativeAudioMediaTypes)
+          ? value.nativeAudioMediaTypes.filter(
+              (t): t is string => typeof t === "string" && t.trim() !== "",
+            )
+          : undefined;
+        const nativeAudioMaxBytes =
+          typeof value.nativeAudioMaxBytes === "number" &&
+          Number.isFinite(value.nativeAudioMaxBytes) &&
+          value.nativeAudioMaxBytes > 0
+            ? value.nativeAudioMaxBytes
+            : undefined;
+        setVoice({
+          botId,
+          stt: value.stt === true,
+          tts: value.tts === true,
+          nativeAudio: value.nativeAudio === true,
+          ...(nativeAudioMediaTypes !== undefined
+            ? { nativeAudioMediaTypes }
+            : {}),
+          ...(nativeAudioMaxBytes !== undefined ? { nativeAudioMaxBytes } : {}),
+        });
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [botId, connected]);
+  }, [botId, connected, conversationId, refreshKey]);
   return connected && voice?.botId === botId ? voice : undefined;
 }
 

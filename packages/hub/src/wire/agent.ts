@@ -158,6 +158,7 @@ export interface WireAgent {
     resolveCapability: (
       userId: UserId,
       bot: Bot,
+      brainOverride?: BotBrain,
     ) => Promise<AudioInputCapability>;
     cacheTranscript: (
       userId: UserId,
@@ -1017,7 +1018,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     toolNamesFor,
     toolCatalog,
     audioRouting: {
-      resolveCapability: (userId, bot) => resolveAudioCapability(userId, bot),
+      resolveCapability: (userId, bot, brainOverride) =>
+        resolveAudioCapability(userId, bot, brainOverride),
       cacheTranscript: (userId, attachmentId, text) =>
         audioTranscriptCache.set(userId, attachmentId, text, { inlined: true }),
     },

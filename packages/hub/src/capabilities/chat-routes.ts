@@ -1,19 +1,24 @@
 // DF-28: Explicit human voice actions (dictation STT and message TTS), scoped to session and visible bot.
 import {
   type Attachment,
+  type Bot,
+  type BotBrain,
   BotId,
+  ConversationId,
   dictationPromptFromVocabulary,
   LIMITS,
   MessageId,
   newId,
   STT_PROMPT_MAX,
   SttLanguage,
+  type Task,
   type UiPreferences,
   type UserId,
 } from "@bokybot/protocol";
 import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { authenticateSession } from "../accounts/session-auth.ts";
+import { AUDIO_ATTACHMENT_TYPES } from "../agent/attachments.ts";
 import { cleanUntrusted } from "../agent/untrusted.ts";
 import {
   type AttachmentStore,
@@ -21,6 +26,10 @@ import {
 } from "../attachments/store.ts";
 import type { HubApp, HubEnv } from "../http.ts";
 import type { Logger } from "../log.ts";
+import {
+  type AudioInputCapability,
+  NO_AUDIO_INPUT,
+} from "../providers/audio.ts";
 import type { Storage } from "../storage/index.ts";
 import type { createCapabilities } from "./service.ts";
 import { MAX_TRANSCRIBE_BYTES } from "./transcribe-limits.ts";
@@ -129,6 +138,21 @@ export function chatVoiceRoutes(options: {
   capabilities: ReturnType<typeof createCapabilities>;
   attachments: AttachmentStore;
   logger: Logger;
+  /** Live native-audio capability resolver shared with the agent loop (no static model lists). */
+  resolveAudioCapability?:
+    | ((
+        userId: UserId,
+        bot: Bot,
+        brainOverride?: BotBrain,
+      ) => Promise<AudioInputCapability>)
+    | undefined;
+  /** Optional lookup for per-conversation background-task brain overrides. */
+  taskForConversation?:
+    | ((
+        userId: UserId,
+        conversationId: ConversationId,
+      ) => Pick<Task, "brainOverride" | "activeBackupBrain"> | null | undefined)
+    | undefined;
 }) {
   const { storage, capabilities, attachments, logger } = options;
   const speech = new Map<
@@ -203,13 +227,49 @@ export function chatVoiceRoutes(options: {
       }
     });
 
-    app.get("/api/chat/voice/:botId", (c) => {
-      const bot = botOf(userOf(c), c.req.param("botId"));
+    app.get("/api/chat/voice/:botId", async (c) => {
+      const userId = userOf(c);
+      if (!userId) return jsonErr(c, "signed_out", 401);
+      const bot = botOf(userId, c.req.param("botId"));
       if (!bot) return jsonErr(c, "not_found", 404);
+      let brainOverride: BotBrain | undefined;
+      const rawConversationId = c.req.query("conversationId");
+      if (rawConversationId) {
+        const parsedConv = ConversationId.safeParse(rawConversationId);
+        if (parsedConv.success) {
+          const conv = storage.conversations.get(userId, parsedConv.data);
+          if (conv && conv.botId === bot.id) {
+            const task = options.taskForConversation?.(userId, conv.id);
+            brainOverride = task?.activeBackupBrain ?? task?.brainOverride;
+          }
+        }
+      }
+      let audioCap: AudioInputCapability = NO_AUDIO_INPUT;
+      if (options.resolveAudioCapability) {
+        try {
+          audioCap = await options.resolveAudioCapability(
+            userId,
+            bot,
+            brainOverride,
+          );
+        } catch {
+          audioCap = NO_AUDIO_INPUT;
+        }
+      }
+      const nativeAudioMediaTypes = audioCap.supported
+        ? [...audioCap.mediaTypes].filter((t) => AUDIO_ATTACHMENT_TYPES.has(t))
+        : [];
+      const nativeAudio =
+        audioCap.supported &&
+        nativeAudioMediaTypes.length > 0 &&
+        audioCap.maxBytes > 0;
       return c.json(
         {
           stt: !("error" in capabilities.resolve("stt", bot)),
           tts: !("error" in capabilities.resolve("tts", bot)),
+          nativeAudio,
+          nativeAudioMediaTypes: nativeAudio ? nativeAudioMediaTypes : [],
+          nativeAudioMaxBytes: nativeAudio ? audioCap.maxBytes : 0,
         },
         200,
         NO_STORE,

@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { audioFilenameForMime, validateVoiceAudioBytes } from "./store.ts";
+import {
+  audioFilenameForMime,
+  uploadMediaType,
+  validateVoiceAudioBytes,
+} from "./store.ts";
 
 /** Minimal ISO-BMFF `ftyp` header with the given 4-char major brand. */
 function ftypBytes(brand: string): Uint8Array {
@@ -57,5 +61,30 @@ describe("Hub Safari/iOS voice audio validation & Whisper filename mapping", () 
     expect(audioFilenameForMime("audio/ogg")).toBe("audio.ogg");
     expect(audioFilenameForMime("audio/mpeg")).toBe("audio.mp3");
     expect(audioFilenameForMime("audio/wav")).toBe("audio.wav");
+  });
+
+  test("uploadMediaType classifies Safari/iOS mp42/isom .m4a voice notes as audio/mp4 without bypassing magic-byte checks", () => {
+    expect(uploadMediaType(ftypBytes("M4A "), "voice-note.m4a")).toBe(
+      "audio/mp4",
+    );
+    expect(uploadMediaType(ftypBytes("mp42"), "voice-note.m4a")).toBe(
+      "audio/mp4",
+    );
+    expect(uploadMediaType(ftypBytes("isom"), "voice-note.m4a")).toBe(
+      "audio/mp4",
+    );
+    // Regular video uploads stay video/mp4.
+    expect(uploadMediaType(ftypBytes("mp42"), "clip.mp4")).toBe("video/mp4");
+    expect(uploadMediaType(ftypBytes("isom"))).toBe("video/mp4");
+    // Image ISO BMFF brands and non-audio payloads are never misclassified as audio/mp4.
+    expect(uploadMediaType(ftypBytes("heic"), "voice-note.m4a")).toBe(
+      "application/octet-stream",
+    );
+    expect(
+      uploadMediaType(
+        new TextEncoder().encode("<svg onload=alert(1)>"),
+        "voice-note.m4a",
+      ),
+    ).toBe("application/octet-stream");
   });
 });

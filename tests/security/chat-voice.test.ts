@@ -157,6 +157,9 @@ test("chat voice exposes only usable slots, honors bot overrides, and never sile
   expect(await (await h.request(h.owner.bot.id)).json()).toEqual({
     stt: false,
     tts: false,
+    nativeAudio: false,
+    nativeAudioMediaTypes: [],
+    nativeAudioMaxBytes: 0,
   });
   expect((await h.transcribe()).status).toBe(503);
   expect((await h.speak()).status).toBe(503);
@@ -173,6 +176,9 @@ test("chat voice exposes only usable slots, honors bot overrides, and never sile
   expect(await (await h.request(h.owner.bot.id)).json()).toEqual({
     stt: false,
     tts: false,
+    nativeAudio: false,
+    nativeAudioMediaTypes: [],
+    nativeAudioMaxBytes: 0,
   });
   expect((await h.transcribe()).status).toBe(503);
   expect(h.seen).toHaveLength(1);
@@ -419,7 +425,13 @@ test("Bearer auth succeeds on GET/transcribe/speak without Origin or cookie, enf
   // Valid Bearer works without Origin or Cookie on all three endpoints.
   const statusRes = await bearerFetch(h.owner.bot.id, "GET", "Bearer owner");
   expect(statusRes.status).toBe(200);
-  expect(await statusRes.json()).toEqual({ stt: true, tts: true });
+  expect(await statusRes.json()).toEqual({
+    stt: true,
+    tts: true,
+    nativeAudio: false,
+    nativeAudioMediaTypes: [],
+    nativeAudioMaxBytes: 0,
+  });
 
   const transcribeRes = await bearerFetch(
     `${h.owner.bot.id}/transcribe`,
@@ -772,4 +784,145 @@ test("voice dictation: a keyless local OpenAI-compatible STT server gets the for
   expect(forms[0]?.get("model")).toBe("Systran/faster-whisper-small.en");
   expect(forms[0]?.get("language")).toBe("af");
   expect(forms[0]?.get("prompt")).toBe("BokyBot");
+});
+
+test("GET /api/chat/voice/:botId exposes live native-audio capability and honors per-task brain overrides", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "native-audio-cap-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const storage = memoryStorage();
+  cleanups.push(() => storage.close());
+  const owner = seedTenant(storage, "owner", "owner");
+  const other = seedTenant(storage, "other");
+  const logger = createLogger({ level: "error", sink: () => {} });
+  const attachments = createAttachmentStore({
+    dir,
+    attachments: storage.attachments,
+  });
+  const capabilities = createCapabilities({
+    storage,
+    ownerId: owner.user.id,
+    adapters: [],
+    attachments,
+  });
+
+  const seenOverrides: unknown[] = [];
+  let capMode: "full" | "openai-chat" | "none" | "throw" = "full";
+  const server = await startHub(testConfig(), {
+    routes: chatVoiceRoutes({
+      storage,
+      capabilities,
+      attachments,
+      logger,
+      sessionUser: (token) =>
+        token === "owner"
+          ? owner.user.id
+          : token === "other"
+            ? other.user.id
+            : null,
+      taskForConversation: (_userId, convId) =>
+        convId === owner.conversation.id
+          ? {
+              brainOverride: {
+                kind: "harness",
+                runtimeId: "claude-code",
+                accountId: "default",
+                model: "claude-sonnet-4-6",
+              },
+            }
+          : null,
+      resolveAudioCapability: async (_userId, _bot, brainOverride) => {
+        seenOverrides.push(brainOverride);
+        if (brainOverride) {
+          return { supported: false, mediaTypes: new Set(), maxBytes: 0 };
+        }
+        if (capMode === "throw") throw new Error("probe failed");
+        if (capMode === "none") {
+          return { supported: false, mediaTypes: new Set(), maxBytes: 0 };
+        }
+        if (capMode === "openai-chat") {
+          return {
+            supported: true,
+            mediaTypes: new Set(["audio/wav", "audio/mpeg"]),
+            maxBytes: 10 * 1024 * 1024,
+          };
+        }
+        return {
+          supported: true,
+          // Includes audio/aac to verify only uploadable AttachmentMediaTypes are exposed.
+          mediaTypes: new Set([
+            "audio/mpeg",
+            "audio/wav",
+            "audio/ogg",
+            "audio/webm",
+            "audio/mp4",
+            "audio/aac",
+          ]),
+          maxBytes: 5 * 1024 * 1024,
+        };
+      },
+    }),
+  });
+  cleanups.push(() => server.stop());
+
+  const getCap = (query = "", token = "owner") =>
+    fetch(`${server.url}/api/chat/voice/${owner.bot.id}${query}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+  // Full native audio (without STT configured) exposes uploadable types and maxBytes.
+  const fullRes = await getCap();
+  expect(fullRes.status).toBe(200);
+  const fullBody = (await fullRes.json()) as {
+    stt: boolean;
+    tts: boolean;
+    nativeAudio: boolean;
+    nativeAudioMediaTypes: string[];
+    nativeAudioMaxBytes: number;
+  };
+  expect(fullBody.stt).toBe(false);
+  expect(fullBody.nativeAudio).toBe(true);
+  expect(fullBody.nativeAudioMaxBytes).toBe(5 * 1024 * 1024);
+  expect(fullBody.nativeAudioMediaTypes).toContain("audio/webm");
+  expect(fullBody.nativeAudioMediaTypes).toContain("audio/mp4");
+  expect(fullBody.nativeAudioMediaTypes).not.toContain("audio/aac");
+
+  // Passing the task's conversationId applies the task's non-audio brainOverride.
+  const taskRes = await getCap(`?conversationId=${owner.conversation.id}`);
+  expect(taskRes.status).toBe(200);
+  expect(await taskRes.json()).toEqual({
+    stt: false,
+    tts: false,
+    nativeAudio: false,
+    nativeAudioMediaTypes: [],
+    nativeAudioMaxBytes: 0,
+  });
+  expect(seenOverrides.at(-1)).toMatchObject({ runtimeId: "claude-code" });
+
+  // A foreign conversationId is ignored (never leaks another tenant's override).
+  const foreignRes = await getCap(`?conversationId=${other.conversation.id}`);
+  expect(foreignRes.status).toBe(200);
+  expect(seenOverrides.at(-1)).toBeUndefined();
+
+  // OpenAI chat-completions audio models expose only wav/mp3 so WebM/M4A browsers fall back to Whisper.
+  capMode = "openai-chat";
+  const openaiRes = await getCap();
+  expect(await openaiRes.json()).toEqual({
+    stt: false,
+    tts: false,
+    nativeAudio: true,
+    nativeAudioMediaTypes: ["audio/wav", "audio/mpeg"],
+    nativeAudioMaxBytes: 10 * 1024 * 1024,
+  });
+
+  // Resolver failures fail closed to nativeAudio: false.
+  capMode = "throw";
+  const errRes = await getCap();
+  expect(errRes.status).toBe(200);
+  expect(await errRes.json()).toEqual({
+    stt: false,
+    tts: false,
+    nativeAudio: false,
+    nativeAudioMediaTypes: [],
+    nativeAudioMaxBytes: 0,
+  });
 });

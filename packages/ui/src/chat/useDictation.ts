@@ -47,7 +47,18 @@ export type DictationPhase =
   | "idle"
   | "permission"
   | "recording"
-  | "transcribing";
+  | "transcribing"
+  | "sending";
+
+export type MicMode = "audio" | "dictation";
+
+export interface RecordedAudioClip {
+  blob: Blob;
+  contentType: string;
+  extension: ".webm" | ".ogg" | ".m4a" | ".aac";
+  durationMs: number;
+  signal: AbortSignal;
+}
 
 /** The parts of `MediaRecorder` a dictation uses (a test hands in a fake). */
 export interface RecorderLike {
@@ -224,8 +235,10 @@ interface Session {
   graph?: AudioGraph;
   chunks: Blob[];
   bytes: number;
+  maxBytes: number;
   tooLarge: boolean;
   contentType: string;
+  extension: ".webm" | ".ogg" | ".m4a" | ".aac";
   startedAt: number;
   peakRms: number;
   samples: number;
@@ -244,6 +257,7 @@ interface Press {
   y: number;
   at: number;
   touch: boolean;
+  rtl: boolean;
   started: boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
@@ -251,6 +265,9 @@ interface Press {
 export interface DictationFailure {
   /** The recording, kept in memory so Retry never asks the person to speak again. */
   blob: Blob;
+  contentType: string;
+  extension: ".webm" | ".ogg" | ".m4a" | ".aac";
+  durationMs: number;
   message: string;
 }
 
@@ -272,15 +289,24 @@ function stopTracks(stream: MediaStream | undefined): void {
 
 export function useDictation(options: {
   botId: BotId | undefined;
-  /** Speech-to-text is configured and the composer is usable. */
+  /** Mic is usable (either native audio is supported or speech-to-text is configured). */
   available: boolean;
+  /** `"audio"` sends raw audio directly without Whisper; `"dictation"` transcribes via Whisper. */
+  micMode?: MicMode | undefined;
+  /** Canonical audio MIME types accepted natively by the active model (used when `micMode === "audio"`). */
+  acceptedAudioMediaTypes?: readonly string[] | undefined;
+  /** Max raw audio bytes accepted natively by the active model (capped by `MAX_CLIP_BYTES`). */
+  maxAudioBytes?: number | undefined;
   /** The synced shortcut (`""` turns it off). */
   shortcut: string;
-  /** The shortcut is pressed while dictation is not configured (open the setup popover). */
+  /** The shortcut is pressed while neither native audio nor dictation is available (open setup popover). */
   onUnavailableShortcut?: (() => void) | undefined;
   onTranscript: (text: string) => void;
+  /** Sends a finished native-audio clip directly (zero Whisper call). */
+  onAudioClip?: ((clip: RecordedAudioClip) => Promise<void>) | undefined;
   env?: DictationEnv | undefined;
 }) {
+  const micMode: MicMode = options.micMode ?? "dictation";
   const [phase, setPhaseState] = useState<DictationPhase>("idle");
   const [elapsedMs, setElapsedMs] = useState(0);
   const [mode, setMode] = useState<"toggle" | "hold">("toggle");
@@ -344,8 +370,49 @@ export function useDictation(options: {
     setPhase("idle");
   }, [resetGesture, setPhase, teardown]);
 
+  const deliverAudio = useCallback(
+    async (clip: {
+      blob: Blob;
+      contentType: string;
+      extension: ".webm" | ".ogg" | ".m4a" | ".aac";
+      durationMs: number;
+    }) => {
+      const handler = latest.current.onAudioClip;
+      if (!handler || !latest.current.botId) return;
+      setFailure(undefined);
+      setError(undefined);
+      setPhase("sending");
+      const controller = new AbortController();
+      transcribing.current = controller;
+      try {
+        await handler({ ...clip, signal: controller.signal });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const message =
+          err instanceof Error && err.message.trim() !== ""
+            ? err.message
+            : "Couldn't send your voice note. It's kept, so you can retry.";
+        setFailure({ ...clip, message });
+      } finally {
+        if (transcribing.current === controller) {
+          transcribing.current = undefined;
+          setPhase("idle");
+        }
+      }
+    },
+    [setPhase],
+  );
+
   const transcribe = useCallback(
-    async (blob: Blob, env: ResolvedEnv) => {
+    async (
+      clip: {
+        blob: Blob;
+        contentType: string;
+        extension: ".webm" | ".ogg" | ".m4a" | ".aac";
+        durationMs: number;
+      },
+      env: ResolvedEnv,
+    ) => {
       const botId = latest.current.botId;
       if (!botId) return;
       setFailure(undefined);
@@ -360,8 +427,11 @@ export function useDictation(options: {
           `/api/chat/voice/${botId}/transcribe`,
           {
             method: "POST",
-            headers: { "content-type": blob.type || "audio/webm" },
-            body: blob,
+            headers: {
+              "content-type":
+                clip.blob.type || clip.contentType || "audio/webm",
+            },
+            body: clip.blob,
             signal: AbortSignal.any([
               controller.signal,
               AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
@@ -403,7 +473,7 @@ export function useDictation(options: {
           setPhase("idle");
         }
       }
-      setFailure({ blob, message: transcribeFailureMessage(status, code) });
+      setFailure({ ...clip, message: transcribeFailureMessage(status, code) });
     },
     [setPhase],
   );
@@ -436,9 +506,24 @@ export function useDictation(options: {
         );
         return;
       }
-      await transcribe(blob, s.env);
+      const clip = {
+        blob,
+        contentType: s.contentType,
+        extension: s.extension,
+        durationMs,
+      };
+      if ((latest.current.micMode ?? "dictation") === "audio") {
+        await deliverAudio(clip);
+        return;
+      }
+      if (!latest.current.available) {
+        setPhase("idle");
+        setError("Voice input is unavailable for this model.");
+        return;
+      }
+      await transcribe(clip, s.env);
     },
-    [resetGesture, setPhase, teardown, transcribe],
+    [deliverAudio, resetGesture, setPhase, teardown, transcribe],
   );
 
   const stop = useCallback(() => {
@@ -494,13 +579,23 @@ export function useDictation(options: {
         );
         return;
       }
+      const modeNow = latest.current.micMode ?? "dictation";
+      const maxBytes =
+        modeNow === "audio" &&
+        typeof latest.current.maxAudioBytes === "number" &&
+        Number.isFinite(latest.current.maxAudioBytes) &&
+        latest.current.maxAudioBytes > 0
+          ? Math.min(MAX_CLIP_BYTES, latest.current.maxAudioBytes)
+          : MAX_CLIP_BYTES;
       const s: Session = {
         aborted: false,
         stopRequested: false,
         chunks: [],
         bytes: 0,
+        maxBytes,
         tooLarge: false,
         contentType: "audio/webm",
+        extension: ".webm",
         startedAt: env.now(),
         peakRms: 0,
         samples: 0,
@@ -535,7 +630,12 @@ export function useDictation(options: {
         return;
       }
       s.stream = stream;
-      const negotiated = negotiateVoiceRecordingFormat(env.isTypeSupported);
+      const negotiated = negotiateVoiceRecordingFormat(
+        env.isTypeSupported,
+        modeNow === "audio"
+          ? latest.current.acceptedAudioMediaTypes
+          : undefined,
+      );
       let recorder: RecorderLike;
       try {
         recorder = env.createRecorder(stream, negotiated.recorderMimeType);
@@ -547,14 +647,16 @@ export function useDictation(options: {
         return;
       }
       s.recorder = recorder;
-      s.contentType = normalizeRecordedAudioMime(
+      const normalized = normalizeRecordedAudioMime(
         recorder.mimeType || negotiated.recorderMimeType,
-      ).contentType;
+      );
+      s.contentType = normalized.contentType;
+      s.extension = normalized.extension;
       recorder.ondataavailable = (event) => {
         const data = event.data;
         if (!data || data.size === 0) return;
         s.bytes += data.size;
-        if (s.bytes > MAX_CLIP_BYTES) {
+        if (s.bytes > s.maxBytes) {
           s.tooLarge = true;
           if (recorder.state === "recording") recorder.stop();
           return;
@@ -604,8 +706,17 @@ export function useDictation(options: {
   const retry = useCallback(() => {
     const kept = failure;
     if (!kept || phaseRef.current !== "idle") return;
-    void transcribe(kept.blob, resolveEnv(latest.current.env));
-  }, [failure, transcribe]);
+    if (!latest.current.available) {
+      setFailure(undefined);
+      latest.current.onUnavailableShortcut?.();
+      return;
+    }
+    if ((latest.current.micMode ?? "dictation") === "audio") {
+      void deliverAudio(kept);
+      return;
+    }
+    void transcribe(kept, resolveEnv(latest.current.env));
+  }, [deliverAudio, failure, transcribe]);
 
   const dismissFailure = useCallback(() => setFailure(undefined), []);
   const clearError = useCallback(() => setError(undefined), []);
@@ -626,12 +737,22 @@ export function useDictation(options: {
       }
       const env = resolveEnv(latest.current.env);
       const touch = event.pointerType === "touch";
+      let rtl = false;
+      try {
+        rtl =
+          typeof getComputedStyle === "function"
+            ? getComputedStyle(event.currentTarget).direction === "rtl"
+            : document.dir === "rtl";
+      } catch {
+        rtl = false;
+      }
       const p: Press = {
         pointerId: event.pointerId,
         x: event.clientX,
         y: event.clientY,
         at: env.now(),
         touch,
+        rtl,
         started: false,
       };
       press.current = p;
@@ -663,7 +784,7 @@ export function useDictation(options: {
         }
         return;
       }
-      const slide = slideGesture(dx, dy);
+      const slide = slideGesture(dx, dy, p.rtl);
       if (slide.lock && !lockedRef.current) {
         lockedRef.current = true;
         setLocked(true);
@@ -780,18 +901,21 @@ export function useDictation(options: {
     };
   }, [begin, cancel, stop, hasShortcut]);
 
-  // ── A hidden or closing page finalizes the clip instead of losing it ─────────
+  // ── A hidden or closing page finalizes dictation (or frees the mic for native audio) ──
   useEffect(() => {
     if (typeof document === "undefined") return;
     const onVisibility = () => {
       if (
         document.visibilityState === "hidden" &&
-        phaseRef.current === "recording"
+        phaseRef.current === "recording" &&
+        (latest.current.micMode ?? "dictation") === "dictation"
       )
         stop();
     };
     const onPageHide = () => {
-      if (phaseRef.current === "recording") stop();
+      if (phaseRef.current !== "recording") return;
+      if ((latest.current.micMode ?? "dictation") === "audio") cancel();
+      else stop();
     };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onPageHide);
@@ -799,7 +923,7 @@ export function useDictation(options: {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
     };
-  }, [stop]);
+  }, [cancel, stop]);
 
   // Switching bots without unmounting drops any in-flight recording or failed clip
   // so a Retry never sends one bot's audio to another.
@@ -824,6 +948,7 @@ export function useDictation(options: {
 
   return {
     phase,
+    micMode,
     mode,
     locked,
     cancelArmed,
