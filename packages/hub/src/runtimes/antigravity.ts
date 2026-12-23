@@ -28,6 +28,11 @@ import { z } from "zod";
 import { trimValidJpeg } from "../attachments/jpeg.ts";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
+import {
+  ALL_AUDIO_MEDIA_TYPES,
+  NO_AUDIO_INPUT,
+  STDIO_AUDIO_INPUT,
+} from "../providers/audio.ts";
 import { accountDirs } from "./account-home.ts";
 import { type AcpSpawn, type AcpTransport, acpSpawn } from "./acp.ts";
 import {
@@ -1262,6 +1267,7 @@ export function antigravityRuntime(
   const reasoningByModel = new Map<string, string[]>();
   const probedModels = new Map<string, Set<string>>();
   const probing = new Map<string, Promise<RuntimeModel[]>>();
+  let probedTakesAudio: boolean | undefined;
   const MAX_PROBED_MODELS = 64;
   const MODEL_PROBE_SWITCH_MS = 5_000;
 
@@ -1501,6 +1507,8 @@ export function antigravityRuntime(
                 ),
               );
               if (init.protocolVersion !== ACP_PROTOCOL_VERSION) return [];
+              probedTakesAudio =
+                init.agentCapabilities?.promptCapabilities?.audio === true;
               await rpc.request(
                 "authenticate",
                 { methodId: "oauth-personal" },
@@ -1736,6 +1744,7 @@ export function antigravityRuntime(
     let rpc!: AcpRpc;
     let fresh = true;
     let takesImages = false;
+    let takesAudio = false;
     let where!: {
       cwd: string;
       additionalDirectories?: string[];
@@ -1851,6 +1860,9 @@ export function antigravityRuntime(
                   );
                 takesImages =
                   init.agentCapabilities?.promptCapabilities?.image === true;
+                takesAudio =
+                  init.agentCapabilities?.promptCapabilities?.audio === true;
+                probedTakesAudio = takesAudio;
                 stage = "authenticate";
                 await rpc.request(
                   "authenticate",
@@ -2118,6 +2130,9 @@ export function antigravityRuntime(
             images: input.images,
             takesImages,
             supportedTypes: SUPPORTED_IMAGE_MEDIA_TYPES,
+            audio: input.audio,
+            takesAudio,
+            supportedAudioTypes: ALL_AUDIO_MEDIA_TYPES,
             ...(includeHandoff && spec.handoff
               ? { handoff: spec.handoff, stripFence: true, handoffSep: "\n" }
               : {}),
@@ -2144,6 +2159,19 @@ export function antigravityRuntime(
               : item,
           );
         };
+        const unreadableAudioNote = (name?: string) =>
+          `[An attached audio clip "${name?.trim() || "attached audio"}" could not be processed natively by Antigravity. Let the user know so they can try a standard format like MP3 or WAV.]`;
+        const stripAudioBlocks = (items: AcpPromptItem[]): AcpPromptItem[] => {
+          const sent = (input.audio ?? []).filter(
+            (clip) => takesAudio && ALL_AUDIO_MEDIA_TYPES.has(clip.mediaType),
+          );
+          let i = 0;
+          return items.map((item) =>
+            item.type === "audio"
+              ? { type: "text", text: unreadableAudioNote(sent[i++]?.name) }
+              : item,
+          );
+        };
 
         let promptForSession = buildPrompt(fresh);
         fresh = false;
@@ -2154,6 +2182,7 @@ export function antigravityRuntime(
             let resetRetries = 0;
             let earlyErrorRetries = 0;
             let retriedNoImages = false;
+            let retriedNoAudio = false;
             let activePrompt = promptForSession;
             for (;;) {
               const attempt =
@@ -2161,6 +2190,7 @@ export function antigravityRuntime(
                 resetRetries +
                 earlyErrorRetries +
                 (retriedNoImages ? 1 : 0) +
+                (retriedNoAudio ? 1 : 0) +
                 1;
               const checkOutcome = await watchAntigravityTurnOutcome(
                 dirs.home,
@@ -2176,32 +2206,53 @@ export function antigravityRuntime(
               } catch (err: unknown) {
                 if (signal.aborted || turn !== activeTurn) return;
                 const invalidImage = isInvalidImagePromptError(err);
+                const invalidParams =
+                  err instanceof AntigravityAcpError &&
+                  err.code === INVALID_PARAMS;
+                const imageCount = activePrompt.filter(
+                  (item) => item.type === "image",
+                ).length;
+                const audioCount = activePrompt.filter(
+                  (item) => item.type === "audio",
+                ).length;
                 if (
-                  (invalidImage ||
-                    (err instanceof AntigravityAcpError &&
-                      err.code === INVALID_PARAMS)) &&
-                  !retriedNoImages
+                  (invalidImage || (invalidParams && audioCount === 0)) &&
+                  !retriedNoImages &&
+                  imageCount > 0
                 ) {
-                  const imageCount = activePrompt.filter(
-                    (item) => item.type === "image",
-                  ).length;
-                  if (imageCount > 0) {
-                    retriedNoImages = true;
-                    options.logger.warn(
-                      "antigravity rejected image payload; retrying turn without unreadable images",
-                      {
-                        reason: invalidImage
-                          ? "invalid_image"
-                          : "acp_invalid_params",
-                        code: err.code,
-                        imageCount,
-                        attempt,
-                      },
-                    );
-                    activePrompt = stripImageBlocks(activePrompt);
-                    promptForSession = stripImageBlocks(promptForSession);
-                    continue;
-                  }
+                  retriedNoImages = true;
+                  options.logger.warn(
+                    "antigravity rejected image payload; retrying turn without unreadable images",
+                    {
+                      reason: invalidImage
+                        ? "invalid_image"
+                        : "acp_invalid_params",
+                      code:
+                        err instanceof AntigravityAcpError
+                          ? err.code
+                          : undefined,
+                      imageCount,
+                      attempt,
+                    },
+                  );
+                  activePrompt = stripImageBlocks(activePrompt);
+                  promptForSession = stripImageBlocks(promptForSession);
+                  continue;
+                }
+                if (invalidParams && !retriedNoAudio && audioCount > 0) {
+                  retriedNoAudio = true;
+                  options.logger.warn(
+                    "antigravity rejected audio payload; retrying turn without inline audio",
+                    {
+                      reason: "acp_invalid_params",
+                      code: err.code,
+                      audioCount,
+                      attempt,
+                    },
+                  );
+                  activePrompt = stripAudioBlocks(activePrompt);
+                  promptForSession = stripAudioBlocks(promptForSession);
+                  continue;
                 }
                 const noBrowser = isNoBrowserAuthError(err);
                 const signedInNow = noBrowser
@@ -2507,6 +2558,14 @@ export function antigravityRuntime(
         if (isSetupTimeoutError(err)) return staleFallback();
         throw err;
       }
+    },
+    audioInput: async () => {
+      if (probedTakesAudio === undefined) {
+        if (!options.enabled()) return NO_AUDIO_INPUT;
+        // Fail closed until ACP `initialize` actually advertises `promptCapabilities.audio: true`.
+        await probeModels(ANTIGRAVITY_ACCOUNT).catch(() => []);
+      }
+      return probedTakesAudio === true ? STDIO_AUDIO_INPUT : NO_AUDIO_INPUT;
     },
     openSession,
   };

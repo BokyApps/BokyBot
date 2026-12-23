@@ -1,7 +1,7 @@
 ---
 title: "Capabilities"
 summary: "How to give each capability a brain, a subscription, a vault key or a recipe, and what a bot does when one is missing"
-updated: "2026-12-09"
+updated: "2026-12-23"
 sources: []
 ---
 # Capabilities
@@ -10,6 +10,13 @@ Capabilities are the things a bot can do besides chat: **Speech to text**, **Tex
 **Image generation**, **Video generation**, **X search** and **Web search**. The Hub owner sets a
 default for each one in Settings → Brains → Capabilities. Bots use those defaults; a bot can be
 given its own choice in Edit bot.
+
+**Speech to text (Whisper) is optional for audio attachments:** brains and models that support
+native audio input (Antigravity, Google Gemini, audio-capable OpenRouter and Codex models, and
+ACP harnesses advertising audio) receive audio attachments and gateway voice notes directly with
+no transcription step. Speech to text is used for composer mic dictation and as an automatic
+fallback for brains/models without native audio input (such as Claude Code, Anthropic API,
+Command Code, and text-only models; see [[bokybot-bots-and-brains]]).
 
 ## Pick a source, not an endpoint
 

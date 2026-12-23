@@ -257,14 +257,20 @@ export function DictationSettings() {
         </p>
       </div>
 
-      <div className="text-sm">
+      <div className="flex flex-col gap-1 text-sm">
         <button
           type="button"
           onClick={() => openCapabilitiesSettings(nav?.push)}
-          className="min-h-11 text-accent underline underline-offset-2"
+          className="min-h-11 w-fit text-accent underline underline-offset-2"
         >
           Speech-to-text service: Settings › Capabilities
         </button>
+        <p className="text-xs text-muted">
+          Used for mic dictation and as a fallback for audio attachments on
+          brains without native audio support. Audio-capable brains
+          (Antigravity, Gemini, and audio-capable OpenRouter or Codex models)
+          handle audio files directly.
+        </p>
       </div>
 
       {error ? (

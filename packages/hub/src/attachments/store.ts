@@ -63,10 +63,30 @@ const ftyp = (b: Buffer) =>
 const brand = (b: Uint8Array) =>
   String.fromCharCode(b[8] ?? 0, b[9] ?? 0, b[10] ?? 0, b[11] ?? 0);
 
+const isMpegAudioFrameSync = (b: Buffer): boolean => {
+  if (b.length < 4) return false;
+  const b0 = b[0] ?? 0;
+  const b1 = b[1] ?? 0;
+  const b2 = b[2] ?? 0;
+  // 11-bit frame sync (0xFFE0), MPEG version != 01 (reserved),
+  // layer 01 (MP3) or 10 (MP2) — rejects reserved/ADTS AAC (00) and Layer I / UTF-16LE BOM 0xFF 0xFE (11),
+  // bitrate index != 1111 (bad), sample rate != 11 (reserved).
+  if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) return false;
+  const version = (b1 >> 3) & 0x03;
+  const layer = (b1 >> 1) & 0x03;
+  const bitrate = (b2 >> 4) & 0x0f;
+  const sampleRate = (b2 >> 2) & 0x03;
+  return (
+    version !== 1 &&
+    (layer === 1 || layer === 2) &&
+    bitrate !== 0x0f &&
+    sampleRate !== 3
+  );
+};
+
 const MAGIC: Record<AttachmentMediaType, (b: Buffer) => boolean> = {
   "audio/mpeg": (b) =>
-    b.subarray(0, 3).toString("latin1") === "ID3" ||
-    (b.length >= 2 && b[0] === 0xff && ((b[1] ?? 0) & 0xe0) === 0xe0),
+    b.subarray(0, 3).toString("latin1") === "ID3" || isMpegAudioFrameSync(b),
   "audio/wav": (b) =>
     b.subarray(0, 4).toString("latin1") === "RIFF" &&
     b.subarray(8, 12).toString("latin1") === "WAVE",

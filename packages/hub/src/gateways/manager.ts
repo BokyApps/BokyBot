@@ -5,6 +5,7 @@
  */
 import { randomBytes as cryptoRandomBytes } from "node:crypto";
 import {
+  type AttachmentId,
   type Bot,
   type BotGatewayId,
   type BotGatewayView,
@@ -22,6 +23,7 @@ import type { createCapabilities } from "../capabilities/service.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import type { PinnedFetch } from "../net/egress.ts";
+import type { AudioInputCapability } from "../providers/audio.ts";
 import type { Lookup } from "../providers/hosts.ts";
 import type { Storage } from "../storage/index.ts";
 import type { EventStream } from "../stream/index.ts";
@@ -86,6 +88,18 @@ export type GatewayCapabilities = Pick<
   "resolve" | "run"
 >;
 
+export interface GatewayAudioRouting {
+  resolveCapability: (
+    userId: UserId,
+    bot: Bot,
+  ) => Promise<AudioInputCapability> | AudioInputCapability;
+  cacheTranscript?: (
+    userId: UserId,
+    attachmentId: AttachmentId,
+    text: string,
+  ) => void;
+}
+
 export interface GatewayManagerOptions {
   storage: Pick<
     Storage,
@@ -136,6 +150,7 @@ export function createGatewayManager(options: GatewayManagerOptions) {
 
   let agent: Pick<AgentLoop, "send"> | undefined;
   let capabilities: GatewayCapabilities | undefined = options.capabilities;
+  let audioRouting: GatewayAudioRouting | undefined;
   let dispatch: GatewayDispatch | undefined;
   let started = false;
   let closed = false;
@@ -326,6 +341,7 @@ export function createGatewayManager(options: GatewayManagerOptions) {
     isClosed: () => closed,
     getAgent: () => agent,
     getCapabilities: () => capabilities,
+    getAudioRouting: () => audioRouting,
     getSession: getSessionHandle,
     scrubForRow,
     sendReply,
@@ -552,6 +568,9 @@ export function createGatewayManager(options: GatewayManagerOptions) {
     },
     bindCapabilities(bound: GatewayCapabilities) {
       capabilities = bound;
+    },
+    bindAudioRouting(bound: GatewayAudioRouting) {
+      audioRouting = bound;
     },
     bindDispatch(bound: GatewayDispatch) {
       dispatch = bound;

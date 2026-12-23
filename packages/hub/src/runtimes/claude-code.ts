@@ -15,6 +15,7 @@ import type {
 import type { BotId, Risk } from "@bokybot/protocol";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
+import { NO_AUDIO_INPUT } from "../providers/audio.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
 import { discoveryShapes } from "./mcp.ts";
 import { ancestorRulesFiles } from "./rules.ts";
@@ -298,6 +299,8 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
           }),
     usage: async () =>
       windows.size ? { windows: [...windows.values()] } : null,
+    // Empirically verified: Anthropic Messages API & Claude Agent SDK have no native audio block.
+    audioInput: () => NO_AUDIO_INPUT,
 
     async openSession(spec: SessionSpec) {
       const accountId = await guardHarnessSession(

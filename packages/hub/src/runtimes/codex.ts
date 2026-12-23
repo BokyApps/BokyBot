@@ -19,6 +19,14 @@ import { z } from "zod";
 import { sanitizeUploadName } from "../attachments/store.ts";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
+import {
+  ALL_AUDIO_MEDIA_TYPES,
+  type AudioInputCapability,
+  DEFAULT_MAX_AUDIO,
+  NO_AUDIO_INPUT,
+  STDIO_AUDIO_INPUT,
+  STDIO_MAX_NATIVE_AUDIO_BYTES,
+} from "../providers/audio.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
 import {
   createEventQueue,
@@ -98,6 +106,37 @@ export function codexTurnImages(images: TurnInput["images"]): {
     items.push({
       type: "image",
       url: `data:${img.mediaType};base64,${Buffer.from(img.bytes).toString("base64")}`,
+    });
+  }
+  return { items, notes };
+}
+
+/** Inline native audio attachments as `AudioUserInput` `data:` URLs when the model supports audio. */
+export function codexTurnAudio(
+  audio: TurnInput["audio"],
+  supported: boolean,
+): {
+  items: { type: "audio"; url: string }[];
+  notes: string[];
+} {
+  const items: { type: "audio"; url: string }[] = [];
+  const notes: string[] = [];
+  for (const clip of audio ?? []) {
+    if (
+      !supported ||
+      items.length >= DEFAULT_MAX_AUDIO ||
+      !ALL_AUDIO_MEDIA_TYPES.has(clip.mediaType) ||
+      clip.bytes.byteLength === 0 ||
+      clip.bytes.byteLength > STDIO_MAX_NATIVE_AUDIO_BYTES
+    ) {
+      notes.push(
+        `[An attached audio clip "${sanitizeUploadName(clip.name)}" could not be sent natively to this model.]`,
+      );
+      continue;
+    }
+    items.push({
+      type: "audio",
+      url: `data:${clip.mediaType};base64,${Buffer.from(clip.bytes.buffer, clip.bytes.byteOffset, clip.bytes.byteLength).toString("base64")}`,
     });
   }
   return { items, notes };
@@ -250,6 +289,7 @@ const Models = z.object({
         displayName: z.string().max(128).optional(),
         hidden: z.boolean().optional(),
         isDefault: z.boolean().optional(),
+        inputModalities: z.array(z.string().max(32)).max(16).optional(),
         supportedReasoningEfforts: z
           .array(z.object({ reasoningEffort: z.string() }))
           .max(16)
@@ -402,6 +442,88 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
   const home = accountDirs(options.dataDir, "codex", options.accountId).home;
   const denied = new Set(options.denyAccounts?.map((a) => a.toLowerCase()));
   const windows = new Map<string, RuntimeUsage["windows"][number]>();
+  const AUDIO_CACHE_TTL_MS = 5 * 60_000;
+  const MAX_CACHED_ACCOUNTS = 16;
+  const modelAudioCache = new Map<
+    string,
+    { at: number; models: Map<string, boolean>; defaultSupportsAudio: boolean }
+  >();
+  const audioProbing = new Map<string, Promise<void>>();
+  const recordModelAudio = (
+    acct: string,
+    items: readonly z.infer<typeof Models>["data"][number][],
+  ) => {
+    let entry = modelAudioCache.get(acct);
+    if (!entry) {
+      if (modelAudioCache.size >= MAX_CACHED_ACCOUNTS) {
+        const oldest = modelAudioCache.keys().next().value;
+        if (oldest !== undefined) modelAudioCache.delete(oldest);
+      }
+      entry = {
+        at: Date.now(),
+        models: new Map(),
+        defaultSupportsAudio: false,
+      };
+      modelAudioCache.set(acct, entry);
+    }
+    entry.at = Date.now();
+    for (const m of items) {
+      if (!m.model) continue;
+      const supportsAudio =
+        m.inputModalities?.some((mod) => mod.toLowerCase() === "audio") ===
+        true;
+      entry.models.set(m.model, supportsAudio);
+      if (m.isDefault) entry.defaultSupportsAudio = supportsAudio;
+    }
+  };
+  const listModelsOnRpc = async (
+    rpc: Rpc,
+    acct: string,
+  ): Promise<{ models: RuntimeModel[]; defaultSupportsAudio: boolean }> => {
+    const out: RuntimeModel[] = [];
+    const seen = new Set<string>();
+    let defaultSupportsAudio = false;
+    let cursor: string | null | undefined;
+    for (let page = 0; page < 8; page++) {
+      const list = Models.parse(
+        await rpc.request("model/list", cursor ? { cursor } : {}, REQUEST_MS),
+      );
+      recordModelAudio(acct, list.data);
+      for (const m of list.data) {
+        const audioInput =
+          m.inputModalities?.some((mod) => mod.toLowerCase() === "audio") ===
+          true;
+        if (m.isDefault) defaultSupportsAudio = audioInput;
+        if (m.hidden || !m.model || seen.has(m.model)) continue;
+        seen.add(m.model);
+        out.push({
+          id: m.model,
+          ...(m.displayName ? { label: m.displayName } : {}),
+          reasoning: m.supportedReasoningEfforts
+            .map((e) => e.reasoningEffort)
+            .filter((e) => Level.test(e)),
+          ...(audioInput ? { audioInput: true } : {}),
+        });
+      }
+      cursor = list.nextCursor;
+      if (!cursor) break;
+    }
+    return { models: out, defaultSupportsAudio };
+  };
+  const isAudioCacheFresh = (acct: string): boolean => {
+    const entry = modelAudioCache.get(acct);
+    return entry !== undefined && Date.now() - entry.at < AUDIO_CACHE_TTL_MS;
+  };
+  const modelSupportsAudio = (
+    acct: string,
+    targetModel: string | undefined,
+  ): boolean => {
+    const entry = modelAudioCache.get(acct);
+    if (!entry) return false;
+    return targetModel !== undefined
+      ? entry.models.get(targetModel) === true
+      : entry.defaultSupportsAudio;
+  };
   const childEnv = (auth: CodexAuthMode) => ({
     ...hubChildEnv(options.env),
     HOME: home,
@@ -506,40 +628,76 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       yield { kind: "error", message: "sign in from Settings > Runtimes" };
     },
     async models(accountId = options.accountId ?? "default") {
-      if (accountId !== (options.accountId ?? "default"))
-        return codexRuntime({
+      if (accountId !== (options.accountId ?? "default")) {
+        const sub = codexRuntime({
           ...options,
           accountId,
           auth: () => ({ mode: "subscription" }),
-        }).models();
-      return oneShot(async (rpc) => {
-        const out: RuntimeModel[] = [];
-        const seen = new Set<string>();
-        let cursor: string | null | undefined;
-        for (let page = 0; page < 8; page++) {
-          const list = Models.parse(
-            await rpc.request(
-              "model/list",
-              cursor ? { cursor } : {},
-              REQUEST_MS,
-            ),
-          );
-          for (const m of list.data) {
-            if (m.hidden || !m.model || seen.has(m.model)) continue;
-            seen.add(m.model);
-            out.push({
-              id: m.model,
-              ...(m.displayName ? { label: m.displayName } : {}),
-              reasoning: m.supportedReasoningEfforts
-                .map((e) => e.reasoningEffort)
-                .filter((e) => Level.test(e)),
-            });
-          }
-          cursor = list.nextCursor;
-          if (!cursor) break;
+        });
+        const list = await sub.models();
+        const defaultCap = await sub.audioInput?.(undefined, accountId);
+        const modelsMap = new Map<string, boolean>();
+        for (const m of list) modelsMap.set(m.id, m.audioInput === true);
+        if (
+          !modelAudioCache.has(accountId) &&
+          modelAudioCache.size >= MAX_CACHED_ACCOUNTS
+        ) {
+          const oldest = modelAudioCache.keys().next().value;
+          if (oldest !== undefined) modelAudioCache.delete(oldest);
         }
-        return out;
-      });
+        modelAudioCache.set(accountId, {
+          at: Date.now(),
+          models: modelsMap,
+          defaultSupportsAudio: defaultCap?.supported === true,
+        });
+        return list;
+      }
+      return (await oneShot((rpc) => listModelsOnRpc(rpc, accountId))).models;
+    },
+    async audioInput(
+      model?: string,
+      accountId = options.accountId ?? "default",
+    ): Promise<AudioInputCapability> {
+      if (!options.enabled()) return NO_AUDIO_INPUT;
+      if (accountId !== "default" && !options.accountExists?.(accountId)) {
+        return NO_AUDIO_INPUT;
+      }
+      const targetModel = model?.trim() || undefined;
+      if (!isAudioCacheFresh(accountId)) {
+        let probe = audioProbing.get(accountId);
+        if (!probe) {
+          probe = (async () => {
+            try {
+              if (accountId !== (options.accountId ?? "default")) {
+                await this.models(accountId);
+              } else {
+                await oneShot(async (rpc) => {
+                  const found = await account(rpc).catch(() => null);
+                  const email = found?.email?.toLowerCase();
+                  if (email && denied.has(email)) return;
+                  await listModelsOnRpc(rpc, accountId);
+                });
+              }
+            } catch {
+              modelAudioCache.set(accountId, {
+                at: Date.now() - AUDIO_CACHE_TTL_MS + 30_000,
+                models: modelAudioCache.get(accountId)?.models ?? new Map(),
+                defaultSupportsAudio:
+                  modelAudioCache.get(accountId)?.defaultSupportsAudio ?? false,
+              });
+            }
+          })().finally(() => {
+            if (audioProbing.get(accountId) === probe) {
+              audioProbing.delete(accountId);
+            }
+          });
+          audioProbing.set(accountId, probe);
+        }
+        await probe;
+      }
+      return modelSupportsAudio(accountId, targetModel)
+        ? STDIO_AUDIO_INPUT
+        : NO_AUDIO_INPUT;
     },
     async usage(): Promise<RuntimeUsage | null> {
       if (windows.size) return { windows: [...windows.values()] };
@@ -848,10 +1006,24 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         };
         signal.addEventListener("abort", interrupt, { once: true });
         const prepared = codexTurnImages(input.images);
+        let audioSupported = false;
+        if (input.audio?.length) {
+          const targetModel = model?.trim() || undefined;
+          if (!isAudioCacheFresh(accountId)) {
+            try {
+              await listModelsOnRpc(rpc, accountId);
+            } catch {
+              /* Fail closed when live model modalities cannot be probed. */
+            }
+          }
+          audioSupported = modelSupportsAudio(accountId, targetModel);
+        }
+        const preparedAudio = codexTurnAudio(input.audio, audioSupported);
         const text = [
           ...(handoff ? [formatHandoff(handoff)] : []),
           input.text,
           ...prepared.notes,
+          ...preparedAudio.notes,
         ]
           .filter((s) => s !== "")
           .join("\n\n");
@@ -866,6 +1038,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
                   input: [
                     { type: "text", text, text_elements: [] },
                     ...prepared.items,
+                    ...preparedAudio.items,
                   ],
                   ...(model ? { model } : {}),
                   ...(reasoning ? { effort: reasoning } : {}),

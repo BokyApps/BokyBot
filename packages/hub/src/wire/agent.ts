@@ -1,7 +1,9 @@
 /** RF-12: routines, projects, settings tools, tool catalog, agent loop, LLM proxy, and bot manager wiring. */
 import { DEVICE_TOOLS } from "@bokybot/node/tools";
 import {
+  type AttachmentId,
   type Bot,
+  type BotBrain,
   type BrainAccountId,
   DeviceId,
   ErrorCode,
@@ -13,7 +15,14 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { type Accounts, assertRecentAuth } from "../accounts/index.ts";
-import { resolveBackupBrainCandidate } from "../agent/error-recovery.ts";
+import {
+  type AudioTranscribeOutcome,
+  createAudioTranscriptCache,
+} from "../agent/attachments.ts";
+import {
+  effectivePrimaryBrain,
+  resolveBackupBrainCandidate,
+} from "../agent/error-recovery.ts";
 import {
   createAgentLoop,
   DEFAULT_SPECIALISTS,
@@ -27,8 +36,10 @@ import {
   SUBAGENT_TOOL,
   subagentDef,
 } from "../agent/index.ts";
+import { cleanUntrusted } from "../agent/untrusted.ts";
 import { resolveEffectiveApprovalMode } from "../approvals/effective-mode.ts";
 import type { Approvals } from "../approvals/service.ts";
+import { validateVoiceAudioBytes } from "../attachments/store.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import {
   BOSS_CONFIG_TOOLS,
@@ -41,6 +52,11 @@ import { createBotManager } from "../bots/index.ts";
 import { MCP_NAME } from "../bots/manage.ts";
 import { botTools } from "../bots/tools.ts";
 import { bridgeTools } from "../bridge/index.ts";
+import {
+  isLikelySilenceHallucination,
+  MAX_TRANSCRIBE_BYTES,
+  STT_TIMEOUT_MS,
+} from "../capabilities/chat-routes.ts";
 import { BOSS_RECIPE_TOOLS } from "../capabilities/recipes/boss.ts";
 import {
   augmentComputerUseToolDefs,
@@ -49,6 +65,7 @@ import {
 import { featureTool } from "../features.ts";
 import { sendFileTool } from "../files/send.ts";
 import { gatewayTools } from "../gateways/index.ts";
+import { scrubCredentials } from "../log.ts";
 import { deviceFactsHubTool } from "../memory/index.ts";
 import { wikiTools } from "../memory/wiki/tools.ts";
 import {
@@ -70,6 +87,10 @@ import {
   resolveMaxConcurrentTasks,
   validateTaskBrainOverrideSync,
 } from "../projects/index.ts";
+import {
+  type AudioInputCapability,
+  NO_AUDIO_INPUT,
+} from "../providers/audio.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { servedBotRunner } from "../proxy/served.ts";
 import { createLlmProxy } from "../proxy/service.ts";
@@ -133,6 +154,17 @@ export interface WireAgent {
   toolNames: ReadonlySet<string>;
   toolNamesFor: (userId: UserId) => ReadonlySet<string>;
   toolCatalog: (userId: UserId) => { name: string; summary: string }[];
+  audioRouting: {
+    resolveCapability: (
+      userId: UserId,
+      bot: Bot,
+    ) => Promise<AudioInputCapability>;
+    cacheTranscript: (
+      userId: UserId,
+      attachmentId: AttachmentId,
+      text: string,
+    ) => void;
+  };
   bindDispatch: (dispatch: ConfigToolsOptions["dispatch"]) => void;
 }
 
@@ -694,6 +726,95 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     ...connectorCatalog(userId),
   ];
 
+  const audioTranscriptCache = createAudioTranscriptCache(256);
+  const resolveAudioCapability = async (
+    userId: UserId,
+    bot: Bot,
+    brainOverride?: BotBrain,
+  ): Promise<AudioInputCapability> => {
+    try {
+      const visible = storage.bots.getVisible(userId, bot.id);
+      if (!visible) return NO_AUDIO_INPUT;
+      const target = brainOverride ?? effectivePrimaryBrain(visible);
+      if (target) {
+        const norm = normalizeBrain(target);
+        if (norm.kind === "harness" || norm.kind === "runtime") {
+          // Harness runtimes are owner-only and never probed on behalf of non-owners.
+          if (visible.userId !== userId || !isOwner(userId)) {
+            return NO_AUDIO_INPUT;
+          }
+          const adapter = runtimeRegistry.get(norm.runtimeId);
+          return (
+            (await adapter?.audioInput?.(norm.model, norm.accountId)) ??
+            NO_AUDIO_INPUT
+          );
+        }
+        return await providers.resolveAudioInput(
+          userId,
+          visible,
+          brainOverride ? norm : undefined,
+        );
+      }
+      return await providers.resolveAudioInput(userId, visible);
+    } catch {
+      return NO_AUDIO_INPUT;
+    }
+  };
+  const transcribeAudio = async (
+    bot: Bot,
+    input: {
+      userId: UserId;
+      attachmentId: AttachmentId;
+      mediaType: string;
+      bytes: Uint8Array;
+      signal?: AbortSignal | undefined;
+    },
+  ): Promise<AudioTranscribeOutcome> => {
+    const cached = audioTranscriptCache.get(input.userId, input.attachmentId);
+    if (cached) return { ok: true, text: cached };
+    if ("error" in capabilities.resolve("stt", bot)) {
+      return { ok: false, reason: "no_stt" };
+    }
+    if (input.bytes.byteLength > MAX_TRANSCRIBE_BYTES) {
+      return { ok: false, reason: "too_large" };
+    }
+    const audioMime = validateVoiceAudioBytes(input.mediaType, input.bytes);
+    if (!audioMime) return { ok: false, reason: "failed" };
+    try {
+      const timeout = AbortSignal.timeout(STT_TIMEOUT_MS);
+      const signal = input.signal
+        ? AbortSignal.any([input.signal, timeout])
+        : timeout;
+      const res = await capabilities.run(
+        "stt",
+        { text: "Transcribe the recording." },
+        {
+          bot,
+          userId: input.userId,
+          tainted: true,
+          signal,
+          attachment: new Blob([new Uint8Array(input.bytes)], {
+            type: audioMime,
+          }),
+        },
+      );
+      if (res.status !== "ok") return { ok: false, reason: "failed" };
+      const cleaned = scrubCredentials(
+        logger.scrub(cleanUntrusted(res.output)),
+      ).trim();
+      if (
+        !cleaned ||
+        isLikelySilenceHallucination(cleaned, input.bytes.byteLength)
+      ) {
+        return { ok: false, reason: "failed" };
+      }
+      audioTranscriptCache.set(input.userId, input.attachmentId, cleaned);
+      return { ok: true, text: cleaned };
+    } catch {
+      return { ok: false, reason: "failed" };
+    }
+  };
+
   const agent = createAgentLoop({
     storage,
     stream,
@@ -703,6 +824,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     providerForBrain: (bot, userId, brain) =>
       providers.resolveBrainModel(userId, bot, brain),
     resolveBackupBrain,
+    resolveAudioCapability,
+    transcribeAudio,
+    cachedAudioTranscript: (userId, attachmentId) =>
+      audioTranscriptCache.get(userId, attachmentId),
+    isInlinedAudioTranscript: (userId, attachmentId) =>
+      audioTranscriptCache.isInlined(userId, attachmentId),
     sharing: () => feature("sharing"),
     tools: nodeTools,
     hubTools,
@@ -889,6 +1016,11 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     toolNames,
     toolNamesFor,
     toolCatalog,
+    audioRouting: {
+      resolveCapability: (userId, bot) => resolveAudioCapability(userId, bot),
+      cacheTranscript: (userId, attachmentId, text) =>
+        audioTranscriptCache.set(userId, attachmentId, text, { inlined: true }),
+    },
     bindDispatch: (dispatch) => {
       dispatchClient = dispatch;
     },

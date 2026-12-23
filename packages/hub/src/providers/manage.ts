@@ -47,6 +47,13 @@ import {
   DEFAULT_ANTHROPIC_VERSION,
 } from "./anthropic.ts";
 import {
+  type AudioInputCapability,
+  codexInputModalities,
+  NO_AUDIO_INPUT,
+  openRouterInputModalities,
+  resolveProviderAudioCapability,
+} from "./audio.ts";
+import {
   classifyAddress,
   classifyHost,
   defaultLookup,
@@ -118,6 +125,7 @@ export interface ResolvedProviderModel {
   thinkingBudget?: number;
   providerName?: string;
   reasoningEffort?: ReasoningEffort;
+  audioInput?: AudioInputCapability;
   fallbacks?: () => ResolvedProviderModel[];
 }
 
@@ -341,6 +349,9 @@ function parseModelList(
     : codex
       ? codexReasoning(obj?.models)
       : openRouterReasoning(list);
+  const modalities = codex
+    ? codexInputModalities(obj?.models)
+    : openRouterInputModalities(list);
   const nextCursor =
     p.kind === "anthropic" &&
     obj?.has_more === true &&
@@ -353,6 +364,7 @@ function parseModelList(
   return {
     models: kept,
     ...(live ? { reasoning: live } : {}),
+    ...(modalities.size > 0 ? { inputModalities: modalities } : {}),
     ...(nextCursor ? { nextCursor } : {}),
   };
 }
@@ -379,6 +391,17 @@ export function createProviderService(options: ProviderServiceOptions) {
     ProviderId,
     { at: number; models?: Map<string, ModelReasoning> }
   >();
+  const liveModalities = new Map<
+    ProviderId,
+    { at: number; models?: Map<string, readonly string[]> }
+  >();
+  const liveModalitiesFor = (
+    providerId: ProviderId,
+  ): ReadonlyMap<string, readonly string[]> | undefined => {
+    const entry = liveModalities.get(providerId);
+    if (!entry?.models) return undefined;
+    return now() - entry.at < REASONING_TTL_MS ? entry.models : undefined;
+  };
   const refreshing = new Map<ProviderId, Promise<void>>();
   const redactions = new Map<string, () => void>();
   const redacted = new Map<string, string>();
@@ -734,9 +757,13 @@ export function createProviderService(options: ProviderServiceOptions) {
       chars += m.length;
       return chars <= MAX_MODELS_CHARS;
     });
-    return first.reasoning
-      ? { models: kept, reasoning: first.reasoning }
-      : { models: kept };
+    return {
+      models: kept,
+      ...(first.reasoning ? { reasoning: first.reasoning } : {}),
+      ...(first.inputModalities
+        ? { inputModalities: first.inputModalities }
+        : {}),
+    };
   }
 
   function modelsChanged(
@@ -748,12 +775,16 @@ export function createProviderService(options: ProviderServiceOptions) {
     );
   }
 
-  async function refreshReasoning(row: Provider): Promise<void> {
+  const ERROR_BACKOFF_MS = 30_000;
+  async function refreshReasoningImpl(
+    row: Provider,
+    allowEmptyModels: boolean,
+  ): Promise<void> {
     const p = endpoint(row);
     const canRefreshModels = p.kind === "anthropic";
     if (
       !p.enabled ||
-      p.models.length === 0 ||
+      (!allowEmptyModels && p.models.length === 0) ||
       (!publishesReasoning(p) && !canRefreshModels)
     )
       return;
@@ -761,17 +792,26 @@ export function createProviderService(options: ProviderServiceOptions) {
     if (pending) return pending;
     const cached = liveReasoning.get(p.id);
     if (cached && now() - cached.at < REASONING_TTL_MS) return;
+    const prevModels = cached?.models;
     liveReasoning.set(p.id, {
-      at: now(),
-      ...(cached?.models && { models: cached.models }),
+      at: now() - REASONING_TTL_MS + ERROR_BACKOFF_MS,
+      ...(prevModels && { models: prevModels }),
     });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const task = (async () => {
       const listed = await listModels(p, await tokenFor(p), controller.signal);
       if ("error" in listed) return;
-      if (listed.reasoning) {
+      if (listed.reasoning && listed.reasoning.size > 0) {
         liveReasoning.set(p.id, { at: now(), models: listed.reasoning });
+      } else {
+        liveReasoning.set(p.id, {
+          at: now(),
+          ...(prevModels && { models: prevModels }),
+        });
+      }
+      if (listed.inputModalities) {
+        liveModalities.set(p.id, { at: now(), models: listed.inputModalities });
       }
       if (
         listed.models.length > 0 &&
@@ -784,10 +824,13 @@ export function createProviderService(options: ProviderServiceOptions) {
       .finally(() => {
         clearTimeout(timer);
         refreshing.delete(p.id);
-        if (!liveReasoning.has(p.id)) liveReasoning.set(p.id, { at: now() });
       });
     refreshing.set(p.id, task);
     return task;
+  }
+
+  function refreshReasoning(row: Provider): Promise<void> {
+    return refreshReasoningImpl(row, false);
   }
 
   async function decisionTest(
@@ -1061,6 +1104,9 @@ export function createProviderService(options: ProviderServiceOptions) {
       } else if (p.kind === "anthropic") {
         liveReasoning.set(p.id, { at: now() });
       }
+      if (listed.inputModalities) {
+        liveModalities.set(p.id, { at: now(), models: listed.inputModalities });
+      }
       const reasoning = reasoningView({ ...p, models: listed.models });
       const chat = params.chatModel
         ? isDecisionModel(params.chatModel)
@@ -1217,6 +1263,8 @@ export function createProviderService(options: ProviderServiceOptions) {
         throw notFound();
       }
       if (rekeyed && current.secretRef) dropKey(u, current.secretRef);
+      liveReasoning.delete(params.providerId);
+      liveModalities.delete(params.providerId);
       options.onChange?.();
       return { provider: view(updated, u, reasoningView(updated)) };
     },
@@ -1227,6 +1275,8 @@ export function createProviderService(options: ProviderServiceOptions) {
       if (!current) return { removed: false };
       const removed = storage.providers.delete(u, params.providerId);
       if (removed) {
+        liveReasoning.delete(params.providerId);
+        liveModalities.delete(params.providerId);
         storage.runtimeSettings?.deleteBrainSettings(
           `api:${params.providerId}`,
         );
@@ -1464,6 +1514,11 @@ export function createProviderService(options: ProviderServiceOptions) {
       model: ref.model,
       providerId: ref.providerId,
       providerName: p.name,
+      audioInput: resolveProviderAudioCapability(
+        endpoint(p),
+        ref.model,
+        liveModalitiesFor(p.id),
+      ),
     };
     if (effort !== undefined) out.reasoningEffort = effort;
     if (preset?.temperature !== undefined) out.temperature = preset.temperature;
@@ -1723,6 +1778,56 @@ export function createProviderService(options: ProviderServiceOptions) {
     },
     capabilityFetch,
     resolveBrainModel,
+    async resolveAudioInput(
+      u: UserId,
+      bot: Bot,
+      brainOverride?: {
+        kind: "api";
+        providerId?: ProviderId | undefined;
+        model?: string | undefined;
+      },
+    ): Promise<AudioInputCapability> {
+      const visible = storage.bots.getVisible(u, bot.id);
+      if (!visible) return NO_AUDIO_INPUT;
+      const payer = visible.userId;
+      let ref: ModelRef | undefined;
+      if (brainOverride) {
+        if (!brainOverride.providerId || !brainOverride.model)
+          return NO_AUDIO_INPUT;
+        if (visible.userId !== u) return NO_AUDIO_INPUT;
+        ref = {
+          providerId: brainOverride.providerId,
+          model: brainOverride.model,
+        };
+      } else {
+        const preset = visible.modelPresetId
+          ? (storage.modelPresets.getUsable(payer, visible.modelPresetId) ??
+            undefined)
+          : undefined;
+        ref = preset
+          ? { providerId: preset.providerId, model: preset.model }
+          : visible.model;
+      }
+      if (!ref) return NO_AUDIO_INPUT;
+      const p = storage.providers.getUsable(payer, ref.providerId);
+      if (!p) return NO_AUDIO_INPUT;
+      if (
+        brainOverride &&
+        (p.models.length === 0 ||
+          !enabledModels(p.models, p.modelFilter).includes(ref.model))
+      ) {
+        return NO_AUDIO_INPUT;
+      }
+      const ep = endpoint(p);
+      if (publishesReasoning(ep) && !liveModalitiesFor(p.id)?.has(ref.model)) {
+        await refreshReasoningImpl(p, true);
+      }
+      return resolveProviderAudioCapability(
+        ep,
+        ref.model,
+        liveModalitiesFor(p.id),
+      );
+    },
   };
 }
 

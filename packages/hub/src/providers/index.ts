@@ -9,6 +9,31 @@
  *   const llm = createLlmProvider(row, { apiKey: vault.get(userId, row.secretRef) });
  *   for await (const event of llm.stream({ model, messages, tools, signal })) …
  */
+import {
+  ALL_AUDIO_MEDIA_TYPES,
+  AUDIO_MEDIA_TYPES,
+  type AudioInputCapability,
+  type AudioLimits,
+  audioDataUrl,
+  audioInputFormat,
+  base64Audio,
+  checkAudio,
+  checkRequestAudio,
+  codexInputModalities,
+  DEFAULT_AUDIO_LIMITS,
+  DEFAULT_MAX_AUDIO,
+  DEFAULT_MAX_NATIVE_AUDIO_BYTES,
+  FULL_AUDIO_INPUT,
+  NO_AUDIO_INPUT,
+  OPENAI_CHAT_AUDIO_INPUT,
+  OPENAI_CHAT_AUDIO_MEDIA_TYPES,
+  openRouterInputModalities,
+  resolveProviderAudioCapability,
+  STDIO_AUDIO_INPUT,
+  STDIO_MAX_NATIVE_AUDIO_BYTES,
+  supportsAudioClip,
+} from "./audio.ts";
+
 export {
   AnthropicConfigError,
   type AnthropicOptions,
@@ -98,6 +123,7 @@ export {
 } from "./subscription.ts";
 export type {
   FetchLike,
+  LlmAudio,
   LlmErrorCode,
   LlmEvent,
   LlmFinishReason,
@@ -116,3 +142,27 @@ export {
   type DescribeResult,
   describeImages,
 } from "./vision.ts";
+export {
+  ALL_AUDIO_MEDIA_TYPES,
+  AUDIO_MEDIA_TYPES,
+  type AudioInputCapability,
+  type AudioLimits,
+  audioDataUrl,
+  audioInputFormat,
+  base64Audio,
+  checkAudio,
+  checkRequestAudio,
+  codexInputModalities,
+  DEFAULT_AUDIO_LIMITS,
+  DEFAULT_MAX_AUDIO,
+  DEFAULT_MAX_NATIVE_AUDIO_BYTES,
+  FULL_AUDIO_INPUT,
+  NO_AUDIO_INPUT,
+  OPENAI_CHAT_AUDIO_INPUT,
+  OPENAI_CHAT_AUDIO_MEDIA_TYPES,
+  openRouterInputModalities,
+  resolveProviderAudioCapability,
+  STDIO_AUDIO_INPUT,
+  STDIO_MAX_NATIVE_AUDIO_BYTES,
+  supportsAudioClip,
+};

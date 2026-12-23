@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { ReasoningEffort } from "@bokybot/protocol";
 import type { Logger } from "../log.ts";
+import { audioDataUrl } from "./audio.ts";
 import {
   ProviderConfigError,
   type ProviderLimits,
@@ -360,12 +361,13 @@ function toInputItems(m: LlmMessage): Json[] {
   if (m.role === "system") return [];
   if (m.role === "user") {
     const imgs = m.images ?? [];
+    const audios = m.audio ?? [];
     return [
       {
         type: "message",
         role: "user",
         content:
-          imgs.length === 0
+          imgs.length === 0 && audios.length === 0
             ? m.content
             : [
                 ...(m.content !== ""
@@ -374,6 +376,10 @@ function toInputItems(m: LlmMessage): Json[] {
                 ...imgs.map((img) => ({
                   type: "input_image",
                   image_url: imageDataUrl(img),
+                })),
+                ...audios.map((clip) => ({
+                  type: "input_audio",
+                  audio_url: audioDataUrl(clip),
                 })),
               ],
       },

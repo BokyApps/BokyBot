@@ -1,5 +1,6 @@
 // H-04: OpenAI-compatible POST /chat/completions streaming adapter.
 import { randomUUID } from "node:crypto";
+import { audioInputFormat, base64Audio } from "./audio.ts";
 import { clampEffort, fallbackReasoning } from "./reasoning.ts";
 import type {
   FetchLike,
@@ -283,17 +284,30 @@ function toWireMessage(m: LlmMessage): Json {
   if (m.role === "tool")
     return { role: "tool", tool_call_id: m.callId, content: m.content };
   const imgs = m.images ?? [];
+  const audios = m.role === "user" ? (m.audio ?? []) : [];
   const wireContent = () => [
     ...(m.content !== "" ? [{ type: "text", text: m.content }] : []),
     ...imgs.map((img) => ({
       type: "image_url",
       image_url: { url: imageDataUrl(img) },
     })),
+    ...audios.flatMap((clip) => {
+      const format = audioInputFormat(clip.mediaType);
+      return format
+        ? [
+            {
+              type: "input_audio",
+              input_audio: { data: base64Audio(clip), format },
+            },
+          ]
+        : [];
+    }),
   ];
   if (m.role === "user")
     return {
       role: "user",
-      content: imgs.length === 0 ? m.content : wireContent(),
+      content:
+        imgs.length === 0 && audios.length === 0 ? m.content : wireContent(),
     };
   const hasCalls = (m.toolCalls?.length ?? 0) > 0;
   return {

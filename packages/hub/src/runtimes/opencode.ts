@@ -3,6 +3,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BotId } from "@bokybot/protocol";
 import type { Logger } from "../log.ts";
+import { NO_AUDIO_INPUT } from "../providers/audio.ts";
 import { accountDirs } from "./account-home.ts";
 import { type AcpRuntimeOptions, managedAcpRuntime } from "./acp.ts";
 import { harnessEnv, run } from "./scan.ts";
@@ -111,6 +112,8 @@ export function opencodeRuntime(
       return out?.code === 0 ? parseOpencodeModels(out.stdout) : [];
     },
     usage: async () => null,
+    audioInput: (model, accountId = "default") =>
+      forAccount(accountId).audioInput?.(model, accountId) ?? NO_AUDIO_INPUT,
     openSession,
   };
 }

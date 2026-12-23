@@ -6,6 +6,7 @@ import type {
   RuntimeId,
   ToolResultStatus,
 } from "@bokybot/protocol";
+import type { AudioInputCapability } from "../providers/audio.ts";
 import type { HubMcpEndpoint } from "./mcp.ts";
 
 export interface RuntimeAdapter {
@@ -15,6 +16,10 @@ export interface RuntimeAdapter {
   signIn(mode: "device" | "link"): AsyncIterable<SignInStep>;
   models(accountId?: string): Promise<RuntimeModel[]>;
   usage(): Promise<RuntimeUsage | null>;
+  audioInput?(
+    model?: string,
+    accountId?: string,
+  ): Promise<AudioInputCapability> | AudioInputCapability;
   openSession(spec: SessionSpec): Promise<RuntimeSession>;
 }
 
@@ -40,6 +45,7 @@ export interface RuntimeModel {
   id: string;
   label?: string;
   reasoning: string[];
+  audioInput?: boolean;
 }
 export interface RuntimeUsage {
   windows: { name: string; usedPercent: number; resetsAt?: number }[];
@@ -89,6 +95,7 @@ export interface RuntimeSandbox {
 export interface TurnInput {
   text: string;
   images?: { mediaType: string; bytes: Uint8Array; name: string }[];
+  audio?: { mediaType: string; bytes: Uint8Array; name: string }[];
 }
 
 export interface RuntimeSession {

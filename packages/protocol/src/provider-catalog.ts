@@ -131,7 +131,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     id: "speaches-local",
     label: "Local Whisper / Speaches (Private)",
     description:
-      "Speech-to-text on your own machine: no key, audio never leaves it.",
+      "Private speech-to-text for mic dictation and fallback transcription on non-audio brains.",
     auth: "none",
     kind: "openai-compatible",
     baseUrl: "http://127.0.0.1:8000/v1",

@@ -348,6 +348,15 @@ function CapabilityRow({
   return (
     <fieldset className="flex min-w-0 flex-col gap-2" disabled={disabled}>
       <legend className="text-sm font-semibold">{label}</legend>
+      {slot === "stt" ? (
+        <p className="text-xs text-muted">
+          Brains with native audio support (Antigravity, Google Gemini, and
+          audio-capable OpenRouter or Codex models) receive audio attachments
+          and voice notes directly. Speech to text is used for mic dictation and
+          as an automatic fallback for brains without native audio (such as
+          Claude and text-only models).
+        </p>
+      ) : null}
       <div className="flex min-w-0 flex-col gap-2 md:flex-row md:items-start">
         <select
           className="min-w-0 flex-1 rounded border border-line bg-surface p-2"

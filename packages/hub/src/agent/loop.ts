@@ -11,10 +11,12 @@ import {
   type BridgeReadScope,
   type ConversationId,
   type ErrorInfo,
+  type MessageId,
   normalizeBrain,
   type Run,
   type RunId,
   type TraceStep,
+  type TrustSource,
   taskBrainModelRejectionReason,
   type Usage,
   type UserId,
@@ -22,10 +24,16 @@ import {
 import { isExternalPrivateReadDenied } from "../approvals/external-scopes.ts";
 import { renderPinnedWikiPrompt } from "../memory/wiki/hot-cache.ts";
 import { resolveBrainSwarm } from "../projects/service.ts";
+import { DEFAULT_MAX_AUDIO, NO_AUDIO_INPUT } from "../providers/audio.ts";
 import { DEFAULT_MAX_IMAGES } from "../providers/images.ts";
 import type { LlmMessage } from "../providers/index.ts";
 import type { HoldContext } from "../quarantine/index.ts";
 import { sleepAbortable } from "../runtimes/stdio-rpc.ts";
+import {
+  type AudioAttachmentRouting,
+  createAudioAttachmentRouting,
+  createAudioTranscriptCache,
+} from "./attachments.ts";
 import { DEFAULT_TOOL_OUTPUT_CHARS } from "./context.ts";
 import { createCostAccounting } from "./cost/tracker.ts";
 import {
@@ -58,7 +66,7 @@ import {
 } from "./runs/delegation.ts";
 import { isEmailRun } from "./runs/email.ts";
 import { createHandoffCoordinator } from "./runs/handoff.ts";
-import { createHistoryLoader, trimImages } from "./runs/history.ts";
+import { createHistoryLoader, trimAudio, trimImages } from "./runs/history.ts";
 import {
   ABORT_REASON_SHUTDOWN,
   createRunFinisher,
@@ -630,23 +638,46 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       ? Math.min(limits.maxSteps, Math.max(1, fromHandoff.remainingTurns))
       : limits.maxSteps;
 
-    const past = delegation
-      ? {
-          messages: [{ role: "user", content: delegation.task } as LlmMessage],
-          taint: delegation.taint,
-        }
-      : await historyLoader.loadHistory(
-          userId,
-          conversationId,
-          run.triggerMessageId,
-          undefined,
-          bot.id,
-        );
+    const localTranscriptCache = createAudioTranscriptCache(32);
+    const buildAudioRouting = (
+      attemptBot: Bot,
+      capability: AudioAttachmentRouting["capability"],
+    ): AudioAttachmentRouting =>
+      createAudioAttachmentRouting({
+        bot: attemptBot,
+        capability,
+        transcribeAudio: options.transcribeAudio,
+        cachedAudioTranscript: options.cachedAudioTranscript,
+        isInlinedAudioTranscript: options.isInlinedAudioTranscript,
+        localCache: localTranscriptCache,
+        signal,
+      });
 
-    let apiHistoryPrepared = false;
-    const ensureApiHistoryPrepared = async (): Promise<void> => {
-      if (apiHistoryPrepared) return;
-      apiHistoryPrepared = true;
+    const steeredEntries: {
+      messageId: MessageId;
+      taintSources?: readonly TrustSource[];
+    }[] = [];
+
+    const prepareApiHistory = async (
+      attemptBot: Bot,
+      audioRouting: AudioAttachmentRouting,
+    ): Promise<LlmMessage[]> => {
+      const loaded = delegation
+        ? {
+            messages: [
+              { role: "user", content: delegation.task } as LlmMessage,
+            ],
+            taint: delegation.taint,
+          }
+        : await historyLoader.loadHistory(
+            userId,
+            conversationId,
+            run.triggerMessageId,
+            undefined,
+            attemptBot.id,
+            audioRouting,
+          );
+      state.markTainted(loaded.taint);
       if (!delegation && run.triggerMessageId) {
         const trigger = storage.messages.get(userId, run.triggerMessageId);
         if (
@@ -657,11 +688,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             userId,
             trigger,
             foundIn({ kind: "message" }),
+            audioRouting,
           );
           state.markTainted(rendered.taint);
-          const index = past.messages.findLastIndex((m) => m.role === "user");
+          const index = loaded.messages.findLastIndex((m) => m.role === "user");
           if (index >= 0) {
-            past.messages[index] = {
+            loaded.messages[index] = {
               role: "user",
               content: rendered.content,
               ...(rendered.images.length > 0
@@ -672,14 +704,57 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
                     })),
                   }
                 : {}),
+              ...(rendered.audio.length > 0
+                ? {
+                    audio: rendered.audio.map((clip) => ({
+                      mediaType: clip.mediaType,
+                      data: clip.bytes,
+                    })),
+                  }
+                : {}),
             };
           }
         }
       }
       if (!delegation && fromProactive) {
-        past.messages.push({ role: "user", content: fromProactive.prompt });
+        loaded.messages.push({ role: "user", content: fromProactive.prompt });
       }
-      trimImages(past.messages, DEFAULT_MAX_IMAGES);
+      // Re-render any messages steered during an earlier attempt using this attempt's audio capability
+      // so failover to a non-audio Backup Brain never forwards raw audio bytes.
+      for (const entry of steeredEntries) {
+        const steeredMessage = storage.messages.get(userId, entry.messageId);
+        if (steeredMessage?.role !== "user") continue;
+        const rendered = await historyLoader.renderModelUserTurn(
+          userId,
+          steeredMessage,
+          foundIn({ kind: "message" }),
+          audioRouting,
+        );
+        state.markTainted([...rendered.taint, ...(entry.taintSources ?? [])]);
+        loaded.messages.push({
+          role: "user",
+          content: rendered.content,
+          ...(rendered.images.length > 0
+            ? {
+                images: rendered.images.map((img) => ({
+                  mediaType: img.mediaType,
+                  data: img.bytes,
+                })),
+              }
+            : {}),
+          ...(rendered.audio.length > 0
+            ? {
+                audio: rendered.audio.map((clip) => ({
+                  mediaType: clip.mediaType,
+                  data: clip.bytes,
+                })),
+              }
+            : {}),
+        });
+      }
+      trimImages(loaded.messages, DEFAULT_MAX_IMAGES);
+      trimAudio(loaded.messages, DEFAULT_MAX_AUDIO);
+      return loaded.messages;
     };
 
     const { putStep, note } = createRunTraceWriters({
@@ -693,7 +768,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       state,
     });
 
-    state.markTainted(past.taint);
+    if (delegation) state.markTainted(delegation.taint);
     if (bot.userId !== userId) state.markTainted(["other_user"]);
 
     const accumulatedUsage: Usage = { inputTokens: 0, outputTokens: 0 };
@@ -712,7 +787,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       },
     ): Promise<AttemptResult> => {
       const runtimeBrain = harnessOf(attemptBot);
-      if (!runtimeBrain) await ensureApiHistoryPrepared();
       // Fresh per-attempt costTracker prevents double-counting usage across retries/failover (Carbon C4).
       const costTracker = cost.createRunTracker(
         userId,
@@ -1074,6 +1148,19 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               message: "The task's overridden API brain is no longer available",
             });
           } else {
+            const audioCap = options.resolveAudioCapability
+              ? await options.resolveAudioCapability(
+                  userId,
+                  effectiveBot,
+                  opts.brainOverride,
+                )
+              : ((apiOverride ?? options.provider(effectiveBot, userId))
+                  ?.audioInput ?? NO_AUDIO_INPUT);
+            const audioRouting = buildAudioRouting(effectiveBot, audioCap);
+            const apiPastMessages = await prepareApiHistory(
+              effectiveBot,
+              audioRouting,
+            );
             const taskBrainsForPrompt =
               !taskContext &&
               prepared.enabled.some((s) => s.name === "task_spawn") &&
@@ -1128,7 +1215,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
                   stuckNudgePrompt = null;
                   msgs.push({ role: "user", content: nudgeText });
                 }
-                const beforeLen = msgs.length;
                 await chat.takeSteering({
                   userId,
                   conversationId,
@@ -1136,12 +1222,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
                   state,
                   foundIn,
                   msgs,
+                  audioRouting,
+                  onSteered: (entry) => {
+                    steeredEntries.push(entry);
+                  },
                 });
-                // Mirror steered user messages into past.messages so retries/failover never drop them (Carbon C10).
-                for (let i = beforeLen; i < msgs.length; i++) {
-                  const steeredMsg = msgs[i];
-                  if (steeredMsg) past.messages.push(steeredMsg);
-                }
               },
               putStep,
               note,
@@ -1156,7 +1241,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               skillsSection: prepared.skillsSection,
               ...(pinnedWikiPrompt ? { pinnedWiki: pinnedWikiPrompt } : {}),
               groupHandoff: prepared.groupHandoff,
-              pastMessages: past.messages,
+              pastMessages: apiPastMessages,
               ...(apiOverride ? { modelOverride: apiOverride } : {}),
               ...(opts.continuationPrompt
                 ? { continuationPrompt: opts.continuationPrompt }

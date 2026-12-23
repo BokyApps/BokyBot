@@ -96,6 +96,14 @@ export class AnthropicProvider implements LlmProvider {
   }
 
   stream(request: LlmRequest): AsyncIterable<LlmEvent> {
+    if (request.messages.some((m) => m.role === "user" && m.audio?.length)) {
+      return (async function* () {
+        yield {
+          type: "error",
+          message: "this provider does not support native audio input",
+        };
+      })();
+    }
     return streamSseOrJson(request, {
       url: this.#t.url,
       headers: this.#requestHeaders(),

@@ -50,7 +50,11 @@ import type { DeviceDirectory } from "../../nodes/index.ts";
 import type { ToolRouter } from "../../nodes/router.ts";
 import type { ScreenPreviewService } from "../../nodes/screen-preview.ts";
 import type { TerminalSessions } from "../../nodes/terminal-sessions.ts";
-import type { LlmMessage, LlmProvider } from "../../providers/index.ts";
+import type {
+  AudioInputCapability,
+  LlmMessage,
+  LlmProvider,
+} from "../../providers/index.ts";
 import type { Quarantine } from "../../quarantine/index.ts";
 import type { RuntimeRegistry } from "../../runtimes/index.ts";
 import type { RuntimeLimits } from "../../runtimes/limits.ts";
@@ -60,6 +64,10 @@ import type { Storage } from "../../storage/index.ts";
 import type { RemovedRepoGrant } from "../../storage/permission-grants.ts";
 import type { EventStream } from "../../stream/index.ts";
 import type { HubTool } from "../../tools/types.ts";
+import type {
+  AudioFallbackTranscriber,
+  AudioTranscribeOutcome,
+} from "../attachments.ts";
 import type { PricedSession, SpendHandle } from "../cost/tracker.ts";
 import type { PriceTable } from "../prices.ts";
 import type { SandboxMode } from "../sandbox.ts";
@@ -128,6 +136,7 @@ export interface ResolvedModel {
   thinkingBudget?: number;
   providerName?: string;
   reasoningEffort?: ReasoningEffort;
+  audioInput?: AudioInputCapability;
   fallbacks?: () => readonly ResolvedModel[];
 }
 
@@ -171,6 +180,27 @@ export interface AgentLoopOptions {
     bot: Bot,
     currentBrain: BotBrain | undefined,
   ) => BotBrain | null;
+  /** Resolve native audio input capability for a bot's active brain/model (or override). */
+  resolveAudioCapability?: (
+    userId: UserId,
+    bot: Bot,
+    brainOverride?: BotBrain,
+  ) => Promise<AudioInputCapability> | AudioInputCapability;
+  /** Fallback STT transcriber called ONLY when the target brain cannot accept audio natively. */
+  transcribeAudio?: (
+    bot: Bot,
+    input: Parameters<AudioFallbackTranscriber>[0],
+  ) => Promise<AudioTranscribeOutcome>;
+  /** Read a previously cached STT transcript for an audio attachment (for history replays). */
+  cachedAudioTranscript?: (
+    userId: UserId,
+    attachmentId: AttachmentId,
+  ) => string | undefined;
+  /** Server-side check whether an attachment's transcript was already inlined into gateway message text. */
+  isInlinedAudioTranscript?: (
+    userId: UserId,
+    attachmentId: AttachmentId,
+  ) => boolean;
   /** Override brief delay (ms) before an in-run interactive self-healing retry (defaults to 2s). */
   inRunRecoveryDelayMs?: number | undefined;
   sharing?: () => boolean;

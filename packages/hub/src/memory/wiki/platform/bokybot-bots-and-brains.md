@@ -162,6 +162,41 @@ up there in a new chat.
   never relaxes sandbox, devices, tools, approvals, or sticky taint, and never uses
   Antigravity (see [[bokybot-tasks]]).
 
+## Native audio input and Whisper fallback
+
+Audio attachments (`MP3`, `WAV`, `Ogg`, `WebM`, `M4A`) and inbound gateway voice notes are
+routed natively whenever the active brain and model support raw audio input — no Whisper
+transcription is required or called. Capability is detected dynamically per runtime and per
+model (never from hardcoded static model lists):
+
+- **Antigravity (`agy acp`):** Native audio supported when ACP `promptCapabilities.audio` is
+  advertised (`agy` 1.6.1+ advertises `audio: true`). Receives inline ACP `audio` blocks.
+- **Google Gemini API:** Native audio supported on Gemini multimodal chat models via
+  OpenAI-compatible `input_audio` (`MP3`, `WAV`, `Ogg`, `WebM`, `M4A`). Non-Gemini models on
+  the same host (such as Gemma) fall back to Speech to text.
+- **OpenRouter:** Detected live from each model's `architecture.input_modalities` metadata.
+  Models advertising `"audio"` receive native `input_audio`; all other OpenRouter models
+  fall back to Speech to text.
+- **Codex CLI (`codex app-server`) and ChatGPT subscription (OpenAI Responses API):**
+  Detected live from each model's `inputModalities` / `input_modalities` metadata. Audio-capable
+  models receive native audio (`AudioUserInput` / Responses `input_audio`); text/vision-only
+  Codex models fall back to Speech to text.
+- **OpenAI Direct API (`/chat/completions`):** Only audio-capable Chat Completions models
+  accept native `input_audio`, and only for `WAV` and `MP3`; `Ogg`/`WebM`/`M4A` clips and
+  text/vision-only models automatically fall back to Speech to text.
+- **Generic ACP harnesses (OpenCode, Grok, Gemini CLI, custom ACP):** Detected dynamically from
+  ACP `promptCapabilities.audio` during `initialize`.
+- **Claude Code, Anthropic Messages API, and Command Code:** Raw audio input is not supported
+  natively by the Anthropic Messages API (`ContentBlockParam` has text, image, and document
+  blocks only) or Command Code (`promptCapabilities.audio: false`). They automatically fall back
+  to the bot's configured **Speech to text** service (Whisper) in **Settings → Brains →
+  Capabilities** (see [[bokybot-capabilities]]).
+
+All audio attachments remain subject to file-attachment tainting (`file` trust source) and size
+limits, and fallback transcripts are secret-scrubbed and fenced as untrusted file content. If a
+run fails over to a Backup Brain that does not support native audio, BokyBot automatically
+switches that attempt to the Speech-to-text fallback rather than sending unsupported audio bytes.
+
 ## What a bot may do
 
 A bot is offered only the tools it enables, and only on the devices it is allowed to reach.

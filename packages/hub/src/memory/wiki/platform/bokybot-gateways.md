@@ -1,7 +1,7 @@
 ---
 title: "Messaging Gateways"
 summary: "Connect each bot directly to Telegram, Discord, Slack, WhatsApp, Matrix, or ntfy with outbound-only connections, fail-closed allowlists, and inline approvals"
-updated: "2026-12-20"
+updated: "2026-12-23"
 sources: []
 ---
 # Messaging Gateways
@@ -75,6 +75,10 @@ Every new gateway starts **fail-closed**:
   blocks, and the gateway's own credentials.
 - Self-hosted **Matrix** and **ntfy** URLs block private/local network ranges unless the Hub owner
   explicitly enables **Allow private/local network host**.
+- **Voice notes & audio attachments:** Inbound voice notes and audio files are stored as inline
+  attachments and delivered natively whenever the bot's brain/model supports native audio input
+  (skipping Whisper completely). Only brains/models without native audio support fall back to
+  the bot's configured **Speech to text** service (see [[bokybot-bots-and-brains]]).
 
 See also [[bokybot-connectors]], [[bokybot-approvals-and-sandboxes]], [[bokybot-vault]], and
 [[bokybot-settings]].

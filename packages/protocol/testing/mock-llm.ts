@@ -39,9 +39,20 @@ export interface LlmImage {
   data: Uint8Array;
 }
 
+export interface LlmAudio {
+  /** One of `audio/mpeg`, `audio/wav`, `audio/ogg`, `audio/webm`, `audio/mp4`, `audio/aac`. */
+  mediaType: string;
+  data: Uint8Array;
+}
+
 export type LlmMessage =
   | { role: "system"; content: string }
-  | { role: "user"; content: string; images?: readonly LlmImage[] }
+  | {
+      role: "user";
+      content: string;
+      images?: readonly LlmImage[];
+      audio?: readonly LlmAudio[];
+    }
   | {
       role: "assistant";
       content: string;

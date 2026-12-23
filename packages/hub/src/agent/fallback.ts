@@ -9,6 +9,7 @@ import {
   type LlmEvent,
   type LlmProvider,
   type LlmRequest,
+  supportsAudioClip,
 } from "../providers/index.ts";
 import type { ResolvedModel } from "./runs/types.ts";
 
@@ -49,12 +50,22 @@ export function withFallback(
   const emittedBy = new WeakMap<LlmEvent, string>();
   let used = 0;
   let pending: ResolvedModel[] | undefined;
-  const next = (): ResolvedModel | undefined => {
-    pending ??= candidates().filter(
-      (c) =>
-        c.model !== primary.model &&
-        (!isFreeModel(primary.model) || isFreeModel(c.model)),
-    );
+  const next = (hasAudio: boolean): ResolvedModel | undefined => {
+    if (!pending) {
+      const eligible = candidates().filter(
+        (c) =>
+          c.model !== primary.model &&
+          (!isFreeModel(primary.model) || isFreeModel(c.model)),
+      );
+      if (hasAudio) {
+        eligible.sort(
+          (a, b) =>
+            Number(b.audioInput?.supported === true) -
+            Number(a.audioInput?.supported === true),
+        );
+      }
+      pending = eligible;
+    }
     return pending.shift();
   };
 
@@ -81,7 +92,7 @@ export function withFallback(
       let failed: Extract<LlmEvent, { type: "error" }> | undefined;
       const answering = current;
       const first = request.messages[0];
-      const messages =
+      const baseMessages =
         identity && first?.role === "system"
           ? [
               {
@@ -91,6 +102,32 @@ export function withFallback(
               ...request.messages.slice(1),
             ]
           : request.messages;
+      // Never forward inline audio bytes to a fallback model that does not support them.
+      const messages =
+        answering !== primary &&
+        baseMessages.some((m) => m.role === "user" && m.audio?.length)
+          ? baseMessages.map((m) => {
+              if (m.role !== "user" || !m.audio?.length) return m;
+              const kept = m.audio.filter((clip) =>
+                supportsAudioClip(
+                  answering.audioInput,
+                  clip.mediaType,
+                  clip.data.byteLength,
+                ),
+              );
+              if (kept.length === m.audio.length) return m;
+              const dropped = m.audio.length - kept.length;
+              const { audio: _drop, ...withoutAudio } = m;
+              const note = `[Note: ${dropped} attached audio clip(s) could not be sent natively to fallback model ${answering.model}.]`;
+              return {
+                ...withoutAudio,
+                content: withoutAudio.content
+                  ? `${withoutAudio.content}\n${note}`
+                  : note,
+                ...(kept.length > 0 ? { audio: kept } : {}),
+              };
+            })
+          : baseMessages;
       for await (const event of answering.llm.stream({
         ...rest,
         model: answering.model,
@@ -120,10 +157,13 @@ export function withFallback(
         report(false);
         return;
       }
+      const hasAudio = request.messages.some(
+        (m) => m.role === "user" && (m.audio?.length ?? 0) > 0,
+      );
       const reason = fallbackReason(failed);
       let to =
         reason && used < MAX_FALLBACKS && !request.signal?.aborted
-          ? next()
+          ? next(hasAudio)
           : undefined;
       while (to) {
         if (request.signal?.aborted) {
@@ -136,7 +176,7 @@ export function withFallback(
           return;
         }
         if (allowed) break;
-        to = next();
+        to = next(hasAudio);
       }
       if (!reason || !to) {
         report(false);

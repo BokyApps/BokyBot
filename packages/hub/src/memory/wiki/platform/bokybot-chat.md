@@ -225,9 +225,15 @@ means the provider's own default. The conversation's title is in the chat list.
 - Click a preview, or an image on a sent message, for a full-size popout. Esc, Close or a
   click outside closes it.
 - The bot gets what it can use: an image goes to every brain that accepts images (one that
-  cannot gets a line saying so), a text or JSON file of up to **100 KB** is read as text, and
-  a credential in it is held exactly as one typed into the chat is. Any other file — a PDF, a
-  zip, a binary — is named with its type and size but not opened yet (OB-53).
+  cannot gets a line saying so), an audio file (`MP3`, `WAV`, `Ogg`, `WebM`, `M4A`) goes
+  natively to every brain/model that supports audio input (Antigravity, Google Gemini,
+  audio-capable OpenRouter and Codex/Responses models, or ACP agents advertising audio), and
+  automatically falls back to the bot's configured **Speech to text** service (Whisper) on
+  brains that do not accept raw audio (such as Claude Code, Anthropic API, Command Code, and
+  text-only models; see [[bokybot-bots-and-brains]]). A text or JSON file of up to **100 KB**
+  is read as text, and a credential in it is held exactly as one typed into the chat is. Any
+  other file — a PDF, a zip, a binary — is named with its type and size but not opened yet
+  (OB-53).
 - A message with an attachment counts as content read from outside the chat, so a run that
   may write can ask for approval first.
 

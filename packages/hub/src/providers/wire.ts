@@ -8,6 +8,7 @@ import {
   pinnedFetch,
 } from "../net/egress.ts";
 import { withAbort } from "../tools/web/fetch.ts";
+import { checkRequestAudio } from "./audio.ts";
 import { defaultLookup, type Lookup, resolveHost } from "./hosts.ts";
 import { base64Image, checkRequestImages, type LlmImage } from "./images.ts";
 import { readSse, StreamLimitError } from "./sse.ts";
@@ -229,6 +230,8 @@ export async function* runWithIdleTimeout(
   if (signal?.aborted) return yield { type: "done", reason: "cancelled" };
   const imageError = checkRequestImages(request.messages);
   if (imageError) return yield { type: "error", message: imageError };
+  const audioError = checkRequestAudio(request.messages);
+  if (audioError) return yield { type: "error", message: audioError };
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   signal?.addEventListener("abort", onAbort, { once: true });

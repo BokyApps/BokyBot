@@ -15,6 +15,7 @@ export type LlmToolCall = mockLlm.LlmToolCall;
 export type LlmToolDef = mockLlm.LlmToolDef;
 export type LlmFinishReason = mockLlm.LlmFinishReason;
 export type LlmImage = mockLlm.LlmImage;
+export type LlmAudio = mockLlm.LlmAudio;
 export type LlmErrorCode = mockLlm.LlmErrorCode;
 
 /** The slice of `fetch` a provider uses. Injected so tests never touch the network. */

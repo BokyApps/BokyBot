@@ -11,6 +11,11 @@ import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { LIMITS, type RuntimeId } from "@bokybot/protocol";
 import { z } from "zod";
 import {
+  ALL_AUDIO_MEDIA_TYPES,
+  NO_AUDIO_INPUT,
+  STDIO_AUDIO_INPUT,
+} from "../providers/audio.ts";
+import {
   ACP_AUTH_REQUIRED,
   ACP_PROTOCOL_VERSION,
   type AcpConfigOptions,
@@ -286,8 +291,11 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
     );
     if (init.protocolVersion !== ACP_PROTOCOL_VERSION)
       throw new Error("acp protocol version unsupported");
+    takesAudioKnown =
+      init.agentCapabilities?.promptCapabilities?.audio === true;
     return init;
   };
+  let takesAudioKnown: boolean | undefined;
 
   return {
     id: options.id,
@@ -338,6 +346,8 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
     },
     models: async () => catalog.map((m) => ({ ...m, reasoning: [] })),
     usage: async () => null,
+    audioInput: () =>
+      takesAudioKnown === true ? STDIO_AUDIO_INPUT : NO_AUDIO_INPUT,
     async openSession(spec): Promise<RuntimeSession> {
       const mcp = spec.mcp.stdio();
       const transport = await start(spec.cwd, {
@@ -358,10 +368,12 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
 
       let fresh = true;
       let takesImages = false;
+      let takesAudio = false;
       try {
         const init = await initialize(rpc);
         takesImages =
           init.agentCapabilities?.promptCapabilities?.image === true;
+        takesAudio = init.agentCapabilities?.promptCapabilities?.audio === true;
         const where = {
           cwd: spec.cwd,
           ...(init.agentCapabilities?.sessionCapabilities?.additionalDirectories
@@ -483,6 +495,9 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
             images: input.images,
             takesImages,
             supportedTypes: RASTER_IMAGE_TYPES,
+            audio: input.audio,
+            takesAudio,
+            supportedAudioTypes: ALL_AUDIO_MEDIA_TYPES,
             ...(instructed ? { instructions: spec.instructions } : {}),
             ...(fresh && spec.handoff
               ? { handoff: spec.handoff, fenceHandoff: false }

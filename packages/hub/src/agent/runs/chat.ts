@@ -26,9 +26,10 @@ import {
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
-import type { LlmMessage } from "../../providers/index.ts";
+import { DEFAULT_MAX_AUDIO, type LlmMessage } from "../../providers/index.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
 import type { Emit } from "../../stream/event-stream.ts";
+import type { AudioAttachmentRouting } from "../attachments.ts";
 import { storeRestartBoundary } from "../boundary.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { errorName } from "../dispatch/util.ts";
@@ -40,7 +41,7 @@ import {
   emailRunFields,
 } from "./email.ts";
 import type { HandoffCoordinator } from "./handoff.ts";
-import type { HistoryLoader } from "./history.ts";
+import { type HistoryLoader, trimAudio } from "./history.ts";
 import {
   ABORT_REASON_EXPLICIT,
   notFound,
@@ -111,6 +112,11 @@ export interface ChatCoordinator {
       more?: { ownerId?: UserId; exposed?: boolean },
     ) => HoldContext;
     msgs: LlmMessage[];
+    audioRouting?: AudioAttachmentRouting | undefined;
+    onSteered?: (entry: {
+      messageId: MessageId;
+      taintSources?: readonly TrustSource[];
+    }) => void;
   }) => Promise<void>;
   handler: AgentLoop["handler"];
 }
@@ -131,6 +137,10 @@ const inheritedTaint = (
 const toImageParts = (
   images: readonly { mediaType: string; bytes: Uint8Array }[],
 ) => images.map((image) => ({ mediaType: image.mediaType, data: image.bytes }));
+
+const toAudioParts = (
+  audio: readonly { mediaType: string; bytes: Uint8Array }[],
+) => audio.map((clip) => ({ mediaType: clip.mediaType, data: clip.bytes }));
 
 export function createChatCoordinator(
   deps: ChatCoordinatorDeps,
@@ -302,6 +312,8 @@ export function createChatCoordinator(
     state,
     foundIn,
     msgs,
+    audioRouting,
+    onSteered,
   }) => {
     const list = waiting.get(conversationId);
     if (!list?.length) return;
@@ -318,6 +330,7 @@ export function createChatCoordinator(
         userId,
         message,
         foundIn({ kind: "message" }),
+        audioRouting,
       );
       state.markTainted([...turn.taint, ...(entry.taintSources ?? [])]);
       msgs.push({
@@ -326,11 +339,17 @@ export function createChatCoordinator(
         ...(turn.images.length > 0
           ? { images: toImageParts(turn.images) }
           : {}),
+        ...(turn.audio.length > 0 ? { audio: toAudioParts(turn.audio) } : {}),
+      });
+      onSteered?.({
+        messageId: entry.messageId,
+        ...(entry.taintSources ? { taintSources: entry.taintSources } : {}),
       });
       stream.commit((emit) => {
         emit(userId, { type: "message.updated", data: { message } });
       });
     }
+    trimAudio(msgs, DEFAULT_MAX_AUDIO);
   };
 
   const send: AgentLoop["send"] = async (userId, params, origin) => {

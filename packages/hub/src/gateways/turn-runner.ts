@@ -5,6 +5,8 @@
  * microtask race, and drains queued turns even on failure or conflict.
  */
 import {
+  type AttachmentId,
+  type Bot,
   type BotGatewayId,
   type ConversationId,
   ErrorCode,
@@ -15,6 +17,10 @@ import {
 import type { AgentLoop } from "../agent/runs/types.ts";
 import type { AttachmentStore } from "../attachments/store.ts";
 import type { Logger } from "../log.ts";
+import {
+  type AudioInputCapability,
+  supportsAudioClip,
+} from "../providers/audio.ts";
 import type { Storage } from "../storage/index.ts";
 import type { GatewayCapabilities } from "./manager.ts";
 import { deliverGatewayRunFinished } from "./routes.ts";
@@ -80,6 +86,19 @@ export interface GatewayTurnRunnerDeps {
   isClosed: () => boolean;
   getAgent: () => Pick<AgentLoop, "send"> | undefined;
   getCapabilities: () => GatewayCapabilities | undefined;
+  getAudioRouting?: () =>
+    | {
+        resolveCapability: (
+          userId: UserId,
+          bot: Bot,
+        ) => Promise<AudioInputCapability> | AudioInputCapability;
+        cacheTranscript?: (
+          userId: UserId,
+          attachmentId: AttachmentId,
+          text: string,
+        ) => void;
+      }
+    | undefined;
   getSession: (
     id: BotGatewayId,
   ) => { handle: GatewaySessionHandle | null; signal: AbortSignal } | undefined;
@@ -194,6 +213,8 @@ export function createGatewayTurnRunner(deps: GatewayTurnRunnerDeps) {
 
     try {
       const capabilities = deps.getCapabilities();
+      const audioRouting = deps.getAudioRouting?.();
+      let audioCapPromise: Promise<AudioInputCapability> | undefined;
       const { ids: attachmentIds, transcripts } =
         await ingestGatewayAttachments({
           gatewayId: row.id,
@@ -202,6 +223,26 @@ export function createGatewayTurnRunner(deps: GatewayTurnRunnerDeps) {
           items: turn.event.attachments,
           ...(deps.attachments ? { attachments: deps.attachments } : {}),
           ...(capabilities ? { capabilities } : {}),
+          ...(audioRouting
+            ? {
+                supportsNativeAudio: async (mediaType, sizeBytes) => {
+                  audioCapPromise ??= Promise.resolve(
+                    audioRouting.resolveCapability(row.user_id, bot),
+                  );
+                  return supportsAudioClip(
+                    await audioCapPromise,
+                    mediaType,
+                    sizeBytes,
+                  );
+                },
+              }
+            : {}),
+          ...(audioRouting?.cacheTranscript
+            ? {
+                onTranscript: (attId, text) =>
+                  audioRouting.cacheTranscript?.(row.user_id, attId, text),
+              }
+            : {}),
           logger: deps.logger,
           scrubError: (msg) => deps.scrubForRow(row, msg),
           tainted: !trust.trustedDirectHub,

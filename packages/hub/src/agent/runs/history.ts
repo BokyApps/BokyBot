@@ -2,6 +2,7 @@
 
 import type {
   Attachment,
+  AttachmentId,
   BotId,
   ConversationExternalApp,
   ConversationId,
@@ -14,14 +15,23 @@ import type {
   UserId,
 } from "@bokybot/protocol";
 import type { AttachmentStore } from "../../attachments/store.ts";
+import { MAX_TRANSCRIBE_BYTES } from "../../capabilities/transcribe-limits.ts";
 import { scrubDeep } from "../../log.ts";
-import type { LlmMessage, LlmToolCall } from "../../providers/index.ts";
+import {
+  DEFAULT_MAX_AUDIO,
+  type LlmMessage,
+  type LlmToolCall,
+  supportsAudioClip,
+} from "../../providers/index.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
 import type { Storage } from "../../storage/index.ts";
 import {
+  AUDIO_ATTACHMENT_TYPES,
+  type AudioAttachmentRouting,
   attachmentSection,
   type LoadedAttachment,
   loadAttachments,
+  resolveAudioAttachments,
 } from "../attachments.ts";
 import { clipForModel, DEFAULT_TOOL_OUTPUT_CHARS } from "../context.ts";
 import { appendToolResults } from "../dispatch/messages.ts";
@@ -78,6 +88,7 @@ export interface RenderedUserTurn {
   taint: TrustSource[];
   content: string;
   images: { mediaType: string; bytes: Uint8Array; name: string }[];
+  audio: { mediaType: string; bytes: Uint8Array; name: string }[];
 }
 
 export interface HistoryLoader {
@@ -87,11 +98,13 @@ export interface HistoryLoader {
     triggerMessageId?: MessageId,
     excludeMessageIds?: ReadonlySet<MessageId>,
     botId?: BotId,
+    audioRouting?: AudioAttachmentRouting,
   ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }>;
   renderModelUserTurn(
     userId: UserId,
     message: Message,
     found: HoldContext,
+    audioRouting?: AudioAttachmentRouting,
   ): Promise<RenderedUserTurn>;
 }
 
@@ -112,6 +125,13 @@ const addRunTaint = (
 const imagePartsOf = (loaded: readonly LoadedAttachment[]) =>
   loaded.flatMap((one) =>
     one.kind === "image" && one.bytes
+      ? [{ mediaType: one.meta.mediaType, data: one.bytes }]
+      : [],
+  );
+
+const audioPartsOf = (loaded: readonly LoadedAttachment[]) =>
+  loaded.flatMap((one) =>
+    one.kind === "audio" && one.bytes
       ? [{ mediaType: one.meta.mediaType, data: one.bytes }]
       : [],
   );
@@ -344,6 +364,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     triggerMessageId?: MessageId,
     excludeMessageIds?: ReadonlySet<MessageId>,
     botId?: BotId,
+    audioRouting?: AudioAttachmentRouting,
   ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }> {
     const all = storage.messages.historySince(userId, conversationId, {
       limit: historyLimit,
@@ -439,6 +460,40 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       budgetLeft -= entry.totalChars;
     }
 
+    // Precompute newest-first native audio load budget so old history audio files are never read from disk.
+    const eligibleHistoryAudioIds = new Set<AttachmentId>();
+    if (audioRouting?.capability.supported) {
+      let room = DEFAULT_MAX_AUDIO;
+      for (let i = all.length - 1; i >= 0 && room > 0; i--) {
+        const m = all[i];
+        if (!m || m.boundary || m.role !== "user" || excluded?.has(m.id))
+          continue;
+        if (m.id === triggerMessageId) {
+          // Reserve slots for the trigger message's own audio attachments first.
+          for (const a of m.attachments ?? []) {
+            if (
+              room > 0 &&
+              AUDIO_ATTACHMENT_TYPES.has(a.mediaType) &&
+              supportsAudioClip(audioRouting.capability, a.mediaType, a.size)
+            ) {
+              room--;
+            }
+          }
+          continue;
+        }
+        for (const a of [...(m.attachments ?? [])].reverse()) {
+          if (room <= 0) break;
+          if (
+            AUDIO_ATTACHMENT_TYPES.has(a.mediaType) &&
+            supportsAudioClip(audioRouting.capability, a.mediaType, a.size)
+          ) {
+            eligibleHistoryAudioIds.add(a.id);
+            room--;
+          }
+        }
+      }
+    }
+
     const emittedToolRuns = new Set<RunId>();
 
     for (const m of all) {
@@ -475,16 +530,31 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
           continue;
         }
         const loaded = carriesFiles
-          ? await loadAttachments(attachments, userId, m.attachments)
+          ? await loadAttachments(attachments, userId, m.attachments, {
+              shouldLoadAudio: (meta) => eligibleHistoryAudioIds.has(meta.id),
+            })
           : [];
+        if (carriesFiles) {
+          await resolveAudioAttachments(loaded, userId, audioRouting, {
+            full: false,
+            hold: (raw) =>
+              held(raw, {
+                ownerId: userId,
+                source: { kind: "message" },
+                exposed: true,
+              }),
+          });
+        }
         const section = carriesFiles
           ? attachmentSection(loaded, { full: false })
           : "";
         const images = carriesFiles ? imagePartsOf(loaded) : [];
+        const audio = carriesFiles ? audioPartsOf(loaded) : [];
         messages.push({
           role: "user",
           content: section ? `${text}\n\n${section}` : text,
           ...(images.length > 0 ? { images } : {}),
+          ...(audio.length > 0 ? { audio } : {}),
         });
         continue;
       }
@@ -536,6 +606,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     userId: UserId,
     message: Message,
     found: HoldContext,
+    audioRouting?: AudioAttachmentRouting,
   ): Promise<RenderedUserTurn> {
     const fromApp = storage.messages
       .externalAppsFor(userId, [message.id])
@@ -544,19 +615,49 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       return {
         content: externalAppTurn(fromApp, message.text),
         images: [],
+        audio: [],
         taint: ["model"],
       };
     }
     const taint = new Set<TrustSource>();
     const text = userText(userId, message, taint, found);
     if (!message.attachments?.length) {
-      return { content: text, images: [], taint: [...taint] };
+      return { content: text, images: [], audio: [], taint: [...taint] };
     }
     taint.add("file");
+    const cap = audioRouting?.capability;
+    let nativeBudget = cap?.supported ? DEFAULT_MAX_AUDIO : 0;
+    const eligibleNativeIds = new Set<AttachmentId>();
+    for (const a of message.attachments) {
+      if (
+        nativeBudget > 0 &&
+        AUDIO_ATTACHMENT_TYPES.has(a.mediaType) &&
+        supportsAudioClip(cap, a.mediaType, a.size)
+      ) {
+        eligibleNativeIds.add(a.id);
+        nativeBudget--;
+      }
+    }
     const loaded = await loadAttachments(
       attachments,
       userId,
       message.attachments,
+      {
+        shouldLoadAudio: (meta) => {
+          if (eligibleNativeIds.has(meta.id)) return true;
+          if (
+            audioRouting?.alreadyTranscribed ||
+            audioRouting?.isInlinedTranscript?.(userId, meta.id)
+          ) {
+            return false;
+          }
+          if (audioRouting?.cachedTranscript?.(userId, meta.id)) return false;
+          return (
+            audioRouting?.transcribe !== undefined &&
+            meta.size <= MAX_TRANSCRIBE_BYTES
+          );
+        },
+      },
     );
     // H-64/SEC-23: hold & scrub uploaded text before fencing.
     for (const one of loaded) {
@@ -564,6 +665,10 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
         one.text = held(one.text, found);
       }
     }
+    await resolveAudioAttachments(loaded, userId, audioRouting, {
+      full: true,
+      hold: (raw) => held(raw, found),
+    });
     const section = attachmentSection(loaded, { full: true });
     const images = loaded.flatMap((one) =>
       one.kind === "image" && one.bytes
@@ -576,10 +681,22 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
           ]
         : [],
     );
+    const audio = loaded.flatMap((one) =>
+      one.kind === "audio" && one.bytes
+        ? [
+            {
+              mediaType: one.meta.mediaType,
+              bytes: one.bytes,
+              name: one.meta.name ?? "audio",
+            },
+          ]
+        : [],
+    );
     return {
       taint: [...taint],
       content: section ? `${text}\n\n${section}` : text,
       images,
+      audio,
     };
   }
 
@@ -601,5 +718,22 @@ export function trimImages(messages: LlmMessage[], max: number): void {
     kept += Math.min(m.images.length, room);
     if (m.images.length > room)
       messages[i] = { ...m, images: m.images.slice(-room) };
+  }
+}
+
+/** Keep at most `max` inline audio clips across conversation history, dropping oldest first. */
+export function trimAudio(messages: LlmMessage[], max: number): void {
+  let kept = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role !== "user" || !m.audio) continue;
+    if (kept >= max) {
+      messages[i] = { ...m, audio: [] };
+      continue;
+    }
+    const room = Math.max(0, max - kept);
+    kept += Math.min(m.audio.length, room);
+    if (m.audio.length > room)
+      messages[i] = { ...m, audio: m.audio.slice(-room) };
   }
 }

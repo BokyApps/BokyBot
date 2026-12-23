@@ -1,6 +1,11 @@
 /** Shared ACP protocol schemas, JSON-RPC connection, model extraction, and turn/prompt helpers. */
 import type { Risk } from "@bokybot/protocol";
 import { z } from "zod";
+import { sanitizeUploadName } from "../attachments/store.ts";
+import {
+  DEFAULT_MAX_AUDIO,
+  STDIO_MAX_NATIVE_AUDIO_BYTES,
+} from "../providers/audio.ts";
 import {
   type createEventQueue,
   createJsonRpcPeer,
@@ -49,7 +54,10 @@ export const AcpInit = z.object({
     .object({
       loadSession: z.boolean().optional(),
       promptCapabilities: z
-        .object({ image: z.boolean().optional() })
+        .object({
+          image: z.boolean().optional(),
+          audio: z.boolean().optional(),
+        })
         .optional(),
       sessionCapabilities: z
         .object({ additionalDirectories: z.unknown().optional() })
@@ -444,6 +452,11 @@ export function buildAcpPrompt(options: {
   images?: TurnInput["images"];
   takesImages: boolean;
   supportedTypes: ReadonlySet<string>;
+  audio?: TurnInput["audio"];
+  takesAudio?: boolean;
+  supportedAudioTypes?: ReadonlySet<string>;
+  maxAudioBytes?: number;
+  maxAudioClips?: number;
   instructions?: string;
   handoff?: string;
   stripFence?: boolean;
@@ -494,6 +507,35 @@ export function buildAcpPrompt(options: {
       items.push({
         type: "text",
         text: `[An attached image "${image.name}" but this agent cannot view images.]`,
+      });
+    }
+  }
+  const maxAudioBytes = options.maxAudioBytes ?? STDIO_MAX_NATIVE_AUDIO_BYTES;
+  const maxAudioClips = options.maxAudioClips ?? DEFAULT_MAX_AUDIO;
+  let audioSent = 0;
+  for (const clip of options.audio ?? []) {
+    const safeName = sanitizeUploadName(clip.name);
+    if (
+      options.takesAudio &&
+      options.supportedAudioTypes?.has(clip.mediaType) &&
+      clip.bytes.byteLength > 0 &&
+      clip.bytes.byteLength <= maxAudioBytes &&
+      audioSent < maxAudioClips
+    ) {
+      audioSent++;
+      items.push({
+        type: "audio",
+        mimeType: clip.mediaType,
+        data: Buffer.from(
+          clip.bytes.buffer,
+          clip.bytes.byteOffset,
+          clip.bytes.byteLength,
+        ).toString("base64"),
+      });
+    } else {
+      items.push({
+        type: "text",
+        text: `[An attached audio clip "${safeName}" could not be sent natively to this agent.]`,
       });
     }
   }

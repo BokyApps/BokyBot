@@ -340,8 +340,10 @@ export function DictationSetupPopover({
         </button>
       </div>
       <p className="text-muted">
-        Pick a speech-to-text source for your bots, then tap the mic to talk
-        instead of type.
+        Pick a speech-to-text source to turn mic dictation into text (and as a
+        fallback for audio files on brains without native audio support).
+        Audio-capable brains like Antigravity and Gemini can already listen to
+        attached audio files directly.
       </p>
       <ul className="mt-3 flex flex-col gap-2">
         <li className="rounded-card bg-surface-2 px-3 py-2">

@@ -28,6 +28,7 @@ import {
   resolveEffectiveApprovalMode,
 } from "../../approvals/effective-mode.ts";
 import { attachmentMediaType } from "../../attachments/store.ts";
+import { DEFAULT_MAX_AUDIO, NO_AUDIO_INPUT } from "../../providers/audio.ts";
 import { safeCommandHint } from "../../quarantine/index.ts";
 import {
   runtimeApprovalPolicy,
@@ -44,6 +45,7 @@ import {
   type RuntimeApproval,
   RuntimeRefused,
 } from "../../runtimes/types.ts";
+import { createAudioAttachmentRouting } from "../attachments.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AuditBase, ToolExecutionPipeline } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
@@ -366,6 +368,22 @@ export async function executeRuntime(
     );
   }
 
+  const audioCap = options.resolveAudioCapability
+    ? await options.resolveAudioCapability(userId, bot, brain)
+    : ((await adapter.audioInput?.(brain.model, brain.accountId)) ??
+      NO_AUDIO_INPUT);
+  const audioRouting = createAudioAttachmentRouting({
+    bot,
+    capability: audioCap,
+    transcribeAudio: options.transcribeAudio,
+    cachedAudioTranscript: options.cachedAudioTranscript,
+    isInlinedAudioTranscript: options.isInlinedAudioTranscript,
+    signal,
+  });
+  // Harness history handoff is text-only: never load historical audio bytes from disk,
+  // and surface any cached fallback transcripts cleanly in handoff text.
+  const historyAudioRouting = { ...audioRouting, capability: NO_AUDIO_INPUT };
+
   const past = delegation
     ? null
     : await historyLoader.loadHistory(
@@ -374,6 +392,7 @@ export async function executeRuntime(
         run.triggerMessageId,
         undefined,
         bot.id,
+        historyAudioRouting,
       );
   markTainted(delegation ? delegation.taint : (past?.taint ?? []));
   if (bot.userId !== userId) markTainted(["other_user"]);
@@ -385,12 +404,17 @@ export async function executeRuntime(
       ? storage.messages.get(userId, run.triggerMessageId)
       : null;
   const turn = trigger
-    ? await historyLoader.renderModelUserTurn(userId, trigger, {
-        ownerId: userId,
-        runId,
-        botId: bot.id,
-        source: { kind: "message" },
-      })
+    ? await historyLoader.renderModelUserTurn(
+        userId,
+        trigger,
+        {
+          ownerId: userId,
+          runId,
+          botId: bot.id,
+          source: { kind: "message" },
+        },
+        audioRouting,
+      )
     : null;
   if (turn) markTainted(turn.taint);
   const baseInput = delegation
@@ -921,9 +945,14 @@ export async function executeRuntime(
     stallTimer.unref?.();
   }
 
+  const turnAudio = turn?.audio.slice(0, DEFAULT_MAX_AUDIO);
   const iterator = session
     .turn(
-      { text: input, ...(turn?.images.length ? { images: turn.images } : {}) },
+      {
+        text: input,
+        ...(turn?.images.length ? { images: turn.images } : {}),
+        ...(turnAudio?.length ? { audio: turnAudio } : {}),
+      },
       turnSignal,
     )
     [Symbol.asyncIterator]();

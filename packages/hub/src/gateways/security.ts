@@ -13,6 +13,7 @@ import type {
   GatewayPlatform,
   UserId,
 } from "@bokybot/protocol";
+import { AUDIO_ATTACHMENT_TYPES } from "../agent/attachments.ts";
 import { cleanUntrusted, fenceUntrusted } from "../agent/untrusted.ts";
 import {
   type AttachmentStore,
@@ -591,7 +592,7 @@ export function createGatewayQrCache(options: {
   };
 }
 
-/** Downloads bounded inbound attachments, saves uploads, and transcribes voice notes via STT. */
+/** Downloads bounded inbound attachments, saves uploads, and transcribes voice notes via STT only when native audio is not supported. */
 export async function ingestGatewayAttachments(input: {
   gatewayId: BotGatewayId;
   userId: UserId;
@@ -599,6 +600,13 @@ export async function ingestGatewayAttachments(input: {
   items: readonly GatewayInboundAttachment[] | undefined;
   attachments?: Pick<AttachmentStore, "saveUpload">;
   capabilities?: Pick<ReturnType<typeof createCapabilities>, "resolve" | "run">;
+  /** Returns true when the bot's brain can consume this audio clip natively (skipping Whisper). */
+  supportsNativeAudio?: (
+    mediaType: string,
+    sizeBytes: number,
+  ) => boolean | Promise<boolean>;
+  /** Optional callback to cache a Whisper fallback transcript by attachment ID. */
+  onTranscript?: (attachmentId: AttachmentId, text: string) => void;
   logger: Logger;
   scrubError: (msg: string) => string;
   downloadTimeoutMs?: number;
@@ -626,8 +634,11 @@ export async function ingestGatewayAttachments(input: {
       ) {
         continue;
       }
+      let saved:
+        | { id: AttachmentId; mediaType: string; size: number }
+        | undefined;
       if (input.attachments) {
-        const saved = await input.attachments.saveUpload(input.userId, {
+        saved = await input.attachments.saveUpload(input.userId, {
           bytes,
           name: att.name,
           maxBytes: MAX_GATEWAY_ATTACHMENT_BYTES,
@@ -636,14 +647,27 @@ export async function ingestGatewayAttachments(input: {
       }
       const isAudio =
         att.isVoiceNote === true ||
-        att.declaredMimeType?.toLowerCase().startsWith("audio/") === true;
-      if (
-        isAudio &&
-        input.capabilities &&
-        !("error" in input.capabilities.resolve("stt", input.bot))
-      ) {
-        const audioMime = validateVoiceAudioBytes(att.declaredMimeType, bytes);
-        if (audioMime) {
+        att.declaredMimeType?.toLowerCase().startsWith("audio/") === true ||
+        saved?.mediaType.startsWith("audio/") === true;
+      if (isAudio) {
+        const audioMime = validateVoiceAudioBytes(
+          saved?.mediaType.startsWith("audio/")
+            ? saved.mediaType
+            : att.declaredMimeType,
+          bytes,
+        );
+        const nativeHandled =
+          audioMime !== undefined &&
+          saved !== undefined &&
+          AUDIO_ATTACHMENT_TYPES.has(saved.mediaType) &&
+          (await input.supportsNativeAudio?.(saved.mediaType, saved.size)) ===
+            true;
+        if (
+          !nativeHandled &&
+          audioMime &&
+          input.capabilities &&
+          !("error" in input.capabilities.resolve("stt", input.bot))
+        ) {
           const res = await input.capabilities.run(
             "stt",
             { text: "Transcribe the recording." },
@@ -658,14 +682,15 @@ export async function ingestGatewayAttachments(input: {
             },
           );
           if (res.status === "ok") {
-            const cleaned = input.logger
-              .scrub(cleanUntrusted(res.output))
-              .trim();
+            const cleaned = scrubCredentials(
+              input.logger.scrub(cleanUntrusted(res.output)),
+            ).trim();
             if (
               cleaned &&
               !isLikelySilenceHallucination(cleaned, bytes.byteLength)
             ) {
               transcripts.push(cleaned);
+              if (saved) input.onTranscript?.(saved.id, cleaned);
             }
           }
         }

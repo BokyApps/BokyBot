@@ -279,6 +279,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   bridgeRevokeUser = connW.bridge.revokeUser;
   connW.gateways.bindAgent(agentW.agent);
   connW.gateways.bindCapabilities(caps.capabilities);
+  connW.gateways.bindAudioRouting(agentW.audioRouting);
   gatewayEvents = connW.gateways.onEvents;
   gatewayRevokeUser = connW.gateways.revokeUser;
 
