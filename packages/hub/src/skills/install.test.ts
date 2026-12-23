@@ -209,6 +209,7 @@ describe("K-02 bundled starter skills", () => {
       "disk-backup-checks",
       "docker-compose-ops",
       "emil-design-eng",
+      "fast-computer-use",
       "git-workflows",
       "grill-me",
       "impeccable",
@@ -261,6 +262,13 @@ describe("K-02 bundled starter skills", () => {
       const fileRes = await readSkillFile(t3, ref);
       expect(fileRes.ok).toBe(true);
     }
+    const fcu = scanned.skills.find((s) => s.name === "fast-computer-use");
+    expect(fcu?.bundledVerified).toBe(true);
+    if (!fcu) throw new Error("expected fast-computer-use to load");
+    const fcuBody = await readSkillBody(fcu);
+    expect(fcuBody).toContain("app-ui-<os>-<app>");
+    expect(fcuBody).toContain("gui_batch");
+    expect(fcuBody).toContain("task_spawn");
   });
 
   test("seeding never overwrites an operator's edits", async () => {
