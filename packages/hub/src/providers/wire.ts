@@ -58,6 +58,8 @@ export const isObject = (v: unknown): v is Json =>
 export const asStr = (v: unknown) => (typeof v === "string" ? v : undefined);
 export const nonNegInt = (v: unknown) =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+export const nonNegNum = (v: unknown) =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 
 const errEv = (code: LlmErrorCode, message: string): LlmEvent => ({
   type: "error",

@@ -135,6 +135,8 @@ export const Usage = z.object({
   outputTokens: z.number().int().nonnegative(),
   reasoningTokens: z.number().int().nonnegative().optional(),
   cachedInputTokens: z.number().int().nonnegative().optional(),
+  cacheWriteInputTokens: z.number().int().nonnegative().optional(),
+  costUsd: z.number().nonnegative().optional(),
   computerUse: ComputerUseUsageSchema.optional(),
 });
 export type Usage = z.infer<typeof Usage>;

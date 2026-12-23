@@ -1156,3 +1156,240 @@ describe("H-04 factory: a stored Provider row becomes an LlmProvider", () => {
     expect(JSON.stringify(errEvents)).not.toContain(KEY);
   });
 });
+
+describe("OpenRouter detection, reasoning disable, maxTokens, cache breakpoints, and rich usage", () => {
+  test("parses cached_tokens, cache_write_tokens, cache_creation_input_tokens, reasoning_tokens, and exact cost", async () => {
+    const { fetch: f1 } = fakeFetch({
+      parts: sse([
+        delta({ content: "ok" }, "stop"),
+        {
+          choices: [],
+          usage: {
+            prompt_tokens: 1000,
+            completion_tokens: 200,
+            prompt_tokens_details: {
+              cached_tokens: 600,
+              cache_write_tokens: 150,
+            },
+            completion_tokens_details: { reasoning_tokens: 80 },
+            cost: 0.00425,
+          },
+        },
+      ]),
+    });
+    const events1 = await collect(provider(f1).stream(ask));
+    expect(events1).toContainEqual({
+      type: "usage",
+      inputTokens: 1000,
+      outputTokens: 200,
+      cachedInputTokens: 600,
+      cacheWriteInputTokens: 150,
+      reasoningTokens: 80,
+      costUsd: 0.00425,
+    });
+
+    const { fetch: f2 } = fakeFetch({
+      parts: sse([
+        delta({ content: "free" }, "stop"),
+        {
+          choices: [],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            cache_creation_input_tokens: 40,
+            cost: 0,
+          },
+        },
+      ]),
+    });
+    const events2 = await collect(provider(f2).stream(ask));
+    expect(events2).toContainEqual({
+      type: "usage",
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheWriteInputTokens: 40,
+      costUsd: 0,
+    });
+  });
+
+  test("proxy-safe OpenRouter detection works via subdomain, option, key prefix, or provider name", async () => {
+    for (const opts of [
+      { baseUrl: "https://openrouter.ai/api/v1" },
+      { baseUrl: "https://api.openrouter.ai/api/v1" },
+      { baseUrl: "http://127.0.0.1:8787/v1", isOpenRouter: true },
+      { baseUrl: "http://127.0.0.1:8787/openrouter/v1" },
+      {
+        baseUrl: "http://127.0.0.1:8787/v1",
+        apiKey: "sk-or-v1-testkey0123456789",
+      },
+    ] as Partial<OpenAiCompatibleOptions>[]) {
+      const { fetch, sent } = fakeFetch({
+        parts: sse([delta({ content: "ok" }, "stop")]),
+      });
+      await collect(
+        provider(fetch, opts).stream({
+          model: "openai/gpt-5.2",
+          messages: [{ role: "user", content: "hi" }],
+          reasoningEffort: "high",
+          disableReasoning: true,
+          temperature: 0,
+          maxTokens: 256,
+        }),
+      );
+      expect(sent[0]?.body.reasoning).toEqual({ enabled: false });
+      expect(sent[0]?.body.reasoning_effort).toBeUndefined();
+      expect(sent[0]?.body.temperature).toBe(0);
+      expect(sent[0]?.body.max_tokens).toBe(256);
+    }
+
+    // Via createLlmProvider with a local proxy URL and name "OpenRouter".
+    const { fetch, sent } = fakeFetch({
+      parts: sse([delta({ content: "ok" }, "stop")]),
+    });
+    const llm = createLlmProvider(
+      {
+        ...fixtures.provider,
+        name: "Local Proxy",
+        baseUrl: "http://127.0.0.1:8787/openrouter/v1",
+      },
+      { apiKey: KEY, fetch },
+    );
+    await collect(
+      llm.stream({
+        model: "anthropic/claude-sonnet-4-5",
+        messages: [{ role: "user", content: "hi" }],
+        disableReasoning: true,
+      }),
+    );
+    expect(sent[0]?.body.reasoning).toEqual({ enabled: false });
+  });
+
+  test("disableReasoning and maxTokens follow endpoint conventions on OpenAI and generic servers", async () => {
+    const openaiNone = fakeFetch({
+      parts: sse([delta({ content: "ok" }, "stop")]),
+    });
+    await collect(
+      provider(openaiNone.fetch, {
+        baseUrl: "https://api.openai.com/v1",
+      }).stream({
+        model: "gpt-5.2",
+        messages: [{ role: "user", content: "hi" }],
+        reasoningEffort: "high",
+        disableReasoning: true,
+        temperature: 0,
+        maxTokens: 128,
+      }),
+    );
+    expect(openaiNone.sent[0]?.body.reasoning_effort).toBe("none");
+    expect(openaiNone.sent[0]?.body.reasoning).toBeUndefined();
+    expect(openaiNone.sent[0]?.body.temperature).toBe(0);
+    expect(openaiNone.sent[0]?.body.max_completion_tokens).toBe(128);
+    expect(openaiNone.sent[0]?.body.max_tokens).toBeUndefined();
+
+    // Non-reasoning OpenAI model must NOT receive reasoning_effort.
+    const openaiPlain = fakeFetch({
+      parts: sse([delta({ content: "ok" }, "stop")]),
+    });
+    await collect(
+      provider(openaiPlain.fetch, {
+        baseUrl: "https://api.openai.com/v1",
+      }).stream({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: "hi" }],
+        disableReasoning: true,
+        temperature: 0,
+        maxTokens: 64,
+      }),
+    );
+    expect(openaiPlain.sent[0]?.body.reasoning_effort).toBeUndefined();
+    expect(openaiPlain.sent[0]?.body.reasoning).toBeUndefined();
+    expect(openaiPlain.sent[0]?.body.temperature).toBe(0);
+    expect(openaiPlain.sent[0]?.body.max_tokens).toBe(64);
+  });
+
+  test("OpenRouter emits ephemeral cache_control breakpoints for Anthropic and Google routes only, without mutating input", async () => {
+    const messages: LlmRequest["messages"] = [
+      { role: "system", content: "You are a helpful assistant." },
+      { role: "user", content: "First question" },
+      { role: "assistant", content: "First answer" },
+      { role: "user", content: "Follow-up question" },
+    ];
+    for (const model of [
+      "anthropic/claude-sonnet-4-5",
+      "google/gemini-2.5-pro",
+    ]) {
+      const { fetch, sent } = fakeFetch({
+        parts: sse([delta({ content: "ok" }, "stop")]),
+      });
+      await collect(
+        provider(fetch, {
+          baseUrl: "http://127.0.0.1:8787/v1",
+          isOpenRouter: true,
+        }).stream({ model, messages }),
+      );
+      expect(sent[0]?.body.messages).toEqual([
+        {
+          role: "system",
+          content: [
+            {
+              type: "text",
+              text: "You are a helpful assistant.",
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+        { role: "user", content: "First question" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "text",
+              text: "First answer",
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+        { role: "user", content: "Follow-up question" },
+      ]);
+    }
+    // Caller messages are untouched.
+    expect(messages[0]?.content).toBe("You are a helpful assistant.");
+
+    // Opt-out via cacheControl: false.
+    const optedOut = fakeFetch({
+      parts: sse([delta({ content: "ok" }, "stop")]),
+    });
+    await collect(
+      provider(optedOut.fetch, {
+        baseUrl: "https://openrouter.ai/api/v1",
+      }).stream({
+        model: "anthropic/claude-sonnet-4-5",
+        messages,
+        cacheControl: false,
+      }),
+    );
+    expect(optedOut.sent[0]?.body.messages).toEqual([
+      { role: "system", content: "You are a helpful assistant." },
+      { role: "user", content: "First question" },
+      { role: "assistant", content: "First answer" },
+      { role: "user", content: "Follow-up question" },
+    ]);
+
+    // Non-Anthropic/Google route on OpenRouter stays plain strings.
+    const openaiRoute = fakeFetch({
+      parts: sse([delta({ content: "ok" }, "stop")]),
+    });
+    await collect(
+      provider(openaiRoute.fetch, {
+        baseUrl: "https://openrouter.ai/api/v1",
+      }).stream({
+        model: "openai/gpt-5.2",
+        messages,
+      }),
+    );
+    const openaiRouteMsgs = openaiRoute.sent[0]?.body.messages as
+      | { content: unknown }[]
+      | undefined;
+    expect(openaiRouteMsgs?.[0]?.content).toBe("You are a helpful assistant.");
+  });
+});

@@ -70,7 +70,7 @@ export function judgeChain(
     model: first.kind === "api" ? first.model : first.candidate.model,
     llm: {
       async *stream(request: LlmRequest): AsyncIterable<LlmEvent> {
-        const signal = request.signal ?? AbortSignal.timeout(30_000);
+        const signal = request.signal ?? AbortSignal.timeout(8_000);
         const skipped = new Set<string>();
         const cooled = (s: JudgeSlot) =>
           s.kind === "harness" &&
@@ -123,13 +123,27 @@ export function judgeChain(
             const resolved = slot.resolve();
             if (!resolved) continue;
             reason = "empty";
+            const {
+              reasoningEffort: _reqReasoning,
+              thinkingBudget: _reqThinking,
+              ...baseRequest
+            } = request;
             for await (const event of resolved.llm.stream({
-              ...request,
+              ...baseRequest,
               signal,
               model: resolved.model,
-              ...(resolved.reasoningEffort
-                ? { reasoningEffort: resolved.reasoningEffort }
-                : {}),
+              ...(request.disableReasoning
+                ? {}
+                : {
+                    ...(request.reasoningEffort !== undefined
+                      ? { reasoningEffort: request.reasoningEffort }
+                      : resolved.reasoningEffort
+                        ? { reasoningEffort: resolved.reasoningEffort }
+                        : {}),
+                    ...(request.thinkingBudget !== undefined
+                      ? { thinkingBudget: request.thinkingBudget }
+                      : {}),
+                  }),
             })) {
               if (event.type === "error") {
                 if (

@@ -853,3 +853,56 @@ test("allowSwarm option emits allowSwarm: true on RuntimeAccountView only when e
   expect(personal).not.toHaveProperty("allowSwarm");
   expect(work?.allowSwarm).toBe(true);
 });
+
+test("Linux scan surfaces a clear bubblewrap (bwrap) hint on claude-code accounts when bwrap is missing", async () => {
+  const { dirs, fake, claude, scan } = await setup();
+  await fake(dirs.bin, "claude", claude("2.1.300", SIGNED_IN));
+  const accounts = (id: string) =>
+    id === "claude-code"
+      ? [
+          {
+            id: "default",
+            runtimeId: "claude-code" as const,
+            label: "Personal",
+            email: null,
+            createdAt: 1,
+          },
+        ]
+      : [];
+
+  const missingOnLinux = byId(
+    await scan({
+      accounts,
+      platform: "linux",
+      bwrap: async () => undefined,
+    }),
+    "claude-code",
+  );
+  expect(missingOnLinux.accounts?.[0]?.ready).toBe(false);
+  expect(missingOnLinux.accounts?.[0]?.reason).toContain("bubblewrap (bwrap)");
+  expect(missingOnLinux.accounts?.[0]?.reason).toContain(
+    "sudo apt install bubblewrap",
+  );
+
+  const presentOnLinux = byId(
+    await scan({
+      accounts,
+      platform: "linux",
+      bwrap: async () => "/usr/bin/bwrap",
+    }),
+    "claude-code",
+  );
+  expect(presentOnLinux.accounts?.[0]?.ready).toBe(true);
+  expect(presentOnLinux.accounts?.[0]?.reason).toBeUndefined();
+
+  const missingOnMac = byId(
+    await scan({
+      accounts,
+      platform: "darwin",
+      bwrap: async () => undefined,
+    }),
+    "claude-code",
+  );
+  expect(missingOnMac.accounts?.[0]?.ready).toBe(true);
+  expect(missingOnMac.accounts?.[0]?.reason).toBeUndefined();
+});

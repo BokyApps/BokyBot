@@ -603,4 +603,42 @@ describe("ResponsesProvider: what the body is (D-01)", () => {
       true,
     );
   });
+
+  test("parses cached_tokens, reasoning_tokens, and cost from usage and honors maxTokens and disableReasoning", async () => {
+    const { fetch, sent } = fake({
+      frames: sse([
+        {
+          type: "response.completed",
+          response: {
+            status: "completed",
+            usage: {
+              input_tokens: 800,
+              output_tokens: 150,
+              input_tokens_details: { cached_tokens: 500 },
+              output_tokens_details: { reasoning_tokens: 60 },
+              cost: 0.0021,
+            },
+          },
+        },
+      ]),
+    });
+    const events = await collect(
+      provider(fetch).stream({
+        ...hello,
+        reasoningEffort: "high",
+        disableReasoning: true,
+        maxTokens: 200,
+      }),
+    );
+    expect(sent[0]?.body.reasoning).toBeUndefined();
+    expect(sent[0]?.body.max_output_tokens).toBe(200);
+    expect(events).toContainEqual({
+      type: "usage",
+      inputTokens: 800,
+      outputTokens: 150,
+      cachedInputTokens: 500,
+      reasoningTokens: 60,
+      costUsd: 0.0021,
+    });
+  });
 });

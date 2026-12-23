@@ -184,6 +184,75 @@ describe("cost/tracker: RunCostTracker and CostAccounting (DA-06, DA-07)", () =>
     }
   });
 
+  test("accumulates cacheWriteInputTokens, reasoningTokens, and exact costUsd across steps and runs without a price table", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+
+    storage.runs.update(alice.user.id, alice.run.id, {
+      status: "succeeded",
+      finishedAt: T0 + 1_000,
+      usage: {
+        inputTokens: 1_000,
+        outputTokens: 200,
+        cachedInputTokens: 400,
+        cacheWriteInputTokens: 300,
+        reasoningTokens: 50,
+        costUsd: 0.01,
+      },
+    });
+
+    const accounting = createCostAccounting({
+      storage,
+      stream,
+      logger: silentLogger,
+      now: () => T0 + 2_000,
+      sessionBudget: 10_000,
+      prices: undefined,
+    });
+
+    const tracker = accounting.createRunTracker(
+      alice.user.id,
+      alice.conversation.id,
+    );
+    tracker.addUsage(500, 100, 200, {
+      cacheWriteInputTokens: 100,
+      reasoningTokens: 25,
+      costUsd: 0.005,
+    });
+    tracker.addUsage(300, 50, 100, {
+      cacheWriteInputTokens: 50,
+      reasoningTokens: 15,
+      costUsd: 0.0025,
+    });
+
+    expect(tracker.usage).toEqual({
+      inputTokens: 800,
+      outputTokens: 150,
+      cachedInputTokens: 300,
+      cacheWriteInputTokens: 150,
+      reasoningTokens: 40,
+      costUsd: 0.0075,
+    });
+    expect(tracker.sessionUsage()).toEqual({
+      inputTokens: 1_800,
+      outputTokens: 350,
+      cachedInputTokens: 700,
+      cacheWriteInputTokens: 450,
+      reasoningTokens: 90,
+      costUsd: 0.0175,
+    });
+
+    const money = accounting.costMoney(
+      tracker.pricedFor("openrouter/model"),
+      tracker.usage,
+      tracker.sessionTokens(),
+    );
+    expect(money).toBeDefined();
+    expect(money?.run.total).toBeCloseTo(0.0075, 10);
+    expect(money?.session.total).toBeCloseTo(0.0175, 10);
+  });
+
   test("appends Computer Use calls, tokens, cost, and model to costNote and records CU-only harness runs via createRunFinisher", () => {
     const storage = memoryStorage();
     const alice = seedTenant(storage, "alice", "owner");
@@ -240,5 +309,6 @@ describe("cost/tracker: RunCostTracker and CostAccounting (DA-06, DA-07)", () =>
         "cost: this run 0 in / 0 out; this conversation 0 tokens; computer use: 3 calls, 2400 in / 45 out ($0.0008) on models/gemini-decision-2",
       );
     }
+
   });
 });

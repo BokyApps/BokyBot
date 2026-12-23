@@ -8,6 +8,7 @@ import {
   approvalReviewKind,
   type Bot,
   type Risk,
+  type RunId,
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
@@ -25,6 +26,7 @@ export interface JudgeContext {
 export interface JudgeInput {
   userId: UserId;
   bot: Bot;
+  runId?: RunId;
   request: string;
   tool: string;
   risk: Risk;
@@ -48,6 +50,7 @@ export type Judge = (input: JudgeInput) => Promise<JudgeVerdict>;
 
 export const MAX_BOSS_REASON = 600;
 export const JUDGE_TIMEOUT_MS = 30_000;
+export const JUDGE_MAX_TOKENS = 96;
 const MAX_REPLY = 2000;
 const MAX_ALLOW_REPLY = 240;
 const STRICT_RETRY_MIN_REMAINING_MS = 4_000;
@@ -384,9 +387,10 @@ export function createModelJudge(options: {
       try {
         for await (const e of model.llm.stream({
           model: model.model,
-          ...(model.reasoningEffort !== undefined
-            ? { reasoningEffort: model.reasoningEffort }
-            : {}),
+          temperature: 0,
+          maxTokens: JUDGE_MAX_TOKENS,
+          disableReasoning: true,
+          cacheControl: true,
           messages: [
             { role: "system", content: SYSTEM },
             { role: "user", content: userBody },

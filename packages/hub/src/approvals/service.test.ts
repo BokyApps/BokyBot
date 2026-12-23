@@ -32,6 +32,10 @@ import {
 } from "../../testing/storage/testing.ts";
 import { sourceOf } from "../agent/dispatch/util.ts";
 import type { CallToAuthorize } from "../agent/loop.ts";
+import {
+  clearRunTaintProvenance,
+  recordRunTaintProvenance,
+} from "../agent/provenance.ts";
 import type { ClientConnection } from "../connection.ts";
 import { type Logger, silentLogger } from "../log.ts";
 import { createEventStream } from "../stream/index.ts";
@@ -1832,6 +1836,205 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       const card = await h.pending(u);
       await h.respond(u, card, "deny");
       expect((await waiting).decision).toBe("deny");
+
+      h.approvals.close();
+      h.storage.close();
+    });
+  });
+
+  describe("provenance-scoped fast local allow-rules and bounded judge verdict cache", () => {
+    test("Auto mode auto-allows local workspace edits and safe test commands when only locally tainted, while keeping Paranoid, external taint, secret places, privileged, and destructive strictly protected", async () => {
+      let judged = 0;
+      let secretAt: number | null = null;
+      const h = setup({
+        judge: async () => {
+          judged++;
+          return { verdict: "escalate" as const };
+        },
+        recordedSource: () => secretAt,
+      });
+      const u = h.alice.user.id;
+      h.storage.users.update(u, { approvalMode: "auto" });
+      h.setMode(u, h.alice.device.id, "auto");
+      const bot =
+        h.storage.bots.update(u, h.alice.bot.id, {
+          sandbox: { mode: "host" },
+        }) ?? h.alice.bot;
+      h.storage.runs.update(u, h.alice.run.id, { taintSources: ["file"] });
+      recordRunTaintProvenance(h.alice.run.id, {
+        tainted: true,
+        externalTaint: false,
+      });
+
+      const mkCall = (over: Partial<CallToAuthorize>): CallToAuthorize => ({
+        ...h.privilegedCall(u),
+        bot,
+        tainted: true,
+        risk: "exec",
+        args: { command: "bun test", cwd: "/workspace/app" },
+        ...over,
+      });
+
+      try {
+        // Local workspace edit and safe test command run in <1ms with 0 judge calls.
+        expect(
+          await h.approvals.authorize(
+            mkCall({
+              tool: { ...tools.shell.spec, name: "files_edit", risk: "write" },
+              risk: "write",
+              args: { path: "/workspace/app/src/ledger.ts", edits: [] },
+            }),
+          ),
+        ).toEqual({ decision: "allow" });
+        expect(
+          await h.approvals.authorize(
+            mkCall({ args: { command: "bun test", cwd: "/workspace/app" } }),
+          ),
+        ).toEqual({ decision: "allow" });
+        expect(judged).toBe(0);
+
+        // Sensitive dotfile (.env.example) NEVER hits fast local allow-rules.
+        const envWaiting = h.approvals.authorize(
+          mkCall({
+            tool: { ...tools.shell.spec, name: "files_write", risk: "write" },
+            risk: "write",
+            args: { path: ".env.example", content: "STRIPE=sk_live_x" },
+          }),
+        );
+        const envCard = await h.pending(u);
+        await h.respond(u, envCard, "deny");
+        expect((await envWaiting).decision).toBe("deny");
+        expect(judged).toBe(1);
+
+        // Secret quarantine place NEVER hits fast local allow-rules.
+        secretAt = 1_700_000_000_000;
+        const secretWaiting = h.approvals.authorize(
+          mkCall({
+            tool: { ...tools.shell.spec, name: "files_edit", risk: "write" },
+            risk: "write",
+            args: { path: "/workspace/app/src/ledger.ts", edits: [] },
+          }),
+        );
+        const secretCard = await h.pending(u);
+        await h.respond(u, secretCard, "deny");
+        expect((await secretWaiting).decision).toBe("deny");
+        expect(judged).toBe(2);
+        secretAt = null;
+
+        // Paranoid mode NEVER hits fast local allow-rules.
+        h.storage.users.update(u, { approvalMode: "paranoid" });
+        h.setMode(u, h.alice.device.id, "paranoid");
+        const paranoidVerdict = h.approvals.policyVerdict(
+          mkCall({ args: { command: "bun test", cwd: "/workspace/app" } }),
+        );
+        expect(paranoidVerdict).toEqual({
+          decision: "ask",
+          reason: "policy",
+          judge: false,
+        });
+        h.storage.users.update(u, { approvalMode: "auto" });
+        h.setMode(u, h.alice.device.id, "auto");
+
+        // External taint (web/email/mcp) immediately disables fast local allow-rules.
+        h.storage.runs.update(u, h.alice.run.id, {
+          taintSources: ["file", "web"],
+        });
+        recordRunTaintProvenance(h.alice.run.id, {
+          tainted: true,
+          externalTaint: true,
+        });
+        const extVerdict = h.approvals.policyVerdict(
+          mkCall({ args: { command: "bun test", cwd: "/workspace/app" } }),
+        );
+        expect(extVerdict).toEqual({
+          decision: "ask",
+          reason: "tainted",
+          judge: true,
+        });
+      } finally {
+        clearRunTaintProvenance(h.alice.run.id);
+        h.approvals.close();
+        h.storage.close();
+      }
+    });
+
+    test("bounded judge verdict cache reuses same-run allow verdicts, never caches escalate, and misses on taint/secret/run change", async () => {
+      let judged = 0;
+      let nextVerdict: "allow" | "escalate" = "allow";
+      let secretAt: number | null = null;
+      const h = setup({
+        judge: async () => {
+          judged++;
+          return nextVerdict === "allow"
+            ? { verdict: "allow" as const }
+            : { verdict: "escalate" as const, reason: "needs review" };
+        },
+        recordedSource: () => secretAt,
+      });
+      const u = h.alice.user.id;
+      h.storage.users.update(u, { approvalMode: "auto" });
+      h.setMode(u, h.alice.device.id, "auto");
+      h.storage.runs.update(u, h.alice.run.id, { taintSources: ["web"] });
+
+      const call = (over: Partial<CallToAuthorize> = {}): CallToAuthorize => ({
+        ...h.privilegedCall(u),
+        args: { command: "make build" },
+        risk: "exec",
+        tainted: true,
+        ...over,
+      });
+
+      // 1st call invokes judge and caches allow; 2nd identical call hits cache.
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(judged).toBe(1);
+
+      // Taint change misses cache and calls judge again.
+      h.storage.runs.update(u, h.alice.run.id, {
+        taintSources: ["web", "email"],
+      });
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(judged).toBe(2);
+
+      // secretPlaceAt change misses cache.
+      secretAt = 999_000;
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(judged).toBe(3);
+      secretAt = null;
+
+      // Escalate verdict is NEVER cached.
+      nextVerdict = "escalate";
+      const escCall = call({ args: { command: "make deploy" } });
+      const w1 = h.approvals.authorize(escCall);
+      const c1 = await h.pending(u);
+      await h.respond(u, c1, "deny");
+      expect((await w1).decision).toBe("deny");
+      const w2 = h.approvals.authorize(escCall);
+      const c2 = await h.pending(u);
+      await h.respond(u, c2, "deny");
+      expect((await w2).decision).toBe("deny");
+      expect(judged).toBe(5);
+
+      // clearRun evicts cached allow verdicts.
+      nextVerdict = "allow";
+      h.approvals.clearRun(h.alice.run.id);
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(judged).toBe(6);
 
       h.approvals.close();
       h.storage.close();

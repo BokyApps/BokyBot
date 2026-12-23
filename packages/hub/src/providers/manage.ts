@@ -56,6 +56,7 @@ import {
 } from "./hosts.ts";
 import { OAuthError } from "./oauth.ts";
 import {
+  isOpenRouterProvider,
   OpenAiCompatibleProvider,
   ProviderConfigError,
   statusCode,
@@ -102,6 +103,7 @@ export interface ProviderServiceOptions {
   lookup?: Lookup;
   now?: () => number;
   testTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
   lookupTimeoutMs?: number;
   subscriptions?: SubscriptionConfig;
   external?: { load(ref: string): Promise<string | null> };
@@ -493,7 +495,12 @@ export function createProviderService(options: ProviderServiceOptions) {
       return res;
     };
 
-  function adapter(p: Provider, apiKey: string | undefined): LlmProvider {
+  function adapter(
+    p: Provider,
+    apiKey: string | undefined,
+    idleTimeoutMs: number | undefined = options.streamIdleTimeoutMs,
+  ): LlmProvider {
+    const idle = idleTimeoutMs !== undefined ? { idleTimeoutMs } : {};
     if (p.auth === "oauth") {
       const name = subscriptionOf(p);
       const baseUrl = subs.inferenceBaseUrl(p);
@@ -503,7 +510,7 @@ export function createProviderService(options: ProviderServiceOptions) {
         baseUrl,
         token: subs.tokenSource(p),
         fetch: guardedFetch(p),
-        idleTimeoutMs: timeoutMs,
+        ...idle,
         logger,
         ...(name === "openai" && {
           headers: codexHeaders,
@@ -517,15 +524,16 @@ export function createProviderService(options: ProviderServiceOptions) {
         baseUrl: p.baseUrl ?? DEFAULT_ANTHROPIC_BASE_URL,
         apiKey,
         fetch: guardedFetch(p),
-        idleTimeoutMs: timeoutMs,
+        ...idle,
       });
     }
     if (!p.baseUrl) throw invalid("baseUrl: required");
     return new OpenAiCompatibleProvider({
       baseUrl: p.baseUrl,
       apiKey,
+      isOpenRouter: isOpenRouterProvider(p, apiKey),
       fetch: guardedFetch(p),
-      idleTimeoutMs: timeoutMs,
+      ...idle,
     });
   }
 
@@ -840,7 +848,7 @@ export function createProviderService(options: ProviderServiceOptions) {
     const started = now();
     let last: LlmEvent | undefined;
     let text = "";
-    for await (const ev of adapter(p, key).stream({
+    for await (const ev of adapter(p, key, timeoutMs).stream({
       model,
       messages: [{ role: "user", content: "Reply with the single word OK." }],
       signal,
@@ -1427,6 +1435,10 @@ export function createProviderService(options: ProviderServiceOptions) {
       ? base
       : {
           async *stream(req) {
+            if (req.disableReasoning) {
+              yield* base.stream(req);
+              return;
+            }
             await refreshReasoning(p);
             const effort = clampEffort(
               reasoningOverride !== undefined

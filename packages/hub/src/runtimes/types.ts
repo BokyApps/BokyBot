@@ -122,6 +122,9 @@ export type RuntimeEvent =
       inputTokens: number;
       outputTokens: number;
       cachedInputTokens?: number;
+      cacheWriteInputTokens?: number;
+      reasoningTokens?: number;
+      costUsd?: number;
     }
   | {
       type: "rate_limit";

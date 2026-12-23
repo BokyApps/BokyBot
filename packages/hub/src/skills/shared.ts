@@ -193,12 +193,20 @@ export async function walkSkillTree(
   return { ok: true, files };
 }
 
+export interface CompleteLlmOptions {
+  temperature?: number;
+  maxTokens?: number;
+  disableReasoning?: boolean;
+  cacheControl?: boolean;
+}
+
 export async function completeLlm(
   model: ResolvedModel,
   messages: LlmMessage[],
   maxChars: number,
   timeoutMs: number,
   extraSignal?: AbortSignal,
+  opts?: CompleteLlmOptions,
 ): Promise<string | null> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = extraSignal
@@ -209,6 +217,16 @@ export async function completeLlm(
     for await (const e of model.llm.stream({
       model: model.model,
       messages,
+      ...(opts?.temperature !== undefined
+        ? { temperature: opts.temperature }
+        : {}),
+      ...(opts?.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}),
+      ...(opts?.disableReasoning !== undefined
+        ? { disableReasoning: opts.disableReasoning }
+        : {}),
+      ...(opts?.cacheControl !== undefined
+        ? { cacheControl: opts.cacheControl }
+        : {}),
       signal,
     })) {
       if (e.type === "text") {

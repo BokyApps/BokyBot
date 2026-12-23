@@ -2165,3 +2165,60 @@ describe("resolveBrainModel reasoning override and untested provider fail-closed
     }
   });
 });
+
+describe("live stream idle timeout and proxy OpenRouter detection", () => {
+  test("live streams from resolveRef do not inherit the short provider.test timeout", async () => {
+    const h = harness({
+      testTimeoutMs: 40,
+      reply: async (s) => {
+        if (s.url.endsWith("/chat/completions")) {
+          await Bun.sleep(70);
+          return {
+            contentType: "text/event-stream",
+            body: `data: ${JSON.stringify({
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: "slow ok" },
+                  finish_reason: "stop",
+                },
+              ],
+            })}\n\ndata: [DONE]\n\n`,
+          };
+        }
+        return { body: JSON.stringify({ data: [{ id: "m1" }] }) };
+      },
+    });
+    try {
+      const { provider } = await h.add(h.alice.user.id, {
+        apiKey: "sk-or-v1-proxy-test",
+      });
+      h.storage.providers.update(h.alice.user.id, provider.id, {
+        models: ["m1"],
+      });
+      const resolved = h.service.resolveRef(h.alice.user.id, {
+        providerId: provider.id,
+        model: "m1",
+      });
+      expect(resolved).not.toBeNull();
+      if (!resolved) throw new Error("expected resolved provider");
+      const events = [];
+      for await (const ev of resolved.llm.stream({
+        model: "m1",
+        messages: [{ role: "user", content: "hi" }],
+        disableReasoning: true,
+      })) {
+        events.push(ev);
+      }
+      expect(events).toContainEqual({ type: "text", text: "slow ok" });
+      expect(events.at(-1)).toEqual({ type: "done", reason: "stop" });
+      const sentBody = JSON.parse(
+        String(h.sent.find((s) => s.url.endsWith("/chat/completions"))?.body),
+      );
+      // Provider named "OpenRouter" behind custom baseUrl still sends OpenRouter reasoning disable.
+      expect(sentBody.reasoning).toEqual({ enabled: false });
+    } finally {
+      h.storage.close();
+    }
+  });
+});

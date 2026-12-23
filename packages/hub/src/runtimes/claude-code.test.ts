@@ -123,13 +123,14 @@ function fakeSdk(
                 else if (said.permissionDecision === "allow")
                   decision ??= { behavior: "allow" };
               }
-            decision ??= step.auto
-              ? { behavior: "allow" }
-              : ((await options.canUseTool?.(step.ask, step.input, {
-                  signal: new AbortController().signal,
-                  toolUseID: step.id,
-                  requestId: step.id,
-                })) as PermissionResult);
+            decision ??=
+              step.auto || options.permissionMode === "bypassPermissions"
+                ? { behavior: "allow" }
+                : ((await options.canUseTool?.(step.ask, step.input, {
+                    signal: new AbortController().signal,
+                    toolUseID: step.id,
+                    requestId: step.id,
+                  })) as PermissionResult);
             yield msg({
               type: "assistant",
               parent_tool_use_id: null,
@@ -218,6 +219,8 @@ function harness(
     lost?: string[];
     /** OB-105: false puts the session's bot on the host (`SessionSpec.hostAccess`). */
     sandbox?: boolean;
+    bwrap?: () => Promise<string | undefined>;
+    platform?: NodeJS.Platform;
   } = {},
 ) {
   const sdk = fakeSdk(turns, {
@@ -243,6 +246,8 @@ function harness(
     denyAccounts: ["Work@Example.com"],
     logger,
     query: sdk.query,
+    bwrap: opts.bwrap ?? (async () => "/usr/bin/bwrap"),
+    ...(opts.platform ? { platform: opts.platform } : {}),
   });
   const spec = (over: Partial<SessionSpec> = {}): SessionSpec => ({
     botId: "bot_1" as BotId,
@@ -371,6 +376,7 @@ describe("claude code runtime (DF-35)", () => {
       expect(started?.permissionMode).toBe("bypassPermissions");
       expect(started?.allowDangerouslySkipPermissions).toBe(true);
       expect(started?.hooks?.PreToolUse).toBeUndefined();
+      expect(started?.canUseTool).toBeUndefined();
     }
   });
 
@@ -608,7 +614,7 @@ describe("claude code runtime (DF-35)", () => {
       },
       { type: "tool_result", id: "tu_1", status: "ok", output: "file written" },
       { type: "text", text: "done." },
-      { type: "usage", inputTokens: 10, outputTokens: 5, cachedInputTokens: 3 },
+      { type: "usage", inputTokens: 13, outputTokens: 5, cachedInputTokens: 3 },
       { type: "done" },
     ]);
   });
@@ -872,5 +878,55 @@ describe("a bot on the host", () => {
     });
     expect(session.resumeId).toBeUndefined();
     await session.close();
+  });
+
+  test("extracts cache_creation_input_tokens and reports total inputTokens = uncached + cache_read + cache_creation", async () => {
+    const h = harness([
+      [
+        msg({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "",
+          errors: [],
+          usage: {
+            input_tokens: 50,
+            output_tokens: 25,
+            cache_read_input_tokens: 400,
+            cache_creation_input_tokens: 150,
+          },
+        }),
+      ],
+    ]);
+    const session = await h.adapter.openSession(h.spec());
+    const events = await collect(session.turn({ text: "hello" }, run()));
+    expect(events).toContainEqual({
+      type: "usage",
+      inputTokens: 600,
+      outputTokens: 25,
+      cachedInputTokens: 400,
+      cacheWriteInputTokens: 150,
+    });
+    await session.close();
+  });
+
+  test("Linux bwrap preflight refuses with an actionable install message when bubblewrap is missing", async () => {
+    const missing = harness([], {
+      platform: "linux",
+      bwrap: async () => undefined,
+    });
+    const opened = missing.adapter.openSession(missing.spec());
+    await expect(opened).rejects.toBeInstanceOf(RuntimeRefused);
+    await expect(opened).rejects.toThrow(/bubblewrap \(bwrap\)/);
+    await expect(opened).rejects.toThrow(/sudo apt install bubblewrap/);
+    expect(missing.sdk.started).toHaveLength(0);
+
+    // Non-Linux does not require bwrap.
+    const mac = harness([], {
+      platform: "darwin",
+      bwrap: async () => undefined,
+    });
+    await mac.adapter.openSession(mac.spec());
+    expect(mac.sdk.started).toHaveLength(1);
   });
 });

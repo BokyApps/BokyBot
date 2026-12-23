@@ -35,6 +35,7 @@ describe("TurnState taint (INV-10, OB-68)", () => {
       (name) => /taint/i.test(name),
     );
     expect(writers.sort()).toEqual([
+      "externalTaint",
       "markOutsideTaint",
       "markTainted",
       "outsideTaint",
@@ -82,7 +83,28 @@ describe("TurnState taint (INV-10, OB-68)", () => {
     const { state } = fresh();
     state.markOutsideTaint();
     expect(state.outsideTaint).toBe(true);
+    expect(state.externalTaint).toBe(true);
     expect(state.tainted).toBe(false);
+  });
+
+  test("localWorkspace taint marks tainted and outsideTaint without setting externalTaint; external sources stickily flip externalTaint", () => {
+    const { state } = fresh();
+    state.markTainted(["file"], { localWorkspace: true });
+    expect(state.tainted).toBe(true);
+    expect(state.outsideTaint).toBe(true);
+    expect(state.externalTaint).toBe(false);
+    expect(state.taintSources).toEqual(["file"]);
+
+    // Even if localWorkspace is mistakenly passed with a web/email/mcp source, externalTaint fails closed.
+    const { state: s2 } = fresh();
+    s2.markTainted(["web"], { localWorkspace: true });
+    expect(s2.externalTaint).toBe(true);
+
+    // Once an external source arrives on the first state, externalTaint sticks forever.
+    state.markTainted(["email"]);
+    expect(state.externalTaint).toBe(true);
+    state.markTainted(["file"], { localWorkspace: true });
+    expect(state.externalTaint).toBe(true);
   });
 });
 

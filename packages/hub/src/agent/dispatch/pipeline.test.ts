@@ -62,7 +62,14 @@ function harness(
   const alice = seedTenant(storage, "alice", "owner");
   const hubTools = o.hubTools ?? [];
   const bot = storage.bots.update(alice.user.id, alice.bot.id, {
-    tools: ["files_list", "shell", ...hubTools.map((t) => t.def.spec.name)],
+    tools: [
+      "files_list",
+      "files_glob",
+      "files_read",
+      "files_write",
+      "shell",
+      ...hubTools.map((t) => t.def.spec.name),
+    ],
   });
   if (!bot) throw new Error("no bot");
   const opened: NewAuditEntry[] = [];
@@ -104,6 +111,23 @@ function harness(
   } as unknown as DeviceDirectory;
   const enabled: ToolSpec[] = [
     sampleTools.filesList.spec,
+    {
+      ...sampleTools.filesList.spec,
+      name: "files_glob",
+      params: {
+        type: "object",
+        properties: {
+          pattern: { type: "string" },
+          path: { type: "string" },
+        },
+        required: ["pattern"],
+      },
+    },
+    {
+      ...sampleTools.filesList.spec,
+      name: "files_read",
+    },
+    sampleTools.filesWrite.spec,
     sampleTools.shell.spec,
     ...hubTools.map((t) => t.def.spec),
   ];
@@ -158,7 +182,13 @@ function harness(
     directory,
     enabled,
     runTools: new Map(hubTools.map((t) => [t.def.spec.name, t])),
-    deviceToolNames: ["files_list", "shell"],
+    deviceToolNames: [
+      "files_list",
+      "files_glob",
+      "files_read",
+      "files_write",
+      "shell",
+    ],
     presetTools: () => [],
     toolOutputChars: 10_000,
     putStep: (step) => {
@@ -520,6 +550,35 @@ describe("ToolExecutionPipeline: Hub tools (MCP, vault and mail tools run this w
     } finally {
       removeSecret();
     }
+  });
+
+  test("benign local workspace directory listings do not taint; local workspace reads keep externalTaint false while outside/sensitive reads set externalTaint true", async () => {
+    const h = harness();
+    // Benign local workspace listings do not taint the run at all.
+    await h.call("files_list", { path: "src" });
+    await h.call("files_glob", { path: "src", pattern: "**/*.ts" });
+    expect(h.state.tainted).toBe(false);
+    expect(h.state.externalTaint).toBe(false);
+
+    // Local workspace file read records ["file"] taint without marking externalTaint.
+    await h.call("files_read", { path: "src/ledger.ts" });
+    expect(h.state.tainted).toBe(true);
+    expect(h.state.taintSources).toEqual(["file"]);
+    expect(h.state.externalTaint).toBe(false);
+
+    // Safe local test command keeps externalTaint false.
+    await h.call("shell", { command: "bun test" });
+    expect(h.state.externalTaint).toBe(false);
+
+    // Sensitive dotfile (.env.example) or outside-workspace path immediately sets externalTaint true.
+    await h.call("files_read", { path: ".env.example" });
+    expect(h.state.externalTaint).toBe(true);
+
+    // Mail directory listing also taints externally.
+    const hMail = harness();
+    await hMail.call("files_list", { path: "mail/inbox" });
+    expect(hMail.state.tainted).toBe(true);
+    expect(hMail.state.externalTaint).toBe(true);
   });
 });
 
