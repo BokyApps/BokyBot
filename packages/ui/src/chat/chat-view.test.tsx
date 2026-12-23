@@ -468,7 +468,7 @@ describe("U-11, U-12 the bots in the side column", () => {
       starting: bots[0],
     });
     // OB-57: the header is the bot's name, a new chat or not.
-    expect(html).toMatch(/<h1[^>]*>Coder<\/h1>/);
+    expect(html).toMatch(/<h1[^>]*>(?:<[^>]+>)*Coder(?:<[^>]+>)*<\/h1>/);
     // The message pane is the screen (the list steps aside below md)...
     expect(html).toMatch(/<aside [^>]*class="hidden /);
     expect(html).toMatch(/<section class="flex /);
@@ -484,8 +484,8 @@ describe("U-11, U-12 the bots in the side column", () => {
       starting: undefined,
       activeBotId: bots[1]?.id,
     });
-    expect(html).toMatch(/<h1[^>]*>Boss<\/h1>/);
-    expect(html).not.toMatch(/<h1[^>]*>Coder<\/h1>/);
+    expect(html).toMatch(/<h1[^>]*>(?:<[^>]+>)*Boss(?:<[^>]+>)*<\/h1>/);
+    expect(html).not.toMatch(/<h1[^>]*>(?:<[^>]+>)*Coder(?:<[^>]+>)*<\/h1>/);
   });
 
   test('an active bot that matches no listed bot shows no header, so it never reads as a dangling "New chat with "', () => {

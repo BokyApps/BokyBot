@@ -48,6 +48,12 @@ conversations into clear thread types so long or automated work never clutters d
 - **Mobile chat header indicator:** On phones, the chat header displays a compact
   conversation and thread indicator showing the active bot and thread kind (Main, Topic,
   Task, Bridge, or Group) so you always know which context you are replying in.
+- **Tappable bot-name switcher:** Tapping or clicking the bot's name in the chat header opens
+  a dropdown directly underneath with that bot's **Main chat**, its live **topical chats**
+  (newest first, with activity and unread cues), and **New chat** to start a fresh topic.
+  While the dropdown is open from a topic or other non-main thread, tapping the bot's name a
+  second time jumps straight back to that bot's **Main chat**; tapping it again while already
+  in Main chat simply closes the dropdown.
 
 ## Resizing the bot list
 
@@ -168,7 +174,10 @@ still making progress and warns in the trace if it looks stuck, but only you can
 
 ## The header
 
-The top line is the bot's name. Under it is the brain it thinks with, as
+The top line is the bot's name — tapping or clicking it opens a quick switcher dropdown
+underneath the header listing that bot's **Main chat**, its live **topical chats**, and
+**New chat** (tapping the bot's name a second time while open from a topic jumps straight to
+**Main chat**). Under it is the brain it thinks with, as
 `model:effort · source` (for example `gpt-6-luna:high · ChatGPT sub`): the model the
 newest reply actually came from and the reasoning level it ran at, or the bot's own brain
 before its first reply. The source says who pays for it: a harness names the subscription

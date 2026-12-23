@@ -682,6 +682,31 @@ export function ChatView({
             }
             onAutoEditHandled={clearPendingEdit}
             onOpenChats={chatBot ? openChats : undefined}
+            botTopics={topics}
+            mainChat={mainChat}
+            mainSelected={mainSelected}
+            mainState={chatBot ? stateOf(chatBot.id, mainChat?.id) : "idle"}
+            topicStateOf={topicStateOf}
+            unread={unread}
+            onSelectMain={
+              chatBot
+                ? () => {
+                    if (mainSelected) return;
+                    if (mainChat) {
+                      onSelect(mainChat.id);
+                      return;
+                    }
+                    onSelectBot?.(chatBot.id);
+                  }
+                : undefined
+            }
+            onSelectTopic={
+              chatBot
+                ? (id) => {
+                    if (id !== selected?.id) onSelect(id);
+                  }
+                : undefined
+            }
             initialMoreOpen={initialMoreOpen}
             onUpdateTopic={onUpdateTopic}
             onDeleteTopic={onDeleteTopic}

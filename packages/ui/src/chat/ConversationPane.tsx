@@ -30,6 +30,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -52,6 +53,7 @@ import { useNav } from "../shell/nav-history.ts";
 import { usePowerUser } from "../shell/power-user-context.tsx";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
 import { attachmentUrl } from "./AttachmentList.tsx";
+import { BotSwitcherMenu } from "./BotSwitcherMenu.tsx";
 import { brainLabel } from "./brain-label.ts";
 import { ChatDesktopControl } from "./ChatDesktopControl.tsx";
 import type { ChatVoice } from "./ChatVoice.tsx";
@@ -162,6 +164,14 @@ export function ConversationPane({
   providers,
   onNewTopic,
   onOpenChats,
+  botTopics = [],
+  mainChat,
+  mainSelected,
+  mainState = "idle",
+  topicStateOf,
+  unread,
+  onSelectMain,
+  onSelectTopic,
   initialMoreOpen,
   autoEditTopic,
   onAutoEditHandled,
@@ -185,6 +195,22 @@ export function ConversationPane({
   onNewTopic: (() => void) | undefined;
   /** OB-61: opens the chats drawer from the phone header. */
   onOpenChats: (() => void) | undefined;
+  /** Active bot's live topical chats (newest first), for the bot-name header switcher. */
+  botTopics?: readonly Conversation[] | undefined;
+  /** Active bot's live main conversation, if created yet. */
+  mainChat?: Conversation | undefined;
+  /** Whether the currently open pane is the bot's main chat (or fresh main draft). */
+  mainSelected?: boolean | undefined;
+  /** Live avatar state for the bot's main chat row in the switcher dropdown. */
+  mainState?: State | undefined;
+  /** Per-topic live state for rows in the switcher dropdown. */
+  topicStateOf?: ((id: Conversation["id"]) => State) | undefined;
+  /** Unread indicators keyed by conversation id. */
+  unread?: Readonly<Record<string, true>> | undefined;
+  /** Switches immediately to the active bot's main chat. */
+  onSelectMain?: (() => void) | undefined;
+  /** Switches to one of the active bot's topical chats. */
+  onSelectTopic?: ((id: Conversation["id"]) => void) | undefined;
   /** OB-70: opens the header's "…" menu on the first paint (the visual proof). */
   initialMoreOpen: boolean | undefined;
   /** Opens the header's topic editor right away (mobile after creating a new topical chat). */
@@ -408,6 +434,7 @@ export function ConversationPane({
   }, [brainOpen]);
   const openBrain = () => {
     if (!editableBot) return;
+    setSwitcherOpen(false);
     const initial = brainOfBot(editableBot);
     setBrainInitial(initial);
     setBrainDraft(initial);
@@ -514,9 +541,51 @@ export function ConversationPane({
     else setMenuOpen(false);
   }, []);
   const openMore = () => {
+    setSwitcherOpen(false);
     if (nav) nav.push({ overlay: "more" });
     else setMenuOpen(true);
   };
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const switcherButtonRef = useRef<HTMLButtonElement>(null);
+  const switcherMenuRef = useRef<HTMLDivElement>(null);
+  const switcherMenuId = useId();
+  const focusSwitcherOnOpen = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: close switcher on conversation or bot change
+  useEffect(() => {
+    setSwitcherOpen(false);
+  }, [selected?.id, draftKey, bot?.id, headerBot?.id]);
+  useEffect(() => {
+    if (!switcherOpen) return;
+    if (focusSwitcherOnOpen.current) {
+      focusSwitcherOnOpen.current = false;
+      switcherMenuRef.current
+        ?.querySelector<HTMLElement>('[role="menuitem"]')
+        ?.focus();
+    }
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (switcherButtonRef.current?.contains(target) ||
+          switcherMenuRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setSwitcherOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setSwitcherOpen(false);
+      switcherButtonRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [switcherOpen]);
   const moreRef = useRef<HTMLDivElement>(null);
   const moreButton = useRef<HTMLButtonElement>(null);
   const moreMenu = useRef<HTMLDivElement>(null);
@@ -554,7 +623,7 @@ export function ConversationPane({
       return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
-      if (brainOpen || moreOpen || topicEdit) return;
+      if (brainOpen || moreOpen || topicEdit || switcherOpen) return;
       if (
         document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
         document.querySelector("dialog[open]") !== null ||
@@ -569,7 +638,15 @@ export function ConversationPane({
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [activeRun, brainOpen, moreOpen, onStopRun, running, topicEdit]);
+  }, [
+    activeRun,
+    brainOpen,
+    moreOpen,
+    onStopRun,
+    running,
+    switcherOpen,
+    topicEdit,
+  ]);
   /** Arrow keys move between the menu's visible items, wrapping like a menu should. */
   const menuKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -835,6 +912,47 @@ export function ConversationPane({
   const distinctTitle = convText !== headingText;
   const showMobileThreadStrip =
     !desktop && isNamedThread && headerFor !== undefined;
+  const isMainThread = mainSelected ?? !isNamedThread;
+  const canSwitchChats =
+    headerFor !== undefined &&
+    (onSelectMain !== undefined ||
+      onSelectTopic !== undefined ||
+      onNewTopic !== undefined);
+  const handleBotNameClick = () => {
+    if (switcherOpen) {
+      setSwitcherOpen(false);
+      if (!isMainThread && onSelectMain) {
+        onSelectMain();
+      }
+      return;
+    }
+    setBrainOpen(false);
+    if (moreOpen) closeMore();
+    setSwitcherOpen(true);
+  };
+  const handleBotNameKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+  ) => {
+    if (event.key !== "ArrowDown") return;
+    event.preventDefault();
+    if (switcherOpen) {
+      switcherMenuRef.current
+        ?.querySelector<HTMLElement>('[role="menuitem"]')
+        ?.focus();
+      return;
+    }
+    focusSwitcherOnOpen.current = true;
+    setBrainOpen(false);
+    if (moreOpen) closeMore();
+    setSwitcherOpen(true);
+  };
+  const switcherTitle = switcherOpen
+    ? isMainThread
+      ? "Close chat switcher"
+      : `Tap again for ${headingText} main chat`
+    : isMainThread
+      ? `${headingText} — switch chats`
+      : `${headingText} — switch chats (tap twice for main chat)`;
 
   return (
     <>
@@ -874,18 +992,65 @@ export function ConversationPane({
             )}
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-1.5 md:gap-2">
-                <h1
-                  data-testid={
-                    (!isNamedThread || !headerFor) && !distinctTitle
-                      ? "chat-conversation"
-                      : undefined
-                  }
-                  className="chat-header-title min-w-0 truncate text-base font-semibold leading-5"
-                  dir="auto"
-                  title={headingText}
-                >
-                  {headingText}
-                </h1>
+                {canSwitchChats ? (
+                  <h1
+                    data-testid={
+                      (!isNamedThread || !headerFor) && !distinctTitle
+                        ? "chat-conversation"
+                        : undefined
+                    }
+                    className="min-w-0 max-w-full"
+                    dir="auto"
+                  >
+                    <button
+                      ref={switcherButtonRef}
+                      type="button"
+                      data-testid="bot-switcher-trigger"
+                      aria-haspopup="menu"
+                      aria-expanded={switcherOpen}
+                      aria-controls={switcherOpen ? switcherMenuId : undefined}
+                      title={switcherTitle}
+                      onClick={handleBotNameClick}
+                      onKeyDown={handleBotNameKeyDown}
+                      className={`group inline-flex min-h-11 min-w-11 max-w-full gap-1 rounded-card -ms-1.5 px-1.5 text-start text-fg transition-[background-color,transform] duration-150 [-webkit-tap-highlight-color:transparent] hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent active:scale-[0.98] motion-reduce:transition-none md:min-h-8 md:min-w-0 md:items-center md:py-0.5 ${
+                        modelMeta !== ""
+                          ? "-mt-1.5 items-end pb-0.5 md:mt-0"
+                          : "items-center"
+                      } ${switcherOpen ? "bg-surface-2" : ""}`}
+                    >
+                      <span className="chat-header-title min-w-0 truncate text-base font-semibold leading-5">
+                        {headingText}
+                      </span>
+                      <svg
+                        viewBox="0 0 16 16"
+                        aria-hidden="true"
+                        className={`size-3.5 shrink-0 text-muted transition-transform duration-150 ease-out group-hover:text-fg motion-reduce:transition-none ${
+                          switcherOpen ? "rotate-180 text-fg" : ""
+                        }`}
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="m4 6 4 4 4-4" />
+                      </svg>
+                    </button>
+                  </h1>
+                ) : (
+                  <h1
+                    data-testid={
+                      (!isNamedThread || !headerFor) && !distinctTitle
+                        ? "chat-conversation"
+                        : undefined
+                    }
+                    className="chat-header-title min-w-0 truncate text-base font-semibold leading-5"
+                    dir="auto"
+                    title={headingText}
+                  >
+                    {headingText}
+                  </h1>
+                )}
                 {!desktop && !showMobileThreadStrip ? (
                   selected?.externalApp ? (
                     <ExternalAppBadge app={selected.externalApp} />
@@ -894,7 +1059,11 @@ export function ConversationPane({
                       kind={thread.kind}
                       label={thread.label}
                       title={thread.tooltip}
-                      className="md:hidden"
+                      className={`md:hidden${
+                        canSwitchChats && modelMeta !== ""
+                          ? " self-end mb-0.5"
+                          : ""
+                      }`}
                     />
                   ) : null
                 ) : null}
@@ -1169,6 +1338,38 @@ export function ConversationPane({
                 {convText}
               </span>
             </div>
+          ) : null}
+          {switcherOpen && canSwitchChats && headerFor ? (
+            <BotSwitcherMenu
+              id={switcherMenuId}
+              menuRef={switcherMenuRef}
+              bot={headerFor}
+              mainChat={mainChat}
+              mainSelected={isMainThread}
+              mainState={mainState}
+              topics={botTopics}
+              selectedId={selected?.id}
+              topicStateOf={topicStateOf}
+              unread={unread}
+              now={now}
+              onSelectMain={() => {
+                setSwitcherOpen(false);
+                if (!isMainThread) onSelectMain?.();
+              }}
+              onSelectTopic={(id) => {
+                setSwitcherOpen(false);
+                onSelectTopic?.(id);
+              }}
+              onNewTopic={
+                onNewTopic
+                  ? () => {
+                      setSwitcherOpen(false);
+                      onNewTopic();
+                    }
+                  : undefined
+              }
+              onClose={() => setSwitcherOpen(false)}
+            />
           ) : null}
         </header>
       ) : null}
