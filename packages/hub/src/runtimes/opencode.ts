@@ -114,6 +114,8 @@ export function opencodeRuntime(
     usage: async () => null,
     audioInput: (model, accountId = "default") =>
       forAccount(accountId).audioInput?.(model, accountId) ?? NO_AUDIO_INPUT,
+    // OpenCode relies on configured tools/MCP rather than a guaranteed built-in web search.
+    nativeWebSearch: false,
     openSession,
   };
 }

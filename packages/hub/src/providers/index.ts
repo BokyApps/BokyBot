@@ -143,6 +143,12 @@ export {
   describeImages,
 } from "./vision.ts";
 export {
+  NATIVE_WEB_SEARCH_RUNTIMES,
+  type NativeWebSearchStatus,
+  resolveBotNativeWebSearch,
+  shouldUseHubWebSearch,
+} from "./web-search.ts";
+export {
   ALL_AUDIO_MEDIA_TYPES,
   AUDIO_MEDIA_TYPES,
   type AudioInputCapability,

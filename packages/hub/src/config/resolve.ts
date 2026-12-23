@@ -106,7 +106,7 @@ export interface HubConfig {
   codexAuth?: "subscription" | "api-key";
   runtimeDenyAccounts?: string[];
   webSearch?:
-    | { provider: "brave" | "tavily"; apiKey: string }
+    | { provider: "brave" | "tavily" | "exa"; apiKey: string }
     | { provider: "searxng"; url: string };
   externalSecrets?: ExternalSecretsConfig;
   subscriptions?: {
@@ -362,7 +362,7 @@ const PushSubjectString = z
 const XaiClientIdString = z
   .string()
   .regex(/^[A-Za-z0-9._:-]{1,256}$/, "must be a client id");
-const WebSearchEnum = z.enum(["brave", "tavily", "searxng", "none"]);
+const WebSearchEnum = z.enum(["brave", "tavily", "exa", "searxng", "none"]);
 const BillingAuthEnum = z.enum(["subscription", "api-key"]);
 
 const SubscriptionList = z.string().transform((raw, ctx) => {
@@ -808,7 +808,7 @@ type ParsedBootstrap = Pick<
   | "hubNode"
 > & {
   trustedProxyHops: number;
-  webSearch?: "brave" | "tavily" | "searxng" | "none";
+  webSearch?: "brave" | "tavily" | "exa" | "searxng" | "none";
   webSearchApiKey?: string;
   envPresent: Set<BootstrapConfigKey>;
 };
@@ -882,7 +882,9 @@ function buildConfigAndProvenance(
     throw new ConfigError(`${ENV.webSearch}=searxng needs ${ENV.webSearchUrl}`);
   }
   if (
-    (searchProvider === "brave" || searchProvider === "tavily") &&
+    (searchProvider === "brave" ||
+      searchProvider === "tavily" ||
+      searchProvider === "exa") &&
     !searchKey
   ) {
     throw new ConfigError(
@@ -945,7 +947,9 @@ function buildConfigAndProvenance(
     webSearch:
       searchProvider === "searxng" && searchUrl
         ? { provider: "searxng", url: searchUrl }
-        : (searchProvider === "brave" || searchProvider === "tavily") &&
+        : (searchProvider === "brave" ||
+              searchProvider === "tavily" ||
+              searchProvider === "exa") &&
             searchKey
           ? { provider: searchProvider, apiKey: searchKey }
           : undefined,
@@ -1161,6 +1165,7 @@ export function resolveConfig(input: ResolveConfigInput = {}): ResolvedConfig {
       webSearch: parsed.webSearch as
         | "brave"
         | "tavily"
+        | "exa"
         | "searxng"
         | "none"
         | undefined,
@@ -1201,13 +1206,14 @@ function compactObj<T extends Record<string, unknown>>(
 function bootstrapFromConfig(
   config: HubConfig,
   envPresent: Set<BootstrapConfigKey>,
-  webSearchOverride?: "brave" | "tavily" | "searxng" | "none",
+  webSearchOverride?: "brave" | "tavily" | "exa" | "searxng" | "none",
 ): ParsedBootstrap {
   const webSearch = webSearchOverride ?? config.webSearch?.provider;
   const webSearchApiKey =
     config.webSearch &&
     (config.webSearch.provider === "brave" ||
-      config.webSearch.provider === "tavily")
+      config.webSearch.provider === "tavily" ||
+      config.webSearch.provider === "exa")
       ? config.webSearch.apiKey
       : undefined;
 

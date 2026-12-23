@@ -112,7 +112,14 @@ const SESSION_LOST = /no conversation found with session id/i;
 export const claudeSupported = (version: string | undefined) =>
   semverAtLeast(version, MIN_VERSION);
 
-const READS = new Set(["Read", "Glob", "Grep", "LS", "NotebookRead"]);
+const READS = new Set([
+  "Read",
+  "Glob",
+  "Grep",
+  "LS",
+  "NotebookRead",
+  "WebSearch",
+]);
 const WRITES = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const riskOf = (name: string): Risk =>
   READS.has(name) ? "read" : WRITES.has(name) ? "write" : "exec";
@@ -301,6 +308,8 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
       windows.size ? { windows: [...windows.values()] } : null,
     // Empirically verified: Anthropic Messages API & Claude Agent SDK have no native audio block.
     audioInput: () => NO_AUDIO_INPUT,
+    // Empirically verified: Claude Code ships built-in `WebSearch` and `WebFetch` tools.
+    nativeWebSearch: true,
 
     async openSession(spec: SessionSpec) {
       const accountId = await guardHarnessSession(
@@ -368,6 +377,9 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                 }),
               },
               allowedTools: tools.map((t) => `mcp__${HUB_SERVER}__${t.name}`),
+              ...(spec.disableNativeWebSearch
+                ? { disallowedTools: ["WebSearch"] }
+                : {}),
               includePartialMessages: true,
               ...(resume ? { resume } : {}),
               ...(spec.model ? { model: spec.model } : {}),

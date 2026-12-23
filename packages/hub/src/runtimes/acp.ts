@@ -348,6 +348,8 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
     usage: async () => null,
     audioInput: () =>
       takesAudioKnown === true ? STDIO_AUDIO_INPUT : NO_AUDIO_INPUT,
+    // Generic ACP does not advertise a standard built-in web search capability.
+    nativeWebSearch: false,
     async openSession(spec): Promise<RuntimeSession> {
       const mcp = spec.mcp.stdio();
       const transport = await start(spec.cwd, {

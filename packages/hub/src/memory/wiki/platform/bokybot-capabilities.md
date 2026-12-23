@@ -19,13 +19,28 @@ the active model cannot accept raw audio natively (such as Claude Code, Anthropi
 Code, text-only models, or a Backup Brain failover to a non-audio model; see
 [[bokybot-bots-and-brains]]).
 
+**Web search is native-first:** brains and harnesses with built-in web search (Antigravity,
+Claude Code, Codex, and Grok) use their own native web search automatically without burning
+your Grok subscription or routing through a separate Hub search tool. The **Web search** source
+configured here is used as a fallback for API brains and harnesses without native search
+(Command Code, OpenCode, generic ACP, or a Backup Brain failover to an API brain), and defaults
+to **Free web search (no API key)** out of the box — with optional **Tavily**, **Exa**,
+**Brave**, **NanoGPT**, **SearXNG**, **Claude Code**, or **Grok** sources if you prefer. An
+opt-in checkbox (**Use Hub web search even for brains with native search**, off by default)
+lets you deliberately override native search with the Hub source. **X search** stays separate
+and distinct from general web search.
+
 ## Pick a source, not an endpoint
 
 Each slot has one select. The choices are grouped:
 
-- **Your brains** — a signed-in harness. Grok adds **Image generation**, **X search** and **Web
-  search** through your SuperGrok / X Premium subscription, and Claude Code adds **Web search**
-  through its own web search tool and your Claude subscription. The label says which account and subscription it is.
+- **Built-in (free)** — Hub-provided keyless services such as **Free web search (no API key)**,
+  ready with zero setup for models without native web search.
+- **Your brains** — a signed-in harness. Grok adds **Image generation**, **X search** and
+  optional **Web search** through your SuperGrok / X Premium subscription (signing in to Grok
+  auto-wires **X search** and **Image generation** only, never general **Web search**), and
+  Claude Code adds optional **Web search** through its own web search tool and your Claude
+  subscription. The label says which account and subscription it is.
   Grok cannot make video for you: its command-line tool has no text-to-video tool, only one that
   starts from a picture.
 - **Vault keys** — an API key from the Secret Vault, one group per key (for example

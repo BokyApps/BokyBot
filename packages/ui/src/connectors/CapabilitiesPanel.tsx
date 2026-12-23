@@ -36,7 +36,8 @@ export type CapabilitiesClient = Pick<
   | "recipeDelete"
   | "recipeApprove"
   | "subscribeEvents"
->;
+> &
+  Partial<Pick<HubClient, "capabilityWebSearchOverrideSet">>;
 
 /**
  * OB-75: one row's Test, shown under that row. The person asked "I clicked one and it
@@ -119,6 +120,7 @@ const labelOf = (offer: CapabilityOffer): string =>
   offer.label ?? offer.providerName ?? "Source";
 
 const GROUPS = {
+  builtin: "Built-in (free)",
   brain: "Your brains",
   vault: "Vault keys",
   provider: "Providers",
@@ -137,7 +139,7 @@ function offerVaultKey(offer: CapabilityOffer): string | undefined {
 }
 
 interface OfferGroup {
-  kind: "brain" | "key" | "vault" | "provider";
+  kind: "builtin" | "brain" | "key" | "vault" | "provider";
   label: string;
   offers: CapabilityOffer[];
   /** OB-78d: the key this group is, when the Hub named its keys. */
@@ -154,12 +156,15 @@ function groupedOffers(
   offers: readonly CapabilityOffer[],
   vaultKeys: readonly CapabilityVaultKey[] | undefined,
 ): OfferGroup[] {
+  const builtin = offers.filter((o) => o.source?.kind === "builtin");
   const brain = offers.filter((o) => o.source?.kind === "brain");
   const keyed = offers.filter((o) => offerVaultKey(o) !== undefined);
   const provider = offers.filter(
     (o) => o.source === undefined || o.source.kind === "provider",
   );
   const groups: OfferGroup[] = [];
+  if (builtin.length > 0)
+    groups.push({ kind: "builtin", label: GROUPS.builtin, offers: builtin });
   if (brain.length > 0)
     groups.push({ kind: "brain", label: GROUPS.brain, offers: brain });
   if (vaultKeys !== undefined) {
@@ -213,6 +218,8 @@ export function CapabilityFields({
   inherit = false,
   disabled = false,
   showOptions = false,
+  webSearchOverrideNative = false,
+  onWebSearchOverrideChange,
 }: {
   offers: readonly CapabilityOffer[];
   /** OB-78d: each key names its own group and a "Set up…" entry for a missing recipe. */
@@ -231,6 +238,8 @@ export function CapabilityFields({
   disabled?: boolean;
   /** OB-78d proof: a listbox (`size`) so a still screenshot can show every option. */
   showOptions?: boolean;
+  webSearchOverrideNative?: boolean;
+  onWebSearchOverrideChange?: (next: boolean) => void;
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -248,6 +257,14 @@ export function CapabilityFields({
             disabled={disabled}
             ttsConfigured={ttsConfigured}
             showOptions={showOptions}
+            {...(slot === "web_search"
+              ? {
+                  webSearchOverrideNative,
+                  ...(onWebSearchOverrideChange
+                    ? { onWebSearchOverrideChange }
+                    : {}),
+                }
+              : {})}
             {...(testResults ? { testResults } : {})}
             {...(onSetup
               ? { onSetup: (key: CapabilityVaultKey) => onSetup(slot, key) }
@@ -282,6 +299,8 @@ function CapabilityRow({
   inherit,
   disabled,
   showOptions,
+  webSearchOverrideNative = false,
+  onWebSearchOverrideChange,
 }: {
   slot: CapabilitySlot;
   offers: readonly CapabilityOffer[];
@@ -298,11 +317,17 @@ function CapabilityRow({
   inherit: boolean;
   disabled: boolean;
   showOptions: boolean;
+  webSearchOverrideNative?: boolean;
+  onWebSearchOverrideChange?: (next: boolean) => void;
 }) {
   const label = CAPABILITY_LABELS[slot];
   const [showText, setShowText] = useState(false);
   const [text, setText] = useState(CAPABILITY_TEST_TEXT[slot]);
   const [file, setFile] = useState<File | null>(null);
+  const defaultBuiltin =
+    slot === "web_search" && !inherit
+      ? offers.find((o) => o.source?.kind === "builtin")
+      : undefined;
   const selected = offers.find((o) => offerKey(o) === selectionKey(value));
   const models = enabledModels(selected?.models ?? [], selected?.modelFilter);
   const missing = value !== undefined && !selected;
@@ -326,10 +351,12 @@ function CapabilityRow({
   // OB-75: a speech-to-text Test needs audio: the TTS sample when that slot is set, else
   // the file the person picks here.
   const sttNeedsAudio = slot === "stt" && !ttsConfigured;
-  const ready = value !== undefined && !unavailable;
+  const ready =
+    (value !== undefined && !unavailable) ||
+    (value === undefined && defaultBuiltin !== undefined);
   const canTest = ready && (!sttNeedsAudio || file !== null);
   const reason =
-    onTest && value === undefined
+    onTest && value === undefined && defaultBuiltin === undefined
       ? "Choose a source first."
       : onTest && ready && sttNeedsAudio && file === null
         ? "Choose an audio file first."
@@ -355,6 +382,13 @@ function CapabilityRow({
           audio attachments directly with zero Whisper call. Speech to text is
           only used when the active model doesn&apos;t accept audio natively
           (such as Claude and text-only models).
+        </p>
+      ) : null}
+      {slot === "web_search" ? (
+        <p className="text-xs text-muted">
+          {inherit
+            ? "Leave on Hub default so brains with built-in web search (Antigravity, Claude Code, Codex, Grok) use their own search. Pick a source here only to force this bot onto that Hub search provider."
+            : "Brains with built-in web search (Antigravity, Claude Code, Codex, and Grok) use their own native search automatically. The source here is used for API brains and models without native search — defaulting to free keyless web search unless you pick Tavily, Exa, Brave, or another provider."}
         </p>
       ) : null}
       <div className="flex min-w-0 flex-col gap-2 md:flex-row md:items-start">
@@ -395,7 +429,13 @@ function CapabilityRow({
             );
           }}
         >
-          <option value="">{inherit ? "Hub default" : "Not configured"}</option>
+          <option value="">
+            {inherit
+              ? "Hub default"
+              : defaultBuiltin
+                ? "Default (Free web search — no API key)"
+                : "Not configured"}
+          </option>
           {missing ? (
             <option value={selectionKey(value)}>
               Selected source unavailable
@@ -540,6 +580,25 @@ function CapabilityRow({
           />
         </label>
       ) : null}
+      {slot === "web_search" && !inherit && onWebSearchOverrideChange ? (
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-1"
+            disabled={disabled}
+            checked={webSearchOverrideNative}
+            onChange={(e) => onWebSearchOverrideChange(e.target.checked)}
+          />
+          <span className="flex flex-col gap-0.5">
+            <span>Use Hub web search even for brains with native search</span>
+            <span className="text-xs text-muted">
+              Leave off so Antigravity, Claude Code, Codex, and Grok use their
+              own built-in search instead of your Hub search provider or
+              subscriptions.
+            </span>
+          </span>
+        </label>
+      ) : null}
       {slot === "tts" && value ? (
         <label className="flex min-w-0 flex-col gap-1 text-sm">
           Voice (optional)
@@ -622,6 +681,10 @@ export function CapabilitiesPanel({
   const [value, setValue] = useState<CapabilitySelections>(
     initial?.allSelections ?? initial?.selections ?? {},
   );
+  const [webSearchOverrideNative, setWebSearchOverrideNative] = useState(
+    initial?.webSearchOverrideNative ?? false,
+  );
+  const overrideDirtyRef = useRef(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [recipes, setRecipes] = useState<readonly RecipeView[] | undefined>(
@@ -642,7 +705,12 @@ export function CapabilitiesPanel({
         (r) => {
           if (alive) {
             setCatalogue(r);
-            if (!draft) setValue(r.allSelections ?? r.selections);
+            if (!draft) {
+              setValue(r.allSelections ?? r.selections);
+              if (!overrideDirtyRef.current) {
+                setWebSearchOverrideNative(r.webSearchOverrideNative ?? false);
+              }
+            }
           }
         },
         () => {
@@ -711,6 +779,24 @@ export function CapabilitiesPanel({
             : current,
         );
       }
+      if (
+        webSearchOverrideNative !==
+          (catalogue?.webSearchOverrideNative ?? false) &&
+        client.capabilityWebSearchOverrideSet
+      ) {
+        const res = await client.capabilityWebSearchOverrideSet(
+          webSearchOverrideNative,
+        );
+        overrideDirtyRef.current = false;
+        setCatalogue((current) =>
+          current
+            ? {
+                ...current,
+                webSearchOverrideNative: res.webSearchOverrideNative,
+              }
+            : current,
+        );
+      }
       setMessage("Capabilities saved.");
     } catch {
       setMessage(
@@ -766,7 +852,21 @@ export function CapabilitiesPanel({
   }
 
   async function test(slot: CapabilitySlot, input: CapabilityTestInput) {
-    const selection = value[slot];
+    const defaultBuiltin =
+      slot === "web_search"
+        ? [
+            ...(catalogue?.sourceOffers ?? []),
+            ...(catalogue?.offers ?? []),
+          ].find((o) => o.slot === "web_search" && o.source?.kind === "builtin")
+        : undefined;
+    const selection =
+      value[slot] ??
+      (defaultBuiltin?.source && defaultBuiltin.models[0]
+        ? {
+            source: defaultBuiltin.source,
+            model: defaultBuiltin.models[0],
+          }
+        : undefined);
     if (!selection) return;
     const run = (testRuns.current[slot] ?? 0) + 1;
     testRuns.current[slot] = run;
@@ -883,6 +983,16 @@ export function CapabilitiesPanel({
             testResults={tests}
             ttsConfigured={value.tts !== undefined}
             showOptions={showOptions}
+            webSearchOverrideNative={webSearchOverrideNative}
+            {...(client.capabilityWebSearchOverrideSet
+              ? {
+                  onWebSearchOverrideChange: (next: boolean) => {
+                    overrideDirtyRef.current = true;
+                    setMessage("");
+                    setWebSearchOverrideNative(next);
+                  },
+                }
+              : {})}
             onSetup={(_slot, key) => {
               // OB-78d: plain words about the key and the capability; no endpoint, no
               // value. The person can edit it before sending.

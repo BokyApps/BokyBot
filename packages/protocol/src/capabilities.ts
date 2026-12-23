@@ -19,11 +19,15 @@ const label = z
   .max(LIMITS.name)
   .refine((s) => !hasControlChars(s));
 
+export const BuiltinCapabilityId = z.enum(["free_web_search"]);
+export type BuiltinCapabilityId = z.infer<typeof BuiltinCapabilityId>;
+
 /**
  * OB-69: what a capability selection names. A provider is an API row; a brain is one
  * harness login (`BrainView.id`, `harness:<runtime>:<accountId>`); a vault item is an API
- * key the Secret Vault holds. The Hub fills in the endpoint, header and model behind the
- * scenes, so none of them is ever part of this value.
+ * key the Secret Vault holds; a builtin is a Hub-provided keyless source (such as free
+ * web search). The Hub fills in the endpoint, header and model behind the scenes, so none
+ * of them is ever part of this value.
  */
 export const CapabilitySource = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("provider"), providerId: ProviderId }),
@@ -47,6 +51,11 @@ export const CapabilitySource = z.discriminatedUnion("kind", [
     /** The vault API key the recipe runs with. */
     vaultItemId: SecretHandle,
   }),
+  /** Built-in keyless capability provided directly by the Hub (for example free web search). */
+  z.object({
+    kind: z.literal("builtin"),
+    builtinId: BuiltinCapabilityId,
+  }),
 ]);
 export type CapabilitySource = z.infer<typeof CapabilitySource>;
 
@@ -61,6 +70,8 @@ export function capabilitySourceKey(source: CapabilitySource): string {
       return `vault:${source.itemId}`;
     case "recipe":
       return `recipe:${source.recipeId}:${source.vaultItemId}`;
+    case "builtin":
+      return `builtin:${source.builtinId}`;
   }
 }
 

@@ -823,6 +823,10 @@ export async function executeRuntime(
         ? { isTaskRun: true, allowSwarm: ctx.taskContext.allowSwarm }
         : {}),
       ...(delegation !== undefined ? { isDelegation: true } : {}),
+      ...(adapter.nativeWebSearch === true &&
+      mcp.catalog().some((t) => t.target === "web_search")
+        ? { disableNativeWebSearch: true }
+        : {}),
       approvals: approvalsNow,
       ownerOnly: ownerUnshared,
       approve: async (req) => {

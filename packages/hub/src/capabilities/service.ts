@@ -3,6 +3,7 @@ import {
   type Attachment,
   type Bot,
   type BrainView,
+  type BuiltinCapabilityId,
   CapabilityInput,
   type CapabilityOffer,
   type CapabilitySelection,
@@ -30,6 +31,7 @@ import type { Lookup } from "../providers/hosts.ts";
 import { GROK_NO_CREDITS } from "../runtimes/grok.ts";
 import type { Storage } from "../storage/index.ts";
 import { clipOutput, type HubTool, toolError } from "../tools/types.ts";
+import type { SearchBackend } from "../tools/web/search.ts";
 import type { VaultItems } from "../vault-items/index.ts";
 import { claudeSearchAdapter } from "./claude.ts";
 import { audioAttachment, isPublicHttpUrl } from "./http.ts";
@@ -55,11 +57,14 @@ import {
 } from "./registry.ts";
 import {
   brainOffers,
+  builtinOffers,
   type CapabilitySourceAdapter,
-  CLAUDE_DEFAULT_MODEL,
   type ClaudeRunInput,
   capabilityHints,
   capabilityVaultKeys,
+  FREE_WEB_SEARCH_BUILTIN_ID,
+  FREE_WEB_SEARCH_LABEL,
+  freeWebSearchAdapter,
   GROK_DEFAULT_MODEL,
   type GrokMedia,
   type GrokMediaRunInput,
@@ -100,6 +105,12 @@ export interface CapabilitySourcesOptions {
   lookup?: Lookup;
   logger?: Pick<Logger, "addSecret">;
   now?: () => number;
+  /** Returns true when the bot's active brain natively supports web search. */
+  nativeWebSearch?: (bot: Bot) => boolean;
+  /** Label shown in capability context when no explicit web_search selection is set. */
+  defaultWebSearchLabel?: string | ((bot: Bot) => string);
+  /** Optional override for the built-in free keyless web search backend (for offline tests). */
+  freeWebSearchBackend?: SearchBackend;
 }
 
 type Resolved =
@@ -115,6 +126,13 @@ type Resolved =
       brainId: string;
       runtimeId: string;
       accountId: string;
+      adapter: CapabilitySourceAdapter;
+      selection: CapabilitySelection;
+      label: string;
+    }
+  | {
+      kind: "builtin";
+      builtinId: BuiltinCapabilityId;
       adapter: CapabilitySourceAdapter;
       selection: CapabilitySelection;
       label: string;
@@ -138,7 +156,7 @@ type Resolved =
     };
 
 type Validated =
-  | Extract<Resolved, { kind: "provider" | "brain" }>
+  | Extract<Resolved, { kind: "provider" | "brain" | "builtin" }>
   | (Extract<Resolved, { kind: "vault" | "recipe" }> & {
       adapter: CapabilitySourceAdapter;
       key: string;
@@ -197,6 +215,24 @@ export function createCapabilities(options: {
         "INSERT INTO capability_settings (user_id, selections) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET selections = excluded.selections",
       )
       .run(ownerId, JSON.stringify(next));
+  };
+
+  const webSearchOverrideNative = (): boolean => {
+    const row = storage.db
+      .query<{ web_search_override_native: number }, [string]>(
+        "SELECT web_search_override_native FROM capability_settings WHERE user_id = ?",
+      )
+      .get(ownerId);
+    return row?.web_search_override_native === 1;
+  };
+
+  const setWebSearchOverrideNative = (enabled: boolean): boolean => {
+    storage.db
+      .query(
+        "INSERT INTO capability_settings (user_id, selections, web_search_override_native) VALUES (?, '{}', ?) ON CONFLICT(user_id) DO UPDATE SET web_search_override_native = excluded.web_search_override_native",
+      )
+      .run(ownerId, enabled ? 1 : 0);
+    return enabled;
   };
 
   const recipeEntries = (): readonly RecipeEntry[] => {
@@ -316,6 +352,29 @@ export function createCapabilities(options: {
     }
     if (source.kind === "brain")
       return resolveBrain(slot, source.brainId, selection, bot);
+    if (source.kind === "builtin") {
+      if (
+        source.builtinId === FREE_WEB_SEARCH_BUILTIN_ID &&
+        slot === "web_search"
+      ) {
+        return {
+          kind: "builtin",
+          builtinId: source.builtinId,
+          adapter: freeWebSearchAdapter({
+            ...(sources?.freeWebSearchBackend && {
+              backend: sources.freeWebSearchBackend,
+            }),
+            ...(sources?.fetch && { fetch: sources.fetch }),
+            ...(sources?.lookup && { lookup: sources.lookup }),
+          }),
+          selection,
+          label: FREE_WEB_SEARCH_LABEL,
+        };
+      }
+      return {
+        error: "the selected built-in source does not offer this capability",
+      };
+    }
     if (source.kind === "recipe") {
       const entry = recipeEntries().find((r) => r.id === source.recipeId);
       if (!entry) return { error: "the selected recipe is not available" };
@@ -674,6 +733,7 @@ export function createCapabilities(options: {
       );
       const vaultItems = sources?.vaultItems?.list(ownerId) ?? [];
       const sourceOffers = [
+        ...builtinOffers(),
         ...brainOffers(brains),
         ...vaultOffers(vaultItems),
         ...recipeOffers(recipeEntries(), vaultItems),
@@ -687,6 +747,15 @@ export function createCapabilities(options: {
         sourceOffers,
         ...(vaultKeys.length > 0 && { vaultKeys }),
         hints: capabilityHints([...sourceOffers, ...providers]),
+        webSearchOverrideNative: webSearchOverrideNative(),
+      };
+    },
+    "capability.webSearchOverride.set": async (conn, input) => {
+      ownerOnly(conn);
+      const p =
+        ClientToHub["capability.webSearchOverride.set"].params.parse(input);
+      return {
+        webSearchOverrideNative: setWebSearchOverrideNative(p.overrideNative),
       };
     },
     "capability.set": async (conn, input) => {
@@ -799,14 +868,12 @@ export function createCapabilities(options: {
     const current = selections();
     const brainId = `harness:${runtimeId}:${accountId}`;
     const updates: Partial<Record<CapabilitySlot, CapabilitySelection>> = {};
+    // Never auto-wire general web_search onto Grok or Claude subscriptions: native-capable
+    // harnesses use their own built-in web search, and non-search API brains default to free
+    // keyless web search unless the owner explicitly chooses a paid/subscription source.
     const slotsToWire: readonly CapabilitySlot[] =
-      runtimeId === "claude-code"
-        ? ["web_search"]
-        : runtimeId === "grok"
-          ? ["x_search", "web_search", "image"]
-          : [];
-    const model =
-      runtimeId === "claude-code" ? CLAUDE_DEFAULT_MODEL : GROK_DEFAULT_MODEL;
+      runtimeId === "grok" ? ["x_search", "image"] : [];
+    const model = GROK_DEFAULT_MODEL;
     for (const slot of slotsToWire)
       if (!current[slot])
         updates[slot] = { source: { kind: "brain", brainId }, model };
@@ -819,15 +886,47 @@ export function createCapabilities(options: {
     handler: { client: { methods } } satisfies ConnectionHandler,
     registry,
     selections,
+    webSearchOverrideNative,
+    setWebSearchOverrideNative,
     autoWireForBrain,
     resolve,
     tools,
     run: runCapability,
     context(bot: Bot): string {
       const rows = CapabilitySlot.options.flatMap((slot) => {
+        if (
+          slot === "web_search" &&
+          sources?.nativeWebSearch?.(bot) === true &&
+          !webSearchOverrideNative() &&
+          bot.capabilities?.web_search === undefined
+        ) {
+          return [
+            "web_search: built-in native web search (use your native web search tool directly)",
+          ];
+        }
+        const fallbackLabel = () => {
+          const raw = sources?.defaultWebSearchLabel;
+          return typeof raw === "function" ? raw(bot) : raw;
+        };
         const selection = effectiveCapability(slot, selections(), bot);
-        if (!selection) return [];
+        if (!selection) {
+          const fallback = slot === "web_search" ? fallbackLabel() : undefined;
+          if (fallback) {
+            return [`web_search: ${cleanUntrusted(fallback)}`];
+          }
+          return [];
+        }
         const resolved = resolve(slot, bot, selection);
+        if (
+          isFailure(resolved) &&
+          slot === "web_search" &&
+          bot.capabilities?.web_search === undefined
+        ) {
+          const fallback = fallbackLabel();
+          if (fallback) {
+            return [`web_search: ${cleanUntrusted(fallback)}`];
+          }
+        }
         return [
           `${slot}: ${cleanUntrusted(isFailure(resolved) ? resolved.error : resolved.label)}; model ${JSON.stringify(cleanUntrusted(selection.model))}`,
         ];

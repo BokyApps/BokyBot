@@ -1,5 +1,5 @@
 /** RF-12: provider, memory, wiki, skill learner/curator, registry, recipes, and capability wiring. */
-import type { Bot, UserId } from "@bokybot/protocol";
+import type { Bot, RuntimeId, UserId } from "@bokybot/protocol";
 import type { Approvals } from "../approvals/service.ts";
 import { resolveUtilityModelForBot } from "../approvals/utility-model.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
@@ -13,6 +13,10 @@ import {
   effectiveCapability,
 } from "../capabilities/registry.ts";
 import { createCapabilities } from "../capabilities/service.ts";
+import {
+  createFreeWebSearchBackend,
+  FREE_WEB_SEARCH_LABEL,
+} from "../capabilities/sources.ts";
 import { xaiAdapters } from "../capabilities/xai.ts";
 import { createProfileMemory } from "../memory/index.ts";
 import { migrateProfileMemory } from "../memory/wiki/profile-migration.ts";
@@ -21,11 +25,15 @@ import { createWikiStore } from "../memory/wiki/store.ts";
 import {
   createProviderService,
   type ProviderService,
+  resolveBotNativeWebSearch,
+  shouldUseHubWebSearch,
 } from "../providers/index.ts";
 import { createRegistryService } from "../registry/service.ts";
 import { createCurator, createLearner } from "../skills/index.ts";
 import {
+  type SearchBackend,
   searchBackendFor,
+  toolError,
   vaultWebSearchTool,
   webSearchTool,
 } from "../tools/index.ts";
@@ -84,6 +92,7 @@ export async function wireProviders(
 export interface WireCapabilitiesDeps extends WireContext {
   boot: WireStorage;
   capabilityAdapters?: readonly CapabilityAdapter[];
+  freeWebSearchBackend?: SearchBackend;
   modelFor: ModelFor;
   providers: ProviderService;
   quarantine: WireApprovals["quarantine"];
@@ -181,6 +190,23 @@ export async function wireCapabilities(
     logger,
     now,
   });
+  const runtimeRegistry = () => {
+    const rt = deps.runtimes();
+    const map: Partial<Record<RuntimeId, { nativeWebSearch?: boolean }>> = {
+      "claude-code": rt.claudeCode,
+      codex: rt.codex,
+      grok: rt.grok,
+      antigravity: rt.antigravity,
+      opencode: rt.opencode,
+      commandcode: rt.commandcode,
+    };
+    return {
+      get: (id: RuntimeId) => map[id],
+    };
+  };
+  const search = searchBackendFor(config.webSearch);
+  const freeFallback =
+    deps.freeWebSearchBackend ?? createFreeWebSearchBackend();
   const capabilities = createCapabilities({
     storage,
     ownerId: BOOTSTRAP_USER_ID,
@@ -216,28 +242,93 @@ export async function wireCapabilities(
       ],
       reportRecipeUse: (recipeId, result) =>
         bossRecipes.reportUse(BOOTSTRAP_USER_ID, recipeId, result),
+      nativeWebSearch: (bot) =>
+        resolveBotNativeWebSearch(bot, runtimeRegistry()).supported,
+      defaultWebSearchLabel: (bot) => {
+        if (search && bot.userId === BOOTSTRAP_USER_ID) {
+          return `${config.webSearch?.provider ?? "configured"} web search`;
+        }
+        if (vaultItems.webSearchItems(bot.userId).length > 0) {
+          return "Secret Vault web search";
+        }
+        return FREE_WEB_SEARCH_LABEL;
+      },
+      freeWebSearchBackend: freeFallback,
       logger,
       now,
     },
   });
-  const search = searchBackendFor(config.webSearch);
-  const vaultSearch = vaultWebSearchTool({ items: vaultItems, logger });
+  const freeOnly = webSearchTool(freeFallback);
+  const operatorSearch = search ? webSearchTool(search) : undefined;
+  const vaultSearch = vaultWebSearchTool({
+    items: vaultItems,
+    logger,
+    fallbackBackend: freeFallback,
+  });
   const capabilityTools = capabilities.tools.map((tool) => {
     if (tool.def.spec.name !== "web_search") return tool;
-    const legacy = search ? webSearchTool(search) : vaultSearch;
     const selected = (bot?: Bot) =>
       effectiveCapability("web_search", capabilities.selections(), bot);
+    const useHub = (bot?: Bot) =>
+      shouldUseHubWebSearch({
+        bot,
+        runtimes: runtimeRegistry(),
+        hubOverrideNative: capabilities.webSearchOverrideNative(),
+      });
+    const activeSelection = (bot?: Bot) => {
+      const sel = selected(bot);
+      if (!sel) return undefined;
+      const resolved = capabilities.resolve("web_search", bot, sel);
+      if ("error" in resolved) {
+        // Explicit per-bot override fails closed when broken; stale Hub-level selections
+        // fall back cleanly to legacy/free search so non-search API brains are never stranded.
+        if (bot?.capabilities?.web_search !== undefined)
+          return "broken" as const;
+        return undefined;
+      }
+      return sel;
+    };
     return {
       ...tool,
-      def: legacy.def,
-      offeredTo: (userId: UserId, bot?: Bot) =>
-        selected(bot)
-          ? (tool.offeredTo?.(userId, bot) ?? true)
-          : (bot?.tools.includes("web_search") ?? false),
-      run: (args, ctx) =>
-        selected(ctx.bot)
-          ? tool.run({ text: args.query }, ctx)
-          : legacy.run(args, ctx),
+      def: freeOnly.def,
+      offeredTo: (userId: UserId, bot?: Bot) => {
+        if (!bot) return false;
+        if (!useHub(bot)) return false;
+        const active = activeSelection(bot);
+        if (active === "broken") return false;
+        if (active) return tool.offeredTo?.(userId, bot) ?? true;
+        return true;
+      },
+      run: (args, ctx) => {
+        if (ctx.bot && !useHub(ctx.bot)) {
+          return Promise.resolve(
+            toolError(
+              "tool_unavailable",
+              "web_search is handled natively by this bot's brain",
+            ),
+          );
+        }
+        const active = activeSelection(ctx.bot);
+        if (active === "broken") {
+          return tool.run({ text: args.query }, ctx);
+        }
+        if (active) {
+          return tool.run({ text: args.query }, ctx);
+        }
+        // Tenant isolation: operator `config.webSearch` credentials serve only the Hub owner's
+        // own bots; member bots use their own vault items + keyless free fallback; shared-bot
+        // runs use keyless free search so neither owner nor caller keys cross user boundaries.
+        const isOwnerBotRun =
+          ctx.userId === BOOTSTRAP_USER_ID &&
+          ctx.bot.userId === BOOTSTRAP_USER_ID;
+        if (isOwnerBotRun) {
+          return (operatorSearch ?? vaultSearch).run(args, ctx);
+        }
+        if (ctx.bot.userId === ctx.userId) {
+          return vaultSearch.run(args, ctx);
+        }
+        return freeOnly.run(args, ctx);
+      },
     } satisfies typeof tool;
   });
   return {

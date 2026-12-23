@@ -139,9 +139,10 @@ test("a removed selected provider does not silently fall back to the legacy back
   expect(h.adapterInputs).toEqual([]);
 });
 
-test("with no operator backend, web_search is offered and says how to add a vault key (SV-05)", async () => {
+test("with no operator backend or vault key, API bots get web_search backed by the built-in free keyless default", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "assemble-search-"));
   cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+  const freeQueries: string[] = [];
   const llm = new mockLlm.MockLlm([
     mockLlm.reply({
       toolCalls: [{ name: "web_search", args: { query: "prototype search" } }],
@@ -151,20 +152,34 @@ test("with no operator backend, web_search is offered and says how to add a vaul
   const hub = await assembleHub(testConfig({ dataDir }), {
     logger: silentLogger,
     model: { llm, model: "scripted" },
+    freeWebSearchBackend: {
+      name: "free",
+      async search(query) {
+        freeQueries.push(query);
+        return [
+          {
+            title: "Free keyless result",
+            url: "https://example.com/free",
+            snippet: "Found with zero API keys.",
+          },
+        ];
+      },
+    },
   });
   cleanups.push(() => hub.close());
   const bot = ensureDefaultBot(hub.storage, BOOTSTRAP_USER_ID);
   if (!bot) throw new Error("no default bot");
-  hub.storage.bots.update(BOOTSTRAP_USER_ID, bot.id, { tools: ["web_search"] });
+  hub.storage.bots.update(BOOTSTRAP_USER_ID, bot.id, { tools: [] });
   const sent = await hub.agent.send(BOOTSTRAP_USER_ID, {
     botId: bot.id,
     text: "Search the web",
   });
   await sent.done;
   expect(llm.requests[0]?.tools?.map((t) => t.name)).toContain("web_search");
+  expect(freeQueries).toEqual(["prototype search"]);
   const answer = llm.requests
     .flatMap((r) => r.messages)
     .find((m) => m.role === "tool")?.content;
-  expect(answer).toContain("no search backend");
-  expect(answer).toContain("Secret Vault");
+  expect(answer).toContain("Free keyless result");
+  expect(answer).toContain("https://example.com/free");
 });

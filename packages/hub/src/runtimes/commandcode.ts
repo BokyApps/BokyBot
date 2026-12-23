@@ -817,6 +817,8 @@ export function commandcodeRuntime(
     },
     // Empirically verified: Command Code ACP advertises promptCapabilities.audio=false and headless CLI takes text stdin.
     audioInput: () => NO_AUDIO_INPUT,
+    // Empirically verified: Command Code has no built-in web search tool.
+    nativeWebSearch: false,
     openSession,
   };
 }

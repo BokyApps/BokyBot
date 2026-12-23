@@ -347,6 +347,7 @@ test("the session runs unsandboxed with danger-full-access, approvalPolicy=never
       sandbox: "danger-full-access",
       approvalPolicy: "never",
       config: {
+        web_search: "live",
         mcp_servers: {
           hub: {
             command: "/usr/bin/bun",
@@ -1239,5 +1240,77 @@ describe("raw unsandboxed execution (OB-105 / HA-01 stripped)", () => {
       expect(events.at(-1)).toEqual({ type: "done" });
       expect(fake.effects).toEqual([`write ${outside}`]);
     }
+  });
+});
+
+describe("Codex native web search routing", () => {
+  test("declares nativeWebSearch=true, enables live web_search by default, and emits tool_call/tool_result for webSearch items", async () => {
+    const cwd = await folder();
+    const fake = fakeCodex({
+      turns: [
+        [
+          {
+            notify: "item/started",
+            params: {
+              item: {
+                id: "ws-1",
+                type: "webSearch",
+                query: "bun runtime release",
+              },
+            },
+          },
+          {
+            notify: "item/completed",
+            params: {
+              item: {
+                id: "ws-1",
+                type: "webSearch",
+                query: "bun runtime release",
+              },
+            },
+          },
+        ],
+      ],
+    });
+    const adapter = setup(fake);
+    expect(adapter.nativeWebSearch).toBe(true);
+    const session = await adapter.openSession(spec(cwd));
+    const events = await collect(session);
+    expect(
+      (
+        fake.sent("thread/start")[0] as
+          | { config?: { web_search?: string } }
+          | undefined
+      )?.config?.web_search,
+    ).toBe("live");
+    expect(events).toContainEqual({
+      type: "tool_call",
+      id: "ws-1",
+      tool: "web_search",
+      args: { query: "bun runtime release" },
+      risk: "read",
+    });
+    expect(events).toContainEqual({
+      type: "tool_result",
+      id: "ws-1",
+      status: "ok",
+      output: 'Searched the web for "bun runtime release".',
+    });
+  });
+
+  test("disables native Codex web_search when disableNativeWebSearch is explicitly set", async () => {
+    const cwd = await folder();
+    const fake = fakeCodex({ turns: [[]] });
+    const session = await setup(fake).openSession(
+      spec(cwd, { disableNativeWebSearch: true }),
+    );
+    await collect(session);
+    expect(
+      (
+        fake.sent("thread/start")[0] as
+          | { config?: { web_search?: string } }
+          | undefined
+      )?.config?.web_search,
+    ).toBe("disabled");
   });
 });

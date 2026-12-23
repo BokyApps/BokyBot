@@ -945,6 +945,10 @@ const samples: Record<
         },
       },
     },
+    "capability.webSearchOverride.set": {
+      params: { overrideNative: true },
+      result: { webSearchOverrideNative: true },
+    },
     "capability.test": {
       params: {
         slot: "image",

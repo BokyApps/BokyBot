@@ -21,6 +21,7 @@ import type { LocalNodeBootstrapConfig } from "./pairing/local-bootstrap.ts";
 import type { ProviderService } from "./providers/index.ts";
 import type { PushSender } from "./push/index.ts";
 import type { RemovedRepoGrant } from "./storage/permission-grants.ts";
+import type { SearchBackend } from "./tools/index.ts";
 import { createHubUpdates, createNodeUpdates } from "./updates/index.ts";
 import { wireAgent } from "./wire/agent.ts";
 import { wireCapabilities, wireProviders } from "./wire/capabilities.ts";
@@ -41,6 +42,8 @@ import { wireStorage } from "./wire/storage.ts";
 
 export interface AssembleOptions {
   capabilityAdapters?: readonly CapabilityAdapter[];
+  /** Optional override for the built-in free keyless web search backend (for offline tests). */
+  freeWebSearchBackend?: SearchBackend;
   gatewayAdapters?: GatewayAdapterRegistry;
   logger: Logger;
   model?: ResolvedModel;
@@ -221,6 +224,9 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     boot,
     ...(options.capabilityAdapters !== undefined
       ? { capabilityAdapters: options.capabilityAdapters }
+      : {}),
+    ...(options.freeWebSearchBackend !== undefined
+      ? { freeWebSearchBackend: options.freeWebSearchBackend }
       : {}),
     modelFor,
     quarantine: sec.quarantine,
@@ -415,6 +421,8 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     desktopService: nodeW.desktop,
     desktopSockets: desktopSockets(nodeW.desktop),
     approvals: sec.approvals,
+    capabilities: caps.capabilities,
+    capabilityTools: caps.capabilityTools,
     toolNames: agentW.toolNames,
     configTools: agentW.configTools,
     routines: agentW.routines,

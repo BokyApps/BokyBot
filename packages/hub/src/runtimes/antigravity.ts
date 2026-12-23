@@ -2559,6 +2559,8 @@ export function antigravityRuntime(
         throw err;
       }
     },
+    // Empirically verified: Antigravity ACP ships native `search_web`.
+    nativeWebSearch: true,
     audioInput: async () => {
       if (probedTakesAudio === undefined) {
         if (!options.enabled()) return NO_AUDIO_INPUT;

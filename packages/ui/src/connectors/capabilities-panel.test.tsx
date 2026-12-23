@@ -930,3 +930,68 @@ test("straight harness (Sarel 2026-12-09): a brain source has no Account select"
   expect(html).not.toContain("X search account");
   expect(html).not.toContain("Pool (any account)");
 });
+
+test("Web search shows Built-in (free) default, native-first guidance, and persists explicit override toggle on Save", async () => {
+  const freeOffer: CapabilityOffer = {
+    slot: "web_search",
+    source: { kind: "builtin", builtinId: "free_web_search" },
+    label: "Free web search (no API key)",
+    providerName: "Free web search (no API key)",
+    models: ["default"],
+    note: "Works out of the box with no API key for brains without native web search.",
+  };
+  const overrideCalls: boolean[] = [];
+  const testCalls: Array<{ slot: CapabilitySlot; selection: unknown }> = [];
+  const initial = {
+    offers,
+    sourceOffers: [freeOffer],
+    selections: {},
+    allSelections: {},
+    webSearchOverrideNative: false,
+  };
+  const c: CapabilitiesClient = {
+    ...client(),
+    capabilityList: async () => initial,
+    capabilityWebSearchOverrideSet: async (overrideNative) => {
+      overrideCalls.push(overrideNative);
+      return { webSearchOverrideNative: overrideNative };
+    },
+    capabilityTest: async (p) => {
+      testCalls.push({ slot: p.slot, selection: p.selection });
+      return { ok: true, output: "1. Free hit https://example.com/free" };
+    },
+  };
+  const q = rtl.render(<CapabilitiesPanel client={c} initial={initial} />);
+  const select = (await q.findByLabelText(
+    "Web search source",
+  )) as HTMLSelectElement;
+  expect(select.innerHTML).toContain("Default (Free web search — no API key)");
+  expect(select.innerHTML).toContain('label="Built-in (free)"');
+  expect(q.getByText(/Brains with built-in web search/)).toBeTruthy();
+
+  // Test Web search works immediately on the zero-config default without picking a source.
+  const testBtn = q.getByRole("button", {
+    name: "Test Web search",
+  }) as HTMLButtonElement;
+  expect(testBtn.disabled).toBe(false);
+  rtl.fireEvent.click(testBtn);
+  await q.findByText("1. Free hit https://example.com/free");
+  expect(testCalls[0]).toEqual({
+    slot: "web_search",
+    selection: {
+      source: { kind: "builtin", builtinId: "free_web_search" },
+      model: "default",
+    },
+  });
+
+  // Override toggle defaults OFF; checking it and pressing Save calls capabilityWebSearchOverrideSet(true).
+  const toggle = q.getByRole("checkbox", {
+    name: /Use Hub web search even for brains with native search/i,
+  }) as HTMLInputElement;
+  expect(toggle.checked).toBe(false);
+  rtl.fireEvent.click(toggle);
+  expect(toggle.checked).toBe(true);
+  rtl.fireEvent.click(q.getByRole("button", { name: "Save capabilities" }));
+  await q.findByText("Capabilities saved.");
+  expect(overrideCalls).toEqual([true]);
+});

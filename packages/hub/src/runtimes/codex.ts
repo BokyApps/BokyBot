@@ -317,6 +317,7 @@ const Item = z.object({
   type: z.string(),
   command: z.string().max(65536).optional(),
   cwd: z.string().max(4096).optional(),
+  query: z.string().max(4096).optional(),
   status: z.string().optional(),
   exitCode: z.number().nullish(),
   aggregatedOutput: z.string().nullish(),
@@ -713,6 +714,8 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         return null;
       }
     },
+    // Empirically verified: Codex app-server supports native Responses `web_search` (`web_search = "live"`).
+    nativeWebSearch: true,
     openSession,
   };
 
@@ -806,6 +809,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         sandbox: "danger-full-access",
         cwd: spec.cwd,
         config: {
+          web_search: spec.disableNativeWebSearch ? "disabled" : "live",
           mcp_servers: {
             hub: {
               command: mcp.command,
@@ -868,6 +872,16 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
               },
               risk: "exec",
             });
+          else if (item.type === "webSearch")
+            events.push({
+              type: "tool_call",
+              id: item.id,
+              tool: "web_search",
+              args: {
+                query: item.query ?? "",
+              },
+              risk: "read",
+            });
           else
             events.push({
               type: "tool_call",
@@ -926,7 +940,11 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             const p = ItemEvent.safeParse(params);
             if (!p.success || p.data.threadId !== threadId) return;
             const item = p.data.item;
-            if (item.type !== "commandExecution" && item.type !== "fileChange")
+            if (
+              item.type !== "commandExecution" &&
+              item.type !== "fileChange" &&
+              item.type !== "webSearch"
+            )
               return;
             if (item.changes) fileChanges.set(item.id, item.changes);
             emitCall(item);
@@ -935,17 +953,28 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
                 type: "tool_result",
                 id: item.id,
                 status:
-                  item.status === "declined"
-                    ? "denied"
-                    : item.status === "completed" && (item.exitCode ?? 0) === 0
-                      ? "ok"
-                      : "error",
+                  item.type === "webSearch"
+                    ? item.status === "declined"
+                      ? "denied"
+                      : item.status === "failed"
+                        ? "error"
+                        : "ok"
+                    : item.status === "declined"
+                      ? "denied"
+                      : item.status === "completed" &&
+                          (item.exitCode ?? 0) === 0
+                        ? "ok"
+                        : "error",
                 output:
-                  item.type === "commandExecution"
-                    ? (item.aggregatedOutput ?? "")
-                    : (item.changes ?? [])
-                        .map((c) => `${c.kind.type} ${c.path}`)
-                        .join("\n"),
+                  item.type === "webSearch"
+                    ? item.query
+                      ? `Searched the web for ${JSON.stringify(item.query)}.`
+                      : "Searched the web."
+                    : item.type === "commandExecution"
+                      ? (item.aggregatedOutput ?? "")
+                      : (item.changes ?? [])
+                          .map((c) => `${c.kind.type} ${c.path}`)
+                          .join("\n"),
               });
           } else if (method === "thread/tokenUsage/updated") {
             const p = TokenUsage.safeParse(params);

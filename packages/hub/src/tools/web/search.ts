@@ -291,7 +291,7 @@ export function vaultSearchBackend(
 
 export function searchBackendFor(
   config:
-    | { provider: "brave" | "tavily"; apiKey: string }
+    | { provider: "brave" | "tavily" | "exa"; apiKey: string }
     | { provider: "searxng"; url: string }
     | undefined,
   fetch?: FetchLike,
@@ -300,9 +300,11 @@ export function searchBackendFor(
   const f = fetch ? { fetch } : {};
   if (config.provider === "searxng")
     return searxngSearch({ baseUrl: config.url, ...f });
-  return config.provider === "brave"
-    ? braveSearch({ apiKey: config.apiKey, ...f })
-    : tavilySearch({ apiKey: config.apiKey, ...f });
+  if (config.provider === "brave")
+    return braveSearch({ apiKey: config.apiKey, ...f });
+  if (config.provider === "exa")
+    return exaSearch({ apiKey: config.apiKey, ...f });
+  return tavilySearch({ apiKey: config.apiKey, ...f });
 }
 
 export function webSearchTool(

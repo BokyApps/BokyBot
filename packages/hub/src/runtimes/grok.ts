@@ -269,6 +269,8 @@ export function grokRuntime(options: GrokRuntimeOptions): RuntimeAdapter {
     usage: async () => null,
     audioInput: (model, accountId = "default") =>
       forAccount(accountId).audioInput?.(model, accountId) ?? NO_AUDIO_INPUT,
+    // Empirically verified: Grok CLI ships built-in web search and X search enabled by default.
+    nativeWebSearch: true,
     openSession,
   };
 }

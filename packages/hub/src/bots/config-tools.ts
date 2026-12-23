@@ -454,7 +454,9 @@ export const CONFIG_ACTIONS = {
               )
             : src?.kind === "vault"
               ? "a vault key"
-              : "a source";
+              : src?.kind === "builtin"
+                ? "built-in free web search"
+                : "a source";
       return `Turn the ${String(p.slot ?? "")} capability on with ${label} · ${String(sel.model ?? "")}`;
     },
   },

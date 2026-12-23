@@ -201,6 +201,36 @@ limits, and fallback transcripts are secret-scrubbed and fenced as untrusted fil
 run fails over to a Backup Brain that does not support native audio, BokyBot automatically
 switches that attempt to the Speech-to-text fallback rather than sending unsupported audio bytes.
 
+## Native web search and Hub fallback
+
+Web search is routed **native-first** based on the active runtime's declared capability (never
+hardcoded model lists):
+
+- **Native web search (used directly by default, zero Hub/Grok calls):**
+  - **Antigravity (`agy acp`):** Built-in `search_web`.
+  - **Claude Code:** Built-in `WebSearch` and `WebFetch`.
+  - **Codex CLI (`codex app-server`):** Built-in Responses `web_search` (`web_search = "live"`),
+    reported in the tool trace and tainted as `web`.
+  - **Grok CLI:** Built-in web search and X search.
+- **Hub `web_search` fallback (automatic for models without native search):**
+  - **API brains** (OpenAI, Anthropic, Google Gemini OpenAI-compat, OpenRouter, NanoGPT, local
+    models) and non-search harnesses (**Command Code**, **OpenCode**, generic **ACP**)
+    automatically receive the Hub `web_search` tool.
+  - **Free keyless default:** Out of the box with zero API keys, Hub `web_search` uses the
+    built-in free keyless search (Exa public keyless MCP endpoint with DuckDuckGo Lite fallback
+    if rate-limited; fails closed on any CAPTCHA/anti-bot challenge and enforces SSRF host
+    pinning and `web` tainting).
+  - **Dedicated search providers:** Add a **Tavily**, **Exa**, **Brave**, or **NanoGPT** API
+    key in **Settings → Vault** (or configure **SearXNG** / `BOKY_WEB_SEARCH`) and pick it in
+    **Settings → Brains → Capabilities** for higher limits.
+  - **Explicit override:** Native-capable harnesses ignore Hub `web_search` (even if Grok or
+    another provider was previously selected in Settings) unless the Hub owner enables **Use Hub
+    web search even for brains with native search** in Capabilities or sets a per-bot Web search
+    override in Edit bot. **X search** (`x_search`) remains separate and distinct.
+  - **Backup Brain failover:** If a task running on a native-search harness fails over to an
+    API Backup Brain without native search, BokyBot automatically supplies Hub `web_search` on
+    the failover attempt.
+
 ## What a bot may do
 
 A bot is offered only the tools it enables, and only on the devices it is allowed to reach.

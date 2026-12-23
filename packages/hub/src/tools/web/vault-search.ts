@@ -4,7 +4,12 @@ import type { FetchLike } from "../../providers/types.ts";
 import { scrubValues } from "../../secrets/redact.ts";
 import type { VaultItems } from "../../vault-items/index.ts";
 import { type HubTool, toolError } from "../types.ts";
-import { vaultSearchBackend, webSearchDef, webSearchTool } from "./search.ts";
+import {
+  type SearchBackend,
+  vaultSearchBackend,
+  webSearchDef,
+  webSearchTool,
+} from "./search.ts";
 
 export const NO_SEARCH_BACKEND =
   "no search backend: add a Tavily, Brave or Exa key to the Secret Vault and turn on Use for web search";
@@ -13,6 +18,8 @@ export interface VaultWebSearchOptions {
   items: Pick<VaultItems, "resolveForBot" | "webSearchItems">;
   logger: Logger;
   fetch?: FetchLike;
+  /** Optional keyless fallback backend used when the bot has no usable vault search key. */
+  fallbackBackend?: SearchBackend;
   timeoutMs?: number;
   maxChars?: number;
 }
@@ -69,6 +76,9 @@ export function vaultWebSearchTool(options: VaultWebSearchOptions): HubTool {
               }
             : {}),
         };
+      }
+      if (options.fallbackBackend) {
+        return webSearchTool(options.fallbackBackend, runOpts).run(args, ctx);
       }
       return firstError !== undefined
         ? toolError("no_search_key", `web_search: ${firstError}`)

@@ -20,6 +20,13 @@ export interface RuntimeAdapter {
     model?: string,
     accountId?: string,
   ): Promise<AudioInputCapability> | AudioInputCapability;
+  /**
+   * True when this harness runtime ships a built-in native web search tool
+   * (e.g., Antigravity `search_web`, Claude Code `WebSearch`, Codex Responses `web_search`,
+   * Grok built-in search). Hub `web_search` is suppressed by default for native-capable
+   * runtimes unless the user explicitly enables the Hub web search override.
+   */
+  readonly nativeWebSearch?: boolean;
   openSession(spec: SessionSpec): Promise<RuntimeSession>;
 }
 
@@ -80,6 +87,11 @@ export interface SessionSpec {
   isTaskRun?: boolean;
   isDelegation?: boolean;
   allowSwarm?: boolean;
+  /**
+   * True when the owner explicitly chose to override this harness's built-in web search
+   * with the Hub `web_search` tool (defaults to false).
+   */
+  disableNativeWebSearch?: boolean;
   approvals?: () => HarnessApprovals;
   approve(req: RuntimeApproval): Promise<"allow" | "deny">;
 }

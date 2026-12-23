@@ -2623,6 +2623,12 @@ export const ClientToHub = {
       vaultKeys: z.array(CapabilityVaultKey).max(64).optional(),
       /** OB-69: what would enable a slot with no offer, in plain words. */
       hints: z.array(CapabilityHint).max(8).optional(),
+      /**
+       * When true, even brains/harnesses with native web search (Antigravity, Claude Code,
+       * Codex, Grok) receive the Hub `web_search` tool instead of relying solely on their
+       * built-in search. Defaults to false (native-first).
+       */
+      webSearchOverrideNative: z.boolean().optional(),
     }),
   ),
   /**
@@ -2653,6 +2659,18 @@ export const ClientToHub = {
       selections: CapabilitySelections,
       /** OB-69: the whole set, including brains and vault keys. */
       allSelections: CapabilitySelections.optional(),
+    }),
+  ),
+  /**
+   * Owner-only toggle controlling whether Hub web search overrides built-in web search on
+   * native-capable harnesses (Antigravity, Claude Code, Codex, Grok). Defaults to false.
+   */
+  "capability.webSearchOverride.set": request(
+    z.object({
+      overrideNative: z.boolean(),
+    }),
+    z.object({
+      webSearchOverrideNative: z.boolean(),
     }),
   ),
   "capability.test": request(

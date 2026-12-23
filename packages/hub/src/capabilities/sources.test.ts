@@ -717,20 +717,18 @@ test("a vault key's transport refuses another host before it sends the key", asy
   ).rejects.toThrow("destination was refused");
 });
 
-test("autoWireForBrain fills unset slots for signed-in harnesses and never overwrites owner choices", async () => {
+test("autoWireForBrain wires Grok x_search/image only and never hijacks web_search onto Grok or Claude subscriptions", async () => {
   const h = await setup();
-  await h.capabilities.autoWireForBrain("claude-code", "default");
-  expect(h.capabilities.selections().web_search).toEqual({
-    source: { kind: "brain", brainId: "harness:claude-code:default" },
-    model: "default",
-  });
-  // Existing web_search must NOT be overwritten when Grok signs in afterwards;
-  // only the unset slots (x_search, image) are populated.
-  await h.capabilities.autoWireForBrain("grok", "default");
-  expect(h.capabilities.selections().web_search).toEqual({
-    source: { kind: "brain", brainId: "harness:claude-code:default" },
-    model: "default",
-  });
+  const claudeWired = await h.capabilities.autoWireForBrain(
+    "claude-code",
+    "default",
+  );
+  expect(claudeWired).toEqual([]);
+  expect(h.capabilities.selections().web_search).toBeUndefined();
+  // Signing into Grok auto-wires x_search and image, but NEVER hijacks general web_search.
+  const grokWired = await h.capabilities.autoWireForBrain("grok", "default");
+  expect(grokWired).toEqual(["x_search", "image"]);
+  expect(h.capabilities.selections().web_search).toBeUndefined();
   expect(h.capabilities.selections().x_search).toEqual({
     source: { kind: "brain", brainId: "harness:grok:default" },
     model: "default",

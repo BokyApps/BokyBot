@@ -20,7 +20,16 @@ import type { PinnedFetch } from "../net/egress.ts";
 import type { Lookup } from "../providers/hosts.ts";
 import type { FetchLike } from "../providers/types.ts";
 import { clipOutput, stripInvisible, toolError } from "../tools/types.ts";
-import { vaultSearchBackend } from "../tools/web/search.ts";
+import {
+  DUCKDUCKGO_LITE_ORIGIN,
+  EXA_PUBLIC_MCP_ORIGIN,
+  freeWebSearch,
+} from "../tools/web/free-search.ts";
+import {
+  type SearchBackend,
+  SearchError,
+  vaultSearchBackend,
+} from "../tools/web/search.ts";
 import {
   CapabilitySourceError,
   checkMediaKind,
@@ -62,6 +71,9 @@ const RUNTIME_NAMES: Readonly<Record<string, string>> = {
 export const GROK_DEFAULT_MODEL = "default";
 export const GROK_MEDIA_MODEL = "default";
 export const CLAUDE_DEFAULT_MODEL = "default";
+export const FREE_WEB_SEARCH_BUILTIN_ID = "free_web_search" as const;
+export const FREE_WEB_SEARCH_MODEL = "default";
+export const FREE_WEB_SEARCH_LABEL = "Free web search (no API key)";
 export const XAI_MODELS = {
   stt: ["grok-voice-transcribe-2.0"],
   tts: ["grok-tts"],
@@ -117,6 +129,19 @@ export const runtimeName = (runtimeId: string) =>
 export function vaultKeyLabel(item: VaultItem): string {
   const service = vaultService(item.service ?? "")?.name ?? "Vault";
   return cleanUntrusted(`${service} key "${item.name}"`).slice(0, LIMITS.name);
+}
+
+export function builtinOffers(): CapabilityOffer[] {
+  return [
+    {
+      slot: "web_search",
+      source: { kind: "builtin", builtinId: FREE_WEB_SEARCH_BUILTIN_ID },
+      label: FREE_WEB_SEARCH_LABEL,
+      providerName: FREE_WEB_SEARCH_LABEL,
+      models: [FREE_WEB_SEARCH_MODEL],
+      note: "Works out of the box with no API key for brains without native web search.",
+    },
+  ];
 }
 
 export function brainOffers(brains: readonly BrainView[]): CapabilityOffer[] {
@@ -194,7 +219,7 @@ const HINTS: Readonly<Record<CapabilitySlot, string>> = {
     "Add an xAI key to the vault to generate video. Grok's CLI has no text-to-video tool.",
   x_search: "Sign in to Grok or add an xAI key to the vault to search X.",
   web_search:
-    "Sign in to Claude Code or Grok, or add a Tavily, Brave, Exa or xAI key to the vault, to search the web.",
+    "Free web search works out of the box for API brains. Add a Tavily, Exa or Brave key to the vault for higher limits.",
 };
 
 export function capabilityHints(
@@ -446,6 +471,64 @@ export function vaultProviderAdapter(options: {
           ...(options.lookup && { lookup: options.lookup }),
         }),
       }),
+  };
+}
+
+export function createFreeWebSearchBackend(
+  options: { fetch?: PinnedFetch; lookup?: Lookup } = {},
+) {
+  return freeWebSearch({
+    exaFetch: pinnedOriginFetch({
+      origin: EXA_PUBLIC_MCP_ORIGIN,
+      ...(options.fetch && { fetch: options.fetch }),
+      ...(options.lookup && { lookup: options.lookup }),
+    }),
+    ddgFetch: pinnedOriginFetch({
+      origin: DUCKDUCKGO_LITE_ORIGIN,
+      ...(options.fetch && { fetch: options.fetch }),
+      ...(options.lookup && { lookup: options.lookup }),
+    }),
+  });
+}
+
+export function freeWebSearchAdapter(
+  options: {
+    backend?: SearchBackend;
+    fetch?: PinnedFetch;
+    lookup?: Lookup;
+    timeoutMs?: number;
+  } = {},
+): CapabilitySourceAdapter {
+  const backend = options.backend ?? createFreeWebSearchBackend(options);
+  return {
+    slot: "web_search",
+    models: () => [FREE_WEB_SEARCH_MODEL],
+    async run(input, ctx) {
+      const query = typeof input.text === "string" ? input.text.trim() : "";
+      if (!query) return toolError("invalid_input", "text is required");
+      const signal = AbortSignal.any([
+        ctx.signal,
+        AbortSignal.timeout(options.timeoutMs ?? 15_000),
+      ]);
+      try {
+        const hits = await backend.search(query, 5, signal);
+        if (hits.length === 0)
+          return { status: "ok", output: "No results.", truncated: false };
+        return { status: "ok", ...clipOutput(formatSearchHits(hits), 20_000) };
+      } catch (e) {
+        if (ctx.signal.aborted)
+          return toolError("cancelled", "The search was cancelled.");
+        if (signal.aborted)
+          return toolError("timeout", "The search timed out.");
+        if (e instanceof SearchError && e.code === "rate_limited") {
+          return toolError(
+            "rate_limited",
+            "The free web search service is temporarily rate-limited. Try again shortly or add a Tavily or Exa key in Settings → Vault.",
+          );
+        }
+        return toolError("capability_failed", "the search failed");
+      }
+    },
   };
 }
 

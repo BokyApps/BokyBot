@@ -2340,6 +2340,13 @@ export class HubClient {
   ): Promise<ResultOf<typeof ClientToHub, "capability.set">> {
     return this.#request("capability.set", params);
   }
+  capabilityWebSearchOverrideSet(
+    overrideNative: boolean,
+  ): Promise<ResultOf<typeof ClientToHub, "capability.webSearchOverride.set">> {
+    return this.#request("capability.webSearchOverride.set", {
+      overrideNative,
+    });
+  }
   capabilityTest(
     params: ParamsIn<typeof ClientToHub, "capability.test">,
   ): Promise<ResultOf<typeof ClientToHub, "capability.test">> {
