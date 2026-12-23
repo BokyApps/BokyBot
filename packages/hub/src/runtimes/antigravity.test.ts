@@ -6699,4 +6699,274 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     ]);
     await session.close();
   });
+
+  test("models() probes per-model thought_level across all offered models even after openSession cached one model", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const acpDir = join(
+      dataDir,
+      "runtimes",
+      "antigravity",
+      "home",
+      "antigravity-acp",
+    );
+    await mkdir(acpDir, { recursive: true });
+    await writeFile(join(acpDir, "antigravity-oauth-token"), "tok");
+
+    const levelsByModel: Record<string, string[]> = {
+      "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+      "gemini-4-carbon": ["low", "medium", "high"],
+      "gemini-helium": ["low", "medium", "high", "xhigh"],
+      "gemini-pro-orchestrator": [],
+    };
+    const modelOptions = [
+      { value: "gemini-4-neon", name: "Gemini Neon" },
+      { value: "gemini-4-carbon", name: "Gemini Carbon" },
+      { value: "gemini-helium", name: "Gemini Helium" },
+      { value: "gemini-pro-orchestrator", name: "Orchestrator" },
+    ];
+    const configFor = (current: string) => {
+      const levels = levelsByModel[current] ?? [];
+      return [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: current,
+          options: modelOptions,
+        },
+        ...(levels.length
+          ? [
+              {
+                id: "thought_level",
+                name: "Thinking Level",
+                category: "thought_level",
+                type: "select",
+                currentValue: "high",
+                options: levels.map((v) => ({ value: v, name: v })),
+              },
+            ]
+          : []),
+      ];
+    };
+
+    let spawns = 0;
+    const probeSwitches: string[] = [];
+    let current = "gemini-4-neon";
+    const { spawn: baseSpawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          current = "gemini-4-neon";
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              sessionId: `sess-probe-${spawns}`,
+              configOptions: configFor(current),
+            },
+          });
+        } else if (frame.method === "session/set_config_option") {
+          const params = frame.params as {
+            configId?: string;
+            value?: string;
+          };
+          if (params.configId === "model" && params.value) {
+            current = params.value;
+            if (spawns === 2) probeSwitches.push(current);
+          }
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { configOptions: configFor(current) },
+          });
+        }
+      },
+    });
+    const spawn: AcpSpawn = (args) => {
+      spawns++;
+      return baseSpawn(args);
+    };
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+
+    // 1) A regular session opens on gemini-4-neon first, populating a partial catalog.
+    const session = await rt.openSession(
+      makeSpec(cwd, { model: "gemini-4-neon", reasoning: "high" }),
+    );
+    await session.close();
+    expect(spawns).toBe(1);
+
+    // 2) models() still probes all unprobed models (gemini-helium, carbon, orchestrator)
+    // and restores the initial model before closing.
+    const first = await rt.models?.();
+    expect(spawns).toBe(2);
+    expect(probeSwitches).toEqual([
+      "gemini-4-carbon",
+      "gemini-helium",
+      "gemini-pro-orchestrator",
+      "gemini-4-neon",
+    ]);
+    expect(first).toEqual([
+      {
+        id: "gemini-4-neon",
+        label: "Gemini Neon",
+        reasoning: ["low", "medium", "high", "xhigh"],
+      },
+      {
+        id: "gemini-4-carbon",
+        label: "Gemini Carbon",
+        reasoning: ["low", "medium", "high"],
+      },
+      {
+        id: "gemini-helium",
+        label: "Gemini Helium",
+        reasoning: ["low", "medium", "high", "xhigh"],
+      },
+      {
+        id: "gemini-pro-orchestrator",
+        label: "Orchestrator",
+        reasoning: [],
+      },
+    ]);
+
+    // 3) Subsequent models() call returns the full probed catalog without re-spawning.
+    const second = await rt.models?.();
+    expect(spawns).toBe(2);
+    expect(second).toEqual(first);
+  });
+
+  test("models() keeps discovered thought_level entries when one model switch errors during probe", async () => {
+    const dataDir = await tempDir();
+    const acpDir = join(
+      dataDir,
+      "runtimes",
+      "antigravity",
+      "home",
+      "antigravity-acp",
+    );
+    await mkdir(acpDir, { recursive: true });
+    await writeFile(join(acpDir, "antigravity-oauth-token"), "tok");
+
+    const modelOptions = [
+      { value: "gemini-4-neon", name: "Gemini Neon" },
+      { value: "broken-model", name: "Broken" },
+      { value: "gemini-helium", name: "Gemini Helium" },
+    ];
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              sessionId: "sess-partial-probe",
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "gemini-4-neon",
+                  options: modelOptions,
+                },
+                {
+                  id: "thought_level",
+                  category: "thought_level",
+                  currentValue: "high",
+                  options: [{ value: "low" }, { value: "high" }],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/set_config_option") {
+          const params = frame.params as { value?: string };
+          if (params.value === "broken-model") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: { code: -32602, message: "model unavailable" },
+            });
+            return;
+          }
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: params.value ?? "gemini-4-neon",
+                  options: modelOptions,
+                },
+                {
+                  id: "thought_level",
+                  category: "thought_level",
+                  currentValue: "high",
+                  options: [
+                    { value: "low" },
+                    { value: "medium" },
+                    { value: "high" },
+                    { value: "xhigh" },
+                  ],
+                },
+              ],
+            },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+
+    const models = await rt.models?.();
+    expect(models).toEqual([
+      { id: "gemini-4-neon", label: "Gemini Neon", reasoning: ["low", "high"] },
+      { id: "broken-model", label: "Broken", reasoning: [] },
+      {
+        id: "gemini-helium",
+        label: "Gemini Helium",
+        reasoning: ["low", "medium", "high", "xhigh"],
+      },
+    ]);
+  });
 });

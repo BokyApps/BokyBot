@@ -1260,6 +1260,10 @@ export function antigravityRuntime(
     options.pruneGraceMs ?? DEFAULT_ANTIGRAVITY_PRUNE_GRACE_MS;
   const catalogs = new Map<string, RuntimeModel[]>();
   const reasoningByModel = new Map<string, string[]>();
+  const probedModels = new Map<string, Set<string>>();
+  const probing = new Map<string, Promise<RuntimeModel[]>>();
+  const MAX_PROBED_MODELS = 64;
+  const MODEL_PROBE_SWITCH_MS = 5_000;
 
   async function maintainAntigravityStorage(
     home: string,
@@ -1455,89 +1459,170 @@ export function antigravityRuntime(
   };
 
   async function probeModels(accountId: string): Promise<RuntimeModel[]> {
-    const install = await options.detect();
-    if (
-      !verifiedAntigravityInstall(install) ||
-      accountId !== ANTIGRAVITY_ACCOUNT
-    )
-      return [];
-    const dirs = accountDirs(options.dataDir, "antigravity", accountId);
-    if (!(await antigravitySignedIn(dirs.home))) return [];
-    const coordinator = getAccountCoordinator(dirs.home);
-    try {
-      return await coordinator.withSessionOpenGate(
-        async () => {
-          await prepareAntigravityProfile(dirs.home);
-          const probeCwd = await mkdtemp(join(tmpdir(), "boky-agy-probe-"));
-          const tempDir = await makeSessionTemp(dirs.home);
-          let transport: AcpTransport | undefined;
-          let probeSessionId: string | undefined;
-          try {
-            transport = spawnAcp(install, dirs.home, probeCwd, tempDir);
-            const rpc = connect(transport, {
-              request: () => Promise.reject(new Error("unsupported")),
-              notify: () => {},
-            });
-            const init = AcpInit.parse(
-              await rpc.request(
-                "initialize",
-                {
-                  protocolVersion: ACP_PROTOCOL_VERSION,
-                  clientCapabilities: {
-                    fs: { readTextFile: false, writeTextFile: false },
-                    terminal: false,
+    const existing = probing.get(accountId);
+    if (existing) return existing;
+    let run: Promise<RuntimeModel[]> | undefined;
+    run = (async (): Promise<RuntimeModel[]> => {
+      const install = await options.detect();
+      if (
+        !verifiedAntigravityInstall(install) ||
+        accountId !== ANTIGRAVITY_ACCOUNT
+      )
+        return [];
+      const dirs = accountDirs(options.dataDir, "antigravity", accountId);
+      if (!(await antigravitySignedIn(dirs.home))) return [];
+      const coordinator = getAccountCoordinator(dirs.home);
+      try {
+        return await coordinator.withSessionOpenGate(
+          async () => {
+            await prepareAntigravityProfile(dirs.home);
+            const probeCwd = await mkdtemp(join(tmpdir(), "boky-agy-probe-"));
+            const tempDir = await makeSessionTemp(dirs.home);
+            let transport: AcpTransport | undefined;
+            let probeSessionId: string | undefined;
+            try {
+              transport = spawnAcp(install, dirs.home, probeCwd, tempDir);
+              const rpc = connect(transport, {
+                request: () => Promise.reject(new Error("unsupported")),
+                notify: () => {},
+              });
+              const init = AcpInit.parse(
+                await rpc.request(
+                  "initialize",
+                  {
+                    protocolVersion: ACP_PROTOCOL_VERSION,
+                    clientCapabilities: {
+                      fs: { readTextFile: false, writeTextFile: false },
+                      terminal: false,
+                    },
+                    clientInfo: ANTIGRAVITY_CLIENT_INFO,
                   },
-                  clientInfo: ANTIGRAVITY_CLIENT_INFO,
-                },
-                AbortSignal.timeout(setupMs),
-              ),
-            );
-            if (init.protocolVersion !== ACP_PROTOCOL_VERSION) return [];
-            await rpc.request(
-              "authenticate",
-              { methodId: "oauth-personal" },
-              AbortSignal.timeout(setupMs),
-            );
-            const created = AcpCreated.parse(
+                  AbortSignal.timeout(setupMs),
+                ),
+              );
+              if (init.protocolVersion !== ACP_PROTOCOL_VERSION) return [];
               await rpc.request(
-                "session/new",
-                { cwd: probeCwd, mcpServers: [] },
+                "authenticate",
+                { methodId: "oauth-personal" },
                 AbortSignal.timeout(setupMs),
-              ),
-            );
-            probeSessionId = created.sessionId;
-            const list = extractAcpModels(
-              created.configOptions,
-              created.models,
-              reasoningByModel,
-            );
-            if (list.length) catalogs.set(accountId, list);
-            return list;
-          } finally {
-            await transport?.close();
-            if (probeSessionId) {
-              const root = await antigravityProfileRoot(dirs.home);
-              const convDir = root
-                ? await antigravityManagedPath(
-                    root,
-                    CONVERSATION_SEGMENTS,
-                    "directory",
-                  )
-                : undefined;
-              if (convDir)
-                await removeConversationDbBundle(convDir.path, probeSessionId);
+              );
+              const created = AcpCreated.parse(
+                await rpc.request(
+                  "session/new",
+                  { cwd: probeCwd, mcpServers: [] },
+                  AbortSignal.timeout(setupMs),
+                ),
+              );
+              probeSessionId = created.sessionId;
+              extractAcpModels(
+                created.configOptions,
+                created.models,
+                reasoningByModel,
+              );
+              const mOpt = acpModelOption(created.configOptions);
+              const initialModel =
+                typeof mOpt?.currentValue === "string"
+                  ? mOpt.currentValue
+                  : undefined;
+              const choices = flattenChoices(mOpt).slice(0, MAX_PROBED_MODELS);
+              if (mOpt && choices.length > 0) {
+                const probeDeadline = now() + setupMs;
+                let switched = false;
+                for (const choice of choices) {
+                  if (choice.value === initialModel) continue;
+                  const remainingMs = probeDeadline - now();
+                  if (remainingMs <= 0) break;
+                  try {
+                    const res = AcpConfigured.parse(
+                      await rpc.request(
+                        "session/set_config_option",
+                        {
+                          sessionId: probeSessionId,
+                          configId: mOpt.id,
+                          value: choice.value,
+                        },
+                        AbortSignal.timeout(
+                          Math.min(remainingMs, MODEL_PROBE_SWITCH_MS),
+                        ),
+                      ),
+                    );
+                    switched = true;
+                    if (res?.configOptions) {
+                      extractAcpModels(
+                        res.configOptions,
+                        created.models,
+                        reasoningByModel,
+                      );
+                    }
+                  } catch {
+                    // Best effort: keep reasoning levels already discovered for other models.
+                  }
+                }
+                if (switched && initialModel) {
+                  const remainingMs = probeDeadline - now();
+                  if (remainingMs > 0) {
+                    await rpc
+                      .request(
+                        "session/set_config_option",
+                        {
+                          sessionId: probeSessionId,
+                          configId: mOpt.id,
+                          value: initialModel,
+                        },
+                        AbortSignal.timeout(
+                          Math.min(remainingMs, MODEL_PROBE_SWITCH_MS),
+                        ),
+                      )
+                      .catch(() => {});
+                  }
+                }
+              }
+              const list = extractAcpModels(
+                created.configOptions,
+                created.models,
+                reasoningByModel,
+              );
+              if (list.length) {
+                catalogs.set(accountId, list);
+                probedModels.set(accountId, new Set(list.map((m) => m.id)));
+              }
+              return list;
+            } finally {
+              await transport?.close();
+              if (probeSessionId) {
+                const root = await antigravityProfileRoot(dirs.home);
+                const convDir = root
+                  ? await antigravityManagedPath(
+                      root,
+                      CONVERSATION_SEGMENTS,
+                      "directory",
+                    )
+                  : undefined;
+                if (convDir)
+                  await removeConversationDbBundle(
+                    convDir.path,
+                    probeSessionId,
+                  );
+              }
+              await rm(probeCwd, { recursive: true, force: true }).catch(
+                () => {},
+              );
+              await rm(tempDir, { recursive: true, force: true }).catch(
+                () => {},
+              );
             }
-            await rm(probeCwd, { recursive: true, force: true }).catch(
-              () => {},
-            );
-            await rm(tempDir, { recursive: true, force: true }).catch(() => {});
-          }
-        },
-        { signal: AbortSignal.timeout(setupMs), priority: 2 },
-      );
-    } catch {
-      return [];
-    }
+          },
+          { signal: AbortSignal.timeout(setupMs), priority: 2 },
+        );
+      } catch {
+        return [];
+      } finally {
+        if (run !== undefined && probing.get(accountId) === run)
+          probing.delete(accountId);
+      }
+    })();
+    probing.set(accountId, run);
+    return run;
   }
 
   async function openSession(spec: SessionSpec): Promise<RuntimeSession> {
@@ -2375,9 +2460,17 @@ export function antigravityRuntime(
     },
     models: async (accountId = ANTIGRAVITY_ACCOUNT) => {
       const cached = catalogs.get(accountId);
+      const probed = probedModels.get(accountId);
+      if (cached?.length && probed && cached.every((m) => probed.has(m.id))) {
+        return cached.map((m) => ({ ...m, reasoning: [...m.reasoning] }));
+      }
+      const fresh = await probeModels(accountId);
+      if (fresh.length) {
+        return fresh.map((m) => ({ ...m, reasoning: [...m.reasoning] }));
+      }
       return cached?.length
-        ? cached.map((m) => ({ ...m }))
-        : probeModels(accountId);
+        ? cached.map((m) => ({ ...m, reasoning: [...m.reasoning] }))
+        : [];
     },
     usage: async () => {
       const startedAt = now();

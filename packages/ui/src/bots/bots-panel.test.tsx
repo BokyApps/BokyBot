@@ -1045,6 +1045,128 @@ describe("OB-41 a bot's backup brain", () => {
       reasoning: "medium",
     });
   });
+
+  test("shows and saves default reasoning pickers for both Gemini Helium (Antigravity) and Command Code backup brain", async () => {
+    const b = bot({
+      brain: {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "default",
+        model: "gemini-helium",
+      },
+      backupBrain: {
+        kind: "harness",
+        runtimeId: "commandcode",
+        accountId: "default",
+        model: "deepseek/deepseek-v4.1-flash",
+      },
+    });
+    const { q, save, updated } = panel({
+      bots: [b],
+      editing: b.id,
+      providers: [p],
+      open: ["brain"],
+      request: (async (method: string) => {
+        if (method !== "brain.list") throw new Error("not served");
+        return {
+          brains: [
+            {
+              id: "harness:antigravity:default",
+              ref: {
+                kind: "harness",
+                runtimeId: "antigravity",
+                accountId: "default",
+              },
+              label: "Antigravity",
+              account: "Personal",
+              ready: true,
+              models: [
+                {
+                  id: "gemini-helium",
+                  label: "Gemini Helium",
+                  reasoning: ["low", "medium", "high", "xhigh"],
+                },
+              ],
+            },
+            {
+              id: "harness:commandcode:default",
+              ref: {
+                kind: "harness",
+                runtimeId: "commandcode",
+                accountId: "default",
+              },
+              label: "Command Code",
+              account: "default",
+              ready: true,
+              models: [
+                {
+                  id: "deepseek/deepseek-v4.1-flash",
+                  label: "deepseek/deepseek-v4.1-flash",
+                  reasoning: ["off", "low", "high", "max"],
+                },
+              ],
+            },
+          ],
+          default: null,
+        };
+      }) as HubClient["request"],
+    });
+
+    const backupSection = q.getByRole("group", { name: "Backup brain" });
+    await rtl.waitFor(() => {
+      const selects = q.getAllByLabelText("Reasoning") as HTMLSelectElement[];
+      expect(selects).toHaveLength(2);
+      expect([...(selects[0]?.options ?? [])].map((o) => o.value)).toEqual([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]);
+      expect(selects[0]?.value).toBe("high");
+      const backupSelect = rtl
+        .within(backupSection)
+        .getByLabelText("Reasoning") as HTMLSelectElement;
+      expect([...backupSelect.options].map((o) => o.value)).toEqual([
+        "off",
+        "low",
+        "high",
+        "max",
+      ]);
+      expect(backupSelect.value).toBe("high");
+    });
+
+    const primaryReasoning = q.getAllByLabelText(
+      "Reasoning",
+    )[0] as HTMLSelectElement;
+    const backupReasoning = rtl
+      .within(backupSection)
+      .getByLabelText("Reasoning") as HTMLSelectElement;
+    await rtl.act(async () => {
+      rtl.fireEvent.change(primaryReasoning, { target: { value: "medium" } });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(backupReasoning, { target: { value: "low" } });
+    });
+    await rtl.waitFor(() => {
+      expect(primaryReasoning.value).toBe("medium");
+      expect(backupReasoning.value).toBe("low");
+    });
+    await save();
+    expect(updated[0]?.brain).toEqual({
+      kind: "harness",
+      runtimeId: "antigravity",
+      accountId: "default",
+      model: "gemini-helium",
+      reasoning: "medium",
+    });
+    expect(updated[0]?.backupBrain).toEqual({
+      kind: "harness",
+      runtimeId: "commandcode",
+      accountId: "default",
+      model: "deepseek/deepseek-v4.1-flash",
+      reasoning: "low",
+    });
+  });
 });
 
 describe("OB-41b the tools catalogue", () => {

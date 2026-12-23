@@ -33,7 +33,8 @@ const DEFAULT_API_EFFORTS: readonly ReasoningEffort[] = [
   "xhigh",
 ];
 
-const EFFORT_LABELS: Record<ReasoningEffort, string> = {
+const EFFORT_LABELS: Record<string, string> = {
+  off: "Off",
   none: "None",
   minimal: "Minimal",
   low: "Low",
@@ -43,7 +44,8 @@ const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   max: "Max",
 };
 
-const EFFORT_SHORT: Record<ReasoningEffort, string> = {
+const EFFORT_SHORT: Record<string, string> = {
+  off: "off",
   none: "none",
   minimal: "min",
   low: "low",
@@ -54,15 +56,11 @@ const EFFORT_SHORT: Record<ReasoningEffort, string> = {
 };
 
 function effortLabel(effort: string): string {
-  return effort in EFFORT_LABELS
-    ? EFFORT_LABELS[effort as ReasoningEffort]
-    : effort;
+  return EFFORT_LABELS[effort] ?? effort;
 }
 
 function effortShort(effort: string): string {
-  return effort in EFFORT_SHORT
-    ? EFFORT_SHORT[effort as ReasoningEffort]
-    : effort;
+  return EFFORT_SHORT[effort] ?? effort;
 }
 
 export interface ComposerPillDisplay {

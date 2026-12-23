@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotId, ConversationId } from "@bokybot/protocol";
@@ -12,6 +19,7 @@ import {
   commandcodeSupported,
   commandcodeWindows,
   hookPolicy,
+  parseCommandcodeCatalogEfforts,
   parseCommandcodeModels,
   resetCommandcodeConfig,
 } from "./commandcode.ts";
@@ -1007,5 +1015,119 @@ describe("OB-29 Command Code parsing", () => {
         reasoning: [],
       },
     ]);
+  });
+
+  test("parseCommandcodeCatalogEfforts + models() read per-model reasoningEfforts from the local catalog cache (ignoring symlinks)", async () => {
+    const rawCatalog = {
+      body: {
+        data: [
+          {
+            id: "deepseek/deepseek-v4.1-flash",
+            reasoningEfforts: ["off", "low", "high", "max"],
+          },
+          {
+            id: "moonshotai/Kimi-K3.1-Pro",
+            reasoningEfforts: ["low", "medium", "high", "INVALID LEVEL"],
+          },
+          {
+            id: "google/gemini-helium",
+            reasoningEfforts: ["low", "medium", "high", "xhigh"],
+          },
+        ],
+      },
+    };
+    const parsedEfforts = parseCommandcodeCatalogEfforts(rawCatalog);
+    expect(parsedEfforts.get("deepseek/deepseek-v4.1-flash")).toEqual([
+      "off",
+      "low",
+      "high",
+      "max",
+    ]);
+    expect(parsedEfforts.get("moonshotai/kimi-k3.1-pro")).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+
+    const { adapter, dataDir } = await setup(
+      {},
+      {
+        run: async () => ({
+          code: 0,
+          stdout: [
+            "deepseek/deepseek-v4.1-flash   fast hybrid-attention reasoning",
+            "moonshotai/kimi-k3.1-pro       frontier reasoning",
+            "google/gemini-helium           fast reasoning",
+            "plain/no-effort-model          no effort metadata",
+          ].join("\n"),
+        }),
+      },
+    );
+    const cacheDir = join(
+      accountDirs(dataDir, "commandcode", "default").home,
+      ".commandcode",
+      "cache",
+      "model-catalog",
+      "v1",
+    );
+    await mkdir(cacheDir, { recursive: true });
+    await writeFile(
+      join(cacheDir, "catalog-live.json"),
+      JSON.stringify(rawCatalog),
+    );
+    const outsideFile = join(dataDir, "outside.json");
+    await writeFile(
+      outsideFile,
+      JSON.stringify({
+        body: {
+          data: [
+            { id: "plain/no-effort-model", reasoningEfforts: ["low", "high"] },
+          ],
+        },
+      }),
+    );
+    await symlink(outsideFile, join(cacheDir, "catalog-symlink.json"));
+
+    const models = await adapter.models?.("default");
+    expect(models).toEqual([
+      {
+        id: "deepseek/deepseek-v4.1-flash",
+        label: "deepseek/deepseek-v4.1-flash — fast hybrid-attention reasoning",
+        reasoning: ["off", "low", "high", "max"],
+      },
+      {
+        id: "moonshotai/kimi-k3.1-pro",
+        label: "moonshotai/kimi-k3.1-pro — frontier reasoning",
+        reasoning: ["low", "medium", "high"],
+      },
+      {
+        id: "google/gemini-helium",
+        label: "google/gemini-helium — fast reasoning",
+        reasoning: ["low", "medium", "high", "xhigh"],
+      },
+      {
+        id: "plain/no-effort-model",
+        label: "plain/no-effort-model — no effort metadata",
+        reasoning: [],
+      },
+    ]);
+  });
+
+  test("canonical reasoning 'none' maps to Command Code's '--effort off'", async () => {
+    const { adapter, spec, launched } = await setup();
+    const session = await adapter.openSession(
+      spec(undefined, {
+        model: "deepseek/deepseek-v4.1-flash",
+        reasoning: "none",
+      }),
+    );
+    await collect(
+      session.turn({ text: "hello" }, new AbortController().signal),
+    );
+    const argv = launched[0] ?? [];
+    expect(argv).toContain("--effort");
+    const idx = argv.indexOf("--effort");
+    expect(argv[idx + 1]).toBe("off");
+    await session.close();
   });
 });

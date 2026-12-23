@@ -2,7 +2,14 @@
  * OB-29: Command Code headless CLI brain (`commandcode -p --output-format json`).
  * Preserves auth.json and session transcripts; maps exit codes to fixed Hub-authored errors (INV-07).
  */
-import { lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import type { BotId, Risk } from "@bokybot/protocol";
 import { z } from "zod";
@@ -32,6 +39,9 @@ import { ratioPercent } from "./usage-store.ts";
 
 const MAX_LINE = 1024 * 1024;
 const MAX_TOOL_OUTPUT = 16 * 1024;
+const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
+const MAX_CATALOG_FILES = 16;
+const REASONING_LEVEL = /^[a-z][a-z0-9_-]{0,31}$/;
 const API = "https://api.commandcode.ai";
 const MIN_VERSION = [1, 96, 0] as const;
 export const COMMANDCODE_MIN_VERSION = MIN_VERSION.join(".");
@@ -73,7 +83,92 @@ export interface CommandcodeRuntimeOptions {
   hookScript?: string;
 }
 
-export function parseCommandcodeModels(stdout: string): RuntimeModel[] {
+export function parseCommandcodeCatalogEfforts(
+  raw: unknown,
+): Map<string, string[]> {
+  const efforts = new Map<string, string[]>();
+  const root = asRecord(raw);
+  const body = asRecord(root.body);
+  const list = Array.isArray(body.data)
+    ? body.data
+    : Array.isArray(root.data)
+      ? root.data
+      : [];
+  for (const item of list.slice(0, 2000)) {
+    const rec = asRecord(item);
+    const id = asString(rec.id)?.trim();
+    if (!id || !Array.isArray(rec.reasoningEfforts)) continue;
+    const levels: string[] = [];
+    for (const rawLevel of rec.reasoningEfforts) {
+      if (typeof rawLevel !== "string") continue;
+      const level = rawLevel.trim();
+      if (REASONING_LEVEL.test(level) && !levels.includes(level)) {
+        levels.push(level);
+        if (levels.length >= 16) break;
+      }
+    }
+    if (!levels.length) continue;
+    efforts.set(id.toLowerCase(), levels);
+    if (Array.isArray(rec.aliases)) {
+      for (const alias of rec.aliases.slice(0, 16)) {
+        if (typeof alias !== "string") continue;
+        const key = alias.trim().toLowerCase();
+        if (key && !efforts.has(key)) efforts.set(key, [...levels]);
+      }
+    }
+  }
+  return efforts;
+}
+
+async function readCommandcodeCatalogEfforts(
+  accountHome: string,
+): Promise<Map<string, string[]>> {
+  const merged = new Map<string, string[]>();
+  try {
+    let dir = accountHome;
+    for (const seg of [".commandcode", "cache", "model-catalog", "v1"]) {
+      dir = join(dir, seg);
+      const st = await lstat(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return merged;
+    }
+    const entries = await readdir(dir);
+    const files: { path: string; mtimeMs: number }[] = [];
+    for (const name of entries) {
+      if (!name.startsWith("catalog-") || !name.endsWith(".json")) continue;
+      const filePath = join(dir, name);
+      const st = await lstat(filePath).catch(() => undefined);
+      if (
+        !st ||
+        st.isSymbolicLink() ||
+        !st.isFile() ||
+        st.size > MAX_CATALOG_BYTES
+      )
+        continue;
+      files.push({ path: filePath, mtimeMs: st.mtimeMs });
+    }
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const file of files.slice(0, MAX_CATALOG_FILES)) {
+      try {
+        const parsed = parseCommandcodeCatalogEfforts(
+          JSON.parse(await readFile(file.path, "utf8")),
+        );
+        for (const [id, levels] of parsed) {
+          if (!merged.has(id)) merged.set(id, levels);
+        }
+      } catch {
+        // Ignore corrupt or unreadable cache files.
+      }
+    }
+  } catch {
+    // Missing model-catalog cache: fall back to empty reasoning levels.
+  }
+  return merged;
+}
+
+export function parseCommandcodeModels(
+  stdout: string,
+  efforts?: ReadonlyMap<string, readonly string[]>,
+): RuntimeModel[] {
   const models: RuntimeModel[] = [];
   for (const rawLine of stdout.split("\n").slice(0, 2000)) {
     const line = rawLine
@@ -89,10 +184,11 @@ export function parseCommandcodeModels(stdout: string): RuntimeModel[] {
       );
     if (m?.[1]) {
       const desc = m[2]?.trim();
+      const foundEfforts = efforts?.get(m[1].toLowerCase());
       models.push({
         id: m[1],
         ...(desc ? { label: `${m[1]} — ${desc}` } : {}),
-        reasoning: [],
+        reasoning: foundEfforts ? [...foundEfforts] : [],
       });
     }
   }
@@ -472,6 +568,7 @@ export function commandcodeRuntime(
         ),
       ].join("\n\n");
       handedOff = true;
+      const cliEffort = reasoning === "none" ? "off" : reasoning;
       const argv = [
         install.path as string,
         "-p",
@@ -482,7 +579,7 @@ export function commandcodeRuntime(
         "--no-skills",
         "--yolo",
         ...(model ? ["-m", model] : []),
-        ...(reasoning ? ["--effort", reasoning] : []),
+        ...(cliEffort ? ["--effort", cliEffort] : []),
         ...(resumeId ? ["--resume", resumeId] : []),
       ];
       const child = spawn(argv, {
@@ -670,13 +767,16 @@ export function commandcodeRuntime(
     async models(accountId = "default") {
       const install = await options.detect();
       if (!install.path) return [];
-      await mkdir(home(accountId), { recursive: true, mode: 0o700 });
+      const accountHome = home(accountId);
+      await mkdir(accountHome, { recursive: true, mode: 0o700 });
       const out = await runCli(
         [install.path, "--list-models"],
         env(accountId),
         20_000,
       );
-      return out?.code === 0 ? parseCommandcodeModels(out.stdout) : [];
+      if (out?.code !== 0) return [];
+      const efforts = await readCommandcodeCatalogEfforts(accountHome);
+      return parseCommandcodeModels(out.stdout, efforts);
     },
     async usage(): Promise<RuntimeUsage | null> {
       let key: unknown;

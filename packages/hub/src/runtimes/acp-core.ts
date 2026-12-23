@@ -241,20 +241,19 @@ export function extractAcpModels(
   const levels = flattenChoices(tOpt).map((c) => c.value);
   const current =
     typeof mOpt?.currentValue === "string" ? mOpt.currentValue : undefined;
-  if (knownReasoning && current && levels.length)
-    knownReasoning.set(current, levels);
+  if (knownReasoning && current && mOpt) knownReasoning.set(current, levels);
   const choices = flattenChoices(mOpt);
   if (choices.length)
     return choices.map((c) => ({
       id: c.value,
       ...(c.name ? { label: c.name } : {}),
-      reasoning: knownReasoning?.get(c.value) ?? [],
+      reasoning: [...(knownReasoning?.get(c.value) ?? [])],
     }));
   if (offered)
     return offered.availableModels.map((m) => ({
       id: m.modelId,
       ...(m.name ? { label: m.name } : {}),
-      reasoning: knownReasoning?.get(m.modelId) ?? [],
+      reasoning: [...(knownReasoning?.get(m.modelId) ?? [])],
     }));
   return [];
 }
