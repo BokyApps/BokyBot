@@ -1067,6 +1067,8 @@ const NO_TARGET: Record<string, string> = {
     "a page of the caller's own wiki by name; cross-user tested in memory-screen.test (OB-30)",
   "wiki.write":
     "writes the caller's own wiki only; cross-user tested in memory-screen.test (OB-30)",
+  "wiki.pin":
+    "pins/unpins pages in the caller's own wiki only; cross-user tested in memory-screen.test",
   "wiki.delete":
     "deletes from the caller's own wiki only; cross-user and stale revision tested in memory-screen.test (OB-54)",
   "wiki.folder.rename":

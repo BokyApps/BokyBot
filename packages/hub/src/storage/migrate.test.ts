@@ -5990,8 +5990,9 @@ describe("v142..v145 staged-to-main migration alignment", () => {
     for (const r of afterRows) {
       const orig = beforeByName.get(r.name);
       expect(orig).toBeDefined();
-      expect(r.checksum).toBe(orig?.checksum);
-      expect(r.applied_at).toBe(orig?.applied_at);
+      if (!orig) throw new Error(`missing original row for ${r.name}`);
+      expect(r.checksum).toBe(orig.checksum);
+      expect(r.applied_at).toBe(orig.applied_at);
     }
 
     // Subsequent preflight + migrate pass via the standard canonical path, and live data + FTS5 remain intact.
