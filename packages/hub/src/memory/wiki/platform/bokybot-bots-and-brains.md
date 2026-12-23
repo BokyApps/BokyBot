@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
-summary: "What a bot is, what a brain is, and how to change either"
-updated: "2026-12-22"
+summary: "Bots, API and harness brains, live model discovery, per-task routing, subtask guardrails, swarms, and Backup Brain failover"
+updated: "2026-12-23"
 sources: []
 ---
 # Bots and brains
@@ -119,6 +119,49 @@ a fresh session with a summary of the earlier messages, and `history_search`, `h
 and `history_read` have the rest (including across past conversations). A Grok chat that resumes keeps the rules it started with, so a changed bot shows
 up there in a new chat.
 
+## Live model discovery, per-task routing, and subtask guardrails
+
+- **Live model and effort discovery (never hardcoded):** Providers and harnesses query
+  available chat models and per-model reasoning effort levels live (filtering out non-chat,
+  decision-only, and retired models, and probing per-model effort levels for Antigravity and
+  Command Code). Results are cached briefly and refreshed on sign-in, install, or explicit
+  refresh.
+- **Per-task brain, model, and effort override:** When spawning a background task
+  (`task_spawn` or `task.create`), the owner or a bot can specify a `brain`, `model`, and
+  `reasoning` level for that task thread alone. Overrides are strictly owner-only, never
+  mutate the bot's saved settings, never enable a disabled runtime, and never escalate an
+  API-only bot into a harness runtime with native local tools.
+- **Per-brain subtask toggles & Downgrade-Free policy:** Each brain card in **Settings →
+  Brains** exposes **Allow subtask models**, **Allow other brains**, and **Allow swarm**:
+  - **Downgrade Free:** Choosing the same brain with the same or a cheaper/lighter model
+    (within the same model family or lower price tier) and non-higher reasoning effort is
+    always allowed automatically with no prompt.
+  - **Upgrade or unknown tier asks approval:** Picking a pricier/larger model, higher
+    reasoning effort, or an unrecognized cost tier on the same brain runs automatically only
+    when **Allow subtask models** is on; otherwise it shows a user approval card naming the
+    exact proposed brain, model, and effort.
+  - **Cross-brain asks approval:** Routing a task to a different brain, account, or provider
+    runs automatically only when **Allow other brains** is on; otherwise it asks the user
+    first.
+  - **Swarm control:** **Allow swarm** controls whether background tasks on that brain may
+    spawn multiple parallel subagents or at most one focused worker.
+
+## Pre-output fallback, self-healing retries, and Backup Brain failover
+
+- **Pre-output API fallback:** Before any output token is emitted, an API run can make up to
+  2 fallback hops across eligible models on rate limits (429), timeouts, provider errors, or
+  HTTP 5xx. It never switches on `bad_key`, after output starts, or from a `:free` model
+  to a paid model.
+- **Background task self-healing & Backup Brain failover:** Background tasks classify errors
+  fail-closed (user stops, denied approvals, policy/safety blocks, and budget exhaustion are
+  never retried). Transient errors retry up to 2 times on the primary brain (`15 s`, `45 s`
+  backoff), resetting a bloated or poisoned session when needed. On hard provider errors
+  (quota/429, auth/401/403, unavailable/404) or once primary retries exhaust, the task
+  automatically fails over to the bot's (or Hub's) configured **Backup Brain** (up to 1
+  backup retry; 4 recoveries max) with a sanitized, fenced continuation summary. Failover
+  never relaxes sandbox, devices, tools, approvals, or sticky taint, and never uses
+  Antigravity (see [[bokybot-tasks]]).
+
 ## What a bot may do
 
 A bot is offered only the tools it enables, and only on the devices it is allowed to reach.
@@ -143,6 +186,7 @@ group conversation's turn to another participant.
 
 ## Related
 
+- [[bokybot-tasks]]
 - [[bokybot-capabilities]]
 - [[bokybot-boss]]
 - [[bokybot-settings]]

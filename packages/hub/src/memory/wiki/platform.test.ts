@@ -35,6 +35,8 @@ const EXPECTED = [
   "bokybot-overview",
   "bokybot-settings",
   "bokybot-subscriptions-and-usage",
+  "bokybot-tasks",
+  "bokybot-updates-and-architecture",
   "bokybot-vault",
   "bokybot-wiki-guide",
 ] as const;

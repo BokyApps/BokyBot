@@ -1,7 +1,7 @@
 ---
 title: "Settings"
 summary: "The Settings sections, the overlay they open in, and where each control lives"
-updated: "2026-12-22"
+updated: "2026-12-23"
 sources: []
 ---
 # Settings
@@ -25,15 +25,22 @@ config, collapsed into sections:
 - **Email** — a Purelymail or AgentMail address for this bot ([[bokybot-email]]).
 - **Messaging Gateways** — outbound-only Telegram, Discord, Slack, WhatsApp, Matrix, and ntfy
   bindings with allowlists and inline approvals ([[bokybot-gateways]]).
-- **Security** — sandbox mode (Sandboxed, Folders, Full access), tool safety (Cautious, Auto,
-  Yolo), device access, and sharing (including a shared bot's memory). Vault access is shown
-  as **coming soon**; it is not configurable yet.
+- **Security & Sharing** — links straight to **Security and Approvals** (where sandbox mode, folder scopes, device access, repository access, and per-device approval modes live) plus bot sharing settings.
 - **Tools and Skills** — what the bot may use.
 - **Avatar**.
 
 **New bot** is on the left. Boss, the primary bot, cannot be deleted; deleting another bot
 deletes every chat with it too, for you and every member it is shared with, and asks first.
 The Hub owner manages the bots; a member sees the ones shared with them.
+
+## Security and Approvals
+
+Unified hub for account-wide approval mode (**Paranoid**, **Auto**, or **Yolo**), per-bot
+sandbox access (**Sandboxed**, **Folders**, or **Full access**), device access, inline
+per-`(bot, device)` approval overrides for Full access bots, repository access, and a link to
+the configured **Approval brain**. Sandboxed and Folders bots run in Yolo inside their
+sandbox automatically (except Hub config changes and `vault_ssh`). See
+[[bokybot-approvals-and-sandboxes]].
 
 ## Brains
 
@@ -42,7 +49,7 @@ the Approval brain, test or enable a provider, and manage capabilities. Each bra
 card in a single column — its logo, its name and a row of labels (subscription or API, Ready
 or its problem, Approvals when used for approvals, bots using it) — and tapping the card opens its actions (Rename,
 Use for approvals on supported signed-in harnesses, the harness's Enabled/Disabled toggle, Update when one is available,
-Sign in or Sign out, Remove; API brains also have Edit and Test). Harnesses are listed like
+Sign in or Sign out, Remove; API brains also have Edit and Test), plus per-brain **Allow swarm**, **Allow subtask models**, and **Allow other brains** toggles for background tasks. Harnesses are listed like
 with like and the API brains last; a card holds its version and install source as one muted
 line. Credentials never come back out of the vault. See [[bokybot-bots-and-brains]],
 [[bokybot-capabilities]] and [[bokybot-subscriptions-and-usage]].
@@ -69,8 +76,7 @@ conversations. See [[bokybot-memory-and-wiki]].
 ## Devices
 
 The devices that have joined this Hub, their online state, the install panel with this Hub's
-commands and downloads, the "pair a device" login form and each device's settings: name,
-approval mode, per-risk policy, bot access, revoke and delete. The owner also manages folder roots
+commands and downloads, the "pair a device" login form and each device's settings: name, online state, revoke and delete (per-bot device access and approval modes live in **Security and Approvals**). The owner also manages folder roots
 here. See [[bokybot-devices-and-remote-agent]].
 
 ## Registry
@@ -111,6 +117,9 @@ device's power asks you first.
 
 ## Related
 
+- [[bokybot-tasks]]
+- [[bokybot-approvals-and-sandboxes]]
+- [[bokybot-updates-and-architecture]]
 - [[bokybot-boss]]
 - [[bokybot-bots-and-brains]]
 - [[bokybot-connectors]]

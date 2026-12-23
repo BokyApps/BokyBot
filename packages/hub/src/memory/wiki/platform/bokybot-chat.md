@@ -1,7 +1,7 @@
 ---
 title: "Chat"
-summary: "Talking to a bot: main and topical chats, arranging the bot list, deleting and expiry, attachments, steering, long runs and the progress check, traces, restart, group chats and X post cards"
-updated: "2026-11-29"
+summary: "Chat threads (main, topical, task, bridge, group), mobile thread indicator, steering, long-run progress checks, traces, attachments, and X post cards"
+updated: "2026-12-23"
 sources: []
 ---
 # Chat
@@ -32,6 +32,22 @@ asking "Delete this chat? This can't be undone." The ✎ and 🗑 buttons show o
 row, and on hover for the others. The main chat is never deleted; use Restart to give it a
 fresh context instead. On a phone, **Chats** in the chat header shows the bot list with that
 bot expanded; **‹ Back to chat** (or the phone's Back) returns to the chat.
+
+## All thread types in BokyBot
+
+Beyond a bot's **Main chat** and expiring **Topical chats**, BokyBot organizes specialized
+conversations into clear thread types so long or automated work never clutters daily chat:
+
+- **Background task threads:** Owner-only threads living in the **Tasks** tab (excluded from
+  the normal Chats list), with live granular progress bars, trace accordions, steering,
+  handoffs, and completion reports delivered back to the originating chat (see
+  [[bokybot-tasks]]).
+- **External Bot Bridge threads:** Dedicated topical threads connecting one external app or
+  bot to a BokyBot conversation.
+- **Group chats:** Multi-bot topical threads coordinated by a lead bot.
+- **Mobile chat header indicator:** On phones, the chat header displays a compact
+  conversation and thread indicator showing the active bot and thread kind (Main, Topic,
+  Task, Bridge, or Group) so you always know which context you are replying in.
 
 ## Resizing the bot list
 
@@ -147,7 +163,7 @@ The same check looks in on a project card's run, and its warning is in that card
 The check **never stops a run**. If you agree it is stuck, press **Stop** (for a card, the
 project's **Stop**). If the Approval brain
 is unavailable, slow or unsure, the check simply adds nothing. What a bot should say when
-asked: "There is no time limit on a run; every 10 minutes the Approval brain checks it is
+asked: "There is no time limit on a run; every 5 minutes the Approval brain checks it is
 still making progress and warns in the trace if it looks stuck, but only you can stop it."
 
 ## The header
@@ -238,6 +254,7 @@ words; if it is unclear, it asks instead of guessing.
 
 ## Related
 
+- [[bokybot-tasks]]
 - [[bokybot-approvals-and-sandboxes]]
 - [[bokybot-memory-and-wiki]]
 - [[bokybot-boss]]

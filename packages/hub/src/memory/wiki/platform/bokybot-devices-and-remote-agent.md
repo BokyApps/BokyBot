@@ -1,7 +1,7 @@
 ---
 title: "Devices and the remote agent"
-summary: "How devices join, what bots can do on them, and what the agent app will add"
-updated: "2026-11-29"
+summary: "How devices join, Windows System Tray & battery-safe installs, Linux/macOS nodes, Computer Use batching, and decoupled SHA-256 node releases"
+updated: "2026-12-23"
 sources: []
 ---
 # Devices and the remote agent
@@ -144,24 +144,64 @@ The Hub only does this for a session that bot opened in this conversation, on a 
 it checks that again on Submit. A routine can't ask. A bot should never ask you to type a
 password into the terminal or paste it into the chat.
 
-## The BokyBot Agent app
+## Computer Use and GUI batching
 
-The **BokyBot Agent** is a planned desktop app beside the node: a setup wizard (Hub address
-with its key fingerprint, sign-in, this device's abilities and approval mode), a tray that
-shows the connection and pauses bots, a popup for elevation, computer use on Windows and
-Wayland, file transfer both ways, and signed self-updates. It installs the same node as a
-background service, so the headless node stays the part that does the work.
+When Computer Use is enabled on a paired desktop node, bots combine multiple fast grounding
+channels instead of guessing blindly from raw pixels:
 
-It is not in the current release. Today, install the node directly with the commands on the
-Devices screen. A `shell` or terminal command on Linux that needs a sudo password gets it from
-the secure card once per run (see "Sudo passwords for `shell` and terminal commands" above).
-A `shell` command that doesn't name sudo, or runs without an active run sudo password, keeps
-its plain behaviour; a passwordless `sudo` rule, or rootless work, still runs after its
-approval.
+- **Accessibility tree first:** `gui_windows` (`mode: "tree"`) returns the open window list
+  and stable `[e1]` UI element references in one call (falling back to `mode: "list"` on
+  apps that expose no accessibility tree), and `mode: "focus"` brings a target window to
+  the front.
+- **Direct vision + annotated grids + semantic grounder:** `gui_screenshot` captures 1:1
+  screenshots (with an optional coordinate grid overlay), and a vision grounder provides
+  semantic `locate` / `verify` fallback for tiny or ambiguous targets alongside per-app UI
+  profile memory.
+- **Atomic GUI batching:** `gui_batch` executes up to **128** input steps (pointer moves,
+  clicks, drags/polylines, scrolls, typing, key chords, waits) atomically on the device in a
+  single round-trip.
+- **Session-scoped approval:** Screen-control approval can grant a **10-minute session** for
+  one bot, device, and conversation so multi-step GUI workflows ask once; Stop ends it
+  immediately.
+
+## Windows System Tray mode and battery-safe installer
+
+On Windows, `bokybot-node.exe` ships with a native **System Tray mode** (`--tray`) and a
+battery-safe PowerShell installer (`/install/node.ps1`):
+
+- **Zero-friction tray experience:** Double-clicking `bokybot-node.exe` on first run prompts
+  for the Hub URL, opens browser pairing with a tray balloon showing the verification code,
+  copies itself to `%LOCALAPPDATA%\BokyBot\bokybot-node.exe`, prepares Computer Use
+  (`gui-setup`), enables Launch at Login, and stays running quietly in the System Tray.
+- **Native tray controls & hygiene:** Enforces a per-user single-instance mutex, writes
+  persistent logs to `%LOCALAPPDATA%\BokyBot\logs\bokybot-node.log`, shows live status
+  (`Connected`, `Connecting…`, `Disconnected`, `Needs Setup`), and provides a context menu
+  (`Open BokyBot`, `Restart Node`, `Launch at login`, `View Logs`, `Quit`). Self-updates
+  release the tray icon and mutex and respawn cleanly with zero console window flash.
+- **Battery-safe autostart:** The PowerShell installer registers a per-user logon Scheduled
+  Task (and GUI helper task) with `-StartWhenAvailable`, no AC-power-only restriction, and
+  no execution time limit so unplugged laptops always start and stay connected, falling back
+  to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` if Task Scheduler is
+  unavailable.
+
+## Linux, macOS, and decoupled node releases
+
+- **Multi-platform targets:** Prebuilt node binaries cover `linux`, `windows`, and `darwin`
+  (macOS) on `x64` and `arm64`. Linux devices install via `/install/node.sh` as a per-user
+  systemd service (`bokybot-node`).
+- **Decoupled GitHub Releases + SHA-256 verification:** Node binaries are published
+  independently from the Hub image via GitHub Releases (versioned `vX.Y.Z` tags and rolling
+  `node-edge` builds on `main`) with a SHA-256 release manifest. Installers and node
+  self-updates verify every binary's SHA-256 checksum, downloading either directly from
+  GitHub Releases or through the Hub's on-demand `/data/node-cache` proxy (see
+  [[bokybot-updates-and-architecture]]).
+- **Planned Desktop App:** A full dual-mode desktop client app (pairing wizard, local Hub
+  mode, and node management) is planned on top of the same headless/tray node engine.
 
 ## Related
 
 - [[bokybot-approvals-and-sandboxes]]
+- [[bokybot-updates-and-architecture]]
 - [[bokybot-settings]]
 - [[bokybot-chat]]
 - [[bokybot-android-app]]
