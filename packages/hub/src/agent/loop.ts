@@ -373,14 +373,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       ? (storage.messages.get(o.userId, o.run.triggerMessageId)?.text ?? "")
       : "";
     let detState = createDeterministicWatchdogState(startedAt);
-    let skipped = false;
     return startRunWatchdog({
       everyMs: options.progressCheckMs ?? DEFAULT_PROGRESS_CHECK_MS,
       check: async (signal) => {
-        skipped = false;
         if (storage.runs.get(o.userId, o.run.id)?.waiting !== undefined) {
-          skipped = true;
-          return { kind: "unknown" };
+          return { kind: "progress", source: "deterministic" };
         }
         const steps = storage.traceSteps.listForRun(o.userId, o.run.id);
         const evaluated = evaluateDeterministicProgress({
@@ -401,7 +398,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         });
         detState = evaluated.state;
         if (evaluated.decision === "healthy") {
-          skipped = true;
           return { kind: "progress", source: "deterministic" };
         }
         if (evaluated.decision === "nudge") {
@@ -431,7 +427,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         });
       },
       onVerdict: (verdict) => {
-        if (skipped) return;
+        if (verdict.kind === "progress" && verdict.source === "deterministic") {
+          return;
+        }
         const after = `Progress check after ${formatMinutes(now() - startedAt)}`;
         if (verdict.kind === "progress") {
           o.note("info", `${after}: still getting somewhere.`);

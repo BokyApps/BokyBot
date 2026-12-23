@@ -64,7 +64,7 @@ export interface HubTool {
    */
   approvalFor?(
     args: Record<string, unknown>,
-    ctx: { userId: UserId; bot: Bot; unattended?: boolean },
+    ctx: { userId: UserId; bot: Bot; unattended?: boolean; tainted?: boolean },
   ):
     | Promise<HubToolApprovalRequirement | null>
     | HubToolApprovalRequirement

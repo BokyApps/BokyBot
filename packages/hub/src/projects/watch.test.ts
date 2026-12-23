@@ -24,6 +24,7 @@ import {
   detectStatusDirective,
   evaluateCommandWatchPoll,
   evaluateT3WatchPoll,
+  isReadOnlyWatchProbeCommand,
   parseT3ThreadShowOutput,
   type WatchCommandOutput,
 } from "./watch.ts";
@@ -695,6 +696,46 @@ describe("TaskService deterministic watch integration & restart persistence", ()
       ctx,
     );
     expect(paranoidWatch).toMatchObject({ alwaysAsk: true });
+
+    // Any watch from a tainted run -> alwaysAsk!
+    const taintedWatch = checkin?.approvalFor?.(
+      {
+        watch: {
+          kind: "t3_thread",
+          device: "devbox",
+          threadId: "mcp:abc",
+        },
+      },
+      { ...ctx, tainted: true },
+    );
+    expect(taintedWatch).toMatchObject({ alwaysAsk: true });
+
+    // Dual-review probe allowlist hardening: rejects flag-confusion, follow hangs, secret paths, and write escapes.
+    for (const safe of [
+      "git status -sb",
+      "git -C /tmp/repo log -n 3 --oneline",
+      "systemctl --user is-active bokybot-hub",
+      "podman ps",
+      "tail -n 40 /tmp/build.log",
+      "t3 thread show --messages 5 --json mcp:abc",
+    ]) {
+      expect(isReadOnlyWatchProbeCommand(safe)).toBe(true);
+    }
+    for (const unsafe of [
+      "git --namespace status push origin HEAD",
+      "git log --output=/tmp/pwn",
+      "git diff --ext-diff",
+      "rg --pre=sh . /tmp/dir",
+      "docker --config ps run alpine sh",
+      "systemctl -p status stop sshd",
+      "journalctl --vacuum-time=1s",
+      "tail -f /tmp/build.log",
+      "cat ~/.netrc",
+      "tail -n 5 /proc/self/environ",
+      "ls ~/.ssh/*",
+    ]) {
+      expect(isReadOnlyWatchProbeCommand(unsafe)).toBe(false);
+    }
   });
 
   test("hard maxWaitSeconds deadline wakes owner even while command output is still changing", async () => {

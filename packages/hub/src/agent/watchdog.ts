@@ -30,7 +30,14 @@ export function staticWatchNudgePrompt(
   attempt: number,
   maxAttempts = DEFAULT_MAX_STATIC_NUDGES,
 ): string {
-  return attempt >= maxAttempts ? WATCH_NUDGE_FINAL : WATCH_NUDGE_FIRST;
+  const n = Math.max(1, Math.trunc(attempt));
+  const max = Math.max(n, Math.trunc(maxAttempts));
+  if (n >= max) {
+    if (max === 2) return WATCH_NUDGE_FINAL;
+    return `[BokyBot watchdog — final automated check ${n}/${max}, not from the user] Still no forward progress since the previous check. Do not start new speculative work or repeat completed side effects. Take your single next concrete action now, or stop and reply strictly with: STATUS: DONE|BLOCKED|NEEDS_INPUT, what is already completed, and the exact error or question blocking you (the task owner will review).`;
+  }
+  if (n === 1 && max === 2) return WATCH_NUDGE_FIRST;
+  return `[BokyBot watchdog — automated check ${n}/${max}, not from the user] No new progress has been observed for 10 minutes. Check current state first and do not repeat any already-completed commits, pushes, deploys, or other side effects. Continue with the next concrete unfinished step now (if a command is hung, cancel it and use a bounded non-interactive alternative), or reply concisely with STATUS: BLOCKED — <exact error or question>.`;
 }
 
 /** Council-selected in-run static nudge injected into API-brain turns on deterministic loop/stall detection. */
@@ -453,7 +460,10 @@ export function evaluateDeterministicProgress(
     next = { ...input.state };
   }
 
-  const escalateOrNudge = (reason: string): DeterministicProgressDecision => {
+  const escalateOrNudge = (
+    reason: string,
+    dedupeKey: string,
+  ): DeterministicProgressDecision => {
     if (input.supportsNudge && next.nudgesSent < maxStaticNudges) {
       if (
         next.lastNudgeAt !== undefined &&
@@ -477,7 +487,7 @@ export function evaluateDeterministicProgress(
         },
       };
     }
-    if (next.lastEscalatedTailHash === tailHash) {
+    if (next.lastEscalatedTailHash === dedupeKey) {
       return { decision: "healthy", reason: "already_escalated", state: next };
     }
     return {
@@ -485,13 +495,13 @@ export function evaluateDeterministicProgress(
       reason,
       state: {
         ...next,
-        lastEscalatedTailHash: tailHash,
+        lastEscalatedTailHash: dedupeKey,
       },
     };
   };
 
   if (loop) {
-    return escalateOrNudge(loop.reason);
+    return escalateOrNudge(loop.reason, `loop:${loop.kind}:${loop.reason}`);
   }
 
   if (advanced) {
@@ -518,7 +528,7 @@ export function evaluateDeterministicProgress(
     next.nudgesSent > 0
       ? `no new progress for ${formatMinutes(unchangedForMs)} after ${next.nudgesSent} static nudge(s)`
       : `no new progress for ${formatMinutes(unchangedForMs)}`;
-  return escalateOrNudge(stallReason);
+  return escalateOrNudge(stallReason, tailHash);
 }
 
 function renderSteps(

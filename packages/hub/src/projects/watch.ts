@@ -113,95 +113,102 @@ const READ_ONLY_PROBE_SIMPLE_CMDS = new Set([
   "ps",
   "pgrep",
   "pidof",
-  "tail",
-  "head",
-  "cat",
   "wc",
   "ls",
   "stat",
   "test",
   "[",
-  "grep",
-  "rg",
-  "journalctl",
-  "ss",
   "df",
   "free",
   "uptime",
   "uname",
-  "date",
   "pwd",
   "echo",
   "true",
   "false",
 ]);
-const READ_ONLY_GIT_SUBCMDS = new Set([
-  "status",
-  "log",
-  "rev-parse",
-  "diff",
-  "show",
-]);
+const READ_ONLY_GIT_SUBCMDS = new Set(["status", "log", "rev-parse"]);
 const READ_ONLY_SYSTEMCTL_SUBCMDS = new Set([
   "is-active",
   "is-failed",
   "is-enabled",
-  "status",
-  "show",
 ]);
-const READ_ONLY_CONTAINER_SUBCMDS = new Set([
-  "ps",
-  "inspect",
-  "logs",
-  "images",
-]);
-const READ_ONLY_T3_SUBCMDS = new Set(["status", "doctor"]);
+const READ_ONLY_CONTAINER_SUBCMDS = new Set(["ps", "logs"]);
+const READ_ONLY_T3_SUBCMDS = new Set(["status"]);
 const READ_ONLY_T3_THREAD_SUBCMDS = new Set(["show", "list"]);
-const SECRET_PATH_RE =
-  /(?:^|\/)\.(?:ssh|gnupg|aws|kube|env(?:\.|$))|(?:^|\/)(?:id_rsa|id_ed25519|shadow|credentials)(?:$|\/)/i;
+const SECRET_OR_SPECIAL_PATH_RE =
+  /(?:^|\/)(?:\.(?:ssh|gnupg|aws|kube|docker|config|netrc|git-credentials|env(?:\.|$))|id_rsa|id_ed25519|shadow|credentials|hosts\.yml)(?:$|\/)|^~(?:\/|$)|^\/proc(?:\/|$)|^\/dev\/(?:zero|random|urandom)$/i;
+const DISALLOWED_GIT_FLAG_RE =
+  /^--?(?:output|ext-diff|textconv|no-index|exec-path|upload-pack|config|namespace|c$|C$)/;
+const DISALLOWED_FOLLOW_FLAG_RE = /^(?:-[fF]+|--follow(?:=.*)?|--retry)$/;
+const DISALLOWED_JOURNALCTL_FLAG_RE =
+  /^(?:-[fF]+|--follow(?:=.*)?|--vacuum.*|--rotate|--flush|--relinquish-var)$/;
+const SAFE_STATUS_RE = /^[a-z_]{1,32}$/;
 
 function isReadOnlyProbeSegment(words: readonly ShellWord[]): boolean {
   if (words.length === 0) return false;
   for (const w of words) {
-    if (w.substitutions.length > 0 || w.hasVar || w.hasBrace || w.isAssign) {
+    if (
+      w.substitutions.length > 0 ||
+      w.hasVar ||
+      w.hasBrace ||
+      w.hasGlob ||
+      w.isAssign
+    ) {
       return false;
     }
-    if (SECRET_PATH_RE.test(w.posix)) return false;
+    if (SECRET_OR_SPECIAL_PATH_RE.test(w.posix)) return false;
   }
   const cmd = words[0]?.posix ?? "";
   if (!cmd || cmd.includes("/")) return false;
   if (READ_ONLY_PROBE_SIMPLE_CMDS.has(cmd)) return true;
 
   const args = words.slice(1).map((w) => w.posix);
+  if (cmd === "tail" || cmd === "head") {
+    return args.every((a) => !DISALLOWED_FOLLOW_FLAG_RE.test(a));
+  }
+  if (cmd === "journalctl") {
+    return args.every((a) => !DISALLOWED_JOURNALCTL_FLAG_RE.test(a));
+  }
   if (cmd === "git") {
+    // Allow only optional `-C <path>` or `--no-pager` before the subcommand; forbid write/exec flags.
     let i = 0;
     while (i < args.length) {
       const a = args[i] ?? "";
-      if (a === "-C" || a === "--git-dir" || a === "--work-tree") {
+      if (a === "-C") {
+        if (i + 1 >= args.length) return false;
         i += 2;
         continue;
       }
-      if (a.startsWith("-")) {
-        if (a === "-c" || a === "--config-env") return false;
+      if (a === "--no-pager") {
         i++;
         continue;
       }
-      return READ_ONLY_GIT_SUBCMDS.has(a);
+      if (a.startsWith("-")) return false;
+      if (!READ_ONLY_GIT_SUBCMDS.has(a)) return false;
+      const rest = args.slice(i + 1);
+      return rest.every((r) => !DISALLOWED_GIT_FLAG_RE.test(r));
     }
     return false;
   }
   if (cmd === "systemctl") {
-    const sub = args.find((a) => !a.startsWith("-"));
-    return sub !== undefined && READ_ONLY_SYSTEMCTL_SUBCMDS.has(sub);
+    // Allow only optional `--user` before an allowlisted read-only subcommand (no `-p status stop ...`).
+    let idx = 0;
+    if (args[idx] === "--user") idx++;
+    const sub = args[idx];
+    if (!sub || !READ_ONLY_SYSTEMCTL_SUBCMDS.has(sub)) return false;
+    return args.slice(idx + 1).every((a) => !a.startsWith("-"));
   }
   if (cmd === "podman" || cmd === "docker") {
-    const sub = args.find((a) => !a.startsWith("-"));
-    return sub !== undefined && READ_ONLY_CONTAINER_SUBCMDS.has(sub);
+    // Strict positional subcommand (`argv[1]` must be `ps` or `logs`, never `--config ps run ...`).
+    const sub = args[0];
+    if (!sub || !READ_ONLY_CONTAINER_SUBCMDS.has(sub)) return false;
+    return args.slice(1).every((a) => !DISALLOWED_FOLLOW_FLAG_RE.test(a));
   }
   if (cmd === "t3") {
-    const nonFlags = args.filter((a) => !a.startsWith("-"));
-    const first = nonFlags[0];
-    const second = nonFlags[1];
+    // Strict positional subcommand (no leading global flags).
+    const first = args[0];
+    const second = args[1];
     if (first === "thread") {
       return second !== undefined && READ_ONLY_T3_THREAD_SUBCMDS.has(second);
     }
@@ -311,7 +318,9 @@ export function parseT3ThreadShowOutput(
   }
   const t = thread as Record<string, unknown>;
   const threadId = typeof t.threadId === "string" ? t.threadId : "";
-  const status = typeof t.status === "string" ? t.status.toLowerCase() : "";
+  const rawStatus =
+    typeof t.status === "string" ? t.status.toLowerCase().trim() : "";
+  const status = SAFE_STATUS_RE.test(rawStatus) ? rawStatus : "unknown";
   const activeRunId = typeof t.activeRunId === "string" ? t.activeRunId : null;
   const itemCount =
     typeof t.itemCount === "number" && Number.isFinite(t.itemCount)
@@ -387,11 +396,22 @@ export function evaluateT3WatchPoll(input: {
     spec.nudgeOnStall === false
       ? 0
       : (spec.maxNudges ?? TASK_WATCH_MAX_NUDGES_DEFAULT);
+  const maxCumulativeNudges = maxNudges > 0 ? Math.max(maxNudges * 2, 2) : 0;
+  const totalNudgesSent = state.totalNudgesSent ?? state.nudgesSent;
   const assistantTail = snapshot.assistantMessages
     .slice(-3)
     .join("\n---\n")
     .slice(-MAX_WATCH_MATCH_CHARS);
   const snippet = clipSnippet(snapshot.error ?? snapshot.latestAssistantText);
+
+  if (snapshot.threadId !== "" && snapshot.threadId !== spec.threadId) {
+    return {
+      action: "wake",
+      reason: "error",
+      summary: `T3 thread show returned mismatched threadId for watched thread ${spec.threadId}.`,
+      taintedOutput: false,
+    };
+  }
 
   // 1. Terminal / immediate escalation checks (never nudge when error, waiting for input, or done!).
   if (
@@ -515,7 +535,7 @@ export function evaluateT3WatchPoll(input: {
       };
     }
 
-    if (state.nudgesSent < maxNudges) {
+    if (state.nudgesSent < maxNudges && totalNudgesSent < maxCumulativeNudges) {
       const attempt = state.nudgesSent + 1;
       return {
         action: "nudge",
@@ -525,6 +545,7 @@ export function evaluateT3WatchPoll(input: {
         nextState: {
           ...baseNext,
           nudgesSent: attempt,
+          totalNudgesSent: totalNudgesSent + 1,
           lastNudgeAt: now,
           preNudgeItemCount: snapshot.itemCount,
           preNudgeAssistantHash: assistantHash,
@@ -536,7 +557,7 @@ export function evaluateT3WatchPoll(input: {
     return {
       action: "wake",
       reason: "stall_nudges_exhausted",
-      summary: `T3 thread ${spec.threadId} remained unchanged for ${formatMinutes(now - (state.tailUnchangedSince ?? state.startedAt))} after ${state.nudgesSent} automated static nudge(s).`,
+      summary: `T3 thread ${spec.threadId} remained unchanged for ${formatMinutes(now - (state.tailUnchangedSince ?? state.startedAt))} after ${totalNudgesSent} automated static nudge(s).`,
       snippet,
       taintedOutput: true,
     };
@@ -566,8 +587,8 @@ export function evaluateT3WatchPoll(input: {
     };
   }
 
-  // Unchanged >= stallMs! Apply static nudge first if enabled.
-  if (maxNudges > 0) {
+  // Unchanged >= stallMs! Apply static nudge first if enabled and under cumulative cap.
+  if (maxNudges > 0 && totalNudgesSent < maxCumulativeNudges) {
     return {
       action: "nudge",
       attempt: 1,
@@ -577,6 +598,7 @@ export function evaluateT3WatchPoll(input: {
         ...baseNext,
         tailUnchangedSince: unchangedSince,
         nudgesSent: 1,
+        totalNudgesSent: totalNudgesSent + 1,
         lastNudgeAt: now,
         preNudgeItemCount: snapshot.itemCount,
         preNudgeAssistantHash: assistantHash,
@@ -587,8 +609,11 @@ export function evaluateT3WatchPoll(input: {
 
   return {
     action: "wake",
-    reason: "stalled",
-    summary: `T3 thread ${spec.threadId} tail remained unchanged for ${formatMinutes(unchangedForMs)} (static nudges disabled).`,
+    reason: totalNudgesSent > 0 ? "stall_nudges_exhausted" : "stalled",
+    summary:
+      totalNudgesSent > 0
+        ? `T3 thread ${spec.threadId} stalled again after reaching cumulative static nudge cap (${totalNudgesSent}).`
+        : `T3 thread ${spec.threadId} tail remained unchanged for ${formatMinutes(unchangedForMs)} (static nudges disabled).`,
     snippet,
     taintedOutput: true,
   };
@@ -668,6 +693,8 @@ export function evaluateCommandWatchPoll(input: {
   const maxNudges = spec.nudge
     ? (spec.maxNudges ?? TASK_WATCH_MAX_NUDGES_DEFAULT)
     : 0;
+  const maxCumulativeNudges = maxNudges > 0 ? Math.max(maxNudges * 2, 2) : 0;
+  const totalNudgesSent = state.totalNudgesSent ?? state.nudgesSent;
   const tailHash = sha256(`${exitCode ?? ""}\n${bounded}`);
   const baseNext: TaskCheckinWatchState = {
     ...state,
@@ -683,6 +710,7 @@ export function evaluateCommandWatchPoll(input: {
       lastTailHash: tailHash,
       tailUnchangedSince: now,
       nudgesSent: 0,
+      totalNudgesSent,
     };
     delete recovered.lastNudgeAt;
     delete recovered.preNudgeItemCount;
@@ -702,7 +730,11 @@ export function evaluateCommandWatchPoll(input: {
     };
   }
 
-  if (spec.nudge && state.nudgesSent < maxNudges) {
+  if (
+    spec.nudge &&
+    state.nudgesSent < maxNudges &&
+    totalNudgesSent < maxCumulativeNudges
+  ) {
     if (
       state.lastNudgeAt !== undefined &&
       now - state.lastNudgeAt < nudgeCooldownMs
@@ -726,6 +758,7 @@ export function evaluateCommandWatchPoll(input: {
         ...baseNext,
         tailUnchangedSince: unchangedSince,
         nudgesSent: attempt,
+        totalNudgesSent: totalNudgesSent + 1,
         lastNudgeAt: now,
         lastOutcome: `sent static nudge ${attempt}/${maxNudges}`,
       },
@@ -734,10 +767,10 @@ export function evaluateCommandWatchPoll(input: {
 
   return {
     action: "wake",
-    reason: state.nudgesSent > 0 ? "stall_nudges_exhausted" : "stalled",
+    reason: totalNudgesSent > 0 ? "stall_nudges_exhausted" : "stalled",
     summary:
-      state.nudgesSent > 0
-        ? `Watched command tail remained unchanged for ${formatMinutes(unchangedForMs)} after ${state.nudgesSent} automated static nudge(s).`
+      totalNudgesSent > 0
+        ? `Watched command tail remained unchanged for ${formatMinutes(unchangedForMs)} after ${totalNudgesSent} automated static nudge(s).`
         : `Watched command tail remained unchanged for ${formatMinutes(unchangedForMs)}.`,
     snippet,
     taintedOutput: true,
@@ -755,9 +788,12 @@ export function formatWatchWakeupPrompt(input: {
   note?: string | undefined;
   snippet?: string | undefined;
 }): string {
+  const safeSummary = stripInvisible(input.summary)
+    .replace(/[\r\n]+/g, " ")
+    .trim();
   const lines = [
     `[Check-in ${input.attempt}/${input.maxCheckins} — Watch triggered: ${input.reason}] ${input.note?.trim() || "Watched background job requires attention."}`,
-    `Hub watcher summary: ${input.summary} (0-token polls: ${input.pollCount}, automated static nudges sent: ${input.nudgesSent}).`,
+    `Hub watcher summary: ${safeSummary} (0-token polls: ${input.pollCount}, automated static nudges sent: ${input.nudgesSent}).`,
   ];
   const snippet = input.snippet?.trim();
   if (snippet) {

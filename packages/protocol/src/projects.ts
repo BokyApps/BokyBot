@@ -274,6 +274,7 @@ export const TaskCheckinWatchState = z.object({
   lastTailHash: z.string().max(128).optional(),
   tailUnchangedSince: Timestamp.optional(),
   nudgesSent: z.number().int().nonnegative(),
+  totalNudgesSent: z.number().int().nonnegative().optional(),
   lastNudgeAt: Timestamp.optional(),
   preNudgeItemCount: z.number().int().nonnegative().optional(),
   preNudgeAssistantHash: z.string().max(128).optional(),

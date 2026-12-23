@@ -741,6 +741,7 @@ export function createToolExecutionPipeline(
           ...(provenance.unattended && !provenance.emailRun
             ? { unattended: true }
             : {}),
+          ...(state.tainted ? { tainted: true } : {}),
         });
       } catch {
         dynamicApproval = {

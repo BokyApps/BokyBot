@@ -72,6 +72,8 @@ function setup(judge: ProgressJudge) {
     logger: silentLogger,
     progressJudge: judge,
     progressCheckMs: 10,
+    progressStallMs: 1,
+    progressMaxStaticNudges: 0,
     router: {
       call: async (req): Promise<ToolResult> => {
         routed.push(req);

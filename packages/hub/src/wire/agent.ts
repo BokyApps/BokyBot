@@ -414,6 +414,21 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
           errorMessage: "Bot no longer has access to this device",
         };
       }
+      const liveMode = resolveEffectiveApprovalMode(storage, {
+        userId,
+        bot,
+        deviceId,
+        ownerRequest: bot.userId === userId,
+      });
+      if (liveMode === "paranoid") {
+        return {
+          ok: false,
+          output: "",
+          errorCode: "permission_revoked",
+          errorMessage:
+            "Device approval mode is paranoid; unattended watch probes are paused",
+        };
+      }
       try {
         const res = await nodes.router.call({
           userId,

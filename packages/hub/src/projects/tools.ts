@@ -644,6 +644,12 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
         const parsed = taskCheckinDef.params.safeParse(raw);
         if (!parsed.success || !parsed.data.watch) return null;
         const watch = parsed.data.watch;
+        const devLabel = stripInvisible(watch.device);
+        const maxWaitMin = Math.round((watch.maxWaitSeconds ?? 3600) / 60);
+        const clipCmd = (c: string) => {
+          const clean = stripInvisible(c).replace(/\s+/g, " ").trim();
+          return clean.length > 100 ? `${clean.slice(0, 100)}…` : clean;
+        };
         const mode = options.watchDeviceApprovalMode?.(
           ctx.userId,
           ctx.bot,
@@ -653,23 +659,23 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
           if (!isReadOnlyWatchProbeCommand(watch.command)) {
             return {
               alwaysAsk: true,
-              summary: `Run recurring non-read-only watch command on ${stripInvisible(watch.device)}`,
+              summary: `Run recurring watch command on ${devLabel} (up to ${maxWaitMin}m): ${clipCmd(watch.command)}`,
             };
           }
           if (watch.nudge?.kind === "command") {
             return {
               alwaysAsk: true,
-              summary: `Run watch with automated shell nudge command on ${stripInvisible(watch.device)}`,
+              summary: `Run watch on ${devLabel} with shell nudge (up to ${maxWaitMin}m): ${clipCmd(watch.nudge.command)}`,
             };
           }
         }
-        if (mode === "paranoid") {
+        if (ctx.tainted || mode === "paranoid") {
           return {
             alwaysAsk: true,
             summary:
               watch.kind === "t3_thread"
-                ? `Watch T3 thread ${watch.threadId} on ${stripInvisible(watch.device)}`
-                : `Watch command on ${stripInvisible(watch.device)}`,
+                ? `Watch T3 thread ${watch.threadId} on ${devLabel} (up to ${maxWaitMin}m)`
+                : `Watch read-only command on ${devLabel} (up to ${maxWaitMin}m): ${clipCmd(watch.command)}`,
           };
         }
         return null;

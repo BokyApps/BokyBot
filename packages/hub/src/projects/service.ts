@@ -2530,6 +2530,7 @@ export function createProjectService(options: TaskServiceOptions) {
           maxWaitAt: at + maxWaitSeconds * 1000,
           pollCount: 0,
           nudgesSent: 0,
+          totalNudgesSent: 0,
           consecutiveProbeErrors: 0,
         };
       }
@@ -3778,11 +3779,21 @@ export function createProjectService(options: TaskServiceOptions) {
         ? { tainted: true, taintSources: ["shell" as const] }
         : undefined;
       if (!canStartNow) {
+        const latest = repo.get(task.userId, task.id);
+        if (
+          latest?.state !== "working" ||
+          latest.checkinWatch?.startedAt !== watch.startedAt ||
+          isActiveStatus(latest.lastRunStatus) ||
+          repo.hasPendingInteractive(task.userId, latest.conversationId) ||
+          (latest.checkinCount ?? 0) >= MAX_TASK_CHECKINS
+        ) {
+          return;
+        }
         enqueueTask(task.userId, task.id, {
           prompt: dispatchPrompt,
           kind: "checkin",
-          ...(task.checkinPrompt !== undefined
-            ? { note: task.checkinPrompt }
+          ...(latest.checkinPrompt !== undefined
+            ? { note: latest.checkinPrompt }
             : {}),
           ...(wakeTaint ? { meta: wakeTaint } : {}),
           clearCheckin: true,
@@ -3797,7 +3808,8 @@ export function createProjectService(options: TaskServiceOptions) {
           cur.checkinWatch === undefined ||
           cur.checkinWatch.startedAt !== watch.startedAt ||
           isActiveStatus(cur.lastRunStatus) ||
-          repo.hasPendingInteractive(task.userId, cur.conversationId)
+          repo.hasPendingInteractive(task.userId, cur.conversationId) ||
+          (cur.checkinCount ?? 0) >= MAX_TASK_CHECKINS
         ) {
           return null;
         }
@@ -3836,13 +3848,14 @@ export function createProjectService(options: TaskServiceOptions) {
       nextWatch: TaskCheckinWatchState,
       delayMs: number,
       atMs: number,
-    ): void => {
-      commitTask(task.userId, task.id, (cur) => {
+    ): boolean => {
+      const saved = commitTask(task.userId, task.id, (cur) => {
         if (
           cur.state !== "working" ||
           cur.checkinWatch === undefined ||
           cur.checkinWatch.startedAt !== expectedStartedAt ||
-          isActiveStatus(cur.lastRunStatus)
+          isActiveStatus(cur.lastRunStatus) ||
+          repo.hasPendingInteractive(task.userId, cur.conversationId)
         ) {
           return null;
         }
@@ -3853,6 +3866,7 @@ export function createProjectService(options: TaskServiceOptions) {
           updatedAt: atMs,
         };
       });
+      return saved !== null;
     };
 
     const pollCheckinWatch = async (
@@ -3920,6 +3934,7 @@ export function createProjectService(options: TaskServiceOptions) {
       }
 
       const pollAt = now();
+      if (closed || !isFeatureEnabled()) return;
       if (
         !probeRes.ok &&
         (probeRes.errorCode === "permission_revoked" ||
@@ -4019,6 +4034,15 @@ export function createProjectService(options: TaskServiceOptions) {
       }
 
       if (decision.action === "nudge") {
+        // Re-validate task state & persist nudge intent BEFORE sending so a crash or concurrent cancel/steer never double-nudges (H3 + M2).
+        const persistedIntent = rearmCheckinWatch(
+          cur,
+          watch.startedAt,
+          decision.nextState,
+          Math.min(watch.pollIntervalMs, WATCH_NUDGE_VERIFY_DELAY_MS),
+          pollAt,
+        );
+        if (!persistedIntent || closed || !isFeatureEnabled()) return;
         let nudgeCmd: string;
         try {
           nudgeCmd =
@@ -4065,6 +4089,7 @@ export function createProjectService(options: TaskServiceOptions) {
           };
         }
         const afterNudgeAt = now();
+        if (closed || !isFeatureEnabled()) return;
         if (!nudgeRes.ok || (nudgeRes.exitCode ?? 0) !== 0) {
           wakeTaskFromWatch(
             cur,
@@ -4079,13 +4104,6 @@ export function createProjectService(options: TaskServiceOptions) {
           );
           return;
         }
-        rearmCheckinWatch(
-          cur,
-          watch.startedAt,
-          decision.nextState,
-          Math.min(watch.pollIntervalMs, WATCH_NUDGE_VERIFY_DELAY_MS),
-          afterNudgeAt,
-        );
         return;
       }
 

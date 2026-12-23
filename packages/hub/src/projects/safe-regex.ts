@@ -8,6 +8,7 @@ import { normalizeCarriageReturns } from "../agent/watchdog.ts";
 export const MAX_WATCH_MATCH_CHARS = 16_384;
 const MAX_GROUP_DEPTH = 6;
 const MAX_QUANTIFIER_BOUND = 100;
+const MAX_UNBOUNDED_QUANTIFIERS = 2;
 
 export type SafeRegexValidation =
   | { ok: true; regex: RegExp }
@@ -19,8 +20,10 @@ interface GroupFrame {
 }
 
 /**
- * Validates that a regex pattern is bounded and free of catastrophic backtracking
- * primitives (backreferences, lookarounds, nested quantifiers, or quantified alternations).
+ * Validates that a regex pattern is bounded and free of exponential or severe
+ * polynomial backtracking primitives (backreferences, lookarounds, nested
+ * quantifiers including `?`/`{0,1}`, quantified alternations, or >2 unbounded
+ * quantifiers such as `.*.*.*`).
  */
 export function validateSafeRegex(pattern: string): SafeRegexValidation {
   if (typeof pattern !== "string" || pattern.length === 0) {
@@ -44,6 +47,7 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
   let inCharClass = false;
   let lastTokenWasQuantifier = false;
   let lastClosedGroup: GroupFrame | null = null;
+  let unboundedQuantifierCount = 0;
 
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
@@ -55,7 +59,6 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
         return { ok: false, error: "Trailing backslash in regex pattern" };
       }
       if (!inCharClass) {
-        // Reject numeric backreferences (\1..\9) and named backreferences (\k<...>).
         if ((next >= "1" && next <= "9") || next === "k") {
           return {
             ok: false,
@@ -88,7 +91,6 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
     if (ch === "(") {
       if (pattern[i + 1] === "?") {
         const afterQ = pattern[i + 2];
-        // Allow only non-capturing (?:...) and simple inline flag modifiers (?i:...) if supported; forbid lookarounds (?=, ?!, ?<=, ?<!).
         if (afterQ === "=" || afterQ === "!" || afterQ === "<") {
           return {
             ok: false,
@@ -114,8 +116,9 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
         return { ok: false, error: "Unmatched closing parenthesis in regex" };
       }
       const parent = stack.at(-1);
-      if (parent && closed.hasQuantifier) {
-        parent.hasQuantifier = true;
+      if (parent) {
+        if (closed.hasQuantifier) parent.hasQuantifier = true;
+        if (closed.hasAlternation) parent.hasAlternation = true;
       }
       lastClosedGroup = closed;
       lastTokenWasQuantifier = false;
@@ -132,7 +135,7 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
 
     const isQuant = ch === "*" || ch === "+" || ch === "?" || ch === "{";
     if (isQuant) {
-      // Allow non-greedy modifier '?' immediately after a quantifier (*?, +?, ??, {m,n}?).
+      // Allow lazy modifier '?' immediately after a quantifier (*?, +?, ??, {m,n}?).
       if (ch === "?" && lastTokenWasQuantifier) {
         lastTokenWasQuantifier = false;
         lastClosedGroup = null;
@@ -147,10 +150,10 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
       }
 
       let isRepeatingQuant = ch === "*" || ch === "+";
+      let isUnbounded = ch === "*" || ch === "+";
       if (ch === "{") {
         const closeIdx = pattern.indexOf("}", i + 1);
         if (closeIdx === -1) {
-          // Literal '{' in JS regex; treat as normal char.
           lastTokenWasQuantifier = false;
           lastClosedGroup = null;
           continue;
@@ -183,7 +186,18 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
           return { ok: false, error: "Invalid regex repetition range" };
         }
         isRepeatingQuant = max > 1;
+        isUnbounded = !Number.isFinite(max);
         i = closeIdx;
+      }
+
+      if (isUnbounded) {
+        unboundedQuantifierCount++;
+        if (unboundedQuantifierCount > MAX_UNBOUNDED_QUANTIFIERS) {
+          return {
+            ok: false,
+            error: `Watch regex exceeds maximum of ${MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers`,
+          };
+        }
       }
 
       if (isRepeatingQuant) {
@@ -200,9 +214,12 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
               "Quantified alternation groups are not allowed in watch regexes",
           };
         }
-        const top = stack.at(-1);
-        if (top) top.hasQuantifier = true;
       }
+
+      // Mark ANY quantifier (including `?` and `{0,1}`) on the enclosing group so `(?:a?a?)+` is caught!
+      const top = stack.at(-1);
+      if (top) top.hasQuantifier = true;
+
       lastTokenWasQuantifier = true;
       lastClosedGroup = null;
       continue;
