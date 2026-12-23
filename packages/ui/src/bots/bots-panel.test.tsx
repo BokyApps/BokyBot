@@ -717,7 +717,7 @@ describe("building an avatar", () => {
     expect(updated[0] && "avatar" in updated[0]).toBe(false);
   });
 
-  test("a robot head turns off the parts robots don't have", async () => {
+  test("a robot head turns off the parts robots don't have and uses robot chassis colors", async () => {
     const { q, click } = panel({ bots: [], editing: "new", open: ["avatar"] });
     await click("Head type: Robot");
     expect(
@@ -729,6 +729,14 @@ describe("building an avatar", () => {
         .disabled,
     ).toBe(true);
     expect(q.getAllByText("Robots skip this part.").length).toBe(3);
+    // Picking a robot chassis color keeps the bot as a robot.
+    await click("Chassis: Rust");
+    expect(
+      (q.getByRole("button", { name: "Hairstyle: Long" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    // Switching back to Human restores human skin tones and hair.
+    await click("Head type: Human");
     await click("Skin tone: Umber");
     expect(
       (q.getByRole("button", { name: "Hairstyle: Long" }) as HTMLButtonElement)

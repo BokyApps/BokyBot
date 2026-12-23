@@ -135,4 +135,31 @@ describe("AvatarBuilder extras gating", () => {
     expect(bobHtml).not.toMatch(/disabled=""[^>]*>Star clip<\/button>/);
     expect(bobHtml).not.toMatch(/disabled=""[^>]*>Earring<\/button>/);
   });
+
+  test("shows robot-centric chassis finishes and Wave mouth (no Tongue, no human skin tones) for robots", () => {
+    const robotHtml = renderToStaticMarkup(
+      <AvatarBuilder
+        parts={{ ...BASE, robot: 1, skin: "umber", mouth: "tongue" }}
+        onChange={() => {}}
+      />,
+    );
+    expect(robotHtml).not.toContain("Tongue");
+    expect(robotHtml).toContain('aria-label="Mouth: Wave"');
+    expect(robotHtml).toContain('aria-label="Mouth: Wave" aria-pressed="true"');
+    expect(robotHtml).toContain(">Chassis<");
+    expect(robotHtml).toContain('aria-label="Chassis: Steel"');
+    expect(robotHtml).toContain('aria-label="Chassis: Gold"');
+    expect(robotHtml).toContain(
+      'aria-label="Chassis: Rust" aria-pressed="true"',
+    );
+    expect(robotHtml).not.toContain("Skin tone");
+
+    const humanHtml = renderToStaticMarkup(
+      <AvatarBuilder parts={{ ...BASE, robot: 0 }} onChange={() => {}} />,
+    );
+    expect(humanHtml).toContain('aria-label="Mouth: Tongue"');
+    expect(humanHtml).not.toContain('aria-label="Mouth: Wave"');
+    expect(humanHtml).toContain('aria-label="Skin tone: Honey"');
+    expect(humanHtml).not.toContain('aria-label="Chassis: Steel"');
+  });
 });

@@ -189,7 +189,48 @@ export const SKINS: readonly Colour[] = [
   { k: "umber", n: "Umber", c: ["#331a0e", "#6c3f26", "#855134", "#9e6743"] },
   { k: "deep", n: "Deep", c: ["#22110a", "#4e2c1a", "#633a24", "#7a4c32"] },
 ];
-const METAL = ["#30343c", "#7d8691", "#a8b0b9", "#d6dce2"];
+interface Chassis extends Colour {
+  readonly tex?: Tex;
+}
+const brushedMetalTex: Tex = (x, y) => {
+  if ((x === 11 && y === 7) || (x === 12 && y === 7) || (x === 10 && y === 8))
+    return "l";
+  if ((x === 22 && y === 21) || (x === 21 && y === 22)) return "s";
+  return null;
+};
+const rustChassisTex: Tex = (x, y) => {
+  // Weathered oxidation flecks and dark iron pits away from eyes/mouth bezel.
+  if (y >= 13 && y <= 23 && x >= 10 && x <= 21) return null;
+  if (
+    (x === 10 && y === 7) ||
+    (x === 21 && y === 8) ||
+    (x === 9 && y === 21) ||
+    (x === 22 && y === 20)
+  )
+    return "s";
+  if (
+    (x === 13 && y === 9) ||
+    (x === 20 && y === 12) ||
+    (x === 8 && y === 19) ||
+    (x === 23 && y === 13)
+  )
+    return "#5a2515";
+  if ((x === 18 && y === 7) || (x === 11 && y === 23) || (x === 22 && y === 22))
+    return "l";
+  return null;
+};
+// Robot chassis finishes share the 7 `skin` slot keys so existing `px1-` codes stay 100% compatible,
+// with `"honey"` (BASE default) mapped to classic Steel gray.
+// biome-ignore format: pixel data, one part per line as in the POC
+export const CHASSIS: readonly Chassis[] = [
+  { k: "honey", n: "Steel", c: ["#30343c", "#7d8691", "#a8b0b9", "#d6dce2"] },
+  { k: "porcelain", n: "Chrome", c: ["#383e48", "#98a2ae", "#ccd4dd", "#f2f6fa"], tex: brushedMetalTex },
+  { k: "deep", n: "Gunmetal", c: ["#141820", "#3a4250", "#556072", "#8492a6"] },
+  { k: "peach", n: "Gold", c: ["#593a0b", "#b8821c", "#e4b23c", "#ffe688"], tex: brushedMetalTex },
+  { k: "bronze", n: "Copper", c: ["#4a2014", "#984a2c", "#c86c44", "#f0a078"], tex: brushedMetalTex },
+  { k: "umber", n: "Rust", c: ["#3b1910", "#7c341d", "#a64a28", "#d47342"], tex: rustChassisTex },
+  { k: "olive", n: "Retro teal", c: ["#16383a", "#38787a", "#5ca4a2", "#9ad2cc"] },
+];
 // biome-ignore format: pixel data, one part per line as in the POC
 export const HAIRC: readonly Colour[] = [
   { k: "black", n: "Black", c: ["#120c0a", "#2a2020", "#3b2f2c", "#5a4a44"] },
@@ -331,6 +372,12 @@ export const BROWS: readonly Opt[] = [
 export const MOUTHS: readonly Opt[] = [
   { k: "smile", n: "Smile" }, { k: "grin", n: "Grin" }, { k: "open", n: "Open o" },
   { k: "smirk", n: "Smirk" }, { k: "neutral", n: "Neutral" }, { k: "tongue", n: "Tongue" },
+];
+// Robot mouth labels reuse the 6 mouth slots without a tongue: slot 5 is an LED audio wave.
+// biome-ignore format: pixel data, one part per line as in the POC
+export const ROBOT_MOUTHS: readonly Opt[] = [
+  { k: "smile", n: "Smile" }, { k: "grin", n: "Grin" }, { k: "open", n: "Open" },
+  { k: "smirk", n: "Smirk" }, { k: "neutral", n: "Neutral" }, { k: "tongue", n: "Wave" },
 ];
 // biome-ignore format: pixel data, one part per line as in the POC
 export const BEARDS: readonly Opt[] = [
@@ -549,15 +596,22 @@ function drawRobotEyes(
   }
 }
 
-function drawRobotMouth(B: Grid, kind: string, s: Parts, eqPhase?: number) {
+function drawRobotMouth(
+  B: Grid,
+  kind: string,
+  s: Parts,
+  chassis: Mat,
+  eqPhase?: number,
+) {
   const g = byK(EYEC, s.eyec).g;
+  const bezelCatch = MIX("#1c222c", chassis[2] ?? "#a8b0b9", 0.22);
   // Recessed dark LED matrix housing (bezel y=19..23, x=11..20; active 8x3 LED grid x=12..19, y=20..22).
   for (let y = 19; y <= 23; y++)
     for (let x = 11; x <= 20; x++) {
       const isEdge = x === 11 || x === 20 || y === 19 || y === 23;
       const c = isEdge
         ? y === 23 && x > 11 && x < 20
-          ? "#2a313c"
+          ? bezelCatch
           : "#111419"
         : (x + y) % 2 === 0
           ? "#171c24"
@@ -618,9 +672,10 @@ function drawRobotMouth(B: Grid, kind: string, s: Parts, eqPhase?: number) {
       put([[14, 21], [15, 21], [16, 21], [17, 21]], g[2]);
       break;
     case "tongue":
-      put([[13, 20], [18, 20], [14, 21], [15, 21], [16, 21], [17, 21]], g[2]);
-      put([[16, 22], [17, 22]], "#ff7a82");
-      put([[16, 23], [17, 23]], TONGUE);
+      // Slot 5 is "Wave" on robots (no pink tongue): symmetric twin-peak LED voice waveform.
+      put([[12, 21], [19, 21], [14, 22], [17, 22]], g[1]);
+      put([[13, 21], [15, 21], [16, 21], [18, 21]], g[2]);
+      put([[14, 20], [17, 20], [14, 21], [17, 21]], g[3]);
       break;
     case "wobble":
       put([[12, 22], [16, 22]], "#d9382e");
@@ -798,7 +853,8 @@ function shapeHairForHat(
 function render(s: Parts, an: Partial<Anim> = {}): Grid {
   const B: Grid = new Array(N * N).fill(undefined);
   const robot = !!s.robot;
-  const sk = robot ? METAL : byK(SKINS, s.skin).c;
+  const chassis = byK(CHASSIS, s.skin);
+  const sk = robot ? chassis.c : byK(SKINS, s.skin).c;
   const hair = byK(HAIRS, s.hair);
   const hairKey = str(hair.k);
   const hc = byK(HAIRC, s.hairc).c;
@@ -838,17 +894,19 @@ function render(s: Parts, an: Partial<Anim> = {}): Grid {
       ctx: totalHair,
     });
   if (robot) {
-    paint(B, ROBOT, METAL, {
+    const metal = chassis.c;
+    paint(B, ROBOT, metal, {
+      tex: chassis.tex,
       px: mirrorPts([
         [9, 8, "l"],
         [9, 9, "s"],
       ]),
     });
     for (let x = 8; x <= 23; x++)
-      P(B, x, 11, MIX(METAL[1] ?? "", METAL[2] ?? "", 0.4));
+      P(B, x, 11, MIX(metal[1] ?? "", metal[2] ?? "", 0.4));
     const earLed = an.ear ? (byK(EYEC, s.eyec).g[2] ?? "l") : "l";
     const earLedBright = an.ear ? (byK(EYEC, s.eyec).g[3] ?? "l") : "l";
-    paint(B, BOLTS, METAL, {
+    paint(B, BOLTS, metal, {
       px: mirrorPts([
         [5, 15, "l"],
         [6, 15, "l"],
@@ -917,7 +975,7 @@ function render(s: Parts, an: Partial<Anim> = {}): Grid {
           (x * 3 + y * 2) % 7 === 0 ? "s" : (x + y * 3) % 11 === 0 ? "l" : null,
       });
   }
-  if (robot) drawRobotMouth(B, mouth, s, an.eq);
+  if (robot) drawRobotMouth(B, mouth, s, chassis.c, an.eq);
   else drawMouth(B, mouth, sk, s.beard === "beard" || s.beard === "goatee");
   if (!robot) {
     if (hair.shave)
@@ -963,9 +1021,11 @@ function render(s: Parts, an: Partial<Anim> = {}): Grid {
     while (top < 28 && !B[kxy(15, top)] && !B[kxy(16, top)]) top++;
     const highBall = top <= 2;
     const stemStart = highBall ? 1 : 2;
+    const stemLight = robot ? (chassis.c[2] ?? "#aab2bb") : "#aab2bb";
+    const stemShade = robot ? (chassis.c[1] ?? "#5f6771") : "#5f6771";
     for (let y = stemStart; y <= top; y++) {
-      P(B, 15, y, "#aab2bb");
-      P(B, 16, y, "#5f6771");
+      P(B, 15, y, stemLight);
+      P(B, 16, y, stemShade);
     }
     const g = byK(EYEC, s.eyec).g;
     paint(

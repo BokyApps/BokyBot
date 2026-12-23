@@ -9,6 +9,7 @@ import {
   BASE,
   BEARDS,
   badgeFrameUrl,
+  CHASSIS,
   decode,
   EYES,
   encode,
@@ -19,6 +20,8 @@ import {
   MOUTHS,
   type Parts,
   PRESETS,
+  ROBOT_MOUTHS,
+  SKINS,
   STATES,
   stateFrame,
   still,
@@ -272,11 +275,25 @@ const gridSignature = (
 describe("visual regression invariants", () => {
   const robotBase: Parts = { ...BASE, robot: 1, eyec: "blue" };
 
-  test("all 6 robot mouth options render distinct LED expressions, plus animated talking EQ and red error wobble", () => {
-    const mouthFrames = MOUTHS.map((m) =>
+  test("all 6 robot mouth options render distinct LED expressions with zero pink tongue pixels, plus animated talking EQ and red error wobble", () => {
+    expect(ROBOT_MOUTHS.length).toBe(MOUTHS.length);
+    for (const m of ROBOT_MOUTHS) {
+      expect(m.n.toLowerCase()).not.toContain("tongue");
+    }
+
+    const mouthFrames = ROBOT_MOUTHS.map((m) =>
       gridSignature(frameGrid({ ...robotBase, mouth: m.k }, "idle", 0, true)),
     );
-    expect(new Set(mouthFrames).size).toBe(MOUTHS.length);
+    expect(new Set(mouthFrames).size).toBe(ROBOT_MOUTHS.length);
+
+    // Robots must never render pink tongue pixels (#d8545a / #ff7a82), even when legacy slot "tongue" is saved.
+    for (const m of MOUTHS) {
+      const svg = svgOf(
+        frameUrl({ ...robotBase, mouth: m.k }, "idle", 0, true),
+      );
+      expect(svg).not.toContain("#d8545a");
+      expect(svg).not.toContain("#ff7a82");
+    }
 
     // Talking animates multiple distinct equalizer levels on robots.
     const eqFrames = new Set(
@@ -293,6 +310,39 @@ describe("visual regression invariants", () => {
       for (let x = 12; x <= 19; x++)
         if (hexAt(errGrid, x, y) === "#ff5a4d") mouthRed.push([x, y]);
     expect(mouthRed.length).toBeGreaterThanOrEqual(4);
+  });
+
+  test("all 7 robot chassis finishes map bijectively to skin slots, round-trip cleanly, and shade head/bolts/antenna distinctly", () => {
+    expect(CHASSIS.map((c) => c.k).sort()).toEqual(
+      SKINS.map((s) => s.k).sort(),
+    );
+    // Default BASE skin ("honey") maps to Steel so existing saved robots keep their classic gray look.
+    expect(CHASSIS.find((c) => c.k === BASE.skin)?.n).toBe("Steel");
+
+    const signatures = new Set<string>();
+    for (const finish of CHASSIS) {
+      const parts: Parts = {
+        ...robotBase,
+        skin: finish.k,
+        antenna: 1,
+      };
+      const code = encode(parts);
+      expect(decode(code)).toEqual(parts);
+
+      const grid = frameGrid(parts, "idle", 0, true);
+      signatures.add(gridSignature(grid));
+
+      const svg = svgOf(frameUrl(parts, "idle", 0, true));
+      // Outline, shade, base, and highlight of the selected chassis must all appear on the rendered robot.
+      for (const hex of finish.c) {
+        expect(svg).toContain(`fill="${hex}"`);
+      }
+      // Forehead interior pixel (15, 8 design -> 15, 11 final) uses the chassis base color.
+      expect(hexAt(grid, 15, 11)).toBe(finish.c[2]);
+      // Antenna stem left pixel (15, 3 design -> 15, 6 final) coordinates with the chassis base finish.
+      expect(hexAt(grid, 15, 6)).toBe(finish.c[2]);
+    }
+    expect(signatures.size).toBe(CHASSIS.length);
   });
 
   test("all 8 robot eye styles are distinct and error X eyes stay strictly inside the dark sockets", () => {
