@@ -473,7 +473,7 @@ const hubCall = (id: string, state: "started" | "completed") => ({
       id,
       type: "mcpToolCall",
       server: "hub",
-      tool: "memory_search",
+      tool: "wiki_search",
       status: state === "started" ? "inProgress" : "completed",
     },
   },

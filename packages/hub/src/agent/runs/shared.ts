@@ -146,29 +146,7 @@ export function resolveTargetBot<T extends Pick<Bot, "id" | "name" | "userId">>(
   return { ambiguous: byName.length > 1 };
 }
 
-/** Safely invokes the optional `afterRun` hook without failing a finished run. */
-export function runAfterHook(
-  logger: Logger,
-  afterRun:
-    | ((userId: UserId, bot: Bot, run: Run, answer: string) => void)
-    | undefined,
-  userId: UserId,
-  bot: Bot,
-  ended: Run,
-  finalText: string,
-): void {
-  if (ended.status !== "succeeded" || !afterRun) return;
-  try {
-    afterRun(userId, bot, ended, finalText);
-  } catch (e) {
-    logger.warn("an after-run hook failed", {
-      runId: ended.id,
-      error: errorName(e),
-    });
-  }
-}
-
-/** Shared silent/hold/clip/delegation/finish/afterRun epilogue for API and harness drivers. */
+/** Shared silent/hold/clip/delegation/finish epilogue for API and harness drivers. */
 export function finalizeRunAnswer(params: {
   rawAnswer: string;
   userId: UserId;
@@ -190,16 +168,10 @@ export function finalizeRunAnswer(params: {
       : never;
     desktops?: Run["status"] extends string ? TurnState["desktops"] : never;
   }) => Run;
-  logger: Logger;
-  afterRun?:
-    | ((userId: UserId, bot: Bot, run: Run, answer: string) => void)
-    | undefined;
   sliceFromEnd?: boolean;
 }): Run {
   const {
     rawAnswer,
-    userId,
-    bot,
     run,
     delegation,
     held,
@@ -207,8 +179,6 @@ export function finalizeRunAnswer(params: {
     state,
     maxAttachments,
     finishOk,
-    logger,
-    afterRun,
     sliceFromEnd = false,
   } = params;
   if (
@@ -230,14 +200,12 @@ export function finalizeRunAnswer(params: {
     ? state.attachments.slice(-maxAttachments)
     : state.attachments.slice(0, maxAttachments);
   const desktops = state.desktops.slice(0, MAX_MESSAGE_DESKTOPS);
-  const ended = finishOk({
+  return finishOk({
     text: finalText,
     conversationId: run.conversationId,
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(desktops.length > 0 ? { desktops } : {}),
   });
-  runAfterHook(logger, afterRun, userId, bot, ended, finalText);
-  return ended;
 }
 
 export function isTransientSqliteBusyError(e: unknown): boolean {

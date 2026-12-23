@@ -1610,32 +1610,6 @@ export function mountSettings(options: SettingsOptions): SettingsScreen {
             ),
           ];
         }),
-        block("Long-term memory", async () => {
-          const r = await s.rpc<{
-            provider: string | null;
-            memories: { id: string; content: string }[];
-          }>("recall.list", {});
-          if (r.provider === null)
-            return [h("p", { class: "muted" }, "Long-term memory is off.")];
-          return [
-            list(
-              r.memories.map((m) =>
-                row(
-                  m.content.slice(0, 300),
-                  "",
-                  button("Forget", () => {
-                    if (!confirmed("Forget this memory?")) return;
-                    void run(
-                      () => s.rpc("recall.forget", { id: m.id }),
-                      "Forgotten",
-                    );
-                  }),
-                ),
-              ),
-              "Nothing remembered yet.",
-            ),
-          ];
-        }),
         block("Registry", async () => {
           const r = await s.rpc<{
             entries: {

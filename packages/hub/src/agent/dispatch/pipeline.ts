@@ -756,7 +756,7 @@ export function createToolExecutionPipeline(
       !provenance.externalApp &&
       dynamicApproval === null &&
       (hubTool?.ownWiki === true ||
-        (hubTool?.ownProjects === true && !state.tainted));
+        (hubTool?.ownProjects === true && !state.outsideTaint));
     const externalPrivateReadBlocked =
       provenance.externalApp === true &&
       isExternalPrivateReadDenied(

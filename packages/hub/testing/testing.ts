@@ -83,12 +83,6 @@ export {
   fakeMcpServer,
 } from "./connectors/fake-mcp.ts";
 export {
-  type FakeHindsight,
-  type FakeHindsightMemory,
-  type FakeHindsightRequest,
-  fakeHindsight,
-} from "./memory/recall/fake-hindsight.ts";
-export {
   type FakeChatGptOptions,
   type FakeSubscriptionOptions,
   type FakeSubscriptionRequest,

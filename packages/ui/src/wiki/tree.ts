@@ -219,6 +219,24 @@ export function backlinksOf(
     .sort((a, b) => compareText(a.title, b.title));
 }
 
+/** User-pinned pages, optionally filtered by the search query, in title order. */
+export function pinnedPagesOf(
+  pages: readonly WikiPageMetaView[],
+  query = "",
+): WikiPageMetaView[] {
+  const text = query.trim().toLowerCase();
+  return pages
+    .filter(
+      (page) =>
+        page.pinned === true &&
+        !page.platform &&
+        (text === "" || pageMatches(page, text)),
+    )
+    .sort(
+      (a, b) => compareText(a.title, b.title) || compareText(a.slug, b.slug),
+    );
+}
+
 /**
  * Why a folder is refused, or undefined when the protocol's `WikiFolder` accepts it. Never
  * quotes the value: it is the user's text, and a refusal should not echo it back.

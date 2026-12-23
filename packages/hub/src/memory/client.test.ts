@@ -16,7 +16,6 @@ import {
   ErrorCode,
   type MemoryBotDoc,
   type MemoryDoc,
-  type MemoryExtraction,
   RpcError,
   type UserId,
 } from "@bokybot/protocol";
@@ -46,7 +45,6 @@ const none = rev("");
 type ListResult = {
   user: MemoryDoc;
   bots: MemoryBotDoc[];
-  extraction?: MemoryExtraction;
 };
 type SetResult = MemoryDoc;
 
@@ -70,7 +68,7 @@ function sharedBot(s: Storage, ownerId: UserId, memberId: UserId): Bot {
 const linesOf = (lengths: number[], fill = "x") =>
   lengths.map((n) => fill.repeat(n)).join("\n");
 
-function setup(extraction?: { provider: string; model: string }) {
+function setup() {
   const storage = memoryStorage();
   const alice = seedTenant(storage, "alice", "owner");
   const bob = seedTenant(storage, "bob");
@@ -81,7 +79,6 @@ function setup(extraction?: { provider: string; model: string }) {
   const handler = memoryClientHandler({
     memory: profile,
     bots: storage.bots,
-    ...(extraction ? { extraction } : {}),
   });
 
   const method = async (
@@ -141,26 +138,6 @@ describe("memory.list", () => {
     expect(aliceList.bots.map((b) => b.botId).sort()).toEqual(
       [h.alice.bot.id, shared.id].sort(),
     );
-  });
-
-  test("names the extraction model so the screen can recommend a non-reasoning one; a reasoning one is flagged, not refused (M-06)", async () => {
-    const off = setup();
-    expect((await off.list(off.alice.user.id)).extraction).toBeUndefined();
-    const plain = setup({ provider: "openai", model: "claude-haiku-4-5" });
-    expect((await plain.list(plain.alice.user.id)).extraction).toEqual({
-      provider: "openai",
-      model: "claude-haiku-4-5",
-      recommended: true,
-    });
-    const reasoning = setup({ provider: "openai", model: "o3" });
-    const r = await reasoning.list(reasoning.bob.user.id);
-    expect(r.extraction).toEqual({
-      provider: "openai",
-      model: "o3",
-      recommended: false,
-    });
-    // Still a full read: the advice never stands in for the documents.
-    expect(r.bots.length).toBeGreaterThan(0);
   });
 });
 

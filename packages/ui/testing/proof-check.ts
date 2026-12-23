@@ -1043,7 +1043,8 @@ const EXPECTED: readonly Expectation[] = [
     file: "settings-memory-light.html",
     present: [
       "Knowledge wiki",
-      "What bots know about you and your systems now lives in the Wiki.",
+      "What bots know about you and your systems lives in the Wiki",
+      "automatic full-text search across past chats",
       "Open the wiki",
       'data-theme="light"',
     ],
@@ -1053,58 +1054,8 @@ const EXPECTED: readonly Expectation[] = [
     file: "settings-memory-dark.html",
     present: [
       'data-theme="dark"',
-      "What bots know about you and your systems now lives in the Wiki.",
+      "What bots know about you and your systems lives in the Wiki",
     ],
-  },
-  // OB-60: the long-term memory browser: the count, search and bot filter, every date
-  // group, a Load more, and model-written text (including HTML) shown as characters.
-  {
-    file: "settings-memory-long-term-light.html",
-    present: [
-      "Long-term memory",
-      "87 memories · stored in Mnemosyne",
-      "Search long-term memories",
-      "Filter by bot",
-      "All bots",
-      "Today",
-      "Yesterday",
-      "This week",
-      "This month",
-      "Older",
-      "Sarel likes rooibos",
-      "Homelab is the always-on server",
-      "Boss",
-      "Household",
-      "Load more",
-      "&lt;b&gt;not markup&lt;/b&gt;",
-      'data-theme="light"',
-    ],
-    absent: ["<b>not markup</b>", "<script>alert(1)</script>"],
-  },
-  {
-    file: "settings-memory-long-term-dark.html",
-    present: [
-      'data-theme="dark"',
-      "87 memories · stored in Mnemosyne",
-      "Load more",
-    ],
-  },
-  // The same screen with the newest row open: the full text, who it was with, the date,
-  // the importance and the two actions.
-  {
-    file: "settings-memory-long-term-expanded-light.html",
-    present: [
-      "Sarel likes rooibos, not coffee",
-      "conversation with the bot Boss",
-      "importance 70%",
-      ">Edit</button>",
-      ">Forget</button>",
-    ],
-    absent: ["<b>not markup</b>"],
-  },
-  {
-    file: "settings-memory-long-term-expanded-dark.html",
-    present: ['data-theme="dark"', "importance 70%", ">Forget</button>"],
   },
   // OB-55: the wiki as a vault. The tree (nested folders, BokyBot last and read-only), a
   // page that uses the note constructs and its backlinks, and the edit form.

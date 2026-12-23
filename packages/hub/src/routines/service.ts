@@ -490,9 +490,10 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
           "routines: a routine's run can't create or change routines",
         );
       }
+      const outsideTainted = ctx.outsideTaint ?? ctx.tainted;
       const sources = ctx.taintSources ?? [];
       if (
-        ctx.tainted &&
+        outsideTainted &&
         (sources.length === 0 || sources.some((s) => s !== "hub"))
       ) {
         return toolError(

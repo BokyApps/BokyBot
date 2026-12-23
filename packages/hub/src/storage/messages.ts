@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
   type AttachmentId,
+  type BotId,
   type ConversationExternalApp,
   type ConversationId,
   type ExternalAppId,
@@ -49,6 +50,146 @@ export type MessagePatch = Patch<
   "text" | "final" | "runId" | "attachments" | "desktops" | "email"
 >;
 const MUTABLE = ["text", "final", "runId", "attachments", "desktops", "email"];
+
+export type HistoryMessageRole = "user" | "assistant";
+
+export interface MessageHistorySearchOptions {
+  conversationId?: ConversationId;
+  respectRestart?: boolean;
+  botId?: BotId;
+  sinceMs?: number;
+  beforeMs?: number;
+  role?: HistoryMessageRole;
+  limit?: number;
+}
+
+export interface MessageHistoryHit {
+  messageId: MessageId;
+  conversationId: ConversationId;
+  conversationTitle: string;
+  botId: BotId;
+  botName: string;
+  role: HistoryMessageRole;
+  createdAt: number;
+  text: string;
+}
+
+export interface MessageWindowEntry {
+  id: MessageId;
+  role: HistoryMessageRole;
+  text: string;
+  createdAt: number;
+}
+
+export interface MessageReadWindowOptions {
+  conversationId?: ConversationId;
+  before?: number;
+  after?: number;
+  respectRestart?: boolean;
+}
+
+export interface MessageWindow {
+  conversationId: ConversationId;
+  conversationTitle: string;
+  botId: BotId;
+  botName: string;
+  targetMessageId: MessageId;
+  messages: MessageWindowEntry[];
+}
+
+export interface ConversationWindow {
+  conversationId: ConversationId;
+  conversationTitle: string;
+  botId: BotId;
+  botName: string;
+  messages: MessageWindowEntry[];
+}
+
+interface SearchHistoryRow {
+  message_id: string;
+  conversation_id: string;
+  conversation_title: string;
+  bot_id: string;
+  bot_name: string;
+  role: string;
+  created_at: number;
+  text: string;
+}
+
+interface WindowTargetRow {
+  rid: number;
+  id: string;
+  conversation_id: string;
+  conversation_title: string;
+  bot_id: string;
+  bot_name: string;
+  role: string;
+  text: string;
+  created_at: number;
+}
+
+interface WindowEntryRow {
+  id: string;
+  role: string;
+  text: string;
+  created_at: number;
+}
+
+interface ConversationMetaRow {
+  conversation_id: string;
+  conversation_title: string;
+  bot_id: string;
+  bot_name: string;
+}
+
+const MAX_FTS_TERMS = 8;
+const MAX_FTS_TERM_CHARS = 64;
+
+/**
+ * Extracts normalized, deduplicated search terms from arbitrary user/bot text.
+ * Uses NFC normalization so combining marks stay attached to their base letters,
+ * drops single-character tokens, and bounds term count to prevent prefix-scan DoS.
+ */
+export function extractFtsTerms(raw: string): string[] {
+  const matches = raw.normalize("NFC").match(/[\p{L}\p{N}\p{M}]+/gu);
+  if (!matches || matches.length === 0) return [];
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const rawTerm of matches) {
+    const token = rawTerm.slice(0, MAX_FTS_TERM_CHARS);
+    if (token.length < 2) continue;
+    const key = token.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(token);
+    if (terms.length >= MAX_FTS_TERMS) break;
+  }
+  return terms;
+}
+
+function formatFtsTerm(token: string): string {
+  return token.length >= 3 ? `"${token}"*` : `"${token}"`;
+}
+
+/**
+ * Converts arbitrary user/bot search text into a safe FTS5 MATCH expression.
+ * Strips all FTS5 syntax/operator characters and quotes every extracted token
+ * (applying prefix wildcards only for terms of length >= 3) so FTS5 keywords
+ * (`OR`, `AND`, `NOT`, `NEAR`) and punctuation can never trigger a SQLite syntax error.
+ */
+export function buildFtsQuery(
+  raw: string,
+  mode: "and" | "or" = "and",
+): string | null {
+  const terms = extractFtsTerms(raw);
+  if (terms.length === 0) return null;
+  return terms.map(formatFtsTerm).join(mode === "or" ? " OR " : " ");
+}
+
+function clampWindowCount(n: number | undefined, fallback: number): number {
+  if (n === undefined || !Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(10, Math.trunc(n)));
+}
 
 export function messagesRepo(db: Database) {
   const fromRow = rowMapper<MessageRow, Message>(
@@ -171,6 +312,134 @@ export function messagesRepo(db: Database) {
   const qDelete = db.query<void, [string, string]>(
     "DELETE FROM messages WHERE id = ? AND user_id = ?",
   );
+  const qSearchHistory = db.query<SearchHistoryRow, Bind[]>(
+    `SELECT
+       m.id AS message_id,
+       m.conversation_id AS conversation_id,
+       c.title AS conversation_title,
+       c.bot_id AS bot_id,
+       COALESCE(b.name, '') AS bot_name,
+       m.role AS role,
+       m.created_at AS created_at,
+       m.text AS text
+     FROM messages_fts
+     JOIN messages m ON m.rowid = messages_fts.rowid
+     JOIN conversations c ON c.id = m.conversation_id AND c.user_id = m.user_id
+     LEFT JOIN bots b ON b.id = c.bot_id
+     WHERE messages_fts MATCH ?1
+       AND m.user_id = ?2
+       AND c.user_id = ?2
+       AND COALESCE(c.run_record, 0) = 0
+       AND m.boundary IS NULL
+       AND m.boundary_kind IS NULL
+       AND m.is_final = 1
+       AND m.role IN ('user', 'assistant')
+       AND (?3 IS NULL OR m.conversation_id = ?3)
+       AND (?4 = 0 OR m.rowid > COALESCE(
+         (SELECT rb.rowid FROM messages rb
+          WHERE rb.user_id = m.user_id
+            AND rb.conversation_id = m.conversation_id
+            AND rb.boundary_kind = 'restart'
+          ORDER BY rb.created_at DESC, rb.rowid DESC LIMIT 1),
+         0
+       ))
+       AND (?5 IS NULL OR c.bot_id = ?5)
+       AND (?6 IS NULL OR m.created_at >= ?6)
+       AND (?7 IS NULL OR m.created_at <= ?7)
+       AND (?8 IS NULL OR m.role = ?8)
+     ORDER BY bm25(messages_fts) ASC, m.created_at DESC, m.rowid DESC
+     LIMIT ?9`,
+  );
+  const qWindowTarget = db.query<
+    WindowTargetRow,
+    [string, string, string | null]
+  >(
+    `SELECT
+       m.rowid AS rid,
+       m.id AS id,
+       m.conversation_id AS conversation_id,
+       c.title AS conversation_title,
+       c.bot_id AS bot_id,
+       COALESCE(b.name, '') AS bot_name,
+       m.role AS role,
+       m.text AS text,
+       m.created_at AS created_at
+     FROM messages m
+     JOIN conversations c ON c.id = m.conversation_id AND c.user_id = m.user_id
+     LEFT JOIN bots b ON b.id = c.bot_id
+     WHERE m.id = ?1
+       AND m.user_id = ?2
+       AND c.user_id = ?2
+       AND COALESCE(c.run_record, 0) = 0
+       AND (?3 IS NULL OR m.conversation_id = ?3)
+       AND m.boundary IS NULL
+       AND m.boundary_kind IS NULL
+       AND m.is_final = 1
+       AND m.role IN ('user', 'assistant')`,
+  );
+  const qWindowBefore = db.query<
+    WindowEntryRow,
+    [string, string, number, number, number, number]
+  >(
+    `SELECT id, role, text, created_at FROM (
+       SELECT rowid AS rid, id, role, text, created_at FROM messages
+       WHERE user_id = ?1
+         AND conversation_id = ?2
+         AND rowid > ?3
+         AND (created_at < ?4 OR (created_at = ?4 AND rowid < ?5))
+         AND boundary IS NULL
+         AND boundary_kind IS NULL
+         AND is_final = 1
+         AND role IN ('user', 'assistant')
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?6
+     ) ORDER BY created_at ASC, rid ASC`,
+  );
+  const qWindowAfter = db.query<
+    WindowEntryRow,
+    [string, string, number, number, number, number]
+  >(
+    `SELECT id, role, text, created_at FROM messages
+     WHERE user_id = ?1
+       AND conversation_id = ?2
+       AND rowid > ?3
+       AND (created_at > ?4 OR (created_at = ?4 AND rowid > ?5))
+       AND boundary IS NULL
+       AND boundary_kind IS NULL
+       AND is_final = 1
+       AND role IN ('user', 'assistant')
+     ORDER BY created_at ASC, rowid ASC
+     LIMIT ?6`,
+  );
+  const qConversationMeta = db.query<ConversationMetaRow, [string, string]>(
+    `SELECT
+       c.id AS conversation_id,
+       c.title AS conversation_title,
+       c.bot_id AS bot_id,
+       COALESCE(b.name, '') AS bot_name
+     FROM conversations c
+     LEFT JOIN bots b ON b.id = c.bot_id
+     WHERE c.id = ?1
+       AND c.user_id = ?2
+       AND COALESCE(c.run_record, 0) = 0`,
+  );
+  const qRecentWindow = db.query<
+    WindowEntryRow,
+    [string, string, number, number]
+  >(
+    `SELECT id, role, text, created_at FROM (
+       SELECT rowid AS rid, id, role, text, created_at FROM messages
+       WHERE user_id = ?1
+         AND conversation_id = ?2
+         AND rowid > ?3
+         AND boundary IS NULL
+         AND boundary_kind IS NULL
+         AND is_final = 1
+         AND role IN ('user', 'assistant')
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?4
+     ) ORDER BY created_at ASC, rid ASC`,
+  );
 
   const mutableArgs = (m: Message): Bind[] => [
     m.text,
@@ -269,6 +538,149 @@ export function messagesRepo(db: Database) {
         restartAnchor(userId, conversationId),
       );
       return row ? fromRow(row) : null;
+    },
+
+    searchHistory(
+      userId: UserId,
+      query: string,
+      opts: MessageHistorySearchOptions = {},
+    ): MessageHistoryHit[] {
+      const terms = extractFtsTerms(query);
+      if (terms.length === 0) return [];
+      const limit = pageSize(opts.limit, 10, 25);
+      const runQuery = (ftsQuery: string, rowLimit: number) =>
+        qSearchHistory.all(
+          ftsQuery,
+          userId,
+          opts.conversationId ?? null,
+          opts.respectRestart ? 1 : 0,
+          opts.botId ?? null,
+          opts.sinceMs ?? null,
+          opts.beforeMs ?? null,
+          opts.role ?? null,
+          rowLimit,
+        );
+      const mapRow = (r: SearchHistoryRow): MessageHistoryHit => ({
+        messageId: r.message_id as MessageId,
+        conversationId: r.conversation_id as ConversationId,
+        conversationTitle: r.conversation_title,
+        botId: r.bot_id as BotId,
+        botName: r.bot_name,
+        role: r.role as HistoryMessageRole,
+        createdAt: r.created_at,
+        text: r.text,
+      });
+
+      const andQuery = terms.map(formatFtsTerm).join(" ");
+      const hits = runQuery(andQuery, limit).map(mapRow);
+      if (hits.length < limit && terms.length >= 2) {
+        const seen = new Set<MessageId>(hits.map((h) => h.messageId));
+        const orQuery = terms.map(formatFtsTerm).join(" OR ");
+        for (const r of runQuery(orQuery, limit + hits.length)) {
+          const id = r.message_id as MessageId;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          hits.push(mapRow(r));
+          if (hits.length >= limit) break;
+        }
+      }
+      return hits;
+    },
+
+    readWindow(
+      userId: UserId,
+      messageId: MessageId,
+      opts: MessageReadWindowOptions = {},
+    ): MessageWindow | null {
+      const target = qWindowTarget.get(
+        messageId,
+        userId,
+        opts.conversationId ?? null,
+      );
+      if (!target) return null;
+      const convId = target.conversation_id as ConversationId;
+      const minRowId = opts.respectRestart ? restartAnchor(userId, convId) : 0;
+      if (minRowId > 0 && target.rid <= minRowId) return null;
+
+      const before = clampWindowCount(opts.before, 2);
+      const after = clampWindowCount(opts.after, 2);
+      const mapEntry = (r: WindowEntryRow): MessageWindowEntry => ({
+        id: r.id as MessageId,
+        role: r.role as HistoryMessageRole,
+        text: r.text,
+        createdAt: r.created_at,
+      });
+
+      const beforeRows =
+        before > 0
+          ? qWindowBefore
+              .all(
+                userId,
+                convId,
+                minRowId,
+                target.created_at,
+                target.rid,
+                before,
+              )
+              .map(mapEntry)
+          : [];
+      const afterRows =
+        after > 0
+          ? qWindowAfter
+              .all(
+                userId,
+                convId,
+                minRowId,
+                target.created_at,
+                target.rid,
+                after,
+              )
+              .map(mapEntry)
+          : [];
+
+      return {
+        conversationId: convId,
+        conversationTitle: target.conversation_title,
+        botId: target.bot_id as BotId,
+        botName: target.bot_name,
+        targetMessageId: target.id as MessageId,
+        messages: [
+          ...beforeRows,
+          {
+            id: target.id as MessageId,
+            role: target.role as HistoryMessageRole,
+            text: target.text,
+            createdAt: target.created_at,
+          },
+          ...afterRows,
+        ],
+      };
+    },
+
+    recentWindow(
+      userId: UserId,
+      conversationId: ConversationId,
+      opts: { limit?: number; respectRestart?: boolean } = {},
+    ): ConversationWindow | null {
+      const meta = qConversationMeta.get(conversationId, userId);
+      if (!meta) return null;
+      const minRowId = opts.respectRestart
+        ? restartAnchor(userId, conversationId)
+        : 0;
+      const limit = pageSize(opts.limit, 10, 20);
+      const rows = qRecentWindow.all(userId, conversationId, minRowId, limit);
+      return {
+        conversationId: meta.conversation_id as ConversationId,
+        conversationTitle: meta.conversation_title,
+        botId: meta.bot_id as BotId,
+        botName: meta.bot_name,
+        messages: rows.map((r) => ({
+          id: r.id as MessageId,
+          role: r.role as HistoryMessageRole,
+          text: r.text,
+          createdAt: r.created_at,
+        })),
+      };
     },
 
     recentBefore(

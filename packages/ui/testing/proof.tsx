@@ -93,7 +93,6 @@ const SCREENS: readonly Screen[] = [
   ...quarantineScreens,
   ...vaultScreens,
   ...memoryScreens.pointer,
-  ...memoryScreens.longTerm,
   ...browserScreens,
   ...desktopHandoffScreens,
 ];

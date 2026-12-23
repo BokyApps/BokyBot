@@ -53,21 +53,6 @@ services:
       # first start, before pairing anything.
       BOKY_TOKEN: ${BOKY_TOKEN:-}
       BOKY_LOG_LEVEL: ${BOKY_LOG_LEVEL:-info}
-      # Long-term recall (M-04): the Hindsight service below. Off until you turn it on; see
-      # the note on that service.
-      BOKY_MEMORY_PROVIDER: ${BOKY_MEMORY_PROVIDER:-none}
-      BOKY_HINDSIGHT_URL: http://hindsight:8888
-      BOKY_HINDSIGHT_API_KEY: ${HINDSIGHT_API_KEY:-}
-      # M-06: Hindsight's own extraction LLM (the bot's model is separate). Read here too, so
-      # the Hub validates the operator's choice and logs which model sees retained text; the
-      # Hindsight service below gets the same values. Any model is accepted.
-      #
-      # Passed empty when unset: the Hub's config schema supplies the default
-      # (`openai` / `gpt-5-mini`) and discloses the effective value. The Hindsight service
-      # below spells that same default out inline (`:-openai` / `:-gpt-5-mini`), because only
-      # the Hub has a config schema. Keep the two in step if the default ever moves.
-      HINDSIGHT_LLM_PROVIDER: ${HINDSIGHT_LLM_PROVIDER:-}
-      HINDSIGHT_LLM_MODEL: ${HINDSIGHT_LLM_MODEL:-}
       # web_search (H-22): brave, tavily or searxng, set in the same .env. Off by default.
       BOKY_WEB_SEARCH: ${BOKY_WEB_SEARCH:-none}
       BOKY_WEB_SEARCH_URL: ${BOKY_WEB_SEARCH_URL:-}
@@ -111,52 +96,5 @@ services:
     cap_drop:
       - ALL
 
-  # Long-term memory (M-04, decided by Sarel 2026-10-09): Hindsight, open source (MIT), by
-  # Vectorize. The Hub keeps one memory bank per user in it and searches it with the
-  # `memory_search` tool; each finished conversation turn is sent here after the answer.
-  #
-  # It needs an LLM of its own to extract facts, so it is off until you give it one. Put
-  # these in the same .env as BOKY_TOKEN, then `docker compose --profile memory up -d`:
-  #   BOKY_MEMORY_PROVIDER=hindsight
-  #   HINDSIGHT_API_KEY        a long random string (`openssl rand -hex 32`): the Hub sends it,
-  #                            Hindsight checks it. Required: see below.
-  #   HINDSIGHT_LLM_PROVIDER   openai, anthropic, gemini, groq, deepseek, … (Hindsight's list;
-  #                            a local Ollama too, if Hindsight supports it)
-  #   HINDSIGHT_LLM_API_KEY    that provider's key (Hindsight may refuse to start without one)
-  #   HINDSIGHT_LLM_MODEL      any model; a small, cheap non-reasoning one is recommended
-  #                            (the default is gpt-5-mini, which the Hub flags as reasoning)
-  #
-  # The LLM above is Hindsight's own, not the bot's (a second egress independent of the
-  # bot's model — M-06). See the 2026-10-09 row in docs/security/decisions.md.
-  #
-  # No `ports`: nothing off this machine reaches it. That is not enough on its own, because
-  # the host (and anything a node runs on it) can reach a container's bridge address. It is
-  # configured to check an API key (`ApiKeyTenantExtension`); whether it refuses an empty key
-  # is on the real-Hindsight checklist (M-04). The Hub refuses a Hindsight beyond loopback
-  # without one. Its own UI (9999) is not published; publish it on 127.0.0.1 if you want to
-  # browse the banks.
-  hindsight:
-    profiles: [memory]
-    # Pinned by digest (0.10.3): memory is user data, and an upgrade should be a choice.
-    image: ghcr.io/vectorize-io/hindsight:0.10.3@sha256:b5da1a9aece1f53a15f12821fb1470f358ed6c74dfaa0c4b1a39c3f3ae93e002
-    restart: unless-stopped
-    environment:
-      HINDSIGHT_API_TENANT_EXTENSION: hindsight_api.extensions.builtin.tenant:ApiKeyTenantExtension
-      HINDSIGHT_API_TENANT_API_KEY: ${HINDSIGHT_API_KEY:-}
-      HINDSIGHT_API_LLM_PROVIDER: ${HINDSIGHT_LLM_PROVIDER:-openai}
-      HINDSIGHT_API_LLM_API_KEY: ${HINDSIGHT_LLM_API_KEY:-}
-      HINDSIGHT_API_LLM_MODEL: ${HINDSIGHT_LLM_MODEL:-gpt-5-mini}
-    volumes:
-      # Its embedded PostgreSQL: every user's memories. Back this up with hub-data.
-      - hindsight-data:/home/hindsight/.pg0
-    # SEC-26: its image runs as the unprivileged `hindsight` user, which needs no capabilities.
-    # Its root filesystem stays writable: it downloads models at run time (the image's
-    # HF_HUB_* settings), and it has not been tried read-only.
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-
 volumes:
   hub-data:
-  hindsight-data:

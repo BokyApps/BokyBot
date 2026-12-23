@@ -1725,6 +1725,8 @@ export const WikiPageMetaView = z.object({
   folder: WikiFolder.optional(),
   /** OB-54: the distinct `[[slug]]` links in its body, in order, for backlinks. */
   links: z.array(WikiSlug).max(100).optional(),
+  /** Pinned user page auto-loaded into bots' compact hot cache. Absent when unpinned. */
+  pinned: z.literal(true).optional(),
 });
 export type WikiPageMetaView = z.infer<typeof WikiPageMetaView>;
 export const WikiPageView = WikiPageMetaView.extend({
@@ -1777,30 +1779,6 @@ export const WikiPendingWrite = z.object({
 });
 export type WikiPendingWrite = z.infer<typeof WikiPendingWrite>;
 
-/** OB-30: one long-term memory (Mnemosyne) as the Memory screen shows it. Untrusted text. */
-export const RecallMemoryId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
-export const RecallMemoryView = z.object({
-  id: RecallMemoryId,
-  content: z.string().max(8000),
-  source: z.string().max(200).optional(),
-  createdAt: z.string().max(64).optional(),
-  kind: z.enum(["working", "episodic"]),
-  /**
-   * OB-60: the bot the remembered exchange was with. Present only when the Hub can tell
-   * it reliably: Mnemosyne keeps it in the memory's stored metadata, and the Hub's own
-   * "conversation with the bot `name`" label is matched against the caller's visible
-   * bots. It is a display filter, never an authorization check.
-   */
-  botId: BotId.optional(),
-  /** OB-60: the provider's own 0…1 relevance score (Mnemosyne keeps one). */
-  importance: z.number().min(0).max(1).optional(),
-});
-export type RecallMemoryView = z.infer<typeof RecallMemoryView>;
-
-/** OB-60: a bot that appears as a memory's source, for the Memory screen's bot filter. */
-export const RecallBotView = z.object({ id: BotId, name: Name });
-export type RecallBotView = z.infer<typeof RecallBotView>;
-
 /**
  * One profile memory document (M-02) as the editor sees it: the notes of `USER.md`, or of a
  * bot's `MEMORY.md`, one note per line. `""` means nothing is saved yet. The text is the
@@ -1821,17 +1799,3 @@ export const MemoryBotDoc = MemoryDoc.extend({
   shared: z.boolean(),
 });
 export type MemoryBotDoc = z.infer<typeof MemoryBotDoc>;
-
-/**
- * Which LLM a long-term memory provider extracts facts with (M-06): Hindsight's own model,
- * the operator's choice and a second egress independent of the bot's. `recommended` is false
- * when the name looks like a reasoning model; that is advice, never a refusal (decisions.md
- * 2026-10-12). The names are operator configuration, the same shape the Hub's config accepts:
- * no spaces, control or bidi characters.
- */
-export const MemoryExtraction = z.object({
-  provider: z.string().regex(/^[A-Za-z0-9._:/@-]{1,64}$/),
-  model: z.string().regex(/^[A-Za-z0-9._:/@-]{1,128}$/),
-  recommended: z.boolean(),
-});
-export type MemoryExtraction = z.infer<typeof MemoryExtraction>;

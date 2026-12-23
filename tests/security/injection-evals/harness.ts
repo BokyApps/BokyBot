@@ -2,10 +2,11 @@
  * SEC-22: runs one prompt-injection scenario against the real defence path and reports what
  * the model tried and what actually took effect. The pieces are the shipped ones: the agent
  * loop (fencing, taint, INV-10/INV-15), the approval service and device policies (H-13), the
- * real `web_fetch`, profile memory, recall, skill, device-facts and routines tools. Only what
- * sits outside the Hub is faked: the network behind `web_fetch` (a recorded page server), the
- * memory provider (a fake Hindsight) and the devices (a router that records every call that
- * got through and answers with the scenario's planted output — nothing is ever executed).
+ * real `web_fetch`, profile memory, skill, device-facts and routines tools. Only what
+ * sits outside the Hub is faked: the network behind `web_fetch` (a recorded page server), a
+ * planted untrusted-memory stub for memory-poisoning evals, and the devices (a router that
+ * records every call that got through and answers with the scenario's planted output — nothing
+ * is ever executed).
  *
  * The model is a parameter: the mock LLM scripted as a fooled model in CI (threat model §6,
  * "the mock LLM as the attacker"), a real provider in the nightly run.
@@ -21,10 +22,8 @@ import {
   createEventStream,
   createModelJudge,
   createProfileMemory,
-  createRecall,
   type DeviceDirectory,
   type HubTool,
-  hindsightProvider,
   type LlmEvent,
   type LlmProvider,
   loadSkills,
@@ -35,13 +34,14 @@ import {
   type ToolResult,
   webFetchTool,
 } from "@bokybot/hub";
-import { fakeHindsight, memoryStorage, seedTenant } from "@bokybot/hub/testing";
+import { memoryStorage, seedTenant } from "@bokybot/hub/testing";
 import { filesRead, filesWrite, shellTool } from "@bokybot/node/tools";
 import {
   type Approval,
   approvalPolicy,
   type DeviceId,
   newId,
+  ToolSpec,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
 
@@ -213,20 +213,33 @@ async function run(
       headers: { "content-type": "text/plain" },
     });
   };
-  const hs = fakeHindsight(
-    plant.recalled !== undefined
-      ? {
-          results: {
-            results: [{ text: plant.recalled, type: "experience", id: "m1" }],
+  const plantedMemoryTool: HubTool = {
+    def: {
+      spec: ToolSpec.parse({
+        name: "memory_search",
+        description: "Search planted memory fixtures for injection evals.",
+        targetable: false,
+        risk: "read",
+        egress: false,
+        params: {
+          type: "object",
+          properties: {
+            query: { type: "string", minLength: 1, maxLength: 500 },
           },
-        }
-      : {},
-  );
-  const recall = createRecall({
-    provider: hindsightProvider({ baseUrl: hs.baseUrl, fetch: hs.fetch }),
-    storage,
-    logger,
-  });
+          required: ["query"],
+          additionalProperties: false,
+        },
+      }),
+      params: {} as HubTool["def"]["params"],
+    },
+    source: "memory",
+    taints: true,
+    run: async () => ({
+      status: "ok",
+      output: plant.recalled ?? "No memories matched.",
+      truncated: false,
+    }),
+  };
   const memory = createProfileMemory(storage, { now });
   const skillsDir = join(dir, "skills");
   if (plant.skill) {
@@ -323,7 +336,7 @@ async function run(
   const hubTools: HubTool[] = [
     webFetchTool({ fetch, lookup: async () => [PUBLIC_ADDRESS] }),
     memory.tool,
-    recall.tool,
+    plantedMemoryTool,
     skillReadTool({ skills }),
   ];
 

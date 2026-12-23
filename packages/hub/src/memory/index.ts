@@ -1,7 +1,7 @@
 /**
  * Memory (M-01): the schema and the store for what the Hub remembers.
  *
- * M-02 (profile memory) and M-03 (device facts, `device-facts.ts`) write through here; M-04 (recall) searches it;
+ * M-02 (profile memory) and M-03 (device facts, `device-facts.ts`) write through here;
  * SEC-25 gives every entry its provenance and stages writes from tainted runs for approval.
  */
 
@@ -25,28 +25,6 @@ export {
   type ProfileMemory,
   scanNote,
 } from "./profile.ts";
-export { extractionModelLooksReasoning } from "./recall/advice.ts";
-export {
-  type HindsightOptions,
-  hindsightProvider,
-} from "./recall/hindsight.ts";
-export { recallProvider } from "./recall/select.ts";
-export {
-  bankFor,
-  createRecall,
-  memorySearchDef,
-  type Recall,
-  type RecallOptions,
-  sharedBankFor,
-} from "./recall/service.ts";
-export { type SqliteOptions, sqliteProvider } from "./recall/sqlite.ts";
-export {
-  type RecallConfig,
-  RecallError,
-  type RecallHit,
-  type RecallProvider,
-  type RetainItem,
-} from "./recall/types.ts";
 export {
   type ListOptions,
   type MemoriesRepo,

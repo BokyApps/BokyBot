@@ -419,7 +419,7 @@ describe("SEC-21: the bot can't change its own policies, ACLs or configuration t
       rmSync(dir, { recursive: true, force: true });
     });
     // A new tool must be added here on purpose, by someone who checked it manages nothing.
-    // (memory_search and web_search join only when their backends are configured.)
+    // (web_search joins only when its backend is configured.)
     const reviewed = new Set([
       // RA-20: starts a program on the device's desktop, like `shell` with a window; it
       // reaches no Hub method, so it manages no policy, ACL or configuration.
@@ -452,7 +452,6 @@ describe("SEC-21: the bot can't change its own policies, ACLs or configuration t
       "gui_mouse",
       "gui_screenshot",
       "gui_windows",
-      "memory_search",
       "memory_update",
       // Background task threads, owner-only, gated on `projects` feature and restricted to
       // active bots owned by the owner. Reads (`task_list`) mark `source: "memory"` and taint

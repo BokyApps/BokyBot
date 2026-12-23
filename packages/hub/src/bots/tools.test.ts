@@ -209,6 +209,28 @@ describe("create_bot", () => {
     expect(bot.primary).toBeUndefined();
   });
 
+  test("filters unknown or retired tools out of creator's inheritable tools so create_bot never fails on legacy entries", async () => {
+    const h = setup();
+    // Simulate a legacy Boss row still carrying a retired tool name alongside an MCP tool.
+    const legacyBoss = {
+      ...h.boss,
+      tools: ["shell", "memory_search", "mcp_local_ping", CREATE_BOT_TOOL],
+    };
+    const r = await h.call(
+      CREATE_BOT_TOOL,
+      {
+        name: "ModernHelper",
+        instructions: "Help cleanly.",
+      },
+      { bot: legacyBoss },
+    );
+    expect(r.status).toBe("ok");
+    const created = r.json().created as { id: BotId };
+    const bot = h.storage.bots.get(h.alice.user.id, created.id) as Bot;
+    expect(bot.tools).toEqual(["shell", "mcp_local_ping"]);
+    expect(bot.tools).not.toContain("memory_search");
+  });
+
   test("OB-41 create_bot and update_bot carry personality, and read_bot reports it", async () => {
     const h = setup();
     const created = (

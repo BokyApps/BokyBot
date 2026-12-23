@@ -274,6 +274,7 @@ export interface ExecuteRuntimeContext {
   roster: RosterEntry[];
   devicePrompt: { list: string; reach: string };
   skillsSection?: string;
+  pinnedWiki?: string;
   allowedDevices: Bot["allowedDevices"];
   taskContext?: TaskExecutionContext | undefined;
   taskBrains?: string | undefined;
@@ -735,6 +736,7 @@ export async function executeRuntime(
         externalApps:
           options.externalAppContext?.(userId, bot, conversationId, external) ??
           "",
+        ...(ctx.pinnedWiki ? { pinnedWiki: ctx.pinnedWiki } : {}),
         ...(ctx.skillsSection ? { skills: ctx.skillsSection } : {}),
         tools: mcp.catalog(),
         bots: ctx.roster,
@@ -1232,7 +1234,5 @@ export async function executeRuntime(
     maxAttachments: MAX_ATTACHMENTS,
     finishOk: (ans) =>
       finish(userId, runId, "succeeded", undefined, runUsage(), ans),
-    logger,
-    afterRun: options.afterRun,
   });
 }

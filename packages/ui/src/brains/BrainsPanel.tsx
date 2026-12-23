@@ -111,8 +111,7 @@ export function BrainsPanel({
   totp: boolean;
   /**
    * OB-76/OB-79: seeded reads for the visual proof. A static render runs no effects, so the
-   * page a screenshot shows has to be handed its state (as `ProvidersPanel` and
-   * `LongTermMemory` are).
+   * page a screenshot shows has to be handed its state (as `ProvidersPanel` is).
    */
   initialSettings?: BrainSettings;
   initialHarnesses?: HarnessView[];

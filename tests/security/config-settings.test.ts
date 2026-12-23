@@ -47,7 +47,6 @@ afterEach(async () => {
 const OWNER_PASS = "rf14-owner-password-very-strong-123!";
 const TOKEN_CANARY = "rf14-sec-bootstrap-token-canary-0123456789";
 const VAULT_CANARY = Buffer.alloc(32, 0x5a).toString("base64");
-const HINDSIGHT_KEY_CANARY = "rf14-sec-hindsight-key-canary-99887766";
 const WEB_SEARCH_KEY_CANARY = "rf14-sec-web-search-key-canary-55443322";
 const EXTRA_SECRET_CANARY = "rf14-sec-extra-secret-canary-11223344";
 
@@ -87,9 +86,6 @@ async function setupClaimedHub(
     BOKY_LOG_LEVEL: "silent",
     BOKY_TOKEN: TOKEN_CANARY,
     BOKY_VAULT_KEY: VAULT_CANARY,
-    BOKY_MEMORY_PROVIDER: "hindsight",
-    BOKY_HINDSIGHT_URL: "https://hindsight.example.com",
-    BOKY_HINDSIGHT_API_KEY: HINDSIGHT_KEY_CANARY,
     BOKY_WEB_SEARCH: "brave",
     BOKY_WEB_SEARCH_API_KEY: WEB_SEARCH_KEY_CANARY,
     BOKY_SECRET_CANARY_ITEM: EXTRA_SECRET_CANARY,
@@ -227,7 +223,6 @@ test("INV-08: an owner's active session mutates runtime config without a recent 
   for (const canary of [
     TOKEN_CANARY,
     VAULT_CANARY,
-    HINDSIGHT_KEY_CANARY,
     WEB_SEARCH_KEY_CANARY,
     EXTRA_SECRET_CANARY,
   ]) {
@@ -236,7 +231,6 @@ test("INV-08: an owner's active session mutates runtime config without a recent 
   const byKey = new Map(diag.entries.map((e) => [e.key, e]));
   expect(byKey.get("token")?.value).toBe(REDACTED_VALUE);
   expect(byKey.get("vaultKey")?.value).toBe(REDACTED_VALUE);
-  expect(byKey.get("hindsightApiKey")?.value).toBe(REDACTED_VALUE);
   expect(byKey.get("webSearchApiKey")?.value).toBe(REDACTED_VALUE);
 
   // A claimed Hub refuses a sessionless (bootstrap token) call on hub.config.set.
@@ -356,7 +350,6 @@ test("INV-08 + INV-20: owner with valid step-up can mutate and reset allowed run
   for (const canary of [
     TOKEN_CANARY,
     VAULT_CANARY,
-    HINDSIGHT_KEY_CANARY,
     WEB_SEARCH_KEY_CANARY,
     EXTRA_SECRET_CANARY,
   ]) {
@@ -505,10 +498,6 @@ test("bootstrap / security-boundary keys fail closed via wire RPC, handler, SQLi
     "tlsTerminatedUpstream",
     "recoverOwner",
     "httpRequestAllow",
-    "mnemosyneBin",
-    "hindsightUrl",
-    "BOKY_HINDSIGHT_URL",
-    "hindsightApiKey",
     "webSearch",
     "BOKY_WEB_SEARCH",
     "webSearchApiKey",
@@ -518,7 +507,7 @@ test("bootstrap / security-boundary keys fail closed via wire RPC, handler, SQLi
   // 1a. Wire JSON-RPC rejects bootstrap keys with InvalidParams (schema gate).
   //     (Stay under ws.maxInvalidFrames=3 so the connection isn't closed for policy violation.)
   let rpcId = 100;
-  for (const badKey of ["token", "hindsightUrl"]) {
+  for (const badKey of ["token", "webSearch"]) {
     const id = rpcId++;
     socket.send(
       JSON.stringify({

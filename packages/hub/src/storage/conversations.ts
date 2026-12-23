@@ -43,6 +43,40 @@ export type ConversationPatch = Patch<
 >;
 const MUTABLE = ["title", "updatedAt", "archivedAt", "expiryDays"];
 
+export interface ConversationHistoryListOptions {
+  botId?: BotId;
+  conversationId?: ConversationId;
+  query?: string;
+  sinceMs?: number;
+  beforeMs?: number;
+  includeArchived?: boolean;
+  limit?: number;
+}
+
+export interface ConversationHistorySummary {
+  id: ConversationId;
+  title: string;
+  botId: BotId;
+  botName: string;
+  kind?: "main" | "topic";
+  createdAt: number;
+  updatedAt: number;
+  archivedAt?: number;
+  messageCount: number;
+}
+
+interface ConversationHistoryRow {
+  id: string;
+  title: string;
+  bot_id: string;
+  bot_name: string;
+  kind: string | null;
+  created_at: number;
+  updated_at: number;
+  archived_at: number | null;
+  message_count: number;
+}
+
 export function conversationsRepo(
   db: Database,
   now: Clock,
@@ -163,6 +197,39 @@ export function conversationsRepo(
   );
   const qDelete = db.query<void, [string, string]>(
     "DELETE FROM conversations WHERE id = ? AND user_id = ?",
+  );
+  const qListHistory = db.query<ConversationHistoryRow, Bind[]>(
+    `SELECT
+       c.id AS id,
+       c.title AS title,
+       c.bot_id AS bot_id,
+       COALESCE(b.name, '') AS bot_name,
+       c.kind AS kind,
+       c.created_at AS created_at,
+       c.updated_at AS updated_at,
+       c.archived_at AS archived_at,
+       (
+         SELECT COUNT(*)
+         FROM messages m
+         WHERE m.user_id = c.user_id
+           AND m.conversation_id = c.id
+           AND m.boundary IS NULL
+           AND m.boundary_kind IS NULL
+           AND m.is_final = 1
+           AND m.role IN ('user', 'assistant')
+       ) AS message_count
+     FROM conversations c
+     LEFT JOIN bots b ON b.id = c.bot_id
+     WHERE c.user_id = ?1
+       AND COALESCE(c.run_record, 0) = 0
+       AND (?2 = 1 OR c.archived_at IS NULL)
+       AND (?3 IS NULL OR c.bot_id = ?3)
+       AND (?4 IS NULL OR c.id = ?4)
+       AND (?5 IS NULL OR instr(lower(c.title), lower(?5)) > 0)
+       AND (?6 IS NULL OR c.updated_at >= ?6)
+       AND (?7 IS NULL OR c.updated_at <= ?7)
+     ORDER BY c.updated_at DESC, c.rowid DESC
+     LIMIT ?8`,
   );
 
   const participantsOf = (userId: string, conversationId: string): BotId[] =>
@@ -337,6 +404,35 @@ export function conversationsRepo(
       return hydrateMany(
         qList.all(userId, opts.includeArchived ? 1 : 0, pageSize(opts.limit)),
       );
+    },
+
+    listHistory(
+      userId: UserId,
+      opts: ConversationHistoryListOptions = {},
+    ): ConversationHistorySummary[] {
+      const limit = pageSize(opts.limit, 15, 50);
+      const query = opts.query?.trim() || null;
+      const rows = qListHistory.all(
+        userId,
+        opts.includeArchived ? 1 : 0,
+        opts.botId ?? null,
+        opts.conversationId ?? null,
+        query,
+        opts.sinceMs ?? null,
+        opts.beforeMs ?? null,
+        limit,
+      );
+      return rows.map((r) => ({
+        id: r.id as ConversationId,
+        title: r.title,
+        botId: r.bot_id as BotId,
+        botName: r.bot_name,
+        ...(r.kind === "main" || r.kind === "topic" ? { kind: r.kind } : {}),
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        ...(r.archived_at !== null ? { archivedAt: r.archived_at } : {}),
+        messageCount: r.message_count,
+      }));
     },
 
     update(

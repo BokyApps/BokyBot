@@ -148,6 +148,7 @@ export interface ExecuteApiConversationParams {
   devicePrompt: string;
   reach: string;
   skillsSection: string;
+  pinnedWiki?: string;
   groupHandoff: boolean;
   pastMessages: LlmMessage[];
   /** Optional explicit resolved model (used for API Backup Brain failover). */
@@ -194,6 +195,7 @@ export async function executeApiConversation(
     devicePrompt,
     reach,
     skillsSection,
+    pinnedWiki,
     groupHandoff,
     pastMessages,
     now,
@@ -347,6 +349,7 @@ export async function executeApiConversation(
         conversationId,
         state.provenance.externalApp === true,
       ) ?? "",
+    ...(pinnedWiki ? { pinnedWiki } : {}),
     tools: enabled.map((s) => s.name),
     ...(primaryBotName ? { primaryBotName } : {}),
   });
@@ -825,8 +828,6 @@ export async function executeApiConversation(
     state,
     maxAttachments: MAX_ATTACHMENTS,
     finishOk: (answer) => endRun("succeeded", undefined, answer),
-    logger,
-    afterRun: options.afterRun,
     sliceFromEnd: true,
   });
 }

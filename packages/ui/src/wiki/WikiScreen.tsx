@@ -38,6 +38,7 @@ import {
   folderError,
   folderOf,
   parentOf,
+  pinnedPagesOf,
   treeRows,
 } from "./tree.ts";
 import { WikiBodyEditor } from "./WikiBodyEditor.tsx";
@@ -107,6 +108,7 @@ export interface WikiDraft {
   summary: string;
   body: string;
   folder: string;
+  pinned?: boolean;
   /** The revision it was read at; absent for a page that does not exist yet. */
   base?: string;
 }
@@ -139,7 +141,8 @@ function isDirty(pane: Pane): boolean {
     draft.title !== initial.title ||
     draft.summary !== initial.summary ||
     draft.folder !== initial.folder ||
-    draft.body !== initial.body
+    draft.body !== initial.body ||
+    Boolean(draft.pinned) !== Boolean(initial.pinned)
   );
 }
 
@@ -363,6 +366,7 @@ export function WikiScreen({
       summary: "",
       body: "",
       folder,
+      pinned: false,
     };
     setPane({ kind: "edit", draft, initial: draft });
     setSelectedFolder(folder);
@@ -379,6 +383,7 @@ export function WikiScreen({
       summary: page.summary,
       body: page.body,
       folder: folderOf(page),
+      pinned: page.pinned === true,
       base: revision,
     };
     setPane({
@@ -501,6 +506,9 @@ export function WikiScreen({
     const gen = ++generation.current;
     setBusy(true);
     setMessage(undefined);
+    const includePinned =
+      draft.pinned === true ||
+      Boolean(draft.pinned) !== Boolean(pane.initial.pinned);
     try {
       const out = await client.request("wiki.write", {
         slug,
@@ -509,6 +517,7 @@ export function WikiScreen({
         body: draft.body,
         ...(draft.base === undefined ? {} : { base: draft.base }),
         folder,
+        ...(includePinned ? { pinned: draft.pinned === true } : {}),
       });
       setMessage("Saved.");
       await load();
@@ -566,6 +575,57 @@ export function WikiScreen({
     const saved = await save();
     setPending(undefined);
     if (saved) perform(nav);
+  };
+
+  const togglePin = async () => {
+    if (pane.kind !== "view" || pane.page.platform) return;
+    const { page, revision } = pane;
+    const nextPinned = page.pinned !== true;
+    const gen = ++generation.current;
+    setBusy(true);
+    setMessage(undefined);
+    try {
+      const out = await client.request("wiki.pin", {
+        slug: page.slug,
+        pinned: nextPinned,
+        base: revision,
+      });
+      if (generation.current !== gen) return;
+      const updatedPage: WikiPageView = out.pinned
+        ? { ...page, pinned: true }
+        : (() => {
+            const { pinned: _pinned, ...rest } = page;
+            return rest;
+          })();
+      setPane({ kind: "view", page: updatedPage, revision: out.revision });
+      setMessage(
+        out.pinned
+          ? "Pinned. Bots auto-load this page into context."
+          : "Unpinned.",
+      );
+      await load();
+    } catch (e) {
+      if (generation.current !== gen) return;
+      if (codeOf(e) === ErrorCode.Conflict) {
+        setMessage(
+          "A bot changed this page since you opened it. Your change was not stored; this is the bot's version.",
+        );
+        try {
+          await readInto(page.slug, gen);
+        } catch {
+          // The page went away too; the list refreshes below.
+        }
+        await load();
+      } else {
+        setMessage(
+          nextPinned
+            ? "The page couldn't be pinned."
+            : "The page couldn't be unpinned.",
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
   const remove = async () => {
@@ -776,6 +836,10 @@ export function WikiScreen({
     () => buildTree(pages ?? [], extraFolders, query),
     [pages, extraFolders, query],
   );
+  const pinnedPages = useMemo(
+    () => pinnedPagesOf(pages ?? [], query),
+    [pages, query],
+  );
   const rows = treeRows(tree, openFolders, query);
   const folders = useMemo(
     () => allFolders(pages ?? [], extraFolders),
@@ -906,6 +970,62 @@ export function WikiScreen({
             </form>
           ) : null}
 
+          {pages !== undefined && pinnedPages.length > 0 ? (
+            <section
+              aria-label="Pinned pages"
+              className="flex min-w-0 flex-col gap-1 rounded-card border border-border bg-surface p-2"
+            >
+              <div className="flex items-center justify-between px-1 text-xs font-medium text-muted">
+                <span className="flex items-center gap-1">
+                  <PinIcon filled />
+                  Pinned
+                </span>
+                <span>{pinnedPages.length}/10</span>
+              </div>
+              {pinnedPages.length > 10 ? (
+                <p className="px-1 text-xs text-muted">
+                  Only the first 10 pinned pages auto-load into context.
+                </p>
+              ) : null}
+              <ul className="flex min-w-0 flex-col gap-0.5">
+                {pinnedPages.map((page) => (
+                  <li key={`pinned:${page.slug}`}>
+                    <button
+                      type="button"
+                      aria-label={`Pinned: ${page.title}`}
+                      aria-current={
+                        selectedSlug === page.slug ? "page" : undefined
+                      }
+                      onClick={() =>
+                        navigate({ kind: "page", slug: page.slug })
+                      }
+                      className={`flex min-h-10 w-full min-w-0 flex-col items-start rounded-card px-2 py-1 text-left ${
+                        selectedSlug === page.slug
+                          ? "bg-surface-2 text-accent"
+                          : "text-fg hover:bg-surface-2"
+                      }`}
+                    >
+                      <span
+                        className="w-full truncate text-sm font-medium"
+                        dir="auto"
+                      >
+                        {page.title}
+                      </span>
+                      {page.folder ? (
+                        <span
+                          className="w-full truncate text-xs text-muted"
+                          dir="auto"
+                        >
+                          {page.folder}
+                        </span>
+                      ) : null}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+
           {pages === undefined ? (
             <p className="text-sm text-muted">Reading the wiki…</p>
           ) : rows.length === 0 ? (
@@ -983,8 +1103,22 @@ export function WikiScreen({
                           : "text-fg hover:bg-surface-2"
                       } ${indent(row.depth + 1)}`}
                     >
-                      <span className="w-full truncate font-medium" dir="auto">
-                        {row.page.title}
+                      <span
+                        className="flex w-full min-w-0 items-center gap-1 font-medium"
+                        dir="auto"
+                      >
+                        <span className="min-w-0 truncate">
+                          {row.page.title}
+                        </span>
+                        {row.page.pinned ? (
+                          <span
+                            className="ml-auto shrink-0 text-accent"
+                            title="Pinned — auto-loaded into bots' context"
+                            aria-hidden="true"
+                          >
+                            <PinIcon filled />
+                          </span>
+                        ) : null}
                       </span>
                       {row.page.summary !== "" ? (
                         <span
@@ -1060,6 +1194,19 @@ export function WikiScreen({
                   <div className="ml-auto flex gap-2">
                     <button
                       type="button"
+                      className={pane.page.pinned ? primary : button}
+                      aria-pressed={pane.page.pinned === true}
+                      title="Pinned pages auto-load into your bots' context as a compact hot cache."
+                      disabled={busy}
+                      onClick={() => void togglePin()}
+                    >
+                      <span className="inline-flex items-center gap-1">
+                        <PinIcon filled={pane.page.pinned === true} />
+                        {pane.page.pinned ? "Unpin" : "Pin"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
                       className={button}
                       disabled={busy}
                       onClick={() => startEdit(pane.page, pane.revision)}
@@ -1089,12 +1236,24 @@ export function WikiScreen({
                 ) : null}
                 <p className="flex flex-wrap items-center gap-2 text-xs text-muted">
                   <span>Updated {pane.page.updated}</span>
+                  {pane.page.pinned ? (
+                    <span className="rounded-full border border-accent/40 px-2 py-0.5 text-accent">
+                      Pinned · auto-loaded
+                    </span>
+                  ) : null}
                   {pane.page.platform ? (
                     <span className="rounded-full border border-border px-2 py-0.5">
                       Ships with BokyBot · read-only
                     </span>
                   ) : null}
                 </p>
+                {pane.page.pinned && pane.page.body.length > 2_500 ? (
+                  <p className="text-xs text-muted">
+                    Over 2,500 chars ({pane.page.body.length.toLocaleString()}):
+                    only the first 2,500 chars auto-load into context; bots can
+                    still read the full page on demand.
+                  </p>
+                ) : null}
               </header>
 
               {confirmDelete ? (
@@ -1227,6 +1386,33 @@ export function WikiScreen({
                 one; folders are labels, so a page can move without breaking its
                 links.
               </p>
+              <label className="flex items-start gap-2 rounded-card border border-border bg-bg px-3 py-2 text-sm">
+                <input
+                  type="checkbox"
+                  aria-label="Pin page"
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                  checked={pane.draft.pinned === true}
+                  disabled={busy}
+                  onChange={(event) =>
+                    updateDraft({ pinned: event.target.checked })
+                  }
+                />
+                <span className="flex flex-col">
+                  <span className="font-medium">Pin page</span>
+                  <span className="text-xs text-muted">
+                    Auto-load this page into your bots' compact hot cache on
+                    every turn. Pin sparingly for short, high-signal evergreen
+                    pages.
+                  </span>
+                  {pane.draft.pinned && pane.draft.body.length > 2_500 ? (
+                    <span className="mt-1 text-xs text-muted">
+                      Over 2,500 chars (
+                      {pane.draft.body.length.toLocaleString()}
+                      ): only the first 2,500 chars auto-load into context.
+                    </span>
+                  ) : null}
+                </span>
+              </label>
               <WikiBodyEditor
                 label="Page"
                 value={pane.draft.body}
@@ -1307,6 +1493,26 @@ export function WikiScreen({
 /** The `A/B` path's segment list, for a breadcrumb's visible name. */
 function segmentsOfPath(path: string): string[] {
   return path.split("/").filter((name) => name !== "");
+}
+
+function PinIcon({ filled }: { filled: boolean }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="14"
+      height="14"
+      fill={filled ? "currentColor" : "none"}
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="shrink-0"
+    >
+      <path d="M12 17v5" />
+      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+    </svg>
+  );
 }
 
 function Chevron({ open }: { open: boolean }) {

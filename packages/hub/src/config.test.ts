@@ -13,7 +13,6 @@ import {
 import {
   ConfigError,
   canonicalOrigin,
-  checkMemoryUrl,
   DEFAULT_HOST,
   DEFAULT_PORT,
   DEFAULT_VAULT_KEY_FILE,
@@ -911,172 +910,36 @@ describe("config: push notifications (H-31)", () => {
   });
 });
 
-describe("config: long-term recall (M-04)", () => {
-  test("the bundled Mnemosyne by default (OB-20); a Hindsight URL picks Hindsight; none turns it off", () => {
-    expect(loadConfig({}).memory).toEqual({ provider: "mnemosyne" });
-    expect(
-      loadConfig({ BOKY_MNEMOSYNE_BIN: "/usr/local/bin/mnemosyne" }).memory,
-    ).toEqual({ provider: "mnemosyne", bin: "/usr/local/bin/mnemosyne" });
-    expect(loadConfig({ BOKY_MEMORY_PROVIDER: "none" }).memory).toBeUndefined();
-    // A relative binary would resolve against whatever directory the Hub started in.
-    expect(() => loadConfig({ BOKY_MNEMOSYNE_BIN: "mnemosyne" })).toThrow(
-      /BOKY_MNEMOSYNE_BIN/,
-    );
-    expect(
+describe("config: legacy recall env vars and service URL validation", () => {
+  test("ignores removed legacy recall environment variables without crashing startup", () => {
+    expect(() =>
       loadConfig({
-        BOKY_HINDSIGHT_URL: "http://hindsight:8888",
-        BOKY_HINDSIGHT_API_KEY: "hs-secret-key-value",
-      }).memory,
-    ).toEqual({
-      provider: "hindsight",
-      url: "http://hindsight:8888",
-      apiKey: "hs-secret-key-value",
-      llmProvider: "openai",
-      llmModel: "gpt-5-mini",
-    });
-    expect(
-      loadConfig({ BOKY_HINDSIGHT_URL: "http://127.0.0.1:8888" }).memory,
-    ).toEqual({
-      provider: "hindsight",
-      url: "http://127.0.0.1:8888",
-      llmProvider: "openai",
-      llmModel: "gpt-5-mini",
-    });
-    expect(
-      loadConfig({
-        BOKY_HINDSIGHT_URL: "http://hindsight:8888",
-        BOKY_MEMORY_PROVIDER: "none",
-      }).memory,
-    ).toBeUndefined();
+        BOKY_MEMORY_PROVIDER: "sqlite",
+      }),
+    ).not.toThrow();
   });
 
-  test("a Hindsight beyond loopback without an API key is refused: anyone who reaches it could read every bank", () => {
-    for (const url of [
-      "http://hindsight:8888",
-      "http://10.0.0.5:8888",
-      "https://api.hindsight.example",
-    ]) {
-      expect(() => loadConfig({ BOKY_HINDSIGHT_URL: url })).toThrow(
-        /BOKY_HINDSIGHT_API_KEY/,
-      );
-      // The compose file passes an empty key through when none is set: still no key.
-      expect(() =>
-        loadConfig({ BOKY_HINDSIGHT_URL: url, BOKY_HINDSIGHT_API_KEY: "" }),
-      ).toThrow(/BOKY_HINDSIGHT_API_KEY/);
-    }
-  });
-
-  test("plain http to a dotted host name is refused whatever its spelling suggests", () => {
+  test("plain http to a dotted host name is refused on BOKY_WEB_SEARCH_URL whatever its spelling suggests", () => {
     for (const url of [
       "http://10.0.0.1.nip.io",
       "http://192.168.evil.com",
       "http://172.16.attacker.net",
     ]) {
-      expect(checkMemoryUrl(url)).not.toBeNull();
+      expect(() =>
+        loadConfig({ BOKY_WEB_SEARCH: "searxng", BOKY_WEB_SEARCH_URL: url }),
+      ).toThrow(/BOKY_WEB_SEARCH_URL/);
     }
     for (const url of [
-      "http://hindsight:8888",
+      "http://searxng:8888",
       "http://10.0.0.1:8888",
       "http://[fd00::1]:8888",
-      "https://hindsight.example",
+      "https://search.example",
     ]) {
-      expect(checkMemoryUrl(url)).toBeNull();
+      expect(
+        loadConfig({ BOKY_WEB_SEARCH: "searxng", BOKY_WEB_SEARCH_URL: url })
+          .webSearch,
+      ).toEqual({ provider: "searxng", url });
     }
-  });
-
-  test("hindsight without a URL, or plain http to a public host, is refused; the key is never echoed", () => {
-    expect(() => loadConfig({ BOKY_MEMORY_PROVIDER: "hindsight" })).toThrow(
-      /BOKY_HINDSIGHT_URL/,
-    );
-    let message = "";
-    try {
-      loadConfig({
-        BOKY_HINDSIGHT_URL: "http://hindsight.example.com",
-        BOKY_HINDSIGHT_API_KEY: "hs-secret-key-value",
-      });
-    } catch (e) {
-      message = (e as Error).message;
-    }
-    expect(message).toContain("BOKY_HINDSIGHT_URL");
-    expect(message).not.toContain("hs-secret-key-value");
-  });
-
-  test("the local SQLite provider needs no URL, key or extra service (M-05)", () => {
-    expect(loadConfig({ BOKY_MEMORY_PROVIDER: "sqlite" }).memory).toEqual({
-      provider: "sqlite",
-    });
-    // A leftover Hindsight URL does not turn the local provider into a service call.
-    expect(
-      loadConfig({
-        BOKY_MEMORY_PROVIDER: "sqlite",
-        BOKY_HINDSIGHT_URL: "http://hindsight:8888",
-      }).memory,
-    ).toEqual({ provider: "sqlite" });
-  });
-
-  test("an unknown provider is refused rather than silently turning recall off", () => {
-    expect(() => loadConfig({ BOKY_MEMORY_PROVIDER: "mem0" })).toThrow(
-      /BOKY_MEMORY_PROVIDER/,
-    );
-  });
-
-  test("the extraction model is the operator's choice, carried as set, reasoning models included (M-06)", () => {
-    const memory = (model: string) =>
-      loadConfig({
-        BOKY_HINDSIGHT_URL: "http://127.0.0.1:8888",
-        HINDSIGHT_LLM_PROVIDER: "ollama",
-        HINDSIGHT_LLM_MODEL: model,
-      }).memory;
-    // Any model is accepted, a reasoning one included: M-06 refuses nothing.
-    for (const model of [
-      "gpt-5-mini",
-      "o3",
-      "claude-sonnet-4-5-20250929",
-      "claude-haiku-4-5@20251001",
-      "meta-llama/Llama-3.1-8B",
-      "llama3:8b",
-      "deepseek-r1",
-    ]) {
-      expect(memory(model)).toMatchObject({
-        provider: "hindsight",
-        llmProvider: "ollama",
-        llmModel: model,
-      });
-    }
-  });
-
-  test("a malformed extraction model is refused, and the value is never echoed (M-06)", () => {
-    for (const model of ["two words", "line\nbreak", "x".repeat(200)]) {
-      let message = "";
-      try {
-        loadConfig({
-          BOKY_HINDSIGHT_URL: "http://127.0.0.1:8888",
-          HINDSIGHT_LLM_MODEL: model,
-        });
-      } catch (e) {
-        message = (e as Error).message;
-      }
-      expect(message).toContain("HINDSIGHT_LLM_MODEL");
-      expect(message).not.toContain(model);
-    }
-  });
-
-  test("the local provider ignores the Hindsight extraction model, even a malformed one (M-06)", () => {
-    expect(
-      loadConfig({
-        BOKY_MEMORY_PROVIDER: "sqlite",
-        HINDSIGHT_LLM_PROVIDER: "ollama",
-        HINDSIGHT_LLM_MODEL: "o3",
-      }).memory,
-    ).toEqual({ provider: "sqlite" });
-    // An unused setting, however malformed, can't stop the Hub from starting (review finding 3).
-    for (const env of [
-      { BOKY_MEMORY_PROVIDER: "sqlite", HINDSIGHT_LLM_MODEL: "my model" },
-      { BOKY_MEMORY_PROVIDER: "none", HINDSIGHT_LLM_MODEL: "my model" },
-    ]) {
-      expect(loadConfig(env).memory?.provider).not.toBe("hindsight");
-    }
-    expect(loadConfig({ BOKY_MEMORY_PROVIDER: "none" }).memory).toBeUndefined();
   });
 });
 

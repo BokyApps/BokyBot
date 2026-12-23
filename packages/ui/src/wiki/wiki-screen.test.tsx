@@ -1153,3 +1153,262 @@ describe("OB-55 late reads", () => {
     expect((view.getByLabelText("Title") as HTMLInputElement).value).toBe("");
   });
 });
+
+describe("Pinned wiki pages UI", () => {
+  test("shows a Pinned section at the top of the sidebar when pinned pages exist, filtered by search, and hides it when none are pinned", async () => {
+    const withPinned: WikiPageMetaView[] = [
+      meta("car", "Car", undefined, {
+        summary: "The blue wagon",
+        pinned: true,
+      }),
+      meta("solar", "Solar", "Energy", { summary: "The panels", pinned: true }),
+      meta("budget", "Budget", "Money"),
+      meta("bokybot-overview", "BokyBot overview", "BokyBot", {
+        platform: true,
+      }),
+    ];
+    const { client } = hub({
+      "wiki.list": () => ({ pages: withPinned }),
+      "wiki.read": (params) => {
+        const found = withPinned.find((p) => p.slug === slugParam(params));
+        return pageOf(found as WikiPageMetaView);
+      },
+    });
+    const view = rtl.render(<WikiScreen client={client} />);
+    await rtl.waitFor(() =>
+      expect(view.getByRole("region", { name: "Pinned pages" })).toBeTruthy(),
+    );
+    const pinnedSection = view.getByRole("region", { name: "Pinned pages" });
+    expect(rtl.within(pinnedSection).getByText("2/10")).toBeTruthy();
+    expect(
+      rtl.within(pinnedSection).getByRole("button", { name: "Pinned: Car" }),
+    ).toBeTruthy();
+    expect(
+      rtl.within(pinnedSection).getByRole("button", { name: "Pinned: Solar" }),
+    ).toBeTruthy();
+
+    // Filtering narrows the Pinned section too.
+    rtl.fireEvent.change(view.getByLabelText("Search wiki pages"), {
+      target: { value: "solar" },
+    });
+    expect(
+      rtl.within(pinnedSection).queryByRole("button", { name: "Pinned: Car" }),
+    ).toBeNull();
+    expect(
+      rtl.within(pinnedSection).getByRole("button", { name: "Pinned: Solar" }),
+    ).toBeTruthy();
+
+    // Clicking a pinned item opens the page.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl
+          .within(pinnedSection)
+          .getByRole("button", { name: "Pinned: Solar" }),
+      );
+    });
+    await rtl.waitFor(() =>
+      expect(
+        view.getByRole("heading", { name: "Solar", level: 2 }),
+      ).toBeTruthy(),
+    );
+    expect(view.getByText("Pinned · auto-loaded")).toBeTruthy();
+  });
+
+  test("viewer Pin/Unpin button calls wiki.pin with base, handles conflicts, and is omitted on platform pages", async () => {
+    let pinnedState = false;
+    const currentPages = () => [
+      meta("car", "Car", undefined, {
+        summary: "The blue wagon",
+        ...(pinnedState ? { pinned: true } : {}),
+      }),
+      meta("bokybot-overview", "BokyBot overview", "BokyBot", {
+        platform: true,
+      }),
+    ];
+    const { client, calls } = hub({
+      "wiki.list": () => ({ pages: currentPages() }),
+      "wiki.read": (params) => {
+        const slug = slugParam(params);
+        const found = currentPages().find((p) => p.slug === slug);
+        return pageOf(found as WikiPageMetaView);
+      },
+      "wiki.pin": (params) => {
+        const p = params as { slug: string; pinned: boolean; base?: string };
+        pinnedState = p.pinned;
+        return { slug: p.slug, pinned: p.pinned, revision: REV2 };
+      },
+    });
+    const view = rtl.render(<WikiScreen client={client} />);
+    await rtl.waitFor(() =>
+      expect(view.getByRole("button", { name: "Car" })).toBeTruthy(),
+    );
+    await rtl.act(async () => {
+      rtl.fireEvent.click(view.getByRole("button", { name: "Car" }));
+    });
+    await rtl.waitFor(() =>
+      expect(view.getByRole("button", { name: "Pin" })).toBeTruthy(),
+    );
+    const pinBtn = view.getByRole("button", { name: "Pin" });
+    expect(pinBtn.getAttribute("aria-pressed")).toBe("false");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(pinBtn);
+    });
+    await rtl.waitFor(() =>
+      expect(
+        view.getByText("Pinned. Bots auto-load this page into context."),
+      ).toBeTruthy(),
+    );
+    expect(calls.find(([m]) => m === "wiki.pin")?.[1]).toEqual({
+      slug: "car",
+      pinned: true,
+      base: REV,
+    });
+    const unpinBtn = view.getByRole("button", { name: "Unpin" });
+    expect(unpinBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Platform page has no Pin button.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(view.getByRole("button", { name: "BokyBot folder" }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        view.getByRole("button", { name: "BokyBot overview" }),
+      );
+    });
+    await rtl.waitFor(() =>
+      expect(
+        view.getByRole("heading", { name: "BokyBot overview", level: 2 }),
+      ).toBeTruthy(),
+    );
+    expect(view.queryByRole("button", { name: "Pin" })).toBeNull();
+    expect(view.queryByRole("button", { name: "Unpin" })).toBeNull();
+  });
+
+  test("viewer Pin conflict reloads the bot's latest page version", async () => {
+    let reads = 0;
+    const { client } = hub(
+      {
+        "wiki.list": () => ({ pages: PAGES }),
+        "wiki.read": () => {
+          reads++;
+          return pageOf(
+            PAGES[0] as WikiPageMetaView,
+            reads === 1 ? "Old body." : "Bot updated body.",
+          );
+        },
+      },
+      {
+        fail: {
+          "wiki.pin": Object.assign(new Error("conflict"), { code: -32006 }),
+        },
+      },
+    );
+    const view = rtl.render(<WikiScreen client={client} />);
+    await rtl.waitFor(() =>
+      expect(view.getByRole("button", { name: "Car" })).toBeTruthy(),
+    );
+    await rtl.act(async () => {
+      rtl.fireEvent.click(view.getByRole("button", { name: "Car" }));
+    });
+    await rtl.waitFor(() =>
+      expect(view.getByRole("button", { name: "Pin" })).toBeTruthy(),
+    );
+    await rtl.act(async () => {
+      rtl.fireEvent.click(view.getByRole("button", { name: "Pin" }));
+    });
+    await rtl.waitFor(() =>
+      expect(view.getByText(/A bot changed this page/)).toBeTruthy(),
+    );
+    expect(view.getByText("Bot updated body.")).toBeTruthy();
+  });
+
+  test("Edit form Pin page checkbox sends pinned in wiki.write", async () => {
+    const { client, calls } = hub({
+      "wiki.list": () => ({ pages: [] }),
+      "wiki.write": () => ({
+        slug: "core-prefs",
+        revision: REV,
+        created: true,
+      }),
+      "wiki.read": () => ({
+        page: {
+          slug: "core-prefs",
+          title: "Core prefs",
+          summary: "Prefs",
+          updated: "2026-12-22",
+          pinned: true,
+          body: "Short.",
+          sources: [],
+        },
+        revision: REV,
+      }),
+    });
+    const view = rtl.render(<WikiScreen client={client} />);
+    await rtl.waitFor(() =>
+      expect(view.getByRole("button", { name: "New page" })).toBeTruthy(),
+    );
+    await rtl.act(async () => {
+      rtl.fireEvent.click(view.getByRole("button", { name: "New page" }));
+    });
+    rtl.fireEvent.change(view.getByLabelText("Title"), {
+      target: { value: "Core prefs" },
+    });
+    rtl.fireEvent.change(view.getByLabelText("Summary"), {
+      target: { value: "Prefs" },
+    });
+    rtl.fireEvent.click(view.getByLabelText("Pin page"));
+    await rtl.act(async () => {
+      rtl.fireEvent.click(view.getByText("Save"));
+    });
+    await rtl.waitFor(() => expect(view.getByText("Saved.")).toBeTruthy());
+    expect(calls.find(([m]) => m === "wiki.write")?.[1]).toEqual({
+      slug: "core-prefs",
+      title: "Core prefs",
+      summary: "Prefs",
+      body: "",
+      folder: "",
+      pinned: true,
+    });
+  });
+
+  test("shows subtle hints when more than 10 pages are pinned or when a pinned page exceeds 2,500 chars", async () => {
+    const elevenPinned: WikiPageMetaView[] = Array.from(
+      { length: 11 },
+      (_, i) =>
+        meta(`pin-${i + 1}`, `Pin ${i + 1}`, undefined, {
+          pinned: true,
+        }),
+    );
+    const longBody = "x".repeat(2_600);
+    const { client } = hub({
+      "wiki.list": () => ({ pages: elevenPinned }),
+      "wiki.read": (params) => {
+        const found = elevenPinned.find((p) => p.slug === slugParam(params));
+        return pageOf(found as WikiPageMetaView, longBody);
+      },
+    });
+    const view = rtl.render(<WikiScreen client={client} />);
+    await rtl.waitFor(() =>
+      expect(view.getByRole("region", { name: "Pinned pages" })).toBeTruthy(),
+    );
+    const pinnedSection = view.getByRole("region", { name: "Pinned pages" });
+    expect(rtl.within(pinnedSection).getByText("11/10")).toBeTruthy();
+    expect(
+      rtl
+        .within(pinnedSection)
+        .getByText(/Only the first 10 pinned pages auto-load/),
+    ).toBeTruthy();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl
+          .within(pinnedSection)
+          .getByRole("button", { name: "Pinned: Pin 1" }),
+      );
+    });
+    await rtl.waitFor(() =>
+      expect(view.getByText(/Over 2,500 chars/)).toBeTruthy(),
+    );
+  });
+});

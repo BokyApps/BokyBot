@@ -36,7 +36,7 @@ data class ErrorInfo(
   val message: String = "",
 )
 
-/** A `{ id, name }` pair (runtime bots, `recall` bots, `runtime.account.remove` bots). */
+/** A `{ id, name }` pair (runtime bots, `runtime.account.remove` bots). */
 @Serializable
 data class BotRef(
   val id: String,

@@ -698,7 +698,7 @@ describe("SEC-23: what the Hub spawns gets none of its secrets", () => {
       BOKY_TOKEN: "planted-bootstrap-token-0123456789",
       BOKY_VAULT_KEY: b64(randomBytes(32)),
       BOKY_SECRET_GITHUB: "planted-bws-secret",
-      BOKY_HINDSIGHT_API_KEY: "planted-hindsight-key",
+      BOKY_WEB_SEARCH_API_KEY: "planted-web-search-key",
       BOKY_DATA_DIR: tempDir(),
       BOKY_PORT: "8080",
       PATH: "/usr/bin",
@@ -706,10 +706,10 @@ describe("SEC-23: what the Hub spawns gets none of its secrets", () => {
     const config = loadConfig(env);
     const dropped = dropSecretEnv(env);
     expect(dropped).toEqual([
-      "BOKY_HINDSIGHT_API_KEY",
       "BOKY_SECRET_GITHUB",
       "BOKY_TOKEN",
       "BOKY_VAULT_KEY",
+      "BOKY_WEB_SEARCH_API_KEY",
     ]);
     expect(JSON.stringify(env)).not.toContain("planted");
     expect(env.BOKY_DATA_DIR).toBeDefined();

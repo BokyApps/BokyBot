@@ -719,7 +719,7 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `device.facts` | request | `{ deviceId }` → `{ facts: DeviceFact[] }` (≤200): what the Hub knows about one of the caller's **own** devices (M-03). A `DeviceFact` is `{ key (\`auto:<name>\` or \`learned:<sha256>\`), kind: "auto" \| "learned", text (≤512), source, updatedAt }`. `auto` facts are the device's own report (untrusted); render text as text. NotFound for an unknown device or one the caller doesn't own, shared or not (alike) |
 | `device.addFact` | request | `{ deviceId, text (1–512) }` → `{ fact }`: adds a learned fact to one of the caller's own devices (source `user`). Control, format and separator characters become spaces; the same text again is the same fact. NotFound as above; InvalidParams for text that is empty once cleaned, or a device with 50 learned facts already |
 | `device.removeFact` | request | `{ deviceId, key }` → `{ removed }`: removes a learned fact. `auto:` facts can't be removed (the next report writes them back); false for an unknown key or device, or one the caller doesn't own |
-| `memory.list` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{}` → `{ user: MemoryDoc, bots: MemoryBotDoc[], extraction? }` (≤256): the caller's profile memory (M-01/M-02, U-13): `USER.md` and one `MEMORY.md` per bot they can see. A `MemoryDoc` is `{ content, base }`: the notes, one per line, `""` when nothing is saved, and `base` the revision (`sha256:…`) the text was read at. A `MemoryBotDoc` is `{ botId, name, shared, content, base }`; `shared` means the document is the one everyone who uses the bot reads (H-20). `name` and `content` are the user's or the model's text: render as text. `extraction` (M-06), present when long-term memory runs on Hindsight, is `{ provider, model, recommended }`: the extraction model the Hub is configured with (the operator's `HINDSIGHT_LLM_MODEL`, a second egress separate from the bot's model; names match `[A-Za-z0-9._:/@-]`, ≤64 and ≤128). `recommended` is false when the name looks like a reasoning model: the UI warns, never blocks |
+| `memory.list` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{}` → `{ user: MemoryDoc, bots: MemoryBotDoc[] }` (≤256): the caller's profile memory (M-01/M-02, U-13): `USER.md` and one `MEMORY.md` per bot they can see. A `MemoryDoc` is `{ content, base }`: the notes, one per line, `""` when nothing is saved, and `base` the revision (`sha256:…`) the text was read at. A `MemoryBotDoc` is `{ botId, name, shared, content, base }`; `shared` means the document is the one everyone who uses the bot reads (H-20). `name` and `content` are the user's or the model's text: render as text |
 | `memory.set` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{ target: "user", base, content }` or `{ target: "bot", botId, base, content }` → `{ content, base }`: replaces `USER.md` or one bot's `MEMORY.md` with a whole document, one note per line (U-13). Each line is cleaned of controls and bidi overrides and blanks are dropped, as `memory_update` does; a note past the note cap (400), a document past its cap (USER.md 1500, MEMORY.md 2500), or one with more than 200 notes is refused (InvalidParams), not cut. `base` is the revision `memory.list` reported for the document being edited; when the document is no longer that text the Hub answers Conflict and stores nothing, so a note saved in between is not lost. Stored as the user's own text (source `user`); empty content removes the document. NotFound for a bot the caller can't see (anyone else's private bot); Forbidden for a bot whose memory is shared, because each note there carries its author's name and a whole document could strip another member's. Returns the stored text and its new revision |
 | `device.setPolicy` | request | `{ deviceId, mode: paranoid\|auto\|yolo }` (legacy `manual`/`cautious`/`ask`, `smart`, `off`/`bypass` accepted) or `{ deviceId, policy: DevicePolicy }` → `{ device }`: how calls on one of the caller's own devices are decided (H-13). Step-up. NotFound for a device the caller doesn't own (a shared one is its owner's to set) |
 | `device.share` | request | `{ deviceId, targetUserId, shared }` → `{ device }`: shares one of the caller's own devices with another active user, or stops. Step-up. NotFound as above; InvalidParams, alike, for themself or an unknown or disabled user |
@@ -1882,22 +1882,28 @@ provider-only media URLs remain ordinary links and never autoplay remote media.
 Every user's own, picked from the session; no parameter names another user (INV-03, INV-04).
 
 - `wiki.list` (`{}` → `{pages}`): the caller's wiki pages (`slug`, `title`, `summary`,
-  `updated`, and `platform: true` on the Hub's own read-only BokyBot pages). OB-54 adds
+  `updated`, `pinned?: true` when pinned for hot-cache auto-loading, and `platform: true` on
+  the Hub's own read-only BokyBot pages). OB-54 adds
   `folder` (names joined by `/`, at most 4 deep and 40 characters a name; absent is the top
   level; the platform pages are in `BokyBot`, and no other page may be) and `links` (the
   distinct `[[slug]]` links in the body, for backlinks). A folder is a label in the page's
   frontmatter, not a directory: slugs stay unique across the wiki, so links survive a move. The Hub's own
   `index`, `log` and `schema` are not pages. The `bokybot-*` pages ship with the Hub; they
   appear in the list and in search, and `wiki.read` returns them with `platform: true`.
-- `wiki.read` (`{slug}` → `{page, revision}`): one page with its `body` (markdown) and
-  `sources`; NotFound for a page that doesn't exist. A `platform: true` page is a Hub-written
-  BokyBot page; its content is trusted and read-only.
-- `wiki.write` (`{slug, title, summary, body, base?}` → `{slug, revision, created}`): `base`
+- `wiki.read` (`{slug}` → `{page, revision}`): one page with its `body` (markdown),
+  `sources`, and `pinned?: true` when pinned; NotFound for a page that doesn't exist. A
+  `platform: true` page is a Hub-written BokyBot page; its content is trusted and read-only.
+- `wiki.write` (`{slug, title, summary, body, folder?, pinned?, base?}` → `{slug, revision, created}`): `base`
   is the revision the page was read at. A stale `base` is Conflict and stores nothing; with
   no `base` only a new page can be made. A reserved name is InvalidParams, and so is any
   `bokybot-*` name: the Hub's BokyBot pages cannot be written or shadowed. OB-54's optional
   `folder` files the page there (`""` is the top level); omitted, an existing page stays where
-  it is and a new one goes to the top level. The `BokyBot` folder is InvalidParams.
+  it is and a new one goes to the top level. The `BokyBot` folder is InvalidParams. Optional
+  `pinned` sets or clears the page's pinned hot-cache flag (omitted keeps the existing state).
+- `wiki.pin` (`{slug, pinned, base?}` → `{slug, pinned, revision}`): toggle whether a user
+  wiki page is pinned into bots' auto-loaded hot cache (at most 25 pages pinned per user).
+  Optional `base` enforces optimistic concurrency (Conflict when stale). Platform/reserved
+  names are InvalidParams; missing or other users' pages are NotFound.
 - `wiki.delete` (`{slug, base}` → `{ok}`): delete one page; a stale `base` is Conflict and the
   page stays, a platform page InvalidParams, a missing one NotFound.
 - `wiki.folder.rename` (`{from, to}` → `{moved}`): refile every page in `from` or below it
@@ -1924,23 +1930,6 @@ Every user's own, picked from the session; no parameter names another user (INV-
   when the wiki refuses it or its text fails the injection scan.
 - `wiki.discard` (`{id}` → `{discarded}`): drop a waiting change; false for an unknown or
   someone else's id.
-- `recall.list` (`{}` → `{provider, editable, memories}`): the caller's long-term memory bank,
-  newest first (`id`, `content`, `source`, `createdAt`, `kind`). `provider` is null when
-  long-term memory is off; `editable` is false for a provider that can't list or change
-  memories (only Mnemosyne can). OB-60: the bank can be filtered and paged, in the Hub and
-  only over the caller's own bank. `query` (≤200 characters) searches the provider,
-  `botId` keeps one bot's exchanges, `limit` is 1–100 (default 50) and `cursor` is the
-  previous page's `nextCursor`. A cursor this Hub didn't issue for the same filters is
-  InvalidParams; the cursor names no bank, so it can never reach another user's memories.
-  A page adds `nextCursor` when more follows, `total` (everything matching the filters,
-  when the provider can count), and `bots`: the bots that appear as sources, as
-  `{id, name}`, for the screen's filter. A memory may carry `botId` (from stored metadata,
-  or the Hub's own "conversation with the bot `name`" label matched against the caller's
-  visible bots) and `importance` (the provider's 0–1 score). Both are display aids, never
-  authorization.
-- `recall.update` (`{id, content}` → `{ok}`) and `recall.forget` (`{id}` → `{ok}`): change or
-  delete one memory in the caller's own bank; an id that bank doesn't list is NotFound.
-  A provider that can't is Conflict.
 
 ## Subscription usage (OB-28)
 

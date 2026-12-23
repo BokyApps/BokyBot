@@ -143,15 +143,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     screenPreview,
     providers,
   } = deps;
-  const {
-    recall,
-    wiki,
-    curator,
-    learner,
-    bossRecipes,
-    capabilityTools,
-    capabilities,
-  } = deps.capabilities;
+  const { wiki, curator, learner, bossRecipes, capabilityTools, capabilities } =
+    deps.capabilities;
   const {
     secrets,
     vaultItems,
@@ -492,7 +485,6 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         projects.onTodoWrite(userId, conversationId, items),
     }),
     skillReadTool({ skills, recordUse: (name) => curator.recordUse(name) }),
-    ...(recall ? [recall.tool] : []),
     vaultItems.tool,
     ...wikiTools(wiki),
     deviceFactsHubTool(facts),
@@ -593,9 +585,9 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     quarantine,
     attachments,
     skills,
+    pinnedWiki: (userId) => wiki.listPinned(userId),
     primaryBotName: (userId) =>
       storage.bots.list(userId).find((b) => b.primary)?.name ?? null,
-    ...(recall ? { afterRun: recall.afterRun } : {}),
     authorize: approvals.authorize,
     requestPermission: approvals.requestPermission,
     isOwner,

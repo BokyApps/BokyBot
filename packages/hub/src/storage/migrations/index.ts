@@ -45,6 +45,7 @@ import { v141ComputerUseBrain } from "./v141_computer_use_brain.ts";
 import { v142ErrorRecoveryAndBackupBrain } from "./v142_error_recovery_and_backup_brain.ts";
 import { v143TaskBrainOverride } from "./v143_task_brain_override.ts";
 import { v144BrainSubtaskGuardrails } from "./v144_brain_subtask_guardrails.ts";
+import { v145MemoryOverhaul } from "./v145_memory_overhaul.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -95,6 +96,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v142ErrorRecoveryAndBackupBrain,
   v143TaskBrainOverride,
   v144BrainSubtaskGuardrails,
+  v145MemoryOverhaul,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

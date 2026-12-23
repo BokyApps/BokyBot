@@ -578,4 +578,51 @@ describe("the routines tool (H-30)", () => {
     expect(afterRunNow?.nextRunAt).toBe(dueAt + 86_400_000);
     await h.agent.close();
   });
+
+  test("config-only taint (pinned wiki: tainted=true, outsideTaint=false) allows routine create/update/delete, while outside taint refuses them", async () => {
+    const h = setup();
+    const configOnly = ctx(h, {
+      tainted: true,
+      outsideTaint: false,
+      taintSources: ["memory"],
+    });
+    const created = await h.routines.tool.run(
+      {
+        action: "create",
+        title: "Pinned-safe digest",
+        prompt: "Check alerts",
+        cron: "0 8 * * *",
+        timezone: "UTC",
+      },
+      configOnly,
+    );
+    expect(created.status).toBe("ok");
+    const [routine] = h.routines.repo.list(h.owner.user.id);
+    if (!routine) throw new Error("expected created routine");
+
+    const updated = await h.routines.tool.run(
+      { action: "update", routineId: routine.id, enabled: false },
+      configOnly,
+    );
+    expect(updated.status).toBe("ok");
+
+    // Outside taint (explicit or omitted outsideTaint with tainted=true) still refuses writes!
+    const refusedExplicit = await h.routines.tool.run(
+      { action: "delete", routineId: routine.id },
+      ctx(h, { tainted: true, outsideTaint: true, taintSources: ["web"] }),
+    );
+    expect(refusedExplicit.error?.code).toBe("refused_tainted");
+
+    const refusedFailClosed = await h.routines.tool.run(
+      { action: "delete", routineId: routine.id },
+      ctx(h, { tainted: true, taintSources: ["memory"] }),
+    );
+    expect(refusedFailClosed.error?.code).toBe("refused_tainted");
+
+    const deleted = await h.routines.tool.run(
+      { action: "delete", routineId: routine.id },
+      configOnly,
+    );
+    expect(deleted.status).toBe("ok");
+  });
 });

@@ -171,8 +171,7 @@ export function createHubMcp(options: {
         : [
             {
               ...spec,
-              name:
-                spec.name === "memory_search" ? "search_memories" : spec.name,
+              name: spec.name,
               target: spec.name,
               action: undefined,
             },

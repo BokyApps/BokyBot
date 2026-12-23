@@ -12,7 +12,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { loadConfig } from "@bokybot/hub";
 import { commandcodeSupported } from "../../packages/hub/src/runtimes/commandcode.ts";
 
 const root = join(import.meta.dir, "..", "..");
@@ -310,68 +309,7 @@ describe("docker-compose.yml", () => {
   test("takes the token from the environment rather than the file", () => {
     expect(String(environment.BOKY_TOKEN)).toContain("BOKY_TOKEN");
     expect(composeText).not.toMatch(/BOKY_TOKEN:\s*[A-Za-z0-9_-]{16,}/);
-  });
-
-  test("the memory profile's key is optional at load, so it cannot break a plain install", () => {
-    const hindsight = mapping(service.hindsight, "services.hindsight");
-    const env = mapping(
-      hindsight.environment,
-      "services.hindsight.environment",
-    );
-    // Compose interpolates the whole file, not only the active profile, so a `${VAR:?}` in this
-    // service would make `docker compose up -d` (no --profile memory, and what install.sh runs)
-    // fail before anything starts. The Hub enforces the key itself when Hindsight is used
-    // (config.ts:605), so compose passes it through empty.
-    expect(String(env.HINDSIGHT_API_TENANT_API_KEY)).toBe(
-      `\${HINDSIGHT_API_KEY:-}`,
-    );
     expect(composeText).not.toMatch(/\$\{[A-Z0-9_]+:\?/);
-  });
-
-  test("Hindsight's extraction model is the operator's choice, with a default and no restriction", () => {
-    const hindsight = mapping(service.hindsight, "services.hindsight");
-    const env = mapping(
-      hindsight.environment,
-      "services.hindsight.environment",
-    );
-    // Sarel, 2026-10-12 (decisions.md): any model may be picked, a reasoning one included; a
-    // non-reasoning model is only recommended. A `:?` or a hard-coded value would take that away.
-    expect(String(env.HINDSIGHT_API_LLM_MODEL)).toBe(
-      `\${HINDSIGHT_LLM_MODEL:-gpt-5-mini}`,
-    );
-  });
-
-  test("the Hub sees the extraction model too, so it can validate and disclose it (M-06)", () => {
-    const hindsight = mapping(service.hindsight, "services.hindsight");
-    const env = mapping(
-      hindsight.environment,
-      "services.hindsight.environment",
-    );
-    const hubEnv = mapping(hub.environment, "services.hub.environment");
-    // Same names as the Hindsight service above: one operator setting, read by both.
-    expect(String(hubEnv.HINDSIGHT_LLM_PROVIDER)).toBe(
-      `\${HINDSIGHT_LLM_PROVIDER:-}`,
-    );
-    expect(String(hubEnv.HINDSIGHT_LLM_MODEL)).toBe(
-      `\${HINDSIGHT_LLM_MODEL:-}`,
-    );
-    expect(String(env.HINDSIGHT_API_LLM_PROVIDER)).toBe(
-      `\${HINDSIGHT_LLM_PROVIDER:-openai}`,
-    );
-    // The compose `:-` defaults and the schema defaults are one value, so they can't drift
-    // (review finding 4): the Hub's disclosure is only true while they match.
-    const memory = loadConfig({
-      BOKY_HINDSIGHT_URL: "http://127.0.0.1:8888",
-    }).memory;
-    if (memory?.provider !== "hindsight") {
-      throw new Error("memory should be hindsight");
-    }
-    expect(String(env.HINDSIGHT_API_LLM_PROVIDER)).toBe(
-      `\${HINDSIGHT_LLM_PROVIDER:-${memory.llmProvider}}`,
-    );
-    expect(String(env.HINDSIGHT_API_LLM_MODEL)).toBe(
-      `\${HINDSIGHT_LLM_MODEL:-${memory.llmModel}}`,
-    );
   });
 
   test("keeps its state on a named volume at /data", () => {

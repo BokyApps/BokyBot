@@ -22,8 +22,8 @@ import {
 import { generateToken } from "../auth.ts";
 import { hubChildEnv } from "../child-env.ts";
 import { LOG_LEVELS, type LogLevel } from "../log.ts";
-import type { RecallConfig } from "../memory/recall/types.ts";
 import { egressPolicy } from "../net/egress.ts";
+import { v100HubConfigSettings } from "../storage/migrations/v100_hub_config_settings.ts";
 
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 8080;
@@ -37,7 +37,7 @@ export const REDACTED_VALUE = "[redacted]" as const;
 
 const VAULT_KEY_MESSAGE =
   "must be 32 bytes, base64-encoded (openssl rand -base64 32)";
-const MEMORY_URL_MESSAGE =
+const SERVICE_URL_MESSAGE =
   "must be https, or http only to loopback, a private address or a container name, with no credentials, query or fragment";
 const DEFAULT_PROJECT_MAX_WORKERS = 4;
 const DEFAULT_FILE_MAX_BYTES = 256 * 1024 * 1024;
@@ -101,7 +101,6 @@ export interface HubConfig {
   maxBodyBytes: number;
   ws: WsConfig;
   vault: VaultKeyConfig;
-  memory?: RecallConfig;
   memoryWriteApproval?: boolean;
   claudeCodeAuth?: "subscription" | "api-key";
   codexAuth?: "subscription" | "api-key";
@@ -168,7 +167,7 @@ export function canonicalOrigin(value: string): string | null {
   return url.origin;
 }
 
-export function checkMemoryUrl(value: string): string | null {
+function checkServiceUrl(value: string): string | null {
   let url: URL;
   try {
     url = new URL(value);
@@ -325,9 +324,9 @@ const intEnv = (
   schema: z.ZodType<number, number>,
 ) => z.string().regex(regex, msg).transform(Number).pipe(schema);
 
-const MemoryUrlString = z
+const ServiceUrlString = z
   .string()
-  .refine((v) => checkMemoryUrl(v) === null, { message: MEMORY_URL_MESSAGE });
+  .refine((v) => checkServiceUrl(v) === null, { message: SERVICE_URL_MESSAGE });
 
 const PushSubjectString = z
   .string()
@@ -363,15 +362,8 @@ const PushSubjectString = z
 const XaiClientIdString = z
   .string()
   .regex(/^[A-Za-z0-9._:-]{1,256}$/, "must be a client id");
-const MemoryProviderEnum = z.enum(["mnemosyne", "hindsight", "sqlite", "none"]);
 const WebSearchEnum = z.enum(["brave", "tavily", "searxng", "none"]);
 const BillingAuthEnum = z.enum(["subscription", "api-key"]);
-const HindsightProviderString = z
-  .string()
-  .regex(/^[A-Za-z0-9._:/@-]{1,64}$/, "must be a provider name");
-const HindsightModelString = z
-  .string()
-  .regex(/^[A-Za-z0-9._:/@-]{1,128}$/, "must be a model name");
 
 const SubscriptionList = z.string().transform((raw, ctx) => {
   const names: SubscriptionName[] = [];
@@ -495,19 +487,6 @@ const CONFIG_FIELDS = {
     secret: true,
   }),
   vaultKeyPreviousFile: boot("BOKY_VAULT_KEY_PREVIOUS_FILE"),
-  mnemosyneBin: boot(
-    "BOKY_MNEMOSYNE_BIN",
-    z
-      .string()
-      .refine(
-        (p) => p.startsWith("/") && !p.includes("\0"),
-        "an absolute path",
-      ),
-  ),
-  hindsightUrl: boot("BOKY_HINDSIGHT_URL", MemoryUrlString, { url: true }),
-  hindsightApiKey: boot("BOKY_HINDSIGHT_API_KEY", ApiKeyString, {
-    secret: true,
-  }),
   webSearch: boot("BOKY_WEB_SEARCH", WebSearchEnum),
   webSearchApiKey: boot("BOKY_WEB_SEARCH_API_KEY", ApiKeyString, {
     secret: true,
@@ -570,18 +549,6 @@ const CONFIG_FIELDS = {
     z.array(SubscriptionName).max(16),
     SubscriptionList,
   ),
-  memoryProvider: rt("BOKY_MEMORY_PROVIDER", MemoryProviderEnum),
-  // M-06: shape check runs only when Hindsight is the active provider.
-  hindsightLlmProvider: rt(
-    "HINDSIGHT_LLM_PROVIDER",
-    HindsightProviderString,
-    z.string(),
-  ),
-  hindsightLlmModel: rt(
-    "HINDSIGHT_LLM_MODEL",
-    HindsightModelString,
-    z.string(),
-  ),
   memoryWriteApproval: rt("BOKY_MEMORY_WRITE_APPROVAL", z.boolean(), Flag),
   claudeCodeAuth: rt("BOKY_CLAUDE_CODE_AUTH", BillingAuthEnum),
   codexAuth: rt("BOKY_CODEX_AUTH", BillingAuthEnum),
@@ -601,7 +568,7 @@ const CONFIG_FIELDS = {
       )
       .pipe(z.array(z.email()).max(64)),
   ),
-  webSearchUrl: rt("BOKY_WEB_SEARCH_URL", MemoryUrlString, MemoryUrlString, {
+  webSearchUrl: rt("BOKY_WEB_SEARCH_URL", ServiceUrlString, ServiceUrlString, {
     url: true,
   }),
   pushSubject: rt("BOKY_PUSH_SUBJECT", PushSubjectString, PushSubjectString, {
@@ -695,6 +662,13 @@ const RUNTIME_KEY_SET: ReadonlySet<string> = new Set(RUNTIME_KEYS);
 const BOOTSTRAP_ENV_NAMES: ReadonlySet<string> = new Set(
   BOOTSTRAP_KEYS.map((k) => ENV[k]),
 );
+/** Keys previously allowed by the frozen v100 `hub_config_settings` table but since retired. */
+const RETIRED_RUNTIME_KEYS: ReadonlySet<string> = new Set(
+  Array.from(
+    v100HubConfigSettings.sql.matchAll(/'([A-Za-z0-9_]+)'/g),
+    (m) => m[1] ?? "",
+  ).filter((k) => k !== "" && !RUNTIME_KEY_SET.has(k)),
+);
 
 type _AssertPartitionExact =
   Exclude<ConfigKey, BootstrapConfigKey | RuntimeConfigKey> extends never
@@ -782,6 +756,7 @@ function parseSettingsLayer(
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(settings)) {
     if (value === undefined) continue;
+    if (RETIRED_RUNTIME_KEYS.has(key)) continue;
     if (
       BOOTSTRAP_KEY_SET.has(key) ||
       BOOTSTRAP_ENV_NAMES.has(key) ||
@@ -833,9 +808,6 @@ type ParsedBootstrap = Pick<
   | "hubNode"
 > & {
   trustedProxyHops: number;
-  mnemosyneBin?: string;
-  hindsightUrl?: string;
-  hindsightApiKey?: string;
   webSearch?: "brave" | "tavily" | "searxng" | "none";
   webSearchApiKey?: string;
   envPresent: Set<BootstrapConfigKey>;
@@ -918,41 +890,6 @@ function buildConfigAndProvenance(
     );
   }
 
-  const hindsightUrl = bootstrap.hindsightUrl;
-  const hindsightKey = bootstrap.hindsightApiKey;
-  const memoryProvider =
-    picked.memoryProvider.value ?? (hindsightUrl ? "hindsight" : "mnemosyne");
-  if (memoryProvider === "hindsight" && !hindsightUrl) {
-    throw new ConfigError(
-      `${ENV.memoryProvider}=hindsight needs ${ENV.hindsightUrl}`,
-    );
-  }
-  if (
-    memoryProvider === "hindsight" &&
-    hindsightUrl &&
-    !hindsightKey &&
-    !isLoopbackHost(new URL(hindsightUrl).hostname.replace(/^\[|\]$/g, ""))
-  ) {
-    throw new ConfigError(
-      `${ENV.memoryProvider}=hindsight needs ${ENV.hindsightApiKey} unless Hindsight is on loopback: without one, anyone who can reach it can read every user's memory`,
-    );
-  }
-
-  let extractionModel: { provider: string; model: string } | undefined;
-  if (memoryProvider === "hindsight") {
-    const provider = picked.hindsightLlmProvider.value ?? "openai";
-    const model = picked.hindsightLlmModel.value ?? "gpt-5-mini";
-    if (!HindsightProviderString.safeParse(provider).success) {
-      throw new ConfigError(
-        `${ENV.hindsightLlmProvider}: must be a provider name`,
-      );
-    }
-    if (!HindsightModelString.safeParse(model).success) {
-      throw new ConfigError(`${ENV.hindsightLlmModel}: must be a model name`);
-    }
-    extractionModel = { provider, model };
-  }
-
   const pushSubject = picked.pushSubject.value ?? DEFAULT_PUSH_SUBJECT;
   const sessionTokenBudget = picked.sessionTokenBudget.value;
   const modelPrices = picked.modelPrices.value;
@@ -1005,25 +942,6 @@ function buildConfigAndProvenance(
     httpRequestAllow: bootstrap.httpRequestAllow?.length
       ? bootstrap.httpRequestAllow
       : undefined,
-    memory:
-      memoryProvider === "hindsight" && hindsightUrl && extractionModel
-        ? {
-            provider: "hindsight",
-            url: hindsightUrl,
-            ...(hindsightKey ? { apiKey: hindsightKey } : {}),
-            llmProvider: extractionModel.provider,
-            llmModel: extractionModel.model,
-          }
-        : memoryProvider === "sqlite"
-          ? { provider: "sqlite" }
-          : memoryProvider === "mnemosyne"
-            ? {
-                provider: "mnemosyne",
-                ...(bootstrap.mnemosyneBin
-                  ? { bin: bootstrap.mnemosyneBin }
-                  : {}),
-              }
-            : undefined,
     webSearch:
       searchProvider === "searxng" && searchUrl
         ? { provider: "searxng", url: searchUrl }
@@ -1048,9 +966,6 @@ function buildConfigAndProvenance(
     vaultKey: config.vault.envSecret ? REDACTED_VALUE : null,
     vaultKeyPrevious: config.vault.previousSecret ? REDACTED_VALUE : null,
     vaultKeyPreviousFile: config.vault.previousSecretFile ?? null,
-    mnemosyneBin: bootstrap.mnemosyneBin ?? null,
-    hindsightUrl: hindsightUrl ?? null,
-    hindsightApiKey: hindsightKey ? REDACTED_VALUE : null,
     webSearch: searchProvider,
     webSearchApiKey: searchKey ? REDACTED_VALUE : null,
     secretsFile: config.externalSecrets?.envFile ?? null,
@@ -1066,13 +981,6 @@ function buildConfigAndProvenance(
       : null,
     xaiClientId: xaiClientId ?? null,
     subscriptionsOff: [...subscriptionsOff],
-    memoryProvider,
-    hindsightLlmProvider:
-      extractionModel?.provider ??
-      picked.hindsightLlmProvider.value ??
-      "openai",
-    hindsightLlmModel:
-      extractionModel?.model ?? picked.hindsightLlmModel.value ?? "gpt-5-mini",
     memoryWriteApproval,
     claudeCodeAuth,
     codexAuth,
@@ -1250,9 +1158,6 @@ export function resolveConfig(input: ResolveConfigInput = {}): ResolvedConfig {
       androidDir,
       externalSecrets:
         Object.keys(externalSecrets).length > 0 ? externalSecrets : undefined,
-      mnemosyneBin: parsed.mnemosyneBin as string | undefined,
-      hindsightUrl: parsed.hindsightUrl as string | undefined,
-      hindsightApiKey: parsed.hindsightApiKey as string | undefined,
       webSearch: parsed.webSearch as
         | "brave"
         | "tavily"
@@ -1298,12 +1203,6 @@ function bootstrapFromConfig(
   envPresent: Set<BootstrapConfigKey>,
   webSearchOverride?: "brave" | "tavily" | "searxng" | "none",
 ): ParsedBootstrap {
-  const mnemosyneBin =
-    config.memory?.provider === "mnemosyne" ? config.memory.bin : undefined;
-  const hindsightUrl =
-    config.memory?.provider === "hindsight" ? config.memory.url : undefined;
-  const hindsightApiKey =
-    config.memory?.provider === "hindsight" ? config.memory.apiKey : undefined;
   const webSearch = webSearchOverride ?? config.webSearch?.provider;
   const webSearchApiKey =
     config.webSearch &&
@@ -1335,9 +1234,6 @@ function bootstrapFromConfig(
       nodeDir: config.nodeDir,
       androidDir: config.androidDir,
       externalSecrets: config.externalSecrets,
-      mnemosyneBin,
-      hindsightUrl,
-      hindsightApiKey,
       webSearch,
       webSearchApiKey,
       httpRequestAllow: config.httpRequestAllow,
@@ -1360,19 +1256,6 @@ function runtimeFromConfig(
       out.xaiClientId = config.subscriptions.clientIds.xai;
     if (!all ? config.subscriptions : config.subscriptions?.disabled.length)
       out.subscriptionsOff = [...(config.subscriptions?.disabled ?? [])];
-  }
-  if (has("memory")) {
-    if (config.memory === undefined) out.memoryProvider = "none";
-    else if (config.memory.provider === "sqlite") out.memoryProvider = "sqlite";
-    else if (config.memory.provider === "mnemosyne" && !all)
-      out.memoryProvider = "mnemosyne";
-    else if (config.memory.provider === "hindsight") {
-      out.memoryProvider = "hindsight";
-      if (!all || config.memory.llmProvider !== "openai")
-        out.hindsightLlmProvider = config.memory.llmProvider;
-      if (!all || config.memory.llmModel !== "gpt-5-mini")
-        out.hindsightLlmModel = config.memory.llmModel;
-    }
   }
   if (has("memoryWriteApproval") && (!all || config.memoryWriteApproval))
     out.memoryWriteApproval = Boolean(config.memoryWriteApproval);
@@ -1448,9 +1331,6 @@ function originFromConfig(config: HubConfig): ConfigOrigin {
     ["vaultKeyRef", config.externalSecrets?.vaultKeyRef],
     ["httpRequestAllow", config.httpRequestAllow?.length],
     ["hubNode", !config.hubNode],
-    ["mnemosyneBin", bootstrap.mnemosyneBin],
-    ["hindsightUrl", bootstrap.hindsightUrl],
-    ["hindsightApiKey", bootstrap.hindsightApiKey],
     ["webSearch", bootstrap.webSearch],
     ["webSearchApiKey", bootstrap.webSearchApiKey],
   ];
@@ -1471,9 +1351,6 @@ export function registerTestConfigOrigin(
 ): void {
   const baseOrigin = originFromConfig(base);
   const envPresent = new Set(baseOrigin.bootstrap.envPresent);
-  if (merged.memory?.provider === "hindsight" && merged.memory.url) {
-    envPresent.add("hindsightUrl");
-  }
   if (merged.webSearch) envPresent.add("webSearch");
 
   const bootstrap = bootstrapFromConfig(

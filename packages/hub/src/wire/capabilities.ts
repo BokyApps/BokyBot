@@ -14,11 +14,7 @@ import {
 } from "../capabilities/registry.ts";
 import { createCapabilities } from "../capabilities/service.ts";
 import { xaiAdapters } from "../capabilities/xai.ts";
-import {
-  createProfileMemory,
-  createRecall,
-  recallProvider,
-} from "../memory/index.ts";
+import { createProfileMemory } from "../memory/index.ts";
 import { migrateProfileMemory } from "../memory/wiki/profile-migration.ts";
 import { createWikiStaging } from "../memory/wiki/staging.ts";
 import { createWikiStore } from "../memory/wiki/store.ts";
@@ -98,11 +94,8 @@ export interface WireCapabilitiesDeps extends WireContext {
 
 export interface WireCapabilities {
   memory: ReturnType<typeof createProfileMemory>;
-  extraction: { provider: string; model: string } | undefined;
   wiki: ReturnType<typeof createWikiStore>;
   wikiStaging: ReturnType<typeof createWikiStaging>;
-  memoryProvider: ReturnType<typeof recallProvider> | null;
-  recall: ReturnType<typeof createRecall> | undefined;
   learner: ReturnType<typeof createLearner>;
   curator: ReturnType<typeof createCurator>;
   registry: Awaited<ReturnType<typeof createRegistryService>>;
@@ -124,10 +117,6 @@ export async function wireCapabilities(
     ...(config.memoryWriteApproval ? { writeApproval: true } : {}),
     now,
   });
-  const extraction =
-    config.memory?.provider === "hindsight"
-      ? { provider: config.memory.llmProvider, model: config.memory.llmModel }
-      : undefined;
   const wiki = createWikiStore({ dataDir: config.dataDir });
   const wikiStaging = createWikiStaging({ db: storage.db, wiki, now });
   await migrateProfileMemory({
@@ -138,24 +127,6 @@ export async function wireCapabilities(
     now,
   });
   const env = config.runtimeEnv ?? {};
-  const memoryProvider = config.memory
-    ? recallProvider(config.memory, storage.db, {
-        dataDir: config.dataDir,
-        env,
-      })
-    : null;
-  const recall = memoryProvider
-    ? createRecall({
-        provider: memoryProvider,
-        storage,
-        logger,
-        now,
-        ...(extraction ? { extraction } : {}),
-      })
-    : undefined;
-  if (config.memory?.provider === "hindsight" && config.memory.apiKey) {
-    logger.addSecret(config.memory.apiKey);
-  }
   const skillBase = {
     storage,
     provider: modelFor,
@@ -271,11 +242,8 @@ export async function wireCapabilities(
   });
   return {
     memory,
-    extraction,
     wiki,
     wikiStaging,
-    memoryProvider,
-    recall,
     learner,
     curator,
     registry,

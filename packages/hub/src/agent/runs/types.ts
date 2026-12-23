@@ -45,6 +45,7 @@ import type { ComputerUseResolver } from "../../computer-use/resolver.ts";
 import type { ClientConnection } from "../../connection.ts";
 import type { PeerHandler } from "../../handler.ts";
 import type { Logger } from "../../log.ts";
+import type { WikiPage } from "../../memory/wiki/store.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
 import type { ToolRouter } from "../../nodes/router.ts";
 import type { ScreenPreviewService } from "../../nodes/screen-preview.ts";
@@ -212,11 +213,13 @@ export interface AgentLoopOptions {
     skills: string;
     repos?: string;
     externalApps?: string;
+    pinnedWiki?: string;
     tools?: readonly string[];
     primaryBotName?: string;
     taskContext?: TaskExecutionContext;
     taskBrains?: string;
   }) => string;
+  pinnedWiki?: (userId: UserId) => Promise<readonly WikiPage[]>;
   /** Compact, zero-secret summary of configured ready brains/models for `task_spawn` discovery. */
   taskBrainsPrompt?: (userId: UserId, bot: Bot) => string;
   /** Validates a persisted per-task `brainOverride` before applying it on direct task-thread turns. */
@@ -227,7 +230,6 @@ export interface AgentLoopOptions {
   ) => { ok: true; brain: BotBrain } | { ok: false; error: string };
   skills?: () => readonly Skill[];
   primaryBotName?: (userId: UserId) => string | null;
-  afterRun?: (userId: UserId, bot: Bot, run: Run, answer: string) => void;
   logger: Logger;
   maxSteps?: number;
   maxCallsPerTurn?: number;

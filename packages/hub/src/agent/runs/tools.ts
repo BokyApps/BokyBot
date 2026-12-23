@@ -420,19 +420,34 @@ export function prepareRunTools(params: {
     ).spec;
   }
 
+  const runTools = new Map(runHubTools);
+  if (!delegation && !fromRoutine && (!unattended || Boolean(taskContext))) {
+    const historyTools = runtimeHistoryTools(storage, {
+      scrub: options.logger.scrub,
+      ...(options.now ? { now: options.now } : {}),
+      ...(external ? { restrictToConversation: true } : {}),
+    });
+    for (const tool of historyTools) {
+      const spec = tool.def.spec;
+      if (
+        external &&
+        isExternalPrivateReadDenied(spec.name, externalReadScopes, spec)
+      ) {
+        continue;
+      }
+      if (!enabledNames.has(spec.name)) {
+        runTools.set(spec.name, tool);
+        enabledNames.add(spec.name);
+        enabled.push(spec);
+      }
+    }
+  }
+
   const llmTools: LlmToolDef[] = enabled.map((spec) => ({
     name: spec.name,
     description: spec.description,
     parameters: llmParamsSchema(spec, handles),
   }));
-
-  const runTools = new Map(runHubTools);
-  if (runtimeBrain && !delegation) {
-    for (const tool of runtimeHistoryTools(storage)) {
-      runTools.set(tool.def.spec.name, tool);
-      enabled.push(tool.def.spec);
-    }
-  }
 
   const allSkills = options.skills?.() ?? [];
   const activeSkills = enabledSkills(allSkills, bot.skills);
