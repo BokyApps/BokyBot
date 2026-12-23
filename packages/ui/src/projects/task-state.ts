@@ -1,4 +1,16 @@
-import type { RunStatus, Task, TaskLane } from "@bokybot/protocol";
+import {
+  type BotBrain,
+  type HarnessId,
+  normalizeBrain,
+  type RunStatus,
+  type Task,
+  type TaskLane,
+} from "@bokybot/protocol";
+import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
+import {
+  type BrainSourceProvider,
+  providerSource,
+} from "../chat/brain-label.ts";
 
 /**
  * True when a working task is waiting in the Hub-wide durable dispatch queue
@@ -17,6 +29,40 @@ export function taskLaneLabel(lane?: TaskLane): string | undefined {
   if (lane === "quick") return "Quick";
   if (lane === "long") return "Long";
   return undefined;
+}
+
+/**
+ * Compact display label for a per-task brain override or active Backup Brain
+ * (never leaks raw credentials or URLs; names provider only when known).
+ */
+export function taskBrainLabel(
+  brain: BotBrain | undefined,
+  providers?: readonly BrainSourceProvider[],
+): string | undefined {
+  if (!brain) return undefined;
+  const norm = normalizeBrain(brain);
+  if (norm.kind === "harness" || norm.kind === "runtime") {
+    const harnessName =
+      HARNESS_NAMES[norm.runtimeId as HarnessId] ?? norm.runtimeId;
+    if (norm.model) {
+      const modelPart = norm.reasoning
+        ? `${norm.model}:${norm.reasoning}`
+        : norm.model;
+      return `${modelPart} · ${harnessName}`;
+    }
+    return norm.reasoning ? `${harnessName}:${norm.reasoning}` : harnessName;
+  }
+  const provider = norm.providerId
+    ? providers?.find((p) => p.id === norm.providerId)
+    : undefined;
+  const source = provider ? providerSource(provider) : undefined;
+  if (!norm.model) {
+    return source ?? "API brain";
+  }
+  const modelPart = norm.reasoning
+    ? `${norm.model}:${norm.reasoning}`
+    : norm.model;
+  return source ? `${modelPart} · ${source}` : modelPart;
 }
 
 /**

@@ -1153,4 +1153,42 @@ describe("Google Workspace 30-day retention rule in prompts", () => {
       expect(rtPrompt).toContain("30-day derived-memory limit");
     }
   });
+
+  test("includes task_spawn brain/model/reasoning guidance and compact taskBrains list", () => {
+    const { bot } = botWith("Helpful assistant.");
+    const taskBrains =
+      "Configured task brains (labels only, never secrets):\n- Antigravity (antigravity): gemini-4-neon [low|medium|high], gemini-4-helium [low|medium|high]";
+    const apiPrompt = buildSystemPrompt({
+      bot,
+      devices: DEVICES,
+      tools: ["task_spawn", "task_brains"],
+      taskBrains,
+    });
+    expect(apiPrompt).toContain("brain?, model?, reasoning?");
+    expect(apiPrompt).toContain("task_brains");
+    expect(apiPrompt).toContain("gemini-4-helium [low|medium|high]");
+
+    const rtPrompt = buildRuntimeInstructions({
+      bot,
+      runtime: "antigravity",
+      cwd: "/srv/bot",
+      roots: ["/srv/bot"],
+      capabilities: "",
+      tools: [
+        {
+          name: "mcp_hub_task_spawn",
+          target: "task_spawn",
+          summary: "Spawn task",
+        },
+        {
+          name: "mcp_hub_task_brains",
+          target: "task_brains",
+          summary: "List task brains",
+        },
+      ],
+      taskBrains,
+    });
+    expect(rtPrompt).toContain("mcp_hub_task_brains");
+    expect(rtPrompt).toContain("gemini-4-helium [low|medium|high]");
+  });
 });

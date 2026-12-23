@@ -3,6 +3,7 @@ import * as f from "../testing/fixtures.ts";
 import { STARTER_BOT_PRESETS } from "./bot-presets.ts";
 import { Bot } from "./domain.ts";
 import { EVENT_TYPES, Event } from "./events.ts";
+import { newId } from "./ids.ts";
 import { ClientToHub } from "./methods.ts";
 import {
   MAX_TASK_CHECKINS,
@@ -225,5 +226,52 @@ describe("tasks protocol", () => {
       if (preset.id === "boss") continue;
       expect(preset.tools as readonly string[]).not.toContain("desktop");
     }
+  });
+
+  test("Task schema and task.create accept optional brainOverride", () => {
+    const providerId = newId("provider");
+    const created = ClientToHub["task.create"].params.parse({
+      prompt: "Run fast GUI task",
+      botId: newId("bot"),
+      brainOverride: {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "default",
+        model: "gemini-4-helium",
+        reasoning: "low",
+      },
+    });
+    expect(created.brainOverride).toEqual({
+      kind: "harness",
+      runtimeId: "antigravity",
+      accountId: "default",
+      model: "gemini-4-helium",
+      reasoning: "low",
+    });
+
+    const parsedTask = Task.parse({
+      id: newId("task"),
+      userId: newId("user"),
+      botId: newId("bot"),
+      conversationId: newId("conversation"),
+      title: "Cross-brain task",
+      prompt: "Analyze with DeepSeek",
+      state: "working",
+      brainOverride: {
+        kind: "api",
+        providerId,
+        model: "deepseek/deepseek-r1",
+        reasoning: "medium",
+      },
+      createdBy: { kind: "user" },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    expect(parsedTask.brainOverride).toEqual({
+      kind: "api",
+      providerId,
+      model: "deepseek/deepseek-r1",
+      reasoning: "medium",
+    });
   });
 });

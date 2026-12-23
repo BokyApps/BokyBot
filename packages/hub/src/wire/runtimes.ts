@@ -419,6 +419,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     scan: harnesses.scan,
     adapter: (id) => adapters[id],
     apiBrains: providers.apiBrains,
+    cachedApiBrains: providers.cachedApiBrains,
     onChange: () => harnesses.invalidate(),
     now,
   });

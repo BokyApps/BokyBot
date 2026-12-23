@@ -213,7 +213,16 @@ export interface AgentLoopOptions {
     tools?: readonly string[];
     primaryBotName?: string;
     taskContext?: TaskExecutionContext;
+    taskBrains?: string;
   }) => string;
+  /** Compact, zero-secret summary of configured ready brains/models for `task_spawn` discovery. */
+  taskBrainsPrompt?: (userId: UserId, bot: Bot) => string;
+  /** Validates a persisted per-task `brainOverride` before applying it on direct task-thread turns. */
+  validateTaskBrainOverride?: (
+    userId: UserId,
+    bot: Bot,
+    brain: BotBrain,
+  ) => { ok: true; brain: BotBrain } | { ok: false; error: string };
   skills?: () => readonly Skill[];
   primaryBotName?: (userId: UserId) => string | null;
   afterRun?: (userId: UserId, bot: Bot, run: Run, answer: string) => void;
@@ -244,7 +253,10 @@ export interface AgentLoopOptions {
   taskForConversation?: (
     userId: UserId,
     conversationId: ConversationId,
-  ) => (Pick<Task, "id"> & Partial<Pick<Task, "state">>) | null;
+  ) =>
+    | (Pick<Task, "id"> &
+        Partial<Pick<Task, "state" | "brainOverride" | "activeBackupBrain">>)
+    | null;
   subagents?: {
     perTurn?: number;
     perRun?: number;

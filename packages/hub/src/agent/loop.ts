@@ -4,18 +4,20 @@
  * `ToolExecutionPipeline` (INV-11), and binds all writes through `stream.commit`.
  */
 
-import type {
-  Bot,
-  BotBrain,
-  BotId,
-  BridgeReadScope,
-  ConversationId,
-  ErrorInfo,
-  Run,
-  RunId,
-  TraceStep,
-  Usage,
-  UserId,
+import {
+  type Bot,
+  type BotBrain,
+  type BotId,
+  type BridgeReadScope,
+  type ConversationId,
+  type ErrorInfo,
+  normalizeBrain,
+  type Run,
+  type RunId,
+  type TraceStep,
+  taskBrainModelRejectionReason,
+  type Usage,
+  type UserId,
 } from "@bokybot/protocol";
 import { resolveBrainSwarm } from "../projects/service.ts";
 import { DEFAULT_MAX_IMAGES } from "../providers/images.ts";
@@ -293,8 +295,23 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     if (external) externalRuns.set(run.id, externalReadScopes ?? []);
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
-      const effectiveStartBot = fromTask?.brainOverride
-        ? applyBrainOverride(bot, fromTask.brainOverride)
+      const preConvTask = options.taskForConversation?.(
+        userId,
+        run.conversationId,
+      );
+      const preCandidate =
+        fromTask?.brainOverride ??
+        (run.trigger !== "user" ? preConvTask?.activeBackupBrain : undefined) ??
+        preConvTask?.brainOverride;
+      const startOverride =
+        fromTask?.brainOverride ??
+        (preCandidate &&
+        (!options.validateTaskBrainOverride ||
+          options.validateTaskBrainOverride(userId, bot, preCandidate).ok)
+          ? preCandidate
+          : undefined);
+      const effectiveStartBot = startOverride
+        ? applyBrainOverride(bot, startOverride)
         : bot;
       const heldRun = await waitForRuntimeLimit({
         storage,
@@ -511,12 +528,56 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       },
     });
 
-    const initialBot = fromTask?.brainOverride
-      ? applyBrainOverride(bot, fromTask.brainOverride)
-      : bot;
     const convTask = !delegation
       ? (options.taskForConversation?.(userId, conversationId) ?? undefined)
       : undefined;
+    let directTaskBrain: BotBrain | undefined;
+    if (!fromTask?.brainOverride && convTask) {
+      const candidate =
+        (run.trigger !== "user" ? convTask.activeBackupBrain : undefined) ??
+        convTask.brainOverride;
+      if (candidate) {
+        const norm = normalizeBrain(candidate);
+        if (norm.model !== undefined) {
+          const reject = taskBrainModelRejectionReason(norm.model);
+          if (reject) {
+            return finish(userId, runId, "failed", {
+              code: "invalid_brain_override",
+              message: `Task brain override is invalid: ${reject}`,
+            });
+          }
+        }
+        const botPrimary = effectivePrimaryBrain(bot);
+        if (
+          norm.kind === "harness" &&
+          (botPrimary === undefined ||
+            normalizeBrain(botPrimary).kind !== "harness")
+        ) {
+          return finish(userId, runId, "failed", {
+            code: "invalid_brain_override",
+            message:
+              "Task brain override cannot escalate an API bot to a harness runtime brain",
+          });
+        }
+        if (options.validateTaskBrainOverride) {
+          const checked = options.validateTaskBrainOverride(userId, bot, norm);
+          if (!checked.ok) {
+            return finish(userId, runId, "failed", {
+              code: "invalid_brain_override",
+              message: checked.error,
+            });
+          }
+          directTaskBrain = checked.brain;
+        } else {
+          directTaskBrain = norm;
+        }
+      }
+    }
+    const effectiveTaskBrainOverride =
+      fromTask?.brainOverride ?? directTaskBrain;
+    const initialBot = effectiveTaskBrainOverride
+      ? applyBrainOverride(bot, effectiveTaskBrainOverride)
+      : bot;
     const taskId = delegation ? undefined : (fromTask?.taskId ?? convTask?.id);
     const taskContext: TaskExecutionContext | undefined = taskId
       ? { taskId, allowSwarm: resolveBrainSwarm(storage, initialBot) }
@@ -904,6 +965,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               state,
               ...(delegation ? { delegation } : {}),
               ...(taskContext ? { taskContext } : {}),
+              ...(!taskContext &&
+              prepared.enabled.some((s) => s.name === "task_spawn") &&
+              options.taskBrainsPrompt
+                ? {
+                    taskBrains: options.taskBrainsPrompt(userId, effectiveBot),
+                  }
+                : {}),
               ...(fromProactive
                 ? { proactivePrompt: fromProactive.prompt }
                 : {}),
@@ -947,83 +1015,100 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
                   opts.brainOverride,
                 ) ?? undefined)
               : undefined;
-          finished = await executeApiConversation({
-            options: !taskContext
-              ? options
-              : {
-                  ...options,
-                  systemPrompt: (ctx) =>
-                    (options.systemPrompt ?? buildSystemPrompt)({
-                      ...ctx,
-                      taskContext,
-                    }),
-                },
-            limits: effectiveLimits,
-            specialists,
-            sanitizers,
-            userId,
-            bot: effectiveBot,
-            run,
-            signal,
-            timedOut,
-            unattended,
-            stepBudget,
-            delegation,
-            helperTurns,
-            state,
-            costTracker,
-            pipeline,
-            handoffs,
-            delegationHandlers,
-            bindApiContext: (ctx) => {
-              apiCtx = ctx;
-            },
-            setModelInUse: (getter) => {
-              modelInUse = getter;
-            },
-            tooMany,
-            tooManySubagents,
-            executeGroupHandoff,
-            takeSteering: async (msgs) => {
-              if (delegation) return;
-              if (stuckNudge) {
-                stuckNudge = false;
-                msgs.push({ role: "user", content: STUCK_NUDGE });
-              }
-              const beforeLen = msgs.length;
-              await chat.takeSteering({
-                userId,
-                conversationId,
-                runId,
-                state,
-                foundIn,
-                msgs,
-              });
-              // Mirror steered user messages into past.messages so retries/failover never drop them (Carbon C10).
-              for (let i = beforeLen; i < msgs.length; i++) {
-                const steeredMsg = msgs[i];
-                if (steeredMsg) past.messages.push(steeredMsg);
-              }
-            },
-            putStep,
-            note,
-            foundIn,
-            finish: attemptFinish,
-            enabled: prepared.enabled,
-            llmTools: prepared.llmTools,
-            access,
-            ownOnline: prepared.ownOnline,
-            devicePrompt: prepared.devicePrompt,
-            reach: prepared.reach,
-            skillsSection: prepared.skillsSection,
-            groupHandoff: prepared.groupHandoff,
-            pastMessages: past.messages,
-            ...(apiOverride ? { modelOverride: apiOverride } : {}),
-            ...(opts.continuationPrompt
-              ? { continuationPrompt: opts.continuationPrompt }
-              : {}),
-            now,
-          });
+          if (opts.brainOverride?.kind === "api" && !apiOverride) {
+            finished = attemptFinish(userId, runId, "failed", {
+              code: "no_model",
+              message: "The task's overridden API brain is no longer available",
+            });
+          } else {
+            const taskBrainsForPrompt =
+              !taskContext &&
+              prepared.enabled.some((s) => s.name === "task_spawn") &&
+              options.taskBrainsPrompt
+                ? options.taskBrainsPrompt(userId, effectiveBot)
+                : "";
+            finished = await executeApiConversation({
+              options:
+                !taskContext && !taskBrainsForPrompt
+                  ? options
+                  : {
+                      ...options,
+                      systemPrompt: (ctx) =>
+                        (options.systemPrompt ?? buildSystemPrompt)({
+                          ...ctx,
+                          ...(taskContext ? { taskContext } : {}),
+                          ...(taskBrainsForPrompt
+                            ? { taskBrains: taskBrainsForPrompt }
+                            : {}),
+                        }),
+                    },
+              limits: effectiveLimits,
+              specialists,
+              sanitizers,
+              userId,
+              bot: effectiveBot,
+              run,
+              signal,
+              timedOut,
+              unattended,
+              stepBudget,
+              delegation,
+              helperTurns,
+              state,
+              costTracker,
+              pipeline,
+              handoffs,
+              delegationHandlers,
+              bindApiContext: (ctx) => {
+                apiCtx = ctx;
+              },
+              setModelInUse: (getter) => {
+                modelInUse = getter;
+              },
+              tooMany,
+              tooManySubagents,
+              executeGroupHandoff,
+              takeSteering: async (msgs) => {
+                if (delegation) return;
+                if (stuckNudge) {
+                  stuckNudge = false;
+                  msgs.push({ role: "user", content: STUCK_NUDGE });
+                }
+                const beforeLen = msgs.length;
+                await chat.takeSteering({
+                  userId,
+                  conversationId,
+                  runId,
+                  state,
+                  foundIn,
+                  msgs,
+                });
+                // Mirror steered user messages into past.messages so retries/failover never drop them (Carbon C10).
+                for (let i = beforeLen; i < msgs.length; i++) {
+                  const steeredMsg = msgs[i];
+                  if (steeredMsg) past.messages.push(steeredMsg);
+                }
+              },
+              putStep,
+              note,
+              foundIn,
+              finish: attemptFinish,
+              enabled: prepared.enabled,
+              llmTools: prepared.llmTools,
+              access,
+              ownOnline: prepared.ownOnline,
+              devicePrompt: prepared.devicePrompt,
+              reach: prepared.reach,
+              skillsSection: prepared.skillsSection,
+              groupHandoff: prepared.groupHandoff,
+              pastMessages: past.messages,
+              ...(apiOverride ? { modelOverride: apiOverride } : {}),
+              ...(opts.continuationPrompt
+                ? { continuationPrompt: opts.continuationPrompt }
+                : {}),
+              now,
+            });
+          }
         }
         if (capturedFailure) {
           return {
@@ -1042,7 +1127,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     // delegations are bounded sub-runs managed by their parent run.
     if (taskContext || delegation) {
       const res = await executeAttempt(initialBot, {
-        brainOverride: fromTask?.brainOverride,
+        brainOverride: effectiveTaskBrainOverride,
         resetSession: fromTask?.resetRuntimeSession,
         captureFailure: false,
       });

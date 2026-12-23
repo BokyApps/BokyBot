@@ -179,6 +179,7 @@ describe("createProjectTools", () => {
     const { owner, member, byName } = setup();
     expect([...byName.keys()]).toEqual([
       "task_spawn",
+      "task_brains",
       "task_list",
       "task_inspect",
       "task_steer",
@@ -189,6 +190,7 @@ describe("createProjectTools", () => {
     ]);
 
     const spawn = must(byName.get("task_spawn"), "task_spawn");
+    const brains = must(byName.get("task_brains"), "task_brains");
     const list = must(byName.get("task_list"), "task_list");
     const inspect = must(byName.get("task_inspect"), "task_inspect");
     const steer = must(byName.get("task_steer"), "task_steer");
@@ -197,6 +199,8 @@ describe("createProjectTools", () => {
     const settle = must(byName.get("task_settle"), "task_settle");
     const cancel = must(byName.get("task_cancel"), "task_cancel");
 
+    expect(brains.def.spec.risk).toBe("read");
+    expect(brains.def.spec.targetable).toBe(false);
     expect(cancel.ownProjects).toBe(true);
     expect(cancel.taints).toBe(false);
     expect(cancel.def.spec.risk).toBe("write");

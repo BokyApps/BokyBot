@@ -2017,3 +2017,82 @@ describe("per-brain allowSwarm on API providers", () => {
     }
   });
 });
+
+describe("resolveBrainModel reasoning override and untested provider fail-closed", () => {
+  test("sends brain.reasoning on OpenRouter even when bot has a different saved reasoningEffort, and rejects untested providers", async () => {
+    const h = harness({
+      reply: (sent) => {
+        if (sent.url.endsWith("/models")) {
+          return {
+            body: JSON.stringify({
+              data: [
+                {
+                  id: "deepseek/deepseek-r1",
+                  reasoning: {
+                    supported_efforts: ["low", "medium", "high"],
+                    default_effort: "medium",
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          contentType: "text/event-stream",
+          body: 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        };
+      },
+    });
+    try {
+      const { provider } = await h.add(h.alice.user.id, {
+        name: "OpenRouter",
+        baseUrl: "https://openrouter.ai/api/v1",
+      });
+      const bot = h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+        reasoningEffort: "high",
+      });
+      if (!bot) throw new Error("expected bot");
+
+      // Untested provider (models: []) must fail closed
+      expect(
+        h.service.resolveBrainModel(h.alice.user.id, bot, {
+          kind: "api",
+          providerId: provider.id,
+          model: "deepseek/deepseek-r1",
+          reasoning: "low",
+        }),
+      ).toBeNull();
+
+      await h.call(h.alice.user.id, "provider.test", {
+        providerId: provider.id,
+      });
+
+      const resolved = h.service.resolveBrainModel(h.alice.user.id, bot, {
+        kind: "api",
+        providerId: provider.id,
+        model: "deepseek/deepseek-r1",
+        reasoning: "low",
+      });
+      expect(resolved).not.toBeNull();
+      expect(resolved?.reasoningEffort).toBe("low");
+      if (!resolved) throw new Error("expected resolved model");
+
+      for await (const _ev of resolved.llm.stream({
+        model: resolved.model,
+        messages: [{ role: "user", content: "hi" }],
+        ...(resolved.reasoningEffort !== undefined
+          ? { reasoningEffort: resolved.reasoningEffort }
+          : {}),
+      })) {
+        // drain
+      }
+      const chatReq = h.sent.at(-1);
+      const parsed = JSON.parse(chatReq?.body ?? "{}") as {
+        reasoning?: { effort?: string };
+      };
+      expect(parsed.reasoning?.effort).toBe("low");
+    } finally {
+      h.storage.close();
+    }
+  });
+});

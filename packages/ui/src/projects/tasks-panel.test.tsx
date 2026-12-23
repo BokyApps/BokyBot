@@ -7,6 +7,7 @@ import {
   BotId,
   ConversationId,
   type HarnessView,
+  ProviderId,
   type ProviderView,
   RunId,
   type Task,
@@ -1315,4 +1316,52 @@ test("TasksPanel and TaskThreadPane show amber Not completed indicator and badge
   expect(statusPill?.textContent).toBe("Not completed");
   expect(statusPill?.className).toContain("text-warning");
   expect(statusPill?.className).not.toContain("text-ok");
+});
+
+test("TasksPanel and TaskThreadPane display per-task brainOverride and activeBackupBrain badges", () => {
+  const { working } = makeTasks();
+  const provId = ProviderId.parse("prv_0123456789abcdefghjkmnpq01");
+  const task: Task = {
+    ...working,
+    id: TaskId.parse("tsk_0123456789abcdefghjkmnpqb1"),
+    conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpqb1"),
+    title: "Fast Aseprite sprite",
+    brainOverride: {
+      kind: "harness",
+      runtimeId: "antigravity",
+      accountId: "default",
+      model: "gemini-4-helium",
+      reasoning: "low",
+    },
+    activeBackupBrain: {
+      kind: "api",
+      providerId: provId,
+      model: "deepseek/deepseek-r1",
+    },
+  };
+
+  const view = rtl.render(
+    <TasksPanel
+      tasks={[task]}
+      selectedTaskId={task.id}
+      onSelectTask={() => {}}
+      bots={[fixtures.boss]}
+      providers={[{ id: provId, name: "OpenRouter" }]}
+      messages={[]}
+      clock={() => NOW}
+    />,
+  );
+  const q = rtl.within(view.container);
+  expect(
+    q.getByTestId(`task-brain-override-badge-${task.id}`).textContent,
+  ).toBe("gemini-4-helium:low · Antigravity");
+  expect(
+    q.getByTestId(`task-backup-brain-badge-${task.id}`).textContent,
+  ).toContain("deepseek/deepseek-r1 · OpenRouter API");
+  expect(q.getByTestId("task-thread-brain-override").textContent).toBe(
+    "Brain: gemini-4-helium:low · Antigravity",
+  );
+  expect(q.getByTestId("task-thread-backup-brain").textContent).toBe(
+    "Backup: deepseek/deepseek-r1 · OpenRouter API",
+  );
 });

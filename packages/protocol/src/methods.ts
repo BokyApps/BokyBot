@@ -3724,6 +3724,7 @@ export const ClientToHub = {
       sourceConversationId: ConversationId.optional(),
       scheduledAt: Timestamp.optional(),
       lane: TaskLane.optional(),
+      brainOverride: BotBrain.optional(),
     }),
     z.object({ task: Task }),
   ),

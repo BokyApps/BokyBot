@@ -322,6 +322,9 @@ export function prepareRunTools(params: {
     if (!unattended && hasTaskControl && !enabledNames.has("task_steer")) {
       addSpec(catalogue.get("task_steer"));
     }
+    if (enabledNames.has("task_spawn") && !enabledNames.has("task_brains")) {
+      addSpec(catalogue.get("task_brains"));
+    }
   }
   if (taskContext !== undefined && !runtimeBrain) {
     addSpec(catalogue.get(SUBAGENT_TOOL));

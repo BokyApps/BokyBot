@@ -104,22 +104,24 @@ describe("prepareRunTools task ownership auto-offering", () => {
         external: flags?.external ?? false,
       }).enabled.map((s) => s.name);
 
-    // Existing owner bot with task_spawn automatically gets task_inspect and task_steer.
+    // Existing owner bot with task_spawn automatically gets task_inspect, task_steer, and task_brains.
     const spawner = makeBot(owner.user.id, ["task_spawn", "task_list"]);
     expect(runNames(owner.user.id, spawner)).toEqual(
       expect.arrayContaining([
         "task_spawn",
+        "task_brains",
         "task_list",
         "task_inspect",
         "task_steer",
       ]),
     );
 
-    // Read-only task_list bot gets task_inspect only (NOT task_steer).
+    // Read-only task_list bot gets task_inspect only (NOT task_steer or task_brains).
     const reader = makeBot(owner.user.id, ["task_list"]);
     const readerTools = runNames(owner.user.id, reader);
     expect(readerTools).toContain("task_inspect");
     expect(readerTools).not.toContain("task_steer");
+    expect(readerTools).not.toContain("task_brains");
 
     // Bot without any task tools gets neither.
     const plain = makeBot(owner.user.id, []);

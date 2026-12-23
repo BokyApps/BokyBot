@@ -53,6 +53,7 @@ export interface BrainHandlerOptions {
     accountId?: string,
   ) => Pick<RuntimeAdapter, "models"> | undefined;
   apiBrains: (userId: UserId) => Promise<BrainView[]>;
+  cachedApiBrains?: ((userId: UserId) => BrainView[]) | undefined;
   onChange?: () => void;
   now?: () => number;
 }
@@ -78,10 +79,17 @@ export function createBrains(options: BrainHandlerOptions): {
   handler: ConnectionHandler;
   list(userId: UserId): Promise<BrainList>;
   summary(userId: UserId): Promise<BrainList>;
+  cachedList(userId: UserId): BrainView[];
   valid(userId: UserId, sent: BotBrain): Promise<BotBrain>;
 } {
   const { storage, scan } = options;
   const now = options.now ?? Date.now;
+  let lastScan: HarnessView[] = [];
+  const scanCached = async (): Promise<HarnessView[]> => {
+    const scanned = await scan();
+    lastScan = scanned;
+    return scanned;
+  };
   const models = new Map<
     string,
     { at: number; ttl: number; list: BrainModel[] }
@@ -197,7 +205,7 @@ export function createBrains(options: BrainHandlerOptions): {
       accountId: string;
       reason: string | undefined;
     }[] = [];
-    for (const h of await scan()) {
+    for (const h of await scanCached()) {
       const id = ManagedRuntimeId.safeParse(h.id);
       if (!id.success || h.adapter !== "ready") continue;
       const enabled = storage.runtimeSettings.enabled(id.data);
@@ -269,7 +277,7 @@ export function createBrains(options: BrainHandlerOptions): {
       const id = ManagedRuntimeId.safeParse(brain.runtimeId);
       if (!id.success)
         throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
-      const row = (await scan()).find((h) => h.id === id.data);
+      const row = (await scanCached()).find((h) => h.id === id.data);
       if (
         row?.adapter !== "ready" ||
         (row.accounts
@@ -546,10 +554,69 @@ export function createBrains(options: BrainHandlerOptions): {
       },
     },
   };
+  const cachedList = (userId: UserId): BrainView[] => {
+    const used = assignedHarnessBrains(userId);
+    const harnesses: BrainView[] = [];
+    for (const h of lastScan) {
+      const id = ManagedRuntimeId.safeParse(h.id);
+      if (!id.success || h.adapter !== "ready") continue;
+      const enabled = storage.runtimeSettings.enabled(id.data);
+      const accounts = h.accounts ?? [
+        {
+          id: "default",
+          label: "",
+          email: h.account ?? null,
+          signIn: h.signIn,
+          ready: harnessNotReady(h) === undefined,
+          refused: h.signIn === "refused",
+          reason: harnessNotReady(h),
+        },
+      ];
+      for (const a of accounts) {
+        const idKey = `harness:${id.data}:${a.id}`;
+        const allowSwarm = storage.runtimeSettings.allowSwarm(idKey);
+        const hasCustomLabel =
+          Boolean(a.label) &&
+          a.label !== "default" &&
+          a.label !== NAMES[id.data];
+        const configuredOrUsed =
+          h.found !== "none" ||
+          a.id !== "default" ||
+          hasCustomLabel ||
+          Boolean(a.email) ||
+          a.ready === true ||
+          a.refused === true ||
+          a.signIn === "signed-in" ||
+          a.signIn === "refused" ||
+          h.mode === "api-key" ||
+          enabled ||
+          allowSwarm ||
+          used.has(idKey);
+        if (!configuredOrUsed) continue;
+        const cached = models.get(`${id.data}:${a.id}`);
+        harnesses.push({
+          id: idKey,
+          ref: { kind: "harness", runtimeId: id.data, accountId: a.id },
+          label: a.label
+            ? `${NAMES[id.data]} – ${a.label}`.slice(0, 200)
+            : NAMES[id.data],
+          ...(a.email ? { account: a.email } : {}),
+          ready: a.reason === undefined,
+          ...(a.reason ? { reason: a.reason } : {}),
+          ...(allowSwarm ? { allowSwarm: true } : {}),
+          models: a.reason ? [] : (cached?.list ?? []),
+        });
+      }
+    }
+    const apis = options.cachedApiBrains?.(userId) ?? [];
+    return [...harnesses, ...apis].slice(0, 64);
+  };
+
   return {
     handler,
     list: (userId) => listWith(userId, true),
     summary: (userId) => listWith(userId, false),
+    cachedList,
     valid: validBrain,
   };
 }

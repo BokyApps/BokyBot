@@ -392,15 +392,40 @@ const HARNESS_DISPLAY: Record<string, string> = {
   commandcode: "Command Code",
 };
 
-export function brainDisplayLabel(brain: BotBrain): string {
+export function brainDisplayLabel(
+  brain: BotBrain,
+  options?: {
+    providerName?: string | undefined;
+    includeReasoning?: boolean | undefined;
+  },
+): string {
   const norm = normalizeBrain(brain);
+  const showEffort =
+    options?.includeReasoning === true && Boolean(norm.reasoning);
   if (norm.kind === "harness" || norm.kind === "runtime") {
     const base = HARNESS_DISPLAY[norm.runtimeId] ?? norm.runtimeId;
-    return norm.model ? `${base} (${sanitizeLine(norm.model, 60)})` : base;
+    if (norm.model) {
+      const modelPart = sanitizeLine(norm.model, 60);
+      const withEffort =
+        showEffort && norm.reasoning
+          ? `${modelPart}:${sanitizeLine(norm.reasoning, 20)}`
+          : modelPart;
+      return `${base} (${withEffort})`;
+    }
+    return showEffort && norm.reasoning
+      ? `${base} (${sanitizeLine(norm.reasoning, 20)})`
+      : base;
   }
-  return norm.model
-    ? sanitizeLine(norm.model, 80)
+  const modelPart = norm.model
+    ? showEffort && norm.reasoning
+      ? `${sanitizeLine(norm.model, 80)}:${sanitizeLine(norm.reasoning, 20)}`
+      : sanitizeLine(norm.model, 80)
     : `API (${sanitizeLine(norm.providerId ?? "provider", 40)})`;
+  if (options?.providerName && norm.model) {
+    const cleanProv = sanitizeLine(options.providerName, 40);
+    if (cleanProv) return `${modelPart} · ${cleanProv}`;
+  }
+  return modelPart;
 }
 
 export interface BackupBrainResolverDeps {
@@ -431,13 +456,27 @@ export function resolveBackupBrainCandidate(
   bot: Bot,
   currentBrain: BotBrain | undefined,
 ): BotBrain | null {
+  const botPrimary = (() => {
+    const raw = effectivePrimaryBrain(bot);
+    if (
+      raw &&
+      raw.kind === "api" &&
+      (!raw.providerId || !raw.model) &&
+      bot.modelPresetId
+    ) {
+      return deps.resolvePresetBrain?.(bot) ?? raw;
+    }
+    return (
+      raw ?? (bot.modelPresetId ? deps.resolvePresetBrain?.(bot) : undefined)
+    );
+  })();
   const effectiveCurrent =
     currentBrain &&
     currentBrain.kind === "api" &&
     (!currentBrain.providerId || !currentBrain.model) &&
     bot.modelPresetId
       ? (deps.resolvePresetBrain?.(bot) ?? currentBrain)
-      : currentBrain;
+      : (currentBrain ?? botPrimary);
   const candidates: Array<BotBrain | null | undefined> = [
     bot.backupBrain,
     deps.defaultBackupBrain?.(),
@@ -453,8 +492,8 @@ export function resolveBackupBrainCandidate(
       // ToS parity: Antigravity is primary-only and never a backup brain.
       if (norm.runtimeId === "antigravity") continue;
       // Security invariant (H2): never escalate an API-only bot into a harness brain with native tools.
-      const primaryKind = effectiveCurrent
-        ? normalizeBrain(effectiveCurrent).kind
+      const primaryKind = botPrimary
+        ? normalizeBrain(botPrimary).kind
         : undefined;
       if (primaryKind !== "harness") continue;
       // Harness brains run with host credentials and are owner-only on owner's bots.

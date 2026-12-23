@@ -276,6 +276,7 @@ export interface ExecuteRuntimeContext {
   skillsSection?: string;
   allowedDevices: Bot["allowedDevices"];
   taskContext?: TaskExecutionContext | undefined;
+  taskBrains?: string | undefined;
   proactivePrompt?: string | undefined;
   /** Hub-internal: drop stored runtime session before opening a fresh session. */
   resetSession?: boolean | undefined;
@@ -738,6 +739,7 @@ export async function executeRuntime(
         devices: ctx.devicePrompt,
         ...(primaryBotName ? { primaryBotName } : {}),
         ...(ctx.taskContext ? { taskContext: ctx.taskContext } : {}),
+        ...(ctx.taskBrains ? { taskBrains: ctx.taskBrains } : {}),
       }),
     );
     await writeRulesFolder(

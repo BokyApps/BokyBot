@@ -1323,6 +1323,7 @@ export function createProviderService(options: ProviderServiceOptions) {
     botId?: BotId,
     preset?: ModelPreset,
     requester: UserId = u,
+    reasoningOverride?: ReasoningEffort,
   ): ResolvedProviderModel | null {
     const opened = openAdapter(
       u,
@@ -1343,7 +1344,11 @@ export function createProviderService(options: ProviderServiceOptions) {
           async *stream(req) {
             await refreshReasoning(p);
             const effort = clampEffort(
-              botId ? preferred : (req.reasoningEffort ?? preferred),
+              reasoningOverride !== undefined
+                ? reasoningOverride
+                : botId
+                  ? preferred
+                  : (req.reasoningEffort ?? preferred),
               reasoningFor(p, req.model),
             );
             const { reasoningEffort: _drop, ...rest } = req;
@@ -1454,7 +1459,7 @@ export function createProviderService(options: ProviderServiceOptions) {
     const provider = storage.providers.getUsable(payer, brain.providerId);
     if (!provider) return null;
     if (
-      provider.models.length > 0 &&
+      provider.models.length === 0 ||
       !enabledModels(provider.models, provider.modelFilter).includes(
         brain.model,
       )
@@ -1462,7 +1467,14 @@ export function createProviderService(options: ProviderServiceOptions) {
       return null;
     }
     const ref: ModelRef = { providerId: brain.providerId, model: brain.model };
-    const resolved = resolveRef(payer, ref, visible.id, undefined, u);
+    const resolved = resolveRef(
+      payer,
+      ref,
+      visible.id,
+      undefined,
+      u,
+      brain.reasoning,
+    );
     if (!resolved) return null;
     const effort = clampEffort(
       brain.reasoning ?? storage.providers.getReasoningDefault(),
@@ -1540,34 +1552,43 @@ export function createProviderService(options: ProviderServiceOptions) {
     };
   }
 
+  const formatApiBrains = (u: UserId): BrainView[] => {
+    const own = storage.providers
+      .list(u)
+      .filter((p) => p.enabled)
+      .slice(0, 32);
+    return own.map((p) => {
+      const models = enabledModels(p.models, p.modelFilter)
+        .slice(0, 1024)
+        .map((m) => ({ id: m, reasoning: reasoningFor(p, m)?.levels ?? [] }));
+      const out: BrainView = {
+        id: `api:${p.id}`,
+        ref: { kind: "api", providerId: p.id },
+        label: p.name,
+        ready: models.length > 0,
+        models,
+      };
+      if (models.length === 0)
+        out.reason =
+          p.models.length > 0
+            ? "No model is turned on for it"
+            : "Test it first";
+      if (storage.runtimeSettings?.allowSwarm(`api:${p.id}`))
+        out.allowSwarm = true;
+      return out;
+    });
+  };
+
   return {
     handler: { client: { methods } },
+    cachedApiBrains: formatApiBrains,
     apiBrains: async (u: UserId): Promise<BrainView[]> => {
       const own = storage.providers
         .list(u)
         .filter((p) => p.enabled)
         .slice(0, 32);
       await Promise.all(own.map(refreshReasoning));
-      return own.map((p) => {
-        const models = enabledModels(p.models, p.modelFilter)
-          .slice(0, 1024)
-          .map((m) => ({ id: m, reasoning: reasoningFor(p, m)?.levels ?? [] }));
-        const out: BrainView = {
-          id: `api:${p.id}`,
-          ref: { kind: "api", providerId: p.id },
-          label: p.name,
-          ready: models.length > 0,
-          models,
-        };
-        if (models.length === 0)
-          out.reason =
-            p.models.length > 0
-              ? "No model is turned on for it"
-              : "Test it first";
-        if (storage.runtimeSettings?.allowSwarm(`api:${p.id}`))
-          out.allowSwarm = true;
-        return out;
-      });
+      return formatApiBrains(u);
     },
     addProvider,
     resolveModel,

@@ -19,6 +19,7 @@ import type {
   TraceStep,
 } from "@bokybot/protocol";
 import { useMemo, useState } from "react";
+import type { BrainSourceProvider } from "../chat/brain-label.ts";
 import type { Upload } from "../chat/ComposerAttachments.tsx";
 import type { TraceView } from "../chat/TracePanel.tsx";
 import type { ChatViewProps } from "../chat/types.ts";
@@ -34,6 +35,7 @@ import {
   formatScheduledTime,
   isPendingScheduledTask,
   isQueuedTask,
+  taskBrainLabel,
   taskLaneLabel,
 } from "./task-state.ts";
 
@@ -191,6 +193,7 @@ export interface TasksPanelProps {
   selectedRoutineId?: RoutineId | undefined;
   onSelectRoutine?: ((routineId: RoutineId | undefined) => void) | undefined;
   bots: readonly Bot[];
+  providers?: readonly BrainSourceProvider[] | undefined;
   swarmByBot?: Readonly<Record<string, boolean>> | undefined;
   messages?: readonly Message[] | undefined;
   activeRun?: Run | undefined;
@@ -298,6 +301,7 @@ export function TasksPanel({
   selectedRoutineId,
   onSelectRoutine,
   bots,
+  providers,
   swarmByBot = {},
   messages = [],
   activeRun,
@@ -520,6 +524,8 @@ export function TasksPanel({
     const isSwarm = swarmByBot[t.botId] === true;
     const isQueued = kind === "queued";
     const laneLabel = taskLaneLabel(t.lane);
+    const brainOverrideLabel = taskBrainLabel(t.brainOverride, providers);
+    const backupBrainLabel = taskBrainLabel(t.activeBackupBrain, providers);
     const isScheduled = variant === "scheduled";
     const isWorking = t.state === "working";
     const rowTitle = visible(t.title);
@@ -600,6 +606,24 @@ export function TasksPanel({
                   }`}
                 >
                   {laneLabel}
+                </span>
+              ) : null}
+              {brainOverrideLabel ? (
+                <span
+                  data-testid={`task-brain-override-badge-${t.id}`}
+                  title={`Task brain override: ${visible(brainOverrideLabel)}`}
+                  className="max-w-[14rem] shrink-0 truncate whitespace-nowrap rounded-full bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent"
+                >
+                  {visible(brainOverrideLabel)}
+                </span>
+              ) : null}
+              {backupBrainLabel ? (
+                <span
+                  data-testid={`task-backup-brain-badge-${t.id}`}
+                  title={`Active backup brain: ${visible(backupBrainLabel)}`}
+                  className="max-w-[14rem] shrink-0 truncate whitespace-nowrap rounded-full bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-warning"
+                >
+                  Backup: {visible(backupBrainLabel)}
                 </span>
               ) : null}
               {isScheduled && t.scheduledAt !== undefined ? (
@@ -704,6 +728,7 @@ export function TasksPanel({
       task={selectedTask}
       routine={selectedRoutine}
       bots={bots}
+      providers={providers}
       swarmByBot={swarmByBot}
       messages={messages}
       activeRun={activeRun}

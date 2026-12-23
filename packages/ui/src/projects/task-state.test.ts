@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { ConversationId, RunId, type Task, TaskId } from "@bokybot/protocol";
+import {
+  ConversationId,
+  ProviderId,
+  RunId,
+  type Task,
+  TaskId,
+} from "@bokybot/protocol";
 import { fixtures } from "@bokybot/protocol/testing";
 import {
   compareScheduled,
@@ -8,6 +14,7 @@ import {
   isPendingScheduledTask,
   isQueuedTask,
   SCHEDULED_OVERDUE_GRACE_MS,
+  taskBrainLabel,
   taskLaneLabel,
 } from "./task-state.ts";
 
@@ -196,5 +203,40 @@ describe("formatScheduledTime", () => {
     // Non-compact always renders the actual date/time (suitable for title tooltips)
     expect(formatScheduledTime(pastDue, { now })).toContain("2026");
     expect(formatScheduledTime(pastDue, { now })).not.toBe("Starting soon");
+  });
+});
+
+describe("taskBrainLabel", () => {
+  test("formats harness and API overrides with model, effort, and provider source", () => {
+    const provId = ProviderId.parse("prv_0123456789abcdefghjkmnpq01");
+    expect(
+      taskBrainLabel({
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "default",
+        model: "gemini-4-helium",
+        reasoning: "low",
+      }),
+    ).toBe("gemini-4-helium:low · Antigravity");
+
+    expect(
+      taskBrainLabel(
+        {
+          kind: "api",
+          providerId: provId,
+          model: "deepseek/deepseek-r1",
+          reasoning: "medium",
+        },
+        [{ id: provId, name: "OpenRouter" }],
+      ),
+    ).toBe("deepseek/deepseek-r1:medium · OpenRouter API");
+
+    expect(
+      taskBrainLabel({
+        kind: "api",
+        providerId: provId,
+        model: "deepseek/deepseek-r1",
+      }),
+    ).toBe("deepseek/deepseek-r1");
   });
 });

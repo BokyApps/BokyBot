@@ -111,16 +111,30 @@ const taskStateOutput = ({ task, ...counts }: CancelTaskResult) =>
 export const taskSpawnDef = defineTool({
   name: "task_spawn",
   description:
-    "REQUIRED for work taking longer than ~10s (audits, troubleshooting, cleanups, research, multi-file edits, builds): spawn a background task thread ({ title, prompt, bot?, scheduledAt?, lane? }). Optional lane ('quick' | 'normal' | 'long', auto-detected if omitted) prioritizes quick wins in the Hub-wide queue; overflow tasks queue automatically instead of failing. Reply briefly with your plan — no task ID.",
+    "REQUIRED for work taking longer than ~10s (audits, troubleshooting, cleanups, research, multi-file edits, builds): spawn a background task thread ({ title, prompt, bot?, scheduledAt?, lane?, brain?, model?, reasoning? }). Optional lane ('quick' | 'normal' | 'long', auto-detected if omitted) prioritizes quick wins in the Hub-wide queue; overflow tasks queue automatically instead of failing. Optional brain/model/reasoning override runs only this task on another configured model or effort level (for example model: 'helium', reasoning: 'low' for fast GUI/routine tasks, or brain: 'openrouter', model: 'deepseek/deepseek-r1') without changing the bot's default settings or permissions. Reply briefly with your plan — no task ID.",
   params: z.object({
     title: z.string().min(1).max(TASK_TITLE_MAX),
     prompt: z.string().min(1).max(TASK_PROMPT_MAX),
     bot: z.string().min(1).max(200).optional(),
     scheduledAt: z.string().min(1).max(64).optional(),
     lane: TaskLane.optional(),
+    brain: z.string().min(1).max(200).optional(),
+    model: z.string().min(1).max(200).optional(),
+    reasoning: z.string().min(1).max(32).optional(),
   }),
   targetable: false,
   risk: "write",
+});
+
+export const taskBrainsDef = defineTool({
+  name: "task_brains",
+  description:
+    "List the configured, enabled brains, chat models, and supported reasoning levels available for task_spawn overrides (labels and model IDs only, never secrets).",
+  params: z.object({
+    bot: z.string().min(1).max(200).optional(),
+  }),
+  targetable: false,
+  risk: "read",
 });
 
 export const taskListDef = defineTool({
@@ -297,6 +311,40 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               }
               scheduledAt = Math.trunc(ms);
             }
+            let resolvedBrainOverride:
+              | {
+                  brain: NonNullable<
+                    import("@bokybot/protocol").Task["brainOverride"]
+                  >;
+                  displayLabel?: string | undefined;
+                }
+              | undefined;
+            if (
+              args.brain !== undefined ||
+              args.model !== undefined ||
+              args.reasoning !== undefined
+            ) {
+              const resolved = await service.resolveBrainOverrideInput(
+                ctx.userId,
+                targetBot,
+                {
+                  ...(args.brain !== undefined ? { brain: args.brain } : {}),
+                  ...(args.model !== undefined ? { model: args.model } : {}),
+                  ...(args.reasoning !== undefined
+                    ? { reasoning: args.reasoning }
+                    : {}),
+                },
+              );
+              if (!resolved.ok) {
+                return toolError("invalid_params", resolved.error);
+              }
+              if (resolved.brain) {
+                resolvedBrainOverride = {
+                  brain: resolved.brain,
+                  displayLabel: resolved.displayLabel,
+                };
+              }
+            }
             const task = await service.createTask(
               ctx.userId,
               actor,
@@ -309,6 +357,9 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                   : {}),
                 ...(scheduledAt !== undefined ? { scheduledAt } : {}),
                 ...(args.lane !== undefined ? { lane: args.lane } : {}),
+                ...(resolvedBrainOverride
+                  ? { brainOverride: resolvedBrainOverride.brain }
+                  : {}),
               },
               {
                 ...(ctx.runId ? { sourceRunId: ctx.runId } : {}),
@@ -324,6 +375,10 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               },
             );
             const queued = task.queuedAt !== undefined;
+            const brainLabel = task.brainOverride
+              ? (resolvedBrainOverride?.displayLabel ??
+                service.formatBrainLabel(ctx.userId, task.brainOverride))
+              : undefined;
             return okJson({
               taskId: task.id,
               conversationId: task.conversationId,
@@ -332,16 +387,44 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               title: stripInvisible(task.title),
               state: task.state,
               lane: effectiveTaskLane(task),
+              ...(brainLabel ? { brainOverride: brainLabel } : {}),
               ...(task.scheduledAt !== undefined
                 ? { scheduledAt: new Date(task.scheduledAt).toISOString() }
                 : {}),
-              mode: service.canSwarm(targetBot) ? "swarm" : "single",
+              mode: service.canSwarmWithOverride(targetBot, task.brainOverride)
+                ? "swarm"
+                : "single",
               started: task.lastRunId !== undefined && !queued,
               queued,
               ...(task.queuePosition !== undefined
                 ? { queuePosition: task.queuePosition }
                 : {}),
             });
+          },
+        ),
+    },
+    {
+      def: taskBrainsDef,
+      source: "memory",
+      offeredTo: offered,
+      run: (raw, ctx) =>
+        runTool(
+          "task_brains",
+          taskBrainsDef.params,
+          raw,
+          ctx,
+          false,
+          async (args) => {
+            const bots = service.listBotsForUser(ctx.userId);
+            let targetBot: Bot;
+            if (args.bot !== undefined) {
+              const res = resolveBotRef(bots, args.bot);
+              if (!res.ok) return toolError("invalid_params", res.error);
+              targetBot = res.bot;
+            } else {
+              targetBot = bots.find((b) => b.id === ctx.bot.id) ?? ctx.bot;
+            }
+            return okJson(await service.listTaskBrains(ctx.userId, targetBot));
           },
         ),
     },

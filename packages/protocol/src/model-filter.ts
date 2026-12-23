@@ -98,6 +98,35 @@ export function isApprovalChatModel(model: string): boolean {
   return approvalModelRejectionReason(model) === null;
 }
 
+/**
+ * Returns a plain-English rejection reason when a model must not be used for a
+ * background task chat/agent override (decision-only, non-chat, or retired models),
+ * or `null` when eligible.
+ */
+export function taskBrainModelRejectionReason(model: string): string | null {
+  const trimmed = model.trim();
+  if (!trimmed) {
+    return "model cannot be empty";
+  }
+  if (isOpenRouterDecisionModel(trimmed)) {
+    return "decision-only OpenRouter models use /api/v1/decisions and cannot run agent tasks";
+  }
+  if (isGoogleGeminiDecisionModel(trimmed)) {
+    return "decision-only Gemini models do not support chat completions and cannot run agent tasks";
+  }
+  if (!isChatModel(trimmed)) {
+    return "only conversational chat models can run background tasks";
+  }
+  if (isRetiredApprovalModel(trimmed)) {
+    return "retired models cannot run background tasks";
+  }
+  return null;
+}
+
+export function isTaskChatModel(model: string): boolean {
+  return taskBrainModelRejectionReason(model) === null;
+}
+
 export function curatedChatModels(
   models: readonly string[],
   exclude: ReadonlySet<string> = new Set(),

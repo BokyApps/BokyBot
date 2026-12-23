@@ -97,6 +97,7 @@ export const Task = z.object({
   checkinCount: z.number().int().nonnegative().optional(),
   stallRecoveries: z.number().int().nonnegative().optional(),
   errorRecoveries: z.number().int().nonnegative().optional(),
+  brainOverride: BotBrain.optional(),
   activeBackupBrain: BotBrain.optional(),
   lastRunId: RunId.optional(),
   lastRunStatus: RunStatus.optional(),

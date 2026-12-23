@@ -7,7 +7,9 @@ import {
   isApprovalChatModel,
   isChatModel,
   isRetiredApprovalModel,
+  isTaskChatModel,
   ModelFilter,
+  taskBrainModelRejectionReason,
 } from "./model-filter.ts";
 
 test("only lists stay curated as upstream models arrive, while exclusions admit new models", () => {
@@ -177,5 +179,26 @@ test("approval model eligibility rejects decision-only, non-chat, and retired mo
   expect(isApprovalChatModel("models/gemini-4-argon")).toBe(false);
   expect(approvalModelRejectionReason("models/gemini-4-argon")).toMatch(
     /retired/i,
+  );
+});
+
+test("task brain model eligibility rejects decision-only, non-chat, and retired models while allowing chat models", () => {
+  for (const ok of [
+    "gemini-4-neon",
+    "gemini-4-helium",
+    "gemini-4-carbon",
+    "deepseek/deepseek-r1",
+    "claude-sonnet-4-6",
+  ]) {
+    expect(isTaskChatModel(ok)).toBe(true);
+    expect(taskBrainModelRejectionReason(ok)).toBeNull();
+  }
+  expect(isTaskChatModel("gemini-decision-2")).toBe(false);
+  expect(isTaskChatModel("~google/gemini-decision-latest")).toBe(false);
+  expect(isTaskChatModel("~typesafe/jev-latest")).toBe(false);
+  expect(isTaskChatModel("gemini-4-argon")).toBe(false);
+  expect(isTaskChatModel("text-embedding-3-large")).toBe(false);
+  expect(taskBrainModelRejectionReason("gemini-decision-2")).toMatch(
+    /decision/i,
   );
 });

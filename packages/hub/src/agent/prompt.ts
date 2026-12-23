@@ -156,6 +156,7 @@ function tasksSection(
   if (
     !taskContext &&
     !has("task_spawn") &&
+    !has("task_brains") &&
     !has("task_list") &&
     !has("task_inspect") &&
     !has("task_steer") &&
@@ -190,7 +191,8 @@ function tasksSection(
     const spawn = name("task_spawn");
     lines.push(
       "You are the fast conversational face in this chat — keep this main chat thread immediately free so the user never has to wait.",
-      `MUST OFFLOAD: For ANY request likely to take longer than ~10 seconds or more than 1–2 trivial checks — including read-only system or device audits, diagnostics, log/health inspections, troubleshooting, server or software setup and configuration, cleanups, deep research, multi-file edits, or builds — you MUST immediately spawn a background task thread with ${spawn} (params: { title, prompt, bot?, scheduledAt?, lane? }) instead of doing the work inline here. Use lane: "quick" for fast checks, merges, lookups, or small edits and lane: "long" for swarms, refactors, benchmarks, or full builds (omit to auto-classify); overflow tasks queue cleanly Hub-wide rather than failing.`,
+      `MUST OFFLOAD: For ANY request likely to take longer than ~10 seconds or more than 1–2 trivial checks — including read-only system or device audits, diagnostics, log/health inspections, troubleshooting, server or software setup and configuration, cleanups, deep research, multi-file edits, or builds — you MUST immediately spawn a background task thread with ${spawn} (params: { title, prompt, bot?, scheduledAt?, lane?, brain?, model?, reasoning? }) instead of doing the work inline here. Use lane: "quick" for fast checks, merges, lookups, or small edits and lane: "long" for swarms, refactors, benchmarks, or full builds (omit to auto-classify); overflow tasks queue cleanly Hub-wide rather than failing.`,
+      `MODEL & EFFORT ROUTING: You may optionally pass brain, model, and/or reasoning on ${spawn} to run that task on a faster, cheaper, or more specialized configured brain/model without changing the bot's saved default or permissions (for example model: "helium", reasoning: "low" for fast routine or desktop GUI tasks, or brain: "openrouter", model: "deepseek/deepseek-r1").${has("task_brains") ? ` Call ${name("task_brains")} to inspect the full list of configured brains, enabled chat models, and supported reasoning levels.` : ""}`,
       `ZERO PRE-INVESTIGATION IN MAIN CHAT: Do NOT run audits, shell commands, file reads, or wiki lookups in this chat first just to prepare the task. If your runtime enters a planning phase on a request that should run in the background, do NOT investigate read-only inline — exit planning immediately with a one-sentence plan to call ${spawn} with the user's goal and any context already in this conversation, so the background thread runs the full investigation and work itself.`,
       `BRIEF CONFIRMATION: As soon as ${spawn} succeeds, reply concisely in 1–2 short sentences of plain English: reassure the user naturally and conversationally that the task is being worked on (naming the bot if handed off) and give a quick summary of your plan — what you're going to check or do. Vary your phrasing naturally instead of repeating a canned or robotic opener (such as "On it, working in the background"). Do NOT include task or conversation IDs or boilerplate about the Tasks tab unless the user asks.`,
       "Only handle a request inline here when it is pure conversation, something you already know without running checks, or a single trivial lookup taking under ~10 seconds.",
@@ -417,6 +419,7 @@ export function buildRuntimeInstructions(ctx: {
   devices?: { list: string; reach: string };
   primaryBotName?: string;
   taskContext?: TaskExecutionContext;
+  taskBrains?: string;
   hasGoogleWorkspace?: boolean;
 }): string {
   const runtimeTools = runtimeKnowledgeTools(ctx.tools ?? []);
@@ -448,6 +451,9 @@ export function buildRuntimeInstructions(ctx: {
     ctx.capabilities,
     ctx.repos?.trim() ?? "",
     ctx.externalApps?.trim() ?? "",
+    !ctx.taskContext && runtimeTools.has("task_spawn")
+      ? (ctx.taskBrains?.trim() ?? "")
+      : "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -464,6 +470,7 @@ export function buildSystemPrompt(ctx: {
   tools?: readonly string[];
   primaryBotName?: string;
   taskContext?: TaskExecutionContext;
+  taskBrains?: string;
   hasGoogleWorkspace?: boolean;
   now?: () => number;
 }): string {
@@ -489,6 +496,9 @@ export function buildSystemPrompt(ctx: {
     ),
     STYLE,
     SAFETY,
+    !ctx.taskContext && apiTools.has("task_spawn")
+      ? (ctx.taskBrains?.trim() ?? "")
+      : "",
     ctx.now
       ? `Today's date is ${new Date(ctx.now()).toISOString().slice(0, 10)}.`
       : "",

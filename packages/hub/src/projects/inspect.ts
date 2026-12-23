@@ -1,8 +1,10 @@
 import {
+  type BotBrain,
   type BotId,
   type ConversationId,
   type DeviceId,
   MAX_TASK_CHECKINS,
+  type ProviderId,
   type RunId,
   type RunStatus,
   type Task,
@@ -87,6 +89,7 @@ export interface TaskInspection {
   scheduledAt?: string;
   stallRecoveries: number;
   errorRecoveries: number;
+  brainOverride?: string;
   activeBackupBrain?: string;
   run?: {
     runId: RunId;
@@ -117,6 +120,8 @@ export interface TaskListSummary {
   pendingPromptCount: number;
   blockerSummary?: string;
   stallDetail?: string;
+  brainOverride?: string;
+  activeBackupBrain?: string;
 }
 
 export interface DesktopHelpLookup {
@@ -163,7 +168,25 @@ export interface TaskInspectDeps {
   browserHelp?: BrowserHelpLookup | undefined;
   stallThresholdMs?: number | undefined;
   toolStallThresholdMs?: number | undefined;
+  resolveProviderName?:
+    | ((userId: UserId, providerId: ProviderId) => string | undefined)
+    | undefined;
   now: number;
+}
+
+function formatTaskBrainLabel(
+  userId: UserId,
+  brain: BotBrain,
+  resolveProviderName?: TaskInspectDeps["resolveProviderName"],
+): string {
+  const providerName =
+    brain.kind === "api" && brain.providerId && resolveProviderName
+      ? resolveProviderName(userId, brain.providerId)
+      : undefined;
+  return brainDisplayLabel(brain, {
+    providerName,
+    includeReasoning: true,
+  });
 }
 
 const SINGLE_LINE_WS = /[\r\n\t\s]+/g;
@@ -501,7 +524,7 @@ export function inspectTaskSnapshot(
     const iso = new Date(task.checkinAt).toISOString();
     if (isAutoRecoveryPrompt(task.checkinPrompt)) {
       const backupNote = task.activeBackupBrain
-        ? ` on backup brain (${brainDisplayLabel(task.activeBackupBrain)})`
+        ? ` on backup brain (${formatTaskBrainLabel(task.userId, task.activeBackupBrain, deps.resolveProviderName)})`
         : "";
       statusSummary = `Auto-recovering${backupNote} at ${iso} (attempt ${task.errorRecoveries ?? 1}).`;
     } else {
@@ -564,6 +587,21 @@ export function inspectTaskSnapshot(
         ? `waiting on user: ${pendingPrompts[0]?.summary ?? ""}`
         : undefined;
 
+  const brainOverrideLabel = task.brainOverride
+    ? formatTaskBrainLabel(
+        task.userId,
+        task.brainOverride,
+        deps.resolveProviderName,
+      )
+    : undefined;
+  const activeBackupBrainLabel = task.activeBackupBrain
+    ? formatTaskBrainLabel(
+        task.userId,
+        task.activeBackupBrain,
+        deps.resolveProviderName,
+      )
+    : undefined;
+
   const inspection: TaskInspection = {
     taskId: task.id,
     conversationId: task.conversationId,
@@ -591,8 +629,9 @@ export function inspectTaskSnapshot(
       : {}),
     stallRecoveries: task.stallRecoveries ?? 0,
     errorRecoveries: task.errorRecoveries ?? 0,
-    ...(task.activeBackupBrain
-      ? { activeBackupBrain: brainDisplayLabel(task.activeBackupBrain) }
+    ...(brainOverrideLabel ? { brainOverride: brainOverrideLabel } : {}),
+    ...(activeBackupBrainLabel
+      ? { activeBackupBrain: activeBackupBrainLabel }
       : {}),
     ...(latestRun
       ? {
@@ -646,6 +685,10 @@ export function inspectTaskSnapshot(
     pendingPromptCount: pendingPrompts.length,
     ...(blockerSummary ? { blockerSummary } : {}),
     ...(stallDetail ? { stallDetail } : {}),
+    ...(brainOverrideLabel ? { brainOverride: brainOverrideLabel } : {}),
+    ...(activeBackupBrainLabel
+      ? { activeBackupBrain: activeBackupBrainLabel }
+      : {}),
   };
 
   return { inspection, summary };
@@ -698,5 +741,12 @@ export function formatTaskListLine(
   const from = task.handedOffFromBotId
     ? ` from:${stripInvisible(botNames.get(task.handedOffFromBotId) ?? task.handedOffFromBotId)}`
     : "";
-  return `- ${task.id} [${task.state}] (${statusTag}) ${stripInvisible(task.title)} | bot: ${botLabel} (${task.botId}) | thread: ${task.conversationId}${from}`;
+  const brainParts: string[] = [];
+  if (summary.brainOverride) brainParts.push(summary.brainOverride);
+  if (summary.activeBackupBrain) {
+    brainParts.push(`backup:${summary.activeBackupBrain}`);
+  }
+  const brainNote =
+    brainParts.length > 0 ? ` | brain: ${brainParts.join(" ")}` : "";
+  return `- ${task.id} [${task.state}] (${statusTag}) ${stripInvisible(task.title)} | bot: ${botLabel} (${task.botId}) | thread: ${task.conversationId}${brainNote}${from}`;
 }

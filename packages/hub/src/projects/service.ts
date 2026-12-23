@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import {
   type Bot,
-  type BotBrain,
+  BotBrain,
   type BotId,
+  type BrainView,
   type Conversation,
   type ConversationId,
   type DeviceId,
@@ -14,7 +15,10 @@ import {
   MAX_TASK_ERROR_RECOVERIES,
   MAX_TASK_PRIMARY_ERROR_RETRIES,
   MAX_TASK_STALL_RECOVERIES,
+  type ManagedRuntimeId,
   newId,
+  normalizeBrain,
+  type ProviderId,
   RpcError,
   type Run,
   type RunId,
@@ -33,10 +37,12 @@ import {
   Timestamp,
   type TraceStep,
   TrustSource,
+  taskBrainModelRejectionReason,
   taskProse,
   type UserId,
 } from "@bokybot/protocol";
 import {
+  applyBrainOverride,
   BACKUP_FAILOVER_DELAY_MS,
   BACKUP_RETRY_DELAY_MS,
   brainDisplayLabel,
@@ -74,6 +80,11 @@ import type { RuntimeSessionsRepo } from "../storage/runtime-sessions.ts";
 import type { UsersRepo } from "../storage/users.ts";
 import type { Clock } from "../storage/util.ts";
 import type { Emit, EventInput, EventStream } from "../stream/event-stream.ts";
+import {
+  formatTaskBrainsToolPayload,
+  resolveTaskBrainOverride,
+  type TaskBrainOverrideInput,
+} from "./brain-override.ts";
 import {
   type BrowserHelpLookup,
   type DesktopHelpLookup,
@@ -220,6 +231,24 @@ export interface TaskServiceOptions {
   >;
   onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
   isOwner: (userId: UserId) => boolean;
+  /** Lists all configured Hub brains (harness + API) for `task_spawn` override resolution & `task_brains` discovery. */
+  listBrains?: ((userId: UserId) => Promise<BrainView[]>) | undefined;
+  /** Synchronous dispatch-time & creation-time validation for a concrete per-task `brainOverride`. */
+  validateBrainOverride?:
+    | ((
+        userId: UserId,
+        bot: Bot,
+        brain: BotBrain,
+      ) => { ok: true; brain: BotBrain } | { ok: false; error: string })
+    | undefined;
+  /** Resolves a safe display name for an API provider ID (never secrets/URLs). */
+  resolveProviderName?:
+    | ((userId: UserId, providerId: ProviderId) => string | undefined)
+    | undefined;
+  /** Returns whether a managed harness runtime is currently enabled in Settings. */
+  runtimeEnabled?: ((runtimeId: ManagedRuntimeId) => boolean) | undefined;
+  /** Resolves a bot's model preset into a concrete API brain for brain-kind checks. */
+  resolvePresetBrain?: ((bot: Bot) => BotBrain | undefined) | undefined;
   isFeatureEnabled?: () => boolean;
   settledSweepMs?: number | undefined;
   logger?: Pick<Logger, "info" | "warn" | "error">;
@@ -238,6 +267,7 @@ export interface CreateTaskInput {
   sourceConversationId?: ConversationId | undefined;
   scheduledAt?: number | undefined;
   lane?: TaskLane | undefined;
+  brainOverride?: BotBrain | undefined;
 }
 export interface UpdateTaskInput {
   taskId: TaskId;
@@ -798,6 +828,53 @@ export function createProjectService(options: TaskServiceOptions) {
       return next;
     });
 
+  const formatBrainLabel = (userId: UserId, brain: BotBrain): string => {
+    const providerName =
+      brain.kind === "api" && brain.providerId && options.resolveProviderName
+        ? options.resolveProviderName(userId, brain.providerId)
+        : undefined;
+    return brainDisplayLabel(brain, {
+      providerName,
+      includeReasoning: true,
+    });
+  };
+
+  const validateTaskBrain = (
+    userId: UserId,
+    bot: Bot,
+    raw: BotBrain,
+  ): BotBrain => {
+    const parsed = parseField(BotBrain, raw, "brainOverride");
+    const norm = normalizeBrain(parsed);
+    if (norm.model !== undefined) {
+      const reject = taskBrainModelRejectionReason(norm.model);
+      if (reject) {
+        throw new RpcError(ErrorCode.InvalidParams, `brainOverride: ${reject}`);
+      }
+    }
+    // Enforce API-only bot non-escalation even in minimal harnesses without validateBrainOverride wired.
+    const primary =
+      effectivePrimaryBrain(bot) ??
+      (bot.modelPresetId ? options.resolvePresetBrain?.(bot) : undefined);
+    if (
+      norm.kind === "harness" &&
+      (primary === undefined || normalizeBrain(primary).kind !== "harness")
+    ) {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        "Cannot override an API bot to a harness runtime brain; use a configured API brain/model instead",
+      );
+    }
+    if (options.validateBrainOverride) {
+      const check = options.validateBrainOverride(userId, bot, norm);
+      if (!check.ok) {
+        throw new RpcError(ErrorCode.InvalidParams, check.error);
+      }
+      return check.brain;
+    }
+    return norm;
+  };
+
   const resolveActiveBackupBrain = (
     userId: UserId,
     persisted: Task,
@@ -805,13 +882,12 @@ export function createProjectService(options: TaskServiceOptions) {
     const active = persisted.activeBackupBrain;
     if (!active) return undefined;
     const assignedBot = options.bots.get(userId, persisted.botId);
+    const failedPrimary =
+      persisted.brainOverride ??
+      (assignedBot ? effectivePrimaryBrain(assignedBot) : undefined);
     const currentAllowed =
       assignedBot && options.resolveBackupBrain
-        ? options.resolveBackupBrain(
-            userId,
-            assignedBot,
-            effectivePrimaryBrain(assignedBot),
-          )
+        ? options.resolveBackupBrain(userId, assignedBot, failedPrimary)
         : null;
     if (!currentAllowed || !sameBotBrain(currentAllowed, active)) {
       commitTask(userId, persisted.id, (cur) => {
@@ -824,6 +900,18 @@ export function createProjectService(options: TaskServiceOptions) {
       return undefined;
     }
     return active;
+  };
+
+  const resolveEffectiveTaskBrain = (
+    userId: UserId,
+    persisted: Task,
+  ): BotBrain | undefined => {
+    const validatedBackup = resolveActiveBackupBrain(userId, persisted);
+    if (validatedBackup) return validatedBackup;
+    if (!persisted.brainOverride) return undefined;
+    const assignedBot = options.bots.get(userId, persisted.botId);
+    if (!assignedBot) return undefined;
+    return validateTaskBrain(userId, assignedBot, persisted.brainOverride);
   };
 
   /**
@@ -881,9 +969,27 @@ export function createProjectService(options: TaskServiceOptions) {
       lane,
     });
     const mergedTaint = mergeTaskTaint(persisted, runMeta);
-    // Re-validate any persisted activeBackupBrain before dispatch (Opus M2):
-    // drop stale overrides if the bot, owner backup setting, or runtime changed.
-    const validatedBackupBrain = resolveActiveBackupBrain(userId, persisted);
+    // Re-validate any persisted activeBackupBrain or task brainOverride before dispatch (Opus M2):
+    // drop stale backup overrides if settings changed, and fail closed if an explicit brainOverride became invalid.
+    let validatedBrainOverride: BotBrain | undefined;
+    try {
+      validatedBrainOverride = resolveEffectiveTaskBrain(userId, persisted);
+    } catch (err) {
+      dispatchingSlots.delete(task.id);
+      pendingCheckinStarts.delete(task.id);
+      const updated = markRunFailed(userId, task.id, clearScheduleOnFail);
+      options.logger?.warn(
+        "background task brain override is no longer valid",
+        {
+          taskId: task.id,
+          error: err instanceof Error ? err.message : "invalid brain override",
+        },
+      );
+      if (retryContext === undefined && queueContext?.fromQueue !== true) {
+        throw err;
+      }
+      return updated ?? persisted;
+    }
     const shouldResetSession =
       (retryContext?.kind === "error_recovery" &&
         retryContext.resetSession === true) ||
@@ -910,8 +1016,8 @@ export function createProjectService(options: TaskServiceOptions) {
             ...(runMeta?.originDeviceId
               ? { originDeviceId: runMeta.originDeviceId }
               : {}),
-            ...(validatedBackupBrain
-              ? { brainOverride: validatedBackupBrain }
+            ...(validatedBrainOverride
+              ? { brainOverride: validatedBrainOverride }
               : {}),
             ...(shouldResetSession
               ? { resetRuntimeSession: true as const }
@@ -1269,6 +1375,9 @@ export function createProjectService(options: TaskServiceOptions) {
     browserHelp: options.browserHelp,
     stallThresholdMs: options.stallThresholdMs,
     toolStallThresholdMs: options.toolStallThresholdMs,
+    ...(options.resolveProviderName
+      ? { resolveProviderName: options.resolveProviderName }
+      : {}),
     now: now(),
   });
 
@@ -1322,6 +1431,25 @@ export function createProjectService(options: TaskServiceOptions) {
       ? parseField(Task.shape.title, input.title, "task title")
       : titleFromPrompt(prompt);
     const bot = requireValidBot(userId, input.botId);
+    const brainOverride =
+      input.brainOverride !== undefined
+        ? validateTaskBrain(userId, bot, input.brainOverride)
+        : undefined;
+    if (brainOverride?.kind === "harness" && options.listBrains) {
+      const brains = await options.listBrains(userId);
+      const match = brains.find(
+        (b) =>
+          b.ref.kind === "harness" &&
+          b.ref.runtimeId === brainOverride.runtimeId &&
+          b.ref.accountId === brainOverride.accountId,
+      );
+      if (!match?.ready) {
+        throw new RpcError(
+          ErrorCode.InvalidParams,
+          `Harness brain "${brainOverride.runtimeId}" is not ready (${match?.reason ?? "unavailable"})`,
+        );
+      }
+    }
     const lane =
       input.lane !== undefined
         ? parseField(TaskLane, input.lane, "task lane")
@@ -1367,6 +1495,7 @@ export function createProjectService(options: TaskServiceOptions) {
         prompt,
         state: "working",
         lane,
+        ...(brainOverride !== undefined ? { brainOverride } : {}),
         ...(scheduledAt !== undefined ? { scheduledAt } : {}),
         ...(taint.tainted
           ? { tainted: true, taintSources: taint.taintSources }
@@ -1670,6 +1799,7 @@ export function createProjectService(options: TaskServiceOptions) {
       delete next.outcome;
       delete next.scheduledAt;
       delete next.queuedAt;
+      delete next.brainOverride;
       delete next.activeBackupBrain;
       clearCheckinFields(next);
       const saved = repo.update(userId, next);
@@ -1719,10 +1849,18 @@ export function createProjectService(options: TaskServiceOptions) {
         : parseField(Task.shape.prompt, input.prompt, "task prompt");
     const preCheck = repo.get(userId, input.taskId);
     if (!preCheck) throw new RpcError(ErrorCode.NotFound, "Task not found");
-    requireValidBot(userId, preCheck.botId);
+    const preBot = requireValidBot(userId, preCheck.botId);
+    // Fail closed before stopping runs or mutating task state if brainOverride became invalid.
+    if (preCheck.brainOverride) {
+      validateTaskBrain(userId, preBot, preCheck.brainOverride);
+    }
+    const hadBackupBrain = preCheck.activeBackupBrain !== undefined;
     const wait = stopAndAwaitConversation(userId, preCheck.conversationId);
     if (wait) await wait;
     if (closed) throw new RpcError(ErrorCode.Conflict, "hub is stopping");
+    if (hadBackupBrain) {
+      options.runtimeSessions.clear(userId, preCheck.conversationId);
+    }
     const updated = commitTask(userId, input.taskId, (cur) => {
       requireValidBot(userId, cur.botId);
       const next: Task = {
@@ -1789,6 +1927,12 @@ export function createProjectService(options: TaskServiceOptions) {
         : undefined;
 
     if (input.restart === true) {
+      const preBot = requireValidBot(userId, preCheck.botId);
+      // Fail closed before stopping runs/approvals or mutating task state.
+      if (preCheck.brainOverride) {
+        validateTaskBrain(userId, preBot, preCheck.brainOverride);
+      }
+      const hadBackupBrain = preCheck.activeBackupBrain !== undefined;
       const hadCheckin =
         preCheck.checkinAt !== undefined ||
         pendingCheckinStarts.has(preCheck.id);
@@ -1805,6 +1949,9 @@ export function createProjectService(options: TaskServiceOptions) {
       const cancelledRun = wait !== undefined;
       if (wait) await wait;
       if (closed) throw new RpcError(ErrorCode.Conflict, "hub is stopping");
+      if (hadBackupBrain) {
+        options.runtimeSessions.clear(userId, preCheck.conversationId);
+      }
       for (const [runId, entry] of pendingHandoffStarts) {
         if (entry.taskId !== preCheck.id) continue;
         pendingHandoffStarts.delete(runId);
@@ -1838,6 +1985,7 @@ export function createProjectService(options: TaskServiceOptions) {
       backupErrorRetries.delete(preCheck.id);
       if (!reopened) throw new RpcError(ErrorCode.NotFound, "Task not found");
       const mergedTaint = mergeTaskTaint(reopened, runMeta);
+      const restartBrain = resolveEffectiveTaskBrain(userId, reopened);
       const sent = await options.send(
         userId,
         {
@@ -1859,6 +2007,7 @@ export function createProjectService(options: TaskServiceOptions) {
             ...(runMeta?.originDeviceId
               ? { originDeviceId: runMeta.originDeviceId }
               : {}),
+            ...(restartBrain ? { brainOverride: restartBrain } : {}),
           },
         },
       );
@@ -1890,6 +2039,9 @@ export function createProjectService(options: TaskServiceOptions) {
     const activeNow =
       options.hasActiveRun?.(preCheck.conversationId) ??
       isActiveStatus(preCheck.lastRunStatus);
+    // Validate effective brain override BEFORE mutating task state, and always pass it
+    // on options.send so a steer-to-start race preserves both activeBackupBrain and brainOverride.
+    const steerBrain = resolveEffectiveTaskBrain(userId, preCheck);
     const mergedTaint = mergeTaskTaint(preCheck, runMeta);
     const prepared = commitTask(userId, preCheck.id, (cur) => {
       requireValidBot(userId, cur.botId);
@@ -1913,9 +2065,6 @@ export function createProjectService(options: TaskServiceOptions) {
     if (!prepared) throw new RpcError(ErrorCode.NotFound, "Task not found");
     if (!activeNow) clearCheckinTrackingForTask(prepared.id);
 
-    const steerBackupBrain = !activeNow
-      ? resolveActiveBackupBrain(userId, prepared)
-      : undefined;
     const sent = await options.send(
       userId,
       {
@@ -1936,7 +2085,7 @@ export function createProjectService(options: TaskServiceOptions) {
           ...(runMeta?.originDeviceId
             ? { originDeviceId: runMeta.originDeviceId }
             : {}),
-          ...(steerBackupBrain ? { brainOverride: steerBackupBrain } : {}),
+          ...(steerBrain ? { brainOverride: steerBrain } : {}),
         },
       },
     );
@@ -2280,6 +2429,12 @@ export function createProjectService(options: TaskServiceOptions) {
         delete next.queuedAt;
         clearCheckinFields(next, run.trigger === "user");
         if (run.trigger === "user") {
+          if (latest.activeBackupBrain) {
+            clearSessionForConv = {
+              userId: run.userId,
+              conversationId: latest.conversationId,
+            };
+          }
           delete next.activeBackupBrain;
           backupErrorRetries.delete(latest.id);
         }
@@ -2292,7 +2447,7 @@ export function createProjectService(options: TaskServiceOptions) {
         event.type === "run.finished" &&
         run.status === "succeeded" &&
         latest.activeBackupBrain
-          ? brainDisplayLabel(latest.activeBackupBrain)
+          ? formatBrainLabel(run.userId, latest.activeBackupBrain)
           : undefined;
       const checkinRun =
         event.type === "run.finished" ? checkinRuns.get(run.id) : undefined;
@@ -2432,7 +2587,8 @@ export function createProjectService(options: TaskServiceOptions) {
                     ? options.resolveBackupBrain(
                         run.userId,
                         assignedBot,
-                        effectivePrimaryBrain(assignedBot),
+                        latest.brainOverride ??
+                          effectivePrimaryBrain(assignedBot),
                       )
                     : null;
                 if (backup) {
@@ -3404,6 +3560,65 @@ export function createProjectService(options: TaskServiceOptions) {
       repo.getByConversation(userId, conversationId),
     listBotsForUser: (userId: UserId) => options.bots.list(userId),
     canSwarm,
+    canSwarmWithOverride(bot: Bot, brainOverride?: BotBrain): boolean {
+      return canSwarm(
+        brainOverride ? applyBrainOverride(bot, brainOverride) : bot,
+      );
+    },
+    formatBrainLabel,
+    async resolveBrainOverrideInput(
+      userId: UserId,
+      bot: Bot,
+      input: TaskBrainOverrideInput,
+    ) {
+      const hasAny =
+        input.brain?.trim() || input.model?.trim() || input.reasoning?.trim();
+      if (!hasAny) {
+        return { ok: true as const, brain: undefined };
+      }
+      if (!options.listBrains) {
+        return {
+          ok: false as const,
+          error:
+            "Per-task brain overrides are not available in this Hub configuration",
+        };
+      }
+      const brains = await options.listBrains(userId);
+      const resolved = resolveTaskBrainOverride(input, bot, brains, {
+        ...(options.resolvePresetBrain
+          ? { resolvePresetBrain: options.resolvePresetBrain }
+          : {}),
+        ...(options.runtimeEnabled
+          ? { runtimeEnabled: options.runtimeEnabled }
+          : {}),
+      });
+      if (!resolved.ok || !resolved.brain) return resolved;
+      try {
+        const validated = validateTaskBrain(userId, bot, resolved.brain);
+        return {
+          ok: true as const,
+          brain: validated,
+          displayLabel:
+            resolved.displayLabel ?? formatBrainLabel(userId, validated),
+        };
+      } catch (err) {
+        return {
+          ok: false as const,
+          error: err instanceof Error ? err.message : "Invalid brain override",
+        };
+      }
+    },
+    async listTaskBrains(userId: UserId, bot: Bot) {
+      const brains = options.listBrains ? await options.listBrains(userId) : [];
+      return formatTaskBrainsToolPayload(brains, bot, {
+        ...(options.resolvePresetBrain
+          ? { resolvePresetBrain: options.resolvePresetBrain }
+          : {}),
+        ...(options.runtimeEnabled
+          ? { runtimeEnabled: options.runtimeEnabled }
+          : {}),
+      });
+    },
   };
 }
 

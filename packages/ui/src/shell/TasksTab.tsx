@@ -548,6 +548,7 @@ export function TasksTab({
           : { detailOpen: detailOpen || activeRoutine !== undefined })}
         onBack={onCloseDetail}
         bots={bots}
+        providers={providers}
         swarmByBot={swarmByBot}
         messages={messages}
         activeRun={activeRun}

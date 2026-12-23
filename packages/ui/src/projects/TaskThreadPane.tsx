@@ -30,6 +30,7 @@ import {
 } from "react";
 import { attachmentUrl } from "../chat/AttachmentList.tsx";
 import { avatarState, failedSinceSuccess } from "../chat/activity.ts";
+import type { BrainSourceProvider } from "../chat/brain-label.ts";
 import { Composer } from "../chat/Composer.tsx";
 import type { Upload } from "../chat/ComposerAttachments.tsx";
 import { ContextDivider } from "../chat/ContextDivider.tsx";
@@ -57,6 +58,7 @@ import {
   isOverdueScheduled,
   isPendingScheduledTask,
   isQueuedTask,
+  taskBrainLabel,
   taskLaneLabel,
 } from "./task-state.ts";
 
@@ -89,6 +91,7 @@ export interface TaskThreadPaneProps {
   task?: Task | undefined;
   routine?: Routine | undefined;
   bots: readonly Bot[];
+  providers?: readonly BrainSourceProvider[] | undefined;
   swarmByBot?: Readonly<Record<string, boolean>> | undefined;
   messages: readonly Message[];
   activeRun?: Run | undefined;
@@ -177,6 +180,7 @@ export function TaskThreadPane({
   task,
   routine,
   bots,
+  providers,
   swarmByBot = {},
   messages,
   activeRun,
@@ -797,6 +801,30 @@ export function TaskThreadPane({
                 }`}
               >
                 {laneLabel} lane
+              </li>
+            ) : null}
+
+            {task?.brainOverride ? (
+              <li
+                data-testid="task-thread-brain-override"
+                className={`${PILL} bg-accent/15 text-accent`}
+                title={`Task brain override (differs from bot default): ${visible(taskBrainLabel(task.brainOverride, providers) ?? "")}`}
+              >
+                Brain:{" "}
+                {visible(taskBrainLabel(task.brainOverride, providers) ?? "")}
+              </li>
+            ) : null}
+
+            {task?.activeBackupBrain ? (
+              <li
+                data-testid="task-thread-backup-brain"
+                className={`${PILL} bg-warning/15 text-warning`}
+                title={`Running on backup brain: ${visible(taskBrainLabel(task.activeBackupBrain, providers) ?? "")}`}
+              >
+                Backup:{" "}
+                {visible(
+                  taskBrainLabel(task.activeBackupBrain, providers) ?? "",
+                )}
               </li>
             ) : null}
 

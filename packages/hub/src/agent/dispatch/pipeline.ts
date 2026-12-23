@@ -103,7 +103,7 @@ const KEPT_TEXT_ARGS: Record<string, readonly string[]> = {
   memory_update: ["text"],
   wiki_write: ["title", "summary", "content", "section"],
   wiki_ingest: ["title", "content", "url"],
-  task_spawn: ["title", "prompt"],
+  task_spawn: ["title", "prompt", "brain", "model", "reasoning"],
   task_checkin: ["note"],
   task_handoff: ["note"],
   remind_user: ["title", "prompt"],

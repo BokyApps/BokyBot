@@ -56,10 +56,13 @@ import {
   type ProactiveService,
 } from "../proactive/index.ts";
 import {
+  checkProviderModelEnabled,
   createProjectService,
   createProjectTools,
+  formatTaskBrainsPromptSummary,
   type ProjectService,
   resolveMaxConcurrentTasks,
+  validateTaskBrainOverrideSync,
 } from "../projects/index.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { servedBotRunner } from "../proxy/served.ts";
@@ -231,6 +234,51 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     deps.runtimes.opencode,
     deps.runtimes.commandcode,
   ]);
+  const hasManagedRuntime = (
+    runtimeId: import("@bokybot/protocol").RuntimeId,
+    accountId: string,
+  ): boolean => {
+    if (runtimeRegistry.get(runtimeId) === undefined) return false;
+    const managed = ManagedRuntimeId.safeParse(runtimeId);
+    if (!managed.success) return true;
+    if (!storage.runtimeSettings.enabled(managed.data)) return false;
+    return (
+      accountId === "default" ||
+      storage.runtimeAccounts.get(managed.data, accountId) !== null
+    );
+  };
+  const resolvePresetBrain = (b: Bot) => {
+    if (!b.modelPresetId) return undefined;
+    const preset = storage.modelPresets.getUsable(b.userId, b.modelPresetId);
+    if (!preset) return undefined;
+    return {
+      kind: "api" as const,
+      providerId: preset.providerId,
+      model: preset.model,
+    };
+  };
+  const validateTaskBrainOverride = (
+    userId: UserId,
+    bot: Bot,
+    brain: import("@bokybot/protocol").BotBrain,
+  ) =>
+    validateTaskBrainOverrideSync(
+      {
+        isOwner,
+        hasRuntime: hasManagedRuntime,
+        resolvePresetBrain,
+        isApiModelEnabled: (u, providerId, model) =>
+          checkProviderModelEnabled(
+            storage.providers.getUsable(u, providerId),
+            model,
+          ),
+        canUseApiBrain: (u, b, br) =>
+          providers.resolveBrainModel(u, b, br) !== null,
+      },
+      userId,
+      bot,
+      brain,
+    );
   const resolveBackupBrain = (
     userId: UserId,
     bot: Bot,
@@ -240,29 +288,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       {
         defaultBackupBrain: () => storage.runtimeSettings.backupBrainRef(),
         isOwner,
-        hasRuntime: (runtimeId, accountId) => {
-          if (runtimeRegistry.get(runtimeId) === undefined) return false;
-          const managed = ManagedRuntimeId.safeParse(runtimeId);
-          if (!managed.success) return true;
-          if (!storage.runtimeSettings.enabled(managed.data)) return false;
-          return (
-            accountId === "default" ||
-            storage.runtimeAccounts.get(managed.data, accountId) !== null
-          );
-        },
-        resolvePresetBrain: (b) => {
-          if (!b.modelPresetId) return undefined;
-          const preset = storage.modelPresets.getUsable(
-            b.userId,
-            b.modelPresetId,
-          );
-          if (!preset) return undefined;
-          return {
-            kind: "api",
-            providerId: preset.providerId,
-            model: preset.model,
-          };
-        },
+        hasRuntime: hasManagedRuntime,
+        resolvePresetBrain,
         canUseApiBrain: (u, b, brain) =>
           providers.resolveBrainModel(u, b, brain) !== null,
       },
@@ -299,6 +326,13 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     browserHelp,
     isOwner,
     resolveBackupBrain,
+    listBrains: async (userId) =>
+      (await deps.runtimes.brains.list(userId)).brains,
+    validateBrainOverride: validateTaskBrainOverride,
+    resolveProviderName: (userId, providerId) =>
+      storage.providers.get(userId, providerId)?.name,
+    runtimeEnabled: (runtimeId) => storage.runtimeSettings.enabled(runtimeId),
+    resolvePresetBrain,
     isFeatureEnabled: () => feature("projects"),
     logger,
     now,
@@ -579,6 +613,17 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     },
     taskForConversation: (userId, conversationId) =>
       projects.getByConversation(userId, conversationId),
+    validateTaskBrainOverride,
+    taskBrainsPrompt: (userId, bot) =>
+      formatTaskBrainsPromptSummary(
+        deps.runtimes.brains.cachedList(userId),
+        bot,
+        {
+          resolvePresetBrain,
+          runtimeEnabled: (runtimeId) =>
+            storage.runtimeSettings.enabled(runtimeId),
+        },
+      ),
     onTaskRuntimeTimer: (userId, taskId, timer) =>
       projects.captureRuntimeTimer(userId, taskId, timer),
     hasPendingTaskCheckin: (userId, taskId) =>

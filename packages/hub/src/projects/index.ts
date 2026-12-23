@@ -1,4 +1,16 @@
 export {
+  checkProviderModelEnabled,
+  formatTaskBrainsPromptSummary,
+  formatTaskBrainsToolPayload,
+  resolveTaskBrainOverride,
+  type SyncTaskBrainValidationDeps,
+  type TaskBrainDiscoveryEntry,
+  type TaskBrainOverrideInput,
+  type TaskBrainResolveOptions,
+  type TaskBrainResolveResult,
+  validateTaskBrainOverrideSync,
+} from "./brain-override.ts";
+export {
   type BrowserHelpLookup,
   DEFAULT_INSPECT_TRACE_LIMIT,
   DEFAULT_TASK_STALL_INSPECT_MS,
@@ -99,6 +111,7 @@ export {
   createTaskTools,
   type ProjectToolsOptions,
   type TaskToolsOptions,
+  taskBrainsDef,
   taskCancelDef,
   taskCheckinDef,
   taskHandoffDef,
