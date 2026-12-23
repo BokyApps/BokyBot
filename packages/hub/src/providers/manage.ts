@@ -393,6 +393,11 @@ export function createProviderService(options: ProviderServiceOptions) {
     if (reasoning) out.reasoning = reasoning;
     if (storage.runtimeSettings?.allowSwarm(`api:${p.id}`))
       out.allowSwarm = true;
+    const guardrails = storage.runtimeSettings?.subtaskGuardrails(
+      `api:${p.id}`,
+    );
+    if (guardrails?.allowSubtaskModels) out.allowSubtaskModels = true;
+    if (guardrails?.allowOtherBrains) out.allowOtherBrains = true;
     return out;
   };
 
@@ -1575,6 +1580,11 @@ export function createProviderService(options: ProviderServiceOptions) {
             : "Test it first";
       if (storage.runtimeSettings?.allowSwarm(`api:${p.id}`))
         out.allowSwarm = true;
+      const guardrails = storage.runtimeSettings?.subtaskGuardrails(
+        `api:${p.id}`,
+      );
+      if (guardrails?.allowSubtaskModels) out.allowSubtaskModels = true;
+      if (guardrails?.allowOtherBrains) out.allowOtherBrains = true;
       return out;
     });
   };

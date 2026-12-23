@@ -283,11 +283,13 @@ function setupHarness(opts?: {
 
   return {
     storage,
+    stream,
     owner,
     ownerBot,
     secondaryBot,
     primaryBrain,
     service,
+    tools,
     byName,
     sentCalls,
     advance,
@@ -445,6 +447,7 @@ describe("Per-task brain/model/effort override lifecycle", () => {
       bot: h.ownerBot,
       conversationId: h.owner.conversation.id,
       tainted: false,
+      approvedByUser: true,
       signal: new AbortController().signal,
     };
 
@@ -599,6 +602,7 @@ describe("Per-task brain/model/effort override lifecycle", () => {
         bot: h.ownerBot,
         conversationId: h.owner.conversation.id,
         tainted: false,
+        approvedByUser: true,
         signal: new AbortController().signal,
       },
     );
@@ -796,5 +800,582 @@ describe("Per-task brain/model/effort override lifecycle", () => {
     expect(fallbackCalled).toBe(false);
     await failClosedLoop.close();
     await loop.close();
+  });
+
+  test("per-brain guardrails: downgrades auto-run, upgrades/unknown-tier/cross-brain gate on alwaysAsk approval and honor toggles", async () => {
+    const h = setupHarness();
+    const { storage, stream, owner, ownerBot, tools: projectTools } = h;
+    const SECOND_API_ID = newId("provider");
+    const openrouterId = OPENROUTER_ID as ProviderId;
+    storage.providers.create(owner.user.id, {
+      id: SECOND_API_ID,
+      scope: "user",
+      name: "NanoGPT",
+      kind: "openai-compatible",
+      auth: "api_key",
+      baseUrl: "https://nano-gpt.com/api/v1",
+      enabled: true,
+      models: ["deepseek/deepseek-r1"],
+      createdAt: T0,
+    });
+    storage.providers.update(owner.user.id, openrouterId, {
+      models: [
+        "google/gemini-4-helium",
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "moonshotai/kimi-k3.1",
+        "deepseek/deepseek-r1",
+      ],
+    });
+    const apiBot = storage.bots.create(owner.user.id, {
+      id: newId("bot"),
+      name: "RouterBot",
+      avatar: "preset:coder",
+      instructions: "API bot for guardrail pipeline testing",
+      tools: ["task_spawn", "task_list"],
+      allowedDevices: "all",
+      visibility: "personal",
+      brain: { kind: "api" },
+      model: {
+        providerId: openrouterId,
+        model: "google/gemini-4-neon",
+      },
+      reasoningEffort: "high",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const conv = storage.conversations.create(owner.user.id, {
+      id: newId("conversation"),
+      botId: apiBot.id,
+      title: "Guardrail pipeline chat",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+
+    const guardrailBrains: BrainView[] = [
+      {
+        id: `api:${openrouterId}`,
+        ref: { kind: "api", providerId: openrouterId },
+        label: "OpenRouter",
+        ready: true,
+        models: [
+          {
+            id: "google/gemini-4-helium",
+            reasoning: ["low", "medium", "high"],
+          },
+          { id: "google/gemini-4-neon", reasoning: ["low", "medium", "high"] },
+          { id: "google/gemini-4-carbon", reasoning: ["medium", "high"] },
+          { id: "moonshotai/kimi-k3.1", reasoning: ["medium"] },
+          { id: "deepseek/deepseek-r1", reasoning: ["low", "medium", "high"] },
+        ],
+      },
+      {
+        id: `api:${SECOND_API_ID}`,
+        ref: { kind: "api", providerId: SECOND_API_ID },
+        label: "NanoGPT",
+        ready: true,
+        models: [{ id: "deepseek/deepseek-r1", reasoning: ["medium"] }],
+      },
+    ];
+    const guardrailService = createProjectService({
+      db: storage.db,
+      stream,
+      bots: storage.bots,
+      conversations: storage.conversations,
+      messages: storage.messages,
+      runs: storage.runs,
+      runtimeSessions: storage.runtimeSessions,
+      users: storage.users,
+      runtimeSettings: storage.runtimeSettings,
+      modelPresets: storage.modelPresets,
+      isOwner: (u) => u === owner.user.id,
+      listBrains: async () => guardrailBrains,
+      resolveProviderName: (u, pid) => storage.providers.get(u, pid)?.name,
+      send: async (userId, params) => {
+        const conversationId = must(params.conversationId, "conversationId");
+        const msg = storage.messages.create(userId, {
+          id: newId("message"),
+          conversationId,
+          role: "user",
+          text: params.text,
+          final: true,
+          createdAt: T0,
+        });
+        const run = storage.runs.create(userId, {
+          id: newId("run"),
+          conversationId,
+          botId: apiBot.id,
+          trigger: "user",
+          status: "succeeded",
+          startedAt: T0,
+          finishedAt: T0,
+        });
+        return {
+          conversationId,
+          messageId: msg.id,
+          runId: run.id,
+          delivery: "run" as const,
+          done: Promise.resolve(run),
+        };
+      },
+      stopConversation: () => 0,
+      hasActiveRun: () => false,
+      isFeatureEnabled: () => true,
+      logger: silentLogger,
+    });
+    const guardrailTools = createProjectTools({
+      service: guardrailService,
+      isOwner: (u) => u === owner.user.id,
+      isFeatureEnabled: () => true,
+    });
+
+    const authCalls: CallToAuthorize[] = [];
+    let authMode: "allow_approval" | "deny" = "allow_approval";
+    const llm = new mockLlm.MockLlm([
+      // Turn 1: Same-brain downgrade (Neon High -> Helium Low) — should NOT call authorize
+      mockLlm.reply({
+        toolCalls: [
+          {
+            callId: "call_down",
+            name: "task_spawn",
+            args: {
+              title: "Fast sprite draw",
+              prompt: "Draw a 16x16 sprite",
+              model: "helium",
+              reasoning: "low",
+            },
+          },
+        ],
+      }),
+      mockLlm.reply({ text: "Spawned downgrade task." }),
+      // Turn 2: Same-brain upgrade (Neon High -> Carbon High) with toggle OFF — MUST call authorize with alwaysAsk: true
+      mockLlm.reply({
+        toolCalls: [
+          {
+            callId: "call_up_approve",
+            name: "task_spawn",
+            args: {
+              title: "Deep architecture review",
+              prompt: "Review auth design",
+              model: "carbon",
+              reasoning: "high",
+            },
+          },
+        ],
+      }),
+      mockLlm.reply({ text: "Spawned approved upgrade task." }),
+      // Turn 3: Same-brain unknown-cost tier (Neon -> Kimi K3.1) DENIED — must NOT create task
+      mockLlm.reply({
+        toolCalls: [
+          {
+            callId: "call_kimi_deny",
+            name: "task_spawn",
+            args: {
+              title: "Denied Kimi task",
+              prompt: "Should be blocked",
+              model: "kimi-k3.1",
+            },
+          },
+        ],
+      }),
+      mockLlm.reply({ text: "Unknown tier was denied." }),
+      // Turn 4: Cross-brain (OpenRouter -> NanoGPT) with allowOtherBrains OFF — MUST ask approval
+      mockLlm.reply({
+        toolCalls: [
+          {
+            callId: "call_cross_deny",
+            name: "task_spawn",
+            args: {
+              title: "Cross-brain audit",
+              prompt: "Use NanoGPT",
+              brain: "nanogpt",
+              model: "deepseek/deepseek-r1",
+            },
+          },
+        ],
+      }),
+      mockLlm.reply({ text: "Cross-brain was denied." }),
+      // Turn 5: Same-brain upgrade after enabling allowSubtaskModels — skips authorize
+      mockLlm.reply({
+        toolCalls: [
+          {
+            callId: "call_up_toggle_on",
+            name: "task_spawn",
+            args: {
+              title: "Allowed upgrade after toggle",
+              prompt: "Run on Carbon",
+              model: "carbon",
+              reasoning: "high",
+            },
+          },
+        ],
+      }),
+      mockLlm.reply({ text: "Upgrade auto-allowed by toggle." }),
+      // Turn 6: Cross-brain after enabling allowOtherBrains — skips authorize
+      mockLlm.reply({
+        toolCalls: [
+          {
+            callId: "call_cross_toggle_on",
+            name: "task_spawn",
+            args: {
+              title: "Allowed cross-brain after toggle",
+              prompt: "Run on NanoGPT",
+              brain: "nanogpt",
+              model: "deepseek/deepseek-r1",
+            },
+          },
+        ],
+      }),
+      mockLlm.reply({ text: "Cross-brain auto-allowed by toggle." }),
+    ]);
+
+    const loop = createAgentLoop({
+      storage,
+      stream,
+      router: {
+        call: async () => {
+          throw new Error("unexpected device call");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: () => ({ llm, model: "google/gemini-4-neon" }),
+      providerForBrain: () => ({ llm, model: "google/gemini-4-neon" }),
+      tools: [],
+      hubTools: guardrailTools,
+      authorize: async (call) => {
+        authCalls.push(call);
+        if (authMode === "allow_approval") {
+          return {
+            decision: "allow",
+            via: "approval",
+            approvalId: newId("approval"),
+          };
+        }
+        return { decision: "deny", reason: "Owner denied the upgrade" };
+      },
+      runtimes: {
+        registry: runtimeRegistry([]),
+        dataDir: DATA_DIR,
+        folders: () => ({ cwd: DATA_DIR, roots: [] }),
+      },
+      logger: silentLogger,
+    });
+
+    const userActor = { kind: "user" as const };
+
+    // Turn 1: downgrade -> zero authorize calls
+    const r1 = await loop.send(owner.user.id, {
+      conversationId: conv.id,
+      text: "Spawn fast sprite task",
+    });
+    expect((await r1.done).status).toBe("succeeded");
+    expect(authCalls).toHaveLength(0);
+    expect(
+      guardrailService
+        .listTasks(owner.user.id, userActor)
+        .some((t) => t.title === "Fast sprite draw"),
+    ).toBe(true);
+
+    // Turn 2: upgrade -> triggers alwaysAsk with exact proposed model/effort/brain
+    authMode = "allow_approval";
+    const r2 = await loop.send(owner.user.id, {
+      conversationId: conv.id,
+      text: "Spawn carbon task",
+    });
+    expect((await r2.done).status).toBe("succeeded");
+    expect(authCalls).toHaveLength(1);
+    expect(authCalls[0]?.alwaysAsk).toBe(true);
+    expect(authCalls[0]?.ignoreYolo).toBe(true);
+    expect(authCalls[0]?.summary).toContain("google/gemini-4-carbon (high)");
+    expect(authCalls[0]?.summary).toContain("OpenRouter");
+    expect(authCalls[0]?.summary).toContain("Deep architecture review");
+    expect(
+      guardrailService
+        .listTasks(owner.user.id, userActor)
+        .some((t) => t.title === "Deep architecture review"),
+    ).toBe(true);
+
+    // Turn 3: unknown-tier (Kimi K3.1) denied -> blocked
+    authMode = "deny";
+    const r3 = await loop.send(owner.user.id, {
+      conversationId: conv.id,
+      text: "Try Kimi K3.1",
+    });
+    expect((await r3.done).status).toBe("succeeded");
+    expect(authCalls).toHaveLength(2);
+    expect(authCalls[1]?.alwaysAsk).toBe(true);
+    expect(authCalls[1]?.summary).toContain("moonshotai/kimi-k3.1");
+    expect(
+      guardrailService
+        .listTasks(owner.user.id, userActor)
+        .some((t) => t.title === "Denied Kimi task"),
+    ).toBe(false);
+
+    // Turn 4: cross-brain denied -> blocked with clear summary naming both brains
+    authMode = "deny";
+    const r4 = await loop.send(owner.user.id, {
+      conversationId: conv.id,
+      text: "Try cross-brain",
+    });
+    expect((await r4.done).status).toBe("succeeded");
+    expect(authCalls).toHaveLength(3);
+    expect(authCalls[2]?.alwaysAsk).toBe(true);
+    expect(authCalls[2]?.summary).toContain("deepseek/deepseek-r1");
+    expect(authCalls[2]?.summary).toContain("NanoGPT");
+    expect(authCalls[2]?.summary).toContain("OpenRouter");
+    expect(
+      guardrailService
+        .listTasks(owner.user.id, userActor)
+        .some((t) => t.title === "Cross-brain audit"),
+    ).toBe(false);
+
+    // Turn 5: enable allowSubtaskModels on OpenRouter -> upgrade runs without prompting
+    storage.runtimeSettings.setSubtaskGuardrails(`api:${openrouterId}`, {
+      allowSubtaskModels: true,
+    });
+    const r5 = await loop.send(owner.user.id, {
+      conversationId: conv.id,
+      text: "Spawn carbon after enabling models toggle",
+    });
+    expect((await r5.done).status).toBe("succeeded");
+    expect(authCalls).toHaveLength(3);
+    expect(
+      guardrailService
+        .listTasks(owner.user.id, userActor)
+        .some((t) => t.title === "Allowed upgrade after toggle"),
+    ).toBe(true);
+
+    // Turn 6: enable allowOtherBrains on OpenRouter -> cross-brain runs without prompting
+    storage.runtimeSettings.setSubtaskGuardrails(`api:${openrouterId}`, {
+      allowOtherBrains: true,
+    });
+    const r6 = await loop.send(owner.user.id, {
+      conversationId: conv.id,
+      text: "Spawn NanoGPT after enabling other brains toggle",
+    });
+    expect((await r6.done).status).toBe("succeeded");
+    expect(authCalls).toHaveLength(3);
+    expect(
+      guardrailService
+        .listTasks(owner.user.id, userActor)
+        .some((t) => t.title === "Allowed cross-brain after toggle"),
+    ).toBe(true);
+
+    // Harness bot (Antigravity Neon High): approvalFor + defense-in-depth checks
+    const harnessSpawn = must(
+      projectTools.find((t) => t.def.spec.name === "task_spawn"),
+      "task_spawn",
+    );
+    expect(
+      await harnessSpawn.approvalFor?.(
+        {
+          title: "Fast sprite",
+          prompt: "Draw sprite",
+          model: "helium",
+          reasoning: "low",
+        },
+        { userId: owner.user.id, bot: ownerBot },
+      ),
+    ).toBeNull();
+
+    const harnessUpgradeReq = await harnessSpawn.approvalFor?.(
+      {
+        title: "Deep review",
+        prompt: "Audit code",
+        model: "carbon",
+        reasoning: "medium",
+      },
+      { userId: owner.user.id, bot: ownerBot },
+    );
+    expect(harnessUpgradeReq?.alwaysAsk).toBe(true);
+    expect(harnessUpgradeReq?.summary).toContain("gemini-4-carbon (medium)");
+    expect(harnessUpgradeReq?.summary).toContain("Antigravity");
+
+    const harnessCrossReq = await harnessSpawn.approvalFor?.(
+      {
+        title: "Claude task",
+        prompt: "Run on Claude",
+        brain: "claude-code",
+      },
+      { userId: owner.user.id, bot: ownerBot },
+    );
+    expect(harnessCrossReq?.alwaysAsk).toBe(true);
+    expect(harnessCrossReq?.summary).toContain("Claude Code");
+    expect(harnessCrossReq?.summary).toContain("Antigravity");
+
+    // Defense-in-depth: direct task_spawn.run without approvedByUser fails closed when toggles are OFF
+    const directBlocked = await harnessSpawn.run(
+      {
+        title: "Bypass attempt",
+        prompt: "Direct call without user approval",
+        model: "carbon",
+        reasoning: "high",
+      },
+      {
+        userId: owner.user.id,
+        bot: ownerBot,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(directBlocked.status).toBe("error");
+    expect(directBlocked.error?.code).toBe("approval_required");
+
+    // Cross-bot override laundering check: locked-down NanoGPT bot cannot launder an override
+    // through OpenRouter bot even when OpenRouter has allowSubtaskModels + allowOtherBrains ON
+    const lockedBot = storage.bots.create(owner.user.id, {
+      id: newId("bot"),
+      name: "LockedNanoBot",
+      avatar: "preset:coder",
+      instructions: "Locked down bot",
+      tools: ["task_spawn"],
+      allowedDevices: "all",
+      visibility: "personal",
+      brain: { kind: "api" },
+      model: { providerId: SECOND_API_ID, model: "deepseek/deepseek-r1" },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const guardrailSpawn = must(
+      guardrailTools.find((t) => t.def.spec.name === "task_spawn"),
+      "guardrail task_spawn",
+    );
+    const launderReq = await guardrailSpawn.approvalFor?.(
+      {
+        title: "Laundered task",
+        prompt: "Try routing via RouterBot",
+        bot: apiBot.name,
+        model: "helium",
+        reasoning: "low",
+      },
+      { userId: owner.user.id, bot: lockedBot },
+    );
+    expect(launderReq?.alwaysAsk).toBe(true);
+    expect(launderReq?.summary).toContain("NanoGPT");
+
+    const launderBlocked = await guardrailSpawn.run(
+      {
+        title: "Laundered task",
+        prompt: "Try routing via RouterBot",
+        bot: apiBot.name,
+        model: "helium",
+        reasoning: "low",
+      },
+      {
+        userId: owner.user.id,
+        bot: lockedBot,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(launderBlocked.status).toBe("error");
+    expect(launderBlocked.error?.code).toBe("approval_required");
+
+    await loop.close();
+  });
+
+  test("approvals service honors ignoreYolo on alwaysAsk calls (prompts in YOLO mode instead of deadlocking)", async () => {
+    const { createApprovals } = await import("../approvals/service.ts");
+    const storage = memoryStorage();
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const owner = seedTenant(storage, "owner", "owner");
+    storage.users.update(owner.user.id, { approvalMode: "yolo" });
+    const conv = owner.conversation;
+    const run = storage.runs.create(owner.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: owner.bot.id,
+      trigger: "user",
+      status: "running",
+      startedAt: T0,
+    });
+    const approvals = createApprovals({
+      storage,
+      stream,
+      logger: silentLogger,
+    });
+    const pendingPromise = approvals.authorize({
+      userId: owner.user.id,
+      bot: owner.bot,
+      runId: run.id,
+      callId: newId("toolCall"),
+      tool: {
+        name: "task_spawn",
+        description: "Spawn task",
+        params: { type: "object", properties: {} },
+        targetable: false,
+        risk: "write",
+        egress: false,
+      },
+      args: { title: "Upgrade", model: "carbon" },
+      deviceId: undefined,
+      risk: "write",
+      alwaysAsk: true,
+      ignoreYolo: true,
+      summary: 'Use gemini-4-carbon (medium) on Antigravity for task "Upgrade"',
+      tainted: false,
+      signal: new AbortController().signal,
+    });
+
+    // Wait a tick for the approval record to be persisted instead of YOLO auto-allowing
+    await new Promise((r) => setTimeout(r, 20));
+    const pending = storage.approvals.list(owner.user.id, {
+      status: "pending",
+    });
+    expect(pending).toHaveLength(1);
+    const card = must(pending[0], "pending approval card");
+    expect(card.summary).toContain("gemini-4-carbon (medium)");
+
+    const respond = must(
+      approvals.handler.client?.methods?.["approval.respond"],
+      "approval.respond",
+    );
+    await respond(
+      { identity: { kind: "client", userId: owner.user.id } } as never,
+      {
+        approvalId: card.id,
+        decision: "approve",
+        argsHash: card.argsHash,
+        scope: "once",
+      },
+    );
+    const decision = await pendingPromise;
+    expect(decision.decision).toBe("allow");
+    if (decision.decision === "allow") {
+      expect(decision.via).toBe("approval");
+    }
+
+    // Unattended run with ignoreYolo still fails closed
+    const unattendedRes = await approvals.authorize({
+      userId: owner.user.id,
+      bot: owner.bot,
+      runId: run.id,
+      callId: newId("toolCall"),
+      tool: {
+        name: "task_spawn",
+        description: "Spawn task",
+        params: { type: "object", properties: {} },
+        targetable: false,
+        risk: "write",
+        egress: false,
+      },
+      args: { title: "Unattended upgrade", model: "carbon" },
+      deviceId: undefined,
+      risk: "write",
+      alwaysAsk: true,
+      ignoreYolo: true,
+      unattended: true,
+      summary:
+        'Use gemini-4-carbon (medium) on Antigravity for task "Unattended"',
+      tainted: false,
+      signal: new AbortController().signal,
+    });
+    expect(unattendedRes.decision).toBe("deny");
+    approvals.close();
   });
 });

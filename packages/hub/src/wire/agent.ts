@@ -333,6 +333,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       storage.providers.get(userId, providerId)?.name,
     runtimeEnabled: (runtimeId) => storage.runtimeSettings.enabled(runtimeId),
     resolvePresetBrain,
+    ...(config.modelPrices ? { prices: config.modelPrices } : {}),
     isFeatureEnabled: () => feature("projects"),
     logger,
     now,

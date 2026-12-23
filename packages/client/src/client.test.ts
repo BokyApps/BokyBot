@@ -1235,6 +1235,32 @@ describe("Background tasks and brain swarm RPCs", () => {
       { brain: { kind: "api", providerId: ids.provider }, allowSwarm: true },
     ]);
   });
+
+  test("brainSubtaskGuardrailsSet calls brain.subtaskGuardrails.set and merges partial patches", async () => {
+    const hub = await startHub();
+    const client = makeClient(hub);
+    await client.connect();
+    await live(client);
+
+    const ref = { kind: "api" as const, providerId: ids.provider };
+    const first = await client.brainSubtaskGuardrailsSet(ref, {
+      allowSubtaskModels: true,
+    });
+    expect(first).toEqual({
+      brain: ref,
+      allowSubtaskModels: true,
+      allowOtherBrains: false,
+    });
+
+    const second = await client.brainSubtaskGuardrailsSet(ref, {
+      allowOtherBrains: true,
+    });
+    expect(second).toEqual({
+      brain: ref,
+      allowSubtaskModels: true,
+      allowOtherBrains: true,
+    });
+  });
 });
 
 describe("the push calls the browser makes (H-31)", () => {

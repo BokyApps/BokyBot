@@ -4,6 +4,7 @@ import {
   BotBrain,
   type BotId,
   type BrainView,
+  brainId,
   type Conversation,
   type ConversationId,
   type DeviceId,
@@ -56,6 +57,7 @@ import {
   recoveryBackoffMs,
   sameBotBrain,
 } from "../agent/error-recovery.ts";
+import type { PriceTable } from "../agent/prices.ts";
 import {
   HUB_RESTART_ERROR,
   HUB_RESTART_ERROR_CODE,
@@ -81,8 +83,11 @@ import type { UsersRepo } from "../storage/users.ts";
 import type { Clock } from "../storage/util.ts";
 import type { Emit, EventInput, EventStream } from "../stream/event-stream.ts";
 import {
+  evaluateTaskBrainGuardrail,
   formatTaskBrainsToolPayload,
+  resolvePrimaryBrainForGuardrail,
   resolveTaskBrainOverride,
+  type TaskBrainGuardrailDecision,
   type TaskBrainOverrideInput,
 } from "./brain-override.ts";
 import {
@@ -153,7 +158,8 @@ export interface SwarmBrainStorage {
   runtimeSettings?: Pick<
     Storage["runtimeSettings"],
     "allowSwarm" | "listAllowSwarm"
-  >;
+  > &
+    Partial<Pick<Storage["runtimeSettings"], "subtaskGuardrails">>;
 }
 
 export function resolveBrainSwarm(
@@ -215,7 +221,10 @@ export interface TaskServiceOptions {
   runtimeSettings?: Pick<
     Storage["runtimeSettings"],
     "allowSwarm" | "listAllowSwarm"
-  >;
+  > &
+    Partial<Pick<Storage["runtimeSettings"], "subtaskGuardrails">>;
+  /** Operator-configured model prices used for downgrade vs upgrade classification. */
+  prices?: PriceTable | undefined;
   modelPresets?: Pick<Storage["modelPresets"], "getUsable">;
   runtimeAccounts?: Pick<Storage["runtimeAccounts"], "list">;
   send: (
@@ -3491,6 +3500,108 @@ export function createProjectService(options: TaskServiceOptions) {
     },
   };
 
+  const evaluateBrainOverrideInternal = async (
+    userId: UserId,
+    targetBot: Bot,
+    input: TaskBrainOverrideInput,
+    taskTitle: string | undefined,
+    callerBot: Bot | undefined,
+    includeGuardrail: boolean,
+  ): Promise<
+    | {
+        ok: true;
+        brain: BotBrain | undefined;
+        displayLabel?: string | undefined;
+        guardrail: TaskBrainGuardrailDecision | null;
+      }
+    | { ok: false; error: string }
+  > => {
+    const hasAny =
+      input.brain?.trim() || input.model?.trim() || input.reasoning?.trim();
+    if (!hasAny) {
+      return { ok: true, brain: undefined, guardrail: null };
+    }
+    if (!options.listBrains) {
+      return {
+        ok: false,
+        error:
+          "Per-task brain overrides are not available in this Hub configuration",
+      };
+    }
+    const brains = await options.listBrains(userId);
+    const resolved = resolveTaskBrainOverride(input, targetBot, brains, {
+      ...(options.resolvePresetBrain
+        ? { resolvePresetBrain: options.resolvePresetBrain }
+        : {}),
+      ...(options.runtimeEnabled
+        ? { runtimeEnabled: options.runtimeEnabled }
+        : {}),
+    });
+    if (!resolved.ok) return resolved;
+    if (!resolved.brain) {
+      return { ok: true, brain: undefined, guardrail: null };
+    }
+    let validated: BotBrain;
+    try {
+      validated = validateTaskBrain(userId, targetBot, resolved.brain);
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "Invalid brain override",
+      };
+    }
+    const displayLabel =
+      resolved.displayLabel ?? formatBrainLabel(userId, validated);
+    if (!includeGuardrail) {
+      return { ok: true, brain: validated, displayLabel, guardrail: null };
+    }
+    const targetBrainId = brainId(normalizeBrain(validated));
+    const targetBrainLabel = targetBrainId
+      ? brains.find((b) => b.id === targetBrainId)?.label
+      : undefined;
+    const evalForBot = (bot: Bot): TaskBrainGuardrailDecision => {
+      const sourceBrain = resolvePrimaryBrainForGuardrail(
+        bot,
+        options.resolvePresetBrain,
+      );
+      const sourceBrainId = sourceBrain
+        ? brainId(normalizeBrain(sourceBrain))
+        : undefined;
+      const guardrails =
+        sourceBrainId && options.runtimeSettings?.subtaskGuardrails
+          ? options.runtimeSettings.subtaskGuardrails(sourceBrainId)
+          : { allowSubtaskModels: false, allowOtherBrains: false };
+      const sourceBrainLabel = sourceBrainId
+        ? brains.find((b) => b.id === sourceBrainId)?.label
+        : undefined;
+      return evaluateTaskBrainGuardrail(sourceBrain, validated, guardrails, {
+        ...(options.prices ? { priceTable: options.prices } : {}),
+        ...(sourceBrainLabel ? { sourceBrainLabel } : {}),
+        ...(targetBrainLabel ? { targetBrainLabel } : {}),
+        ...(taskTitle ? { taskTitle } : {}),
+      });
+    };
+    // Enforce BOTH callerBot and targetBot guardrails when spawning an override on another bot
+    // so a locked-down caller cannot launder an upgrade or cross-brain hop through a permissive bot.
+    const targetDecision = evalForBot(targetBot);
+    let guardrail: TaskBrainGuardrailDecision = targetDecision;
+    if (callerBot && callerBot.id !== targetBot.id) {
+      const callerDecision = evalForBot(callerBot);
+      if (
+        callerDecision.action === "require_approval" &&
+        targetDecision.action !== "require_approval"
+      ) {
+        guardrail = callerDecision;
+      }
+    }
+    return {
+      ok: true,
+      brain: validated,
+      displayLabel,
+      guardrail,
+    };
+  };
+
   return {
     repo,
     handler,
@@ -3571,42 +3682,38 @@ export function createProjectService(options: TaskServiceOptions) {
       bot: Bot,
       input: TaskBrainOverrideInput,
     ) {
-      const hasAny =
-        input.brain?.trim() || input.model?.trim() || input.reasoning?.trim();
-      if (!hasAny) {
-        return { ok: true as const, brain: undefined };
-      }
-      if (!options.listBrains) {
-        return {
-          ok: false as const,
-          error:
-            "Per-task brain overrides are not available in this Hub configuration",
-        };
-      }
-      const brains = await options.listBrains(userId);
-      const resolved = resolveTaskBrainOverride(input, bot, brains, {
-        ...(options.resolvePresetBrain
-          ? { resolvePresetBrain: options.resolvePresetBrain }
+      const evaluated = await evaluateBrainOverrideInternal(
+        userId,
+        bot,
+        input,
+        undefined,
+        undefined,
+        false,
+      );
+      if (!evaluated.ok) return evaluated;
+      return {
+        ok: true as const,
+        brain: evaluated.brain,
+        ...(evaluated.displayLabel
+          ? { displayLabel: evaluated.displayLabel }
           : {}),
-        ...(options.runtimeEnabled
-          ? { runtimeEnabled: options.runtimeEnabled }
-          : {}),
-      });
-      if (!resolved.ok || !resolved.brain) return resolved;
-      try {
-        const validated = validateTaskBrain(userId, bot, resolved.brain);
-        return {
-          ok: true as const,
-          brain: validated,
-          displayLabel:
-            resolved.displayLabel ?? formatBrainLabel(userId, validated),
-        };
-      } catch (err) {
-        return {
-          ok: false as const,
-          error: err instanceof Error ? err.message : "Invalid brain override",
-        };
-      }
+      };
+    },
+    async evaluateBrainOverrideGuardrail(
+      userId: UserId,
+      targetBot: Bot,
+      input: TaskBrainOverrideInput,
+      taskTitle?: string,
+      callerBot?: Bot,
+    ) {
+      return evaluateBrainOverrideInternal(
+        userId,
+        targetBot,
+        input,
+        taskTitle,
+        callerBot,
+        true,
+      );
     },
     async listTaskBrains(userId: UserId, bot: Bot) {
       const brains = options.listBrains ? await options.listBrains(userId) : [];

@@ -810,6 +810,10 @@ export class FakeHub {
   private readonly gitAccounts = new Map<GitAccountId, GitAccountView>();
   private readonly gitRepos: GitRepoSummary[];
   private readonly brainSwarm = new Map<string, boolean>();
+  private readonly brainSubtaskGuardrails = new Map<
+    string,
+    { allowSubtaskModels: boolean; allowOtherBrains: boolean }
+  >();
   private readonly notificationPreferences = new Map<
     UserId,
     NotificationPreferences
@@ -2300,6 +2304,27 @@ export class FakeHub {
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           brain: msg.params.brain,
           allowSwarm: msg.params.allowSwarm,
+        });
+        return;
+      }
+      case "brain.subtaskGuardrails.set": {
+        const key = brainId(msg.params.brain);
+        const prev = (key
+          ? this.brainSubtaskGuardrails.get(key)
+          : undefined) ?? {
+          allowSubtaskModels: false,
+          allowOtherBrains: false,
+        };
+        const next = {
+          allowSubtaskModels:
+            msg.params.allowSubtaskModels ?? prev.allowSubtaskModels,
+          allowOtherBrains:
+            msg.params.allowOtherBrains ?? prev.allowOtherBrains,
+        };
+        if (key) this.brainSubtaskGuardrails.set(key, next);
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          brain: msg.params.brain,
+          ...next,
         });
         return;
       }

@@ -274,4 +274,36 @@ describe("tasks protocol", () => {
       reasoning: "medium",
     });
   });
+
+  test("brain.subtaskGuardrails.set RPC schema validates partial toggles and rejects empty patches", () => {
+    const ref = {
+      kind: "harness" as const,
+      runtimeId: "antigravity" as const,
+      accountId: "default",
+    };
+    expect(
+      ClientToHub["brain.subtaskGuardrails.set"].params.safeParse({
+        brain: ref,
+        allowSubtaskModels: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      ClientToHub["brain.subtaskGuardrails.set"].params.safeParse({
+        brain: ref,
+        allowOtherBrains: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      ClientToHub["brain.subtaskGuardrails.set"].params.safeParse({
+        brain: ref,
+      }).success,
+    ).toBe(false);
+    expect(
+      ClientToHub["brain.subtaskGuardrails.set"].result.safeParse({
+        brain: ref,
+        allowSubtaskModels: true,
+        allowOtherBrains: false,
+      }).success,
+    ).toBe(true);
+  });
 });

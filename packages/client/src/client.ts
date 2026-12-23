@@ -2014,6 +2014,25 @@ export class HubClient {
     return this.#request("brain.swarm.set", { brain, allowSwarm });
   }
 
+  /** Configures per-brain subtask model/brain routing guardrails. */
+  brainSubtaskGuardrailsSet(
+    brain: BrainRef,
+    patch: {
+      allowSubtaskModels?: boolean | undefined;
+      allowOtherBrains?: boolean | undefined;
+    },
+  ): Promise<ResultOf<typeof ClientToHub, "brain.subtaskGuardrails.set">> {
+    return this.#request("brain.subtaskGuardrails.set", {
+      brain,
+      ...(patch.allowSubtaskModels !== undefined
+        ? { allowSubtaskModels: patch.allowSubtaskModels }
+        : {}),
+      ...(patch.allowOtherBrains !== undefined
+        ? { allowOtherBrains: patch.allowOtherBrains }
+        : {}),
+    });
+  }
+
   /** A device asking to join (H-12): its name and key fingerprint, never its check code. */
   deviceLookup(
     userCode: string,

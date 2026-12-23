@@ -1166,6 +1166,10 @@ export const ProviderView = Provider.omit({
   reasoning: ProviderReasoning.optional(),
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm: z.boolean().optional(),
+  /** Whether subtasks on this brain may switch to bigger/unknown models without asking approval. */
+  allowSubtaskModels: z.boolean().optional(),
+  /** Whether subtasks on this brain may route to other brains without asking approval. */
+  allowOtherBrains: z.boolean().optional(),
 });
 export type ProviderView = z.infer<typeof ProviderView>;
 
@@ -1510,6 +1514,26 @@ export const ClientToHub = {
   "brain.swarm.set": request(
     z.object({ brain: BrainRef, allowSwarm: z.boolean() }),
     z.object({ brain: BrainRef, allowSwarm: z.boolean() }),
+  ),
+  /** Configure per-brain subtask model/brain routing guardrails (owner only). */
+  "brain.subtaskGuardrails.set": request(
+    z
+      .object({
+        brain: BrainRef,
+        allowSubtaskModels: z.boolean().optional(),
+        allowOtherBrains: z.boolean().optional(),
+      })
+      .refine(
+        (v) =>
+          v.allowSubtaskModels !== undefined ||
+          v.allowOtherBrains !== undefined,
+        { message: "at least one guardrail toggle is required" },
+      ),
+    z.object({
+      brain: BrainRef,
+      allowSubtaskModels: z.boolean(),
+      allowOtherBrains: z.boolean(),
+    }),
   ),
   "runtime.install": request(
     z.object({ runtimeId: ManagedRuntimeId }),

@@ -119,6 +119,10 @@ export const RuntimeAccountView = z.object({
   reason: z.string().max(240).optional(),
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm: z.boolean().optional(),
+  /** Whether subtasks on this brain may switch to bigger/unknown models without asking approval. */
+  allowSubtaskModels: z.boolean().optional(),
+  /** Whether subtasks on this brain may route to other brains without asking approval. */
+  allowOtherBrains: z.boolean().optional(),
 });
 export type RuntimeAccountView = z.infer<typeof RuntimeAccountView>;
 
@@ -201,5 +205,9 @@ export const BrainView = z.object({
   models: z.array(BrainModel).max(1024),
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm: z.boolean().optional(),
+  /** Whether subtasks on this brain may switch to bigger/unknown models without asking approval. */
+  allowSubtaskModels: z.boolean().optional(),
+  /** Whether subtasks on this brain may route to other brains without asking approval. */
+  allowOtherBrains: z.boolean().optional(),
 });
 export type BrainView = z.infer<typeof BrainView>;

@@ -381,6 +381,10 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
       storage.runtimeAccounts.status(id, accountId, email),
     allowSwarm: (runtimeId, accountId) =>
       storage.runtimeSettings.allowSwarm(`harness:${runtimeId}:${accountId}`),
+    subtaskGuardrails: (runtimeId, accountId) =>
+      storage.runtimeSettings.subtaskGuardrails(
+        `harness:${runtimeId}:${accountId}`,
+      ),
     dataDir: config.dataDir,
     env,
     managed: (id, signal) => runtimeManager.managed(id, signal),

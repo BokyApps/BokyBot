@@ -47,12 +47,28 @@ export interface HubToolResult {
   taintSources?: readonly TrustSource[];
 }
 
+export interface HubToolApprovalRequirement {
+  alwaysAsk: true;
+  summary?: string;
+}
+
 export interface HubTool {
   def: ToolDef;
   source: TrustSource;
   /** Defaults to true; set false only for run-internal echoes like `think`/`todo`. */
   taints?: boolean;
   summarize?(args: Record<string, unknown>, userId: UserId): string;
+  /**
+   * Optional per-call policy check that forces a human Approval Card (`alwaysAsk: true`)
+   * even when the tool would otherwise bypass approval (e.g. `ownProjects` or Auto/YOLO mode).
+   */
+  approvalFor?(
+    args: Record<string, unknown>,
+    ctx: { userId: UserId; bot: Bot; unattended?: boolean },
+  ):
+    | Promise<HubToolApprovalRequirement | null>
+    | HubToolApprovalRequirement
+    | null;
   offeredTo?: (userId: UserId, bot?: Bot) => boolean;
   ownWiki?: true;
   ownProjects?: true;

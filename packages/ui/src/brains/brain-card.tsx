@@ -5,7 +5,7 @@
  * mounted and `hidden`, so `aria-controls` never dangles and its controls are out of the tab
  * order while the card is closed.
  */
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useId, useState } from "react";
 
 /**
  * Small chips beside a title: quiet by default, danger for a problem, and
@@ -244,6 +244,100 @@ export function SwarmToggle({
     >
       Allow swarm
     </button>
+  );
+}
+
+/**
+ * Mobile-friendly per-brain subtask routing guardrail switches.
+ * Both toggles default off so bots cannot silently spend quota on bigger/unknown models
+ * or switch to another account without explicit approval; same-brain downgrades stay free.
+ */
+export function SubtaskGuardrailsSection({
+  allowSubtaskModels,
+  allowOtherBrains,
+  disabled,
+  onToggleModels,
+  onToggleOtherBrains,
+}: {
+  allowSubtaskModels: boolean;
+  allowOtherBrains: boolean;
+  disabled: boolean;
+  onToggleModels: (next: boolean) => void;
+  onToggleOtherBrains: (next: boolean) => void;
+}) {
+  const baseId = useId();
+  const modelsLabelId = `${baseId}-models-label`;
+  const modelsDescId = `${baseId}-models-desc`;
+  const brainsLabelId = `${baseId}-brains-label`;
+  const brainsDescId = `${baseId}-brains-desc`;
+  const rowClass =
+    "flex min-h-11 w-full items-center justify-between gap-3 rounded-card border border-border bg-surface px-3 py-2 text-left transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-60";
+  const pill = (on: boolean) => (
+    <span
+      aria-hidden="true"
+      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+        on ? "border-accent bg-accent" : "border-border bg-surface-2"
+      }`}
+    >
+      <span
+        className={`inline-block h-4 w-4 rounded-full bg-surface shadow-sm transition-transform ${
+          on ? "translate-x-6" : "translate-x-0.5"
+        }`}
+      />
+    </span>
+  );
+  return (
+    <div className="flex min-w-0 flex-col gap-2 rounded-card border border-border bg-surface-2/60 p-2.5">
+      <div className="text-xs font-semibold text-fg">Subtask routing</div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={allowSubtaskModels}
+        aria-labelledby={modelsLabelId}
+        aria-describedby={modelsDescId}
+        disabled={disabled}
+        onClick={() => onToggleModels(!allowSubtaskModels)}
+        className={rowClass}
+      >
+        <span className="min-w-0 flex-1 break-words">
+          <span
+            id={modelsLabelId}
+            className="block text-sm font-medium text-fg"
+          >
+            Can use other models on this brain for subtasks
+          </span>
+          <span id={modelsDescId} className="mt-0.5 block text-xs text-muted">
+            Cheaper or lower-effort downgrades are always free. Upgrades and
+            unknown tiers ask first when off.
+          </span>
+        </span>
+        {pill(allowSubtaskModels)}
+      </button>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={allowOtherBrains}
+        aria-labelledby={brainsLabelId}
+        aria-describedby={brainsDescId}
+        disabled={disabled}
+        onClick={() => onToggleOtherBrains(!allowOtherBrains)}
+        className={rowClass}
+      >
+        <span className="min-w-0 flex-1 break-words">
+          <span
+            id={brainsLabelId}
+            className="block text-sm font-medium text-fg"
+          >
+            Can use other brains for subtasks
+          </span>
+          <span id={brainsDescId} className="mt-0.5 block text-xs text-muted">
+            Off by default so subtasks don&apos;t silently spend another
+            account&apos;s quota. Asks approval when off.
+          </span>
+        </span>
+        {pill(allowOtherBrains)}
+      </button>
+    </div>
   );
 }
 

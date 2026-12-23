@@ -348,7 +348,24 @@ export function classifyRunError(
 }
 
 export function effectivePrimaryBrain(bot: Bot): BotBrain | undefined {
-  if (bot.brain) return normalizeBrain(bot.brain);
+  if (bot.brain) {
+    const norm = normalizeBrain(bot.brain);
+    if (norm.kind === "api") {
+      const sameProvider =
+        !norm.providerId || norm.providerId === bot.model?.providerId;
+      const providerId = norm.providerId ?? bot.model?.providerId;
+      const model = norm.model ?? (sameProvider ? bot.model?.model : undefined);
+      const reasoning =
+        norm.reasoning ?? (sameProvider ? bot.reasoningEffort : undefined);
+      return {
+        kind: "api",
+        ...(providerId ? { providerId } : {}),
+        ...(model ? { model } : {}),
+        ...(reasoning ? { reasoning } : {}),
+      };
+    }
+    return norm;
+  }
   if (bot.model) {
     return {
       kind: "api",

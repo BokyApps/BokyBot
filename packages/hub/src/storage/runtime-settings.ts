@@ -5,6 +5,11 @@ import {
   normalizeBrain,
 } from "@bokybot/protocol";
 
+export interface BrainSubtaskGuardrails {
+  allowSubtaskModels: boolean;
+  allowOtherBrains: boolean;
+}
+
 export function runtimeSettingsRepo(db: Database) {
   const parseStored = (
     row: { brain: string } | null,
@@ -129,6 +134,90 @@ export function runtimeSettingsRepo(db: Database) {
       db.query(
         "INSERT INTO brain_settings (brain_id, allow_swarm, updated_at) VALUES (?, ?, ?) ON CONFLICT (brain_id) DO UPDATE SET allow_swarm = excluded.allow_swarm, updated_at = excluded.updated_at",
       ).run(brainId, allow ? 1 : 0, updatedAt);
+    },
+    subtaskGuardrails(brainId: string): BrainSubtaskGuardrails {
+      const row = db
+        .query<
+          {
+            allow_subtask_models: number | null;
+            allow_other_brains: number | null;
+          },
+          [string]
+        >(
+          "SELECT allow_subtask_models, allow_other_brains FROM brain_settings WHERE brain_id = ?",
+        )
+        .get(brainId);
+      return {
+        allowSubtaskModels: row?.allow_subtask_models === 1,
+        allowOtherBrains: row?.allow_other_brains === 1,
+      };
+    },
+    listSubtaskGuardrails(): Map<string, BrainSubtaskGuardrails> {
+      return new Map(
+        db
+          .query<
+            {
+              brain_id: string;
+              allow_subtask_models: number | null;
+              allow_other_brains: number | null;
+            },
+            []
+          >(
+            "SELECT brain_id, allow_subtask_models, allow_other_brains FROM brain_settings",
+          )
+          .all()
+          .map((r) => [
+            r.brain_id,
+            {
+              allowSubtaskModels: r.allow_subtask_models === 1,
+              allowOtherBrains: r.allow_other_brains === 1,
+            },
+          ]),
+      );
+    },
+    setSubtaskGuardrails(
+      brainId: string,
+      patch: {
+        allowSubtaskModels?: boolean | undefined;
+        allowOtherBrains?: boolean | undefined;
+      },
+      updatedAt = Date.now(),
+    ): BrainSubtaskGuardrails {
+      const modelsVal =
+        patch.allowSubtaskModels === undefined
+          ? null
+          : patch.allowSubtaskModels
+            ? 1
+            : 0;
+      const brainsVal =
+        patch.allowOtherBrains === undefined
+          ? null
+          : patch.allowOtherBrains
+            ? 1
+            : 0;
+      db.query(
+        `INSERT INTO brain_settings (brain_id, allow_swarm, allow_subtask_models, allow_other_brains, updated_at)
+         VALUES (?, 0, ?, ?, ?)
+         ON CONFLICT (brain_id) DO UPDATE SET
+           allow_subtask_models = COALESCE(excluded.allow_subtask_models, brain_settings.allow_subtask_models),
+           allow_other_brains = COALESCE(excluded.allow_other_brains, brain_settings.allow_other_brains),
+           updated_at = excluded.updated_at`,
+      ).run(brainId, modelsVal, brainsVal, updatedAt);
+      const row = db
+        .query<
+          {
+            allow_subtask_models: number | null;
+            allow_other_brains: number | null;
+          },
+          [string]
+        >(
+          "SELECT allow_subtask_models, allow_other_brains FROM brain_settings WHERE brain_id = ?",
+        )
+        .get(brainId);
+      return {
+        allowSubtaskModels: row?.allow_subtask_models === 1,
+        allowOtherBrains: row?.allow_other_brains === 1,
+      };
     },
     deleteBrainSettings(brainId: string): void {
       db.query("DELETE FROM brain_settings WHERE brain_id = ?").run(brainId);

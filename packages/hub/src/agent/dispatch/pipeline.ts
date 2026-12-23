@@ -722,10 +722,29 @@ export function createToolExecutionPipeline(
       }
     }
 
-    // OB-97: owner's wiki/projects bypass approval prompts (external apps still ask).
+    let dynamicApproval: { alwaysAsk: true; summary?: string } | null = null;
+    if (!askPerson && hubTool?.approvalFor) {
+      try {
+        dynamicApproval = await hubTool.approvalFor(valid.args, {
+          userId,
+          bot: liveBot(),
+          ...(provenance.unattended && !provenance.emailRun
+            ? { unattended: true }
+            : {}),
+        });
+      } catch {
+        dynamicApproval = {
+          alwaysAsk: true,
+          summary: summary ?? `Run ${spec.name}`,
+        };
+      }
+    }
+
+    // OB-97: owner's wiki/projects bypass approval prompts (external apps and dynamic guardrails still ask).
     const ownHubStore =
       !spec.targetable &&
       !provenance.externalApp &&
+      dynamicApproval === null &&
       (hubTool?.ownWiki === true ||
         (hubTool?.ownProjects === true && !state.tainted));
     const externalPrivateReadBlocked =
@@ -737,12 +756,14 @@ export function createToolExecutionPipeline(
       );
     const toolRequiresApproval =
       !askPerson &&
-      (externalPrivateReadBlocked ||
+      (dynamicApproval?.alwaysAsk === true ||
+        externalPrivateReadBlocked ||
         ((risk !== "read" || declaredRisk !== "read") &&
           (provenance.externalApp === true ||
             (!spec.targetable &&
               !ownHubStore &&
               hubTool?.askOnWrite === true))));
+    const effectiveSummary = dynamicApproval?.summary ?? summary;
 
     let decision: Authorization;
     if (ownHubStore) {
@@ -760,8 +781,11 @@ export function createToolExecutionPipeline(
           ...(!askPerson && declaredRisk !== risk ? { declaredRisk } : {}),
           tainted: state.tainted,
           ...(botConfigChange ? { botConfigChange } : {}),
-          ...(summary !== undefined ? { summary } : {}),
+          ...(effectiveSummary !== undefined
+            ? { summary: effectiveSummary }
+            : {}),
           ...(toolRequiresApproval ? { alwaysAsk: true } : {}),
+          ...(dynamicApproval?.alwaysAsk === true ? { ignoreYolo: true } : {}),
           ...(depth > 0 ? { delegated: true } : {}),
           ...(ctx.ceiling ? { ceiling: ctx.ceiling } : {}),
           ...(provenance.unattended && !provenance.emailRun

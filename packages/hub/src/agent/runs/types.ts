@@ -86,8 +86,10 @@ export interface CallToAuthorize {
   runtime?: { readInsideRoots: boolean };
   /** HA-01: harness Auto mode escalated directly to a person (refused when unattended, SEC-33). */
   harnessAsked?: true;
-  /** Hub tool marked `askOnWrite: true` with non-read risk; bypasses auto/YOLO. */
+  /** Hub tool marked `askOnWrite: true` with non-read risk, or dynamic `approvalFor`; bypasses auto. */
   alwaysAsk?: boolean;
+  /** Dynamic guardrail (`HubTool.approvalFor`): prompt the human even in YOLO mode so cost/brain guardrails never silently bypass or deadlock. */
+  ignoreYolo?: boolean;
   /** INV-10, SEC-21: true once untrusted content reached the run. */
   tainted: boolean;
   delegated?: boolean;

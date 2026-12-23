@@ -318,3 +318,237 @@ test("BrainCard clips hover corners inside its rounded border without clipping f
   expect(header.className).toContain("rounded-t-[calc(var(--radius)-1px)]");
   expect(header.className).not.toContain("rounded-[calc(var(--radius)-1px)]");
 });
+
+test("HarnessBrainCard renders and toggles both subtask guardrail switches", async () => {
+  const account: RuntimeAccountView = {
+    id: "default",
+    label: "Antigravity",
+    email: null,
+    createdAt: 1,
+    signIn: "signed-in",
+    refused: false,
+    ready: true,
+    allowSubtaskModels: false,
+    allowOtherBrains: false,
+  };
+  const harness: HarnessView = {
+    id: "antigravity",
+    found: "managed",
+    version: "1.6.0",
+    tooOld: false,
+    adapter: "ready",
+    signIn: "signed-in",
+    mode: "subscription",
+    accounts: [account],
+  };
+  const settings: BrainSettings = {
+    bots: [],
+    presets: {},
+    runtimes: [
+      {
+        id: "antigravity",
+        status: "managed",
+        version: "1.6.0",
+        enabled: true,
+        bots: [],
+      } satisfies RuntimeView,
+    ],
+  };
+  const calls: [string, unknown][] = [];
+  const store = createStore();
+  const client = {
+    store,
+    request: async (method: string, params: Record<string, unknown>) => {
+      calls.push([method, params]);
+      if (method === "runtime.scan") {
+        return { harnesses: [structuredClone(harness)] };
+      }
+      if (method === "brain.subtaskGuardrails.set") {
+        if (typeof params.allowSubtaskModels === "boolean") {
+          account.allowSubtaskModels = params.allowSubtaskModels;
+        }
+        if (typeof params.allowOtherBrains === "boolean") {
+          account.allowOtherBrains = params.allowOtherBrains;
+        }
+        return {
+          brain: params.brain,
+          allowSubtaskModels: account.allowSubtaskModels === true,
+          allowOtherBrains: account.allowOtherBrains === true,
+        };
+      }
+      return { ok: true };
+    },
+  } as unknown as BrainClient;
+
+  function Fixture() {
+    const brains = useHarnessBrains({
+      client,
+      settings,
+      initialHarnesses: [structuredClone(harness)],
+    });
+    const current = brains.harnesses?.[0] ?? harness;
+    const acct = current.accounts?.[0] ?? account;
+    return (
+      <ul>
+        <HarnessBrainCard
+          brains={brains}
+          runtimeId="antigravity"
+          harness={current}
+          account={acct}
+          defaultOpen
+        />
+      </ul>
+    );
+  }
+
+  const view = rtl.render(<Fixture />);
+  await rtl.act(async () => {});
+  const q = rtl.within(view.container);
+  const modelsSwitch = () =>
+    q.getByRole("switch", {
+      name: /Can use other models on this brain for subtasks/i,
+    });
+  const brainsSwitch = () =>
+    q.getByRole("switch", { name: /Can use other brains for subtasks/i });
+
+  expect(modelsSwitch().getAttribute("aria-checked")).toBe("false");
+  expect(brainsSwitch().getAttribute("aria-checked")).toBe("false");
+
+  await rtl.act(async () => rtl.fireEvent.click(modelsSwitch()));
+  await rtl.act(async () => {});
+  expect(modelsSwitch().getAttribute("aria-checked")).toBe("true");
+  expect(brainsSwitch().getAttribute("aria-checked")).toBe("false");
+
+  await rtl.act(async () => rtl.fireEvent.click(brainsSwitch()));
+  await rtl.act(async () => {});
+  expect(modelsSwitch().getAttribute("aria-checked")).toBe("true");
+  expect(brainsSwitch().getAttribute("aria-checked")).toBe("true");
+
+  expect(calls.filter(([m]) => m === "brain.subtaskGuardrails.set")).toEqual([
+    [
+      "brain.subtaskGuardrails.set",
+      {
+        brain: {
+          kind: "harness",
+          runtimeId: "antigravity",
+          accountId: "default",
+        },
+        allowSubtaskModels: true,
+      },
+    ],
+    [
+      "brain.subtaskGuardrails.set",
+      {
+        brain: {
+          kind: "harness",
+          runtimeId: "antigravity",
+          accountId: "default",
+        },
+        allowOtherBrains: true,
+      },
+    ],
+  ]);
+});
+
+test("ApiBrainCard renders and toggles subtask guardrails with reauth retry and hides them from non-owners", async () => {
+  const provider: ProviderView = {
+    id: "prv_0123456789cd" as ProviderView["id"],
+    scope: "user",
+    name: "OpenRouter",
+    kind: "openai-compatible",
+    auth: "api_key",
+    baseUrl: "https://openrouter.ai/api/v1",
+    enabled: true,
+    models: ["deepseek/deepseek-r1"],
+    createdAt: 1,
+    mine: true,
+    hasKey: true,
+    allowSubtaskModels: false,
+    allowOtherBrains: false,
+  };
+  let attempts = 0;
+  const calls: [string, unknown][] = [];
+  let changed = 0;
+  const client = {
+    request: async (method: string, params: Record<string, unknown>) => {
+      calls.push([method, params]);
+      if (method === "brain.subtaskGuardrails.set") {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new RpcError(ErrorCode.ReauthRequired, "confirm it's you");
+        }
+        return {
+          brain: params.brain,
+          allowSubtaskModels: params.allowSubtaskModels === true,
+          allowOtherBrains: params.allowOtherBrains === true,
+        };
+      }
+      return { ok: true };
+    },
+  } as unknown as ProvidersClient;
+  const view = rtl.render(
+    <ul>
+      <ApiBrainCard
+        client={client}
+        api={api}
+        totp={false}
+        owner
+        provider={provider}
+        brains={{ bots: [], runtimes: [], presets: {} }}
+        extraModels={[]}
+        uses={[]}
+        presetRefs={{}}
+        usageReady
+        defaultOpen
+        onChanged={() => {
+          changed += 1;
+        }}
+      />
+    </ul>,
+  );
+  const q = rtl.within(view.container);
+  const modelsSwitch = q.getByRole("switch", {
+    name: /Can use other models on this brain for subtasks/i,
+  });
+  await rtl.act(async () => rtl.fireEvent.click(modelsSwitch));
+
+  // Reauth prompt appeared on first attempt
+  rtl.fireEvent.change(q.getByLabelText("Password"), {
+    target: { value: "correct-password" },
+  });
+  await rtl.act(async () =>
+    rtl.fireEvent.click(q.getByRole("button", { name: "Confirm" })),
+  );
+  await rtl.act(async () => {});
+
+  expect(attempts).toBe(2);
+  expect(changed).toBe(1);
+  expect(
+    calls.filter(([m]) => m === "brain.subtaskGuardrails.set").length,
+  ).toBe(2);
+
+  // Non-owner does not see owner-only subtask guardrail switches
+  const nonOwnerView = rtl.render(
+    <ul>
+      <ApiBrainCard
+        client={client}
+        api={api}
+        totp={false}
+        owner={false}
+        provider={provider}
+        brains={{ bots: [], runtimes: [], presets: {} }}
+        extraModels={[]}
+        uses={[]}
+        presetRefs={{}}
+        usageReady
+        defaultOpen
+        onChanged={() => undefined}
+      />
+    </ul>,
+  );
+  expect(
+    rtl.within(nonOwnerView.container).queryByRole("switch", {
+      name: /Can use other models on this brain for subtasks/i,
+    }),
+  ).toBeNull();
+});

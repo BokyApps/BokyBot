@@ -27,7 +27,9 @@ import {
   brainDisplayLabel,
   effectivePrimaryBrain,
 } from "../agent/error-recovery.ts";
+import type { ModelPrice, PriceTable } from "../agent/prices.ts";
 import { cleanUntrusted } from "../agent/untrusted.ts";
+import type { BrainSubtaskGuardrails } from "../storage/runtime-settings.ts";
 
 const HARNESS_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,127}$/;
 const RUNTIME_REASONING_RE = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -74,9 +76,15 @@ export interface SyncTaskBrainValidationDeps {
   ) => { ok: true } | { ok: false; error: string };
 }
 
+const EMAIL_SUFFIX_RE = /\s+[–—-]\s+[^\s@]+@[^\s@]+\.[^\s@]+/g;
+const EMAIL_TOKEN_RE = /\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g;
+
 function safeText(raw: string, max = 80): string {
   const clean = cleanUntrusted(raw)
-    .replace(/[\r\n\t]+/g, " ")
+    .replace(EMAIL_SUFFIX_RE, "")
+    .replace(EMAIL_TOKEN_RE, "[account]")
+    .replace(/"/g, "'")
+    .replace(/\s+/g, " ")
     .trim();
   return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`;
 }
@@ -96,6 +104,13 @@ function resolveBotPrimaryBrain(
   resolvePresetBrain?: (bot: Bot) => BotBrain | undefined,
 ): BotBrain | undefined {
   const direct = effectivePrimaryBrain(bot);
+  const attachPresetReasoning = (preset: BotBrain): BotBrain => {
+    if (preset.kind !== "api" || preset.reasoning !== undefined) return preset;
+    const inherited =
+      (direct?.kind === "api" ? direct.reasoning : undefined) ??
+      bot.reasoningEffort;
+    return inherited ? { ...preset, reasoning: inherited } : preset;
+  };
   if (
     direct &&
     direct.kind === "api" &&
@@ -103,10 +118,12 @@ function resolveBotPrimaryBrain(
     bot.modelPresetId &&
     resolvePresetBrain
   ) {
-    return resolvePresetBrain(bot) ?? direct;
+    const preset = resolvePresetBrain(bot);
+    return preset ? attachPresetReasoning(preset) : direct;
   }
   if (!direct && bot.modelPresetId && resolvePresetBrain) {
-    return resolvePresetBrain(bot);
+    const preset = resolvePresetBrain(bot);
+    return preset ? attachPresetReasoning(preset) : undefined;
   }
   return direct;
 }
@@ -981,6 +998,8 @@ export interface TaskBrainDiscoveryEntry {
   accountId?: string;
   providerId?: string;
   isBotDefault?: boolean;
+  allowSubtaskModels?: boolean;
+  allowOtherBrains?: boolean;
   models: Array<{
     id: string;
     label?: string;
@@ -1024,6 +1043,8 @@ export function formatTaskBrainsToolPayload(
         ? { runtimeId: b.ref.runtimeId, accountId: b.ref.accountId }
         : { providerId: b.ref.providerId }),
       ...(isDefault ? { isBotDefault: true } : {}),
+      ...(b.allowSubtaskModels ? { allowSubtaskModels: true } : {}),
+      ...(b.allowOtherBrains ? { allowOtherBrains: true } : {}),
       models,
     });
   }
@@ -1079,4 +1100,567 @@ export function checkProviderModelEnabled(
     };
   }
   return { ok: true };
+}
+
+export type BrainOverrideDirectionKind =
+  | "same"
+  | "downgrade"
+  | "upgrade"
+  | "unknown_tier"
+  | "cross_brain";
+
+export interface BrainOverrideDirection {
+  kind: BrainOverrideDirectionKind;
+  reason: string;
+}
+
+export type TaskBrainGuardrailDecision =
+  | {
+      action: "allow";
+      direction: BrainOverrideDirection;
+    }
+  | {
+      action: "require_approval";
+      kind: "upgrade" | "unknown_tier" | "cross_brain";
+      direction: BrainOverrideDirection;
+      summary: string;
+      reason: string;
+    };
+
+export interface TaskBrainGuardrailOptions {
+  priceTable?: PriceTable | undefined;
+  sourceBrainLabel?: string | undefined;
+  targetBrainLabel?: string | undefined;
+  taskTitle?: string | undefined;
+}
+
+const EFFORT_RANK: Readonly<Record<string, number>> = {
+  none: 0,
+  off: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  med: 3,
+  default: 3,
+  high: 4,
+  xhigh: 5,
+  extra_high: 5,
+  "extra-high": 5,
+  max: 6,
+};
+
+type EffortComparison = "lower" | "same" | "higher" | "unknown";
+
+function rankEffort(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  return EFFORT_RANK[raw.trim().toLowerCase()];
+}
+
+function compareReasoningEffort(
+  source: string | undefined,
+  target: string | undefined,
+): EffortComparison {
+  const s = source?.trim().toLowerCase() || undefined;
+  const t = target?.trim().toLowerCase() || undefined;
+  if (s === t) return "same";
+  const sr = rankEffort(s);
+  const tr = rankEffort(t);
+  if (sr !== undefined && tr !== undefined) {
+    if (tr < sr) return "lower";
+    if (tr === sr) return "same";
+    return "higher";
+  }
+  if (s === undefined && t !== undefined) {
+    if (tr === undefined) return "unknown";
+    if (tr <= 2) return "lower";
+    if (tr >= 4) return "higher";
+    // Unset reasoning might default to none/low on some models, so treat -> medium conservatively.
+    return "unknown";
+  }
+  if (s !== undefined && t === undefined) {
+    // Clearing an explicit effort level falls back to an unknown model/runtime default.
+    return "unknown";
+  }
+  return "unknown";
+}
+
+function sameBrainIdentity(a: BotBrain, b: BotBrain): boolean {
+  const na = normalizeBrain(a);
+  const nb = normalizeBrain(b);
+  if (na.kind !== nb.kind) return false;
+  if (na.kind === "harness" && nb.kind === "harness") {
+    return na.runtimeId === nb.runtimeId && na.accountId === nb.accountId;
+  }
+  if (na.kind === "api" && nb.kind === "api") {
+    return na.providerId === nb.providerId;
+  }
+  return false;
+}
+
+function isFreeTaggedModel(model: string): boolean {
+  return model.trim().toLowerCase().endsWith(":free");
+}
+
+function lookupPrice(
+  model: string,
+  table: PriceTable | undefined,
+): ModelPrice | undefined {
+  if (!table) return undefined;
+  const trimmed = model.trim();
+  if (!trimmed) return undefined;
+  if (table[trimmed]) return table[trimmed];
+  const lower = trimmed.toLowerCase();
+  const stripped = lower.replace(/^~/, "").replace(/^models\//, "");
+  const slash = stripped.lastIndexOf("/");
+  const suffix = slash >= 0 ? stripped.slice(slash + 1) : undefined;
+  if (table[lower]) return table[lower];
+  if (table[stripped]) return table[stripped];
+  if (suffix && table[suffix]) return table[suffix];
+  // Case-insensitive fallback for operator tables with mixed-case keys (e.g. "OpenAI/GPT-5").
+  for (const [key, price] of Object.entries(table)) {
+    const kl = key.trim().toLowerCase();
+    if (kl === lower || kl === stripped || (suffix && kl === suffix)) {
+      return price;
+    }
+  }
+  return undefined;
+}
+
+interface ModelFamilyTier {
+  family: string;
+  rank: number;
+}
+
+const KNOWN_VENDOR_PREFIX_RE =
+  /^(?:google|anthropic|openai|deepseek|x-ai|xai|qwen|alibaba|meta-llama|mistralai|moonshotai|z-ai)\//;
+
+/**
+ * Infers a conservative intra-family tier for well-known model families.
+ * Never compares across different families (e.g. OpenCode default vs Kimi K3.1),
+ * returning `undefined` whenever a model is unrecognized so it fails safe to approval.
+ */
+function inferModelFamilyTier(rawModel: string): ModelFamilyTier | undefined {
+  const cleaned = rawModel
+    .trim()
+    .toLowerCase()
+    .replace(/^~/, "")
+    .replace(/^models\//, "")
+    .replace(KNOWN_VENDOR_PREFIX_RE, "")
+    .replace(/:free$/, "");
+  if (!cleaned) return undefined;
+
+  // Gemini 4 family (Antigravity / Gemini 4 codenames)
+  if (
+    cleaned.startsWith("gemini-4") ||
+    /^(?:hydrogen|helium|neon|carbon)(?:[-_.\d].*)?$/.test(cleaned)
+  ) {
+    if (/(?:^|[-_])(hydrogen|flash-lite|lite)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "gemini4", rank: 1 };
+    }
+    if (/(?:^|[-_])(helium|flash)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "gemini4", rank: 2 };
+    }
+    if (/(?:^|[-_])neon(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "gemini4", rank: 3 };
+    }
+    if (/(?:^|[-_])(carbon|pro|ultra)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "gemini4", rank: 4 };
+    }
+    return undefined;
+  }
+
+  // Gemini 1.5 / 2 / 2.5 / 3 family
+  if (cleaned.startsWith("gemini-")) {
+    if (/flash-lite|(?:^|[-_])nano(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "gemini", rank: 1 };
+    }
+    if (/(?:^|[-_])flash(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "gemini", rank: 2 };
+    }
+    if (/(?:^|[-_])pro(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "gemini", rank: 3 };
+    }
+    if (/(?:^|[-_])ultra(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "gemini", rank: 4 };
+    }
+    return undefined;
+  }
+
+  // Claude family
+  if (
+    cleaned.startsWith("claude") ||
+    /^(?:haiku|sonnet|opus)(?:$|[-_.\d])/.test(cleaned)
+  ) {
+    if (/(?:^|[-_])haiku(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "claude", rank: 1 };
+    }
+    if (/(?:^|[-_])sonnet(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "claude", rank: 2 };
+    }
+    if (/(?:^|[-_])opus(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "claude", rank: 3 };
+    }
+    return undefined;
+  }
+
+  // OpenAI GPT-5 family (strictly matched — no catch-all rank so unknown flagships fail safe)
+  if (/^gpt-5(?:$|[.-])/.test(cleaned)) {
+    if (/(?:^|[-_])nano(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "openai-gpt5", rank: 1 };
+    }
+    if (/(?:^|[-_])mini(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "openai-gpt5", rank: 2 };
+    }
+    if (/(?:^|[-_])(pro|max)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "openai-gpt5", rank: 4 };
+    }
+    if (
+      /^gpt-5(?:\.\d+)?(?:-(?:chat|codex))?(?:-\d{4}-\d{2}-\d{2}|-latest)?$/.test(
+        cleaned,
+      )
+    ) {
+      return { family: "openai-gpt5", rank: 3 };
+    }
+    return undefined;
+  }
+
+  // OpenAI GPT-4 family
+  if (/^gpt-4(?:$|[.o-])/.test(cleaned)) {
+    if (/(?:^|[-_])nano(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "openai-gpt4", rank: 1 };
+    }
+    if (/(?:^|[-_])mini(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "openai-gpt4", rank: 2 };
+    }
+    if (
+      /^gpt-4(?:\.\d+|o)?(?:-turbo)?(?:-\d{4}-\d{2}-\d{2}|-latest)?$/.test(
+        cleaned,
+      )
+    ) {
+      return { family: "openai-gpt4", rank: 3 };
+    }
+    return undefined;
+  }
+
+  // OpenAI o-series reasoning family (kept separate from GPT so gpt-4.1 -> o3-mini never looks like a downgrade)
+  if (/^o[134](?:$|[-_.\d])/.test(cleaned)) {
+    if (/(?:^|[-_])mini(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "openai-o", rank: 1 };
+    }
+    if (/(?:^|[-_])pro(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "openai-o", rank: 3 };
+    }
+    if (/^o[134](?:-\d{4}-\d{2}-\d{2}|-latest)?$/.test(cleaned)) {
+      return { family: "openai-o", rank: 2 };
+    }
+    return undefined;
+  }
+
+  // DeepSeek family
+  if (cleaned.startsWith("deepseek")) {
+    if (/(?:^|[-_])(r1|reasoner)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "deepseek", rank: 2 };
+    }
+    if (/(?:^|[-_])(chat|v3)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "deepseek", rank: 1 };
+    }
+    return undefined;
+  }
+
+  // Grok family (no catch-all rank so unrecognized flagships like grok-4-ultra fail safe)
+  if (cleaned.startsWith("grok")) {
+    if (/(?:^|[-_])(mini|fast|lite)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "grok", rank: 1 };
+    }
+    if (/(?:^|[-_])(heavy|max)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "grok", rank: 3 };
+    }
+    if (/^grok-\d+(?:\.\d+)?(?:-\d{4}|-latest|-beta)?$/.test(cleaned)) {
+      return { family: "grok", rank: 2 };
+    }
+    return undefined;
+  }
+
+  // Qwen family
+  if (cleaned.startsWith("qwen")) {
+    if (/(?:^|[-_])(turbo|flash|mini|lite)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "qwen", rank: 1 };
+    }
+    if (/(?:^|[-_])max(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "qwen", rank: 3 };
+    }
+    if (/(?:^|[-_])(plus|coder)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "qwen", rank: 2 };
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
+/**
+ * Classifies a per-task brain/model/effort override relative to the bot's default brain:
+ * - `"same"`: identical brain, model, and effort
+ * - `"downgrade"`: strictly cheaper/lighter model (same family or lower price table) with effort not raised,
+ *   or same model with strictly lower reasoning effort
+ * - `"upgrade"`: bigger/pricier model or higher reasoning effort on the same brain
+ * - `"unknown_tier"`: same brain, different/unrecognized model whose cost tier cannot be proven cheaper
+ * - `"cross_brain"`: routes to a different brain/account/provider
+ */
+export function classifyBrainOverrideDirection(
+  sourceBrain: BotBrain | undefined,
+  targetBrain: BotBrain,
+  priceTable?: PriceTable,
+): BrainOverrideDirection {
+  const target = normalizeBrain(targetBrain);
+  if (!sourceBrain) {
+    return {
+      kind: "cross_brain",
+      reason: "Bot has no default brain to compare against",
+    };
+  }
+  const source = normalizeBrain(sourceBrain);
+  if (!sameBrainIdentity(source, target)) {
+    return {
+      kind: "cross_brain",
+      reason: "Routes the task to another brain",
+    };
+  }
+
+  const effortCmp = compareReasoningEffort(source.reasoning, target.reasoning);
+  const srcModelRaw = source.model?.trim() || undefined;
+  const tgtModelRaw = target.model?.trim() || undefined;
+  const srcModel = srcModelRaw?.toLowerCase();
+  const tgtModel = tgtModelRaw?.toLowerCase();
+
+  // Same model (including both default/unset)
+  if (srcModel === tgtModel) {
+    if (effortCmp === "same") {
+      return {
+        kind: "same",
+        reason: "Same brain, model, and reasoning effort",
+      };
+    }
+    if (effortCmp === "lower") {
+      return {
+        kind: "downgrade",
+        reason: "Lower reasoning effort on the same model",
+      };
+    }
+    if (effortCmp === "higher") {
+      return {
+        kind: "upgrade",
+        reason: "Higher reasoning effort on the same model",
+      };
+    }
+    return {
+      kind: "unknown_tier",
+      reason: "Unrecognized reasoning effort change on the same model",
+    };
+  }
+
+  // Different model on the same brain:
+  // If source or target model is unset, only an explicit :free target with non-higher effort is a safe downgrade.
+  if (!srcModel || !tgtModel || !srcModelRaw || !tgtModelRaw) {
+    if (
+      tgtModel &&
+      isFreeTaggedModel(tgtModel) &&
+      (effortCmp === "lower" || effortCmp === "same")
+    ) {
+      return {
+        kind: "downgrade",
+        reason: "Free-tier model on the same brain",
+      };
+    }
+    return {
+      kind: "unknown_tier",
+      reason:
+        "Different model with unknown baseline cost tier on the same brain",
+    };
+  }
+
+  // Determine model tier/price direction independently first.
+  let modelDirection: "cheaper" | "pricier" | "equal" | "unknown" = "unknown";
+  const srcFree = isFreeTaggedModel(srcModel);
+  const tgtFree = isFreeTaggedModel(tgtModel);
+  if (!srcFree && tgtFree) {
+    modelDirection = "cheaper";
+  } else if (srcFree && !tgtFree) {
+    modelDirection = "pricier";
+  } else {
+    const srcPrice = lookupPrice(srcModelRaw, priceTable);
+    const tgtPrice = lookupPrice(tgtModelRaw, priceTable);
+    if (srcPrice && tgtPrice) {
+      if (
+        tgtPrice.input <= srcPrice.input &&
+        tgtPrice.output <= srcPrice.output &&
+        (tgtPrice.input < srcPrice.input || tgtPrice.output < srcPrice.output)
+      ) {
+        modelDirection = "cheaper";
+      } else if (
+        tgtPrice.input > srcPrice.input ||
+        tgtPrice.output > srcPrice.output
+      ) {
+        modelDirection = "pricier";
+      } else {
+        modelDirection = "equal";
+      }
+    } else {
+      const srcTier = inferModelFamilyTier(srcModel);
+      const tgtTier = inferModelFamilyTier(tgtModel);
+      if (srcTier && tgtTier && srcTier.family === tgtTier.family) {
+        if (tgtTier.rank < srcTier.rank) {
+          modelDirection = "cheaper";
+        } else if (tgtTier.rank > srcTier.rank) {
+          modelDirection = "pricier";
+        }
+      }
+    }
+  }
+
+  if (modelDirection === "pricier") {
+    return {
+      kind: "upgrade",
+      reason: "Larger or more expensive model on the same brain",
+    };
+  }
+  if (effortCmp === "higher") {
+    return {
+      kind: "upgrade",
+      reason: "Higher reasoning effort on the same brain",
+    };
+  }
+  if (effortCmp === "unknown") {
+    return {
+      kind: "unknown_tier",
+      reason: "Unrecognized reasoning effort level on the same brain",
+    };
+  }
+  if (modelDirection === "cheaper") {
+    return {
+      kind: "downgrade",
+      reason: "Lighter or cheaper model on the same brain",
+    };
+  }
+  if (modelDirection === "equal") {
+    if (effortCmp === "lower") {
+      return {
+        kind: "downgrade",
+        reason:
+          "Equal-cost model with lower reasoning effort on the same brain",
+      };
+    }
+    return {
+      kind: "unknown_tier",
+      reason: "Different model with equal price on the same brain",
+    };
+  }
+  return {
+    kind: "unknown_tier",
+    reason: "Different model with unknown cost tier on the same brain",
+  };
+}
+
+function formatBrainNameOnly(
+  brain: BotBrain | undefined,
+  explicitLabel?: string,
+): string {
+  if (explicitLabel?.trim()) return safeText(explicitLabel, 48);
+  if (!brain) return "default brain";
+  const norm = normalizeBrain(brain);
+  if (norm.kind === "api") {
+    return safeText(
+      brainDisplayLabel({ kind: "api", providerId: norm.providerId }),
+      48,
+    );
+  }
+  return safeText(
+    brainDisplayLabel({
+      kind: "harness",
+      runtimeId: norm.runtimeId,
+      accountId: norm.accountId,
+    }),
+    48,
+  );
+}
+
+function formatProposedSpec(
+  targetBrain: BotBrain,
+  targetBrainLabel?: string,
+): string {
+  const norm = normalizeBrain(targetBrain);
+  const brainName = formatBrainNameOnly(norm, targetBrainLabel);
+  const model = norm.model ? safeText(norm.model, 64) : undefined;
+  const effort = norm.reasoning ? safeText(norm.reasoning, 24) : undefined;
+  if (model && effort) return `${model} (${effort}) on ${brainName}`;
+  if (model) return `${model} on ${brainName}`;
+  if (effort) return `${brainName} (${effort})`;
+  return brainName;
+}
+
+/**
+ * Enforces the "Downgrade Free, Upgrade / Cross-Brain Asks Approval" policy:
+ * - Same-brain `"same"` or `"downgrade"` -> always allowed automatically.
+ * - Same-brain `"upgrade"` or `"unknown_tier"` -> allowed when `allowSubtaskModels` is true;
+ *   otherwise requires explicit user approval naming the exact proposed brain, model, and effort.
+ * - `"cross_brain"` -> allowed when `allowOtherBrains` is true; otherwise requires explicit
+ *   user approval naming the exact proposed brain, model, and effort.
+ */
+export function evaluateTaskBrainGuardrail(
+  sourceBrain: BotBrain | undefined,
+  targetBrain: BotBrain,
+  guardrails: BrainSubtaskGuardrails,
+  opts: TaskBrainGuardrailOptions = {},
+): TaskBrainGuardrailDecision {
+  const direction = classifyBrainOverrideDirection(
+    sourceBrain,
+    targetBrain,
+    opts.priceTable,
+  );
+  if (direction.kind === "same" || direction.kind === "downgrade") {
+    return { action: "allow", direction };
+  }
+
+  const proposed = formatProposedSpec(targetBrain, opts.targetBrainLabel);
+  const titleSuffix = opts.taskTitle?.trim()
+    ? ` for task "${safeText(opts.taskTitle, 72)}"`
+    : " for this task";
+
+  if (direction.kind === "cross_brain") {
+    if (guardrails.allowOtherBrains) {
+      return { action: "allow", direction };
+    }
+    const fromName = sourceBrain
+      ? ` instead of ${formatBrainNameOnly(sourceBrain, opts.sourceBrainLabel)}`
+      : "";
+    return {
+      action: "require_approval",
+      kind: "cross_brain",
+      direction,
+      reason: direction.reason,
+      summary: `Use ${proposed}${fromName}${titleSuffix}`,
+    };
+  }
+
+  if (guardrails.allowSubtaskModels) {
+    return { action: "allow", direction };
+  }
+  return {
+    action: "require_approval",
+    kind: direction.kind,
+    direction,
+    reason: direction.reason,
+    summary: `Use ${proposed}${titleSuffix}`,
+  };
+}
+
+/**
+ * Resolves the source brain's `brainId` (`harness:<runtime>:<account>` or `api:<provider>`)
+ * used to look up per-brain subtask guardrails.
+ */
+export function resolvePrimaryBrainForGuardrail(
+  bot: Bot,
+  resolvePresetBrain?: (bot: Bot) => BotBrain | undefined,
+): BotBrain | undefined {
+  return resolveBotPrimaryBrain(bot, resolvePresetBrain);
 }

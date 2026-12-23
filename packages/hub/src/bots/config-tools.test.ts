@@ -218,6 +218,11 @@ const SAMPLE: Record<keyof typeof CONFIG_ACTIONS, Record<string, unknown>> = {
   "brain.backup.set": {
     brain: { kind: "api", providerId: "prv_sample", model: "mock-1" },
   },
+  "brain.subtaskGuardrails.set": {
+    brain: { kind: "api", providerId: "prv_sample" },
+    allowSubtaskModels: true,
+    allowOtherBrains: false,
+  },
   "runtime.install": { runtimeId: "codex" },
   "runtime.check": {},
   "runtime.account.rename": {
@@ -1389,5 +1394,137 @@ describe("OB-52: read_settings", () => {
     } else {
       expect(result.truncated).toBe(false);
     }
+  });
+
+  test("Boss read_settings reports per-brain guardrails and change_power updates brain.subtaskGuardrails.set with step-up", async () => {
+    const dispatched: Array<{
+      method: string;
+      params: Record<string, unknown>;
+      session?: string | undefined;
+    }> = [];
+    const providerId = newId("provider");
+    const tools = configTools({
+      isOwner: () => true,
+      dispatch: async (_userId, method, params, session) => {
+        dispatched.push({ method, params, session });
+        if (method === "brain.list") {
+          return {
+            brains: [
+              {
+                id: "harness:antigravity:default",
+                ref: {
+                  kind: "harness",
+                  runtimeId: "antigravity",
+                  accountId: "default",
+                },
+                label: "Antigravity",
+                ready: true,
+                allowSwarm: true,
+                allowSubtaskModels: true,
+                allowOtherBrains: false,
+                models: [{ id: "gemini-4-neon", reasoning: ["low", "high"] }],
+              },
+            ],
+          };
+        }
+        if (method === "brain.subtaskGuardrails.set") {
+          return {
+            brain: params.brain,
+            allowSubtaskModels: params.allowSubtaskModels ?? false,
+            allowOtherBrains: params.allowOtherBrains ?? false,
+          };
+        }
+        return {};
+      },
+      stepUpSession: (callId) =>
+        callId ? "step-up-session-digest" : undefined,
+      state: {
+        bot: () => null,
+        device: () => null,
+        provider: (_u, id) =>
+          id === providerId
+            ? ({
+                id: providerId,
+                userId: owner,
+                name: "OpenRouter",
+                kind: "openai-compatible",
+                auth: "api_key",
+                enabled: true,
+                models: ["deepseek/deepseek-r1"],
+                createdAt: 1,
+                updatedAt: 1,
+              } as never)
+            : null,
+        preset: () => null,
+        routine: () => null,
+        selections: () => ({}),
+        folderRoots: () => [],
+        person: () => null,
+        accountLabel: () => undefined,
+      },
+      user: () => null,
+      people: () => [],
+      devices: () => [],
+      runtimeEnabled: () => true,
+      audit: () => undefined,
+    });
+
+    const readTool = tools.find((t) => t.def.spec.name === READ_SETTINGS_TOOL);
+    const settingTool = tools.find(
+      (t) => t.def.spec.name === CHANGE_SETTING_TOOL,
+    );
+    const powerTool = tools.find((t) => t.def.spec.name === CHANGE_POWER_TOOL);
+    if (!readTool || !settingTool || !powerTool) {
+      throw new Error("missing Boss config tools");
+    }
+
+    const readRes = await readTool.run({ section: "brains" }, context());
+    expect(readRes.status).toBe("ok");
+    const snap = JSON.parse(readRes.output) as {
+      brains: Array<{
+        id: string;
+        allowSwarm: boolean;
+        allowSubtaskModels: boolean;
+        allowOtherBrains: boolean;
+      }>;
+    };
+    expect(snap.brains[0]).toMatchObject({
+      id: "harness:antigravity:default",
+      allowSwarm: true,
+      allowSubtaskModels: true,
+      allowOtherBrains: false,
+    });
+
+    const actionArgs = {
+      action: "brain.subtaskGuardrails.set",
+      params: {
+        brain: { kind: "api", providerId },
+        allowSubtaskModels: true,
+        allowOtherBrains: false,
+      },
+    };
+    expect(powerTool.summarize?.(actionArgs, owner)).toContain("OpenRouter");
+    expect(powerTool.summarize?.(actionArgs, owner)).toContain(
+      "allow other models on this brain for subtasks without asking",
+    );
+
+    // change_setting refuses because brain.subtaskGuardrails.set requires step-up
+    const deniedSetting = await settingTool.run(actionArgs, context());
+    expect(deniedSetting.status).toBe("error");
+    expect(deniedSetting.output).toContain("change_power");
+
+    // change_power succeeds with step-up session
+    const okPower = await powerTool.run(actionArgs, {
+      ...context(),
+      callId: newId("toolCall"),
+    });
+    expect(okPower.status).toBe("ok");
+    expect(
+      dispatched.some(
+        (d) =>
+          d.method === "brain.subtaskGuardrails.set" &&
+          d.session === "step-up-session-digest",
+      ),
+    ).toBe(true);
   });
 });

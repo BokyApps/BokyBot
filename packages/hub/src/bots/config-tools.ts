@@ -141,6 +141,7 @@ const RUNTIME_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   grok: "Grok",
+  antigravity: "Antigravity",
   opencode: "OpenCode",
   commandcode: "Command Code",
 };
@@ -536,6 +537,32 @@ export const CONFIG_ACTIONS = {
       ? "Clear the Hub default Backup brain"
       : `Use ${describeBrain(p.brain, s, u)} as the Hub default Backup brain`,
   ),
+  "brain.subtaskGuardrails.set": pwr(
+    "brain.subtaskGuardrails.set",
+    (p, s, u) => {
+      const b = objectOf(p.brain);
+      const target =
+        b.kind === "api"
+          ? providerNameOf(s, u, b.providerId)
+          : describeBrain(p.brain, s, u);
+      const changes: string[] = [];
+      if (typeof p.allowSubtaskModels === "boolean") {
+        changes.push(
+          p.allowSubtaskModels
+            ? "allow other models on this brain for subtasks without asking"
+            : "require approval for bigger/unknown models on this brain for subtasks",
+        );
+      }
+      if (typeof p.allowOtherBrains === "boolean") {
+        changes.push(
+          p.allowOtherBrains
+            ? "allow routing subtasks to other brains without asking"
+            : "require approval before routing subtasks to other brains",
+        );
+      }
+      return `On ${target}: ${changes.join(" and ") || "update subtask guardrails"}`;
+    },
+  ),
   "runtime.install": pwr(
     "runtime.install",
     (p) =>
@@ -928,6 +955,9 @@ async function snapshot(
       label: noEmail(brainLabel(b)),
       ready: b.ready,
       ...(b.reason !== undefined ? { reason: noEmail(b.reason) } : {}),
+      allowSwarm: b.allowSwarm === true,
+      allowSubtaskModels: b.allowSubtaskModels === true,
+      allowOtherBrains: b.allowOtherBrains === true,
       models: b.models.length,
     }));
   }

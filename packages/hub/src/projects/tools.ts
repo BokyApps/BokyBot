@@ -280,6 +280,49 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
         const b = botSuffix(a.bot);
         return `Spawn background task${b ? ` for ${b}` : ""}`;
       },
+      approvalFor: async (raw, ctx) => {
+        if (!offered(ctx.userId, ctx.bot)) return null;
+        const parsed = taskSpawnDef.params.safeParse(raw);
+        if (!parsed.success) return null;
+        const args = parsed.data;
+        if (
+          args.brain === undefined &&
+          args.model === undefined &&
+          args.reasoning === undefined
+        ) {
+          return null;
+        }
+        const bots = service.listBotsForUser(ctx.userId);
+        let targetBot: Bot;
+        if (args.bot !== undefined) {
+          const res = resolveBotRef(bots, args.bot);
+          if (!res.ok) return null;
+          targetBot = res.bot;
+        } else {
+          targetBot = bots.find((b) => b.id === ctx.bot.id) ?? ctx.bot;
+        }
+        const evaluated = await service.evaluateBrainOverrideGuardrail(
+          ctx.userId,
+          targetBot,
+          {
+            ...(args.brain !== undefined ? { brain: args.brain } : {}),
+            ...(args.model !== undefined ? { model: args.model } : {}),
+            ...(args.reasoning !== undefined
+              ? { reasoning: args.reasoning }
+              : {}),
+          },
+          args.title,
+          ctx.bot,
+        );
+        if (!evaluated.ok || !evaluated.guardrail) return null;
+        if (evaluated.guardrail.action === "require_approval") {
+          return {
+            alwaysAsk: true,
+            summary: evaluated.guardrail.summary,
+          };
+        }
+        return null;
+      },
       run: (raw, ctx) =>
         runTool(
           "task_spawn",
@@ -324,7 +367,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               args.model !== undefined ||
               args.reasoning !== undefined
             ) {
-              const resolved = await service.resolveBrainOverrideInput(
+              const evaluated = await service.evaluateBrainOverrideGuardrail(
                 ctx.userId,
                 targetBot,
                 {
@@ -334,14 +377,25 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                     ? { reasoning: args.reasoning }
                     : {}),
                 },
+                args.title,
+                ctx.bot,
               );
-              if (!resolved.ok) {
-                return toolError("invalid_params", resolved.error);
+              if (!evaluated.ok) {
+                return toolError("invalid_params", evaluated.error);
               }
-              if (resolved.brain) {
+              if (
+                evaluated.guardrail?.action === "require_approval" &&
+                ctx.approvedByUser !== true
+              ) {
+                return toolError(
+                  "approval_required",
+                  `Approval required before spawning this task: ${evaluated.guardrail.summary}`,
+                );
+              }
+              if (evaluated.brain) {
                 resolvedBrainOverride = {
-                  brain: resolved.brain,
-                  displayLabel: resolved.displayLabel,
+                  brain: evaluated.brain,
+                  displayLabel: evaluated.displayLabel,
                 };
               }
             }

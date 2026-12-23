@@ -45,6 +45,7 @@ import {
   botCount,
   ComputerUseToggle,
   ComputerUseTooltip,
+  SubtaskGuardrailsSection,
   SwarmToggle,
 } from "./brain-card.tsx";
 import { BrainLogo, harnessMark } from "./brain-logos.tsx";
@@ -150,7 +151,9 @@ export function shouldShowHarnessAccount({
     account.signIn === "signed-in" ||
     account.signIn === "refused" ||
     harness.mode === "api-key" ||
-    account.allowSwarm === true
+    account.allowSwarm === true ||
+    account.allowSubtaskModels === true ||
+    account.allowOtherBrains === true
   ) {
     return true;
   }
@@ -872,6 +875,39 @@ export function HarnessBrainCard({
             </button>
           ) : null}
         </div>
+        <SubtaskGuardrailsSection
+          allowSubtaskModels={account.allowSubtaskModels === true}
+          allowOtherBrains={account.allowOtherBrains === true}
+          disabled={busy}
+          onToggleModels={(next) =>
+            action(
+              () =>
+                client.request("brain.subtaskGuardrails.set", {
+                  brain: {
+                    kind: "harness",
+                    runtimeId,
+                    accountId: account.id,
+                  },
+                  allowSubtaskModels: next,
+                }),
+              "Couldn't update the subtask model setting.",
+            )
+          }
+          onToggleOtherBrains={(next) =>
+            action(
+              () =>
+                client.request("brain.subtaskGuardrails.set", {
+                  brain: {
+                    kind: "harness",
+                    runtimeId,
+                    accountId: account.id,
+                  },
+                  allowOtherBrains: next,
+                }),
+              "Couldn't update the cross-brain subtask setting.",
+            )
+          }
+        />
         {isApproval && !approvalUnavailable ? (
           <ApprovalModelPicker
             id={`approval-model-harness-${runtimeId}-${account.id}`}

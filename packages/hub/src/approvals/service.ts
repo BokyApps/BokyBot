@@ -1116,6 +1116,7 @@ export function createApprovals(options: ApprovalsOptions) {
     const { device, verdict } = evaluated;
     if (verdict.decision === "deny") return verdict;
     if (
+      !call.ignoreYolo &&
       evaluated.tier === "yolo" &&
       verdict.decision === "allow" &&
       !(call.deviceId !== undefined && device === null)

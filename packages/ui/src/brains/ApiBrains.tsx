@@ -34,6 +34,7 @@ import {
   botCount,
   ComputerUseToggle,
   ComputerUseTooltip,
+  SubtaskGuardrailsSection,
   SwarmToggle,
 } from "./brain-card.tsx";
 import { BrainLogo, providerMark } from "./brain-logos.tsx";
@@ -197,6 +198,18 @@ export function ApiBrainCard({
         onChanged();
       },
     );
+  const setSubtaskGuardrails = (
+    patch: { allowSubtaskModels?: boolean; allowOtherBrains?: boolean },
+    label: string,
+  ) =>
+    void guarded(`guardrails:${p.id}`, label, async () => {
+      if (!client.request) throw new Error("guardrails unavailable");
+      await client.request("brain.subtaskGuardrails.set", {
+        brain: { kind: "api", providerId: p.id },
+        ...patch,
+      });
+      onChanged();
+    });
   const enabled = p.models.filter((m) => modelEnabled(m, p.modelFilter));
   const approvalEligibleModels = enabled.filter(isApprovalChatModel);
   const approvalUnavailable =
@@ -503,6 +516,29 @@ export function ApiBrainCard({
             </button>
           ) : null}
         </div>
+        {owner ? (
+          <SubtaskGuardrailsSection
+            allowSubtaskModels={p.allowSubtaskModels === true}
+            allowOtherBrains={p.allowOtherBrains === true}
+            disabled={busy !== undefined}
+            onToggleModels={(next) =>
+              setSubtaskGuardrails(
+                { allowSubtaskModels: next },
+                next
+                  ? "allowing subtask model switching"
+                  : "requiring approval for subtask model upgrades",
+              )
+            }
+            onToggleOtherBrains={(next) =>
+              setSubtaskGuardrails(
+                { allowOtherBrains: next },
+                next
+                  ? "allowing cross-brain subtask routing"
+                  : "requiring approval for cross-brain subtasks",
+              )
+            }
+          />
+        ) : null}
         {editing ? (
           <div className="flex flex-col gap-2 rounded-card border border-border p-3">
             <KeyForm

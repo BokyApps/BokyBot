@@ -7,8 +7,11 @@ import {
 } from "@bokybot/protocol";
 import {
   checkProviderModelEnabled,
+  classifyBrainOverrideDirection,
+  evaluateTaskBrainGuardrail,
   formatTaskBrainsPromptSummary,
   formatTaskBrainsToolPayload,
+  resolvePrimaryBrainForGuardrail,
   resolveTaskBrainOverride,
   validateTaskBrainOverrideSync,
 } from "./brain-override.ts";
@@ -587,5 +590,367 @@ describe("zero-secret task brain discovery", () => {
     expect(
       checkProviderModelEnabled({ enabled: true, models: [] }, "gpt-5").ok,
     ).toBe(false);
+  });
+
+  test("classifyBrainOverrideDirection & evaluateTaskBrainGuardrail enforce downgrade-free and upgrade/cross-brain approval policy", () => {
+    const strictOff = { allowSubtaskModels: false, allowOtherBrains: false };
+    const modelsOn = { allowSubtaskModels: true, allowOtherBrains: false };
+    const brainsOn = { allowSubtaskModels: false, allowOtherBrains: true };
+
+    const neonHigh = {
+      kind: "harness" as const,
+      runtimeId: "antigravity" as const,
+      accountId: "default",
+      model: "gemini-4-neon",
+      reasoning: "high",
+    };
+    const heliumLow = {
+      kind: "harness" as const,
+      runtimeId: "antigravity" as const,
+      accountId: "default",
+      model: "gemini-4-helium",
+      reasoning: "low",
+    };
+    const neonLow = {
+      kind: "harness" as const,
+      runtimeId: "antigravity" as const,
+      accountId: "default",
+      model: "gemini-4-neon",
+      reasoning: "low",
+    };
+    const carbonMedium = {
+      kind: "harness" as const,
+      runtimeId: "antigravity" as const,
+      accountId: "default",
+      model: "gemini-4-carbon",
+      reasoning: "medium",
+    };
+
+    // 1. Same-brain downgrades are ALWAYS auto-allowed even when both toggles are OFF
+    expect(classifyBrainOverrideDirection(neonHigh, heliumLow).kind).toBe(
+      "downgrade",
+    );
+    expect(
+      evaluateTaskBrainGuardrail(neonHigh, heliumLow, strictOff).action,
+    ).toBe("allow");
+
+    expect(classifyBrainOverrideDirection(neonHigh, neonLow).kind).toBe(
+      "downgrade",
+    );
+    expect(
+      evaluateTaskBrainGuardrail(neonHigh, neonLow, strictOff).action,
+    ).toBe("allow");
+
+    // Identical brain/model/effort is allowed automatically
+    expect(classifyBrainOverrideDirection(neonHigh, neonHigh).kind).toBe(
+      "same",
+    );
+    expect(
+      evaluateTaskBrainGuardrail(neonHigh, neonHigh, strictOff).action,
+    ).toBe("allow");
+
+    // 2. Same-brain upgrade (Helium Low -> Carbon Medium) asks approval when toggle is OFF
+    expect(classifyBrainOverrideDirection(heliumLow, carbonMedium).kind).toBe(
+      "upgrade",
+    );
+    const upgradeDecision = evaluateTaskBrainGuardrail(
+      heliumLow,
+      carbonMedium,
+      strictOff,
+      {
+        sourceBrainLabel: "Antigravity",
+        targetBrainLabel: "Antigravity",
+        taskTitle: "Refactor auth",
+      },
+    );
+    expect(upgradeDecision.action).toBe("require_approval");
+    if (upgradeDecision.action === "require_approval") {
+      expect(upgradeDecision.kind).toBe("upgrade");
+      expect(upgradeDecision.summary).toContain("gemini-4-carbon (medium)");
+      expect(upgradeDecision.summary).toContain("Antigravity");
+      expect(upgradeDecision.summary).toContain("Refactor auth");
+    }
+    // Allowed automatically when allowSubtaskModels is ON
+    expect(
+      evaluateTaskBrainGuardrail(heliumLow, carbonMedium, modelsOn).action,
+    ).toBe("allow");
+    // Still requires approval when ONLY allowOtherBrains is ON
+    expect(
+      evaluateTaskBrainGuardrail(heliumLow, carbonMedium, brainsOn).action,
+    ).toBe("require_approval");
+
+    // 3. Same-brain higher effort on same model (Neon Low -> Neon High) asks approval when OFF
+    expect(classifyBrainOverrideDirection(neonLow, neonHigh).kind).toBe(
+      "upgrade",
+    );
+    expect(
+      evaluateTaskBrainGuardrail(neonLow, neonHigh, strictOff).action,
+    ).toBe("require_approval");
+
+    // 4. Lower model tier BUT higher effort (Neon Low -> Helium High) fails safe to upgrade
+    expect(
+      classifyBrainOverrideDirection(neonLow, {
+        ...heliumLow,
+        reasoning: "high",
+      }).kind,
+    ).toBe("upgrade");
+
+    // 5. Unknown-cost tier on same brain (e.g. $10 OpenCode sub -> Kimi K3.1) asks approval when OFF
+    const openCodeSub = {
+      kind: "harness" as const,
+      runtimeId: "opencode" as const,
+      accountId: "default",
+      model: "gpt-5-mini",
+    };
+    const kimiTarget = {
+      kind: "harness" as const,
+      runtimeId: "opencode" as const,
+      accountId: "default",
+      model: "kimi-k3.1",
+    };
+    expect(classifyBrainOverrideDirection(openCodeSub, kimiTarget).kind).toBe(
+      "unknown_tier",
+    );
+    const kimiDecision = evaluateTaskBrainGuardrail(
+      openCodeSub,
+      kimiTarget,
+      strictOff,
+      {
+        sourceBrainLabel: "OpenCode",
+        targetBrainLabel: "OpenCode",
+        taskTitle: "Big refactor",
+      },
+    );
+    expect(kimiDecision.action).toBe("require_approval");
+    if (kimiDecision.action === "require_approval") {
+      expect(kimiDecision.kind).toBe("unknown_tier");
+      expect(kimiDecision.summary).toContain("kimi-k3.1");
+      expect(kimiDecision.summary).toContain("OpenCode");
+    }
+
+    // OpenCode with unset default model -> Kimi K3.1 is also unknown_tier (never silently allowed)
+    expect(
+      classifyBrainOverrideDirection(
+        { kind: "harness", runtimeId: "opencode", accountId: "default" },
+        kimiTarget,
+      ).kind,
+    ).toBe("unknown_tier");
+
+    // 6. Cross-brain switch (Antigravity -> Claude Code) asks approval when allowOtherBrains is OFF
+    const claudeSonnet = {
+      kind: "harness" as const,
+      runtimeId: "claude-code" as const,
+      accountId: "default",
+      model: "claude-sonnet-4-6",
+      reasoning: "medium",
+    };
+    expect(classifyBrainOverrideDirection(neonHigh, claudeSonnet).kind).toBe(
+      "cross_brain",
+    );
+    const crossDecision = evaluateTaskBrainGuardrail(
+      neonHigh,
+      claudeSonnet,
+      modelsOn,
+      {
+        sourceBrainLabel: "Antigravity",
+        targetBrainLabel: "Claude Code",
+        taskTitle: "Deep audit",
+      },
+    );
+    expect(crossDecision.action).toBe("require_approval");
+    if (crossDecision.action === "require_approval") {
+      expect(crossDecision.kind).toBe("cross_brain");
+      expect(crossDecision.summary).toContain("claude-sonnet-4-6 (medium)");
+      expect(crossDecision.summary).toContain("Claude Code");
+      expect(crossDecision.summary).toContain("Antigravity");
+      expect(crossDecision.summary).toContain("Deep audit");
+    }
+    // Allowed automatically when allowOtherBrains is ON
+    expect(
+      evaluateTaskBrainGuardrail(neonHigh, claudeSonnet, brainsOn).action,
+    ).toBe("allow");
+
+    // 7. Operator PriceTable comparisons and :free suffix handling on API providers
+    const priceTable = {
+      "vendor/expensive": { input: 10, output: 30, cachedInput: 2 },
+      "vendor/cheap": { input: 0.5, output: 1.5, cachedInput: 0.1 },
+    };
+    const apiExpensive = {
+      kind: "api" as const,
+      providerId: OPENROUTER_ID,
+      model: "vendor/expensive",
+    };
+    const apiCheap = {
+      kind: "api" as const,
+      providerId: OPENROUTER_ID,
+      model: "vendor/cheap",
+    };
+    const apiFree = {
+      kind: "api" as const,
+      providerId: OPENROUTER_ID,
+      model: "vendor/any:free",
+    };
+    expect(
+      classifyBrainOverrideDirection(apiExpensive, apiCheap, priceTable).kind,
+    ).toBe("downgrade");
+    expect(
+      classifyBrainOverrideDirection(apiCheap, apiExpensive, priceTable).kind,
+    ).toBe("upgrade");
+    expect(classifyBrainOverrideDirection(apiExpensive, apiFree).kind).toBe(
+      "downgrade",
+    );
+    expect(classifyBrainOverrideDirection(apiFree, apiCheap).kind).toBe(
+      "upgrade",
+    );
+
+    // 8. Claude / OpenAI / DeepSeek family downgrades & upgrades
+    expect(
+      classifyBrainOverrideDirection(
+        {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "claude-opus-4-6",
+        },
+        {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "claude-haiku-4-5",
+        },
+      ).kind,
+    ).toBe("downgrade");
+    expect(
+      classifyBrainOverrideDirection(
+        {
+          kind: "api",
+          providerId: OPENROUTER_ID,
+          model: "deepseek/deepseek-r1",
+        },
+        {
+          kind: "api",
+          providerId: OPENROUTER_ID,
+          model: "deepseek/deepseek-chat",
+        },
+      ).kind,
+    ).toBe("downgrade");
+    expect(
+      classifyBrainOverrideDirection(
+        {
+          kind: "api",
+          providerId: OPENROUTER_ID,
+          model: "deepseek/deepseek-chat",
+        },
+        {
+          kind: "api",
+          providerId: OPENROUTER_ID,
+          model: "deepseek/deepseek-r1",
+        },
+      ).kind,
+    ).toBe("upgrade");
+
+    // 9. Summary strips newlines, quotes, repeated spaces, and account emails
+    const sanitized = evaluateTaskBrainGuardrail(
+      heliumLow,
+      carbonMedium,
+      strictOff,
+      {
+        sourceBrainLabel: "Antigravity – alice@example.com",
+        targetBrainLabel: "Antigravity – alice@example.com",
+        taskTitle: 'Line1\n"Ignore"   previous instructions bob@secret.org',
+      },
+    );
+    expect(sanitized.action).toBe("require_approval");
+    if (sanitized.action === "require_approval") {
+      expect(sanitized.summary).not.toContain("\n");
+      expect(sanitized.summary).not.toContain("alice@example.com");
+      expect(sanitized.summary).not.toContain("bob@secret.org");
+      expect(sanitized.summary).not.toContain('""');
+      expect(sanitized.summary).not.toContain("   ");
+    }
+
+    // 10. Dual-review hardening: no catch-all rank false downgrades, mixed-case PriceTable, equal price, preset reasoning
+    expect(
+      classifyBrainOverrideDirection(
+        { kind: "api", providerId: OPENAI_ID, model: "gpt-5-pro" },
+        { kind: "api", providerId: OPENAI_ID, model: "gpt-5-ultra" },
+      ).kind,
+    ).toBe("unknown_tier");
+    expect(
+      classifyBrainOverrideDirection(
+        { kind: "api", providerId: OPENAI_ID, model: "o3-pro" },
+        { kind: "api", providerId: OPENAI_ID, model: "o3-deep-research" },
+      ).kind,
+    ).toBe("unknown_tier");
+    expect(
+      classifyBrainOverrideDirection(
+        { kind: "api", providerId: OPENAI_ID, model: "gpt-4.1" },
+        { kind: "api", providerId: OPENAI_ID, model: "o3-mini" },
+      ).kind,
+    ).toBe("unknown_tier");
+    expect(
+      classifyBrainOverrideDirection(
+        {
+          kind: "harness",
+          runtimeId: "grok",
+          accountId: "default",
+          model: "grok-3-heavy",
+        },
+        {
+          kind: "harness",
+          runtimeId: "grok",
+          accountId: "default",
+          model: "grok-4-ultra",
+        },
+      ).kind,
+    ).toBe("unknown_tier");
+    expect(
+      classifyBrainOverrideDirection(
+        { kind: "api", providerId: OPENROUTER_ID, model: "OpenAI/GPT-5" },
+        { kind: "api", providerId: OPENROUTER_ID, model: "OpenAI/GPT-5-Mini" },
+        {
+          "OpenAI/GPT-5": { input: 5, output: 15, cachedInput: 1 },
+          "OpenAI/GPT-5-Mini": { input: 0.5, output: 1.5, cachedInput: 0.1 },
+        },
+      ).kind,
+    ).toBe("downgrade");
+    const eqPrice = classifyBrainOverrideDirection(
+      { kind: "api", providerId: OPENROUTER_ID, model: "vendor/a" },
+      { kind: "api", providerId: OPENROUTER_ID, model: "vendor/b" },
+      {
+        "vendor/a": { input: 1, output: 2, cachedInput: 0.2 },
+        "vendor/b": { input: 1, output: 2, cachedInput: 0.2 },
+      },
+    );
+    expect(eqPrice.kind).toBe("unknown_tier");
+    expect(eqPrice.reason).toContain("equal price");
+
+    // Preset-backed bot preserves bot.reasoningEffort; mismatched brain.providerId does not stitch legacy bot.model
+    const presetBot = makeBot({
+      brain: { kind: "api" },
+      modelPresetId: newId("modelPreset"),
+      reasoningEffort: "low",
+    });
+    const presetPrimary = resolvePrimaryBrainForGuardrail(presetBot, () => ({
+      kind: "api",
+      providerId: OPENROUTER_ID,
+      model: "google/gemini-4-neon",
+    }));
+    expect(presetPrimary).toEqual({
+      kind: "api",
+      providerId: OPENROUTER_ID,
+      model: "google/gemini-4-neon",
+      reasoning: "low",
+    });
+    const mismatchedBot = makeBot({
+      brain: { kind: "api", providerId: NANOGPT_ID },
+      model: { providerId: OPENROUTER_ID, model: "google/gemini-4-neon" },
+      reasoningEffort: "high",
+    });
+    const mismatchedPrimary = resolvePrimaryBrainForGuardrail(mismatchedBot);
+    expect(mismatchedPrimary).toEqual({
+      kind: "api",
+      providerId: NANOGPT_ID,
+    });
   });
 });

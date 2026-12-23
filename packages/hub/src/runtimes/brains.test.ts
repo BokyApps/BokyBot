@@ -1083,3 +1083,175 @@ test("brain.backup.get and brain.backup.set persist Hub default backup brain, re
   });
   expect((await h.call("brain.backup.get", {})).brain).toBeNull();
 });
+
+test("brain.subtaskGuardrails.set persists both toggles independently, preserves allowSwarm, audits, enforces owner-only, and projects onto BrainView", async () => {
+  const h = setup([ready("antigravity"), ready("claude-code")]);
+  const apiRef = {
+    kind: "api" as const,
+    providerId: h.owner.provider.id as ProviderId,
+  };
+  const agyRef = {
+    kind: "harness" as const,
+    runtimeId: "antigravity" as const,
+    accountId: "default",
+  };
+
+  // Safe conservative defaults: both toggles off
+  expect(
+    h.storage.runtimeSettings.subtaskGuardrails("harness:antigravity:default"),
+  ).toEqual({
+    allowSubtaskModels: false,
+    allowOtherBrains: false,
+  });
+
+  // Enable allowSwarm first to prove guardrail updates preserve it
+  await h.call("brain.swarm.set", { brain: agyRef, allowSwarm: true });
+
+  // Non-owner is refused
+  const memberErr = await h.failure(() =>
+    h.call(
+      "brain.subtaskGuardrails.set",
+      { brain: agyRef, allowSubtaskModels: true },
+      h.member.user.id,
+    ),
+  );
+  expect(memberErr.code).toBe(ErrorCode.Forbidden);
+
+  // Foreign/missing provider, invalid runtimeId, and unknown account are refused
+  const missingErr = await h.failure(() =>
+    h.call("brain.subtaskGuardrails.set", {
+      brain: {
+        kind: "api",
+        providerId: h.member.provider.id as ProviderId,
+      },
+      allowOtherBrains: true,
+    }),
+  );
+  expect(missingErr.code).toBe(ErrorCode.NotFound);
+
+  const badRuntimeErr = await h.failure(() =>
+    h.call("brain.subtaskGuardrails.set", {
+      brain: {
+        kind: "harness",
+        runtimeId: "acp:other",
+        accountId: "default",
+      },
+      allowSubtaskModels: true,
+    }),
+  );
+  expect(badRuntimeErr.code).toBe(ErrorCode.InvalidParams);
+
+  const missingAcctErr = await h.failure(() =>
+    h.call("brain.subtaskGuardrails.set", {
+      brain: {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "a-missing",
+      },
+      allowSubtaskModels: true,
+    }),
+  );
+  expect(missingAcctErr.code).toBe(ErrorCode.NotFound);
+
+  // Partial toggle 1: allowSubtaskModels = true
+  expect(
+    await h.call("brain.subtaskGuardrails.set", {
+      brain: agyRef,
+      allowSubtaskModels: true,
+    }),
+  ).toEqual({
+    brain: agyRef,
+    allowSubtaskModels: true,
+    allowOtherBrains: false,
+  });
+  expect(
+    h.storage.runtimeSettings.allowSwarm("harness:antigravity:default"),
+  ).toBe(true);
+
+  // Partial toggle 2: allowOtherBrains = true preserves allowSubtaskModels = true
+  expect(
+    await h.call("brain.subtaskGuardrails.set", {
+      brain: agyRef,
+      allowOtherBrains: true,
+    }),
+  ).toEqual({
+    brain: agyRef,
+    allowSubtaskModels: true,
+    allowOtherBrains: true,
+  });
+
+  // API brain toggle works too
+  expect(
+    await h.call("brain.subtaskGuardrails.set", {
+      brain: apiRef,
+      allowSubtaskModels: true,
+    }),
+  ).toEqual({
+    brain: apiRef,
+    allowSubtaskModels: true,
+    allowOtherBrains: false,
+  });
+
+  // Projected onto brain.list BrainView
+  const listed = await h.call("brain.list", {});
+  const agyView = listed.brains.find(
+    (b) => b.id === "harness:antigravity:default",
+  );
+  expect(agyView?.allowSwarm).toBe(true);
+  expect(agyView?.allowSubtaskModels).toBe(true);
+  expect(agyView?.allowOtherBrains).toBe(true);
+
+  // Turn off allowSubtaskModels while preserving allowOtherBrains
+  expect(
+    await h.call("brain.subtaskGuardrails.set", {
+      brain: agyRef,
+      allowSubtaskModels: false,
+    }),
+  ).toEqual({
+    brain: agyRef,
+    allowSubtaskModels: false,
+    allowOtherBrains: true,
+  });
+
+  // Audit entries recorded
+  const audits = h.storage.audit.list(h.owner.user.id, {
+    kind: "brain.subtask_guardrails",
+  });
+  expect(audits.length).toBeGreaterThanOrEqual(4);
+
+  // Step-up metadata: widening vs narrowing directional predicate
+  const { DIRECTIONAL_STEP_UP, STEP_UP_METHODS } = await import(
+    "../accounts/step-up.ts"
+  );
+  expect(STEP_UP_METHODS as readonly string[]).toContain(
+    "brain.subtaskGuardrails.set",
+  );
+  const directional = DIRECTIONAL_STEP_UP["brain.subtaskGuardrails.set"];
+  expect(directional).toBeDefined();
+  const fakeConn = {} as never;
+  expect(directional?.(fakeConn, { allowSubtaskModels: true }, undefined)).toBe(
+    true,
+  );
+  expect(directional?.(fakeConn, { allowOtherBrains: true }, undefined)).toBe(
+    true,
+  );
+  expect(
+    directional?.(
+      fakeConn,
+      { allowSubtaskModels: false, allowOtherBrains: true },
+      undefined,
+    ),
+  ).toBe(true);
+  expect(
+    directional?.(fakeConn, { allowSubtaskModels: false }, undefined),
+  ).toBe(false);
+  expect(
+    directional?.(
+      fakeConn,
+      { allowSubtaskModels: false, allowOtherBrains: false },
+      undefined,
+    ),
+  ).toBe(false);
+  // Malformed/empty patch fails closed to widening
+  expect(directional?.(fakeConn, {}, undefined)).toBe(true);
+});
