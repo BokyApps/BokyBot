@@ -645,6 +645,7 @@ body {
 /* U-12: a pixel avatar's current frame (`BotAvatar.tsx`), scaled without smoothing. */
 .pixel-sprite {
   background-size: 100% 100%;
+  background-position: center;
   background-repeat: no-repeat;
   image-rendering: pixelated;
 }
@@ -1597,6 +1598,7 @@ dialog::backdrop {
   .sidebar-bot-avatar {
     width: 2.375rem;
     height: 2.375rem;
+    background-size: 32px 32px;
   }
   .sidebar-bot-dot {
     width: 0.75rem;
@@ -1675,6 +1677,7 @@ dialog::backdrop {
   .chat-msg-avatar {
     width: 2.375rem;
     height: 2.375rem;
+    background-size: 32px 32px;
   }
   .pixel-bubble {
     padding: 0.5rem 0.75rem;

@@ -7,13 +7,20 @@ import { BotFields } from "@bokybot/protocol";
 import {
   avatarParts,
   BASE,
+  BEARDS,
   badgeFrameUrl,
   decode,
+  EYES,
   encode,
   FPS,
+  frameGrid,
   frameUrl,
+  HAIRS,
+  MOUTHS,
+  type Parts,
   PRESETS,
   STATES,
+  stateFrame,
   still,
   userAvatar,
 } from "./pixel-avatar.ts";
@@ -243,6 +250,224 @@ describe("a user's avatar", () => {
       expect(BotFields.safeParse({ name: "x", avatar: key }).success).toBe(
         true,
       );
+    }
+  });
+});
+
+const hexAt = (
+  grid: readonly (readonly [number, number, number] | undefined)[],
+  x: number,
+  y: number,
+) => {
+  const c = grid[y * 32 + x];
+  return c
+    ? `#${((1 << 24) | (c[0] << 16) | (c[1] << 8) | c[2]).toString(16).slice(1)}`
+    : undefined;
+};
+
+const gridSignature = (
+  grid: readonly (readonly [number, number, number] | undefined)[],
+) => grid.map((c) => (c ? `${c[0]},${c[1]},${c[2]}` : "")).join("|");
+
+describe("visual regression invariants", () => {
+  const robotBase: Parts = { ...BASE, robot: 1, eyec: "blue" };
+
+  test("all 6 robot mouth options render distinct LED expressions, plus animated talking EQ and red error wobble", () => {
+    const mouthFrames = MOUTHS.map((m) =>
+      gridSignature(frameGrid({ ...robotBase, mouth: m.k }, "idle", 0, true)),
+    );
+    expect(new Set(mouthFrames).size).toBe(MOUTHS.length);
+
+    // Talking animates multiple distinct equalizer levels on robots.
+    const eqFrames = new Set(
+      [0, 1, 2, 3, 4, 5].map((f) =>
+        gridSignature(frameGrid(robotBase, "talking", f, false)),
+      ),
+    );
+    expect(eqFrames.size).toBeGreaterThanOrEqual(3);
+
+    // Error state lights a red wobble waveform inside the LED mouth (y=20..22 design -> 23..25 final).
+    const errGrid = frameGrid(robotBase, "error", 2, false);
+    const mouthRed = [];
+    for (let y = 23; y <= 25; y++)
+      for (let x = 12; x <= 19; x++)
+        if (hexAt(errGrid, x, y) === "#ff5a4d") mouthRed.push([x, y]);
+    expect(mouthRed.length).toBeGreaterThanOrEqual(4);
+  });
+
+  test("all 8 robot eye styles are distinct and error X eyes stay strictly inside the dark sockets", () => {
+    const eyeFrames = EYES.map((e) =>
+      gridSignature(frameGrid({ ...robotBase, eyes: e.k }, "idle", 0, true)),
+    );
+    expect(new Set(eyeFrames).size).toBe(EYES.length);
+
+    const errGrid = frameGrid(robotBase, "error", 2, false);
+    const isSocket = (x: number, y: number) =>
+      y >= 17 && y <= 20 && ((x >= 10 && x <= 13) || (x >= 18 && x <= 21));
+    for (let y = 14; y <= 22; y++) {
+      for (let x = 7; x <= 24; x++) {
+        const h = hexAt(errGrid, x, y);
+        if (h === "#ff5a4d" || h === "#d9382e") {
+          expect(isSocket(x, y)).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("every hairstyle is distinct, curly afro covers the crown/forehead, and long hair is open under the chin", () => {
+    const hairFrames = HAIRS.map((h) =>
+      gridSignature(frameGrid({ ...BASE, hair: h.k }, "idle", 0, true)),
+    );
+    expect(new Set(hairFrames).size).toBe(HAIRS.length);
+
+    // Afro must have no bare honey skin across the forehead/crown (design y=4..8 -> final y=7..11).
+    const afroGrid = frameGrid(
+      { ...BASE, hair: "afro", skin: "honey" },
+      "idle",
+      0,
+      true,
+    );
+    const honeyColors = new Set(["#6b3522", "#d08a5c", "#eaa874", "#f9c896"]);
+    for (let y = 7; y <= 11; y++) {
+      for (let x = 9; x <= 22; x++) {
+        expect(honeyColors.has(hexAt(afroGrid, x, y) ?? "")).toBe(false);
+      }
+    }
+
+    // Long hair must leave transparent open space beneath the chin (design y=26..27 -> final y=29..30).
+    const longGrid = frameGrid({ ...BASE, hair: "long" }, "idle", 0, true);
+    for (let y = 29; y <= 30; y++) {
+      for (let x = 12; x <= 19; x++) {
+        expect(hexAt(longGrid, x, y)).toBeUndefined();
+      }
+    }
+  });
+
+  test("all 6 mouth expressions remain distinct with every facial hair style, and grin keeps visible teeth", () => {
+    for (const b of BEARDS) {
+      const signatures = MOUTHS.map((m) =>
+        gridSignature(
+          frameGrid(
+            { ...BASE, beard: b.k, beardc: "espresso", mouth: m.k },
+            "idle",
+            0,
+            true,
+          ),
+        ),
+      );
+      expect(new Set(signatures).size).toBe(MOUTHS.length);
+      const grinSvg = svgOf(
+        frameUrl(
+          { ...BASE, beard: b.k, beardc: "espresso", mouth: "grin" },
+          "idle",
+          0,
+          true,
+        ),
+      );
+      expect(grinSvg).toContain('fill="#fff4e6"');
+    }
+  });
+
+  test("eyebrows remain visible over bangs, beanies, and visors in thinking and review states", () => {
+    const cases: Parts[] = [
+      { ...BASE, hair: "sidepart", hairc: "black" },
+      { ...BASE, hair: "crop", hat: "beanie", hatc: "navy" },
+      { ...BASE, hair: "crop", hat: "visor", hatc: "yellow" },
+    ];
+    for (const base of cases) {
+      for (const st of ["thinking", "review"] as const) {
+        const withoutBrows = gridSignature(
+          frameGrid({ ...base, brows: "none" }, st, 0, true),
+        );
+        const withBrows = gridSignature(
+          frameGrid({ ...base, brows: "thick" }, st, 0, true),
+        );
+        expect(withBrows).not.toBe(withoutBrows);
+      }
+    }
+  });
+
+  test("eyewear and extras respect geometry boundaries (square glare, patch strap, monocle chain, clips/earrings)", () => {
+    // Square glasses right lens glare sits on glass interior (18, 15 -> final 18, 18), not frame (17, 18).
+    const sqGrid = frameGrid({ ...BASE, eyewear: "square" }, "idle", 0, true);
+    expect(hexAt(sqGrid, 17, 18)).toBe("#3b2a22");
+    expect(hexAt(sqGrid, 18, 18)).not.toBe("#3b2a22");
+
+    // Eye-patch strap never pokes outside x=7..24 on robot or bald heads.
+    for (const p of [
+      { ...robotBase, eyewear: "patch" },
+      { ...BASE, hair: "bald", eyewear: "patch" },
+    ]) {
+      const g = frameGrid(p, "idle", 0, true);
+      expect(hexAt(g, 25, 12)).toBeUndefined(); // design (25, 9)
+      expect(hexAt(g, 6, 16)).toBeUndefined(); // design (6, 13)
+    }
+
+    // Monocle chain stays inside cheek/jaw without floating pixels at design x>=24, y>=22 (final y>=25).
+    const monoGrid = frameGrid(
+      { ...BASE, eyewear: "monocle" },
+      "idle",
+      0,
+      true,
+    );
+    for (let y = 25; y <= 28; y++) {
+      for (let x = 24; x <= 26; x++) {
+        expect(hexAt(monoGrid, x, y)).toBeUndefined();
+      }
+    }
+
+    // Hair clips and earrings are skipped on robots; hair clip is skipped on bald heads.
+    expect(
+      gridSignature(
+        frameGrid({ ...robotBase, starclip: 1, earring: 1 }, "idle", 0, true),
+      ),
+    ).toBe(gridSignature(frameGrid(robotBase, "idle", 0, true)));
+    expect(
+      gridSignature(
+        frameGrid({ ...BASE, hair: "bald", starclip: 1 }, "idle", 0, true),
+      ),
+    ).toBe(
+      gridSignature(frameGrid({ ...BASE, hair: "bald" }, "idle", 0, true)),
+    );
+  });
+
+  test("animated frames keep full avatar height/width inside 32x32 bounds and reduced motion stays grounded on done", () => {
+    const stressParts: Parts[] = [
+      ...PRESETS.map((p) => p.s),
+      { ...BASE, hat: "party", hatc: "pink" },
+      { ...robotBase, antenna: 1 },
+      { ...robotBase, hat: "straw", antenna: 1 },
+      { ...BASE, hair: "afro" },
+      { ...BASE, hair: "bun" },
+      { ...BASE, hair: "mohawk" },
+      { ...BASE, hair: "long" },
+      { ...BASE, beard: "beard" },
+      { ...BASE, hat: "bandana", hatc: "red" },
+      { ...BASE, hat: "phones", hatc: "teal" },
+    ];
+
+    const nonEmptyCount = (
+      g: readonly (readonly [number, number, number] | undefined)[],
+    ) => g.filter((c) => c !== undefined).length;
+
+    for (const p of stressParts) {
+      // Reduced motion on done must not freeze mid-hop.
+      expect(stateFrame("done", p, 0, true).dy).toBe(0);
+      expect(stateFrame("listening", p, 0, false).shear).toBe(0);
+
+      // Idle breathing (frame 8) must never drop pixels off the bottom edge.
+      const idle0 = frameGrid(p, "idle", 0, false);
+      const idle8 = frameGrid(p, "idle", 8, false);
+      expect(nonEmptyCount(idle8)).toBe(nonEmptyCount(idle0));
+
+      // Done peak hop (frame 3) has check+sparkle overlays added, so head pixels must never clip off top;
+      // check that the top row never loses the avatar's own top outline when shifted.
+      const done3 = frameGrid(p, "done", 3, false);
+      expect(nonEmptyCount(done3)).toBeGreaterThanOrEqual(nonEmptyCount(idle0));
+
+      // Listening lean (frame 1) must never lose pixels off the right edge (e.g. bandana knot).
+      const lis1 = frameGrid(p, "listening", 1, false);
+      expect(nonEmptyCount(lis1)).toBeGreaterThanOrEqual(nonEmptyCount(idle0));
     }
   });
 });

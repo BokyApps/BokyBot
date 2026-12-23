@@ -91,25 +91,32 @@ interface PaintOpts {
   px?: readonly Pt[] | undefined;
   tex?: Tex | null | undefined;
   top?: boolean | undefined;
+  /** Combined silhouette mask for seamless shading across connected parts (e.g. front+back hair). */
+  ctx?: Mask | undefined;
 }
 /* paint a mask with a 4-shade material [outline, shade, base, light], light from the top-left.
    auto: outline on the mask's own edge.  outer: fill, then outline just outside.  flat: fill only. */
 function paint(B: Grid, m: Mask | undefined, mat: Mat, o: PaintOpts = {}) {
   if (!m?.size) return;
-  const has = (x: number, y: number) => ok(x, y) && m.has(kxy(x, y));
+  const ref = o.ctx ?? m;
+  const has = (x: number, y: number) => ok(x, y) && ref.has(kxy(x, y));
   let x0 = 99;
   let x1 = -99;
   let y0 = 99;
   let y1 = -99;
+  for (const k of ref) {
+    const x = k % N;
+    const y = (k - x) / N - DY;
+    x0 = Math.min(x0, x);
+    x1 = Math.max(x1, x);
+    y0 = Math.min(y0, y);
+    y1 = Math.max(y1, y);
+  }
   const list: [number, number][] = [];
   for (const k of m) {
     const x = k % N;
     const y = (k - x) / N - DY;
     list.push([x, y]);
-    x0 = Math.min(x0, x);
-    x1 = Math.max(x1, x);
-    y0 = Math.min(y0, y);
-    y1 = Math.max(y1, y);
   }
   const cx = (x0 + x1) / 2;
   const cy = (y0 + y1) / 2;
@@ -251,11 +258,16 @@ const EARS = mk([[15, 6, 7], [16, 5, 7], [17, 5, 7], [18, 6, 7]]);
 // biome-ignore format: pixel data, one part per line as in the POC
 const ROBOT = mk([[5, 10, 15], [6, 8, 15], ...rowsFrom(7, 23, 7, 15), [24, 8, 15], [25, 10, 15]]);
 // biome-ignore format: pixel data, one part per line as in the POC
-const BOLTS = mk([[14, 5, 6], [15, 4, 6], [16, 4, 6], [17, 4, 6], [18, 5, 6]]);
+const BOLTS = mk([[14, 5, 7], [15, 4, 7], [16, 4, 7], [17, 4, 7], [18, 5, 7]]);
 // biome-ignore format: pixel data, one part per line as in the POC
-const SOCKETS = mk([[14, 11, 12], [15, 10, 13], [16, 10, 13], [17, 11, 12]]);
-// biome-ignore format: pixel data, one part per line as in the POC
-const GRILLE = mk([[20, 12, 15], [21, 12, 15], [22, 12, 15]]);
+const SOCKETS = mk(rowsFrom(14, 17, 10, 13));
+const afroTex: Tex = (x, y) => {
+  const cx = x >> 1;
+  const cy = y >> 1;
+  if ((cx + cy) % 3 === 0 && (x & 1) === 1 && (y & 1) === 1) return "s";
+  if ((cx * 2 + cy) % 4 === 1 && (x & 1) === 0 && (y & 1) === 0) return "l";
+  return null;
+};
 
 interface Hair extends Opt {
   front?: Mask;
@@ -264,6 +276,7 @@ interface Hair extends Opt {
   px?: readonly Pt[];
   bpx?: readonly Pt[];
   btex?: Tex;
+  ftex?: Tex;
   ftop?: boolean;
 }
 // biome-ignore format: pixel data, one part per line as in the POC
@@ -278,29 +291,29 @@ export const HAIRS: readonly Hair[] = [
     front: union(mk([[1, 10, 10, 14, 15], [2, 9, 11, 13, 15], [3, 9, 15], [4, 8, 15], [5, 7, 15], [6, 6, 15], [7, 5, 15], [8, 5, 15], [9, 6, 15], [10, 6, 15], [11, 6, 15], [12, 6, 8, 10, 12, 15, 15], [13, 6, 7], [14, 7, 7]]), mk([[0, 20, 20], [1, 19, 21], [2, 19, 21]], false)),
     px: mirrorPts([[12, 4, "s"], [11, 6, "s"], [13, 7, "s"], [9, 8, "s"], [12, 9, "s"], [8, 10, "s"], [14, 10, "s"]]) },
   { k: "bob", n: "Wavy bob",
-    back: mk([[4, 8, 15], [5, 6, 15], [6, 5, 15], [7, 4, 15], [8, 4, 15], [9, 3, 15], [10, 3, 15], [11, 3, 15], [12, 3, 15], [13, 2, 15], [14, 2, 15], [15, 3, 15], [16, 3, 15], [17, 2, 15], [18, 2, 15], [19, 3, 15], [20, 3, 8], [21, 2, 8], [22, 3, 7], [23, 4, 6]]),
-    front: mk([[3, 11, 15], [4, 9, 15], [5, 7, 15], [6, 6, 15], [7, 5, 15], [8, 5, 15], [9, 4, 15], [10, 4, 15], [11, 4, 15], [12, 4, 9, 12, 15], [13, 4, 8], [14, 4, 7], [15, 3, 7], [16, 3, 7], [17, 4, 7], [18, 4, 7], [19, 3, 7], [20, 3, 6], [21, 4, 6], [22, 4, 5]]),
-    px: mirrorPts([[11, 5, "s"], [10, 6, "s"], [13, 7, "s"], [12, 8, "s"], [8, 9, "s"], [7, 10, "s"], [6, 12, "s"], [5, 14, "s"], [6, 16, "s"], [5, 18, "s"], [6, 19, "s"], [5, 21, "s"]]),
+    back: mk([[4, 8, 15], [5, 6, 15], [6, 5, 15], [7, 4, 15], [8, 4, 15], [9, 3, 15], [10, 3, 15], [11, 3, 15], [12, 3, 15], [13, 2, 15], [14, 2, 15], [15, 3, 15], [16, 3, 15], [17, 2, 15], [18, 2, 15], [19, 3, 15], [20, 3, 8], [21, 3, 8], [22, 4, 7]]),
+    front: mk([[3, 11, 15], [4, 9, 15], [5, 7, 15], [6, 6, 15], [7, 5, 15], [8, 5, 15], [9, 4, 15], [10, 4, 15], [11, 4, 15], [12, 4, 8, 13, 15], [13, 4, 7], [14, 4, 7], [15, 4, 7], [16, 4, 7], [17, 4, 7], [18, 4, 7], [19, 4, 7], [20, 4, 6], [21, 4, 6]]),
+    px: mirrorPts([[11, 5, "s"], [10, 6, "s"], [13, 7, "s"], [12, 8, "s"], [8, 9, "s"], [7, 10, "s"], [6, 14, "s"], [5, 17, "s"], [6, 19, "s"]]),
     btex: (x, y) => ((x + (y >> 1)) % 4 === 0 && y > 11 ? "s" : null) },
   { k: "long", n: "Long",
-    back: mk([[4, 8, 15], [5, 6, 15], [6, 5, 15], ...rowsFrom(7, 27, 4, 15), [28, 5, 9]]),
-    front: mk([[3, 11, 15], [4, 9, 15], [5, 7, 15], [6, 6, 15], [7, 5, 15], [8, 5, 15], [9, 4, 15], [10, 4, 15], [11, 4, 15], [12, 4, 13], [13, 4, 10], [14, 4, 8], ...rowsFrom(15, 26, 4, 7), [27, 4, 6]]),
-    px: mirrorPts([[13, 5, "s"], [12, 7, "s"], [11, 9, "s"], [10, 11, "s"], [6, 14, "s"], [5, 16, "s"], [6, 18, "s"], [5, 20, "s"], [6, 22, "s"], [5, 24, "s"]]),
+    back: mk([[4, 9, 15], [5, 7, 15], [6, 6, 15], [7, 5, 15], ...rowsFrom(8, 22, 4, 15), [23, 4, 9], [24, 4, 9], [25, 4, 8], [26, 4, 8], [27, 5, 7]]),
+    front: mk([[3, 11, 15], [4, 9, 15], [5, 7, 15], [6, 6, 15], [7, 5, 15], [8, 5, 15], [9, 4, 15], [10, 4, 15], [11, 4, 15], [12, 4, 9, 13, 15], [13, 4, 8], [14, 4, 7], ...rowsFrom(15, 25, 4, 7), [26, 5, 7]]),
+    px: mirrorPts([[13, 5, "s"], [12, 7, "s"], [11, 9, "s"], [10, 11, "s"], [6, 15, "s"], [5, 18, "s"], [6, 21, "s"], [5, 24, "s"]]),
     btex: (x, y) => (x % 3 === 0 && y > 14 ? "s" : null) },
   { k: "bun", n: "Top bun",
-    back: mk([[-1, 13, 15], [0, 12, 15], [1, 12, 15], [2, 12, 15], [3, 13, 15]]),
-    bpx: mirrorPts([[14, 0, "s"], [13, 1, "s"]]),
+    back: mk([[0, 13, 15], [1, 12, 15], [2, 12, 15], [3, 13, 15]]),
+    bpx: mirrorPts([[14, 1, "l"], [13, 2, "s"], [14, 3, "o"]]),
     front: mk([[3, 10, 15], [4, 9, 15], [5, 8, 15], [6, 7, 15], [7, 7, 15], [8, 6, 15], [9, 6, 15], [10, 6, 15], [11, 6, 15], [12, 6, 8], [13, 6, 7], [14, 6, 7], [15, 6, 6]]),
     px: mirrorPts([[13, 4, "s"], [12, 5, "s"], [11, 6, "s"], [10, 7, "s"], [9, 8, "s"], [14, 6, "s"], [13, 8, "s"]]) },
   { k: "mohawk", n: "Mohawk",
-    shave: mk([[5, 10, 12], [6, 9, 12], [7, 8, 12], [8, 8, 12], [9, 7, 13], [10, 7, 13], [11, 7, 15]]),
-    front: mk([[-1, 14, 15], [0, 13, 15], ...rowsFrom(1, 8, 13, 15), [9, 14, 15], [10, 14, 15]]),
-    px: mirrorPts([[14, 1, "s"], [14, 3, "s"], [14, 5, "s"], [14, 7, "s"]]) },
+    shave: mk([[5, 10, 13], [6, 9, 13], [7, 8, 13], [8, 8, 13], [9, 7, 13], [10, 7, 14], [11, 7, 14]]),
+    front: mk([[0, 15, 15], [1, 13, 15], [2, 13, 15], [3, 12, 15], [4, 12, 15], [5, 13, 15], [6, 13, 15], [7, 13, 15], [8, 14, 15], [9, 14, 15], [10, 15, 15]]),
+    px: [[14, 2, "l"], [15, 1, "l"], [15, 3, "l"], [14, 5, "s"], [16, 4, "s"], [17, 6, "s"], [15, 7, "l"], [16, 8, "s"]] },
   { k: "afro", n: "Curly afro",
-    back: mk(Object.entries({ "-1": 11, 0: 8, 1: 6, 2: 5, 3: 4, 4: 3, 5: 3, 6: 2, 7: 2, 8: 3, 9: 2, 10: 2, 11: 3, 12: 2, 13: 3, 14: 3, 15: 4, 16: 4, 17: 5, 18: 7 }).map(([y, x]) => [+y, x, 15])),
-    front: mk([[8, 6, 15], [9, 5, 15], [10, 5, 15], [11, 5, 15], [12, 6, 8, 11, 13]]),
-    btex: (x, y) => ((x * 7 + y * 3) % 5 === 0 ? "s" : (x * 5 + y * 11) % 9 === 0 ? "l" : null),
-    ftop: false },
+    back: mk([[0, 10, 15], [1, 7, 15], [2, 6, 15], [3, 4, 15], [4, 4, 15], [5, 3, 15], [6, 3, 15], [7, 2, 15], [8, 2, 15], [9, 3, 15], [10, 2, 15], [11, 2, 15], [12, 3, 15], [13, 3, 15], [14, 4, 15], [15, 4, 15], [16, 5, 15], [17, 6, 15]]),
+    front: mk([[3, 9, 15], [4, 7, 15], [5, 6, 15], [6, 5, 15], [7, 5, 15], [8, 5, 15], [9, 5, 15], [10, 5, 15], [11, 6, 15], [12, 6, 8, 13, 15]]),
+    btex: afroTex,
+    ftex: afroTex },
   { k: "bald", n: "Bald" },
 ];
 
@@ -339,39 +352,42 @@ export const HATS: readonly (Opt & { cut?: number; fixed?: boolean })[] = [
   { k: "party", n: "Party hat" },
 ];
 // biome-ignore format: pixel data, one part per line as in the POC
-export const FLAGS: readonly (Opt & { human?: boolean })[] = [
-  { k: "freckles", n: "Freckles", human: true }, { k: "blush", n: "Blush", human: true }, { k: "starclip", n: "Star clip" },
-  { k: "earring", n: "Earring" }, { k: "stareye", n: "Star over eye" }, { k: "antenna", n: "Antenna" },
+export const FLAGS: readonly (Opt & { human?: boolean; hair?: boolean })[] = [
+  { k: "freckles", n: "Freckles", human: true }, { k: "blush", n: "Blush", human: true }, { k: "starclip", n: "Star clip", human: true, hair: true },
+  { k: "earring", n: "Earring", human: true }, { k: "stareye", n: "Star over eye" }, { k: "antenna", n: "Antenna" },
 ];
 
 const STAR = ["..#..", ".###.", "#####", ".###.", ".#.#."];
 // biome-ignore format: pixel data, one part per line as in the POC
 const HM = {
-  strawCrown: mk([[1, 12, 15], ...rowsFrom(2, 6, 10, 15)]),
+  strawCrown: mk([[2, 12, 15], ...rowsFrom(3, 6, 10, 15)]),
   strawBand: mk([[5, 10, 15], [6, 10, 15]]),
   strawBrim: mk([[8, 4, 15], [9, 2, 15], [10, 3, 15]]),
-  beanieDome: mk([[2, 11, 15], [3, 9, 15], [4, 8, 15], [5, 8, 15], [6, 7, 15], [7, 7, 15], [8, 7, 15]]),
-  beanieCuff: mk([[9, 6, 15], [10, 6, 15], [11, 6, 15]]),
+  beanieDome: mk([[2, 11, 15], [3, 9, 15], [4, 8, 15], [5, 8, 15], [6, 7, 15], [7, 7, 15]]),
+  beanieCuff: mk([[8, 6, 15], [9, 6, 15], [10, 6, 15]]),
   knitDome: mk([[4, 10, 15], [5, 8, 15], [6, 7, 15], [7, 7, 15], [8, 7, 15]]),
   knitCuff: mk([[9, 6, 15], [10, 6, 15]]),
   bandana: mk([[4, 11, 15], [5, 9, 15], [6, 8, 15], [7, 7, 15], [8, 7, 15], [9, 7, 15], [10, 7, 15]]),
-  knot: mk([[9, 25, 26], [10, 25, 27], [11, 25, 26], [11, 28, 29], [12, 28, 30], [13, 29, 30], [12, 25, 25], [13, 25, 26], [14, 26, 26]], false),
-  visorBand: mk([[7, 7, 15], [8, 7, 15]]),
-  visorBill: mk([[10, 4, 15], [11, 5, 15]]),
-  capDome: minus(mk([[3, 11, 15], [4, 9, 15], [5, 8, 15], [6, 8, 15], [7, 7, 15], [8, 7, 15], [9, 7, 15]]), mk([[7, 14, 15], [8, 13, 15], [9, 12, 15]])),
+  knot: mk([[9, 24, 26], [10, 24, 27], [11, 25, 26], [11, 27, 28], [12, 27, 29], [13, 28, 29], [12, 25, 25], [13, 25, 26], [14, 26, 26]], false),
+  visorBand: mk([[6, 7, 15], [7, 7, 15]]),
+  visorBill: mk([[9, 4, 15], [10, 5, 15]]),
+  capDome: minus(mk([[3, 11, 15], [4, 9, 15], [5, 8, 15], [6, 8, 15], [7, 7, 15], [8, 7, 15], [9, 7, 15]]), mk([[7, 13, 15], [8, 13, 15], [9, 12, 15]])),
+  capBrim: mk([[8, 6, 6], [9, 6, 6]]),
   phoneBand: mk([[1, 12, 15], [2, 10, 11], [3, 8, 9], [4, 7, 7], [5, 6, 6], [6, 6, 6], ...rowsFrom(7, 12, 5, 5)]),
-  phoneCups: mk([[13, 3, 6], ...rowsFrom(14, 18, 2, 6), [19, 3, 6]]),
+  phoneBandBun: mk([[3, 9, 15], [4, 7, 8], [5, 6, 6], [6, 6, 6], ...rowsFrom(7, 12, 5, 5)]),
+  phoneCups: mk([[13, 4, 6], ...rowsFrom(14, 18, 3, 6), [19, 4, 6]]),
   crown: mk([[1, 9, 9, 15, 15], [2, 9, 9, 14, 15], [3, 9, 10, 13, 15], [4, 9, 15], [5, 9, 15], [6, 9, 15]]),
-  cone: mk([[1, 15, 15], [2, 15, 15], [3, 14, 15], [4, 14, 15], [5, 13, 15], [6, 13, 15], [7, 12, 15], [8, 12, 15]]),
-  pom: mk([[-2, 15, 15], [-1, 15, 15]]),
-  starClip: shape(STAR, 20, 5),
+  cone: mk([[2, 15, 15], [3, 15, 15], [4, 14, 15], [5, 14, 15], [6, 13, 15], [7, 13, 15], [8, 12, 15]]),
+  pom: mk([[0, 15, 15], [1, 15, 15]]),
+  starClip: shape(STAR, 19, 6),
   starEye: shape(STAR, 18, 14),
   earring: mk([[19, 25, 25], [20, 25, 25]], false),
-  ball: mk([[-2, 15, 15], [-1, 15, 15]]),
+  ball: mk([[0, 15, 15], [1, 15, 15]]),
+  ballHigh: mk([[-1, 15, 15], [0, 15, 15]]),
 };
 // biome-ignore format: pixel data, one part per line as in the POC
 const WEARM = {
-  mask: minus(mk([[13, 10, 12], [14, 8, 15], [15, 7, 15], [16, 7, 15], [17, 8, 14], [18, 9, 13]]), mk([[15, 11, 12], [16, 11, 12], [17, 11, 12]])),
+  mask: minus(mk([[13, 10, 12], [14, 8, 15], [15, 7, 15], [16, 7, 15], [17, 8, 14], [18, 9, 13]]), mk([[15, 10, 13], [16, 10, 13], [17, 10, 13]])),
   shades: mk([[14, 8, 14], [15, 8, 14], [16, 9, 14], [17, 10, 13]]),
   patch: mk([[14, 10, 13], [15, 9, 14], [16, 9, 14], [17, 9, 14], [18, 10, 13]], false),
 };
@@ -435,35 +451,186 @@ function drawRobotEyes(
   glow?: boolean,
 ) {
   const g = byK(EYEC, s.eyec).g;
-  paint(B, SOCKETS, ["#0b0d11", "#12151a", "#1b1f26", "#2c323c"], {
+  // Recessed dark visor sockets with subtle inner bezel shading.
+  paint(B, SOCKETS, ["#0b0d11", "#12151a", "#171c24", "#242b36"], {
     mode: "flat",
+    tex: (_x, y) => (y === 14 ? "s" : null),
   });
   for (const [gx, side] of SIDES) {
     const t = type === "wink" ? (side < 0 ? "happy" : "round") : type;
     const [lx, ly] = NOLOOK.has(t) ? [0, 0] : look;
     const inner = side < 0 ? 1 : 0;
+    const outer = side < 0 ? -1 : 2;
+    const inSock = (x: number, y: number) =>
+      x >= gx - 1 && x <= gx + 2 && y >= 14 && y <= 17;
+    if (t === "glowing") {
+      // Radiant overdriven bloom: soft halo onto faceplate + blazing full-socket fill.
+      for (let dy = -2; dy <= 3; dy++)
+        for (let dx = -2; dx <= 3; dx++) {
+          const px = gx + dx;
+          const py = 15 + dy;
+          if (!inSock(px, py)) BL(B, px, py, g[2] ?? "", 0.32);
+        }
+      for (let dy = -1; dy <= 2; dy++)
+        for (let dx = -1; dx <= 2; dx++)
+          P(
+            B,
+            gx + dx,
+            15 + dy,
+            g[dx === -1 || dx === 2 || dy === -1 || dy === 2 ? 1 : 2],
+          );
+      for (const [dx, dy, c] of [
+        [0, 0, "#ffffff"],
+        [1, 0, "#ffffff"],
+        [0, 1, g[3]],
+        [1, 1, "#ffffff"],
+      ] as const) {
+        const px = gx + dx + lx;
+        const py = 15 + dy + ly;
+        if (inSock(px, py)) P(B, px, py, c);
+      }
+      continue;
+    }
+    if (t === "sparkle") {
+      // Twinkling star-glint LED inside the socket (no outer bloom, crisp white twin glints).
+      const cx = gx + lx;
+      const cy = 15 + ly;
+      const starPts: readonly [number, number, string | undefined][] = [
+        [0, -1, g[1]],
+        [1, 2, g[1]],
+        [-1, 0, g[1]],
+        [2, 1, g[1]],
+        [0, 0, "#ffffff"],
+        [1, 0, g[3]],
+        [0, 1, g[3]],
+        [1, 1, "#ffffff"],
+      ];
+      if (glow)
+        for (let dy = -1; dy <= 2; dy++)
+          for (let dx = -1; dx <= 2; dx++)
+            BL(B, gx + dx, 15 + dy, g[1] ?? "", 0.35);
+      for (const [dx, dy, c] of starPts) {
+        const px = cx + dx;
+        const py = cy + dy;
+        if (inSock(px, py)) P(B, px, py, c);
+      }
+      continue;
+    }
     let pts: (readonly [number, number, number])[];
     // biome-ignore format: pixel data, one part per line as in the POC
     switch (t) {
       case "closed": pts = [[-1, 1, 1], [0, 1, 1], [1, 1, 1], [2, 1, 1]]; break;
-      case "happy": pts = [[-1, 1, 2], [0, 0, 2], [1, 0, 2], [2, 1, 2]]; break;
-      case "sleepy": pts = [[0, 1, 2], [1, 1, 2]]; break;
-      case "determined": pts = [[inner, 0, 3], [0, 1, 2], [1, 1, 2]]; break;
+      case "happy": pts = [[-1, 1, 2], [0, 0, 3], [1, 0, 3], [2, 1, 2]]; break;
+      case "sleepy": pts = [[0, 0, 0], [1, 0, 0], [0, 1, 3], [1, 1, 2]]; break;
+      case "determined": pts = [[inner, 0, 3], [0, 1, 2], [1, 1, 2], [outer, 1, 1]]; break;
       case "dot": pts = [[inner, 0, 3], [inner, 1, 2]]; break;
-      case "x": pts = [[-1, -1, 9], [2, -1, 9], [0, 0, 9], [1, 0, 9], [0, 1, 9], [1, 1, 9], [-1, 2, 9], [2, 2, 9]]; break;
+      case "x": pts = [[-1, -1, 8], [2, -1, 8], [0, 0, 9], [1, 0, 9], [0, 1, 9], [1, 1, 9], [-1, 2, 8], [2, 2, 8]]; break;
       default: pts = [[0, 0, 3], [1, 0, 2], [0, 1, 2], [1, 1, 2]];
     }
     if (glow && t !== "x")
       for (let dy = -1; dy <= 2; dy++)
         for (let dx = -1; dx <= 2; dx++)
           BL(B, gx + dx, 15 + dy, g[1] ?? "", 0.45);
-    for (const [dx, dy, ci] of pts)
+    for (const [dx, dy, ci] of pts) {
+      const px = gx + dx + lx;
+      const py = 15 + dy + ly;
+      if (!inSock(px, py)) continue;
       P(
         B,
-        gx + dx + lx,
-        15 + dy + ly,
-        ci === 9 ? "#ff5a4d" : g[glow && ci === 2 ? 3 : ci],
+        px,
+        py,
+        ci === 9
+          ? "#ff5a4d"
+          : ci === 8
+            ? "#d9382e"
+            : g[glow && ci === 2 ? 3 : ci],
       );
+    }
+  }
+}
+
+function drawRobotMouth(B: Grid, kind: string, s: Parts, eqPhase?: number) {
+  const g = byK(EYEC, s.eyec).g;
+  // Recessed dark LED matrix housing (bezel y=19..23, x=11..20; active 8x3 LED grid x=12..19, y=20..22).
+  for (let y = 19; y <= 23; y++)
+    for (let x = 11; x <= 20; x++) {
+      const isEdge = x === 11 || x === 20 || y === 19 || y === 23;
+      const c = isEdge
+        ? y === 23 && x > 11 && x < 20
+          ? "#2a313c"
+          : "#111419"
+        : (x + y) % 2 === 0
+          ? "#171c24"
+          : "#1c222c";
+      P(B, x, y, c);
+    }
+  const put = (
+    pts: readonly (readonly [number, number])[],
+    c: string | RGB | undefined,
+  ) => {
+    for (const [x, y] of pts) P(B, x, y, c);
+  };
+  if (eqPhase !== undefined || kind === "talk") {
+    const phase = eqPhase ?? 1;
+    // 3-band animated LED voice equalizer bars at (12..13), (15..16), (18..19).
+    const heights: readonly [number, number, number] =
+      phase === 0
+        ? [1, 2, 1]
+        : phase === 1
+          ? [2, 3, 2]
+          : phase === 2
+            ? [3, 3, 3]
+            : [3, 2, 3];
+    const cols: readonly [number, number][] = [
+      [12, 13],
+      [15, 16],
+      [18, 19],
+    ];
+    cols.forEach(([x0, x1], i) => {
+      const h = heights[i] ?? 1;
+      for (let r = 0; r < h; r++) {
+        const y = 22 - r;
+        const c = r === 2 ? g[3] : r === 1 ? g[2] : g[1];
+        P(B, x0, y, c);
+        P(B, x1, y, c);
+      }
+    });
+    return;
+  }
+  // biome-ignore format: pixel data, one part per line as in the POC
+  switch (kind) {
+    case "grin":
+      put([[12, 20], [14, 20], [17, 20], [19, 20], [13, 21], [15, 21], [16, 21], [18, 21]], g[2]);
+      put([[13, 20], [15, 20], [16, 20], [18, 20]], g[3]);
+      put([[14, 21], [17, 21], [14, 22], [15, 22], [16, 22], [17, 22]], g[1]);
+      break;
+    case "open":
+      put([[14, 20], [17, 20], [14, 21], [17, 21]], g[2]);
+      put([[15, 20], [16, 20]], g[3]);
+      put([[14, 22], [15, 22], [16, 22], [17, 22]], g[1]);
+      break;
+    case "smirk":
+      put([[13, 21], [14, 21], [15, 21], [16, 21]], g[2]);
+      put([[17, 21], [18, 20]], g[3]);
+      break;
+    case "neutral":
+      put([[13, 21], [18, 21]], g[1]);
+      put([[14, 21], [15, 21], [16, 21], [17, 21]], g[2]);
+      break;
+    case "tongue":
+      put([[13, 20], [18, 20], [14, 21], [15, 21], [16, 21], [17, 21]], g[2]);
+      put([[16, 22], [17, 22]], "#ff7a82");
+      put([[16, 23], [17, 23]], TONGUE);
+      break;
+    case "wobble":
+      put([[12, 22], [16, 22]], "#d9382e");
+      put([[13, 21], [15, 21], [17, 21], [19, 21]], "#ff5a4d");
+      put([[14, 20], [18, 20]], "#ff9b8f");
+      break;
+    default: // smile
+      put([[13, 20], [18, 20], [14, 21], [17, 21]], g[2]);
+      put([[15, 21], [16, 21]], g[3]);
+      break;
   }
 }
 
@@ -495,8 +662,15 @@ function drawBrows(B: Grid, kind: string, hc: Mat) {
     case "bushy": { const g = byK(HAIRC, "grey").c; both([[11, 11], [12, 11]], g[3]); both([[10, 12], [11, 12], [12, 12], [13, 12]], g[2]); both([[9, 13], [10, 13], [11, 13], [12, 13], [13, 13]], g[1]); break; }
   }
 }
-function drawMouth(B: Grid, kind: string, sk: Mat) {
-  const ln = MIX(sk[0] ?? PUP, "#8a2a2a", 0.35);
+function drawMouth(B: Grid, kind: string, sk: Mat, hasChinHair = false) {
+  const baseRgb = C(sk[2] ?? "#eaa874");
+  const lum = (baseRgb[0] * 299 + baseRgb[1] * 587 + baseRgb[2] * 114) / 1000;
+  // Dark skin tones need deeper line contrast and subtle warm lower-lip definition.
+  const darkSkin = lum < 115;
+  const ln: RGB = darkSkin ? C("#160705") : MIX(sk[0] ?? PUP, "#8a2a2a", 0.35);
+  const lipHighlight = darkSkin
+    ? MIX(sk[3] ?? "#9e6743", "#e08476", 0.52)
+    : undefined;
   const put = (
     pts: readonly (readonly [number, number])[],
     c: string | RGB,
@@ -508,20 +682,28 @@ function drawMouth(B: Grid, kind: string, sk: Mat) {
     case "grin": put([[13, 21], [18, 21], [14, 22], [17, 22], [15, 23], [16, 23]], ln); put([[14, 21], [15, 21], [16, 21], [17, 21]], TEETH); put([[15, 22], [16, 22]], TONGUE); break;
     case "open": put([[15, 21], [16, 21], [14, 22], [17, 22], [15, 23], [16, 23]], ln); put([[15, 22]], INNER); put([[16, 22]], TONGUE); break;
     case "talk": put([[14, 21], [17, 21], [15, 22], [16, 22]], ln); put([[15, 21], [16, 21]], INNER); break;
-    case "smirk": put([[14, 22], [15, 22], [16, 22], [17, 22], [18, 21]], ln); break;
-    case "neutral": put([[14, 22], [15, 22], [16, 22], [17, 22]], ln); break;
+    case "smirk":
+      put([[14, 22], [15, 22], [16, 22], [17, 21], [18, 21]], ln);
+      if (lipHighlight && !hasChinHair) put([[15, 23], [16, 23]], lipHighlight);
+      break;
+    case "neutral":
+      put([[14, 22], [15, 22], [16, 22], [17, 22]], ln);
+      if (lipHighlight && !hasChinHair) put([[15, 23], [16, 23]], lipHighlight);
+      break;
     case "wobble": put([[13, 22], [14, 21], [15, 22], [16, 21], [17, 22], [18, 21]], ln); break;
     case "tongue": put([[14, 21], [15, 22], [16, 22], [17, 21]], ln); put([[16, 23]], TONGUE); P(B, 17, 23, MIX(TONGUE, ln, 0.5)); break;
-    default: put([[14, 21], [15, 22], [16, 22], [17, 21]], ln);
+    default:
+      put([[14, 21], [15, 22], [16, 22], [17, 21]], ln);
+      if (lipHighlight && !hasChinHair) put([[15, 23], [16, 23]], lipHighlight);
   }
 }
 // biome-ignore format: pixel data, one part per line as in the POC
 const FH = {
-  mustache: mk([[20, 12, 15], [21, 11, 13]]),
+  mustache: mk([[20, 12, 15], [21, 11, 12]]),
   goateeLip: mk([[20, 13, 15]]),
   goateeChin: mk([[23, 14, 15], [24, 13, 15], [25, 14, 15]]),
-  beard: mk([[15, 7, 8], [16, 7, 8], [17, 7, 9], [18, 7, 9], [19, 7, 10], [20, 7, 15], [21, 7, 13], [22, 8, 13], [23, 8, 15], [24, 8, 15], [25, 9, 15], [26, 10, 15], [27, 12, 15]]),
-  stubble: mk([[19, 7, 8], [20, 7, 12], [21, 7, 13], [22, 8, 13], [23, 9, 15], [24, 10, 15], [25, 12, 15]]),
+  beard: mk([[15, 7, 8], [16, 7, 8], [17, 7, 9], [18, 7, 9], [19, 7, 10], [20, 7, 15], [21, 7, 12], [22, 8, 12], [23, 8, 15], [24, 8, 15], [25, 9, 15], [26, 10, 15], [27, 12, 15]]),
+  stubble: mk([[19, 7, 8], [20, 7, 12], [21, 7, 12], [22, 8, 12], [23, 9, 15], [24, 10, 15], [25, 12, 15]]),
 };
 
 /* ---------- the head renderer ---------- */
@@ -533,6 +715,7 @@ interface Anim {
   look?: Look;
   ear?: boolean;
   glow?: boolean;
+  eq?: number;
   dx: number;
   dy: number;
   shear: number;
@@ -549,20 +732,80 @@ type Overlay =
   | "speech"
   | "sparkle";
 const str = (v: string | number | undefined) => String(v ?? "");
+function shapeHairForHat(
+  m: Mask | undefined,
+  hairKey: string,
+  hat: { k: string | number; cut?: number },
+  isBack: boolean,
+): Mask | undefined {
+  if (!m) return m;
+  const hatKey = str(hat.k);
+  if (hatKey === "none") return m;
+  const out: Mask = new Set();
+  for (const k of m) {
+    const x = k % N;
+    const y = (k - x) / N - DY;
+    // Fitted / covering hats: crop above brim and smoothly tuck wide hair beneath the cuff.
+    if (hat.cut !== undefined) {
+      const top = hat.cut;
+      if (y < top) continue;
+      if (hairKey === "afro" || hairKey === "bob" || hairKey === "long") {
+        let minX = 0;
+        if (y === top) minX = 6;
+        else if (y === top + 1) minX = 5;
+        else if (y === top + 2) minX = 4;
+        else if (hairKey === "afro") minX = 4;
+        if (x < minX || x > 31 - minX) continue;
+      }
+      out.add(k);
+      continue;
+    }
+    // Non-covering headwear: resolve collisions cleanly with tall/wide hairstyles.
+    if (hatKey === "phones") {
+      if (hairKey === "afro") {
+        // Compress afro gently under the headphone band and around ear cups.
+        if (y <= 1) continue;
+        if (y >= 12 && y <= 19 && (x < 5 || x > 26)) continue;
+      }
+      out.add(k);
+      continue;
+    }
+    if (hatKey === "crown") {
+      if (hairKey === "bun" && isBack) continue;
+      if (hairKey === "mohawk" && y < 5) continue;
+      if (hairKey === "afro" && y < 5 && x >= 8 && x <= 23) continue;
+      out.add(k);
+      continue;
+    }
+    if (hatKey === "party") {
+      if (hairKey === "bun" && isBack) continue;
+      if (hairKey === "mohawk" && y < 11) continue;
+      if (hairKey === "afro") {
+        // Gently round the top crown of the afro under the party cone (no vertical ear cutouts).
+        if (y < 4) continue;
+        if (y === 4 && (x < 6 || x > 25)) continue;
+        if (y === 5 && (x < 5 || x > 26)) continue;
+        if (y === 6 && (x < 4 || x > 27)) continue;
+      }
+      out.add(k);
+      continue;
+    }
+    out.add(k);
+  }
+  return out;
+}
+
 function render(s: Parts, an: Partial<Anim> = {}): Grid {
   const B: Grid = new Array(N * N).fill(undefined);
   const robot = !!s.robot;
   const sk = robot ? METAL : byK(SKINS, s.skin).c;
   const hair = byK(HAIRS, s.hair);
+  const hairKey = str(hair.k);
   const hc = byK(HAIRC, s.hairc).c;
   const hat = byK(HATS, s.hat);
+  const hatKey = str(hat.k);
   const hatc = byK(HATC, s.hatc).c;
   const fc = s.beardc === "hair" ? hc : byK(HAIRC, s.beardc).c;
-  const cut = (m: Mask | undefined) => {
-    if (!m || hat.cut === undefined) return m;
-    const top = hat.cut;
-    return new Set([...m].filter((k) => ((k / N) | 0) - DY >= top));
-  };
   const eyes = an.eyes ?? str(s.eyes);
   const mouth = an.mouth ?? str(s.mouth);
   const brows = an.brows ?? str(s.brows);
@@ -574,8 +817,26 @@ function render(s: Parts, an: Partial<Anim> = {}): Grid {
     }
   };
 
-  if (!robot && hair.back)
-    paint(B, cut(hair.back), hc, { tex: hair.btex, px: hair.bpx });
+  const backHair = !robot
+    ? shapeHairForHat(hair.back, hairKey, hat, true)
+    : undefined;
+  const frontHair = !robot
+    ? shapeHairForHat(hair.front, hairKey, hat, false)
+    : undefined;
+  const totalHair =
+    backHair && frontHair
+      ? union(backHair, frontHair)
+      : (backHair ?? frontHair);
+  // Front hair joins seamlessly with visible back hair (outside HEAD), while keeping a crisp hairline against face skin.
+  const frontHairCtx =
+    backHair && frontHair ? union(frontHair, minus(backHair, HEAD)) : frontHair;
+
+  if (backHair)
+    paint(B, backHair, hc, {
+      tex: hair.btex,
+      px: hair.bpx,
+      ctx: totalHair,
+    });
   if (robot) {
     paint(B, ROBOT, METAL, {
       px: mirrorPts([
@@ -585,8 +846,19 @@ function render(s: Parts, an: Partial<Anim> = {}): Grid {
     });
     for (let x = 8; x <= 23; x++)
       P(B, x, 11, MIX(METAL[1] ?? "", METAL[2] ?? "", 0.4));
+    const earLed = an.ear ? (byK(EYEC, s.eyec).g[2] ?? "l") : "l";
+    const earLedBright = an.ear ? (byK(EYEC, s.eyec).g[3] ?? "l") : "l";
     paint(B, BOLTS, METAL, {
-      px: mirrorPts([[5, 16, an.ear ? (byK(EYEC, s.eyec).g[2] ?? "l") : "l"]]),
+      px: mirrorPts([
+        [5, 15, "l"],
+        [6, 15, "l"],
+        [5, 16, earLed],
+        [6, 16, earLedBright],
+        [6, 17, "s"],
+        [7, 15, "b"],
+        [7, 16, "b"],
+        [7, 17, "s"],
+      ]),
     });
   } else {
     paint(B, HEAD, sk);
@@ -616,54 +888,68 @@ function render(s: Parts, an: Partial<Anim> = {}): Grid {
   if (robot) drawRobotEyes(B, eyes, s, look, an.glow);
   else drawHumanEyes(B, eyes, s, look);
   if (!robot) {
-    drawBrows(B, brows, hc);
     P(B, 16, 19, sk[1]);
     P(B, 15, 18, MIX(sk[2] ?? "", sk[3] ?? "", 0.6));
   }
-  if (!robot && s.beard === "stubble")
-    each(FH.stubble, (x, y) => {
-      if ((x + y) % 2 === 0) BL(B, x, y, fc[1] ?? "", 0.3);
-    });
-  if (robot) {
-    const lit = mouth === "grin" || mouth === "open" || mouth === "talk";
-    const g = byK(EYEC, s.eyec).g;
-    paint(B, GRILLE, ["#16191e", "#2a2f37", "#3a414b", "#545c68"], {
-      tex: (x) =>
-        lit ? (x % 2 ? (g[2] ?? null) : (g[1] ?? null)) : x % 2 ? "l" : "s",
-    });
-    if (mouth === "wobble") {
-      P(B, 14, 21, "#16191e");
-      P(B, 17, 21, "#16191e");
-    }
-  } else drawMouth(B, mouth, sk);
+  // Draw facial hair BEFORE the mouth so every mouth expression stays crisp and clearly visible.
   if (!robot) {
-    if (s.beard === "mustache") paint(B, FH.mustache, fc, { mode: "outer" });
+    if (s.beard === "stubble")
+      each(FH.stubble, (x, y) => {
+        if ((x + y) % 2 === 0) BL(B, x, y, fc[1] ?? "", 0.3);
+      });
+    if (s.beard === "mustache")
+      paint(B, FH.mustache, fc, {
+        mode: "flat",
+        px: mirrorPts([
+          [11, 21, "o"],
+          [12, 21, "s"],
+          [12, 20, "s"],
+          [14, 20, "l"],
+        ]),
+      });
     if (s.beard === "goatee") {
       paint(B, FH.goateeLip, fc, { mode: "flat" });
-      paint(B, FH.goateeChin, fc, { mode: "outer" });
+      paint(B, FH.goateeChin, fc, { mode: "auto" });
     }
     if (s.beard === "beard")
       paint(B, FH.beard, fc, {
         tex: (x, y) =>
           (x * 3 + y * 2) % 7 === 0 ? "s" : (x + y * 3) % 11 === 0 ? "l" : null,
       });
+  }
+  if (robot) drawRobotMouth(B, mouth, s, an.eq);
+  else drawMouth(B, mouth, sk, s.beard === "beard" || s.beard === "goatee");
+  if (!robot) {
     if (hair.shave)
       each(hair.shave, (x, y) => {
-        if ((x + y) % 2 === 0) BL(B, x, y, hc[1] ?? "", 0.35);
+        // Smooth faded buzzed undercut (no screen-door checkerboard).
+        BL(B, x, y, hc[1] ?? "", y >= 11 ? 0.14 : 0.24);
       });
-    if (hair.front)
-      paint(B, cut(hair.front), hc, {
+    // When wearing headphones with a mohawk, route the headphone band cleanly behind the mohawk crest.
+    if (hairKey === "mohawk" && hatKey === "phones")
+      paint(B, HM.phoneBand, DARK, { mode: "outer" });
+    if (frontHair)
+      paint(B, frontHair, hc, {
         px: hair.px,
         top: hair.ftop,
-        tex: hair.ftop === false ? hair.btex : null,
+        tex: hair.ftex ?? (hair.ftop === false ? hair.btex : null),
+        ctx: frontHairCtx,
       });
+    // Draw eyebrows after bangs so expressions (especially Thinking/Review curious brow) stay visible.
+    drawBrows(B, brows, hc);
   }
 
   drawWear(B, str(s.eyewear));
-  drawHat(B, str(hat.k), hatc, an.ear ? byK(EYEC, s.eyec).g[3] : undefined);
-  if (s.starclip)
-    paint(B, HM.starClip, GOLD, { mode: "outer", px: [[22, 6, "l"]] });
-  if (s.earring) paint(B, HM.earring, TEALG, { mode: "outer" });
+  drawHat(
+    B,
+    hatKey,
+    hatc,
+    an.ear ? byK(EYEC, s.eyec).g[3] : undefined,
+    robot ? "bald" : hairKey,
+  );
+  if (!robot && s.starclip && hairKey !== "bald" && hat.cut === undefined)
+    paint(B, HM.starClip, GOLD, { mode: "outer", px: [[21, 7, "l"]] });
+  if (!robot && s.earring) paint(B, HM.earring, TEALG, { mode: "outer" });
   if (s.stareye)
     paint(B, HM.starEye, CYAN, {
       mode: "outer",
@@ -675,14 +961,16 @@ function render(s: Parts, an: Partial<Anim> = {}): Grid {
   if (s.antenna) {
     let top = 0;
     while (top < 28 && !B[kxy(15, top)] && !B[kxy(16, top)]) top++;
-    for (let y = 1; y <= top; y++) {
+    const highBall = top <= 2;
+    const stemStart = highBall ? 1 : 2;
+    for (let y = stemStart; y <= top; y++) {
       P(B, 15, y, "#aab2bb");
       P(B, 16, y, "#5f6771");
     }
     const g = byK(EYEC, s.eyec).g;
     paint(
       B,
-      HM.ball,
+      highBall ? HM.ballHigh : HM.ball,
       an.glow ? [g[0] ?? "", g[2] ?? "", g[3] ?? "", "#ffffff"] : g,
       { mode: "outer" },
     );
@@ -712,7 +1000,7 @@ function drawWear(B: Grid, kind: string) {
       BL(B, 10, 15, "#ffffff", 0.55); BL(B, 18, 15, "#ffffff", 0.55); break;
     case "square":
       both([[9, 14], [10, 14], [11, 14], [12, 14], [13, 14], [14, 14], [9, 15], [9, 16], [9, 17], [14, 15], [14, 16], [14, 17], [9, 18], [10, 18], [11, 18], [12, 18], [13, 18], [14, 18], [15, 15], [7, 15], [8, 15]], "#3b2a22");
-      both([[10, 14], [11, 14]], "#6a4c3c"); BL(B, 10, 15, "#ffffff", 0.5); BL(B, 17, 15, "#ffffff", 0.5); break;
+      both([[10, 14], [11, 14]], "#6a4c3c"); BL(B, 10, 15, "#ffffff", 0.5); BL(B, 18, 15, "#ffffff", 0.5); break;
     case "shades":
       paint(B, WEARM.shades, ["#0d0b10", "#141118", "#1d1924", "#2f2c40"], { mode: "outer" });
       both([[15, 14], [7, 14]], "#0d0b10");
@@ -721,16 +1009,20 @@ function drawWear(B: Grid, kind: string) {
     case "monocle":
       put([[18, 14], [19, 14], [20, 14], [21, 14], [17, 15], [17, 16], [17, 17], [22, 15], [22, 16], [22, 17], [18, 18], [19, 18], [20, 18], [21, 18]], GOLD[2]);
       put([[18, 14], [17, 15]], GOLD[3]); put([[21, 18], [22, 17]], GOLD[1]);
-      put([[22, 19], [23, 20], [23, 21], [24, 22], [24, 23], [25, 24]], GOLD[1]);
+      // Anchor chain neatly along cheek/jawline so it never floats in mid-air.
+      put([[22, 19], [22, 20], [22, 21], [21, 22], [21, 23], [20, 24]], GOLD[1]);
+      put([[22, 19], [21, 22]], GOLD[2]);
       BL(B, 18, 15, "#ffffff", 0.55); break;
     case "patch":
       paint(B, WEARM.patch, ["#120e0e", "#2a2222", "#3a3030", "#544646"]);
-      put([[14, 13], [15, 13], [16, 12], [17, 12], [18, 11], [19, 11], [20, 11], [21, 10], [22, 10], [23, 10], [24, 9], [25, 9], [8, 14], [7, 14], [6, 13]], "#1a1414"); break;
+      for (const [x, y] of [[14, 13], [15, 13], [16, 12], [17, 12], [18, 11], [19, 11], [20, 11], [21, 10], [22, 10], [23, 10], [24, 9], [8, 14], [7, 14]] as const)
+        if (ok(x, y) && B[kxy(x, y)] !== undefined) P(B, x, y, "#1a1414");
+      break;
   }
 }
 
 // `ear`: the headphone cups' light while listening
-function drawHat(B: Grid, k: string, hc: Mat, ear?: string) {
+function drawHat(B: Grid, k: string, hc: Mat, ear?: string, hairKey = "crop") {
   const weave: Tex = (x, y) => (((x >> 1) + (y >> 1)) % 2 ? "l" : null);
   // biome-ignore format: pixel data, one part per line as in the POC
   switch (k) {
@@ -751,12 +1043,23 @@ function drawHat(B: Grid, k: string, hc: Mat, ear?: string) {
       paint(B, HM.visorBand, hc, { mode: "outer" });
       paint(B, HM.visorBill, hc, { mode: "outer" }); break;
     case "cap":
+      paint(B, HM.capBrim, hc, { mode: "outer" });
       paint(B, HM.capDome, hc, { mode: "outer", tex: (x, y) => ((x === 15 || x === 16) && y < 7 ? "s" : null) });
+      // Snapback strap across the rear keyhole opening + buckle pegs.
+      for (let x = 12; x <= 19; x++) {
+        P(B, x, 9, "#2b2730");
+        P(B, x, 10, "#141117");
+      }
+      P(B, 14, 9, "#9a9ca6"); P(B, 16, 9, "#9a9ca6"); P(B, 18, 9, "#9a9ca6");
       P(B, 15, 2, hc[1]); P(B, 16, 2, hc[1]); P(B, 15, 1, hc[0]); P(B, 16, 1, hc[0]); break;
-    case "phones":
-      paint(B, HM.phoneBand, DARK, { mode: "outer" });
+    case "phones": {
+      if (hairKey !== "mohawk") {
+        const band = hairKey === "bun" ? HM.phoneBandBun : HM.phoneBand;
+        paint(B, band, DARK, { mode: "outer" });
+      }
       paint(B, HM.phoneCups, hc, { mode: "outer", tex: (x) => (x === 6 || x === 25 ? "s" : null) });
-      if (ear) { P(B, 3, 15, ear); P(B, 28, 15, ear); } break;
+      if (ear) { P(B, 4, 15, ear); P(B, 27, 15, ear); } break;
+    }
     case "crown":
       paint(B, HM.crown, GOLD, { mode: "outer", px: [[12, 5, "#e0384a"], [19, 5, "#e0384a"], [15, 5, "#4aa8ff"], [16, 5, "#4aa8ff"]] }); break;
     case "party":
@@ -816,7 +1119,9 @@ export function stateFrame(st: State, s: Parts, f: number, rm: boolean): Anim {
       if (blinkAt(28, 20)) a.eyes = "closed";
       break;
     case "listening":
-      a.shear = 1;
+      // Whole-head lean right (away from left sound waves) + attentive glance without tearing headphones/heads.
+      a.dx = 1;
+      a.look = [-1, 0];
       a.ear = true;
       a.glow = rm ? true : f % 6 < 3;
       a.ov.push(["waves", rm ? 2 : ([1, 2, 2, 0][f % 4] ?? 0)]);
@@ -830,6 +1135,17 @@ export function stateFrame(st: State, s: Parts, f: number, rm: boolean): Anim {
     case "talking": {
       const m = rm ? "open" : TALK[f % TALK.length];
       if (m) a.mouth = m;
+      if (s.robot) {
+        a.eq = rm
+          ? 2
+          : m === "open"
+            ? f % 4 === 1
+              ? 3
+              : 2
+            : m === "talk"
+              ? 1
+              : 0;
+      }
       a.ov.push(["speech", m ? (m === "open" ? 2 : 1) : 0]);
       if (blinkAt(42, 37)) a.eyes = "closed";
       break;
@@ -841,7 +1157,8 @@ export function stateFrame(st: State, s: Parts, f: number, rm: boolean): Anim {
       break;
     case "done": {
       const c = rm ? 4 : f % 24;
-      a.dy = [0, 0, -2, -3, -2, -1][c] ?? 0;
+      // Keep reduced motion grounded (dy=0) and cap the animated hop so tall hats/antennas never clip.
+      a.dy = rm ? 0 : ([0, 0, -1, -2, -2, -1][c] ?? 0);
       if (c < 18) {
         a.eyes = "happy";
         a.mouth = "grin";
@@ -1050,16 +1367,32 @@ function paintOverlays(F: Grid, ov: Anim["ov"]) {
   }
 }
 
-/** One 32×32 frame: the shifted head, then the overlays drawn in final grid coordinates. */
+/** One 32×32 frame: the shifted head (clamped to canvas bounds so nothing clips), then overlays. */
 function compose(s: Parts, a: Anim): Grid {
   const H = render(s, a);
+  let minX = N;
+  let maxX = -1;
+  let minY = N;
+  let maxY = -1;
+  for (let y = 0; y < N; y++)
+    for (let x = 0; x < N; x++)
+      if (H[y * N + x] !== undefined) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+  const dx =
+    maxX >= minX ? Math.max(-minX, Math.min(N - 1 - maxX, a.dx)) : a.dx;
+  const dy =
+    maxY >= minY ? Math.max(-minY, Math.min(N - 1 - maxY, a.dy)) : a.dy;
   const F: Grid = new Array(N * N).fill(undefined);
   for (let y = 0; y < N; y++)
     for (let x = 0; x < N; x++) {
       const c = H[y * N + x];
       if (!c) continue;
-      const nx = x + a.dx + (a.shear && y < 17 ? a.shear : 0);
-      const ny = y + a.dy;
+      const nx = x + dx + (a.shear && y < 17 ? a.shear : 0);
+      const ny = y + dy;
       if (nx >= 0 && nx < N && ny >= 0 && ny < N) F[ny * N + nx] = c;
     }
   paintOverlays(F, a.ov);
@@ -1269,11 +1602,21 @@ export function badgeFrameUrl(
   return u;
 }
 
+/** Returns the 32×32 pixel grid for a state frame (useful for bounds & regression tests). */
+export function frameGrid(
+  s: Parts,
+  st: State,
+  f: number,
+  rm: boolean,
+): readonly (readonly [number, number, number] | undefined)[] {
+  return compose(s, stateFrame(st, s, f, rm));
+}
+
 /** Returns the 32×32 idle key-frame grid for a set of avatar parts. */
 export function idleGrid(
   s: Parts,
 ): readonly (readonly [number, number, number] | undefined)[] {
-  return compose(s, stateFrame("idle", s, 0, true));
+  return frameGrid(s, "idle", 0, true);
 }
 
 /**

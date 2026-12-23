@@ -273,18 +273,23 @@ export function AvatarBuilder({
                       aria-label="Extras"
                       className="flex flex-wrap gap-2"
                     >
-                      {FLAGS.map((o) => (
-                        <button
-                          key={o.k}
-                          type="button"
-                          aria-pressed={!!parts[o.k]}
-                          disabled={!!o.human && robot}
-                          onClick={() => set({ [o.k]: parts[o.k] ? 0 : 1 })}
-                          className="min-h-11 rounded-card border-2 border-border bg-surface px-3 text-sm aria-pressed:border-accent disabled:opacity-40"
-                        >
-                          {o.n}
-                        </button>
-                      ))}
+                      {FLAGS.map((o) => {
+                        const disabled =
+                          (!!o.human && robot) ||
+                          (!!o.hair && !robot && parts.hair === "bald");
+                        return (
+                          <button
+                            key={o.k}
+                            type="button"
+                            aria-pressed={!!parts[o.k] && !disabled}
+                            disabled={disabled}
+                            onClick={() => set({ [o.k]: parts[o.k] ? 0 : 1 })}
+                            className="min-h-11 rounded-card border-2 border-border bg-surface px-3 text-sm aria-pressed:border-accent disabled:opacity-40"
+                          >
+                            {o.n}
+                          </button>
+                        );
+                      })}
                     </fieldset>
                   ) : null}
                 </div>

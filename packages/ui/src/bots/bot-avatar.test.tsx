@@ -1,6 +1,7 @@
 /** U-12: without a browser the avatar is its state's key frame, so static markup pins it. */
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { AvatarBuilder } from "./AvatarBuilder.tsx";
 import { BotAvatar, createTicker } from "./BotAvatar.tsx";
 import {
   avatarParts,
@@ -111,5 +112,27 @@ describe("the shared ticker", () => {
     ticker.subscribe(() => {});
     expect(timers.length).toBe(0);
     expect(ticker.frame()).toBe(-1);
+  });
+});
+
+describe("AvatarBuilder extras gating", () => {
+  test("disables hair clips and earrings for robots, and disables hair clips on bald humans", () => {
+    const robotHtml = renderToStaticMarkup(
+      <AvatarBuilder parts={{ ...BASE, robot: 1 }} onChange={() => {}} />,
+    );
+    expect(robotHtml).toMatch(/disabled=""[^>]*>Star clip<\/button>/);
+    expect(robotHtml).toMatch(/disabled=""[^>]*>Earring<\/button>/);
+
+    const baldHtml = renderToStaticMarkup(
+      <AvatarBuilder parts={{ ...BASE, hair: "bald" }} onChange={() => {}} />,
+    );
+    expect(baldHtml).toMatch(/disabled=""[^>]*>Star clip<\/button>/);
+    expect(baldHtml).not.toMatch(/disabled=""[^>]*>Earring<\/button>/);
+
+    const bobHtml = renderToStaticMarkup(
+      <AvatarBuilder parts={{ ...BASE, hair: "bob" }} onChange={() => {}} />,
+    );
+    expect(bobHtml).not.toMatch(/disabled=""[^>]*>Star clip<\/button>/);
+    expect(bobHtml).not.toMatch(/disabled=""[^>]*>Earring<\/button>/);
   });
 });
