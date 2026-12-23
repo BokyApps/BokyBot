@@ -118,6 +118,22 @@ export interface ApprovalModelOption {
 const CUSTOM_MODEL_SENTINEL = "__boky_custom_approval_model__";
 
 /**
+ * Returns true when an upstream runtime model entry duplicates the picker's built-in
+ * `Auto (recommended)` choice (for example Claude Code's `default` / `Default (recommended)`).
+ */
+export function isRedundantApprovalAutoOption(
+  opt: ApprovalModelOption,
+): boolean {
+  const idLower = opt.id.trim().toLowerCase();
+  if (idLower === "default" || idLower === "auto") return true;
+  const labelLower = opt.label?.trim().toLowerCase();
+  return (
+    labelLower === "default (recommended)" ||
+    labelLower === "auto (recommended)"
+  );
+}
+
+/**
  * Clean, mobile-friendly Approval model selector shown inside an active Approval brain card.
  * Defaults to `Auto (recommended)` (`undefined`) and optionally lets the owner enter a custom
  * model ID for harness accounts whose CLI supports aliases or newly released models.
@@ -139,7 +155,10 @@ export function ApprovalModelPicker({
 }) {
   const [customOpen, setCustomOpen] = useState(false);
   const [customText, setCustomText] = useState("");
-  const known = value ? options.some((opt) => opt.id === value) : true;
+  const visibleOptions = options.filter(
+    (opt) => opt.id === value || !isRedundantApprovalAutoOption(opt),
+  );
+  const known = value ? visibleOptions.some((opt) => opt.id === value) : true;
   const controlClass =
     "min-h-11 rounded-card border border-border px-3 py-1.5 text-sm disabled:opacity-60 sm:min-h-9";
 
@@ -167,7 +186,7 @@ export function ApprovalModelPicker({
       >
         <option value="">Auto (recommended)</option>
         {value && !known ? <option value={value}>{value}</option> : null}
-        {options.map((opt) => (
+        {visibleOptions.map((opt) => (
           <option key={opt.id} value={opt.id}>
             {opt.label ?? opt.id}
           </option>
@@ -190,7 +209,7 @@ export function ApprovalModelPicker({
           <input
             type="text"
             aria-label="Custom approval model ID"
-            placeholder="e.g. claude-haiku-4-5-20251001"
+            placeholder="e.g. claude-sonnet-5-6"
             maxLength={128}
             disabled={disabled}
             value={customText}

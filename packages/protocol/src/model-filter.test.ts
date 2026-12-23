@@ -202,3 +202,55 @@ test("task brain model eligibility rejects decision-only, non-chat, and retired 
     /decision/i,
   );
 });
+
+test("curatedChatModels prefers latest Claude 5.6 models over older 4.x/5.5 and skips :batch variants", () => {
+  const catalog = [
+    "anthropic/claude-fable-5",
+    "anthropic/claude-fable-5.1",
+    "anthropic/claude-fable-5.2",
+    "anthropic/claude-fable-5.2:batch",
+    "anthropic/claude-haiku-4.5",
+    "anthropic/claude-haiku-5.5",
+    "anthropic/claude-haiku-5.5:batch",
+    "anthropic/claude-opus-4.1",
+    "anthropic/claude-opus-4.5",
+    "anthropic/claude-opus-4.8",
+    "anthropic/claude-opus-5",
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-opus-5.6",
+    "anthropic/claude-opus-5.6:batch",
+    "anthropic/claude-sonnet-4.5",
+    "anthropic/claude-sonnet-4.6",
+    "anthropic/claude-sonnet-5",
+    "anthropic/claude-sonnet-5.5",
+    "anthropic/claude-sonnet-5.6",
+    "anthropic/claude-sonnet-5.6:batch",
+    "openai/gpt-5",
+    "google/gemini-4-neon",
+    "x-ai/grok-4",
+    "deepseek/deepseek-r1",
+    ...Array.from({ length: 15 }, (_, i) => `misc/model-${i}`),
+  ];
+  const filtered = defaultModelFilter(catalog);
+  expect(filtered.mode).toBe("only");
+  expect(filtered.ids).toContain("anthropic/claude-opus-5.6");
+  expect(filtered.ids).toContain("anthropic/claude-sonnet-5.6");
+  expect(filtered.ids).toContain("anthropic/claude-fable-5.2");
+  expect(filtered.ids).toContain("anthropic/claude-haiku-5.5");
+  expect(filtered.ids).not.toContain("anthropic/claude-opus-4.1");
+  expect(filtered.ids).not.toContain("anthropic/claude-opus-5.6:batch");
+  expect(filtered.ids).not.toContain("anthropic/claude-sonnet-5.6:batch");
+  expect(filtered.ids).toContain("openai/gpt-5");
+
+  for (const id of [
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-fable-5-2",
+    "claude-haiku-5-5",
+    "anthropic/claude-opus-5.6",
+    "anthropic/claude-sonnet-5.6",
+  ]) {
+    expect(isApprovalChatModel(id)).toBe(true);
+    expect(isTaskChatModel(id)).toBe(true);
+  }
+});

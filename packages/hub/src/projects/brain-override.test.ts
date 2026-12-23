@@ -823,6 +823,70 @@ describe("zero-secret task brain discovery", () => {
     expect(
       classifyBrainOverrideDirection(
         {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "claude-fable-5-2",
+        },
+        {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "claude-opus-5-6",
+        },
+      ).kind,
+    ).toBe("downgrade");
+    expect(
+      classifyBrainOverrideDirection(
+        {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "claude-opus-5-6",
+        },
+        {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "claude-sonnet-5-6",
+        },
+      ).kind,
+    ).toBe("downgrade");
+    expect(
+      classifyBrainOverrideDirection(
+        {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "claude-opus-5-6",
+        },
+        {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "claude-fable-5-2",
+        },
+      ).kind,
+    ).toBe("upgrade");
+    expect(
+      classifyBrainOverrideDirection(
+        {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "opus",
+        },
+        {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "fable",
+        },
+      ).kind,
+    ).toBe("upgrade");
+    expect(
+      classifyBrainOverrideDirection(
+        {
           kind: "api",
           providerId: OPENROUTER_ID,
           model: "deepseek/deepseek-r1",
@@ -952,5 +1016,74 @@ describe("zero-secret task brain discovery", () => {
       kind: "api",
       providerId: NANOGPT_ID,
     });
+  });
+
+  test("resolves claude-opus-5-6 and claude-sonnet-5-6 against live Claude Code alias entries", () => {
+    const claudeBrain: BrainView = {
+      id: "harness:claude-code:default",
+      ref: { kind: "harness", runtimeId: "claude-code", accountId: "default" },
+      label: "Claude Code",
+      ready: true,
+      models: [
+        {
+          id: "opus",
+          label: "Opus 5.6",
+          reasoning: ["low", "medium", "high", "xhigh", "max"],
+        },
+        {
+          id: "sonnet",
+          label: "Sonnet 5.6",
+          reasoning: ["low", "medium", "high", "xhigh", "max"],
+        },
+        {
+          id: "fable",
+          label: "Fable 5.2",
+          reasoning: ["low", "medium", "high", "xhigh", "max"],
+        },
+        {
+          id: "haiku",
+          label: "Haiku 5.5",
+          reasoning: ["low", "medium", "high", "xhigh", "max"],
+        },
+      ],
+    };
+    const claudeBot = makeBot({
+      brain: {
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "default",
+        model: "opus",
+      },
+    });
+    const resolvedSonnet = resolveTaskBrainOverride(
+      { model: "claude-sonnet-5-6", reasoning: "medium" },
+      claudeBot,
+      [claudeBrain],
+    );
+    expect(resolvedSonnet.ok).toBe(true);
+    if (resolvedSonnet.ok) {
+      expect(resolvedSonnet.brain).toEqual({
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "default",
+        model: "sonnet",
+        reasoning: "medium",
+      });
+    }
+    const resolvedOpus = resolveTaskBrainOverride(
+      { model: "claude-opus-5-6", reasoning: "xhigh" },
+      claudeBot,
+      [claudeBrain],
+    );
+    expect(resolvedOpus.ok).toBe(true);
+    if (resolvedOpus.ok) {
+      expect(resolvedOpus.brain).toEqual({
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "default",
+        model: "opus",
+        reasoning: "xhigh",
+      });
+    }
   });
 });

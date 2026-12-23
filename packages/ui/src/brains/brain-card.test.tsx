@@ -13,7 +13,12 @@ import { useState } from "react";
 import { authApi } from "../settings/auth-api.ts";
 import { ApiBrainCard } from "./ApiBrains.tsx";
 import type { BrainClient, BrainSettings } from "./BrainCards.tsx";
-import { BrainCard, BrainChip, SwarmToggle } from "./brain-card.tsx";
+import {
+  ApprovalModelPicker,
+  BrainCard,
+  BrainChip,
+  SwarmToggle,
+} from "./brain-card.tsx";
 import { HarnessBrainCard, useHarnessBrains } from "./HarnessBrains.tsx";
 import type { ProvidersClient } from "./ProvidersPanel.tsx";
 
@@ -551,4 +556,55 @@ test("ApiBrainCard renders and toggles subtask guardrails with reauth retry and 
       name: /Can use other models on this brain for subtasks/i,
     }),
   ).toBeNull();
+});
+
+test("ApprovalModelPicker hides redundant Default (recommended) duplicate while listing live Claude 5.6 models", () => {
+  const options = [
+    { id: "default", label: "Default (recommended)" },
+    { id: "opus", label: "Opus 5.6" },
+    { id: "sonnet", label: "Sonnet 5.6" },
+    { id: "fable", label: "Fable 5.2" },
+    { id: "haiku", label: "Haiku 5.5" },
+  ];
+  const view = rtl.render(
+    <ApprovalModelPicker
+      id="approval-model-claude"
+      value={undefined}
+      options={options}
+      disabled={false}
+      allowCustom
+      onSelect={() => undefined}
+    />,
+  );
+  const select = rtl
+    .within(view.container)
+    .getByLabelText("Approval model") as HTMLSelectElement;
+  const labels = Array.from(select.options).map((o) => o.textContent);
+  expect(labels).toEqual([
+    "Auto (recommended)",
+    "Opus 5.6",
+    "Sonnet 5.6",
+    "Fable 5.2",
+    "Haiku 5.5",
+    "Custom model ID…",
+  ]);
+  expect(labels).not.toContain("Default (recommended)");
+
+  // A previously saved "default" value stays visible so the user can see and change it.
+  const legacyView = rtl.render(
+    <ApprovalModelPicker
+      id="approval-model-claude-legacy"
+      value="default"
+      options={options}
+      disabled={false}
+      onSelect={() => undefined}
+    />,
+  );
+  const legacySelect = rtl
+    .within(legacyView.container)
+    .getByLabelText("Approval model") as HTMLSelectElement;
+  expect(legacySelect.value).toBe("default");
+  expect(Array.from(legacySelect.options).map((o) => o.textContent)).toContain(
+    "Default (recommended)",
+  );
 });

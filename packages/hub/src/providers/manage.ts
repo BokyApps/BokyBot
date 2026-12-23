@@ -132,6 +132,7 @@ const MAX_LIST_CHARS = 512 * 1024;
 const MIN_KEY_LEN = 16;
 const LOOKUP_MS = 5_000;
 const MAX_MODELS_BYTES = 2 * 1024 * 1024;
+const MAX_ANTHROPIC_PAGES = 5;
 const TEST_MS = 15_000;
 const REASONING_TTL_MS = 60 * 60 * 1000;
 const BAD_MODEL_RE =
@@ -290,7 +291,12 @@ function parseModelList(
   }
   const obj =
     typeof data === "object" && data !== null
-      ? (data as { data?: unknown; models?: unknown })
+      ? (data as {
+          data?: unknown;
+          models?: unknown;
+          has_more?: unknown;
+          last_id?: unknown;
+        })
       : undefined;
   const list =
     obj && "data" in obj
@@ -333,7 +339,20 @@ function parseModelList(
     : codex
       ? codexReasoning(obj?.models)
       : openRouterReasoning(list);
-  return live ? { models: kept, reasoning: live } : { models: kept };
+  const nextCursor =
+    p.kind === "anthropic" &&
+    obj?.has_more === true &&
+    typeof obj.last_id === "string" &&
+    obj.last_id.length > 0 &&
+    obj.last_id.length <= LIMITS.name &&
+    !BAD_MODEL_RE.test(obj.last_id)
+      ? obj.last_id
+      : undefined;
+  return {
+    models: kept,
+    ...(live ? { reasoning: live } : {}),
+    ...(nextCursor ? { nextCursor } : {}),
+  };
 }
 
 export function createProviderService(options: ProviderServiceOptions) {
@@ -642,45 +661,94 @@ export function createProviderService(options: ProviderServiceOptions) {
     signal: AbortSignal,
   ) {
     const codex = p.auth === "oauth" && subscriptionOf(p) === "openai";
-    const query =
-      p.kind === "anthropic"
-        ? "?limit=1000"
-        : codex
-          ? "?client_version=99.0.0"
-          : "";
-    const res = await sendJson(
-      p,
-      `${apiBase(p)}/models${query}`,
-      {
-        method: "GET",
-        headers: {
-          accept: "application/json",
-          ...authHeaders(p, token, codex),
-        },
-      },
-      signal,
-    );
-    if (!(res instanceof Response)) return { error: res };
-    try {
-      return parseModelList(
-        await readCappedText(res, MAX_MODELS_BYTES),
+    const fetchPage = async (afterId?: string) => {
+      const query =
+        p.kind === "anthropic"
+          ? afterId
+            ? `?limit=1000&after_id=${encodeURIComponent(afterId)}`
+            : "?limit=1000"
+          : codex
+            ? "?client_version=99.0.0"
+            : "";
+      const res = await sendJson(
         p,
-        token,
-        codex,
+        `${apiBase(p)}/models${query}`,
+        {
+          method: "GET",
+          headers: {
+            accept: "application/json",
+            ...authHeaders(p, token, codex),
+          },
+        },
+        signal,
       );
-    } catch {
-      return {
-        error: errInfo(
-          "bad_response",
-          "the model list was too large, unreadable, or not JSON",
-        ),
-      };
+      if (!(res instanceof Response)) return { error: res };
+      try {
+        return parseModelList(
+          await readCappedText(res, MAX_MODELS_BYTES),
+          p,
+          token,
+          codex,
+        );
+      } catch {
+        return {
+          error: errInfo(
+            "bad_response",
+            "the model list was too large, unreadable, or not JSON",
+          ),
+        };
+      }
+    };
+
+    const first = await fetchPage();
+    if ("error" in first || !first.nextCursor) return first;
+
+    const merged = new Set<string>(first.models);
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined = first.nextCursor;
+    for (
+      let page = 1;
+      cursor &&
+      page < MAX_ANTHROPIC_PAGES &&
+      merged.size < MAX_MODELS &&
+      !seenCursors.has(cursor);
+      page++
+    ) {
+      seenCursors.add(cursor);
+      const next = await fetchPage(cursor);
+      if ("error" in next) break;
+      for (const m of next.models) merged.add(m);
+      cursor = next.nextCursor;
     }
+    const sorted = [...merged].sort().slice(0, MAX_MODELS);
+    let chars = 0;
+    const kept = sorted.filter((m) => {
+      chars += m.length;
+      return chars <= MAX_MODELS_CHARS;
+    });
+    return first.reasoning
+      ? { models: kept, reasoning: first.reasoning }
+      : { models: kept };
+  }
+
+  function modelsChanged(
+    current: readonly string[],
+    next: readonly string[],
+  ): boolean {
+    return (
+      current.length !== next.length || next.some((m, i) => current[i] !== m)
+    );
   }
 
   async function refreshReasoning(row: Provider): Promise<void> {
     const p = endpoint(row);
-    if (!p.enabled || p.models.length === 0 || !publishesReasoning(p)) return;
+    const canRefreshModels = p.kind === "anthropic";
+    if (
+      !p.enabled ||
+      p.models.length === 0 ||
+      (!publishesReasoning(p) && !canRefreshModels)
+    )
+      return;
     const pending = refreshing.get(p.id);
     if (pending) return pending;
     const cached = liveReasoning.get(p.id);
@@ -693,8 +761,16 @@ export function createProviderService(options: ProviderServiceOptions) {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const task = (async () => {
       const listed = await listModels(p, await tokenFor(p), controller.signal);
-      if ("reasoning" in listed && listed.reasoning)
+      if ("error" in listed) return;
+      if (listed.reasoning) {
         liveReasoning.set(p.id, { at: now(), models: listed.reasoning });
+      }
+      if (
+        listed.models.length > 0 &&
+        modelsChanged(row.models, listed.models)
+      ) {
+        storage.providers.update(row.userId, row.id, { models: listed.models });
+      }
     })()
       .catch(() => {})
       .finally(() => {
@@ -972,8 +1048,11 @@ export function createProviderService(options: ProviderServiceOptions) {
         storage.providers.initializeModelFilter(u, p.id, listed.models);
         storage.providers.update(u, p.id, { models: listed.models });
       }
-      if (listed.reasoning)
+      if (listed.reasoning) {
         liveReasoning.set(p.id, { at: now(), models: listed.reasoning });
+      } else if (p.kind === "anthropic") {
+        liveReasoning.set(p.id, { at: now() });
+      }
       const reasoning = reasoningView({ ...p, models: listed.models });
       const chat = params.chatModel
         ? isDecisionModel(params.chatModel)
@@ -1072,13 +1151,14 @@ export function createProviderService(options: ProviderServiceOptions) {
       const u = conn.identity.userId;
       const own = storage.providers.list(u);
       await Promise.all(own.map(refreshReasoning));
+      const latest = storage.providers.list(u);
       const providers: ProviderView[] = [];
       for (
         let i = 0, chars = 0;
-        i < own.length && providers.length < MAX_LISTED;
+        i < latest.length && providers.length < MAX_LISTED;
         i++
       ) {
-        const p = own[i] as Provider;
+        const p = latest[i] as Provider;
         const v = view(p, u, reasoningView(p));
         chars += JSON.stringify(v).length;
         if (chars > MAX_LIST_CHARS) break;

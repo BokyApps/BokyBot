@@ -93,10 +93,10 @@ const FAMILY_RULES: Readonly<
   Record<string, readonly [RegExp, readonly ReasoningEffort[]][]>
 > = {
   anthropic: [
-    [/^claude-(opus|sonnet|haiku|fable|mythos)-5(-|$)/, CLAUDE_MAX],
-    [/^claude-opus-4-[78](-|$)/, CLAUDE_MAX],
-    [/^claude-(opus-4-6|sonnet-4-6)(-|$)/, [...STANDARD, "max"]],
-    [/^claude-opus-4-5(-|$)/, STANDARD],
+    [/^claude-(opus|sonnet|haiku|fable|mythos)-[5-9](?:[-.]|$)/, CLAUDE_MAX],
+    [/^claude-opus-4-[7-9](?:[-.]|$)/, CLAUDE_MAX],
+    [/^claude-(opus-4-6|sonnet-4-6)(?:[-.]|$)/, [...STANDARD, "max"]],
+    [/^claude-opus-4-5(?:[-.]|$)/, STANDARD],
   ],
   openai: [
     [/^gpt-5\.1-codex-max(-|$)/, EXTENDED],
@@ -124,6 +124,15 @@ function resolveTable(
   if (provider.kind !== "openai-compatible") return undefined;
   const host = hostOf(provider);
   if (host === "openrouter.ai") {
+    if (model.startsWith("anthropic/")) {
+      return [
+        "anthropic",
+        model
+          .slice(10)
+          .replace(/:[a-z0-9_-]+$/i, "")
+          .replace(/(\d)\.(\d)/g, "$1-$2"),
+      ];
+    }
     if (model.startsWith("openai/")) return ["openai", model.slice(7)];
     if (model.startsWith("x-ai/")) return ["xai", model.slice(5)];
     return undefined;

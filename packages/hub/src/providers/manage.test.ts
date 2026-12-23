@@ -64,6 +64,7 @@ function harness(
   opts: {
     reply?: (sent: Sent) => Reply | Error | Promise<Reply | Error>;
     lookup?: Lookup;
+    now?: () => number;
     testTimeoutMs?: number;
     storage?: (
       s: ReturnType<typeof memoryStorage>,
@@ -103,6 +104,7 @@ function harness(
     logger,
     fetch,
     lookup: opts.lookup ?? (async () => ["93.184.216.34"]),
+    ...(opts.now ? { now: opts.now } : {}),
     testTimeoutMs: opts.testTimeoutMs ?? 1000,
     lookupTimeoutMs: 100,
   });
@@ -2091,6 +2093,73 @@ describe("resolveBrainModel reasoning override and untested provider fail-closed
         reasoning?: { effort?: string };
       };
       expect(parsed.reasoning?.effort).toBe("low");
+    } finally {
+      h.storage.close();
+    }
+  });
+
+  test("Anthropic provider paginates /v1/models and auto-refreshes newly released 5.6 models on TTL", async () => {
+    let clock = 1_000_000;
+    let release56 = false;
+    const h = harness({
+      now: () => clock,
+      reply: (s) => {
+        if (s.url.includes("/messages")) {
+          return { body: JSON.stringify({ id: "msg_1" }) };
+        }
+        if (s.url.includes("after_id=claude-sonnet-5-5")) {
+          return {
+            body: JSON.stringify({
+              data: [{ id: "claude-opus-5-6" }, { id: "claude-sonnet-5-6" }],
+              has_more: false,
+            }),
+          };
+        }
+        return {
+          body: JSON.stringify({
+            data: [{ id: "claude-haiku-5-5" }, { id: "claude-sonnet-5-5" }],
+            has_more: release56,
+            ...(release56 ? { last_id: "claude-sonnet-5-5" } : {}),
+          }),
+        };
+      },
+    });
+    try {
+      const { provider } = await h.call(h.alice.user.id, "provider.add", {
+        name: "Anthropic",
+        kind: "anthropic",
+        apiKey: KEY,
+      });
+      const initial = await h.call(h.alice.user.id, "provider.test", {
+        providerId: provider.id,
+      });
+      expect(initial.ok).toBe(true);
+      expect(initial.models).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5"]);
+
+      // Upstream releases Claude 5.6 across a paginated /v1/models response;
+      // after the refresh TTL, provider.list & apiBrains discover them automatically.
+      release56 = true;
+      clock += 61 * 60 * 1000;
+      const listed = await h.call(h.alice.user.id, "provider.list", {});
+      const updated = listed.providers.find((p) => p.id === provider.id);
+      expect(updated?.models).toEqual([
+        "claude-haiku-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+      ]);
+      expect(updated?.reasoning?.["claude-opus-5-6"]).toEqual({
+        levels: ["low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      });
+      expect(updated?.reasoning?.["claude-sonnet-5-6"]).toEqual({
+        levels: ["low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      });
+      const brains = await h.service.apiBrains(h.alice.user.id);
+      const brain = brains.find((b) => b.id === `api:${provider.id}`);
+      expect(brain?.models.map((m) => m.id)).toContain("claude-opus-5-6");
+      expect(brain?.models.map((m) => m.id)).toContain("claude-sonnet-5-6");
     } finally {
       h.storage.close();
     }

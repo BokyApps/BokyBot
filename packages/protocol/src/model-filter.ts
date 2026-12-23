@@ -36,10 +36,38 @@ export function enabledModels(
   return models.filter((model) => modelEnabled(model, filter));
 }
 
-const CURATED_CHAT_PATTERNS: readonly RegExp[] = [
-  /claude-(?:opus|sonnet)-[45]/i,
-  /claude-haiku-[45]/i,
+const CLAUDE_5PLUS_PATTERNS: readonly RegExp[] = [
+  /claude-opus-[5-9]/i,
+  /claude-sonnet-[5-9]/i,
+  /claude-fable-[5-9]/i,
+  /claude-haiku-[5-9]/i,
+];
+
+const CLAUDE_LEGACY_PATTERNS: readonly RegExp[] = [
+  /claude-(?:opus|sonnet)-4/i,
+  /claude-haiku-4/i,
   /claude-(?:3\.5|3-5|3\.7|3-7)-(?:sonnet|haiku)/i,
+];
+
+const CLAUDE_VERSION_RE =
+  /claude-(?:fable|mythos|opus|sonnet|haiku)-(\d+)(?:[.-](\d+))?/i;
+
+function compareClaudeNewestFirst(a: string, b: string): number {
+  const ma = CLAUDE_VERSION_RE.exec(a);
+  const mb = CLAUDE_VERSION_RE.exec(b);
+  if (!ma || !mb) return 0;
+  const majDiff = Number(mb[1]) - Number(ma[1]);
+  if (majDiff !== 0) return majDiff;
+  const minDiff = Number(mb[2] ?? 0) - Number(ma[2] ?? 0);
+  if (minDiff !== 0) return minDiff;
+  // Prefer canonical non-variant IDs over `:batch` / dated snapshots
+  const aVariant = a.includes(":") ? 1 : 0;
+  const bVariant = b.includes(":") ? 1 : 0;
+  if (aVariant !== bVariant) return aVariant - bVariant;
+  return a.length - b.length || b.localeCompare(a);
+}
+
+const CURATED_CHAT_PATTERNS: readonly RegExp[] = [
   /\bgpt-5(?:$|[.-])/i,
   /\bgpt-4\.1(?:$|[.-])/i,
   /\bgpt-4o(?:$|[.-])/i,
@@ -136,19 +164,39 @@ export function curatedChatModels(
   const pool = chat.length > 0 ? chat : distinct;
   const curated: string[] = [];
   const seen = new Set<string>(exclude);
-  const addMatching = (patterns: readonly RegExp[]) => {
+  const addMatching = (
+    patterns: readonly RegExp[],
+    opts?: { perPattern?: number; sort?: (a: string, b: string) => number },
+  ) => {
+    const perPattern = opts?.perPattern ?? 2;
     for (const pat of patterns) {
+      let candidates = pool.filter(
+        (m) => !seen.has(m) && !m.endsWith(":batch") && pat.test(m),
+      );
+      if (opts?.sort && candidates.length > 1) {
+        candidates = [...candidates].sort(opts.sort);
+      }
       let familyCount = 0;
-      for (const m of pool) {
-        if (seen.has(m) || !pat.test(m)) continue;
+      for (const m of candidates) {
         curated.push(m);
         seen.add(m);
         familyCount++;
-        if (familyCount >= 2 || curated.length >= 12) break;
+        if (familyCount >= perPattern || curated.length >= 12) break;
       }
       if (curated.length >= 12) break;
     }
   };
+  const beforeClaude = curated.length;
+  addMatching(CLAUDE_5PLUS_PATTERNS, {
+    perPattern: 1,
+    sort: compareClaudeNewestFirst,
+  });
+  if (curated.length === beforeClaude) {
+    addMatching(CLAUDE_LEGACY_PATTERNS, {
+      perPattern: 2,
+      sort: compareClaudeNewestFirst,
+    });
+  }
   addMatching(CURATED_CHAT_PATTERNS);
   if (curated.length < 12 && !curated.some((m) => /gemini-/i.test(m))) {
     addMatching(LEGACY_GEMINI_CHAT_PATTERNS);

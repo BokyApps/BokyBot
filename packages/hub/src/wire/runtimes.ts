@@ -73,12 +73,14 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     });
 
   let invalidate: (() => void) | undefined;
+  let invalidateModels: ((id?: ManagedRuntimeId) => void) | undefined;
   const runtimeManager = createRuntimeManager({
     dataDir: config.dataDir,
     env,
     logger,
     onChange: (id, ok) => {
       invalidate?.();
+      invalidateModels?.(id);
       if (ok && id === "opencode" && !enabled("opencode")) {
         storage.runtimeSettings.setEnabled("opencode", true);
       }
@@ -395,6 +397,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
   invalidate = harnesses.invalidate;
   const login = runtimeLogin({
     onSignedIn: async (id, accountId) => {
+      invalidateModels?.(id);
       if (!enabled(id)) storage.runtimeSettings.setEnabled(id, true);
       await deps.onSignedIn?.(id, accountId);
     },
@@ -427,6 +430,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     onChange: () => harnesses.invalidate(),
     now,
   });
+  invalidateModels = brains.invalidateModels;
 
   return {
     runtimeManager,

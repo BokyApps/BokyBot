@@ -45,6 +45,7 @@ import {
   botCount,
   ComputerUseToggle,
   ComputerUseTooltip,
+  isRedundantApprovalAutoOption,
   SubtaskGuardrailsSection,
   SwarmToggle,
 } from "./brain-card.tsx";
@@ -61,6 +62,7 @@ const FALLBACK_APPROVAL_MODELS: Partial<
     { id: "haiku", label: "Haiku" },
     { id: "sonnet", label: "Sonnet" },
     { id: "opus", label: "Opus" },
+    { id: "fable", label: "Fable" },
   ],
   codex: [{ id: "gpt-5.6-luna", label: "gpt-5.6-luna" }],
   grok: [{ id: "grok-4.7", label: "grok-4.7" }],
@@ -557,6 +559,9 @@ export function HarnessBrainCard({
         id: m.id,
         ...(m.label ? { label: m.label } : {}),
       }),
+    )
+    .filter(
+      (opt) => opt.id === approvalModel || !isRedundantApprovalAutoOption(opt),
     );
   const approvalOptions =
     listedHarnessModels.length > 0

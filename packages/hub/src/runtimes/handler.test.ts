@@ -16,6 +16,7 @@ import {
   type RuntimeManager,
   unlockTree,
 } from "./manager.ts";
+import lockJson from "./runtimes.lock.json";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -78,7 +79,7 @@ test("an install that fails closes its audit row as failed with the reason, and 
     status: "failed",
     detail: {
       runtimeId: "claude-code",
-      error: "Couldn't download Claude Code 2.1.299 (HTTP 403)",
+      error: `Couldn't download Claude Code ${lockJson["claude-code"].version} (HTTP 403)`,
     },
   });
 });

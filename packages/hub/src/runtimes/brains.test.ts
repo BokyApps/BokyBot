@@ -15,7 +15,7 @@ import { botManager } from "../bots/manage.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
 import { createEventStream } from "../stream/index.ts";
-import { brainHandler, harnessNotReady } from "./brains.ts";
+import { brainHandler, createBrains, harnessNotReady } from "./brains.ts";
 
 const ready = (
   id: HarnessView["id"],
@@ -1254,4 +1254,75 @@ test("brain.subtaskGuardrails.set persists both toggles independently, preserves
   ).toBe(false);
   // Malformed/empty patch fails closed to widening
   expect(directional?.(fakeConn, {}, undefined)).toBe(true);
+});
+
+test("invalidateModels clears cached harness models immediately so upgraded Claude Code 5.6 models appear without waiting for TTL", async () => {
+  const storage = memoryStorage();
+  const owner = seedTenant(storage, "owner", "owner");
+  let claudeModels = [
+    {
+      id: "opus",
+      label: "Opus 5.5",
+      reasoning: ["low", "medium", "high", "xhigh", "max"],
+    },
+    {
+      id: "sonnet",
+      label: "Sonnet 5.5",
+      reasoning: ["low", "medium", "high", "xhigh", "max"],
+    },
+  ];
+  let codexReads = 0;
+  let claudeReads = 0;
+  const brains = createBrains({
+    storage,
+    scan: async () => [ready("claude-code"), ready("codex")],
+    adapter: (id) => ({
+      models: async () => {
+        if (id === "claude-code") {
+          claudeReads++;
+          return claudeModels;
+        }
+        codexReads++;
+        return [{ id: "gpt-5.6-luna", reasoning: ["low", "medium", "high"] }];
+      },
+    }),
+    apiBrains: async () => [],
+  });
+
+  const before = await brains.list(owner.user.id);
+  const ccBefore = before.brains.find(
+    (b) => b.id === "harness:claude-code:default",
+  );
+  expect(ccBefore?.models.map((m) => m.label)).toEqual([
+    "Opus 5.5",
+    "Sonnet 5.5",
+  ]);
+  expect(claudeReads).toBe(1);
+  expect(codexReads).toBe(1);
+
+  // Runtime updates to 2.1.357; without invalidation the TTL cache would still return 5.5.
+  claudeModels = [
+    {
+      id: "opus",
+      label: "Opus 5.6",
+      reasoning: ["low", "medium", "high", "xhigh", "max"],
+    },
+    {
+      id: "sonnet",
+      label: "Sonnet 5.6",
+      reasoning: ["low", "medium", "high", "xhigh", "max"],
+    },
+  ];
+  brains.invalidateModels("claude-code");
+
+  const after = await brains.list(owner.user.id);
+  const ccAfter = after.brains.find(
+    (b) => b.id === "harness:claude-code:default",
+  );
+  expect(ccAfter?.models.map((m) => m.label)).toEqual([
+    "Opus 5.6",
+    "Sonnet 5.6",
+  ]);
+  expect(claudeReads).toBe(2);
+  expect(codexReads).toBe(1);
 });

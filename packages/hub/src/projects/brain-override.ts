@@ -285,8 +285,13 @@ function matchModelsInBrain(query: string, brain: BrainView): ModelCandidate[] {
   //    "deepseek" -> "deepseek/deepseek-r1", "sonnet" -> "claude-sonnet-4-6"
   const qTokens = slugTokens(q);
   if (qTokens.length === 0) return [];
+  const extraTokens =
+    brain.ref.kind === "harness" && brain.ref.runtimeId === "claude-code"
+      ? ["claude"]
+      : [];
   const fuzzy = models.filter((m) => {
     const hayTokens = [
+      ...extraTokens,
       ...slugTokens(m.id),
       ...(m.label ? slugTokens(m.label) : []),
     ];
@@ -300,6 +305,7 @@ function matchModelsInBrain(query: string, brain: BrainView): ModelCandidate[] {
   if (qTokens.every((t) => t.length >= 4)) {
     const prefix = models.filter((m) => {
       const hayTokens = [
+        ...extraTokens,
         ...slugTokens(m.id),
         ...(m.label ? slugTokens(m.label) : []),
       ];
@@ -1289,7 +1295,7 @@ function inferModelFamilyTier(rawModel: string): ModelFamilyTier | undefined {
   // Claude family
   if (
     cleaned.startsWith("claude") ||
-    /^(?:haiku|sonnet|opus)(?:$|[-_.\d])/.test(cleaned)
+    /^(?:haiku|sonnet|opus|fable|mythos)(?:$|[-_.\d])/.test(cleaned)
   ) {
     if (/(?:^|[-_])haiku(?:$|[-_.\d])/.test(cleaned)) {
       return { family: "claude", rank: 1 };
@@ -1299,6 +1305,9 @@ function inferModelFamilyTier(rawModel: string): ModelFamilyTier | undefined {
     }
     if (/(?:^|[-_])opus(?:$|[-_.\d])/.test(cleaned)) {
       return { family: "claude", rank: 3 };
+    }
+    if (/(?:^|[-_])(fable|mythos)(?:$|[-_.\d])/.test(cleaned)) {
+      return { family: "claude", rank: 4 };
     }
     return undefined;
   }

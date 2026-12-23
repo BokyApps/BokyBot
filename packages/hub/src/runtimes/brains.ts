@@ -80,6 +80,7 @@ export function createBrains(options: BrainHandlerOptions): {
   list(userId: UserId): Promise<BrainList>;
   summary(userId: UserId): Promise<BrainList>;
   cachedList(userId: UserId): BrainView[];
+  invalidateModels(runtimeId?: ManagedRuntimeId): void;
   valid(userId: UserId, sent: BotBrain): Promise<BotBrain>;
 } {
   const { storage, scan } = options;
@@ -95,6 +96,22 @@ export function createBrains(options: BrainHandlerOptions): {
     { at: number; ttl: number; list: BrainModel[] }
   >();
   const modelsPending = new Map<string, Promise<BrainModel[]>>();
+  let modelsEpoch = 0;
+  const invalidateModels = (runtimeId?: ManagedRuntimeId): void => {
+    modelsEpoch++;
+    if (!runtimeId) {
+      models.clear();
+      modelsPending.clear();
+      return;
+    }
+    const prefix = `${runtimeId}:`;
+    for (const key of [...models.keys()]) {
+      if (key.startsWith(prefix)) models.delete(key);
+    }
+    for (const key of [...modelsPending.keys()]) {
+      if (key.startsWith(prefix)) modelsPending.delete(key);
+    }
+  };
   const owner = (userId: UserId) =>
     assertOwner(storage.users, userId, RpcError, ErrorCode.Forbidden);
 
@@ -123,6 +140,7 @@ export function createBrains(options: BrainHandlerOptions): {
       if (existing) return existing;
       const adapter = options.adapter(id, accountId);
       if (!adapter) return Promise.resolve([]);
+      const epoch = modelsEpoch;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let run: Promise<BrainModel[]> | undefined;
       run = (async () => {
@@ -151,10 +169,14 @@ export function createBrains(options: BrainHandlerOptions): {
                 ]
               : [],
           );
-          models.set(key, { at: now(), ttl: MODELS_TTL_MS, list });
+          if (epoch === modelsEpoch) {
+            models.set(key, { at: now(), ttl: MODELS_TTL_MS, list });
+          }
           return list;
         } catch {
-          models.set(key, { at: now(), ttl: FAILED_TTL_MS, list: [] });
+          if (epoch === modelsEpoch) {
+            models.set(key, { at: now(), ttl: FAILED_TTL_MS, list: [] });
+          }
           return [];
         } finally {
           clearTimeout(timer);
@@ -692,6 +714,7 @@ export function createBrains(options: BrainHandlerOptions): {
     list: (userId) => listWith(userId, true),
     summary: (userId) => listWith(userId, false),
     cachedList,
+    invalidateModels,
     valid: validBrain,
   };
 }

@@ -122,6 +122,10 @@ describe("DF-21 each provider gets the effort in its own parameter", () => {
     expect(sent.output_config).toEqual({ effort: "max" });
     expect(sent.thinking).toEqual({ type: "adaptive" });
     expect(sent).not.toHaveProperty("temperature");
+    const sent56 = await run("claude-sonnet-5-6", "xhigh", 0.5);
+    expect(sent56.output_config).toEqual({ effort: "xhigh" });
+    expect(sent56.thinking).toEqual({ type: "adaptive" });
+    expect(sent56).not.toHaveProperty("temperature");
     const old = await run("claude-opus-4-5", "high");
     expect(old.output_config).toEqual({ effort: "high" });
     expect(old).not.toHaveProperty("thinking");
@@ -240,6 +244,47 @@ describe("DF-21 the vendored fallback", () => {
     expect(fallbackReasoning({ kind: "anthropic" }, "claude-opus-5-5")).toEqual(
       { levels: ["low", "medium", "high", "xhigh", "max"], default: "medium" },
     );
+    expect(fallbackReasoning({ kind: "anthropic" }, "claude-opus-5-6")).toEqual(
+      {
+        levels: ["low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      },
+    );
+    expect(
+      fallbackReasoning({ kind: "anthropic" }, "claude-sonnet-5-6"),
+    ).toEqual({
+      levels: ["low", "medium", "high", "xhigh", "max"],
+      default: "medium",
+    });
+    expect(
+      fallbackReasoning({ kind: "anthropic" }, "claude-fable-5-2"),
+    ).toEqual({
+      levels: ["low", "medium", "high", "xhigh", "max"],
+      default: "high",
+    });
+    expect(fallbackReasoning({ kind: "anthropic" }, "claude-opus-6-0")).toEqual(
+      {
+        levels: ["low", "medium", "high", "xhigh", "max"],
+      },
+    );
+    expect(
+      fallbackReasoning(
+        { kind: "openai-compatible", baseUrl: "https://openrouter.ai/api/v1" },
+        "anthropic/claude-opus-5.6",
+      ),
+    ).toEqual({
+      levels: ["low", "medium", "high", "xhigh", "max"],
+      default: "medium",
+    });
+    expect(
+      fallbackReasoning(
+        { kind: "openai-compatible", baseUrl: "https://openrouter.ai/api/v1" },
+        "anthropic/claude-sonnet-5.6",
+      ),
+    ).toEqual({
+      levels: ["low", "medium", "high", "xhigh", "max"],
+      default: "medium",
+    });
     expect(fallbackReasoning({ kind: "anthropic" }, "claude-opus-4-6")).toEqual(
       { levels: ["low", "medium", "high", "max"], default: "high" },
     );
