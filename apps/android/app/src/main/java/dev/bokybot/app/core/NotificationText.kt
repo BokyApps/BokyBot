@@ -14,6 +14,13 @@ object NotificationText {
   const val CHANNEL_ROUTINES = "routines_alerts"
   const val CHANNEL_ACTIVITY = "activity"
 
+  val ALERT_CHANNELS: Set<String> =
+    setOf(CHANNEL_MESSAGES, CHANNEL_APPROVALS, CHANNEL_ROUTINES, CHANNEL_ACTIVITY)
+
+  const val EXTRA_CONVERSATION_ID = "dev.bokybot.app.extra.CONVERSATION_ID"
+  const val EXTRA_APPROVAL_KEY = "dev.bokybot.app.extra.APPROVAL_KEY"
+  const val EXTRA_NOTIFICATION_KIND = "dev.bokybot.app.extra.NOTIFICATION_KIND"
+
   /** One line of a conversation notification: who said it, what, and when. */
   data class Line(val sender: String, val body: String, val at: Long)
 
@@ -57,6 +64,21 @@ object NotificationText {
    */
   fun conversationNotificationId(hubId: String, conversationId: String?): Int =
     stableHash("conversation:$hubId:${conversationId ?: ""}")
+
+  /** Deterministic id per approval/secret/help item so resolving one never wipes chat messages or other approvals. */
+  fun approvalNotificationId(hubId: String, approvalKey: String): Int =
+    stableHash("approval:$hubId:$approvalKey")
+
+  /** Deterministic id for a Hub's group summary notification (only shown when 2+ alerts are active). */
+  fun summaryNotificationId(hubId: String): Int = stableHash("summary:$hubId")
+
+  /** Per-Hub notification group key, separate from foreground service notifications. */
+  fun groupKey(hubId: String): String = "bokybot.hub.$hubId"
+
+  /** Stable key for an approval-class notification (approval, secret request, browser/desktop help). */
+  fun approvalKey(preview: PushPayload.Preview): String =
+    preview.notificationId?.takeIf { it.isNotBlank() }
+      ?: "conversation:${preview.conversationId ?: ""}"
 
   fun activityNotificationId(hubId: String): Int = stableHash("activity:$hubId")
 

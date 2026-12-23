@@ -339,4 +339,91 @@ class LiveNotificationTest {
     assertEquals(PushPayload.Kind.NOTE, shown.kind)
     assertEquals("Task completed", shown.body)
   }
+
+  @Test fun `clearActions maps NotificationsCleared, approval, secret, help resolutions, and deletions`() {
+    val task = Task(id = "tsk_1", conversationId = "cnv_task1", botId = "bot_boss", title = "Audit", state = "working")
+    val prevState = HubState(tasks = mapOf(task.id to task))
+    val nextState = HubState()
+
+    assertEquals(
+      listOf(LiveNotification.ClearAction.Conversation("cnv_1", includeApprovals = false)),
+      LiveNotification.clearActions(
+        HubEvent.NotificationsCleared(30, 800, conversationId = "cnv_1", scope = "conversation"),
+        nextState,
+      ),
+    )
+
+    assertEquals(
+      listOf(LiveNotification.ClearAction.Approval("approval:apr_9")),
+      LiveNotification.clearActions(
+        HubEvent.ApprovalResolved(
+          31,
+          801,
+          Approval(
+            id = "apr_9",
+            runId = run.id,
+            conversationId = run.conversationId,
+            callId = "call_9",
+            tool = "shell",
+            risk = "high",
+            summary = "run shell",
+            argsHash = "hash9",
+            status = "approved",
+          ),
+        ),
+        nextState,
+      ),
+    )
+
+    assertEquals(
+      listOf(LiveNotification.ClearAction.Approval("secret:srq_4")),
+      LiveNotification.clearActions(
+        HubEvent.SecretResolved(
+          32,
+          802,
+          SecretRequest(
+            id = "srq_4",
+            runId = run.id,
+            conversationId = run.conversationId,
+            botId = run.botId,
+            callId = "call_4",
+            label = "API key",
+            use = SecretUse.Vault,
+            status = "submitted",
+          ),
+        ),
+        nextState,
+      ),
+    )
+
+    assertEquals(
+      listOf(LiveNotification.ClearAction.Conversation("cnv_task1", includeApprovals = true)),
+      LiveNotification.clearActions(
+        HubEvent.TaskDeleted(33, 803, taskId = "tsk_1"),
+        nextState,
+        prevState,
+      ),
+    )
+  }
+
+  @Test fun `planBatch suppresses conversation previews superseded by a later NotificationsCleared in the same batch`() {
+    val state = HubState(
+      bots = listOf(Bot(id = "bot_boss", name = "Boss")),
+      messages = mapOf(run.conversationId to listOf(answer)),
+    )
+    val runEvent = HubEvent.RunFinished(seq = 50, ts = 1000, run = run)
+    val clearEvent = HubEvent.NotificationsCleared(seq = 51, ts = 1001, conversationId = run.conversationId, scope = "conversation")
+
+    val plan = LiveNotification.planBatch(
+      showEvents = listOf(runEvent),
+      clearEvents = listOf(clearEvent),
+      state = state,
+      previousState = state,
+    )
+    assertTrue(plan.previews.isEmpty())
+    assertEquals(
+      listOf(LiveNotification.ClearAction.Conversation(run.conversationId, includeApprovals = false)),
+      plan.clears,
+    )
+  }
 }

@@ -396,6 +396,8 @@ class Draft {
       case "push.preferences.changed":
         this.s.notificationPreferences = e.data.preferences;
         break;
+      case "notifications.cleared":
+        break;
       case "user.preferences.changed":
         this.s.uiPreferences = e.data.preferences;
         break;

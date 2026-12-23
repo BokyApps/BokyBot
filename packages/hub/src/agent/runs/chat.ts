@@ -652,6 +652,25 @@ export function createChatCoordinator(
             },
           },
         });
+        if (
+          !origin &&
+          role === "user" &&
+          params.automated !== true &&
+          params.external !== true
+        ) {
+          const replyTask = options.taskForConversation?.(
+            userId,
+            conversationId,
+          );
+          emit(userId, {
+            type: "notifications.cleared",
+            data: {
+              conversationId,
+              ...(replyTask ? { taskId: replyTask.id } : {}),
+              scope: "conversation",
+            },
+          });
+        }
         if (steerRun !== undefined) {
           touch();
           const steerTaint = fromTask

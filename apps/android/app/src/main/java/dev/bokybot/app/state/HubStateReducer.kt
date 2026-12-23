@@ -432,6 +432,8 @@ object HubStateReducer {
         }
         // Notification categories live in the per-Hub preference cache, not in HubState.
         is HubEvent.PushPreferencesChanged -> Unit
+        // Notification clear events are handled by Notifier outside HubState.
+        is HubEvent.NotificationsCleared -> Unit
         is HubEvent.ApprovalModeChanged -> user = user?.copy(approvalMode = event.mode)
         is HubEvent.Unknown -> Unit
       }

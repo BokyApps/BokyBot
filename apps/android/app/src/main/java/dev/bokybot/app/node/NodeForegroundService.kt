@@ -155,6 +155,7 @@ class NodeForegroundService : Service() {
         .setContentText(body)
         .setOngoing(true)
         .setOnlyAlertOnce(true)
+        .setGroup("bokybot.service.node")
         .setCategory(NotificationCompat.CATEGORY_SERVICE)
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)

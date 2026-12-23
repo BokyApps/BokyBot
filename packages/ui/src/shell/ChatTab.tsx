@@ -78,6 +78,7 @@ import {
 } from "../quarantine/QuarantinePanel.tsx";
 import { Reauth } from "../settings/AccountPanel";
 import { useFeature } from "../shared/features.tsx";
+import { useReportActiveConversation } from "../shared/notification-sync.tsx";
 import { useIsDesktop } from "../shared/ResizableColumn.tsx";
 import { readSeenRuns, writeSeenRuns } from "../shared/seen-runs.ts";
 import {
@@ -223,6 +224,12 @@ export function ChatTab({
     if (!nav) traceLayer.close();
   }, [nav, traceLayer.close]);
   const selected = useConversation(openId);
+  const chatVisible =
+    pane === undefined &&
+    activeTab === "chats" &&
+    nav?.state.overlay !== "settings" &&
+    nav?.state.overlay !== "chats";
+  useReportActiveConversation("chats", chatVisible ? selected?.id : undefined);
   const messages = useMessages(selected?.id);
   const activeRun = useActiveRun(selected?.id);
   const liveText = useLiveText(activeRun?.id);

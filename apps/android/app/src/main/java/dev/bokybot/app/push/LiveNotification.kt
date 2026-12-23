@@ -170,5 +170,103 @@ object LiveNotification {
     }
   }
 
+  sealed interface ClearAction {
+    data class Conversation(
+      val conversationId: String,
+      val includeApprovals: Boolean = false,
+    ) : ClearAction
+
+    data class Approval(
+      val approvalKey: String,
+    ) : ClearAction
+  }
+
+  data class BatchPlan(
+    val previews: List<PushPayload.Preview>,
+    val clears: List<ClearAction>,
+  )
+
+  /**
+   * Maps a clear-relevant Hub event to the concrete Android notification cancellations it triggers.
+   * Uses [previousState] when available so `TaskDeleted` can still resolve the deleted task's
+   * conversation id.
+   */
+  fun clearActions(
+    event: HubEvent,
+    state: HubState,
+    previousState: HubState = state,
+  ): List<ClearAction> =
+    when (event) {
+      is HubEvent.NotificationsCleared -> {
+        val actions = ArrayList<ClearAction>(2)
+        event.approvalId?.takeIf { it.isNotBlank() }?.let { actions.add(ClearAction.Approval("approval:$it")) }
+        event.secretRequestId?.takeIf { it.isNotBlank() }?.let { actions.add(ClearAction.Approval("secret:$it")) }
+        event.browserHelpId?.takeIf { it.isNotBlank() }?.let { actions.add(ClearAction.Approval("browser_help:$it")) }
+        event.desktopHelpId?.takeIf { it.isNotBlank() }?.let { actions.add(ClearAction.Approval("desktop_help:$it")) }
+        if (event.scope != "approval") {
+          val convId =
+            event.conversationId?.takeIf { it.isNotBlank() }
+              ?: event.taskId?.let { tid -> (state.tasks[tid] ?: previousState.tasks[tid])?.conversationId }
+          if (convId != null) {
+            actions.add(ClearAction.Conversation(convId, includeApprovals = false))
+          }
+        }
+        actions
+      }
+      is HubEvent.ApprovalResolved -> listOf(ClearAction.Approval("approval:${event.approval.id}"))
+      is HubEvent.SecretResolved -> listOf(ClearAction.Approval("secret:${event.request.id}"))
+      is HubEvent.BrowserHelpChanged ->
+        if (event.help.status != "waiting") listOf(ClearAction.Approval("browser_help:${event.help.id}")) else emptyList()
+      is HubEvent.DesktopHelpChanged ->
+        if (event.help.status != "waiting") listOf(ClearAction.Approval("desktop_help:${event.help.id}")) else emptyList()
+      is HubEvent.ConversationDeleted ->
+        listOf(ClearAction.Conversation(event.conversationId, includeApprovals = true))
+      is HubEvent.TaskDeleted -> {
+        val convId = previousState.tasks[event.taskId]?.conversationId
+        if (convId != null) listOf(ClearAction.Conversation(convId, includeApprovals = true)) else emptyList()
+      }
+      else -> emptyList()
+    }
+
+  /**
+   * Plans notifications to show and notifications to clear for a batch of events.
+   * Any conversation message/run/note/routine preview superseded by a LATER clear or deletion
+   * event in the same batch (e.g. during warm reconnect replay) is suppressed so the phone never
+   * buzzes for a message the user already read on another device.
+   */
+  fun planBatch(
+    showEvents: List<HubEvent>,
+    clearEvents: List<HubEvent>,
+    state: HubState,
+    previousState: HubState,
+    preferences: NotificationPreferences = NotificationPreferences(),
+  ): BatchPlan {
+    val clearedSeqByConv = HashMap<String, Long>()
+    for (event in clearEvents) {
+      for (action in clearActions(event, state, previousState)) {
+        if (action is ClearAction.Conversation) {
+          val prev = clearedSeqByConv[action.conversationId]
+          if (prev == null || event.seq > prev) {
+            clearedSeqByConv[action.conversationId] = event.seq
+          }
+        }
+      }
+    }
+    val previews = ArrayList<PushPayload.Preview>()
+    for (event in showEvents) {
+      val preview = preview(event, state, preferences) ?: continue
+      if (preview.kind != PushPayload.Kind.APPROVAL && preview.conversationId != null) {
+        val clearedAt = clearedSeqByConv[preview.conversationId]
+        if (clearedAt != null && clearedAt >= event.seq) continue
+      }
+      previews.add(preview)
+    }
+    val clears = LinkedHashSet<ClearAction>()
+    for (event in clearEvents) {
+      clears.addAll(clearActions(event, state, previousState))
+    }
+    return BatchPlan(previews = previews, clears = clears.toList())
+  }
+
   private fun Message.isReply() = role == "assistant" && final && boundary == null
 }

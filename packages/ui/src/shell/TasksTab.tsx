@@ -48,6 +48,8 @@ import {
 } from "../quarantine/QuarantinePanel.tsx";
 import { Reauth } from "../settings/AccountPanel";
 import { SCOPE_CUT_NOTE, useFeature } from "../shared/features.tsx";
+import { useReportActiveConversation } from "../shared/notification-sync.tsx";
+import { useIsDesktop } from "../shared/ResizableColumn.tsx";
 import {
   type SecretAnswer,
   secretAnswerText,
@@ -208,6 +210,14 @@ export function TasksTab({
 
   const activeConvId =
     activeRoutine?.conversationId ?? activeTask?.conversationId;
+  const isDesktop = useIsDesktop();
+  const taskThreadVisible =
+    nav?.state.overlay !== "settings" && (isDesktop || detailOpen === true);
+  useReportActiveConversation(
+    "tasks",
+    taskThreadVisible ? activeConvId : undefined,
+    taskThreadVisible ? activeTask?.id : undefined,
+  );
 
   const messages = useMessages(activeConvId);
   const activeRun = useActiveRun(activeConvId);

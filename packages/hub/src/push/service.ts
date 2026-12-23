@@ -6,6 +6,7 @@ import {
   type ConversationId,
   ErrorCode,
   type Event,
+  type EventOf,
   type Message,
   type NotificationCategory,
   type NotificationPreferences,
@@ -56,6 +57,10 @@ export interface PushServiceOptions {
     userId: UserId,
     preferences: NotificationPreferences,
   ) => void;
+  onNotificationsCleared?: (
+    userId: UserId,
+    data: EventOf<"notifications.cleared">["data"],
+  ) => number | undefined;
   logger: Logger;
   now?: () => number;
   maxFailures?: number;
@@ -138,7 +143,32 @@ const notificationIdFor = (event: Event) =>
         ? `approval:${event.data.approval.id}`
         : event.type === "secret.requested"
           ? `secret:${event.data.request.id}`
-          : `event:${event.seq}`;
+          : event.type === "browser.help"
+            ? `browser_help:${event.data.help.id}`
+            : event.type === "desktop.help"
+              ? `desktop_help:${event.data.help.id}`
+              : `event:${event.seq}`;
+
+const READ_TRACKING_MAX_KEYS = 2_000;
+
+function rememberSeq(map: Map<string, number>, key: string, seq: number): void {
+  const prev = map.get(key);
+  if (prev !== undefined && prev >= seq) return;
+  if (prev !== undefined) map.delete(key);
+  map.set(key, seq);
+  while (map.size > READ_TRACKING_MAX_KEYS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function dropUserKeys(map: Map<string, number>, userId: UserId): void {
+  const prefix = `${userId}:`;
+  for (const key of map.keys()) {
+    if (key.startsWith(prefix)) map.delete(key);
+  }
+}
 
 export function createPush(options: PushServiceOptions): PushService {
   const { db, logger } = options;
@@ -498,6 +528,25 @@ export function createPush(options: PushServiceOptions): PushService {
   const pending = new Set<Promise<void>>();
   const queue: (() => void)[] = [];
   let inFlight = 0;
+  const lastActivitySeqByConv = new Map<string, number>();
+  const lastClearedSeqByConv = new Map<string, number>();
+  const readKey = (userId: UserId, conversationId: ConversationId) =>
+    `${userId}:${conversationId}`;
+
+  const recordConversationActivity = (
+    userId: UserId,
+    conversationId: ConversationId,
+    seq: number,
+  ): void => {
+    rememberSeq(lastActivitySeqByConv, readKey(userId, conversationId), seq);
+    const task = tasks.getByConversation(userId, conversationId);
+    if (task) {
+      const target = resolveTaskTargetConversation(targetLookup, userId, task);
+      if (target && target.id !== conversationId) {
+        rememberSeq(lastActivitySeqByConv, readKey(userId, target.id), seq);
+      }
+    }
+  };
 
   const withSlot = (fn: () => Promise<void>) =>
     new Promise<void>((resolve) => {
@@ -534,6 +583,24 @@ export function createPush(options: PushServiceOptions): PushService {
       tasks.getByConversation(userId, run.conversationId) !== null;
     const wakes: (Wake & { event: Event })[] = [];
     for (const event of events) {
+      if (
+        event.type === "notifications.cleared" &&
+        event.data.conversationId !== undefined &&
+        event.data.scope !== "approval"
+      ) {
+        rememberSeq(
+          lastClearedSeqByConv,
+          readKey(userId, event.data.conversationId),
+          event.seq,
+        );
+        continue;
+      }
+      if (event.type === "conversation.deleted") {
+        const key = readKey(userId, event.data.conversationId);
+        lastActivitySeqByConv.delete(key);
+        lastClearedSeqByConv.delete(key);
+        continue;
+      }
       if (options.held?.(event)) continue;
       const wake = wakeFor(
         event,
@@ -543,6 +610,22 @@ export function createPush(options: PushServiceOptions): PushService {
         isHubNotice,
       );
       if (!wake) continue;
+      if (event.type === "run.finished" && event.data.run.userId === userId) {
+        recordConversationActivity(
+          userId,
+          event.data.run.conversationId,
+          event.seq,
+        );
+      } else if (
+        event.type === "message.created" &&
+        event.data.message.userId === userId
+      ) {
+        recordConversationActivity(
+          userId,
+          event.data.message.conversationId,
+          event.seq,
+        );
+      }
       const same = wakes.find((w) => w.topic === wake.topic);
       if (same) same.event = event;
       else wakes.push({ ...wake, event });
@@ -647,12 +730,55 @@ export function createPush(options: PushServiceOptions): PushService {
             }
             return { preferences };
           },
+          "conversation.read": (conn, params) => {
+            const userId = conn.identity.userId;
+            const conv = conversations.get(userId, params.conversationId);
+            if (!conv) {
+              throw new RpcError(ErrorCode.NotFound, "conversation not found");
+            }
+            const key = readKey(userId, conv.id);
+            const lastCleared = lastClearedSeqByConv.get(key);
+            const lastActivity = lastActivitySeqByConv.get(key);
+            if (
+              lastCleared !== undefined &&
+              (lastActivity === undefined || lastCleared >= lastActivity)
+            ) {
+              return { ok: true as const, cleared: false };
+            }
+            const task = tasks.getByConversation(userId, conv.id);
+            const payload: EventOf<"notifications.cleared">["data"] = {
+              conversationId: conv.id,
+              ...(task ? { taskId: task.id } : {}),
+              scope: "conversation",
+            };
+            let clearedSeq: number | undefined;
+            if (options.onNotificationsCleared) {
+              try {
+                clearedSeq = options.onNotificationsCleared(userId, payload);
+              } catch (e) {
+                logger.warn("a notification clear event was not sent", {
+                  error: e instanceof Error ? e.name : "unknown",
+                });
+                return { ok: true as const, cleared: false };
+              }
+            }
+            rememberSeq(
+              lastClearedSeqByConv,
+              key,
+              clearedSeq ?? lastActivity ?? 0,
+            );
+            return { ok: true as const, cleared: true };
+          },
         },
       },
     },
     notify,
     removeSessions: (s) => repo.removeBySessions(s),
-    removeUser: (u) => repo.removeByUser(u),
+    removeUser: (u) => {
+      dropUserKeys(lastActivitySeqByConv, u);
+      dropUserKeys(lastClearedSeqByConv, u);
+      repo.removeByUser(u);
+    },
     close: () => Promise.allSettled([...pending]).then(() => undefined),
   };
 }

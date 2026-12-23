@@ -370,6 +370,20 @@ class AppContainer(context: Context) {
             }
           }
         },
+        onClearEvents = { events, state, previousState ->
+          if (secretStore.getSessionToken(hub.id) != null) {
+            events.forEach { event ->
+              LiveNotification.clearActions(event, state, previousState).forEach { action ->
+                when (action) {
+                  is LiveNotification.ClearAction.Conversation ->
+                    notifier.clearConversation(hub, action.conversationId, includeApprovals = action.includeApprovals)
+                  is LiveNotification.ClearAction.Approval ->
+                    notifier.clearApproval(hub, action.approvalKey)
+                }
+              }
+            }
+          }
+        },
         onNotificationPreferences = { preferences ->
           if (secretStore.getSessionToken(hub.id) != null) notificationPreferences.set(hub.id, preferences)
         },

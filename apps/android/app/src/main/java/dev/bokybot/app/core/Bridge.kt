@@ -43,6 +43,29 @@ sealed interface BridgeMessage {
     val isDark: Boolean,
   ) : BridgeMessage
 
+  /**
+   * `conversation.active`: the page reports which conversation is visibly open in the foreground
+   * (`null` when the user leaves the conversation, opens Settings/drawer, or backgrounds the page).
+   * Native suppresses incoming notifications for that conversation and immediately clears any
+   * existing notification for it.
+   */
+  data class ConversationActive(
+    val conversationId: String?,
+  ) : BridgeMessage
+
+  /**
+   * `notifications.clear`: the page asks native to immediately clear matching conversation or
+   * approval notifications on this device (zero-latency local sync alongside Hub event sync).
+   */
+  data class NotificationsClear(
+    val conversationId: String? = null,
+    val approvalId: String? = null,
+    val secretRequestId: String? = null,
+    val browserHelpId: String? = null,
+    val desktopHelpId: String? = null,
+    val scope: String? = null,
+  ) : BridgeMessage
+
   /** A well-formed message of a type this version does not know. Ignored, not an error. */
   data object Unknown : BridgeMessage
 
@@ -65,7 +88,7 @@ object Bridge {
    * page wait for a reply that never comes. `phoneControls` tells the page it may offer a
    * "Phone controls" entry that calls `window.BokyAndroid.openPhoneControls()`.
    */
-  val FEATURES = listOf("push", "signin", "reauth", "open", "widget", "share", "phoneControls")
+  val FEATURES = listOf("push", "signin", "reauth", "open", "widget", "share", "phoneControls", "notifications")
 
   /** The `push.error` reasons the design allows. Anything else is reported as `failed`. */
   val PUSH_ERROR_REASONS = setOf("no_distributor", "permission_denied", "failed")
@@ -136,6 +159,8 @@ object Bridge {
       "widget.pin" -> widgetPin(object0)
       "phoneControls.open" -> BridgeMessage.PhoneControlsOpen
       "theme.changed" -> themeChanged(object0)
+      "conversation.active" -> conversationActive(object0)
+      "notifications.clear" -> notificationsClear(object0)
       else -> BridgeMessage.Unknown
     }
   }
@@ -265,5 +290,49 @@ object Bridge {
     val isDark = message.opt("isDark") as? Boolean ?: return BridgeMessage.Invalid
     if (!HEX_COLOR.matches(bg) || !HEX_COLOR.matches(surface)) return BridgeMessage.Invalid
     return BridgeMessage.ThemeChanged(bg, surface, isDark)
+  }
+
+  private fun optionalId(message: JSONObject, key: String, prefix: String? = null): Pair<Boolean, String?> {
+    if (!message.has(key) || message.isNull(key)) return true to null
+    val value = message.opt(key) as? String ?: return false to null
+    if (!ID.matches(value)) return false to null
+    if (prefix != null && !value.startsWith(prefix)) return false to null
+    return true to value
+  }
+
+  private fun conversationActive(message: JSONObject): BridgeMessage {
+    val (ok, conversationId) = optionalId(message, "conversationId", "cnv_")
+    if (!ok) return BridgeMessage.Invalid
+    return BridgeMessage.ConversationActive(conversationId)
+  }
+
+  private fun notificationsClear(message: JSONObject): BridgeMessage {
+    val (convOk, conversationId) = optionalId(message, "conversationId", "cnv_")
+    val (aprOk, approvalId) = optionalId(message, "approvalId", "apr_")
+    val (srqOk, secretRequestId) = optionalId(message, "secretRequestId", "srq_")
+    val (bhpOk, browserHelpId) = optionalId(message, "browserHelpId", "bhp_")
+    val (dhfOk, desktopHelpId) = optionalId(message, "desktopHelpId", "dhf_")
+    if (!convOk || !aprOk || !srqOk || !bhpOk || !dhfOk) return BridgeMessage.Invalid
+    val scope =
+      if (!message.has("scope") || message.isNull("scope")) {
+        null
+      } else {
+        val raw = message.opt("scope") as? String ?: return BridgeMessage.Invalid
+        if (raw != "conversation" && raw != "approval" && raw != "all") return BridgeMessage.Invalid
+        raw
+      }
+    if (conversationId == null && approvalId == null && secretRequestId == null &&
+      browserHelpId == null && desktopHelpId == null
+    ) {
+      return BridgeMessage.Invalid
+    }
+    return BridgeMessage.NotificationsClear(
+      conversationId = conversationId,
+      approvalId = approvalId,
+      secretRequestId = secretRequestId,
+      browserHelpId = browserHelpId,
+      desktopHelpId = desktopHelpId,
+      scope = scope,
+    )
   }
 }

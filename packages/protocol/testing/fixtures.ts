@@ -1039,4 +1039,11 @@ export const events: Event[] = [
     type: "gateway.deleted",
     data: { gatewayId: ids.botGateway, botId: ids.boss },
   },
+  // User opened/read a conversation on one device: clear notifications across all devices.
+  {
+    seq: 51,
+    ts: T0 + 119_000,
+    type: "notifications.cleared",
+    data: { conversationId: ids.conversation, scope: "conversation" },
+  },
 ];

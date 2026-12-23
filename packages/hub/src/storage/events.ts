@@ -85,6 +85,10 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
       return { owner: e.data.recipe.userId };
     case "screen_session.changed":
       return { conversationId: e.data.conversationId };
+    case "notifications.cleared":
+      return e.data.conversationId !== undefined
+        ? { conversationId: e.data.conversationId }
+        : {};
     default:
       return {};
   }

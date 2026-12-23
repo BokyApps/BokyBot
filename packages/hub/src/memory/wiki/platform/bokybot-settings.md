@@ -92,8 +92,10 @@ the old Safety section. See [[bokybot-vault]].
 
 ## You & people
 
-Your profile, theme, account and this browser's notifications. The owner also sees the people
-who use this Hub and can invite them. Signing out (here or everywhere) takes effect the
+Your profile, theme, account and this browser's notifications. Opening or replying to a
+conversation in a focused window or resolving an approval automatically clears matching browser,
+PWA, Desktop, and Android notifications across all of your signed-in devices. The owner also sees
+the people who use this Hub and can invite them. Signing out (here or everywhere) takes effect the
 moment you click it: the app closes its connection and goes straight back to the sign-in
 page, and the browser reloads, so nothing from the signed-in session is left on screen.
 

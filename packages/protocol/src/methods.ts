@@ -3685,6 +3685,16 @@ export const ClientToHub = {
     NotificationPreferencesPatch,
     z.object({ preferences: NotificationPreferences }),
   ),
+  /**
+   * Marks a conversation as read / viewed in the foreground and broadcasts a targeted
+   * `notifications.cleared` event to all of the caller's connected sessions (including
+   * background Android clients) so matching notifications clear automatically across devices.
+   * Idempotent: repeated calls with no new conversation activity are a quiet no-op.
+   */
+  "conversation.read": request(
+    z.object({ conversationId: ConversationId }),
+    z.object({ ok: z.literal(true), cleared: z.boolean() }),
+  ),
   /** Reads the signed-in user's UI appearance preferences (color scheme & mode). */
   "user.preferences.get": request(
     z.object({}),

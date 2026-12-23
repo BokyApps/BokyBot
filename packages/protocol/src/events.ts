@@ -19,11 +19,15 @@ import {
 import { BotGatewayView } from "./gateways.ts";
 import { HubSettings } from "./hub-settings.ts";
 import {
+  ApprovalId,
   BotGatewayId,
   BotId,
+  BrowserHelpId,
   ConversationId,
+  DesktopHelpId,
   DeviceId,
   RunId,
+  SecretRequestId,
   TaskId,
   UserId,
 } from "./ids.ts";
@@ -372,6 +376,37 @@ export const PushPreferencesChanged = event(
 );
 
 /**
+ * One or more notifications for a user were cleared (the user opened/read a conversation,
+ * replied to it, or resolved an approval/secret/help request from any device). Sent only
+ * to that user's own stream so every connected browser, PWA, Desktop, and Android device
+ * clears matching notifications immediately. Never triggers push notifications.
+ */
+export const NotificationsCleared = event(
+  "notifications.cleared",
+  z
+    .object({
+      conversationId: ConversationId.optional(),
+      taskId: TaskId.optional(),
+      approvalId: ApprovalId.optional(),
+      secretRequestId: SecretRequestId.optional(),
+      browserHelpId: BrowserHelpId.optional(),
+      desktopHelpId: DesktopHelpId.optional(),
+      scope: z.enum(["conversation", "approval"]).optional(),
+    })
+    .strict()
+    .refine(
+      (d) =>
+        d.conversationId !== undefined ||
+        d.taskId !== undefined ||
+        d.approvalId !== undefined ||
+        d.secretRequestId !== undefined ||
+        d.browserHelpId !== undefined ||
+        d.desktopHelpId !== undefined,
+      { message: "notifications.cleared requires at least one target" },
+    ),
+);
+
+/**
  * A user's UI appearance preferences (color scheme / light-dark-system mode) changed
  * (`user.preferences.set`, from any device). Sent only to that user's own stream so every
  * connected browser and Android WebView updates live. Never triggers push notifications.
@@ -439,6 +474,7 @@ export const Event = z.discriminatedUnion("type", [
   ApprovalModeChanged,
   BotDeviceApprovalModeChanged,
   PushPreferencesChanged,
+  NotificationsCleared,
   UserPreferencesChanged,
   BotChanged,
   BotDeleted,

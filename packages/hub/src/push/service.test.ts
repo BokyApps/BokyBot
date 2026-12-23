@@ -3,6 +3,7 @@ import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   ErrorCode,
   type Event,
+  type EventOf,
   newId,
   RpcError,
   type Run,
@@ -33,7 +34,10 @@ const KEYS = {
 
 function setup(
   maxFailures?: number,
-  extra: Pick<PushServiceOptions, "onPreferencesChanged"> = {},
+  extra: Pick<
+    PushServiceOptions,
+    "onPreferencesChanged" | "onNotificationsCleared"
+  > = {},
 ) {
   const storage = memoryStorage(() => T0);
   const owner = seedTenant(storage, "Sarel", "owner");
@@ -1623,7 +1627,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[4])).toEqual({
       v: 1,
-      notificationId: `event:${browserHelpWaiting.seq}`,
+      notificationId: `browser_help:${browserHelpWaiting.data.help.id}`,
       kind: "approval",
       conversationId: topic.id,
       botId: ctx.owner.bot.id,
@@ -1634,7 +1638,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[5])).toEqual({
       v: 1,
-      notificationId: `event:${desktopHelpWaiting.seq}`,
+      notificationId: `desktop_help:${desktopHelpWaiting.data.help.id}`,
       kind: "approval",
       conversationId: main.id,
       botId: ctx.owner.bot.id,
@@ -2575,5 +2579,160 @@ describe("notification preferences", () => {
     expect(ctx.sends).toHaveLength(1);
     expect(ctx.sends[0]?.topic).toBe("proactive");
     expect(payloadOf(ctx.sends[0])?.kind).toBe("message");
+  });
+});
+
+describe("automatic notification clearing (conversation.read & cross-device sync)", () => {
+  test("conversation.read emits notifications.cleared once per activity, wakes nobody, and includes taskId for task threads", async () => {
+    const cleared: Array<{
+      userId: UserId;
+      data: EventOf<"notifications.cleared">["data"];
+    }> = [];
+    let seq = 100;
+    const ctx = setup(undefined, {
+      onNotificationsCleared: (userId, data) => {
+        cleared.push({ userId, data });
+        seq += 1;
+        return seq;
+      },
+    });
+    ctx.methods["push.subscribe"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      endpoint: "https://push.example/sub/read-sync",
+      keys: { p256dh: `B${"A".repeat(86)}`, auth: "B".repeat(22) },
+      content: "summary",
+    });
+    const conv = ctx.owner.conversation;
+
+    // First read after boot emits once.
+    const first = ctx.methods["conversation.read"]?.(
+      ctx.conn(ctx.owner.user.id, "s1"),
+      { conversationId: conv.id },
+    );
+    expect(first).toEqual({ ok: true, cleared: true });
+    expect(cleared).toEqual([
+      {
+        userId: ctx.owner.user.id,
+        data: { conversationId: conv.id, scope: "conversation" },
+      },
+    ]);
+
+    // Second read with no new conversation activity is an idempotent no-op.
+    const repeat = ctx.methods["conversation.read"]?.(
+      ctx.conn(ctx.owner.user.id, "s1"),
+      { conversationId: conv.id },
+    );
+    expect(repeat).toEqual({ ok: true, cleared: false });
+    expect(cleared).toHaveLength(1);
+
+    // Passing notifications.cleared into push.notify wakes nobody.
+    ctx.push.notify(ctx.owner.user.id, [
+      {
+        seq: 101,
+        ts: T0 + 1,
+        type: "notifications.cleared",
+        data: { conversationId: conv.id, scope: "conversation" },
+      },
+    ]);
+    await ctx.push.close();
+    expect(ctx.sends).toHaveLength(0);
+
+    // A new finished run with an answer bumps conversation activity, so the next read clears again.
+    const run = ctx.storage.runs.create(ctx.owner.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: ctx.owner.bot.id,
+      status: "running",
+      trigger: "user",
+      startedAt: T0 + 10,
+    });
+    ctx.storage.messages.create(ctx.owner.user.id, {
+      id: newId("message"),
+      conversationId: conv.id,
+      role: "assistant",
+      text: "New message",
+      final: true,
+      runId: run.id,
+      createdAt: T0 + 11,
+    });
+    const ended = ctx.storage.runs.update(ctx.owner.user.id, run.id, {
+      status: "succeeded",
+      finishedAt: T0 + 12,
+    });
+    if (!ended) throw new Error("run vanished");
+    ctx.push.notify(ctx.owner.user.id, [ctx.runEvent(ended, 200)]);
+
+    const afterNewMessage = ctx.methods["conversation.read"]?.(
+      ctx.conn(ctx.owner.user.id, "s2"),
+      { conversationId: conv.id },
+    );
+    expect(afterNewMessage).toEqual({ ok: true, cleared: true });
+    expect(cleared).toHaveLength(2);
+
+    // Task conversations include taskId in the emitted clear event.
+    const taskConv = ctx.storage.conversations.create(ctx.owner.user.id, {
+      id: newId("conversation"),
+      botId: ctx.owner.bot.id,
+      kind: "topic",
+      title: "Check release",
+      createdAt: T0 + 20,
+      updatedAt: T0 + 20,
+    });
+    const task = tasksRepo(ctx.storage.db).insert({
+      id: newId("task"),
+      userId: ctx.owner.user.id,
+      conversationId: taskConv.id,
+      sourceConversationId: conv.id,
+      botId: ctx.owner.bot.id,
+      title: "Check release",
+      prompt: "Check release status",
+      state: "working",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 20,
+      updatedAt: T0 + 20,
+    });
+    const taskRead = ctx.methods["conversation.read"]?.(
+      ctx.conn(ctx.owner.user.id, "s1"),
+      { conversationId: taskConv.id },
+    );
+    expect(taskRead).toEqual({ ok: true, cleared: true });
+    expect(cleared[2]).toEqual({
+      userId: ctx.owner.user.id,
+      data: {
+        conversationId: taskConv.id,
+        taskId: task.id,
+        scope: "conversation",
+      },
+    });
+  });
+
+  test("user isolation: another user can never clear or probe the owner's conversations", () => {
+    const cleared: Array<{ userId: UserId }> = [];
+    const ctx = setup(undefined, {
+      onNotificationsCleared: (userId) => {
+        cleared.push({ userId });
+        return 1;
+      },
+    });
+    const otherUserId = newId("user");
+    ctx.storage.users.create({
+      id: otherUserId,
+      displayName: "Other",
+      role: "member",
+      createdAt: T0,
+    });
+
+    expect(() =>
+      ctx.methods["conversation.read"]?.(ctx.conn(otherUserId, "s-other"), {
+        conversationId: ctx.owner.conversation.id,
+      }),
+    ).toThrow(RpcError);
+
+    expect(() =>
+      ctx.methods["conversation.read"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+        conversationId: newId("conversation"),
+      }),
+    ).toThrow(RpcError);
+
+    expect(cleared).toHaveLength(0);
   });
 });

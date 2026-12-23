@@ -33,6 +33,13 @@ interface MockClient {
 function loadSw(options: { clients?: MockClient[]; origin?: string } = {}) {
   const listeners = new Map<string, (event: unknown) => void>();
   const shown: ShownNotification[] = [];
+  const active: Array<{
+    title: string;
+    tag?: string | undefined;
+    data?: Record<string, unknown> | undefined;
+    closed: boolean;
+    close: () => void;
+  }> = [];
   const openedWindows: string[] = [];
   const clientList = options.clients ?? [];
 
@@ -53,7 +60,18 @@ function loadSw(options: { clients?: MockClient[]; origin?: string } = {}) {
         opts: ShownNotification["options"],
       ) => {
         shown.push({ title, options: opts });
+        const item = {
+          title,
+          tag: opts?.tag,
+          data: opts?.data,
+          closed: false,
+          close() {
+            this.closed = true;
+          },
+        };
+        active.push(item);
       },
+      getNotifications: async () => active.filter((n) => !n.closed),
     },
     addEventListener: (type: string, fn: (event: unknown) => void) => {
       listeners.set(type, fn);
@@ -104,7 +122,27 @@ function loadSw(options: { clients?: MockClient[]; origin?: string } = {}) {
     return { closed };
   };
 
-  return { shown, openedWindows, dispatchPush, dispatchClick };
+  const dispatchMessage = async (data: unknown) => {
+    const handler = listeners.get("message");
+    if (!handler) throw new Error("message listener missing");
+    let promise: Promise<unknown> | undefined;
+    handler({
+      data,
+      waitUntil: (p: Promise<unknown>) => {
+        promise = p;
+      },
+    });
+    if (promise) await promise;
+  };
+
+  return {
+    shown,
+    active,
+    openedWindows,
+    dispatchPush,
+    dispatchClick,
+    dispatchMessage,
+  };
 }
 
 describe("service worker (/sw.js)", () => {
@@ -260,5 +298,99 @@ describe("service worker (/sw.js)", () => {
       "/",
       "/",
     ]);
+  });
+
+  test("assigns deterministic per-approval tags and clears matching notifications via message event", async () => {
+    const sw = loadSw();
+    await sw.dispatchPush(
+      JSON.stringify({
+        v: 1,
+        kind: "message",
+        notificationId: "run:run_1",
+        conversationId: "cnv_conv0001",
+        title: "Chuck",
+        body: "Hello",
+        at: 1,
+      }),
+    );
+    await sw.dispatchPush(
+      JSON.stringify({
+        v: 1,
+        kind: "message",
+        notificationId: "run:run_2",
+        conversationId: "cnv_conv0002",
+        title: "Alfred",
+        body: "Other chat",
+        at: 2,
+      }),
+    );
+    await sw.dispatchPush(
+      JSON.stringify({
+        v: 1,
+        kind: "approval",
+        notificationId: "approval:apr_000001",
+        conversationId: "cnv_conv0001",
+        title: "Approval needed — Chuck",
+        body: "shell",
+        at: 3,
+      }),
+    );
+    await sw.dispatchPush(
+      JSON.stringify({
+        v: 1,
+        kind: "approval",
+        notificationId: "approval:apr_000002",
+        conversationId: "cnv_conv0001",
+        title: "Approval needed — Chuck",
+        body: "files_write",
+        at: 4,
+      }),
+    );
+
+    expect(sw.shown[2]?.options.tag).toBe(
+      "bokybot-approval-approval:apr_000001",
+    );
+    expect(sw.shown[3]?.options.tag).toBe(
+      "bokybot-approval-approval:apr_000002",
+    );
+
+    // Clearing conversation cnv_conv0001 closes its message notification,
+    // leaving Alfred's message AND Chuck's still-pending approvals intact.
+    await sw.dispatchMessage({
+      type: "bokybot.notifications.clear",
+      conversationId: "cnv_conv0001",
+      scope: "conversation",
+    });
+    expect(sw.active[0]?.closed).toBe(true);
+    expect(sw.active[1]?.closed).toBe(false);
+    expect(sw.active[2]?.closed).toBe(false);
+    expect(sw.active[3]?.closed).toBe(false);
+
+    // Resolving apr_000001 closes ONLY apr_000001.
+    await sw.dispatchMessage({
+      type: "bokybot.notifications.clear",
+      approvalId: "apr_000001",
+      scope: "approval",
+    });
+    expect(sw.active[2]?.closed).toBe(true);
+    expect(sw.active[3]?.closed).toBe(false);
+    expect(sw.active[1]?.closed).toBe(false);
+
+    // Deleting cnv_conv0001 (scope: "all") closes remaining approvals in that conversation too.
+    await sw.dispatchMessage({
+      type: "bokybot.notifications.clear",
+      conversationId: "cnv_conv0001",
+      scope: "all",
+    });
+    expect(sw.active[3]?.closed).toBe(true);
+    expect(sw.active[1]?.closed).toBe(false);
+
+    // Malformed messages are ignored safely.
+    await sw.dispatchMessage({
+      type: "bokybot.notifications.clear",
+      conversationId: "bad",
+    });
+    await sw.dispatchMessage({ type: "other" });
+    expect(sw.active[1]?.closed).toBe(false);
   });
 });

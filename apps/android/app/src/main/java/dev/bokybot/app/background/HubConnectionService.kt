@@ -193,6 +193,7 @@ class HubConnectionService : Service() {
       .setOngoing(true)
       .setSilent(true)
       .setOnlyAlertOnce(true)
+      .setGroup("bokybot.service.connection")
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
       .setPriority(NotificationCompat.PRIORITY_MIN)
       .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)

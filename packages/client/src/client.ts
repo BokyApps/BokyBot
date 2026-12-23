@@ -1217,6 +1217,16 @@ export class HubClient {
   }
 
   /**
+   * Marks a conversation as read/viewed in the foreground so the Hub clears matching
+   * notifications across all of this user's connected devices.
+   */
+  conversationRead(
+    conversationId: ConversationId,
+  ): Promise<ResultOf<typeof ClientToHub, "conversation.read">> {
+    return this.#request("conversation.read", { conversationId });
+  }
+
+  /**
    * Answers an approval. Echo the approval's `argsHash`: the Hub only applies the decision
    * to the exact arguments the user was shown.
    */

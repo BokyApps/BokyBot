@@ -15,6 +15,12 @@
 
 const TASK_ID = /^tsk_[A-Za-z0-9_-]{1,64}$/;
 const CONVERSATION_ID = /^cnv_[A-Za-z0-9_-]{1,64}$/;
+const NOTIFICATION_ID =
+  /^(?:run|message|approval|secret|browser_help|desktop_help|event):[A-Za-z0-9_-]{1,80}$/;
+const APPROVAL_ID = /^apr_[A-Za-z0-9_-]{1,64}$/;
+const SECRET_REQUEST_ID = /^srq_[A-Za-z0-9_-]{1,64}$/;
+const BROWSER_HELP_ID = /^bhp_[A-Za-z0-9_-]{1,64}$/;
+const DESKTOP_HELP_ID = /^dhf_[A-Za-z0-9_-]{1,64}$/;
 const VALID_KINDS = new Set([
   "message",
   "approval",
@@ -37,6 +43,7 @@ self.addEventListener("push", (event) => {
   const data = { url: notice?.url ?? "/" };
   if (notice?.conversationId) data.conversationId = notice.conversationId;
   if (notice?.taskId) data.taskId = notice.taskId;
+  if (notice?.notificationId) data.notificationId = notice.notificationId;
   event.waitUntil(
     self.registration.showNotification(notice?.title ?? "BokyBot", {
       body: notice?.body ?? "New activity",
@@ -44,6 +51,28 @@ self.addEventListener("push", (event) => {
       // message or task notice while rapid repeats of the same conversation/kind collapse.
       tag: notice?.tag ?? "bokybot-wake",
       data,
+    }),
+  );
+});
+
+self.addEventListener("message", (event) => {
+  if (
+    event.origin &&
+    self.location?.origin &&
+    event.origin !== self.location.origin
+  ) {
+    return;
+  }
+  const target = parseClearMessage(event.data);
+  if (!target) return;
+  if (typeof self.registration?.getNotifications !== "function") return;
+  event.waitUntil(
+    self.registration.getNotifications().then((notifications) => {
+      for (const notification of notifications) {
+        if (matchesClearTarget(notification, target)) {
+          notification.close();
+        }
+      }
     }),
   );
 });
@@ -73,7 +102,21 @@ function parsePushPayload(data) {
         CONVERSATION_ID.test(value.conversationId)
           ? value.conversationId
           : undefined;
+      const notificationId =
+        typeof value.notificationId === "string" &&
+        NOTIFICATION_ID.test(value.notificationId)
+          ? value.notificationId
+          : undefined;
       const targetKey = taskId ?? conversationId ?? "activity";
+      const approvalKey =
+        kind === "approval" &&
+        notificationId &&
+        (notificationId.startsWith("approval:") ||
+          notificationId.startsWith("secret:") ||
+          notificationId.startsWith("browser_help:") ||
+          notificationId.startsWith("desktop_help:"))
+          ? notificationId
+          : undefined;
       const url = taskId
         ? `/#tasks&task=${taskId}`
         : conversationId
@@ -85,7 +128,11 @@ function parsePushPayload(data) {
         kind,
         taskId,
         conversationId,
-        tag: `bokybot-${kind}-${targetKey}`,
+        notificationId,
+        tag:
+          kind === "approval" && approvalKey
+            ? `bokybot-approval-${approvalKey}`
+            : `bokybot-${kind}-${targetKey}`,
         url,
       };
     }
@@ -93,6 +140,106 @@ function parsePushPayload(data) {
     // Not JSON (an old content-free wake-up, or another sender): fall through.
   }
   return null;
+}
+
+/** Validates a page -> service worker `bokybot.notifications.clear` message. */
+function parseClearMessage(raw) {
+  if (typeof raw !== "object" || raw === null) return null;
+  if (raw.type !== "bokybot.notifications.clear") return null;
+  const conversationId =
+    typeof raw.conversationId === "string" &&
+    CONVERSATION_ID.test(raw.conversationId)
+      ? raw.conversationId
+      : undefined;
+  const taskId =
+    typeof raw.taskId === "string" && TASK_ID.test(raw.taskId)
+      ? raw.taskId
+      : undefined;
+  const approvalId =
+    typeof raw.approvalId === "string" && APPROVAL_ID.test(raw.approvalId)
+      ? raw.approvalId
+      : undefined;
+  const secretRequestId =
+    typeof raw.secretRequestId === "string" &&
+    SECRET_REQUEST_ID.test(raw.secretRequestId)
+      ? raw.secretRequestId
+      : undefined;
+  const browserHelpId =
+    typeof raw.browserHelpId === "string" &&
+    BROWSER_HELP_ID.test(raw.browserHelpId)
+      ? raw.browserHelpId
+      : undefined;
+  const desktopHelpId =
+    typeof raw.desktopHelpId === "string" &&
+    DESKTOP_HELP_ID.test(raw.desktopHelpId)
+      ? raw.desktopHelpId
+      : undefined;
+  const scope =
+    raw.scope === "conversation" ||
+    raw.scope === "approval" ||
+    raw.scope === "all"
+      ? raw.scope
+      : undefined;
+  if (
+    !conversationId &&
+    !taskId &&
+    !approvalId &&
+    !secretRequestId &&
+    !browserHelpId &&
+    !desktopHelpId
+  ) {
+    return null;
+  }
+  return {
+    conversationId,
+    taskId,
+    approvalId,
+    secretRequestId,
+    browserHelpId,
+    desktopHelpId,
+    scope,
+  };
+}
+
+function matchesClearTarget(notification, target) {
+  const tag = typeof notification?.tag === "string" ? notification.tag : "";
+  const data =
+    typeof notification?.data === "object" && notification.data !== null
+      ? notification.data
+      : {};
+  const notifId =
+    typeof data.notificationId === "string" ? data.notificationId : undefined;
+  const approvalKeys = [];
+  if (target.approvalId) approvalKeys.push(`approval:${target.approvalId}`);
+  if (target.secretRequestId)
+    approvalKeys.push(`secret:${target.secretRequestId}`);
+  if (target.browserHelpId)
+    approvalKeys.push(`browser_help:${target.browserHelpId}`);
+  if (target.desktopHelpId)
+    approvalKeys.push(`desktop_help:${target.desktopHelpId}`);
+  for (const key of approvalKeys) {
+    if (notifId === key || tag === `bokybot-approval-${key}`) return true;
+  }
+  if (target.scope === "approval") return false;
+  if (!target.conversationId && !target.taskId) return false;
+  if (tag === "bokybot-wake") return true;
+  const isApproval =
+    data.kind === "approval" || tag.startsWith("bokybot-approval-");
+  if (isApproval && target.scope !== "all") return false;
+  if (target.conversationId) {
+    if (
+      data.conversationId === target.conversationId ||
+      tag.endsWith(`-${target.conversationId}`)
+    ) {
+      return true;
+    }
+  }
+  if (target.taskId) {
+    if (data.taskId === target.taskId || tag.endsWith(`-${target.taskId}`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Fail-closed check ensuring notification click targets stay on the same origin. */

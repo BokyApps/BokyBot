@@ -28,6 +28,7 @@ import { RoutinesPanel } from "./connectors/RoutinesPanel";
 import type { AuthApi } from "./settings/auth-api";
 import { HubKeyGuard } from "./settings/HubKeyWarning";
 import { HubSettingsProvider } from "./shared/features.tsx";
+import { NotificationSyncProvider } from "./shared/notification-sync.tsx";
 import { useIsDesktop } from "./shared/ResizableColumn.tsx";
 import { ChatTab } from "./shell/ChatTab.tsx";
 import { FirstRunTab } from "./shell/FirstRunTab.tsx";
@@ -514,32 +515,34 @@ function AppInner({
   const shell = client ? (
     <HubProvider client={client}>
       <HubKeyGuard>
-        <HubSettingsProvider>
-          <TaskBadgesProvider>
-            <PowerUserShell
-              auth={auth}
-              clock={clock}
-              initialBots={initialBots}
-              initialProviders={initialProviders}
-              initialRoutines={initialRoutines}
-              onRequestOpen={requestOpen}
-            >
-              {({ splitPane }) => (
-                <ShellOwner
-                  render={(off) => frame(off, splitPane)}
-                  tab={screen}
-                  onTabOff={() =>
-                    nav.replace({
-                      screen: "chats",
-                      overlay: undefined,
-                      page: undefined,
-                    })
-                  }
-                />
-              )}
-            </PowerUserShell>
-          </TaskBadgesProvider>
-        </HubSettingsProvider>
+        <NotificationSyncProvider>
+          <HubSettingsProvider>
+            <TaskBadgesProvider>
+              <PowerUserShell
+                auth={auth}
+                clock={clock}
+                initialBots={initialBots}
+                initialProviders={initialProviders}
+                initialRoutines={initialRoutines}
+                onRequestOpen={requestOpen}
+              >
+                {({ splitPane }) => (
+                  <ShellOwner
+                    render={(off) => frame(off, splitPane)}
+                    tab={screen}
+                    onTabOff={() =>
+                      nav.replace({
+                        screen: "chats",
+                        overlay: undefined,
+                        page: undefined,
+                      })
+                    }
+                  />
+                )}
+              </PowerUserShell>
+            </TaskBadgesProvider>
+          </HubSettingsProvider>
+        </NotificationSyncProvider>
       </HubKeyGuard>
     </HubProvider>
   ) : (

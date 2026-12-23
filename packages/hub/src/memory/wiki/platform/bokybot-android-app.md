@@ -1,7 +1,7 @@
 ---
 title: "Android app"
 summary: "Unified BokyBot Android app: built-in Hub notifications, Device Access (Levels 1-4), optional UnifiedPush/FCM, widgets, and self-updates"
-updated: "2026-12-15"
+updated: "2026-12-23"
 sources: []
 ---
 # Android app
@@ -28,7 +28,11 @@ and a **built-in self-updater** checking `/install/android.json` — replacing t
   via external distributors (such as ntfy) or the embedded Apache-2.0 FCM distributor when Play
   Services is present. A subscription can ask for a **preview**: the bot's name and a cleaned
   160-character preview, end-to-end encrypted to the device. Channels: Messages, Approvals (high),
-  Routines (low), and Activity. Nothing is shown while that conversation is in the foreground.
+  Routines (low), and Activity. Nothing is shown while that conversation is in the foreground,
+  and opening/reading a conversation, replying, or resolving an approval automatically clears the
+  matching notification(s) immediately on this phone and across all of your other signed-in
+  devices (even while the phone is locked), removing empty group summaries without touching the
+  ongoing connection notification.
 - **Device Access (Levels 1–4).** Every build supports SAF folder access (Level 1), all-files
   access (Level 2), Shizuku privileged shell/inspection (Level 3), and Accessibility automation
   (Level 4), with Keystore-backed pairing resume.
@@ -62,8 +66,11 @@ and a **built-in self-updater** checking `/install/android.json` — replacing t
 - **Zero proprietary Google SDKs**: `guardFoss` verifies that neither `debugRuntimeClasspath` nor
   `releaseRuntimeClasspath` includes proprietary `com.google.android.gms` or `com.google.firebase`
   artifacts while permitting the Apache-2.0 `embedded-fcm-distributor`.
-- **Live event parity & deduplication**: foreground WebView, `HubConnectionService`, and
-  UnifiedPush share bounded persistent receipt deduplication (`512` keys per Hub).
+- **Live event parity, deduplication & auto-clearing**: foreground WebView, `HubConnectionService`,
+  and UnifiedPush share bounded persistent receipt deduplication (`512` keys per Hub), separate
+  deterministic IDs for conversations vs individual approvals/help requests, and real-time
+  cross-device notification clearing (`conversation.read` -> `notifications.cleared`, plus
+  approval/secret/help resolution events and zero-latency local `BokyAndroid` bridge clearing).
 
 ## Related
 

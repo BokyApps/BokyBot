@@ -126,6 +126,10 @@ function conversationOf(event: EventInput): ConversationId | undefined {
       return event.data.conversationId;
     case "browser.help":
       return event.data.help.conversationId;
+    case "desktop.help":
+      return event.data.help.conversationId;
+    case "notifications.cleared":
+      return event.data.conversationId;
     default:
       return undefined;
   }

@@ -1012,6 +1012,12 @@ const ATTEMPTS: Record<string, Attempt[]> = {
       ],
     ]),
   ),
+  "conversation.read": [
+    {
+      params: (v) => ({ conversationId: v.conversation.id }),
+      refused: NOT_FOUND,
+    },
+  ],
 };
 
 /** Methods that list: their answer must name none of the victim's private objects. */

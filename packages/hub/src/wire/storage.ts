@@ -176,6 +176,15 @@ export async function wireStorage(deps: WireStorageDeps): Promise<WireStorage> {
         }),
       );
     },
+    onNotificationsCleared: (userId, data) => {
+      stream.commit((emit) =>
+        emit(userId, {
+          type: "notifications.cleared",
+          data,
+        }),
+      );
+      return storage.events.headSeq(userId);
+    },
     logger,
     now,
   });

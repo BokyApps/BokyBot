@@ -36,7 +36,7 @@ class BridgeTest {
     assertEquals(1, reply.getInt("version"))
     val features = reply.getJSONArray("features")
     assertEquals(
-      listOf("push", "signin", "reauth", "open", "widget", "share", "phoneControls"),
+      listOf("push", "signin", "reauth", "open", "widget", "share", "phoneControls", "notifications"),
       (0 until features.length()).map { features.getString(it) },
     )
   }
@@ -351,5 +351,55 @@ class BridgeTest {
 
     val normalized = JSONObject(Bridge.reauthResult(false, "unexpected_reason"))
     assertEquals("failed", normalized.getString("reason"))
+  }
+
+  @Test
+  fun `conversation active and notifications clear messages validate ids strictly`() {
+    assertTrue(Bridge.FEATURES.contains("notifications"))
+
+    assertEquals(
+      BridgeMessage.ConversationActive("cnv_conv0001"),
+      Bridge.parse("""{"type":"conversation.active","conversationId":"cnv_conv0001"}"""),
+    )
+    assertEquals(
+      BridgeMessage.ConversationActive(null),
+      Bridge.parse("""{"type":"conversation.active","conversationId":null}"""),
+    )
+    assertEquals(
+      BridgeMessage.Invalid,
+      Bridge.parse("""{"type":"conversation.active","conversationId":"bot_wrongprefix"}"""),
+    )
+    assertEquals(
+      BridgeMessage.Invalid,
+      Bridge.parse("""{"type":"conversation.active","conversationId":123}"""),
+    )
+
+    assertEquals(
+      BridgeMessage.NotificationsClear(
+        conversationId = "cnv_conv0001",
+        scope = "conversation",
+      ),
+      Bridge.parse("""{"type":"notifications.clear","conversationId":"cnv_conv0001","scope":"conversation"}"""),
+    )
+    assertEquals(
+      BridgeMessage.NotificationsClear(
+        approvalId = "apr_appr0001",
+        scope = "approval",
+      ),
+      Bridge.parse("""{"type":"notifications.clear","approvalId":"apr_appr0001","scope":"approval"}"""),
+    )
+    // Empty target or invalid scope/id prefix must fail closed.
+    assertEquals(
+      BridgeMessage.Invalid,
+      Bridge.parse("""{"type":"notifications.clear"}"""),
+    )
+    assertEquals(
+      BridgeMessage.Invalid,
+      Bridge.parse("""{"type":"notifications.clear","approvalId":"cnv_wrong"}"""),
+    )
+    assertEquals(
+      BridgeMessage.Invalid,
+      Bridge.parse("""{"type":"notifications.clear","conversationId":"cnv_conv0001","scope":"bogus"}"""),
+    )
   }
 }

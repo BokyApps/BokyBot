@@ -156,6 +156,8 @@ class HubWebViewHost(
   private var errorUrl: String? = null
   private var lastLoadClean = false
   private var resumed = false
+  private var reportedConversationId: String? = null
+  private var bridgeConversationReported = false
 
   private val main = Handler(Looper.getMainLooper())
 
@@ -207,6 +209,8 @@ class HubWebViewHost(
     destroyWebView()
     hub = target
     pendingOpen = null
+    reportedConversationId = null
+    bridgeConversationReported = false
     if (resumed) ForegroundHub.enter(target.id, null)
     createWebView(target)
     load(target, fragment)
@@ -230,8 +234,13 @@ class HubWebViewHost(
     resumed = true
     _webView.value?.onResume()
     hub?.let { bound ->
-      ForegroundHub.enter(bound.id, activeConversationOf(_webView.value?.url))
+      val activeConversation =
+        if (bridgeConversationReported) reportedConversationId else activeConversationOf(_webView.value?.url)
+      ForegroundHub.enter(bound.id, activeConversation)
       container.notifier.cancelActivity(bound.id)
+      if (activeConversation != null) {
+        container.notifier.clearConversation(bound, activeConversation)
+      }
     }
     if (_pageState.value.status == PageStatus.READY) syncSession(WebViewSessionSync.Phase.PAGE_SETTLED)
     main.removeCallbacks(sessionPoll)
@@ -654,6 +663,35 @@ class HubWebViewHost(
       BridgeMessage.PhoneControlsOpen -> callbacks.openPhoneControls()
       is BridgeMessage.ThemeChanged ->
         main.post { callbacks.onThemeChanged(parsed.bgHex, parsed.surfaceHex, parsed.isDark) }
+      is BridgeMessage.ConversationActive -> {
+        main.post {
+          if (hub?.id != target.id) return@post
+          bridgeConversationReported = true
+          reportedConversationId = parsed.conversationId
+          if (resumed) {
+            ForegroundHub.setActiveConversation(target.id, parsed.conversationId)
+            if (parsed.conversationId != null) {
+              container.notifier.clearConversation(target, parsed.conversationId)
+            }
+          }
+        }
+      }
+      is BridgeMessage.NotificationsClear -> {
+        main.post {
+          if (hub?.id != target.id) return@post
+          parsed.approvalId?.let { container.notifier.clearApproval(target, "approval:$it") }
+          parsed.secretRequestId?.let { container.notifier.clearApproval(target, "secret:$it") }
+          parsed.browserHelpId?.let { container.notifier.clearApproval(target, "browser_help:$it") }
+          parsed.desktopHelpId?.let { container.notifier.clearApproval(target, "desktop_help:$it") }
+          if (parsed.conversationId != null && parsed.scope != "approval") {
+            container.notifier.clearConversation(
+              target,
+              parsed.conversationId,
+              includeApprovals = parsed.scope == "all",
+            )
+          }
+        }
+      }
       BridgeMessage.Unknown, BridgeMessage.Invalid -> Unit
     }
   }
@@ -718,6 +756,8 @@ class HubWebViewHost(
         shareReady = false
         helloSeen = false
         replyProxy = null
+        reportedConversationId = null
+        bridgeConversationReported = false
         val decision = WebViewNavigationPolicy.decide(url, bound.origin)
         if (decision != WebViewNavigationPolicy.Decision.STAY) {
           // Defensive: a redirect the override above did not see must not load here.
@@ -759,7 +799,12 @@ class HubWebViewHost(
             lastLoadClean = true
             _pageState.value = PageState(PageStatus.READY, bound.id)
             syncSession(WebViewSessionSync.Phase.PAGE_SETTLED, cleanLoad = true)
-            if (resumed) ForegroundHub.setActiveConversation(bound.id, activeConversationOf(url))
+            if (resumed) {
+              val activeConversation =
+                if (bridgeConversationReported) reportedConversationId else activeConversationOf(url)
+              ForegroundHub.setActiveConversation(bound.id, activeConversation)
+              if (activeConversation != null) container.notifier.clearConversation(bound, activeConversation)
+            }
             if (pendingOpen != null) {
               main.removeCallbacks(openFallback)
               main.postDelayed(openFallback, HELLO_GRACE_MS)
@@ -771,11 +816,14 @@ class HubWebViewHost(
       override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
         val bound = hub ?: return
         if (url == null || !resumed) return
-        // The Hub UI routes by hash (`#chats&conversation=…`): the open conversation's
-        // notifications are suppressed and cleared, like the native chat screen did.
-        val conversationId = activeConversationOf(url)
-        ForegroundHub.setActiveConversation(bound.id, conversationId)
-        if (conversationId != null) container.notifier.clearConversation(bound, conversationId)
+        // When the Hub UI reports the exact resolved conversation via `conversation.active`,
+        // keep that authoritative value (covers `#chats&bot=...` and `#tasks&task=...`).
+        // Fall back to URL hash parsing for older Hubs before the bridge message arrives.
+        if (!bridgeConversationReported) {
+          val conversationId = activeConversationOf(url)
+          ForegroundHub.setActiveConversation(bound.id, conversationId)
+          if (conversationId != null) container.notifier.clearConversation(bound, conversationId)
+        }
         if (_pageState.value.status == PageStatus.READY) syncSession(WebViewSessionSync.Phase.PAGE_SETTLED)
       }
 

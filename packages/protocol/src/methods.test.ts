@@ -2815,6 +2815,10 @@ const samples: Record<
         },
       },
     },
+    "conversation.read": {
+      params: { conversationId: f.ids.conversation },
+      result: { ok: true as const, cleared: true },
+    },
     "user.preferences.get": {
       params: {},
       result: { preferences: { ...DEFAULT_UI_PREFERENCES } },

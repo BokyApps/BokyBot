@@ -30,6 +30,7 @@ export const ANDROID_FEATURES = [
   "reauth",
   "open",
   "phoneControls",
+  "notifications",
 ] as const;
 export type AndroidFeature = (typeof ANDROID_FEATURES)[number];
 
@@ -94,7 +95,17 @@ export type AndroidOutbound =
   | { type: "push.unregister" }
   | { type: "widget.pin"; botId: string }
   | { type: "bots"; bots: AndroidNativeBot[] }
-  | { type: "phoneControls.open" };
+  | { type: "phoneControls.open" }
+  | { type: "conversation.active"; conversationId: string | null }
+  | {
+      type: "notifications.clear";
+      conversationId?: string;
+      approvalId?: string;
+      secretRequestId?: string;
+      browserHelpId?: string;
+      desktopHelpId?: string;
+      scope?: "conversation" | "approval" | "all";
+    };
 
 export interface AndroidBridgeSnapshot {
   /** What `hello` advertised. Empty until a valid hello arrives. */

@@ -149,6 +149,12 @@ class HubRpcClient(
   private val eventBatchWindowMs: Long = DEFAULT_EVENT_BATCH_WINDOW_MS,
   private val onLiveEvents: (List<HubEvent>, HubState) -> Unit = { _, _ -> },
   /**
+   * Clear-relevant events (conversation read on another device, approval/secret/help resolved,
+   * conversation/task deleted), delivered on both live traffic and warm-reconnect replays so
+   * notifications read/resolved while offline are always cleared.
+   */
+  private val onClearEvents: (List<HubEvent>, HubState, HubState) -> Unit = { _, _, _ -> },
+  /**
    * The newest `push.preferences.changed` among freshly applied events, live or replayed
    * after a reconnect. Called before those events are offered to [onLiveEvents], so local
    * notifications are gated by the categories the user has now.
@@ -228,6 +234,8 @@ class HubRpcClient(
   // Events may arrive before the subscribe response. Hold their notification candidates
   // until its head is known so historical replay never generates a notification storm.
   private val pendingNotificationEvents = ArrayList<HubEvent>()
+  private val pendingClearEvents = ArrayList<HubEvent>()
+  private var pendingClearPrevState: HubState? = null
 
   @Volatile
   private var lastSyncedBotsVersion = 0L
@@ -978,6 +986,8 @@ class HubRpcClient(
       warmReconnectFromSeq = null
       warmReconnectNotifiedCount = 0
       pendingNotificationEvents.clear()
+      pendingClearEvents.clear()
+      pendingClearPrevState = null
     }
 
     val session = Any()
@@ -1488,12 +1498,19 @@ class HubRpcClient(
           _hubState.value = current
         }
         subscribeHeadSeq = sub.headSeq
+        val pendingClears = pendingClearEvents.filter { it.seq > sub.headSeq || shouldClearReplayEventLocked(it, sub.headSeq) }
+        val clearPrev = pendingClearPrevState ?: current
+        pendingClearEvents.clear()
+        pendingClearPrevState = null
+        val clearedSeqByConv = clearedSeqByConversation(pendingClears, current, clearPrev)
         val live =
-          pendingNotificationEvents.filter {
-            it.seq > sub.headSeq || shouldNotifyReplayEventLocked(it, sub.headSeq, current)
+          pendingNotificationEvents.filter { event ->
+            val eligible = event.seq > sub.headSeq || shouldNotifyReplayEventLocked(event, sub.headSeq, current)
+            eligible && !isSupersededByClear(event, clearedSeqByConv)
           }
         pendingNotificationEvents.clear()
         notifyLiveEvents(live, current)
+        notifyClearEvents(pendingClears, current, clearPrev)
         if (current.lastSeq >= sub.headSeq) {
           warmReconnectFromSeq = null
           warmReconnectNotifiedCount = 0
@@ -1520,16 +1537,30 @@ class HubRpcClient(
           notifyNotificationPreferences((it as HubEvent.PushPreferencesChanged).preferences)
         }
         val head = subscribeHeadSeq
+        val freshClears = fresh.filter { it.isNotificationClearCandidate() }
         if (head == null) {
           pendingNotificationEvents.addAll(fresh.filter { it.isNotificationCandidate() })
           if (pendingNotificationEvents.size > EVENT_CHANNEL_CAPACITY) {
             pendingNotificationEvents.subList(0, pendingNotificationEvents.size - EVENT_CHANNEL_CAPACITY).clear()
           }
+          if (freshClears.isNotEmpty()) {
+            if (pendingClearPrevState == null) pendingClearPrevState = prev
+            pendingClearEvents.addAll(freshClears)
+            if (pendingClearEvents.size > EVENT_CHANNEL_CAPACITY) {
+              pendingClearEvents.subList(0, pendingClearEvents.size - EVENT_CHANNEL_CAPACITY).clear()
+            }
+          }
         } else {
+          val clears = freshClears.filter { it.seq > head || shouldClearReplayEventLocked(it, head) }
+          val clearedSeqByConv = clearedSeqByConversation(clears, reduced.state, prev)
           notifyLiveEvents(
-            fresh.filter { it.seq > head || shouldNotifyReplayEventLocked(it, head, reduced.state) },
+            fresh.filter { event ->
+              val eligible = event.seq > head || shouldNotifyReplayEventLocked(event, head, reduced.state)
+              eligible && !isSupersededByClear(event, clearedSeqByConv)
+            },
             reduced.state,
           )
+          notifyClearEvents(clears, reduced.state, prev)
         }
         if (reduced.changed) {
           val next = reduced.state
@@ -1560,7 +1591,67 @@ class HubRpcClient(
 
   private fun HubEvent.isNotificationCandidate(): Boolean =
     this is HubEvent.MessageCreated || this is HubEvent.RunFinished ||
-      this is HubEvent.ApprovalRequested || this is HubEvent.SecretRequested
+      this is HubEvent.ApprovalRequested || this is HubEvent.SecretRequested ||
+      this is HubEvent.BrowserHelpChanged || this is HubEvent.DesktopHelpChanged
+
+  private fun HubEvent.isNotificationClearCandidate(): Boolean =
+    when (this) {
+      is HubEvent.NotificationsCleared,
+      is HubEvent.ApprovalResolved,
+      is HubEvent.SecretResolved,
+      is HubEvent.ConversationDeleted,
+      is HubEvent.TaskDeleted,
+      -> true
+      is HubEvent.BrowserHelpChanged -> help.status != "waiting"
+      is HubEvent.DesktopHelpChanged -> help.status != "waiting"
+      else -> false
+    }
+
+  private fun shouldClearReplayEventLocked(event: HubEvent, head: Long): Boolean {
+    val fromSeq = warmReconnectFromSeq ?: return false
+    return event.seq > fromSeq && event.seq <= head
+  }
+
+  private fun clearedSeqByConversation(
+    clears: List<HubEvent>,
+    state: HubState,
+    prevState: HubState,
+  ): Map<String, Long> {
+    if (clears.isEmpty()) return emptyMap()
+    val map = HashMap<String, Long>()
+    for (event in clears) {
+      val convId =
+        when (event) {
+          is HubEvent.NotificationsCleared ->
+            if (event.scope == "approval") {
+              null
+            } else {
+              event.conversationId ?: event.taskId?.let { (state.tasks[it] ?: prevState.tasks[it])?.conversationId }
+            }
+          is HubEvent.ConversationDeleted -> event.conversationId
+          is HubEvent.TaskDeleted -> prevState.tasks[event.taskId]?.conversationId
+          else -> null
+        }
+      if (convId != null) {
+        val prev = map[convId]
+        if (prev == null || event.seq > prev) map[convId] = event.seq
+      }
+    }
+    return map
+  }
+
+  private fun isSupersededByClear(event: HubEvent, clearedSeqByConv: Map<String, Long>): Boolean {
+    if (clearedSeqByConv.isEmpty()) return false
+    val convId =
+      when (event) {
+        is HubEvent.RunFinished -> event.run.conversationId
+        is HubEvent.MessageCreated -> event.message.conversationId
+        else -> null
+      }
+      ?: return false
+    val clearedSeq = clearedSeqByConv[convId] ?: return false
+    return clearedSeq >= event.seq
+  }
 
   private fun HubEvent.isReplayNotifiableCandidate(state: HubState): Boolean =
     when (this) {
@@ -1621,6 +1712,15 @@ class HubRpcClient(
       onLiveEvents(events, state)
     } catch (_: Exception) {
       // Android notifications must never stop RPC sync or recovery.
+    }
+  }
+
+  private fun notifyClearEvents(events: List<HubEvent>, state: HubState, previousState: HubState) {
+    if (events.isEmpty() || closed) return
+    try {
+      onClearEvents(events, state, previousState)
+    } catch (_: Exception) {
+      // Notification clearing must never stop RPC sync or recovery.
     }
   }
 

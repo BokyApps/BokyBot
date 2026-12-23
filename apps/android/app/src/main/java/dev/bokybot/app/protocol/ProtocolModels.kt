@@ -1,5 +1,6 @@
 package dev.bokybot.app.protocol
 
+import dev.bokybot.app.core.Ids
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -879,6 +880,21 @@ sealed interface HubEvent {
     override val type: String = "push.preferences.changed"
   }
 
+  /** One or more notifications were cleared on any device (read conversation, replied, resolved approval). */
+  data class NotificationsCleared(
+    override val seq: Long,
+    override val ts: Long,
+    val conversationId: String? = null,
+    val taskId: String? = null,
+    val approvalId: String? = null,
+    val secretRequestId: String? = null,
+    val browserHelpId: String? = null,
+    val desktopHelpId: String? = null,
+    val scope: String? = null,
+  ) : HubEvent {
+    override val type: String = "notifications.cleared"
+  }
+
   data class Unknown(
     override val seq: Long,
     override val ts: Long,
@@ -1021,6 +1037,17 @@ object HubEventParser {
           seq,
           ts,
           json.decodeFromJsonElement(NotificationPreferences.serializer(), data.getValue("preferences")),
+        )
+        "notifications.cleared" -> HubEvent.NotificationsCleared(
+          seq = seq,
+          ts = ts,
+          conversationId = data["conversationId"]?.jsonPrimitive?.contentOrNull?.takeIf { Ids.valid(it) },
+          taskId = data["taskId"]?.jsonPrimitive?.contentOrNull?.takeIf { Ids.valid(it) },
+          approvalId = data["approvalId"]?.jsonPrimitive?.contentOrNull?.takeIf { Ids.valid(it) },
+          secretRequestId = data["secretRequestId"]?.jsonPrimitive?.contentOrNull?.takeIf { Ids.valid(it) },
+          browserHelpId = data["browserHelpId"]?.jsonPrimitive?.contentOrNull?.takeIf { Ids.valid(it) },
+          desktopHelpId = data["desktopHelpId"]?.jsonPrimitive?.contentOrNull?.takeIf { Ids.valid(it) },
+          scope = data["scope"]?.jsonPrimitive?.contentOrNull?.takeIf { it == "conversation" || it == "approval" },
         )
         else -> HubEvent.Unknown(seq, ts, type)
       }
