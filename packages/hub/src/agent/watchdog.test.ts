@@ -10,12 +10,21 @@ import type {
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
 import {
+  createDeterministicWatchdogState,
   createProgressJudge,
   DEFAULT_PROGRESS_CHECK_MS,
+  detectDeterministicLoop,
+  evaluateDeterministicProgress,
+  normalizeCarriageReturns,
+  normalizeErrorSignature,
   type ProgressInput,
   type ProgressVerdict,
   parseProgressReply,
+  STUCK_NUDGE,
   startRunWatchdog,
+  staticWatchNudgePrompt,
+  WATCH_NUDGE_FINAL,
+  WATCH_NUDGE_FIRST,
 } from "./watchdog.ts";
 
 const { MockLlm, reply } = mockLlm;
@@ -370,5 +379,222 @@ describe("OB-102 the watchdog's timer", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(checks).toBe(2);
     expect(errors.length).toBe(2);
+  });
+});
+
+describe("deterministic zero-token progress watchdog & static-nudge escalation", () => {
+  test("healthy moving work stays deterministic (0 LLM judge calls)", () => {
+    const t0 = 1_000_000;
+    let state = createDeterministicWatchdogState(t0);
+    const step1 = call(0, "git status");
+    step1.startedAt = t0 + 10_000;
+    const res1: TraceStep = {
+      ...base(1),
+      kind: "tool_result",
+      callId: "call_0" as ToolCallId,
+      status: "ok",
+      output: "clean",
+      truncated: false,
+      exitCode: 0,
+      trust: "untrusted",
+      startedAt: t0 + 12_000,
+    };
+
+    const d1 = evaluateDeterministicProgress({
+      steps: [step1, res1],
+      startedAt: t0,
+      now: t0 + 5 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(d1.decision).toBe("healthy");
+    state = d1.state;
+
+    const step2 = call(2, "bun test");
+    step2.startedAt = t0 + 6 * 60_000;
+    const d2 = evaluateDeterministicProgress({
+      steps: [step1, res1, step2],
+      startedAt: t0,
+      now: t0 + 10 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(d2.decision).toBe("healthy");
+    if (d2.decision === "healthy") {
+      expect(d2.reason).toBe("forward_progress");
+    }
+  });
+
+  test("long-running build/test in-flight command gets 30-min grace without false nudges or judge calls", () => {
+    const t0 = 1_000_000;
+    const buildCall = call(0, "podman build -f deploy/Dockerfile .");
+    buildCall.startedAt = t0 + 1_000;
+    let state = createDeterministicWatchdogState(t0);
+    const d1 = evaluateDeterministicProgress({
+      steps: [buildCall],
+      startedAt: t0,
+      now: t0 + 5 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(d1.decision).toBe("healthy");
+    state = d1.state;
+
+    // 20 minutes into build -> still healthy (in-flight grace = 30 min)
+    const d2 = evaluateDeterministicProgress({
+      steps: [buildCall],
+      startedAt: t0,
+      now: t0 + 20 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(d2.decision).toBe("healthy");
+    if (d2.decision === "healthy") expect(d2.reason).toBe("in_flight");
+
+    // 31 minutes with no completion -> sends static nudge #1 (0 judge calls)
+    const d3 = evaluateDeterministicProgress({
+      steps: [buildCall],
+      startedAt: t0,
+      now: t0 + 31 * 60_000,
+      state: d2.state,
+      supportsNudge: true,
+    });
+    expect(d3.decision).toBe("nudge");
+    if (d3.decision === "nudge") {
+      expect(d3.nudgeNumber).toBe(1);
+      expect(d3.prompt).toBe(STUCK_NUDGE);
+    }
+  });
+
+  test("detects 3x identical call loop, 3x identical normalized error loop, and 4x error storm", () => {
+    const cLoop = [
+      call(0, "apt upgrade -y"),
+      call(1, "apt upgrade -y"),
+      call(2, "apt upgrade -y"),
+    ];
+    expect(detectDeterministicLoop(cLoop)?.kind).toBe("identical_call_loop");
+
+    const eLoop: TraceStep[] = [
+      call(0, "cmd1"),
+      result(1, 0, "2026-12-23T10:01:02Z E: lock held by pid 1111"),
+      call(2, "cmd2"),
+      result(3, 2, "2026-12-23T10:02:05Z E: lock held by pid 2222"),
+      call(4, "cmd3"),
+      result(5, 4, "2026-12-23T10:03:09Z E: lock held by pid 3333"),
+    ];
+    expect(detectDeterministicLoop(eLoop)?.kind).toBe("identical_error_loop");
+
+    const storm: TraceStep[] = [
+      call(0, "a"),
+      result(1, 0, "error alpha"),
+      call(2, "b"),
+      result(3, 2, "error beta"),
+      call(4, "c"),
+      result(5, 4, "error gamma"),
+      call(6, "d"),
+      result(7, 6, "error delta"),
+    ];
+    expect(detectDeterministicLoop(storm)?.kind).toBe("error_storm");
+  });
+
+  test("10-min unchanged tail escalates: static nudge 1 -> cooldown -> static nudge 2 -> LLM judge (and deduplicates)", () => {
+    const t0 = 1_000_000;
+    const step = call(0, "echo hi");
+    step.startedAt = t0;
+    const res: TraceStep = {
+      ...base(1),
+      kind: "tool_result",
+      callId: "call_0" as ToolCallId,
+      status: "ok",
+      output: "hi",
+      truncated: false,
+      exitCode: 0,
+      trust: "untrusted",
+      startedAt: t0 + 1_000,
+    };
+    const steps = [step, res];
+    let state = createDeterministicWatchdogState(t0);
+
+    // At +5m: within 10-min stall window -> healthy (0 tokens)
+    const at5 = evaluateDeterministicProgress({
+      steps,
+      startedAt: t0,
+      now: t0 + 5 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(at5.decision).toBe("healthy");
+    state = at5.state;
+
+    // At +11m: >= 10m unchanged -> static nudge #1 (0 judge tokens)
+    const at11 = evaluateDeterministicProgress({
+      steps,
+      startedAt: t0,
+      now: t0 + 11 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(at11.decision).toBe("nudge");
+    if (at11.decision === "nudge") expect(at11.nudgeNumber).toBe(1);
+    state = at11.state;
+
+    // At +13m (within 5m cooldown) -> waits (0 tokens)
+    const at13 = evaluateDeterministicProgress({
+      steps,
+      startedAt: t0,
+      now: t0 + 13 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(at13.decision).toBe("healthy");
+    if (at13.decision === "healthy") expect(at13.reason).toBe("nudge_cooldown");
+    state = at13.state;
+
+    // At +16m (cooldown passed) -> static nudge #2 (0 judge tokens)
+    const at16 = evaluateDeterministicProgress({
+      steps,
+      startedAt: t0,
+      now: t0 + 16 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(at16.decision).toBe("nudge");
+    if (at16.decision === "nudge") expect(at16.nudgeNumber).toBe(2);
+    state = at16.state;
+
+    // At +21m (max nudges exhausted) -> ONLY NOW escalates to LLM judge!
+    const at21 = evaluateDeterministicProgress({
+      steps,
+      startedAt: t0,
+      now: t0 + 21 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(at21.decision).toBe("escalate_judge");
+    state = at21.state;
+
+    // At +26m (still exact same escalated tail hash) -> deduplicated (0 extra judge tokens)
+    const at26 = evaluateDeterministicProgress({
+      steps,
+      startedAt: t0,
+      now: t0 + 26 * 60_000,
+      state,
+      supportsNudge: true,
+    });
+    expect(at26.decision).toBe("healthy");
+    if (at26.decision === "healthy") {
+      expect(at26.reason).toBe("already_escalated");
+    }
+  });
+
+  test("normalizes ANSI/CR spinners, error signatures, and exposes council static nudge constants", () => {
+    expect(normalizeCarriageReturns("\x1b[33mloading...\rDONE\x1b[0m")).toBe(
+      "DONE",
+    );
+    expect(
+      normalizeErrorSignature("2026-12-23T10:00:00Z Failed pid 4242"),
+    ).toBe(normalizeErrorSignature("2026-12-23T11:22:33Z Failed pid 9999"));
+    expect(staticWatchNudgePrompt(1, 2)).toBe(WATCH_NUDGE_FIRST);
+    expect(staticWatchNudgePrompt(2, 2)).toBe(WATCH_NUDGE_FINAL);
   });
 });

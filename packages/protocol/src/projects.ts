@@ -7,7 +7,14 @@ import {
   Timestamp,
 } from "./common.ts";
 import { BotBrain, RunStatus } from "./domain.ts";
-import { BotId, ConversationId, RunId, TaskId, UserId } from "./ids.ts";
+import {
+  BotId,
+  ConversationId,
+  DeviceId,
+  RunId,
+  TaskId,
+  UserId,
+} from "./ids.ts";
 
 /*
  * Tasks (background task threads, mini T3 Code).
@@ -33,6 +40,19 @@ export const MAX_TASK_STALL_RECOVERIES = 2;
 export const MAX_TASK_PRIMARY_ERROR_RETRIES = 2;
 export const MAX_TASK_BACKUP_ERROR_RETRIES = 1;
 export const MAX_TASK_ERROR_RECOVERIES = 4;
+
+export const TASK_WATCH_STALL_MIN_SECONDS = 60;
+export const TASK_WATCH_STALL_DEFAULT_SECONDS = 600;
+export const TASK_WATCH_STALL_MAX_SECONDS = 7_200;
+export const TASK_WATCH_MAX_WAIT_MIN_SECONDS = 60;
+export const TASK_WATCH_MAX_WAIT_DEFAULT_SECONDS = 3_600;
+export const TASK_WATCH_MAX_WAIT_MAX_SECONDS = 86_400;
+export const TASK_WATCH_MAX_NUDGES_DEFAULT = 2;
+export const TASK_WATCH_MAX_NUDGES_CAP = 3;
+export const TASK_WATCH_REGEX_MAX = 256;
+export const TASK_WATCH_COMMAND_MAX = 2_000;
+export const TASK_WATCH_CWD_MAX = 512;
+export const TASK_WATCH_THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 
 /**
  * Multi-line prose for task prompts and handoff notes.
@@ -132,6 +152,136 @@ export const TaskProgress = z.object({
 });
 export type TaskProgress = z.infer<typeof TaskProgress>;
 
+const watchSafeLine = (max: number) =>
+  z
+    .string()
+    .trim()
+    .min(1)
+    .max(max)
+    .refine(
+      (s) => !hasControlChars(s),
+      "Contains disallowed control characters",
+    )
+    .refine(noSpoofing, SPOOF_MESSAGE);
+
+export const TaskWatchThreadId = z
+  .string()
+  .regex(
+    TASK_WATCH_THREAD_ID_RE,
+    "Thread ID must start with an alphanumeric character and contain only letters, digits, :, ., _, or -",
+  );
+
+export const TaskWatchNudgeTarget = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("t3_thread"),
+    threadId: TaskWatchThreadId,
+  }),
+  z.object({
+    kind: z.literal("command"),
+    command: watchSafeLine(TASK_WATCH_COMMAND_MAX),
+  }),
+]);
+export type TaskWatchNudgeTarget = z.infer<typeof TaskWatchNudgeTarget>;
+
+const watchCommonFields = {
+  stallSeconds: z
+    .number()
+    .int()
+    .min(TASK_WATCH_STALL_MIN_SECONDS)
+    .max(TASK_WATCH_STALL_MAX_SECONDS)
+    .optional(),
+  maxNudges: z.number().int().min(0).max(TASK_WATCH_MAX_NUDGES_CAP).optional(),
+  maxWaitSeconds: z
+    .number()
+    .int()
+    .min(TASK_WATCH_MAX_WAIT_MIN_SECONDS)
+    .max(TASK_WATCH_MAX_WAIT_MAX_SECONDS)
+    .optional(),
+  doneRegex: watchSafeLine(TASK_WATCH_REGEX_MAX).optional(),
+  errorRegex: watchSafeLine(TASK_WATCH_REGEX_MAX).optional(),
+};
+
+export const TaskCheckinWatchInput = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("t3_thread"),
+    device: watchSafeLine(120),
+    threadId: TaskWatchThreadId,
+    messages: z.number().int().min(1).max(20).optional(),
+    nudgeOnStall: z.boolean().optional(),
+    ...watchCommonFields,
+  }),
+  z.object({
+    kind: z.literal("command"),
+    device: watchSafeLine(120),
+    command: watchSafeLine(TASK_WATCH_COMMAND_MAX),
+    cwd: watchSafeLine(TASK_WATCH_CWD_MAX).optional(),
+    doneExitCodes: z
+      .array(z.number().int().min(0).max(255))
+      .min(1)
+      .max(16)
+      .optional(),
+    errorExitCodes: z
+      .array(z.number().int().min(0).max(255))
+      .min(1)
+      .max(16)
+      .optional(),
+    nudge: TaskWatchNudgeTarget.optional(),
+    ...watchCommonFields,
+  }),
+]);
+export type TaskCheckinWatchInput = z.infer<typeof TaskCheckinWatchInput>;
+
+export const TaskCheckinWatchStoredSpec = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("t3_thread"),
+    deviceId: DeviceId,
+    threadId: TaskWatchThreadId,
+    messages: z.number().int().min(1).max(20).optional(),
+    nudgeOnStall: z.boolean().optional(),
+    ...watchCommonFields,
+  }),
+  z.object({
+    kind: z.literal("command"),
+    deviceId: DeviceId,
+    command: watchSafeLine(TASK_WATCH_COMMAND_MAX),
+    cwd: watchSafeLine(TASK_WATCH_CWD_MAX).optional(),
+    doneExitCodes: z
+      .array(z.number().int().min(0).max(255))
+      .min(1)
+      .max(16)
+      .optional(),
+    errorExitCodes: z
+      .array(z.number().int().min(0).max(255))
+      .min(1)
+      .max(16)
+      .optional(),
+    nudge: TaskWatchNudgeTarget.optional(),
+    ...watchCommonFields,
+  }),
+]);
+export type TaskCheckinWatchStoredSpec = z.infer<
+  typeof TaskCheckinWatchStoredSpec
+>;
+
+export const TaskCheckinWatchState = z.object({
+  version: z.literal(1),
+  spec: TaskCheckinWatchStoredSpec,
+  pollIntervalMs: z.number().int().positive(),
+  startedAt: Timestamp,
+  maxWaitAt: Timestamp,
+  pollCount: z.number().int().nonnegative(),
+  lastPollAt: Timestamp.optional(),
+  lastTailHash: z.string().max(128).optional(),
+  tailUnchangedSince: Timestamp.optional(),
+  nudgesSent: z.number().int().nonnegative(),
+  lastNudgeAt: Timestamp.optional(),
+  preNudgeItemCount: z.number().int().nonnegative().optional(),
+  preNudgeAssistantHash: z.string().max(128).optional(),
+  consecutiveProbeErrors: z.number().int().nonnegative(),
+  lastOutcome: z.string().max(200).optional(),
+});
+export type TaskCheckinWatchState = z.infer<typeof TaskCheckinWatchState>;
+
 export const Task = z.object({
   tainted: z.boolean().optional(),
   taintSources: z.array(z.string()).optional(),
@@ -150,6 +300,7 @@ export const Task = z.object({
   scheduledAt: Timestamp.optional(),
   checkinAt: Timestamp.optional(),
   checkinPrompt: taskProse(TASK_NOTE_MAX).optional(),
+  checkinWatch: TaskCheckinWatchState.optional(),
   checkinCount: z.number().int().nonnegative().optional(),
   stallRecoveries: z.number().int().nonnegative().optional(),
   errorRecoveries: z.number().int().nonnegative().optional(),

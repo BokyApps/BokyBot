@@ -69,6 +69,12 @@ export {
   tasksRepo,
 } from "./repo.ts";
 export {
+  MAX_WATCH_MATCH_CHARS,
+  type SafeRegexValidation,
+  testSafeRegex,
+  validateSafeRegex,
+} from "./safe-regex.ts";
+export {
   type CancelTaskResult,
   type CreateTaskInput,
   createProjectService,
@@ -128,3 +134,23 @@ export {
   taskSpawnDef,
   taskSteerDef,
 } from "./tools.ts";
+export {
+  buildT3NudgeCommand,
+  buildT3ShowCommand,
+  detectStatusDirective,
+  evaluateCommandWatchPoll,
+  evaluateT3WatchPoll,
+  formatWatchWakeupPrompt,
+  isReadOnlyWatchProbeCommand,
+  MAX_CONCURRENT_WATCH_PROBES,
+  MAX_WATCH_POLLS,
+  MAX_WATCH_PROBE_ERRORS,
+  type ParsedT3ThreadSnapshot,
+  parseT3ThreadShowOutput,
+  WATCH_NUDGE_COOLDOWN_MAX_MS,
+  WATCH_NUDGE_VERIFY_DELAY_MS,
+  WATCH_PROBE_TIMEOUT_MS,
+  type WatchCommandOutput,
+  type WatchPollDecision,
+  type WatchWakeReason,
+} from "./watch.ts";

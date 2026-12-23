@@ -1,0 +1,240 @@
+/**
+ * ReDoS-safe regular expression validation and bounded execution for
+ * Hub-side deterministic task check-in watches.
+ */
+import { TASK_WATCH_REGEX_MAX } from "@bokybot/protocol";
+import { normalizeCarriageReturns } from "../agent/watchdog.ts";
+
+export const MAX_WATCH_MATCH_CHARS = 16_384;
+const MAX_GROUP_DEPTH = 6;
+const MAX_QUANTIFIER_BOUND = 100;
+
+export type SafeRegexValidation =
+  | { ok: true; regex: RegExp }
+  | { ok: false; error: string };
+
+interface GroupFrame {
+  hasQuantifier: boolean;
+  hasAlternation: boolean;
+}
+
+/**
+ * Validates that a regex pattern is bounded and free of catastrophic backtracking
+ * primitives (backreferences, lookarounds, nested quantifiers, or quantified alternations).
+ */
+export function validateSafeRegex(pattern: string): SafeRegexValidation {
+  if (typeof pattern !== "string" || pattern.length === 0) {
+    return { ok: false, error: "Regex pattern cannot be empty" };
+  }
+  if (pattern.length > TASK_WATCH_REGEX_MAX) {
+    return {
+      ok: false,
+      error: `Regex pattern exceeds maximum length of ${TASK_WATCH_REGEX_MAX} characters`,
+    };
+  }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional check for disallowed control chars
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(pattern)) {
+    return {
+      ok: false,
+      error: "Regex pattern contains disallowed control characters",
+    };
+  }
+
+  const stack: GroupFrame[] = [];
+  let inCharClass = false;
+  let lastTokenWasQuantifier = false;
+  let lastClosedGroup: GroupFrame | null = null;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === undefined) break;
+
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (next === undefined) {
+        return { ok: false, error: "Trailing backslash in regex pattern" };
+      }
+      if (!inCharClass) {
+        // Reject numeric backreferences (\1..\9) and named backreferences (\k<...>).
+        if ((next >= "1" && next <= "9") || next === "k") {
+          return {
+            ok: false,
+            error: "Backreferences are not allowed in watch regexes",
+          };
+        }
+      }
+      i++;
+      lastTokenWasQuantifier = false;
+      lastClosedGroup = null;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === "]") {
+        inCharClass = false;
+        lastTokenWasQuantifier = false;
+        lastClosedGroup = null;
+      }
+      continue;
+    }
+
+    if (ch === "[") {
+      inCharClass = true;
+      lastTokenWasQuantifier = false;
+      lastClosedGroup = null;
+      continue;
+    }
+
+    if (ch === "(") {
+      if (pattern[i + 1] === "?") {
+        const afterQ = pattern[i + 2];
+        // Allow only non-capturing (?:...) and simple inline flag modifiers (?i:...) if supported; forbid lookarounds (?=, ?!, ?<=, ?<!).
+        if (afterQ === "=" || afterQ === "!" || afterQ === "<") {
+          return {
+            ok: false,
+            error: "Lookaround assertions are not allowed in watch regexes",
+          };
+        }
+      }
+      if (stack.length >= MAX_GROUP_DEPTH) {
+        return {
+          ok: false,
+          error: `Regex group nesting exceeds maximum depth of ${MAX_GROUP_DEPTH}`,
+        };
+      }
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      lastTokenWasQuantifier = false;
+      lastClosedGroup = null;
+      continue;
+    }
+
+    if (ch === ")") {
+      const closed = stack.pop();
+      if (!closed) {
+        return { ok: false, error: "Unmatched closing parenthesis in regex" };
+      }
+      const parent = stack.at(-1);
+      if (parent && closed.hasQuantifier) {
+        parent.hasQuantifier = true;
+      }
+      lastClosedGroup = closed;
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+
+    if (ch === "|") {
+      const top = stack.at(-1);
+      if (top) top.hasAlternation = true;
+      lastTokenWasQuantifier = false;
+      lastClosedGroup = null;
+      continue;
+    }
+
+    const isQuant = ch === "*" || ch === "+" || ch === "?" || ch === "{";
+    if (isQuant) {
+      // Allow non-greedy modifier '?' immediately after a quantifier (*?, +?, ??, {m,n}?).
+      if (ch === "?" && lastTokenWasQuantifier) {
+        lastTokenWasQuantifier = false;
+        lastClosedGroup = null;
+        continue;
+      }
+      if (lastTokenWasQuantifier) {
+        return {
+          ok: false,
+          error:
+            "Adjacent stacked quantifiers are not allowed in watch regexes",
+        };
+      }
+
+      let isRepeatingQuant = ch === "*" || ch === "+";
+      if (ch === "{") {
+        const closeIdx = pattern.indexOf("}", i + 1);
+        if (closeIdx === -1) {
+          // Literal '{' in JS regex; treat as normal char.
+          lastTokenWasQuantifier = false;
+          lastClosedGroup = null;
+          continue;
+        }
+        const body = pattern.slice(i + 1, closeIdx);
+        const m = /^(\d+)(?:,(\d*))?$/.exec(body);
+        if (!m) {
+          lastTokenWasQuantifier = false;
+          lastClosedGroup = null;
+          continue;
+        }
+        const min = Number(m[1]);
+        const maxStr = m[2];
+        const max =
+          maxStr === undefined
+            ? min
+            : maxStr === ""
+              ? Number.POSITIVE_INFINITY
+              : Number(maxStr);
+        if (
+          min > MAX_QUANTIFIER_BOUND ||
+          (Number.isFinite(max) && max > MAX_QUANTIFIER_BOUND)
+        ) {
+          return {
+            ok: false,
+            error: `Regex repetition bound exceeds maximum of ${MAX_QUANTIFIER_BOUND}`,
+          };
+        }
+        if (max < min) {
+          return { ok: false, error: "Invalid regex repetition range" };
+        }
+        isRepeatingQuant = max > 1;
+        i = closeIdx;
+      }
+
+      if (isRepeatingQuant) {
+        if (lastClosedGroup?.hasQuantifier) {
+          return {
+            ok: false,
+            error: "Nested quantifiers are not allowed in watch regexes",
+          };
+        }
+        if (lastClosedGroup?.hasAlternation) {
+          return {
+            ok: false,
+            error:
+              "Quantified alternation groups are not allowed in watch regexes",
+          };
+        }
+        const top = stack.at(-1);
+        if (top) top.hasQuantifier = true;
+      }
+      lastTokenWasQuantifier = true;
+      lastClosedGroup = null;
+      continue;
+    }
+
+    lastTokenWasQuantifier = false;
+    lastClosedGroup = null;
+  }
+
+  if (inCharClass || stack.length > 0) {
+    return { ok: false, error: "Unclosed group or character class in regex" };
+  }
+
+  try {
+    const regex = new RegExp(pattern, "m");
+    return { ok: true, regex };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Invalid regex syntax: ${err instanceof Error ? err.message : "unknown error"}`,
+    };
+  }
+}
+
+/** Match a validated safe regex against a bounded, CR-normalized tail of probe output. */
+export function testSafeRegex(pattern: string, input: string): boolean {
+  const validated = validateSafeRegex(pattern);
+  if (!validated.ok) return false;
+  const normalized = normalizeCarriageReturns(input);
+  const bounded =
+    normalized.length > MAX_WATCH_MATCH_CHARS
+      ? normalized.slice(-MAX_WATCH_MATCH_CHARS)
+      : normalized;
+  return validated.regex.test(bounded);
+}

@@ -236,6 +236,9 @@ export interface AgentLoopOptions {
   maxRunMs?: number;
   progressJudge?: ProgressJudge;
   progressCheckMs?: number;
+  progressStallMs?: number;
+  progressNudgeCooldownMs?: number;
+  progressMaxStaticNudges?: number;
   taskSilentStallMs?: number;
   onTaskRuntimeTimer?: (
     userId: UserId,

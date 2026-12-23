@@ -91,7 +91,9 @@ import {
   DEFAULT_SUBAGENTS_PER_TURN,
 } from "./subagent.ts";
 import {
+  createDeterministicWatchdogState,
   DEFAULT_PROGRESS_CHECK_MS,
+  evaluateDeterministicProgress,
   formatMinutes,
   type ProgressJudge,
   STUCK_NUDGE,
@@ -119,12 +121,6 @@ export {
   type TaskExecutionContext,
   type TaskRunContext,
 } from "./runs/types.ts";
-
-function hasInFlightToolCall(steps: readonly TraceStep[]): boolean {
-  const finished = new Set<string>();
-  for (const s of steps) if (s.kind === "tool_result") finished.add(s.callId);
-  return steps.some((s) => s.kind === "tool_call" && !finished.has(s.callId));
-}
 
 function addUsage(target: Usage, extra: Usage | undefined): Usage {
   if (!extra) return target;
@@ -181,16 +177,6 @@ function summarizeRunStepsForRecovery(steps: readonly TraceStep[]): string[] {
     }
   }
   return out.slice(-8);
-}
-
-function workStepCount(steps: readonly TraceStep[]): number {
-  let count = 0;
-  for (const s of steps) {
-    if (s.kind === "note" && s.text.startsWith("Progress check after "))
-      continue;
-    count++;
-  }
-  return count;
 }
 
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
@@ -374,19 +360,19 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   });
 
   function watchRun(o: {
-    judge: ProgressJudge;
+    judge?: ProgressJudge | undefined;
     userId: UserId;
     bot: Bot;
     run: Run;
     note: (level: "info" | "warn" | "error", text: string) => unknown;
     nudges: boolean;
-    onStuck: () => void;
+    onStuck: (prompt?: string) => void;
   }) {
     const startedAt = now();
     const request = o.run.triggerMessageId
       ? (storage.messages.get(o.userId, o.run.triggerMessageId)?.text ?? "")
       : "";
-    let lastProgressSteps = -1;
+    let detState = createDeterministicWatchdogState(startedAt);
     let skipped = false;
     return startRunWatchdog({
       everyMs: options.progressCheckMs ?? DEFAULT_PROGRESS_CHECK_MS,
@@ -397,12 +383,44 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           return { kind: "unknown" };
         }
         const steps = storage.traceSteps.listForRun(o.userId, o.run.id);
-        const workSteps = workStepCount(steps);
-        if (lastProgressSteps === workSteps && hasInFlightToolCall(steps)) {
+        const evaluated = evaluateDeterministicProgress({
+          steps,
+          startedAt,
+          now: now(),
+          state: detState,
+          supportsNudge: o.nudges,
+          ...(options.progressStallMs !== undefined
+            ? { stallMs: options.progressStallMs }
+            : {}),
+          ...(options.progressNudgeCooldownMs !== undefined
+            ? { nudgeCooldownMs: options.progressNudgeCooldownMs }
+            : {}),
+          ...(options.progressMaxStaticNudges !== undefined
+            ? { maxStaticNudges: options.progressMaxStaticNudges }
+            : {}),
+        });
+        detState = evaluated.state;
+        if (evaluated.decision === "healthy") {
           skipped = true;
-          return { kind: "unknown" };
+          return { kind: "progress", source: "deterministic" };
         }
-        const verdict = await o.judge({
+        if (evaluated.decision === "nudge") {
+          return {
+            kind: "nudge",
+            reason: evaluated.reason,
+            nudgeNumber: evaluated.nudgeNumber,
+            maxNudges: evaluated.maxNudges,
+            prompt: evaluated.prompt,
+          };
+        }
+        if (!o.judge) {
+          return {
+            kind: "stuck",
+            reason: evaluated.reason,
+            source: "deterministic",
+          };
+        }
+        return o.judge({
           userId: o.userId,
           bot: o.bot,
           request,
@@ -411,25 +429,24 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           now: now(),
           signal,
         });
-        lastProgressSteps =
-          verdict.kind === "progress"
-            ? workSteps
-            : verdict.kind === "stuck"
-              ? -1
-              : lastProgressSteps;
-        return verdict;
       },
       onVerdict: (verdict) => {
         if (skipped) return;
         const after = `Progress check after ${formatMinutes(now() - startedAt)}`;
         if (verdict.kind === "progress") {
           o.note("info", `${after}: still getting somewhere.`);
+        } else if (verdict.kind === "nudge") {
+          o.note(
+            "warn",
+            `${after}: automated static nudge ${verdict.nudgeNumber}/${verdict.maxNudges} (${verdict.reason}).`,
+          );
+          o.onStuck(verdict.prompt);
         } else if (verdict.kind === "stuck") {
           o.note(
             "warn",
             `${after}: this run looks stuck${verdict.reason ? ` (${verdict.reason})` : ""}. It keeps going${o.nudges ? " and the bot was asked to change approach" : ""}; press Stop to end it.`,
           );
-          o.onStuck();
+          o.onStuck(STUCK_NUDGE);
         } else {
           logger.info("a progress check gave no verdict", { runId: o.run.id });
         }
@@ -949,9 +966,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           auditBase,
         });
 
-      let stuckNudge = false;
+      let stuckNudgePrompt: string | null = null;
       const watchdog =
-        options.progressJudge && !delegation
+        (options.progressJudge || options.progressCheckMs !== undefined) &&
+        !delegation
           ? watchRun({
               judge: options.progressJudge,
               userId,
@@ -959,8 +977,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               run,
               note,
               nudges: !runtimeBrain,
-              onStuck: () => {
-                stuckNudge = true;
+              onStuck: (prompt) => {
+                stuckNudgePrompt = prompt ?? STUCK_NUDGE;
               },
             })
           : undefined;
@@ -1107,9 +1125,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               executeGroupHandoff,
               takeSteering: async (msgs) => {
                 if (delegation) return;
-                if (stuckNudge) {
-                  stuckNudge = false;
-                  msgs.push({ role: "user", content: STUCK_NUDGE });
+                if (stuckNudgePrompt) {
+                  const nudgeText = stuckNudgePrompt;
+                  stuckNudgePrompt = null;
+                  msgs.push({ role: "user", content: nudgeText });
                 }
                 const beforeLen = msgs.length;
                 await chat.takeSteering({

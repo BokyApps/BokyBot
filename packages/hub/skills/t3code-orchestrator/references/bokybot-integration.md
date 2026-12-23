@@ -4,20 +4,38 @@ How to drive T3 Code cleanly from inside BokyBot background tasks without
 burning tokens, leaking secrets, causing nested worker runaways, or breaking
 the live Hub on Hilda.
 
-## 1. Zero-token async loop (`mcp_hub_task_checkin`)
+## 1. Zero-token deterministic watch loop (`mcp_hub_task_checkin` + `watch`)
 
 Never use `t3 thread start --wait`, `t3 thread send --wait`, runtime-local
-timers, or shell `sleep` loops inside a BokyBot background task.
+timers, or shell `sleep` loops inside a BokyBot background task — and avoid
+plain timer-only check-ins that wake your full model session just to discover
+a worker is still running.
 
 1. Dispatch 1–4 non-blocking `t3` threads on Devbox (`s39212-dartnode-com`) with `--json` and capture each `threadId`.
-2. Call `mcp_hub_task_checkin` with:
-   - `delaySeconds`: typically `120`–`300` for active coding turns, `60` for quick reviews or container cutovers.
-   - `note`: compact state ledger — active `threadId`s, branches, worktree paths, and what to check on wakeup.
-3. End your turn with no further tool calls. BokyBot wakes the task automatically at check-in with **0 tokens spent waiting**, and check-ins survive Hub restarts.
-4. On wakeup, inspect each thread (`t3 thread show --messages 5 --json <threadId>`) and its worktree git state:
-   - Still working -> schedule the next `mcp_hub_task_checkin` and end turn.
-   - Waiting for input -> answer via `t3 thread send --json <threadId> -` (or escalate to user if it needs a product decision).
+2. Call `mcp_hub_task_checkin` with a **deterministic `watch`** so the Hub polls in pure code at **0 tokens**:
+   ```json
+   {
+     "delaySeconds": 120,
+     "note": "Ledger: threadId=..., branch=..., worktree=...",
+     "watch": {
+       "kind": "t3_thread",
+       "device": "s39212-dartnode-com",
+       "threadId": "<threadId>",
+       "stallSeconds": 600,
+       "maxNudges": 2,
+       "maxWaitSeconds": 3600
+     }
+   }
+   ```
+   - **Healthy running worker (0 tokens):** While the thread is active and its `itemCount` or assistant output advances, the Hub silently re-arms the next poll without waking your model and without consuming `MAX_TASK_CHECKINS`.
+   - **10-minute unchanged tail -> automatic static nudge (0 owner tokens):** If the thread tail stays unchanged for `stallSeconds` (default 600 s / 10 min), the Hub automatically sends the fixed council static nudge (`1/2`, then final `2/2` after cooldown) via `t3 thread send --json <threadId> -`. If the worker advances afterward, your model stays asleep (0 tokens).
+   - **Immediate model wakeup only when needed:** The Hub wakes your task-owner model only when the thread becomes `idle`/`completed` (`activeRunId: null`), reports an error, sets `waitingForInput` / `pendingRequestCount > 0`, emits `STATUS: DONE|BLOCKED|NEEDS_INPUT`, fails to advance after `maxNudges`, or hits `maxWaitSeconds`.
+   - For detached container cutovers or shell jobs (not T3 threads), use `watch: { kind: "command", device: "hilda", command: "systemctl --user is-active bokybot-hub", doneRegex: "^active$", maxWaitSeconds: 600 }` (or `doneExitCodes` / `errorRegex`).
+3. End your turn with no further tool calls. Watch state (`lastTailHash`, `tailUnchangedSince`, `nudgesSent`, `maxWaitAt`) persists in SQLite and survives Hub restarts.
+4. On wakeup, inspect each thread (`t3 thread show --messages 5 --json <threadId>`) and its worktree git state (remembering the Antigravity/Grok false-`idle` guard):
+   - Waiting for input -> answer via `t3 thread send --json <threadId> -` (or escalate to user if it needs a product decision), then re-arm with `watch`.
    - Verified done -> review, integrate, deploy if applicable, clean up, and finish.
+   - Stalled after static nudges -> inspect `t3 trace summary` / worktree diff, steer or restart cleanly.
 
 ## 2. BokyBot staging, migration & live cutover safety (Hilda)
 

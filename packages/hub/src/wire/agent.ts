@@ -3,7 +3,7 @@ import { DEVICE_TOOLS } from "@bokybot/node/tools";
 import {
   type Bot,
   type BrainAccountId,
-  type DeviceId,
+  DeviceId,
   ErrorCode,
   LIMITS,
   ManagedRuntimeId,
@@ -27,6 +27,7 @@ import {
   SUBAGENT_TOOL,
   subagentDef,
 } from "../agent/index.ts";
+import { resolveEffectiveApprovalMode } from "../approvals/effective-mode.ts";
 import type { Approvals } from "../approvals/service.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import {
@@ -50,7 +51,12 @@ import { sendFileTool } from "../files/send.ts";
 import { gatewayTools } from "../gateways/index.ts";
 import { deviceFactsHubTool } from "../memory/index.ts";
 import { wikiTools } from "../memory/wiki/tools.ts";
-import { mcpToolsFor, type NodeService } from "../nodes/index.ts";
+import {
+  assignDeviceHandles,
+  mcpToolsFor,
+  type NodeService,
+  resolveDeviceHandle,
+} from "../nodes/index.ts";
 import {
   createProactiveService,
   type ProactiveService,
@@ -293,6 +299,58 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   let agentLoop: ReturnType<typeof createAgentLoop> | undefined;
   const loop = () => wired(agentLoop, "the agent loop");
   const maxConcurrentTasks = resolveMaxConcurrentTasks();
+  const resolveWatchDevice = (
+    userId: UserId,
+    bot: Bot,
+    deviceRef: string,
+  ):
+    | { ok: true; deviceId: DeviceId }
+    | { ok: false; code: "invalid_params" | "forbidden"; message: string } => {
+    const trimmed = deviceRef.trim();
+    if (!trimmed) {
+      return {
+        ok: false,
+        code: "invalid_params",
+        message: "Watch device cannot be empty",
+      };
+    }
+    const owned = storage.devices.list(userId).filter((d) => !d.revokedAt);
+    let deviceId: DeviceId | null = null;
+    if (DeviceId.safeParse(trimmed).success) {
+      const hit = owned.find((d) => d.id === trimmed);
+      deviceId = hit ? hit.id : null;
+    } else {
+      const handles = assignDeviceHandles(owned, userId);
+      deviceId = resolveDeviceHandle(handles, trimmed);
+    }
+    if (!deviceId) {
+      return {
+        ok: false,
+        code: "invalid_params",
+        message: `Unknown or unowned watch device: ${trimmed}`,
+      };
+    }
+    const dev = storage.devices.get(userId, deviceId);
+    if (!dev || dev.revokedAt !== undefined || dev.userId !== userId) {
+      return {
+        ok: false,
+        code: "forbidden",
+        message: "Watch device must be an active device owned by you",
+      };
+    }
+    if (
+      bot.allowedDevices !== "all" &&
+      !bot.allowedDevices.includes(deviceId)
+    ) {
+      return {
+        ok: false,
+        code: "forbidden",
+        message:
+          "This bot does not have permission to access that watch device",
+      };
+    }
+    return { ok: true, deviceId };
+  };
   const projects = createProjectService({
     db: storage.db,
     stream,
@@ -326,6 +384,72 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       storage.providers.get(userId, providerId)?.name,
     runtimeEnabled: (runtimeId) => storage.runtimeSettings.enabled(runtimeId),
     resolvePresetBrain,
+    resolveWatchDevice,
+    runWatchCommand: async ({
+      userId,
+      bot,
+      deviceId,
+      command,
+      cwd,
+      risk,
+      timeoutMs,
+    }) => {
+      const dev = storage.devices.get(userId, deviceId);
+      if (!dev || dev.revokedAt !== undefined || dev.userId !== userId) {
+        return {
+          ok: false,
+          output: "",
+          errorCode: "permission_revoked",
+          errorMessage: "Device is missing, revoked, or not owned by user",
+        };
+      }
+      if (
+        bot.allowedDevices !== "all" &&
+        !bot.allowedDevices.includes(deviceId)
+      ) {
+        return {
+          ok: false,
+          output: "",
+          errorCode: "permission_revoked",
+          errorMessage: "Bot no longer has access to this device",
+        };
+      }
+      try {
+        const res = await nodes.router.call({
+          userId,
+          deviceId,
+          allowedDevices: bot.allowedDevices,
+          tool: "shell",
+          args: {
+            command,
+            ...(cwd !== undefined ? { cwd } : {}),
+            timeoutMs,
+          },
+          risk,
+          botId: bot.id,
+          timeoutMs,
+        });
+        return {
+          ok: res.status === "ok",
+          output: res.output,
+          exitCode: res.exitCode,
+          ...(res.error
+            ? { errorCode: res.error.code, errorMessage: res.error.message }
+            : {}),
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          output: "",
+          errorCode:
+            err && typeof err === "object" && "code" in err
+              ? String((err as { code?: unknown }).code)
+              : "route_error",
+          errorMessage:
+            err instanceof Error ? err.message : "Device watch probe failed",
+        };
+      }
+    },
     ...(config.modelPrices ? { prices: config.modelPrices } : {}),
     isFeatureEnabled: () => feature("projects"),
     logger,
@@ -374,6 +498,16 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     service: projects,
     isOwner,
     isFeatureEnabled: () => feature("projects"),
+    watchDeviceApprovalMode: (userId, bot, deviceRef) => {
+      const resolved = resolveWatchDevice(userId, bot, deviceRef);
+      if (!resolved.ok) return null;
+      return resolveEffectiveApprovalMode(storage, {
+        userId,
+        bot,
+        deviceId: resolved.deviceId,
+        ownerRequest: bot.userId === userId,
+      });
+    },
   });
 
   const hubFolderSource = () => ({

@@ -54,7 +54,11 @@ Every orchestration pass follows six disciplined stages:
    - `--branch` requires `--worktree <base-ref>`.
    - `--provider <instanceId>` and `--model <slug>` must be passed together; repeatable `--option id=value` (e.g. `reasoningEffort=high` or `effort=high`) requires both.
    - Follow-up turns or answering a single pending question use `t3 thread send --json <threadId> -` (always queues non-interruptingly or answers the single pending question).
-4. **Wait asynchronously (0 tokens)** — record active `{ threadId, branch, worktreePath, purpose }` in `mcp_hub_task_checkin` (`delaySeconds: 120`–`300`) and end the turn. Never block on `--wait`, runtime timers, or shell `sleep` loops.
+4. **Wait asynchronously with a zero-token deterministic watch** — default to passing `watch` on `mcp_hub_task_checkin` so the Hub polls T3 Code in pure code at **0 model tokens** instead of waking your full model every few minutes:
+   - Single primary T3 worker: pass `watch: { kind: "t3_thread", device: "s39212-dartnode-com", threadId: "<threadId>", stallSeconds: 600, maxNudges: 2, maxWaitSeconds: 3600 }` with `delaySeconds: 120`–`180` and your state ledger in `note`.
+   - While the thread is actively advancing (`itemCount` or assistant output changing), the Hub silently re-arms at **0 tokens** without counting against `MAX_TASK_CHECKINS`.
+   - If the thread tail stays unchanged for 10 minutes (`stallSeconds: 600`), the Hub automatically sends the fixed council static nudge (`1/2`, then final `2/2` after cooldown) at 0 owner tokens; it only wakes your model on completion/idle, error, `waitingForInput`/`pendingRequestCount > 0`, `STATUS: DONE|BLOCKED|NEEDS_INPUT`, exhausted nudges, or `maxWaitSeconds`.
+   - Multiple concurrent T3 threads: watch the critical-path thread with `watch: { kind: "t3_thread", ... }` (or a bounded read-only `command` watch checking all thread statuses with `doneRegex`/`errorRegex`) and list all `{ threadId, branch, worktreePath, purpose }` in `note`. Never block on `--wait`, runtime timers, or shell `sleep` loops.
 5. **Inspect with evidence** — on check-in, read `t3 thread show --messages 5 --json <threadId>` and check the worktree directly (`git status -sb`, `git diff`, `git log -n 3 --oneline`, test/lint exit codes).
    - **False-`idle` guard**: Antigravity and Grok threads can briefly show `status: "idle"` between tool bursts or retries. Never treat `idle` as `done` until both the latest assistant message and actual git diff/test output confirm completion.
 6. **Review, integrate & clean up**:

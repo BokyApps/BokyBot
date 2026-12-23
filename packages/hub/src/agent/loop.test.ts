@@ -1260,54 +1260,75 @@ describe("H-05 review regressions", () => {
     expect(long).toEqual([]);
   });
 
-  test("OB-102: the progress check looks in while a run goes; stuck is a warning and a one-time nudge, never a stop", async () => {
+  test("OB-102: healthy moving run uses 0 LLM judge calls; deterministic loop nudges statically first and escalates to judge only if nudges fail", async () => {
+    // 1. Healthy run: varied steps -> 0 judge calls and 0 nudges.
+    const healthyLlm = new MockLlm(
+      [
+        callShell({ command: "git status", device: "pc" }),
+        callShell({ command: "bun test", device: "pc" }),
+        reply({ text: "All good." }),
+      ],
+      { delayMs: 20 },
+    );
+    const healthySeen: ProgressInput[] = [];
+    const healthyH = harness([], {
+      llm: healthyLlm,
+      extra: {
+        progressCheckMs: 15,
+        progressJudge: (input) => {
+          healthySeen.push(input);
+          return Promise.resolve({ kind: "progress" });
+        },
+      },
+    });
+    const healthyRes = await ask(healthyH, "check repo");
+    expect(healthyRes.run.status).toBe("succeeded");
+    expect(healthySeen.length).toBe(0);
+
+    // 2. Identical failing loop: static nudge fires first (0 judge calls), then escalates to judge only after nudges are exhausted!
     const llm = new MockLlm(
       [
         callShell({ command: "apt upgrade", device: "pc" }),
         callShell({ command: "apt upgrade", device: "pc" }),
+        callShell({ command: "apt upgrade", device: "pc" }),
+        callShell({ command: "apt upgrade", device: "pc" }),
+        callShell({ command: "apt upgrade", device: "pc" }),
         reply({ text: "Upgraded." }),
       ],
-      { delayMs: 20 },
+      { delayMs: 25 },
     );
     const seen: ProgressInput[] = [];
     const h = harness([], {
       llm,
       extra: {
         progressCheckMs: 15,
+        progressStallMs: 10,
+        progressNudgeCooldownMs: 0,
+        progressMaxStaticNudges: 1,
         progressJudge: (input) => {
           seen.push(input);
-          return Promise.resolve(
-            seen.length === 1
-              ? { kind: "stuck", reason: "the same upgrade again" }
-              : { kind: "progress" },
-          );
+          return Promise.resolve({
+            kind: "stuck",
+            reason: "the same upgrade again",
+          });
         },
       },
     });
     const { run, steps } = await ask(h, "upgrade the server");
     expect(run.status).toBe("succeeded");
-    // The judge saw the user's request and the run's own trace.
-    expect(seen[0]?.request).toBe("upgrade the server");
-    expect(seen.some((i) => i.steps.some((s) => s.kind === "tool_call"))).toBe(
-      true,
-    );
     const notes = steps.flatMap((s) =>
       s.kind === "note" ? [[s.level, s.text] as const] : [],
     );
-    expect(notes).toContainEqual([
-      "warn",
-      expect.stringContaining(
-        "this run looks stuck (the same upgrade again). It keeps going and the bot was asked to change approach; press Stop to end it.",
+    // Static nudge fires first deterministically!
+    expect(
+      notes.some(
+        ([lvl, txt]) =>
+          lvl === "warn" && txt.includes("automated static nudge 1/1"),
       ),
-    ]);
-    expect(notes).toContainEqual([
-      "info",
-      expect.stringContaining(": still getting somewhere."),
-    ]);
-    // The nudge is the Hub's fixed text, sent once; the judge's own words never reach the bot.
+    ).toBe(true);
+    // The nudge is the Hub's fixed text; any judge reason never reaches the bot.
     const sent = llm.requests.flatMap((r) => r.messages.map((m) => m.content));
-    const last = llm.requests.at(-1)?.messages.map((m) => String(m.content));
-    expect(last?.filter((m) => m === STUCK_NUDGE).length).toBe(1);
+    expect(sent.some((c) => String(c) === STUCK_NUDGE)).toBe(true);
     expect(sent.some((c) => String(c).includes("the same upgrade again"))).toBe(
       false,
     );
@@ -1327,6 +1348,8 @@ describe("H-05 review regressions", () => {
       llm,
       extra: {
         progressCheckMs: 5,
+        progressStallMs: 1,
+        progressMaxStaticNudges: 0,
         progressJudge: () => {
           calls++;
           return calls % 2 === 0
@@ -1347,7 +1370,7 @@ describe("H-05 review regressions", () => {
     ).toBe(false);
   });
 
-  test("OB-102: watchRun skips judge calls while waiting or when an in-flight tool call already got PROGRESS", async () => {
+  test("OB-102: watchRun skips judge calls while waiting or when an in-flight tool call is under stall threshold", async () => {
     let judgeCalls = 0;
     const llm = new MockLlm(
       [
@@ -1382,9 +1405,10 @@ describe("H-05 review regressions", () => {
     h.storage.runs.update(h.alice.user.id, sent.runId, { waiting: null });
     const done = await sent.done;
     expect(done.status).toBe("succeeded");
+    expect(judgeCalls).toBe(0);
   });
 
-  test("OB-102: watchRun deduplicates repeated PROGRESS checks on unchanged in-flight tool calls", async () => {
+  test("OB-102: watchRun spends 0 LLM judge tokens during normal in-flight tool calls and deduplicates post-stall escalations", async () => {
     let judgeCalls = 0;
     let releaseRouter: (() => void) | undefined;
     let onFirstJudge!: () => void;
@@ -1403,6 +1427,8 @@ describe("H-05 review regressions", () => {
         }),
       extra: {
         progressCheckMs: 15,
+        progressStallMs: 20,
+        progressMaxStaticNudges: 0,
         progressJudge: () => {
           judgeCalls += 1;
           onFirstJudge();

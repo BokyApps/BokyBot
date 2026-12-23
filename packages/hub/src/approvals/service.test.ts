@@ -1793,6 +1793,24 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       expect(seen).toHaveLength(0);
       expect(h.storage.approvals.list(u, {})).toHaveLength(0);
 
+      // Self check-in WITH a device `watch` on a tainted run MUST NOT bypass the Approval brain!
+      expect(
+        await h.approvals.authorize(
+          baseCall({
+            args: {
+              taskId,
+              delaySeconds: 120,
+              watch: {
+                kind: "command",
+                device: "devbox",
+                command: "git status",
+              },
+            },
+          }),
+        ),
+      ).toEqual({ decision: "allow", via: "model" });
+      expect(seen).toHaveLength(1);
+
       // Cross-task check-in STILL invokes the Approval brain.
       expect(
         await h.approvals.authorize(
@@ -1801,9 +1819,9 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
           }),
         ),
       ).toEqual({ decision: "allow", via: "model" });
-      expect(seen).toHaveLength(1);
+      expect(seen).toHaveLength(2);
       // And on check-in wakeup runs, ORIGIN is anchored to the immutable task.prompt (never forged by the note).
-      expect(seen[0]?.originRequest).toEqual({
+      expect(seen[1]?.originRequest).toEqual({
         source: "task",
         text: originalPrompt,
       });
@@ -1822,13 +1840,13 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       expect(
         await h.approvals.authorize(baseCall({ runId: normalRun.id })),
       ).toEqual({ decision: "allow", via: "model" });
-      expect(seen).toHaveLength(2);
+      expect(seen).toHaveLength(3);
 
       // Unattended runs are NEVER exempted from Approval brain review.
       expect(
         await h.approvals.authorize(baseCall({ unattended: true })),
       ).toEqual({ decision: "allow", via: "model" });
-      expect(seen).toHaveLength(3);
+      expect(seen).toHaveLength(4);
 
       // Ask/Strict mode STILL prompts the user directly even for self-check-in.
       h.storage.users.update(u, { approvalMode: "paranoid" });

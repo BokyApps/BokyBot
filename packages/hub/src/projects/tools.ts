@@ -1,4 +1,5 @@
 import {
+  type ApprovalMode,
   type Bot,
   BotId,
   defineTool,
@@ -12,6 +13,7 @@ import {
   TASK_PROMPT_MAX,
   TASK_TITLE_MAX,
   type TaskAuthor,
+  TaskCheckinWatchInput,
   TaskId,
   TaskLane,
   TaskOutcome,
@@ -33,6 +35,7 @@ import {
 import { formatTaskListLine, MAX_INSPECT_TRACE_LIMIT } from "./inspect.ts";
 import { effectiveTaskLane } from "./queue.ts";
 import type { CancelTaskResult, TaskService } from "./service.ts";
+import { isReadOnlyWatchProbeCommand } from "./watch.ts";
 
 const OUTPUT_MAX = 16_000;
 
@@ -40,6 +43,12 @@ export interface TaskToolsOptions {
   service: TaskService;
   isOwner: (userId: UserId) => boolean;
   isFeatureEnabled: () => boolean;
+  /** Optional lookup for effective approval mode on a target watch device. */
+  watchDeviceApprovalMode?: (
+    userId: UserId,
+    bot: Bot,
+    deviceRef: string,
+  ) => ApprovalMode | null;
 }
 export type ProjectToolsOptions = TaskToolsOptions;
 
@@ -212,7 +221,7 @@ export const taskCancelDef = defineTool({
 export const taskCheckinDef = defineTool({
   name: "task_checkin",
   description:
-    "Schedule a durable Hub check-in for a background task (default 300s) when waiting on a long detached job. Omit taskId inside a task thread.",
+    "Schedule a durable Hub check-in for a background task (default 300s) when waiting on a long detached job. Omit taskId inside a task thread. Pass `watch` (`t3_thread` or `command`) whenever waiting on a T3 Code thread, build, deploy, or background job so the Hub polls in pure code at 0 tokens, sends automated static nudges if unchanged for 10 min, and only wakes your model on completion, error, input needed, exhausted nudges, or max-wait expiry.",
   params: z.object({
     taskId: TaskId.optional(),
     delaySeconds: z
@@ -222,6 +231,7 @@ export const taskCheckinDef = defineTool({
       .max(TASK_CHECKIN_MAX_SECONDS)
       .optional(),
     note: z.string().min(1).max(TASK_NOTE_MAX).optional(),
+    watch: TaskCheckinWatchInput.optional(),
   }),
   targetable: false,
   risk: "write",
@@ -617,7 +627,52 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
           typeof a.delaySeconds === "number" && Number.isFinite(a.delaySeconds)
             ? `${Math.round(a.delaySeconds)}s`
             : `${TASK_CHECKIN_DEFAULT_SECONDS}s`;
+        const w =
+          a.watch && typeof a.watch === "object"
+            ? (a.watch as Record<string, unknown>)
+            : null;
+        if (w?.kind === "t3_thread") {
+          return `Watch T3 thread (${sec} 0-token poll)`;
+        }
+        if (w?.kind === "command") {
+          return `Watch device command (${sec} 0-token poll)`;
+        }
         return `Schedule check-in (${sec})`;
+      },
+      approvalFor: (raw, ctx) => {
+        if (!offered(ctx.userId, ctx.bot)) return null;
+        const parsed = taskCheckinDef.params.safeParse(raw);
+        if (!parsed.success || !parsed.data.watch) return null;
+        const watch = parsed.data.watch;
+        const mode = options.watchDeviceApprovalMode?.(
+          ctx.userId,
+          ctx.bot,
+          watch.device,
+        );
+        if (watch.kind === "command") {
+          if (!isReadOnlyWatchProbeCommand(watch.command)) {
+            return {
+              alwaysAsk: true,
+              summary: `Run recurring non-read-only watch command on ${stripInvisible(watch.device)}`,
+            };
+          }
+          if (watch.nudge?.kind === "command") {
+            return {
+              alwaysAsk: true,
+              summary: `Run watch with automated shell nudge command on ${stripInvisible(watch.device)}`,
+            };
+          }
+        }
+        if (mode === "paranoid") {
+          return {
+            alwaysAsk: true,
+            summary:
+              watch.kind === "t3_thread"
+                ? `Watch T3 thread ${watch.threadId} on ${stripInvisible(watch.device)}`
+                : `Watch command on ${stripInvisible(watch.device)}`,
+          };
+        }
+        return null;
       },
       run: (raw, ctx) =>
         runTool(
@@ -644,6 +699,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               taskId,
               delayMs: delaySeconds * 1000,
               ...(args.note !== undefined ? { note: args.note } : {}),
+              ...(args.watch !== undefined ? { watch: args.watch } : {}),
               ...(ctx.tainted
                 ? {
                     tainted: true,
@@ -657,6 +713,17 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                 ? { checkinAt: new Date(updated.checkinAt).toISOString() }
                 : {}),
               delaySeconds,
+              ...(updated.checkinWatch !== undefined
+                ? {
+                    watch: {
+                      kind: updated.checkinWatch.spec.kind,
+                      deviceId: updated.checkinWatch.spec.deviceId,
+                      maxWaitAt: new Date(
+                        updated.checkinWatch.maxWaitAt,
+                      ).toISOString(),
+                    },
+                  }
+                : {}),
               remainingCheckins: Math.max(
                 0,
                 MAX_TASK_CHECKINS - (updated.checkinCount ?? 0),

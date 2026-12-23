@@ -921,6 +921,7 @@ export function createApprovals(options: ApprovalsOptions) {
     }
     if (
       call.tool.name === "task_checkin" &&
+      call.args.watch === undefined &&
       call.deviceId === undefined &&
       !call.tool.targetable &&
       risk === "write" &&

@@ -28,9 +28,13 @@ import {
   TASK_CHECKIN_MIN_SECONDS,
   TASK_NOTE_MAX,
   TASK_TITLE_MAX,
+  TASK_WATCH_MAX_WAIT_DEFAULT_SECONDS,
   TASKS_MAX,
   Task,
   type TaskAuthor,
+  type TaskCheckinWatchInput,
+  type TaskCheckinWatchState,
+  type TaskCheckinWatchStoredSpec,
   type TaskId,
   TaskLane,
   TaskOutcome,
@@ -65,6 +69,7 @@ import {
 } from "../agent/runs/shared.ts";
 import type { AgentLoop, RunOrigin, SendParams } from "../agent/runs/types.ts";
 import type { Approvals } from "../approvals/service.ts";
+import { classifyShellCommand } from "../approvals/shell-risk.ts";
 import { effectiveBrainId } from "../bots/brain.ts";
 import { turnedOff } from "../features.ts";
 import type { ConnectionHandler } from "../handler.ts";
@@ -120,11 +125,27 @@ import {
   TASK_QUEUE_AGING_STEP_MS,
 } from "./queue.ts";
 import { type QueuedTaskKind, type QueuedTaskMeta, tasksRepo } from "./repo.ts";
+import { validateSafeRegex } from "./safe-regex.ts";
 import {
   ensureTaskTargetConversation,
   resolveTaskTargetConversation,
   type TaskTargetEnsurer,
 } from "./target-chat.ts";
+import {
+  buildT3NudgeCommand,
+  buildT3ShowCommand,
+  evaluateCommandWatchPoll,
+  evaluateT3WatchPoll,
+  formatWatchWakeupPrompt,
+  MAX_CONCURRENT_WATCH_PROBES,
+  MAX_WATCH_POLLS,
+  MAX_WATCH_PROBE_ERRORS,
+  parseT3ThreadShowOutput,
+  WATCH_NUDGE_VERIFY_DELAY_MS,
+  WATCH_PROBE_TIMEOUT_MS,
+  type WatchCommandOutput,
+  type WatchWakeReason,
+} from "./watch.ts";
 
 export const TASK_TICK_MS = 15_000;
 export const STALL_RECOVERY_DELAY_MS = 15_000;
@@ -267,6 +288,28 @@ export interface TaskServiceOptions {
   runtimeEnabled?: ((runtimeId: ManagedRuntimeId) => boolean) | undefined;
   /** Resolves a bot's model preset into a concrete API brain for brain-kind checks. */
   resolvePresetBrain?: ((bot: Bot) => BotBrain | undefined) | undefined;
+  /** Resolves and authorizes a target device handle/ID for a deterministic check-in watch. */
+  resolveWatchDevice?:
+    | ((
+        userId: UserId,
+        bot: Bot,
+        deviceRef: string,
+      ) =>
+        | { ok: true; deviceId: DeviceId }
+        | { ok: false; code: "invalid_params" | "forbidden"; message: string })
+    | undefined;
+  /** Runs a bounded deterministic watch probe or static nudge on a connected owned device (0 LLM tokens). */
+  runWatchCommand?:
+    | ((input: {
+        userId: UserId;
+        bot: Bot;
+        deviceId: DeviceId;
+        command: string;
+        cwd?: string | undefined;
+        risk: "read" | "write";
+        timeoutMs: number;
+      }) => Promise<WatchCommandOutput>)
+    | undefined;
   isFeatureEnabled?: () => boolean;
   settledSweepMs?: number | undefined;
   logger?: Pick<Logger, "info" | "warn" | "error">;
@@ -338,6 +381,7 @@ export interface ScheduleCheckinInput {
   taskId: TaskId;
   delayMs?: number | undefined;
   note?: string | undefined;
+  watch?: TaskCheckinWatchInput | undefined;
   tainted?: boolean | undefined;
   taintSources?: readonly TrustSource[] | undefined;
 }
@@ -534,6 +578,7 @@ const formatCheckinPrompt = (attempt: number, note?: string) =>
 function clearCheckinFields(task: Task, clearCounters = true): void {
   delete task.checkinAt;
   delete task.checkinPrompt;
+  delete task.checkinWatch;
   if (clearCounters) {
     delete task.checkinCount;
     delete task.stallRecoveries;
@@ -623,6 +668,7 @@ export function createProjectService(options: TaskServiceOptions) {
   const backupErrorRetries = new Map<TaskId, number>();
   const scheduledBusyRetries = new Map<TaskId, number>();
   const checkinBusyRetries = new Map<TaskId, number>();
+  const probingWatches = new Set<TaskId>();
   const pendingTimers = new Map<RunId, ReturnType<typeof setTimeout>>();
   const conversationWaiters = new Map<
     ConversationId,
@@ -2360,6 +2406,133 @@ export function createProjectService(options: TaskServiceOptions) {
         );
       }
       const at = now();
+      let checkinWatch: TaskCheckinWatchState | undefined;
+      if (input.watch !== undefined) {
+        const w = input.watch;
+        if (w.doneRegex !== undefined) {
+          const check = validateSafeRegex(w.doneRegex);
+          if (!check.ok) {
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              `Invalid watch doneRegex: ${check.error}`,
+            );
+          }
+        }
+        if (w.errorRegex !== undefined) {
+          const check = validateSafeRegex(w.errorRegex);
+          if (!check.ok) {
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              `Invalid watch errorRegex: ${check.error}`,
+            );
+          }
+        }
+        if (w.kind === "command") {
+          if (classifyShellCommand(w.command) === "destructive") {
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "Watch probe command cannot be destructive",
+            );
+          }
+          if (
+            w.nudge?.kind === "command" &&
+            classifyShellCommand(w.nudge.command) === "destructive"
+          ) {
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "Watch nudge command cannot be destructive",
+            );
+          }
+        }
+        const taskBot = options.bots.get(userId, cur.botId);
+        if (!taskBot || taskBot.archivedAt !== undefined) {
+          throw new RpcError(
+            ErrorCode.Conflict,
+            "Task bot is archived or missing",
+          );
+        }
+        let resolvedDeviceId: DeviceId;
+        if (options.resolveWatchDevice) {
+          const dev = options.resolveWatchDevice(userId, taskBot, w.device);
+          if (!dev.ok) {
+            throw new RpcError(
+              dev.code === "forbidden"
+                ? ErrorCode.Forbidden
+                : ErrorCode.InvalidParams,
+              dev.message,
+            );
+          }
+          resolvedDeviceId = dev.deviceId;
+        } else {
+          resolvedDeviceId = w.device as DeviceId;
+        }
+        const storedSpec: TaskCheckinWatchStoredSpec =
+          w.kind === "t3_thread"
+            ? {
+                kind: "t3_thread",
+                deviceId: resolvedDeviceId,
+                threadId: w.threadId,
+                ...(w.messages !== undefined ? { messages: w.messages } : {}),
+                ...(w.nudgeOnStall !== undefined
+                  ? { nudgeOnStall: w.nudgeOnStall }
+                  : {}),
+                ...(w.stallSeconds !== undefined
+                  ? { stallSeconds: w.stallSeconds }
+                  : {}),
+                ...(w.maxNudges !== undefined
+                  ? { maxNudges: w.maxNudges }
+                  : {}),
+                ...(w.maxWaitSeconds !== undefined
+                  ? { maxWaitSeconds: w.maxWaitSeconds }
+                  : {}),
+                ...(w.doneRegex !== undefined
+                  ? { doneRegex: w.doneRegex }
+                  : {}),
+                ...(w.errorRegex !== undefined
+                  ? { errorRegex: w.errorRegex }
+                  : {}),
+              }
+            : {
+                kind: "command",
+                deviceId: resolvedDeviceId,
+                command: w.command,
+                ...(w.cwd !== undefined ? { cwd: w.cwd } : {}),
+                ...(w.doneExitCodes !== undefined
+                  ? { doneExitCodes: w.doneExitCodes }
+                  : {}),
+                ...(w.errorExitCodes !== undefined
+                  ? { errorExitCodes: w.errorExitCodes }
+                  : {}),
+                ...(w.nudge !== undefined ? { nudge: w.nudge } : {}),
+                ...(w.stallSeconds !== undefined
+                  ? { stallSeconds: w.stallSeconds }
+                  : {}),
+                ...(w.maxNudges !== undefined
+                  ? { maxNudges: w.maxNudges }
+                  : {}),
+                ...(w.maxWaitSeconds !== undefined
+                  ? { maxWaitSeconds: w.maxWaitSeconds }
+                  : {}),
+                ...(w.doneRegex !== undefined
+                  ? { doneRegex: w.doneRegex }
+                  : {}),
+                ...(w.errorRegex !== undefined
+                  ? { errorRegex: w.errorRegex }
+                  : {}),
+              };
+        const maxWaitSeconds =
+          w.maxWaitSeconds ?? TASK_WATCH_MAX_WAIT_DEFAULT_SECONDS;
+        checkinWatch = {
+          version: 1,
+          spec: storedSpec,
+          pollIntervalMs: delayMs,
+          startedAt: at,
+          maxWaitAt: at + maxWaitSeconds * 1000,
+          pollCount: 0,
+          nudgesSent: 0,
+          consecutiveProbeErrors: 0,
+        };
+      }
       const taint = mergeTaskTaint(cur, input);
       const next: Task = {
         ...cur,
@@ -2372,6 +2545,8 @@ export function createProjectService(options: TaskServiceOptions) {
       };
       if (noteText !== undefined) next.checkinPrompt = noteText;
       else delete next.checkinPrompt;
+      if (checkinWatch !== undefined) next.checkinWatch = checkinWatch;
+      else delete next.checkinWatch;
       delete next.settledAt;
       delete next.outcome;
       return next;
@@ -3571,10 +3746,399 @@ export function createProjectService(options: TaskServiceOptions) {
         error: err instanceof Error ? err.name : "unknown",
       });
     }
+    const wakeTaskFromWatch = (
+      task: Task,
+      watch: TaskCheckinWatchState,
+      wake: {
+        reason: WatchWakeReason;
+        summary: string;
+        snippet?: string | undefined;
+        taintedOutput: boolean;
+      },
+      atMs: number,
+    ): void => {
+      if (closed || !isFeatureEnabled()) return;
+      const activeState = getActiveSlotState();
+      const lane = effectiveTaskLane(task);
+      const canStartNow =
+        canLaneStart(lane, activeState.counts, laneCaps) &&
+        !activeState.activeConversations.has(task.conversationId);
+      const nextCount = (task.checkinCount ?? 0) + 1;
+      const dispatchPrompt = formatWatchWakeupPrompt({
+        attempt: nextCount,
+        maxCheckins: MAX_TASK_CHECKINS,
+        reason: wake.reason,
+        summary: wake.summary,
+        pollCount: watch.pollCount,
+        nudgesSent: watch.nudgesSent,
+        note: task.checkinPrompt,
+        snippet: wake.snippet,
+      });
+      const wakeTaint = wake.taintedOutput
+        ? { tainted: true, taintSources: ["shell" as const] }
+        : undefined;
+      if (!canStartNow) {
+        enqueueTask(task.userId, task.id, {
+          prompt: dispatchPrompt,
+          kind: "checkin",
+          ...(task.checkinPrompt !== undefined
+            ? { note: task.checkinPrompt }
+            : {}),
+          ...(wakeTaint ? { meta: wakeTaint } : {}),
+          clearCheckin: true,
+          incrementCheckinCount: true,
+        });
+        return;
+      }
+      let checkinNote: string | undefined;
+      const updated = commitTask(task.userId, task.id, (cur) => {
+        if (
+          cur.state !== "working" ||
+          cur.checkinWatch === undefined ||
+          cur.checkinWatch.startedAt !== watch.startedAt ||
+          isActiveStatus(cur.lastRunStatus) ||
+          repo.hasPendingInteractive(task.userId, cur.conversationId)
+        ) {
+          return null;
+        }
+        checkinNote = cur.checkinPrompt;
+        const taint = wakeTaint ? mergeTaskTaint(cur, wakeTaint) : undefined;
+        const next: Task = {
+          ...cur,
+          checkinCount: (cur.checkinCount ?? 0) + 1,
+          updatedAt: atMs,
+          ...(taint?.tainted
+            ? { tainted: true, taintSources: taint.taintSources }
+            : {}),
+        };
+        delete next.checkinAt;
+        delete next.checkinPrompt;
+        delete next.checkinWatch;
+        return next;
+      });
+      if (!updated) return;
+      dispatchingSlots.set(task.id, {
+        conversationId: task.conversationId,
+        lane,
+      });
+      pendingCheckinStarts.set(task.id, {
+        ...(checkinNote !== undefined ? { note: checkinNote } : {}),
+      });
+      dispatchTask(updated, dispatchPrompt, false, {
+        kind: "checkin",
+        note: checkinNote,
+      });
+    };
+
+    const rearmCheckinWatch = (
+      task: Task,
+      expectedStartedAt: number,
+      nextWatch: TaskCheckinWatchState,
+      delayMs: number,
+      atMs: number,
+    ): void => {
+      commitTask(task.userId, task.id, (cur) => {
+        if (
+          cur.state !== "working" ||
+          cur.checkinWatch === undefined ||
+          cur.checkinWatch.startedAt !== expectedStartedAt ||
+          isActiveStatus(cur.lastRunStatus)
+        ) {
+          return null;
+        }
+        return {
+          ...cur,
+          checkinWatch: nextWatch,
+          checkinAt: atMs + Math.max(1_000, delayMs),
+          updatedAt: atMs,
+        };
+      });
+    };
+
+    const pollCheckinWatch = async (
+      initialTask: Task,
+      firedAt: number,
+    ): Promise<void> => {
+      if (closed || !isFeatureEnabled() || !options.runWatchCommand) return;
+      const cur = repo.get(initialTask.userId, initialTask.id);
+      if (
+        cur?.state !== "working" ||
+        cur.checkinWatch === undefined ||
+        cur.checkinAt === undefined ||
+        cur.checkinAt > firedAt ||
+        isActiveStatus(cur.lastRunStatus) ||
+        repo.hasPendingInteractive(cur.userId, cur.conversationId)
+      ) {
+        return;
+      }
+      const watch = cur.checkinWatch;
+      const bot = options.bots.get(cur.userId, cur.botId);
+      if (!bot || bot.archivedAt !== undefined) return;
+      const spec = watch.spec;
+
+      let probeCommand: string;
+      try {
+        probeCommand =
+          spec.kind === "t3_thread"
+            ? buildT3ShowCommand(spec.threadId, spec.messages ?? 5)
+            : spec.command;
+      } catch (err) {
+        wakeTaskFromWatch(
+          cur,
+          watch,
+          {
+            reason: "error",
+            summary: `Invalid watch probe configuration: ${err instanceof Error ? err.message : "invalid spec"}`,
+            taintedOutput: false,
+          },
+          now(),
+        );
+        return;
+      }
+
+      let probeRes: WatchCommandOutput;
+      try {
+        probeRes = await options.runWatchCommand({
+          userId: cur.userId,
+          bot,
+          deviceId: spec.deviceId,
+          command: probeCommand,
+          ...(spec.kind === "command" && spec.cwd !== undefined
+            ? { cwd: spec.cwd }
+            : {}),
+          risk: "read",
+          timeoutMs: WATCH_PROBE_TIMEOUT_MS,
+        });
+      } catch (err) {
+        probeRes = {
+          ok: false,
+          output: "",
+          errorCode: "probe_exception",
+          errorMessage:
+            err instanceof Error ? err.message : "watch probe threw an error",
+        };
+      }
+
+      const pollAt = now();
+      if (
+        !probeRes.ok &&
+        (probeRes.errorCode === "permission_revoked" ||
+          probeRes.errorCode === "device_not_found" ||
+          probeRes.errorCode === "forbidden")
+      ) {
+        wakeTaskFromWatch(
+          cur,
+          watch,
+          {
+            reason: "permission_revoked",
+            summary: `Watch device access is no longer authorized (${probeRes.errorMessage ?? probeRes.errorCode}).`,
+            taintedOutput: false,
+          },
+          pollAt,
+        );
+        return;
+      }
+
+      const recordProbeFailure = (detail: string): void => {
+        const nextErrors = watch.consecutiveProbeErrors + 1;
+        if (nextErrors >= MAX_WATCH_PROBE_ERRORS) {
+          wakeTaskFromWatch(
+            cur,
+            {
+              ...watch,
+              pollCount: watch.pollCount + 1,
+              consecutiveProbeErrors: nextErrors,
+            },
+            {
+              reason: "probe_errors",
+              summary: `Watch probe failed ${nextErrors} consecutive times (${detail}).`,
+              taintedOutput: false,
+            },
+            pollAt,
+          );
+          return;
+        }
+        rearmCheckinWatch(
+          cur,
+          watch.startedAt,
+          {
+            ...watch,
+            pollCount: watch.pollCount + 1,
+            lastPollAt: pollAt,
+            consecutiveProbeErrors: nextErrors,
+            lastOutcome: `probe error ${nextErrors}/${MAX_WATCH_PROBE_ERRORS}: ${detail.slice(0, 120)}`,
+          },
+          watch.pollIntervalMs,
+          pollAt,
+        );
+      };
+
+      if (!probeRes.ok && probeRes.exitCode === undefined) {
+        recordProbeFailure(
+          probeRes.errorMessage ?? probeRes.errorCode ?? "device offline",
+        );
+        return;
+      }
+
+      let decision: ReturnType<typeof evaluateT3WatchPoll>;
+      if (spec.kind === "t3_thread") {
+        if (!probeRes.ok && probeRes.exitCode !== 0) {
+          recordProbeFailure(
+            `t3 thread show exited ${probeRes.exitCode ?? "?"}`,
+          );
+          return;
+        }
+        const parsed = parseT3ThreadShowOutput(probeRes.output);
+        if (!parsed.ok) {
+          recordProbeFailure(parsed.error);
+          return;
+        }
+        decision = evaluateT3WatchPoll({
+          state: watch,
+          snapshot: parsed.snapshot,
+          now: pollAt,
+        });
+      } else {
+        decision = evaluateCommandWatchPoll({
+          state: watch,
+          output: probeRes.output,
+          exitCode: probeRes.exitCode,
+          now: pollAt,
+        });
+      }
+
+      if (decision.action === "rearm") {
+        rearmCheckinWatch(
+          cur,
+          watch.startedAt,
+          decision.nextState,
+          decision.delayMs ?? watch.pollIntervalMs,
+          pollAt,
+        );
+        return;
+      }
+
+      if (decision.action === "nudge") {
+        let nudgeCmd: string;
+        try {
+          nudgeCmd =
+            decision.target.kind === "t3_thread"
+              ? buildT3NudgeCommand(
+                  decision.target.threadId,
+                  decision.attempt,
+                  decision.maxNudges,
+                )
+              : decision.target.command;
+        } catch (err) {
+          wakeTaskFromWatch(
+            cur,
+            decision.nextState,
+            {
+              reason: "error",
+              summary: `Invalid static nudge target: ${err instanceof Error ? err.message : "invalid target"}`,
+              taintedOutput: false,
+            },
+            pollAt,
+          );
+          return;
+        }
+        let nudgeRes: WatchCommandOutput;
+        try {
+          nudgeRes = await options.runWatchCommand({
+            userId: cur.userId,
+            bot,
+            deviceId: spec.deviceId,
+            command: nudgeCmd,
+            ...(spec.kind === "command" && spec.cwd !== undefined
+              ? { cwd: spec.cwd }
+              : {}),
+            risk: "write",
+            timeoutMs: WATCH_PROBE_TIMEOUT_MS,
+          });
+        } catch (err) {
+          nudgeRes = {
+            ok: false,
+            output: "",
+            errorCode: "nudge_exception",
+            errorMessage:
+              err instanceof Error ? err.message : "static nudge threw error",
+          };
+        }
+        const afterNudgeAt = now();
+        if (!nudgeRes.ok || (nudgeRes.exitCode ?? 0) !== 0) {
+          wakeTaskFromWatch(
+            cur,
+            decision.nextState,
+            {
+              reason: "error",
+              summary: `Automated static nudge ${decision.attempt}/${decision.maxNudges} could not be delivered (${nudgeRes.errorMessage ?? `exit ${nudgeRes.exitCode ?? "?"}`}).`,
+              snippet: nudgeRes.output.slice(-400),
+              taintedOutput: true,
+            },
+            afterNudgeAt,
+          );
+          return;
+        }
+        rearmCheckinWatch(
+          cur,
+          watch.startedAt,
+          decision.nextState,
+          Math.min(watch.pollIntervalMs, WATCH_NUDGE_VERIFY_DELAY_MS),
+          afterNudgeAt,
+        );
+        return;
+      }
+
+      wakeTaskFromWatch(
+        cur,
+        {
+          ...watch,
+          pollCount: watch.pollCount + 1,
+        },
+        decision,
+        pollAt,
+      );
+    };
+
     let dispatched = 0;
     for (const task of repo.dueCheckins(at)) {
       if (dispatched >= MAX_CHECKINS_PER_TICK) break;
       if (firing.has(task.id)) continue;
+      if (
+        task.checkinWatch !== undefined &&
+        task.checkinPrompt !== RESTART_RECOVERY_PROMPT &&
+        !isAutoRecoveryPrompt(task.checkinPrompt)
+      ) {
+        if (probingWatches.has(task.id)) continue;
+        const watch = task.checkinWatch;
+        if (at >= watch.maxWaitAt || watch.pollCount >= MAX_WATCH_POLLS) {
+          wakeTaskFromWatch(
+            task,
+            watch,
+            {
+              reason: "max_wait_expired",
+              summary:
+                watch.pollCount >= MAX_WATCH_POLLS
+                  ? `Watch reached maximum poll limit (${MAX_WATCH_POLLS}).`
+                  : "Watch hard max-wait deadline expired.",
+              taintedOutput: false,
+            },
+            at,
+          );
+          dispatched += 1;
+          continue;
+        }
+        if (options.runWatchCommand) {
+          if (probingWatches.size >= MAX_CONCURRENT_WATCH_PROBES) continue;
+          probingWatches.add(task.id);
+          track(
+            pollCheckinWatch(task, at).finally(() => {
+              probingWatches.delete(task.id);
+            }),
+          );
+          continue;
+        }
+      }
       const lane = effectiveTaskLane(task);
       const canStartNow =
         canLaneStart(lane, activeState.counts, laneCaps) &&
@@ -3647,6 +4211,7 @@ export function createProjectService(options: TaskServiceOptions) {
         }
         delete next.checkinAt;
         delete next.checkinPrompt;
+        delete next.checkinWatch;
         return next;
       });
       if (!updated || dispatchPrompt === undefined) continue;
@@ -3939,6 +4504,7 @@ export function createProjectService(options: TaskServiceOptions) {
       backupErrorRetries.clear();
       scheduledBusyRetries.clear();
       checkinBusyRetries.clear();
+      probingWatches.clear();
       dispatchingSlots.clear();
       trackedActiveTasks.clear();
       queuedRetryAfter.clear();

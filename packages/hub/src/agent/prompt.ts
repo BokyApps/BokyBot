@@ -205,7 +205,7 @@ function tasksSection(
         : []),
       ...(has("task_checkin")
         ? [
-            `WAITING ON LONG JOBS: Never use a runtime-local timer/schedule tool or shell sleep loop to wait for long detached installs, builds, or copies (runtime timers die when a turn ends). Instead, call ${name("task_checkin")} (params: { delaySeconds?, note? }, default 300s / 5 min) and end your turn — the Hub wakes you automatically with 0 tokens spent waiting.`,
+            `WAITING ON LONG JOBS: Never use a runtime-local timer/schedule tool or shell sleep loop to wait for long detached installs, builds, copies, or T3 Code workers (runtime timers die when a turn ends). Instead, call ${name("task_checkin")} (params: { delaySeconds?, note?, watch? }, default 300s / 5 min) and end your turn — whenever waiting on a T3 Code thread or detached device command/log/status check, pass \`watch\` (\`{ kind: "t3_thread", device, threadId, ... }\` or \`{ kind: "command", device, command, doneRegex?, errorRegex?, doneExitCodes?, errorExitCodes?, ... }\`) so the Hub polls in pure code at 0 tokens, auto-nudges unchanged tails after 10 min, and only wakes your model on completion, error, input needed, exhausted nudges, or max-wait expiry.`,
           ]
         : []),
       has("task_settle")
@@ -276,7 +276,7 @@ function tasksSection(
   }
   if (!taskContext && has("task_checkin")) {
     lines.push(
-      `Schedule a durable follow-up check-in for a working background task with ${name("task_checkin")} (params: { taskId, delaySeconds?, note? }).`,
+      `Schedule a durable follow-up check-in (optionally with a zero-token deterministic \`watch\`) for a working background task with ${name("task_checkin")} (params: { taskId, delaySeconds?, note?, watch? }).`,
     );
   }
   return lines.join("\n");

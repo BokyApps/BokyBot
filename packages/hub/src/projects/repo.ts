@@ -9,6 +9,7 @@ import {
   RunId,
   type RunStatus,
   Task,
+  TaskCheckinWatchState,
   type TaskId,
   type TaskState,
   TrustSource,
@@ -128,6 +129,7 @@ interface TaskRow {
   scheduled_at: number | null;
   checkin_at: number | null;
   checkin_prompt: string | null;
+  checkin_watch: string | null;
   checkin_count: number;
   stall_recoveries: number;
   error_recoveries: number | null;
@@ -167,6 +169,18 @@ function parseStoredBrain(raw: string | null): BotBrain | undefined {
   try {
     const parsed = BotBrain.safeParse(JSON.parse(raw));
     return parsed.success ? normalizeBrain(parsed.data) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseStoredWatch(
+  raw: string | null,
+): TaskCheckinWatchState | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = TaskCheckinWatchState.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
   } catch {
     return undefined;
   }
@@ -263,6 +277,7 @@ const rowToTask = (r: TaskRow): Task =>
       scheduledAt: r.scheduled_at,
       checkinAt: r.checkin_at,
       checkinPrompt: r.checkin_prompt,
+      checkinWatch: parseStoredWatch(r.checkin_watch),
       checkinCount: r.checkin_count > 0 ? r.checkin_count : undefined,
       stallRecoveries: r.stall_recoveries > 0 ? r.stall_recoveries : undefined,
       errorRecoveries:
@@ -335,7 +350,7 @@ export function tasksRepo(db: Database) {
   const get = (userId: UserId, taskId: TaskId): Task | null => {
     const row = db
       .query<TaskRow, [string, string]>(
-        "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE id = ? AND user_id = ?",
+        "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE id = ? AND user_id = ?",
       )
       .get(taskId, userId);
     return row ? rowToTask(row) : null;
@@ -348,7 +363,7 @@ export function tasksRepo(db: Database) {
     ): Task[] {
       return db
         .query<TaskRow, [string, string | null, string | null]>(
-          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE user_id = ?1 AND (?2 IS NULL OR state = ?2) AND (?3 IS NULL OR bot_id = ?3) ORDER BY CASE WHEN state = 'working' THEN 0 ELSE 1 END, updated_at DESC, created_at DESC, id ASC",
+          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE user_id = ?1 AND (?2 IS NULL OR state = ?2) AND (?3 IS NULL OR bot_id = ?3) ORDER BY CASE WHEN state = 'working' THEN 0 ELSE 1 END, updated_at DESC, created_at DESC, id ASC",
         )
         .all(userId, filter?.state ?? null, filter?.botId ?? null)
         .map(rowToTask);
@@ -369,7 +384,7 @@ export function tasksRepo(db: Database) {
     ): Task | null {
       const row = db
         .query<TaskRow, [string, string]>(
-          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE conversation_id = ? AND user_id = ?",
+          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE conversation_id = ? AND user_id = ?",
         )
         .get(conversationId, userId);
       return row ? rowToTask(row) : null;
@@ -378,7 +393,7 @@ export function tasksRepo(db: Database) {
       const t = parseInput(Task, "task", task);
       const taint = taintFields(t);
       db.query(
-        "INSERT INTO tasks (id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tasks (id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ).run(
         t.id,
         t.userId,
@@ -394,6 +409,7 @@ export function tasksRepo(db: Database) {
         t.scheduledAt ?? null,
         t.checkinAt ?? null,
         t.checkinPrompt ?? null,
+        t.checkinWatch ? JSON.stringify(t.checkinWatch) : null,
         t.checkinCount ?? 0,
         t.stallRecoveries ?? 0,
         t.errorRecoveries ?? null,
@@ -422,7 +438,7 @@ export function tasksRepo(db: Database) {
       const keepQueued = t.queuedAt !== undefined && t.state === "working";
       const res = db
         .query(
-          "UPDATE tasks SET bot_id = ?, title = ?, prompt = ?, state = ?, outcome = ?, lane = ?, queued_at = ?, queued_prompt = CASE WHEN ? = 1 THEN queued_prompt ELSE NULL END, queued_kind = CASE WHEN ? = 1 THEN queued_kind ELSE NULL END, queued_note = CASE WHEN ? = 1 THEN queued_note ELSE NULL END, queued_meta = CASE WHEN ? = 1 THEN queued_meta ELSE NULL END, scheduled_at = ?, checkin_at = ?, checkin_prompt = ?, checkin_count = ?, stall_recoveries = ?, error_recoveries = ?, brain_override = ?, active_backup_brain = ?, last_run_id = ?, last_run_status = ?, handed_off_from_bot_id = ?, tainted = CASE WHEN tainted = 1 OR ? = 1 THEN 1 ELSE 0 END, taint_sources = COALESCE(?, taint_sources), updated_at = ?, settled_at = ? WHERE id = ? AND user_id = ?",
+          "UPDATE tasks SET bot_id = ?, title = ?, prompt = ?, state = ?, outcome = ?, lane = ?, queued_at = ?, queued_prompt = CASE WHEN ? = 1 THEN queued_prompt ELSE NULL END, queued_kind = CASE WHEN ? = 1 THEN queued_kind ELSE NULL END, queued_note = CASE WHEN ? = 1 THEN queued_note ELSE NULL END, queued_meta = CASE WHEN ? = 1 THEN queued_meta ELSE NULL END, scheduled_at = ?, checkin_at = ?, checkin_prompt = ?, checkin_watch = ?, checkin_count = ?, stall_recoveries = ?, error_recoveries = ?, brain_override = ?, active_backup_brain = ?, last_run_id = ?, last_run_status = ?, handed_off_from_bot_id = ?, tainted = CASE WHEN tainted = 1 OR ? = 1 THEN 1 ELSE 0 END, taint_sources = COALESCE(?, taint_sources), updated_at = ?, settled_at = ? WHERE id = ? AND user_id = ?",
         )
         .run(
           t.botId,
@@ -439,6 +455,7 @@ export function tasksRepo(db: Database) {
           t.scheduledAt ?? null,
           t.checkinAt ?? null,
           t.checkinPrompt ?? null,
+          t.checkinWatch ? JSON.stringify(t.checkinWatch) : null,
           t.checkinCount ?? 0,
           t.stallRecoveries ?? 0,
           t.errorRecoveries ?? null,
@@ -471,7 +488,7 @@ export function tasksRepo(db: Database) {
       const incCheckin = input.incrementCheckinCount === true ? 1 : 0;
       const res = db
         .query(
-          "UPDATE tasks SET state = 'working', outcome = NULL, settled_at = NULL, queued_at = COALESCE(queued_at, ?), queued_prompt = ?, queued_kind = ?, queued_note = ?, queued_meta = ?, scheduled_at = CASE WHEN ? = 1 THEN NULL ELSE scheduled_at END, checkin_at = CASE WHEN ? = 1 THEN NULL ELSE checkin_at END, checkin_prompt = CASE WHEN ? = 1 THEN NULL ELSE checkin_prompt END, checkin_count = checkin_count + ?, last_run_status = 'queued', updated_at = ? WHERE id = ? AND user_id = ? AND state = 'working'",
+          "UPDATE tasks SET state = 'working', outcome = NULL, settled_at = NULL, queued_at = COALESCE(queued_at, ?), queued_prompt = ?, queued_kind = ?, queued_note = ?, queued_meta = ?, scheduled_at = CASE WHEN ? = 1 THEN NULL ELSE scheduled_at END, checkin_at = CASE WHEN ? = 1 THEN NULL ELSE checkin_at END, checkin_prompt = CASE WHEN ? = 1 THEN NULL ELSE checkin_prompt END, checkin_watch = CASE WHEN ? = 1 THEN NULL ELSE checkin_watch END, checkin_count = checkin_count + ?, last_run_status = 'queued', updated_at = ? WHERE id = ? AND user_id = ? AND state = 'working'",
         )
         .run(
           input.at,
@@ -480,6 +497,7 @@ export function tasksRepo(db: Database) {
           input.note ?? null,
           metaJson,
           clearSchedule,
+          clearCheckin,
           clearCheckin,
           clearCheckin,
           incCheckin,
@@ -499,7 +517,7 @@ export function tasksRepo(db: Database) {
     listByBot(botId: BotId): Task[] {
       return db
         .query<TaskRow, [string]>(
-          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE bot_id = ? ORDER BY updated_at DESC, created_at DESC, id ASC",
+          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE bot_id = ? ORDER BY updated_at DESC, created_at DESC, id ASC",
         )
         .all(botId)
         .map(rowToTask);
@@ -508,7 +526,7 @@ export function tasksRepo(db: Database) {
     listQueuedHubWide(limit = 500): QueuedTaskRecord[] {
       return db
         .query<QueuedTaskRow, [number]>(
-          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.queued_prompt, t.queued_kind, t.queued_note, t.queued_meta, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0 INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL WHERE t.state = 'working' AND t.queued_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.user_id = t.user_id AND a.conversation_id = t.conversation_id AND a.status = 'pending') AND NOT EXISTS (SELECT 1 FROM secret_requests sr WHERE sr.user_id = t.user_id AND sr.conversation_id = t.conversation_id AND sr.status = 'pending') ORDER BY t.queued_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
+          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.queued_prompt, t.queued_kind, t.queued_note, t.queued_meta, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_watch, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0 INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL WHERE t.state = 'working' AND t.queued_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.user_id = t.user_id AND a.conversation_id = t.conversation_id AND a.status = 'pending') AND NOT EXISTS (SELECT 1 FROM secret_requests sr WHERE sr.user_id = t.user_id AND sr.conversation_id = t.conversation_id AND sr.status = 'pending') ORDER BY t.queued_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
         )
         .all(pageSize(limit, 500, 1000))
         .map(rowToQueuedRecord);
@@ -517,7 +535,7 @@ export function tasksRepo(db: Database) {
     listActiveHubWide(): Task[] {
       return db
         .query<TaskRow, []>(
-          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t WHERE t.state = 'working' AND t.queued_at IS NULL AND t.last_run_status IN ('queued', 'running', 'awaiting_approval') ORDER BY t.updated_at ASC, t.id ASC",
+          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_watch, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t WHERE t.state = 'working' AND t.queued_at IS NULL AND t.last_run_status IN ('queued', 'running', 'awaiting_approval') ORDER BY t.updated_at ASC, t.id ASC",
         )
         .all()
         .map(rowToTask);
@@ -526,7 +544,7 @@ export function tasksRepo(db: Database) {
     dueScheduled(at: number, limit = 50): Task[] {
       return db
         .query<TaskRow, [number, number]>(
-          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0 INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL WHERE t.scheduled_at IS NOT NULL AND t.queued_at IS NULL AND t.last_run_id IS NULL AND t.state = 'working' AND t.scheduled_at <= ? ORDER BY t.scheduled_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
+          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_watch, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0 INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL WHERE t.scheduled_at IS NOT NULL AND t.queued_at IS NULL AND t.last_run_id IS NULL AND t.state = 'working' AND t.scheduled_at <= ? ORDER BY t.scheduled_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
         )
         .all(at, pageSize(limit, 50, 500))
         .map(rowToTask);
@@ -535,7 +553,7 @@ export function tasksRepo(db: Database) {
     dueCheckins(at: number, limit = 50): Task[] {
       return db
         .query<TaskRow, [number, number]>(
-          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0 INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL WHERE t.checkin_at IS NOT NULL AND t.queued_at IS NULL AND t.state = 'working' AND t.checkin_at <= ? AND (t.last_run_status IS NULL OR t.last_run_status NOT IN ('queued', 'running', 'awaiting_approval')) AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.user_id = t.user_id AND a.conversation_id = t.conversation_id AND a.status = 'pending') AND NOT EXISTS (SELECT 1 FROM secret_requests sr WHERE sr.user_id = t.user_id AND sr.conversation_id = t.conversation_id AND sr.status = 'pending') ORDER BY t.checkin_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
+          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_watch, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0 INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL WHERE t.checkin_at IS NOT NULL AND t.queued_at IS NULL AND t.state = 'working' AND t.checkin_at <= ? AND (t.last_run_status IS NULL OR t.last_run_status NOT IN ('queued', 'running', 'awaiting_approval')) AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.user_id = t.user_id AND a.conversation_id = t.conversation_id AND a.status = 'pending') AND NOT EXISTS (SELECT 1 FROM secret_requests sr WHERE sr.user_id = t.user_id AND sr.conversation_id = t.conversation_id AND sr.status = 'pending') ORDER BY t.checkin_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
         )
         .all(at, pageSize(limit, 50, 500))
         .map(rowToTask);
@@ -543,7 +561,7 @@ export function tasksRepo(db: Database) {
     workingUnscheduled(limit = 200): Task[] {
       return db
         .query<TaskRow, [number]>(
-          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0 INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL LEFT JOIN runs r ON r.id = t.last_run_id AND r.user_id = t.user_id WHERE t.state = 'working' AND t.scheduled_at IS NULL AND t.checkin_at IS NULL AND t.queued_at IS NULL AND t.last_run_id IS NOT NULL AND (t.last_run_status IN ('queued', 'running', 'awaiting_approval') OR (t.last_run_status = 'cancelled' AND json_extract(r.error, '$.code') = 'hub_restart')) ORDER BY t.updated_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
+          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.checkin_at, t.checkin_prompt, t.checkin_watch, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.last_run_id, t.last_run_status, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0 INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL LEFT JOIN runs r ON r.id = t.last_run_id AND r.user_id = t.user_id WHERE t.state = 'working' AND t.scheduled_at IS NULL AND t.checkin_at IS NULL AND t.queued_at IS NULL AND t.last_run_id IS NOT NULL AND (t.last_run_status IN ('queued', 'running', 'awaiting_approval') OR (t.last_run_status = 'cancelled' AND json_extract(r.error, '$.code') = 'hub_restart')) ORDER BY t.updated_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
         )
         .all(pageSize(limit, 200, 1000))
         .map(rowToTask);
@@ -551,7 +569,7 @@ export function tasksRepo(db: Database) {
     workingWithUnfinishedStatus(): Task[] {
       return db
         .query<TaskRow, []>(
-          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE state = 'working' AND queued_at IS NULL AND last_run_id IS NOT NULL AND last_run_status IN ('queued', 'running', 'awaiting_approval') ORDER BY updated_at ASC, created_at ASC, id ASC",
+          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE state = 'working' AND queued_at IS NULL AND last_run_id IS NOT NULL AND last_run_status IN ('queued', 'running', 'awaiting_approval') ORDER BY updated_at ASC, created_at ASC, id ASC",
         )
         .all()
         .map(rowToTask);
@@ -559,7 +577,7 @@ export function tasksRepo(db: Database) {
     workingWithStallRecoveries(): Task[] {
       return db
         .query<TaskRow, []>(
-          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE state = 'working' AND stall_recoveries > 0 ORDER BY updated_at ASC, created_at ASC, id ASC",
+          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE state = 'working' AND stall_recoveries > 0 ORDER BY updated_at ASC, created_at ASC, id ASC",
         )
         .all()
         .map(rowToTask);
@@ -839,7 +857,7 @@ export function tasksRepo(db: Database) {
     expiredSettled(cutoff: number, limit = 50): Task[] {
       return db
         .query<TaskRow, [number, number]>(
-          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.last_run_id, t.last_run_status, t.checkin_at, t.checkin_prompt, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t WHERE t.state = 'settled' AND t.settled_at IS NOT NULL AND t.settled_at <= ? AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id = t.conversation_id AND r.user_id = t.user_id AND r.status IN ('queued', 'running', 'awaiting_approval')) AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.conversation_id = t.conversation_id AND a.user_id = t.user_id AND a.status = 'pending') ORDER BY t.settled_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
+          "SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id, t.title, t.prompt, t.state, t.outcome, t.lane, t.queued_at, t.scheduled_at, t.last_run_id, t.last_run_status, t.checkin_at, t.checkin_prompt, t.checkin_watch, t.checkin_count, t.stall_recoveries, t.error_recoveries, t.brain_override, t.active_backup_brain, t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id, t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at FROM tasks t WHERE t.state = 'settled' AND t.settled_at IS NOT NULL AND t.settled_at <= ? AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id = t.conversation_id AND r.user_id = t.user_id AND r.status IN ('queued', 'running', 'awaiting_approval')) AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.conversation_id = t.conversation_id AND a.user_id = t.user_id AND a.status = 'pending') ORDER BY t.settled_at ASC, t.created_at ASC, t.id ASC LIMIT ?",
         )
         .all(cutoff, pageSize(limit, 50, 500))
         .map(rowToTask);

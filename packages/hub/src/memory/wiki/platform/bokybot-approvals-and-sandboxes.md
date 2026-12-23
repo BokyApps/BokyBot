@@ -67,9 +67,14 @@ fast paths before invoking the Approval brain:
    commands pass automatically. Rules fail closed on sensitive dotfiles/secret paths
    (`.ssh`, `.env`, keys, credentials), mail/downloads directories, path traversal, shell
    redirection/piping/eval, or shell runs after the turn has written files.
-2. **Self `task_checkin` exemption:** A working background task calling `task_checkin` on
-   itself (outside routines, email runs, or external apps) is allowed directly so routine
-   check-in scheduling never stalls on an approval review (see [[bokybot-tasks]]).
+2. **Self `task_checkin` exemption (timer-only):** A working background task calling plain
+   timer `task_checkin` (with **no `watch`** parameter) on itself — outside routines, email
+   runs, or external apps — is allowed directly so routine check-in scheduling never stalls on
+   an approval review (see [[bokybot-tasks]]). When `watch` is supplied, this tainted
+   auto-allow exemption is **disabled**: destructive probe/nudge commands are rejected
+   outright, non-read probe commands and shell nudge commands always require explicit user
+   approval, device ownership and `allowedDevices` are enforced at registration and on every
+   poll, and `doneRegex`/`errorRegex` are validated against catastrophic backtracking (ReDoS).
 3. **In-run verdict cache:** Repeated identical `(runId, tool, canonical args, taintSources,
    risk, privileged, secretPlaceAt)` allow-verdicts within the same run reuse the cached
    decision.
