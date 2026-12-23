@@ -558,7 +558,7 @@ export function HubUpdateButton({
               ? `${label} (${target})`
               : label
         }
-        className={`relative flex min-h-9 w-full items-center gap-2 overflow-hidden rounded-card px-2 text-xs font-medium transition-[color,background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] enabled:active:scale-[0.98] motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+        className={`sidebar-update-btn relative flex min-h-9 md:min-h-8 w-full items-center gap-2 overflow-hidden rounded-card px-2 text-xs font-medium transition-[color,background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] enabled:active:scale-[0.98] motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
           rail ? "justify-center" : "justify-between"
         } ${
           failed

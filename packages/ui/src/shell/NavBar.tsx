@@ -66,7 +66,9 @@ export function BarFooter({
   return (
     <div
       className={
-        rail ? "flex flex-col items-center gap-2" : "flex flex-col gap-2"
+        rail
+          ? "sidebar-footer flex flex-col items-center gap-2 md:gap-1.5"
+          : "sidebar-footer flex flex-col gap-2 md:gap-1.5"
       }
     >
       {/* OB-28/OB-U5, moved to the bar's foot (OB-44): the owner's usage; the bars pop out. */}
@@ -165,7 +167,7 @@ export function BarFooter({
               aria-label="Settings"
               title="Settings"
               aria-current={activeTab === "settings" ? "page" : undefined}
-              className={`flex min-h-11 md:min-h-9 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
+              className={`sidebar-nav-btn flex min-h-11 md:min-h-8 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm md:text-[13px] whitespace-nowrap ${
                 activeTab === "settings"
                   ? "bg-surface-2 text-accent"
                   : "text-muted hover:bg-surface-2"
@@ -214,7 +216,7 @@ function BarButton({
       aria-label={label}
       title={title ?? label}
       aria-current={active ? "page" : undefined}
-      className={`flex min-h-11 md:min-h-9 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
+      className={`sidebar-nav-btn flex min-h-11 md:min-h-8 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm md:text-[13px] whitespace-nowrap ${
         active ? "bg-surface-2 text-accent" : "text-muted hover:bg-surface-2"
       }`}
     >

@@ -320,7 +320,7 @@ export function ChatDesktopControl({
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={toggleOpen}
-        className={`flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card border px-2 text-sm shadow-none transition-colors active:translate-y-px active:shadow-none @2xl/chathead:px-2.5 ${triggerTone}`}
+        className={`chat-header-btn flex min-h-11 min-w-11 md:min-h-9 md:min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-card border px-2 text-sm shadow-none transition-colors active:translate-y-px active:shadow-none @2xl/chathead:px-2.5 ${triggerTone}`}
       >
         <span className="relative inline-flex shrink-0 items-center justify-center">
           <svg

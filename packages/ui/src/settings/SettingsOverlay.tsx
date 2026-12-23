@@ -122,7 +122,7 @@ export function SettingsOverlay({
   }, []);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 md:p-8">
+    <div className="settings-overlay-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/50 md:p-8">
       {/* A tap outside the sheet closes it. `tabIndex={-1}`: the trap and the reader stay
           in the dialog, so this is a mouse convenience, not a second control. */}
       <button
@@ -138,7 +138,7 @@ export function SettingsOverlay({
         aria-modal="true"
         aria-labelledby={headingId}
         tabIndex={-1}
-        className="relative flex h-full w-full max-w-[1200px] flex-col overflow-hidden bg-bg pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-fg shadow-xl md:h-[calc(100dvh-4rem)] md:rounded-card md:border md:border-border"
+        className="settings-overlay-dialog relative flex h-full w-full max-w-[1200px] flex-col overflow-hidden bg-bg pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-fg shadow-xl md:h-[calc(100dvh-4rem)] md:rounded-card md:border md:border-border"
       >
         <div className="flex shrink-0 items-center justify-between border-b border-border bg-surface py-1 pt-[max(0.25rem,env(safe-area-inset-top))] pr-2 pl-4 md:pt-1">
           {/* The dialog's one visible title, beside its × (Sol's review of #492: one line,
@@ -153,7 +153,7 @@ export function SettingsOverlay({
             onClick={() => onCloseRef.current()}
             aria-label="Close settings"
             title="Close settings"
-            className="flex h-11 w-11 items-center justify-center rounded-card text-xl leading-none text-muted hover:bg-surface-2 hover:text-fg"
+            className="settings-overlay-close flex h-11 w-11 items-center justify-center rounded-card text-xl leading-none text-muted hover:bg-surface-2 hover:text-fg"
           >
             ×
           </button>

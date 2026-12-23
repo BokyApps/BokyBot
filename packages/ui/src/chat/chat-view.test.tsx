@@ -395,9 +395,13 @@ describe("U-11, U-12 the bots in the side column", () => {
     expect(html).toContain("border-surface bg-ok");
   });
 
-  test("the search button sits on top of the bot list, and the chat never offers to make one", () => {
+  test("the search button sits in the desktop sidebar header instead of a dedicated row, and the chat never offers to make one", () => {
     const html = list();
     expect(html).toContain('aria-label="Search bots"');
+    expect(html).toMatch(
+      /data-testid="sidebar-brand"[\s\S]*aria-label="Search bots"[\s\S]*aria-label="Bots"/,
+    );
+    expect(html.match(/aria-label="Search bots"/g)).toHaveLength(1);
     // Creating a bot is Settings' job (U-11), not a button here that cannot open the form.
     expect(html).not.toContain('aria-label="New bot"');
   });

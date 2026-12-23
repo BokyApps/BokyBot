@@ -4,7 +4,7 @@
  * other row to drag it to a new place.
  */
 import type { Bot, Conversation } from "@bokybot/protocol";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { BotAvatar, STATE_DOT, stateLabel } from "../bots/BotAvatar.tsx";
 import { useHoldToReorder } from "../bots/bot-order.ts";
 import type { State } from "../bots/pixel-avatar.ts";
@@ -76,6 +76,9 @@ export function BotList({
   holdMs,
   mainSelected,
   chats,
+  searchOpen,
+  onSearchOpenChange,
+  hideSearchButton = false,
 }: {
   bots: readonly Bot[];
   /** Newest first, so a bot's first one is its row. */
@@ -102,12 +105,32 @@ export function BotList({
   mainSelected: boolean;
   /** OB-86: the open bot's topical chats, shown under its row. */
   chats?: ReactNode;
+  /** Controlled search bar state when the toggle button lives in the sidebar header. */
+  searchOpen?: boolean | undefined;
+  onSearchOpenChange?: ((open: boolean) => void) | undefined;
+  /** Hides the dedicated search button row when the header owns the toggle. */
+  hideSearchButton?: boolean | undefined;
 }) {
-  const [query, setQuery] = useState<string>();
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const isSearchOpen = searchOpen ?? uncontrolledOpen;
+  const setSearchOpen = (next: boolean) => {
+    if (!next) setQuery("");
+    if (onSearchOpenChange) onSearchOpenChange(next);
+    else setUncontrolledOpen(next);
+  };
+  useEffect(() => {
+    if (!isSearchOpen) {
+      setQuery("");
+      return;
+    }
+    searchInputRef.current?.focus();
+  }, [isSearchOpen]);
   // D-03: Boss by its flag, never its name. `bot.list` puts the caller's own bots first,
   // then in the caller's own order (OB-86); Boss is pinned first whatever that says.
   const primary = bots.find((b) => b.primary) ?? bots[0];
-  const q = query?.trim().toLowerCase() ?? "";
+  const q = isSearchOpen ? query.trim().toLowerCase() : "";
   const ordered = [
     ...bots.filter((b) => b === primary),
     ...bots.filter((b) => b !== primary),
@@ -226,34 +249,53 @@ export function BotList({
   return (
     <>
       {bots.length > 0 ? (
-        <div className="flex flex-col gap-2 border-b border-border p-2">
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              aria-label="Search bots"
-              aria-expanded={query !== undefined}
-              onClick={() =>
-                setQuery((v) => (v === undefined ? "" : undefined))
-              }
-              className={round}
-            >
-              🔍
-            </button>
-          </div>
-          {query !== undefined ? (
+        <div className="sidebar-bot-list-wrap flex flex-col gap-1.5 border-b border-border p-2">
+          {!hideSearchButton ? (
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                aria-label="Search bots"
+                aria-expanded={isSearchOpen}
+                onClick={() => setSearchOpen(!isSearchOpen)}
+                className={round}
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  className="size-4"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <circle cx="7" cy="7" r="4.5" />
+                  <path d="m10.5 10.5 3 3" />
+                </svg>
+              </button>
+            </div>
+          ) : null}
+          {isSearchOpen ? (
             <input
+              ref={searchInputRef}
               type="search"
               aria-label="Bot name"
               placeholder="Search bots"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              className="min-h-11 rounded-card border border-border bg-bg px-3 text-sm text-fg"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setSearchOpen(false);
+                }
+              }}
+              className="sidebar-bot-search-input min-h-11 rounded-card border border-border bg-bg px-3 text-sm text-fg md:min-h-8 md:px-2.5 md:py-1"
             />
           ) : null}
           <ul
             ref={drag.listRef}
             aria-label="Bots"
-            className="flex flex-col gap-1"
+            className="sidebar-bot-list flex flex-col gap-1"
           >
             {shown.map((b) => {
               const { id, open, unreadCount, state, star, preview, ariaLabel } =
@@ -300,7 +342,7 @@ export function BotList({
                     {...(star ? {} : row.handlers)}
                     // OB-86: the open bot's row is strong while its main chat is open and
                     // light while one of its topical chats is (that chat's row is strong).
-                    className={`flex w-full min-w-0 touch-manipulation select-none items-center gap-3 rounded-card p-2 text-left [-webkit-touch-callout:none] hover:bg-surface-2 ${
+                    className={`sidebar-bot-row flex w-full min-w-0 touch-manipulation select-none items-center gap-3 rounded-card p-2 text-left [-webkit-touch-callout:none] hover:bg-surface-2 md:gap-2.5 md:px-2 md:py-1.5 ${
                       open
                         ? mainSelected
                           ? "bg-surface-2"
@@ -318,17 +360,17 @@ export function BotList({
                               onDone: onDoneAnimationComplete,
                             }
                           : {})}
-                        className="size-16"
+                        className="sidebar-bot-avatar size-16 md:size-12"
                       />
                       <span
                         aria-hidden="true"
-                        className={`absolute -bottom-1 -left-1 size-4 rounded-full border-2 border-surface ${STATE_DOT[state]}`}
+                        className={`sidebar-bot-dot absolute -bottom-1 -left-1 size-4 md:size-3.5 rounded-full border-2 border-surface ${STATE_DOT[state]}`}
                       />
                       {star ? (
                         <span
                           aria-hidden="true"
                           data-testid="primary-star"
-                          className="absolute -right-1 -bottom-1 grid size-5 place-items-center rounded-full border-2 border-surface bg-warning text-[10px] text-warning-fg"
+                          className="sidebar-bot-star absolute -right-1 -bottom-1 grid size-5 place-items-center rounded-full border-2 border-surface bg-warning text-[10px] text-warning-fg md:size-[18px] md:text-[9px]"
                         >
                           ★
                         </span>
@@ -339,7 +381,7 @@ export function BotList({
                         {b.name}
                       </span>
                       <span
-                        className="block truncate text-sm text-muted"
+                        className="sidebar-bot-preview block truncate text-sm text-muted"
                         dir="auto"
                       >
                         {preview ?? "No messages yet"}

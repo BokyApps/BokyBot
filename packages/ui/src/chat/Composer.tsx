@@ -843,7 +843,7 @@ export function Composer({
         event.preventDefault();
         addFiles(Array.from(event.dataTransfer.files), false);
       }}
-      className="relative min-w-0 shrink-0 border-t border-border bg-surface px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-4 md:pt-2.5 md:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+      className="chat-composer-form relative min-w-0 shrink-0 border-t border-border bg-surface px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-3.5 md:pt-2 md:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
     >
       {fileError !== undefined ? (
         <p role="alert" className="mb-2 text-sm text-danger">
@@ -888,7 +888,7 @@ export function Composer({
       ) : null}
       <div
         data-testid="composer-card"
-        className={`flex min-w-0 flex-col rounded-[calc(var(--radius)+6px)] border border-border bg-bg p-1.5 transition-colors has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:ring-2 has-[textarea:focus-visible]:ring-accent/25 ${
+        className={`chat-composer-card flex min-w-0 flex-col rounded-[calc(var(--radius)+6px)] border border-border bg-bg p-1.5 transition-colors has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:ring-2 has-[textarea:focus-visible]:ring-accent/25 ${
           !enabled ? "opacity-75" : ""
         }`}
       >
@@ -1011,7 +1011,7 @@ export function Composer({
                     : "Message (Enter sends, @device targets one)"
                 : "Choose a conversation first"
             }
-            className="chat-composer-input block min-h-10 w-full min-w-0 resize-none border-0 bg-transparent px-2.5 pt-1.5 pb-1.5 text-fg placeholder:text-muted outline-none disabled:opacity-60"
+            className="chat-composer-input block min-h-10 md:min-h-9 w-full min-w-0 resize-none border-0 bg-transparent px-2.5 pt-1.5 pb-1.5 text-fg placeholder:text-muted outline-none disabled:opacity-60"
           />
           {candidates.length > 0 ? (
             <ul
@@ -1062,13 +1062,13 @@ export function Composer({
               input.value = "";
               input.click();
             }}
-            className={`inline-flex size-11 shrink-0 items-center justify-center rounded-card text-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:opacity-40 ${dictating ? "hidden" : ""}`}
+            className={`chat-composer-btn inline-flex size-11 md:size-9 shrink-0 items-center justify-center rounded-card text-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:opacity-40 ${dictating ? "hidden" : ""}`}
           >
             {/* The house icons are inline SVG (HeaderButton), but the XSS corpus test rejects
                 every `<svg>` in the chat view, so this one is a CSS mask (styles.css). */}
             <span
               aria-hidden="true"
-              className="icon-mask icon-paperclip size-5"
+              className="icon-mask icon-paperclip size-5 md:size-4"
             />
           </button>
           {dictating ? (
@@ -1099,7 +1099,7 @@ export function Composer({
               title="Stop this reply (Esc)"
               disabled={stopping}
               onClick={onStop}
-              className="inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card border border-danger/50 bg-danger/10 px-0 text-sm font-medium text-fg transition-colors hover:bg-danger/18 disabled:opacity-50 md:px-3"
+              className="chat-composer-stop inline-flex h-11 min-w-11 md:h-9 md:min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-card border border-danger/50 bg-danger/10 px-0 text-sm font-medium text-fg transition-colors hover:bg-danger/18 disabled:opacity-50 md:px-3"
             >
               {stopping ? (
                 <span
@@ -1121,7 +1121,7 @@ export function Composer({
             type="submit"
             disabled={!canSend}
             title={steering ? `Send now to ${steerTo ?? "the bot"}` : undefined}
-            className={`inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card bg-accent px-0 text-sm font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40 md:px-4 ${dictating ? "hidden" : ""}`}
+            className={`chat-composer-send inline-flex h-11 min-w-11 md:h-9 md:min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-card bg-accent px-0 text-sm font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40 md:px-3.5 ${dictating ? "hidden" : ""}`}
           >
             <span
               aria-hidden="true"

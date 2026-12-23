@@ -547,6 +547,7 @@ export function MessageRow({
             <BotAvatar
               avatar={face.avatar}
               state={last ? live : "idle"}
+              className="chat-msg-avatar size-12"
               {...(doneAnimationRunId
                 ? {
                     doneRunId: doneAnimationRunId,

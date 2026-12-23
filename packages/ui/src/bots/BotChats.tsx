@@ -201,7 +201,7 @@ export function BotChats({
         type="button"
         disabled={busy}
         onClick={() => void quickCreate()}
-        className="flex h-11 w-full items-center rounded-card px-2 text-left text-sm text-accent hover:bg-surface-2 disabled:opacity-50 md:h-9"
+        className="sidebar-topic-btn flex h-11 w-full items-center rounded-card px-2 text-left text-sm text-accent hover:bg-surface-2 disabled:opacity-50 md:h-9"
       >
         + New chat
       </button>
@@ -326,7 +326,7 @@ export function BotChats({
                   aria-current={current ? "page" : undefined}
                   aria-label={`${name}${bridge ? `, ${bridge}` : ""}${stateText ? `, ${stateText}` : ""}, ${when}, ${expiry}`}
                   title={`${name}${bridge ? ` · ${bridge}` : ""}${stateText ? ` · ${stateText}` : ""} · ${when} · ${expiry}`}
-                  className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-card px-2 text-left text-sm text-fg hover:bg-surface-2 aria-[current=page]:bg-surface-2 aria-[current=page]:font-semibold md:h-9"
+                  className="sidebar-topic-btn flex h-11 min-w-0 flex-1 items-center gap-2 rounded-card px-2 text-left text-sm text-fg hover:bg-surface-2 aria-[current=page]:bg-surface-2 aria-[current=page]:font-semibold md:h-9"
                 >
                   <span
                     aria-hidden="true"
@@ -353,7 +353,7 @@ export function BotChats({
                   aria-label={`Edit ${name}`}
                   title="Rename or change when it expires"
                   onClick={() => startEdit(conversation)}
-                  className={`${tools} size-11 shrink-0 place-items-center rounded-card text-muted hover:bg-surface-2 md:size-9`}
+                  className={`${tools} sidebar-topic-action size-11 shrink-0 place-items-center rounded-card text-muted hover:bg-surface-2 md:size-9`}
                 >
                   <svg
                     viewBox="0 0 16 16"
@@ -375,7 +375,7 @@ export function BotChats({
                     title="Delete this chat for good"
                     disabled={deleting === conversation.id}
                     onClick={() => void remove(conversation)}
-                    className={`${tools} size-11 shrink-0 place-items-center rounded-card text-muted hover:bg-surface-2 hover:text-danger disabled:opacity-50 md:size-9`}
+                    className={`${tools} sidebar-topic-action size-11 shrink-0 place-items-center rounded-card text-muted hover:bg-surface-2 hover:text-danger disabled:opacity-50 md:size-9`}
                   >
                     <svg
                       viewBox="0 0 16 16"

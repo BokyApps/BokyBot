@@ -51,7 +51,7 @@ function prefersReducedMotion(): boolean {
 }
 
 const MIC_BASE =
-  "relative flex size-11 min-h-11 min-w-11 shrink-0 touch-none select-none items-center justify-center rounded-card border text-lg transition-colors disabled:opacity-40";
+  "chat-composer-btn relative flex size-11 min-h-11 min-w-11 md:size-9 md:min-h-9 md:min-w-9 shrink-0 touch-none select-none items-center justify-center rounded-card border text-lg md:text-base transition-colors disabled:opacity-40";
 
 export function MicButton({
   dictation,

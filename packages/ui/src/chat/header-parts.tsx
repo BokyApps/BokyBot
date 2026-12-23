@@ -67,7 +67,7 @@ export function HeaderButton({
       onClick={onClick}
       className={`${
         desktopOnly ? "hidden @md/chathead:flex" : "flex"
-      } min-h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card border border-transparent bg-transparent px-2 text-sm shadow-none transition-colors hover:bg-surface-2 active:translate-y-px active:shadow-none disabled:opacity-50 @md/chathead:border-border @md/chathead:bg-surface @md/chathead:shadow-sm @md/chathead:hover:border-accent @2xl/chathead:px-2.5${
+      } chat-header-btn min-h-11 min-w-11 md:min-h-9 md:min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-card border border-transparent bg-transparent px-2 text-sm shadow-none transition-colors hover:bg-surface-2 active:translate-y-px active:shadow-none disabled:opacity-50 @md/chathead:border-border @md/chathead:bg-surface @md/chathead:shadow-sm @md/chathead:hover:border-accent @2xl/chathead:px-2.5${
         className ? ` ${className}` : ""
       }`}
     >

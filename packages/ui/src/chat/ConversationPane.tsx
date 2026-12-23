@@ -821,7 +821,7 @@ export function ConversationPane({
   return (
     <>
       {selected || starting || headerBot ? (
-        <header className="@container/chathead relative z-20 flex shrink-0 flex-nowrap items-center gap-1 border-b border-border bg-surface px-1.5 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] md:gap-2 md:px-3 md:py-2">
+        <header className="chat-header @container/chathead relative z-20 flex shrink-0 flex-nowrap items-center gap-1 border-b border-border bg-surface px-1.5 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] md:gap-2 md:px-3 md:py-1.5">
           {/* OB-70: the chats drawer is the phone header's one way into the chats list. Its
               own "All bots" button goes back to the bot list; two "Chats" buttons crowded
               the bot name and the brain line. Without a drawer (a bare ChatView), keep the
@@ -868,7 +868,7 @@ export function ConversationPane({
                           ? "chat-conversation"
                           : undefined
                       }
-                      className="truncate text-base font-semibold leading-5"
+                      className="chat-header-title truncate text-base font-semibold leading-5"
                       dir="auto"
                     >
                       {headingText}
@@ -1204,7 +1204,7 @@ export function ConversationPane({
         <div
           ref={scroller}
           style={scroll.pinned ? { overflowAnchor: "none" } : undefined}
-          className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 md:p-4"
+          className="chat-scroller min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 md:p-4"
         >
           <div ref={scroll.contentRef}>
             {!selected && starting ? (
@@ -1263,7 +1263,10 @@ export function ConversationPane({
                 ) : null}
               </div>
             ) : (
-              <ul aria-label="Messages" className="flex flex-col gap-3">
+              <ul
+                aria-label="Messages"
+                className="chat-message-list flex flex-col gap-3"
+              >
                 {shown.map((message, i) => {
                   if (message.boundary)
                     return (
@@ -1309,6 +1312,7 @@ export function ConversationPane({
                         <BotAvatar
                           avatar={bot.avatar}
                           state={live}
+                          className="chat-msg-avatar size-12"
                           {...(doneAnimationRunId
                             ? {
                                 doneRunId: doneAnimationRunId,
@@ -1338,6 +1342,7 @@ export function ConversationPane({
                         <BotAvatar
                           avatar={bot.avatar}
                           state={live}
+                          className="chat-msg-avatar size-12"
                           {...(doneAnimationRunId
                             ? {
                                 doneRunId: doneAnimationRunId,

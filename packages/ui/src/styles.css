@@ -1524,3 +1524,175 @@ dialog::backdrop {
     display: none;
   }
 }
+
+/* Desktop & landscape-tablet typography/density tuning (`>= 768px`).
+   No `pointer: fine` gate: touch tablets in landscape share the same 600–850px vertical
+   budget as 1080p Windows laptops at 125%–150% scaling and need the same proportions
+   while keeping comfortable tap targets (>= 30–32px controls, >= 48px bot rows). */
+@media (min-width: 768px) {
+  .sidebar-bot-row .font-bold {
+    font-size: 0.9375rem;
+    line-height: 1.3;
+  }
+  .sidebar-bot-preview {
+    font-size: 0.8125rem;
+    line-height: 1.3;
+  }
+}
+
+@media (min-width: 768px) and (max-height: 860px) {
+  /* Sidebar header */
+  .sidebar-brand-bar {
+    padding: 0.375rem 0.625rem;
+  }
+  .sidebar-brand-logo {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+  .sidebar-brand-title {
+    font-size: 0.9375rem;
+  }
+
+  /* Sidebar bot list */
+  .sidebar-bot-list-wrap {
+    padding: 0.375rem;
+    gap: 0.25rem;
+  }
+  .sidebar-bot-list {
+    gap: 0.125rem;
+  }
+  .sidebar-bot-row {
+    gap: 0.625rem;
+    padding: 0.3125rem 0.5rem;
+  }
+  .sidebar-bot-avatar {
+    width: 2.375rem;
+    height: 2.375rem;
+  }
+  .sidebar-bot-dot {
+    width: 0.75rem;
+    height: 0.75rem;
+  }
+  .sidebar-bot-star {
+    width: 1rem;
+    height: 1rem;
+    font-size: 8px;
+  }
+  .sidebar-bot-row .font-bold {
+    font-size: 0.875rem;
+    line-height: 1.25;
+  }
+  .sidebar-bot-preview {
+    font-size: 0.75rem;
+    line-height: 1.25;
+  }
+  .sidebar-bot-search-input {
+    min-height: 2rem;
+    padding: 0.25rem 0.625rem;
+    font-size: 0.8125rem;
+  }
+  .sidebar-topic-btn {
+    height: 2rem;
+    font-size: 0.8125rem;
+  }
+  .sidebar-topic-action {
+    width: 2rem;
+    height: 2rem;
+  }
+
+  /* Sidebar footer */
+  .sidebar-footer-wrap {
+    padding: 0.375rem;
+  }
+  .sidebar-footer {
+    gap: 0.25rem;
+  }
+  .sidebar-usage-btn {
+    min-height: 2rem;
+    padding: 0.25rem 0.625rem;
+    font-size: 0.75rem;
+  }
+  .sidebar-update-btn {
+    min-height: 1.875rem;
+    padding-block: 0.25rem;
+  }
+  .sidebar-nav-btn {
+    min-height: 1.875rem;
+    padding-inline: 0.5rem;
+    font-size: 0.8125rem;
+  }
+
+  /* Chat header */
+  .chat-header {
+    padding: 0.3125rem 0.625rem;
+  }
+  .chat-header-title {
+    font-size: 0.9375rem;
+    line-height: 1.25rem;
+  }
+  .chat-header-btn {
+    min-height: 2rem;
+    min-width: 2rem;
+    font-size: 0.8125rem;
+  }
+
+  /* Chat transcript & message chrome */
+  .chat-scroller {
+    padding: 0.625rem 0.875rem;
+  }
+  .chat-message-list {
+    gap: 0.5rem;
+  }
+  .chat-msg-avatar {
+    width: 2.375rem;
+    height: 2.375rem;
+  }
+  .pixel-bubble {
+    padding: 0.5rem 0.75rem;
+  }
+  .chat-pane-body {
+    padding: 0.75rem;
+  }
+
+  /* Bottom message composer */
+  .chat-composer-form {
+    padding: 0.375rem 0.75rem max(0.5rem, env(safe-area-inset-bottom));
+  }
+  .chat-composer-card {
+    padding: 0.25rem;
+    border-radius: calc(var(--radius) + 2px);
+  }
+  .chat-composer-input {
+    min-height: 2rem;
+    padding: 0.25rem 0.5rem;
+  }
+  .chat-composer-btn {
+    width: 2rem;
+    height: 2rem;
+    min-width: 2rem;
+    min-height: 2rem;
+  }
+  .chat-composer-pill {
+    height: 2rem;
+    padding-inline: 0.5rem;
+  }
+  .chat-composer-stop,
+  .chat-composer-send {
+    height: 2rem;
+    min-width: 2rem;
+    padding-inline: 0.75rem;
+    font-size: 0.8125rem;
+  }
+
+  /* Settings dialog breathing room on shorter screens */
+  .settings-overlay-backdrop {
+    padding: 1rem;
+  }
+  .settings-overlay-dialog {
+    height: calc(100dvh - 2rem);
+  }
+  .settings-overlay-close {
+    width: 2.25rem;
+    height: 2.25rem;
+  }
+}

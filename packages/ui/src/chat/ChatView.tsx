@@ -31,7 +31,7 @@ import type { ChatViewProps } from "./types.ts";
 
 /** OB-71: the two desktop columns' widths. `min` is the rail's threshold and `rail` its width. */
 export const BOTS_COLUMN: ColumnSize = {
-  default: 320,
+  default: 260,
   min: 200,
   max: 360,
   rail: 64,
@@ -173,6 +173,8 @@ export function ChatView({
   // Sol's review of #484: the bot rail is a desktop width; a phone always gets the full list.
   const desktop = useIsDesktop();
   const botsRail = desktop && botsColumn.rail;
+  const [botSearchOpen, setBotSearchOpen] = useState(false);
+  const showHeaderSearch = desktop && !botsRail && bots.length > 0;
   // OB-71: the column's id lets its separator name what it resizes (`aria-controls`).
   const botsBarId = useId();
   // OB-86: on a phone the header's Chats button shows the bot list over the chat, with the
@@ -304,44 +306,76 @@ export function ChatView({
         />
         <div
           data-testid="sidebar-brand"
-          className={`hidden shrink-0 items-center border-b border-border md:flex ${
-            botsRail ? "justify-center px-1 py-2.5" : "gap-2 px-3 py-2.5"
+          className={`sidebar-brand-bar hidden shrink-0 items-center border-b border-border md:flex ${
+            botsRail ? "justify-center px-1 py-2" : "gap-2 px-3 py-2"
           }`}
         >
           <BokyLogo
             {...(botsRail ? { label: "BokyBot" } : {})}
-            className="size-7"
+            className="sidebar-brand-logo size-7 shrink-0"
           />
           {botsRail ? null : (
             <>
-              <span className="flex-1 truncate font-semibold tracking-tight">
+              <span className="sidebar-brand-title flex-1 truncate font-semibold tracking-tight">
                 BokyBot
               </span>
-              {powerUser ? (
+              {showHeaderSearch || powerUser ? (
                 <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={powerUser.openPalette}
-                    aria-label="Open command palette"
-                    title="Command palette (⌘K / Ctrl+K)"
-                    className="rounded border border-border bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted hover:border-accent/50 hover:text-fg"
-                  >
-                    ⌘K
-                  </button>
-                  <button
-                    type="button"
-                    onClick={powerUser.toggleSplitPane}
-                    aria-label="Toggle split supervision pane"
-                    aria-pressed={powerUser.splitOpen}
-                    title="Toggle desktop split-pane (Supervision, Needs You, Worktree Diff)"
-                    className={`hidden rounded border px-1.5 py-0.5 font-mono text-[11px] lg:inline-block ${
-                      powerUser.splitOpen
-                        ? "border-accent bg-accent/15 text-accent"
-                        : "border-border bg-surface-2 text-muted hover:border-accent/50 hover:text-fg"
-                    }`}
-                  >
-                    ◫
-                  </button>
+                  {showHeaderSearch ? (
+                    <button
+                      type="button"
+                      aria-label="Search bots"
+                      title="Search bots"
+                      aria-expanded={botSearchOpen}
+                      onClick={() => setBotSearchOpen((v) => !v)}
+                      className={`inline-flex size-7 items-center justify-center rounded border transition-colors ${
+                        botSearchOpen
+                          ? "border-accent bg-accent/15 text-accent"
+                          : "border-border bg-surface-2 text-muted hover:border-accent/50 hover:text-fg"
+                      }`}
+                    >
+                      <svg
+                        aria-hidden="true"
+                        viewBox="0 0 16 16"
+                        className="size-3.5"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.7"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <circle cx="7" cy="7" r="4.5" />
+                        <path d="m10.5 10.5 3 3" />
+                      </svg>
+                    </button>
+                  ) : null}
+                  {powerUser ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={powerUser.openPalette}
+                        aria-label="Open command palette"
+                        title="Command palette (⌘K / Ctrl+K)"
+                        className="inline-flex h-7 items-center rounded border border-border bg-surface-2 px-1.5 font-mono text-[11px] text-muted hover:border-accent/50 hover:text-fg"
+                      >
+                        ⌘K
+                      </button>
+                      <button
+                        type="button"
+                        onClick={powerUser.toggleSplitPane}
+                        aria-label="Toggle split supervision pane"
+                        aria-pressed={powerUser.splitOpen}
+                        title="Toggle desktop split-pane (Supervision, Needs You, Worktree Diff)"
+                        className={`hidden h-7 items-center rounded border px-1.5 font-mono text-[11px] lg:inline-flex ${
+                          powerUser.splitOpen
+                            ? "border-accent bg-accent/15 text-accent"
+                            : "border-border bg-surface-2 text-muted hover:border-accent/50 hover:text-fg"
+                        }`}
+                      >
+                        ◫
+                      </button>
+                    </>
+                  ) : null}
                 </div>
               ) : null}
             </>
@@ -442,6 +476,9 @@ export function ChatView({
             onReorder={onReorderBots}
             holdMs={reorderHoldMs}
             mainSelected={mainSelected}
+            searchOpen={showHeaderSearch ? botSearchOpen : undefined}
+            onSearchOpenChange={showHeaderSearch ? setBotSearchOpen : undefined}
+            hideSearchButton={showHeaderSearch}
             chats={
               chatBot && (onCreateTopic || onUpdateTopic) ? (
                 botsRail ? (
@@ -516,7 +553,7 @@ export function ChatView({
         </div>
         {barFooter ? (
           <div
-            className={`shrink-0 border-t border-border empty:hidden has-[>:empty:only-child]:hidden ${
+            className={`sidebar-footer-wrap shrink-0 border-t border-border empty:hidden has-[>:empty:only-child]:hidden ${
               botsRail ? "p-1" : "p-2"
             }`}
           >
@@ -549,7 +586,7 @@ export function ChatView({
               </div>
             ) : null}
             <div
-              className={`min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto ${
+              className={`chat-pane-body min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto ${
                 immersivePane ? "p-0" : "p-3"
               } md:p-4`}
             >

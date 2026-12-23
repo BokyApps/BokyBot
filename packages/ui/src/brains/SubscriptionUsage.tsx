@@ -373,7 +373,7 @@ export function UsageButton({
       // A fixed name: the text below changes every few seconds, too often to announce.
       aria-label="Usage"
       onClick={onClick}
-      className={`flex min-h-11 w-full items-center gap-2 rounded-card border px-3 py-2 text-sm shadow-sm transition-colors hover:border-accent hover:bg-surface-2 active:translate-y-px active:shadow-none ${open ? "border-accent bg-surface-2" : "border-border bg-surface"}`}
+      className={`sidebar-usage-btn flex min-h-11 md:min-h-9 w-full items-center gap-2 rounded-card border px-3 py-2 md:px-2.5 md:py-1.5 text-sm md:text-xs shadow-sm transition-colors hover:border-accent hover:bg-surface-2 active:translate-y-px active:shadow-none ${open ? "border-accent bg-surface-2" : "border-border bg-surface"}`}
     >
       <span className={`flex shrink-0 items-center ${hpLevel(current.left)}`}>
         <Heart left={current.left} />

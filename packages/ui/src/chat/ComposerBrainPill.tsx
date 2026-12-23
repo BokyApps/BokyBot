@@ -335,7 +335,7 @@ export function ComposerBrainPill({
         title="Switch model or reasoning effort (⌘K)"
         disabled={disabled || saving}
         onClick={toggleOpen}
-        className="inline-flex h-9 min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-surface px-2.5 text-xs text-fg transition-colors hover:border-accent/60 hover:bg-surface-2 disabled:opacity-50"
+        className="chat-composer-pill inline-flex h-9 min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-surface px-2.5 text-xs text-fg transition-colors hover:border-accent/60 hover:bg-surface-2 disabled:opacity-50"
       >
         <span className="min-w-0 truncate font-medium">{pill.model}</span>
         {pill.effort ? (

@@ -189,9 +189,10 @@ describe("OB-71 the bot column in the chat", () => {
   test("the arrow keys step a column, Home is its rail and End its widest, and the width is remembered", () => {
     const first = render();
     const handle = botsHandle(first.q);
+    const oneStepLeft = String(BOTS_COLUMN.default - BOTS_COLUMN.step);
     rtl.fireEvent.keyDown(handle, { key: "ArrowLeft" });
-    expect(handle.getAttribute("aria-valuenow")).toBe("300");
-    expect(window.localStorage.getItem(BOTS_WIDTH_KEY)).toBe("300");
+    expect(handle.getAttribute("aria-valuenow")).toBe(oneStepLeft);
+    expect(window.localStorage.getItem(BOTS_WIDTH_KEY)).toBe(oneStepLeft);
     rtl.fireEvent.keyDown(handle, { key: "Home" });
     expect(handle.getAttribute("aria-valuenow")).toBe("64");
     expect(handle.getAttribute("aria-valuetext")).toBe("Icon rail");
@@ -211,13 +212,14 @@ describe("OB-71 the bot column in the chat", () => {
   test("a pointer drag narrows a column and snaps it to the icon rail below the threshold", () => {
     const { q } = render();
     const handle = botsHandle(q);
+    const narrowed = BOTS_COLUMN.default - 20;
     rtl.fireEvent.pointerDown(handle, {
       pointerId: 1,
       button: 0,
-      clientX: 320,
+      clientX: BOTS_COLUMN.default,
     });
-    rtl.fireEvent.pointerMove(handle, { pointerId: 1, clientX: 300 });
-    expect(handle.getAttribute("aria-valuenow")).toBe("300");
+    rtl.fireEvent.pointerMove(handle, { pointerId: 1, clientX: narrowed });
+    expect(handle.getAttribute("aria-valuenow")).toBe(String(narrowed));
     rtl.fireEvent.pointerMove(handle, { pointerId: 1, clientX: 150 });
     expect(handle.getAttribute("aria-valuenow")).toBe("64");
     rtl.fireEvent.pointerUp(handle, { pointerId: 1, clientX: 150 });

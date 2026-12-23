@@ -158,3 +158,22 @@ describe("swipe-to-reply touch-action and selection rules", () => {
     expect(draggingBlock).toContain("-webkit-user-select: none;");
   });
 });
+
+describe("responsive desktop and landscape-tablet density rules", () => {
+  test("short desktop and landscape-tablet media query compacts sidebar, header, messages, and composer without pointer: fine gating", () => {
+    const query = "@media (min-width: 768px) and (max-height: 860px) {";
+    const at = css.indexOf(query);
+    expect(at).toBeGreaterThan(-1);
+    const block = css.slice(at);
+    expect(query).not.toContain("pointer: fine");
+    expect(block).toContain(".sidebar-bot-avatar {");
+    expect(block).toContain(".sidebar-bot-row {");
+    expect(block).toContain(".sidebar-footer {");
+    expect(block).toContain(".sidebar-usage-btn {");
+    expect(block).toContain(".sidebar-nav-btn {");
+    expect(block).toContain(".chat-header-btn {");
+    expect(block).toContain(".chat-composer-form {");
+    expect(block).toContain(".chat-composer-input {");
+    expect(block).toContain(".chat-composer-send {");
+  });
+});
