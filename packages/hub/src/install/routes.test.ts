@@ -409,15 +409,19 @@ describe("the node installer the Hub serves (D-11)", () => {
       "-RestartCount 3",
       "-RestartInterval (New-TimeSpan -Minutes 1)",
       "-MultipleInstances IgnoreNew",
+      "-Priority 4",
     ]) {
       const occurrences = script.split(flag).length - 1;
       expect(occurrences).toBeGreaterThanOrEqual(2);
     }
 
-    // Launches in System Tray mode and runs login synchronously with hidden window.
+    // Launches in System Tray mode and runs login synchronously with hidden window + UTF-8.
     expect(script).toContain('--hub $Hub --tray"');
     expect(script).toContain("function Invoke-NodeCli");
     expect(script).toContain("$psi.CreateNoWindow = $true");
+    expect(script).toContain(
+      "$psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8",
+    );
     expect(script).toContain("$proc.WaitForExit()");
 
     // Verifies real Running state and refuses to silently print Done if stuck in Queued.
@@ -425,18 +429,16 @@ describe("the node installer the Hub serves (D-11)", () => {
     expect(script).toContain("Get-ScheduledTaskInfo -TaskName $TaskName");
     expect(script).toContain("BokyBot Node did not reach Running state");
 
-    // Out-of-the-box Computer Use readiness & clean uninstall.
+    // Out-of-the-box Computer Use readiness (with -NoComputerUse opt-out) & clean uninstall.
+    expect(script).toContain("[switch] $NoComputerUse");
     expect(script).toContain("$HelperTaskName = 'BokyBotGuiHelper'");
-    expect(script).toContain(
-      "[Environment]::SetEnvironmentVariable('BOKY_GUI', 'on', 'User')",
-    );
+    expect(script).toContain("Set-BokyUserEnv 'BOKY_GUI' 'on'");
     expect(script).toContain("-Argument 'gui-helper'");
     expect(script).toContain(
       "Unregister-ScheduledTask -TaskName $HelperTaskName",
     );
-    expect(script).toContain(
-      "[Environment]::SetEnvironmentVariable('BOKY_GUI', $null, 'User')",
-    );
+    expect(script).toContain("Set-BokyUserEnv 'BOKY_GUI' $null");
+    expect(script).toContain('Remove-Item -LiteralPath "$Binary.old"');
   });
 
   test.skipIf(!POWERSHELL)("the Windows installer is valid PowerShell", () => {
@@ -463,14 +465,50 @@ describe("the node installer the Hub serves (D-11)", () => {
       const appdata = mkdtempSync(join(tmpdir(), "boky-ps-appdata-"));
       const localappdata = mkdtempSync(join(tmpdir(), "boky-ps-local-"));
       // This device already joined a Hub, so the script keeps its key and does not run the
-      // node's login: a Windows binary cannot run on the machine this test runs on.
+      // node's login: a fake 20-byte Windows binary cannot execute on Windows or Linux.
       mkdirSync(join(appdata, "bokybot-node"), { recursive: true });
       writeFileSync(join(appdata, "bokybot-node", "device.json"), "{}");
       const file = join(home, "node.ps1");
       writeFileSync(file, script);
+      // Mock Task Scheduler, process inspection, and User env mutations so the test is
+      // hermetic on windows-latest CI (never touches real tasks or runs the fake exe).
+      const harness = join(home, "harness.ps1");
+      writeFileSync(
+        harness,
+        [
+          "param([string] $ScriptPath, [switch] $Uninstall)",
+          "$script:MockTasks = @{}",
+          "$script:MockRunning = $false",
+          "function New-ScheduledTaskAction { param([string]$Execute,[string]$Argument,[string]$WorkingDirectory) return @{ Execute=$Execute; Argument=$Argument; WorkingDirectory=$WorkingDirectory } }",
+          "function New-ScheduledTaskTrigger { return @{} }",
+          "function New-ScheduledTaskPrincipal { return @{} }",
+          "function New-ScheduledTaskSettingsSet { return @{} }",
+          "function Register-ScheduledTask { param([string]$TaskName) $script:MockTasks[$TaskName] = @{ State = 'Ready' } }",
+          "function Start-ScheduledTask { param([string]$TaskName) $script:MockTasks[$TaskName] = @{ State = 'Running' }; if ($TaskName -eq 'BokyBotNode') { $script:MockRunning = $true } }",
+          "function Stop-ScheduledTask { param([string]$TaskName) if ($script:MockTasks.ContainsKey($TaskName)) { $script:MockTasks[$TaskName] = @{ State = 'Ready' } }; if ($TaskName -eq 'BokyBotNode') { $script:MockRunning = $false } }",
+          "function Unregister-ScheduledTask { param([string]$TaskName) $script:MockTasks.Remove($TaskName) }",
+          "function Get-ScheduledTask { param([string]$TaskName) if ($script:MockTasks.ContainsKey($TaskName)) { return [pscustomobject]$script:MockTasks[$TaskName] }; return $null }",
+          "function Get-ScheduledTaskInfo { param([string]$TaskName) return [pscustomobject]@{ LastTaskResult = 0 } }",
+          "function Get-Process { param([string]$Name) if ($script:MockRunning -and $Name -like 'bokybot-node*') { return @([pscustomobject]@{ Id = 99999; SessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId; ProcessName = 'bokybot-node'; Path = (Join-Path (Join-Path $env:LOCALAPPDATA 'BokyBot') 'bokybot-node.exe') }) }; return @() }",
+          "function Start-Process { $script:MockRunning = $true }",
+          "function Stop-Process { $script:MockRunning = $false }",
+          "function Remove-ItemProperty { }",
+          "function Set-ItemProperty { }",
+          "function Set-BokyUserEnv { param([string]$Key, $Value) }",
+          "if ($Uninstall) { & $ScriptPath -Uninstall } else { & $ScriptPath }",
+        ].join("\n"),
+      );
       const run = async (args: string[]) => {
         const p = Bun.spawn(
-          [POWERSHELL as string, "-NoProfile", "-File", file, ...args],
+          [
+            POWERSHELL as string,
+            "-NoProfile",
+            "-File",
+            harness,
+            "-ScriptPath",
+            file,
+            ...args,
+          ],
           {
             env: {
               ...process.env,
@@ -498,10 +536,20 @@ describe("the node installer the Hub serves (D-11)", () => {
       const binary = join(localappdata, "BokyBot", "bokybot-node.exe");
       expect(readFileSync(binary, "utf8")).toBe(FAKE_WINDOWS_NODE);
 
+      // Leave a simulated self-update .old binary and log file to verify clean uninstall.
+      writeFileSync(`${binary}.old`, "OLD");
+      mkdirSync(join(localappdata, "BokyBot", "logs"), { recursive: true });
+      writeFileSync(
+        join(localappdata, "BokyBot", "logs", "bokybot-node.log"),
+        "log\n",
+      );
+
       const second = await run(["-Uninstall"]);
       expect(second.exitCode).toBe(0);
       expect(second.stdout).toContain("Removed the BokyBot node");
       expect(existsSync(binary)).toBe(false);
+      expect(existsSync(`${binary}.old`)).toBe(false);
+      expect(existsSync(join(localappdata, "BokyBot", "logs"))).toBe(false);
     },
   );
 

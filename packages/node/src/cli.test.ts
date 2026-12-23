@@ -308,6 +308,17 @@ describe("parseCli", () => {
         "win32",
       ),
     ).toBe(true);
+    // Desktop App supervised sidecar (BOKY_PARENT_WATCHDOG) must never spawn a duplicate tray icon.
+    expect(
+      shouldRunInWindowsTray(base, { BOKY_PARENT_WATCHDOG: "stdin" }, "win32"),
+    ).toBe(false);
+    expect(
+      shouldRunInWindowsTray(
+        { ...base, tray: true },
+        { BOKY_PARENT_WATCHDOG: "stdin" },
+        "win32",
+      ),
+    ).toBe(false);
   });
 });
 
@@ -377,6 +388,60 @@ describe("Windows CLI compatibility & tray routing", () => {
       ),
     ).toBe(0);
     expect(trayHome).toBe(HOME);
+  });
+
+  test("Windows --foreground routes runtime consoleLogger lines to attached CONOUT$", async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const written: string[] = [];
+    const mockUnboundConsole = {
+      getStdHandle: () => 0n,
+      getFileType: () => 0,
+      attachConsole: () => true,
+      allocConsole: () => false,
+      openConsoleOutput: () => 777n,
+      openConsoleInput: () => 888n,
+      writeConsole: (_h: bigint, text: string) => {
+        written.push(text);
+        return true;
+      },
+      readConsole: () => null,
+      closeHandle: () => {},
+    };
+    const tmpHome = mkdtempSync(join(tmpdir(), "boky-win-fg-"));
+    try {
+      writeFileSync(
+        join(tmpHome, "policy.json"),
+        JSON.stringify({ elevation: true }),
+        { mode: 0o600 },
+      );
+      const runPromise = main(
+        ["--foreground", "--hub", "http://127.0.0.1:1", "--token", "tok"],
+        { BOKY_NODE_HOME: tmpHome, BOKY_PARENT_WATCHDOG: "stdin" },
+        { out: () => {}, err: () => {} },
+        {
+          platform: "win32",
+          win32ConsoleNative: mockUnboundConsole,
+          isElevated: () => true,
+          webSocket: () =>
+            ({
+              readyState: 3,
+              addEventListener(type: string, fn: () => void) {
+                if (type === "close") setTimeout(fn, 5);
+              },
+              close() {},
+              send() {},
+            }) as unknown as WebSocket,
+        },
+      );
+      await Bun.sleep(40);
+      process.emit("SIGINT");
+      await runPromise;
+      expect(written.join("")).toContain("running with elevated privileges");
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 });
 

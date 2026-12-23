@@ -39,6 +39,8 @@ import metadataSource from "../../desktop/gnome/bokybot-windows@myburgh.rocks/me
 import windowsSource from "../../desktop/gnome/bokybot-windows@myburgh.rocks/windows.js" with {
   type: "text",
 };
+import { isCompiledMain } from "../device.ts";
+import { resolveWindowsPowerShell } from "../win32/autostart.ts";
 import { type DesktopKind, detectDesktop } from "./wayland-backend.ts";
 
 const EXTENSION_UUID = "bokybot-windows@myburgh.rocks";
@@ -220,19 +222,11 @@ const GUI_DROP_IN = `[Service]
 Environment=BOKY_GUI=on
 `;
 
-/**
- * Whether this process is a compiled `bokybot-node` rather than `bun src/cli.ts`.
- * `Bun.embeddedFiles` is not it: text imports are inlined and leave that list empty.
- * Bun gives an embedded bundle a virtual root instead (`/$bunfs/…`, `B:/~BUN/…`).
- */
-function isCompiledBinary(): boolean {
-  return Bun.main.startsWith("/$bunfs/") || Bun.main.startsWith("B:/~BUN/");
-}
-
 /** The installed binary, or `undefined` when this is a `bun src/cli.ts` run. */
 function installedBinary(options: SetupOptions): string | undefined {
   if (options.execPath !== undefined) return options.execPath;
-  const compiled = options.compiled ?? isCompiledBinary();
+  const compiled =
+    options.compiled ?? isCompiledMain(Bun.main, process.execPath);
   if (!compiled) return undefined;
   return process.execPath;
 }
@@ -297,30 +291,54 @@ const WIN32_HELPER_TASK = "BokyBotGuiHelper";
 const WIN32_NODE_TASK = "BokyBotNode";
 const DARWIN_HELPER_LABEL = "rocks.myburgh.bokybot.gui-helper";
 
+const WIN32_STOP_STANDALONE_NODE_SNIPPET = [
+  "$mySession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId",
+  "$nodeProcs = Get-Process -Name 'bokybot-node*' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID -and $_.SessionId -eq $mySession }",
+  "foreach ($p in $nodeProcs) {",
+  "  try { [void]$p.CloseMainWindow() } catch {}",
+  "  try { & taskkill.exe /PID $p.Id 2>$null | Out-Null } catch {}",
+  "}",
+  "if ($nodeProcs) {",
+  "  Start-Sleep -Milliseconds 600",
+  "  foreach ($p in $nodeProcs) {",
+  "    try { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } } catch {}",
+  "  }",
+  "}",
+];
+
 const WIN32_SETUP_ON_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
   "$raw = [Console]::In.ReadToEnd()",
   "$cfg = $raw | ConvertFrom-Json",
   "$exe = [string]$cfg.executable",
+  "$wd = Split-Path -Parent $exe",
   "$restartNode = $true",
   "if ($cfg.PSObject.Properties.Name -contains 'restartNode') { $restartNode = [bool]$cfg.restartNode }",
   "[Environment]::SetEnvironmentVariable('BOKY_GUI', 'on', 'User')",
   '$user = if ($env:USERDOMAIN) { "$env:USERDOMAIN\\$env:USERNAME" } else { $env:USERNAME }',
-  "$action = New-ScheduledTaskAction -Execute $exe -Argument 'gui-helper'",
+  "$action = New-ScheduledTaskAction -Execute $exe -Argument 'gui-helper' -WorkingDirectory $wd",
   "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user",
   "$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited",
-  "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew",
+  "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -Priority 4",
   `Register-ScheduledTask -TaskName '${WIN32_HELPER_TASK}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'BokyBot per-user GUI helper' -Force | Out-Null`,
   `Start-ScheduledTask -TaskName '${WIN32_HELPER_TASK}'`,
-  `if ($restartNode -and (Get-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue)) { Stop-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '${WIN32_NODE_TASK}' }`,
+  `if ($restartNode -and (Get-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue)) {`,
+  `  Stop-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue`,
+  ...WIN32_STOP_STANDALONE_NODE_SNIPPET.map((l) => `  ${l}`),
+  `  Start-ScheduledTask -TaskName '${WIN32_NODE_TASK}'`,
+  "}",
 ].join("\n");
 
 const WIN32_SETUP_OFF_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "[Environment]::SetEnvironmentVariable('BOKY_GUI', $null, 'User')",
   `if (Get-ScheduledTask -TaskName '${WIN32_HELPER_TASK}' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName '${WIN32_HELPER_TASK}' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName '${WIN32_HELPER_TASK}' -Confirm:$false }`,
-  `if (Get-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '${WIN32_NODE_TASK}' }`,
+  `if (Get-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue) {`,
+  `  Stop-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue`,
+  ...WIN32_STOP_STANDALONE_NODE_SNIPPET.map((l) => `  ${l}`),
+  `  Start-ScheduledTask -TaskName '${WIN32_NODE_TASK}'`,
+  "}",
 ].join("\n");
 
 function encodePsUtf16(script: string): string {
@@ -366,9 +384,10 @@ async function runWindowsSetup(
   run: SetupRunner,
   io: SetupIo,
 ): Promise<number> {
+  const psExe = resolveWindowsPowerShell(options.env ?? process.env);
   if (off) {
     const ok = await step(run, io, [
-      "powershell.exe",
+      psExe,
       "-NoProfile",
       "-NonInteractive",
       "-WindowStyle",
@@ -401,7 +420,7 @@ async function runWindowsSetup(
     run,
     io,
     [
-      "powershell.exe",
+      psExe,
       "-NoProfile",
       "-NonInteractive",
       "-WindowStyle",

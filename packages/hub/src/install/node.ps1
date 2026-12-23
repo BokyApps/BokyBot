@@ -15,6 +15,8 @@ param(
   [string] $Hub = '__BOKY_HUB__',
   # What to call this device when joining. Empty: the host name.
   [string] $Name = '',
+  # Skip enabling Computer Use GUI helper during install (can be toggled later with gui-setup).
+  [switch] $NoComputerUse,
   [switch] $Uninstall
 )
 
@@ -38,7 +40,25 @@ $NodeHome = Join-Path $env:APPDATA 'bokybot-node'
 # Windows 8 and up have the Task Scheduler cmdlets; anything older cannot start the node by
 # itself, and the script says so instead of dying on an unknown command.
 $HasTasks = $null -ne (Get-Command 'Register-ScheduledTask' -ErrorAction SilentlyContinue)
-$IsWindowsHost = ($PSVersionTable.PSEdition -eq 'Desktop') -or ([bool]$IsWindows)
+$IsWindowsHost = [Environment]::OSVersion.Platform -eq 'Win32NT'
+$IsElevated = $false
+if ($IsWindowsHost) {
+  try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principalCheck = New-Object Security.Principal.WindowsPrincipal($identity)
+    $IsElevated = $principalCheck.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch {
+    $IsElevated = $false
+  }
+}
+
+if (-not (Get-Command 'Set-BokyUserEnv' -CommandType Function -ErrorAction SilentlyContinue)) {
+  function Set-BokyUserEnv([string] $Key, $Value) {
+    if ($IsWindowsHost) {
+      [Environment]::SetEnvironmentVariable($Key, $Value, 'User')
+    }
+  }
+}
 
 function Say([string] $Message) {
   Write-Host $Message
@@ -102,6 +122,8 @@ function Invoke-NodeCli([string] $FilePath, [string[]] $Arguments) {
   $psi.CreateNoWindow = $true
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
   $proc = New-Object System.Diagnostics.Process
   $proc.StartInfo = $psi
@@ -123,17 +145,19 @@ function Invoke-NodeCli([string] $FilePath, [string[]] $Arguments) {
 function Get-InstalledNodeProcesses([string] $BinaryPath) {
   if (-not $IsWindowsHost) { return @() }
   $target = $BinaryPath.TrimEnd('\')
-  $matches = @()
-  foreach ($p in (Get-Process -Name 'bokybot-node' -ErrorAction SilentlyContinue)) {
+  $mySession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+  $found = @()
+  foreach ($p in (Get-Process -Name 'bokybot-node*' -ErrorAction SilentlyContinue)) {
     try {
-      if ($p.Path -and $p.Path.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $matches += $p
+      if ($p.SessionId -ne $mySession) { continue }
+      if (-not $p.Path -or $p.Path.Equals($target, [System.StringComparison]::OrdinalIgnoreCase) -or ($p.ProcessName -like 'bokybot-node*')) {
+        $found += $p
       }
     } catch {
       # Access denied for another user's process: ignore.
     }
   }
-  return $matches
+  return $found
 }
 
 function Stop-InstalledNode([string] $BinaryPath) {
@@ -143,10 +167,19 @@ function Stop-InstalledNode([string] $BinaryPath) {
   }
   $running = Get-InstalledNodeProcesses $BinaryPath
   if ($running.Count -gt 0) {
+    # Ask tray windows to close gracefully first (sends WM_CLOSE so tray icon & WS clean up).
     foreach ($p in $running) {
+      try { [void]$p.CloseMainWindow() } catch {}
+      try { & taskkill.exe /PID $p.Id 2>$null | Out-Null } catch {}
+    }
+    for ($i = 0; $i -lt 10; $i++) {
+      if ((Get-InstalledNodeProcesses $BinaryPath).Count -eq 0) { return }
+      Start-Sleep -Milliseconds 200
+    }
+    foreach ($p in (Get-InstalledNodeProcesses $BinaryPath)) {
       Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
     }
-    for ($i = 0; $i -lt 15; $i++) {
+    for ($i = 0; $i -lt 10; $i++) {
       if ((Get-InstalledNodeProcesses $BinaryPath).Count -eq 0) { break }
       Start-Sleep -Milliseconds 200
     }
@@ -165,9 +198,16 @@ if ($Uninstall) {
   }
   if ($IsWindowsHost) {
     Remove-ItemProperty -Path $RunRegPath -Name $TaskName -ErrorAction SilentlyContinue
-    [Environment]::SetEnvironmentVariable('BOKY_GUI', $null, 'User')
+    Set-BokyUserEnv 'BOKY_GUI' $null
   }
   Remove-Item -LiteralPath $Binary -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath "$Binary.old" -Force -ErrorAction SilentlyContinue
+  Get-ChildItem -LiteralPath $InstallDir -Filter '.bokybot-node.exe.update-*' -Force -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $InstallDir 'logs') -Recurse -Force -ErrorAction SilentlyContinue
+  if ((Test-Path -LiteralPath $InstallDir) -and ((Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)) {
+    Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+  }
   Say "Removed the BokyBot node. Its key is still in ${NodeHome}: delete that folder too to"
   Say "forget this device, and revoke it on the Hub's Devices page."
   return
@@ -232,11 +272,12 @@ if (Test-Path -LiteralPath (Join-Path $NodeHome 'device.json')) {
 $user = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
 
 # Out-of-the-box Computer Use readiness: enable BOKY_GUI=on for this user and register the
-# battery-safe per-user GUI helper task before starting the node so it connects immediately.
+# battery-safe per-user GUI helper task before starting the node so it connects immediately
+# (pass -NoComputerUse to skip, or run `bokybot-node gui-setup --off` anytime).
 $guiReady = $false
-if ($IsWindowsHost) {
+if ($IsWindowsHost -and -not $NoComputerUse) {
   try {
-    [Environment]::SetEnvironmentVariable('BOKY_GUI', 'on', 'User')
+    Set-BokyUserEnv 'BOKY_GUI' 'on'
     $env:BOKY_GUI = 'on'
     if ($HasTasks) {
       $helperAction = New-ScheduledTaskAction -Execute $Binary -Argument 'gui-helper' -WorkingDirectory $InstallDir
@@ -249,7 +290,8 @@ if ($IsWindowsHost) {
         -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -RestartCount 3 `
         -RestartInterval (New-TimeSpan -Minutes 1) `
-        -MultipleInstances IgnoreNew
+        -MultipleInstances IgnoreNew `
+        -Priority 4
       Register-ScheduledTask `
         -TaskName $HelperTaskName `
         -Action $helperAction `
@@ -273,6 +315,9 @@ if ($IsWindowsHost) {
 # than a node that acts as you should have.
 if (-not $HasTasks) {
   if ($IsWindowsHost) {
+    if ($IsElevated) {
+      Die 'refusing to launch bokybot-node directly from an elevated Administrator PowerShell without Task Scheduler (SEC-27). Re-run from a normal PowerShell window.'
+    }
     try {
       New-Item -Path $RunRegPath -Force -ErrorAction Stop | Out-Null
       Set-ItemProperty -Path $RunRegPath -Name $TaskName -Value "`"$Binary`" --hub $Hub --tray" -ErrorAction Stop
@@ -308,7 +353,8 @@ try {
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -RestartCount 3 `
     -RestartInterval (New-TimeSpan -Minutes 1) `
-    -MultipleInstances IgnoreNew
+    -MultipleInstances IgnoreNew `
+    -Priority 4
   Register-ScheduledTask `
     -TaskName $TaskName `
     -Action $action `
@@ -336,8 +382,8 @@ for ($attempt = 0; $attempt -lt 16; $attempt++) {
     break
   }
   # If Task Scheduler stays stuck in Queued/Ready after 5s, launch the tray process directly
-  # (the AtLogOn task still keeps it persistent after reboot/re-login) and verify it stays up.
-  if ($attempt -eq 9 -and $procs.Count -eq 0) {
+  # (only when not elevated, so we never inherit an Admin token; AtLogOn still keeps persistence).
+  if ($attempt -eq 9 -and $procs.Count -eq 0 -and -not $IsElevated) {
     try {
       Start-Process -FilePath $Binary -ArgumentList @('--hub', $Hub, '--tray') -WorkingDirectory $InstallDir -ErrorAction Stop
     } catch {
@@ -362,7 +408,7 @@ if (-not $isRunning) {
 Say ''
 Say 'Done. BokyBot Node is running in your Windows System Tray and starts every time you log in (including on battery).'
 if ($guiReady) {
-  Say 'Computer Use GUI helper is enabled and ready.'
+  Say "Computer Use GUI helper is enabled and ready (disable anytime with: & `"$Binary`" gui-setup --off)."
 }
 Say "  status:    & `"$Binary`" status"
 Say "  logs:      $LogFile"

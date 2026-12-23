@@ -217,7 +217,6 @@ export function prepareWindowsConsole(
 
   const outBound = isHandleBound(native, STD_OUTPUT_HANDLE);
   const errBound = isHandleBound(native, STD_ERROR_HANDLE);
-  const inBound = isHandleBound(native, STD_INPUT_HANDLE);
   if (outBound && errBound) {
     return { io: baseIo, attached: false, cleanup: () => {} };
   }
@@ -246,22 +245,13 @@ export function prepareWindowsConsole(
     err: errBound ? baseIo.err : writeConOut,
   };
 
-  const readStdin = inBound
-    ? undefined
-    : async (): Promise<string> => {
-        const conIn = native.openConsoleInput();
-        if (!isValidHandle(conIn)) return "";
-        try {
-          return native.readConsole(conIn, 4096) ?? "";
-        } finally {
-          native.closeHandle(conIn);
-        }
-      };
-
+  // Deliberately do NOT attach CONIN$ for password/secret prompts: PowerShell and cmd.exe do
+  // not wait for GUI-subsystem processes, so reading from CONIN$ races the shell prompt,
+  // echoes keystrokes, and can leak secrets into PSReadLine history. Callers that need
+  // stdin (such as `login --user`) should pipe stdin (`Write-Output $pass | bokybot-node.exe ...`).
   return {
     io,
     attached: true,
-    ...(readStdin ? { readStdin } : {}),
     cleanup: () => {
       if (closed) return;
       closed = true;

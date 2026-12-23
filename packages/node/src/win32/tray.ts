@@ -19,7 +19,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname } from "node:path";
-import { collectDeviceInfo } from "../device.ts";
+import { collectDeviceInfo, isCompiledMain } from "../device.ts";
 import type { DeviceIdentity } from "../identity.ts";
 import { loadIdentity, saveIdentity } from "../identity.ts";
 import { joinHub } from "../join.ts";
@@ -32,7 +32,7 @@ import {
   installBinaryIfNeeded,
   isAutoStartEnabled,
   promptWindowsHubUrl,
-  refreshWindowsGuiHelper,
+  sameWindowsPath,
   stopWindowsGuiHelper,
   windowsBinaryPath,
   windowsLogFile,
@@ -43,6 +43,7 @@ import {
 } from "./single-instance.ts";
 import {
   createNativeWin32TrayHost,
+  parseSafeBrowserUrl,
   type TrayHostHandlers,
   type Win32TrayHost,
 } from "./tray-native.ts";
@@ -50,6 +51,7 @@ import {
   buildTrayMenuItems,
   formatTrayTooltip,
   hubWebUrl,
+  normalizeEnteredHubUrl,
   respawnArgsFor,
   TRAY_CMD_AUTOSTART,
   TRAY_CMD_OPEN_HUB,
@@ -74,6 +76,7 @@ export interface TrayNodeHandle {
 
 export interface RunWindowsTrayOptions {
   readonly home: string;
+  readonly customHome?: boolean;
   readonly hub: string | undefined;
   readonly argv: readonly string[];
   readonly env: Record<string, string | undefined>;
@@ -109,16 +112,12 @@ export interface RunWindowsTrayOptions {
   readonly enableAutoStartFn?: (params: {
     executable: string;
     hub?: string | undefined;
+    home?: string | undefined;
   }) => Promise<{ ok: boolean; error?: string }>;
   readonly disableAutoStartFn?: () => Promise<{ ok: boolean; error?: string }>;
   readonly runGuiSetupFn?: (executable: string) => Promise<number>;
   readonly stopGuiHelperFn?: () => Promise<void>;
-  readonly refreshGuiHelperFn?: () => Promise<void>;
   readonly registerSignals?: boolean;
-}
-
-function isCompiledExec(): boolean {
-  return Bun.main.startsWith("/$bunfs/") || Bun.main.startsWith("B:/~BUN/");
 }
 
 function ensureLogFileExists(logPath: string): void {
@@ -160,19 +159,28 @@ export async function runWindowsTray(
   const loadId = options.loadIdentityFn ?? loadIdentity;
   const saveId = options.saveIdentityFn ?? saveIdentity;
   const checkAutoStart =
-    options.isAutoStartEnabledFn ?? (() => isAutoStartEnabled({ platform }));
+    options.isAutoStartEnabledFn ??
+    (() => isAutoStartEnabled({ platform, env: options.env }));
   const doEnableAutoStart =
     options.enableAutoStartFn ??
-    ((p: { executable: string; hub?: string | undefined }) =>
-      enableAutoStart({ executable: p.executable, hub: p.hub }, { platform }));
+    ((p: {
+      executable: string;
+      hub?: string | undefined;
+      home?: string | undefined;
+    }) =>
+      enableAutoStart(
+        { executable: p.executable, hub: p.hub, home: p.home },
+        { platform, env: options.env },
+      ));
   const doDisableAutoStart =
-    options.disableAutoStartFn ?? (() => disableAutoStart({ platform }));
+    options.disableAutoStartFn ??
+    (() => disableAutoStart({ platform, env: options.env }));
   const doStopHelper =
-    options.stopGuiHelperFn ?? (() => stopWindowsGuiHelper({ platform }));
-  const doRefreshHelper =
-    options.refreshGuiHelperFn ?? (() => refreshWindowsGuiHelper({ platform }));
+    options.stopGuiHelperFn ??
+    (() => stopWindowsGuiHelper({ platform, env: options.env }));
   const doPromptHub =
-    options.promptHubUrlFn ?? (() => promptWindowsHubUrl({ platform }));
+    options.promptHubUrlFn ??
+    (() => promptWindowsHubUrl({ platform, env: options.env }));
   const doJoinHub = options.joinHubFn ?? joinHub;
   const doInstallBinary = options.installBinaryFn ?? installBinaryIfNeeded;
   const doGuiSetup =
@@ -192,8 +200,9 @@ export async function runWindowsTray(
     });
 
   const execPath = options.execPath ?? process.execPath;
-  const compiled = options.compiled ?? isCompiledExec();
+  const compiled = options.compiled ?? isCompiledMain(Bun.main, execPath);
   const targetBinPath = windowsBinaryPath(options.env, homedir());
+  const autoStartHome = options.customHome ? options.home : undefined;
 
   let state: TrayConnectionState = "needs_setup";
   let deviceName: string | undefined;
@@ -202,11 +211,12 @@ export async function runWindowsTray(
   let pairingInProgress = false;
   let quitting = false;
   let relocating = false;
+  let nodeGen = 0;
   let currentNode: TrayNodeHandle | undefined;
   let unsubState: (() => void) | undefined;
   let unsubReady: (() => void) | undefined;
   let pairingAbort: AbortController | undefined;
-  const exitCode = 0;
+  let exitCode = 0;
 
   let resolveDone!: () => void;
   const donePromise = new Promise<void>((resolve) => {
@@ -223,6 +233,7 @@ export async function runWindowsTray(
   };
 
   const stopActiveNode = async (): Promise<void> => {
+    nodeGen += 1;
     unsubState?.();
     unsubReady?.();
     unsubState = undefined;
@@ -250,6 +261,7 @@ export async function runWindowsTray(
   const startConnectedNode = async (device: DeviceIdentity): Promise<void> => {
     if (quitting) return;
     await stopActiveNode();
+    const myGen = ++nodeGen;
     deviceName = device.deviceName;
     currentHub = options.hub ?? device.hub;
     setTrayState("connecting");
@@ -263,10 +275,16 @@ export async function runWindowsTray(
         env: options.env,
       });
     } catch (error) {
+      if (quitting || myGen !== nodeGen) return;
       log.error("failed to initialize node", {
         error: error instanceof Error ? error.message : String(error),
       });
       setTrayState("disconnected");
+      return;
+    }
+
+    if (quitting || myGen !== nodeGen) {
+      await handle.stop().catch(() => {});
       return;
     }
 
@@ -293,7 +311,6 @@ export async function runWindowsTray(
       if (exit.reason === "update_restart") {
         const updatedBin = handle.installedUpdatePath?.() ?? execPath;
         log.info("restarting updated binary in Windows System Tray mode");
-        await doRefreshHelper().catch(() => {});
         relocating = true;
         quitting = true;
         tray?.destroy();
@@ -304,6 +321,7 @@ export async function runWindowsTray(
             respawnArgsFor(options.argv, { platform: "win32", trayMode: true }),
           );
         } catch (err) {
+          exitCode = 1;
           log.warn("failed to respawn updated binary", {
             error: err instanceof Error ? err.message : String(err),
           });
@@ -314,12 +332,22 @@ export async function runWindowsTray(
 
       if (exit.reason === "fatal") {
         log.error("Hub refused this device", { reason: exit.error.reason });
-        setTrayState("disconnected");
+        const needsRepair =
+          exit.error.reason === "auth_rejected" ||
+          exit.error.reason === "hub_key_mismatch";
+        setTrayState(needsRepair ? "needs_setup" : "disconnected");
         tray?.showNotification("BokyBot Node disconnected", exit.error.message);
+        if (!tray) {
+          exitCode = 1;
+          resolveDone();
+        }
         return;
       }
 
       setTrayState("disconnected");
+      if (!tray) {
+        resolveDone();
+      }
     });
   };
 
@@ -328,14 +356,14 @@ export async function runWindowsTray(
     pairingInProgress = true;
     setTrayState("needs_setup");
     try {
-      let targetHub = currentHub;
+      let targetHub = options.hub;
       if (!targetHub) {
         const entered = await doPromptHub();
         if (!entered) {
           log.info("user cancelled first-run Hub address prompt");
           return;
         }
-        const safe = hubWebUrl(entered);
+        const safe = normalizeEnteredHubUrl(entered);
         if (!safe) {
           tray?.showNotification(
             "Invalid Hub address",
@@ -344,8 +372,8 @@ export async function runWindowsTray(
           return;
         }
         targetHub = safe;
-        currentHub = safe;
       }
+      const expectedOrigin = hubWebUrl(targetHub);
 
       pairingAbort = new AbortController();
       const joined = await doJoinHub({
@@ -357,7 +385,13 @@ export async function runWindowsTray(
           if (trimmed) log.info(trimmed);
         },
         onPrompt: (prompt) => {
-          tray?.openUrl(prompt.link);
+          const safeLink = parseSafeBrowserUrl(prompt.link);
+          const linkOrigin = safeLink ? new URL(safeLink).origin : undefined;
+          if (expectedOrigin !== undefined && linkOrigin === expectedOrigin) {
+            tray?.openUrl(safeLink as string);
+          } else {
+            log.warn("refusing to open pairing link with mismatched origin");
+          }
           tray?.showNotification(
             "Approve this device in your browser",
             `Verify code ${prompt.checkCode} and click "Add this device".`,
@@ -398,6 +432,7 @@ export async function runWindowsTray(
       const autoRes = await doEnableAutoStart({
         executable: installedPath,
         hub: identity.hub,
+        home: autoStartHome,
       });
       if (autoRes.ok) {
         autoStartEnabled = true;
@@ -407,20 +442,18 @@ export async function runWindowsTray(
         });
       }
 
-      // Prepare Computer Use GUI helper out of the box.
+      // Prepare Computer Use GUI helper out of the box (turn off anytime via `gui-setup --off`).
       if (compiled) {
         const guiCode = await doGuiSetup(installedPath).catch(() => 1);
         if (guiCode === 0) {
           options.env.BOKY_GUI = "on";
+          log.info(
+            "Computer Use GUI helper enabled (run 'bokybot-node gui-setup --off' to disable)",
+          );
         } else {
           log.warn("GUI setup did not complete cleanly", { code: guiCode });
         }
       }
-
-      tray?.showNotification(
-        "BokyBot Node paired",
-        `Connected "${identity.deviceName}" and running in the System Tray.`,
-      );
 
       // If we relocated out of Downloads/Desktop into %LOCALAPPDATA%\BokyBot, hand off to the
       // installed binary so self-update works and the downloaded copy is no longer locked.
@@ -436,6 +469,11 @@ export async function runWindowsTray(
         resolveDone();
         return;
       }
+
+      tray?.showNotification(
+        "BokyBot Node paired",
+        `Connected "${identity.deviceName}" and running in the System Tray.`,
+      );
 
       await startConnectedNode(identity);
     } catch (error) {
@@ -490,6 +528,7 @@ export async function runWindowsTray(
             const res = await doEnableAutoStart({
               executable: bin,
               hub: currentHub,
+              home: autoStartHome,
             });
             if (res.ok) autoStartEnabled = true;
             else log.warn("failed to enable auto-start", { error: res.error });
@@ -535,9 +574,9 @@ export async function runWindowsTray(
   });
 
   if (!tray) {
-    log.error("could not initialize Windows System Tray host");
-    lock.release();
-    return 1;
+    log.warn(
+      "could not initialize Windows System Tray host; falling back to headless mode",
+    );
   }
 
   const onSignal = () => {
@@ -551,7 +590,51 @@ export async function runWindowsTray(
   try {
     const existing = await loadId(options.home).catch(() => null);
     if (existing) {
+      // If a returning user double-clicks a freshly downloaded exe outside %LOCALAPPDATA%\BokyBot,
+      // install it into the persistent location and hand off cleanly so Downloads isn't locked.
+      if (
+        compiled &&
+        !options.customHome &&
+        !sameWindowsPath(execPath, targetBinPath)
+      ) {
+        try {
+          const installRes = await doInstallBinary({
+            currentExecPath: execPath,
+            targetPath: targetBinPath,
+            compiled,
+          });
+          if (installRes.relocated && !quitting) {
+            await doEnableAutoStart({
+              executable: installRes.installedPath,
+              hub: options.hub ?? existing.hub,
+              home: autoStartHome,
+            }).catch(() => {});
+            relocating = true;
+            quitting = true;
+            tray?.destroy();
+            lock.release();
+            options.respawn(
+              installRes.installedPath,
+              respawnArgsFor(options.argv, {
+                platform: "win32",
+                trayMode: true,
+              }),
+            );
+            resolveDone();
+            return exitCode;
+          }
+        } catch (err) {
+          log.warn("could not relocate enrolled binary; running in place", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
       await startConnectedNode(existing);
+    } else if (!tray) {
+      log.error(
+        "this device is not paired and the Windows System Tray could not start; run 'bokybot-node login --hub <url>' from PowerShell",
+      );
+      return 1;
     } else {
       setTrayState("needs_setup");
       void runPairingFlow();
@@ -563,7 +646,7 @@ export async function runWindowsTray(
       process.off("SIGTERM", onSignal);
     }
     if (!relocating) {
-      tray.destroy();
+      tray?.destroy();
       lock.release();
     }
   }

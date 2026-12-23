@@ -45,12 +45,15 @@ function formatLogLine(
   return `${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} [bokybot-node] ${message}${tail}`;
 }
 
-/** A logger that writes one line per call to stderr, dropping anything below `minLevel`. */
-export function consoleLogger(minLevel: Level = "info"): Logger {
+/** A logger that writes one line per call to stderr (or `writeLine`), dropping anything below `minLevel`. */
+export function consoleLogger(
+  minLevel: Level = "info",
+  writeLine: (line: string) => void = (line) => console.error(line),
+): Logger {
   const min = LEVELS.indexOf(minLevel);
   const write = (level: Level, message: string, fields?: LogFields) => {
     if (LEVELS.indexOf(level) < min) return;
-    console.error(formatLogLine(level, message, fields));
+    writeLine(formatLogLine(level, message, fields));
   };
   return {
     debug: (m, f) => write("debug", m, f),

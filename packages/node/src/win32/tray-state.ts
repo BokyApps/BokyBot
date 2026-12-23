@@ -113,7 +113,37 @@ export function formatStatusHeader(
   if (!cleanName || state === "needs_setup") {
     return `BokyBot Node · ${label}`;
   }
-  return `${label} · ${cleanName}`;
+  // Win32 AppendMenuW(MF_STRING) treats single '&' as an underline mnemonic.
+  return `${label} · ${cleanName.replaceAll("&", "&&")}`;
+}
+
+/**
+ * Normalizes a Hub address typed or pasted into the first-run Windows setup dialog:
+ * strips duplicate `https://https://` prefixes, defaults bare hostnames to `https://`,
+ * strips browser page paths/queries/fragments, and enforces INV-18 (`https:` or loopback `http:`).
+ */
+export function normalizeEnteredHubUrl(raw: string): string | undefined {
+  let trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  trimmed = trimmed.replace(/^https?:\/\/(https?:\/\/)/i, "$1");
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "wss:") {
+      return hubWebUrl(`https://${parsed.host}`);
+    }
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "ws:") &&
+      isLoopbackHost(parsed.hostname)
+    ) {
+      return hubWebUrl(`http://${parsed.host}`);
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -212,12 +242,17 @@ export function respawnArgsFor(
   const out: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] as string;
-    if (
-      arg === "--foreground" ||
-      arg === "--tray" ||
-      arg === "--respawn" ||
-      arg === "run"
-    ) {
+    if (i === 0 && arg === "run") {
+      continue;
+    }
+    if (arg === "--token") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--token=")) {
+      continue;
+    }
+    if (arg === "--foreground" || arg === "--tray" || arg === "--respawn") {
       continue;
     }
     out.push(arg);

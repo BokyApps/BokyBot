@@ -11,11 +11,14 @@
 import { createHash } from "node:crypto";
 import { encodeUtf16Z } from "./console.ts";
 
-export const ERROR_ALREADY_EXISTS = 183;
+export const WAIT_OBJECT_0 = 0x0000_0000;
+export const WAIT_ABANDONED = 0x0000_0080;
+export const WAIT_TIMEOUT = 0x0000_0102;
 export const SYNCHRONIZE = 0x0010_0000;
 
 export interface Win32MutexNative {
-  createMutex(name: string): { handle: bigint; lastError: number };
+  createMutex(name: string): bigint;
+  waitForSingleObject(handle: bigint, timeoutMs: number): number;
   openMutex(name: string): bigint;
   releaseMutex(handle: bigint): void;
   closeHandle(handle: bigint): void;
@@ -72,18 +75,19 @@ export function loadWin32MutexNative(): Win32MutexNative | null {
     const ffi = require("bun:ffi") as typeof import("bun:ffi");
     const kernel32 = ffi.dlopen("kernel32.dll", {
       CreateMutexW: { args: ["i64", "i32", "ptr"], returns: "i64" },
+      WaitForSingleObject: { args: ["i64", "u32"], returns: "u32" },
       OpenMutexW: { args: ["u32", "i32", "ptr"], returns: "i64" },
       ReleaseMutex: { args: ["i64"], returns: "i32" },
       CloseHandle: { args: ["i64"], returns: "i32" },
-      GetLastError: { args: [], returns: "u32" },
     });
     const syms = kernel32.symbols;
     cachedNative = {
-      createMutex: (name) => {
-        const handle = BigInt(syms.CreateMutexW(0n, 1, encodeUtf16Z(name)));
-        const lastError = Number(syms.GetLastError());
-        return { handle, lastError };
-      },
+      // Create unowned and acquire via WaitForSingleObject(h, 0) instead of reading
+      // GetLastError() across a second FFI boundary (which runtime internals can reset).
+      createMutex: (name) =>
+        BigInt(syms.CreateMutexW(0n, 0, encodeUtf16Z(name))),
+      waitForSingleObject: (handle, timeoutMs) =>
+        Number(syms.WaitForSingleObject(handle, timeoutMs)),
       openMutex: (name) =>
         BigInt(syms.OpenMutexW(SYNCHRONIZE, 0, encodeUtf16Z(name))),
       releaseMutex: (handle) => {
@@ -130,12 +134,13 @@ export async function acquireSingleInstance(
   const deadline = now() + retryMs;
 
   for (;;) {
-    const { handle, lastError } = native.createMutex(name);
+    const handle = native.createMutex(name);
     if (handle === 0n) {
       // Failed to create mutex (unexpected OS error): fail open so the user isn't locked out.
       return { acquired: true, name, release: () => {} };
     }
-    if (lastError !== ERROR_ALREADY_EXISTS) {
+    const waitResult = native.waitForSingleObject(handle, 0);
+    if (waitResult === WAIT_OBJECT_0 || waitResult === WAIT_ABANDONED) {
       let released = false;
       return {
         acquired: true,

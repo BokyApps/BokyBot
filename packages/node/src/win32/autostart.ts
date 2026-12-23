@@ -149,7 +149,7 @@ export const WIN32_ENABLE_AUTOSTART_SCRIPT = [
   "  $action = New-ScheduledTaskAction -Execute $exe -Argument $taskArgs -WorkingDirectory $wd",
   "  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user",
   "  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited",
-  "  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew",
+  "  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -Priority 4",
   "  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Connects this machine to a BokyBot Hub in the System Tray.' -Force | Out-Null",
   "  Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name $taskName -ErrorAction SilentlyContinue",
   "  Write-Output 'scheduled_task'",
@@ -231,8 +231,8 @@ export const WIN32_PROMPT_HUB_SCRIPT = [
   "$box.Location = New-Object System.Drawing.Point(16, 56)",
   "$box.Size = New-Object System.Drawing.Size(412, 24)",
   "$box.Text = 'https://'",
-  "$box.SelectionStart = $box.Text.Length",
   "$form.Controls.Add($box)",
+  "$form.Add_Shown({ $box.Focus() | Out-Null; $box.SelectAll() })",
   "$ok = New-Object System.Windows.Forms.Button",
   "$ok.Location = New-Object System.Drawing.Point(258, 96)",
   "$ok.Size = New-Object System.Drawing.Size(80, 28)",
@@ -254,9 +254,23 @@ export const WIN32_PROMPT_HUB_SCRIPT = [
   "}",
 ].join("\n");
 
-function psArgs(script: string): string[] {
+/** Resolves the absolute system PowerShell path when `SystemRoot` is set (avoids PATH hijacking from Downloads). */
+export function resolveWindowsPowerShell(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const sysRoot = winEnvPath(env, "SystemRoot");
+  if (sysRoot && !hasControlChar(sysRoot)) {
+    return `${sysRoot.replace(/[\\/]+$/, "")}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  }
+  return "powershell.exe";
+}
+
+function psArgs(
+  script: string,
+  env?: Readonly<Record<string, string | undefined>>,
+): string[] {
   return [
-    "powershell.exe",
+    resolveWindowsPowerShell(env),
     "-NoProfile",
     "-NonInteractive",
     "-WindowStyle",
@@ -270,18 +284,47 @@ export interface AutoStartConfig {
   readonly executable: string;
   readonly workingDir?: string;
   readonly hub?: string | undefined;
+  readonly home?: string | undefined;
   readonly taskName?: string;
 }
 
 export interface AutoStartDeps {
   run?: PsCommandRunner;
   platform?: NodeJS.Platform;
+  env?: Readonly<Record<string, string | undefined>>;
+}
+
+function quoteWin32Arg(value: string): string {
+  if (!/[\s"]/.test(value)) return value;
+  return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
 
 /** Builds the Scheduled Task argument string for `BokyBotNode` in System Tray mode. */
-export function buildAutoStartArguments(hub?: string): string {
-  const safeHub = hub ? hubWebUrl(hub) : undefined;
-  return safeHub ? `--hub ${safeHub} --tray` : "--tray";
+export function buildAutoStartArguments(hub?: string, home?: string): string {
+  const parts: string[] = [];
+  if (hub && !hasControlChar(hub)) {
+    const safeOrigin = hubWebUrl(hub);
+    if (safeOrigin !== undefined) {
+      let formatted = safeOrigin;
+      try {
+        const parsed = new URL(hub);
+        const path = parsed.pathname
+          .replace(/\/ws\/node\/?$/, "")
+          .replace(/\/+$/, "");
+        if (path && path !== "/") {
+          formatted = `${safeOrigin}${path}`;
+        }
+      } catch {
+        // Keep safeOrigin.
+      }
+      parts.push("--hub", quoteWin32Arg(formatted));
+    }
+  }
+  if (home && home.trim() !== "" && !hasControlChar(home)) {
+    parts.push("--home", quoteWin32Arg(home));
+  }
+  parts.push("--tray");
+  return parts.join(" ");
 }
 
 /** Registers battery-safe Windows Launch-at-Login auto-start for `bokybot-node.exe --tray`. */
@@ -298,18 +341,22 @@ export async function enableAutoStart(
     (config.executable.includes("\\")
       ? win32Path.dirname(config.executable)
       : dirname(config.executable));
-  if (hasControlChar(config.executable) || hasControlChar(workingDir)) {
+  if (
+    hasControlChar(config.executable) ||
+    hasControlChar(workingDir) ||
+    (config.home !== undefined && hasControlChar(config.home))
+  ) {
     return { ok: false, error: "install path contains a control character" };
   }
   if (config.hub !== undefined && hubWebUrl(config.hub) === undefined) {
     return { ok: false, error: "invalid or insecure Hub address" };
   }
   const run = deps.run ?? defaultPsRunner;
-  const result = await run(psArgs(WIN32_ENABLE_AUTOSTART_SCRIPT), {
+  const result = await run(psArgs(WIN32_ENABLE_AUTOSTART_SCRIPT, deps.env), {
     stdin: JSON.stringify({
       executable: config.executable,
       workingDir,
-      arguments: buildAutoStartArguments(config.hub),
+      arguments: buildAutoStartArguments(config.hub, config.home),
       taskName: config.taskName ?? WIN32_NODE_TASK_NAME,
     }),
   });
@@ -329,7 +376,7 @@ export async function disableAutoStart(
     return { ok: false, error: "not supported on this platform" };
   }
   const run = deps.run ?? defaultPsRunner;
-  const result = await run(psArgs(WIN32_DISABLE_AUTOSTART_SCRIPT), {
+  const result = await run(psArgs(WIN32_DISABLE_AUTOSTART_SCRIPT, deps.env), {
     stdin: JSON.stringify({ taskName: deps.taskName ?? WIN32_NODE_TASK_NAME }),
   });
   if (result.code === 0) return { ok: true };
@@ -346,7 +393,7 @@ export async function isAutoStartEnabled(
   const platform = deps.platform ?? process.platform;
   if (platform !== "win32") return false;
   const run = deps.run ?? defaultPsRunner;
-  const result = await run(psArgs(WIN32_CHECK_AUTOSTART_SCRIPT), {
+  const result = await run(psArgs(WIN32_CHECK_AUTOSTART_SCRIPT, deps.env), {
     stdin: JSON.stringify({ taskName: deps.taskName ?? WIN32_NODE_TASK_NAME }),
   });
   return result.code === 0 && result.stdout.trim() === "enabled";
@@ -359,7 +406,7 @@ export async function stopWindowsGuiHelper(
   const platform = deps.platform ?? process.platform;
   if (platform !== "win32") return;
   const run = deps.run ?? defaultPsRunner;
-  await run(psArgs(WIN32_STOP_HELPER_SCRIPT)).catch(() => {});
+  await run(psArgs(WIN32_STOP_HELPER_SCRIPT, deps.env)).catch(() => {});
 }
 
 /**
@@ -372,7 +419,7 @@ export async function refreshWindowsGuiHelper(
   const platform = deps.platform ?? process.platform;
   if (platform !== "win32") return;
   const run = deps.run ?? defaultPsRunner;
-  await run(psArgs(WIN32_REFRESH_HELPER_SCRIPT)).catch(() => {});
+  await run(psArgs(WIN32_REFRESH_HELPER_SCRIPT, deps.env)).catch(() => {});
 }
 
 /**
@@ -385,7 +432,7 @@ export async function promptWindowsHubUrl(
   const platform = deps.platform ?? process.platform;
   if (platform !== "win32") return null;
   const run = deps.run ?? defaultPsRunner;
-  const result = await run(psArgs(WIN32_PROMPT_HUB_SCRIPT));
+  const result = await run(psArgs(WIN32_PROMPT_HUB_SCRIPT, deps.env));
   if (result.code !== 0) return null;
   const value = result.stdout.trim();
   if (!value || value === "https://") return null;

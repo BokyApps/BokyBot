@@ -145,12 +145,12 @@ describe("the node's local policy floor", () => {
     });
   });
 
-  test("root is elevated on POSIX, so running elevated needs an explicit opt-in", () => {
+  test("root is elevated on POSIX and Administrator is elevated on Windows (SEC-27)", () => {
     expect(isElevated("linux", 0)).toBe(true);
     expect(isElevated("darwin", 0)).toBe(true);
     expect(isElevated("linux", 1000)).toBe(false);
-    // Windows has no check yet; an Administrator run passes this guard (v2).
-    expect(isElevated("win32", 0)).toBe(false);
+    expect(isElevated("win32", 0, () => true)).toBe(true);
+    expect(isElevated("win32", 0, () => false)).toBe(false);
   });
 
   test("an effective uid of root is elevated even when the real uid is not", () => {

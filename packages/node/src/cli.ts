@@ -50,7 +50,10 @@ import {
   prepareWindowsConsole,
   type Win32ConsoleNative,
 } from "./win32/console.ts";
-import { isSingleInstanceRunning } from "./win32/single-instance.ts";
+import {
+  acquireSingleInstance,
+  isSingleInstanceRunning,
+} from "./win32/single-instance.ts";
 import {
   type RunWindowsTrayOptions,
   runWindowsTray,
@@ -346,6 +349,8 @@ export function shouldRunInWindowsTray(
 ): boolean {
   if (platform !== "win32") return false;
   if (command.foreground) return false;
+  // Supervised Desktop App sidecars (BOKY_PARENT_WATCHDOG) must never spawn a duplicate tray icon.
+  if (set(env.BOKY_PARENT_WATCHDOG)) return false;
   if (command.tray) return true;
   if (command.token) return false;
   if (/^(1|true|yes|on)$/i.test(set(env.BOKY_NO_TRAY) ?? "")) return false;
@@ -672,7 +677,14 @@ export async function main(
   const command = parseCli(argv, env);
   const runInTray =
     command.kind === "run" && shouldRunInWindowsTray(command, env, platform);
-  const interactiveCli = command.kind !== "gui-helper" && !runInTray;
+  const interactiveGuiHelper =
+    command.kind === "gui-helper" &&
+    command.argv.some(
+      (a) =>
+        a === "-h" || a === "--help" || a === "--panic" || a === "--resume",
+    );
+  const interactiveCli =
+    (command.kind !== "gui-helper" || interactiveGuiHelper) && !runInTray;
   const winConsole = prepareWindowsConsole(baseIo, {
     interactive: interactiveCli,
     allowAlloc: command.kind === "run" && command.foreground === true,
@@ -682,10 +694,7 @@ export async function main(
       : {}),
   });
   const io = winConsole.io;
-  const effectiveDeps: CliDeps =
-    winConsole.readStdin && !deps.readStdin
-      ? { ...deps, readStdin: winConsole.readStdin }
-      : deps;
+  const effectiveDeps = deps;
 
   try {
     switch (command.kind) {
@@ -748,7 +757,9 @@ export async function main(
       );
       return 2;
     }
-    const elevated = (effectiveDeps.isElevated ?? isElevated)();
+    const elevated = effectiveDeps.isElevated
+      ? effectiveDeps.isElevated()
+      : isElevated(platform);
     if (elevationDecision(policy, elevated) === "refuse") {
       io.err(
         'bokybot-node: refusing to run with elevated privileges. Run as an unprivileged user, or set "elevation": true in this node\'s policy.json (SEC-27).\n',
@@ -763,8 +774,10 @@ export async function main(
         await hardenProcess();
       }
       const trayRunner = effectiveDeps.runTray ?? runWindowsTray;
+      const customHome = command.home !== nodeHome(env);
       return await trayRunner({
         home: command.home,
+        ...(customHome ? { customHome: true } : {}),
         hub: command.hub,
         argv,
         env,
@@ -856,90 +869,111 @@ export async function main(
       return 2;
     }
 
-    const log = consoleLogger(level);
+    const log = consoleLogger(level, (line) => io.err(`${line}\n`));
     if (elevated) {
       log.warn(
         "running with elevated privileges (policy.json opts in, SEC-27): tools run with root/Administrator reach",
       );
     }
-    // ...nor read it back from the node's own /proc entry (harden.ts).
-    if (env === process.env && (await hardenProcess()) === "failed") {
-      log.warn(
-        "could not make the node non-dumpable; tools running as this user may read its environment",
+
+    // Prevent a Windows --foreground run from clobbering an active tray instance on the same home.
+    const fgLock =
+      platform === "win32" && !set(env.BOKY_PARENT_WATCHDOG)
+        ? await acquireSingleInstance(command.home, {
+            platform,
+            retryMs: command.respawn ? 8_000 : 0,
+          })
+        : null;
+    if (fgLock && !fgLock.acquired) {
+      io.err(
+        "bokybot-node: another BokyBot Node instance is already running for this device home. Quit it from the System Tray before running --foreground.\n",
       );
-    }
-
-    const built = await createHardenedNodeRuntime({
-      home: command.home,
-      hub,
-      device,
-      token: command.token,
-      policy,
-      env,
-      log,
-      deps: effectiveDeps,
-      io,
-    });
-    if ("exitCode" in built) {
-      return built.exitCode;
-    }
-    const { node, selfUpdater } = built;
-
-    let signalled = false;
-    const onSignal = (signal: string) => {
-      if (signalled) {
-        log.warn("second signal: exiting now");
-        process.exit(130);
-      }
-      signalled = true;
-      log.info(`received ${signal}, shutting down`);
-      void node.stop();
-    };
-    const onInt = () => onSignal("SIGINT");
-    const onTerm = () => onSignal("SIGTERM");
-    process.on("SIGINT", onInt);
-    process.on("SIGTERM", onTerm);
-
-    // NU-01: once connected, clear what an earlier update left beside the binary.
-    const offReady = node.on("ready", () => {
-      offReady();
-      void selfUpdater?.cleanup();
-    });
-    node.start();
-    const exit = await node.finished;
-    offReady();
-    // RA-19: no PTY outlives the node, even one whose bot has finished talking to it.
-    await built.closeResources();
-    process.off("SIGINT", onInt);
-    process.off("SIGTERM", onTerm);
-    if (exit.reason === "fatal") {
-      io.err(`bokybot-node: ${exit.error.message}\n`);
       return 1;
     }
-    if (exit.reason === "update_restart") {
-      if (exit.mode === "service") {
-        log.info("exiting so the service starts the updated binary", {
-          code: NODE_UPDATE_EXIT_CODE,
-        });
-        return NODE_UPDATE_EXIT_CODE;
+
+    try {
+      // ...nor read it back from the node's own /proc entry (harden.ts).
+      if (env === process.env && (await hardenProcess()) === "failed") {
+        log.warn(
+          "could not make the node non-dumpable; tools running as this user may read its environment",
+        );
       }
-      const bin = selfUpdater?.installedPath;
-      if (bin) {
-        try {
-          (effectiveDeps.respawn ?? respawnDetached)(
-            bin,
-            respawnArgsFor(argv, { platform, trayMode: false }),
-          );
-          log.info("started the updated binary");
-        } catch {
-          log.warn(
-            "couldn't start the updated binary; start bokybot-node again to use it",
-          );
+
+      const built = await createHardenedNodeRuntime({
+        home: command.home,
+        hub,
+        device,
+        token: command.token,
+        policy,
+        env,
+        log,
+        deps: effectiveDeps,
+        io,
+      });
+      if ("exitCode" in built) {
+        return built.exitCode;
+      }
+      const { node, selfUpdater } = built;
+
+      let signalled = false;
+      const onSignal = (signal: string) => {
+        if (signalled) {
+          log.warn("second signal: exiting now");
+          process.exit(130);
         }
+        signalled = true;
+        log.info(`received ${signal}, shutting down`);
+        void node.stop();
+      };
+      const onInt = () => onSignal("SIGINT");
+      const onTerm = () => onSignal("SIGTERM");
+      process.on("SIGINT", onInt);
+      process.on("SIGTERM", onTerm);
+
+      // NU-01: once connected, clear what an earlier update left beside the binary.
+      const offReady = node.on("ready", () => {
+        offReady();
+        void selfUpdater?.cleanup();
+      });
+      node.start();
+      const exit = await node.finished;
+      offReady();
+      // RA-19: no PTY outlives the node, even one whose bot has finished talking to it.
+      await built.closeResources();
+      process.off("SIGINT", onInt);
+      process.off("SIGTERM", onTerm);
+      if (exit.reason === "fatal") {
+        io.err(`bokybot-node: ${exit.error.message}\n`);
+        return 1;
+      }
+      if (exit.reason === "update_restart") {
+        if (exit.mode === "service") {
+          log.info("exiting so the service starts the updated binary", {
+            code: NODE_UPDATE_EXIT_CODE,
+          });
+          return NODE_UPDATE_EXIT_CODE;
+        }
+        const bin = selfUpdater?.installedPath;
+        if (bin) {
+          fgLock?.release();
+          try {
+            (effectiveDeps.respawn ?? respawnDetached)(
+              bin,
+              respawnArgsFor(argv, { platform, trayMode: false }),
+            );
+            log.info("started the updated binary");
+          } catch {
+            log.warn(
+              "couldn't start the updated binary; start bokybot-node again to use it",
+            );
+          }
+        }
+        return 0;
       }
       return 0;
+    } finally {
+      fgLock?.release();
     }
-    return 0;
   } finally {
     winConsole.cleanup();
   }

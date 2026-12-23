@@ -16,7 +16,8 @@
  *   or existing local paths with no control characters.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { extname, isAbsolute } from "node:path";
 import { isLoopbackHost } from "../url.ts";
 import { encodeUtf16Z } from "./console.ts";
 import { getBokyBotIconPng } from "./icon.ts";
@@ -38,6 +39,7 @@ export const WM_CLOSE = 0x0010;
 export const WM_QUERYENDSESSION = 0x0011;
 export const WM_ENDSESSION = 0x0016;
 export const WM_CONTEXTMENU = 0x007b;
+export const WM_TIMER = 0x0113;
 export const WM_LBUTTONUP = 0x0202;
 export const WM_LBUTTONDBLCLK = 0x0203;
 export const WM_RBUTTONUP = 0x0205;
@@ -73,7 +75,10 @@ export const SW_SHOWNORMAL = 1;
 const IDI_APPLICATION = 32512n;
 const ICON_RES_VERSION = 0x0003_0000;
 const TRAY_ICON_UID = 1;
-const PUMP_INTERVAL_MS = 50;
+const MENU_TIMEOUT_TIMER_ID = 1;
+const MENU_TIMEOUT_MS = 15_000;
+const PUMP_INTERVAL_MS = 200;
+const ICON_RETRY_EVERY_TICKS = 10;
 
 // ── Struct encoders (exported for cross-platform unit tests) ──────────────────
 
@@ -155,28 +160,54 @@ export function encodeNotifyIconDataW(params: {
   return buf;
 }
 
-/** Validates a URL before passing it to `ShellExecuteW`: only `https:` or loopback `http:`. */
-export function isSafeBrowserUrl(rawUrl: string): boolean {
+/**
+ * Parses and validates a browser URL before passing it to `ShellExecuteW`.
+ * Enforces INV-18 (`https:` or loopback `http:`) and returns the canonical serialized
+ * `.href` (escaping quotes/spaces) so raw untrusted input never reaches `ShellExecuteW`.
+ */
+export function parseSafeBrowserUrl(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol === "https:") return true;
+    if (parsed.protocol === "https:") return parsed.href;
     if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
-      return true;
+      return parsed.href;
     }
-    return false;
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-/** Validates a local file/directory path before passing it to `ShellExecuteW`. */
+/** Validates a URL before passing it to `ShellExecuteW`: only `https:` or loopback `http:`. */
+export function isSafeBrowserUrl(rawUrl: string): boolean {
+  return parseSafeBrowserUrl(rawUrl) !== null;
+}
+
+const ALLOWED_LOCAL_OPEN_EXTS = new Set([".log", ".txt"]);
+
+/**
+ * Validates a local log file or directory path before passing it to `ShellExecuteW`.
+ * Rejects control characters, relative paths, UNC paths (`\\server\share` which could leak
+ * NTLM credentials), and executables — allowing only existing directories or `.log`/`.txt`.
+ */
 export function isSafeLocalOpenPath(filePath: string): boolean {
   if (!filePath || filePath.trim() === "") return false;
   for (let i = 0; i < filePath.length; i++) {
     const c = filePath.charCodeAt(i);
     if (c < 0x20 || c === 0x7f) return false;
   }
-  return existsSync(filePath);
+  if (filePath.startsWith("\\\\") || filePath.startsWith("//")) return false;
+  const isWinDriveAbs = /^[A-Za-z]:[\\/]/.test(filePath);
+  if (!isWinDriveAbs && !isAbsolute(filePath)) return false;
+  if (!existsSync(filePath)) return false;
+  try {
+    const st = statSync(filePath);
+    if (st.isDirectory()) return true;
+    if (!st.isFile()) return false;
+    return ALLOWED_LOCAL_OPEN_EXTS.has(extname(filePath).toLowerCase());
+  } catch {
+    return false;
+  }
 }
 
 // ── Tray host interface (injectable for cross-platform tests) ─────────────────
@@ -213,319 +244,316 @@ export function createNativeWin32TrayHost(
     return null;
   }
 
-  let ffi: typeof import("bun:ffi");
   try {
-    ffi = require("bun:ffi") as typeof import("bun:ffi");
-  } catch {
-    return null;
-  }
+    const ffi = require("bun:ffi") as typeof import("bun:ffi");
 
-  const kernel32 = ffi.dlopen("kernel32.dll", {
-    GetModuleHandleW: { args: ["ptr"], returns: "i64" },
-  });
-  const user32 = ffi.dlopen("user32.dll", {
-    RegisterClassExW: { args: ["ptr"], returns: "u16" },
-    UnregisterClassW: { args: ["ptr", "i64"], returns: "i32" },
-    CreateWindowExW: {
-      args: [
-        "u32",
-        "ptr",
-        "ptr",
-        "u32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i64",
-        "i64",
-        "i64",
-        "i64",
-      ],
-      returns: "i64",
-    },
-    DestroyWindow: { args: ["i64"], returns: "i32" },
-    DefWindowProcW: { args: ["i64", "u32", "u64", "i64"], returns: "i64" },
-    PeekMessageW: { args: ["ptr", "i64", "u32", "u32", "u32"], returns: "i32" },
-    TranslateMessage: { args: ["ptr"], returns: "i32" },
-    DispatchMessageW: { args: ["ptr"], returns: "i64" },
-    PostMessageW: { args: ["i64", "u32", "u64", "i64"], returns: "i32" },
-    RegisterWindowMessageW: { args: ["ptr"], returns: "u32" },
-    CreateIconFromResourceEx: {
-      args: ["ptr", "u32", "i32", "u32", "i32", "i32", "u32"],
-      returns: "i64",
-    },
-    LoadIconW: { args: ["i64", "u64"], returns: "i64" },
-    DestroyIcon: { args: ["i64"], returns: "i32" },
-    CreatePopupMenu: { args: [], returns: "i64" },
-    AppendMenuW: { args: ["i64", "u32", "u64", "ptr"], returns: "i32" },
-    DestroyMenu: { args: ["i64"], returns: "i32" },
-    GetCursorPos: { args: ["ptr"], returns: "i32" },
-    SetForegroundWindow: { args: ["i64"], returns: "i32" },
-    TrackPopupMenuEx: {
-      args: ["i64", "u32", "i32", "i32", "i64", "i64"],
-      returns: "i32",
-    },
-  });
-  const shell32 = ffi.dlopen("shell32.dll", {
-    Shell_NotifyIconW: { args: ["u32", "ptr"], returns: "i32" },
-    ShellExecuteW: {
-      args: ["i64", "ptr", "ptr", "ptr", "ptr", "i32"],
-      returns: "i64",
-    },
-  });
-
-  const hInstance = BigInt(kernel32.symbols.GetModuleHandleW(null));
-  const wmTaskbarCreated = Number(
-    user32.symbols.RegisterWindowMessageW(encodeUtf16Z("TaskbarCreated")),
-  );
-
-  // Create crisp BokyBot HICON from embedded 32x32 PNG (fallback to system icon if needed).
-  const iconPng = getBokyBotIconPng();
-  let customIcon = BigInt(
-    user32.symbols.CreateIconFromResourceEx(
-      iconPng,
-      iconPng.byteLength,
-      1,
-      ICON_RES_VERSION,
-      0,
-      0,
-      0,
-    ),
-  );
-  const hIcon =
-    customIcon !== 0n
-      ? customIcon
-      : BigInt(user32.symbols.LoadIconW(0n, IDI_APPLICATION));
-
-  const className = `BokyBotNodeTray_${process.pid}_${Date.now()}`;
-  const classNameBuf = encodeUtf16Z(className);
-  const windowTitleBuf = encodeUtf16Z("BokyBot Node");
-  const openVerbBuf = encodeUtf16Z("open");
-  const msgBuf = new Uint8Array(new ArrayBuffer(MSG_SIZE));
-  const ptBuf = new Uint8Array(new ArrayBuffer(8));
-  const ptView = new DataView(ptBuf.buffer);
-
-  const queue: QueuedWindowEvent[] = [];
-  let destroyed = false;
-  let currentTooltip = initialTooltip;
-  let menuOpen = false;
-
-  const wndProc = new ffi.JSCallback(
-    (hwnd: bigint, msg: number, wParam: bigint, lParam: bigint): bigint => {
-      if (msg === WM_TRAYICON) {
-        queue.push({ kind: "tray", event: Number(lParam & 0xffffn) });
-        return 0n;
-      }
-      if (wmTaskbarCreated !== 0 && msg === wmTaskbarCreated) {
-        queue.push({ kind: "taskbar_created" });
-        return 0n;
-      }
-      if (msg === WM_QUERYENDSESSION) {
-        return 1n;
-      }
-      if (msg === WM_ENDSESSION) {
-        if (wParam !== 0n) queue.push({ kind: "shutdown" });
-        return 0n;
-      }
-      if (msg === WM_CLOSE || msg === WM_DESTROY) {
-        queue.push({ kind: "shutdown" });
-        return 0n;
-      }
-      return BigInt(user32.symbols.DefWindowProcW(hwnd, msg, wParam, lParam));
-    },
-    { args: ["i64", "u32", "u64", "i64"], returns: "i64" },
-  );
-
-  const wndClassBuf = encodeWndClassExW({
-    wndProcPtr: BigInt(wndProc.ptr as unknown as number),
-    hInstance,
-    classNamePtr: BigInt(ffi.ptr(classNameBuf) as unknown as number),
-    hIcon,
-  });
-
-  const atom = Number(user32.symbols.RegisterClassExW(wndClassBuf));
-  if (atom === 0) {
-    wndProc.close();
-    if (customIcon !== 0n) user32.symbols.DestroyIcon(customIcon);
-    return null;
-  }
-
-  const hwnd = BigInt(
-    user32.symbols.CreateWindowExW(
-      0,
-      classNameBuf,
-      windowTitleBuf,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0n,
-      0n,
-      hInstance,
-      0n,
-    ),
-  );
-  if (hwnd === 0n) {
-    user32.symbols.UnregisterClassW(classNameBuf, hInstance);
-    wndProc.close();
-    if (customIcon !== 0n) user32.symbols.DestroyIcon(customIcon);
-    return null;
-  }
-
-  const addIcon = (): void => {
-    if (destroyed) return;
-    const nid = encodeNotifyIconDataW({
-      hwnd,
-      flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-      callbackMessage: WM_TRAYICON,
-      hIcon,
-      tooltip: currentTooltip,
+    const kernel32 = ffi.dlopen("kernel32.dll", {
+      GetModuleHandleW: { args: ["ptr"], returns: "i64" },
     });
-    shell32.symbols.Shell_NotifyIconW(NIM_ADD, nid);
-  };
+    const user32 = ffi.dlopen("user32.dll", {
+      RegisterClassExW: { args: ["ptr"], returns: "u16" },
+      UnregisterClassW: { args: ["ptr", "i64"], returns: "i32" },
+      CreateWindowExW: {
+        args: [
+          "u32",
+          "ptr",
+          "ptr",
+          "u32",
+          "i32",
+          "i32",
+          "i32",
+          "i32",
+          "i64",
+          "i64",
+          "i64",
+          "i64",
+        ],
+        returns: "i64",
+      },
+      DestroyWindow: { args: ["i64"], returns: "i32" },
+      DefWindowProcW: { args: ["i64", "u32", "u64", "i64"], returns: "i64" },
+      PeekMessageW: {
+        args: ["ptr", "i64", "u32", "u32", "u32"],
+        returns: "i32",
+      },
+      TranslateMessage: { args: ["ptr"], returns: "i32" },
+      DispatchMessageW: { args: ["ptr"], returns: "i64" },
+      PostMessageW: { args: ["i64", "u32", "u64", "i64"], returns: "i32" },
+      RegisterWindowMessageW: { args: ["ptr"], returns: "u32" },
+      CreateIconFromResourceEx: {
+        args: ["ptr", "u32", "i32", "u32", "i32", "i32", "u32"],
+        returns: "i64",
+      },
+      LoadIconW: { args: ["i64", "u64"], returns: "i64" },
+      DestroyIcon: { args: ["i64"], returns: "i32" },
+      CreatePopupMenu: { args: [], returns: "i64" },
+      AppendMenuW: { args: ["i64", "u32", "u64", "ptr"], returns: "i32" },
+      DestroyMenu: { args: ["i64"], returns: "i32" },
+      EndMenu: { args: [], returns: "i32" },
+      SetTimer: { args: ["i64", "u64", "u32", "i64"], returns: "u64" },
+      KillTimer: { args: ["i64", "u64"], returns: "i32" },
+      GetCursorPos: { args: ["ptr"], returns: "i32" },
+      SetForegroundWindow: { args: ["i64"], returns: "i32" },
+      TrackPopupMenuEx: {
+        args: ["i64", "u32", "i32", "i32", "i64", "i64"],
+        returns: "i32",
+      },
+    });
+    const shell32 = ffi.dlopen("shell32.dll", {
+      Shell_NotifyIconW: { args: ["u32", "ptr"], returns: "i32" },
+      ShellExecuteW: {
+        args: ["i64", "ptr", "ptr", "ptr", "ptr", "i32"],
+        returns: "i64",
+      },
+    });
 
-  addIcon();
+    const hInstance = BigInt(kernel32.symbols.GetModuleHandleW(null));
+    const wmTaskbarCreated = Number(
+      user32.symbols.RegisterWindowMessageW(encodeUtf16Z("TaskbarCreated")),
+    );
 
-  const showContextMenu = (): void => {
-    if (destroyed || menuOpen) return;
-    menuOpen = true;
-    try {
-      const hMenu = BigInt(user32.symbols.CreatePopupMenu());
-      if (hMenu === 0n) return;
-      try {
-        const items = handlers.getMenuItems();
-        for (const item of items) {
-          if (item.kind === "separator") {
-            user32.symbols.AppendMenuW(hMenu, MF_SEPARATOR, 0n, null);
-          } else {
-            let flags = MF_STRING;
-            if (item.disabled) flags |= MF_GRAYED | MF_DISABLED;
-            if (item.checked) flags |= MF_CHECKED;
-            user32.symbols.AppendMenuW(
-              hMenu,
-              flags,
-              BigInt(item.id),
-              encodeUtf16Z(item.label),
-            );
-          }
+    // Create crisp BokyBot HICON from embedded 32x32 PNG (fallback to system icon if needed).
+    const iconPng = getBokyBotIconPng();
+    let customIcon = BigInt(
+      user32.symbols.CreateIconFromResourceEx(
+        iconPng,
+        iconPng.byteLength,
+        1,
+        ICON_RES_VERSION,
+        0,
+        0,
+        0,
+      ),
+    );
+    const hIcon =
+      customIcon !== 0n
+        ? customIcon
+        : BigInt(user32.symbols.LoadIconW(0n, IDI_APPLICATION));
+
+    const className = `BokyBotNodeTray_${process.pid}_${Date.now()}`;
+    const classNameBuf = encodeUtf16Z(className);
+    const windowTitleBuf = encodeUtf16Z("BokyBot Node");
+    const openVerbBuf = encodeUtf16Z("open");
+    const msgBuf = new Uint8Array(new ArrayBuffer(MSG_SIZE));
+    const ptBuf = new Uint8Array(new ArrayBuffer(8));
+    const ptView = new DataView(ptBuf.buffer);
+
+    const queue: QueuedWindowEvent[] = [];
+    let destroyed = false;
+    let iconAdded = false;
+    let iconRetryTicks = 0;
+    let currentTooltip = initialTooltip;
+    let menuOpen = false;
+    let hwnd = 0n;
+
+    const wndProc = new ffi.JSCallback(
+      (cbHwnd: bigint, msg: number, wParam: bigint, lParam: bigint): bigint => {
+        if (msg === WM_TRAYICON) {
+          queue.push({ kind: "tray", event: Number(lParam & 0xffffn) });
+          return 0n;
         }
-        user32.symbols.GetCursorPos(ptBuf);
-        const x = ptView.getInt32(0, true);
-        const y = ptView.getInt32(4, true);
-        user32.symbols.SetForegroundWindow(hwnd);
-        const chosen = Number(
-          user32.symbols.TrackPopupMenuEx(
-            hMenu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-            x,
-            y,
-            hwnd,
-            0n,
-          ),
+        if (wmTaskbarCreated !== 0 && msg === wmTaskbarCreated) {
+          iconAdded = false;
+          queue.push({ kind: "taskbar_created" });
+          return 0n;
+        }
+        if (
+          msg === WM_TIMER &&
+          wParam === BigInt(MENU_TIMEOUT_TIMER_ID) &&
+          menuOpen
+        ) {
+          // Dismiss an abandoned popup menu so TrackPopupMenuEx never stalls the event loop.
+          user32.symbols.EndMenu();
+          return 0n;
+        }
+        if (msg === WM_QUERYENDSESSION) {
+          return 1n;
+        }
+        if (msg === WM_ENDSESSION) {
+          if (wParam !== 0n) {
+            // Remove the tray icon synchronously before Windows terminates the process.
+            if (iconAdded && cbHwnd !== 0n) {
+              iconAdded = false;
+              const nid = encodeNotifyIconDataW({ hwnd: cbHwnd, flags: 0 });
+              shell32.symbols.Shell_NotifyIconW(NIM_DELETE, nid);
+            }
+            queue.push({ kind: "shutdown" });
+          }
+          return 0n;
+        }
+        if (msg === WM_CLOSE || msg === WM_DESTROY) {
+          queue.push({ kind: "shutdown" });
+          return 0n;
+        }
+        return BigInt(
+          user32.symbols.DefWindowProcW(cbHwnd, msg, wParam, lParam),
         );
-        // Documented KB135788 fix so subsequent menu opens dismiss properly on click-away.
-        user32.symbols.PostMessageW(hwnd, WM_NULL, 0n, 0n);
-        if (chosen > 0) {
-          handlers.onCommand(chosen);
+      },
+      { args: ["i64", "u32", "u64", "i64"], returns: "i64" },
+    );
+
+    const wndClassBuf = encodeWndClassExW({
+      wndProcPtr: BigInt(wndProc.ptr as unknown as number),
+      hInstance,
+      classNamePtr: BigInt(ffi.ptr(classNameBuf) as unknown as number),
+      hIcon,
+    });
+
+    const atom = Number(user32.symbols.RegisterClassExW(wndClassBuf));
+    if (atom === 0) {
+      wndProc.close();
+      if (customIcon !== 0n) user32.symbols.DestroyIcon(customIcon);
+      return null;
+    }
+
+    hwnd = BigInt(
+      user32.symbols.CreateWindowExW(
+        0,
+        classNameBuf,
+        windowTitleBuf,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0n,
+        0n,
+        hInstance,
+        0n,
+      ),
+    );
+    if (hwnd === 0n) {
+      user32.symbols.UnregisterClassW(classNameBuf, hInstance);
+      wndProc.close();
+      if (customIcon !== 0n) user32.symbols.DestroyIcon(customIcon);
+      return null;
+    }
+
+    const addIcon = (): boolean => {
+      if (destroyed) return false;
+      const nid = encodeNotifyIconDataW({
+        hwnd,
+        flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        callbackMessage: WM_TRAYICON,
+        hIcon,
+        tooltip: currentTooltip,
+      });
+      iconAdded = Number(shell32.symbols.Shell_NotifyIconW(NIM_ADD, nid)) !== 0;
+      return iconAdded;
+    };
+
+    addIcon();
+
+    const showContextMenu = (): void => {
+      if (destroyed || menuOpen) return;
+      menuOpen = true;
+      user32.symbols.SetTimer(
+        hwnd,
+        BigInt(MENU_TIMEOUT_TIMER_ID),
+        MENU_TIMEOUT_MS,
+        0n,
+      );
+      try {
+        const hMenu = BigInt(user32.symbols.CreatePopupMenu());
+        if (hMenu === 0n) return;
+        try {
+          const items = handlers.getMenuItems();
+          for (const item of items) {
+            if (item.kind === "separator") {
+              user32.symbols.AppendMenuW(hMenu, MF_SEPARATOR, 0n, null);
+            } else {
+              let flags = MF_STRING;
+              if (item.disabled) flags |= MF_GRAYED | MF_DISABLED;
+              if (item.checked) flags |= MF_CHECKED;
+              user32.symbols.AppendMenuW(
+                hMenu,
+                flags,
+                BigInt(item.id),
+                encodeUtf16Z(item.label),
+              );
+            }
+          }
+          user32.symbols.GetCursorPos(ptBuf);
+          const x = ptView.getInt32(0, true);
+          const y = ptView.getInt32(4, true);
+          user32.symbols.SetForegroundWindow(hwnd);
+          const chosen = Number(
+            user32.symbols.TrackPopupMenuEx(
+              hMenu,
+              TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+              x,
+              y,
+              hwnd,
+              0n,
+            ),
+          );
+          // Documented KB135788 fix so subsequent menu opens dismiss properly on click-away.
+          user32.symbols.PostMessageW(hwnd, WM_NULL, 0n, 0n);
+          if (chosen > 0) {
+            handlers.onCommand(chosen);
+          }
+        } finally {
+          user32.symbols.DestroyMenu(hMenu);
         }
       } finally {
-        user32.symbols.DestroyMenu(hMenu);
+        user32.symbols.KillTimer(hwnd, BigInt(MENU_TIMEOUT_TIMER_ID));
+        menuOpen = false;
       }
-    } finally {
-      menuOpen = false;
-    }
-  };
+    };
 
-  const pump = (): void => {
-    if (destroyed) return;
-    while (
-      Number(user32.symbols.PeekMessageW(msgBuf, 0n, 0, 0, PM_REMOVE)) !== 0
-    ) {
-      user32.symbols.TranslateMessage(msgBuf);
-      user32.symbols.DispatchMessageW(msgBuf);
-      if (destroyed) break;
-    }
-    if (destroyed || queue.length === 0) return;
-    const events = queue.splice(0);
-    for (const ev of events) {
-      if (destroyed) break;
-      if (ev.kind === "taskbar_created") {
-        addIcon();
-      } else if (ev.kind === "shutdown") {
-        handlers.onSystemShutdown();
-      } else if (ev.kind === "tray") {
-        if (ev.event === WM_RBUTTONUP || ev.event === WM_CONTEXTMENU) {
-          showContextMenu();
-        } else if (
-          ev.event === WM_LBUTTONDBLCLK ||
-          ev.event === WM_LBUTTONUP ||
-          ev.event === NIN_SELECT
+    const pump = (): void => {
+      if (destroyed) return;
+      try {
+        while (
+          Number(user32.symbols.PeekMessageW(msgBuf, 0n, 0, 0, PM_REMOVE)) !== 0
         ) {
-          handlers.onActivate();
+          user32.symbols.TranslateMessage(msgBuf);
+          user32.symbols.DispatchMessageW(msgBuf);
+          if (destroyed) break;
         }
+        if (destroyed) return;
+        // Retry transient Shell_NotifyIconW(NIM_ADD) logon failures until Explorer is ready.
+        if (!iconAdded) {
+          iconRetryTicks += 1;
+          if (iconRetryTicks >= ICON_RETRY_EVERY_TICKS) {
+            iconRetryTicks = 0;
+            addIcon();
+          }
+        }
+        if (queue.length === 0) return;
+        const events = queue.splice(0);
+        for (const ev of events) {
+          if (destroyed) break;
+          if (ev.kind === "taskbar_created") {
+            iconAdded = false;
+            addIcon();
+          } else if (ev.kind === "shutdown") {
+            handlers.onSystemShutdown();
+          } else if (ev.kind === "tray") {
+            if (ev.event === WM_RBUTTONUP || ev.event === WM_CONTEXTMENU) {
+              showContextMenu();
+            } else if (ev.event === WM_LBUTTONDBLCLK) {
+              handlers.onActivate();
+            }
+          }
+        }
+      } catch {
+        // Never allow an unhandled exception inside the timer pump to crash the process.
       }
-    }
-  };
+    };
 
-  const timer = setInterval(pump, PUMP_INTERVAL_MS);
+    const timer = setInterval(pump, PUMP_INTERVAL_MS);
 
-  return {
-    setTooltip(tooltip: string): void {
-      currentTooltip = tooltip;
-      if (destroyed) return;
-      const nid = encodeNotifyIconDataW({
-        hwnd,
-        flags: NIF_TIP,
-        tooltip,
-      });
-      shell32.symbols.Shell_NotifyIconW(NIM_MODIFY, nid);
-    },
-    showNotification(title: string, message: string): void {
-      if (destroyed) return;
-      const nid = encodeNotifyIconDataW({
-        hwnd,
-        flags: NIF_INFO,
-        infoTitle: title,
-        infoText: message,
-        infoFlags: NIIF_INFO,
-      });
-      shell32.symbols.Shell_NotifyIconW(NIM_MODIFY, nid);
-    },
-    openUrl(url: string): boolean {
-      if (!isSafeBrowserUrl(url)) return false;
-      const res = BigInt(
-        shell32.symbols.ShellExecuteW(
-          0n,
-          openVerbBuf,
-          encodeUtf16Z(url),
-          null,
-          null,
-          SW_SHOWNORMAL,
-        ),
-      );
-      return res > 32n;
-    },
-    openPath(filePath: string): boolean {
-      if (!isSafeLocalOpenPath(filePath)) return false;
-      const res = BigInt(
-        shell32.symbols.ShellExecuteW(
-          0n,
-          openVerbBuf,
-          encodeUtf16Z(filePath),
-          null,
-          null,
-          SW_SHOWNORMAL,
-        ),
-      );
-      return res > 32n;
-    },
-    destroy(): void {
+    const destroy = (): void => {
       if (destroyed) return;
       destroyed = true;
+      process.off("exit", onProcessExit);
       clearInterval(timer);
-      const nid = encodeNotifyIconDataW({ hwnd, flags: 0 });
-      shell32.symbols.Shell_NotifyIconW(NIM_DELETE, nid);
+      if (iconAdded) {
+        iconAdded = false;
+        const nid = encodeNotifyIconDataW({ hwnd, flags: 0 });
+        shell32.symbols.Shell_NotifyIconW(NIM_DELETE, nid);
+      }
       user32.symbols.DestroyWindow(hwnd);
       user32.symbols.UnregisterClassW(classNameBuf, hInstance);
       if (customIcon !== 0n) {
@@ -533,6 +561,73 @@ export function createNativeWin32TrayHost(
         customIcon = 0n;
       }
       wndProc.close();
-    },
-  };
+    };
+
+    const onProcessExit = (): void => {
+      destroy();
+    };
+    process.on("exit", onProcessExit);
+
+    return {
+      setTooltip(tooltip: string): void {
+        currentTooltip = tooltip;
+        if (destroyed) return;
+        if (!iconAdded) {
+          addIcon();
+          return;
+        }
+        const nid = encodeNotifyIconDataW({
+          hwnd,
+          flags: NIF_TIP,
+          tooltip,
+        });
+        shell32.symbols.Shell_NotifyIconW(NIM_MODIFY, nid);
+      },
+      showNotification(title: string, message: string): void {
+        if (destroyed) return;
+        if (!iconAdded) addIcon();
+        if (!iconAdded) return;
+        const nid = encodeNotifyIconDataW({
+          hwnd,
+          flags: NIF_INFO,
+          infoTitle: title,
+          infoText: message,
+          infoFlags: NIIF_INFO,
+        });
+        shell32.symbols.Shell_NotifyIconW(NIM_MODIFY, nid);
+      },
+      openUrl(url: string): boolean {
+        const safeHref = parseSafeBrowserUrl(url);
+        if (!safeHref) return false;
+        const res = BigInt(
+          shell32.symbols.ShellExecuteW(
+            0n,
+            openVerbBuf,
+            encodeUtf16Z(safeHref),
+            null,
+            null,
+            SW_SHOWNORMAL,
+          ),
+        );
+        return res > 32n;
+      },
+      openPath(filePath: string): boolean {
+        if (!isSafeLocalOpenPath(filePath)) return false;
+        const res = BigInt(
+          shell32.symbols.ShellExecuteW(
+            0n,
+            openVerbBuf,
+            encodeUtf16Z(filePath),
+            null,
+            null,
+            SW_SHOWNORMAL,
+          ),
+        );
+        return res > 32n;
+      },
+      destroy,
+    };
+  } catch {
+    return null;
+  }
 }

@@ -73,6 +73,30 @@ export interface PolicyOptions {
   uid?: number | undefined;
 }
 
+let cachedWin32IsAdmin: (() => boolean) | null | undefined;
+
+function loadWin32IsAdmin(): (() => boolean) | null {
+  if (cachedWin32IsAdmin !== undefined) return cachedWin32IsAdmin;
+  if (
+    process.platform !== "win32" ||
+    (process.arch !== "x64" && process.arch !== "arm64")
+  ) {
+    cachedWin32IsAdmin = null;
+    return cachedWin32IsAdmin;
+  }
+  try {
+    const ffi = require("bun:ffi") as typeof import("bun:ffi");
+    const shell32 = ffi.dlopen("shell32.dll", {
+      IsUserAnAdmin: { args: [], returns: "i32" },
+    });
+    cachedWin32IsAdmin = () => Number(shell32.symbols.IsUserAnAdmin()) !== 0;
+    return cachedWin32IsAdmin;
+  } catch {
+    cachedWin32IsAdmin = null;
+    return cachedWin32IsAdmin;
+  }
+}
+
 /**
  * Whether this process holds elevated privileges (root, or Administrator on Windows).
  * The *effective* uid decides what the process can do, so a setuid wrapper or a service
@@ -81,11 +105,16 @@ export interface PolicyOptions {
 export function isElevated(
   platform: NodeJS.Platform = process.platform,
   euid: number | undefined = process.geteuid?.(),
+  win32IsAdmin?: () => boolean,
 ): boolean {
   if (platform === "win32") {
-    // Windows has no cheap check; an elevated token would need `CheckTokenMembership`.
-    // Until then an Administrator run passes this guard (Windows is v2, D-11).
-    return false;
+    const check = win32IsAdmin ?? loadWin32IsAdmin();
+    if (!check) return false;
+    try {
+      return check();
+    } catch {
+      return false;
+    }
   }
   return euid === 0;
 }

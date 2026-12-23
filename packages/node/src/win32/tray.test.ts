@@ -9,6 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DeviceId, UserId } from "@bokybot/protocol";
+import { isCompiledMain } from "../device.ts";
 import type { DeviceIdentity } from "../identity.ts";
 import { fileLogger } from "../log.ts";
 import type { NodeExit, NodeState } from "../node.ts";
@@ -37,8 +38,9 @@ import {
 import { getBokyBotIconPng, isValidPng } from "./icon.ts";
 import {
   acquireSingleInstance,
-  ERROR_ALREADY_EXISTS,
   isSingleInstanceRunning,
+  WAIT_OBJECT_0,
+  WAIT_TIMEOUT,
   type Win32MutexNative,
   win32MutexName,
 } from "./single-instance.ts";
@@ -53,6 +55,7 @@ import {
   NIF_TIP,
   NIIF_INFO,
   NOTIFYICONDATAW_SIZE,
+  parseSafeBrowserUrl,
   type TrayHostHandlers,
   type Win32TrayHost,
   WM_TRAYICON,
@@ -64,6 +67,7 @@ import {
   formatTrayTooltip,
   hubWebUrl,
   MAX_TRAY_TOOLTIP_CHARS,
+  normalizeEnteredHubUrl,
   respawnArgsFor,
   TRAY_CMD_AUTOSTART,
   TRAY_CMD_OPEN_HUB,
@@ -161,9 +165,12 @@ describe("win32 icon & struct encoders", () => {
     expect(tip).not.toContain("\n");
   });
 
-  test("isSafeBrowserUrl enforces INV-18 and isSafeLocalOpenPath rejects control chars", () => {
+  test("isSafeBrowserUrl/parseSafeBrowserUrl enforces INV-18 and isSafeLocalOpenPath blocks UNC/relative/exe", () => {
     expect(isSafeBrowserUrl("https://bokybot.example.com/pair?code=ABC")).toBe(
       true,
+    );
+    expect(parseSafeBrowserUrl('https://bokybot.example.com/p?x="a b"')).toBe(
+      "https://bokybot.example.com/p?x=%22a%20b%22",
     );
     expect(isSafeBrowserUrl("http://127.0.0.1:8080/")).toBe(true);
     expect(isSafeBrowserUrl("http://localhost:8080/")).toBe(true);
@@ -173,10 +180,25 @@ describe("win32 icon & struct encoders", () => {
 
     const dir = makeTempDir();
     const log = join(dir, "node.log");
+    const exe = join(dir, "evil.exe");
     writeFileSync(log, "ok\n");
+    writeFileSync(exe, "MZ");
+    expect(isSafeLocalOpenPath(dir)).toBe(true);
     expect(isSafeLocalOpenPath(log)).toBe(true);
+    expect(isSafeLocalOpenPath(exe)).toBe(false);
+    expect(isSafeLocalOpenPath("relative.log")).toBe(false);
+    expect(isSafeLocalOpenPath("\\\\attacker\\share\\node.log")).toBe(false);
     expect(isSafeLocalOpenPath(join(dir, "missing.log"))).toBe(false);
     expect(isSafeLocalOpenPath(`${log}\n`)).toBe(false);
+  });
+
+  test("isCompiledMain recognizes Windows backslash Bun.main paths", () => {
+    expect(
+      isCompiledMain(
+        "B:\\~BUN\\root\\bokybot-node.exe",
+        "C:\\Users\\Alice\\Downloads\\bokybot-node-windows-x64.exe",
+      ),
+    ).toBe(true);
   });
 });
 
@@ -203,6 +225,9 @@ describe("tray state, tooltips, context menu & respawn args", () => {
     ).toBeLessThanOrEqual(MAX_TRAY_TOOLTIP_CHARS);
     expect(formatStatusHeader("connected", "ZorianaLaptop")).toBe(
       "Connected · ZorianaLaptop",
+    );
+    expect(formatStatusHeader("connected", "R&D Laptop")).toBe(
+      "Connected · R&&D Laptop",
     );
   });
 
@@ -284,9 +309,20 @@ describe("tray state, tooltips, context menu & respawn args", () => {
     );
     expect(hubWebUrl("http://192.168.1.10:8080")).toBeUndefined();
     expect(hubWebUrl("not-a-url")).toBeUndefined();
+
+    expect(
+      normalizeEnteredHubUrl("https://https://hub.example.com/devices#add"),
+    ).toBe("https://hub.example.com");
+    expect(normalizeEnteredHubUrl("hub.example.com")).toBe(
+      "https://hub.example.com",
+    );
+    expect(normalizeEnteredHubUrl("http://127.0.0.1:8080/login")).toBe(
+      "http://127.0.0.1:8080",
+    );
+    expect(normalizeEnteredHubUrl("http://192.168.1.10:8080")).toBeUndefined();
   });
 
-  test("respawnArgsFor preserves tray mode on Windows and strips --foreground", () => {
+  test("respawnArgsFor preserves tray mode on Windows, strips --foreground/--token, and keeps --home run", () => {
     expect(
       respawnArgsFor(["--hub", "https://hub.example.com"], {
         platform: "win32",
@@ -295,11 +331,24 @@ describe("tray state, tooltips, context menu & respawn args", () => {
     ).toEqual(["--hub", "https://hub.example.com", "--tray", "--respawn"]);
 
     expect(
-      respawnArgsFor(["run", "--foreground", "--tray", "--respawn"], {
-        platform: "win32",
-        trayMode: true,
-      }),
-    ).toEqual(["--tray", "--respawn"]);
+      respawnArgsFor(
+        [
+          "run",
+          "--home",
+          "run",
+          "--token",
+          "secret-tok",
+          "--token=secret2",
+          "--foreground",
+          "--tray",
+          "--respawn",
+        ],
+        {
+          platform: "win32",
+          trayMode: true,
+        },
+      ),
+    ).toEqual(["--home", "run", "--tray", "--respawn"]);
 
     expect(
       respawnArgsFor(["--hub", "https://hub.example.com", "--foreground"], {
@@ -338,11 +387,14 @@ describe("single-instance mutex guard", () => {
       createMutex: (name) => {
         const handle = nextHandle++;
         handles.set(handle, name);
-        if (active.has(name)) {
-          return { handle, lastError: ERROR_ALREADY_EXISTS };
-        }
+        return handle;
+      },
+      waitForSingleObject: (handle) => {
+        const name = handles.get(handle);
+        if (!name) return WAIT_TIMEOUT;
+        if (active.has(name)) return WAIT_TIMEOUT;
         active.add(name);
-        return { handle, lastError: 0 };
+        return WAIT_OBJECT_0;
       },
       openMutex: (name) => (active.has(name) ? nextHandle++ : 0n),
       releaseMutex: (handle) => {
@@ -866,13 +918,14 @@ describe("runWindowsTray lifecycle", () => {
     ]);
   });
 
-  test("self-update refreshes GUI helper, releases tray & mutex before respawning in tray mode", async () => {
+  test("self-update releases tray & mutex before respawning in tray mode", async () => {
     const dir = makeTempDir();
     const fakeTray = createFakeTrayHost();
     const node = createControllableNode();
     const events: string[] = [];
     const mutexNative: Win32MutexNative = {
-      createMutex: () => ({ handle: 55n, lastError: 0 }),
+      createMutex: () => 55n,
+      waitForSingleObject: () => WAIT_OBJECT_0,
       openMutex: () => 0n,
       releaseMutex: () => events.push("mutex_release"),
       closeHandle: () => events.push("mutex_close"),
@@ -899,9 +952,6 @@ describe("runWindowsTray lifecycle", () => {
       },
       loadIdentityFn: async () => fakeIdentity(),
       isAutoStartEnabledFn: async () => true,
-      refreshGuiHelperFn: async () => {
-        events.push("helper_refresh");
-      },
       createNode: async () => node.handle,
       respawn: (bin, args) => {
         events.push(`respawn:${bin}:${args.join(" ")}`);
@@ -914,11 +964,173 @@ describe("runWindowsTray lifecycle", () => {
     );
     expect(await runPromise).toBe(0);
     expect(events).toEqual([
-      "helper_refresh",
       "tray_destroy",
       "mutex_release",
       "mutex_close",
       "respawn:C:\\Users\\Alice\\AppData\\Local\\BokyBot\\bokybot-node.exe:--hub https://hub.example.com --tray --respawn",
     ]);
+  });
+
+  test("pairing retry re-prompts after mistyped Hub URL instead of locking into the broken URL", async () => {
+    const dir = makeTempDir();
+    const fakeTray = createFakeTrayHost();
+    const node = createControllableNode();
+    const prompts = ["https://typo.invalid", "hub.example.com"];
+    const triedHubs: string[] = [];
+    let saved: DeviceIdentity | null = null;
+
+    const runPromise = runWindowsTray({
+      home: join(dir, "home"),
+      hub: undefined,
+      argv: [],
+      env: { LOCALAPPDATA: dir },
+      platform: "win32",
+      execPath: join(dir, "BokyBot", "bokybot-node.exe"),
+      compiled: true,
+      logFilePath: join(dir, "logs", "bokybot-node.log"),
+      registerSignals: false,
+      singleInstanceOptions: { native: null },
+      createTrayHost: fakeTray.factory,
+      loadIdentityFn: async () => saved,
+      saveIdentityFn: async (_h, id) => {
+        saved = {
+          ...id,
+          deviceId: id.certificate.deviceId,
+          userId: id.certificate.userId,
+        };
+      },
+      promptHubUrlFn: async () => prompts.shift() ?? null,
+      joinHubFn: async (opts) => {
+        triedHubs.push(opts.hub);
+        if (opts.hub.includes("typo.invalid")) {
+          throw new Error("unreachable");
+        }
+        return fakeIdentity({ hub: opts.hub });
+      },
+      installBinaryFn: async (opts) => ({
+        installedPath: opts.targetPath,
+        copied: false,
+        relocated: false,
+      }),
+      isAutoStartEnabledFn: async () => false,
+      enableAutoStartFn: async () => ({ ok: true }),
+      runGuiSetupFn: async () => 0,
+      stopGuiHelperFn: async () => {},
+      createNode: async () => node.handle,
+      respawn: () => {},
+    });
+
+    await Bun.sleep(30);
+    expect(triedHubs).toEqual(["https://typo.invalid"]);
+
+    // Retry via tray menu: must prompt again and succeed with normalized https://hub.example.com.
+    fakeTray.handlers.onCommand(TRAY_CMD_PAIR);
+    await Bun.sleep(40);
+    expect(triedHubs).toEqual([
+      "https://typo.invalid",
+      "https://hub.example.com",
+    ]);
+    expect(node.started).toBe(true);
+
+    fakeTray.handlers.onCommand(TRAY_CMD_QUIT);
+    expect(await runPromise).toBe(0);
+  });
+
+  test("Quit while createNode is pending stops the stale handle instead of starting it", async () => {
+    const dir = makeTempDir();
+    const fakeTray = createFakeTrayHost();
+    const node = createControllableNode();
+    let resolveCreate!: (h: TrayNodeHandle) => void;
+    const createPromise = new Promise<TrayNodeHandle>((resolve) => {
+      resolveCreate = resolve;
+    });
+
+    const runPromise = runWindowsTray({
+      home: join(dir, "home"),
+      hub: "https://hub.example.com",
+      argv: [],
+      env: { LOCALAPPDATA: dir },
+      platform: "win32",
+      logFilePath: join(dir, "logs", "bokybot-node.log"),
+      registerSignals: false,
+      singleInstanceOptions: { native: null },
+      createTrayHost: fakeTray.factory,
+      loadIdentityFn: async () => fakeIdentity(),
+      isAutoStartEnabledFn: async () => true,
+      stopGuiHelperFn: async () => {},
+      createNode: async () => createPromise,
+      respawn: () => {},
+    });
+
+    await Bun.sleep(20);
+    fakeTray.handlers.onCommand(TRAY_CMD_QUIT);
+    resolveCreate(node.handle);
+    expect(await runPromise).toBe(0);
+    expect(node.started).toBe(false);
+    expect(node.stopped).toBe(true);
+  });
+
+  test("already-enrolled double-click from Downloads relocates to %LOCALAPPDATA%\\BokyBot", async () => {
+    const dir = makeTempDir();
+    const fakeTray = createFakeTrayHost();
+    const targetBin = join(dir, "BokyBot", "bokybot-node.exe");
+    const respawns: Array<{ bin: string; args: readonly string[] }> = [];
+
+    const code = await runWindowsTray({
+      home: join(dir, "home"),
+      hub: undefined,
+      argv: [],
+      env: { LOCALAPPDATA: dir },
+      platform: "win32",
+      execPath: join(dir, "Downloads", "bokybot-node-windows-x64.exe"),
+      compiled: true,
+      logFilePath: join(dir, "logs", "bokybot-node.log"),
+      registerSignals: false,
+      singleInstanceOptions: { native: null },
+      createTrayHost: fakeTray.factory,
+      loadIdentityFn: async () => fakeIdentity(),
+      isAutoStartEnabledFn: async () => false,
+      installBinaryFn: async (opts) => ({
+        installedPath: opts.targetPath,
+        copied: true,
+        relocated: true,
+      }),
+      enableAutoStartFn: async () => ({ ok: true }),
+      createNode: async () => {
+        throw new Error("should hand off before starting node");
+      },
+      respawn: (bin, args) => respawns.push({ bin, args }),
+    });
+
+    expect(code).toBe(0);
+    expect(respawns).toEqual([
+      { bin: targetBin, args: ["--tray", "--respawn"] },
+    ]);
+  });
+
+  test("falls back to headless run when tray host cannot initialize for an enrolled device", async () => {
+    const dir = makeTempDir();
+    const node = createControllableNode();
+
+    const runPromise = runWindowsTray({
+      home: join(dir, "home"),
+      hub: "https://hub.example.com",
+      argv: [],
+      env: { LOCALAPPDATA: dir },
+      platform: "win32",
+      logFilePath: join(dir, "logs", "bokybot-node.log"),
+      registerSignals: false,
+      singleInstanceOptions: { native: null },
+      createTrayHost: () => null,
+      loadIdentityFn: async () => fakeIdentity(),
+      isAutoStartEnabledFn: async () => true,
+      createNode: async () => node.handle,
+      respawn: () => {},
+    });
+
+    await Bun.sleep(20);
+    expect(node.started).toBe(true);
+    await node.handle.stop();
+    expect(await runPromise).toBe(0);
   });
 });
