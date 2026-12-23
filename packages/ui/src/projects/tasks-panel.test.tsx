@@ -354,7 +354,7 @@ describe("TasksPanel", () => {
     });
 
     rtl.fireEvent.click(q.getByText(checkinTask.title));
-    expect(q.getByText(/Next check-in /)).toBeTruthy();
+    expect(q.getAllByText(/Next check-in /).length).toBeGreaterThanOrEqual(1);
 
     // Select scheduled task -> Run now & 2-step Delete
     rtl.fireEvent.click(q.getByText(scheduledTask.title));

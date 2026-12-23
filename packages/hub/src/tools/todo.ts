@@ -1,5 +1,10 @@
 /** `todo` (DA-06): in-memory per-conversation plan; propagates taint of the writer (INV-10). */
-import { defineTool, type TrustSource } from "@bokybot/protocol";
+import {
+  type ConversationId,
+  defineTool,
+  type TrustSource,
+  type UserId,
+} from "@bokybot/protocol";
 import { z } from "zod";
 import { type HubTool, stripInvisible, toolError } from "./types.ts";
 
@@ -20,7 +25,7 @@ const WS_RE = /\s+/g;
 export const todoDef = defineTool({
   name: "todo",
   description:
-    "Keep the list of steps for what you are doing. `write` replaces the whole list, `list` reads it back. One item is one short line, in the order you will do it, with its status. The list is yours alone: it is not saved and the user does not see it, so never quote it as your answer.",
+    "Keep the list of steps for what you are doing. `write` replaces the whole list, `list` reads it back. One item is one short plain-English line, in the order you will do it, with its status. Never quote it as your final answer; in background tasks, step labels power the user's live progress bar, so keep them concise and free of secrets, raw commands, or file paths.",
   params: z.object({
     action: z.enum(["list", "write"]),
     items: z
@@ -53,7 +58,18 @@ const ok = (output: string, taint: readonly TrustSource[] = []) => ({
   ...(taint.length > 0 ? { taintSources: taint } : {}),
 });
 
-export function todoTool(options: { conversations?: number } = {}): HubTool {
+export interface TodoWriteEvent {
+  userId: UserId;
+  conversationId: ConversationId;
+  items: readonly TodoItem[];
+}
+
+export function todoTool(
+  options: {
+    conversations?: number;
+    onWrite?: (event: TodoWriteEvent) => void;
+  } = {},
+): HubTool {
   const limit = options.conversations ?? TODO_CONVERSATION_LIMIT;
   const lists = new Map<
     string,
@@ -107,7 +123,17 @@ export function todoTool(options: { conversations?: number } = {}): HubTool {
         : ctx.tainted
           ? ["model"]
           : [];
-      return ok(render(touch(key, { items, taint }).items), taint);
+      const saved = touch(key, { items, taint }).items;
+      try {
+        options.onWrite?.({
+          userId: ctx.userId,
+          conversationId: ctx.conversationId,
+          items: saved,
+        });
+      } catch {
+        // Progress listeners must never break the todo tool.
+      }
+      return ok(render(saved), taint);
     },
   };
 }

@@ -175,6 +175,11 @@ function tasksSection(
     lines.push(
       `You are running inside ${scope} (a background task thread). Execute the full investigation and work directly here${has("task_spawn") ? ` — do NOT call ${name("task_spawn")} to re-wrap this same request (only use ${name("task_spawn")} for a genuinely separate follow-up task)` : ""}.`,
       "Your final reply in this task thread is automatically reported back to the user in the chat where the task started, so finish with a brief, plain-English summary of the outcome that is easy to read on a phone — omit technical jargon, commit hashes, Docker/Podman image or rollback tags, file paths, line counts, migration numbers, internal IDs, and raw HTTP/JSON outputs unless the user explicitly asked for them.",
+      ...(has("todo")
+        ? [
+            `PROGRESS TRACKING: For multi-step work, call ${name("todo")} early with a short ordered checklist (3–8 steps) and update each step's status (\`in_progress\`, \`done\`) as you move through phases so the user's live task progress bar stays accurate.`,
+          ]
+        : []),
       ...(has("task_checkin")
         ? [
             `WAITING ON LONG JOBS: Never use a runtime-local timer/schedule tool or shell sleep loop to wait for long detached installs, builds, or copies (runtime timers die when a turn ends). Instead, call ${name("task_checkin")} (params: { delaySeconds?, note? }, default 300s / 5 min) and end your turn — the Hub wakes you automatically with 0 tokens spent waiting.`,

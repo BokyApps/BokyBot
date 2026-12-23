@@ -357,6 +357,15 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         projects.onRunEvent(event);
       } else if (event.type === "trace.step") {
         projects.onTraceStep(event.data.step);
+      } else if (
+        event.type === "approval.requested" ||
+        event.type === "approval.resolved" ||
+        event.type === "secret.requested" ||
+        event.type === "secret.resolved" ||
+        event.type === "browser.help" ||
+        event.type === "desktop.help"
+      ) {
+        projects.onTaskStateHint(event);
       } else if (event.type === "hub.settings.changed") {
         const next = event.data.settings.features.projects;
         if (next !== projectsEnabled) {
@@ -478,7 +487,10 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     ...externalAppTools,
     ...gatewayToolObjects,
     thinkTool,
-    todoTool(),
+    todoTool({
+      onWrite: ({ userId, conversationId, items }) =>
+        projects.onTodoWrite(userId, conversationId, items),
+    }),
     skillReadTool({ skills, recordUse: (name) => curator.recordUse(name) }),
     ...(recall ? [recall.tool] : []),
     vaultItems.tool,

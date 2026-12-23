@@ -23,6 +23,8 @@ export const TASKS_MAX = 200;
 export const TASK_TITLE_MAX = 200;
 export const TASK_PROMPT_MAX = 8_000;
 export const TASK_NOTE_MAX = 4_000;
+export const TASK_PROGRESS_STEPS_MAX = 20;
+export const TASK_PROGRESS_TEXT_MAX = 200;
 export const TASK_CHECKIN_MIN_SECONDS = 30;
 export const TASK_CHECKIN_DEFAULT_SECONDS = 300;
 export const TASK_CHECKIN_MAX_SECONDS = 86_400;
@@ -76,6 +78,60 @@ export const TaskAuthor = z.discriminatedUnion("kind", [
 ]);
 export type TaskAuthor = z.infer<typeof TaskAuthor>;
 
+export const TaskProgressMode = z.enum(["determinate", "indeterminate"]);
+export type TaskProgressMode = z.infer<typeof TaskProgressMode>;
+
+export const TaskProgressStepStatus = z.enum([
+  "pending",
+  "in_progress",
+  "done",
+]);
+export type TaskProgressStepStatus = z.infer<typeof TaskProgressStepStatus>;
+
+export const TaskProgressStep = z.object({
+  label: modelTextLine(TASK_PROGRESS_TEXT_MAX),
+  status: TaskProgressStepStatus,
+});
+export type TaskProgressStep = z.infer<typeof TaskProgressStep>;
+
+export const TaskProgressLiveState = z.enum([
+  "running",
+  "queued",
+  "waiting_approval",
+  "waiting_person",
+  "waiting_checkin",
+  "scheduled",
+  "stalled",
+  "completed",
+  "not_completed",
+  "failed",
+  "cancelled",
+  "idle",
+]);
+export type TaskProgressLiveState = z.infer<typeof TaskProgressLiveState>;
+
+/**
+ * Live, truthful progress telemetry for a background task.
+ * - `mode: "determinate"` when structured checklist steps exist (or on crisp 100% completion).
+ * - `mode: "indeterminate"` when no checklist exists yet (omits `percent` — never fabricated).
+ */
+export const TaskProgress = z.object({
+  mode: TaskProgressMode,
+  percent: z.number().int().min(0).max(100).optional(),
+  completedSteps: z.number().int().nonnegative(),
+  totalSteps: z.number().int().nonnegative(),
+  currentStepLabel: modelTextLine(TASK_PROGRESS_TEXT_MAX).optional(),
+  activeDetail: modelTextLine(TASK_PROGRESS_TEXT_MAX).optional(),
+  activityCount: z.number().int().nonnegative().optional(),
+  liveState: TaskProgressLiveState,
+  startedAt: Timestamp,
+  updatedAt: Timestamp,
+  nextCheckinAt: Timestamp.optional(),
+  stalled: z.boolean().optional(),
+  steps: z.array(TaskProgressStep).max(TASK_PROGRESS_STEPS_MAX).optional(),
+});
+export type TaskProgress = z.infer<typeof TaskProgress>;
+
 export const Task = z.object({
   tainted: z.boolean().optional(),
   taintSources: z.array(z.string()).optional(),
@@ -101,6 +157,7 @@ export const Task = z.object({
   activeBackupBrain: BotBrain.optional(),
   lastRunId: RunId.optional(),
   lastRunStatus: RunStatus.optional(),
+  progress: TaskProgress.optional(),
   createdBy: TaskAuthor,
   handedOffFromBotId: BotId.optional(),
   createdAt: Timestamp,

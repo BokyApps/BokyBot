@@ -82,6 +82,7 @@ import type { RuntimeSessionsRepo } from "../storage/runtime-sessions.ts";
 import type { UsersRepo } from "../storage/users.ts";
 import type { Clock } from "../storage/util.ts";
 import type { Emit, EventInput, EventStream } from "../stream/event-stream.ts";
+import type { TodoItem } from "../tools/todo.ts";
 import {
   evaluateTaskBrainGuardrail,
   formatTaskBrainsToolPayload,
@@ -97,6 +98,14 @@ import {
   type TaskInspection,
   type TaskListSummary,
 } from "./inspect.ts";
+import {
+  computeTaskProgress,
+  describeApprovalWaitingDetail,
+  describePersonWaitingDetail,
+  formatTaskProgressTag,
+  mapInspectLiveStateToProgress,
+  TaskProgressTracker,
+} from "./progress.ts";
 import {
   type ActiveSlotCounts,
   canLaneStart,
@@ -620,6 +629,7 @@ export function createProjectService(options: TaskServiceOptions) {
     Set<(cancelled?: boolean) => void>
   >();
   const reportedRuns = new Set<RunId>();
+  const progressTracker = new TaskProgressTracker();
   let timer: ReturnType<typeof setInterval> | undefined;
   let pruneTimer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
@@ -653,6 +663,164 @@ export function createProjectService(options: TaskServiceOptions) {
       if (meta.taskId === taskId) checkinRuns.delete(rid);
     }
   };
+  const inspectDeps = (at = now()) => ({
+    repo,
+    hasActiveRun: options.hasActiveRun,
+    desktopHelp: options.desktopHelp,
+    browserHelp: options.browserHelp,
+    stallThresholdMs: options.stallThresholdMs,
+    toolStallThresholdMs: options.toolStallThresholdMs,
+    ...(options.resolveProviderName
+      ? { resolveProviderName: options.resolveProviderName }
+      : {}),
+    now: at,
+  });
+
+  const ensureHydrated = (task: Task) => {
+    const existing = progressTracker.get(task.id);
+    if (existing?.hydrated) return existing;
+    const { rows, latestRunId } = repo.recentConversationTraceSteps(
+      task.userId,
+      task.conversationId,
+      120,
+    );
+    return progressTracker.hydrateFromTraceSteps(
+      task.id,
+      rows,
+      task.createdAt,
+      latestRunId,
+    );
+  };
+
+  const decorateTaskProgress = (
+    task: Task,
+    opts?: {
+      at?: number | undefined;
+      skipColdSettledHydration?: boolean | undefined;
+      existingSnap?: ReturnType<typeof inspectTaskSnapshot> | undefined;
+    },
+  ): Task => {
+    const at = opts?.at ?? now();
+    const cached = progressTracker.get(task.id);
+    const entry =
+      opts?.skipColdSettledHydration && task.state === "settled" && !cached
+        ? undefined
+        : ensureHydrated(task);
+
+    let liveState = mapInspectLiveStateToProgress(task, "settled");
+    let activeDetail: string | undefined;
+    let startedAt = entry?.startedAt ?? task.createdAt;
+    let updatedAt = task.settledAt ?? task.updatedAt;
+    let nextCheckinAt: number | undefined;
+    let stalled = false;
+
+    if (task.state === "working") {
+      const snap =
+        opts?.existingSnap ??
+        inspectTaskSnapshot(task, "", inspectDeps(at), {
+          includeDetails: false,
+        });
+      liveState = mapInspectLiveStateToProgress(task, snap.summary.liveState);
+      stalled = liveState === "stalled";
+      if (snap.inspection.run?.startedAt) {
+        const parsedStart = Date.parse(snap.inspection.run.startedAt);
+        if (Number.isFinite(parsedStart) && parsedStart > 0) {
+          startedAt = entry?.startedAt
+            ? Math.min(entry.startedAt, parsedStart)
+            : parsedStart;
+        }
+      }
+      const parsedLast = Date.parse(snap.inspection.lastActivityAt);
+      updatedAt = Math.max(
+        entry?.updatedAt ?? 0,
+        Number.isFinite(parsedLast) ? parsedLast : 0,
+        task.updatedAt,
+      );
+      if (liveState === "waiting_checkin" && task.checkinAt !== undefined) {
+        nextCheckinAt = task.checkinAt;
+      }
+      if (liveState === "waiting_approval") {
+        activeDetail = describeApprovalWaitingDetail(
+          snap.inspection.pendingApprovals.map((a) => a.tool),
+        );
+      } else if (liveState === "waiting_person") {
+        activeDetail = describePersonWaitingDetail(
+          snap.inspection.pendingPrompts.map((p) => p.kind),
+        );
+      } else if (liveState === "stalled") {
+        activeDetail = "No recent activity";
+      } else if (liveState === "running") {
+        activeDetail = entry?.activeDetail;
+      }
+    }
+
+    const computed = computeTaskProgress({
+      task,
+      liveState,
+      steps: entry?.steps ?? [],
+      stepActivityCount: entry?.stepActivityCount ?? 0,
+      activityCount: entry?.activityCount ?? 0,
+      activeDetail,
+      previous: entry
+        ? {
+            percent: entry.lastPercent,
+            structureKey: entry.structureKey,
+            completedSteps: entry.lastCompletedSteps,
+          }
+        : undefined,
+      startedAt,
+      updatedAt,
+      nextCheckinAt,
+      stalled,
+    });
+    if (entry) progressTracker.rememberComputed(task.id, computed);
+    return { ...task, progress: computed.progress };
+  };
+
+  const emitDecoratedTask = (
+    emit: Emit,
+    userId: UserId,
+    task: Task,
+    opts?: { at?: number | undefined },
+  ): Task => {
+    const decorated = decorateTaskProgress(task, opts);
+    if (decorated.progress) {
+      progressTracker.markEmitted(
+        decorated.id,
+        decorated.progress,
+        opts?.at ?? now(),
+      );
+    }
+    emit(userId, { type: "task.updated", data: { task: decorated } });
+    return decorated;
+  };
+
+  const broadcastLiveProgress = (
+    userId: UserId,
+    task: Task,
+    opts: {
+      immediate?: boolean | undefined;
+      force?: boolean | undefined;
+    } = {},
+  ): void => {
+    if (closed || !isFeatureEnabled()) return;
+    const at = now();
+    const withPos = attachQueuePosition(task);
+    const decorated = decorateTaskProgress(withPos, { at });
+    if (!decorated.progress) return;
+    if (
+      !progressTracker.shouldEmitLive(decorated.id, decorated.progress, at, {
+        immediate: opts.immediate === true,
+        force: opts.force === true,
+      })
+    ) {
+      return;
+    }
+    options.stream.commit((emit) => {
+      emit(userId, { type: "task.updated", data: { task: decorated } });
+    });
+  };
+
   const commitTask = (
     userId: UserId,
     taskId: TaskId,
@@ -664,7 +832,8 @@ export function createProjectService(options: TaskServiceOptions) {
       const next = mutate(cur);
       if (!next) return null;
       const saved = repo.update(userId, next);
-      if (saved) emit(userId, { type: "task.updated", data: { task: saved } });
+      if (saved)
+        return emitDecoratedTask(emit, userId, attachQueuePosition(saved));
       return saved;
     });
 
@@ -822,8 +991,7 @@ export function createProjectService(options: TaskServiceOptions) {
       });
       if (!queued) return null;
       const withPos = attachQueuePosition(queued);
-      emit(userId, { type: "task.updated", data: { task: withPos } });
-      return withPos;
+      return emitDecoratedTask(emit, userId, withPos);
     });
   };
 
@@ -1369,28 +1537,15 @@ export function createProjectService(options: TaskServiceOptions) {
         ...(state !== undefined ? { state } : {}),
         ...(botId !== undefined ? { botId } : {}),
       }),
-    );
+    ).map((t) => decorateTaskProgress(t, { skipColdSettledHydration: true }));
   };
 
   const getTask = (userId: UserId, actor: TaskAuthor, taskId: TaskId): Task => {
     assertAuthorizedActor(userId, actor);
     const task = repo.get(userId, taskId);
     if (!task) throw new RpcError(ErrorCode.NotFound, "Task not found");
-    return attachQueuePosition(task);
+    return decorateTaskProgress(attachQueuePosition(task));
   };
-
-  const inspectDeps = () => ({
-    repo,
-    hasActiveRun: options.hasActiveRun,
-    desktopHelp: options.desktopHelp,
-    browserHelp: options.browserHelp,
-    stallThresholdMs: options.stallThresholdMs,
-    toolStallThresholdMs: options.toolStallThresholdMs,
-    ...(options.resolveProviderName
-      ? { resolveProviderName: options.resolveProviderName }
-      : {}),
-    now: now(),
-  });
 
   const inspectTask = (
     userId: UserId,
@@ -1413,21 +1568,50 @@ export function createProjectService(options: TaskServiceOptions) {
     actor: TaskAuthor,
     input: ListTasksInput = {},
   ): Array<{ task: Task; summary: TaskListSummary }> => {
-    const tasks = listTasks(userId, actor, input);
-    if (tasks.length === 0) return [];
-    const deps = inspectDeps();
+    assertAuthorizedActor(userId, actor);
+    const state =
+      input.state === undefined
+        ? undefined
+        : parseField(Task.shape.state, input.state, "task state");
+    const botId =
+      input.botId === undefined
+        ? undefined
+        : parseField(Task.shape.botId, input.botId, "botId");
+    const rawTasks = attachQueuePositions(
+      repo.list(userId, {
+        ...(state !== undefined ? { state } : {}),
+        ...(botId !== undefined ? { botId } : {}),
+      }),
+    );
+    if (rawTasks.length === 0) return [];
+    const at = now();
+    const deps = inspectDeps(at);
     const botNames = new Map(
       options.bots.list(userId).map((b) => [b.id, b.name]),
     );
-    return tasks.map((task) => ({
-      task,
-      summary: inspectTaskSnapshot(
-        task,
-        botNames.get(task.botId) ?? task.botId,
+    return rawTasks.map((rawTask) => {
+      const snap = inspectTaskSnapshot(
+        rawTask,
+        botNames.get(rawTask.botId) ?? rawTask.botId,
         deps,
         { includeDetails: false },
-      ).summary,
-    }));
+      );
+      const task = decorateTaskProgress(rawTask, {
+        at,
+        skipColdSettledHydration: true,
+        existingSnap: snap,
+      });
+      const summary = {
+        ...snap.summary,
+        ...(task.progress
+          ? (() => {
+              const tag = formatTaskProgressTag(task.progress);
+              return tag ? { progressSummary: tag } : {};
+            })()
+          : {}),
+      };
+      return { task, summary };
+    });
   };
 
   const createTask = async (
@@ -1515,8 +1699,7 @@ export function createProjectService(options: TaskServiceOptions) {
         createdAt: at,
         updatedAt: at,
       });
-      emit(userId, { type: "task.updated", data: { task } });
-      return task;
+      return emitDecoratedTask(emit, userId, task, { at });
     });
     return scheduledAt === undefined || scheduledAt <= now()
       ? requestTaskRun(userId, saved, saved.prompt, {
@@ -1683,8 +1866,11 @@ export function createProjectService(options: TaskServiceOptions) {
       }
       const persisted = repo.update(userId, next);
       if (!persisted) throw new RpcError(ErrorCode.NotFound, "Task not found");
-      const decorated = attachQueuePosition(persisted);
-      emit(userId, { type: "task.updated", data: { task: decorated } });
+      const decorated = emitDecoratedTask(
+        emit,
+        userId,
+        attachQueuePosition(persisted),
+      );
       return { current, saved: decorated };
     });
     if (nextState === "settled") {
@@ -1820,8 +2006,7 @@ export function createProjectService(options: TaskServiceOptions) {
         data: { conversation: updatedConv },
       });
       emit(userId, { type: "message.created", data: { message: boundaryMsg } });
-      emit(userId, { type: "task.updated", data: { task: saved } });
-      return saved;
+      return emitDecoratedTask(emit, userId, saved, { at });
     });
     clearKeepOpenForTask(updated.id);
     clearCheckinTrackingForTask(updated.id);
@@ -2246,6 +2431,7 @@ export function createProjectService(options: TaskServiceOptions) {
 
   const removeTask = (current: Task): boolean => {
     stopTaskWork(current);
+    progressTracker.delete(current.id);
     if (
       !options.stream.deleteConversation(current.userId, current.conversationId)
     )
@@ -2440,6 +2626,12 @@ export function createProjectService(options: TaskServiceOptions) {
         else delete next.outcome;
       }
       if (event.type === "run.started") {
+        if (reopened) {
+          progressTracker.resetForReopen(latest.id, run.startedAt);
+        } else {
+          ensureHydrated(latest);
+          progressTracker.recordRunStarted(latest.id, run.startedAt);
+        }
         delete next.scheduledAt;
         delete next.queuedAt;
         clearCheckinFields(next, run.trigger === "user");
@@ -2734,7 +2926,7 @@ export function createProjectService(options: TaskServiceOptions) {
           backupErrorRetries.set(saved.id, nextBackupRetryCount);
         }
       }
-      emit(run.userId, { type: "task.updated", data: { task: saved } });
+      emitDecoratedTask(emit, run.userId, saved, { at: saved.updatedAt });
       const waitingForCheckin =
         (run.status === "succeeded" || run.status === "failed") &&
         saved.state === "working" &&
@@ -2830,18 +3022,50 @@ export function createProjectService(options: TaskServiceOptions) {
     }
   };
 
+  const onTodoWrite = (
+    userId: UserId,
+    conversationId: ConversationId,
+    items: readonly TodoItem[],
+  ): void => {
+    if (closed || !isFeatureEnabled()) return;
+    const cur = repo.getByConversation(userId, conversationId);
+    if (!cur || cur.state !== "working") return;
+    ensureHydrated(cur);
+    const at = now();
+    const res = progressTracker.recordChecklist(cur.id, items, at);
+    if (res.changed) {
+      broadcastLiveProgress(userId, cur, { immediate: true });
+    }
+  };
+
   const onTraceStep = (step: TraceStep): void => {
+    if (closed || !isFeatureEnabled()) return;
+    const cur = repo.getByConversation(step.userId, step.conversationId);
+    if (!cur) return;
+
+    if (cur.state === "working") {
+      const at = now();
+      const entryBefore = ensureHydrated(cur);
+      const wasFirstActivity = entryBefore.activityCount === 0;
+      const recorded = progressTracker.recordTraceStep(cur.id, step, at);
+      if (recorded.checklistChanged) {
+        broadcastLiveProgress(step.userId, cur, { immediate: true });
+      } else if (recorded.activityChanged) {
+        broadcastLiveProgress(step.userId, cur, {
+          immediate: wasFirstActivity,
+        });
+      }
+    }
+
     if (
-      closed ||
       step.kind !== "tool_result" ||
       step.status === "cancelled" ||
       step.status === "denied"
     ) {
       return;
     }
-    const cur = repo.getByConversation(step.userId, step.conversationId);
     if (
-      cur?.state !== "working" ||
+      cur.state !== "working" ||
       (cur.stallRecoveries ?? 0) === 0 ||
       cur.lastRunId === undefined
     ) {
@@ -2904,8 +3128,7 @@ export function createProjectService(options: TaskServiceOptions) {
         const next: Task = { ...latest };
         delete next.stallRecoveries;
         const saved = repo.update(latest.userId, next);
-        if (saved)
-          emit(latest.userId, { type: "task.updated", data: { task: saved } });
+        if (saved) emitDecoratedTask(emit, latest.userId, saved);
       }
     });
   };
@@ -2991,6 +3214,33 @@ export function createProjectService(options: TaskServiceOptions) {
     });
   };
 
+  const onTaskStateHint = (event: Event | EventInput): void => {
+    if (closed || !isFeatureEnabled()) return;
+    let userId: UserId | undefined;
+    let conversationId: ConversationId | undefined;
+    if (
+      event.type === "approval.requested" ||
+      event.type === "approval.resolved"
+    ) {
+      userId = event.data.approval.userId;
+      conversationId = event.data.approval.conversationId;
+    } else if (
+      event.type === "secret.requested" ||
+      event.type === "secret.resolved"
+    ) {
+      userId = event.data.request.userId;
+      conversationId = event.data.request.conversationId;
+    } else if (event.type === "browser.help" || event.type === "desktop.help") {
+      userId = event.data.help.userId;
+      conversationId = event.data.help.conversationId;
+    } else {
+      return;
+    }
+    const cur = repo.getByConversation(userId, conversationId);
+    if (!cur || cur.state !== "working") return;
+    broadcastLiveProgress(userId, cur, { force: true });
+  };
+
   const canResume = (task: Task): boolean => {
     const user = options.users.get(task.userId);
     if (!user || user.disabled) return false;
@@ -3011,8 +3261,7 @@ export function createProjectService(options: TaskServiceOptions) {
     const next: Task = { ...task, lastRunStatus: ended.status };
     if (clearCheckin) clearCheckinFields(next, false);
     const saved = repo.update(ended.userId, next);
-    if (saved)
-      emit(ended.userId, { type: "task.updated", data: { task: saved } });
+    if (saved) emitDecoratedTask(emit, ended.userId, saved);
   };
 
   const sweepOrphanedRuns = (at: number): ReadonlySet<RunId> => {
@@ -3426,6 +3675,29 @@ export function createProjectService(options: TaskServiceOptions) {
       );
     }
     drainQueue();
+    // Emit live stalled progress transitions for running tasks so the UI never looks silently frozen.
+    try {
+      for (const activeTask of repo.listActiveHubWide()) {
+        if (activeTask.state !== "working") continue;
+        const prevEmittedStalled =
+          progressTracker.get(activeTask.id)?.lastEmittedStalled === true;
+        const decorated = decorateTaskProgress(activeTask, { at });
+        const nowStalled = decorated.progress?.stalled === true;
+        if (decorated.progress && nowStalled !== prevEmittedStalled) {
+          progressTracker.markEmitted(activeTask.id, decorated.progress, at);
+          options.stream.commit((emit) => {
+            emit(activeTask.userId, {
+              type: "task.updated",
+              data: { task: decorated },
+            });
+          });
+        }
+      }
+    } catch (err) {
+      options.logger?.warn("task stall progress check failed", {
+        error: err instanceof Error ? err.name : "unknown",
+      });
+    }
   };
 
   const pruneSettled = (): Task[] => {
@@ -3628,7 +3900,9 @@ export function createProjectService(options: TaskServiceOptions) {
     deleteTask,
     onRunEvent,
     onTraceStep,
+    onTodoWrite,
     onInteractiveEvent,
+    onTaskStateHint,
     onRunSettled,
     onCleanShutdown,
     tick,
@@ -3668,6 +3942,7 @@ export function createProjectService(options: TaskServiceOptions) {
       dispatchingSlots.clear();
       trackedActiveTasks.clear();
       queuedRetryAfter.clear();
+      progressTracker.clear();
       return Promise.allSettled([...pending]).then(() => undefined);
     },
     beforeBotDelete(botId: BotId) {

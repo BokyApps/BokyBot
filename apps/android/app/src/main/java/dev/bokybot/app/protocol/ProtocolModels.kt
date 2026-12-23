@@ -443,6 +443,29 @@ data class Device(
 )
 
 @Serializable
+data class TaskProgressStep(
+  val label: String,
+  val status: String,
+)
+
+@Serializable
+data class TaskProgress(
+  val mode: String,
+  val percent: Int? = null,
+  val completedSteps: Int = 0,
+  val totalSteps: Int = 0,
+  val currentStepLabel: String? = null,
+  val activeDetail: String? = null,
+  val activityCount: Int? = null,
+  val liveState: String = "idle",
+  val startedAt: Long = 0L,
+  val updatedAt: Long = 0L,
+  val nextCheckinAt: Long? = null,
+  val stalled: Boolean? = null,
+  val steps: List<TaskProgressStep>? = null,
+)
+
+@Serializable
 data class Task(
   val id: String,
   val userId: String = "",
@@ -460,6 +483,7 @@ data class Task(
   val stallRecoveries: Int = 0,
   val lastRunId: String? = null,
   val lastRunStatus: String? = null,
+  val progress: TaskProgress? = null,
   val handedOffFromBotId: String? = null,
   val tainted: Boolean? = null,
   val taintSources: List<String>? = null,

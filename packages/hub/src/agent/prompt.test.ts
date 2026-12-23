@@ -967,6 +967,16 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(swarmPrompt).toContain('outcome: "not_completed"');
     expect(swarmPrompt).toContain('"Task could not be completed:"');
     expect(swarmPrompt).toContain("Swarm mode is enabled");
+    expect(swarmPrompt).not.toContain("PROGRESS TRACKING");
+
+    const todoTaskPrompt = buildSystemPrompt({
+      bot,
+      devices,
+      tools: ["todo", "task_checkin", "task_settle"],
+      taskContext: { taskId, allowSwarm: true },
+    });
+    expect(todoTaskPrompt).toContain("PROGRESS TRACKING");
+    expect(todoTaskPrompt).toContain("call todo early");
 
     const singleRuntime = buildRuntimeInstructions({
       bot,

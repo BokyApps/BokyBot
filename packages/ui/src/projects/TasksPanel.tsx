@@ -29,6 +29,7 @@ import { useImmersivePane } from "../shell/immersive-pane.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import type { SecretAnswer } from "../vault/SecretCard.tsx";
 import { TaskCreateDialog, type TaskCreateInput } from "./TaskCreateDialog.tsx";
+import { TaskProgressBar } from "./TaskProgressBar.tsx";
 import { TaskThreadPane } from "./TaskThreadPane.tsx";
 import {
   compareScheduled,
@@ -378,23 +379,39 @@ export function TasksPanel({
 
   const botNameOf = (id: BotId) => bots.find((b) => b.id === id)?.name;
 
-  const attentionConvs = useMemo(() => {
-    const set = new Set<string>();
+  const { attentionConvs, approvalConvs, personConvs } = useMemo(() => {
+    const attention = new Set<string>();
+    const approvals = new Set<string>();
+    const person = new Set<string>();
     for (const a of allApprovals) {
-      if (a.status === "pending") set.add(a.conversationId);
+      if (a.status === "pending") {
+        attention.add(a.conversationId);
+        approvals.add(a.conversationId);
+      }
     }
     for (const r of allSecretRequests) {
-      if (r.status === "pending") set.add(r.conversationId);
+      if (r.status === "pending") {
+        attention.add(r.conversationId);
+        person.add(r.conversationId);
+      }
     }
     for (const h of allBrowserHelps) {
       if (h.status === "waiting" || h.status === "watching") {
-        set.add(h.conversationId);
+        attention.add(h.conversationId);
+        person.add(h.conversationId);
       }
     }
     for (const h of allDesktopHelps) {
-      if (h.status === "waiting") set.add(h.conversationId);
+      if (h.status === "waiting") {
+        attention.add(h.conversationId);
+        person.add(h.conversationId);
+      }
     }
-    return set;
+    return {
+      attentionConvs: attention,
+      approvalConvs: approvals,
+      personConvs: person,
+    };
   }, [allApprovals, allSecretRequests, allBrowserHelps, allDesktopHelps]);
 
   const latestRunForTask = (t: Task): Run | undefined => {
@@ -640,6 +657,19 @@ export function TasksPanel({
                 </span>
               )}
             </div>
+            {isWorking && !isScheduled ? (
+              <div className="w-full min-w-0 ps-4">
+                <TaskProgressBar
+                  task={t}
+                  latestRun={latestRun}
+                  needsApproval={approvalConvs.has(t.conversationId)}
+                  needsPerson={personConvs.has(t.conversationId)}
+                  variant="compact"
+                  decorative
+                  clock={clock}
+                />
+              </div>
+            ) : null}
           </button>
 
           {onUpdateTask ? (

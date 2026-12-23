@@ -85,6 +85,7 @@ export interface TaskRunSnapshot {
 
 export interface TaskTraceStepRow {
   id: string;
+  runId?: RunId | undefined;
   index: number;
   kind: string;
   startedAt: number;
@@ -723,6 +724,81 @@ export function tasksRepo(db: Database) {
           endedAt: r.ended_at ?? undefined,
           data: parseJsonObject(r.data),
         }));
+    },
+    /**
+     * Recent trace steps across the latest runs of a task conversation, using the indexed
+     * `(user_id, conversation_id)` runs lookup + `(user_id, run_id, step_index)` trace_steps index
+     * (avoids unindexed full-table scans), plus the latest checklist tool call even if older than `limit`.
+     */
+    recentConversationTraceSteps(
+      userId: UserId,
+      conversationId: ConversationId,
+      limit = 120,
+    ): { rows: TaskTraceStepRow[]; latestRunId: RunId | undefined } {
+      const cap = pageSize(limit, 120, 250);
+      const runRows = db
+        .query<{ id: string }, [string, string]>(
+          "SELECT id FROM runs WHERE user_id = ? AND conversation_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 6",
+        )
+        .all(userId, conversationId);
+      if (runRows.length === 0) {
+        return { rows: [], latestRunId: undefined };
+      }
+      const latestRunId = runRows[0]?.id as RunId | undefined;
+      const runIds = runRows.map((r) => r.id);
+      const placeholders = runIds.map(() => "?").join(", ");
+
+      type RawStepRow = {
+        rid: number;
+        id: string;
+        run_id: string;
+        step_index: number;
+        kind: string;
+        started_at: number;
+        ended_at: number | null;
+        data: string;
+      };
+
+      const recentRaw = db
+        .query<RawStepRow, (string | number)[]>(
+          `SELECT rowid AS rid, id, run_id, step_index, kind, started_at, ended_at, data
+           FROM trace_steps
+           WHERE user_id = ? AND run_id IN (${placeholders}) AND kind IN ('tool_call', 'tool_result')
+           ORDER BY rowid DESC
+           LIMIT ?`,
+        )
+        .all(userId, ...runIds, cap);
+
+      const latestChecklistRaw = db
+        .query<RawStepRow, string[]>(
+          `SELECT rowid AS rid, id, run_id, step_index, kind, started_at, ended_at, data
+           FROM trace_steps
+           WHERE user_id = ? AND run_id IN (${placeholders}) AND kind = 'tool_call'
+             AND json_extract(data, '$.tool') IN ('todo', 'mcp_hub_todo', 'TodoWrite', 'update_steps', 'write_todos', 'runtime_other')
+           ORDER BY rowid DESC
+           LIMIT 20`,
+        )
+        .all(userId, ...runIds);
+
+      const byId = new Map<string, RawStepRow>();
+      for (const row of recentRaw) byId.set(row.id, row);
+      for (const row of latestChecklistRaw) {
+        if (!byId.has(row.id)) byId.set(row.id, row);
+      }
+
+      const ordered = [...byId.values()].sort((a, b) => a.rid - b.rid);
+      return {
+        latestRunId,
+        rows: ordered.map((r) => ({
+          id: r.id,
+          runId: r.run_id as RunId,
+          index: r.step_index,
+          kind: r.kind,
+          startedAt: r.started_at,
+          endedAt: r.ended_at ?? undefined,
+          data: parseJsonObject(r.data),
+        })),
+      };
     },
     /** Latest substantive step timestamp (ignores periodic Hub progress-check notes). */
     lastSubstantiveStepAt(userId: UserId, runId: RunId): number | null {

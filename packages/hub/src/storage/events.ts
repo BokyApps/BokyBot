@@ -73,7 +73,10 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
         : { owner: a.userId, conversationId: a.conversationId };
     }
     case "task.updated":
-      return { owner: e.data.task.userId };
+      return {
+        owner: e.data.task.userId,
+        conversationId: e.data.task.conversationId,
+      };
     case "task.deleted":
       return { owner: e.data.userId };
     case "bot.changed":

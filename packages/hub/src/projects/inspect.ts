@@ -10,6 +10,7 @@ import {
   type Task,
   type TaskId,
   type TaskOutcome,
+  type TaskProgress,
   type TaskState,
   type UserId,
 } from "@bokybot/protocol";
@@ -18,6 +19,7 @@ import {
   isAutoRecoveryPrompt,
 } from "../agent/error-recovery.ts";
 import { stripInvisible } from "../tools/types.ts";
+import { formatTaskProgressTag } from "./progress.ts";
 import { effectiveTaskLane } from "./queue.ts";
 import type { TasksRepo, TaskTraceStepRow } from "./repo.ts";
 
@@ -91,6 +93,7 @@ export interface TaskInspection {
   errorRecoveries: number;
   brainOverride?: string;
   activeBackupBrain?: string;
+  progress?: TaskProgress;
   run?: {
     runId: RunId;
     status: RunStatus;
@@ -122,6 +125,7 @@ export interface TaskListSummary {
   stallDetail?: string;
   brainOverride?: string;
   activeBackupBrain?: string;
+  progressSummary?: string;
 }
 
 export interface DesktopHelpLookup {
@@ -633,6 +637,7 @@ export function inspectTaskSnapshot(
     ...(activeBackupBrainLabel
       ? { activeBackupBrain: activeBackupBrainLabel }
       : {}),
+    ...(task.progress ? { progress: task.progress } : {}),
     ...(latestRun
       ? {
           run: {
@@ -678,6 +683,7 @@ export function inspectTaskSnapshot(
     ...(latestAssistantMessage ? { latestAssistantMessage } : {}),
   };
 
+  const progressSummary = formatTaskProgressTag(task.progress);
   const summary: TaskListSummary = {
     liveState,
     idleSeconds,
@@ -689,6 +695,7 @@ export function inspectTaskSnapshot(
     ...(activeBackupBrainLabel
       ? { activeBackupBrain: activeBackupBrainLabel }
       : {}),
+    ...(progressSummary ? { progressSummary } : {}),
   };
 
   return { inspection, summary };
@@ -748,5 +755,8 @@ export function formatTaskListLine(
   }
   const brainNote =
     brainParts.length > 0 ? ` | brain: ${brainParts.join(" ")}` : "";
-  return `- ${task.id} [${task.state}] (${statusTag}) ${stripInvisible(task.title)} | bot: ${botLabel} (${task.botId}) | thread: ${task.conversationId}${brainNote}${from}`;
+  const progressNote = summary.progressSummary
+    ? ` | progress: ${summary.progressSummary}`
+    : "";
+  return `- ${task.id} [${task.state}] (${statusTag}) ${stripInvisible(task.title)} | bot: ${botLabel} (${task.botId}) | thread: ${task.conversationId}${progressNote}${brainNote}${from}`;
 }

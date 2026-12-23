@@ -32,6 +32,7 @@ import {
   screenSessionKey,
   screenSessionMinutesLeft,
 } from "../devices/ScreenSessionNotice.tsx";
+import { TaskProgressBar } from "../projects/TaskProgressBar.tsx";
 import { QuarantineCard } from "../quarantine/QuarantineCard.tsx";
 import { visible } from "../shared/text.ts";
 import { SecretCard, secretLeavesNoCard } from "../vault/SecretCard.tsx";
@@ -54,12 +55,20 @@ function deviceOf(
 
 function TaskCardFrame({
   task,
+  latestRun,
+  needsApproval,
+  needsPerson,
+  now,
   bots,
   currentBotId,
   onOpenTask,
   children,
 }: {
   task: Task;
+  latestRun?: Run | undefined;
+  needsApproval?: boolean | undefined;
+  needsPerson?: boolean | undefined;
+  now: number;
   bots: readonly Bot[];
   currentBotId: Bot["id"] | undefined;
   onOpenTask: ((taskId: TaskId) => void) | undefined;
@@ -100,6 +109,16 @@ function TaskCardFrame({
             Open task →
           </button>
         ) : null}
+      </div>
+      <div className="px-1">
+        <TaskProgressBar
+          task={task}
+          latestRun={latestRun}
+          needsApproval={needsApproval}
+          needsPerson={needsPerson}
+          variant="compact"
+          clock={() => now}
+        />
       </div>
       {children}
     </div>
@@ -200,12 +219,21 @@ export function FlowCards({
   const wrapTaskCard = (
     conversationId: ConversationId | undefined,
     card: ReactNode,
+    hint?: { needsApproval?: boolean; needsPerson?: boolean },
   ): ReactNode => {
     const task = mirroredTaskFor(conversationId);
     if (!task) return card;
+    const latestRun =
+      task.lastRunId && runs && Object.hasOwn(runs, task.lastRunId)
+        ? runs[task.lastRunId]
+        : undefined;
     return (
       <TaskCardFrame
         task={task}
+        latestRun={latestRun}
+        needsApproval={hint?.needsApproval}
+        needsPerson={hint?.needsPerson}
+        now={now}
         bots={bots}
         currentBotId={currentBotId}
         onOpenTask={onOpenTask}
@@ -246,6 +274,7 @@ export function FlowCards({
                   // only reports what it was told to.
                   onRespond={onApproval}
                 />,
+                { needsApproval: true },
               )}
             </div>
           </li>
@@ -275,6 +304,7 @@ export function FlowCards({
                   }
                   {...(onTakeOver ? { onTakeOver } : {})}
                 />,
+                { needsPerson: true },
               )}
             </div>
           </li>
@@ -307,6 +337,7 @@ export function FlowCards({
                   {...(onDesktopOpen ? { onOpen: onDesktopOpen } : {})}
                   {...(onDesktopDone ? { onDone: onDesktopDone } : {})}
                 />,
+                { needsPerson: true },
               )}
             </div>
           </li>
@@ -381,7 +412,11 @@ export function FlowCards({
                   : "w-full min-w-0 max-w-[88%] md:max-w-[72%]"
               }
             >
-              {noCard ? card : wrapTaskCard(request.conversationId, card)}
+              {noCard
+                ? card
+                : wrapTaskCard(request.conversationId, card, {
+                    needsPerson: request.status === "pending",
+                  })}
             </div>
           </li>
         );

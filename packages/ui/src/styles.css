@@ -1348,10 +1348,13 @@ dialog::backdrop {
   }
 }
 
-/* Granular Hub update progress bar: GPU-only clip-path/transform/opacity animations. */
+/* Granular HUD progress bars (Hub update + background tasks): GPU-only clip-path/transform/opacity animations. */
 .update-progress-clip {
   transition: clip-path 280ms cubic-bezier(0.23, 1, 0.32, 1);
   will-change: clip-path;
+}
+[dir="rtl"] .update-progress-clip {
+  transform: scaleX(-1);
 }
 .update-progress-fill {
   transform-origin: left center;
@@ -1371,6 +1374,10 @@ dialog::backdrop {
   transform: translateX(-120%);
   will-change: transform;
 }
+.progress-indeterminate-bar {
+  opacity: 0.45;
+  will-change: transform;
+}
 .update-progress-dot-ring {
   transform-origin: center;
   will-change: transform, opacity;
@@ -1378,6 +1385,19 @@ dialog::backdrop {
 @media (prefers-reduced-motion: no-preference) {
   .update-progress-sheen-active {
     animation: update-progress-sheen-sweep 1.9s linear infinite;
+  }
+  .progress-indeterminate-bar-active {
+    opacity: 1;
+    transform-origin: left center;
+    transform: translateX(-36%) scaleX(0.34);
+    animation: progress-indeterminate-sweep 1.65s cubic-bezier(0.4, 0, 0.2, 1)
+      infinite;
+  }
+  [dir="rtl"] .progress-indeterminate-bar-active {
+    transform-origin: right center;
+    transform: translateX(36%) scaleX(0.34);
+    animation: progress-indeterminate-sweep-rtl 1.65s
+      cubic-bezier(0.4, 0, 0.2, 1) infinite;
   }
   .update-progress-dot-ring-active {
     animation: update-progress-dot-ping 1.6s cubic-bezier(0.23, 1, 0.32, 1)
@@ -1390,6 +1410,28 @@ dialog::backdrop {
   }
   100% {
     transform: translateX(220%);
+  }
+}
+@keyframes progress-indeterminate-sweep {
+  0% {
+    transform: translateX(-36%) scaleX(0.34);
+  }
+  50% {
+    transform: translateX(27%) scaleX(0.46);
+  }
+  100% {
+    transform: translateX(102%) scaleX(0.34);
+  }
+}
+@keyframes progress-indeterminate-sweep-rtl {
+  0% {
+    transform: translateX(36%) scaleX(0.34);
+  }
+  50% {
+    transform: translateX(-27%) scaleX(0.46);
+  }
+  100% {
+    transform: translateX(-102%) scaleX(0.34);
   }
 }
 @keyframes update-progress-dot-ping {
@@ -1410,8 +1452,15 @@ dialog::backdrop {
   .bot-speaking-bars > span,
   .message-jump-highlight,
   .update-progress-sheen,
+  .progress-indeterminate-bar,
+  [dir="rtl"] .progress-indeterminate-bar,
   .update-progress-dot-ring {
     animation: none;
+  }
+  .progress-indeterminate-bar,
+  [dir="rtl"] .progress-indeterminate-bar {
+    transform: none;
+    opacity: 0.45;
   }
   .message-swipe-snap,
   .message-reply-btn,

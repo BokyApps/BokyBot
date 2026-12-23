@@ -53,6 +53,7 @@ import { describeSchedule } from "../connectors/RoutinesPanel.tsx";
 import { visible } from "../shared/text.ts";
 import { useBackDismiss } from "../shell/nav-layer.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
+import { TaskProgressBar } from "./TaskProgressBar.tsx";
 import {
   formatScheduledTime,
   isOverdueScheduled,
@@ -464,6 +465,16 @@ export function TaskThreadPane({
   const handedOffLabel = task?.handedOffFromBotId
     ? `handed off from ${visible(bots.find((b) => b.id === task.handedOffFromBotId)?.name ?? "bot")}`
     : undefined;
+
+  const hasPendingApproval = (approvals ?? []).some(
+    (a) => a.status === "pending",
+  );
+  const hasPendingPerson =
+    (secretRequests ?? []).some((r) => r.status === "pending") ||
+    (browserHelps ?? []).some(
+      (h) => h.status === "waiting" || h.status === "watching",
+    ) ||
+    (desktopHelps ?? []).some((h) => h.status === "waiting");
 
   const showLiveActivity = running || activityOpen;
   const latestRunIdForTrace =
@@ -1004,6 +1015,18 @@ export function TaskThreadPane({
             ) : null}
           </div>
         </div>
+
+        {/* Live granular task progress bar (determinate checklist / indeterminate activity / state HUD) */}
+        {task ? (
+          <TaskProgressBar
+            task={task}
+            latestRun={latestRun}
+            needsApproval={hasPendingApproval}
+            needsPerson={hasPendingPerson}
+            variant="detailed"
+            clock={clock}
+          />
+        ) : null}
 
         {/* Row 4: Active inline confirmations, errors, and handoff form */}
         {task && confirmDelete && onDeleteTask ? (

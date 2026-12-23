@@ -1,6 +1,13 @@
 import type { ConnectionState } from "@bokybot/client";
 import type { HubUpdatePhase, HubUpdateStatus } from "@bokybot/protocol";
 import { useEffect, useId, useRef, useState } from "react";
+import {
+  formatElapsed,
+  ProgressBarTrack,
+  ProgressLiveDot,
+} from "../shared/ProgressBarTrack.tsx";
+
+export { formatElapsed };
 
 export type UpdateMilestoneId = "check" | "snapshot" | "transfer" | "restart";
 
@@ -13,16 +20,6 @@ const MILESTONE_ORDER: readonly UpdateMilestoneId[] = [
 
 // Subtle visual notch marks on the track corresponding to phase boundaries (6%, 14%, 80%, 92%).
 const TRACK_NOTCHES = [6, 14, 80, 92] as const;
-
-export function formatElapsed(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const hrs = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  if (hrs > 0) return `${hrs}:${pad(mins)}:${pad(secs)}`;
-  return `${mins}:${pad(secs)}`;
-}
 
 export function formatEta(seconds: number): string {
   const s = Math.max(1, Math.round(seconds));
@@ -321,11 +318,11 @@ export function UpdateProgressBar({
   ];
 
   const isMoving = !display.complete && !display.stalled;
-  const fillBgClass = display.complete
-    ? "bg-ok"
+  const barTone = display.complete
+    ? "ok"
     : display.stalled
-      ? "bg-warning"
-      : "bg-accent";
+      ? "warning"
+      : "accent";
   const accentTextClass = display.complete
     ? "text-ok"
     : display.stalled
@@ -333,10 +330,6 @@ export function UpdateProgressBar({
       : "text-accent";
 
   const valueText = `${display.percent}% — ${display.headline}: ${display.detail}`;
-  const clipRightPct = Math.max(
-    0,
-    Math.min(98.5, Number((100 - Math.max(1.5, display.percent)).toFixed(2))),
-  );
 
   return (
     <div
@@ -356,13 +349,7 @@ export function UpdateProgressBar({
               <StalledIcon className="size-3.5" />
             </span>
           ) : (
-            <span
-              aria-hidden="true"
-              className="relative flex size-2.5 shrink-0 items-center justify-center"
-            >
-              <span className="update-progress-dot-ring update-progress-dot-ring-active absolute inset-0 rounded-full bg-accent/55" />
-              <span className="relative size-2 rounded-full bg-accent" />
-            </span>
+            <ProgressLiveDot tone="accent" pulsing size="sm" />
           )}
           <span
             className={`min-w-0 break-words font-semibold text-fg ${
@@ -396,49 +383,17 @@ export function UpdateProgressBar({
       </div>
 
       {/* Video-game style progress track with GPU-only clip-path fill & sheen sweep */}
-      <div
-        role="progressbar"
-        aria-label="BokyBot update progress"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={display.percent}
-        aria-valuetext={valueText}
-        className={`relative w-full overflow-hidden rounded-full border border-border bg-surface-2 ${
-          compact ? "h-2.5" : "h-3"
-        }`}
-      >
-        {/* GPU-composited clip-path fill keeps leading cap and sheen angle undistorted */}
-        <div
-          data-testid="update-progress-fill"
-          className={`update-progress-clip relative h-full w-full overflow-hidden rounded-full ${fillBgClass}`}
-          style={{
-            clipPath: `inset(0 ${clipRightPct}% 0 0 round 9999px)`,
-          }}
-        >
-          {/* Crisp top inner bevel for tactile HUD depth */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-white/15"
-          />
-          {/* Animated diagonal sheen sweep while moving */}
-          {isMoving ? (
-            <div
-              aria-hidden="true"
-              className="update-progress-sheen update-progress-sheen-active pointer-events-none absolute inset-y-0 w-1/2"
-            />
-          ) : null}
-        </div>
-
-        {/* Subtle segmented milestone notches */}
-        {TRACK_NOTCHES.map((pos) => (
-          <span
-            key={pos}
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 w-px bg-surface/55"
-            style={{ left: `${pos}%` }}
-          />
-        ))}
-      </div>
+      <ProgressBarTrack
+        mode="determinate"
+        percent={display.percent}
+        tone={barTone}
+        moving={isMoving}
+        notches={TRACK_NOTCHES}
+        size={compact ? "sm" : "md"}
+        ariaLabel="BokyBot update progress"
+        ariaValueText={valueText}
+        fillTestId="update-progress-fill"
+      />
 
       {/* Segmented milestone pills (2x2 on narrow/compact widths so labels never clip) */}
       <ol
