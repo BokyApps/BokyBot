@@ -3,9 +3,149 @@
  * from `ChatView.tsx` (RF-16): the header buttons, the "…" menu rows, the restart note,
  * the failed-run row, and the two pure helpers they share.
  */
-import type { Bot, Run } from "@bokybot/protocol";
+import type { Bot, Conversation, Run, Task } from "@bokybot/protocol";
 import type { ReactNode, Ref } from "react";
 import { runErrorHint } from "./activity.ts";
+
+export type ChatThreadKind = "main" | "topic" | "task" | "bridge" | "group";
+
+export interface ChatThreadInfo {
+  kind: ChatThreadKind;
+  /** Short scannable label for the current conversation/thread type. */
+  label: string;
+  /** Descriptive tooltip naming the conversation/thread type and title. */
+  tooltip: string;
+  /** Specific thread title for non-main threads (topic, task, bridge, or group). */
+  title: string | undefined;
+}
+
+/**
+ * Classifies the currently open chat pane so mobile (and desktop where relevant)
+ * can distinguish Main chat, Topic chats, Task threads, Bridge threads, and Groups.
+ */
+export function resolveChatThread(
+  selected: Conversation | undefined,
+  taskByConversation?: Readonly<Record<string, Task>> | undefined,
+): ChatThreadInfo {
+  if (!selected) {
+    return {
+      kind: "main",
+      label: "Main",
+      tooltip: "Main chat with this bot",
+      title: undefined,
+    };
+  }
+  const linkedTask =
+    taskByConversation !== undefined &&
+    Object.hasOwn(taskByConversation, selected.id)
+      ? taskByConversation[selected.id]
+      : undefined;
+  if (linkedTask) {
+    const title =
+      linkedTask.title.trim() || selected.title || "Untitled conversation";
+    return {
+      kind: "task",
+      label: "Task",
+      tooltip: `Task thread: ${title}`,
+      title,
+    };
+  }
+  if (selected.externalApp) {
+    const title = selected.title || "Untitled conversation";
+    return {
+      kind: "bridge",
+      label: "Bridge",
+      tooltip: `External bot app thread: ${title}`,
+      title,
+    };
+  }
+  if (selected.kind === "main") {
+    return {
+      kind: "main",
+      label: "Main",
+      tooltip: "Main chat with this bot",
+      title: undefined,
+    };
+  }
+  const title = selected.title || "Untitled conversation";
+  if ((selected.participantBotIds?.length ?? 0) > 1) {
+    return {
+      kind: "group",
+      label: "Group",
+      tooltip: `Group chat: ${title}`,
+      title,
+    };
+  }
+  return {
+    kind: "topic",
+    label: "Topic",
+    tooltip: `Topic chat: ${title}`,
+    title,
+  };
+}
+
+/**
+ * Compact pill identifying the open thread kind in the chat header (Main vs Topic,
+ * Task, or Group; Bridge threads reuse `ExternalAppBadge`).
+ */
+export function ChatThreadBadge({
+  kind,
+  label,
+  title,
+  className = "",
+}: {
+  kind: Exclude<ChatThreadKind, "bridge">;
+  label: string;
+  title?: string | undefined;
+  className?: string;
+}) {
+  const tone =
+    kind === "main"
+      ? "border-border bg-surface-2 text-muted"
+      : "border-accent/25 bg-accent/10 text-accent";
+  const icon =
+    kind === "topic" ? (
+      <path d="M6 2.5 4.8 13.5M11.2 2.5 10 13.5M2.5 6h11M2 10h11" />
+    ) : kind === "task" ? (
+      <>
+        <rect x="2.5" y="2.5" width="11" height="11" rx="2.5" />
+        <path d="m5.5 8 1.8 1.8 3.2-3.6" />
+      </>
+    ) : kind === "group" ? (
+      <>
+        <circle cx="6" cy="5.5" r="2" />
+        <path d="M2.5 13c.4-2 1.8-3 3.5-3s3.1 1 3.5 3" />
+        <circle cx="11.2" cy="6" r="1.5" />
+        <path d="M10.5 10.2c1.4.2 2.5 1.1 2.9 2.8" />
+      </>
+    ) : null;
+  return (
+    <span
+      data-testid="chat-thread-badge"
+      data-thread-kind={kind}
+      title={title}
+      className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-medium leading-none ${tone}${
+        className ? ` ${className}` : ""
+      }`}
+    >
+      {icon !== null ? (
+        <svg
+          viewBox="0 0 16 16"
+          aria-hidden="true"
+          className="size-3 shrink-0"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          {icon}
+        </svg>
+      ) : null}
+      {label}
+    </span>
+  );
+}
 
 /** Symmetric two-hemisphere brain icon sized for HeaderButton's 16x16 viewBox. */
 export const BRAIN_ICON = (

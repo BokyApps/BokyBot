@@ -47,6 +47,7 @@ import { desktopHelpMinutesLeft } from "../devices/DesktopHelpCard.tsx";
 import { screenSessionMinutesLeft } from "../devices/ScreenSessionNotice.tsx";
 import { isPending } from "../quarantine/quarantine.ts";
 import { Markdown } from "../shared/markdown.tsx";
+import { useIsDesktop } from "../shared/ResizableColumn.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import { usePowerUser } from "../shell/power-user-context.tsx";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
@@ -63,10 +64,12 @@ import { FlowCards } from "./FlowCards.tsx";
 import {
   BRAIN_ICON,
   brainSummary,
+  ChatThreadBadge,
   HeaderButton,
   MenuItem,
   RestartNote,
   RunErrorRow,
+  resolveChatThread,
 } from "./header-parts.tsx";
 import { useHistoryLightbox } from "./history-lightbox.ts";
 import { ImageLightbox } from "./ImageLightbox.tsx";
@@ -303,6 +306,7 @@ export function ConversationPane({
   // OB-81: the header menu and an image both open as history entries, so Back closes them
   // before it leaves the chat. Undefined outside the app (a bare `ChatView` in a test).
   const nav = useNav();
+  const desktop = useIsDesktop();
   const powerUser = usePowerUser();
   const shown = visibleMessages(messages);
   const dayDividers = messageDayLabels(shown, now);
@@ -818,300 +822,352 @@ export function ConversationPane({
     />
   );
 
+  const headingText =
+    headerFor?.name ??
+    (selected
+      ? selected.title || "Untitled conversation"
+      : ((starting ?? headerBot)?.name ?? "New chat"));
+  const thread = resolveChatThread(selected, taskByConversation);
+  const convText =
+    thread.title ??
+    (selected ? selected.title || "Untitled conversation" : "New chat");
+  const isNamedThread = thread.kind !== "main";
+  const distinctTitle = convText !== headingText;
+  const showMobileThreadStrip =
+    !desktop && isNamedThread && headerFor !== undefined;
+
   return (
     <>
       {selected || starting || headerBot ? (
-        <header className="chat-header @container/chathead relative z-20 flex shrink-0 flex-nowrap items-center gap-1 border-b border-border bg-surface px-1.5 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] md:gap-2 md:px-3 md:py-1.5">
-          {/* OB-70: the chats drawer is the phone header's one way into the chats list. Its
-              own "All bots" button goes back to the bot list; two "Chats" buttons crowded
-              the bot name and the brain line. Without a drawer (a bare ChatView), keep the
-              old back button so a phone still has a way out. */}
-          {onOpenChats ? (
-            <button
-              type="button"
-              onClick={onOpenChats}
-              aria-label="Chats"
-              title="This bot's main chat and topical chats"
-              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
-            >
-              <span aria-hidden="true" className="icon-mask icon-home size-5" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label="Back to conversations"
-              title="Back to conversations"
-              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
-            >
-              <span aria-hidden="true" className="icon-mask icon-home size-5" />
-            </button>
-          )}
-          <div className="min-w-0 flex-1">
-            {(() => {
-              const headingText =
-                headerFor?.name ??
-                (selected
-                  ? selected.title || "Untitled conversation"
-                  : ((starting ?? headerBot)?.name ?? "New chat"));
-              const convText = selected
-                ? selected.title || "Untitled conversation"
-                : "New chat";
-              const isTopic = selected?.kind === "topic";
-              const distinctTitle = convText !== headingText;
-              return (
-                <>
-                  <div className="flex min-w-0 items-center gap-2">
-                    <h1
-                      data-testid={
-                        !isTopic && !distinctTitle
-                          ? "chat-conversation"
-                          : undefined
-                      }
-                      className="chat-header-title truncate text-base font-semibold leading-5"
+        <header className="chat-header @container/chathead relative z-20 flex shrink-0 flex-col flex-nowrap border-b border-border bg-surface pt-[max(0.375rem,env(safe-area-inset-top))] md:px-3 md:py-1.5">
+          <div className="flex w-full min-w-0 flex-nowrap items-center gap-1 px-1.5 pb-1.5 md:gap-2 md:px-0 md:pb-0">
+            {/* OB-70: the chats drawer is the phone header's one way into the chats list. Its
+                own "All bots" button goes back to the bot list; two "Chats" buttons crowded
+                the bot name and the brain line. Without a drawer (a bare ChatView), keep the
+                old back button so a phone still has a way out. */}
+            {onOpenChats ? (
+              <button
+                type="button"
+                onClick={onOpenChats}
+                aria-label="Chats"
+                title="This bot's main chat and topical chats"
+                className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
+              >
+                <span
+                  aria-hidden="true"
+                  className="icon-mask icon-home size-5"
+                />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onBack}
+                aria-label="Back to conversations"
+                title="Back to conversations"
+                className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
+              >
+                <span
+                  aria-hidden="true"
+                  className="icon-mask icon-home size-5"
+                />
+              </button>
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-1.5 md:gap-2">
+                <h1
+                  data-testid={
+                    (!isNamedThread || !headerFor) && !distinctTitle
+                      ? "chat-conversation"
+                      : undefined
+                  }
+                  className="chat-header-title min-w-0 truncate text-base font-semibold leading-5"
+                  dir="auto"
+                  title={headingText}
+                >
+                  {headingText}
+                </h1>
+                {!desktop && !showMobileThreadStrip ? (
+                  selected?.externalApp ? (
+                    <ExternalAppBadge app={selected.externalApp} />
+                  ) : thread.kind !== "bridge" ? (
+                    <ChatThreadBadge
+                      kind={thread.kind}
+                      label={thread.label}
+                      title={thread.tooltip}
+                      className="md:hidden"
+                    />
+                  ) : null
+                ) : null}
+                {desktop && isNamedThread && headerFor !== undefined ? (
+                  <>
+                    <span aria-hidden="true" className="text-sm text-muted">
+                      ·
+                    </span>
+                    {thread.kind === "task" || thread.kind === "group" ? (
+                      <ChatThreadBadge
+                        kind={thread.kind}
+                        label={thread.label}
+                        title={thread.tooltip}
+                      />
+                    ) : null}
+                    <span
+                      data-testid="chat-conversation"
+                      title={convText}
+                      className="min-w-0 truncate text-sm text-muted"
                       dir="auto"
                     >
-                      {headingText}
-                    </h1>
-                    {isTopic ? (
-                      <>
-                        <span aria-hidden="true" className="text-sm text-muted">
-                          ·
-                        </span>
-                        <span
-                          data-testid="chat-conversation"
-                          className="truncate text-sm text-muted"
-                          dir="auto"
-                        >
-                          {convText}
-                        </span>
-                      </>
-                    ) : null}
-                    {/* External Bot Bridge: this chat is an external app's thread, not the
-                        owner's own, so the header says so where the eye lands first. */}
-                    {selected?.externalApp ? (
-                      <ExternalAppBadge app={selected.externalApp} />
-                    ) : null}
-                  </div>
-                  {!isTopic && distinctTitle ? (
-                    <p data-testid="chat-conversation" className="sr-only">
                       {convText}
-                    </p>
-                  ) : null}
-                </>
-              );
-            })()}
-            {modelMeta !== "" ? (
-              <p
-                data-testid="chat-model-meta"
-                title={modelMeta}
-                className="truncate text-xs leading-4 text-muted @2xl/chathead:line-clamp-2 @2xl/chathead:whitespace-normal"
-              >
-                {modelMeta}
-              </p>
-            ) : null}
-          </div>
-          {headerExtras || (headerFor && (widget || bot)) ? (
-            <div className="flex shrink-0 flex-nowrap items-center gap-0.5 md:gap-1">
-              {headerExtras}
-              {bot && onNewTopic ? (
-                <HeaderButton
-                  label="New chat"
-                  title={`Start a new chat with ${bot.name}`}
-                  onClick={onNewTopic}
-                  icon={<path d="M8 3v10M3 8h10" />}
-                />
+                    </span>
+                  </>
+                ) : null}
+                {/* External Bot Bridge: this chat is an external app's thread, not the
+                    owner's own, so the header says so where the eye lands first. */}
+                {desktop && selected?.externalApp ? (
+                  <ExternalAppBadge app={selected.externalApp} />
+                ) : null}
+              </div>
+              {(!isNamedThread || !headerFor) && distinctTitle ? (
+                <p data-testid="chat-conversation" className="sr-only">
+                  {convText}
+                </p>
               ) : null}
-              {selected && bot && onRestart ? (
-                <HeaderButton
-                  label="Restart"
-                  title="Start a fresh session — keeps chat history"
-                  disabled={restart?.state === "busy"}
-                  desktopOnly
-                  onClick={askRestart}
-                  icon={
-                    <>
-                      <path d="M13 8a5 5 0 1 1-1.5-3.5" />
-                      <path d="M12 2v3h-3" />
-                    </>
-                  }
-                />
-              ) : null}
-              {widget && headerFor ? (
-                <HeaderButton
-                  label="Add to home screen"
-                  title={`Pin ${headerFor.name} to your home screen`}
-                  desktopOnly
-                  onClick={() => void pinWidget(headerFor.id)}
-                  icon={
-                    <>
-                      <path d="M2.5 7.5 8 2.5l5.5 5v6h-11z" />
-                      <path d="M6 13.5V9.5h4v4" />
-                    </>
-                  }
-                />
-              ) : null}
-              {bot && onDesktopStart && onDesktopStop ? (
-                <ChatDesktopControl
-                  bot={bot}
-                  me={me}
-                  devices={devices}
-                  desktops={desktops ?? {}}
-                  onStart={onDesktopStart}
-                  onStop={onDesktopStop}
-                  onRefresh={onDesktopRefresh}
-                  openBox={onDesktopOpenBox}
-                  openWindow={openDesktopWindow}
-                  resetKey={conversationSwitchKey}
-                  initialOpen={initialDesktopOpen}
-                />
-              ) : null}
-              {bot && canChangeBrain ? (
-                <div ref={brainRef} className="relative">
-                  <HeaderButton
-                    label="Brain"
-                    title={`Change ${bot.name}'s brain — now ${brainSummary(bot)}`}
-                    onClick={openBrain}
-                    icon={BRAIN_ICON}
-                  />
-                  {brainOpen && brainClient ? (
-                    <div
-                      role="dialog"
-                      aria-label={`Change ${bot.name}'s brain`}
-                      className="fixed inset-x-3 top-[max(1rem,env(safe-area-inset-top))] z-20 mt-1 flex max-h-[calc(100dvh-2rem)] overflow-y-auto md:absolute md:inset-x-auto md:top-full md:right-0 md:w-[22rem] flex-col gap-3 rounded-card border border-border bg-surface p-3 shadow-lg"
-                    >
-                      <BrainPicker
-                        client={brainClient}
-                        value={brainDraft}
-                        onChange={setBrainDraft}
-                        initialProviders={providers}
-                        explicitReasoning
-                      />
-                      {brainSave === "failed" ? (
-                        <p role="alert" className="text-sm text-danger">
-                          Couldn't change the brain. Try again.
-                        </p>
-                      ) : null}
-                      <div className="flex justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setBrainOpen(false)}
-                          className="min-h-11 rounded-card border border-border px-3 text-sm"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={brainSave === "busy"}
-                          onClick={() => void saveBrain()}
-                          className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-60"
-                        >
-                          {brainSave === "busy" ? "Saving…" : "Save"}
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-              {(selected &&
-                (canEditTopic || canDeleteTopic || (bot && onRestart))) ||
-              (widget && headerFor) ? (
-                <div
-                  ref={moreRef}
-                  className={
-                    canEditTopic || canDeleteTopic
-                      ? "relative"
-                      : "relative @md/chathead:hidden"
-                  }
+              {modelMeta !== "" ? (
+                <p
+                  data-testid="chat-model-meta"
+                  title={modelMeta}
+                  className="truncate text-xs leading-4 text-muted @2xl/chathead:line-clamp-2 @2xl/chathead:whitespace-normal"
                 >
+                  {modelMeta}
+                </p>
+              ) : null}
+            </div>
+            {headerExtras || (headerFor && (widget || bot)) ? (
+              <div className="flex shrink-0 flex-nowrap items-center gap-0.5 md:gap-1">
+                {headerExtras}
+                {bot && onNewTopic ? (
                   <HeaderButton
-                    label="More"
-                    title="More actions for this chat"
-                    onClick={() => (moreOpen ? closeMore() : openMore())}
-                    expanded={moreOpen}
-                    hasPopup
-                    buttonRef={moreButton}
+                    label="New chat"
+                    title={`Start a new chat with ${bot.name}`}
+                    onClick={onNewTopic}
+                    icon={<path d="M8 3v10M3 8h10" />}
+                  />
+                ) : null}
+                {selected && bot && onRestart ? (
+                  <HeaderButton
+                    label="Restart"
+                    title="Start a fresh session — keeps chat history"
+                    disabled={restart?.state === "busy"}
+                    desktopOnly
+                    onClick={askRestart}
                     icon={
                       <>
-                        <circle cx="3" cy="8" r="1.1" fill="currentColor" />
-                        <circle cx="8" cy="8" r="1.1" fill="currentColor" />
-                        <circle cx="13" cy="8" r="1.1" fill="currentColor" />
+                        <path d="M13 8a5 5 0 1 1-1.5-3.5" />
+                        <path d="M12 2v3h-3" />
                       </>
                     }
                   />
-                  {moreOpen ? (
-                    <div
-                      ref={moreMenu}
-                      role="menu"
-                      aria-label="More actions"
-                      onKeyDown={menuKeys}
-                      className="absolute right-0 top-full z-20 mt-1 flex w-48 flex-col gap-0.5 rounded-card border border-border bg-surface p-1 shadow-lg"
-                    >
-                      {selected && bot && onRestart ? (
-                        <MenuItem
-                          mobileOnly
-                          disabled={restart?.state === "busy"}
-                          onClick={() => {
-                            closeMore();
-                            askRestart();
-                          }}
-                          icon={
-                            <>
-                              <path d="M13 8a5 5 0 1 1-1.5-3.5" />
-                              <path d="M12 2v3h-3" />
-                            </>
-                          }
-                        >
-                          Restart
-                        </MenuItem>
-                      ) : null}
-                      {widget && headerFor ? (
-                        <MenuItem
-                          mobileOnly
-                          onClick={() => {
-                            closeMore();
-                            void pinWidget(headerFor.id);
-                          }}
-                          icon={
-                            <>
-                              <path d="M2.5 7.5 8 2.5l5.5 5v6h-11z" />
-                              <path d="M6 13.5V9.5h4v4" />
-                            </>
-                          }
-                        >
-                          Add to home screen
-                        </MenuItem>
-                      ) : null}
-                      {canEditTopic ? (
-                        <MenuItem
-                          onClick={() => {
-                            closeMore();
-                            openTopicEdit();
-                          }}
-                          icon={<path d="M10.5 2.5l3 3-8 8H2.5v-3z" />}
-                        >
-                          Edit topic
-                        </MenuItem>
-                      ) : null}
-                      {canDeleteTopic ? (
-                        <MenuItem
-                          danger
-                          disabled={topicDeleting}
-                          onClick={() => {
-                            closeMore();
-                            void deleteTopic();
-                          }}
-                          icon={
-                            <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 8.5h6.6l.7-8.5" />
-                          }
-                        >
-                          Delete chat
-                        </MenuItem>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
+                ) : null}
+                {widget && headerFor ? (
+                  <HeaderButton
+                    label="Add to home screen"
+                    title={`Pin ${headerFor.name} to your home screen`}
+                    desktopOnly
+                    onClick={() => void pinWidget(headerFor.id)}
+                    icon={
+                      <>
+                        <path d="M2.5 7.5 8 2.5l5.5 5v6h-11z" />
+                        <path d="M6 13.5V9.5h4v4" />
+                      </>
+                    }
+                  />
+                ) : null}
+                {bot && onDesktopStart && onDesktopStop ? (
+                  <ChatDesktopControl
+                    bot={bot}
+                    me={me}
+                    devices={devices}
+                    desktops={desktops ?? {}}
+                    onStart={onDesktopStart}
+                    onStop={onDesktopStop}
+                    onRefresh={onDesktopRefresh}
+                    openBox={onDesktopOpenBox}
+                    openWindow={openDesktopWindow}
+                    resetKey={conversationSwitchKey}
+                    initialOpen={initialDesktopOpen}
+                  />
+                ) : null}
+                {bot && canChangeBrain ? (
+                  <div ref={brainRef} className="relative">
+                    <HeaderButton
+                      label="Brain"
+                      title={`Change ${bot.name}'s brain — now ${brainSummary(bot)}`}
+                      onClick={openBrain}
+                      icon={BRAIN_ICON}
+                    />
+                    {brainOpen && brainClient ? (
+                      <div
+                        role="dialog"
+                        aria-label={`Change ${bot.name}'s brain`}
+                        className="fixed inset-x-3 top-[max(1rem,env(safe-area-inset-top))] z-20 mt-1 flex max-h-[calc(100dvh-2rem)] overflow-y-auto md:absolute md:inset-x-auto md:top-full md:end-0 md:w-[22rem] flex-col gap-3 rounded-card border border-border bg-surface p-3 shadow-lg"
+                      >
+                        <BrainPicker
+                          client={brainClient}
+                          value={brainDraft}
+                          onChange={setBrainDraft}
+                          initialProviders={providers}
+                          explicitReasoning
+                        />
+                        {brainSave === "failed" ? (
+                          <p role="alert" className="text-sm text-danger">
+                            Couldn't change the brain. Try again.
+                          </p>
+                        ) : null}
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setBrainOpen(false)}
+                            className="min-h-11 rounded-card border border-border px-3 text-sm"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={brainSave === "busy"}
+                            onClick={() => void saveBrain()}
+                            className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-60"
+                          >
+                            {brainSave === "busy" ? "Saving…" : "Save"}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+                {(selected &&
+                  (canEditTopic || canDeleteTopic || (bot && onRestart))) ||
+                (widget && headerFor) ? (
+                  <div
+                    ref={moreRef}
+                    className={
+                      canEditTopic || canDeleteTopic
+                        ? "relative"
+                        : "relative @md/chathead:hidden"
+                    }
+                  >
+                    <HeaderButton
+                      label="More"
+                      title="More actions for this chat"
+                      onClick={() => (moreOpen ? closeMore() : openMore())}
+                      expanded={moreOpen}
+                      hasPopup
+                      buttonRef={moreButton}
+                      icon={
+                        <>
+                          <circle cx="3" cy="8" r="1.1" fill="currentColor" />
+                          <circle cx="8" cy="8" r="1.1" fill="currentColor" />
+                          <circle cx="13" cy="8" r="1.1" fill="currentColor" />
+                        </>
+                      }
+                    />
+                    {moreOpen ? (
+                      <div
+                        ref={moreMenu}
+                        role="menu"
+                        aria-label="More actions"
+                        onKeyDown={menuKeys}
+                        className="absolute end-0 top-full z-20 mt-1 flex w-48 flex-col gap-0.5 rounded-card border border-border bg-surface p-1 shadow-lg"
+                      >
+                        {selected && bot && onRestart ? (
+                          <MenuItem
+                            mobileOnly
+                            disabled={restart?.state === "busy"}
+                            onClick={() => {
+                              closeMore();
+                              askRestart();
+                            }}
+                            icon={
+                              <>
+                                <path d="M13 8a5 5 0 1 1-1.5-3.5" />
+                                <path d="M12 2v3h-3" />
+                              </>
+                            }
+                          >
+                            Restart
+                          </MenuItem>
+                        ) : null}
+                        {widget && headerFor ? (
+                          <MenuItem
+                            mobileOnly
+                            onClick={() => {
+                              closeMore();
+                              void pinWidget(headerFor.id);
+                            }}
+                            icon={
+                              <>
+                                <path d="M2.5 7.5 8 2.5l5.5 5v6h-11z" />
+                                <path d="M6 13.5V9.5h4v4" />
+                              </>
+                            }
+                          >
+                            Add to home screen
+                          </MenuItem>
+                        ) : null}
+                        {canEditTopic ? (
+                          <MenuItem
+                            onClick={() => {
+                              closeMore();
+                              openTopicEdit();
+                            }}
+                            icon={<path d="M10.5 2.5l3 3-8 8H2.5v-3z" />}
+                          >
+                            Edit topic
+                          </MenuItem>
+                        ) : null}
+                        {canDeleteTopic ? (
+                          <MenuItem
+                            danger
+                            disabled={topicDeleting}
+                            onClick={() => {
+                              closeMore();
+                              void deleteTopic();
+                            }}
+                            icon={
+                              <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 8.5h6.6l.7-8.5" />
+                            }
+                          >
+                            Delete chat
+                          </MenuItem>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+          {showMobileThreadStrip ? (
+            <div
+              data-testid="chat-thread-bar"
+              data-thread-kind={thread.kind}
+              className="flex min-w-0 items-center gap-1.5 border-t border-border bg-surface px-3 py-1.5 md:hidden"
+            >
+              {selected?.externalApp ? (
+                <ExternalAppBadge app={selected.externalApp} />
+              ) : thread.kind !== "bridge" ? (
+                <ChatThreadBadge
+                  kind={thread.kind}
+                  label={thread.label}
+                  title={thread.tooltip}
+                />
               ) : null}
+              <span
+                data-testid="chat-conversation"
+                title={convText}
+                className="min-w-0 flex-1 truncate text-xs font-medium leading-4 text-fg"
+                dir="auto"
+              >
+                {convText}
+              </span>
             </div>
           ) : null}
         </header>
