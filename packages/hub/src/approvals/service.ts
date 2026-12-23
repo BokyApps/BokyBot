@@ -177,7 +177,12 @@ export interface ApprovalsOptions {
   taskForConversation?: (
     userId: UserId,
     conversationId: ConversationId,
-  ) => { id: TaskId; sourceConversationId?: ConversationId | undefined } | null;
+  ) => {
+    id: TaskId;
+    state?: TaskState | undefined;
+    prompt?: string | undefined;
+    sourceConversationId?: ConversationId | undefined;
+  } | null;
   onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
   /** Invoked whenever an active screen_session grant is ended or evicted so live preview stops immediately. */
   onScreenSessionEnded?: (grant: {
@@ -857,6 +862,43 @@ export function createApprovals(options: ApprovalsOptions) {
         sourceAt,
       };
     }
+    if (
+      call.tool.name === "task_checkin" &&
+      call.deviceId === undefined &&
+      !call.tool.targetable &&
+      risk === "write" &&
+      declaredRisk === "write" &&
+      tier === "auto" &&
+      call.unattended !== true &&
+      call.emailRun !== true &&
+      call.externalApp !== true &&
+      verdict.decision === "ask" &&
+      verdict.reason === "tainted" &&
+      verdict.judge === true
+    ) {
+      const run = storage.runs.get(call.userId, call.runId);
+      const convTask =
+        run && run.trigger !== "routine" && run.routineId === undefined
+          ? options.taskForConversation?.(call.userId, run.conversationId)
+          : null;
+      const hasExplicitTaskId = call.args.taskId !== undefined;
+      const selfTaskTarget =
+        !hasExplicitTaskId ||
+        (typeof call.args.taskId === "string" &&
+          call.args.taskId === convTask?.id);
+      if (
+        convTask &&
+        (convTask.state === undefined || convTask.state === "working") &&
+        selfTaskTarget
+      ) {
+        return {
+          ...base,
+          verdict: { decision: "allow" as const },
+          dispatched,
+          sourceAt,
+        };
+      }
+    }
     return { ...base, verdict, dispatched, sourceAt };
   };
 
@@ -1015,7 +1057,18 @@ export function createApprovals(options: ApprovalsOptions) {
 
     if (bossReviews && options.judge) {
       const context = judgeContext(userId, run);
-      const origin = !userTriggered && originRequest(storage, userId, run);
+      const convTask =
+        !userTriggered && run.trigger === "task"
+          ? options.taskForConversation?.(userId, run.conversationId)
+          : null;
+      const ancestorOrigin = !userTriggered
+        ? originRequest(storage, userId, run)
+        : undefined;
+      const origin =
+        ancestorOrigin ??
+        (convTask?.prompt && convTask.prompt.trim() !== taskPrompt.trim()
+          ? { source: "task" as const, text: convTask.prompt }
+          : undefined);
       const judgeInput: JudgeInput = {
         userId,
         bot: call.bot,

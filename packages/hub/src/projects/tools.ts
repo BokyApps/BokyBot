@@ -644,6 +644,12 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               taskId,
               delayMs: delaySeconds * 1000,
               ...(args.note !== undefined ? { note: args.note } : {}),
+              ...(ctx.tainted
+                ? {
+                    tainted: true,
+                    taintSources: parseTaintSources(ctx.taintSources),
+                  }
+                : {}),
             });
             return okJson({
               taskId: updated.id,

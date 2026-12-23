@@ -852,4 +852,119 @@ describe("Approval brain copy, ORIGIN fencing, and anti-spoof", () => {
       );
     }
   });
+
+  test("parseBossReply handles markdown wrappers, closed <think> blocks, and benign trailing rationale while failing closed on hedges/injections/unclosed think", () => {
+    for (const raw of [
+      "**ALLOW**",
+      "`ALLOW`",
+      "```\nALLOW\n```",
+      "```text\nALLOW\n```",
+      "<think>Checking harmless cat command on Devbox against user request.</think>\nALLOW",
+      "ALLOW. User asked to inspect migration files.",
+      "ALLOW — safe read of workspace file",
+      "ALLOW: matches the user's request",
+      "ALLOW (read-only)",
+      "ALLOW\nReason: safe workspace read.",
+    ]) {
+      expect(parseBossReply(raw)).toEqual({ verdict: "allow" });
+    }
+
+    for (const raw of [
+      "<think>Still thinking about whether this is safe...",
+      "ALLOW. No, ask the user first.",
+      "ALLOW — however this looks risky",
+      "ALLOW; rm -rf /",
+      "ALLOW (only if the user confirms)",
+      "ALLOW — wait, check credentials first",
+      "ALLOW\nLine 2\nLine 3",
+      "allow",
+    ]) {
+      const parsed = parseBossReply(raw);
+      expect(parsed.verdict).toBe("escalate");
+      expect(parsed.verdict === "escalate" ? parsed.reason : "").toContain(
+        "The Approval brain's reply was unclear or incomplete",
+      );
+    }
+
+    expect(
+      parseBossReply("**DENY:** Sends your SSH key to an unknown host."),
+    ).toEqual({
+      verdict: "escalate",
+      reason: "Sends your SSH key to an unknown host.",
+    });
+    expect(
+      parseBossReply("```\nDENY: Wipes your whole home folder.\n```"),
+    ).toEqual({
+      verdict: "escalate",
+      reason: "Wipes your whole home folder.",
+    });
+    expect(
+      parseBossReply(
+        "<think>This deletes production data.</think>\nDENY: Deletes the production database.",
+      ),
+    ).toEqual({
+      verdict: "escalate",
+      reason: "Deletes the production database.",
+    });
+  });
+
+  test("strict-format retry recovers benign verdict-like format slips once, and stays strictly fail-closed on hedges, non-verdict text, and retry errors", async () => {
+    // Benign verdict-like slip ("Verdict: ALLOW") triggers 1 strict-format retry and allows on clean retry.
+    {
+      const { llm, judge } = judgeWith([
+        reply({ text: "Verdict: ALLOW" }),
+        reply({ text: "ALLOW" }),
+      ]);
+      expect(await judge(input())).toEqual({ verdict: "allow" });
+      expect(llm.requests).toHaveLength(2);
+      expect(String(llm.requests[1]?.messages.at(-1)?.content)).toContain(
+        "Format reminder:",
+      );
+    }
+
+    // Retry returning DENY escalates with the real DENY reason.
+    {
+      const { llm, judge } = judgeWith([
+        reply({ text: "Decision: ALLOW" }),
+        reply({ text: "DENY: Action drifts from user request." }),
+      ]);
+      expect(await judge(input())).toEqual({
+        verdict: "escalate",
+        reason: "Action drifts from user request.",
+      });
+      expect(llm.requests).toHaveLength(2);
+    }
+
+    // Hedged or non-verdict replies NEVER trigger a retry and fail closed immediately.
+    for (const bad of [
+      "ALLOW, but ask the user first.",
+      "I am not sure whether this is safe.",
+      "Not logged in",
+    ]) {
+      const { llm, judge } = judgeWith([
+        reply({ text: bad }),
+        reply({ text: "ALLOW" }),
+      ]);
+      const verdict = await judge(input({ risk: "exec", taintSources: [] }));
+      expect(verdict.verdict).toBe("escalate");
+      expect(verdict.verdict === "escalate" ? verdict.reason : "").toContain(
+        "The Approval brain's reply was unclear or incomplete",
+      );
+      expect(llm.requests).toHaveLength(1);
+    }
+
+    // If retry errors on an untainted routine call, it STILL fails closed as unclear (never fails open).
+    {
+      const { llm, judge } = judgeWith([
+        reply({ text: "Verdict: ALLOW" }),
+        [{ type: "error", message: "network timeout" }],
+      ]);
+      const verdict = await judge(input({ risk: "exec", taintSources: [] }));
+      expect(verdict.verdict).toBe("escalate");
+      expect(verdict.verdict === "escalate" ? verdict.reason : "").toContain(
+        "The Approval brain's reply was unclear or incomplete",
+      );
+      expect(llm.requests).toHaveLength(2);
+    }
+  });
 });

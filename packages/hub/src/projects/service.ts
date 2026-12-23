@@ -329,6 +329,8 @@ export interface ScheduleCheckinInput {
   taskId: TaskId;
   delayMs?: number | undefined;
   note?: string | undefined;
+  tainted?: boolean | undefined;
+  taintSources?: readonly TrustSource[] | undefined;
 }
 export interface RuntimeTimerCapture {
   delaySeconds: number;
@@ -2173,11 +2175,15 @@ export function createProjectService(options: TaskServiceOptions) {
         );
       }
       const at = now();
+      const taint = mergeTaskTaint(cur, input);
       const next: Task = {
         ...cur,
         state: "working",
         checkinAt: at + delayMs,
         updatedAt: at,
+        ...(taint.tainted
+          ? { tainted: true, taintSources: taint.taintSources }
+          : {}),
       };
       if (noteText !== undefined) next.checkinPrompt = noteText;
       else delete next.checkinPrompt;

@@ -942,4 +942,39 @@ describe("Option 1: multi-brain Automatic fallback, hilda repro, user-api fallba
     expect((await waiting).decision).toBe("deny");
     h.storage.close();
   });
+
+  test("Claude Code Approval Brain sets nonessential-traffic/telemetry disable env vars", async () => {
+    const runs: HarnessRun[] = [];
+    const h = setup({
+      noModels: true,
+      managed: async (id) => `/managed/${id}`,
+      harnessScan: async () => [
+        {
+          id: "claude-code",
+          adapter: "ready",
+          accounts: [{ id: "default", ready: true, refused: false }],
+        },
+      ],
+      harnessRun: async (r) => {
+        runs.push(r);
+        return { code: 0, stdout: "ALLOW\n" };
+      },
+    });
+    h.storage.runtimeSettings.setEnabled("claude-code", true);
+    h.storage.runtimeSettings.setApprovalBrain({
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+    });
+
+    const verdict = await h.sec.approvals.authorize(h.destructiveCall());
+    expect(verdict).toEqual({ decision: "allow", via: "model" });
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
+    expect(runs[0]?.env.DISABLE_TELEMETRY).toBe("1");
+    expect(runs[0]?.env.DISABLE_ERROR_REPORTING).toBe("1");
+
+    h.sec.approvals.close();
+    h.storage.close();
+  });
 });

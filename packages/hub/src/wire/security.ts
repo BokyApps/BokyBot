@@ -117,7 +117,12 @@ export interface WireApprovalsDeps extends WireContext {
   taskForConversation?: (
     userId: UserId,
     conversationId: ConversationId,
-  ) => { id: TaskId; sourceConversationId?: ConversationId | undefined } | null;
+  ) => {
+    id: TaskId;
+    state?: TaskState | undefined;
+    prompt?: string | undefined;
+    sourceConversationId?: ConversationId | undefined;
+  } | null;
   onRemovedRepoGrants?: (removed: readonly RemovedRepoGrant[]) => void;
   judge?: Judge | null;
   approvalTtlMs?: number;
@@ -183,8 +188,22 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     accounts: (id) => storage.runtimeAccounts.list(id).map((a) => a.id),
     onAccountBroken: () => deps.runtimes().harnesses?.invalidate?.(),
     enabled: (id) => storage.runtimeSettings.enabled(id),
-    env: (id, accountId) =>
-      harnessEnv(config.dataDir, config.runtimeEnv ?? {}, id, accountId),
+    env: (id, accountId) => {
+      const base = harnessEnv(
+        config.dataDir,
+        config.runtimeEnv ?? {},
+        id,
+        accountId,
+      );
+      return id === "claude-code"
+        ? {
+            ...base,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_TELEMETRY: "1",
+            DISABLE_ERROR_REPORTING: "1",
+          }
+        : base;
+    },
     accountExists: (id, accountId) =>
       accountId === "default" ||
       storage.runtimeAccounts.get(id, accountId) !== undefined,

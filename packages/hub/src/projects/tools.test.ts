@@ -1424,4 +1424,37 @@ describe("createProjectTools", () => {
       });
     }
   });
+
+  test("task_checkin immediately persists run taint onto the task before run completion", async () => {
+    const { owner, service, byName, toolCtx } = setup();
+    const spawn = must(byName.get("task_spawn"), "task_spawn");
+    const checkin = must(byName.get("task_checkin"), "task_checkin");
+
+    const sp = await spawn.run(
+      { title: "Build container", prompt: "Build and check container" },
+      toolCtx(),
+    );
+    expect(sp.status).toBe("ok");
+    if (sp.status !== "ok") throw new Error("spawn failed");
+    const { taskId, conversationId } = JSON.parse(sp.output) as {
+      taskId: TaskId;
+      conversationId: ConversationId;
+    };
+    const before = service.getTask(owner.user.id, { kind: "user" }, taskId);
+    expect(before.tainted).toBeUndefined();
+
+    const res = await checkin.run(
+      { delaySeconds: 60, note: "Waiting on podman build" },
+      toolCtx({
+        conversationId,
+        tainted: true,
+        taintSources: ["web", "shell"],
+      }),
+    );
+    expect(res.status).toBe("ok");
+
+    const after = service.getTask(owner.user.id, { kind: "user" }, taskId);
+    expect(after.tainted).toBe(true);
+    expect(after.taintSources).toEqual(["web", "shell"]);
+  });
 });

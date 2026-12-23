@@ -995,4 +995,194 @@ describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, 
       ).toBeNull();
     }
   });
+
+  test("Claude Code judge passes --max-turns 1, --effort, and --disable-slash-commands", async () => {
+    const runs: HarnessRun[] = [];
+    const resolver = harnessJudgeResolver({
+      binary: async (id) => `/managed/${id}`,
+      enabled: () => true,
+      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+      run: async (r) => {
+        runs.push(r);
+        return { code: 0, stdout: "ALLOW\n" };
+      },
+    });
+    const runWith = async (reasoning?: "none" | "minimal" | "low" | "high") => {
+      const judge = createModelJudge({
+        provider: () =>
+          resolver.forBrain({
+            kind: "harness",
+            runtimeId: "claude-code",
+            accountId: "default",
+            ...(reasoning ? { reasoning } : {}),
+          }),
+      });
+      expect(await judge(input(claudeBot))).toEqual({ verdict: "allow" });
+      return runs.at(-1);
+    };
+
+    const defRun = await runWith();
+    expect(defRun?.argv).toContain("--disable-slash-commands");
+    expect(defRun?.argv[defRun.argv.indexOf("--max-turns") + 1]).toBe("1");
+    expect(defRun?.argv[defRun.argv.indexOf("--effort") + 1]).toBe("low");
+
+    const minRun = await runWith("minimal");
+    expect(minRun?.argv[minRun.argv.indexOf("--effort") + 1]).toBe("low");
+
+    const highRun = await runWith("high");
+    expect(highRun?.argv[highRun.argv.indexOf("--effort") + 1]).toBe("high");
+  });
+
+  test("Hilda repro (exitCode 137 on abort): non-empty stdout fails closed as aborted-after-start, while whitespace-only stdout treats timeout as retriable fallback", async () => {
+    // Case 1: Claude printed "ALLOW\n" then was SIGKILLed (137) on timeout -> spoiled(aborted-after-start), fail closed without fallback.
+    {
+      const runs: HarnessRun[] = [];
+      const logs: HarnessAttemptLog[] = [];
+      const resolver = harnessJudgeResolver({
+        binary: async (id) => `/managed/${id}`,
+        enabled: (id) => id === "claude-code" || id === "codex",
+        env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+        onAttempt: (log) => logs.push(log),
+        run: async (r) => {
+          runs.push(r);
+          await new Promise<void>((resolve) => {
+            if (r.signal.aborted) resolve();
+            else
+              r.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+          });
+          return { code: 137, stdout: "ALLOW\n", stderr: "" };
+        },
+      });
+      const judge = createModelJudge({
+        provider: () => resolver.anyManaged(),
+        timeoutMs: 40,
+      });
+      const verdict = await judge({
+        ...input(claudeBot),
+        risk: "write",
+        taintSources: ["file", "shell", "memory"],
+      });
+      expect(verdict.verdict).toBe("escalate");
+      expect(verdict.verdict === "escalate" ? verdict.reason : "").toContain(
+        "The Approval brain's reply was unclear or incomplete",
+      );
+      expect(runs).toHaveLength(1);
+      expect(logs[0]).toMatchObject({
+        runtime: "claude-code",
+        result: "spoiled",
+        reason: "aborted-after-start",
+        exitCode: 137,
+      });
+    }
+
+    // Case 2: Claude emitted only whitespace before SIGKILL (137) -> clean timeout (not spoiled).
+    {
+      const logs: HarnessAttemptLog[] = [];
+      const resolver = harnessJudgeResolver({
+        binary: async (id) => `/managed/${id}`,
+        enabled: (id) => id === "claude-code",
+        env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+        onAttempt: (log) => logs.push(log),
+        run: async (r) => {
+          await new Promise<void>((resolve) => {
+            if (r.signal.aborted) resolve();
+            else
+              r.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+          });
+          return { code: 137, stdout: " \n ", stderr: "" };
+        },
+      });
+      const attemptResult = await resolver.attempt(
+        { id: "claude-code", accountId: "default", model: CLAUDE_JUDGE_MODEL },
+        {
+          model: CLAUDE_JUDGE_MODEL,
+          messages: [
+            { role: "system", content: "sys" },
+            { role: "user", content: "usr" },
+          ],
+          signal: AbortSignal.timeout(15),
+        },
+      );
+      expect(attemptResult.kind).toBe("failed");
+      expect(attemptResult.kind === "failed" ? attemptResult.reason : "").toBe(
+        "timeout",
+      );
+      expect(logs[0]).toMatchObject({
+        runtime: "claude-code",
+        result: "failed",
+        reason: "timeout",
+      });
+    }
+  });
+
+  test("real spawnTurn does not hang after SIGKILL or clean exit 0 when a detached grandchild holds stdout/stderr open", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join(tmpdir(), "boky-judge-fd-"));
+    const hangScript = join(dir, "fake-claude-hang.sh");
+    const exitZeroScript = join(dir, "fake-claude-exit0.sh");
+    try {
+      // Case 1: SIGKILL on timeout while detached grandchild inherits stdout/stderr.
+      await writeFile(
+        hangScript,
+        "#!/bin/sh\n(setsid sleep 4 </dev/null || sleep 4 </dev/null) &\nsleep 4\n",
+        { mode: 0o755 },
+      );
+      const resolver1 = harnessJudgeResolver({
+        binary: async () => hangScript,
+        enabled: (id) => id === "claude-code",
+        env: () => ({ PATH: process.env.PATH ?? "/usr/bin:/bin" }),
+      });
+      const t0 = Date.now();
+      const attempt1 = await resolver1.attempt(
+        { id: "claude-code", accountId: "default", model: CLAUDE_JUDGE_MODEL },
+        {
+          model: CLAUDE_JUDGE_MODEL,
+          messages: [
+            { role: "system", content: "sys" },
+            { role: "user", content: "usr" },
+          ],
+          signal: AbortSignal.timeout(150),
+        },
+      );
+      const elapsed1 = Date.now() - t0;
+      expect(attempt1.kind).toBe("failed");
+      expect(elapsed1).toBeLessThan(2_000);
+
+      // Case 2 (exact Hilda repro with exitCode 0): Claude prints ALLOW and exits 0,
+      // while a detached grandchild keeps stdout/stderr open past the timeout budget.
+      // Must return the valid ALLOW answer promptly instead of hanging into spoiled(aborted-after-start, 0).
+      await writeFile(
+        exitZeroScript,
+        "#!/bin/sh\nprintf 'ALLOW\\n'\n(setsid sleep 4 </dev/null || sleep 4 </dev/null) &\nexit 0\n",
+        { mode: 0o755 },
+      );
+      const resolver2 = harnessJudgeResolver({
+        binary: async () => exitZeroScript,
+        enabled: (id) => id === "claude-code",
+        env: () => ({ PATH: process.env.PATH ?? "/usr/bin:/bin" }),
+      });
+      const t1 = Date.now();
+      const attempt2 = await resolver2.attempt(
+        { id: "claude-code", accountId: "default", model: CLAUDE_JUDGE_MODEL },
+        {
+          model: CLAUDE_JUDGE_MODEL,
+          messages: [
+            { role: "system", content: "sys" },
+            { role: "user", content: "usr" },
+          ],
+          signal: AbortSignal.timeout(1_200),
+        },
+      );
+      const elapsed2 = Date.now() - t1;
+      expect(attempt2.kind).toBe("answer");
+      expect(attempt2.kind === "answer" ? attempt2.text : "").toBe("ALLOW\n");
+      expect(elapsed2).toBeLessThan(1_200);
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 });

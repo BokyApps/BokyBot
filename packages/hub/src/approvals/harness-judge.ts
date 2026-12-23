@@ -32,6 +32,20 @@ export const CLAUDE_JUDGE_MODEL = "sonnet";
 export const CODEX_JUDGE_MODEL = "gpt-5.6-luna";
 export const GROK_JUDGE_MODEL = "grok-4.7";
 export const GROK_JUDGE_TESTED_VERSION = /^1\.0\.\d+$/;
+export const HARNESS_ATTEMPT_TIMEOUT_MS = 20_000;
+const POST_KILL_DRAIN_GRACE_MS = 200;
+
+function claudeEffort(reasoning?: ReasoningEffort): string {
+  if (
+    reasoning === "medium" ||
+    reasoning === "high" ||
+    reasoning === "xhigh" ||
+    reasoning === "max"
+  ) {
+    return reasoning;
+  }
+  return "low";
+}
 
 const JUDGE_ORDER: readonly ManagedRuntimeId[] = [
   "claude-code",
@@ -154,17 +168,35 @@ async function drainStream(
   stream: ReadableStream<Uint8Array>,
   limit: number,
   onOverflow?: () => void,
+  stopSignal?: AbortSignal,
 ): Promise<string> {
   const reader = stream.getReader();
+  const onStop = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (stopSignal) {
+    if (stopSignal.aborted) {
+      onStop();
+      return "";
+    }
+    stopSignal.addEventListener("abort", onStop, { once: true });
+  }
   const bytes = new Uint8Array(limit);
   let used = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = value.subarray(0, limit - used);
-    bytes.set(chunk, used);
-    used += chunk.length;
-    if (chunk.length < value.length) onOverflow?.();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value.subarray(0, limit - used);
+      bytes.set(chunk, used);
+      used += chunk.length;
+      if (chunk.length < value.length) onOverflow?.();
+    }
+  } catch {
+    /* Reader cancelled after abort/overflow grace window. */
+  } finally {
+    stopSignal?.removeEventListener("abort", onStop);
+    reader.releaseLock();
   }
   return new TextDecoder().decode(bytes.subarray(0, used));
 }
@@ -194,17 +226,34 @@ async function spawnTurn(
       /* Already gone. */
     }
   };
+  const drainStop = new AbortController();
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleDrainStop = () => {
+    if (drainTimer !== undefined || drainStop.signal.aborted) return;
+    drainTimer = setTimeout(() => drainStop.abort(), POST_KILL_DRAIN_GRACE_MS);
+  };
   input.signal.addEventListener("abort", kill, { once: true });
   if (input.signal.aborted) kill();
   let overflow = false;
   try {
     const [stdout, stderr, code] = await Promise.all([
-      drainStream(child.stdout, OUTPUT_LIMIT, () => {
-        overflow = true;
-        kill();
+      drainStream(
+        child.stdout,
+        OUTPUT_LIMIT,
+        () => {
+          overflow = true;
+          kill();
+        },
+        drainStop.signal,
+      ),
+      drainStream(child.stderr, 4096, undefined, drainStop.signal),
+      child.exited.then((exitCode) => {
+        // Bound stream draining after child exit so a detached grandchild
+        // holding stdout/stderr FDs cannot stall a valid reply past the timeout
+        // (turning exitCode 0 into spoiled "aborted-after-start") or hang after SIGKILL.
+        scheduleDrainStop();
+        return exitCode;
       }),
-      drainStream(child.stderr, 4096),
-      child.exited,
       (async () => {
         child.stdin.write(input.stdin);
         await child.stdin.end();
@@ -215,6 +264,10 @@ async function spawnTurn(
     kill();
     return { code: -1, stdout: "", stderr: "" };
   } finally {
+    if (drainTimer !== undefined) clearTimeout(drainTimer);
+    if (input.signal.aborted || overflow || drainStop.signal.aborted) {
+      kill();
+    }
     input.signal.removeEventListener("abort", kill);
   }
 }
@@ -293,6 +346,11 @@ function buildJudgeArgv(
       ...(claudeStreamJson ? ["--input-format", "stream-json"] : []),
       "--model",
       candidate.model,
+      "--max-turns",
+      "1",
+      "--effort",
+      claudeEffort(candidate.reasoning),
+      "--disable-slash-commands",
       "--tools",
       "",
       "--strict-mcp-config",
@@ -422,7 +480,10 @@ export function harnessJudgeResolver(
     const { id, accountId, model } = candidate;
     const start = now();
     const budget = request.signal ?? AbortSignal.timeout(30_000);
-    const signal = AbortSignal.any([budget, AbortSignal.timeout(15_000)]);
+    const signal = AbortSignal.any([
+      budget,
+      AbortSignal.timeout(HARNESS_ATTEMPT_TIMEOUT_MS),
+    ]);
     const failed = (
       reason: JudgeFailReason,
       exitCode?: number,
@@ -541,7 +602,7 @@ export function harnessJudgeResolver(
             : 0;
         if (out?.code === -1) return spoiled("overflow", -1);
         if (signal.aborted) {
-          return size || out?.stdout
+          return size || out?.stdout.trim()
             ? spoiled("aborted-after-start", out?.code)
             : aborted();
         }
