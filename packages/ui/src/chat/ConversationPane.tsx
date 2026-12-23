@@ -912,6 +912,7 @@ export function ConversationPane({
   const distinctTitle = convText !== headingText;
   const showMobileThreadStrip =
     !desktop && isNamedThread && headerFor !== undefined;
+  const showMobileBotAvatar = !desktop && headerFor !== undefined;
   const isMainThread = mainSelected ?? !isNamedThread;
   const canSwitchChats =
     headerFor !== undefined &&
@@ -999,7 +1000,13 @@ export function ConversationPane({
                         ? "chat-conversation"
                         : undefined
                     }
-                    className="min-w-0 max-w-full"
+                    className={`flex min-w-0 items-center -ms-1.5${
+                      showMobileBotAvatar
+                        ? " shrink-0"
+                        : desktop && isNamedThread
+                          ? " shrink-0 max-w-[55%]"
+                          : ""
+                    }`}
                     dir="auto"
                   >
                     <button
@@ -1009,33 +1016,77 @@ export function ConversationPane({
                       aria-haspopup="menu"
                       aria-expanded={switcherOpen}
                       aria-controls={switcherOpen ? switcherMenuId : undefined}
+                      aria-label={showMobileBotAvatar ? headingText : undefined}
                       title={switcherTitle}
                       onClick={handleBotNameClick}
                       onKeyDown={handleBotNameKeyDown}
-                      className={`group inline-flex min-h-11 min-w-11 max-w-full gap-1 rounded-card -ms-1.5 px-1.5 text-start text-fg transition-[background-color,transform] duration-150 [-webkit-tap-highlight-color:transparent] hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent active:scale-[0.98] motion-reduce:transition-none md:min-h-8 md:min-w-0 md:items-center md:py-0.5 ${
+                      className={`group relative inline-flex min-h-11 min-w-11 max-w-full rounded-card px-1.5 text-start text-fg transition-[background-color,transform] duration-150 [-webkit-tap-highlight-color:transparent] hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent active:scale-[0.98] motion-reduce:transition-none md:min-h-8 md:min-w-0 md:items-center md:py-0.5 ${
                         modelMeta !== ""
-                          ? "-mt-1.5 items-end pb-0.5 md:mt-0"
+                          ? showMobileBotAvatar
+                            ? "-mt-1.5 items-end pb-1 md:mt-0 md:pb-0.5"
+                            : "-mt-1.5 items-end pb-0.5 md:mt-0"
                           : "items-center"
                       } ${switcherOpen ? "bg-surface-2" : ""}`}
                     >
-                      <span className="chat-header-title min-w-0 truncate text-base font-semibold leading-5">
-                        {headingText}
+                      <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                        {showMobileBotAvatar && headerFor ? (
+                          <>
+                            <span
+                              data-testid="bot-switcher-avatar"
+                              className="inline-flex shrink-0"
+                            >
+                              <BotAvatar
+                                avatar={headerFor.avatar}
+                                state={live}
+                                className="size-7 ring-1 ring-border/60"
+                              />
+                            </span>
+                            <span className="sr-only">{headingText}</span>
+                          </>
+                        ) : (
+                          <span className="chat-header-title min-w-0 flex-1 truncate text-base font-semibold leading-5">
+                            {headingText}
+                          </span>
+                        )}
+                        <svg
+                          viewBox="0 0 16 16"
+                          aria-hidden="true"
+                          className={`size-3.5 shrink-0 text-muted transition-transform duration-150 ease-out group-hover:text-fg motion-reduce:transition-none ${
+                            switcherOpen ? "rotate-180 text-fg" : ""
+                          }`}
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="m4 6 4 4 4-4" />
+                        </svg>
                       </span>
-                      <svg
-                        viewBox="0 0 16 16"
-                        aria-hidden="true"
-                        className={`size-3.5 shrink-0 text-muted transition-transform duration-150 ease-out group-hover:text-fg motion-reduce:transition-none ${
-                          switcherOpen ? "rotate-180 text-fg" : ""
-                        }`}
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <path d="m4 6 4 4 4-4" />
-                      </svg>
                     </button>
+                  </h1>
+                ) : showMobileBotAvatar && headerFor ? (
+                  <h1
+                    data-testid={
+                      (!isNamedThread || !headerFor) && !distinctTitle
+                        ? "chat-conversation"
+                        : undefined
+                    }
+                    className="flex shrink-0 items-center"
+                    dir="auto"
+                    title={headingText}
+                  >
+                    <span
+                      data-testid="bot-switcher-avatar"
+                      className="inline-flex shrink-0"
+                    >
+                      <BotAvatar
+                        avatar={headerFor.avatar}
+                        state={live}
+                        className="size-7 ring-1 ring-border/60"
+                      />
+                    </span>
+                    <span className="sr-only">{headingText}</span>
                   </h1>
                 ) : (
                   <h1
@@ -1044,7 +1095,11 @@ export function ConversationPane({
                         ? "chat-conversation"
                         : undefined
                     }
-                    className="chat-header-title min-w-0 truncate text-base font-semibold leading-5"
+                    className={`chat-header-title min-w-0 truncate text-base font-semibold leading-5${
+                      desktop && isNamedThread && headerFor !== undefined
+                        ? " shrink-0 max-w-[55%]"
+                        : ""
+                    }`}
                     dir="auto"
                     title={headingText}
                   >
@@ -1061,7 +1116,9 @@ export function ConversationPane({
                       title={thread.tooltip}
                       className={`md:hidden${
                         canSwitchChats && modelMeta !== ""
-                          ? " self-end mb-0.5"
+                          ? showMobileBotAvatar
+                            ? " self-end mb-2"
+                            : " self-end mb-0.5"
                           : ""
                       }`}
                     />
@@ -1069,7 +1126,10 @@ export function ConversationPane({
                 ) : null}
                 {desktop && isNamedThread && headerFor !== undefined ? (
                   <>
-                    <span aria-hidden="true" className="text-sm text-muted">
+                    <span
+                      aria-hidden="true"
+                      className="shrink-0 text-sm text-muted"
+                    >
                       ·
                     </span>
                     {thread.kind === "task" || thread.kind === "group" ? (
@@ -1082,7 +1142,7 @@ export function ConversationPane({
                     <span
                       data-testid="chat-conversation"
                       title={convText}
-                      className="min-w-0 truncate text-sm text-muted"
+                      className="min-w-0 flex-1 truncate text-sm text-muted"
                       dir="auto"
                     >
                       {convText}

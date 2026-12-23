@@ -10,7 +10,7 @@
  */
 import type { Bot, Conversation, ConversationId } from "@bokybot/protocol";
 import type { KeyboardEvent as ReactKeyboardEvent, Ref } from "react";
-import { STATE_DOT, stateLabel } from "../bots/BotAvatar.tsx";
+import { BotAvatar, STATE_DOT, stateLabel } from "../bots/BotAvatar.tsx";
 import type { State } from "../bots/pixel-avatar.ts";
 import { ExternalAppBadge, externalAppLabel } from "./ExternalAppBadge.tsx";
 import {
@@ -141,6 +141,21 @@ export function BotSwitcherMenu({
       onKeyDown={handleMenuKeyDown}
       className="bot-switcher-popover absolute inset-x-2 top-full z-30 mt-1 flex max-w-[calc(100vw-1rem)] flex-col rounded-card border border-border bg-surface p-1.5 shadow-lg sm:inset-x-auto sm:start-2 sm:w-80 md:start-3"
     >
+      <div className="mb-1 flex min-w-0 items-center gap-2 border-b border-border px-2 pt-1 pb-2">
+        <BotAvatar
+          avatar={bot.avatar}
+          state={mainState}
+          className="size-6 shrink-0"
+        />
+        <span
+          data-testid="bot-switcher-bot-name"
+          className="min-w-0 flex-1 truncate text-sm font-semibold text-fg"
+          dir="auto"
+          title={bot.name}
+        >
+          {bot.name}
+        </span>
+      </div>
       <button
         type="button"
         role="menuitem"

@@ -131,6 +131,9 @@ describe("bot-name header switcher dropdown", () => {
       expect(trigger.getAttribute("aria-controls")).toBe(menu.id);
 
       const menuScope = rtl.within(menu);
+      expect(menuScope.getByTestId("bot-switcher-bot-name").textContent).toBe(
+        f.boss.name,
+      );
       const mainItem = menuScope.getByTestId("bot-switcher-main");
       expect(mainItem.getAttribute("aria-current")).toBe("page");
       expect(mainItem.textContent).toContain("Main chat");
@@ -549,6 +552,130 @@ describe("bot-name header switcher dropdown", () => {
     // Opening the More menu closes the bot switcher dropdown.
     rtl.fireEvent.click(header.getByRole("button", { name: "More" }));
     expect(header.queryByTestId("bot-switcher-menu")).toBeNull();
+  });
+
+  test("shows crisp bot pixel avatar instead of visible name text on narrow mobile viewports, with accessible label and full name in dropdown", () => {
+    const restore = phoneViewport();
+    try {
+      const terry: Bot = {
+        ...f.boss,
+        id: BotId.parse("bot_terry00001"),
+        name: "Terry",
+        avatar: "preset:coder",
+        primary: undefined,
+      };
+      const terryMain: Conversation = {
+        ...mainConv,
+        id: ConversationId.parse("cnv_terrymain1"),
+        botId: terry.id,
+        title: "Terry",
+      };
+      const { q } = renderView({
+        bots: [f.boss, terry],
+        conversations: [terryMain],
+        selected: terryMain,
+        activeBotId: terry.id,
+      });
+      const header = rtl.within(q.getByRole("banner"));
+      const trigger = header.getByTestId("bot-switcher-trigger");
+
+      // Narrow mobile replaces visible bot name text with the bot's pixel-art avatar.
+      const avatarWrap = rtl.within(trigger).getByTestId("bot-switcher-avatar");
+      const sprite = avatarWrap.querySelector<HTMLElement>("[data-avatar]");
+      expect(sprite).not.toBeNull();
+      expect(sprite?.className).toContain("pixel-sprite");
+      expect(sprite?.className).toContain("size-7");
+      expect(sprite?.style.backgroundImage).toContain("data:image/svg+xml");
+      expect(trigger.querySelector(".chat-header-title")).toBeNull();
+
+      // Full bot name stays accessible to screen readers, tooltips, and heading queries.
+      expect(trigger.getAttribute("aria-label")).toBe("Terry");
+      expect(trigger.getAttribute("title")).toContain("Terry");
+      expect(header.getByRole("heading", { level: 1 }).textContent).toBe(
+        "Terry",
+      );
+      expect(header.getByTestId("chat-thread-badge").textContent).toBe("Main");
+
+      // 44px touch target and no negative horizontal margin on the button itself.
+      expect(trigger.className).toContain("min-h-11");
+      expect(trigger.className).toContain("min-w-11");
+      expect(trigger.className).not.toMatch(/\B-ms-/);
+      expect(trigger.className).not.toMatch(/\b(ml-|mr-|pl-|pr-|left-|right-)/);
+
+      // Opening the dropdown reveals the full bot name cleanly at the top.
+      rtl.fireEvent.click(trigger);
+      const menu = header.getByTestId("bot-switcher-menu");
+      expect(
+        rtl.within(menu).getByTestId("bot-switcher-bot-name").textContent,
+      ).toBe("Terry");
+    } finally {
+      restore();
+    }
+  });
+
+  test("falls back cleanly to the default pixel-art avatar on mobile when a bot has no avatar configured", () => {
+    const restore = phoneViewport();
+    try {
+      const noAvatarBot: Bot = {
+        ...f.boss,
+        id: BotId.parse("bot_noavt00001"),
+        name: "Terry",
+        avatar: "",
+        primary: undefined,
+      };
+      const conv: Conversation = {
+        ...mainConv,
+        id: ConversationId.parse("cnv_noavt00001"),
+        botId: noAvatarBot.id,
+        title: "Terry",
+      };
+      const { q } = renderView({
+        bots: [noAvatarBot],
+        conversations: [conv],
+        selected: conv,
+        activeBotId: noAvatarBot.id,
+      });
+      const header = rtl.within(q.getByRole("banner"));
+      const trigger = header.getByTestId("bot-switcher-trigger");
+      const sprite = trigger.querySelector<HTMLElement>(
+        '[data-testid="bot-switcher-avatar"] [data-avatar]',
+      );
+      expect(sprite).not.toBeNull();
+      expect(sprite?.className).toContain("pixel-sprite");
+      expect(sprite?.style.backgroundImage).toContain("data:image/svg+xml");
+      expect(trigger.querySelector("img")).toBeNull();
+      expect(trigger.getAttribute("aria-label")).toBe("Terry");
+    } finally {
+      restore();
+    }
+  });
+
+  test("desktop viewport displays the full bot name cleanly without negative-margin button clipping or topic squeeze", () => {
+    const longTopic: Conversation = {
+      ...topicA,
+      title:
+        "Investigate Tailscale subnet routing & WireGuard MTU drops across Hilda and Devbox nodes",
+    };
+    const { q } = renderView({
+      conversations: [mainConv, longTopic],
+      selected: longTopic,
+    });
+    const header = rtl.within(q.getByRole("banner"));
+    const heading = header.getByRole("heading", { level: 1 });
+    const trigger = header.getByTestId("bot-switcher-trigger");
+
+    // Wide desktop keeps the visible bot name and omits the mobile avatar trigger.
+    expect(header.queryByTestId("bot-switcher-avatar")).toBeNull();
+    const titleSpan = trigger.querySelector(".chat-header-title");
+    expect(titleSpan?.textContent).toBe(f.boss.name);
+
+    // Negative start offset lives on <h1> (flex container), never on <button> with max-w-full,
+    // preventing Chromium from clipping short names like "Terry" to "Te...".
+    expect(trigger.className).not.toMatch(/\B-ms-/);
+    expect(heading.className).toContain("-ms-1.5");
+    expect(heading.className).toContain("flex");
+    // On desktop named threads, <h1> resists shrinking against long topic titles.
+    expect(heading.className).toContain("shrink-0");
   });
 
   test("renders plain heading with no switcher button when bot metadata is unavailable", () => {

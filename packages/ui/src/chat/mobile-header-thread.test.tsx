@@ -192,6 +192,7 @@ describe("mobile chat header thread indicator", () => {
       expect(header.getByRole("heading", { level: 1 }).textContent).toBe(
         "Boss",
       );
+      expect(header.getByTestId("bot-switcher-avatar")).toBeTruthy();
       const badge = header.getByTestId("chat-thread-badge");
       expect(badge.textContent).toBe("Main");
       expect(badge.getAttribute("data-thread-kind")).toBe("main");
@@ -475,6 +476,7 @@ describe("mobile chat header thread indicator", () => {
     expect(mainHeader.getByRole("heading", { level: 1 }).textContent).toBe(
       "Boss",
     );
+    expect(mainHeader.queryByTestId("bot-switcher-avatar")).toBeNull();
     mainView.view.unmount();
 
     const topicView = renderView({ selected: topicConv });

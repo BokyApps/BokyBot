@@ -45,15 +45,17 @@ conversations into clear thread types so long or automated work never clutters d
 - **External Bot Bridge threads:** Dedicated topical threads connecting one external app or
   bot to a BokyBot conversation.
 - **Group chats:** Multi-bot topical threads coordinated by a lead bot.
-- **Mobile chat header indicator:** On phones, the chat header displays a compact
-  conversation and thread indicator showing the active bot and thread kind (Main, Topic,
-  Task, Bridge, or Group) so you always know which context you are replying in.
-- **Tappable bot-name switcher:** Tapping or clicking the bot's name in the chat header opens
-  a dropdown directly underneath with that bot's **Main chat**, its live **topical chats**
-  (newest first, with activity and unread cues), and **New chat** to start a fresh topic.
-  While the dropdown is open from a topic or other non-main thread, tapping the bot's name a
-  second time jumps straight back to that bot's **Main chat**; tapping it again while already
-  in Main chat simply closes the dropdown.
+- **Mobile chat header indicator:** On phones, the chat header shows the active bot's
+  pixel-art avatar (instead of its name, so narrow screens never clip short names) paired
+  with a compact thread indicator (Main, Topic, Task, Bridge, or Group) so you always know
+  which context you are replying in.
+- **Tappable bot switcher:** Tapping the bot's avatar on mobile (or the bot's name on wider
+  desktop/tablet screens) opens a dropdown directly underneath showing the bot's full name,
+  its **Main chat**, its live **topical chats** (newest first, with activity and unread
+  cues), and **New chat** to start a fresh topic. While the dropdown is open from a topic or
+  other non-main thread, tapping the switcher a second time jumps straight back to that
+  bot's **Main chat**; tapping it again while already in Main chat simply closes the
+  dropdown.
 
 ## Resizing the bot list
 
