@@ -6,6 +6,19 @@ export {
   RESTART_TIMEOUT_MS,
 } from "./nodes.ts";
 export {
+  clampMonotonicPercent,
+  clampMonotonicPhase,
+  createBuildProgressTracker,
+  createPullProgressTracker,
+  DEFAULT_STALL_THRESHOLD_MS,
+  inferLegacyProgress,
+  type ParsedProgressSample,
+  parseByteSize,
+  type ResolveUpdateProgressInput,
+  resolveUpdateProgress,
+  sanitizeProgressLine,
+} from "./progress.ts";
+export {
   createHubUpdates,
   DEFAULT_UPDATE_CHECK_INTERVAL_MS,
   HOST_POLL_INTERVAL_MS,

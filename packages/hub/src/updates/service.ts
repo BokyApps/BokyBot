@@ -6,6 +6,7 @@ import {
   ErrorCode,
   type HubUpdateChannel,
   type HubUpdateMode,
+  HubUpdatePhase,
   HubUpdateStatus,
   RpcError,
   type UserId,
@@ -18,6 +19,11 @@ import type { Logger } from "../log.ts";
 import type { Storage } from "../storage/repos.ts";
 import type { Emit, EventStream } from "../stream/event-stream.ts";
 import {
+  DEFAULT_STALL_THRESHOLD_MS,
+  resolveUpdateProgress,
+  sanitizeProgressLine,
+} from "./progress.ts";
+import {
   checkSignedRelease,
   compareVersions,
   isValidSemVer,
@@ -26,7 +32,7 @@ import {
 export const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 export const MIN_UPDATE_CHECK_INTERVAL_MS = 60_000;
 export const INITIAL_UPDATE_CHECK_DELAY_MS = 30_000;
-export const HOST_POLL_INTERVAL_MS = 1_500;
+export const HOST_POLL_INTERVAL_MS = 750;
 export const MAX_HOST_POLL_MS = 10 * 60 * 1000;
 const ACTIVE_APPLY_TTL_MS = 15 * 60 * 1000;
 const RECENT_HOST_RESULT_TTL_MS = 10 * 60 * 1000;
@@ -53,11 +59,13 @@ export function sanitizeUpdateText(
   max: number,
 ): string | null {
   if (typeof raw !== "string") return null;
-  const cleaned = raw
-    .replace(SPOOF_RE, "")
-    .replace(CTRL_RUN_RE, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  let cleaned = raw.replace(CTRL_RUN_RE, " ");
+  for (let i = 0; i < 4; i += 1) {
+    const next = cleaned.replace(SPOOF_RE, "");
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  cleaned = cleaned.replace(SPOOF_RE, "").replace(/\s+/g, " ").trim();
   return cleaned ? cleaned.slice(0, max).trim() || null : null;
 }
 
@@ -96,6 +104,11 @@ const HostJsonSchema = z.object({
     .optional(),
   requestId: z.string().max(64).nullable().optional(),
   progressMessage: z.string().max(500).nullable().optional(),
+  progressPercent: z.number().min(0).max(100).nullable().optional(),
+  progressPhase: HubUpdatePhase.nullable().optional(),
+  progressDetail: z.string().max(500).nullable().optional(),
+  startedAt: z.number().int().nonnegative().nullable().optional(),
+  recentLines: z.array(z.string().max(500)).max(32).nullable().optional(),
   error: z.string().max(1000).nullable().optional(),
   appliedVersion: z.string().max(128).nullable().optional(),
   appliedCommit: z.string().max(64).nullable().optional(),
@@ -190,6 +203,7 @@ export interface HubUpdatesOptions {
   checkIntervalMs?: number | undefined;
   initialDelayMs?: number | undefined;
   hostPollIntervalMs?: number | undefined;
+  stallThresholdMs?: number | undefined;
 }
 
 export function createHubUpdates(options: HubUpdatesOptions) {
@@ -232,6 +246,10 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     10,
     options.hostPollIntervalMs ?? HOST_POLL_INTERVAL_MS,
   );
+  const stallThresholdMs = Math.max(
+    1_000,
+    options.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS,
+  );
 
   let host: HostJson | null = null;
   let dismissedVersion: string | null = null;
@@ -254,6 +272,15 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     | "failed"
     | null = null;
   let hostProgress: string | null = null;
+  let hostProgressPercent: number | null = null;
+  let hostProgressPhase: HubUpdatePhase | null = null;
+  let hostProgressDetail: string | null = null;
+  let hostStartedAt: number | null = null;
+  let hostUpdatedAt: number | null = null;
+  let hostRecentLines: string[] | null = null;
+  let maxProgressPercent = 0;
+  let maxProgressPhase: HubUpdatePhase | null = null;
+  let maxProgressRequestId: string | null = null;
   let hostError: string | null = null;
   let clearedHostUpdatedAt: number | null = null;
   let inflightCheck: Promise<HubUpdateStatus> | null = null;
@@ -264,7 +291,19 @@ export function createHubUpdates(options: HubUpdatesOptions) {
   let lastEmittedJson = "";
 
   const clearHost = () => {
-    hostState = hostProgress = hostError = null;
+    hostState =
+      hostProgress =
+      hostProgressPercent =
+      hostProgressPhase =
+      hostProgressDetail =
+      hostStartedAt =
+      hostUpdatedAt =
+      hostRecentLines =
+      hostError =
+        null;
+    maxProgressPercent = 0;
+    maxProgressPhase = null;
+    maxProgressRequestId = null;
   };
   const resolvedMode = (): HubUpdateMode => host?.mode ?? "unsupported";
   const resolvedChannel = (): HubUpdateChannel => {
@@ -343,13 +382,34 @@ export function createHubUpdates(options: HubUpdatesOptions) {
           ? ts - updatedAt <= ACTIVE_APPLY_TTL_MS
           : matchesActive && withinApply
       ) {
+        const wasActive =
+          hostState === "applying" || hostState === "restarting";
+        if (!wasActive || (hReq && hReq !== maxProgressRequestId)) {
+          maxProgressPercent = 0;
+          maxProgressPhase = null;
+          maxProgressRequestId = hReq;
+        }
         hostState = host.status;
-        hostProgress = sanitizeUpdateText(host.progressMessage, 200);
+        hostProgress = sanitizeProgressLine(host.progressMessage, 200);
+        hostProgressPercent =
+          typeof host.progressPercent === "number"
+            ? host.progressPercent
+            : null;
+        hostProgressPhase = host.progressPhase ?? null;
+        hostProgressDetail = sanitizeProgressLine(host.progressDetail, 200);
+        hostStartedAt =
+          host.startedAt ??
+          applyStartedAt ??
+          (updatedAt > 0 ? updatedAt : null);
+        hostUpdatedAt = updatedAt > 0 ? updatedAt : applyStartedAt;
+        hostRecentLines = Array.isArray(host.recentLines)
+          ? host.recentLines
+          : null;
         hostError = null;
         if (hReq) activeRequestId = hReq;
       } else {
+        clearHost();
         hostState = "failed";
-        hostProgress = null;
         hostError = "Update timed out before completion.";
         stopPolling();
       }
@@ -365,9 +425,9 @@ export function createHubUpdates(options: HubUpdatesOptions) {
         !clearedOld &&
         (matchesActive || ts - updatedAt <= RECENT_HOST_RESULT_TTL_MS)
       ) {
+        clearHost();
         hostState = "failed";
-        hostProgress = null;
-        hostError = sanitizeUpdateText(host.error, 500) ?? "Update failed.";
+        hostError = sanitizeProgressLine(host.error, 500) ?? "Update failed.";
         if (matchesActive) stopPolling();
       } else {
         clearHost();
@@ -402,7 +462,20 @@ export function createHubUpdates(options: HubUpdatesOptions) {
         } else {
           hostState = "updated";
           hostProgress =
-            sanitizeUpdateText(host.progressMessage, 200) ?? "Update applied.";
+            sanitizeProgressLine(host.progressMessage, 200) ??
+            "Update applied.";
+          hostProgressPercent = 100;
+          hostProgressPhase = "verify";
+          hostProgressDetail =
+            sanitizeProgressLine(host.progressDetail, 200) ?? hostProgress;
+          hostStartedAt =
+            host.startedAt ??
+            applyStartedAt ??
+            (updatedAt > 0 ? updatedAt : null);
+          hostUpdatedAt = updatedAt > 0 ? updatedAt : ts;
+          if (Array.isArray(host.recentLines)) {
+            hostRecentLines = host.recentLines;
+          }
           hostError = null;
         }
         stopPolling();
@@ -440,6 +513,24 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     else if (hostError || remoteError) state = "failed";
     else if (remoteAvailable) state = "available";
     else if (checking) state = "checking";
+    const progress = resolveUpdateProgress({
+      state,
+      now: now(),
+      hostPercent: hostProgressPercent,
+      hostPhase: hostProgressPhase,
+      hostDetail: hostProgressDetail,
+      progressMessage: hostProgress,
+      startedAt: hostStartedAt ?? applyStartedAt,
+      updatedAt: hostUpdatedAt,
+      recentLines: hostRecentLines,
+      prevPercent: maxProgressPercent,
+      prevPhase: maxProgressPhase,
+      stallThresholdMs,
+    });
+    if (progress && state !== "updated") {
+      maxProgressPercent = Math.max(maxProgressPercent, progress.percent);
+      maxProgressPhase = progress.phase;
+    }
     return HubUpdateStatus.parse({
       state,
       mode,
@@ -458,6 +549,7 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       dismissedVersion,
       error: hostError ?? remoteError,
       progressMessage: hostProgress,
+      progress,
       requestId: activeRequestId,
     });
   }
@@ -733,9 +825,18 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     }
     activeRequestId = requestId;
     applyStartedAt = ts;
+    maxProgressPercent = 0;
+    maxProgressPhase = null;
+    maxProgressRequestId = requestId;
     clearedHostUpdatedAt = hostError = remoteError = null;
     hostState = "applying";
-    hostProgress = "Starting update...";
+    hostProgress = "Starting update…";
+    hostProgressPercent = 1;
+    hostProgressPhase = "check";
+    hostProgressDetail = "Starting update…";
+    hostStartedAt = ts;
+    hostUpdatedAt = ts;
+    hostRecentLines = null;
     startPolling();
     const next = snapshotStatus();
     emitIfChanged(next, true);

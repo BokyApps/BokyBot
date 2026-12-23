@@ -2009,6 +2009,19 @@ data class HubConfigDiagnostics(
   val entries: List<ConfigProvenanceEntry> = emptyList(),
 )
 
+/** `HubUpdateProgress` (events.ts). */
+@Serializable
+data class HubUpdateProgress(
+  val percent: Int = 0,
+  val phase: String = "check",
+  val detail: String? = null,
+  val startedAt: Long? = null,
+  val updatedAt: Long? = null,
+  val etaSeconds: Int? = null,
+  val stalled: Boolean? = null,
+  val recentLines: List<String>? = null,
+)
+
 /** `HubUpdateStatus` (events.ts). */
 @Serializable
 data class HubUpdateStatus(
@@ -2027,6 +2040,7 @@ data class HubUpdateStatus(
   val dismissedVersion: String? = null,
   val error: String? = null,
   val progressMessage: String? = null,
+  val progress: HubUpdateProgress? = null,
   val requestId: String? = null,
 )
 

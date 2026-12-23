@@ -598,4 +598,98 @@ describe("HubUpdatesService", () => {
     expect(expired.state).toBe("idle");
     expect(expired.requestId).toBeNull();
   });
+
+  test("emits monotonic granular progress, detects stalled heartbeats, and degrades gracefully for legacy host.json", async () => {
+    const f = setup({
+      currentVersion: "dev-1111111",
+      currentCommit: "1111111",
+      hostPollIntervalMs: 15,
+      env: { BOKY_UPDATE_CHANNEL: "branch", BOKY_UPDATE_BRANCH: "main" },
+    });
+    const baseTs = 1_791_000_000_000;
+    f.setHostJson({
+      mode: "podman-quadlet",
+      channel: "branch",
+      canApply: true,
+      updaterReady: true,
+      updatedAt: baseTs,
+      status: "idle",
+    });
+
+    const applied = await f.svc.apply(f.owner);
+    expect(applied.progress?.percent).toBe(1);
+    expect(applied.progress?.phase).toBe("check");
+
+    // Structured granular host progress with secret-bearing log line
+    f.advance(10_000);
+    f.setHostJson({
+      mode: "podman-quadlet",
+      channel: "branch",
+      canApply: true,
+      updaterReady: true,
+      updatedAt: baseTs + 10_000,
+      status: "applying",
+      requestId: applied.requestId,
+      progressMessage: "Pulling image · layer 3/6 (52%)",
+      progressPercent: 48,
+      progressPhase: "transfer",
+      progressDetail: "Pulling image · layer 3/6 (52%)",
+      startedAt: baseTs,
+      recentLines: [
+        "Copying blob sha256:111111 done",
+        "GET https://user:topsecret@ghcr.io/v2/boky?token=secret123",
+      ],
+    });
+    await Bun.sleep(35);
+
+    const mid = await f.svc.status();
+    expect(mid.progress?.percent).toBe(48);
+    expect(mid.progress?.phase).toBe("transfer");
+    expect(mid.progress?.detail).toBe("Pulling image · layer 3/6 (52%)");
+    expect(mid.progress?.stalled).toBeUndefined();
+    expect(mid.progress?.etaSeconds).toBeGreaterThan(0);
+    expect(mid.progress?.recentLines?.join("\n")).not.toContain("topsecret");
+    expect(mid.progress?.recentLines?.join("\n")).not.toContain("secret123");
+
+    // Out-of-order lower percent in host.json must NEVER move backwards
+    f.advance(2_000);
+    f.setHostJson({
+      mode: "podman-quadlet",
+      channel: "branch",
+      canApply: true,
+      updaterReady: true,
+      updatedAt: baseTs + 12_000,
+      status: "applying",
+      requestId: applied.requestId,
+      progressPercent: 31,
+      progressPhase: "transfer",
+      progressDetail: "Pulling image · layer 2/6",
+      startedAt: baseTs,
+    });
+    const clamped = await f.svc.status();
+    expect(clamped.progress?.percent).toBe(48);
+
+    // Advancing clock past stall threshold (90s) without a new heartbeat flags stalled
+    f.advance(95_000);
+    const stalled = await f.svc.status();
+    expect(stalled.progress?.stalled).toBe(true);
+    expect(stalled.progress?.etaSeconds).toBeUndefined();
+
+    // Fresh heartbeat clears stalled and advances smoothly
+    f.setHostJson({
+      mode: "podman-quadlet",
+      channel: "branch",
+      canApply: true,
+      updaterReady: true,
+      updatedAt: baseTs + 107_000,
+      status: "restarting",
+      requestId: applied.requestId,
+      progressMessage: "Restarting BokyBot...",
+      // Legacy payload: omit progressPercent & progressPhase to verify graceful fallback
+    });
+    const legacyFallback = await f.svc.status();
+    expect(legacyFallback.progress?.stalled).toBeUndefined();
+    expect(legacyFallback.progress?.phase).toBe("restart");
+    expect(legacyFallback.progress?.percent).toBe(88);
+  });
 });

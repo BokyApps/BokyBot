@@ -275,6 +275,35 @@ export type HubUpdateMode = z.infer<typeof HubUpdateMode>;
 export const HubUpdateChannel = z.enum(["release", "branch"]);
 export type HubUpdateChannel = z.infer<typeof HubUpdateChannel>;
 
+export const HubUpdatePhase = z.enum([
+  "check",
+  "snapshot",
+  "transfer",
+  "restart",
+  "verify",
+]);
+export type HubUpdatePhase = z.infer<typeof HubUpdatePhase>;
+
+export const HubUpdateProgress = z.object({
+  /** Monotonic completion percentage (0..100). */
+  percent: z.number().int().min(0).max(100),
+  /** High-level milestone phase for segmented progress markers. */
+  phase: HubUpdatePhase,
+  /** Short human-friendly live activity text (e.g. "Pulling image · layer 4/7 (68%)"). */
+  detail: modelText(200).nullable(),
+  /** Timestamp (ms) when this update attempt began. */
+  startedAt: Timestamp.nullable(),
+  /** Timestamp (ms) of the last updater heartbeat/output update. */
+  updatedAt: Timestamp.nullable(),
+  /** Optional rough remaining seconds estimate once meaningful progress is observed. */
+  etaSeconds: z.number().int().min(0).max(86_400).nullable().optional(),
+  /** True when no heartbeat or output change has occurred past the stall threshold. */
+  stalled: z.boolean().optional(),
+  /** Recent sanitized, secret-free updater activity lines for the collapsible live log drawer. */
+  recentLines: z.array(modelText(200)).max(24).optional(),
+});
+export type HubUpdateProgress = z.infer<typeof HubUpdateProgress>;
+
 export const HubUpdateStatus = z.object({
   state: HubUpdateState,
   mode: HubUpdateMode,
@@ -296,6 +325,7 @@ export const HubUpdateStatus = z.object({
   dismissedVersion: modelText(128).nullable(),
   error: modelText(500).nullable(),
   progressMessage: modelText(200).nullable(),
+  progress: HubUpdateProgress.nullable().optional(),
   requestId: modelText(64).nullable(),
 });
 export type HubUpdateStatus = z.infer<typeof HubUpdateStatus>;

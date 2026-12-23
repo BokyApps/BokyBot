@@ -12,6 +12,10 @@ import { needsReauth } from "../onboarding/onboarding.ts";
 import { Reauth } from "../settings/AccountPanel.tsx";
 import type { AuthApi } from "../settings/auth-api.ts";
 import type { ShellAuth } from "../shell/types.ts";
+import {
+  deriveDisplayProgress,
+  UpdateProgressBar,
+} from "./UpdateProgressBar.tsx";
 
 const NOOP_UNSUB = () => {};
 
@@ -124,6 +128,13 @@ export function useHubUpdate(
   const [actionError, setActionError] = useState<string>();
   const [reauthPending, setReauthPending] = useState(false);
   const [reloading, setReloading] = useState(false);
+  const [wasUpdating, setWasUpdating] = useState(false);
+  const [sawDisconnect, setSawDisconnect] = useState(false);
+  const [reconnectNudge, setReconnectNudge] = useState(0);
+  const [floor, setFloor] = useState<{
+    requestId: string | null;
+    percent: number;
+  }>({ requestId: null, percent: 0 });
 
   const wasUpdatingRef = useRef(false);
   const sawDisconnectRef = useRef(false);
@@ -164,11 +175,21 @@ export function useHubUpdate(
   }, [isOwner, connState, refresh]);
 
   // Track active update transitions and trigger clean page reload once updated Hub returns.
+  const currentBuildId =
+    status?.currentCommit ?? status?.currentVersion ?? "__unknown__";
+  const buildChanged =
+    wasUpdating &&
+    preUpdateBuildRef.current !== null &&
+    currentBuildId !== preUpdateBuildRef.current &&
+    status?.state !== "applying" &&
+    status?.state !== "restarting";
+
   useEffect(() => {
     const buildId =
       status?.currentCommit ?? status?.currentVersion ?? "__unknown__";
     if (status?.state === "applying" || status?.state === "restarting") {
       wasUpdatingRef.current = true;
+      setWasUpdating(true);
       if (!preUpdateBuildRef.current) preUpdateBuildRef.current = buildId;
     }
     if (
@@ -176,11 +197,16 @@ export function useHubUpdate(
       (connState === "reconnecting" || connState === "syncing")
     ) {
       sawDisconnectRef.current = true;
+      setSawDisconnect(true);
     }
     if (wasUpdatingRef.current && status?.state === "failed") {
       wasUpdatingRef.current = false;
+      setWasUpdating(false);
       sawDisconnectRef.current = false;
+      setSawDisconnect(false);
       preUpdateBuildRef.current = null;
+      setFloor({ requestId: null, percent: 0 });
+      setReconnectNudge(0);
       return;
     }
     if (!wasUpdatingRef.current || reloadedRef.current || !status) return;
@@ -191,17 +217,101 @@ export function useHubUpdate(
       sawDisconnectRef.current &&
       status.state !== "applying" &&
       status.state !== "restarting";
-    const buildChanged =
+    const didBuildChange =
       preUpdateBuildRef.current !== null &&
       buildId !== preUpdateBuildRef.current &&
       status.state !== "applying" &&
       status.state !== "restarting";
 
-    if (finishedUpdated || reconnectedIdle || buildChanged) {
+    if (finishedUpdated || reconnectedIdle || didBuildChange) {
       reloadedRef.current = true;
       setReloading(true);
+      return;
+    }
+
+    // If an update expired or aborted back to idle/available/checking without disconnecting
+    // or changing builds, clear active tracking so the owner isn't falsely shown 100%.
+    if (
+      connState === "live" &&
+      status.state !== "applying" &&
+      status.state !== "restarting"
+    ) {
+      wasUpdatingRef.current = false;
+      setWasUpdating(false);
+      sawDisconnectRef.current = false;
+      setSawDisconnect(false);
+      preUpdateBuildRef.current = null;
+      setFloor({ requestId: null, percent: 0 });
+      setReconnectNudge(0);
     }
   }, [status, connState]);
+
+  // Smoothly keep progress alive during Hub container restart/reconnect (capped at 97%).
+  const isRestartingOrReconnecting =
+    !reloading &&
+    (status?.state === "restarting" ||
+      (wasUpdating &&
+        (connState === "reconnecting" || connState === "syncing")));
+
+  useEffect(() => {
+    if (!isRestartingOrReconnecting) return;
+    const id = setInterval(() => {
+      setReconnectNudge((n) => (n < 9 ? n + 1 : n));
+    }, 1500);
+    return () => clearInterval(id);
+  }, [isRestartingOrReconnecting]);
+
+  // Synchronously key floor to the active requestId so a new update never flashes stale %.
+  const activeReqId = status?.requestId ?? null;
+  const effectiveFloorPercent =
+    activeReqId !== null && floor.requestId !== activeReqId ? 0 : floor.percent;
+
+  const displayProgress = deriveDisplayProgress({
+    status,
+    connState,
+    reloading,
+    wasUpdating,
+    sawDisconnect,
+    buildChanged,
+    reconnectNudge,
+    floorPercent: effectiveFloorPercent,
+  });
+
+  // Maintain monotonic client-side high-water mark so visual progress never moves backwards.
+  useEffect(() => {
+    const active =
+      reloading ||
+      displayProgress.complete ||
+      status?.state === "applying" ||
+      status?.state === "restarting" ||
+      status?.state === "updated" ||
+      isRestartingOrReconnecting;
+    if (!active) {
+      if (floor.percent !== 0 || floor.requestId !== null) {
+        setFloor({ requestId: null, percent: 0 });
+      }
+      return;
+    }
+    if (
+      displayProgress.percent > effectiveFloorPercent ||
+      (activeReqId !== null && floor.requestId !== activeReqId)
+    ) {
+      setFloor({
+        requestId: activeReqId ?? floor.requestId,
+        percent: displayProgress.percent,
+      });
+    }
+  }, [
+    reloading,
+    displayProgress.complete,
+    status?.state,
+    isRestartingOrReconnecting,
+    displayProgress.percent,
+    effectiveFloorPercent,
+    activeReqId,
+    floor.percent,
+    floor.requestId,
+  ]);
 
   useEffect(() => {
     if (!reloading) return;
@@ -286,6 +396,9 @@ export function useHubUpdate(
 
   return {
     status,
+    connState,
+    wasUpdating,
+    displayProgress,
     busy,
     checking,
     actionError,
@@ -342,6 +455,7 @@ export function HubUpdateButton({
 }) {
   const {
     status,
+    displayProgress,
     busy,
     actionError,
     reauthPending,
@@ -397,19 +511,26 @@ export function HubUpdateButton({
   }, [open, reauthPending]);
 
   if (!isOwner || !status) return null;
-  if (!reloading && (status.state === "idle" || status.state === "checking")) {
+  if (
+    !reloading &&
+    !displayProgress.complete &&
+    !displayProgress.reconnecting &&
+    (status.state === "idle" || status.state === "checking")
+  ) {
     return null;
   }
 
   const inProgress =
     reloading ||
+    displayProgress.complete ||
+    displayProgress.reconnecting ||
     status.state === "applying" ||
     status.state === "restarting" ||
     status.state === "updated";
   const failed = status.state === "failed";
   const label = reloading
     ? "Reloading…"
-    : status.state === "restarting"
+    : status.state === "restarting" || displayProgress.reconnecting
       ? "Restarting…"
       : status.state === "applying"
         ? "Updating…"
@@ -427,30 +548,65 @@ export function HubUpdateButton({
         ref={buttonRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        aria-label={label}
+        aria-label={inProgress ? `${label} ${displayProgress.percent}%` : label}
         aria-expanded={open}
         aria-controls={popoverId}
-        title={target ? `${label} (${target})` : label}
-        className={`flex min-h-9 w-full items-center gap-2 rounded-card px-2 text-xs font-medium transition-colors ${
+        title={
+          inProgress
+            ? `${label} (${displayProgress.percent}%)`
+            : target
+              ? `${label} (${target})`
+              : label
+        }
+        className={`relative flex min-h-9 w-full items-center gap-2 overflow-hidden rounded-card px-2 text-xs font-medium transition-[color,background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] enabled:active:scale-[0.98] motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
           rail ? "justify-center" : "justify-between"
         } ${
           failed
             ? "border border-danger/40 bg-danger/10 text-danger"
             : inProgress
-              ? "border border-accent/40 bg-accent/10 text-accent"
+              ? displayProgress.stalled
+                ? "border border-warning/40 bg-warning/10 text-warning"
+                : displayProgress.complete
+                  ? "border border-ok/40 bg-ok/10 text-ok"
+                  : "border border-accent/40 bg-accent/10 text-accent"
               : dismissed
                 ? "text-muted hover:bg-surface-2 hover:text-fg"
                 : "border border-accent/40 bg-accent/10 text-accent hover:bg-accent/15"
         }`}
       >
-        <span className="flex items-center gap-1.5">
-          <UpdateIcon spin={inProgress && status.state !== "updated"} />
-          {rail ? null : <span>{label}</span>}
+        <span className="flex min-w-0 items-center gap-1.5">
+          <UpdateIcon
+            spin={
+              inProgress &&
+              !displayProgress.complete &&
+              !displayProgress.stalled
+            }
+          />
+          {rail ? null : <span className="truncate">{label}</span>}
         </span>
-        {!rail && target && status.state === "available" && !dismissed ? (
-          <span className="truncate max-w-24 text-[11px] opacity-80">
+        {!rail && inProgress ? (
+          <span className="shrink-0 tabular-nums text-[11px] font-semibold opacity-90">
+            {displayProgress.percent}%
+          </span>
+        ) : !rail && target && status.state === "available" && !dismissed ? (
+          <span className="max-w-24 truncate text-[11px] opacity-80">
             {target}
           </span>
+        ) : null}
+        {inProgress ? (
+          <span
+            aria-hidden="true"
+            className={`update-progress-fill pointer-events-none absolute inset-x-0 bottom-0 h-0.5 ${
+              displayProgress.complete
+                ? "bg-ok"
+                : displayProgress.stalled
+                  ? "bg-warning"
+                  : "bg-accent"
+            }`}
+            style={{
+              transform: `scaleX(${Math.max(0.02, Math.min(1, displayProgress.percent / 100))})`,
+            }}
+          />
         ) : null}
       </button>
 
@@ -460,13 +616,13 @@ export function HubUpdateButton({
           id={popoverId}
           role="dialog"
           aria-label="BokyBot update"
-          className="absolute bottom-full left-0 z-50 mb-2 w-72 rounded-card border border-border bg-surface p-3 text-sm text-fg shadow-lg"
+          className="absolute bottom-full left-0 z-50 mb-2 w-[min(21rem,calc(100vw-2rem))] rounded-card border border-border bg-surface p-3 text-sm text-fg shadow-lg"
         >
           <div className="flex items-start justify-between gap-2">
             <h3 className="font-semibold text-fg">
               {reloading || status.state === "updated"
                 ? "Update complete"
-                : status.state === "restarting"
+                : status.state === "restarting" || displayProgress.reconnecting
                   ? "Restarting BokyBot…"
                   : status.state === "applying"
                     ? "Updating BokyBot…"
@@ -475,7 +631,7 @@ export function HubUpdateButton({
                       : "Update available"}
             </h3>
             {target ? (
-              <span className="rounded bg-surface-2 px-1.5 py-0.5 text-xs text-muted">
+              <span className="shrink-0 rounded bg-surface-2 px-1.5 py-0.5 text-xs text-muted">
                 {target}
               </span>
             ) : null}
@@ -494,14 +650,9 @@ export function HubUpdateButton({
           ) : null}
 
           {inProgress ? (
-            <p role="status" className="mt-2 text-xs text-accent">
-              {reloading
-                ? "Reloading BokyBot with the new version…"
-                : (status.progressMessage ??
-                  (status.state === "restarting"
-                    ? "Restarting the Hub; this page will reload automatically."
-                    : "Downloading and preparing update…"))}
-            </p>
+            <div className="mt-2.5">
+              <UpdateProgressBar display={displayProgress} compact />
+            </div>
           ) : null}
 
           {actionError || status.error ? (
@@ -586,6 +737,7 @@ export function HubUpdatesPanel({
   const auth: ShellAuth = api ? { api, totp } : undefined;
   const {
     status,
+    displayProgress,
     busy,
     checking,
     actionError,
@@ -598,18 +750,22 @@ export function HubUpdatesPanel({
 
   const target = updateTargetLabel(status);
   const activeUpdate =
-    reloading || status?.state === "applying" || status?.state === "restarting";
-  const inProgress = activeUpdate || status?.state === "updated";
+    reloading ||
+    displayProgress.reconnecting ||
+    status?.state === "applying" ||
+    status?.state === "restarting";
+  const inProgress =
+    activeUpdate || displayProgress.complete || status?.state === "updated";
   const checkedText = status?.checkedAt
     ? new Date(status.checkedAt).toLocaleString()
     : "Not checked yet";
 
   const badgeText = reloading
     ? "Reloading…"
-    : status?.state === "applying"
-      ? "Updating…"
-      : status?.state === "restarting"
-        ? "Restarting…"
+    : status?.state === "restarting" || displayProgress.reconnecting
+      ? "Restarting…"
+      : status?.state === "applying"
+        ? "Updating…"
         : status?.state === "updated"
           ? "Updated"
           : status?.state === "available"
@@ -637,9 +793,13 @@ export function HubUpdatesPanel({
           className={`rounded-card px-2.5 py-1 text-xs font-medium ${
             status?.state === "failed"
               ? "bg-danger/10 text-danger"
-              : status?.state === "available" || inProgress
-                ? "bg-accent/15 text-accent"
-                : "bg-surface-2 text-muted"
+              : inProgress && displayProgress.stalled
+                ? "border border-warning/40 bg-warning/15 text-fg"
+                : inProgress && displayProgress.complete
+                  ? "border border-ok/40 bg-ok/15 text-fg"
+                  : status?.state === "available" || inProgress
+                    ? "bg-accent/15 text-accent"
+                    : "bg-surface-2 text-muted"
           }`}
         >
           {badgeText}
@@ -681,16 +841,7 @@ export function HubUpdatesPanel({
         </div>
       ) : null}
 
-      {inProgress ? (
-        <p role="status" className="text-sm text-accent">
-          {reloading
-            ? "Reloading BokyBot with the updated version…"
-            : (status?.progressMessage ??
-              (status?.state === "restarting"
-                ? "Restarting BokyBot; this page will reload automatically."
-                : "Installing update…"))}
-        </p>
-      ) : null}
+      {inProgress ? <UpdateProgressBar display={displayProgress} /> : null}
 
       {actionError || status?.error ? (
         <p role="alert" className="text-sm text-danger">
@@ -714,7 +865,7 @@ export function HubUpdatesPanel({
           type="button"
           disabled={checking || activeUpdate}
           onClick={() => void checkNow()}
-          className="min-h-11 rounded-card border border-border px-3 py-2 text-sm text-fg hover:bg-surface-2 disabled:opacity-60"
+          className="min-h-11 rounded-card border border-border px-3 py-2 text-sm text-fg transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-surface-2 enabled:active:scale-[0.97] motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-60"
         >
           {checking ? "Checking…" : "Check for updates"}
         </button>
@@ -724,7 +875,7 @@ export function HubUpdatesPanel({
             type="button"
             disabled={busy || inProgress}
             onClick={() => void applyUpdate()}
-            className="min-h-11 rounded-card bg-accent px-4 py-2 text-sm font-medium text-accent-fg disabled:opacity-60"
+            className="min-h-11 rounded-card bg-accent px-4 py-2 text-sm font-medium text-accent-fg transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] enabled:active:scale-[0.97] motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-60"
           >
             {status.state === "failed" ? "Try again" : "Update now"}
           </button>

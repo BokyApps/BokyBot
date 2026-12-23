@@ -155,12 +155,47 @@ say() {
 }
 
 declare -a CLEANUP_PATHS=()
+ACTIVE_CHILD_PID=""
 
 register_cleanup() {
   CLEANUP_PATHS+=("$1")
 }
 
+unregister_cleanup() {
+  local target="$1"
+  local -a kept=()
+  local p
+  for p in "${CLEANUP_PATHS[@]}"; do
+    if [ "$p" != "$target" ]; then
+      kept+=("$p")
+    fi
+  done
+  CLEANUP_PATHS=("${kept[@]}")
+}
+
+cleanup_path() {
+  local target="${1:-}"
+  [ -n "$target" ] || return 0
+  rm -rf "$target" 2>/dev/null || true
+  unregister_cleanup "$target"
+}
+
+make_private_fifo() {
+  local dir=""
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/bokybot-fifo.XXXXXX") || return 1
+  chmod 700 "$dir" 2>/dev/null || true
+  if ! mkfifo -m 0600 "$dir/pipe"; then
+    rm -rf "$dir" 2>/dev/null || true
+    return 1
+  fi
+  printf '%s' "$dir"
+}
+
 run_cleanup() {
+  if [ -n "$ACTIVE_CHILD_PID" ]; then
+    kill "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    ACTIVE_CHILD_PID=""
+  fi
   if [ "${#CLEANUP_PATHS[@]}" -gt 0 ]; then
     local p
     for p in "${CLEANUP_PATHS[@]}"; do
@@ -260,12 +295,98 @@ json_escape() {
     | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# Strip ANSI escapes, control chars, and obvious credential/token patterns before
+# writing progress details, errors, or recent log lines into host.json.
+sanitize_progress_line() {
+  local raw="${1:-}"
+  local max_len="${2:-200}"
+  printf '%s' "$raw" \
+    | sed -E \
+      -e 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' \
+      -e 's/\x1b\][^\x07]*(\x07|\x1b\\)//g' \
+      -e 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@[:space:]]+@#\1[redacted]@#g' \
+      -e 's/\b(Authorization|Proxy-Authorization|X-API-Key|Private-Token|Cookie|Set-Cookie)[[:space:]]*:[[:space:]]*[^;\r\n]+/\1: [redacted]/gi' \
+      -e 's/\b(Bearer|Basic)[[:space:]]+[A-Za-z0-9._~+\/=-]{8,}/\1 [redacted]/gi' \
+      -e 's/\b([A-Za-z0-9_.-]*(token|secret|password|passwd|api[_-]?key|apikey|vault[_-]?key|auth|signature|sig))=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]&;"'\'']+)/\1=[redacted]/gi' \
+      -e 's/\b(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/[redacted]/g' \
+    | tr '\r\n\t' '   ' \
+    | tr -d '\000-\010\013\014\016-\037\177' \
+    | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' \
+    | cut -c1-"$max_len"
+}
+
 json_str_or_null() {
   if [ -z "${1:-}" ]; then
     printf 'null'
   else
     printf '"%s"' "$(json_escape "$1")"
   fi
+}
+
+json_int_or_null() {
+  if printf '%s' "${1:-}" | grep -Eq '^[0-9]{1,15}$'; then
+    printf '%d' "$((10#$1))"
+  else
+    printf 'null'
+  fi
+}
+
+phase_rank() {
+  case "${1:-}" in
+    check) printf '1' ;;
+    snapshot) printf '2' ;;
+    transfer) printf '3' ;;
+    restart) printf '4' ;;
+    verify) printf '5' ;;
+    *) printf '0' ;;
+  esac
+}
+
+PROGRESS_STARTED_MS=""
+PROGRESS_PERCENT=0
+PROGRESS_PHASE=""
+PROGRESS_DETAIL=""
+declare -a RECENT_LINES=()
+
+reset_progress_state() {
+  PROGRESS_STARTED_MS=$(now_ms)
+  PROGRESS_PERCENT=0
+  PROGRESS_PHASE="check"
+  PROGRESS_DETAIL=""
+  RECENT_LINES=()
+}
+
+push_recent_line() {
+  local cleaned=""
+  cleaned=$(sanitize_progress_line "${1:-}")
+  [ -n "$cleaned" ] || return 0
+  local count="${#RECENT_LINES[@]}"
+  if [ "$count" -gt 0 ] && [ "${RECENT_LINES[$((count - 1))]}" = "$cleaned" ]; then
+    return 0
+  fi
+  RECENT_LINES+=("$cleaned")
+  if [ "${#RECENT_LINES[@]}" -gt 16 ]; then
+    RECENT_LINES=("${RECENT_LINES[@]:1}")
+  fi
+}
+
+recent_lines_json() {
+  local count="${#RECENT_LINES[@]}"
+  if [ "$count" -eq 0 ]; then
+    printf 'null'
+    return
+  fi
+  local out="["
+  local i=0
+  while [ "$i" -lt "$count" ]; do
+    if [ "$i" -gt 0 ]; then
+      out="${out}, "
+    fi
+    out="${out}\"$(json_escape "${RECENT_LINES[$i]}")\""
+    i=$((i + 1))
+  done
+  out="${out}]"
+  printf '%s' "$out"
 }
 
 write_host_json() {
@@ -275,11 +396,37 @@ write_host_json() {
   local error_msg="${4:-}"
   local applied_ver="${5:-}"
   local applied_commit="${6:-}"
+  local pct="${7:-}"
+  local phase="${8:-}"
+  local detail="${9:-}"
   local ts_ms
   ts_ms=$(now_ms)
 
+  if [ "$status" = "updated" ] && [ -z "$pct" ]; then
+    pct="100"
+    phase="${phase:-verify}"
+  fi
+  if [ "$status" = "applying" ] || [ "$status" = "restarting" ] || [ "$status" = "updated" ]; then
+    if [ -z "$detail" ] && [ -n "$progress" ]; then
+      detail="$progress"
+    fi
+  fi
+
+  local started_json="null"
+  local recent_json="null"
+  if [ "$status" != "idle" ]; then
+    started_json=$(json_int_or_null "$PROGRESS_STARTED_MS")
+    if [ "$status" = "applying" ] || [ "$status" = "restarting" ] || [ "$status" = "updated" ]; then
+      recent_json=$(recent_lines_json)
+    fi
+  fi
+
+  if [ -n "$error_msg" ]; then
+    error_msg=$(sanitize_progress_line "$error_msg" 360)
+  fi
+
   local payload
-  payload=$(printf '{\n  "mode": "%s",\n  "channel": "%s",\n  "branch": "%s",\n  "canApply": true,\n  "updaterReady": true,\n  "updatedAt": %s,\n  "status": "%s",\n  "requestId": %s,\n  "progressMessage": %s,\n  "error": %s,\n  "appliedVersion": %s,\n  "appliedCommit": %s\n}\n' \
+  payload=$(printf '{\n  "mode": "%s",\n  "channel": "%s",\n  "branch": "%s",\n  "canApply": true,\n  "updaterReady": true,\n  "updatedAt": %s,\n  "status": "%s",\n  "requestId": %s,\n  "progressMessage": %s,\n  "progressPercent": %s,\n  "progressPhase": %s,\n  "progressDetail": %s,\n  "startedAt": %s,\n  "recentLines": %s,\n  "error": %s,\n  "appliedVersion": %s,\n  "appliedCommit": %s\n}\n' \
     "$MODE" \
     "$CHANNEL" \
     "$BRANCH" \
@@ -287,6 +434,11 @@ write_host_json() {
     "$status" \
     "$(json_str_or_null "$req_id")" \
     "$(json_str_or_null "$progress")" \
+    "$(json_int_or_null "$pct")" \
+    "$(json_str_or_null "$phase")" \
+    "$(json_str_or_null "$detail")" \
+    "$started_json" \
+    "$recent_json" \
     "$(json_str_or_null "$error_msg")" \
     "$(json_str_or_null "$applied_ver")" \
     "$(json_str_or_null "$applied_commit")")
@@ -300,12 +452,58 @@ owner=$(stat -c '%u:%g' "$data_dir" 2>/dev/null || true)
 mkdir -p "$dir"
 chmod 755 "$dir"
 if [ -n "$owner" ]; then chown "$owner" "$dir" 2>/dev/null || true; fi
-tmp="$dir/host.json.tmp.$$"
+tmp=$(mktemp "$dir/host.json.tmp.XXXXXX")
 printf '%s' "$content" >"$tmp"
 chmod 644 "$tmp"
 if [ -n "$owner" ]; then chown "$owner" "$tmp" 2>/dev/null || true; fi
 mv -f "$tmp" "$dir/host.json"
 EOF
+}
+
+# Report monotonic structured progress while keeping progressMessage populated
+# for backwards compatibility with older Hubs.
+report_progress() {
+  local status="$1"
+  local req_id="$2"
+  local target_pct="$3"
+  local phase="$4"
+  local detail="$5"
+  local log_line="${6:-}"
+
+  if ! printf '%s' "$target_pct" | grep -Eq '^[0-9]{1,3}$'; then
+    target_pct="$PROGRESS_PERCENT"
+  else
+    target_pct=$((10#$target_pct))
+  fi
+  local max_cap=100
+  if [ "$status" != "updated" ]; then
+    max_cap=99
+  fi
+  if [ "$target_pct" -gt "$max_cap" ]; then
+    target_pct="$max_cap"
+  fi
+  if [ "$target_pct" -lt "$PROGRESS_PERCENT" ]; then
+    target_pct="$PROGRESS_PERCENT"
+  fi
+  PROGRESS_PERCENT="$target_pct"
+
+  if [ -n "$phase" ]; then
+    local cur_rank
+    local next_rank
+    cur_rank=$(phase_rank "$PROGRESS_PHASE")
+    next_rank=$(phase_rank "$phase")
+    if [ "$next_rank" -ge "$cur_rank" ]; then
+      PROGRESS_PHASE="$phase"
+    fi
+  fi
+
+  PROGRESS_DETAIL=$(sanitize_progress_line "$detail")
+  if [ -n "$log_line" ]; then
+    push_recent_line "$log_line"
+  elif [ -n "$PROGRESS_DETAIL" ]; then
+    push_recent_line "$PROGRESS_DETAIL"
+  fi
+  write_host_json "$status" "$req_id" "$PROGRESS_DETAIL" "" "" "" "$PROGRESS_PERCENT" "$PROGRESS_PHASE" "$PROGRESS_DETAIL"
 }
 
 extract_request_id() {
@@ -372,7 +570,9 @@ EOF
 }
 
 wait_health() {
+  local req_id="${1:-}"
   local i=0
+  local last_report_i=-10
   while [ "$i" -le 50 ]; do
     if [ "$MODE" = "podman-quadlet" ]; then
       local svc_state=""
@@ -395,6 +595,14 @@ wait_health() {
       fi
     fi
     i=$((i + 1))
+    if [ -n "$req_id" ] && [ $((i - last_report_i)) -ge 2 ]; then
+      local verify_pct=$((92 + (i * 7) / 50))
+      if [ "$verify_pct" -gt 98 ]; then
+        verify_pct=98
+      fi
+      report_progress "restarting" "$req_id" "$verify_pct" "verify" "Verifying updated Hub health…"
+      last_report_i="$i"
+    fi
     if [ "$i" -le 10 ]; then
       sleep 1
     else
@@ -433,6 +641,245 @@ resolve_prebuilt_image_ref() {
   printf 'ghcr.io/%s:sha-%s' "$slug" "$commit"
 }
 
+# Convert a byte ratio expression like "12.4MiB / 45.6MiB" into 0..100 integer percent.
+parse_byte_ratio_pct() {
+  awk -v s="$1" '
+    function unit_mult(u) {
+      u = tolower(u)
+      if (u == "b") return 1
+      if (u == "kb") return 1000
+      if (u == "kib") return 1024
+      if (u == "mb") return 1000000
+      if (u == "mib") return 1048576
+      if (u == "gb") return 1000000000
+      if (u == "gib") return 1073741824
+      if (u == "tb") return 1000000000000
+      if (u == "tib") return 1099511627776
+      return 0
+    }
+    BEGIN {
+      if (match(s, /([0-9]+(\.[0-9]+)?)[[:space:]]*([KkMmGgTt]?[Ii]?[Bb])[[:space:]]*\/[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*([KkMmGgTt]?[Ii]?[Bb])/)) {
+        part = substr(s, RSTART, RLENGTH)
+        gsub(/[[:space:]]+/, "", part)
+        split(part, halves, "/")
+        if (match(halves[1], /^[0-9]+(\.[0-9]+)?/)) {
+          v1 = substr(halves[1], RSTART, RLENGTH) + 0
+          u1 = substr(halves[1], RSTART + RLENGTH)
+        }
+        if (match(halves[2], /^[0-9]+(\.[0-9]+)?/)) {
+          v2 = substr(halves[2], RSTART, RLENGTH) + 0
+          u2 = substr(halves[2], RSTART + RLENGTH)
+        }
+        m1 = unit_mult(u1); m2 = unit_mult(u2)
+        if (m1 > 0 && m2 > 0 && v2 > 0) {
+          pct = int((v1 * m1 * 100) / (v2 * m2))
+          if (pct < 0) pct = 0
+          if (pct > 100) pct = 100
+          print pct
+        }
+      }
+    }
+  '
+}
+
+# Stream `docker pull` / `podman pull` output through a FIFO and emit monotonic
+# granular 14..78% progress updates + layer details.
+run_pull_with_progress() {
+  local runtime="$1"
+  local req_id="$2"
+  local image_ref="$3"
+  local pull_log="$4"
+
+  local fifo_dir=""
+  fifo_dir=$(make_private_fifo) || return 1
+  register_cleanup "$fifo_dir"
+  local fifo="$fifo_dir/pipe"
+
+  : >"$pull_log"
+  (
+    set +e
+    if command -v stdbuf >/dev/null 2>&1; then
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 180 "$runtime" pull "$image_ref" 2>&1 | stdbuf -i0 -o0 tr '\r' '\n'
+        exit "${PIPESTATUS[0]}"
+      else
+        "$runtime" pull "$image_ref" 2>&1 | stdbuf -i0 -o0 tr '\r' '\n'
+        exit "${PIPESTATUS[0]}"
+      fi
+    else
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 180 "$runtime" pull "$image_ref" 2>&1
+        exit $?
+      else
+        "$runtime" pull "$image_ref" 2>&1
+        exit $?
+      fi
+    fi
+  ) >"$fifo" 2>&1 8>&- 9>&- &
+  local pull_pid=$!
+  ACTIVE_CHILD_PID="$pull_pid"
+
+  declare -A layer_pct=()
+  local layer_count=0
+  local saw_manifest=0
+  local last_report_s=0
+  local last_pct="$PROGRESS_PERCENT"
+  local last_detail="Pulling prebuilt image…"
+  local line=""
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line" >>"$pull_log"
+    local clean=""
+    clean=$(sanitize_progress_line "$line")
+    [ -n "$clean" ] || continue
+
+    local cand_pct="$PROGRESS_PERCENT"
+    local cand_detail=""
+    local verb="Pulling"
+    local layer_id=""
+    local layer_val=""
+    local min_expected=1
+
+    if [[ "$clean" =~ ^([0-9a-fA-F]{6,64}):[[:space:]]+(.+)$ ]]; then
+      layer_id="${BASH_REMATCH[1],,}"
+      local rest="${BASH_REMATCH[2]}"
+      local prev_val="${layer_pct[$layer_id]:-0}"
+      if [[ "$rest" =~ ^(Pull\ complete|Already\ exists) ]]; then
+        layer_val=100
+        if [[ "$rest" =~ ^Pull\ complete ]]; then verb="Extracting"; fi
+      elif [[ "$rest" =~ ^Extracting ]]; then
+        verb="Extracting"
+        local r=""
+        r=$(parse_byte_ratio_pct "$rest")
+        if [ -n "$r" ]; then
+          layer_val=$((74 + (10#$r * 22) / 100))
+        else
+          layer_val=85
+        fi
+      elif [[ "$rest" =~ ^Download\ complete ]]; then
+        layer_val=72
+      elif [[ "$rest" =~ ^Verifying\ Checksum ]]; then
+        layer_val=65
+      elif [[ "$rest" =~ ^Downloading ]]; then
+        local r=""
+        r=$(parse_byte_ratio_pct "$rest")
+        if [ -n "$r" ]; then
+          layer_val=$((10 + (10#$r * 50) / 100))
+        else
+          layer_val=35
+        fi
+      elif [[ "$rest" =~ ^(Pulling\ fs\ layer|Waiting|Retrying) ]]; then
+        layer_val=5
+      fi
+      if [ -n "$layer_val" ]; then
+        if [ -z "${layer_pct[$layer_id]+x}" ]; then
+          layer_count=$((layer_count + 1))
+        fi
+        if [ "$layer_val" -gt "$prev_val" ]; then
+          layer_pct["$layer_id"]="$layer_val"
+        fi
+      fi
+    elif [[ "$clean" =~ ^Copying\ blob[[:space:]]+(sha256:)?([0-9a-fA-F]{6,64})(.*)$ ]]; then
+      layer_id="${BASH_REMATCH[2],,}"
+      local rest="${BASH_REMATCH[3]}"
+      local prev_val="${layer_pct[$layer_id]:-0}"
+      if [ "$saw_manifest" -eq 0 ]; then
+        min_expected=6
+      fi
+      if [[ "$rest" =~ (done|skipped) ]]; then
+        layer_val=100
+      else
+        local r=""
+        r=$(parse_byte_ratio_pct "$rest")
+        if [ -n "$r" ]; then
+          layer_val=$((8 + (10#$r * 86) / 100))
+        else
+          layer_val=35
+        fi
+      fi
+      if [ -z "${layer_pct[$layer_id]+x}" ]; then
+        layer_count=$((layer_count + 1))
+      fi
+      if [ "$layer_val" -gt "$prev_val" ]; then
+        layer_pct["$layer_id"]="$layer_val"
+      fi
+    elif [[ "$clean" =~ ^Copying\ config ]]; then
+      saw_manifest=1
+      cand_pct=75
+      cand_detail="Pulling image · copying config…"
+    elif [[ "$clean" =~ ^Writing\ manifest\ to\ image\ destination ]]; then
+      saw_manifest=1
+      cand_pct=78
+      cand_detail="Pulling image · writing manifest…"
+    elif [[ "$clean" =~ ^Digest:\ sha256: ]] || [[ "$clean" =~ ^Status:\ (Downloaded\ newer\ image|Image\ is\ up\ to\ date) ]]; then
+      cand_pct=79
+      cand_detail="Image downloaded · verifying…"
+    elif [[ "$clean" =~ ^(Trying\ to\ pull|Getting\ image\ source\ signatures) ]]; then
+      cand_pct=15
+      cand_detail="Pulling prebuilt image…"
+    fi
+
+    if [ -n "$layer_id" ] && [ "$layer_count" -gt 0 ]; then
+      local sum=0
+      local finished=0
+      local k=""
+      for k in "${!layer_pct[@]}"; do
+        local v="${layer_pct[$k]}"
+        sum=$((sum + v))
+        if [ "$v" -ge 99 ]; then
+          finished=$((finished + 1))
+        fi
+      done
+      local denom="$layer_count"
+      if [ "$min_expected" -gt "$denom" ]; then
+        denom="$min_expected"
+      fi
+      local avg=$((sum / denom))
+      cand_pct=$((16 + (avg * 60) / 100))
+      if [ "$cand_pct" -gt 78 ]; then
+        cand_pct=78
+      fi
+      local active_layer=$((finished + 1))
+      if [ "$finished" -ge "$layer_count" ]; then
+        active_layer="$finished"
+      fi
+      if [ "$active_layer" -gt "$denom" ]; then
+        active_layer="$denom"
+      fi
+      if [ "$active_layer" -lt 1 ]; then
+        active_layer=1
+      fi
+      local display_avg="$avg"
+      if [ "$display_avg" -lt 1 ]; then display_avg=1; fi
+      if [ "$display_avg" -gt 99 ]; then display_avg=99; fi
+      cand_detail="${verb} image · layer ${active_layer}/${denom} (${display_avg}%)"
+    fi
+
+    local now_s
+    now_s=$(date +%s)
+    if [ -n "$cand_detail" ]; then
+      if [ "$cand_pct" -gt "$last_pct" ] || { [ $((now_s - last_report_s)) -ge 1 ] && [ "$cand_detail" != "$last_detail" ]; }; then
+        report_progress "applying" "$req_id" "$cand_pct" "transfer" "$cand_detail" "$clean"
+        last_pct="$PROGRESS_PERCENT"
+        last_detail="$cand_detail"
+        last_report_s="$now_s"
+      elif [ $((now_s - last_report_s)) -ge 5 ]; then
+        report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$cand_detail" "$clean"
+        last_report_s="$now_s"
+      fi
+    elif [ $((now_s - last_report_s)) -ge 5 ]; then
+      report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$last_detail" "$clean"
+      last_report_s="$now_s"
+    fi
+  done <"$fifo"
+
+  local rc=0
+  wait "$pull_pid" || rc=$?
+  ACTIVE_CHILD_PID=""
+  cleanup_path "$fifo_dir"
+  return "$rc"
+}
+
 try_pull_prebuilt_image() {
   local runtime="$1"
   local req_id="$2"
@@ -441,28 +888,25 @@ try_pull_prebuilt_image() {
   local staging_tag="$5"
   local short_sha="${expected_commit:0:7}"
 
-  write_host_json "applying" "$req_id" "Checking for prebuilt image (${short_sha})..."
+  report_progress "applying" "$req_id" 14 "transfer" "Checking for prebuilt image (${short_sha})…"
   local pull_log
   pull_log=$(mktemp)
   register_cleanup "$pull_log"
   local pull_rc=0
   set +e
-  if command -v timeout >/dev/null 2>&1; then
-    timeout 180 "$runtime" pull "$image_ref" >"$pull_log" 2>&1
-  else
-    "$runtime" pull "$image_ref" >"$pull_log" 2>&1
-  fi
+  run_pull_with_progress "$runtime" "$req_id" "$image_ref" "$pull_log"
   pull_rc=$?
   set -e
   if [ "$pull_rc" -ne 0 ]; then
     local pull_err=""
     pull_err=$(extract_log_error "$pull_log")
-    rm -f "$pull_log"
+    cleanup_path "$pull_log"
     echo "bokybot-update-agent: prebuilt image $image_ref unavailable${pull_err:+ ($pull_err)}; falling back to local build" >&2
     return 1
   fi
-  rm -f "$pull_log"
+  cleanup_path "$pull_log"
 
+  report_progress "applying" "$req_id" 79 "transfer" "Verifying prebuilt image (${short_sha})…"
   local pulled_commit=""
   pulled_commit=$("$runtime" image inspect "$image_ref" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_COMMIT=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
   if ! commits_match "$pulled_commit" "$expected_commit"; then
@@ -480,6 +924,7 @@ try_pull_prebuilt_image() {
   if ! "$runtime" tag "$image_ref" "$staging_tag" >/dev/null 2>&1; then
     return 1
   fi
+  report_progress "applying" "$req_id" 80 "transfer" "Verified prebuilt image (${short_sha})"
   return 0
 }
 
@@ -487,54 +932,154 @@ run_build_with_progress() {
   local req_id="$1"
   local short_sha="$2"
   local build_log="$3"
-  local started_s="$4"
   shift 4
 
-  local fifo
-  fifo=$(mktemp -u "${TMPDIR:-/tmp}/bokybot-build-fifo.XXXXXX")
-  mkfifo "$fifo"
-  register_cleanup "$fifo"
+  local fifo_dir=""
+  fifo_dir=$(make_private_fifo) || return 1
+  register_cleanup "$fifo_dir"
+  local fifo="$fifo_dir/pipe"
 
   : >"$build_log"
-  "$@" >"$fifo" 2>&1 &
+  "$@" >"$fifo" 2>&1 8>&- 9>&- &
   local build_pid=$!
+  ACTIVE_CHILD_PID="$build_pid"
 
-  local phase="Building updated BokyBot image (${short_sha})"
-  local last_phase="$phase"
-  local last_report_s
-  last_report_s=$(date +%s)
+  local detail="Building Hub (${short_sha})…"
+  local last_detail="$detail"
+  local last_pct="$PROGRESS_PERCENT"
+  local last_report_s=0
+  local stage_hint=""
+  local micro_ticks=0
+  declare -A node_targets=()
   local line=""
-  while IFS= read -r line; do
+
+  while IFS= read -r line || [ -n "$line" ]; do
     printf '%s\n' "$line"
     printf '%s\n' "$line" >>"$build_log"
-    case "$line" in
+    local clean=""
+    clean=$(sanitize_progress_line "$line")
+    [ -n "$clean" ] || continue
+
+    local cand_pct="$PROGRESS_PERCENT"
+    local cand_detail="$detail"
+    local significant=0
+
+    case "$clean" in
       *"[boky-build] phase: deps"* | *"bun install --frozen-lockfile"*)
-        phase="Building (1/4): installing dependencies (${short_sha})"
+        stage_hint="deps"
+        micro_ticks=0
+        cand_pct=26
+        cand_detail="Building Hub · installing dependencies (${short_sha})"
+        significant=1
         ;;
       *"[boky-build] phase: nodes"* | *"grep-probe"*)
-        phase="Building (2/4): compiling device node binaries (${short_sha})"
+        stage_hint="nodes"
+        micro_ticks=0
+        cand_pct=38
+        cand_detail="Building Hub · compiling device nodes (${short_sha})"
+        significant=1
         ;;
       *"[boky-build] phase: bundle"* | *"@bokybot/ui build"*)
-        phase="Building (3/4): bundling web UI & Hub (${short_sha})"
+        stage_hint="bundle"
+        micro_ticks=0
+        cand_pct=60
+        cand_detail="Building Hub · bundling web UI & Hub (${short_sha})"
+        significant=1
         ;;
       *"[boky-build] phase: runtime"* | *"AS runtime"* | *"COPY --from=build /out/"*)
-        phase="Building (4/4): assembling runtime image (${short_sha})"
+        stage_hint="runtime"
+        micro_ticks=0
+        cand_pct=71
+        cand_detail="Building Hub · assembling runtime image (${short_sha})"
+        significant=1
         ;;
     esac
+
+    if [ "$significant" -eq 0 ]; then
+      if [[ "$clean" =~ (bokybot-node-(linux|windows|darwin)-(x64|arm64)(\.exe)?) ]]; then
+        local tgt="${BASH_REMATCH[1],,}"
+        if [ -z "${node_targets[$tgt]+x}" ]; then
+          node_targets["$tgt"]=1
+          local done_nodes="${#node_targets[@]}"
+          if [ "$done_nodes" -gt 6 ]; then done_nodes=6; fi
+          cand_pct=$((40 + (done_nodes * 16) / 6))
+          cand_detail="Building Hub · compiling node binaries (${done_nodes}/6)"
+          significant=1
+        fi
+      elif [[ "$clean" =~ ^[Ss][Tt][Ee][Pp][[:space:]]+([0-9]{1,6})/([0-9]{1,6}) ]]; then
+        local m=$((10#${BASH_REMATCH[1]}))
+        local n=$((10#${BASH_REMATCH[2]}))
+        if [ "$n" -gt 0 ] && [ "$m" -ge 1 ] && [ "$m" -le "$n" ]; then
+          cand_pct=$((22 + (m * 55) / n))
+          cand_detail="Building Hub · step ${m}/${n}"
+          significant=1
+        fi
+      elif [[ "$clean" =~ ^#[0-9]{1,6}[[:space:]]+\[([a-zA-Z0-9_.-]+[[:space:]]+)?([0-9]{1,6})/([0-9]{1,6})\] ]]; then
+        local stg="${BASH_REMATCH[1]}"
+        stg="${stg% }"
+        stg="${stg,,}"
+        local m=$((10#${BASH_REMATCH[2]}))
+        local n=$((10#${BASH_REMATCH[3]}))
+        if [ "$n" -gt 0 ] && [ "$m" -ge 1 ] && [ "$m" -le "$n" ]; then
+          if [ "$stg" = "build" ]; then
+            cand_pct=$((22 + (m * 46) / n))
+          elif [ "$stg" = "android" ]; then
+            cand_pct=$((68 + (m * 2) / n))
+          elif [ "$stg" = "runtime" ]; then
+            cand_pct=$((70 + (m * 8) / n))
+          else
+            cand_pct=$((22 + (m * 55) / n))
+          fi
+          if [ -n "$stg" ]; then
+            cand_detail="Building Hub · ${stg} step ${m}/${n}"
+          else
+            cand_detail="Building Hub · step ${m}/${n}"
+          fi
+          significant=1
+        fi
+      elif [[ "$clean" =~ ^(COMMIT|Successfully\ tagged|Successfully\ built) ]] || [[ "$clean" == *"exporting layers"* ]] || [[ "$clean" == *"writing image sha256:"* ]]; then
+        cand_pct=78
+        cand_detail="Building Hub · finalizing image (${short_sha})"
+        significant=1
+      elif [ "$stage_hint" = "bundle" ] && [[ "$clean" =~ built\ in\ [0-9] ]]; then
+        cand_pct=67
+        cand_detail="Building Hub · packaging Hub runtime (${short_sha})"
+        significant=1
+      elif [ -n "$stage_hint" ] && [[ "$clean" =~ (Installed|Resolving|Fetching|Bundled|✓|\([0-9]+/[0-9]+\)\ Installing) ]]; then
+        local cap=77
+        if [ "$stage_hint" = "deps" ]; then cap=36
+        elif [ "$stage_hint" = "nodes" ]; then cap=57
+        elif [ "$stage_hint" = "bundle" ]; then cap=69
+        fi
+        micro_ticks=$((micro_ticks + 1))
+        if [ $((micro_ticks % 2)) -eq 1 ] && [ "$PROGRESS_PERCENT" -lt "$cap" ]; then
+          cand_pct=$((PROGRESS_PERCENT + 1))
+          significant=1
+        fi
+      fi
+    fi
+
     local now_s
     now_s=$(date +%s)
-    if [ "$phase" != "$last_phase" ] || [ $((now_s - last_report_s)) -ge 15 ]; then
-      local elapsed
-      elapsed=$(format_duration "$((now_s - started_s))")
-      write_host_json "applying" "$req_id" "${phase} (${elapsed})..."
-      last_phase="$phase"
+    if [ "$significant" -eq 1 ]; then
+      detail="$cand_detail"
+      if [ "$cand_pct" -gt "$last_pct" ] || [ "$detail" != "$last_detail" ] || [ $((now_s - last_report_s)) -ge 1 ]; then
+        report_progress "applying" "$req_id" "$cand_pct" "transfer" "$detail" "$clean"
+        last_pct="$PROGRESS_PERCENT"
+        last_detail="$detail"
+        last_report_s="$now_s"
+      fi
+    elif [ $((now_s - last_report_s)) -ge 5 ]; then
+      # Keep heartbeat fresh while real build output is streaming
+      report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$detail" "$clean"
       last_report_s="$now_s"
     fi
   done <"$fifo"
 
   local rc=0
   wait "$build_pid" || rc=$?
-  rm -f "$fifo"
+  ACTIVE_CHILD_PID=""
+  cleanup_path "$fifo_dir"
   return "$rc"
 }
 
@@ -629,7 +1174,7 @@ extract_log_error() {
   if [ -z "$line" ]; then
     line=$(grep -v '^[[:space:]]*$' "$file" 2>/dev/null | tail -n 1 || true)
   fi
-  printf '%s' "$line" | tr '\r\n\t' '   ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-200
+  sanitize_progress_line "$line" 200
 }
 
 get_running_podman_commit() {
@@ -662,7 +1207,75 @@ clone_latest_branch() {
   local branch="$2"
   local dest_dir="$3"
   local err_file="$4"
-  GIT_TERMINAL_PROMPT=0 git clone --depth 1 --single-branch --no-tags --branch "$branch" -- "$repo_url" "$dest_dir" 2>"$err_file"
+  local req_id="${5:-}"
+  local short_sha="${6:-}"
+
+  if [ -z "$req_id" ]; then
+    GIT_TERMINAL_PROMPT=0 git clone --depth 1 --single-branch --no-tags --branch "$branch" -- "$repo_url" "$dest_dir" 2>"$err_file"
+    return $?
+  fi
+
+  local fifo_dir=""
+  fifo_dir=$(make_private_fifo) || return 1
+  register_cleanup "$fifo_dir"
+  local fifo="$fifo_dir/pipe"
+
+  : >"$err_file"
+  (
+    set +e
+    if command -v stdbuf >/dev/null 2>&1; then
+      GIT_TERMINAL_PROMPT=0 git clone --progress --depth 1 --single-branch --no-tags --branch "$branch" -- "$repo_url" "$dest_dir" 2>&1 | stdbuf -i0 -o0 tr '\r' '\n'
+      exit "${PIPESTATUS[0]}"
+    else
+      GIT_TERMINAL_PROMPT=0 git clone --progress --depth 1 --single-branch --no-tags --branch "$branch" -- "$repo_url" "$dest_dir" 2>&1
+      exit $?
+    fi
+  ) >"$fifo" 2>&1 8>&- 9>&- &
+  local clone_pid=$!
+  ACTIVE_CHILD_PID="$clone_pid"
+
+  local last_pct="$PROGRESS_PERCENT"
+  local last_report_s=0
+  local last_detail="Downloading source (${short_sha})…"
+  local line=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line" >>"$err_file"
+    local clean=""
+    clean=$(sanitize_progress_line "$line")
+    [ -n "$clean" ] || continue
+    local now_s
+    now_s=$(date +%s)
+    if [[ "$clean" =~ Receiving\ objects:[[:space:]]*([0-9]{1,3})% ]]; then
+      local p=$((10#${BASH_REMATCH[1]}))
+      if [ "$p" -gt 100 ]; then p=100; fi
+      local mapped=$((15 + (p * 5) / 100))
+      last_detail="Downloading source (${short_sha}) · ${p}%"
+      if [ "$mapped" -gt "$last_pct" ] || [ $((now_s - last_report_s)) -ge 2 ]; then
+        report_progress "applying" "$req_id" "$mapped" "transfer" "$last_detail" "$clean"
+        last_pct="$PROGRESS_PERCENT"
+        last_report_s="$now_s"
+      fi
+    elif [[ "$clean" =~ Resolving\ deltas:[[:space:]]*([0-9]{1,3})% ]]; then
+      local p=$((10#${BASH_REMATCH[1]}))
+      if [ "$p" -gt 100 ]; then p=100; fi
+      local mapped=$((20 + (p * 2) / 100))
+      last_detail="Unpacking source (${short_sha}) · ${p}%"
+      if [ "$mapped" -gt "$last_pct" ] || [ $((now_s - last_report_s)) -ge 2 ]; then
+        report_progress "applying" "$req_id" "$mapped" "transfer" "$last_detail" "$clean"
+        last_pct="$PROGRESS_PERCENT"
+        last_report_s="$now_s"
+      fi
+    elif [ $((now_s - last_report_s)) -ge 5 ]; then
+      report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$last_detail" "$clean"
+      last_report_s="$now_s"
+    fi
+  done <"$fifo"
+
+  local rc=0
+  wait "$clone_pid" || rc=$?
+  ACTIVE_CHILD_PID=""
+  cleanup_path "$fifo_dir"
+  return "$rc"
 }
 
 resolve_quadlet_targets() {
@@ -679,6 +1292,7 @@ resolve_quadlet_targets() {
 
 apply_podman_quadlet() {
   local req_id="$1"
+  reset_progress_state
   resolve_quadlet_targets
 
   local repo_url=""
@@ -687,7 +1301,7 @@ apply_podman_quadlet() {
     return 1
   fi
 
-  write_host_json "applying" "$req_id" "Checking latest commit on ${BRANCH}..."
+  report_progress "applying" "$req_id" 2 "check" "Checking latest commit on ${BRANCH}…"
 
   local ls_err
   ls_err=$(mktemp)
@@ -720,7 +1334,7 @@ apply_podman_quadlet() {
   running_commit=$(get_running_podman_commit)
   if commits_match "$running_commit" "$target_commit"; then
     say "bokybot-update-agent: already running ${target_commit:0:7}"
-    write_host_json "updated" "$req_id" "Already up to date." "" "dev-${target_commit:0:7}" "$target_commit"
+    write_host_json "updated" "$req_id" "Already up to date." "" "dev-${target_commit:0:7}" "$target_commit" 100 "verify" "Already up to date."
     return 0
   fi
 
@@ -729,8 +1343,16 @@ apply_podman_quadlet() {
   local new_commit="$target_commit"
   local new_short="${target_commit:0:7}"
   local new_ver="dev-${new_short}"
+  report_progress "applying" "$req_id" 6 "check" "Found update ${BRANCH}@${new_short}"
+
+  report_progress "applying" "$req_id" 8 "snapshot" "Saving rollback snapshot…"
   local old_image_id=""
   old_image_id=$(podman image inspect "$TARGET_IMAGE" --format '{{.Id}}' 2>/dev/null || true)
+  if [ -n "$old_image_id" ]; then
+    report_progress "applying" "$req_id" 12 "snapshot" "Rollback snapshot captured"
+  else
+    report_progress "applying" "$req_id" 12 "snapshot" "Prepared clean update target"
+  fi
   local used_prebuilt=0
 
   local prebuilt_ref=""
@@ -749,10 +1371,10 @@ apply_podman_quadlet() {
     clone_err=$(mktemp)
     register_cleanup "$clone_err"
 
-    write_host_json "applying" "$req_id" "Downloading latest BokyBot (${new_short})..."
+    report_progress "applying" "$req_id" 15 "transfer" "Downloading source (${new_short})…"
     local clone_rc=0
     set +e
-    clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err"
+    clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err" "$req_id" "$new_short"
     clone_rc=$?
     set -e
     if [ "$clone_rc" -ne 0 ]; then
@@ -776,7 +1398,7 @@ apply_podman_quadlet() {
     new_short="${new_commit:0:7}"
     new_ver="dev-${new_short}"
 
-    write_host_json "applying" "$req_id" "Building updated BokyBot image (${new_short})..."
+    report_progress "applying" "$req_id" 22 "transfer" "Building updated BokyBot image (${new_short})…"
 
     local reg_conf
     reg_conf=$(mktemp)
@@ -874,7 +1496,7 @@ EOF
   if [ "$DATA_DIR_EXPLICIT" -eq 1 ]; then
     preflight_mount="$DATA_DIR"
   fi
-  write_host_json "applying" "$req_id" "Running pre-flight migration check (${new_short})..."
+  report_progress "applying" "$req_id" 81 "restart" "Running pre-flight migration check (${new_short})…"
   local preflight_rc=0
   set +e
   preflight_image_migrations podman "localhost/bokybot-hub:${new_short}" "$preflight_mount" "$preflight_log"
@@ -893,6 +1515,7 @@ EOF
   fi
   rm -f "$preflight_log"
 
+  report_progress "applying" "$req_id" 85 "restart" "Switching to updated image (${new_short})…"
   if [ -n "$old_image_id" ]; then
     podman tag "$old_image_id" localhost/bokybot-hub:rollback-prev >/dev/null 2>&1 || true
   fi
@@ -902,7 +1525,7 @@ EOF
     return 1
   fi
 
-  write_host_json "restarting" "$req_id" "Restarting BokyBot (${new_short})..."
+  report_progress "restarting" "$req_id" 89 "restart" "Restarting BokyBot (${new_short})…"
   local restart_err
   restart_err=$(mktemp)
   register_cleanup "$restart_err"
@@ -911,7 +1534,10 @@ EOF
   systemctl --user restart "$SERVICE_NAME" 2>"$restart_err"
   restart_rc=$?
   set -e
-  if [ "$restart_rc" -ne 0 ] || ! wait_health; then
+  if [ "$restart_rc" -eq 0 ]; then
+    report_progress "restarting" "$req_id" 93 "verify" "Verifying updated Hub health…"
+  fi
+  if [ "$restart_rc" -ne 0 ] || ! wait_health "$req_id"; then
     local rdetail=""
     if [ -s "$restart_err" ]; then
       cat "$restart_err" >&2 || true
@@ -936,12 +1562,14 @@ EOF
   local total_elapsed
   total_elapsed=$(format_duration "$(($(date +%s) - update_started_s))")
   say "bokybot-update-agent: updated $SERVICE_NAME to $new_ver ($new_commit) in $total_elapsed"
-  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}." "" "$new_ver" "$new_commit"
+  push_recent_line "Updated to ${BRANCH}@${new_short} in ${total_elapsed}."
+  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}." "" "$new_ver" "$new_commit" 100 "verify" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}."
   return 0
 }
 
 apply_docker_compose_branch() {
   local req_id="$1"
+  reset_progress_state
   local compose_file="$DEPLOY_DIR/docker-compose.yml"
   if [ ! -f "$compose_file" ]; then
     echo "bokybot-update-agent: missing $compose_file" >&2
@@ -963,7 +1591,7 @@ apply_docker_compose_branch() {
     return 1
   fi
 
-  write_host_json "applying" "$req_id" "Checking latest commit on ${BRANCH}..."
+  report_progress "applying" "$req_id" 2 "check" "Checking latest commit on ${BRANCH}…"
 
   local ls_err
   ls_err=$(mktemp)
@@ -996,7 +1624,7 @@ apply_docker_compose_branch() {
   running_commit=$(get_running_docker_commit "$hub_image")
   if commits_match "$running_commit" "$target_commit"; then
     say "bokybot-update-agent: already running ${target_commit:0:7}"
-    write_host_json "updated" "$req_id" "Already up to date." "" "dev-${target_commit:0:7}" "$target_commit"
+    write_host_json "updated" "$req_id" "Already up to date." "" "dev-${target_commit:0:7}" "$target_commit" 100 "verify" "Already up to date."
     return 0
   fi
 
@@ -1005,8 +1633,17 @@ apply_docker_compose_branch() {
   local new_commit="$target_commit"
   local new_short="${target_commit:0:7}"
   local new_ver="dev-${new_short}"
+  report_progress "applying" "$req_id" 6 "check" "Found update ${BRANCH}@${new_short}"
+
+  report_progress "applying" "$req_id" 8 "snapshot" "Saving rollback snapshot…"
   local old_image_id=""
   old_image_id=$(docker image inspect "$hub_image" --format '{{.Id}}' 2>/dev/null || true)
+  local repo_part="${hub_image%:*}"
+  if [ -n "$old_image_id" ]; then
+    report_progress "applying" "$req_id" 12 "snapshot" "Rollback snapshot captured"
+  else
+    report_progress "applying" "$req_id" 12 "snapshot" "Prepared clean update target"
+  fi
   local staging_tag="bokybot-hub-staging:${new_short}"
   local used_prebuilt=0
 
@@ -1026,10 +1663,10 @@ apply_docker_compose_branch() {
     clone_err=$(mktemp)
     register_cleanup "$clone_err"
 
-    write_host_json "applying" "$req_id" "Downloading latest BokyBot (${new_short})..."
+    report_progress "applying" "$req_id" 15 "transfer" "Downloading source (${new_short})…"
     local clone_rc=0
     set +e
-    clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err"
+    clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err" "$req_id" "$new_short"
     clone_rc=$?
     set -e
     if [ "$clone_rc" -ne 0 ]; then
@@ -1054,7 +1691,7 @@ apply_docker_compose_branch() {
     new_ver="dev-${new_short}"
     staging_tag="bokybot-hub-staging:${new_short}"
 
-    write_host_json "applying" "$req_id" "Building updated BokyBot image (${new_short})..."
+    report_progress "applying" "$req_id" 22 "transfer" "Building updated BokyBot image (${new_short})…"
     local build_log
     build_log=$(mktemp)
     register_cleanup "$build_log"
@@ -1086,7 +1723,7 @@ apply_docker_compose_branch() {
   local preflight_log
   preflight_log=$(mktemp)
   register_cleanup "$preflight_log"
-  write_host_json "applying" "$req_id" "Running pre-flight migration check (${new_short})..."
+  report_progress "applying" "$req_id" 81 "restart" "Running pre-flight migration check (${new_short})…"
   local preflight_rc=0
   set +e
   preflight_image_migrations docker "$staging_tag" "$DATA_DIR" "$preflight_log"
@@ -1105,7 +1742,7 @@ apply_docker_compose_branch() {
   fi
   rm -f "$preflight_log"
 
-  local repo_part="${hub_image%:*}"
+  report_progress "applying" "$req_id" 85 "restart" "Switching to updated image (${new_short})…"
   if [ -n "$old_image_id" ]; then
     docker tag "$old_image_id" "${repo_part}:rollback-prev" >/dev/null 2>&1 || true
   fi
@@ -1115,7 +1752,7 @@ apply_docker_compose_branch() {
     return 1
   fi
 
-  write_host_json "restarting" "$req_id" "Restarting BokyBot (${new_short})..."
+  report_progress "restarting" "$req_id" 89 "restart" "Restarting BokyBot (${new_short})…"
   local up_err
   up_err=$(mktemp)
   register_cleanup "$up_err"
@@ -1124,7 +1761,10 @@ apply_docker_compose_branch() {
   docker compose -f "$compose_file" up -d --no-build --pull never 2>"$up_err"
   up_rc=$?
   set -e
-  if [ "$up_rc" -ne 0 ] || ! wait_health; then
+  if [ "$up_rc" -eq 0 ]; then
+    report_progress "restarting" "$req_id" 93 "verify" "Verifying updated Hub health…"
+  fi
+  if [ "$up_rc" -ne 0 ] || ! wait_health "$req_id"; then
     local udetail=""
     if [ -s "$up_err" ]; then
       cat "$up_err" >&2 || true
@@ -1144,34 +1784,90 @@ apply_docker_compose_branch() {
   local total_elapsed
   total_elapsed=$(format_duration "$(($(date +%s) - update_started_s))")
   say "bokybot-update-agent: updated compose hub to $new_ver ($new_commit) in $total_elapsed"
-  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}." "" "$new_ver" "$new_commit"
+  push_recent_line "Updated to ${BRANCH}@${new_short} in ${total_elapsed}."
+  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}." "" "$new_ver" "$new_commit" 100 "verify" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}."
   return 0
 }
 
 apply_docker_compose() {
   local req_id="$1"
-  write_host_json "applying" "$req_id" "Verifying and pulling signed update..."
+  reset_progress_state
+  report_progress "applying" "$req_id" 4 "check" "Verifying signed release…"
 
   local install_log
   install_log=$(mktemp)
   register_cleanup "$install_log"
+  local fifo_dir=""
+  fifo_dir=$(make_private_fifo) || {
+    cleanup_path "$install_log"
+    write_host_json "failed" "$req_id" "" "Failed to initialize update stream."
+    return 1
+  }
+  register_cleanup "$fifo_dir"
+  local fifo="$fifo_dir/pipe"
+
+  : >"$install_log"
+  (
+    set +e
+    if command -v stdbuf >/dev/null 2>&1; then
+      /bin/sh "$DEPLOY_DIR/install.sh" --unattended 2>&1 | stdbuf -i0 -o0 tr '\r' '\n'
+      exit "${PIPESTATUS[0]}"
+    else
+      /bin/sh "$DEPLOY_DIR/install.sh" --unattended 2>&1
+      exit $?
+    fi
+  ) >"$fifo" 2>&1 8>&- 9>&- &
+  local inst_pid=$!
+  ACTIVE_CHILD_PID="$inst_pid"
+
+  local cur_status="applying"
+  local last_report_s=0
+  local line=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line"
+    printf '%s\n' "$line" >>"$install_log"
+    local clean=""
+    clean=$(sanitize_progress_line "$line")
+    [ -n "$clean" ] || continue
+    local now_s
+    now_s=$(date +%s)
+    if [[ "$clean" =~ (Recreating|Restarting|Container[[:space:]].*(Starting|Started|Recreating|Restarting)) ]]; then
+      cur_status="restarting"
+      report_progress "$cur_status" "$req_id" 88 "restart" "Restarting BokyBot…" "$clean"
+      last_report_s="$now_s"
+    elif [ "$cur_status" = "applying" ] && [[ "$clean" =~ (backup|snapshot|rollback) ]]; then
+      report_progress "$cur_status" "$req_id" 12 "snapshot" "Saving rollback snapshot…" "$clean"
+      last_report_s="$now_s"
+    elif [ "$cur_status" = "applying" ] && [[ "$clean" =~ (Pulling|Downloading|Extracting|Copying\ blob|Pull\ complete) ]]; then
+      local next_pct=$((PROGRESS_PERCENT + 4))
+      if [ "$next_pct" -lt 20 ]; then next_pct=20; fi
+      if [ "$next_pct" -gt 78 ]; then next_pct=78; fi
+      if [ $((now_s - last_report_s)) -ge 1 ] || [ "$next_pct" -gt "$PROGRESS_PERCENT" ]; then
+        report_progress "$cur_status" "$req_id" "$next_pct" "transfer" "Pulling signed release image…" "$clean"
+        last_report_s="$now_s"
+      fi
+    elif [ $((now_s - last_report_s)) -ge 5 ]; then
+      report_progress "$cur_status" "$req_id" "$PROGRESS_PERCENT" "${PROGRESS_PHASE:-transfer}" "${PROGRESS_DETAIL:-Installing signed update…}" "$clean"
+      last_report_s="$now_s"
+    fi
+  done <"$fifo"
+
   local rc=0
-  set +e
-  /bin/sh "$DEPLOY_DIR/install.sh" --unattended 2>&1 | tee "$install_log"
-  rc=${PIPESTATUS[0]}
-  set -e
+  wait "$inst_pid" || rc=$?
+  ACTIVE_CHILD_PID=""
+  cleanup_path "$fifo_dir"
   if [ "$rc" -ne 0 ]; then
     local detail
     detail=$(extract_log_error "$install_log")
-    rm -f "$install_log"
+    cleanup_path "$install_log"
     echo "bokybot-update-agent: install.sh --unattended failed: ${detail}" >&2
     write_host_json "failed" "$req_id" "" "Update verification or restart failed${detail:+ ($detail)}; previous Hub kept running."
     return 1
   fi
-  rm -f "$install_log"
+  cleanup_path "$install_log"
 
-  write_host_json "restarting" "$req_id" "Waiting for updated BokyBot..."
-  if ! wait_health; then
+  report_progress "restarting" "$req_id" 93 "verify" "Verifying updated Hub health…"
+  if ! wait_health "$req_id"; then
     write_host_json "failed" "$req_id" "" "Updated Hub failed healthcheck."
     return 1
   fi
@@ -1180,7 +1876,7 @@ apply_docker_compose() {
   if [ -s "$STATE_DIR/release-version" ]; then
     ver=$(head -n 1 "$STATE_DIR/release-version" 2>/dev/null | tr -d '\r')
   fi
-  write_host_json "updated" "$req_id" "" "" "$ver" ""
+  write_host_json "updated" "$req_id" "" "" "$ver" "" 100 "verify" "Update complete."
   return 0
 }
 
@@ -1225,6 +1921,7 @@ process_one_locked() {
       LAST_UPDATE_OUTCOME="failed"
     fi
   fi
+  run_cleanup
   return 0
 }
 

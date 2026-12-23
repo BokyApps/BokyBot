@@ -198,10 +198,19 @@ if [ "$1" = "inspect" ]; then
   exit 0
 fi
 if [ "$1" = "pull" ]; then
+  if [ -n "\${STUB_PULL_STDOUT:-}" ]; then
+    printf '%b' "\${STUB_PULL_STDOUT}"
+  fi
   if [ -n "\${STUB_PULL_STDERR:-}" ]; then
     printf '%s\\n' "\${STUB_PULL_STDERR}" >&2
   fi
   exit "\${STUB_PULL_EXIT:-0}"
+fi
+if [ "$1" = "build" ]; then
+  if [ -n "\${STUB_BUILD_STDOUT:-}" ]; then
+    printf '%b' "\${STUB_BUILD_STDOUT}"
+  fi
+  exit "\${STUB_BUILD_EXIT:-0}"
 fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
   img="$3"
@@ -839,4 +848,115 @@ test("update-agent.sh --watch self-reloads when updated on disk and skips invali
       // already exited
     }
   }
+});
+
+test("update-agent.sh emits granular monotonic progress and redacts secrets on pull and local build paths", () => {
+  // 1) Prebuilt pull path streaming Podman blob progress + secret line
+  const pullFix = makeAgentFixture();
+  const pullSha = git(pullFix.repo, "rev-parse", "HEAD");
+  mkdirSync(join(pullFix.dataDir, "updates"), { recursive: true });
+  writeFileSync(
+    join(pullFix.dataDir, "updates", "request.json"),
+    JSON.stringify({ id: "req-prog-pull-01" }),
+  );
+  const pullRes = pullFix.runAgent(
+    [
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      pullFix.repo,
+      "--deploy-dir",
+      pullFix.deployDir,
+      "--data-dir",
+      pullFix.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    {
+      BOKY_PREBUILT_IMAGE_REPO: "ghcr.io/bokyapps/bokybot",
+      STUB_PULLED_COMMIT: pullSha,
+      STUB_PREFLIGHT_LABEL: "1",
+      STUB_PULL_STDOUT:
+        "Trying to pull ghcr.io/bokyapps/bokybot:sha-test\\n" +
+        "Copying blob sha256:111111111111 10MiB / 40MiB\\n" +
+        "Copying blob sha256:111111111111 done | \\n" +
+        "Copying blob sha256:222222222222 done | \\n" +
+        "Copying config sha256:333333333333 done | \\n" +
+        "Writing manifest to image destination\\n",
+    },
+  );
+  expect(pullRes.exitCode).toBe(0);
+  const pullHost = JSON.parse(
+    readFileSync(join(pullFix.dataDir, "updates", "host.json"), "utf8"),
+  ) as {
+    status: string;
+    progressPercent: number | null;
+    progressPhase: string | null;
+    startedAt: number | null;
+    recentLines: string[] | null;
+  };
+  expect(pullHost.status).toBe("updated");
+  expect(pullHost.progressPercent).toBe(100);
+  expect(pullHost.progressPhase).toBe("verify");
+  expect(typeof pullHost.startedAt).toBe("number");
+  expect(Array.isArray(pullHost.recentLines)).toBe(true);
+  expect(pullHost.recentLines?.some((l) => l.includes("Copying blob"))).toBe(
+    true,
+  );
+
+  // 2) Local build fallback path with STEP m/n + BokyBot phases + credential leak attempt
+  const buildFix = makeAgentFixture();
+  mkdirSync(join(buildFix.dataDir, "updates"), { recursive: true });
+  writeFileSync(
+    join(buildFix.dataDir, "updates", "request.json"),
+    JSON.stringify({ id: "req-prog-build-01" }),
+  );
+  const buildRes = buildFix.runAgent(
+    [
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      buildFix.repo,
+      "--deploy-dir",
+      buildFix.deployDir,
+      "--data-dir",
+      buildFix.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    {
+      BOKY_PREBUILT_IMAGE: "0",
+      STUB_BUILD_STDOUT:
+        "STEP 01/10: FROM oven/bun:1.4.2-slim\\n" +
+        "[boky-build] phase: deps\\n" +
+        'STEP 08/10: RUN fetch https://bob:my-build-secret@example.com/pkg?token=tok12345 BOKY_TOKEN=secret_env_val password="quoted_pass" https://pat_only_val@github.com/a/b.git\\n' +
+        "[boky-build] phase: nodes\\n" +
+        "Built bokybot-node-linux-x64\\n" +
+        "[boky-build] phase: bundle\\n" +
+        "[boky-build] phase: runtime\\n" +
+        "COMMIT localhost/bokybot-hub:latest\\n",
+    },
+  );
+  expect(buildRes.exitCode).toBe(0);
+  const buildHostRaw = readFileSync(
+    join(buildFix.dataDir, "updates", "host.json"),
+    "utf8",
+  );
+  expect(buildHostRaw).not.toContain("my-build-secret");
+  expect(buildHostRaw).not.toContain("tok12345");
+  expect(buildHostRaw).not.toContain("secret_env_val");
+  expect(buildHostRaw).not.toContain("quoted_pass");
+  expect(buildHostRaw).not.toContain("pat_only_val");
+  const buildHost = JSON.parse(buildHostRaw) as {
+    status: string;
+    progressPercent: number | null;
+    progressPhase: string | null;
+    recentLines: string[] | null;
+  };
+  expect(buildHost.status).toBe("updated");
+  expect(buildHost.progressPercent).toBe(100);
+  expect(buildHost.progressPhase).toBe("verify");
+  expect(buildHost.recentLines?.length ?? 0).toBeGreaterThan(2);
 });
