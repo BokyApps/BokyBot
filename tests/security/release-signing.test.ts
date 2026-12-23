@@ -74,7 +74,7 @@ async function newKeys(): Promise<{
 }
 
 describe("the release manifest", () => {
-  test("covers all five targets, each with a SHA-256", async () => {
+  test("covers all six targets, each with a SHA-256", async () => {
     const manifest = await buildManifest({
       version: "v1.2.3",
       dist: fakeDist(),
@@ -87,7 +87,9 @@ describe("the release manifest", () => {
       expect(artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
     }
     // `sha256sum -c` reads one line per artifact.
-    expect(renderChecksums(manifest).trim().split("\n")).toHaveLength(5);
+    expect(renderChecksums(manifest).trim().split("\n")).toHaveLength(
+      RELEASE_TARGETS.length,
+    );
   });
 
   test("a build missing a target is refused rather than shipped", async () => {

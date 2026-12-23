@@ -51,7 +51,7 @@ export const PINNED_KEY_FILE = join(
 );
 
 /**
- * The five targets D-12 ships. Must match the `spike-s03-targets` matrix in
+ * The six targets D-12 ships. Must match the `spike-s03-targets` matrix in
  * `.github/workflows/ci.yml`; the release workflow builds the same list.
  */
 export const RELEASE_TARGETS = [
@@ -60,6 +60,7 @@ export const RELEASE_TARGETS = [
   "bun-windows-x64",
   "bun-windows-arm64",
   "bun-darwin-arm64",
+  "bun-darwin-x64",
 ] as const;
 export type ReleaseTarget = (typeof RELEASE_TARGETS)[number];
 

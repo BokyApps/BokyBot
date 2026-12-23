@@ -192,6 +192,7 @@ make_private_fifo() {
 }
 
 run_cleanup() {
+  exec 7<&- 2>/dev/null || true
   if [ -n "$ACTIVE_CHILD_PID" ]; then
     kill "$ACTIVE_CHILD_PID" 2>/dev/null || true
     ACTIVE_CHILD_PID=""
@@ -581,7 +582,7 @@ wait_health() {
         return 1
       fi
       if [ -n "$HEALTH_URL" ]; then
-        if curl -fsS --connect-timeout 5 --max-time 10 "$HEALTH_URL" >/dev/null 2>&1; then
+        if curl -fsS --connect-timeout 2 --max-time 4 "$HEALTH_URL" >/dev/null 2>&1; then
           return 0
         fi
       else
@@ -590,7 +591,7 @@ wait_health() {
         fi
       fi
     else
-      if curl -fsS --connect-timeout 5 --max-time 10 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+      if curl -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
         return 0
       fi
     fi
@@ -604,6 +605,8 @@ wait_health() {
       last_report_i="$i"
     fi
     if [ "$i" -le 10 ]; then
+      sleep 0.5
+    elif [ "$i" -le 25 ]; then
       sleep 1
     else
       sleep 2
@@ -635,9 +638,17 @@ resolve_prebuilt_image_ref() {
     printf '%s:sha-%s' "$image_repo" "$commit"
     return 0
   fi
+  local cleaned="${repo_url%/}"
+  cleaned="${cleaned%.git}"
   local slug=""
-  slug=$(printf '%s' "$repo_url" | sed -nE 's#^https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)(\.git)?/?$#\1#p' | tr '[:upper:]' '[:lower:]')
-  [ -n "$slug" ] || return 1
+  slug=$(printf '%s' "$cleaned" | sed -nE \
+    -e 's#^https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$#\1#p' \
+    -e 's#^ssh://git@github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$#\1#p' \
+    -e 's#^git@github\.com:([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$#\1#p' \
+    | head -n 1 | tr '[:upper:]' '[:lower:]')
+  if [ -z "$slug" ] || [[ "$slug" == *".."* ]]; then
+    return 1
+  fi
   printf 'ghcr.io/%s:sha-%s' "$slug" "$commit"
 }
 
@@ -723,12 +734,68 @@ run_pull_with_progress() {
   local layer_count=0
   local saw_manifest=0
   local last_report_s=0
+  local last_output_s
+  last_output_s=$(date +%s)
+  local silent_hang_limit="${BOKY_PULL_SILENT_HANG_SECONDS:-180}"
+  if ! printf '%s' "$silent_hang_limit" | grep -Eq '^[1-9][0-9]*$'; then
+    silent_hang_limit=180
+  fi
+  local heartbeat_poll="${BOKY_HEARTBEAT_POLL_SECONDS:-5}"
+  if ! printf '%s' "$heartbeat_poll" | grep -Eq '^[1-9][0-9]*$'; then
+    heartbeat_poll=5
+  fi
   local last_pct="$PROGRESS_PERCENT"
   local last_detail="Pulling prebuilt image…"
   local line=""
+  local partial=""
+  local chunk=""
 
-  while IFS= read -r line || [ -n "$line" ]; do
-    printf '%s\n' "$line" >>"$pull_log"
+  {
+    while true; do
+      chunk=""
+      local read_rc=0
+      if IFS= read -t "$heartbeat_poll" -r chunk <&7; then
+        read_rc=0
+      else
+        read_rc=$?
+      fi
+      if [ "$read_rc" -ne 0 ]; then
+        if [ "$read_rc" -gt 128 ]; then
+          partial="${partial}${chunk}"
+          if ! kill -0 "$pull_pid" 2>/dev/null; then
+            if [ -n "$partial" ]; then
+              line="$partial"
+              partial=""
+            else
+              break
+            fi
+          else
+            local now_t
+            now_t=$(date +%s)
+            local silent_for=$((now_t - last_output_s))
+            if [ "$silent_for" -lt "$silent_hang_limit" ] && [ $((now_t - last_report_s)) -ge "$heartbeat_poll" ]; then
+              local hb_detail="$last_detail"
+              if [ "$silent_for" -ge 10 ]; then
+                hb_detail="${last_detail} ($(format_duration "$silent_for"))"
+              fi
+              report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$hb_detail" 7<&-
+              last_report_s="$now_t"
+            fi
+            continue
+          fi
+        else
+          line="${partial}${chunk}"
+          partial=""
+          if [ -z "$line" ]; then
+            break
+          fi
+        fi
+      else
+        line="${partial}${chunk}"
+        partial=""
+      fi
+      last_output_s=$(date +%s)
+      printf '%s\n' "$line" >>"$pull_log"
     local clean=""
     clean=$(sanitize_progress_line "$line")
     [ -n "$clean" ] || continue
@@ -868,10 +935,11 @@ run_pull_with_progress() {
         last_report_s="$now_s"
       fi
     elif [ $((now_s - last_report_s)) -ge 5 ]; then
-      report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$last_detail" "$clean"
+      report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$last_detail" "$clean" 7<&-
       last_report_s="$now_s"
     fi
-  done <"$fifo"
+  done
+  } 7<"$fifo"
 
   local rc=0
   wait "$pull_pid" || rc=$?
@@ -948,14 +1016,70 @@ run_build_with_progress() {
   local last_detail="$detail"
   local last_pct="$PROGRESS_PERCENT"
   local last_report_s=0
+  local last_output_s
+  last_output_s=$(date +%s)
+  local silent_hang_limit="${BOKY_BUILD_SILENT_HANG_SECONDS:-300}"
+  if ! printf '%s' "$silent_hang_limit" | grep -Eq '^[1-9][0-9]*$'; then
+    silent_hang_limit=300
+  fi
+  local heartbeat_poll="${BOKY_HEARTBEAT_POLL_SECONDS:-5}"
+  if ! printf '%s' "$heartbeat_poll" | grep -Eq '^[1-9][0-9]*$'; then
+    heartbeat_poll=5
+  fi
   local stage_hint=""
   local micro_ticks=0
   declare -A node_targets=()
   local line=""
+  local partial=""
+  local chunk=""
 
-  while IFS= read -r line || [ -n "$line" ]; do
-    printf '%s\n' "$line"
-    printf '%s\n' "$line" >>"$build_log"
+  {
+    while true; do
+      chunk=""
+      local read_rc=0
+      if IFS= read -t "$heartbeat_poll" -r chunk <&7; then
+        read_rc=0
+      else
+        read_rc=$?
+      fi
+      if [ "$read_rc" -ne 0 ]; then
+        if [ "$read_rc" -gt 128 ]; then
+          partial="${partial}${chunk}"
+          if ! kill -0 "$build_pid" 2>/dev/null; then
+            if [ -n "$partial" ]; then
+              line="$partial"
+              partial=""
+            else
+              break
+            fi
+          else
+            local now_t
+            now_t=$(date +%s)
+            local silent_for=$((now_t - last_output_s))
+            if [ "$silent_for" -lt "$silent_hang_limit" ] && [ $((now_t - last_report_s)) -ge "$heartbeat_poll" ]; then
+              local hb_detail="$detail"
+              if [ "$silent_for" -ge 10 ]; then
+                hb_detail="${detail} · committing layer ($(format_duration "$silent_for"))"
+              fi
+              report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$hb_detail" 7<&-
+              last_report_s="$now_t"
+            fi
+            continue
+          fi
+        else
+          line="${partial}${chunk}"
+          partial=""
+          if [ -z "$line" ]; then
+            break
+          fi
+        fi
+      else
+        line="${partial}${chunk}"
+        partial=""
+      fi
+      last_output_s=$(date +%s)
+      printf '%s\n' "$line"
+      printf '%s\n' "$line" >>"$build_log"
     local clean=""
     clean=$(sanitize_progress_line "$line")
     [ -n "$clean" ] || continue
@@ -982,7 +1106,7 @@ run_build_with_progress() {
       *"[boky-build] phase: bundle"* | *"@bokybot/ui build"*)
         stage_hint="bundle"
         micro_ticks=0
-        cand_pct=60
+        cand_pct=48
         cand_detail="Building Hub · bundling web UI & Hub (${short_sha})"
         significant=1
         ;;
@@ -1071,10 +1195,11 @@ run_build_with_progress() {
       fi
     elif [ $((now_s - last_report_s)) -ge 5 ]; then
       # Keep heartbeat fresh while real build output is streaming
-      report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$detail" "$clean"
+      report_progress "applying" "$req_id" "$PROGRESS_PERCENT" "transfer" "$detail" "$clean" 7<&-
       last_report_s="$now_s"
     fi
-  done <"$fifo"
+  done
+  } 7<"$fifo"
 
   local rc=0
   wait "$build_pid" || rc=$?
@@ -1174,7 +1299,7 @@ extract_log_error() {
   if [ -z "$line" ]; then
     line=$(grep -v '^[[:space:]]*$' "$file" 2>/dev/null | tail -n 1 || true)
   fi
-  sanitize_progress_line "$line" 200
+  sanitize_progress_line "$line" 300
 }
 
 get_running_podman_commit() {
@@ -1510,6 +1635,9 @@ EOF
     fi
     rm -f "$preflight_log"
     echo "bokybot-update-agent: pre-flight migration check failed (${new_short}): ${pdetail}" >&2
+    if [ "localhost/bokybot-hub:${new_short}" != "$TARGET_IMAGE" ]; then
+      podman rmi "localhost/bokybot-hub:${new_short}" >/dev/null 2>&1 || true
+    fi
     write_host_json "failed" "$req_id" "" "Pre-flight migration check failed${pdetail:+ ($pdetail)}. Kept running version."
     return 1
   fi
@@ -1564,6 +1692,25 @@ EOF
   say "bokybot-update-agent: updated $SERVICE_NAME to $new_ver ($new_commit) in $total_elapsed"
   push_recent_line "Updated to ${BRANCH}@${new_short} in ${total_elapsed}."
   write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}." "" "$new_ver" "$new_commit" 100 "verify" "Updated to ${BRANCH}@${new_short} in ${total_elapsed}."
+  # Best-effort cleanup of temporary staging tags (live image stays pinned by
+  # $TARGET_IMAGE and :last-good, previous by :rollback-prev) plus old dangling
+  # layers so Podman's image store does not bloat and slow down future builds.
+  if [ "localhost/bokybot-hub:${new_short}" != "$TARGET_IMAGE" ]; then
+    podman untag "localhost/bokybot-hub:${new_short}" >/dev/null 2>&1 \
+      || podman rmi "localhost/bokybot-hub:${new_short}" >/dev/null 2>&1 \
+      || true
+  fi
+  if [ "$used_prebuilt" -eq 1 ] && [ -n "$prebuilt_ref" ] && [ "$prebuilt_ref" != "$TARGET_IMAGE" ]; then
+    podman untag "$prebuilt_ref" >/dev/null 2>&1 || true
+  fi
+  local dangling_count=0
+  dangling_count=$(podman images -f dangling=true -q 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)
+  case "$dangling_count" in
+    *[!0-9]*|"") dangling_count=0 ;;
+  esac
+  if [ "$dangling_count" -gt 80 ]; then
+    podman image prune -f --filter "until=168h" >/dev/null 2>&1 || true
+  fi
   return 0
 }
 

@@ -959,4 +959,93 @@ test("update-agent.sh emits granular monotonic progress and redacts secrets on p
   expect(buildHost.progressPercent).toBe(100);
   expect(buildHost.progressPhase).toBe("verify");
   expect(buildHost.recentLines?.length ?? 0).toBeGreaterThan(2);
+}, 15_000);
+
+test("resolve_prebuilt_image_ref strips trailing .git and supports HTTPS/SSH GitHub remotes", () => {
+  const agentScript = resolve(
+    import.meta.dir,
+    "..",
+    "..",
+    "deploy",
+    "update-agent.sh",
+  );
+  const sha = "5d4b8d4132708ddd9b7518aa38944bc0656830fe";
+  const cases: [string, string][] = [
+    [
+      "https://github.com/BokyApps/BokyBot.git",
+      `ghcr.io/bokyapps/bokybot:sha-${sha}`,
+    ],
+    [
+      "https://github.com/BokyApps/BokyBot/",
+      `ghcr.io/bokyapps/bokybot:sha-${sha}`,
+    ],
+    [
+      "https://github.com/BokyApps/BokyBot",
+      `ghcr.io/bokyapps/bokybot:sha-${sha}`,
+    ],
+    [
+      "git@github.com:BokyApps/BokyBot.git",
+      `ghcr.io/bokyapps/bokybot:sha-${sha}`,
+    ],
+    [
+      "ssh://git@github.com/BokyApps/BokyBot.git",
+      `ghcr.io/bokyapps/bokybot:sha-${sha}`,
+    ],
+  ];
+  const fnScript = `
+    eval "$(sed -n '/^resolve_prebuilt_image_ref()/,/^}/p' '${agentScript}')"
+    resolve_prebuilt_image_ref "$1" "$2"
+  `;
+  for (const [remoteUrl, expected] of cases) {
+    const res = Bun.spawnSync(["bash", "-c", fnScript, "--", remoteUrl, sha], {
+      env: { PATH: process.env.PATH ?? "" },
+    });
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout.toString().trim()).toBe(expected);
+  }
 });
+
+test("update-agent keeps host.json heartbeat fresh during silent container commits without masking real hangs", () => {
+  const fix = makeAgentFixture();
+  const stubPodman = join(fix.root, "bin", "podman");
+  const orig = readFileSync(stubPodman, "utf8");
+  writeFileSync(
+    stubPodman,
+    orig.replace(
+      'if [ "$1" = "build" ]; then\n',
+      'if [ "$1" = "build" ]; then\n  echo "[boky-build] phase: bundle"\n  sleep 2.2\n  echo "COMMIT localhost/bokybot-hub:latest"\n',
+    ),
+    { mode: 0o755 },
+  );
+  mkdirSync(join(fix.dataDir, "updates"), { recursive: true });
+  writeFileSync(
+    join(fix.dataDir, "updates", "request.json"),
+    JSON.stringify({ id: "req-heartbeat-01" }),
+  );
+  const res = fix.runAgent(
+    [
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      fix.repo,
+      "--deploy-dir",
+      fix.deployDir,
+      "--data-dir",
+      fix.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    {
+      BOKY_PREBUILT_IMAGE: "0",
+      BOKY_HEARTBEAT_POLL_SECONDS: "1",
+      BOKY_BUILD_SILENT_HANG_SECONDS: "10",
+    },
+  );
+  expect(res.exitCode).toBe(0);
+  const host = JSON.parse(
+    readFileSync(join(fix.dataDir, "updates", "host.json"), "utf8"),
+  ) as { status: string; progressPercent: number | null };
+  expect(host.status).toBe("updated");
+  expect(host.progressPercent).toBe(100);
+}, 15_000);

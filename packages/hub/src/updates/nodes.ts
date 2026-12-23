@@ -127,13 +127,14 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
   const outdated = (
     info: NonNullable<Device["info"]>,
     target: NodeUpdateTarget,
+    meta: { version: string; commit: string },
   ): boolean => {
     if (info.nodeBinarySha256 && target.sha256)
       return info.nodeBinarySha256 !== target.sha256;
     if (info.nodeVersion === "0.0.0") return true;
-    if (info.nodeCommit && catalog.commit)
-      return !commitsMatch(info.nodeCommit, catalog.commit);
-    return !(catalog.version !== "dev" && info.nodeVersion === catalog.version);
+    if (info.nodeCommit && meta.commit)
+      return !commitsMatch(info.nodeCommit, meta.commit);
+    return !(meta.version !== "dev" && info.nodeVersion === meta.version);
   };
 
   const assess = async (device: Device, live: LiveNode | undefined) => {
@@ -141,9 +142,10 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
     const hubManaged = device.id === options.hubDeviceId();
     const mobile =
       device.kind === "mobile" || info?.os === "android" || info?.os === "ios";
-    const target = info
-      ? await catalog.targetFor(info.os, info.arch)
-      : undefined;
+    const [target, meta] = await Promise.all([
+      info ? catalog.targetFor(info.os, info.arch) : Promise.resolve(undefined),
+      catalog.releaseMeta(),
+    ]);
     const available = target?.available === true;
     const updateAvailable =
       !hubManaged &&
@@ -151,7 +153,7 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
       info !== undefined &&
       target !== undefined &&
       available &&
-      outdated(info, target);
+      outdated(info, target, meta);
 
     let reason: DeviceUpdateUnsupportedReason | undefined;
     const self = info?.selfUpdate;
@@ -311,14 +313,15 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
         ErrorCode.Conflict,
         "this device can't take a remote update",
       );
+    const meta = await catalog.releaseMeta();
     const updateId = `nup_${randomUUID().replaceAll("-", "")}` as NodeUpdateId;
     const unsigned = {
       updateId,
       deviceId: device.id,
       targetName: target.name,
       sha256,
-      version: catalog.version,
-      commit: catalog.commit,
+      version: meta.version,
+      commit: meta.commit,
       nonce: newNonce(),
       expiresAt: now() + SIGNED_FOR_MS,
     };
@@ -345,7 +348,7 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
             deviceId: device.id,
             updateId,
             targetName: target.name,
-            version: catalog.version,
+            version: meta.version,
           },
         });
         options.audit.close(device.userId, id, {
@@ -498,11 +501,20 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
 
   const status = async (userId: UserId) => {
     await loaded;
+    const [meta, targets, deviceViews] = await Promise.all([
+      catalog.releaseMeta(),
+      catalog.targets(),
+      Promise.all(ownedList(userId).map(view)),
+    ]);
     return {
       hubVersion: catalog.version,
       hubCommit: catalog.commit || null,
-      targets: await catalog.targets(),
-      devices: await Promise.all(ownedList(userId).map(view)),
+      nodeReleaseVersion: meta.version,
+      nodeReleaseCommit: meta.commit || null,
+      nodeReleaseTag: meta.tag,
+      source: meta.source,
+      targets,
+      devices: deviceViews,
     };
   };
 
@@ -517,11 +529,12 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
     const state = states.get(device.id);
     if (!state || state.userId !== device.userId) return;
     if (state.stage === "restarting") {
+      const meta = await catalog.releaseMeta();
       const reported = device.info?.nodeBinarySha256;
       const updated = reported
         ? reported === state.targetSha
         : !!device.info?.nodeCommit &&
-          commitsMatch(device.info.nodeCommit, catalog.commit);
+          commitsMatch(device.info.nodeCommit, meta.commit || catalog.commit);
       if (updated) {
         log.info("a node came back updated", { deviceId: device.id });
         setStage(device.id, device.userId, "updated", {

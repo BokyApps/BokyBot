@@ -33,13 +33,18 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
+  buildGitHubNodeAssetUrl,
+  DEFAULT_NODE_RELEASE_REPO,
   type DeviceId,
   ErrorCode,
+  isAllowedGitHubNodeUrl,
+  isValidGitHubRepo,
   type NodeUpdateErrorCode,
   type NodeUpdateParams,
   type NodeUpdateProgressParams,
   nodeUpdateSigningInput,
   RpcError,
+  resolveGitHubTagForNodeVersion,
   verify,
 } from "@bokybot/protocol";
 import { collectSelfUpdateInfo, type SelfUpdateInfo } from "./device.ts";
@@ -144,6 +149,8 @@ export interface SelfUpdaterOptions {
   maxBytes?: number;
   selfCheckTimeoutMs?: number;
   ackTimeoutMs?: number;
+  /** Pinned GitHub repository for direct `.gz` release downloads (null disables direct GitHub fetch). */
+  githubRepo?: string | null;
 }
 
 /** What `accept` needs from the connection the request came on. */
@@ -266,6 +273,7 @@ export class SelfUpdater {
   private readonly maxBytes: number;
   private readonly selfCheckTimeoutMs: number;
   private readonly ackTimeoutMs: number;
+  private readonly githubRepo: string | null;
   private running: Promise<void> | undefined;
   private installed: string | undefined;
 
@@ -300,6 +308,12 @@ export class SelfUpdater {
     this.selfCheckTimeoutMs =
       options.selfCheckTimeoutMs ?? SELF_CHECK_TIMEOUT_MS;
     this.ackTimeoutMs = options.ackTimeoutMs ?? RESTART_ACK_TIMEOUT_MS;
+    this.githubRepo =
+      options.githubRepo === null
+        ? null
+        : options.githubRepo && isValidGitHubRepo(options.githubRepo)
+          ? options.githubRepo
+          : DEFAULT_NODE_RELEASE_REPO;
   }
 
   /** True while an update is downloading, checking, installing or restarting. */
@@ -500,6 +514,185 @@ export class SelfUpdater {
 
   /** Downloads into `temp` (created private, never followed) and returns its SHA-256. */
   private async download(
+    params: NodeUpdateParams,
+    temp: string,
+    onProgress: (pct: number) => void,
+  ): Promise<string> {
+    const ghTag = this.githubRepo
+      ? resolveGitHubTagForNodeVersion(params.version)
+      : null;
+    if (this.githubRepo && ghTag) {
+      const ghUrl = buildGitHubNodeAssetUrl(
+        this.githubRepo,
+        ghTag,
+        `${params.targetName}.gz`,
+      );
+      if (ghUrl) {
+        try {
+          const got = await this.downloadFromGitHub(
+            ghUrl,
+            this.githubRepo,
+            temp,
+            onProgress,
+          );
+          if (got === params.sha256) return got;
+          this.log.warn(
+            "GitHub Release binary digest differed from Hub-signed digest; falling back to Hub proxy",
+            { version: params.version, tag: ghTag },
+          );
+          await this.fs.rm(temp).catch(() => {});
+        } catch {
+          this.log.warn(
+            "direct GitHub Release download failed; falling back to Hub proxy",
+            { version: params.version, tag: ghTag },
+          );
+          await this.fs.rm(temp).catch(() => {});
+        }
+      }
+    }
+    return this.downloadFromHub(params, temp, onProgress);
+  }
+
+  /**
+   * Direct download from allowlisted GitHub Releases `.gz` asset, streaming gunzip
+   * into `temp` while computing the uncompressed SHA-256. Every redirect hop is
+   * restricted to GitHub's official HTTPS release CDN hosts.
+   */
+  private async downloadFromGitHub(
+    initialUrl: string,
+    repo: string,
+    temp: string,
+    onProgress: (pct: number) => void,
+  ): Promise<string> {
+    if (!isAllowedGitHubNodeUrl(initialUrl, repo, false)) {
+      throw new UpdateFailure(
+        "download_failed",
+        "refused non-allowlisted GitHub URL",
+      );
+    }
+    let current = initialUrl;
+    const signal = AbortSignal.timeout(this.downloadTimeoutMs);
+    let response: Response | undefined;
+    for (let hops = 0; ; hops++) {
+      try {
+        response = await this.fetchFn(current, {
+          redirect: "manual",
+          signal,
+          headers: { accept: "application/octet-stream" },
+        });
+      } catch {
+        throw new UpdateFailure(
+          "download_failed",
+          "couldn't download the binary from GitHub Releases",
+        );
+      }
+      if (response.status < 300 || response.status >= 400) break;
+      const location = response.headers.get("location");
+      await response.body?.cancel().catch(() => {});
+      let next: URL | undefined;
+      try {
+        next = location ? new URL(location, current) : undefined;
+      } catch {
+        next = undefined;
+      }
+      if (
+        !next ||
+        !isAllowedGitHubNodeUrl(next.href, repo, true) ||
+        hops >= MAX_REDIRECTS + 2
+      ) {
+        throw new UpdateFailure(
+          "download_failed",
+          "GitHub Release redirected to a non-allowlisted host",
+        );
+      }
+      current = next.href;
+    }
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => {});
+      throw new UpdateFailure(
+        "download_failed",
+        "GitHub Releases didn't serve the binary",
+      );
+    }
+    const declared = Number(response.headers.get("content-length"));
+    const total =
+      Number.isFinite(declared) && declared > 0 ? declared : undefined;
+    if (total !== undefined && total > this.maxBytes) {
+      await response.body.cancel().catch(() => {});
+      throw new UpdateFailure("too_large", "the binary is too large");
+    }
+
+    const hash = createHash("sha256");
+    const file = await open(temp, "wx", 0o700).catch(() => {
+      throw new UpdateFailure(
+        "not_writable",
+        "couldn't write beside the binary",
+      );
+    });
+    let compressedReceived = 0;
+    let uncompressedReceived = 0;
+    let lastPct = 0;
+    const rawBody = response.body;
+    const metered = new TransformStream<Uint8Array, Uint8Array>({
+      transform: (chunk, controller) => {
+        compressedReceived += chunk.byteLength;
+        if (compressedReceived > this.maxBytes) {
+          controller.error(
+            new UpdateFailure("too_large", "the binary is too large"),
+          );
+          return;
+        }
+        if (total !== undefined) {
+          const pct = Math.min(
+            99,
+            Math.floor((compressedReceived / total) * 100),
+          );
+          if (pct >= lastPct + 10) {
+            lastPct = pct - (pct % 10);
+            onProgress(lastPct);
+          }
+        }
+        controller.enqueue(chunk);
+      },
+    });
+    const gunzipped = rawBody
+      .pipeThrough(metered)
+      .pipeThrough(
+        new DecompressionStream("gzip") as unknown as ReadableWritablePair<
+          Uint8Array,
+          Uint8Array
+        >,
+      );
+    try {
+      const reader = gunzipped.getReader();
+      for (;;) {
+        let chunk: Awaited<ReturnType<typeof reader.read>>;
+        try {
+          chunk = await reader.read();
+        } catch (err) {
+          if (err instanceof UpdateFailure) throw err;
+          throw new UpdateFailure(
+            "download_failed",
+            "the GitHub download was interrupted",
+          );
+        }
+        if (chunk.done) break;
+        uncompressedReceived += chunk.value.byteLength;
+        if (uncompressedReceived > this.maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new UpdateFailure("too_large", "the binary is too large");
+        }
+        hash.update(chunk.value);
+        await file.writeFile(chunk.value);
+      }
+      await file.sync().catch(() => {});
+    } finally {
+      await file.close().catch(() => {});
+    }
+    return hash.digest("hex");
+  }
+
+  private async downloadFromHub(
     params: NodeUpdateParams,
     temp: string,
     onProgress: (pct: number) => void,

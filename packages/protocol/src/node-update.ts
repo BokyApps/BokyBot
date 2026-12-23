@@ -154,3 +154,148 @@ export const NodeUpdateProgressParams = z.object({
   message: untrustedText(200).optional(),
 });
 export type NodeUpdateProgressParams = z.infer<typeof NodeUpdateProgressParams>;
+
+/** Format identifier for `NODE-RELEASE.json` published on GitHub Releases. */
+export const NODE_RELEASE_FORMAT = "bokybot-node-release/1";
+
+/** Rolling pre-release tag published from `main` whenever `packages/node` changes. */
+export const NODE_EDGE_RELEASE_TAG = "node-edge";
+
+/** Default GitHub repository hosting official BokyBot node releases. */
+export const DEFAULT_NODE_RELEASE_REPO = "BokyApps/BokyBot";
+
+/** Only GitHub Releases and its official asset CDN hosts may serve node binaries. */
+export const ALLOWED_GITHUB_DOWNLOAD_HOSTS: readonly string[] = [
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+] as const;
+
+const GITHUB_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const RELEASE_TAG_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const ASSET_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const STABLE_SEMVER_RE = /^v(\d+\.\d+\.\d+)$/;
+const EDGE_VERSION_RE = /^edge-[0-9a-f]{7,40}$/i;
+
+export const NodeReleaseTarget = z.object({
+  name: NodeBinaryName,
+  os: z.enum(["linux", "darwin", "windows"]),
+  arch: z.enum(["x64", "arm64"]),
+  /** Exact asset filename uploaded to GitHub Releases (e.g. `bokybot-node-linux-x64.gz`). */
+  asset: z.string().regex(ASSET_NAME_RE),
+  /** Lowercase hex SHA-256 of the uncompressed executable binary. */
+  sha256: Sha256Hex,
+  /** Lowercase hex SHA-256 of the uploaded `.gz` asset (when gzipped). */
+  gzipSha256: Sha256Hex.optional(),
+  /** Uncompressed binary size in bytes. */
+  size: z.number().int().nonnegative().optional(),
+  /** Compressed `.gz` asset size in bytes. */
+  gzipSize: z.number().int().nonnegative().optional(),
+});
+export type NodeReleaseTarget = z.infer<typeof NodeReleaseTarget>;
+
+export const NodeReleaseManifest = z.object({
+  format: z.literal(NODE_RELEASE_FORMAT),
+  tag: z.string().regex(RELEASE_TAG_RE),
+  channel: z.enum(["stable", "edge"]),
+  version: UntrustedLabel,
+  commit: untrustedText(64),
+  publishedAt: untrustedText(64),
+  targets: z.array(NodeReleaseTarget).min(1).max(16),
+});
+export type NodeReleaseManifest = z.infer<typeof NodeReleaseManifest>;
+
+export function isValidGitHubRepo(repo: string): boolean {
+  return GITHUB_REPO_RE.test(repo) && !repo.includes("..");
+}
+
+export function isValidReleaseTag(tag: string): boolean {
+  return RELEASE_TAG_RE.test(tag) && tag !== "." && !tag.includes("..");
+}
+
+export function isValidReleaseAsset(asset: string): boolean {
+  return ASSET_NAME_RE.test(asset) && asset !== "." && !asset.includes("..");
+}
+
+/** Builds a pinned HTTPS GitHub Releases download URL, or null on invalid inputs. */
+export function buildGitHubNodeAssetUrl(
+  repo: string,
+  tag: string,
+  asset: string,
+): string | null {
+  if (
+    !isValidGitHubRepo(repo) ||
+    !isValidReleaseTag(tag) ||
+    !isValidReleaseAsset(asset)
+  ) {
+    return null;
+  }
+  return `https://github.com/${repo}/releases/download/${tag}/${asset}`;
+}
+
+/**
+ * Validates that a URL is an HTTPS GitHub Releases download URL for `repo` (or a
+ * redirect hop on GitHub's official asset CDN hosts). Rejects credentials, plain
+ * HTTP, path traversal, and any non-allowlisted host.
+ */
+export function isAllowedGitHubNodeUrl(
+  rawUrl: string,
+  repo: string = DEFAULT_NODE_RELEASE_REPO,
+  allowCdnRedirect = false,
+): boolean {
+  if (!isValidGitHubRepo(repo)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.port !== "" ||
+    parsed.username ||
+    parsed.password
+  ) {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "github.com") {
+    const prefix = `/${repo.toLowerCase()}/releases/download/`;
+    const lowerPath = parsed.pathname.toLowerCase();
+    if (!lowerPath.startsWith(prefix)) return false;
+    const rest = parsed.pathname.slice(prefix.length);
+    const parts = rest.split("/");
+    return (
+      parts.length === 2 &&
+      isValidReleaseTag(parts[0] ?? "") &&
+      isValidReleaseAsset(parts[1] ?? "")
+    );
+  }
+  if (
+    allowCdnRedirect &&
+    (host === "objects.githubusercontent.com" ||
+      host === "release-assets.githubusercontent.com")
+  ) {
+    return (
+      parsed.pathname.length > 1 &&
+      !parsed.pathname.includes("..") &&
+      !rawUrl.includes("..") &&
+      !/%2e%2e/i.test(rawUrl)
+    );
+  }
+  return false;
+}
+
+/**
+ * Maps a BokyBot node version label to its canonical GitHub Releases tag:
+ * - `v1.2.3` -> `v1.2.3`
+ * - `edge-<sha>` -> `node-edge`
+ * Returns null for local/dev/test versions that should download from the Hub directly.
+ */
+export function resolveGitHubTagForNodeVersion(version: string): string | null {
+  const trimmed = version.trim();
+  const stable = STABLE_SEMVER_RE.exec(trimmed);
+  if (stable?.[1]) return `v${stable[1]}`;
+  if (EDGE_VERSION_RE.test(trimmed)) return NODE_EDGE_RELEASE_TAG;
+  return null;
+}

@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import {
   type DeviceId,
   ErrorCode,
@@ -587,5 +588,129 @@ describe("helpers", () => {
       delete process.env.BOKY_SECRET_TEST;
     }
     expect(existsSync(script)).toBe(true);
+  });
+});
+
+describe("GitHub Releases direct download with Hub proxy fallback", () => {
+  test("downloads and gunzips directly from allowlisted GitHub Releases + CDN redirect for edge-/v-tags", async () => {
+    const { bin } = installDir();
+    const gz = new Uint8Array(gzipSync(NEW));
+    const seen: string[] = [];
+    const customFetch = async (url: string) => {
+      seen.push(url);
+      if (
+        url ===
+        `https://github.com/BokyApps/BokyBot/releases/download/node-edge/${TARGET}.gz`
+      ) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: "https://objects.githubusercontent.com/assets/node.gz",
+          },
+        });
+      }
+      if (url === "https://objects.githubusercontent.com/assets/node.gz") {
+        return new Response(gz, {
+          status: 200,
+          headers: { "content-length": String(gz.byteLength) },
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+
+    const { u } = updater(bin, { fetch: customFetch });
+    const { ctx, reports, restarts } = context();
+    const work = await u.accept(
+      await signed({ version: "edge-abc1234", commit: "abc1234" }),
+      ctx,
+    );
+    work.start();
+    await u.idle();
+
+    expect(seen).toEqual([
+      `https://github.com/BokyApps/BokyBot/releases/download/node-edge/${TARGET}.gz`,
+      "https://objects.githubusercontent.com/assets/node.gz",
+    ]);
+    expect(readFileSync(bin)).toEqual(Buffer.from(NEW));
+    expect(restarts).toEqual(["service"]);
+    expect(stages(reports)).toEqual([
+      "downloading",
+      "verifying",
+      "installing",
+      "restarting",
+    ]);
+  });
+
+  test("falls back cleanly to pinned Hub proxy when GitHub redirects to an evil host or serves a stale rolling binary", async () => {
+    const { bin } = installDir();
+    const staleGz = new Uint8Array(gzipSync(Buffer.from("stale-edge-binary")));
+    const seen: string[] = [];
+    const customFetch = async (url: string) => {
+      seen.push(url);
+      if (
+        url ===
+        `https://github.com/BokyApps/BokyBot/releases/download/node-edge/${TARGET}.gz`
+      ) {
+        return new Response(staleGz, { status: 200 });
+      }
+      if (url === `${HUB}/install/${TARGET}`) {
+        return new Response(new Uint8Array(NEW), {
+          status: 200,
+          headers: { "content-length": String(NEW.byteLength) },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const { u } = updater(bin, { fetch: customFetch });
+    const { ctx, restarts } = context();
+    const work = await u.accept(
+      await signed({ version: "edge-def5678", commit: "def5678" }),
+      ctx,
+    );
+    work.start();
+    await u.idle();
+
+    expect(seen).toEqual([
+      `https://github.com/BokyApps/BokyBot/releases/download/node-edge/${TARGET}.gz`,
+      `${HUB}/install/${TARGET}`,
+    ]);
+    expect(readFileSync(bin)).toEqual(Buffer.from(NEW));
+    expect(restarts).toEqual(["service"]);
+  });
+
+  test("refuses non-allowlisted GitHub redirect host and falls back to Hub proxy", async () => {
+    const { bin } = installDir();
+    const seen: string[] = [];
+    const customFetch = async (url: string) => {
+      seen.push(url);
+      if (url.startsWith("https://github.com/")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.example/pwn.gz" },
+        });
+      }
+      if (url === `${HUB}/install/${TARGET}`) {
+        return new Response(new Uint8Array(NEW), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const { u } = updater(bin, { fetch: customFetch });
+    const { ctx, restarts } = context();
+    const work = await u.accept(
+      await signed({ version: "v1.2.3", commit: "abc1234" }),
+      ctx,
+    );
+    work.start();
+    await u.idle();
+
+    expect(seen.some((u) => u.includes("evil.example"))).toBe(false);
+    expect(seen).toEqual([
+      `https://github.com/BokyApps/BokyBot/releases/download/v1.2.3/${TARGET}.gz`,
+      `${HUB}/install/${TARGET}`,
+    ]);
+    expect(readFileSync(bin)).toEqual(Buffer.from(NEW));
+    expect(restarts).toEqual(["service"]);
   });
 });

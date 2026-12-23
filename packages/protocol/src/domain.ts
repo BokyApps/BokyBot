@@ -288,20 +288,37 @@ export const DeviceUpdateView = z.object({
 });
 export type DeviceUpdateView = z.infer<typeof DeviceUpdateView>;
 
-/** One binary the Hub serves, with its digest when it has one. */
+/** One binary the Hub serves or resolves from GitHub Releases, with its digest when available. */
 export const NodeUpdateTarget = z.object({
   name: NodeBinaryName,
   os: z.enum(["linux", "darwin", "windows"]),
   arch: z.enum(["x64", "arm64"]),
   available: z.boolean(),
   sha256: Sha256Hex.optional(),
+  gzipSha256: Sha256Hex.optional(),
+  asset: z
+    .string()
+    .regex(/^[A-Za-z0-9._-]{1,128}$/)
+    .optional(),
+  downloadUrl: z
+    .string()
+    .max(512)
+    .regex(
+      /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/releases\/download\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/,
+    )
+    .optional(),
+  size: z.number().int().nonnegative().optional(),
 });
 export type NodeUpdateTarget = z.infer<typeof NodeUpdateTarget>;
 
-/** What the Hub has to hand out: its own version and the binaries it serves. */
+/** What the Hub has to hand out: its own version, node release metadata, and the binaries available. */
 export const NodeUpdateCatalog = z.object({
   hubVersion: UntrustedLabel.nullable(),
   hubCommit: untrustedText(64).nullable(),
+  nodeReleaseVersion: UntrustedLabel.nullable().optional(),
+  nodeReleaseCommit: untrustedText(64).nullable().optional(),
+  nodeReleaseTag: untrustedText(64).nullable().optional(),
+  source: z.enum(["local", "github"]).optional(),
   targets: z.array(NodeUpdateTarget).max(16),
 });
 export type NodeUpdateCatalog = z.infer<typeof NodeUpdateCatalog>;

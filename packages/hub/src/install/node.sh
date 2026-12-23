@@ -14,16 +14,93 @@
 set -eu
 
 HUB='__BOKY_HUB__'
+GITHUB_RELEASE_BASE='__BOKY_GITHUB_RELEASE_BASE__'
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'bokybot: %s\n' "$*" >&2; exit 1; }
 # The Hub only hands out an https address (or a loopback one), and an https download may not
 # be redirected to plain http.
 fetch() {
-  case "$HUB" in
-    https://*) curl -fsSL --proto '=https' "$1" -o "$2" ;;
-    *) curl -fsSL "$1" -o "$2" ;;
+  case "$1" in
+    https://*) curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 268435456 "$1" -o "$2" ;;
+    *) curl -fsSL --max-filesize 268435456 "$1" -o "$2" ;;
   esac
+}
+
+is_sha256() {
+  case "$1" in
+    *[!0-9a-fA-F]*) return 1 ;;
+  esac
+  [ "${#1}" -eq 64 ]
+}
+
+to_lower() {
+  if command -v tr >/dev/null 2>&1; then
+    printf '%s' "$1" | tr 'A-F' 'a-f'
+  else
+    printf '%s' "$1"
+  fi
+}
+
+is_safe_github_release_base() {
+  case "$1" in
+    https://github.com/*/*/releases/download/*)
+      rest="${1#https://github.com/}"
+      owner="${rest%%/*}"; rest="${rest#*/}"
+      repo="${rest%%/*}"; rest="${rest#*/}"
+      case "$rest" in
+        releases/download/*) tag="${rest#releases/download/}" ;;
+        *) return 1 ;;
+      esac
+      [ -n "$owner" ] && [ -n "$repo" ] && [ -n "$tag" ] || return 1
+      case "$owner/$repo/$tag" in
+        *..* | *[!A-Za-z0-9./_-]*) return 1 ;;
+      esac
+      case "$tag" in
+        */* | .) return 1 ;;
+      esac
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+is_allowed_github_redirect() {
+  case "$1" in
+    https://github.com/* | https://objects.githubusercontent.com/* | https://release-assets.githubusercontent.com/*)
+      case "$1" in
+        *..* | *@*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Downloads a GitHub Release asset with manual redirect validation so every hop stays on
+# HTTPS and GitHub's official release CDN hosts.
+fetch_github_asset() {
+  cur="$1"
+  dest="$2"
+  hops=0
+  while [ "$hops" -le 5 ]; do
+    is_allowed_github_redirect "$cur" || return 1
+    rm -f "$dest"
+    meta=$(curl -sS --proto '=https' --proto-redir '=https' --max-redirs 0 --max-filesize 268435456 \
+      -w '%{http_code} %{redirect_url}' -o "$dest" "$cur" 2>/dev/null) || return 1
+    code="${meta%% *}"
+    redir="${meta#* }"
+    case "$code" in
+      200) return 0 ;;
+      301 | 302 | 303 | 307 | 308)
+        [ -n "$redir" ] || return 1
+        cur="$redir"
+        hops=$((hops + 1))
+        ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
 }
 
 sha256_file() {
@@ -118,14 +195,38 @@ main() {
   TMP=$(mktemp -d)
   trap 'rm -rf "$TMP"' EXIT INT TERM
 
-  say "Downloading the BokyBot node ($TARGET_OS-$ARCH) from $HUB"
-  fetch "$HUB/install/bokybot-node-$TARGET_OS-$ARCH" "$TMP/bokybot-node" ||
-    die "the download failed: is $HUB reachable from here?"
-  fetch "$HUB/install/bokybot-node-$TARGET_OS-$ARCH.sha256" "$TMP/sum" ||
-    die "the checksum download failed"
-  want=$(cut -d' ' -f1 "$TMP/sum")
-  got=$(sha256_file "$TMP/bokybot-node")
-  [ -n "$want" ] && [ "$want" = "$got" ] || die "the download is damaged (checksum mismatch); try again"
+  TARGET_NAME="bokybot-node-$TARGET_OS-$ARCH"
+  fetch "$HUB/install/$TARGET_NAME.sha256" "$TMP/sum" ||
+    die "the checksum download failed: is $HUB reachable from here?"
+  want=$(to_lower "$(cut -d' ' -f1 "$TMP/sum")")
+  is_sha256 "$want" || die "the checksum from $HUB is invalid"
+
+  downloaded=""
+  if [ -n "$GITHUB_RELEASE_BASE" ] && is_safe_github_release_base "$GITHUB_RELEASE_BASE" && command -v gzip >/dev/null 2>&1; then
+    say "Downloading the BokyBot node ($TARGET_OS-$ARCH) from GitHub Releases"
+    if fetch_github_asset "$GITHUB_RELEASE_BASE/$TARGET_NAME.gz" "$TMP/bokybot-node.gz" 2>/dev/null &&
+       gzip -dc "$TMP/bokybot-node.gz" > "$TMP/bokybot-node" 2>/dev/null; then
+      rm -f "$TMP/bokybot-node.gz"
+      got=$(to_lower "$(sha256_file "$TMP/bokybot-node")")
+      if [ "$want" = "$got" ]; then
+        downloaded=1
+      else
+        say "GitHub Release checksum did not match Hub pin; falling back to Hub cache..."
+        rm -f "$TMP/bokybot-node"
+      fi
+    else
+      rm -f "$TMP/bokybot-node.gz" "$TMP/bokybot-node"
+      say "GitHub Releases unreachable; falling back to $HUB..."
+    fi
+  fi
+
+  if [ -z "$downloaded" ]; then
+    say "Downloading the BokyBot node ($TARGET_OS-$ARCH) from $HUB"
+    fetch "$HUB/install/$TARGET_NAME" "$TMP/bokybot-node" ||
+      die "the download failed: is $HUB reachable from here?"
+    got=$(to_lower "$(sha256_file "$TMP/bokybot-node")")
+    [ "$want" = "$got" ] || die "the download is damaged (checksum mismatch); try again"
+  fi
 
   mkdir -p "$BIN_DIR"
   chmod 0755 "$TMP/bokybot-node"

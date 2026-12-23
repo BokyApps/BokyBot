@@ -203,6 +203,7 @@ jobs:
           - bun-windows-x64
           - bun-windows-arm64
           - bun-darwin-arm64
+          - bun-darwin-x64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -215,14 +216,26 @@ jobs:
       # The root flag is load-bearing (S-03, oven-sh/bun#29124): a compiled node that cannot
       # load its grep worker answers every search with `grep_unavailable`.
       - name: Compile the node
+        env:
+          BOKY_VERSION: ${{ github.ref_name }}
+          BOKY_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           out="dist/${{ matrix.target }}"
           mkdir -p "$out"
+          bun_target="${{ matrix.target }}"
           win_flags=""
-          case "${{ matrix.target }}" in bun-windows-*) win_flags="--windows-hide-console" ;; esac
+          case "$bun_target" in
+            bun-linux-x64) bun_target="bun-linux-x64-baseline" ;;
+            bun-windows-*) win_flags="--windows-hide-console" ;;
+          esac
+          ver_val="${BOKY_VERSION:-dev}"
+          commit_val="${BOKY_COMMIT:-}"
           bun build --compile --root packages/node/src/files \
-            --target=${{ matrix.target }} $win_flags --outfile="$out/bokybot-node" \
+            --target=${bun_target} $win_flags --external playwright --external playwright-core \
+            --define "__BOKY_NODE_VERSION__=\"${ver_val}\"" \
+            --define "__BOKY_NODE_COMMIT__=\"${commit_val}\"" \
+            --outfile="$out/bokybot-node" \
             packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
           # Bun appends .exe to a Windows target on its own.
           file="$out/bokybot-node"
@@ -421,12 +434,26 @@ jobs:
           bun scripts/release.ts manifest --version "$VERSION" --dist dist \
             --image "${IMAGE_REF}@${IMAGE_DIGEST}" \
             --installer "dist/bokybot-${VERSION}.tar.gz"
-          # Extend SHA256SUMS to cover all desktop installers and the Android APK alongside
-          # the node binaries and source archive, sorted by filename so `sha256sum -c` works.
+          # Also build decoupled canonical node assets (`bokybot-node-<os>-<arch>[.exe].gz` +
+          # `.sha256` sidecars + `NODE-RELEASE.json`) so Hubs and install scripts can download
+          # tamper-proof verified binaries directly from GitHub Releases without baking them into
+          # the Hub container image.
+          mkdir -p dist/node-release
+          bun scripts/node-release.ts build \
+            --dir dist \
+            --out-dir dist/node-release \
+            --tag "$VERSION" \
+            --channel stable \
+            --version "$VERSION" \
+            --commit "${GITHUB_SHA:-}"
+          # Extend SHA256SUMS to cover all desktop installers, canonical node archives,
+          # NODE-RELEASE.json, and the Android APK alongside the legacy node binaries and source
+          # archive, sorted by filename so `sha256sum -c` works.
           (
             cat dist/SHA256SUMS
+            cat dist/node-release/SHA256SUMS
             (cd dist/apps && sha256sum *)
-          ) | LC_ALL=C sort -k2,2 > dist/SHA256SUMS.tmp
+          ) | LC_ALL=C sort -u -k2,2 > dist/SHA256SUMS.tmp
           mv dist/SHA256SUMS.tmp dist/SHA256SUMS
           cat dist/SHA256SUMS
       # A draft: unlisted, and its `latest` link doesn't move. It's published only after the
@@ -438,5 +465,6 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$VERSION" --draft --title "$VERSION" --generate-notes \
-            dist/*/*.gz "dist/bokybot-${VERSION}.tar.gz" dist/apps/* dist/SHA256SUMS \
-            dist/RELEASE-MANIFEST.json deploy/get.sh
+            dist/bun-*/*.gz dist/node-release/*.gz dist/node-release/*.sha256 \
+            dist/node-release/NODE-RELEASE.json "dist/bokybot-${VERSION}.tar.gz" \
+            dist/apps/* dist/SHA256SUMS dist/RELEASE-MANIFEST.json deploy/get.sh

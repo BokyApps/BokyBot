@@ -13,6 +13,8 @@
 param(
   # The Hub this node belongs to. The Hub fills in its own address when it serves the script.
   [string] $Hub = '__BOKY_HUB__',
+  # Optional pinned GitHub Releases base URL filled in by the Hub when node binaries are decoupled.
+  [string] $GitHubReleaseBase = '__BOKY_GITHUB_RELEASE_BASE__',
   # What to call this device when joining. Empty: the host name.
   [string] $Name = '',
   # Skip enabling Computer Use GUI helper during install (can be toggled later with gui-setup).
@@ -96,10 +98,57 @@ function Get-Remote([string] $Url, [string] $OutFile) {
     Die "the download failed: $Url is not reachable from here ($($_.Exception.Message))"
   }
   $final = Get-FinalUri $response
-  if ($Hub -like 'https://*' -and $final -and $final.Scheme -ne 'https') {
+  if ($Url -like 'https://*' -and $final -and $final.Scheme -ne 'https') {
     Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
     Die 'the download was redirected to plain http; refusing it'
   }
+}
+
+function Test-AllowedGitHubAssetUri([Uri] $Uri) {
+  if ($null -eq $Uri) { return $false }
+  if ($Uri.Scheme -ne 'https' -or -not $Uri.IsDefaultPort -or $Uri.UserInfo) { return $false }
+  $h = $Uri.Host.ToLowerInvariant()
+  if ($h -notin @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')) {
+    return $false
+  }
+  if ($Uri.AbsolutePath.Contains('..')) { return $false }
+  return $true
+}
+
+# Downloads a GitHub Release asset with manual redirect validation so every hop stays on
+# HTTPS (port 443) and GitHub's official release CDN hosts before writing bytes to disk.
+function Get-GitHubAsset([string] $InitialUrl, [string] $OutFile) {
+  $current = [Uri]$InitialUrl
+  for ($hop = 0; $hop -le 5; $hop++) {
+    if (-not (Test-AllowedGitHubAssetUri $current)) {
+      throw "refused non-allowlisted GitHub asset URL: $($current.Host)"
+    }
+    try {
+      $resp = Invoke-WebRequest -Uri $current.AbsoluteUri -OutFile $OutFile -UseBasicParsing -MaximumRedirection 0 -PassThru -ErrorAction Stop
+      if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300) {
+        return
+      }
+      throw "unexpected status $($resp.StatusCode)"
+    } catch {
+      $status = 0
+      $loc = $null
+      try {
+        $webResp = $_.Exception.Response
+        if ($webResp) {
+          $status = [int]$webResp.StatusCode
+          $loc = $webResp.Headers['Location']
+          if ($loc -is [System.Array]) { $loc = $loc[0] }
+        }
+      } catch {}
+      Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+      if ($status -in @(301, 302, 303, 307, 308) -and $loc) {
+        $current = [Uri]::new($current, [string]$loc)
+        continue
+      }
+      throw
+    }
+  }
+  throw 'too many redirects downloading from GitHub Releases'
 }
 
 # Quotes one Win32 command-line argument safely for ProcessStartInfo.Arguments.
@@ -220,11 +269,13 @@ $arch = $env:PROCESSOR_ARCHITECTURE
 if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
 switch ($arch) {
   'AMD64' {
+    $targetName = 'bokybot-node-windows-x64.exe'
     $targetLabel = 'windows-x64'
     $binUrl = "$Hub/install/bokybot-node-windows-x64.exe"
     $sumUrl = "$Hub/install/bokybot-node-windows-x64.exe.sha256"
   }
   'ARM64' {
+    $targetName = 'bokybot-node-windows-arm64.exe'
     $targetLabel = 'windows-arm64'
     $binUrl = "$Hub/install/bokybot-node-windows-arm64.exe"
     $sumUrl = "$Hub/install/bokybot-node-windows-arm64.exe.sha256"
@@ -234,19 +285,73 @@ switch ($arch) {
   }
 }
 
+function Test-SafeGitHubReleaseBase([string]$Base) {
+  if (-not $Base) { return $false }
+  if ($Base.Contains('..')) { return $false }
+  return ($Base -match '\Ahttps://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases/download/[A-Za-z0-9._-]+\z')
+}
+
+function Expand-GzipFile([string]$SourceGz, [string]$DestPath) {
+  $inStream = [System.IO.File]::OpenRead($SourceGz)
+  try {
+    $gzipStream = New-Object System.IO.Compression.GZipStream($inStream, [System.IO.Compression.CompressionMode]::Decompress)
+    try {
+      $outStream = [System.IO.File]::Create($DestPath)
+      try {
+        $gzipStream.CopyTo($outStream)
+      } finally {
+        $outStream.Dispose()
+      }
+    } finally {
+      $gzipStream.Dispose()
+    }
+  } finally {
+    $inStream.Dispose()
+  }
+}
+
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('bokybot-node-' + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp -Force -ErrorAction Stop | Out-Null
 
 try {
-  Say "Downloading the BokyBot node ($targetLabel) from $Hub"
-  $download = Join-Path $temp 'bokybot-node.exe'
-  Get-Remote $binUrl $download
   $sumFile = Join-Path $temp 'sum.txt'
   Get-Remote $sumUrl $sumFile
-  $want = (((Get-Content -LiteralPath $sumFile -Raw -ErrorAction Stop).Trim()) -split '\s+')[0]
-  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $download -ErrorAction Stop).Hash
-  if (-not $want -or $want.ToUpperInvariant() -ne $got.ToUpperInvariant()) {
-    Die 'the download is damaged (checksum mismatch); try again'
+  $want = ((((Get-Content -LiteralPath $sumFile -Raw -ErrorAction Stop).Trim()) -split '\s+')[0]).ToLowerInvariant()
+  if (-not ($want -match '^[0-9a-f]{64}$')) {
+    Die "the checksum from $Hub is invalid"
+  }
+
+  $download = Join-Path $temp 'bokybot-node.exe'
+  $downloaded = $false
+  if (Test-SafeGitHubReleaseBase $GitHubReleaseBase) {
+    $ghGzUrl = "$GitHubReleaseBase/$targetName.gz"
+    $gzFile = Join-Path $temp 'bokybot-node.exe.gz'
+    try {
+      Say "Downloading the BokyBot node ($targetLabel) from GitHub Releases"
+      Get-GitHubAsset $ghGzUrl $gzFile
+      Expand-GzipFile $gzFile $download
+      Remove-Item -LiteralPath $gzFile -Force -ErrorAction SilentlyContinue
+      $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $download -ErrorAction Stop).Hash.ToLowerInvariant()
+      if ($got -eq $want) {
+        $downloaded = $true
+      } else {
+        Say 'GitHub Release checksum did not match Hub pin; falling back to Hub cache...'
+        Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
+      }
+    } catch {
+      Remove-Item -LiteralPath $gzFile -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
+      Say "GitHub Releases unreachable; falling back to $Hub..."
+    }
+  }
+
+  if (-not $downloaded) {
+    Say "Downloading the BokyBot node ($targetLabel) from $Hub"
+    Get-Remote $binUrl $download
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $download -ErrorAction Stop).Hash.ToLowerInvariant()
+    if ($want -ne $got) {
+      Die 'the download is damaged (checksum mismatch); try again'
+    }
   }
 
   New-Item -ItemType Directory -Path $InstallDir -Force -ErrorAction Stop | Out-Null

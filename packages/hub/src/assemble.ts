@@ -2,6 +2,7 @@
  * Hub assembly (I-01, RF-12): composes the `wire/` domain factories in strict dependency order
  * and tears them down in exact reverse order inside `close()`.
  */
+import { join } from "node:path";
 import type { Event, RunId, UserId } from "@bokybot/protocol";
 import type { Accounts } from "./accounts/index.ts";
 import { sweepStaleRunMedia } from "./agent/dispatch/tool-images.ts";
@@ -295,10 +296,23 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   });
   const hubVersion = options.version ?? process.env.BOKY_VERSION;
   const hubCommit = options.commit ?? process.env.BOKY_COMMIT;
+  const rawChannel = process.env.BOKY_UPDATE_CHANNEL?.trim();
   const nodeCatalog = createNodeCatalog({
     nodeDir: boot.config.nodeDir,
+    cacheDir:
+      boot.config.dataDir && boot.config.dataDir !== ":memory:"
+        ? join(boot.config.dataDir, "node-cache")
+        : undefined,
     version: hubVersion,
     commit: hubCommit,
+    ...(rawChannel === "branch" || rawChannel === "release"
+      ? { channel: rawChannel }
+      : {}),
+    githubRepo: process.env.BOKY_NODE_RELEASE_REPO,
+    githubTag: process.env.BOKY_NODE_RELEASE_TAG,
+    ...(process.env.BOKY_NODE_GITHUB_RELEASES === "0"
+      ? { enableGithub: false }
+      : {}),
   });
   const nodeUpdates = createNodeUpdates({
     devices: boot.storage.devices,

@@ -15,7 +15,7 @@
  * Nothing here is secret: the installer and binaries give access to nothing until the device
  * is approved in a signed-in browser (H-12), which is why the commands carry no token.
  */
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useDesktopBridge } from "../desktop/desktop-bridge.ts";
 import { useFeature } from "../shared/features.tsx";
 import { DesktopNodeCard, type NodeVersionInfo } from "./DesktopNodeCard.tsx";
@@ -34,6 +34,13 @@ export const NODE_DOWNLOADS: readonly { file: string; label: string }[] = [
 ];
 
 const LOOPBACK = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
+const SAFE_GITHUB_RELEASE_BASE =
+  /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/releases\/download\/[A-Za-z0-9._-]+$/;
+
+function safeGithubReleaseBase(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.includes("..")) return null;
+  return SAFE_GITHUB_RELEASE_BASE.test(raw) ? raw : null;
+}
 
 /** INV-18 as the browser sees it: https, or plain http on this machine only. */
 export function originIsSafe(origin: string): boolean {
@@ -128,6 +135,29 @@ export function InstallNodePanel({
 }) {
   const devicesOn = useFeature("devices");
   const desktop = useDesktopBridge();
+  const [githubBase, setGithubBase] = useState<string | null>(null);
+  const [nodeReleaseTag, setNodeReleaseTag] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!origin || !originIsSafe(origin) || typeof fetch !== "function") return;
+    let active = true;
+    void fetch(`${origin}/install/node-version.json`, { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: unknown) => {
+        if (!active || !body || typeof body !== "object") return;
+        const rec = body as { githubReleaseBase?: unknown; tag?: unknown };
+        const base = safeGithubReleaseBase(rec.githubReleaseBase);
+        setGithubBase(base);
+        setNodeReleaseTag(base && typeof rec.tag === "string" ? rec.tag : null);
+      })
+      .catch(() => {
+        // Optional metadata enhancement; Hub proxy links always remain available.
+      });
+    return () => {
+      active = false;
+    };
+  }, [origin]);
+
   if (!origin && desktop === null) return null;
 
   const c = installCommands(origin);
@@ -185,9 +215,26 @@ export function InstallNodePanel({
             >
               SHA-256
             </a>
+            {githubBase ? (
+              <a
+                href={`${githubBase}/${d.file}.gz`}
+                rel="noopener noreferrer"
+                target="_blank"
+                className="inline-flex items-center text-muted underline"
+              >
+                GitHub (.gz)
+              </a>
+            ) : null}
           </li>
         ))}
       </ul>
+      {githubBase && nodeReleaseTag ? (
+        <p className="text-xs text-muted">
+          Installer scripts download verified builds directly from GitHub
+          Releases (<code>{nodeReleaseTag}</code>) with automatic fallback to
+          this Hub&apos;s cache.
+        </p>
+      ) : null}
       <p className="text-muted">
         On Windows, double-click the downloaded <code>.exe</code> to pair and
         run quietly in the Windows System Tray (it installs itself, turns on

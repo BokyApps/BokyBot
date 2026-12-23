@@ -208,6 +208,7 @@ describe("the Dockerfile", () => {
     expect(build).toContain("THIRD_PARTY_LICENSES.md");
     expect(build).toContain("/out/app/wasm");
     expect(runtime).toContain("COPY --from=build /out/ /");
+    expect(hubBuildLine).toContain("--minify");
 
     // Verify the exact Bun.resolveSync path resolution succeeds in this workspace's node_modules.
     const baileysPkg = Bun.resolveSync(
@@ -220,6 +221,51 @@ describe("the Dockerfile", () => {
     expect(existsSync(join(coreDir, "dist", "wasm", "simd.wasm"))).toBe(true);
     expect(existsSync(join(coreDir, "dist", "wasm", "nosimd.wasm"))).toBe(true);
     expect(existsSync(join(coreDir, "THIRD_PARTY_LICENSES.md"))).toBe(true);
+  });
+
+  test("decouples all 6 device-node binaries out of the Hub image and keeps static runtime metadata cached above COPY /out/", () => {
+    // Device-node binaries ship via GitHub Releases (`vX.Y.Z` + rolling `node-edge`), never
+    // compiled or baked into the Hub image.
+    expect(dockerfile).not.toContain("BOKY_NODE_TARGETS");
+    expect(dockerfile).not.toContain("bokybot-node-linux-x64");
+    expect(runtime).not.toContain("/app/node");
+    expect(runtime).not.toContain("BOKY_NODE_DIR=");
+
+    // Static runtime metadata must precede `COPY --from=build /out/ /` so incremental builds
+    // and GHCR pulls hit cached base layers instead of committing 6+ metadata steps per build.
+    const copyOutIdx = runtime.search(/^COPY --from=build \/out\/ \/$/m);
+    expect(copyOutIdx).toBeGreaterThan(0);
+    expect(runtime.search(/^USER\s+bun\s*$/m)).toBeLessThan(copyOutIdx);
+    expect(runtime.indexOf('VOLUME ["/data"]')).toBeLessThan(copyOutIdx);
+    expect(runtime.indexOf("EXPOSE 8080")).toBeLessThan(copyOutIdx);
+    expect(runtime.indexOf("HEALTHCHECK")).toBeLessThan(copyOutIdx);
+    expect(runtime.search(/^ENTRYPOINT\b/m)).toBeLessThan(copyOutIdx);
+  });
+
+  test("ships a pinned rolling node-edge GitHub Actions workflow for all 6 node targets", () => {
+    const wfPath = join(root, ".github", "workflows", "publish-nodes.yml");
+    expect(existsSync(wfPath)).toBe(true);
+    const wf = readFileSync(wfPath, "utf8");
+    expect(wf).toContain("node-edge");
+    expect(wf).toContain("NODE-RELEASE.json");
+    expect(wf).toContain("SHA256SUMS");
+    expect(wf).toContain("grep-probe");
+    for (const name of [
+      "bokybot-node-linux-x64",
+      "bokybot-node-linux-arm64",
+      "bokybot-node-windows-x64.exe",
+      "bokybot-node-windows-arm64.exe",
+      "bokybot-node-darwin-arm64",
+      "bokybot-node-darwin-x64",
+    ]) {
+      expect(wf).toContain(name);
+    }
+    // SEC-02: every `uses:` must be pinned to a full 40-char commit SHA.
+    const uses = [...wf.matchAll(/^\s*-\s*uses:\s*(\S+)/gm)].map((m) => m[1]);
+    expect(uses.length).toBeGreaterThan(0);
+    for (const ref of uses) {
+      expect(ref).toMatch(/@[0-9a-f]{40}$/);
+    }
   });
 });
 
