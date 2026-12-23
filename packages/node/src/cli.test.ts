@@ -20,6 +20,7 @@ import {
   HELP,
   main,
   parseCli,
+  shouldRunInWindowsTray,
 } from "./cli.ts";
 import { registerFilesTools } from "./files/index.ts";
 import { loadIdentity } from "./identity.ts";
@@ -243,6 +244,139 @@ describe("parseCli", () => {
       expect(r.kind).toBe("error");
       expect(JSON.stringify(r)).not.toContain("tok-secret");
     }
+  });
+
+  test("pair alias, status, run --foreground, --tray and --respawn parse cleanly", () => {
+    expect(
+      run(["pair", "--hub", "https://hub.example.com", "--name", "WinBook"]),
+    ).toEqual({
+      kind: "login",
+      hub: "https://hub.example.com",
+      name: "WinBook",
+      home: HOME,
+    });
+    expect(run(["status", "--json"])).toEqual({
+      kind: "status",
+      home: HOME,
+      json: true,
+    });
+    expect(
+      run(["run", "--foreground", "--hub", "https://hub.example.com"]),
+    ).toEqual({
+      kind: "run",
+      hub: "https://hub.example.com",
+      token: undefined,
+      home: HOME,
+      foreground: true,
+    });
+    expect(run(["--tray", "--respawn"])).toEqual({
+      kind: "run",
+      hub: undefined,
+      token: undefined,
+      home: HOME,
+      tray: true,
+      respawn: true,
+    });
+    expect(run(["--foreground", "--tray"])).toMatchObject({
+      kind: "error",
+      message: "--foreground and --tray cannot be combined",
+    });
+  });
+
+  test("shouldRunInWindowsTray defaults to tray on win32 unless --foreground, --token, or BOKY_NO_TRAY", () => {
+    const base = {
+      kind: "run" as const,
+      hub: undefined,
+      token: undefined,
+      home: HOME,
+    };
+    expect(shouldRunInWindowsTray(base, {}, "win32")).toBe(true);
+    expect(shouldRunInWindowsTray(base, {}, "linux")).toBe(false);
+    expect(
+      shouldRunInWindowsTray({ ...base, foreground: true }, {}, "win32"),
+    ).toBe(false);
+    expect(shouldRunInWindowsTray({ ...base, token: "tok" }, {}, "win32")).toBe(
+      false,
+    );
+    expect(shouldRunInWindowsTray(base, { BOKY_NO_TRAY: "1" }, "win32")).toBe(
+      false,
+    );
+    expect(
+      shouldRunInWindowsTray(
+        { ...base, tray: true },
+        { BOKY_NO_TRAY: "1" },
+        "win32",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("Windows CLI compatibility & tray routing", () => {
+  test("status prints JSON and plain text without needing a Hub connection", async () => {
+    const out: string[] = [];
+    const io = { out: (t: string) => out.push(t), err: () => {} };
+    const code = await main(
+      ["status", "--json"],
+      { BOKY_NODE_HOME: HOME, BOKY_GUI: "on", LOCALAPPDATA: "C:\\Local" },
+      io,
+      {
+        platform: "win32",
+        win32ConsoleNative: null,
+        isRunning: () => true,
+        isAutoStartEnabled: async () => true,
+      },
+    );
+    expect(code).toBe(0);
+    expect(JSON.parse(out.join(""))).toMatchObject({
+      enrolled: false,
+      running: true,
+      autoStart: true,
+      guiEnabled: true,
+    });
+  });
+
+  test("--tray on Linux returns usage error 2; Windows default routes to runTray after elevation check", async () => {
+    const err: string[] = [];
+    const io = { out: () => {}, err: (t: string) => err.push(t) };
+    expect(
+      await main(["--tray"], { BOKY_NODE_HOME: HOME }, io, {
+        platform: "linux",
+      }),
+    ).toBe(2);
+    expect(err.join("")).toContain("--tray is only supported on Windows");
+
+    let trayCalled = false;
+    expect(
+      await main([], { BOKY_NODE_HOME: HOME }, io, {
+        platform: "win32",
+        win32ConsoleNative: null,
+        isElevated: () => true,
+        runTray: async () => {
+          trayCalled = true;
+          return 0;
+        },
+      }),
+    ).toBe(2);
+    expect(trayCalled).toBe(false);
+
+    let trayHome = "";
+    expect(
+      await main(
+        ["--hub", "https://hub.example.com"],
+        { BOKY_NODE_HOME: HOME },
+        io,
+        {
+          platform: "win32",
+          win32ConsoleNative: null,
+          isElevated: () => false,
+          runTray: async (opts) => {
+            trayHome = opts.home;
+            return 0;
+          },
+        },
+      ),
+    ).toBe(0);
+    expect(trayHome).toBe(HOME);
   });
 });
 

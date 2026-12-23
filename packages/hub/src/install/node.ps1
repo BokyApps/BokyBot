@@ -7,7 +7,8 @@
 # It installs the node for the user who runs it, with that user's rights: no administrator
 # rights needed, and what your bots do on this device they do as you. It downloads the node
 # from the Hub, checks its checksum, joins the Hub (you approve it in the browser where you
-# are signed in) and keeps it running: a scheduled task starts it every time you log in.
+# are signed in), prepares Computer Use GUI support, and runs quietly in the Windows System
+# Tray with battery-safe automatic start every time you log in.
 [CmdletBinding()]
 param(
   # The Hub this node belongs to. The Hub fills in its own address when it serves the script.
@@ -28,12 +29,16 @@ try {
 }
 
 $TaskName = 'BokyBotNode'
+$HelperTaskName = 'BokyBotGuiHelper'
+$RunRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'BokyBot'
 $Binary = Join-Path $InstallDir 'bokybot-node.exe'
+$LogFile = Join-Path (Join-Path $InstallDir 'logs') 'bokybot-node.log'
 $NodeHome = Join-Path $env:APPDATA 'bokybot-node'
 # Windows 8 and up have the Task Scheduler cmdlets; anything older cannot start the node by
 # itself, and the script says so instead of dying on an unknown command.
 $HasTasks = $null -ne (Get-Command 'Register-ScheduledTask' -ErrorAction SilentlyContinue)
+$IsWindowsHost = ($PSVersionTable.PSEdition -eq 'Desktop') -or ([bool]$IsWindows)
 
 function Say([string] $Message) {
   Write-Host $Message
@@ -77,14 +82,90 @@ function Get-Remote([string] $Url, [string] $OutFile) {
   }
 }
 
+# Quotes one Win32 command-line argument safely for ProcessStartInfo.Arguments.
+function Format-Win32Arg([string] $Value) {
+  if ($null -eq $Value -or $Value.Length -eq 0) { return '""' }
+  if ($Value -notmatch '[\s"]') { return $Value }
+  $escaped = $Value -replace '(\\*)"', '$1$1\"'
+  $escaped = $escaped -replace '(\\+)$', '$1$1'
+  return '"' + $escaped + '"'
+}
+
+# Runs the GUI-subsystem bokybot-node.exe synchronously with redirected stdout/stderr so both
+# Windows PowerShell 5.1 and PowerShell 7 wait for completion, stream pairing links live, and
+# report the real exit code without opening any stray console window.
+function Invoke-NodeCli([string] $FilePath, [string[]] $Arguments) {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $FilePath
+  $psi.Arguments = (($Arguments | ForEach-Object { Format-Win32Arg $_ }) -join ' ')
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+  [void]$proc.Start()
+  $stderrTask = $proc.StandardError.ReadToEndAsync()
+  while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
+    Write-Host $line
+  }
+  $proc.WaitForExit()
+  $stderrText = $stderrTask.GetAwaiter().GetResult()
+  if ($stderrText) {
+    foreach ($errLine in ($stderrText -split "`r?`n")) {
+      if ($errLine) { Write-Host $errLine }
+    }
+  }
+  return $proc.ExitCode
+}
+
+function Get-InstalledNodeProcesses([string] $BinaryPath) {
+  if (-not $IsWindowsHost) { return @() }
+  $target = $BinaryPath.TrimEnd('\')
+  $matches = @()
+  foreach ($p in (Get-Process -Name 'bokybot-node' -ErrorAction SilentlyContinue)) {
+    try {
+      if ($p.Path -and $p.Path.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $matches += $p
+      }
+    } catch {
+      # Access denied for another user's process: ignore.
+    }
+  }
+  return $matches
+}
+
+function Stop-InstalledNode([string] $BinaryPath) {
+  if ($HasTasks) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Stop-ScheduledTask -TaskName $HelperTaskName -ErrorAction SilentlyContinue
+  }
+  $running = Get-InstalledNodeProcesses $BinaryPath
+  if ($running.Count -gt 0) {
+    foreach ($p in $running) {
+      Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    }
+    for ($i = 0; $i -lt 15; $i++) {
+      if ((Get-InstalledNodeProcesses $BinaryPath).Count -eq 0) { break }
+      Start-Sleep -Milliseconds 200
+    }
+  }
+}
+
 if (-not $env:LOCALAPPDATA -or -not $env:APPDATA) {
   Die 'this installer needs a normal Windows user account'
 }
 
 if ($Uninstall) {
+  Stop-InstalledNode $Binary
   if ($HasTasks) {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $HelperTaskName -Confirm:$false -ErrorAction SilentlyContinue
+  }
+  if ($IsWindowsHost) {
+    Remove-ItemProperty -Path $RunRegPath -Name $TaskName -ErrorAction SilentlyContinue
+    [Environment]::SetEnvironmentVariable('BOKY_GUI', $null, 'User')
   }
   Remove-Item -LiteralPath $Binary -Force -ErrorAction SilentlyContinue
   Say "Removed the BokyBot node. Its key is still in ${NodeHome}: delete that folder too to"
@@ -116,63 +197,173 @@ switch ($arch) {
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('bokybot-node-' + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp -Force -ErrorAction Stop | Out-Null
 
-Say "Downloading the BokyBot node ($targetLabel) from $Hub"
-$download = Join-Path $temp 'bokybot-node.exe'
-Get-Remote $binUrl $download
-$sumFile = Join-Path $temp 'sum.txt'
-Get-Remote $sumUrl $sumFile
-$want = (((Get-Content -LiteralPath $sumFile -Raw -ErrorAction Stop).Trim()) -split '\s+')[0]
-$got = (Get-FileHash -Algorithm SHA256 -LiteralPath $download -ErrorAction Stop).Hash
-if (-not $want -or $want.ToUpperInvariant() -ne $got.ToUpperInvariant()) {
-  Die 'the download is damaged (checksum mismatch); try again'
-}
+try {
+  Say "Downloading the BokyBot node ($targetLabel) from $Hub"
+  $download = Join-Path $temp 'bokybot-node.exe'
+  Get-Remote $binUrl $download
+  $sumFile = Join-Path $temp 'sum.txt'
+  Get-Remote $sumUrl $sumFile
+  $want = (((Get-Content -LiteralPath $sumFile -Raw -ErrorAction Stop).Trim()) -split '\s+')[0]
+  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $download -ErrorAction Stop).Hash
+  if (-not $want -or $want.ToUpperInvariant() -ne $got.ToUpperInvariant()) {
+    Die 'the download is damaged (checksum mismatch); try again'
+  }
 
-New-Item -ItemType Directory -Path $InstallDir -Force -ErrorAction Stop | Out-Null
-# A running node keeps its file open and Windows will not write over that: stop it first.
-if ($HasTasks) {
-  Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Path $InstallDir -Force -ErrorAction Stop | Out-Null
+  # A running node or GUI helper keeps bokybot-node.exe open and Windows will not write over it.
+  Stop-InstalledNode $Binary
+  Copy-Item -LiteralPath $download -Destination $Binary -Force -ErrorAction Stop
+} finally {
+  Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }
-Copy-Item -LiteralPath $download -Destination $Binary -Force -ErrorAction Stop
 
 if (Test-Path -LiteralPath (Join-Path $NodeHome 'device.json')) {
   Say 'This device already joined a Hub; keeping its key.'
 } else {
   Say ''
   Say 'Joining the Hub: open the link below and sign in.'
-  if ($Name) {
-    & $Binary login --hub $Hub --name $Name
-  } else {
-    & $Binary login --hub $Hub
+  # Run `bokybot-node.exe login --hub $Hub` synchronously with redirected output.
+  $loginArgs = @('login', '--hub', $Hub)
+  if ($Name) { $loginArgs += @('--name', $Name) }
+  $loginCode = Invoke-NodeCli $Binary $loginArgs
+  if ($loginCode -ne 0) { Die 'the node could not join the Hub' }
+}
+
+$user = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+
+# Out-of-the-box Computer Use readiness: enable BOKY_GUI=on for this user and register the
+# battery-safe per-user GUI helper task before starting the node so it connects immediately.
+$guiReady = $false
+if ($IsWindowsHost) {
+  try {
+    [Environment]::SetEnvironmentVariable('BOKY_GUI', 'on', 'User')
+    $env:BOKY_GUI = 'on'
+    if ($HasTasks) {
+      $helperAction = New-ScheduledTaskAction -Execute $Binary -Argument 'gui-helper' -WorkingDirectory $InstallDir
+      $helperTrigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+      $helperPrincipal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+      $helperSettings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -RestartCount 3 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -MultipleInstances IgnoreNew
+      Register-ScheduledTask `
+        -TaskName $HelperTaskName `
+        -Action $helperAction `
+        -Trigger $helperTrigger `
+        -Principal $helperPrincipal `
+        -Settings $helperSettings `
+        -Description 'BokyBot per-user Computer Use GUI helper.' `
+        -Force -ErrorAction Stop | Out-Null
+      Start-ScheduledTask -TaskName $HelperTaskName -ErrorAction Stop
+      $guiReady = $true
+    }
+  } catch {
+    Say "Note: could not register the Computer Use GUI helper automatically ($($_.Exception.Message))."
+    Say "You can enable it later with: & `"$Binary`" gui-setup"
   }
-  if ($LASTEXITCODE -ne 0) { Die 'the node could not join the Hub' }
 }
 
 # A scheduled task is the per-user equivalent of the systemd user unit on Linux: it starts the
-# node at every logon, as this user, with this user's rights. A Windows *service* would need
-# administrator rights and would run as the machine's SYSTEM account, which is more than a
-# node that acts as you should have.
+# node quietly in the Windows System Tray at every logon, as this user, even on laptop battery
+# power. A Windows *service* would need administrator rights and run as SYSTEM, which is more
+# than a node that acts as you should have.
 if (-not $HasTasks) {
+  if ($IsWindowsHost) {
+    try {
+      New-Item -Path $RunRegPath -Force -ErrorAction Stop | Out-Null
+      Set-ItemProperty -Path $RunRegPath -Name $TaskName -Value "`"$Binary`" --hub $Hub --tray" -ErrorAction Stop
+      Start-Process -FilePath $Binary -ArgumentList @('--hub', $Hub, '--tray') -WorkingDirectory $InstallDir -ErrorAction Stop
+      Start-Sleep -Milliseconds 1000
+      if ((Get-InstalledNodeProcesses $Binary).Count -eq 0) {
+        Die "the BokyBot node exited right after starting. Check $LogFile or run `"$Binary`" --foreground to inspect errors."
+      }
+      Say ''
+      Say 'Done. BokyBot Node is running in your Windows System Tray and starts every time you log in.'
+      Say "  logs:      $LogFile"
+      Say "  uninstall: & ([scriptblock]::Create((irm $Hub/install/node.ps1))) -Uninstall"
+      return
+    } catch {
+      Die "couldn't start the BokyBot node: $($_.Exception.Message)"
+    }
+  }
   Say 'This Windows has no Task Scheduler, so the node will not start by itself.'
-  Say "Start it by hand with this:"
-  Say "  & `"$Binary`" --hub $Hub"
-} else {
-  try {
-    $user = "$env:USERDOMAIN\$env:USERNAME"
-    $action = New-ScheduledTaskAction -Execute $Binary -Argument "--hub $Hub" -WorkingDirectory $InstallDir
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    # No time limit: the default (three days) would stop the node every few days.
-    $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Connects this machine to a BokyBot Hub.' -Force -ErrorAction Stop | Out-Null
-    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-  } catch {
-    Say "Couldn't register the scheduled task: $($_.Exception.Message)"
-    Say 'Start the node by hand with this:'
-    Say "  & `"$Binary`" --hub $Hub"
+  Say 'Start it by hand with this:'
+  Say "  & `"$Binary`" --hub $Hub --tray"
+  return
+}
+
+try {
+  $action = New-ScheduledTaskAction -Execute $Binary -Argument "--hub $Hub --tray" -WorkingDirectory $InstallDir
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+  # Battery-safe and zero-time-limit: laptops unplugged on battery ALWAYS start and stay connected.
+  $settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -RestartCount 3 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
+    -MultipleInstances IgnoreNew
+  Register-ScheduledTask `
+    -TaskName $TaskName `
+    -Action $action `
+    -Trigger $trigger `
+    -Principal $principal `
+    -Settings $settings `
+    -Description 'Connects this machine to a BokyBot Hub in the System Tray.' `
+    -Force -ErrorAction Stop | Out-Null
+  Remove-ItemProperty -Path $RunRegPath -Name $TaskName -ErrorAction SilentlyContinue
+  Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+} catch {
+  Die "couldn't register or start the scheduled task '$TaskName': $($_.Exception.Message)"
+}
+
+# Verify that the node actually reached Running state (never silently print "Done" if stuck in Queued).
+$taskState = 'Unknown'
+$isRunning = $false
+for ($attempt = 0; $attempt -lt 16; $attempt++) {
+  Start-Sleep -Milliseconds 500
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if ($task) { $taskState = [string]$task.State }
+  $procs = Get-InstalledNodeProcesses $Binary
+  if ($taskState -eq 'Running' -and $procs.Count -gt 0) {
+    $isRunning = $true
+    break
+  }
+  # If Task Scheduler stays stuck in Queued/Ready after 5s, launch the tray process directly
+  # (the AtLogOn task still keeps it persistent after reboot/re-login) and verify it stays up.
+  if ($attempt -eq 9 -and $procs.Count -eq 0) {
+    try {
+      Start-Process -FilePath $Binary -ArgumentList @('--hub', $Hub, '--tray') -WorkingDirectory $InstallDir -ErrorAction Stop
+    } catch {
+      # Checked below if process never appears.
+    }
+  }
+  if ($attempt -ge 10 -and $procs.Count -gt 0) {
+    $isRunning = $true
+    break
   }
 }
 
+if (-not $isRunning) {
+  $lastResult = 'unknown'
+  try {
+    $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop
+    $lastResult = ('0x{0:X}' -f ([uint32]$info.LastTaskResult))
+  } catch {}
+  Die "BokyBot Node did not reach Running state (task state: $taskState, last result: $lastResult). Check logs at $LogFile or run `"$Binary`" --foreground to inspect errors."
+}
+
 Say ''
-Say 'Done. The node runs as you and starts every time you log in.'
-Say "  status:   Get-ScheduledTask -TaskName $TaskName | Get-ScheduledTaskInfo"
+Say 'Done. BokyBot Node is running in your Windows System Tray and starts every time you log in (including on battery).'
+if ($guiReady) {
+  Say 'Computer Use GUI helper is enabled and ready.'
+}
+Say "  status:    & `"$Binary`" status"
+Say "  logs:      $LogFile"
 Say "  uninstall: & ([scriptblock]::Create((irm $Hub/install/node.ps1))) -Uninstall"

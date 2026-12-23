@@ -189,10 +189,11 @@ export function InstallNodePanel({
         ))}
       </ul>
       <p className="text-muted">
-        Then join this Hub from the folder you saved it in (on ARM64, use that
-        file&apos;s name). Run it again without <code>login</code> to start it;
-        unlike the installer above, a manual download doesn&apos;t start by
-        itself when you sign in.
+        On Windows, double-click the downloaded <code>.exe</code> to pair and
+        run quietly in the Windows System Tray (it installs itself, turns on
+        battery-safe login start, and prepares Computer Use automatically). On
+        Linux or macOS, join from the folder you saved it in, then run it again
+        without <code>login</code> to start it.
       </p>
       <Command label="Linux" command={c.linuxManual} copy={copy} />
       <Command label="macOS" command={c.macosManual} copy={copy} />

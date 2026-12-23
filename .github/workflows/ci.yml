@@ -168,7 +168,9 @@ jobs:
           mkdir -p "$out"
           # The root flag is load-bearing: the compiled worker is only loadable when the build
           # root is the directory it lives in. See packages/node/src/files/grep-probe.ts.
-          bun build --compile --root packages/node/src/files --target=${{ matrix.target }} \
+          win_flags=""
+          case "${{ matrix.target }}" in bun-windows-*) win_flags="--windows-hide-console" ;; esac
+          bun build --compile --root packages/node/src/files --target=${{ matrix.target }} $win_flags \
             --outfile="$out/bokybot-node" \
             packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
       - name: The binary exists and has the right shape

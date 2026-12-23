@@ -249,8 +249,12 @@ On a Windows device, in PowerShell, as the user your bots should act as (no admi
 irm https://<your-hub>/install/node.ps1 | iex
 ```
 
-It prints the same link: open it and sign in to add the device. The node then runs in the background: a scheduled task starts it every
-time you log in (`Get-ScheduledTask -TaskName BokyBotNode`).
+It prints the same link: open it and sign in to add the device. The node then runs
+quietly in the Windows System Tray (with no console window), prepares Computer Use
+GUI support, and starts automatically every time you log in — including on laptop
+battery power (`Get-ScheduledTask -TaskName BokyBotNode`). You can also download
+`bokybot-node-windows-x64.exe` (or `arm64`) directly from the Hub's Add Devices page
+and double-click it to pair and install itself into the System Tray.
 
 - Give it a name: `& ([scriptblock]::Create((irm https://<your-hub>/install/node.ps1))) -Name "My PC"`
 - Remove it: `& ([scriptblock]::Create((irm https://<your-hub>/install/node.ps1))) -Uninstall`, then revoke the

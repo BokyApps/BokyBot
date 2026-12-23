@@ -396,6 +396,49 @@ describe("the node installer the Hub serves (D-11)", () => {
     expect(seen).toEqual([...paths].map((path) => ({ path, status: 200 })));
   });
 
+  test("the Windows installer sets battery-safe task flags, tray launch, Running verification, and GUI helper setup", async () => {
+    const { url } = await setup();
+    const script = await (await fetch(`${url}/install/node.ps1`)).text();
+
+    // Battery-safe & persistence settings for both BokyBotNode and BokyBotGuiHelper tasks.
+    for (const flag of [
+      "-AllowStartIfOnBatteries",
+      "-DontStopIfGoingOnBatteries",
+      "-StartWhenAvailable",
+      "-ExecutionTimeLimit ([TimeSpan]::Zero)",
+      "-RestartCount 3",
+      "-RestartInterval (New-TimeSpan -Minutes 1)",
+      "-MultipleInstances IgnoreNew",
+    ]) {
+      const occurrences = script.split(flag).length - 1;
+      expect(occurrences).toBeGreaterThanOrEqual(2);
+    }
+
+    // Launches in System Tray mode and runs login synchronously with hidden window.
+    expect(script).toContain('--hub $Hub --tray"');
+    expect(script).toContain("function Invoke-NodeCli");
+    expect(script).toContain("$psi.CreateNoWindow = $true");
+    expect(script).toContain("$proc.WaitForExit()");
+
+    // Verifies real Running state and refuses to silently print Done if stuck in Queued.
+    expect(script).toContain("$taskState -eq 'Running'");
+    expect(script).toContain("Get-ScheduledTaskInfo -TaskName $TaskName");
+    expect(script).toContain("BokyBot Node did not reach Running state");
+
+    // Out-of-the-box Computer Use readiness & clean uninstall.
+    expect(script).toContain("$HelperTaskName = 'BokyBotGuiHelper'");
+    expect(script).toContain(
+      "[Environment]::SetEnvironmentVariable('BOKY_GUI', 'on', 'User')",
+    );
+    expect(script).toContain("-Argument 'gui-helper'");
+    expect(script).toContain(
+      "Unregister-ScheduledTask -TaskName $HelperTaskName",
+    );
+    expect(script).toContain(
+      "[Environment]::SetEnvironmentVariable('BOKY_GUI', $null, 'User')",
+    );
+  });
+
   test.skipIf(!POWERSHELL)("the Windows installer is valid PowerShell", () => {
     const dir = mkdtempSync(join(tmpdir(), "boky-ps-parse-"));
     const check = join(dir, "parse.ps1");

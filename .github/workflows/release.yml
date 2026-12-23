@@ -219,8 +219,10 @@ jobs:
           set -euo pipefail
           out="dist/${{ matrix.target }}"
           mkdir -p "$out"
+          win_flags=""
+          case "${{ matrix.target }}" in bun-windows-*) win_flags="--windows-hide-console" ;; esac
           bun build --compile --root packages/node/src/files \
-            --target=${{ matrix.target }} --outfile="$out/bokybot-node" \
+            --target=${{ matrix.target }} $win_flags --outfile="$out/bokybot-node" \
             packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
           # Bun appends .exe to a Windows target on its own.
           file="$out/bokybot-node"

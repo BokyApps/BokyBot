@@ -87,7 +87,9 @@ RUN --mount=type=cache,id=boky-bun-cache,target=/root/.bun/install/cache \
       out="/app/node/${name}"; \
       ( \
         set -eu; \
-        bun build --compile --target="$target" --external playwright \
+        win_flags=""; \
+        case "$target" in bun-windows-*) win_flags="--windows-hide-console" ;; esac; \
+        bun build --compile --target="$target" $win_flags --external playwright \
           --external playwright-core --root packages/node/src/files \
           --define "__BOKY_NODE_VERSION__=${ver_json}" \
           --define "__BOKY_NODE_COMMIT__=${commit_json}" \

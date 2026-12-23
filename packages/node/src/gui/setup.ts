@@ -303,14 +303,17 @@ const WIN32_SETUP_ON_SCRIPT = [
   "$raw = [Console]::In.ReadToEnd()",
   "$cfg = $raw | ConvertFrom-Json",
   "$exe = [string]$cfg.executable",
+  "$restartNode = $true",
+  "if ($cfg.PSObject.Properties.Name -contains 'restartNode') { $restartNode = [bool]$cfg.restartNode }",
   "[Environment]::SetEnvironmentVariable('BOKY_GUI', 'on', 'User')",
+  '$user = if ($env:USERDOMAIN) { "$env:USERDOMAIN\\$env:USERNAME" } else { $env:USERNAME }',
   "$action = New-ScheduledTaskAction -Execute $exe -Argument 'gui-helper'",
-  "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME",
-  "$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited",
-  "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)",
+  "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user",
+  "$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited",
+  "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew",
   `Register-ScheduledTask -TaskName '${WIN32_HELPER_TASK}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'BokyBot per-user GUI helper' -Force | Out-Null`,
   `Start-ScheduledTask -TaskName '${WIN32_HELPER_TASK}'`,
-  `if (Get-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '${WIN32_NODE_TASK}' }`,
+  `if ($restartNode -and (Get-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue)) { Stop-ScheduledTask -TaskName '${WIN32_NODE_TASK}' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '${WIN32_NODE_TASK}' }`,
 ].join("\n");
 
 const WIN32_SETUP_OFF_SCRIPT = [
@@ -358,6 +361,7 @@ function darwinHelperPlist(executable: string): string {
 
 async function runWindowsSetup(
   off: boolean,
+  restartNode: boolean,
   options: SetupOptions,
   run: SetupRunner,
   io: SetupIo,
@@ -367,6 +371,8 @@ async function runWindowsSetup(
       "powershell.exe",
       "-NoProfile",
       "-NonInteractive",
+      "-WindowStyle",
+      "Hidden",
       "-EncodedCommand",
       encodePsUtf16(WIN32_SETUP_OFF_SCRIPT),
     ]);
@@ -388,6 +394,9 @@ async function runWindowsSetup(
     );
     return 2;
   }
+  const payload = restartNode
+    ? { executable }
+    : { executable, restartNode: false };
   const ok = await step(
     run,
     io,
@@ -395,10 +404,12 @@ async function runWindowsSetup(
       "powershell.exe",
       "-NoProfile",
       "-NonInteractive",
+      "-WindowStyle",
+      "Hidden",
       "-EncodedCommand",
       encodePsUtf16(WIN32_SETUP_ON_SCRIPT),
     ],
-    { stdin: JSON.stringify({ executable }) },
+    { stdin: JSON.stringify(payload) },
   );
   if (ok) {
     io.out(
@@ -470,9 +481,13 @@ export async function main(
     return 0;
   }
   const off = argv.includes("--off");
+  const noRestartNode = argv.includes("--no-restart-node");
   const unknown = argv.find(
     (argument) =>
-      argument !== "--off" && argument !== "-h" && argument !== "--help",
+      argument !== "--off" &&
+      argument !== "--no-restart-node" &&
+      argument !== "-h" &&
+      argument !== "--help",
   );
   if (unknown !== undefined) {
     io.err(
@@ -482,7 +497,7 @@ export async function main(
   }
   const home = options.home ?? homedir();
   if (platform === "win32") {
-    return runWindowsSetup(off, options, run, io);
+    return runWindowsSetup(off, !noRestartNode, options, run, io);
   }
   if (platform === "darwin") {
     return runDarwinSetup(off, home, options, run, io);

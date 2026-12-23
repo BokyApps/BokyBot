@@ -406,6 +406,30 @@ describe("Windows and macOS gui-setup", () => {
     });
     expect(offCode).toBe(0);
     expect(offCalls[0]?.[0]).toBe("powershell.exe");
+
+    const noRestartCalls: Array<{ cmd: readonly string[]; stdin?: string }> =
+      [];
+    const noRestartCode = await main(["--no-restart-node"], {
+      home: home(),
+      env: {},
+      io: io(),
+      platform: "win32",
+      execPath: "C:\\Users\\Alice\\AppData\\Local\\BokyBot\\bokybot-node.exe",
+      run: async (cmd, opts) => {
+        noRestartCalls.push({
+          cmd,
+          ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
+        });
+        return { code: 0 };
+      },
+    });
+    expect(noRestartCode).toBe(0);
+    expect(noRestartCalls[0]?.cmd).toContain("-WindowStyle");
+    expect(noRestartCalls[0]?.cmd).toContain("Hidden");
+    expect(JSON.parse(noRestartCalls[0]?.stdin ?? "{}")).toEqual({
+      executable: "C:\\Users\\Alice\\AppData\\Local\\BokyBot\\bokybot-node.exe",
+      restartNode: false,
+    });
   });
 
   test("macOS gui-setup writes XML-escaped LaunchAgent plist and supports --off", async () => {

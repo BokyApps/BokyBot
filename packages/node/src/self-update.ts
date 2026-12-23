@@ -46,6 +46,7 @@ import { collectSelfUpdateInfo, type SelfUpdateInfo } from "./device.ts";
 import { type Logger, silentLogger } from "./log.ts";
 import { childEnv } from "./shell/env.ts";
 import { resolveHubUrl } from "./url.ts";
+import { refreshWindowsGuiHelper } from "./win32/autostart.ts";
 
 export { NODE_UPDATE_EXIT_CODE } from "@bokybot/protocol";
 
@@ -285,7 +286,13 @@ export class SelfUpdater {
     this.env = options.env ?? process.env;
     this.restartGuiHelper =
       options.restartGuiHelper ??
-      (() => tryRestartLinuxGuiHelper(this.env, this.platform));
+      (async () => {
+        if (this.platform === "win32") {
+          await refreshWindowsGuiHelper({ platform: this.platform });
+          return;
+        }
+        await tryRestartLinuxGuiHelper(this.env, this.platform);
+      });
     this.now = options.now ?? Date.now;
     this.log = options.logger ?? silentLogger;
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? DOWNLOAD_TIMEOUT_MS;
