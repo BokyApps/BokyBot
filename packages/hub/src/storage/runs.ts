@@ -8,8 +8,11 @@ import {
   type RunId,
   type RunStatus,
   TERMINAL_RUN_STATUSES,
+  type Usage,
   type UserId,
+  type UtilityUsage,
 } from "@bokybot/protocol";
+import { mergeMonotonicUsage } from "../runtimes/antigravity-transcript.ts";
 import { StorageError } from "./errors.ts";
 import {
   atomically,
@@ -137,6 +140,16 @@ export function runsRepo(db: Database) {
     `UPDATE runs SET status = 'cancelled', error = ?, finished_at = ?, waiting = NULL
      WHERE id = ? AND user_id = ? AND status IN ('queued', 'running', 'awaiting_approval')`,
   );
+  const qAbortWithUsage = db.query<
+    void,
+    [string | null, string, number, string, string]
+  >(
+    `UPDATE runs SET status = 'cancelled', error = ?, usage = ?, finished_at = ?, waiting = NULL
+     WHERE id = ? AND user_id = ? AND status IN ('queued', 'running', 'awaiting_approval')`,
+  );
+  const qUpdateUsage = db.query<void, [string, string, string]>(
+    `UPDATE runs SET usage = ? WHERE id = ? AND user_id = ?`,
+  );
   const qDelete = db.query<void, [string, string]>(
     "DELETE FROM runs WHERE id = ? AND user_id = ?",
   );
@@ -244,11 +257,74 @@ export function runsRepo(db: Database) {
       return qListUnfinished.all(pageSize(limit, 500, 5000)).map(fromRow);
     },
 
+    recordUsage(userId: UserId, id: RunId, usage: Usage): Run | null {
+      const row = qGet.get(id, userId);
+      if (!row) return null;
+      const current = fromRow(row);
+      const merged = mergeMonotonicUsage(current.usage, usage);
+      if (!merged) return current;
+      const validated = Run.shape.usage.parse(merged);
+      if (!validated) return current;
+      qUpdateUsage.run(json(validated), id, userId);
+      return { ...current, usage: validated };
+    },
+
+    recordUtilityUsage(
+      userId: UserId,
+      id: RunId,
+      kind: "approvalJudge" | "watchdog",
+      delta: {
+        inputTokens: number;
+        outputTokens: number;
+        cachedInputTokens?: number | undefined;
+        costUsd?: number | undefined;
+      },
+    ): Run | null {
+      const row = qGet.get(id, userId);
+      if (!row) return null;
+      const current = fromRow(row);
+      const base: Usage = current.usage ?? { inputTokens: 0, outputTokens: 0 };
+      const prev = base[kind];
+      const nextUtil: UtilityUsage = {
+        calls: (prev?.calls ?? 0) + 1,
+        inputTokens:
+          (prev?.inputTokens ?? 0) + Math.max(0, Math.trunc(delta.inputTokens)),
+        outputTokens:
+          (prev?.outputTokens ?? 0) +
+          Math.max(0, Math.trunc(delta.outputTokens)),
+        ...((prev?.cachedInputTokens ?? 0) +
+          Math.max(0, Math.trunc(delta.cachedInputTokens ?? 0)) >
+        0
+          ? {
+              cachedInputTokens:
+                (prev?.cachedInputTokens ?? 0) +
+                Math.max(0, Math.trunc(delta.cachedInputTokens ?? 0)),
+            }
+          : {}),
+        ...(prev?.costUsd !== undefined ||
+        (delta.costUsd !== undefined &&
+          Number.isFinite(delta.costUsd) &&
+          delta.costUsd >= 0)
+          ? {
+              costUsd: (prev?.costUsd ?? 0) + (delta.costUsd ?? 0),
+            }
+          : {}),
+      };
+      const nextUsage = Run.shape.usage.parse({
+        ...base,
+        [kind]: nextUtil,
+      });
+      if (!nextUsage) return current;
+      qUpdateUsage.run(json(nextUsage), id, userId);
+      return { ...current, usage: nextUsage };
+    },
+
     abortOrphaned(
       at: number,
       error: ErrorInfo,
       shouldAbort?: (run: Run) => boolean,
       userStoppedErrorCode = "user_stopped",
+      reconcileUsage?: (run: Run) => Usage | undefined,
     ): Run[] {
       const errorJson = json(error);
       const ended: Run[] = [];
@@ -257,14 +333,35 @@ export function runsRepo(db: Database) {
           const parsed = fromRow(r);
           if (shouldAbort && !shouldAbort(parsed)) continue;
           const keepClean = parsed.error?.code === userStoppedErrorCode;
-          if (
-            qAbort.run(
-              keepClean ? null : errorJson,
-              at,
-              parsed.id,
-              parsed.userId,
-            ).changes === 0
-          ) {
+          let reconciled: Usage | undefined;
+          if (reconcileUsage) {
+            try {
+              const candidate = reconcileUsage(parsed);
+              if (candidate) {
+                reconciled = Run.shape.usage.parse(
+                  mergeMonotonicUsage(parsed.usage, candidate),
+                );
+              }
+            } catch {
+              reconciled = undefined;
+            }
+          }
+          const changes =
+            reconciled !== undefined
+              ? qAbortWithUsage.run(
+                  keepClean ? null : errorJson,
+                  json(reconciled),
+                  at,
+                  parsed.id,
+                  parsed.userId,
+                ).changes
+              : qAbort.run(
+                  keepClean ? null : errorJson,
+                  at,
+                  parsed.id,
+                  parsed.userId,
+                ).changes;
+          if (changes === 0) {
             continue;
           }
           ended.push(
@@ -272,6 +369,7 @@ export function runsRepo(db: Database) {
               ...parsed,
               status: "cancelled",
               error: keepClean ? undefined : error,
+              ...(reconciled !== undefined ? { usage: reconciled } : {}),
               finishedAt: at,
               waiting: undefined,
             }) as Run,

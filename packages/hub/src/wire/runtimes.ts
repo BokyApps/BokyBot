@@ -153,6 +153,19 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
   const antigravity = antigravityRuntime({
     dataDir: config.dataDir,
     env,
+    maxConcurrent: () => {
+      if (env.BOKY_ANTIGRAVITY_MAX_CONCURRENT?.trim()) return undefined;
+      const stored = storage.hubConfigSettings?.get("antigravityMaxConcurrent");
+      if (
+        stored &&
+        typeof stored.value === "number" &&
+        Number.isInteger(stored.value) &&
+        stored.value >= 1
+      ) {
+        return stored.value;
+      }
+      return config.antigravityMaxConcurrent;
+    },
     detect: () => runtimeManager.detect("antigravity"),
     enabled: () => enabled("antigravity"),
     ownerOnly,

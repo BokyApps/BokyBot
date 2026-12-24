@@ -4,6 +4,7 @@ import {
   BotId,
   defineTool,
   ErrorCode,
+  MAX_COORDINATOR_CHECKINS,
   MAX_TASK_CHECKINS,
   RpcError,
   TASK_CHECKIN_DEFAULT_SECONDS,
@@ -199,11 +200,12 @@ export const taskHandoffDef = defineTool({
 export const taskSettleDef = defineTool({
   name: "task_settle",
   description:
-    "Settle a background task (default, state: 'settled') to stop runs/approvals/check-ins, or reopen/keep it open (state: 'working'). Set outcome: 'not_completed' when you cannot finish the task due to a blocker, missing tool/permission, refusal, or unsupported environment so it is delivered as 'Task could not be completed:' instead of 'Task completed:'. Omit taskId inside a task thread.",
+    "Settle a background task (default, state: 'settled') to stop runs/approvals/check-ins, or reopen/keep it open (state: 'working'). Set outcome: 'not_completed' when you cannot finish the task due to a blocker, missing tool/permission, refusal, or unsupported environment so it is delivered as 'Task could not be completed:' instead of 'Task completed:'. After merging multi-worker branches, a real cross-slice import/typecheck/build/test pass must succeed before settling (pass skipIntegrationCheck: true only for documented non-code exceptions). Omit taskId inside a task thread.",
   params: z.object({
     taskId: TaskId.optional(),
     state: TaskState.optional(),
     outcome: TaskOutcome.optional(),
+    skipIntegrationCheck: z.boolean().optional(),
   }),
   targetable: false,
   risk: "write",
@@ -221,7 +223,7 @@ export const taskCancelDef = defineTool({
 export const taskCheckinDef = defineTool({
   name: "task_checkin",
   description:
-    "Schedule a durable Hub check-in for a background task (default 300s) when waiting on a long detached job. Omit taskId inside a task thread. Pass `watch` (`t3_thread` or `command`) whenever waiting on a T3 Code thread, build, deploy, or background job so the Hub polls in pure code at 0 tokens, sends automated static nudges if unchanged for 10 min, and only wakes your model on completion, error, input needed, exhausted nudges, or max-wait expiry.",
+    'Schedule a durable Hub check-in for a background task (default 300s) when waiting on child tasks or a long detached job. Omit taskId inside a task thread. Pass `watch: { kind: "tasks", taskIds: [...], mode?: "all_settled" | "any_settled" }` when waiting on child BokyBot tasks so the Hub wakes you instantaneously via lifecycle events at 0 tokens (and immediately if any child fails, stalls, or needs approval). Pass `watch` (`t3_thread` or `command`) when waiting on a T3 Code thread, build, deploy, or background job so the Hub polls in pure code at 0 tokens, auto-nudges unchanged tails after 10 min, and only wakes on completion, error, input needed, exhausted nudges, or max-wait expiry.',
   params: z.object({
     taskId: TaskId.optional(),
     delaySeconds: z
@@ -631,6 +633,11 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
           a.watch && typeof a.watch === "object"
             ? (a.watch as Record<string, unknown>)
             : null;
+        if (w?.kind === "tasks") {
+          const count = Array.isArray(w.taskIds) ? w.taskIds.length : 0;
+          const mode = w.mode === "any_settled" ? "any" : "all";
+          return `Watch ${count} child task${count === 1 ? "" : "s"} (${mode} settled, 0-token event wait)`;
+        }
         if (w?.kind === "t3_thread") {
           return `Watch T3 thread (${sec} 0-token poll)`;
         }
@@ -644,6 +651,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
         const parsed = taskCheckinDef.params.safeParse(raw);
         if (!parsed.success || !parsed.data.watch) return null;
         const watch = parsed.data.watch;
+        if (watch.kind === "tasks") return null;
         const devLabel = stripInvisible(watch.device);
         const maxWaitMin = Math.round((watch.maxWaitSeconds ?? 3600) / 60);
         const clipCmd = (c: string) => {
@@ -713,6 +721,11 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                   }
                 : {}),
             });
+            const maxCheckins =
+              service.maxCheckinsFor?.(updated) ??
+              (updated.checkinWatch !== undefined
+                ? MAX_COORDINATOR_CHECKINS
+                : MAX_TASK_CHECKINS);
             return okJson({
               taskId: updated.id,
               ...(updated.checkinAt !== undefined
@@ -721,19 +734,31 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               delaySeconds,
               ...(updated.checkinWatch !== undefined
                 ? {
-                    watch: {
-                      kind: updated.checkinWatch.spec.kind,
-                      deviceId: updated.checkinWatch.spec.deviceId,
-                      maxWaitAt: new Date(
-                        updated.checkinWatch.maxWaitAt,
-                      ).toISOString(),
-                    },
+                    watch:
+                      updated.checkinWatch.spec.kind === "tasks"
+                        ? {
+                            kind: "tasks" as const,
+                            taskIds: updated.checkinWatch.spec.taskIds,
+                            mode:
+                              updated.checkinWatch.spec.mode ?? "all_settled",
+                            maxWaitAt: new Date(
+                              updated.checkinWatch.maxWaitAt,
+                            ).toISOString(),
+                          }
+                        : {
+                            kind: updated.checkinWatch.spec.kind,
+                            deviceId: updated.checkinWatch.spec.deviceId,
+                            maxWaitAt: new Date(
+                              updated.checkinWatch.maxWaitAt,
+                            ).toISOString(),
+                          },
                   }
                 : {}),
               remainingCheckins: Math.max(
                 0,
-                MAX_TASK_CHECKINS - (updated.checkinCount ?? 0),
+                maxCheckins - (updated.checkinCount ?? 0),
               ),
+              maxCheckins,
             });
           },
         ),
@@ -834,6 +859,9 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                   state: args.state ?? "settled",
                   ...(args.outcome !== undefined
                     ? { outcome: args.outcome }
+                    : {}),
+                  ...(args.skipIntegrationCheck === true
+                    ? { skipIntegrationCheck: true }
                     : {}),
                 },
                 ctx.runId && ctx.conversationId

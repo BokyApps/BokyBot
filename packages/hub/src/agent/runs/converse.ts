@@ -519,6 +519,11 @@ export async function executeApiConversation(
               },
             );
             reportedEffort = event.reasoningEffort;
+            try {
+              storage.runs.recordUsage?.(userId, runId, runUsage());
+            } catch {
+              // Best-effort incremental telemetry; final usage is still persisted on finish.
+            }
           } else {
             terminal = event;
             break;

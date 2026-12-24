@@ -96,6 +96,8 @@ import { servedBotRunner } from "../proxy/served.ts";
 import { createLlmProxy } from "../proxy/service.ts";
 import { usageRepo } from "../proxy/usage.ts";
 import { createRoutines } from "../routines/index.ts";
+import { accountDirs } from "../runtimes/account-home.ts";
+import { readAntigravityTranscriptUsageSync } from "../runtimes/antigravity-transcript.ts";
 import { runtimeSandbox } from "../runtimes/approval.ts";
 import {
   botWorkspace,
@@ -499,6 +501,46 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       }
     },
     ...(config.modelPrices ? { prices: config.modelPrices } : {}),
+    reconcileOrphanedRunUsage: (run, at) => {
+      const bot = storage.bots.get(run.userId, run.botId);
+      if (!bot) return undefined;
+      const task = projects.getByConversation(run.userId, run.conversationId);
+      const effectiveBrain =
+        task?.activeBackupBrain ?? task?.brainOverride ?? bot.brain;
+      if (
+        effectiveBrain?.kind !== "harness" ||
+        effectiveBrain.runtimeId !== "antigravity"
+      ) {
+        return undefined;
+      }
+      const accountId = effectiveBrain.accountId ?? "default";
+      const sessionKey =
+        `antigravity:${accountId}:${bot.id}` as import("@bokybot/protocol").RuntimeId;
+      const resumeId =
+        storage.runtimeSessions.get(
+          run.userId,
+          run.conversationId,
+          sessionKey,
+        ) ??
+        storage.runtimeSessions.get(
+          run.userId,
+          run.conversationId,
+          "antigravity",
+        );
+      if (!resumeId) return undefined;
+      const home = accountDirs(config.dataDir, "antigravity", accountId).home;
+      const snap = readAntigravityTranscriptUsageSync(home, resumeId, {
+        minCreatedAtMs: Math.max(0, run.startedAt - 2_000),
+        maxCreatedAtMs: at + 5_000,
+      });
+      if (
+        !snap ||
+        (snap.usage.inputTokens === 0 && snap.usage.outputTokens === 0)
+      ) {
+        return undefined;
+      }
+      return snap.usage;
+    },
     isFeatureEnabled: () => feature("projects"),
     logger,
     now,

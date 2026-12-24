@@ -63,12 +63,14 @@ export const SHELL_NAMES = [
 export type ShellName = (typeof SHELL_NAMES)[number];
 
 export const MAX_COMMAND_CHARS = 100_000;
-export const DEFAULT_SHELL_TIMEOUT_MS = 120_000;
+export const DEFAULT_SHELL_TIMEOUT_MS = 300_000;
+export const MAX_SHELL_TIMEOUT_MS = 3_600_000;
+export const DEFAULT_SHELL_HEARTBEAT_MS = 15_000;
 
 export const shellTool = defineTool({
   name: "shell",
   description:
-    "Run a command line in the device's shell (bash/zsh on Linux, PowerShell on Windows) and return its output and exit code. stdin is closed. When this run holds a sudo password for the device (secret_request with use: { kind: \"sudo\", device }), BokyBot types it once per command whenever sudo itself asks. sudo must run on its own, not inside a pipeline, ( … ) or $( … ): wrap those as sudo sh -c '…'. If a result says sudo_password_rejected or sudo_anomaly, the password is forgotten: ask the user again. Always use this tool (not a local/harness shell) for device commands that need sudo.",
+    "Run a command line in the device's shell (bash/zsh on Linux, PowerShell on Windows) and return its output and exit code (default timeout 300s / 5 min; pass timeoutSeconds or timeoutMs up to 1800s for long builds and test suites). Streams progress heartbeats while running and kills the full process group on timeout or cancel. stdin is closed. When this run holds a sudo password for the device (secret_request with use: { kind: \"sudo\", device }), BokyBot types it once per command whenever sudo itself asks. sudo must run on its own, not inside a pipeline, ( … ) or $( … ): wrap those as sudo sh -c '…'. If a result says sudo_password_rejected or sudo_anomaly, the password is forgotten: ask the user again. Always use this tool (not a local/harness shell) for device commands that need sudo.",
   params: z.object({
     command: z
       .string()
@@ -93,7 +95,14 @@ export const shellTool = defineTool({
       .optional()
       .describe("Extra environment variables for this command."),
     shell: z.enum(SHELL_NAMES).optional().describe("Which shell to use."),
-    timeoutMs: z.number().int().positive().max(3_600_000).optional(),
+    timeoutSeconds: z
+      .number()
+      .int()
+      .positive()
+      .max(3600)
+      .optional()
+      .describe("Command timeout in seconds (default 300s / 5 min)."),
+    timeoutMs: z.number().int().positive().max(MAX_SHELL_TIMEOUT_MS).optional(),
   }),
   targetable: true,
   risk: "exec",
@@ -112,6 +121,8 @@ export interface ShellToolOptions {
   killGraceMs?: number;
   /** After the shell exits, how long its pipes may stay open before the call ends. Default 250 ms. */
   drainMs?: number;
+  /** Interval between quiet-period `"status"` heartbeats in ms (0 disables). Default 15 s. */
+  heartbeatMs?: number;
   /** OB-95: where the sudo check reads `/proc`. Default: real `/proc`. */
   proc?: ProcFs;
   /** OB-95: this node's real uid for the sudo check. Default: `process.getuid()`. */
@@ -304,6 +315,7 @@ export function registerShellTool(
     options.which ?? ((command: string) => whichFor(command, source, windows));
   const killGraceMs = options.killGraceMs ?? 2000;
   const drainMs = options.drainMs ?? 250;
+  const heartbeatMs = options.heartbeatMs ?? DEFAULT_SHELL_HEARTBEAT_MS;
   const proc = options.proc ?? SYSTEM_PROC;
   const uid = options.uid ?? process.getuid?.() ?? -1;
   const maxSudoAttempts = options.maxSudoAttempts ?? MAX_SUDO_ATTEMPTS;
@@ -328,6 +340,7 @@ export function registerShellTool(
       which,
       killGraceMs,
       drainMs,
+      heartbeatMs,
       proc,
       uid,
       maxSudoAttempts,
@@ -343,6 +356,7 @@ interface RunDeps {
   which: (command: string) => string | undefined;
   killGraceMs: number;
   drainMs: number;
+  heartbeatMs: number;
   proc: ProcFs;
   uid: number;
   maxSudoAttempts: number;
@@ -448,10 +462,28 @@ function runShell(
         killTree(child, windows, deps.killGraceMs);
       }
     };
+    const effectiveTimeoutMs =
+      args.timeoutMs ??
+      (args.timeoutSeconds !== undefined
+        ? args.timeoutSeconds * 1000
+        : DEFAULT_SHELL_TIMEOUT_MS);
+    const heartbeatMs = deps.heartbeatMs ?? DEFAULT_SHELL_HEARTBEAT_MS;
+    let hadOutputSinceBeat = false;
+    const heartbeat =
+      heartbeatMs > 0
+        ? setInterval(() => {
+            if (settled || ctx.signal.aborted) return;
+            if (!hadOutputSinceBeat) {
+              ctx.progress("status", "running");
+            }
+            hadOutputSinceBeat = false;
+          }, heartbeatMs)
+        : undefined;
+    heartbeat?.unref?.();
     const timer = setTimeout(() => {
       timedOut = true;
       stop();
-    }, args.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS);
+    }, effectiveTimeoutMs);
     const onAbort = () => stop();
     ctx.signal.addEventListener("abort", onAbort, { once: true });
 
@@ -461,6 +493,7 @@ function runShell(
     ] as const) {
       readable?.setEncoding("utf8");
       readable?.on("data", (text: string) => {
+        hadOutputSinceBeat = true;
         if (pty) {
           pty.emit(stream, text, output);
           return;
@@ -478,6 +511,7 @@ function runShell(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (heartbeat !== undefined) clearInterval(heartbeat);
       ctx.signal.removeEventListener("abort", onAbort);
       resolve(pty ? pty.finish(result) : result);
     };
@@ -511,7 +545,7 @@ function runShell(
           truncated,
           error: {
             code: "timeout",
-            message: `the command ran past ${args.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS} ms and was stopped`,
+            message: `the command ran past ${effectiveTimeoutMs} ms and was stopped`,
           },
         });
       } else if (code === 0) {

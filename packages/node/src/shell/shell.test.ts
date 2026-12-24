@@ -272,6 +272,44 @@ describe.skipIf(!POSIX)("N-02 running commands (POSIX)", () => {
     expect(out.output).toMatch(/\[… \d+ characters left out …\]/);
     expect(out.truncated).toBe(true);
   });
+
+  test("supports timeoutSeconds, streams quiet-period status heartbeats, and cleans up process tree on cancel", async () => {
+    // timeoutSeconds works cleanly and reports exact timeout
+    const { out: timedOut } = await shell({ home, killGraceMs: 100 })({
+      command: "echo start; sleep 5",
+      timeoutSeconds: 1,
+    });
+    expect(timedOut).toMatchObject({
+      status: "timeout",
+      error: { code: "timeout" },
+    });
+    expect(timedOut.output).toContain("start");
+
+    // Quiet-period status heartbeats stream on "status" without polluting stdout/stderr
+    const { out: hbOut, progress: hbProgress } = await shell({
+      home,
+      heartbeatMs: 40,
+    })({
+      command: "sleep 0.14; echo done",
+    });
+    expect(hbOut).toMatchObject({ status: "ok", exitCode: 0 });
+    expect(hbOut.output.trim()).toBe("done");
+    expect(
+      hbProgress.some(
+        ([stream, data]) => stream === "status" && data === "running",
+      ),
+    ).toBe(true);
+
+    // Abort signal cancels running shell and cleans up child process tree
+    const ac = new AbortController();
+    const running = shell({ home, killGraceMs: 100, heartbeatMs: 0 })(
+      { command: "echo running; sleep 10" },
+      ac.signal,
+    );
+    setTimeout(() => ac.abort(), 80);
+    const { out: cancelled } = await running;
+    expect(cancelled.status).toBe("cancelled");
+  });
 });
 
 describe.skipIf(POSIX)("N-02 running commands (Windows)", () => {

@@ -28,9 +28,12 @@ export interface ActiveSlotCounts {
 export interface QueuedRankable {
   readonly id: TaskId;
   readonly lane?: TaskLane | undefined;
+  readonly isCoordinator?: boolean | undefined;
   readonly queuedAt: number;
   readonly createdAt: number;
 }
+
+const COORDINATOR_BASE_PRIORITY = 150;
 
 const LANE_BASE_PRIORITY: Readonly<Record<TaskLane, number>> = {
   quick: 100,
@@ -135,8 +138,10 @@ export function canLaneStart(
   lane: TaskLane,
   active: Readonly<ActiveSlotCounts>,
   caps: Readonly<TaskLaneCaps>,
+  isCoordinator = false,
 ): boolean {
   if (active.total >= caps.maxConcurrent) return false;
+  if (isCoordinator) return true;
   if (lane === "quick") return true;
   if (active.nonQuick >= caps.maxNonQuick) return false;
   if (lane === "normal") return true;
@@ -164,7 +169,9 @@ export function effectiveQueuePriority(
   now: number,
   agingStepMs = TASK_QUEUE_AGING_STEP_MS,
 ): number {
-  const base = LANE_BASE_PRIORITY[effectiveTaskLane(item)];
+  const base = item.isCoordinator
+    ? COORDINATOR_BASE_PRIORITY
+    : LANE_BASE_PRIORITY[effectiveTaskLane(item)];
   const waitedMs = Math.max(0, now - item.queuedAt);
   const step = Math.max(1, agingStepMs);
   return base + (waitedMs / step) * TASK_QUEUE_AGING_POINTS_PER_STEP;
@@ -225,7 +232,9 @@ export function pickNextDispatchable<T extends QueuedRankable>(
   );
   for (const item of ranked) {
     if (opts?.isBlocked?.(item)) continue;
-    if (canLaneStart(effectiveTaskLane(item), active, caps)) {
+    if (
+      canLaneStart(effectiveTaskLane(item), active, caps, item.isCoordinator)
+    ) {
       return item;
     }
   }

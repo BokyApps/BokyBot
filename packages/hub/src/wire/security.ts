@@ -416,6 +416,24 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
                   ...action,
                   ...(detail ? { fallback: detail.fallback } : {}),
                 }),
+              onUsage: (rec) => {
+                if (!rec.runId) return;
+                storage.runs.recordUtilityUsage?.(
+                  rec.userId,
+                  rec.runId,
+                  "approvalJudge",
+                  {
+                    inputTokens: rec.inputTokens,
+                    outputTokens: rec.outputTokens,
+                    ...(rec.cachedInputTokens !== undefined
+                      ? { cachedInputTokens: rec.cachedInputTokens }
+                      : {}),
+                    ...(rec.costUsd !== undefined
+                      ? { costUsd: rec.costUsd }
+                      : {}),
+                  },
+                );
+              },
             }),
         }
       : {}),
@@ -452,6 +470,22 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     deps.judge === undefined
       ? createProgressJudge({
           provider: (bot, userId) => resolveJudgeModel(bot, userId, "progress"),
+          onUsage: (rec) => {
+            if (!rec.runId) return;
+            storage.runs.recordUtilityUsage?.(
+              rec.userId,
+              rec.runId,
+              "watchdog",
+              {
+                inputTokens: rec.inputTokens,
+                outputTokens: rec.outputTokens,
+                ...(rec.cachedInputTokens !== undefined
+                  ? { cachedInputTokens: rec.cachedInputTokens }
+                  : {}),
+                ...(rec.costUsd !== undefined ? { costUsd: rec.costUsd } : {}),
+              },
+            );
+          },
         })
       : null;
   return { quarantine, approvals, progressJudge, harnessJudge };

@@ -19,6 +19,7 @@ import {
 } from "@bokybot/protocol";
 import { type Logger, scrubDeep } from "../../log.ts";
 import type { HoldContext, Quarantine } from "../../quarantine/index.ts";
+import { mergeMonotonicUsage } from "../../runtimes/antigravity-transcript.ts";
 import type { Storage } from "../../storage/index.ts";
 import type { Emit, EventStream } from "../../stream/index.ts";
 import { clipForModel } from "../context.ts";
@@ -630,6 +631,7 @@ export function createRunFinisher(deps: {
           }
         }
       }
+      const finalUsage = mergeMonotonicUsage(current.usage, usage);
       const ended = storage.runs.update(userId, runId, {
         status,
         finishedAt: now(),
@@ -643,7 +645,7 @@ export function createRunFinisher(deps: {
           : clearStopMarker
             ? { error: null }
             : {}),
-        ...(usage ? { usage } : {}),
+        ...(finalUsage ? { usage: finalUsage } : {}),
         waiting: null,
       });
       if (!ended) throw new Error("run vanished");

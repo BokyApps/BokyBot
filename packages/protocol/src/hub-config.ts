@@ -28,6 +28,7 @@ export const RUNTIME_CONFIG_KEYS = [
   "sessionTokenBudget",
   "modelPrices",
   "projectMaxWorkers",
+  "antigravityMaxConcurrent",
   "fileMaxBytes",
   "uploadMaxBytes",
   "projectHostDevice",

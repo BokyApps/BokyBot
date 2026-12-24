@@ -437,6 +437,7 @@ export interface EmailRunContext {
 export interface TaskExecutionContext {
   taskId: TaskId;
   allowSwarm: boolean;
+  isCoordinator?: boolean | undefined;
 }
 
 export interface ProactiveRunContext {
@@ -460,6 +461,8 @@ export interface TaskRunContext {
   brainOverride?: BotBrain;
   /** Hub-internal: force a fresh runtime session (drop stored resumeId) before opening the harness. */
   resetRuntimeSession?: true;
+  /** Hub-internal: true when supervising/coordinating child subtasks (reserves coordinator lane). */
+  isCoordinator?: true;
 }
 
 export type RunOrigin =

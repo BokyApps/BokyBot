@@ -709,4 +709,32 @@ describe("RF-14: Hub startup DB config merge", () => {
     expect(overridden.provenance.androidDir.source).toBe("env");
     expect(overridden.provenance.androidDir.value).toBe(resolve(explicit));
   });
+
+  test("antigravityMaxConcurrent defaults to 6, obeys DB > default and env > DB, and validates range 1..16", () => {
+    const def = resolveConfig({ env: { BOKY_TOKEN: TOKEN }, settings: {} });
+    expect(def.config.antigravityMaxConcurrent).toBe(6);
+    expect(def.provenance.antigravityMaxConcurrent.source).toBe("default");
+
+    const fromDb = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN },
+      settings: { antigravityMaxConcurrent: 8 },
+    });
+    expect(fromDb.config.antigravityMaxConcurrent).toBe(8);
+    expect(fromDb.provenance.antigravityMaxConcurrent.source).toBe("settings");
+
+    const fromEnv = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN, BOKY_ANTIGRAVITY_MAX_CONCURRENT: "4" },
+      settings: { antigravityMaxConcurrent: 8 },
+    });
+    expect(fromEnv.config.antigravityMaxConcurrent).toBe(4);
+    expect(fromEnv.provenance.antigravityMaxConcurrent.source).toBe("env");
+
+    expect(() =>
+      validateRuntimeSettingValue("antigravityMaxConcurrent", 0),
+    ).toThrow(ConfigError);
+    expect(() =>
+      validateRuntimeSettingValue("antigravityMaxConcurrent", 17),
+    ).toThrow(ConfigError);
+    expect(validateRuntimeSettingValue("antigravityMaxConcurrent", 6)).toBe(6);
+  });
 });

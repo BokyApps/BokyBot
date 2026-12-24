@@ -597,4 +597,45 @@ describe("deterministic zero-token progress watchdog & static-nudge escalation",
     expect(staticWatchNudgePrompt(1, 2)).toBe(WATCH_NUDGE_FIRST);
     expect(staticWatchNudgePrompt(2, 2)).toBe(WATCH_NUDGE_FINAL);
   });
+
+  test("createProgressJudge records token usage via onUsage when the watchdog judge fires", async () => {
+    const recorded: Array<{
+      inputTokens: number;
+      outputTokens: number;
+      cachedInputTokens?: number | undefined;
+      model: string;
+    }> = [];
+    const llm = new MockLlm([
+      [
+        { type: "text", text: "PROGRESS" },
+        {
+          type: "usage",
+          inputTokens: 420,
+          outputTokens: 12,
+          cachedInputTokens: 180,
+        },
+        { type: "done", reason: "stop" },
+      ],
+    ]);
+    const judge = createProgressJudge({
+      provider: () => ({ llm, model: "watchdog-mini" }),
+      fence: () => "FENCE",
+      onUsage: (rec) =>
+        recorded.push({
+          inputTokens: rec.inputTokens,
+          outputTokens: rec.outputTokens,
+          cachedInputTokens: rec.cachedInputTokens,
+          model: rec.model,
+        }),
+    });
+    expect(await judge(input())).toEqual({ kind: "progress" });
+    expect(recorded).toEqual([
+      {
+        inputTokens: 420,
+        outputTokens: 12,
+        cachedInputTokens: 180,
+        model: "watchdog-mini",
+      },
+    ]);
+  });
 });

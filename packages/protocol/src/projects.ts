@@ -36,6 +36,7 @@ export const TASK_CHECKIN_MIN_SECONDS = 30;
 export const TASK_CHECKIN_DEFAULT_SECONDS = 300;
 export const TASK_CHECKIN_MAX_SECONDS = 86_400;
 export const MAX_TASK_CHECKINS = 12;
+export const MAX_COORDINATOR_CHECKINS = 40;
 export const MAX_TASK_STALL_RECOVERIES = 2;
 export const MAX_TASK_PRIMARY_ERROR_RETRIES = 2;
 export const MAX_TASK_BACKUP_ERROR_RETRIES = 1;
@@ -201,6 +202,10 @@ const watchCommonFields = {
   errorRegex: watchSafeLine(TASK_WATCH_REGEX_MAX).optional(),
 };
 
+export const TASK_WATCH_TASKS_MAX = 32;
+export const TaskWatchTasksMode = z.enum(["all_settled", "any_settled"]);
+export type TaskWatchTasksMode = z.infer<typeof TaskWatchTasksMode>;
+
 export const TaskCheckinWatchInput = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("t3_thread"),
@@ -227,6 +232,20 @@ export const TaskCheckinWatchInput = z.discriminatedUnion("kind", [
       .optional(),
     nudge: TaskWatchNudgeTarget.optional(),
     ...watchCommonFields,
+  }),
+  z.object({
+    kind: z.literal("tasks"),
+    taskIds: z.array(TaskId).min(1).max(TASK_WATCH_TASKS_MAX),
+    mode: TaskWatchTasksMode.optional(),
+    wakeOnFailure: z.boolean().optional(),
+    wakeOnApproval: z.boolean().optional(),
+    wakeOnStall: z.boolean().optional(),
+    maxWaitSeconds: z
+      .number()
+      .int()
+      .min(TASK_WATCH_MAX_WAIT_MIN_SECONDS)
+      .max(TASK_WATCH_MAX_WAIT_MAX_SECONDS)
+      .optional(),
   }),
 ]);
 export type TaskCheckinWatchInput = z.infer<typeof TaskCheckinWatchInput>;
@@ -257,6 +276,20 @@ export const TaskCheckinWatchStoredSpec = z.discriminatedUnion("kind", [
       .optional(),
     nudge: TaskWatchNudgeTarget.optional(),
     ...watchCommonFields,
+  }),
+  z.object({
+    kind: z.literal("tasks"),
+    taskIds: z.array(TaskId).min(1).max(TASK_WATCH_TASKS_MAX),
+    mode: TaskWatchTasksMode.optional(),
+    wakeOnFailure: z.boolean().optional(),
+    wakeOnApproval: z.boolean().optional(),
+    wakeOnStall: z.boolean().optional(),
+    maxWaitSeconds: z
+      .number()
+      .int()
+      .min(TASK_WATCH_MAX_WAIT_MIN_SECONDS)
+      .max(TASK_WATCH_MAX_WAIT_MAX_SECONDS)
+      .optional(),
   }),
 ]);
 export type TaskCheckinWatchStoredSpec = z.infer<

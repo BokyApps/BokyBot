@@ -830,4 +830,37 @@ describe("Hub-wide durable task queue integration", () => {
       svc.getTask(h.owner.user.id, { kind: "user" }, l3.id).lastRunStatus,
     ).toBe("running");
   });
+
+  test("coordinator tasks bypass worker maxLong/maxNonQuick caps and outrank worker lanes", () => {
+    const caps = computeLaneCaps(4); // maxNonQuick=3, maxLong=2, quickReserve=1
+    // When worker long & nonQuick caps are both full (total=3/4), a coordinator still starts!
+    expect(
+      canLaneStart("long", { total: 3, nonQuick: 3, long: 2 }, caps, false),
+    ).toBe(false);
+    expect(
+      canLaneStart("long", { total: 3, nonQuick: 3, long: 2 }, caps, true),
+    ).toBe(true);
+
+    const now = 10_000;
+    const workerQuick = {
+      id: newId("task"),
+      lane: "quick" as const,
+      queuedAt: now,
+      createdAt: now,
+    };
+    const coordLong = {
+      id: newId("task"),
+      lane: "long" as const,
+      isCoordinator: true,
+      queuedAt: now,
+      createdAt: now,
+    };
+    const picked = pickNextDispatchable(
+      [workerQuick, coordLong],
+      { total: 3, nonQuick: 3, long: 2 },
+      caps,
+      now,
+    );
+    expect(picked?.id).toBe(coordLong.id);
+  });
 });

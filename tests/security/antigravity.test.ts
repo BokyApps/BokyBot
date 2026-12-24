@@ -173,6 +173,7 @@ describe("the Hub never reads the Antigravity token or talks to Google itself", 
     );
     expect(agy.map((s) => s.rel).sort()).toEqual([
       join("runtimes", "antigravity-paths.ts"),
+      join("runtimes", "antigravity-transcript.ts"),
       join("runtimes", "antigravity-usage.ts"),
       join("runtimes", "antigravity.ts"),
     ]);

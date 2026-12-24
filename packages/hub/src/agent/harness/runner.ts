@@ -253,6 +253,7 @@ export interface ExecuteRuntimeDeps {
   historyLoader: HistoryLoader;
   restarts: ReadonlyMap<ConversationId, number>;
   hasQueuedHandoff: (runId: Run["id"]) => boolean;
+  onToolProgressRegister?: (handler: (() => void) | undefined) => void;
   maxRunMs: number | undefined;
   flushMs?: number;
   now: () => number;
@@ -510,6 +511,9 @@ export async function executeRuntime(
   let lastActivityAt = now();
   let inFlightHubMcpCalls = 0;
   let runMedia: RunMedia | undefined;
+  deps.onToolProgressRegister?.(() => {
+    lastActivityAt = now();
+  });
   const mcp = createHubMcp({
     specs: ctx.specs,
     devices: ctx.devices,
@@ -820,7 +824,11 @@ export async function executeRuntime(
       personTyped: state.provenance.personTyped === true,
       servedProxy: state.provenance.servedProxy === true,
       ...(ctx.taskContext !== undefined
-        ? { isTaskRun: true, allowSwarm: ctx.taskContext.allowSwarm }
+        ? {
+            isTaskRun: true,
+            allowSwarm: ctx.taskContext.allowSwarm,
+            ...(ctx.taskContext.isCoordinator ? { isCoordinator: true } : {}),
+          }
         : {}),
       ...(delegation !== undefined ? { isDelegation: true } : {}),
       ...(adapter.nativeWebSearch === true &&
@@ -1104,6 +1112,13 @@ export async function executeRuntime(
         ) {
           usage.costUsd = (usage.costUsd ?? 0) + event.costUsd;
         }
+        if (usage.inputTokens > 0 || usage.outputTokens > 0) {
+          try {
+            storage.runs.recordUsage?.(userId, runId, runUsage());
+          } catch {
+            // Best-effort incremental telemetry; final usage is still persisted on finish.
+          }
+        }
       } else if (event.type === "image") {
         const mediaType = attachmentMediaType(event.bytes);
         const save = runtimeOptions.saveImage;
@@ -1184,6 +1199,7 @@ export async function executeRuntime(
       keep(shouldDrop ? undefined : session.resumeId);
     } finally {
       sessionEnded = true;
+      deps.onToolProgressRegister?.(undefined);
       unsubAddedSpecs?.();
       mcp.close();
       const closed = session.close().catch(() => {});

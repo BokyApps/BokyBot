@@ -48,6 +48,7 @@ import { v144BrainSubtaskGuardrails } from "./v144_brain_subtask_guardrails.ts";
 import { v145MemoryOverhaul } from "./v145_memory_overhaul.ts";
 import { v146TaskCheckinWatch } from "./v146_task_checkin_watch.ts";
 import { v147WebSearchRouting } from "./v147_web_search_routing.ts";
+import { v148AntigravityConcurrency } from "./v148_antigravity_concurrency.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -101,6 +102,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v145MemoryOverhaul,
   v146TaskCheckinWatch,
   v147WebSearchRouting,
+  v148AntigravityConcurrency,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

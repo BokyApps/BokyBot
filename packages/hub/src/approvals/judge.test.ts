@@ -1089,4 +1089,61 @@ describe("Approval brain copy, ORIGIN fencing, and anti-spoof", () => {
       expect(llm.requests).toHaveLength(2);
     }
   });
+
+  test("records lightweight token usage via onUsage when the Approval brain runs (including retry)", async () => {
+    const recorded: Array<{
+      inputTokens: number;
+      outputTokens: number;
+      cachedInputTokens?: number | undefined;
+      model: string;
+    }> = [];
+    const llm = new MockLlm([
+      [
+        { type: "text", text: "Verdict: ALLOW" },
+        {
+          type: "usage",
+          inputTokens: 120,
+          outputTokens: 15,
+          cachedInputTokens: 40,
+        },
+        { type: "done", reason: "stop" },
+      ],
+      [
+        { type: "text", text: "ALLOW" },
+        {
+          type: "usage",
+          inputTokens: 150,
+          outputTokens: 5,
+          cachedInputTokens: 100,
+        },
+        { type: "done", reason: "stop" },
+      ],
+    ]);
+    const judge = createModelJudge({
+      provider: () => ({ llm, model: "claude-haiku-4-5" }),
+      onUsage: (rec) =>
+        recorded.push({
+          inputTokens: rec.inputTokens,
+          outputTokens: rec.outputTokens,
+          cachedInputTokens: rec.cachedInputTokens,
+          model: rec.model,
+        }),
+    });
+    const verdict = await judge(input());
+    expect(verdict).toEqual({ verdict: "allow" });
+    expect(recorded).toEqual([
+      {
+        inputTokens: 120,
+        outputTokens: 15,
+        cachedInputTokens: 40,
+        model: "claude-haiku-4-5",
+      },
+      {
+        inputTokens: 150,
+        outputTokens: 5,
+        cachedInputTokens: 100,
+        model: "claude-haiku-4-5",
+      },
+    ]);
+  });
 });

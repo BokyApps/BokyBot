@@ -1,6 +1,6 @@
 /** OB-102: zero-token-first deterministic progress watchdog with static-nudge escalation for long-running chat turns. */
 import { createHash, randomUUID } from "node:crypto";
-import type { Bot, TraceStep, UserId } from "@bokybot/protocol";
+import type { Bot, RunId, TraceStep, UserId } from "@bokybot/protocol";
 import type { LlmFinishReason } from "../providers/types.ts";
 import { stripInvisible } from "../tools/types.ts";
 import { raceAbort } from "./runs/shared.ts";
@@ -46,12 +46,23 @@ export const STUCK_NUDGE =
 
 export interface ProgressInput {
   userId: UserId;
+  runId?: RunId | undefined;
   bot: Bot;
   request: string;
   elapsedMs: number;
   steps: readonly TraceStep[];
   now: number;
   signal: AbortSignal;
+}
+
+export interface ProgressUsageRecord {
+  readonly userId: UserId;
+  readonly runId?: RunId | undefined;
+  readonly model: string;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cachedInputTokens?: number | undefined;
+  readonly costUsd?: number | undefined;
 }
 
 export type ProgressVerdict =
@@ -585,6 +596,7 @@ export function createProgressJudge(options: {
   provider: (bot: Bot, userId: UserId) => ResolvedModel | null;
   timeoutMs?: number;
   fence?: () => string;
+  onUsage?: (record: ProgressUsageRecord) => void;
 }): ProgressJudge {
   return async (input) => {
     const model = options.provider(input.bot, input.userId);
@@ -615,6 +627,10 @@ export function createProgressJudge(options: {
     ].join("\n");
     let text = "";
     let doneReason: LlmFinishReason | null = null;
+    let inTok = 0;
+    let outTok = 0;
+    let cachedTok = 0;
+    let costUsd: number | undefined;
     const iterator = model.llm
       .stream({
         model: model.model,
@@ -638,6 +654,19 @@ export function createProgressJudge(options: {
         if (e.type === "text") {
           text += e.text;
           if (text.length > MAX_REPLY) return { kind: "unknown" };
+        } else if (e.type === "usage") {
+          inTok += Math.max(0, Math.trunc(e.inputTokens));
+          outTok += Math.max(0, Math.trunc(e.outputTokens));
+          if (e.cachedInputTokens) {
+            cachedTok += Math.max(0, Math.trunc(e.cachedInputTokens));
+          }
+          if (
+            typeof e.costUsd === "number" &&
+            Number.isFinite(e.costUsd) &&
+            e.costUsd >= 0
+          ) {
+            costUsd = (costUsd ?? 0) + e.costUsd;
+          }
         } else if (e.type === "tool_call" || e.type === "error") {
           return { kind: "unknown" };
         } else if (e.type === "done") {
@@ -649,6 +678,21 @@ export function createProgressJudge(options: {
     } finally {
       abortRace.dispose();
       void Promise.resolve(iterator.return?.()).catch(() => {});
+      if (options.onUsage && (inTok > 0 || outTok > 0)) {
+        try {
+          options.onUsage({
+            userId: input.userId,
+            ...(input.runId !== undefined ? { runId: input.runId } : {}),
+            model: model.model,
+            inputTokens: inTok,
+            outputTokens: outTok,
+            ...(cachedTok > 0 ? { cachedInputTokens: cachedTok } : {}),
+            ...(costUsd !== undefined ? { costUsd } : {}),
+          });
+        } catch {
+          // Lightweight telemetry must never disrupt watchdog checks.
+        }
+      }
     }
     if (signal.aborted || doneReason !== "stop") return { kind: "unknown" };
     return parseProgressReply(text);

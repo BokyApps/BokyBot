@@ -1793,6 +1793,23 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       expect(seen).toHaveLength(0);
       expect(h.storage.approvals.list(u, {})).toHaveLength(0);
 
+      // Self check-in WITH a zero-token Hub `tasks` watch on a tainted run ALSO takes the fast path (0 device/shell calls).
+      expect(
+        await h.approvals.authorize(
+          baseCall({
+            args: {
+              taskId,
+              watch: {
+                kind: "tasks",
+                taskIds: [newId("task")],
+                mode: "all_settled",
+              },
+            },
+          }),
+        ),
+      ).toEqual({ decision: "allow" });
+      expect(seen).toHaveLength(0);
+
       // Self check-in WITH a device `watch` on a tainted run MUST NOT bypass the Approval brain!
       expect(
         await h.approvals.authorize(

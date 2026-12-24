@@ -11,6 +11,7 @@ import {
   ErrorCode,
   type Event,
   LIMITS,
+  MAX_COORDINATOR_CHECKINS,
   MAX_TASK_BACKUP_ERROR_RETRIES,
   MAX_TASK_CHECKINS,
   MAX_TASK_ERROR_RECOVERIES,
@@ -44,6 +45,7 @@ import {
   TrustSource,
   taskBrainModelRejectionReason,
   taskProse,
+  type Usage,
   type UserId,
 } from "@bokybot/protocol";
 import {
@@ -103,6 +105,7 @@ import {
   type TaskInspection,
   type TaskListSummary,
 } from "./inspect.ts";
+import { checkPostMergeIntegration } from "./post-merge-guard.ts";
 import {
   computeTaskProgress,
   describeApprovalWaitingDetail,
@@ -136,6 +139,7 @@ import {
   buildT3ShowCommand,
   evaluateCommandWatchPoll,
   evaluateT3WatchPoll,
+  evaluateTasksWatch,
   formatWatchWakeupPrompt,
   MAX_CONCURRENT_WATCH_PROBES,
   MAX_WATCH_POLLS,
@@ -144,6 +148,7 @@ import {
   WATCH_NUDGE_VERIFY_DELAY_MS,
   WATCH_PROBE_TIMEOUT_MS,
   type WatchCommandOutput,
+  type WatchedChildTaskSnapshot,
   type WatchWakeReason,
 } from "./watch.ts";
 
@@ -310,6 +315,10 @@ export interface TaskServiceOptions {
         timeoutMs: number;
       }) => Promise<WatchCommandOutput>)
     | undefined;
+  /** Optional reconciled transcript/runtime usage lookup when ending an orphaned run after restart. */
+  reconcileOrphanedRunUsage?:
+    | ((run: Run, at: number) => Usage | undefined)
+    | undefined;
   isFeatureEnabled?: () => boolean;
   settledSweepMs?: number | undefined;
   logger?: Pick<Logger, "info" | "warn" | "error">;
@@ -337,6 +346,8 @@ export interface UpdateTaskInput {
   outcome?: TaskOutcome | undefined;
   scheduledAt?: number | null | undefined;
   lane?: TaskLane | undefined;
+  /** Bot-only escape hatch for documented non-code tasks that ran a git merge without tests. */
+  skipIntegrationCheck?: boolean | undefined;
 }
 export interface CancelTaskResult {
   task: Task;
@@ -572,8 +583,12 @@ function formatTaskReport(opts: {
     : `${combined.slice(0, LIMITS.messageText - 1)}…`;
 }
 
-const formatCheckinPrompt = (attempt: number, note?: string) =>
-  `[Check-in ${attempt}/${MAX_TASK_CHECKINS}] ${note?.trim() || "Check progress on this task and continue."}\nVerify current state briefly: continue if ready, call task_checkin if still waiting on a background job, or call task_settle and finish with a brief, plain-English summary of the outcome when complete.`;
+const formatCheckinPrompt = (
+  attempt: number,
+  note?: string,
+  maxCheckins = MAX_TASK_CHECKINS,
+) =>
+  `[Check-in ${attempt}/${maxCheckins}] ${note?.trim() || "Check progress on this task and continue."}\nVerify current state briefly: continue if ready, call task_checkin if still waiting on a background job, or call task_settle and finish with a brief, plain-English summary of the outcome when complete.`;
 
 function clearCheckinFields(task: Task, clearCounters = true): void {
   delete task.checkinAt;
@@ -669,6 +684,9 @@ export function createProjectService(options: TaskServiceOptions) {
   const scheduledBusyRetries = new Map<TaskId, number>();
   const checkinBusyRetries = new Map<TaskId, number>();
   const probingWatches = new Set<TaskId>();
+  /** Reverse index: watched child taskId -> set of watching parent coordinator taskIds (0-token event delivery). */
+  const taskWatchers = new Map<TaskId, Set<TaskId>>();
+  const watchedChildrenByParent = new Map<TaskId, readonly TaskId[]>();
   const pendingTimers = new Map<RunId, ReturnType<typeof setTimeout>>();
   const conversationWaiters = new Map<
     ConversationId,
@@ -701,7 +719,60 @@ export function createProjectService(options: TaskServiceOptions) {
       if (tid === taskId) keepOpenRuns.delete(rid);
     }
   };
+  const isCoordinatorTask = (task: Task): boolean =>
+    task.checkinWatch?.spec.kind === "tasks" ||
+    watchedChildrenByParent.has(task.id) ||
+    repo.hasChildTasks(task.userId, task.conversationId);
+
+  const maxCheckinsFor = (
+    task: Task,
+    hasWatch = task.checkinWatch !== undefined,
+  ): number =>
+    isCoordinatorTask(task) || hasWatch
+      ? MAX_COORDINATOR_CHECKINS
+      : MAX_TASK_CHECKINS;
+
+  const unregisterTasksWatch = (parentTaskId: TaskId): void => {
+    const prev = watchedChildrenByParent.get(parentTaskId);
+    if (!prev) return;
+    for (const childId of prev) {
+      const set = taskWatchers.get(childId);
+      set?.delete(parentTaskId);
+      if (set && set.size === 0) taskWatchers.delete(childId);
+    }
+    watchedChildrenByParent.delete(parentTaskId);
+  };
+
+  const registerTasksWatch = (parentTask: Task): void => {
+    unregisterTasksWatch(parentTask.id);
+    if (
+      parentTask.state !== "working" ||
+      parentTask.checkinWatch?.spec.kind !== "tasks"
+    ) {
+      return;
+    }
+    const childIds = [...parentTask.checkinWatch.spec.taskIds];
+    watchedChildrenByParent.set(parentTask.id, childIds);
+    for (const childId of childIds) {
+      let set = taskWatchers.get(childId);
+      if (!set) {
+        set = new Set();
+        taskWatchers.set(childId, set);
+      }
+      set.add(parentTask.id);
+    }
+  };
+
+  const rebuildTasksWatchIndex = (): void => {
+    taskWatchers.clear();
+    watchedChildrenByParent.clear();
+    for (const task of repo.workingWithTasksWatch()) {
+      registerTasksWatch(task);
+    }
+  };
+
   const clearCheckinTrackingForTask = (taskId: TaskId) => {
+    unregisterTasksWatch(taskId);
     pendingCheckinStarts.delete(taskId);
     checkinTransientRetries.delete(taskId);
     checkinBusyRetries.delete(taskId);
@@ -1247,6 +1318,9 @@ export function createProjectService(options: TaskServiceOptions) {
             ...(shouldResetSession
               ? { resetRuntimeSession: true as const }
               : {}),
+            ...(isCoordinatorTask(persisted)
+              ? { isCoordinator: true as const }
+              : {}),
           },
         },
       );
@@ -1452,6 +1526,7 @@ export function createProjectService(options: TaskServiceOptions) {
         const remaining = queued.map((rec) => ({
           id: rec.task.id,
           lane: rec.task.lane,
+          isCoordinator: isCoordinatorTask(rec.task),
           queuedAt: rec.queuedAt,
           createdAt: rec.task.createdAt,
           rec,
@@ -1864,6 +1939,22 @@ export function createProjectService(options: TaskServiceOptions) {
           "Task outcome can only be set when settling a task",
         );
       }
+      if (
+        actor.kind === "bot" &&
+        resolvedState === "settled" &&
+        nextOutcome !== "not_completed" &&
+        input.skipIntegrationCheck !== true
+      ) {
+        const { rows: steps } = repo.recentConversationTraceSteps(
+          userId,
+          current.conversationId,
+          200,
+        );
+        const guard = checkPostMergeIntegration(steps);
+        if (guard.blocked && guard.reason) {
+          throw new RpcError(ErrorCode.Conflict, guard.reason);
+        }
+      }
       const next: Task = {
         ...current,
         ...(nextTitle !== undefined ? { title: nextTitle } : {}),
@@ -1920,7 +2011,9 @@ export function createProjectService(options: TaskServiceOptions) {
       return { current, saved: decorated };
     });
     if (nextState === "settled") {
-      return { task: saved, ...stopTaskWork(current, callerMeta) };
+      const stopResult = stopTaskWork(current, callerMeta);
+      notifyTaskWatchers(userId, saved.id, now());
+      return { task: saved, ...stopResult };
     }
     if (
       nextLane !== undefined &&
@@ -2399,7 +2492,8 @@ export function createProjectService(options: TaskServiceOptions) {
       );
     }
     const saved = commitTask(userId, input.taskId, (cur) => {
-      if ((cur.checkinCount ?? 0) >= MAX_TASK_CHECKINS) {
+      const maxCheckins = maxCheckinsFor(cur, input.watch !== undefined);
+      if ((cur.checkinCount ?? 0) >= maxCheckins) {
         throw new RpcError(
           ErrorCode.Conflict,
           "Maximum automatic check-ins reached; report current status to the user instead.",
@@ -2409,41 +2503,6 @@ export function createProjectService(options: TaskServiceOptions) {
       let checkinWatch: TaskCheckinWatchState | undefined;
       if (input.watch !== undefined) {
         const w = input.watch;
-        if (w.doneRegex !== undefined) {
-          const check = validateSafeRegex(w.doneRegex);
-          if (!check.ok) {
-            throw new RpcError(
-              ErrorCode.InvalidParams,
-              `Invalid watch doneRegex: ${check.error}`,
-            );
-          }
-        }
-        if (w.errorRegex !== undefined) {
-          const check = validateSafeRegex(w.errorRegex);
-          if (!check.ok) {
-            throw new RpcError(
-              ErrorCode.InvalidParams,
-              `Invalid watch errorRegex: ${check.error}`,
-            );
-          }
-        }
-        if (w.kind === "command") {
-          if (classifyShellCommand(w.command) === "destructive") {
-            throw new RpcError(
-              ErrorCode.InvalidParams,
-              "Watch probe command cannot be destructive",
-            );
-          }
-          if (
-            w.nudge?.kind === "command" &&
-            classifyShellCommand(w.nudge.command) === "destructive"
-          ) {
-            throw new RpcError(
-              ErrorCode.InvalidParams,
-              "Watch nudge command cannot be destructive",
-            );
-          }
-        }
         const taskBot = options.bots.get(userId, cur.botId);
         if (!taskBot || taskBot.archivedAt !== undefined) {
           throw new RpcError(
@@ -2451,75 +2510,147 @@ export function createProjectService(options: TaskServiceOptions) {
             "Task bot is archived or missing",
           );
         }
-        let resolvedDeviceId: DeviceId;
-        if (options.resolveWatchDevice) {
-          const dev = options.resolveWatchDevice(userId, taskBot, w.device);
-          if (!dev.ok) {
+        let storedSpec: TaskCheckinWatchStoredSpec;
+        if (w.kind === "tasks") {
+          const uniqueIds = [...new Set(w.taskIds)];
+          if (uniqueIds.includes(cur.id)) {
             throw new RpcError(
-              dev.code === "forbidden"
-                ? ErrorCode.Forbidden
-                : ErrorCode.InvalidParams,
-              dev.message,
+              ErrorCode.InvalidParams,
+              "A task cannot watch itself",
             );
           }
-          resolvedDeviceId = dev.deviceId;
+          for (const childId of uniqueIds) {
+            const child = repo.get(userId, childId);
+            if (!child) {
+              throw new RpcError(
+                ErrorCode.NotFound,
+                `Watched child task not found: ${childId}`,
+              );
+            }
+          }
+          storedSpec = {
+            kind: "tasks",
+            taskIds: uniqueIds,
+            ...(w.mode !== undefined ? { mode: w.mode } : {}),
+            ...(w.wakeOnFailure !== undefined
+              ? { wakeOnFailure: w.wakeOnFailure }
+              : {}),
+            ...(w.wakeOnApproval !== undefined
+              ? { wakeOnApproval: w.wakeOnApproval }
+              : {}),
+            ...(w.wakeOnStall !== undefined
+              ? { wakeOnStall: w.wakeOnStall }
+              : {}),
+            ...(w.maxWaitSeconds !== undefined
+              ? { maxWaitSeconds: w.maxWaitSeconds }
+              : {}),
+          };
         } else {
-          resolvedDeviceId = w.device as DeviceId;
+          if (w.doneRegex !== undefined) {
+            const check = validateSafeRegex(w.doneRegex);
+            if (!check.ok) {
+              throw new RpcError(
+                ErrorCode.InvalidParams,
+                `Invalid watch doneRegex: ${check.error}`,
+              );
+            }
+          }
+          if (w.errorRegex !== undefined) {
+            const check = validateSafeRegex(w.errorRegex);
+            if (!check.ok) {
+              throw new RpcError(
+                ErrorCode.InvalidParams,
+                `Invalid watch errorRegex: ${check.error}`,
+              );
+            }
+          }
+          if (w.kind === "command") {
+            if (classifyShellCommand(w.command) === "destructive") {
+              throw new RpcError(
+                ErrorCode.InvalidParams,
+                "Watch probe command cannot be destructive",
+              );
+            }
+            if (
+              w.nudge?.kind === "command" &&
+              classifyShellCommand(w.nudge.command) === "destructive"
+            ) {
+              throw new RpcError(
+                ErrorCode.InvalidParams,
+                "Watch nudge command cannot be destructive",
+              );
+            }
+          }
+          let resolvedDeviceId: DeviceId;
+          if (options.resolveWatchDevice) {
+            const dev = options.resolveWatchDevice(userId, taskBot, w.device);
+            if (!dev.ok) {
+              throw new RpcError(
+                dev.code === "forbidden"
+                  ? ErrorCode.Forbidden
+                  : ErrorCode.InvalidParams,
+                dev.message,
+              );
+            }
+            resolvedDeviceId = dev.deviceId;
+          } else {
+            resolvedDeviceId = w.device as DeviceId;
+          }
+          storedSpec =
+            w.kind === "t3_thread"
+              ? {
+                  kind: "t3_thread",
+                  deviceId: resolvedDeviceId,
+                  threadId: w.threadId,
+                  ...(w.messages !== undefined ? { messages: w.messages } : {}),
+                  ...(w.nudgeOnStall !== undefined
+                    ? { nudgeOnStall: w.nudgeOnStall }
+                    : {}),
+                  ...(w.stallSeconds !== undefined
+                    ? { stallSeconds: w.stallSeconds }
+                    : {}),
+                  ...(w.maxNudges !== undefined
+                    ? { maxNudges: w.maxNudges }
+                    : {}),
+                  ...(w.maxWaitSeconds !== undefined
+                    ? { maxWaitSeconds: w.maxWaitSeconds }
+                    : {}),
+                  ...(w.doneRegex !== undefined
+                    ? { doneRegex: w.doneRegex }
+                    : {}),
+                  ...(w.errorRegex !== undefined
+                    ? { errorRegex: w.errorRegex }
+                    : {}),
+                }
+              : {
+                  kind: "command",
+                  deviceId: resolvedDeviceId,
+                  command: w.command,
+                  ...(w.cwd !== undefined ? { cwd: w.cwd } : {}),
+                  ...(w.doneExitCodes !== undefined
+                    ? { doneExitCodes: w.doneExitCodes }
+                    : {}),
+                  ...(w.errorExitCodes !== undefined
+                    ? { errorExitCodes: w.errorExitCodes }
+                    : {}),
+                  ...(w.nudge !== undefined ? { nudge: w.nudge } : {}),
+                  ...(w.stallSeconds !== undefined
+                    ? { stallSeconds: w.stallSeconds }
+                    : {}),
+                  ...(w.maxNudges !== undefined
+                    ? { maxNudges: w.maxNudges }
+                    : {}),
+                  ...(w.maxWaitSeconds !== undefined
+                    ? { maxWaitSeconds: w.maxWaitSeconds }
+                    : {}),
+                  ...(w.doneRegex !== undefined
+                    ? { doneRegex: w.doneRegex }
+                    : {}),
+                  ...(w.errorRegex !== undefined
+                    ? { errorRegex: w.errorRegex }
+                    : {}),
+                };
         }
-        const storedSpec: TaskCheckinWatchStoredSpec =
-          w.kind === "t3_thread"
-            ? {
-                kind: "t3_thread",
-                deviceId: resolvedDeviceId,
-                threadId: w.threadId,
-                ...(w.messages !== undefined ? { messages: w.messages } : {}),
-                ...(w.nudgeOnStall !== undefined
-                  ? { nudgeOnStall: w.nudgeOnStall }
-                  : {}),
-                ...(w.stallSeconds !== undefined
-                  ? { stallSeconds: w.stallSeconds }
-                  : {}),
-                ...(w.maxNudges !== undefined
-                  ? { maxNudges: w.maxNudges }
-                  : {}),
-                ...(w.maxWaitSeconds !== undefined
-                  ? { maxWaitSeconds: w.maxWaitSeconds }
-                  : {}),
-                ...(w.doneRegex !== undefined
-                  ? { doneRegex: w.doneRegex }
-                  : {}),
-                ...(w.errorRegex !== undefined
-                  ? { errorRegex: w.errorRegex }
-                  : {}),
-              }
-            : {
-                kind: "command",
-                deviceId: resolvedDeviceId,
-                command: w.command,
-                ...(w.cwd !== undefined ? { cwd: w.cwd } : {}),
-                ...(w.doneExitCodes !== undefined
-                  ? { doneExitCodes: w.doneExitCodes }
-                  : {}),
-                ...(w.errorExitCodes !== undefined
-                  ? { errorExitCodes: w.errorExitCodes }
-                  : {}),
-                ...(w.nudge !== undefined ? { nudge: w.nudge } : {}),
-                ...(w.stallSeconds !== undefined
-                  ? { stallSeconds: w.stallSeconds }
-                  : {}),
-                ...(w.maxNudges !== undefined
-                  ? { maxNudges: w.maxNudges }
-                  : {}),
-                ...(w.maxWaitSeconds !== undefined
-                  ? { maxWaitSeconds: w.maxWaitSeconds }
-                  : {}),
-                ...(w.doneRegex !== undefined
-                  ? { doneRegex: w.doneRegex }
-                  : {}),
-                ...(w.errorRegex !== undefined
-                  ? { errorRegex: w.errorRegex }
-                  : {}),
-              };
         const maxWaitSeconds =
           w.maxWaitSeconds ?? TASK_WATCH_MAX_WAIT_DEFAULT_SECONDS;
         checkinWatch = {
@@ -2535,10 +2666,14 @@ export function createProjectService(options: TaskServiceOptions) {
         };
       }
       const taint = mergeTaskTaint(cur, input);
+      const nextCheckinAt =
+        checkinWatch?.spec.kind === "tasks"
+          ? checkinWatch.maxWaitAt
+          : at + delayMs;
       const next: Task = {
         ...cur,
         state: "working",
-        checkinAt: at + delayMs,
+        checkinAt: nextCheckinAt,
         updatedAt: at,
         ...(taint.tainted
           ? { tainted: true, taintSources: taint.taintSources }
@@ -2554,6 +2689,16 @@ export function createProjectService(options: TaskServiceOptions) {
     });
     if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
     checkinTransientRetries.delete(saved.id);
+    registerTasksWatch(saved);
+    if (saved.checkinWatch?.spec.kind === "tasks") {
+      // Check immediately on the next microtask so children that already settled/failed/need approval
+      // before `task_checkin` returned wake the coordinator with zero lost-wakeup race.
+      queueMicrotask(() => {
+        if (!closed && isFeatureEnabled()) {
+          evaluateTasksWatchForParent(saved.userId, saved.id, now());
+        }
+      });
+    }
     return saved;
   };
 
@@ -2629,7 +2774,9 @@ export function createProjectService(options: TaskServiceOptions) {
     assertAuthorizedActor(userId, actor);
     const cur = repo.get(userId, taskId);
     if (!cur) throw new RpcError(ErrorCode.NotFound, "Task not found");
+    unregisterTasksWatch(cur.id);
     removeTask(cur);
+    notifyTaskWatchers(cur.userId, cur.id, now());
     return { ok: true, taskId: cur.id };
   };
 
@@ -3185,6 +3332,12 @@ export function createProjectService(options: TaskServiceOptions) {
       queuedRetryAfter.clear();
       scheduleDrain();
     }
+    if (
+      event.type === "run.finished" ||
+      (event.type === "run.updated" && run.status === "awaiting_approval")
+    ) {
+      notifyTaskWatchers(run.userId, current.id, now());
+    }
   };
 
   const onRunEvent = (event: RunLifecycleEvent): void => {
@@ -3205,7 +3358,7 @@ export function createProjectService(options: TaskServiceOptions) {
   ): void => {
     if (closed || !isFeatureEnabled()) return;
     const cur = repo.getByConversation(userId, conversationId);
-    if (!cur || cur.state !== "working") return;
+    if (cur?.state !== "working") return;
     ensureHydrated(cur);
     const at = now();
     const res = progressTracker.recordChecklist(cur.id, items, at);
@@ -3413,8 +3566,16 @@ export function createProjectService(options: TaskServiceOptions) {
       return;
     }
     const cur = repo.getByConversation(userId, conversationId);
-    if (!cur || cur.state !== "working") return;
+    if (cur?.state !== "working") return;
     broadcastLiveProgress(userId, cur, { force: true });
+    if (
+      event.type === "approval.requested" ||
+      event.type === "secret.requested" ||
+      event.type === "browser.help" ||
+      event.type === "desktop.help"
+    ) {
+      notifyTaskWatchers(userId, cur.id, now());
+    }
   };
 
   const canResume = (task: Task): boolean => {
@@ -3453,6 +3614,9 @@ export function createProjectService(options: TaskServiceOptions) {
             !(options.hasActiveRun?.(run.conversationId) ?? false) &&
             !repo.hasPendingInteractive(run.userId, run.conversationId),
           USER_STOPPED_ERROR_CODE,
+          options.reconcileOrphanedRunUsage
+            ? (run) => options.reconcileOrphanedRunUsage?.(run, at)
+            : undefined,
         );
         const swept = new Set<RunId>();
         for (const run of ended) {
@@ -3651,9 +3815,14 @@ export function createProjectService(options: TaskServiceOptions) {
           inOrphanSweep = true;
           try {
             options.stream.commit((emit) => {
+              const reconciledUsage = options.reconcileOrphanedRunUsage?.(
+                run,
+                at,
+              );
               const ended = update(task.userId, runId, {
                 status: "cancelled",
                 error: wasUserStopped ? null : HUB_RESTART_ERROR,
+                ...(reconciledUsage ? { usage: reconciledUsage } : {}),
                 finishedAt: at,
                 waiting: null,
               });
@@ -3714,6 +3883,191 @@ export function createProjectService(options: TaskServiceOptions) {
     );
   };
 
+  const wakeTaskFromWatch = (
+    task: Task,
+    watch: TaskCheckinWatchState,
+    wake: {
+      reason: WatchWakeReason;
+      summary: string;
+      snippet?: string | undefined;
+      taintedOutput: boolean;
+    },
+    atMs: number,
+  ): void => {
+    if (closed || !isFeatureEnabled()) return;
+    const activeState = getActiveSlotState();
+    const lane = effectiveTaskLane(task);
+    const coordinator = isCoordinatorTask(task);
+    const maxCheckins = maxCheckinsFor(task, true);
+    const canStartNow =
+      canLaneStart(lane, activeState.counts, laneCaps, coordinator) &&
+      !activeState.activeConversations.has(task.conversationId);
+    const nextCount = (task.checkinCount ?? 0) + 1;
+    const isEventDriven = watch.spec.kind === "tasks";
+    const dispatchPrompt = formatWatchWakeupPrompt({
+      attempt: nextCount,
+      maxCheckins,
+      reason: wake.reason,
+      summary: wake.summary,
+      pollCount: watch.pollCount,
+      nudgesSent: watch.nudgesSent,
+      note: task.checkinPrompt,
+      snippet: wake.snippet,
+      eventDriven: isEventDriven,
+    });
+    const wakeTaint = wake.taintedOutput
+      ? { tainted: true, taintSources: ["shell" as const] }
+      : undefined;
+    if (!canStartNow) {
+      const latest = repo.get(task.userId, task.id);
+      if (
+        latest?.state !== "working" ||
+        latest.checkinWatch?.startedAt !== watch.startedAt ||
+        isActiveStatus(latest.lastRunStatus) ||
+        repo.hasPendingInteractive(task.userId, latest.conversationId) ||
+        (latest.checkinCount ?? 0) >= maxCheckins
+      ) {
+        return;
+      }
+      unregisterTasksWatch(task.id);
+      enqueueTask(task.userId, task.id, {
+        prompt: dispatchPrompt,
+        kind: "checkin",
+        ...(latest.checkinPrompt !== undefined
+          ? { note: latest.checkinPrompt }
+          : {}),
+        ...(wakeTaint ? { meta: wakeTaint } : {}),
+        clearCheckin: true,
+        incrementCheckinCount: true,
+      });
+      return;
+    }
+    let checkinNote: string | undefined;
+    const updated = commitTask(task.userId, task.id, (cur) => {
+      if (
+        cur.state !== "working" ||
+        cur.checkinWatch === undefined ||
+        cur.checkinWatch.startedAt !== watch.startedAt ||
+        isActiveStatus(cur.lastRunStatus) ||
+        repo.hasPendingInteractive(task.userId, cur.conversationId) ||
+        (cur.checkinCount ?? 0) >= maxCheckins
+      ) {
+        return null;
+      }
+      checkinNote = cur.checkinPrompt;
+      const taint = wakeTaint ? mergeTaskTaint(cur, wakeTaint) : undefined;
+      const next: Task = {
+        ...cur,
+        checkinCount: (cur.checkinCount ?? 0) + 1,
+        updatedAt: atMs,
+        ...(taint?.tainted
+          ? { tainted: true, taintSources: taint.taintSources }
+          : {}),
+      };
+      delete next.checkinAt;
+      delete next.checkinPrompt;
+      delete next.checkinWatch;
+      return next;
+    });
+    if (!updated) return;
+    unregisterTasksWatch(task.id);
+    dispatchingSlots.set(task.id, {
+      conversationId: task.conversationId,
+      lane,
+    });
+    pendingCheckinStarts.set(task.id, {
+      ...(checkinNote !== undefined ? { note: checkinNote } : {}),
+    });
+    dispatchTask(updated, dispatchPrompt, false, {
+      kind: "checkin",
+      note: checkinNote,
+    });
+  };
+
+  const evaluateTasksWatchForParent = (
+    userId: UserId,
+    parentTaskId: TaskId,
+    atMs: number,
+  ): boolean => {
+    if (closed || !isFeatureEnabled()) return false;
+    if (firing.has(parentTaskId)) return false;
+    const parent = repo.get(userId, parentTaskId);
+    if (
+      parent?.state !== "working" ||
+      parent.checkinWatch?.spec.kind !== "tasks" ||
+      isActiveStatus(parent.lastRunStatus) ||
+      repo.hasPendingInteractive(userId, parent.conversationId)
+    ) {
+      return false;
+    }
+    const watch = parent.checkinWatch;
+    if (watch?.spec.kind !== "tasks") return false;
+    const spec = watch.spec;
+    const children: WatchedChildTaskSnapshot[] = spec.taskIds.map((childId) => {
+      const child = repo.get(userId, childId);
+      if (!child) {
+        return {
+          id: childId,
+          title: childId,
+          exists: false,
+          state: "missing",
+        };
+      }
+      const snap = inspectTaskSnapshot(child, "", inspectDeps(atMs), {
+        includeDetails: false,
+      });
+      const liveState = snap.summary.liveState;
+      const autoRecovering =
+        child.state === "working" &&
+        child.checkinAt !== undefined &&
+        (child.checkinPrompt === RESTART_RECOVERY_PROMPT ||
+          child.checkinPrompt === STALL_RECOVERY_PROMPT ||
+          isAutoRecoveryPrompt(child.checkinPrompt));
+      const detail =
+        snap.summary.blockerSummary ??
+        snap.summary.stallDetail ??
+        snap.inspection.run?.error;
+      return {
+        id: child.id,
+        title: child.title,
+        exists: true,
+        state: child.state,
+        ...(child.outcome !== undefined ? { outcome: child.outcome } : {}),
+        ...(child.lastRunStatus !== undefined
+          ? { lastRunStatus: child.lastRunStatus }
+          : {}),
+        liveState,
+        ...(autoRecovering ? { autoRecovering: true } : {}),
+        ...(detail ? { detail } : {}),
+        ...(child.tainted ? { tainted: true } : {}),
+      };
+    });
+    const decision = evaluateTasksWatch({
+      state: watch,
+      children,
+      now: atMs,
+    });
+    if (decision.action !== "wake") return false;
+    wakeTaskFromWatch(parent, watch, decision, atMs);
+    return true;
+  };
+
+  const notifyTaskWatchers = (
+    userId: UserId,
+    childTaskId: TaskId,
+    atMs: number,
+  ): void => {
+    if (closed || !isFeatureEnabled()) return;
+    if (taskWatchers.size === 0) {
+      rebuildTasksWatchIndex();
+    }
+    const watchers = taskWatchers.get(childTaskId);
+    if (!watchers || watchers.size === 0) return;
+    for (const parentId of [...watchers]) {
+      evaluateTasksWatchForParent(userId, parentId, atMs);
+    }
+  };
+
   const tick = (): void => {
     if (closed || !isFeatureEnabled()) return;
     const at = now();
@@ -3722,7 +4076,12 @@ export function createProjectService(options: TaskServiceOptions) {
       if (firing.has(task.id)) continue;
       const lane = effectiveTaskLane(task);
       if (
-        !canLaneStart(lane, activeState.counts, laneCaps) ||
+        !canLaneStart(
+          lane,
+          activeState.counts,
+          laneCaps,
+          isCoordinatorTask(task),
+        ) ||
         activeState.activeConversations.has(task.conversationId)
       ) {
         enqueueTask(task.userId, task.id, {
@@ -3747,100 +4106,11 @@ export function createProjectService(options: TaskServiceOptions) {
         error: err instanceof Error ? err.name : "unknown",
       });
     }
-    const wakeTaskFromWatch = (
-      task: Task,
-      watch: TaskCheckinWatchState,
-      wake: {
-        reason: WatchWakeReason;
-        summary: string;
-        snippet?: string | undefined;
-        taintedOutput: boolean;
-      },
-      atMs: number,
-    ): void => {
-      if (closed || !isFeatureEnabled()) return;
-      const activeState = getActiveSlotState();
-      const lane = effectiveTaskLane(task);
-      const canStartNow =
-        canLaneStart(lane, activeState.counts, laneCaps) &&
-        !activeState.activeConversations.has(task.conversationId);
-      const nextCount = (task.checkinCount ?? 0) + 1;
-      const dispatchPrompt = formatWatchWakeupPrompt({
-        attempt: nextCount,
-        maxCheckins: MAX_TASK_CHECKINS,
-        reason: wake.reason,
-        summary: wake.summary,
-        pollCount: watch.pollCount,
-        nudgesSent: watch.nudgesSent,
-        note: task.checkinPrompt,
-        snippet: wake.snippet,
-      });
-      const wakeTaint = wake.taintedOutput
-        ? { tainted: true, taintSources: ["shell" as const] }
-        : undefined;
-      if (!canStartNow) {
-        const latest = repo.get(task.userId, task.id);
-        if (
-          latest?.state !== "working" ||
-          latest.checkinWatch?.startedAt !== watch.startedAt ||
-          isActiveStatus(latest.lastRunStatus) ||
-          repo.hasPendingInteractive(task.userId, latest.conversationId) ||
-          (latest.checkinCount ?? 0) >= MAX_TASK_CHECKINS
-        ) {
-          return;
-        }
-        enqueueTask(task.userId, task.id, {
-          prompt: dispatchPrompt,
-          kind: "checkin",
-          ...(latest.checkinPrompt !== undefined
-            ? { note: latest.checkinPrompt }
-            : {}),
-          ...(wakeTaint ? { meta: wakeTaint } : {}),
-          clearCheckin: true,
-          incrementCheckinCount: true,
-        });
-        return;
-      }
-      let checkinNote: string | undefined;
-      const updated = commitTask(task.userId, task.id, (cur) => {
-        if (
-          cur.state !== "working" ||
-          cur.checkinWatch === undefined ||
-          cur.checkinWatch.startedAt !== watch.startedAt ||
-          isActiveStatus(cur.lastRunStatus) ||
-          repo.hasPendingInteractive(task.userId, cur.conversationId) ||
-          (cur.checkinCount ?? 0) >= MAX_TASK_CHECKINS
-        ) {
-          return null;
-        }
-        checkinNote = cur.checkinPrompt;
-        const taint = wakeTaint ? mergeTaskTaint(cur, wakeTaint) : undefined;
-        const next: Task = {
-          ...cur,
-          checkinCount: (cur.checkinCount ?? 0) + 1,
-          updatedAt: atMs,
-          ...(taint?.tainted
-            ? { tainted: true, taintSources: taint.taintSources }
-            : {}),
-        };
-        delete next.checkinAt;
-        delete next.checkinPrompt;
-        delete next.checkinWatch;
-        return next;
-      });
-      if (!updated) return;
-      dispatchingSlots.set(task.id, {
-        conversationId: task.conversationId,
-        lane,
-      });
-      pendingCheckinStarts.set(task.id, {
-        ...(checkinNote !== undefined ? { note: checkinNote } : {}),
-      });
-      dispatchTask(updated, dispatchPrompt, false, {
-        kind: "checkin",
-        note: checkinNote,
-      });
-    };
+    // Check event-driven `kind: "tasks"` watchers for child stalls or maxWaitAt expiry (0 tokens, 0 shell calls).
+    for (const watcher of repo.workingWithTasksWatch()) {
+      registerTasksWatch(watcher);
+      evaluateTasksWatchForParent(watcher.userId, watcher.id, at);
+    }
 
     const rearmCheckinWatch = (
       task: Task,
@@ -3889,6 +4159,7 @@ export function createProjectService(options: TaskServiceOptions) {
       const bot = options.bots.get(cur.userId, cur.botId);
       if (!bot || bot.archivedAt !== undefined) return;
       const spec = watch.spec;
+      if (spec.kind === "tasks") return;
 
       let probeCommand: string;
       try {
@@ -4127,6 +4398,10 @@ export function createProjectService(options: TaskServiceOptions) {
         task.checkinPrompt !== RESTART_RECOVERY_PROMPT &&
         !isAutoRecoveryPrompt(task.checkinPrompt)
       ) {
+        if (task.checkinWatch.spec.kind === "tasks") {
+          evaluateTasksWatchForParent(task.userId, task.id, at);
+          continue;
+        }
         if (probingWatches.has(task.id)) continue;
         const watch = task.checkinWatch;
         if (at >= watch.maxWaitAt || watch.pollCount >= MAX_WATCH_POLLS) {
@@ -4158,9 +4433,14 @@ export function createProjectService(options: TaskServiceOptions) {
         }
       }
       const lane = effectiveTaskLane(task);
+      const maxCheckins = maxCheckinsFor(task, false);
       const canStartNow =
-        canLaneStart(lane, activeState.counts, laneCaps) &&
-        !activeState.activeConversations.has(task.conversationId);
+        canLaneStart(
+          lane,
+          activeState.counts,
+          laneCaps,
+          isCoordinatorTask(task),
+        ) && !activeState.activeConversations.has(task.conversationId);
       if (!canStartNow) {
         const isRestartRecovery =
           task.checkinPrompt === RESTART_RECOVERY_PROMPT;
@@ -4173,7 +4453,7 @@ export function createProjectService(options: TaskServiceOptions) {
           ? RESTART_RECOVERY_PROMPT
           : isErrorRecovery && task.checkinPrompt
             ? task.checkinPrompt
-            : formatCheckinPrompt(nextCount, task.checkinPrompt);
+            : formatCheckinPrompt(nextCount, task.checkinPrompt, maxCheckins);
         const resetSession =
           isErrorRecovery && isSessionResetRecoveryPrompt(task.checkinPrompt);
         const queued = enqueueTask(task.userId, task.id, {
@@ -4224,7 +4504,11 @@ export function createProjectService(options: TaskServiceOptions) {
         } else {
           const nextCount = (cur.checkinCount ?? 0) + 1;
           checkinNote = cur.checkinPrompt;
-          dispatchPrompt = formatCheckinPrompt(nextCount, cur.checkinPrompt);
+          dispatchPrompt = formatCheckinPrompt(
+            nextCount,
+            cur.checkinPrompt,
+            maxCheckinsFor(cur, false),
+          );
           next.checkinCount = nextCount;
         }
         delete next.checkinAt;
@@ -4478,6 +4762,7 @@ export function createProjectService(options: TaskServiceOptions) {
     runTaskNow,
     steerTask,
     scheduleCheckin,
+    maxCheckinsFor,
     captureRuntimeTimer,
     hasPendingCheckin,
     deleteTask,
@@ -4506,6 +4791,7 @@ export function createProjectService(options: TaskServiceOptions) {
           error: err instanceof Error ? err.name : "unknown",
         });
       }
+      rebuildTasksWatchIndex();
       tick();
       pruneSettled();
     },
@@ -4523,6 +4809,8 @@ export function createProjectService(options: TaskServiceOptions) {
       scheduledBusyRetries.clear();
       checkinBusyRetries.clear();
       probingWatches.clear();
+      taskWatchers.clear();
+      watchedChildrenByParent.clear();
       dispatchingSlots.clear();
       trackedActiveTasks.clear();
       queuedRetryAfter.clear();

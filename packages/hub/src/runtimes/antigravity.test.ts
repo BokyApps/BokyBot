@@ -28,6 +28,7 @@ import {
   antigravityRunRefusal,
   antigravityRuntime,
   antigravitySupported,
+  computeAntigravitySlotCaps,
   DEFAULT_ANTIGRAVITY_MAX_CONCURRENT,
   isAntigravityErrorChunk,
   MAX_ANTIGRAVITY_MAX_CONCURRENT,
@@ -6968,5 +6969,295 @@ describe("antigravityRuntime bounded retry & recovery", () => {
         reasoning: ["low", "medium", "high", "xhigh"],
       },
     ]);
+  });
+
+  test("default cap is 6 (4 workers + 1 dedicated coordinator + 1 dedicated interactive), coordinator never starves behind workers, and live maxConcurrent + transcript usage stream cleanly", async () => {
+    expect(DEFAULT_ANTIGRAVITY_MAX_CONCURRENT).toBe(6);
+    expect(computeAntigravitySlotCaps(6, false)).toEqual({
+      maxConcurrent: 6,
+      maxTaskConcurrent: 5,
+      maxWorkerConcurrent: 4,
+    });
+    // Rate-limit throttle lowers worker cap safely without starving coordinator or interactive slots.
+    expect(computeAntigravitySlotCaps(6, true)).toEqual({
+      maxConcurrent: 6,
+      maxTaskConcurrent: 5,
+      maxWorkerConcurrent: 2,
+    });
+
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    let live = 0;
+    let seq = 0;
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          live++;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: `coord-lane-${++seq}` },
+          });
+        }
+      },
+    });
+    let liveCap = 6;
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed" as const,
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      maxConcurrent: () => liveCap,
+    });
+
+    // Open 4 worker tasks -> fills all 4 worker slots.
+    const w1 = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    const w2 = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    const w3 = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    const w4 = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    expect(live).toBe(4);
+
+    // 5th worker MUST queue behind worker cap (4).
+    let w5Opened = false;
+    const pW5 = rt.openSession(makeSpec(cwd, { isTaskRun: true })).then((s) => {
+      w5Opened = true;
+      return s;
+    });
+    await Bun.sleep(15);
+    expect(w5Opened).toBe(false);
+
+    // Coordinator task IMMEDIATELY acquires dedicated 5th slot, bypassing queued worker w5!
+    const coord = await rt.openSession(
+      makeSpec(cwd, { isTaskRun: true, isCoordinator: true }),
+    );
+    expect(live).toBe(5);
+    expect(w5Opened).toBe(false);
+
+    // Interactive chat IMMEDIATELY acquires dedicated 6th slot!
+    const chat = await rt.openSession(
+      makeSpec(cwd, { isTaskRun: false, personTyped: true }),
+    );
+    expect(live).toBe(6);
+    expect(w5Opened).toBe(false);
+
+    // Release one worker -> w5 now starts!
+    await w1.close();
+    const w5 = await pW5;
+    expect(w5Opened).toBe(true);
+
+    // Live cap getter can raise/lower cap dynamically.
+    liveCap = 8;
+    const w6 = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    expect(w6.resumeId).toContain("coord-lane-");
+
+    await Promise.all([
+      w2.close(),
+      w3.close(),
+      w4.close(),
+      w5.close(),
+      w6.close(),
+      coord.close(),
+      chat.close(),
+    ]);
+  });
+
+  test("turn() streams per-turn transcript.jsonl usage deltas without double-counting final ACP usage and flushes on abort", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const sessionId = "usage-stream-sess-1";
+    const profileHome = accountDirs(dataDir, "antigravity", "default").home;
+    const logDir = join(
+      profileHome,
+      "antigravity-acp",
+      "brain",
+      sessionId,
+      ".system_generated",
+      "logs",
+    );
+    await mkdir(logDir, { recursive: true });
+    const transcriptPath = join(logDir, "transcript.jsonl");
+    // Pre-existing turn from an earlier prompt (step 1) must be excluded.
+    const step1 = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      input_tokens: 999,
+      cache_read_tokens: 0,
+      output_tokens: 99,
+    });
+    const step2 = JSON.stringify({
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      input_tokens: 100,
+      cache_read_tokens: 300,
+      output_tokens: 40,
+    });
+    const step3 = JSON.stringify({
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      input_tokens: 200,
+      cache_read_tokens: 500,
+      output_tokens: 60,
+    });
+    const step4 = JSON.stringify({
+      step_index: 4,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      input_tokens: 50,
+      cache_read_tokens: 150,
+      output_tokens: 25,
+    });
+    await writeFile(transcriptPath, `${step1}\n`);
+
+    let promptCount = 0;
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1, agentCapabilities: {} },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({ jsonrpc: "2.0", id: frame.id, result: { sessionId } });
+        } else if (frame.method === "session/prompt") {
+          promptCount += 1;
+          if (promptCount === 1) {
+            void (async () => {
+              // Step 2 completes before tool call notification arrives.
+              await writeFile(transcriptPath, `${[step1, step2].join("\n")}\n`);
+              send({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId: "tc-1",
+                    kind: "read",
+                    title: "Read file",
+                    status: "completed",
+                  },
+                },
+              });
+              await Bun.sleep(40);
+              // Step 3 completes before final prompt response arrives; final ACP usage reports cumulative total (100+300 + 200+500 = 1100 input, 800 cached, 40+60 = 100 output).
+              await writeFile(
+                transcriptPath,
+                `${[step1, step2, step3].join("\n")}\n`,
+              );
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: {
+                  stopReason: "end_turn",
+                  usage: {
+                    inputTokens: 1100,
+                    cachedReadTokens: 800,
+                    outputTokens: 100,
+                  },
+                },
+              });
+            })();
+          } else {
+            // Second prompt writes step 4 then hangs until aborted.
+            void (async () => {
+              await writeFile(
+                transcriptPath,
+                `${[step1, step2, step3, step4].join("\n")}\n`,
+              );
+            })();
+          }
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed" as const,
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    // Turn 1: incremental usage emitted mid-turn + exact total without double-counting.
+    const t1Usages: Array<{
+      inputTokens: number;
+      outputTokens: number;
+      cachedInputTokens?: number | undefined;
+    }> = [];
+    for await (const ev of session.turn(
+      { text: "hello" },
+      new AbortController().signal,
+    )) {
+      if (ev.type === "usage") {
+        t1Usages.push({
+          inputTokens: ev.inputTokens,
+          outputTokens: ev.outputTokens,
+          cachedInputTokens: ev.cachedInputTokens,
+        });
+      }
+    }
+    expect(t1Usages.length).toBeGreaterThanOrEqual(2);
+    const totalInput = t1Usages.reduce((s, u) => s + u.inputTokens, 0);
+    const totalOutput = t1Usages.reduce((s, u) => s + u.outputTokens, 0);
+    const totalCached = t1Usages.reduce(
+      (s, u) => s + (u.cachedInputTokens ?? 0),
+      0,
+    );
+    expect(totalInput).toBe(1100);
+    expect(totalOutput).toBe(100);
+    expect(totalCached).toBe(800);
+
+    // Turn 2: aborted mid-flight -> still flushes step 4 usage from transcript.jsonl!
+    const ac = new AbortController();
+    const t2Usages: Array<{
+      inputTokens: number;
+      outputTokens: number;
+      cachedInputTokens?: number | undefined;
+    }> = [];
+    setTimeout(() => ac.abort(), 60);
+    for await (const ev of session.turn({ text: "interrupt me" }, ac.signal)) {
+      if (ev.type === "usage") {
+        t2Usages.push({
+          inputTokens: ev.inputTokens,
+          outputTokens: ev.outputTokens,
+          cachedInputTokens: ev.cachedInputTokens,
+        });
+      }
+    }
+    expect(t2Usages.reduce((s, u) => s + u.inputTokens, 0)).toBe(200);
+    expect(t2Usages.reduce((s, u) => s + u.outputTokens, 0)).toBe(25);
+    expect(t2Usages.reduce((s, u) => s + (u.cachedInputTokens ?? 0), 0)).toBe(
+      150,
+    );
+
+    await session.close();
   });
 });

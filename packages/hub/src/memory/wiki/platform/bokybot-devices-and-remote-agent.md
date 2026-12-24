@@ -1,7 +1,7 @@
 ---
 title: "Devices and the remote agent"
 summary: "How devices join, Windows System Tray & battery-safe installs, Linux/macOS nodes, Computer Use batching, and decoupled SHA-256 node releases"
-updated: "2026-12-23"
+updated: "2026-12-24"
 sources: []
 ---
 # Devices and the remote agent
@@ -40,7 +40,11 @@ Revoking a device takes one click. A revoked device cannot reconnect until it jo
 
 - **Read and write files**, list folders, search and stat.
 - **Run shell commands**, in the device's user session or in a sandbox container when the
-  bot's sandbox mode says so.
+  bot's sandbox mode says so. Remote `shell` calls default to a **5-minute** (`300 s`)
+  timeout (configurable via `timeoutSeconds` or `timeoutMs` up to **30 minutes** through the
+  Hub), stream quiet-period progress heartbeats so long builds and test suites stay alive
+  without false stall timeouts, and terminate the entire process group cleanly on timeout or
+  cancel.
 - **Open apps and URLs**, including a command in the user's terminal.
 - **Read device facts**: OS, version, desktop (Wayland, X11 or Windows), and facts the Hub
   already knows.

@@ -35,6 +35,9 @@ import type { Authorization, CallToAuthorize } from "../loop.ts";
 import { cleanUntrusted } from "../untrusted.ts";
 import {
   createToolExecutionPipeline,
+  DEFAULT_SHELL_CALL_TIMEOUT_MS,
+  MAX_DEVICE_TOOL_CALL_TIMEOUT_MS,
+  resolveDeviceToolTimeoutMs,
   type StepInput,
   type ToolPipelineContext,
 } from "./pipeline.ts";
@@ -1001,5 +1004,172 @@ describe("ToolExecutionPipeline: gui_batch redaction & Computer Use 4-point tele
       inputTokens: 1_500,
       outputTokens: 30,
     });
+  });
+
+  test("shell and coding_cli lift the 60s router default, forward timeoutSeconds/timeoutMs up to 30m, and forward progress heartbeats", async () => {
+    expect(resolveDeviceToolTimeoutMs("shell", {})).toBe(
+      DEFAULT_SHELL_CALL_TIMEOUT_MS,
+    );
+    expect(resolveDeviceToolTimeoutMs("shell", { timeoutSeconds: 420 })).toBe(
+      420_000,
+    );
+    expect(resolveDeviceToolTimeoutMs("shell", { timeoutMs: 9_999_999 })).toBe(
+      MAX_DEVICE_TOOL_CALL_TIMEOUT_MS,
+    );
+    expect(resolveDeviceToolTimeoutMs("files_read", {})).toBeUndefined();
+
+    const shellDef = defineTool({
+      name: "shell",
+      description: "Run shell command",
+      params: z.object({
+        command: z.string(),
+        timeoutSeconds: z.number().int().positive().optional(),
+        timeoutMs: z.number().int().positive().optional(),
+      }),
+      targetable: true,
+      risk: "exec",
+    });
+
+    let progressHits = 0;
+    const seenTimeouts: (number | undefined)[] = [];
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "Alice", "owner");
+    const bot =
+      storage.bots.update(alice.user.id, alice.bot.id, {
+        tools: ["shell"],
+      }) ?? storage.bots.get(alice.user.id, alice.bot.id);
+    if (!bot) throw new Error("missing bot");
+    const run = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: alice.conversation.id,
+      botId: bot.id,
+      trigger: "user",
+      status: "running",
+      startedAt: T0,
+    });
+    const device = alice.device;
+    const state = new TurnState({
+      provenance: {
+        trigger: "user",
+        unattended: false,
+        emailRun: false,
+        fromRoutine: false,
+        delegated: false,
+        fromHandoff: false,
+      },
+    });
+    const pipeline = createToolExecutionPipeline({
+      userId: alice.user.id,
+      bot,
+      run,
+      state,
+      signal: new AbortController().signal,
+      storage,
+      logger: silentLogger,
+      now: () => T0,
+      authorize: () => ({ decision: "allow" }),
+      onToolProgress: () => {
+        progressHits++;
+      },
+      router: {
+        call: async (req: ToolCallRequest): Promise<ToolResult> => {
+          seenTimeouts.push(req.timeoutMs);
+          const callId = req.callId ?? newId("toolCall");
+          const devId = req.deviceId ?? device.id;
+          req.onProgress?.({
+            callId,
+            deviceId: devId,
+            chunk: 0,
+            stream: "status",
+            data: "running",
+          });
+          req.onProgress?.({
+            callId,
+            deviceId: devId,
+            chunk: 1,
+            stream: "stdout",
+            data: "ok\n",
+          });
+          return {
+            callId,
+            deviceId: devId,
+            status: "ok",
+            output: "ok",
+            exitCode: 0,
+            truncated: false,
+            durationMs: 10,
+          };
+        },
+      },
+      browserHelp: undefined,
+      desktopHelp: undefined,
+      sandboxCeiling: undefined,
+      modelInUse: () => "test-model",
+      ceiling: undefined,
+      allowedDevices: "all",
+      directory: {
+        handles: [{ handle: "devbox", device, shared: false }],
+        online: [{ handle: "devbox", device, shared: false }],
+        prompt: () => "",
+        resolve: (h: string) => (h === "devbox" ? device.id : null),
+      },
+      defaultDeviceId: device.id,
+      enabled: [shellDef.spec],
+      runTools: new Map(),
+      deviceToolNames: ["shell"],
+      presetTools: () => [],
+      toolOutputChars: 16_000,
+      putStep: (s) =>
+        ({
+          ...s,
+          userId: alice.user.id,
+          runId: run.id,
+          conversationId: alice.conversation.id,
+        }) as TraceStep,
+      note: () => {},
+      foundIn: () => ({
+        ownerId: alice.user.id,
+        runId: run.id,
+        botId: bot.id,
+        source: { kind: "tool", tool: "shell" },
+      }),
+      untrustedText: (t) => t,
+      untrustedError: (e) => e,
+      held: (t) => t,
+      scrub: (t) => t,
+      notFound: () => new Error("not found"),
+      special: {
+        subagent: async () => {
+          throw new Error("unexpected");
+        },
+        delegate: async () => {
+          throw new Error("unexpected");
+        },
+        order: async () => {
+          throw new Error("unexpected");
+        },
+      },
+    });
+
+    await pipeline.dispatchCall(
+      {
+        callId: newId("toolCall"),
+        name: "shell",
+        args: { command: "bun test" },
+      },
+      [shellDef.spec],
+      0,
+    );
+    await pipeline.dispatchCall(
+      {
+        callId: newId("toolCall"),
+        name: "shell",
+        args: { command: "bun test", timeoutSeconds: 900 },
+      },
+      [shellDef.spec],
+      0,
+    );
+    expect(seenTimeouts).toEqual([300_000, 900_000]);
+    expect(progressHits).toBe(4);
   });
 });

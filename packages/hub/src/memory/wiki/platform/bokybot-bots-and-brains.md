@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "Bots, API and harness brains, live model discovery, per-task routing, subtask guardrails, swarms, and Backup Brain failover"
-updated: "2026-12-23"
+updated: "2026-12-24"
 sources: []
 ---
 # Bots and brains
@@ -81,6 +81,13 @@ owner's single account and keeps it out of third-party proxy serving or account 
   itself; official `agy` does all the talking to Google (including quota bars via `agy usage`).
   It tells `agy` it is "BokyBot", not another app, and sends it no hidden system prompt. When your
   Antigravity quota runs out, the chat says so in a plain sentence.
+- **Configurable concurrency & dedicated coordinator lane.** By default, the Hub allows up to
+  **6** concurrent Antigravity sessions (configurable via the `antigravityMaxConcurrent` Hub
+  setting or `BOKY_ANTIGRAVITY_MAX_CONCURRENT`, range `1–16`), reserving **1** slot for
+  interactive chat and **1** dedicated slot for supervising coordinator tasks (giving **4**
+  worker slots + **1** coordinator + **1** interactive chat at default 6). If Antigravity hits
+  a rate/quota limit, worker concurrency safely throttles during cooldown without starving
+  interactive chat or coordinators.
 
 Every tool call `agy` wants to make is asked of BokyBot's approvals, once each, and it runs in
 the bot's sandbox.

@@ -1,7 +1,7 @@
 ---
 title: "Subscriptions and usage"
 summary: "Which sign-ins exist, why every harness runs on its own sign-in, and what the usage bars show"
-updated: "2026-12-09"
+updated: "2026-12-24"
 sources: []
 ---
 # Subscriptions and usage
@@ -65,8 +65,12 @@ usually means the subscription is off, signed out or rate-limited; check Setting
 ## Costs
 
 The Hub does not set spending limits at providers. Set them at the provider if you need a hard
-cap; the trace shows the tokens and the priced cost of a run where a price is configured. An
-operator can set a per-conversation token budget (`BOKY_*` configuration) for the whole Hub.
+cap; the trace shows the tokens and the priced cost of a run where a price is configured.
+Token usage is persisted incrementally after every completed model turn and reconciled on Hub
+restart, crash, or cancel (including Antigravity transcripts) so interrupted runs never report
+`$0`, and auxiliary Approval brain judge and 5-minute watchdog LLM calls record lightweight
+usage when they fire. An operator can set a per-conversation token budget (`BOKY_*`
+configuration) for the whole Hub.
 
 ## Any model you add is trusted
 

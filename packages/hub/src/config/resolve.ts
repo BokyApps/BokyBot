@@ -40,6 +40,7 @@ const VAULT_KEY_MESSAGE =
 const SERVICE_URL_MESSAGE =
   "must be https, or http only to loopback, a private address or a container name, with no credentials, query or fragment";
 const DEFAULT_PROJECT_MAX_WORKERS = 4;
+const DEFAULT_ANTIGRAVITY_MAX_CONCURRENT = 6;
 const DEFAULT_FILE_MAX_BYTES = 256 * 1024 * 1024;
 const DEFAULT_UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
 const DEFAULT_UI_DIR = resolve(import.meta.dir, "../../../ui/dist");
@@ -118,6 +119,7 @@ export interface HubConfig {
   modelPrices?: PriceTable;
   httpRequestAllow?: readonly string[];
   projectMaxWorkers: number;
+  antigravityMaxConcurrent: number;
   fileMaxBytes: number;
   uploadMaxBytes: number;
   projectHostDevice?: DeviceId;
@@ -617,6 +619,15 @@ const CONFIG_FIELDS = {
       z.number().int().min(1).max(16),
     ),
   ),
+  antigravityMaxConcurrent: rt(
+    "BOKY_ANTIGRAVITY_MAX_CONCURRENT",
+    z.number().int().min(1).max(16),
+    intEnv(
+      /^\d{1,3}$/,
+      "must be a whole number of concurrent sessions (1-16)",
+      z.number().int().min(1).max(16),
+    ),
+  ),
   fileMaxBytes: rt(
     "BOKY_FILE_MAX_BYTES",
     z.number().int().min(1).max(LIMITS.fileBytes),
@@ -897,6 +908,8 @@ function buildConfigAndProvenance(
   const modelPrices = picked.modelPrices.value;
   const projectMaxWorkers =
     picked.projectMaxWorkers.value ?? DEFAULT_PROJECT_MAX_WORKERS;
+  const antigravityMaxConcurrent =
+    picked.antigravityMaxConcurrent.value ?? DEFAULT_ANTIGRAVITY_MAX_CONCURRENT;
   const fileMaxBytes = picked.fileMaxBytes.value ?? DEFAULT_FILE_MAX_BYTES;
   const uploadMaxBytes =
     picked.uploadMaxBytes.value ?? DEFAULT_UPLOAD_MAX_BYTES;
@@ -918,6 +931,7 @@ function buildConfigAndProvenance(
     ws: { ...bootstrap.ws },
     vault: { ...bootstrap.vault },
     projectMaxWorkers,
+    antigravityMaxConcurrent,
     fileMaxBytes,
     uploadMaxBytes,
     hubNode: bootstrap.hubNode,
@@ -1288,6 +1302,12 @@ function runtimeFromConfig(
   )
     out.projectMaxWorkers = config.projectMaxWorkers;
   if (
+    has("antigravityMaxConcurrent") &&
+    (!all ||
+      config.antigravityMaxConcurrent !== DEFAULT_ANTIGRAVITY_MAX_CONCURRENT)
+  )
+    out.antigravityMaxConcurrent = config.antigravityMaxConcurrent;
+  if (
     has("fileMaxBytes") &&
     (!all || config.fileMaxBytes !== DEFAULT_FILE_MAX_BYTES)
   )
@@ -1503,6 +1523,7 @@ function validateConfigInternal(
     ["maxBodyBytes", config.maxBodyBytes, 1, MAX_BODY_BYTES],
     ["port", config.port, 0, 65535],
     ["projectMaxWorkers", config.projectMaxWorkers, 1, 16],
+    ["antigravityMaxConcurrent", config.antigravityMaxConcurrent, 1, 16],
     ["fileMaxBytes", config.fileMaxBytes, 1, LIMITS.fileBytes],
     ["uploadMaxBytes", config.uploadMaxBytes, 1, LIMITS.fileBytes],
   ];

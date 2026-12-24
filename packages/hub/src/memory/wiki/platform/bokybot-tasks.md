@@ -1,7 +1,7 @@
 ---
 title: "Background tasks, queues, and check-ins"
 summary: "How BokyBot runs background tasks: lanes, concurrency, zero-token check-ins, session reuse, stall watchdogs, steering, handoffs, live progress bars, and recovery"
-updated: "2026-12-23"
+updated: "2026-12-24"
 sources: []
 ---
 # Background tasks, queues, and check-ins
@@ -19,9 +19,12 @@ wins:
   (`BOKY_MAX_CONCURRENT_TASKS` raises or lowers the cap, up to a hard maximum of **32**).
 - **Three lanes:** Each task is assigned to `quick` (base priority 100), `normal` (50), or
   `long` (0), either explicitly or automatically from the task's title and prompt length.
-- **Fast-lane reservation & long cap:** Dedicated `quick` reserve slots keep quick tasks
+- **Fast-lane & coordinator reservation:** Dedicated `quick` reserve slots keep quick tasks
   moving even when the queue is busy, while `long` tasks are capped (at most half of total
   slots) so long-horizon audits, builds, or swarms never starve `quick` or `normal` work.
+  **Coordinator tasks** (supervising active child tasks) outrank worker lanes and bypass the
+  worker `long` cap (and Antigravity reserves a dedicated coordinator runtime slot) so
+  supervisors steering or settling workers are never starved behind worker slots.
 - **Queue aging:** Waiting tasks accumulate **+10 priority points every 60 seconds**, ensuring
   lower-priority work always advances instead of starving. Retried queue dispatches use
   bounded backoff (2 s up to 30 s).
@@ -42,25 +45,32 @@ recurring **Routines** and one-off **Scheduled** tasks.
 - `task_handoff` — transfers a task thread to another active owner bot under a clean context
   divider while preserving the conversation history.
 - `task_checkin` — pauses the current turn and schedules a durable Hub wake-up timer,
-  optionally with a zero-token deterministic `watch` (`t3_thread` or `command`) so the Hub
-  polls in pure code and only wakes the model when state changes or a nudge fails.
+  optionally with a zero-token `watch` (`tasks`, `t3_thread`, or `command`) so the Hub
+  waits on child-task events or polls detached work in pure code and only wakes the model
+  when state changes or a nudge fails.
 - `task_cancel` — stops a running, queued, approval-paused, or check-in-waiting task and
   clears pending approvals, check-ins, and queued follow-ups.
 - `task_settle` — marks a task `settled` (with `outcome: "completed"` or `"not_completed"`),
-  or keeps/reopens it as `working` when waiting on the user.
+  or keeps/reopens it as `working` when waiting on the user. For multi-worker tasks that
+  merged branches, completing a task runs a built-in post-merge integration check guard.
 
 ## Check-ins, deterministic watches, session reuse, and prompt caching
 
-Long detached jobs (builds, installs, copies, remote waits, T3 Code coding workers) should
-never spin in shell sleep loops or runtime-local timers — and should avoid waking a full
-model session just to see that a job is still running. Instead, a bot calls `task_checkin`
-(30 s minimum, 300 s / 5 min default, 24 h maximum; up to **12** model check-in wakeups per
-task) and ends its turn:
+Long detached jobs (builds, installs, copies, remote waits, T3 Code coding workers, or
+parallel child BokyBot tasks) should never spin in shell sleep loops or runtime-local timers
+— and should avoid waking a full model session just to see that a job is still running.
+Instead, a bot calls `task_checkin` (30 s minimum, 300 s / 5 min default, 24 h maximum; up
+to **12** plain timer wakeups for ordinary workers, or up to **40** wakeups for coordinator /
+watched supervision tasks) and ends its turn:
 
-- **Zero-token deterministic watches (`watch`):** Pass `watch` on `task_checkin` so the Hub
-  polls in pure code on each interval with **0 LLM tokens** and without consuming
-  `MAX_TASK_CHECKINS` (bounded by `maxWaitSeconds`, default 60 min / max 24 h, and a 240-poll
-  safety cap):
+- **Zero-token deterministic & event-driven watches (`watch`):** Pass `watch` on
+  `task_checkin` so the Hub waits or polls in pure code with **0 LLM tokens** and without
+  consuming the task's model check-in budget while healthy/waiting (bounded by
+  `maxWaitSeconds`, default 60 min / max 24 h):
+  - **`kind: "tasks"`** (event-driven child-task watcher): Watches up to **32** child
+    BokyBot `taskIds` (`mode: "all_settled"` or `"any_settled"`) driven purely by Hub
+    lifecycle events (**0 tokens, 0 polling**). Wakes the coordinator immediately when the
+    watched children settle, or early when any child fails, needs approval/input, or stalls.
   - **`kind: "t3_thread"`** (first-class T3 Code worker watcher): Strictly validates `threadId`
     with an allowlist regex (zero arbitrary shell strings), runs `t3 thread show --messages N --json`,
     and hashes status + `itemCount` + assistant-only output (stripping ANSI/CR spinner noise
@@ -91,12 +101,13 @@ task) and ends its turn:
   with **0 LLM tokens spent** while sleeping, then wakes the bot with `[Check-in N/12]` when
   `checkinAt` arrives.
 - **Self check-in fast path & watch security boundary:** In **Auto** approval mode, a working
-  background task calling plain timer `task_checkin` (no `watch`) on itself outside routines,
-  email runs, or external apps bypasses the Approval brain. When `watch` is supplied, the
-  tainted auto-allow shortcut is disabled, destructive commands are rejected outright, any
-  non-read probe command or shell nudge command requires explicit approval, and device
-  ownership plus `bot.allowedDevices` are re-verified on every poll (see
-  [[bokybot-approvals-and-sandboxes]]).
+  background task calling plain timer `task_checkin` (no `watch`) or a Hub-only
+  `watch: { kind: "tasks" }` on itself outside routines, email runs, or external apps
+  bypasses the Approval brain (zero device or shell execution). When a device-probing watch
+  (`t3_thread` or `command`) is supplied, the tainted auto-allow shortcut is disabled,
+  destructive commands are rejected outright, any non-read probe command or shell nudge
+  command requires explicit approval, and device ownership plus `bot.allowedDevices` are
+  re-verified on every poll (see [[bokybot-approvals-and-sandboxes]]).
 - **Session reuse:** Harness runtimes (such as Claude Code and Codex) persist a session
   `resumeId` per conversation so follow-up turns and check-ins resume the live session instead
   of replaying full history. If the runtime reports a lost or corrupted session, the Hub
@@ -125,9 +136,17 @@ task) and ends its turn:
 - **Automatic stall recovery:** Stalled background tasks automatically schedule up to **2**
   recovery attempts (`MAX_TASK_STALL_RECOVERIES`), clearing the runtime session on the second
   attempt so a wedged session gets a clean slate.
-- **Hub restart recovery:** After a Hub restart, interrupted working tasks automatically
-  resume with a restart-recovery prompt telling the bot to inspect current workspace state
-  first so completed work is not duplicated.
+- **Hub restart recovery & per-turn usage reconciliation:** After a Hub restart, interrupted
+  working tasks automatically resume with a restart-recovery prompt telling the bot to inspect
+  current workspace state first so completed work is not duplicated. Token usage is persisted
+  incrementally after every completed model turn and reconciled on restart, crash, or cancel
+  (including Antigravity transcripts) so interrupted runs never report `$0`; lightweight
+  token usage for Approval brain judge and watchdog LLM calls is recorded when they fire.
+- **Post-merge integration gate (multi-worker & swarm tasks):** Whenever a task merges,
+  rebases, or cherry-picks worker branches, settling the task as `completed` checks that a
+  real passing integration pass (typecheck, build, test suite, or cross-slice runtime import
+  check — never syntax-only `node --check`) ran after the final merge, catching cross-slice
+  export mismatches before handoff.
 
 ## Self-healing error recovery and Backup Brain failover
 

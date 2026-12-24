@@ -426,6 +426,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         }
         return o.judge({
           userId: o.userId,
+          runId: o.run.id,
           bot: o.bot,
           request,
           elapsedMs: now() - startedAt,
@@ -607,7 +608,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       : bot;
     const taskId = delegation ? undefined : (fromTask?.taskId ?? convTask?.id);
     const taskContext: TaskExecutionContext | undefined = taskId
-      ? { taskId, allowSwarm: resolveBrainSwarm(storage, initialBot) }
+      ? {
+          taskId,
+          allowSwarm: resolveBrainSwarm(storage, initialBot),
+          ...(fromTask?.isCoordinator ? { isCoordinator: true } : {}),
+        }
       : undefined;
     const effectiveLimits: LoopLimits = !taskContext
       ? limits
@@ -951,6 +956,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         },
       });
 
+      let toolProgressHandler: (() => void) | undefined;
       const pipeline = createToolExecutionPipeline({
         userId,
         bot: effectiveBot,
@@ -966,6 +972,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           : {}),
         access,
         ...(taskId ? { taskId } : {}),
+        onToolProgress: () => {
+          toolProgressHandler?.();
+        },
         router: options.router,
         browserHelp: options.browserHelp,
         desktopHelp: options.desktopHelp,
@@ -1075,6 +1084,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               historyLoader,
               restarts,
               hasQueuedHandoff: handoffs.hasQueued,
+              onToolProgressRegister: (fn) => {
+                toolProgressHandler = fn;
+              },
               maxRunMs: limits.maxRunMs,
               flushMs: limits.flushMs,
               now,

@@ -85,6 +85,7 @@ export interface SessionSpec {
   personTyped?: boolean;
   servedProxy?: boolean;
   isTaskRun?: boolean;
+  isCoordinator?: boolean;
   isDelegation?: boolean;
   allowSwarm?: boolean;
   /**

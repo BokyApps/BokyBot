@@ -64,6 +64,7 @@ import {
   antigravityProfileRoot,
   antigravitySignedIn,
 } from "./antigravity-paths.ts";
+import { readAntigravityTranscriptUsage } from "./antigravity-transcript.ts";
 import {
   ANTIGRAVITY_USAGE_TIMEOUT_MS,
   type AntigravityUsageRun,
@@ -945,8 +946,17 @@ const TRANSIENT_CONTINUATION_PROMPT =
 const RECOVERY_CONTINUATION_PROMPT =
   "Continue from where the previous step stopped.";
 
-export const DEFAULT_ANTIGRAVITY_MAX_CONCURRENT = 3;
+/**
+ * Default simultaneous active Antigravity ACP processes per account.
+ * Raised from 3 (2 tasks + 1 interactive) to 6 (4 workers + 1 reserved coordinator/supervision
+ * slot + 1 reserved interactive chat slot). Configurable 1..16 via `BOKY_ANTIGRAVITY_MAX_CONCURRENT`
+ * or the `antigravityMaxConcurrent` Hub runtime setting.
+ */
+export const DEFAULT_ANTIGRAVITY_MAX_CONCURRENT = 6;
 export const MAX_ANTIGRAVITY_MAX_CONCURRENT = 16;
+export const ANTIGRAVITY_RATE_LIMIT_THROTTLE_DEFAULT_MS = 60_000;
+export const ANTIGRAVITY_RATE_LIMIT_THROTTLE_MIN_MS = 15_000;
+export const ANTIGRAVITY_RATE_LIMIT_THROTTLE_MAX_MS = 120_000;
 export const DEFAULT_ANTIGRAVITY_PRUNE_GRACE_MS = 60_000;
 const STALE_SESSION_TMP_MS = 60 * 60_000;
 const MAX_STANDALONE_CONVERSATION_DBS = 32;
@@ -975,16 +985,52 @@ const abortErrorFrom = (signal: AbortSignal) =>
     ? signal.reason
     : new DOMException("Aborted", "AbortError");
 
+export interface AntigravitySlotCaps {
+  readonly maxConcurrent: number;
+  /** Maximum active task sessions (coordinators + workers); reserves 1 slot for interactive chat when maxConcurrent >= 2. */
+  readonly maxTaskConcurrent: number;
+  /** Maximum active non-coordinator worker sessions; reserves 1 dedicated coordinator/supervision slot when maxConcurrent >= 4. */
+  readonly maxWorkerConcurrent: number;
+}
+
+export function computeAntigravitySlotCaps(
+  maxConcurrent: number,
+  rateLimited = false,
+): AntigravitySlotCaps {
+  const total = Math.max(
+    1,
+    Math.min(MAX_ANTIGRAVITY_MAX_CONCURRENT, Math.trunc(maxConcurrent)),
+  );
+  const maxTaskConcurrent = Math.max(1, total - 1);
+  const baseWorkerConcurrent =
+    total >= 4 ? Math.max(1, maxTaskConcurrent - 1) : maxTaskConcurrent;
+  const maxWorkerConcurrent = rateLimited
+    ? Math.min(
+        baseWorkerConcurrent,
+        Math.max(1, Math.min(2, Math.floor(baseWorkerConcurrent / 2) || 1)),
+      )
+    : baseWorkerConcurrent;
+  return {
+    maxConcurrent: total,
+    maxTaskConcurrent,
+    maxWorkerConcurrent,
+  };
+}
+
 interface PriorityWaiter {
   readonly priority: number;
   readonly isTaskRun?: boolean;
+  readonly isCoordinator?: boolean;
   grant(): void;
 }
 interface AccountCoordinator {
   maxConcurrent: number;
   maxTaskConcurrent: number;
+  maxWorkerConcurrent: number;
   activeCount: number;
   activeTaskCount: number;
+  activeWorkerCount: number;
+  rateLimitedUntil: number;
   pinCount: number;
   readonly protectedSessions: Map<string, number>;
   readonly slotWaiters: PriorityWaiter[];
@@ -993,12 +1039,15 @@ interface AccountCoordinator {
   pin(): () => void;
   retainSession(id: string): void;
   releaseSession(id: string): void;
+  noteRateLimit(nowMs: number, resetsAt?: number): void;
   acquireSlot(
     maxConcurrent: number,
     opts: {
       signal?: AbortSignal | undefined;
       isTaskRun: boolean;
+      isCoordinator: boolean;
       isDelegation: boolean;
+      nowMs?: number | undefined;
     },
   ): Promise<() => void>;
   withSessionOpenGate<T>(
@@ -1020,7 +1069,7 @@ function waitPriority(
   priority: number,
   signal: AbortSignal | undefined,
   onEvict: () => void,
-  isTaskRun?: boolean,
+  opts?: { isTaskRun?: boolean; isCoordinator?: boolean },
 ) {
   return new Promise<void>((resolveWait, rejectWait) => {
     if (signal?.aborted) return rejectWait(abortErrorFrom(signal));
@@ -1032,7 +1081,10 @@ function waitPriority(
     };
     const waiter: PriorityWaiter = {
       priority,
-      ...(isTaskRun !== undefined ? { isTaskRun } : {}),
+      ...(opts?.isTaskRun !== undefined ? { isTaskRun: opts.isTaskRun } : {}),
+      ...(opts?.isCoordinator !== undefined
+        ? { isCoordinator: opts.isCoordinator }
+        : {}),
       grant() {
         signal?.removeEventListener("abort", onAbort);
         resolveWait();
@@ -1048,46 +1100,89 @@ function getAccountCoordinator(home: string): AccountCoordinator {
   const existing = coordinatorsByHome.get(key);
   if (existing) return existing;
 
+  let rateLimitTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearRateLimitTimer = () => {
+    if (rateLimitTimer !== undefined) {
+      clearTimeout(rateLimitTimer);
+      rateLimitTimer = undefined;
+    }
+  };
   const evictIfIdle = () => {
     if (
       c.activeCount === 0 &&
       c.activeTaskCount === 0 &&
+      c.activeWorkerCount === 0 &&
       c.pinCount === 0 &&
       c.slotWaiters.length === 0 &&
       !c.startupBusy &&
       c.startupWaiters.length === 0 &&
       c.protectedSessions.size === 0
-    )
+    ) {
+      clearRateLimitTimer();
       coordinatorsByHome.delete(key);
+    }
   };
 
-  const makeSlotRelease = (countedAsTask: boolean) => {
+  const syncCaps = (maxConcurrent: number, nowMs: number) => {
+    const throttled = c.rateLimitedUntil > nowMs;
+    const caps = computeAntigravitySlotCaps(maxConcurrent, throttled);
+    c.maxConcurrent = caps.maxConcurrent;
+    c.maxTaskConcurrent = caps.maxTaskConcurrent;
+    c.maxWorkerConcurrent = caps.maxWorkerConcurrent;
+  };
+
+  const canWaiterStart = (w: PriorityWaiter): boolean => {
+    if (c.activeCount >= c.maxConcurrent) return false;
+    if (!w.isTaskRun) return true;
+    if (c.activeTaskCount >= c.maxTaskConcurrent) return false;
+    if (w.isCoordinator) return true;
+    return c.activeWorkerCount < c.maxWorkerConcurrent;
+  };
+
+  const drainSlotWaiters = (nowMs = Date.now()) => {
+    syncCaps(c.maxConcurrent, nowMs);
+    while (c.activeCount < c.maxConcurrent) {
+      const nextIdx = c.slotWaiters.findIndex(canWaiterStart);
+      if (nextIdx < 0) break;
+      const [next] = c.slotWaiters.splice(nextIdx, 1);
+      if (!next) break;
+      c.activeCount++;
+      if (next.isTaskRun) {
+        c.activeTaskCount++;
+        if (!next.isCoordinator) c.activeWorkerCount++;
+      }
+      next.grant();
+    }
+  };
+
+  const makeSlotRelease = (
+    countedAsTask: boolean,
+    countedAsWorker: boolean,
+  ) => {
     let released = false;
     return () => {
       if (released) return;
       released = true;
       c.activeCount = Math.max(0, c.activeCount - 1);
       if (countedAsTask) c.activeTaskCount = Math.max(0, c.activeTaskCount - 1);
-      while (c.activeCount < c.maxConcurrent) {
-        const nextIdx = c.slotWaiters.findIndex(
-          (w) => !w.isTaskRun || c.activeTaskCount < c.maxTaskConcurrent,
-        );
-        if (nextIdx < 0) break;
-        const [next] = c.slotWaiters.splice(nextIdx, 1);
-        if (!next) break;
-        c.activeCount++;
-        if (next.isTaskRun) c.activeTaskCount++;
-        next.grant();
-      }
+      if (countedAsWorker)
+        c.activeWorkerCount = Math.max(0, c.activeWorkerCount - 1);
+      drainSlotWaiters();
       evictIfIdle();
     };
   };
 
+  const defaultCaps = computeAntigravitySlotCaps(
+    DEFAULT_ANTIGRAVITY_MAX_CONCURRENT,
+  );
   const c: AccountCoordinator = {
-    maxConcurrent: DEFAULT_ANTIGRAVITY_MAX_CONCURRENT,
-    maxTaskConcurrent: Math.max(1, DEFAULT_ANTIGRAVITY_MAX_CONCURRENT - 1),
+    maxConcurrent: defaultCaps.maxConcurrent,
+    maxTaskConcurrent: defaultCaps.maxTaskConcurrent,
+    maxWorkerConcurrent: defaultCaps.maxWorkerConcurrent,
     activeCount: 0,
     activeTaskCount: 0,
+    activeWorkerCount: 0,
+    rateLimitedUntil: 0,
     pinCount: 0,
     protectedSessions: new Map(),
     slotWaiters: [],
@@ -1114,33 +1209,59 @@ function getAccountCoordinator(home: string): AccountCoordinator {
       else c.protectedSessions.set(id, cur - 1);
       evictIfIdle();
     },
+    noteRateLimit(nowMs, resetsAt) {
+      const delta =
+        resetsAt !== undefined && Number.isFinite(resetsAt)
+          ? resetsAt - nowMs
+          : ANTIGRAVITY_RATE_LIMIT_THROTTLE_DEFAULT_MS;
+      const bounded = Math.max(
+        ANTIGRAVITY_RATE_LIMIT_THROTTLE_MIN_MS,
+        Math.min(ANTIGRAVITY_RATE_LIMIT_THROTTLE_MAX_MS, delta),
+      );
+      c.rateLimitedUntil = Math.max(c.rateLimitedUntil, nowMs + bounded);
+      syncCaps(c.maxConcurrent, nowMs);
+      clearRateLimitTimer();
+      const waitMs = Math.max(1, c.rateLimitedUntil - nowMs);
+      rateLimitTimer = setTimeout(() => {
+        rateLimitTimer = undefined;
+        drainSlotWaiters();
+        evictIfIdle();
+      }, waitMs);
+      rateLimitTimer.unref?.();
+    },
     async acquireSlot(maxConcurrent, opts) {
       opts.signal?.throwIfAborted();
-      c.maxConcurrent = maxConcurrent;
-      c.maxTaskConcurrent = Math.max(1, maxConcurrent - 1);
+      const nowMs = opts.nowMs ?? Date.now();
+      syncCaps(maxConcurrent, nowMs);
       if (opts.isDelegation) {
         c.activeCount++;
-        return makeSlotRelease(false);
+        return makeSlotRelease(false, false);
       }
-      const canNow = opts.isTaskRun
-        ? c.activeCount < c.maxConcurrent &&
-          c.activeTaskCount < c.maxTaskConcurrent &&
-          c.slotWaiters.length === 0
-        : c.activeCount < c.maxConcurrent &&
-          !c.slotWaiters.some((w) => !w.isTaskRun);
+      const priority = !opts.isTaskRun ? 0 : opts.isCoordinator ? 1 : 2;
+      const countedAsWorker = opts.isTaskRun && !opts.isCoordinator;
+      const higherOrEqualQueued = c.slotWaiters.some(
+        (w) => w.priority <= priority,
+      );
+      const canNow =
+        !higherOrEqualQueued &&
+        c.activeCount < c.maxConcurrent &&
+        (!opts.isTaskRun ||
+          (c.activeTaskCount < c.maxTaskConcurrent &&
+            (opts.isCoordinator ||
+              c.activeWorkerCount < c.maxWorkerConcurrent)));
       if (canNow) {
         c.activeCount++;
-        if (opts.isTaskRun) c.activeTaskCount++;
-        return makeSlotRelease(opts.isTaskRun);
+        if (opts.isTaskRun) {
+          c.activeTaskCount++;
+          if (countedAsWorker) c.activeWorkerCount++;
+        }
+        return makeSlotRelease(opts.isTaskRun, countedAsWorker);
       }
-      await waitPriority(
-        c.slotWaiters,
-        opts.isTaskRun ? 1 : 0,
-        opts.signal,
-        evictIfIdle,
-        opts.isTaskRun,
-      );
-      const release = makeSlotRelease(opts.isTaskRun);
+      await waitPriority(c.slotWaiters, priority, opts.signal, evictIfIdle, {
+        isTaskRun: opts.isTaskRun,
+        isCoordinator: opts.isCoordinator,
+      });
+      const release = makeSlotRelease(opts.isTaskRun, countedAsWorker);
       if (opts.signal?.aborted) {
         release();
         throw abortErrorFrom(opts.signal);
@@ -1231,7 +1352,7 @@ export interface AntigravityRuntimeOptions {
   spawn?: AcpSpawn;
   bwrap?: () => Promise<string | undefined>;
   setupMs?: number;
-  maxConcurrent?: number;
+  maxConcurrent?: number | (() => number | undefined);
   referencedSessions?: () => Iterable<string>;
   pruneGraceMs?: number;
   retryBackoffMs?: readonly number[];
@@ -1257,10 +1378,13 @@ export function antigravityRuntime(
   const setupMs = options.setupMs ?? SETUP_MS;
   const retrySleep = options.retrySleep ?? sleepAbortable;
   const now = options.now ?? Date.now;
-  const maxConcurrent = resolveAntigravityMaxConcurrent(
-    options.maxConcurrent,
-    options.env,
-  );
+  const resolveLiveMaxConcurrent = () =>
+    resolveAntigravityMaxConcurrent(
+      typeof options.maxConcurrent === "function"
+        ? options.maxConcurrent()
+        : options.maxConcurrent,
+      options.env,
+    );
   const pruneGraceMs =
     options.pruneGraceMs ?? DEFAULT_ANTIGRAVITY_PRUNE_GRACE_MS;
   const catalogs = new Map<string, RuntimeModel[]>();
@@ -1661,17 +1785,23 @@ export function antigravityRuntime(
 
     spec.signal?.throwIfAborted();
     const isTaskRun = spec.isTaskRun === true;
-    const gatePriority = isTaskRun ? 1 : 0;
+    const isCoordinator = isTaskRun && spec.isCoordinator === true;
+    const gatePriority = !isTaskRun ? 0 : isCoordinator ? 1 : 2;
     const coordinator = getAccountCoordinator(dirs.home);
     const unpin = coordinator.pin();
     const slotOpts = {
       signal: spec.signal,
       isTaskRun,
+      isCoordinator,
       isDelegation: spec.isDelegation === true,
+      nowMs: now(),
     };
     let releaseSlot: (() => void) | undefined;
     try {
-      releaseSlot = await coordinator.acquireSlot(maxConcurrent, slotOpts);
+      releaseSlot = await coordinator.acquireSlot(
+        resolveLiveMaxConcurrent(),
+        slotOpts,
+      );
     } catch (err) {
       unpin();
       throw err;
@@ -1969,8 +2099,8 @@ export function antigravityRuntime(
               throw new Error("Antigravity did not open a session");
             try {
               releaseSlot = await coordinator.acquireSlot(
-                maxConcurrent,
-                slotOpts,
+                resolveLiveMaxConcurrent(),
+                { ...slotOpts, nowMs: now() },
               );
             } catch {
               throw new Error("Antigravity did not open a session");
@@ -2101,8 +2231,75 @@ export function antigravityRuntime(
       async *turn(input, signal) {
         if (turn) throw new Error("a turn is already running");
         const events = createEventQueue<RuntimeEvent>();
+        let transcriptWatermark = -1;
+        const transcriptEmitted = {
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          reasoningTokens: 0,
+        };
+        let transcriptFlushInFlight: Promise<void> | undefined;
+        let transcriptFlushQueued = false;
+        const flushTranscriptUsage = async () => {
+          if (!sessionId) return;
+          if (transcriptFlushInFlight) {
+            transcriptFlushQueued = true;
+            await transcriptFlushInFlight;
+            return;
+          }
+          const runFlush = async () => {
+            do {
+              transcriptFlushQueued = false;
+              const snap = await readAntigravityTranscriptUsage(
+                dirs.home,
+                sessionId,
+                { afterStepIndex: transcriptWatermark },
+              );
+              if (!snap) continue;
+              if (snap.maxStepIndex > transcriptWatermark) {
+                transcriptWatermark = snap.maxStepIndex;
+              }
+              if (snap.usage.inputTokens > 0 || snap.usage.outputTokens > 0) {
+                transcriptEmitted.inputTokens += snap.usage.inputTokens;
+                transcriptEmitted.outputTokens += snap.usage.outputTokens;
+                transcriptEmitted.cachedInputTokens +=
+                  snap.usage.cachedInputTokens ?? 0;
+                transcriptEmitted.cacheWriteInputTokens +=
+                  snap.usage.cacheWriteInputTokens ?? 0;
+                transcriptEmitted.reasoningTokens +=
+                  snap.usage.reasoningTokens ?? 0;
+                events.push({
+                  type: "usage",
+                  inputTokens: snap.usage.inputTokens,
+                  outputTokens: snap.usage.outputTokens,
+                  ...(snap.usage.cachedInputTokens !== undefined
+                    ? { cachedInputTokens: snap.usage.cachedInputTokens }
+                    : {}),
+                  ...(snap.usage.cacheWriteInputTokens !== undefined
+                    ? {
+                        cacheWriteInputTokens: snap.usage.cacheWriteInputTokens,
+                      }
+                    : {}),
+                  ...(snap.usage.reasoningTokens !== undefined
+                    ? { reasoningTokens: snap.usage.reasoningTokens }
+                    : {}),
+                });
+              }
+            } while (transcriptFlushQueued);
+          };
+          transcriptFlushInFlight = runFlush().finally(() => {
+            transcriptFlushInFlight = undefined;
+          });
+          await transcriptFlushInFlight;
+        };
         const activeTurn: AgyTurn = {
-          push: events.push,
+          push(ev) {
+            events.push(ev);
+            if (ev.type === "tool_call" || ev.type === "tool_result") {
+              void flushTranscriptUsage();
+            }
+          },
           signal,
           calls: new Map(),
           reported: new Set(),
@@ -2113,9 +2310,13 @@ export function antigravityRuntime(
           ranTools: false,
         };
         turn = activeTurn;
+        const transcriptPoll = setInterval(() => {
+          void flushTranscriptUsage();
+        }, 10_000);
+        transcriptPoll.unref?.();
         const cancel = () => {
           rpc.notify("session/cancel", { sessionId });
-          events.wake();
+          void flushTranscriptUsage().finally(() => events.wake());
         };
         signal.addEventListener("abort", cancel, { once: true });
 
@@ -2197,6 +2398,16 @@ export function antigravityRuntime(
                 sessionId,
                 now,
               );
+              const baseline = await readAntigravityTranscriptUsage(
+                dirs.home,
+                sessionId,
+              );
+              transcriptWatermark = baseline?.maxStepIndex ?? -1;
+              transcriptEmitted.inputTokens = 0;
+              transcriptEmitted.outputTokens = 0;
+              transcriptEmitted.cachedInputTokens = 0;
+              transcriptEmitted.cacheWriteInputTokens = 0;
+              transcriptEmitted.reasoningTokens = 0;
               let value: unknown;
               try {
                 value = await rpc.request("session/prompt", {
@@ -2288,22 +2499,59 @@ export function antigravityRuntime(
                 });
                 return;
               }
-              if (signal.aborted || turn !== activeTurn) return;
+              if (signal.aborted || turn !== activeTurn) {
+                await flushTranscriptUsage();
+                return;
+              }
               const done = AcpPrompted.safeParse(value);
-              if (!done.success)
+              if (!done.success) {
+                await flushTranscriptUsage();
                 return events.push({
                   type: "error",
                   message: "Antigravity failed this turn",
                 });
-              if (done.data.usage)
-                events.push({
-                  type: "usage",
-                  inputTokens: done.data.usage.inputTokens,
-                  outputTokens: done.data.usage.outputTokens,
-                  ...(done.data.usage.cachedReadTokens !== undefined
-                    ? { cachedInputTokens: done.data.usage.cachedReadTokens }
-                    : {}),
-                });
+              }
+              await flushTranscriptUsage();
+              if (done.data.usage) {
+                const remInput = Math.max(
+                  0,
+                  done.data.usage.inputTokens - transcriptEmitted.inputTokens,
+                );
+                const remOutput = Math.max(
+                  0,
+                  done.data.usage.outputTokens - transcriptEmitted.outputTokens,
+                );
+                const remCached =
+                  done.data.usage.cachedReadTokens !== undefined
+                    ? Math.max(
+                        0,
+                        done.data.usage.cachedReadTokens -
+                          transcriptEmitted.cachedInputTokens,
+                      )
+                    : 0;
+                const noneEmittedYet =
+                  transcriptEmitted.inputTokens === 0 &&
+                  transcriptEmitted.outputTokens === 0;
+                if (remInput > 0 || remOutput > 0 || noneEmittedYet) {
+                  events.push({
+                    type: "usage",
+                    inputTokens: noneEmittedYet
+                      ? done.data.usage.inputTokens
+                      : remInput,
+                    outputTokens: noneEmittedYet
+                      ? done.data.usage.outputTokens
+                      : remOutput,
+                    ...(done.data.usage.cachedReadTokens !== undefined &&
+                    (noneEmittedYet || remCached > 0)
+                      ? {
+                          cachedInputTokens: noneEmittedYet
+                            ? done.data.usage.cachedReadTokens
+                            : remCached,
+                        }
+                      : {}),
+                  });
+                }
+              }
               const stopReason = done.data.stopReason;
               const emittedRealText =
                 activeTurn.emittedText ||
@@ -2444,7 +2692,8 @@ export function antigravityRuntime(
                   resetRetries++;
                   continue;
                 }
-                if (failure.kind === "quota")
+                if (failure.kind === "quota") {
+                  coordinator.noteRateLimit(now(), failure.resetsAt);
                   events.push({
                     type: "rate_limit",
                     window: "antigravity",
@@ -2453,7 +2702,7 @@ export function antigravityRuntime(
                       ? { resetsAt: failure.resetsAt }
                       : {}),
                   });
-                else if (
+                } else if (
                   failure.kind === "invalid_argument" ||
                   failure.kind === "broken"
                 )
@@ -2484,6 +2733,7 @@ export function antigravityRuntime(
         };
         void runTurn();
         yield* drainAcpTurn(events, signal, () => {
+          clearInterval(transcriptPoll);
           signal.removeEventListener("abort", cancel);
           turn = undefined;
         });

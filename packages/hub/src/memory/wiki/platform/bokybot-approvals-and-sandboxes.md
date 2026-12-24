@@ -1,7 +1,7 @@
 ---
 title: "Approvals and sandboxes"
 summary: "Why bots ask before acting, unified approval modes, deterministic Auto fast paths, the Approval brain, fail-closed parsing, and sandbox isolation"
-updated: "2026-12-23"
+updated: "2026-12-24"
 sources: []
 ---
 # Approvals and sandboxes
@@ -67,13 +67,14 @@ fast paths before invoking the Approval brain:
    commands pass automatically. Rules fail closed on sensitive dotfiles/secret paths
    (`.ssh`, `.env`, keys, credentials), mail/downloads directories, path traversal, shell
    redirection/piping/eval, or shell runs after the turn has written files.
-2. **Self `task_checkin` exemption (timer-only):** A working background task calling plain
-   timer `task_checkin` (with **no `watch`** parameter) on itself — outside routines, email
-   runs, or external apps — is allowed directly so routine check-in scheduling never stalls on
-   an approval review (see [[bokybot-tasks]]). When `watch` is supplied, this tainted
-   auto-allow exemption is **disabled**: destructive probe/nudge commands are rejected
-   outright, non-read probe commands and shell nudge commands always require explicit user
-   approval, device ownership and `allowedDevices` are enforced at registration and on every
+2. **Self `task_checkin` exemption (timer-only & Hub child-task watches):** A working
+   background task calling plain timer `task_checkin` (with no `watch`) or a Hub-only
+   `watch: { kind: "tasks" }` on itself — outside routines, email runs, or external apps — is
+   allowed directly (zero device/shell execution) so routine check-in scheduling and
+   coordinator event waits never stall on an approval review (see [[bokybot-tasks]]). When a
+   device-probing `watch` (`t3_thread` or `command`) is supplied, this tainted auto-allow
+   exemption is **disabled**: destructive probe/nudge commands are rejected outright, non-read
+   probe commands and shell nudge commands always require explicit user approval, device ownership and `allowedDevices` are enforced at registration and on every
    poll, and `doneRegex`/`errorRegex` are validated against catastrophic backtracking (ReDoS).
 3. **In-run verdict cache:** Repeated identical `(runId, tool, canonical args, taintSources,
    risk, privileged, secretPlaceAt)` allow-verdicts within the same run reuse the cached
@@ -93,9 +94,10 @@ the **Approval brain**:
   tries Boss's brain, Boss's backup brain, the requesting bot's brain and its backup brain,
   the owner's ready eligible harness accounts (Claude Code, Codex, Grok), and finally the run
   user's enabled API providers (always skipping Antigravity and signed-out accounts).
-- **Timeouts & FD hygiene:** Harness judge attempts time out at **20 seconds** with a 200 ms
-  post-kill stream-drain grace window and explicit stream cancellation/release to prevent
-  file-descriptor leaks; API judge calls time out at **30 seconds**.
+- **Timeouts, usage & FD hygiene:** Harness judge attempts time out at **20 seconds** with a
+  200 ms post-kill stream-drain grace window and explicit stream cancellation/release to
+  prevent file-descriptor leaks; API judge calls time out at **30 seconds**. When the Approval
+  brain fires, its lightweight token usage is recorded on the run.
 - **Strict fail-closed reply parsing:** The Approval brain must answer strictly with `ALLOW`
   or `DENY: <reason>`. Any trailing hedge (`however`, `unless`, `caveat`, `maybe`, `unsafe`,
   etc.) or injected command token after `ALLOW` is rejected as unclear. A malformed reply

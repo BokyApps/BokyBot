@@ -296,6 +296,16 @@ function contextBlock(
   ];
 }
 
+export interface JudgeUsageRecord {
+  readonly userId: UserId;
+  readonly runId?: RunId | undefined;
+  readonly model: string;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cachedInputTokens?: number | undefined;
+  readonly costUsd?: number | undefined;
+}
+
 export function createModelJudge(options: {
   provider: (bot: Bot, userId: UserId) => ResolvedModel | null;
   timeoutMs?: number;
@@ -305,6 +315,7 @@ export function createModelJudge(options: {
     detail: { fallback: JudgeVerdict["verdict"] } | undefined,
     action: { tool: string; botId: Bot["id"] },
   ) => void;
+  onUsage?: (record: JudgeUsageRecord) => void;
 }): Judge {
   return async (input) => {
     const action = { tool: input.tool, botId: input.bot.id };
@@ -384,6 +395,10 @@ export function createModelJudge(options: {
       let started = false;
       let text = "";
       let doneReason: LlmFinishReason | null = null;
+      let inTok = 0;
+      let outTok = 0;
+      let cachedTok = 0;
+      let costUsd: number | undefined;
       try {
         for await (const e of model.llm.stream({
           model: model.model,
@@ -405,6 +420,19 @@ export function createModelJudge(options: {
             started = true;
             text += e.text;
             if (text.length > MAX_REPLY) return { kind: "unclear" };
+          } else if (e.type === "usage") {
+            inTok += Math.max(0, Math.trunc(e.inputTokens));
+            outTok += Math.max(0, Math.trunc(e.outputTokens));
+            if (e.cachedInputTokens) {
+              cachedTok += Math.max(0, Math.trunc(e.cachedInputTokens));
+            }
+            if (
+              typeof e.costUsd === "number" &&
+              Number.isFinite(e.costUsd) &&
+              e.costUsd >= 0
+            ) {
+              costUsd = (costUsd ?? 0) + e.costUsd;
+            }
           } else if (e.type === "tool_call") {
             return { kind: "unclear" };
           } else if (e.type === "error") {
@@ -423,6 +451,22 @@ export function createModelJudge(options: {
         }
       } catch {
         return started ? { kind: "unclear" } : { kind: "unavailable" };
+      } finally {
+        if (options.onUsage && (inTok > 0 || outTok > 0)) {
+          try {
+            options.onUsage({
+              userId: input.userId,
+              ...(input.runId !== undefined ? { runId: input.runId } : {}),
+              model: model.model,
+              inputTokens: inTok,
+              outputTokens: outTok,
+              ...(cachedTok > 0 ? { cachedInputTokens: cachedTok } : {}),
+              ...(costUsd !== undefined ? { costUsd } : {}),
+            });
+          } catch {
+            // Lightweight telemetry must never disrupt approval verdicts.
+          }
+        }
       }
 
       if (doneReason === "length" || doneReason === "tool_calls") {

@@ -130,6 +130,16 @@ export const ComputerUseUsage = z.object({
 export type ComputerUseUsage = z.infer<typeof ComputerUseUsage>;
 export const ComputerUseUsageSchema = ComputerUseUsage;
 
+export const UtilityUsage = z.object({
+  calls: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative().optional(),
+  costUsd: z.number().nonnegative().optional(),
+});
+export type UtilityUsage = z.infer<typeof UtilityUsage>;
+export const UtilityUsageSchema = UtilityUsage;
+
 export const Usage = z.object({
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
@@ -138,6 +148,8 @@ export const Usage = z.object({
   cacheWriteInputTokens: z.number().int().nonnegative().optional(),
   costUsd: z.number().nonnegative().optional(),
   computerUse: ComputerUseUsageSchema.optional(),
+  approvalJudge: UtilityUsageSchema.optional(),
+  watchdog: UtilityUsageSchema.optional(),
 });
 export type Usage = z.infer<typeof Usage>;
 export const UsageSchema = Usage;

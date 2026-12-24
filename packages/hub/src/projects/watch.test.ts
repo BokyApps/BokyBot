@@ -3,11 +3,14 @@ import type {
   Bot,
   ConversationId,
   DeviceId,
-  MessageId,
   RunId,
   TaskCheckinWatchState,
 } from "@bokybot/protocol";
-import { MAX_TASK_CHECKINS } from "@bokybot/protocol";
+import {
+  MAX_COORDINATOR_CHECKINS,
+  MAX_TASK_CHECKINS,
+  newId,
+} from "@bokybot/protocol";
 import {
   memoryStorage,
   seedTenant,
@@ -24,6 +27,7 @@ import {
   detectStatusDirective,
   evaluateCommandWatchPoll,
   evaluateT3WatchPoll,
+  evaluateTasksWatch,
   isReadOnlyWatchProbeCommand,
   parseT3ThreadShowOutput,
   type WatchCommandOutput,
@@ -84,8 +88,8 @@ function makeWatchHarness(options?: {
           tainted: taskOrigin?.tainted,
           taintSources: taskOrigin?.taintSources,
         });
-        const runId = `run_w_${sentPrompts.length}` as RunId;
-        const messageId = `msg_w_${sentPrompts.length}` as MessageId;
+        const runId = newId("run");
+        const messageId = newId("message");
         return {
           conversationId,
           messageId,
@@ -787,7 +791,365 @@ describe("TaskService deterministic watch integration & restart persistence", ()
       "Watch triggered: max_wait_expired",
     );
     expect(h.sentPrompts[0]?.text).toContain(
-      `[Check-in 1/${MAX_TASK_CHECKINS}`,
+      `[Check-in 1/${MAX_COORDINATOR_CHECKINS}`,
     );
+  });
+
+  test("event-driven kind:tasks watch wakes immediately on all_settled, any_settled, child_failed, child_needs_approval, and already-settled children at 0 polling tokens", async () => {
+    let commandCalls = 0;
+    const h = makeWatchHarness({
+      onCommand: async () => {
+        commandCalls++;
+        return { ok: true, output: "", exitCode: 0 };
+      },
+    });
+    const u = h.user.id;
+    const actor = { kind: "bot" as const, botId: h.bot.id };
+
+    const parent = await h.service.createTask(
+      u,
+      { kind: "user" },
+      { title: "Coordinator", prompt: "Coordinate workers", botId: h.bot.id },
+    );
+    const c1 = await h.service.createTask(u, actor, {
+      title: "Worker 1",
+      prompt: "Slice 1",
+      botId: h.bot.id,
+      sourceConversationId: parent.conversationId,
+    });
+    const c2 = await h.service.createTask(u, actor, {
+      title: "Worker 2",
+      prompt: "Slice 2",
+      botId: h.bot.id,
+      sourceConversationId: parent.conversationId,
+    });
+
+    // Mark parent's initial run succeeded (still working while waiting on children).
+    const markParentIdle = (runId: RunId) => {
+      h.service.onRunEvent({
+        type: "run.finished",
+        data: {
+          run: {
+            id: runId,
+            userId: u,
+            conversationId: parent.conversationId,
+            botId: h.bot.id,
+            trigger: "task",
+            status: "succeeded",
+            tainted: false,
+            taintSources: [],
+            startedAt: h.now(),
+            finishedAt: h.now(),
+          },
+        },
+      });
+    };
+    h.service.scheduleCheckin(u, actor, {
+      taskId: parent.id,
+      delayMs: 300_000,
+      note: "Wait for both workers",
+      watch: { kind: "tasks", taskIds: [c1.id, c2.id], mode: "all_settled" },
+    });
+    const parentRunId1 = parent.lastRunId;
+    if (!parentRunId1) throw new Error("missing parentRunId1");
+    markParentIdle(parentRunId1);
+    h.sentPrompts.length = 0;
+
+    // Self-watch is rejected.
+    expect(() =>
+      h.service.scheduleCheckin(u, actor, {
+        taskId: parent.id,
+        watch: { kind: "tasks", taskIds: [parent.id] },
+      }),
+    ).toThrow(/cannot watch itself/i);
+
+    // Settling only c1 keeps parent asleep (0 prompts, 0 shell probes).
+    h.service.updateTask(u, actor, { taskId: c1.id, state: "settled" });
+    await Bun.sleep(15);
+    expect(h.sentPrompts).toEqual([]);
+    expect(commandCalls).toBe(0);
+
+    // Settling c2 wakes coordinator IMMEDIATELY via Hub event without needing tick()!
+    h.service.updateTask(u, actor, { taskId: c2.id, state: "settled" });
+    await Bun.sleep(20);
+    expect(h.sentPrompts).toHaveLength(1);
+    expect(h.sentPrompts[0]?.text).toContain(
+      "Watch triggered: tasks_all_settled",
+    );
+    expect(h.sentPrompts[0]?.text).toContain(
+      "event-driven wake: 0 polling tokens",
+    );
+    expect(commandCalls).toBe(0);
+
+    // Immediate wakeup when a child needs approval (via onTaskStateHint)!
+    const c3 = await h.service.createTask(u, actor, {
+      title: "Worker 3",
+      prompt: "Slice 3",
+      botId: h.bot.id,
+      sourceConversationId: parent.conversationId,
+    });
+    const parentRunId2 = h.service.getTask(u, actor, parent.id).lastRunId;
+    if (!parentRunId2) throw new Error("missing parentRunId2");
+    h.service.scheduleCheckin(u, actor, {
+      taskId: parent.id,
+      note: "Watch worker 3",
+      watch: { kind: "tasks", taskIds: [c3.id], mode: "all_settled" },
+    });
+    markParentIdle(parentRunId2);
+    h.sentPrompts.length = 0;
+
+    const c3RunId = c3.lastRunId;
+    if (!c3RunId) throw new Error("missing c3 runId");
+    h.storage.runs.create(u, {
+      id: c3RunId,
+      conversationId: c3.conversationId,
+      botId: h.bot.id,
+      trigger: "task",
+      status: "awaiting_approval",
+      startedAt: h.now(),
+    });
+    const approval = h.storage.approvals.create(u, {
+      id: newId("approval"),
+      runId: c3RunId,
+      conversationId: c3.conversationId,
+      callId: newId("toolCall"),
+      tool: "shell",
+      args: { command: "rm -rf /tmp/x" },
+      argsHash: `sha256:${"0".repeat(64)}`,
+      risk: "destructive",
+      reason: "policy",
+      summary: "Remove temp dir",
+      status: "pending",
+      createdAt: h.now(),
+      expiresAt: h.now() + 60_000,
+    });
+    h.service.onTaskStateHint({
+      type: "approval.requested",
+      data: { approval },
+    });
+    await Bun.sleep(20);
+    expect(h.sentPrompts).toHaveLength(1);
+    expect(h.sentPrompts[0]?.text).toContain(
+      "Watch triggered: child_needs_approval",
+    );
+
+    // Lost-wakeup prevention: watching an already-settled child wakes on next microtask.
+    const parentRunId3 = h.service.getTask(u, actor, parent.id).lastRunId;
+    if (!parentRunId3) throw new Error("missing parent runId3");
+    h.service.scheduleCheckin(u, actor, {
+      taskId: parent.id,
+      watch: { kind: "tasks", taskIds: [c1.id], mode: "all_settled" },
+    });
+    markParentIdle(parentRunId3);
+    h.sentPrompts.length = 0;
+    // Re-arming after idle wakes immediately on microtask because c1 is already settled.
+    h.service.scheduleCheckin(u, actor, {
+      taskId: parent.id,
+      watch: { kind: "tasks", taskIds: [c1.id], mode: "all_settled" },
+    });
+    await Bun.sleep(25);
+    expect(h.sentPrompts).toHaveLength(1);
+    expect(h.sentPrompts[0]?.text).toContain(
+      "Watch triggered: tasks_all_settled",
+    );
+  });
+
+  test("coordinator check-in ceiling allows >12 supervised wakes up to MAX_COORDINATOR_CHECKINS (40) while plain workers cap at 12", async () => {
+    const h = makeWatchHarness();
+    const u = h.user.id;
+    const actor = { kind: "bot" as const, botId: h.bot.id };
+
+    const worker = await h.service.createTask(
+      u,
+      { kind: "user" },
+      { title: "Worker", prompt: "Do work", botId: h.bot.id },
+    );
+    // Simulate 12 plain check-ins on a non-coordinator worker -> 13th plain timer check-in fails.
+    h.storage.db
+      .query("UPDATE tasks SET checkin_count = ? WHERE id = ?")
+      .run(MAX_TASK_CHECKINS, worker.id);
+    expect(() =>
+      h.service.scheduleCheckin(u, actor, {
+        taskId: worker.id,
+        delayMs: 60_000,
+        note: "Poll again",
+      }),
+    ).toThrow(/Maximum automatic check-ins reached/i);
+
+    // Coordinator task (has child task) CAN schedule past 12 up to MAX_COORDINATOR_CHECKINS (40), then caps at 40!
+    const coord = await h.service.createTask(
+      u,
+      { kind: "user" },
+      { title: "Coordinator", prompt: "Supervise", botId: h.bot.id },
+    );
+    const child = await h.service.createTask(u, actor, {
+      title: "Child",
+      prompt: "Subtask",
+      botId: h.bot.id,
+      sourceConversationId: coord.conversationId,
+    });
+    h.storage.db
+      .query("UPDATE tasks SET checkin_count = ? WHERE id = ?")
+      .run(MAX_TASK_CHECKINS, coord.id);
+    const scheduled = h.service.scheduleCheckin(u, actor, {
+      taskId: coord.id,
+      note: "Supervise child",
+      watch: { kind: "tasks", taskIds: [child.id] },
+    });
+    expect(scheduled.checkinWatch?.spec.kind).toBe("tasks");
+
+    // At MAX_COORDINATOR_CHECKINS (40), runaway safety stops further check-ins.
+    h.storage.db
+      .query("UPDATE tasks SET checkin_count = ? WHERE id = ?")
+      .run(MAX_COORDINATOR_CHECKINS, coord.id);
+    expect(() =>
+      h.service.scheduleCheckin(u, actor, {
+        taskId: coord.id,
+        watch: { kind: "tasks", taskIds: [child.id] },
+      }),
+    ).toThrow(/Maximum automatic check-ins reached/i);
+  });
+
+  test("evaluateTasksWatch pure logic handles child_failed, child_stalled, any_settled, and max_wait_expired", () => {
+    const id1 = newId("task");
+    const id2 = newId("task");
+    const state: TaskCheckinWatchState = {
+      version: 1,
+      spec: {
+        kind: "tasks",
+        taskIds: [id1, id2],
+        mode: "all_settled",
+      },
+      pollIntervalMs: 300_000,
+      startedAt: 1_000,
+      maxWaitAt: 10_000,
+      pollCount: 0,
+      nudgesSent: 0,
+      consecutiveProbeErrors: 0,
+    };
+
+    expect(
+      evaluateTasksWatch({
+        state,
+        now: 5_000,
+        children: [
+          {
+            id: id1,
+            title: "A",
+            exists: true,
+            state: "working",
+            lastRunStatus: "running",
+          },
+          {
+            id: id2,
+            title: "B",
+            exists: true,
+            state: "settled",
+            outcome: "not_completed",
+          },
+        ],
+      }),
+    ).toMatchObject({ action: "wake", reason: "child_failed" });
+
+    expect(
+      evaluateTasksWatch({
+        state,
+        now: 5_000,
+        children: [
+          {
+            id: id1,
+            title: "A",
+            exists: true,
+            state: "working",
+            liveState: "stalled",
+          },
+          {
+            id: id2,
+            title: "B",
+            exists: true,
+            state: "working",
+            lastRunStatus: "running",
+          },
+        ],
+      }),
+    ).toMatchObject({ action: "wake", reason: "child_stalled" });
+
+    expect(
+      evaluateTasksWatch({
+        state: {
+          ...state,
+          spec: { kind: "tasks", taskIds: [id1, id2], mode: "any_settled" },
+        },
+        now: 5_000,
+        children: [
+          {
+            id: id1,
+            title: "A",
+            exists: true,
+            state: "settled",
+            outcome: "completed",
+          },
+          {
+            id: id2,
+            title: "B",
+            exists: true,
+            state: "working",
+            lastRunStatus: "running",
+          },
+        ],
+      }),
+    ).toMatchObject({ action: "wake", reason: "tasks_any_settled" });
+
+    expect(
+      evaluateTasksWatch({
+        state,
+        now: 10_000,
+        children: [
+          {
+            id: id1,
+            title: "A",
+            exists: true,
+            state: "working",
+            lastRunStatus: "running",
+          },
+          {
+            id: id2,
+            title: "B",
+            exists: true,
+            state: "working",
+            lastRunStatus: "running",
+          },
+        ],
+      }),
+    ).toMatchObject({ action: "wake", reason: "max_wait_expired" });
+
+    // Security invariant (INV-10): tainted child or child detail propagates taintedOutput: true.
+    expect(
+      evaluateTasksWatch({
+        state,
+        now: 5_000,
+        children: [
+          {
+            id: id1,
+            title: "A",
+            exists: true,
+            state: "settled",
+            outcome: "completed",
+            tainted: true,
+          },
+          {
+            id: id2,
+            title: "B",
+            exists: true,
+            state: "settled",
+            outcome: "completed",
+          },
+        ],
+      }),
+    ).toMatchObject({
+      action: "wake",
+      reason: "tasks_all_settled",
+      taintedOutput: true,
+    });
   });
 });

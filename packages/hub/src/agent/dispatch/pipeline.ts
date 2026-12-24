@@ -139,6 +139,7 @@ export interface ToolPipelineContext {
   requestPermission?: AgentLoopOptions["requestPermission"] | undefined;
   access?: RunAccess | undefined;
   taskId?: TaskId | undefined;
+  onToolProgress?: (() => void) | undefined;
   router: AgentLoopOptions["router"];
   browserHelp: AgentLoopOptions["browserHelp"] | undefined;
   desktopHelp: AgentLoopOptions["desktopHelp"] | undefined;
@@ -221,7 +222,38 @@ const SAFE_BATCH_META_KEYS = new Set([
   "wait",
   "waitTimeoutMs",
   "timeoutMs",
+  "timeoutSeconds",
 ]);
+
+export const DEFAULT_SHELL_CALL_TIMEOUT_MS = 300_000;
+export const DEFAULT_CODING_CLI_CALL_TIMEOUT_MS = 600_000;
+export const MAX_DEVICE_TOOL_CALL_TIMEOUT_MS = 1_800_000;
+
+export function resolveDeviceToolTimeoutMs(
+  toolName: string,
+  args: Record<string, unknown>,
+  askTimeoutMs?: number,
+): number | undefined {
+  if (askTimeoutMs !== undefined) return askTimeoutMs;
+  if (toolName === "shell" || toolName === "coding_cli") {
+    const rawMs =
+      typeof args.timeoutMs === "number" &&
+      Number.isSafeInteger(args.timeoutMs) &&
+      args.timeoutMs > 0
+        ? args.timeoutMs
+        : typeof args.timeoutSeconds === "number" &&
+            Number.isSafeInteger(args.timeoutSeconds) &&
+            args.timeoutSeconds > 0
+          ? args.timeoutSeconds * 1000
+          : undefined;
+    const fallback =
+      toolName === "coding_cli"
+        ? DEFAULT_CODING_CLI_CALL_TIMEOUT_MS
+        : DEFAULT_SHELL_CALL_TIMEOUT_MS;
+    return Math.min(rawMs ?? fallback, MAX_DEVICE_TOOL_CALL_TIMEOUT_MS);
+  }
+  return undefined;
+}
 const SAFE_BATCH_HANDLE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
 /**
@@ -1074,6 +1106,11 @@ export function createToolExecutionPipeline(
           }
           cuPhase = false;
         }
+        const effectiveTimeoutMs = resolveDeviceToolTimeoutMs(
+          spec.name,
+          outboundArgs,
+          askTimeoutMs,
+        );
         dispatched = taint(
           await ctx.router.call({
             userId,
@@ -1085,7 +1122,16 @@ export function createToolExecutionPipeline(
             tool: spec.name,
             args: outboundArgs,
             risk: spec.risk,
-            ...(askTimeoutMs !== undefined ? { timeoutMs: askTimeoutMs } : {}),
+            ...(effectiveTimeoutMs !== undefined
+              ? { timeoutMs: effectiveTimeoutMs }
+              : {}),
+            ...(ctx.onToolProgress
+              ? {
+                  onProgress: () => {
+                    ctx.onToolProgress?.();
+                  },
+                }
+              : {}),
             botId: bot.id,
             signal,
             callId,

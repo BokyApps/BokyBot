@@ -919,9 +919,15 @@ export function createApprovals(options: ApprovalsOptions) {
         };
       }
     }
+    const isSelfSafeCheckinWatch =
+      call.args.watch === undefined ||
+      (typeof call.args.watch === "object" &&
+        call.args.watch !== null &&
+        !Array.isArray(call.args.watch) &&
+        (call.args.watch as { kind?: unknown }).kind === "tasks");
     if (
       call.tool.name === "task_checkin" &&
-      call.args.watch === undefined &&
+      isSelfSafeCheckinWatch &&
       call.deviceId === undefined &&
       !call.tool.targetable &&
       risk === "write" &&

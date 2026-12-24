@@ -109,4 +109,89 @@ describe("runs.abortOrphaned", () => {
       ),
     ).toEqual([]);
   });
+
+  test("recordUsage persists per-turn usage monotonically, recordUtilityUsage tracks judge/watchdog calls, and abortOrphaned reconciles transcript usage", () => {
+    const { storage, alice } = setup();
+    const run = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: alice.conversation.id,
+      botId: alice.bot.id,
+      trigger: "task",
+      status: "running",
+      startedAt: T0,
+    });
+
+    // Per-turn incremental persistence
+    storage.runs.recordUsage(alice.user.id, run.id, {
+      inputTokens: 12_000,
+      outputTokens: 400,
+      cachedInputTokens: 3_000,
+    });
+    // Record Approval brain judge & 5-minute watchdog auxiliary calls
+    storage.runs.recordUtilityUsage(alice.user.id, run.id, "approvalJudge", {
+      inputTokens: 250,
+      outputTokens: 15,
+      cachedInputTokens: 100,
+    });
+    storage.runs.recordUtilityUsage(alice.user.id, run.id, "watchdog", {
+      inputTokens: 500,
+      outputTokens: 25,
+    });
+    // Stale lower turn update must NOT regress main tokens or clobber utility usage
+    storage.runs.recordUsage(alice.user.id, run.id, {
+      inputTokens: 10_000,
+      outputTokens: 600,
+      cachedInputTokens: 2_000,
+    });
+
+    const mid = storage.runs.get(alice.user.id, run.id);
+    expect(mid?.usage).toEqual({
+      inputTokens: 12_000,
+      outputTokens: 600,
+      cachedInputTokens: 3_000,
+      approvalJudge: {
+        calls: 1,
+        inputTokens: 250,
+        outputTokens: 15,
+        cachedInputTokens: 100,
+      },
+      watchdog: {
+        calls: 1,
+        inputTokens: 500,
+        outputTokens: 25,
+      },
+    });
+
+    // Hub restart orphan sweep reconciles higher transcript usage without losing utility usage
+    const ended = storage.runs.abortOrphaned(
+      T0 + 50,
+      ERROR,
+      (r) => r.id === run.id,
+      "user_stopped",
+      () => ({
+        inputTokens: 25_000,
+        outputTokens: 1_100,
+        cachedInputTokens: 14_000,
+      }),
+    );
+    expect(ended).toHaveLength(1);
+    expect(ended[0]?.usage).toEqual({
+      inputTokens: 25_000,
+      outputTokens: 1_100,
+      cachedInputTokens: 14_000,
+      approvalJudge: {
+        calls: 1,
+        inputTokens: 250,
+        outputTokens: 15,
+        cachedInputTokens: 100,
+      },
+      watchdog: {
+        calls: 1,
+        inputTokens: 500,
+        outputTokens: 25,
+      },
+    });
+    const persisted = storage.runs.get(alice.user.id, run.id);
+    expect(persisted?.usage).toEqual(ended[0]?.usage);
+  });
 });

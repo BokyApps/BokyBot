@@ -582,6 +582,28 @@ export function tasksRepo(db: Database) {
         .all()
         .map(rowToTask);
     },
+    /** True when this task's conversation has spawned at least one child background task. */
+    hasChildTasks(
+      userId: UserId,
+      sourceConversationId: ConversationId,
+    ): boolean {
+      return (
+        (db
+          .query<{ n: number }, [string, string]>(
+            "SELECT EXISTS (SELECT 1 FROM tasks WHERE user_id = ?1 AND source_conversation_id = ?2) AS n",
+          )
+          .get(userId, sourceConversationId)?.n ?? 0) === 1
+      );
+    },
+    /** Lists all working tasks currently awaiting a native event-driven `kind: "tasks"` watch. */
+    workingWithTasksWatch(): Task[] {
+      return db
+        .query<TaskRow, []>(
+          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE state = 'working' AND checkin_watch IS NOT NULL AND json_extract(checkin_watch, '$.spec.kind') = 'tasks' ORDER BY updated_at ASC, id ASC",
+        )
+        .all()
+        .map(rowToTask);
+    },
     hasCompletedToolCall(userId: UserId, runId: RunId): boolean {
       return (
         (db
