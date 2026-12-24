@@ -127,6 +127,7 @@ import {
   resolveMaxConcurrentTasks,
   TASK_QUEUE_AGING_STEP_MS,
 } from "./queue.ts";
+import { checkTaskReadability } from "./readability-guard.ts";
 import { type QueuedTaskKind, type QueuedTaskMeta, tasksRepo } from "./repo.ts";
 import { validateSafeRegex } from "./safe-regex.ts";
 import {
@@ -348,6 +349,8 @@ export interface UpdateTaskInput {
   lane?: TaskLane | undefined;
   /** Bot-only escape hatch for documented non-code tasks that ran a git merge without tests. */
   skipIntegrationCheck?: boolean | undefined;
+  /** Bot-only escape hatch for documented generated/fixture exceptions to the readability guard. */
+  skipReadabilityCheck?: boolean | undefined;
 }
 export interface CancelTaskResult {
   task: Task;
@@ -1943,16 +1946,25 @@ export function createProjectService(options: TaskServiceOptions) {
         actor.kind === "bot" &&
         resolvedState === "settled" &&
         nextOutcome !== "not_completed" &&
-        input.skipIntegrationCheck !== true
+        (input.skipIntegrationCheck !== true ||
+          input.skipReadabilityCheck !== true)
       ) {
         const { rows: steps } = repo.recentConversationTraceSteps(
           userId,
           current.conversationId,
           200,
         );
-        const guard = checkPostMergeIntegration(steps);
-        if (guard.blocked && guard.reason) {
-          throw new RpcError(ErrorCode.Conflict, guard.reason);
+        if (input.skipIntegrationCheck !== true) {
+          const guard = checkPostMergeIntegration(steps);
+          if (guard.blocked && guard.reason) {
+            throw new RpcError(ErrorCode.Conflict, guard.reason);
+          }
+        }
+        if (input.skipReadabilityCheck !== true) {
+          const readability = checkTaskReadability(steps);
+          if (readability.blocked && readability.reason) {
+            throw new RpcError(ErrorCode.Conflict, readability.reason);
+          }
         }
       }
       const next: Task = {

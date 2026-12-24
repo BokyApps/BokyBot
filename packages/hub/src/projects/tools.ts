@@ -200,12 +200,13 @@ export const taskHandoffDef = defineTool({
 export const taskSettleDef = defineTool({
   name: "task_settle",
   description:
-    "Settle a background task (default, state: 'settled') to stop runs/approvals/check-ins, or reopen/keep it open (state: 'working'). Set outcome: 'not_completed' when you cannot finish the task due to a blocker, missing tool/permission, refusal, or unsupported environment so it is delivered as 'Task could not be completed:' instead of 'Task completed:'. After merging multi-worker branches, a real cross-slice import/typecheck/build/test pass must succeed before settling (pass skipIntegrationCheck: true only for documented non-code exceptions). Omit taskId inside a task thread.",
+    "Settle a background task (default, state: 'settled') to stop runs/approvals/check-ins, or reopen/keep it open (state: 'working'). Set outcome: 'not_completed' when you cannot finish the task due to a blocker, missing tool/permission, refusal, or unsupported environment so it is delivered as 'Task could not be completed:' instead of 'Task completed:'. After merging multi-worker branches, a real cross-slice import/typecheck/build/test pass must succeed before settling (pass skipIntegrationCheck: true only for documented non-code exceptions). Coding tasks are also checked deterministically for flattened mega-lines and crammed multi-statement lines before settling (pass skipReadabilityCheck: true only for documented generated/fixture exceptions). Omit taskId inside a task thread.",
   params: z.object({
     taskId: TaskId.optional(),
     state: TaskState.optional(),
     outcome: TaskOutcome.optional(),
     skipIntegrationCheck: z.boolean().optional(),
+    skipReadabilityCheck: z.boolean().optional(),
   }),
   targetable: false,
   risk: "write",
@@ -862,6 +863,9 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                     : {}),
                   ...(args.skipIntegrationCheck === true
                     ? { skipIntegrationCheck: true }
+                    : {}),
+                  ...(args.skipReadabilityCheck === true
+                    ? { skipReadabilityCheck: true }
                     : {}),
                 },
                 ctx.runId && ctx.conversationId

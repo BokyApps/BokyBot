@@ -39,6 +39,7 @@ import { effectiveCommandRisk } from "../../approvals/shell-risk.ts";
 import type { Logger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
 import { type ToolResult, ToolRouteError } from "../../nodes/router.ts";
+import { formatWriteReadabilityWarning } from "../../projects/readability-guard.ts";
 import type { LlmToolCall } from "../../providers/index.ts";
 import {
   callSources,
@@ -1456,6 +1457,10 @@ export function createToolExecutionPipeline(
     const groundingNote = rawGroundingNote
       ? masked(ctx.untrustedText(masked(rawGroundingNote), found))
       : "";
+    const readabilityWarning =
+      wroteFile && result.status === "ok"
+        ? formatWriteReadabilityWarning(spec.name, valid.args)
+        : "";
     const cuUsageLine =
       callCuUsage && callCuUsage.calls > 0
         ? formatComputerUseUsageLine(
@@ -1466,8 +1471,11 @@ export function createToolExecutionPipeline(
     const bodyWithGrounding = groundingNote
       ? `${cleaned}\n${groundingNote}`
       : cleaned;
-    const output = cuUsageLine
-      ? `${clip(bodyWithGrounding, Math.max(0, LIMITS.toolOutput - cuUsageLine.length - 1))}\n${cuUsageLine}`
+    const footerLines = [readabilityWarning, cuUsageLine]
+      .filter(Boolean)
+      .join("\n");
+    const output = footerLines
+      ? `${clip(bodyWithGrounding, Math.max(0, LIMITS.toolOutput - footerLines.length - 1))}\n${footerLines}`
       : clip(bodyWithGrounding, LIMITS.toolOutput);
     if (spec.name.startsWith("terminal_") && !confined) {
       ctx.terminalSessions?.observe({
@@ -1510,8 +1518,8 @@ export function createToolExecutionPipeline(
       callCuUsage && callCuUsage.calls > 0
         ? { inputTokens: 0, outputTokens: 0, computerUse: callCuUsage }
         : undefined;
-    const bodyClipped = cuUsageLine
-      ? output.length < bodyWithGrounding.length + 1 + cuUsageLine.length
+    const bodyClipped = footerLines
+      ? output.length < bodyWithGrounding.length + 1 + footerLines.length
       : output.length < bodyWithGrounding.length;
     ctx.putStep({
       id: newId("traceStep"),

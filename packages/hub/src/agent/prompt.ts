@@ -211,6 +211,15 @@ function tasksSection(
       has("task_settle")
         ? `Finishing this turn with your final reply automatically settles the task (or you may call ${name("task_settle")} explicitly when done). When you cannot finish the task because of a blocker, missing tool/permission, refusal, or unsupported environment, settle it with ${name("task_settle")} using outcome: "not_completed" before your final reply so the Hub delivers it as "Task could not be completed:" instead of "Task completed:". Only call ${name("task_settle")} with state: "working" when genuinely blocked waiting on the user to answer or confirm something.`
         : "Finishing this turn with your final reply automatically settles the task.",
+      ...(has("files_write") ||
+      has("files_edit") ||
+      has("shell") ||
+      has("sandbox") ||
+      has("coding_cli")
+        ? [
+            "CODE READABILITY GATE: When writing or refactoring code/templates, keep clean, idiomatic multi-line formatting — never cram multiple statements onto one line (`;`-chained statements, compressed nested ternaries, collapsed `if`/`for` one-liners) or collapse HTML/JSX/CSS/JS onto mega-lines to chase line counts. Reduce code only through structural simplification (never whitespace compression), and run formatters/linters across every touched file type (including HTML templates, JS, CSS, TS, and Python) before settling.",
+          ]
+        : []),
       taskContext.allowSwarm
         ? "Swarm mode is enabled for this brain: you may spawn multiple parallel subagents when helpful to divide independent work. POST-MERGE INTEGRATION GATE: Whenever you merge parallel worker branches/worktrees (git merge/cherry-pick/rebase), ALWAYS run a real cross-slice import/typecheck/build/test integration pass on the merged tree (syntax-only `node --check` is NOT sufficient because it misses cross-slice ESM export mismatches) before calling task_settle or handing off."
         : "Single-subagent mode is active for this brain: swarms are disabled and you may use at most one subagent in this run; otherwise do the work directly.",

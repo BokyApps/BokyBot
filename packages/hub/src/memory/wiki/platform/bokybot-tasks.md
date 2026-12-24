@@ -51,8 +51,12 @@ recurring **Routines** and one-off **Scheduled** tasks.
 - `task_cancel` — stops a running, queued, approval-paused, or check-in-waiting task and
   clears pending approvals, check-ins, and queued follow-ups.
 - `task_settle` — marks a task `settled` (with `outcome: "completed"` or `"not_completed"`),
-  or keeps/reopens it as `working` when waiting on the user. For multi-worker tasks that
-  merged branches, completing a task runs a built-in post-merge integration check guard.
+  or keeps/reopens it as `working` when waiting on the user. Completing a task runs built-in
+  zero-token verification guards: a post-merge integration check guard for merged multi-worker
+  branches (`skipIntegrationCheck: true` for documented non-code exceptions) and a code
+  readability guard checking newly added/modified source and template lines for flattened
+  mega-lines and crammed multi-statement lines (`skipReadabilityCheck: true` for documented
+  generated/fixture exceptions).
 
 ## Check-ins, deterministic watches, session reuse, and prompt caching
 
@@ -147,6 +151,16 @@ watched supervision tasks) and ends its turn:
   real passing integration pass (typecheck, build, test suite, or cross-slice runtime import
   check — never syntax-only `node --check`) ran after the final merge, catching cross-slice
   export mismatches before handoff.
+- **Code readability gate (zero-token diff guard):** When a coding task writes or edits
+  source or template files, BokyBot runs a fast, deterministic (0-token) readability audit
+  on newly added/modified lines — surfacing an immediate `[readability warning]` on
+  `files_write` / `files_edit` and blocking `task_settle` (`completed`) if unresolved
+  flattened HTML/JSX/CSS mega-lines, crammed `;`-chained multi-statement lines, or densely
+  packed golfed code lines remain. It automatically ignores non-coding tasks, lockfiles,
+  data/JSON/SQL/doc files, minified/generated/vendor files, snapshots, fixtures, SVG paths,
+  data URIs, and long URLs, and clears findings as soon as the worker unpacks the lines or
+  runs formatters covering those file types (`skipReadabilityCheck: true` is available only
+  for documented generated/fixture exceptions).
 
 ## Self-healing error recovery and Backup Brain failover
 

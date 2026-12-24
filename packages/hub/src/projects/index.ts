@@ -60,6 +60,18 @@ export {
   type TaskLaneCaps,
 } from "./queue.ts";
 export {
+  type AuditedLine,
+  auditAddedLines,
+  auditFileContent,
+  auditUnifiedDiff,
+  checkTaskReadability,
+  classifyAuditedFile,
+  formatWriteReadabilityWarning,
+  type ReadabilityFinding,
+  type ReadabilityGuardResult,
+  type ReadabilityRule,
+} from "./readability-guard.ts";
+export {
   type EnqueueTaskInput,
   hasPendingInteractive,
   type QueuedTaskKind,

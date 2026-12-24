@@ -93,6 +93,7 @@ Every orchestration pass follows six disciplined stages:
 | --- | --- |
 | Active threads accounted for | `t3 thread list --project <id-or-path> --json` shows `settled: true` for every completed or abandoned thread; no stray Advisor or Committee threads left open |
 | Real diff & tests verified | Checked `git status -sb`, `git diff`, and project check/test exit codes directly in the worktree — never trusted `status: "idle"` alone |
+| Readability & formatting clean | Verified no crammed `;`-chained statements, nested ternary golf, or flattened HTML/JSX/CSS/JS mega-lines in the diff, and ran formatters/linters across every touched file type |
 | Clean staging integration | Feature branch merged cleanly into `staging/live-test`; `main` untouched until explicit user approval |
 | Safe live deploy (BokyBot repo) | Built from `staging/live-test`, rolled over via `cutover-podman.sh --detach --delay 5` with rollback tag, and confirmed `/healthz` returns 200 |
 | Worktrees, branches & tasks pruned | Removed merged worktrees (`git worktree remove` + `git worktree prune`), deleted merged local branches (`git branch -d`), and settled completed Hub background tasks |

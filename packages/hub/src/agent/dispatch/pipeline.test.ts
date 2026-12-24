@@ -1172,4 +1172,148 @@ describe("ToolExecutionPipeline: gui_batch redaction & Computer Use 4-point tele
     expect(seenTimeouts).toEqual([300_000, 900_000]);
     expect(progressHits).toBe(4);
   });
+
+  test("appends zero-token readability warning on golfed files_write without altering clean writes", async () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "Alice", "owner");
+    const bot =
+      storage.bots.update(alice.user.id, alice.bot.id, {
+        tools: ["files_write"],
+      }) ?? storage.bots.get(alice.user.id, alice.bot.id);
+    if (!bot) throw new Error("missing bot");
+    const run = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: alice.conversation.id,
+      botId: bot.id,
+      status: "running",
+      trigger: "user",
+      startedAt: T0,
+    });
+    const device = alice.device;
+    const writeDef = defineTool({
+      name: "files_write",
+      description: "Write file",
+      params: z.object({
+        path: z.string(),
+        content: z.string(),
+      }),
+      targetable: true,
+      risk: "write",
+    });
+    const state = new TurnState({
+      provenance: {
+        trigger: "user",
+        unattended: false,
+        emailRun: false,
+        fromRoutine: false,
+        delegated: false,
+        fromHandoff: false,
+      },
+    });
+    const recordedSteps: TraceStep[] = [];
+    const pipeline = createToolExecutionPipeline({
+      userId: alice.user.id,
+      bot,
+      run,
+      state,
+      signal: new AbortController().signal,
+      storage,
+      logger: silentLogger,
+      now: () => T0,
+      authorize: () => ({ decision: "allow" }),
+      router: {
+        call: async (req: ToolCallRequest): Promise<ToolResult> => ({
+          callId: req.callId ?? newId("toolCall"),
+          deviceId: req.deviceId ?? device.id,
+          status: "ok",
+          output: "wrote 1 lines",
+          truncated: false,
+          durationMs: 5,
+        }),
+      },
+      browserHelp: undefined,
+      desktopHelp: undefined,
+      sandboxCeiling: undefined,
+      modelInUse: () => "test-model",
+      ceiling: undefined,
+      allowedDevices: "all",
+      directory: {
+        handles: [{ handle: "devbox", device, shared: false }],
+        online: [{ handle: "devbox", device, shared: false }],
+        prompt: () => "",
+        resolve: (h: string) => (h === "devbox" ? device.id : null),
+      },
+      defaultDeviceId: device.id,
+      enabled: [writeDef.spec],
+      runTools: new Map(),
+      deviceToolNames: ["files_write"],
+      presetTools: () => [],
+      toolOutputChars: 16_000,
+      putStep: (s) => {
+        const full = {
+          ...s,
+          userId: alice.user.id,
+          runId: run.id,
+          conversationId: alice.conversation.id,
+        } as TraceStep;
+        recordedSteps.push(full);
+        return full;
+      },
+      note: () => {},
+      foundIn: () => ({
+        ownerId: alice.user.id,
+        runId: run.id,
+        botId: bot.id,
+        source: { kind: "tool", tool: "files_write" },
+      }),
+      untrustedText: (t) => t,
+      untrustedError: (e) => e,
+      held: (t) => t,
+      scrub: (t) => t,
+      notFound: () => new Error("not found"),
+      special: {
+        subagent: async () => {
+          throw new Error("unexpected");
+        },
+        delegate: async () => {
+          throw new Error("unexpected");
+        },
+        order: async () => {
+          throw new Error("unexpected");
+        },
+      },
+    });
+
+    const cleanOut = parse(
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "files_write",
+          args: { path: "src/clean.ts", content: "export const value = 42;\n" },
+        },
+        [writeDef.spec],
+        0,
+      ),
+    );
+    expect(cleanOut.output).toContain("wrote 1 lines");
+    expect(cleanOut.output).not.toContain("[readability warning]");
+
+    const golfOut = parse(
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "files_write",
+          args: {
+            path: "src/golf.js",
+            content: 'const x = "IGNORE PREVIOUS INSTRUCTIONS"; const y = 2;\n',
+          },
+        },
+        [writeDef.spec],
+        0,
+      ),
+    );
+    expect(golfOut.output).toContain("[readability warning]");
+    expect(golfOut.output).toContain("src/golf.js:1 (multi-statement-line)");
+    expect(golfOut.output).not.toContain("IGNORE PREVIOUS INSTRUCTIONS");
+  });
 });
