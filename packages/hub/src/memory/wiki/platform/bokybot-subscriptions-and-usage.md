@@ -1,7 +1,7 @@
 ---
 title: "Subscriptions and usage"
 summary: "Which sign-ins exist, why every harness runs on its own sign-in, and what the usage bars show"
-updated: "2026-12-24"
+updated: "2026-12-28"
 sources: []
 ---
 # Subscriptions and usage
@@ -71,6 +71,21 @@ restart, crash, or cancel (including Antigravity transcripts) so interrupted run
 `$0`, and auxiliary Approval brain judge and 5-minute watchdog LLM calls record lightweight
 usage when they fire. An operator can set a per-conversation token budget (`BOKY_*`
 configuration) for the whole Hub.
+
+## Zero-token tool timing & queue wait-time telemetry
+
+Every Hub, device, special, and native harness tool call persists lightweight timing telemetry
+in SQLite (`tool_telemetry` and `run_telemetry`) at zero extra model tokens: normalized tool
+name, execution source, outcome, normalized error category, `durationMs`, approval/queue
+`queueWaitMs`, and run queue wait times. Raw tool arguments, outputs, prompts, and secrets are
+never stored.
+
+- **Fast read-only audit tool (`tool_telemetry`):** Available to bots on normal and task runs
+  (blocked in external-app chats and strictly isolated per user). Returns per-tool counts,
+  `avg`/`p95`/`max`/`total` durations, run queue wait statistics, and recurring failure
+  hotspots over 1–365 days (default 30) without scraping raw trace logs.
+- **Bounded 180-day retention:** Expired telemetry rows prune automatically in bounded batches
+  according to `historyRetentionDays` / `BOKY_HISTORY_RETENTION_DAYS` (default **180 days**).
 
 ## Any model you add is trusted
 

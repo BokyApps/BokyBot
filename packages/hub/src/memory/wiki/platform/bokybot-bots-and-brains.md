@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "Bots, API and harness brains, live model discovery, per-task routing, subtask guardrails, swarms, and Backup Brain failover"
-updated: "2026-12-24"
+updated: "2026-12-28"
 sources: []
 ---
 # Bots and brains
@@ -250,6 +250,27 @@ person's, never the approval model's.
 Bots can work together: `delegate` hands a task to another bot and waits for its report,
 `order` asks another bot to act in its own chat with you, and a bot with `handoff` can pass a
 group conversation's turn to another participant.
+
+## Bundled skills and coding discipline
+
+- **Upgraded `deslop` (enabled by default on Coder):** Combines anti-golf readability cleanup
+  with **Adversarial Finder vs. Defender** verification before any deletion (checking configs,
+  entry points, build scripts, dynamic imports, and downstream installs), **"No number, no
+  theory"** measurement discipline, **Win Size + Risk** (`Low` / `Medium` / `High`) ranking,
+  the **2-empty-rounds stop rule**, cheap-model tiering via per-task routing, and strict
+  approval gates for auth, billing, migrations, bulk deletes, and merges.
+- **Opt-in `codebase-speed-playbook` skill (inactive by default — zero base prompt bloat):**
+  Bundled on disk and ready to enable per bot. Uses progressive on-demand `skill_read`
+  references for five workflows: `references/history-audit.md` (6-month `tool_telemetry` &
+  fleet history mining + History-to-Evals), `references/10x-win-hunt.md` (ugly-condition 10x
+  hunts + Challenger-verified optimization loops), `references/slop-audit.md` (full-repo
+  report-only slop audit with Defender checks), `references/test-purge-and-ci.md` (10x flake
+  runs, 30-day good-test protection, and 2x–4x CI speedups), and
+  `references/pr-issue-cleanup.md` (rate-limit-safe triage skipping 7-day maintainer-touched
+  items with approval package + pre-close freshness recheck).
+- **Managed CLI history retention:** Managed Claude Code runs configure `cleanupPeriodDays`
+  from `historyRetentionDays` (default **180 days** instead of 30 days) so long-horizon
+  audits work out of the box.
 
 ## Creating and changing bots
 

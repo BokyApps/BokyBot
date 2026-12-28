@@ -29,6 +29,7 @@ export const RUNTIME_CONFIG_KEYS = [
   "modelPrices",
   "projectMaxWorkers",
   "antigravityMaxConcurrent",
+  "historyRetentionDays",
   "fileMaxBytes",
   "uploadMaxBytes",
   "projectHostDevice",

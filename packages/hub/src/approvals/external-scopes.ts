@@ -24,6 +24,7 @@ const EXACT_SCOPES: Readonly<Record<string, BridgeReadScope>> = {
   calendar_events: "calendar",
   browser: "device",
   desktop: "device",
+  tool_telemetry: "chat",
 };
 
 /** Maps a tool name to the `BridgeReadScope` needed for external-app reads, or `null` if public. */

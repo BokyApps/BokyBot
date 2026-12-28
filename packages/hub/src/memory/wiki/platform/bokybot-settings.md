@@ -1,7 +1,7 @@
 ---
 title: "Settings"
 summary: "The Settings sections, the overlay they open in, and where each control lives"
-updated: "2026-12-23"
+updated: "2026-12-28"
 sources: []
 ---
 # Settings
@@ -101,7 +101,10 @@ page, and the browser reloads, so nothing from the signed-in session is left on 
 
 ## Advanced
 
-Owner only. Feature switches and skills a bot has drafted (approve, review or reject).
+Owner only. Feature switches, runtime retention settings (`historyRetentionDays` /
+`BOKY_HISTORY_RETENTION_DAYS`, defaulting to **180 days** for settled task history,
+zero-token tool telemetry, and managed Claude Code `cleanupPeriodDays`), and skills a bot
+has drafted (approve, review or reject).
 
 ## Settings from chat
 

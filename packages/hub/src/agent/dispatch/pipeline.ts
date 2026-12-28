@@ -53,6 +53,10 @@ import {
 } from "../../secrets/sudo-store.ts";
 import type { NewAuditEntry } from "../../storage/audit.ts";
 import type { Storage } from "../../storage/index.ts";
+import type {
+  ToolTelemetryOutcome,
+  ToolTelemetrySource,
+} from "../../storage/telemetry.ts";
 import type { HubTool, HubToolResult } from "../../tools/types.ts";
 import { clipForModel } from "../context.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
@@ -133,7 +137,8 @@ export interface ToolPipelineContext {
   run: Run;
   state: TurnState;
   signal: AbortSignal;
-  storage: Pick<Storage, "audit" | "bots"> & Partial<Pick<Storage, "devices">>;
+  storage: Pick<Storage, "audit" | "bots"> &
+    Partial<Pick<Storage, "devices" | "telemetry">>;
   logger: Logger;
   now: () => number;
   authorize: AgentLoopOptions["authorize"];
@@ -387,6 +392,47 @@ export function createToolExecutionPipeline(
     }
   }
 
+  function recordTelemetry(entry: {
+    tool: string;
+    source: ToolTelemetrySource;
+    outcome: ToolTelemetryOutcome;
+    errorCategory?: string | null | undefined;
+    startedAt: number;
+    endedAt: number;
+    queueWaitMs?: number | undefined;
+  }): void {
+    try {
+      let scrubbedCategory: string | null | undefined = entry.errorCategory;
+      if (typeof scrubbedCategory === "string" && scrubbedCategory.length > 0) {
+        const cleaned = ctx.scrub(scrubbedCategory);
+        scrubbedCategory =
+          cleaned !== scrubbedCategory || cleaned.includes("[redacted]")
+            ? "error"
+            : cleaned;
+      }
+      storage.telemetry?.recordToolCall({
+        userId,
+        botId: bot.id,
+        runId,
+        conversationId: run.conversationId,
+        tool: entry.tool,
+        source: entry.source,
+        outcome: entry.outcome,
+        ...(scrubbedCategory !== undefined
+          ? { errorCategory: scrubbedCategory }
+          : {}),
+        durationMs: Math.max(0, entry.endedAt - entry.startedAt),
+        ...(entry.queueWaitMs !== undefined
+          ? { queueWaitMs: Math.max(0, entry.queueWaitMs) }
+          : {}),
+        startedAt: entry.startedAt,
+        endedAt: entry.endedAt,
+      });
+    } catch {
+      // Telemetry is strictly best-effort and must never fail a tool call.
+    }
+  }
+
   function refusedRow(code: string, tool?: string): void {
     const known = tool !== undefined && hasEnabledName(tool) ? tool : undefined;
     writeClosedAudit(
@@ -403,13 +449,15 @@ export function createToolExecutionPipeline(
     risk: Risk = tool.def.spec.risk,
     emittedBy?: string,
     approvedByUser?: boolean,
+    queueWaitMs?: number,
   ): Promise<FencedToolContent> {
     // OB-92: pin the emitting model before parallel subagents can shift fallback.
     const model = emittedBy ?? ctx.modelInUse();
     const toolName = tool.def.spec.name;
+    const startedAt = now();
     const auditId = storage.audit.open({
       ...auditBase,
-      ts: now(),
+      ts: startedAt,
       kind: "tool.call",
       callId,
     });
@@ -421,7 +469,7 @@ export function createToolExecutionPipeline(
       tool: toolName,
       args,
       risk,
-      startedAt: now(),
+      startedAt,
     });
     let dispatched: Tainted<HubToolResult>;
     try {
@@ -476,6 +524,7 @@ export function createToolExecutionPipeline(
     }
     const out = declassify(dispatched, (raw) => ({
       status: raw.status,
+      errorCode: raw.error?.code,
       truncated: raw.truncated,
       attachments: raw.attachments,
       taintSources: raw.taintSources,
@@ -485,8 +534,18 @@ export function createToolExecutionPipeline(
       state.attachments.push(...kept);
       state.recordCallAttachments(callId, kept);
     }
+    const endedAt = now();
     const status = signal.aborted ? "cancelled" : out.status;
-    storage.audit.close(userId, auditId, { status, closedAt: now() });
+    storage.audit.close(userId, auditId, { status, closedAt: endedAt });
+    recordTelemetry({
+      tool: toolName,
+      source: "hub",
+      outcome: status,
+      errorCategory: status === "ok" ? null : (out.errorCode ?? status),
+      startedAt,
+      endedAt,
+      ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
+    });
     const carried = out.taintSources ?? [];
     const taints = tool.taints !== false || carried.length > 0;
     if (tool.taints !== false) {
@@ -810,6 +869,7 @@ export function createToolExecutionPipeline(
     const effectiveSummary = dynamicApproval?.summary ?? summary;
 
     let decision: Authorization;
+    let approvalWaitMs: number | undefined;
     if (ownHubStore) {
       decision = { decision: "allow" };
     } else {
@@ -817,6 +877,7 @@ export function createToolExecutionPipeline(
         tainted: state.tainted,
         externalTaint: state.externalTaint,
       });
+      const authStartedAt = now();
       try {
         decision = await ctx.authorize({
           userId,
@@ -847,8 +908,20 @@ export function createToolExecutionPipeline(
           callId,
           signal,
         });
+        const authElapsed = Math.max(0, now() - authStartedAt);
+        if (authElapsed > 0) approvalWaitMs = authElapsed;
       } catch (e) {
         logger.error("authorize failed", { runId, error: errorName(e) });
+        const failAt = now();
+        recordTelemetry({
+          tool: spec.name,
+          source: spec.targetable ? "device" : "hub",
+          outcome: "denied",
+          errorCategory: "policy_error",
+          startedAt: failAt,
+          endedAt: failAt,
+          queueWaitMs: Math.max(0, failAt - authStartedAt),
+        });
         return deny("policy_error", "the policy check failed", {
           kind: "tool.denied",
           decision: "deny",
@@ -865,6 +938,18 @@ export function createToolExecutionPipeline(
       ...(decision.approvalId ? { approvalId: decision.approvalId } : {}),
     };
     if (decision.decision === "deny") {
+      const deniedAt = now();
+      recordTelemetry({
+        tool: spec.name,
+        source: spec.targetable ? "device" : "hub",
+        outcome: "denied",
+        errorCategory: "denied",
+        startedAt: deniedAt,
+        endedAt: deniedAt,
+        ...(approvalWaitMs !== undefined
+          ? { queueWaitMs: approvalWaitMs }
+          : {}),
+      });
       return deny("denied", clip(decision.reason, 200), {
         ...deniedBase,
         decision: "deny",
@@ -872,6 +957,18 @@ export function createToolExecutionPipeline(
     }
     // RD-06 fail-closed backstop: `self_entry` never authorizes dispatch.
     if (decision.decision === "self_entry") {
+      const deniedAt = now();
+      recordTelemetry({
+        tool: spec.name,
+        source: spec.targetable ? "device" : "hub",
+        outcome: "denied",
+        errorCategory: "self_entry",
+        startedAt: deniedAt,
+        endedAt: deniedAt,
+        ...(approvalWaitMs !== undefined
+          ? { queueWaitMs: approvalWaitMs }
+          : {}),
+      });
       return deny(
         "self_entry",
         'the approval was answered "I\'ll type it myself"; nothing was approved',
@@ -900,14 +997,49 @@ export function createToolExecutionPipeline(
       ...(decision.approvalId ? { approvalId: decision.approvalId } : {}),
     };
 
+    const runSpecial = async (
+      fn: () => Promise<FencedToolContent>,
+    ): Promise<FencedToolContent> => {
+      const startedAt = now();
+      try {
+        const res = await fn();
+        const endedAt = now();
+        recordTelemetry({
+          tool: spec.name,
+          source: "special",
+          outcome: signal.aborted ? "cancelled" : "ok",
+          startedAt,
+          endedAt,
+          ...(approvalWaitMs !== undefined
+            ? { queueWaitMs: approvalWaitMs }
+            : {}),
+        });
+        return res;
+      } catch (e) {
+        const endedAt = now();
+        recordTelemetry({
+          tool: spec.name,
+          source: "special",
+          outcome: signal.aborted ? "cancelled" : "error",
+          errorCategory: errorName(e),
+          startedAt,
+          endedAt,
+          ...(approvalWaitMs !== undefined
+            ? { queueWaitMs: approvalWaitMs }
+            : {}),
+        });
+        throw e;
+      }
+    };
+
     if (spec.name === SUBAGENT_TOOL && depth === 0) {
-      return ctx.special.subagent(valid.args, auditBase);
+      return runSpecial(() => ctx.special.subagent(valid.args, auditBase));
     }
     if (spec.name === DELEGATE_TOOL && depth === 0) {
-      return ctx.special.delegate(valid.args, auditBase);
+      return runSpecial(() => ctx.special.delegate(valid.args, auditBase));
     }
     if (spec.name === ORDER_TOOL) {
-      return ctx.special.order(valid.args, auditBase);
+      return runSpecial(() => ctx.special.order(valid.args, auditBase));
     }
 
     if (!spec.targetable) {
@@ -954,9 +1086,11 @@ export function createToolExecutionPipeline(
         risk,
         emittedBy,
         decision.via === "approval",
+        approvalWaitMs,
       );
     }
 
+    const deviceStartedAt = now();
     let step: TraceStep | undefined;
     let auditId: number | undefined;
     let dispatched: Tainted<ToolResult>;
@@ -1089,6 +1223,18 @@ export function createToolExecutionPipeline(
           );
           if (!preparedCu.ok) {
             cuPhase = false;
+            const cuMissAt = now();
+            recordTelemetry({
+              tool: spec.name,
+              source: "device",
+              outcome: "error",
+              errorCategory: "target_not_found",
+              startedAt: deviceStartedAt,
+              endedAt: cuMissAt,
+              ...(approvalWaitMs !== undefined
+                ? { queueWaitMs: approvalWaitMs }
+                : {}),
+            });
             const { userId: _u, ...fields } = auditBase;
             return deny("target_not_found", preparedCu.message, {
               ...fields,
@@ -1247,10 +1393,22 @@ export function createToolExecutionPipeline(
           reason: safeReason,
         });
         const { userId: _u, ...fields } = auditBase;
+        const cuEndedAt = now();
+        recordTelemetry({
+          tool: spec.name,
+          source: "device",
+          outcome: "error",
+          errorCategory: "target_not_found",
+          startedAt: deviceStartedAt,
+          endedAt: cuEndedAt,
+          ...(approvalWaitMs !== undefined
+            ? { queueWaitMs: approvalWaitMs }
+            : {}),
+        });
         if (auditId !== undefined) {
           storage.audit.close(userId, auditId, {
             status: "target_not_found",
-            closedAt: now(),
+            closedAt: cuEndedAt,
           });
         } else {
           return deny("target_not_found", cuMessage, {
@@ -1259,7 +1417,7 @@ export function createToolExecutionPipeline(
           });
         }
         if (step?.kind === "tool_call")
-          ctx.putStep({ ...step, endedAt: now() });
+          ctx.putStep({ ...step, endedAt: cuEndedAt });
         ctx.note("warn", `${spec.name} was not run: ${cuMessage}`);
         return refusal("target_not_found", cuMessage);
       }
@@ -1291,12 +1449,30 @@ export function createToolExecutionPipeline(
           ? route.code
           : "error";
       const { userId: _u, ...fields } = auditBase;
+      const errEndedAt = now();
+      recordTelemetry({
+        tool: spec.name,
+        source: "device",
+        outcome:
+          status === "timeout"
+            ? "timeout"
+            : signal.aborted
+              ? "cancelled"
+              : "error",
+        errorCategory: status,
+        startedAt: deviceStartedAt,
+        endedAt: errEndedAt,
+        ...(approvalWaitMs !== undefined
+          ? { queueWaitMs: approvalWaitMs }
+          : {}),
+      });
       if (auditId !== undefined) {
-        storage.audit.close(userId, auditId, { status, closedAt: now() });
+        storage.audit.close(userId, auditId, { status, closedAt: errEndedAt });
       } else if (!route) {
         deny(status, "the call failed before it was sent", fields);
       }
-      if (step?.kind === "tool_call") ctx.putStep({ ...step, endedAt: now() });
+      if (step?.kind === "tool_call")
+        ctx.putStep({ ...step, endedAt: errEndedAt });
       if (noEngine) {
         const { code, message } = SANDBOX_UNAVAILABLE_ERROR;
         ctx.note("warn", `${spec.name} was not run: ${message}`);
@@ -1315,12 +1491,28 @@ export function createToolExecutionPipeline(
       callId: r.callId,
       deviceId: r.deviceId,
       status: r.status,
+      errorCode: r.error?.code,
       truncated: r.truncated,
       exitCode: r.exitCode,
       attachments: r.attachments,
       sudo: r.sudo,
       noEngine: confined && isNoSandboxEngine(r.error?.code),
     }));
+    const deviceEndedAt = now();
+    recordTelemetry({
+      tool: spec.name,
+      source: "device",
+      outcome: result.status,
+      errorCategory:
+        result.status === "ok"
+          ? null
+          : result.noEngine
+            ? SANDBOX_UNAVAILABLE_ERROR.code
+            : (result.errorCode ?? result.status),
+      startedAt: deviceStartedAt,
+      endedAt: deviceEndedAt,
+      ...(approvalWaitMs !== undefined ? { queueWaitMs: approvalWaitMs } : {}),
+    });
     if (result.noEngine) {
       ctx.note(
         "warn",
@@ -1330,7 +1522,7 @@ export function createToolExecutionPipeline(
     if (auditId !== undefined) {
       storage.audit.close(userId, auditId, {
         status: result.status,
-        closedAt: now(),
+        closedAt: deviceEndedAt,
       });
     }
     if (sudoSentTo !== undefined && ctx.runSudo) {

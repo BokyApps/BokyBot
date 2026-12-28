@@ -52,6 +52,7 @@ import { type Approvals, createApprovals } from "../approvals/service.ts";
 import { pickFastUtilityModel } from "../approvals/utility-model.ts";
 import { BOOTSTRAP_USER_ID, createTokenAuthenticator } from "../auth.ts";
 import { CHANGE_POWER_TOOL } from "../bots/config-tools.ts";
+import { resolveLiveHistoryRetentionDays } from "../config/resolve.ts";
 import { sweepExpiredTopics } from "../conversations/topics.ts";
 import type { NodeService } from "../nodes/index.ts";
 import type { TerminalSessions } from "../nodes/terminal-sessions.ts";
@@ -559,11 +560,12 @@ export interface WireSweeps {
   quarantineSweep: ReturnType<typeof setInterval>;
   uploadSweep: ReturnType<typeof setInterval>;
   topicSweep: ReturnType<typeof setInterval>;
+  telemetrySweep: ReturnType<typeof setInterval>;
   storedSweep: StoredSweep;
 }
 
 export function wireSweeps(deps: WireSweepsDeps): WireSweeps {
-  const { logger, now, quarantine } = deps;
+  const { config, logger, now, quarantine } = deps;
   const { storage, stream, attachments } = deps.boot;
   const guarded = (label: string, fn: () => void) => () => {
     try {
@@ -596,6 +598,16 @@ export function wireSweeps(deps: WireSweepsDeps): WireSweeps {
   );
   sweepTopics();
   const topicSweep = interval(sweepTopics, 60 * 60 * 1000);
+  const sweepTelemetry = guarded("the telemetry retention sweep failed", () => {
+    const retentionDays = resolveLiveHistoryRetentionDays(
+      config,
+      storage.hubConfigSettings,
+    );
+    const cutoff = now() - retentionDays * 24 * 60 * 60 * 1000;
+    storage.telemetry?.pruneOlderThan(cutoff);
+  });
+  sweepTelemetry();
+  const telemetrySweep = interval(sweepTelemetry, 60 * 60 * 1000);
   const storedSweep = createStoredSweep({
     db: storage.db,
     hold: quarantine.hold,
@@ -603,7 +615,13 @@ export function wireSweeps(deps: WireSweepsDeps): WireSweeps {
     isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
   });
   storedSweep.start();
-  return { quarantineSweep, uploadSweep, topicSweep, storedSweep };
+  return {
+    quarantineSweep,
+    uploadSweep,
+    topicSweep,
+    telemetrySweep,
+    storedSweep,
+  };
 }
 
 export interface WireSecretsDeps extends WireContext {

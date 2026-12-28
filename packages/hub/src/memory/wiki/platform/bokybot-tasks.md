@@ -1,7 +1,7 @@
 ---
 title: "Background tasks, queues, and check-ins"
 summary: "How BokyBot runs background tasks: lanes, concurrency, zero-token check-ins, session reuse, stall watchdogs, steering, handoffs, live progress bars, and recovery"
-updated: "2026-12-24"
+updated: "2026-12-28"
 sources: []
 ---
 # Background tasks, queues, and check-ins
@@ -197,6 +197,21 @@ Tasks stream live progress bars to the **Tasks** UI and task list summaries:
   [[bokybot-bots-and-brains]].
 - Each brain's **Allow swarm** toggle controls whether background tasks on that brain may
   spawn multiple parallel subagents or at most one focused worker.
+
+## Retention and engineering discipline
+
+- **180-day settled task retention:** Settled background task threads (along with their
+  messages, runs, and traces) are retained for **180 days (6 months)** by default instead of
+  being pruned after 7 days. Hub owners can adjust the retention window via the
+  `historyRetentionDays` Hub setting or `BOKY_HISTORY_RETENTION_DAYS` (`7`–`3650` days).
+- **Engineering discipline on coding tasks:** Coding task prompts include concise guidance
+  alongside the code readability gate — measure before/after on performance or cost claims
+  ("no number, no theory"), rank PRs and reports by Win Size and Risk (`Low` / `Medium` /
+  `High`), run an Adversarial Defender check across configs, entry points, build scripts, and
+  dynamic imports before deleting code, stop optimization loops after 2 consecutive empty
+  rounds, route bulk read-only triage workers to fast low-cost models via per-task brain
+  overrides, and require explicit approval before merging or touching auth, billing,
+  migrations, or bulk deletes.
 
 ## Related
 

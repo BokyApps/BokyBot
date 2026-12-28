@@ -355,6 +355,19 @@ describe("prepareRunTools task ownership auto-offering", () => {
       expect(taskPrepared.runTools.has(name)).toBe(true);
     }
 
+    // tool_telemetry is offered on normal & task runs, and excluded on routine, unattended non-task, and external runs.
+    expect(taskPrepared.enabled.map((s) => s.name)).toContain("tool_telemetry");
+    expect(taskPrepared.runTools.has("tool_telemetry")).toBe(true);
+    expect(extAllowed.enabled.map((s) => s.name)).not.toContain(
+      "tool_telemetry",
+    );
+    expect(routinePrepared.enabled.map((s) => s.name)).not.toContain(
+      "tool_telemetry",
+    );
+    expect(unattendedPrepared.enabled.map((s) => s.name)).not.toContain(
+      "tool_telemetry",
+    );
+
     await projects.close();
     storage.close();
   });

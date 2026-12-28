@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseSkillMd } from "./frontmatter.ts";
+import { installBundledSkill } from "./install.ts";
 import {
   loadSkills,
   readSkillBody,
@@ -357,5 +358,69 @@ describe("skillsPrompt shows only enabled skills, by name and description", () =
       "disk-check",
     );
     expect(enabledSkills(all, ["missing"])).toEqual([]);
+  });
+});
+
+describe("bundled deslop and codebase-speed-playbook skills load cleanly with progressive references", () => {
+  const bundledRoot = join(import.meta.dir, "..", "..", "skills");
+
+  test("bundled deslop includes Adversarial Finder vs Defender, No number no theory, Win Size + Risk, and approval gates", async () => {
+    const { skills, errors } = await loadSkills(bundledRoot, {
+      verifyLock: false,
+      bundledDir: bundledRoot,
+    });
+    expect(errors).toEqual([]);
+    const deslop = skills.find((s) => s.name === "deslop");
+    if (!deslop) throw new Error("missing bundled deslop skill");
+    const body = await readSkillBody(deslop);
+    expect(body).toContain("Adversarial Finder vs. Defender");
+    expect(body).toContain("No number, no theory");
+    expect(body).toContain("Win Size");
+    expect(body).toContain("2-empty-rounds stop rule");
+    expect(body).toContain("Cheap-model tiering");
+    expect(body).toContain("Strict approval gates");
+  });
+
+  test("bundled codebase-speed-playbook installs with bundledVerified, loads SKILL.md and all 5 on-demand references, and refuses traversal", async () => {
+    const installedRoot = mkdtempSync(join(tmpdir(), "boky-playbook-skill-"));
+    try {
+      const installed = await installBundledSkill(
+        "codebase-speed-playbook",
+        installedRoot,
+      );
+      expect(installed.ok).toBe(true);
+      const { skills, errors } = await loadSkills(installedRoot, {
+        bundledDir: bundledRoot,
+      });
+      expect(errors).toEqual([]);
+      const playbook = skills.find((s) => s.name === "codebase-speed-playbook");
+      if (!playbook) throw new Error("missing bundled codebase-speed-playbook");
+      expect(playbook.bundledVerified).toBe(true);
+
+      const body = await readSkillBody(playbook);
+      expect(body).toContain("No number, no theory");
+      expect(body).toContain("2-empty-rounds stop rule");
+
+      const refs = [
+        ["references/history-audit.md", "COMPUTE WINS"],
+        ["references/10x-win-hunt.md", "10WH"],
+        ["references/slop-audit.md", "Adversarial Defender"],
+        ["references/test-purge-and-ci.md", "10x flake run"],
+        ["references/pr-issue-cleanup.md", "7-day maintainer touch rule"],
+      ] as const;
+
+      for (const [rel, marker] of refs) {
+        const loaded = await readSkillFile(playbook, rel);
+        expect(loaded.ok).toBe(true);
+        if (loaded.ok) {
+          expect(loaded.text).toContain(marker);
+        }
+      }
+
+      const escaped = await readSkillFile(playbook, "../deslop/SKILL.md");
+      expect(escaped.ok).toBe(false);
+    } finally {
+      rmSync(installedRoot, { recursive: true, force: true });
+    }
   });
 });

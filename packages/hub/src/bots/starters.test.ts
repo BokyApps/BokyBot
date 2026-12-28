@@ -555,6 +555,7 @@ test("starter setup enables the 4 default skills on matching presets while leavi
     "improve-codebase-architecture",
     "impeccable",
     "emil-design-eng",
+    "codebase-speed-playbook",
   ]);
   const handler = botManager({
     storage,
@@ -600,6 +601,7 @@ test("starter setup enables the 4 default skills on matching presets while leavi
     expect(skills).not.toContain("improve-codebase-architecture");
     expect(skills).not.toContain("impeccable");
     expect(skills).not.toContain("emil-design-eng");
+    expect(skills).not.toContain("codebase-speed-playbook");
   }
 });
 

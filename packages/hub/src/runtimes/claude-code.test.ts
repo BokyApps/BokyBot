@@ -221,6 +221,7 @@ function harness(
     sandbox?: boolean;
     bwrap?: () => Promise<string | undefined>;
     platform?: NodeJS.Platform;
+    historyRetentionDays?: number | (() => number | undefined);
   } = {},
 ) {
   const sdk = fakeSdk(turns, {
@@ -248,6 +249,9 @@ function harness(
     query: sdk.query,
     bwrap: opts.bwrap ?? (async () => "/usr/bin/bwrap"),
     ...(opts.platform ? { platform: opts.platform } : {}),
+    ...(opts.historyRetentionDays !== undefined
+      ? { historyRetentionDays: opts.historyRetentionDays }
+      : {}),
   });
   const spec = (over: Partial<SessionSpec> = {}): SessionSpec => ({
     botId: "bot_1" as BotId,
@@ -928,5 +932,23 @@ describe("a bot on the host", () => {
     });
     await mac.adapter.openSession(mac.spec());
     expect(mac.sdk.started).toHaveLength(1);
+  });
+
+  test("sets cleanupPeriodDays to 180 by default and respects custom historyRetentionDays", async () => {
+    const def = harness([[]]);
+    const s1 = await def.adapter.openSession(def.spec());
+    expect(
+      (def.sdk.started[0]?.settings as { cleanupPeriodDays?: number })
+        ?.cleanupPeriodDays,
+    ).toBe(180);
+    await s1.close();
+
+    const custom = harness([[]], { historyRetentionDays: () => 365 });
+    const s2 = await custom.adapter.openSession(custom.spec());
+    expect(
+      (custom.sdk.started[0]?.settings as { cleanupPeriodDays?: number })
+        ?.cleanupPeriodDays,
+    ).toBe(365);
+    await s2.close();
   });
 });

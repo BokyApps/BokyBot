@@ -1316,4 +1316,200 @@ describe("ToolExecutionPipeline: gui_batch redaction & Computer Use 4-point tele
     expect(golfOut.output).toContain("src/golf.js:1 (multi-statement-line)");
     expect(golfOut.output).not.toContain("IGNORE PREVIOUS INSTRUCTIONS");
   });
+
+  test("records zero-token duration and approval wait-time telemetry across Hub, device, and denied calls", async () => {
+    const storage = memoryStorage();
+    try {
+      const alice = seedTenant(storage, "alice");
+      let clock = 1_700_000_000_000;
+      const now = () => clock;
+
+      const pingDef = defineTool({
+        name: "ping_hub",
+        description: "Test Hub tool",
+        params: z.object({ note: z.string() }),
+        targetable: false,
+        risk: "read",
+      });
+      const shellDef = defineTool({
+        name: "shell",
+        description: "Test shell tool",
+        params: z.object({ command: z.string() }),
+        targetable: true,
+        risk: "exec",
+      });
+      const bot = storage.bots.create(alice.user.id, {
+        id: newId("bot"),
+        name: "TelemetryBot",
+        avatar: "preset:coder",
+        instructions: "Test.",
+        tools: ["ping_hub", "shell"],
+        allowedDevices: "all",
+        visibility: "personal",
+        createdAt: clock,
+        updatedAt: clock,
+      });
+      const run = storage.runs.create(alice.user.id, {
+        id: newId("run"),
+        conversationId: alice.conversation.id,
+        botId: bot.id,
+        status: "running",
+        trigger: "user",
+        startedAt: clock,
+      });
+      const state = new TurnState({
+        taintSources: [],
+        turnsUsed: 0,
+        provenance: {
+          trigger: "user",
+          unattended: false,
+          emailRun: false,
+          fromRoutine: false,
+          delegated: false,
+          fromHandoff: false,
+          personTyped: true,
+          servedProxy: false,
+          externalApp: false,
+        },
+      });
+      const pingTool: HubTool = {
+        def: pingDef,
+        source: "memory",
+        async run() {
+          clock += 120;
+          return { status: "ok", output: "pong", truncated: false };
+        },
+      };
+      const deviceId = alice.device.id;
+      const pipeline = createToolExecutionPipeline({
+        userId: alice.user.id,
+        bot,
+        run,
+        state,
+        signal: new AbortController().signal,
+        storage,
+        logger: silentLogger,
+        now,
+        authorize: async (req) => {
+          clock += 50; // approval/policy wait
+          if (req.args.command === "rm -rf /") {
+            return { decision: "deny", reason: "nope" };
+          }
+          return { decision: "allow" };
+        },
+        router: {
+          call: async (req) => {
+            clock += 350;
+            return {
+              callId: req.callId ?? newId("toolCall"),
+              deviceId,
+              status: "ok",
+              output: "ok",
+              truncated: false,
+              durationMs: 350,
+            };
+          },
+        },
+        browserHelp: undefined,
+        desktopHelp: undefined,
+        sandboxCeiling: undefined,
+        modelInUse: () => "test-model",
+        ceiling: undefined,
+        allowedDevices: "all",
+        directory: {
+          handles: [{ handle: "dev", device: alice.device, shared: false }],
+          online: [{ handle: "dev", device: alice.device, shared: false }],
+          prompt: () => "",
+          resolve: () => deviceId,
+        },
+        defaultDeviceId: deviceId,
+        enabled: [pingDef.spec, shellDef.spec],
+        runTools: new Map([["ping_hub", pingTool]]),
+        deviceToolNames: ["shell"],
+        presetTools: () => [],
+        toolOutputChars: 16_000,
+        putStep: (s) =>
+          ({
+            ...s,
+            userId: alice.user.id,
+            runId: run.id,
+            conversationId: alice.conversation.id,
+          }) as TraceStep,
+        note: () => {},
+        foundIn: () => ({
+          ownerId: alice.user.id,
+          runId: run.id,
+          botId: bot.id,
+          source: { kind: "tool", tool: "shell" },
+        }),
+        untrustedText: (t) => t,
+        untrustedError: (e) => e,
+        held: (t) => t,
+        scrub: (t) => t,
+        notFound: () => new Error("not found"),
+        special: {
+          subagent: async () => {
+            throw new Error("unexpected");
+          },
+          delegate: async () => {
+            throw new Error("unexpected");
+          },
+          order: async () => {
+            throw new Error("unexpected");
+          },
+        },
+      });
+
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "ping_hub",
+          args: { note: "TOP_SECRET_TOKEN_XYZ" },
+        },
+        [pingDef.spec, shellDef.spec],
+        0,
+      );
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "shell",
+          args: { command: "echo hi" },
+        },
+        [pingDef.spec, shellDef.spec],
+        0,
+      );
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "shell",
+          args: { command: "rm -rf /" },
+        },
+        [pingDef.spec, shellDef.spec],
+        0,
+      );
+
+      const summary = storage.telemetry.summarize(alice.user.id);
+      expect(summary.totals.totalCalls).toBe(3);
+      expect(summary.totals.okCalls).toBe(2);
+      expect(summary.totals.deniedCalls).toBe(1);
+      expect(summary.totals.totalDurationMs).toBe(470);
+      expect(summary.totals.totalQueueWaitMs).toBe(150);
+      expect(JSON.stringify(summary)).not.toContain("TOP_SECRET_TOKEN_XYZ");
+      expect(summary.tools.find((t) => t.tool === "ping_hub")).toMatchObject({
+        source: "hub",
+        calls: 1,
+        avgDurationMs: 120,
+        avgQueueWaitMs: 50,
+      });
+      expect(summary.tools.find((t) => t.tool === "shell")).toMatchObject({
+        source: "device",
+        calls: 2,
+        okCalls: 1,
+        deniedCalls: 1,
+        totalDurationMs: 350,
+      });
+    } finally {
+      storage.close();
+    }
+  });
 });

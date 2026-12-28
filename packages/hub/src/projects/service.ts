@@ -170,7 +170,7 @@ export const MAX_CHECKINS_PER_TICK = 3;
 export const ORPHAN_TASK_GRACE_MS = 60_000;
 export const RESTART_RECOVERY_PROMPT =
   "[BokyBot restart recovery] The Hub restarted while this background task was running. Check current state and workspace progress first so you do not duplicate completed work, continue from where you left off, call task_checkin if waiting on a background job, or call task_settle when done.";
-export const SETTLED_TASK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const SETTLED_TASK_TTL_MS = 180 * 24 * 60 * 60 * 1000;
 export const SETTLED_TASK_SWEEP_MS = 60 * 60 * 1000;
 export const TASK_DISPATCH_RETRY_BASE_MS = 30_000;
 export const TASK_DISPATCH_RETRY_MAX_MS = 15 * 60_000;
@@ -321,6 +321,7 @@ export interface TaskServiceOptions {
     | ((run: Run, at: number) => Usage | undefined)
     | undefined;
   isFeatureEnabled?: () => boolean;
+  settledTaskTtlMs?: number | (() => number) | undefined;
   settledSweepMs?: number | undefined;
   logger?: Pick<Logger, "info" | "warn" | "error">;
   now?: Clock;
@@ -626,6 +627,16 @@ export function createProjectService(options: TaskServiceOptions) {
   const now = options.now ?? Date.now;
   const isFeatureEnabled = options.isFeatureEnabled ?? (() => true);
   const settledSweepMs = options.settledSweepMs ?? SETTLED_TASK_SWEEP_MS;
+  const resolveSettledTaskTtlMs = (): number => {
+    const raw =
+      typeof options.settledTaskTtlMs === "function"
+        ? options.settledTaskTtlMs()
+        : options.settledTaskTtlMs;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      return Math.trunc(raw);
+    }
+    return SETTLED_TASK_TTL_MS;
+  };
   const startupBaseDelayMs =
     options.startupRecoveryBaseDelayMs ?? STARTUP_RECOVERY_BASE_DELAY_MS;
   const startupStaggerMs =
@@ -1318,6 +1329,7 @@ export function createProjectService(options: TaskServiceOptions) {
             ...(validatedBrainOverride
               ? { brainOverride: validatedBrainOverride }
               : {}),
+            ...(task.queuedAt !== undefined ? { queuedAt: task.queuedAt } : {}),
             ...(shouldResetSession
               ? { resetRuntimeSession: true as const }
               : {}),
@@ -4581,7 +4593,7 @@ export function createProjectService(options: TaskServiceOptions) {
 
   const pruneSettled = (): Task[] => {
     if (closed || !isFeatureEnabled()) return [];
-    const cutoff = now() - SETTLED_TASK_TTL_MS;
+    const cutoff = now() - resolveSettledTaskTtlMs();
     const pruned: Task[] = [];
     const attempted = new Set<TaskId>();
     const handoffTasks = handoffPendingTasks();

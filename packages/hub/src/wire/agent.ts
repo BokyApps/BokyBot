@@ -62,6 +62,7 @@ import {
   augmentComputerUseToolDefs,
   createComputerUseResolver,
 } from "../computer-use/index.ts";
+import { resolveLiveHistoryRetentionDays } from "../config/resolve.ts";
 import { featureTool } from "../features.ts";
 import { sendFileTool } from "../files/send.ts";
 import { gatewayTools } from "../gateways/index.ts";
@@ -408,6 +409,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     hasActiveRun: (conversationId) => loop().hasActiveRun(conversationId),
     activeTaskConversations: () => loop().activeTaskConversations(),
     maxConcurrentTasks,
+    settledTaskTtlMs: () =>
+      resolveLiveHistoryRetentionDays(config, storage.hubConfigSettings) *
+      24 *
+      60 *
+      60 *
+      1000,
     desktopHelp,
     browserHelp,
     isOwner,

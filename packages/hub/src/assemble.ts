@@ -445,6 +445,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       clearInterval(sweeps.quarantineSweep);
       clearInterval(sweeps.uploadSweep);
       clearInterval(sweeps.topicSweep);
+      clearInterval(sweeps.telemetrySweep);
       clearInterval(secretsW.vaultSweep);
       if (prov.refreshTimer) clearInterval(prov.refreshTimer);
       hubUpdates.close();

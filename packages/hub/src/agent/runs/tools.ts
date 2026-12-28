@@ -18,6 +18,7 @@ import { mcpEnabled } from "../../nodes/mcp.ts";
 import { type DeviceHandle, renderDevicePrompt } from "../../nodes/prompt.ts";
 import type { LlmToolDef } from "../../providers/index.ts";
 import { runtimeHistoryTools } from "../../runtimes/history.ts";
+import { runtimeTelemetryTools } from "../../runtimes/telemetry.ts";
 import { enabledSkills, skillsPrompt } from "../../skills/index.ts";
 import type { HubTool } from "../../tools/types.ts";
 import { DELEGATE_TOOL, delegateDef, delegateDefFor } from "../delegate.ts";
@@ -439,6 +440,23 @@ export function prepareRunTools(params: {
         runTools.set(spec.name, tool);
         enabledNames.add(spec.name);
         enabled.push(spec);
+      }
+    }
+    if (!external && storage.telemetry) {
+      const telemetryTools = runtimeTelemetryTools(
+        { telemetry: storage.telemetry, bots: storage.bots },
+        {
+          scrub: options.logger.scrub,
+          ...(options.now ? { now: options.now } : {}),
+        },
+      );
+      for (const tool of telemetryTools) {
+        const spec = tool.def.spec;
+        if (!enabledNames.has(spec.name)) {
+          runTools.set(spec.name, tool);
+          enabledNames.add(spec.name);
+          enabled.push(spec);
+        }
       }
     }
   }

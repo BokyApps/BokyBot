@@ -559,6 +559,28 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const convTask = !delegation
       ? (options.taskForConversation?.(userId, conversationId) ?? undefined)
       : undefined;
+    try {
+      const enqueuedAt =
+        run.trigger === "task"
+          ? (fromTask?.queuedAt ?? convTask?.queuedAt)
+          : run.triggerMessageId
+            ? storage.messages.get(userId, run.triggerMessageId)?.createdAt
+            : undefined;
+      const queueWaitMs =
+        enqueuedAt !== undefined ? Math.max(0, run.startedAt - enqueuedAt) : 0;
+      storage.telemetry?.recordRunStart({
+        runId,
+        userId,
+        botId: bot.id,
+        conversationId,
+        trigger: run.trigger,
+        queueWaitMs,
+        status: run.status,
+        startedAt: run.startedAt,
+      });
+    } catch {
+      // Best-effort run timing telemetry.
+    }
     let directTaskBrain: BotBrain | undefined;
     if (!fromTask?.brainOverride && convTask) {
       const candidate =

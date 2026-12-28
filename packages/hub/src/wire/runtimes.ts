@@ -6,6 +6,7 @@ import type {
   SubscriptionUsage,
 } from "@bokybot/protocol";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
+import { resolveLiveHistoryRetentionDays } from "../config/resolve.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { accountDirs, checkedAccountHome } from "../runtimes/account-home.ts";
 import { findBwrap } from "../runtimes/acp.ts";
@@ -139,6 +140,8 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
   const claudeCode = claudeCodeRuntime({
     ...baseRt("claude-code"),
     auth: claudeAuth,
+    historyRetentionDays: () =>
+      resolveLiveHistoryRetentionDays(config, storage.hubConfigSettings),
     ...deny,
   });
   const codexOptions: CodexOptions = {

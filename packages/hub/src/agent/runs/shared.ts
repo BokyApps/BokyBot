@@ -527,7 +527,8 @@ export function createReplyStreamer(deps: {
 }
 
 export function createRunFinisher(deps: {
-  storage: Pick<Storage, "runs" | "messages" | "conversations">;
+  storage: Pick<Storage, "runs" | "messages" | "conversations"> &
+    Partial<Pick<Storage, "telemetry">>;
   stream: Pick<EventStream, "commit">;
   now: () => number;
   scrubFit: (cap?: number) => (text: string) => string;
@@ -631,10 +632,11 @@ export function createRunFinisher(deps: {
           }
         }
       }
+      const finishedAt = now();
       const finalUsage = mergeMonotonicUsage(current.usage, usage);
       const ended = storage.runs.update(userId, runId, {
         status,
-        finishedAt: now(),
+        finishedAt,
         ...(endError
           ? {
               error: {
@@ -649,6 +651,21 @@ export function createRunFinisher(deps: {
         waiting: null,
       });
       if (!ended) throw new Error("run vanished");
+      try {
+        storage.telemetry?.recordRunFinish({
+          runId,
+          userId,
+          status: ended.status,
+          errorCategory:
+            ended.status === "succeeded"
+              ? null
+              : (ended.error?.code ?? ended.status),
+          durationMs: Math.max(0, finishedAt - ended.startedAt),
+          finishedAt,
+        });
+      } catch {
+        // Best-effort run telemetry.
+      }
       orderedBy.delete(runId);
       emit(userId, { type: "run.finished", data: { run: ended } });
       return ended;

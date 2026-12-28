@@ -162,6 +162,7 @@ export interface AgentLoopOptions {
         | "runtimeSettings"
         | "runtimeAccounts"
         | "permissionGrants"
+        | "telemetry"
       >
     >;
   stream: Pick<EventStream, "commit" | "deleteConversation" | "emitLive">;
@@ -292,7 +293,12 @@ export interface AgentLoopOptions {
     conversationId: ConversationId,
   ) =>
     | (Pick<Task, "id"> &
-        Partial<Pick<Task, "state" | "brainOverride" | "activeBackupBrain">>)
+        Partial<
+          Pick<
+            Task,
+            "state" | "brainOverride" | "activeBackupBrain" | "queuedAt"
+          >
+        >)
     | null;
   subagents?: {
     perTurn?: number;
@@ -463,6 +469,8 @@ export interface TaskRunContext {
   resetRuntimeSession?: true;
   /** Hub-internal: true when supervising/coordinating child subtasks (reserves coordinator lane). */
   isCoordinator?: true;
+  /** Hub-internal: timestamp when the task entered the queue (for zero-token queue wait telemetry). */
+  queuedAt?: number;
 }
 
 export type RunOrigin =

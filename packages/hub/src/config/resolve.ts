@@ -41,6 +41,61 @@ const SERVICE_URL_MESSAGE =
   "must be https, or http only to loopback, a private address or a container name, with no credentials, query or fragment";
 const DEFAULT_PROJECT_MAX_WORKERS = 4;
 const DEFAULT_ANTIGRAVITY_MAX_CONCURRENT = 6;
+export const DEFAULT_HISTORY_RETENTION_DAYS = 180;
+export const MIN_HISTORY_RETENTION_DAYS = 7;
+export const MAX_HISTORY_RETENTION_DAYS = 3650;
+
+function validRetentionDays(value: unknown): number | undefined {
+  if (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= MIN_HISTORY_RETENTION_DAYS &&
+    value <= MAX_HISTORY_RETENTION_DAYS
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+/**
+ * Resolves the active history/trace retention window in days using the Hub's
+ * strict `env > live hubConfigSettings > default (180)` precedence.
+ *
+ * Reads process env overrides via `configOrigins` (because `config.runtimeEnv`
+ * strips `BOKY_*` vars for child processes), and returns `DEFAULT_HISTORY_RETENTION_DAYS`
+ * when a live `hubConfigSettings` store is provided and the DB override has been reset.
+ */
+export function resolveLiveHistoryRetentionDays(
+  config: Pick<HubConfig, "historyRetentionDays">,
+  hubConfigSettings?: { get(key: RuntimeConfigKey): { value: unknown } | null },
+  envOverride?: Readonly<Record<string, string | undefined>>,
+): number {
+  const envRaw = envOverride?.BOKY_HISTORY_RETENTION_DAYS?.trim();
+  if (envRaw && /^\d{1,4}$/.test(envRaw)) {
+    const parsed = validRetentionDays(Number.parseInt(envRaw, 10));
+    if (parsed !== undefined) return parsed;
+  }
+
+  const origin = configOrigins.get(config as HubConfig);
+  const pinnedEnv = validRetentionDays(
+    origin?.envRuntime.historyRetentionDays ??
+      origin?.lockedRuntime?.historyRetentionDays,
+  );
+  if (pinnedEnv !== undefined) return pinnedEnv;
+
+  if (hubConfigSettings) {
+    const stored = validRetentionDays(
+      hubConfigSettings.get("historyRetentionDays")?.value,
+    );
+    if (stored !== undefined) return stored;
+    return DEFAULT_HISTORY_RETENTION_DAYS;
+  }
+
+  return (
+    validRetentionDays(config.historyRetentionDays) ??
+    DEFAULT_HISTORY_RETENTION_DAYS
+  );
+}
 const DEFAULT_FILE_MAX_BYTES = 256 * 1024 * 1024;
 const DEFAULT_UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
 const DEFAULT_UI_DIR = resolve(import.meta.dir, "../../../ui/dist");
@@ -120,6 +175,7 @@ export interface HubConfig {
   httpRequestAllow?: readonly string[];
   projectMaxWorkers: number;
   antigravityMaxConcurrent: number;
+  historyRetentionDays: number;
   fileMaxBytes: number;
   uploadMaxBytes: number;
   projectHostDevice?: DeviceId;
@@ -628,6 +684,23 @@ const CONFIG_FIELDS = {
       z.number().int().min(1).max(16),
     ),
   ),
+  historyRetentionDays: rt(
+    "BOKY_HISTORY_RETENTION_DAYS",
+    z
+      .number()
+      .int()
+      .min(MIN_HISTORY_RETENTION_DAYS)
+      .max(MAX_HISTORY_RETENTION_DAYS),
+    intEnv(
+      /^\d{1,4}$/,
+      `must be a whole number of days (${MIN_HISTORY_RETENTION_DAYS}-${MAX_HISTORY_RETENTION_DAYS})`,
+      z
+        .number()
+        .int()
+        .min(MIN_HISTORY_RETENTION_DAYS)
+        .max(MAX_HISTORY_RETENTION_DAYS),
+    ),
+  ),
   fileMaxBytes: rt(
     "BOKY_FILE_MAX_BYTES",
     z.number().int().min(1).max(LIMITS.fileBytes),
@@ -910,6 +983,8 @@ function buildConfigAndProvenance(
     picked.projectMaxWorkers.value ?? DEFAULT_PROJECT_MAX_WORKERS;
   const antigravityMaxConcurrent =
     picked.antigravityMaxConcurrent.value ?? DEFAULT_ANTIGRAVITY_MAX_CONCURRENT;
+  const historyRetentionDays =
+    picked.historyRetentionDays.value ?? DEFAULT_HISTORY_RETENTION_DAYS;
   const fileMaxBytes = picked.fileMaxBytes.value ?? DEFAULT_FILE_MAX_BYTES;
   const uploadMaxBytes =
     picked.uploadMaxBytes.value ?? DEFAULT_UPLOAD_MAX_BYTES;
@@ -932,6 +1007,7 @@ function buildConfigAndProvenance(
     vault: { ...bootstrap.vault },
     projectMaxWorkers,
     antigravityMaxConcurrent,
+    historyRetentionDays,
     fileMaxBytes,
     uploadMaxBytes,
     hubNode: bootstrap.hubNode,
@@ -1308,6 +1384,11 @@ function runtimeFromConfig(
   )
     out.antigravityMaxConcurrent = config.antigravityMaxConcurrent;
   if (
+    has("historyRetentionDays") &&
+    (!all || config.historyRetentionDays !== DEFAULT_HISTORY_RETENTION_DAYS)
+  )
+    out.historyRetentionDays = config.historyRetentionDays;
+  if (
     has("fileMaxBytes") &&
     (!all || config.fileMaxBytes !== DEFAULT_FILE_MAX_BYTES)
   )
@@ -1524,6 +1605,12 @@ function validateConfigInternal(
     ["port", config.port, 0, 65535],
     ["projectMaxWorkers", config.projectMaxWorkers, 1, 16],
     ["antigravityMaxConcurrent", config.antigravityMaxConcurrent, 1, 16],
+    [
+      "historyRetentionDays",
+      config.historyRetentionDays,
+      MIN_HISTORY_RETENTION_DAYS,
+      MAX_HISTORY_RETENTION_DAYS,
+    ],
     ["fileMaxBytes", config.fileMaxBytes, 1, LIMITS.fileBytes],
     ["uploadMaxBytes", config.uploadMaxBytes, 1, LIMITS.fileBytes],
   ];

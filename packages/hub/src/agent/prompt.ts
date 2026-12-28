@@ -218,6 +218,7 @@ function tasksSection(
       has("coding_cli")
         ? [
             "CODE READABILITY GATE: When writing or refactoring code/templates, keep clean, idiomatic multi-line formatting — never cram multiple statements onto one line (`;`-chained statements, compressed nested ternaries, collapsed `if`/`for` one-liners) or collapse HTML/JSX/CSS/JS onto mega-lines to chase line counts. Reduce code only through structural simplification (never whitespace compression), and run formatters/linters across every touched file type (including HTML templates, JS, CSS, TS, and Python) before settling.",
+            'ENGINEERING DISCIPLINE: Measure before/after on perf or cost claims ("no number, no theory"); rank PRs/reports by Win Size + Risk (Low/Medium/High); run an Adversarial Defender check (configs, entry points, build scripts, dynamic imports, installs) before deleting flagged code; stop iterative optimization loops after 2 consecutive empty rounds; route bulk read-only triage workers to fast, low-cost models via task brain overrides; never auto-merge by default and require explicit approval before changing auth, billing, migrations, or bulk deletes.',
           ]
         : []),
       taskContext.allowSwarm

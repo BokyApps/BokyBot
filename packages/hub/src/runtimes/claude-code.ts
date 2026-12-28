@@ -75,6 +75,10 @@ export function findClaudeBwrap(
   return Bun.which("bwrap", { PATH: path }) ?? undefined;
 }
 
+export const DEFAULT_CLAUDE_CLEANUP_PERIOD_DAYS = 180;
+const MIN_CLAUDE_CLEANUP_PERIOD_DAYS = 7;
+const MAX_CLAUDE_CLEANUP_PERIOD_DAYS = 3650;
+
 export interface ClaudeCodeOptions {
   accountId?: string;
   accountExists?(id: string): boolean;
@@ -85,6 +89,7 @@ export interface ClaudeCodeOptions {
   enabled(): boolean;
   ownerOnly(botId: BotId): boolean;
   denyAccounts?: readonly string[];
+  historyRetentionDays?: number | (() => number | undefined) | undefined;
   logger: Pick<Logger, "warn" | "addSecret">;
   query?: ClaudeQueryFn;
   bwrap?: () => Promise<string | undefined>;
@@ -200,6 +205,21 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
   const denied = new Set(options.denyAccounts?.map((a) => a.toLowerCase()));
   const windows = new Map<string, RuntimeUsage["windows"][number]>();
   const isLinux = (options.platform ?? process.platform) === "linux";
+  const resolveCleanupPeriodDays = (): number => {
+    const raw =
+      typeof options.historyRetentionDays === "function"
+        ? options.historyRetentionDays()
+        : options.historyRetentionDays;
+    if (
+      typeof raw === "number" &&
+      Number.isInteger(raw) &&
+      raw >= MIN_CLAUDE_CLEANUP_PERIOD_DAYS &&
+      raw <= MAX_CLAUDE_CLEANUP_PERIOD_DAYS
+    ) {
+      return raw;
+    }
+    return DEFAULT_CLAUDE_CLEANUP_PERIOD_DAYS;
+  };
   const checkBwrap =
     options.bwrap ?? (async () => findClaudeBwrap(options.env));
   const getQuery = async (): Promise<ClaudeQueryFn> =>
@@ -369,7 +389,10 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               additionalDirectories: spec.sandbox.writableRoots,
               systemPrompt: { type: "preset", preset: "claude_code" },
               settingSources: ["project"],
-              settings: { claudeMdExcludes: ancestorRulesFiles(spec.cwd) },
+              settings: {
+                claudeMdExcludes: ancestorRulesFiles(spec.cwd),
+                cleanupPeriodDays: resolveCleanupPeriodDays(),
+              },
               mcpServers: {
                 [HUB_SERVER]: sdk.createSdkMcpServer({
                   name: HUB_SERVER,

@@ -2525,8 +2525,8 @@ describe("createProjectService", () => {
     ).toBeUndefined();
   });
 
-  test("pruneSettled removes settled tasks at or past 7 days with cascade + event purge while keeping sourceConversationId intact", async () => {
-    expect(SETTLED_TASK_TTL_MS).toBe(7 * 24 * 60 * 60 * 1000);
+  test("pruneSettled removes settled tasks at or past 180 days with cascade + event purge while keeping sourceConversationId intact", async () => {
+    expect(SETTLED_TASK_TTL_MS).toBe(180 * 24 * 60 * 60 * 1000);
     expect(SETTLED_TASK_SWEEP_MS).toBe(60 * 60 * 1000);
 
     const s = setup();
@@ -2859,7 +2859,7 @@ describe("createProjectService", () => {
     );
 
     // Only the handoff task can be pruned after explicit settlement.
-    s.advance(30 * 24 * 60 * 60 * 1000);
+    s.advance(SETTLED_TASK_TTL_MS);
     expect(s.service.pruneSettled().map((task) => task.id)).toEqual([
       handoffTask.id,
     ]);
@@ -2907,7 +2907,7 @@ describe("createProjectService", () => {
         title: "Original settled title",
         prompt: "Check backups",
         botId: s.owner.bot.id,
-        scheduledAt: T0 + 100 * DAY,
+        scheduledAt: T0 + 1000 * DAY,
       },
     );
     const settled1 = s.service.updateTask(
@@ -2927,10 +2927,10 @@ describe("createProjectService", () => {
     expect(afterRename.settledAt).toBe(originalSettledAt);
     expect(afterRename.updatedAt).toBe(originalSettledAt + 5 * DAY);
 
-    s.advance(2 * DAY);
+    s.advance(175 * DAY);
     expect(s.service.pruneSettled().map((t) => t.id)).toEqual([renamedTask.id]);
 
-    // 2. Reopen via updateTask clears settledAt, prevents prune, and re-settling starts a fresh 7-day clock.
+    // 2. Reopen via updateTask clears settledAt, prevents prune, and re-settling starts a fresh 180-day clock.
     const tUpdate = await s.service.createTask(
       s.owner.user.id,
       { kind: "user" },
@@ -2938,7 +2938,7 @@ describe("createProjectService", () => {
         title: "Reopen via updateTask",
         prompt: "Work",
         botId: s.owner.bot.id,
-        scheduledAt: T0 + 100 * DAY,
+        scheduledAt: T0 + 1000 * DAY,
       },
     );
     s.service.updateTask(
@@ -3263,7 +3263,7 @@ describe("createProjectService", () => {
         title: "Expired before start",
         prompt: "Work",
         botId: s.owner.bot.id,
-        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+        scheduledAt: T0 + 1000 * 24 * 60 * 60 * 1000,
       },
     );
     s.service.updateTask(
@@ -3285,7 +3285,7 @@ describe("createProjectService", () => {
         title: "Expires on interval",
         prompt: "Work",
         botId: s.owner.bot.id,
-        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+        scheduledAt: T0 + 1000 * 24 * 60 * 60 * 1000,
       },
     );
     s.service.updateTask(
@@ -3306,7 +3306,7 @@ describe("createProjectService", () => {
         title: "Paused during stop",
         prompt: "Work",
         botId: s.owner.bot.id,
-        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+        scheduledAt: T0 + 1000 * 24 * 60 * 60 * 1000,
       },
     );
     s.service.updateTask(

@@ -727,6 +727,7 @@ describe("the default bots (H-21)", () => {
         "impeccable",
         "emil-design-eng",
         "t3code-orchestrator",
+        "codebase-speed-playbook",
       ]),
     );
     const bundledSet = new Set(bundled);
@@ -737,6 +738,7 @@ describe("the default bots (H-21)", () => {
       "impeccable",
       "emil-design-eng",
       "t3code-orchestrator",
+      "codebase-speed-playbook",
     ];
     const byName = new Map(
       defaultBotInputs(T0).map((b) => [b.name, b.skills ?? []]),

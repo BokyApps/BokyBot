@@ -107,15 +107,17 @@ const nativeTaintSources = (
     ? ["screen"]
     : [runtimeSourceOf(tool), ...(runMedia ? (["screen"] as const) : [])];
 
+const HUB_MCP_TOOL_RE = /^mcp_+(?:hub|boky)_+/i;
+
 function isHubMcpRuntimeCall(
   tool: string,
   args: Record<string, unknown> | undefined,
 ): boolean {
-  if (tool.startsWith("mcp_hub_") || tool.startsWith("mcp_boky_")) return true;
-  return (
-    typeof args?.name === "string" &&
-    (args.name.startsWith("mcp_hub_") || args.name.startsWith("mcp_boky_"))
-  );
+  if (HUB_MCP_TOOL_RE.test(tool)) return true;
+  if (typeof args?.name === "string" && HUB_MCP_TOOL_RE.test(args.name)) {
+    return true;
+  }
+  return typeof args?.title === "string" && HUB_MCP_TOOL_RE.test(args.title);
 }
 
 export const DEFAULT_TASK_SILENT_STALL_MS = 5 * 60_000;
@@ -918,6 +920,7 @@ export async function executeRuntime(
       taint: TrustSource[];
       ownFiles: boolean;
       isHubMcp: boolean;
+      startedAt: number;
       sourceDetail?: string;
     }
   >();
@@ -1031,6 +1034,7 @@ export async function executeRuntime(
         const taint = nativeTaintSources(event.tool, scope.runMedia);
         const isHubMcp = isHubMcpRuntimeCall(event.tool, event.args);
         const sourceDetail = safeCommandHint(event.args.command);
+        const callStartedAt = now();
         calls.set(event.id, {
           callId,
           tool,
@@ -1038,6 +1042,7 @@ export async function executeRuntime(
           taint,
           ownFiles: scope.ownFiles,
           isHubMcp,
+          startedAt: callStartedAt,
           ...(sourceDetail ? { sourceDetail } : {}),
         });
         put({
@@ -1049,12 +1054,13 @@ export async function executeRuntime(
           args: event.args,
           risk: event.risk,
           runtime: runtimeId,
-          startedAt: now(),
+          startedAt: callStartedAt,
         });
       } else if (event.type === "tool_result") {
         inFlightCalls.delete(event.id);
         const call = calls.get(event.id);
         if (!call) continue;
+        calls.delete(event.id);
         // OB-23: denied calls never ran; own-file reads don't taint.
         // Hub MCP calls (tool_search, tool_describe, tool_call) manage their own exact
         // taint inside the Hub tool pipeline; don't double-taint clean schema lookups.
@@ -1077,6 +1083,26 @@ export async function executeRuntime(
                 source: { kind: "tool", tool: call.tool },
                 exposed: true,
               });
+        const resultAt = now();
+        if (!call.isHubMcp) {
+          try {
+            storage.telemetry?.recordToolCall({
+              userId,
+              botId: bot.id,
+              runId,
+              conversationId: run.conversationId,
+              tool: call.tool,
+              source: "runtime",
+              outcome: event.status,
+              errorCategory: event.status === "ok" ? null : event.status,
+              durationMs: Math.max(0, resultAt - call.startedAt),
+              startedAt: call.startedAt,
+              endedAt: resultAt,
+            });
+          } catch {
+            // Best-effort timing telemetry.
+          }
+        }
         put({
           id: newId("traceStep"),
           index: state.nextStepIndex(),
@@ -1087,8 +1113,8 @@ export async function executeRuntime(
           truncated: output.length > LIMITS.toolOutput,
           trust: "untrusted",
           source: call.source,
-          startedAt: now(),
-          endedAt: now(),
+          startedAt: resultAt,
+          endedAt: resultAt,
         });
       } else if (event.type === "usage") {
         usage.inputTokens += event.inputTokens;

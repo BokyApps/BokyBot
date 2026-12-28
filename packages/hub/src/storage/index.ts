@@ -91,6 +91,24 @@ export {
   type Storage,
 } from "./repos.ts";
 export type { NewRun, RunPatch, RunsRepo } from "./runs.ts";
+export {
+  type ErrorCategoryCount,
+  type FailureHotspot,
+  type FinishRunTelemetry,
+  type NewRunTelemetry,
+  type NewToolTelemetry,
+  type RunWaitStats,
+  sanitizeErrorCategory,
+  sanitizeTelemetryToolName,
+  type TelemetryRepo,
+  type TelemetrySortBy,
+  type TelemetrySummary,
+  type TelemetrySummaryOptions,
+  type ToolTelemetryOutcome,
+  type ToolTelemetrySource,
+  type ToolTelemetryStats,
+  telemetryRepo,
+} from "./telemetry.ts";
 export type { NewTraceStep, TraceStepsRepo } from "./trace-steps.ts";
 export type { NewUser, UserPatch, UsersRepo } from "./users.ts";
 export { atomically, type Clock } from "./util.ts";

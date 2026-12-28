@@ -26,6 +26,7 @@ import { runsRepo } from "./runs.ts";
 import { runtimeAccountsRepo } from "./runtime-accounts.ts";
 import { runtimeSessionsRepo } from "./runtime-sessions.ts";
 import { runtimeSettingsRepo } from "./runtime-settings.ts";
+import { telemetryRepo } from "./telemetry.ts";
 import { traceStepsRepo } from "./trace-steps.ts";
 import { uiPreferencesRepo } from "./ui-preferences.ts";
 import { usersRepo } from "./users.ts";
@@ -45,6 +46,7 @@ export interface Repos {
   messages: ReturnType<typeof messagesRepo>;
   runs: ReturnType<typeof runsRepo>;
   traceSteps: ReturnType<typeof traceStepsRepo>;
+  telemetry: ReturnType<typeof telemetryRepo>;
   runtimeSessions: ReturnType<typeof runtimeSessionsRepo>;
   runtimeSettings: ReturnType<typeof runtimeSettingsRepo>;
   hubSettings: ReturnType<typeof hubSettingsRepo>;
@@ -83,6 +85,7 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
     messages: messagesRepo(db),
     runs: runsRepo(db),
     traceSteps: traceStepsRepo(db),
+    telemetry: telemetryRepo(db),
     runtimeAccounts: runtimeAccountsRepo(db),
     runtimeSessions: runtimeSessionsRepo(db),
     runtimeSettings: runtimeSettingsRepo(db),

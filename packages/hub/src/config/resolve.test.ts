@@ -21,6 +21,7 @@ import {
   RUNTIME_KEYS,
   resolveConfig,
   resolveConfigWithDbSettings,
+  resolveLiveHistoryRetentionDays,
   SECRET_KEYS,
   sanitizeDiagnosticUrl,
   validateRuntimeSettingValue,
@@ -736,5 +737,58 @@ describe("RF-14: Hub startup DB config merge", () => {
       validateRuntimeSettingValue("antigravityMaxConcurrent", 17),
     ).toThrow(ConfigError);
     expect(validateRuntimeSettingValue("antigravityMaxConcurrent", 6)).toBe(6);
+  });
+
+  test("historyRetentionDays defaults to 180, obeys DB > default and env > DB, and validates range 7..3650", () => {
+    const def = resolveConfig({ env: { BOKY_TOKEN: TOKEN }, settings: {} });
+    expect(def.config.historyRetentionDays).toBe(180);
+    expect(def.provenance.historyRetentionDays.source).toBe("default");
+
+    const fromDb = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN },
+      settings: { historyRetentionDays: 365 },
+    });
+    expect(fromDb.config.historyRetentionDays).toBe(365);
+    expect(fromDb.provenance.historyRetentionDays.source).toBe("settings");
+
+    const fromEnv = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN, BOKY_HISTORY_RETENTION_DAYS: "90" },
+      settings: { historyRetentionDays: 365 },
+    });
+    expect(fromEnv.config.historyRetentionDays).toBe(90);
+    expect(fromEnv.provenance.historyRetentionDays.source).toBe("env");
+
+    expect(() =>
+      validateRuntimeSettingValue("historyRetentionDays", 6),
+    ).toThrow(ConfigError);
+    expect(() =>
+      validateRuntimeSettingValue("historyRetentionDays", 3651),
+    ).toThrow(ConfigError);
+    expect(validateRuntimeSettingValue("historyRetentionDays", 180)).toBe(180);
+
+    // Live resolver must honor BOKY_HISTORY_RETENTION_DAYS even though runtimeEnv strips BOKY_*
+    // and must return to 180 (not stale boot snapshot) when DB override is reset.
+    const envPinned = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN, BOKY_HISTORY_RETENTION_DAYS: "30" },
+      settings: { historyRetentionDays: 365 },
+    });
+    const fakeStore = {
+      value: 365 as number | null,
+      get() {
+        return this.value === null ? null : { value: this.value };
+      },
+    };
+    expect(resolveLiveHistoryRetentionDays(envPinned.config, fakeStore)).toBe(
+      30,
+    );
+
+    const dbBoot = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN },
+      settings: { historyRetentionDays: 45 },
+    });
+    fakeStore.value = 90;
+    expect(resolveLiveHistoryRetentionDays(dbBoot.config, fakeStore)).toBe(90);
+    fakeStore.value = null;
+    expect(resolveLiveHistoryRetentionDays(dbBoot.config, fakeStore)).toBe(180);
   });
 });

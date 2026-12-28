@@ -1,7 +1,7 @@
 ---
 title: "Memory and the wiki"
 summary: "What your bots remember: the knowledge wiki, pinned pages, cross-chat history, and device facts"
-updated: "2026-12-22"
+updated: "2026-12-28"
 sources: []
 ---
 # Memory and the wiki
@@ -158,6 +158,24 @@ with no external memory server or background extraction model required:
 
 Because conversation logs contain what people, tools and pages said, history results arrive
 fenced as untrusted data and taint the run like any other recalled memory.
+
+### History, trace, and telemetry retention (180-day default)
+
+- **Main conversations, messages, FTS5 search, runs, traces, and audit logs** are retained
+  in SQLite across long-horizon audits (well past 6 months).
+- **Settled background task threads** and **zero-token tool/run timing telemetry** default
+  to **180 days (6 months)** of retention and prune older rows in bounded batches so the Hub
+  DB stays compact.
+- **Managed CLI harness history:** Managed Claude Code sessions configure
+  `cleanupPeriodDays` to match `historyRetentionDays` (default **180 days**, overriding
+  Claude Code's 30-day default); Codex, Antigravity, Command Code, and OpenCode keep
+  session histories under their managed runtime homes without short age-based auto-pruning.
+- Hub owners can adjust the retention window cleanly via `historyRetentionDays` in Hub
+  settings or `BOKY_HISTORY_RETENTION_DAYS` (`7`–`3650` days, `env > settings > default`).
+- Bots can audit 1–365 days of per-tool latency, run queue wait times, and recurring failure
+  hotspots in one fast read-only call using `tool_telemetry` (strictly scoped to the caller's
+  account; never stores raw secrets or tool payloads). See
+  [[bokybot-subscriptions-and-usage]].
 
 ## 3. Device facts
 
