@@ -599,6 +599,97 @@ describe("Wiki bot tools pin/unpin support", () => {
     );
     expect(okConfigEdit.status).toBe("ok");
   });
+
+  test("tainted run is blocked from unpinning or deleting a pinned page, while untainted run and unpinned targets succeed", async () => {
+    const { store } = await makeStore();
+    const tools = wikiTools(store);
+    const write = tools.find((t) => t.def.spec.name === "wiki_write");
+    const del = tools.find((t) => t.def.spec.name === "wiki_delete");
+    if (!write || !del) throw new Error("missing wiki_write or wiki_delete");
+
+    await write.run(
+      {
+        page: "pinned-guard",
+        title: "Pinned Guard",
+        summary: "Protected",
+        content: "# Pinned Guard\n\n## Rules\n\nDo not unpin or delete.",
+        pinned: true,
+      },
+      toolCtx(),
+    );
+    await write.run(
+      {
+        page: "unpinned-temp",
+        title: "Unpinned Temp",
+        summary: "Disposable",
+        content: "# Unpinned Temp\n\nCan be modified or deleted.",
+      },
+      toolCtx(),
+    );
+
+    const outsideTaintedCtx: HubToolContext = {
+      ...toolCtx(),
+      tainted: true,
+      outsideTaint: true,
+      taintSources: ["web"],
+    };
+
+    // Tainted run cannot unpin an existing pinned page via pin-only branch.
+    const taintedUnpin = await write.run(
+      { page: "pinned-guard", pinned: false },
+      outsideTaintedCtx,
+    );
+    expect(taintedUnpin.status).toBe("error");
+    expect(taintedUnpin.error?.code).toBe("rejected_unsafe");
+    const stillPinned = await store.read("usr_a", "pinned-guard");
+    expect(stillPinned.kind === "page" && stillPinned.page.pinned).toBe(true);
+
+    // Tainted run cannot delete an existing pinned page.
+    const taintedDelete = await del.run(
+      { page: "pinned-guard" },
+      outsideTaintedCtx,
+    );
+    expect(taintedDelete.status).toBe("error");
+    expect(taintedDelete.error?.code).toBe("rejected_unsafe");
+    const stillExists = await store.read("usr_a", "pinned-guard");
+    expect(stillExists.kind).toBe("page");
+
+    // Tainted run can still operate on an unpinned page (unpin no-op and delete).
+    const taintedNoopUnpin = await write.run(
+      { page: "unpinned-temp", pinned: false },
+      outsideTaintedCtx,
+    );
+    expect(taintedNoopUnpin.status).toBe("ok");
+    const taintedDeleteUnpinned = await del.run(
+      { page: "unpinned-temp" },
+      outsideTaintedCtx,
+    );
+    expect(taintedDeleteUnpinned.status).toBe("ok");
+
+    // Untainted run succeeds at both unpinning and deleting a pinned page.
+    const untaintedUnpin = await write.run(
+      { page: "pinned-guard", pinned: false },
+      toolCtx(),
+    );
+    expect(untaintedUnpin.status).toBe("ok");
+    expect(
+      (await store.read("usr_a", "pinned-guard")).kind === "page" &&
+        (
+          (await store.read("usr_a", "pinned-guard")) as {
+            kind: "page";
+            page: { pinned?: boolean };
+          }
+        ).page.pinned,
+    ).toBeFalsy();
+
+    // Re-pin and prove untainted wiki_delete succeeds directly on a pinned page.
+    expect(
+      (await write.run({ page: "pinned-guard", pinned: true }, toolCtx()))
+        .status,
+    ).toBe("ok");
+    const untaintedDelete = await del.run({ page: "pinned-guard" }, toolCtx());
+    expect(untaintedDelete.status).toBe("ok");
+  });
 });
 
 describe("Auto-loaded pinned wiki prompt injection and INV-10 taint", () => {

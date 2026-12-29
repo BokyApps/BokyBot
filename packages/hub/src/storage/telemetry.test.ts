@@ -4,6 +4,7 @@ import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import {
   sanitizeErrorCategory,
   sanitizeTelemetryToolName,
+  telemetryRepo,
 } from "./telemetry.ts";
 
 const open: (() => void)[] = [];
@@ -333,5 +334,92 @@ describe("telemetryRepo", () => {
       .map((r) => r.detail)
       .join(" | ");
     expect(plan).toContain("idx_run_telemetry_started");
+  });
+
+  test("computes accurate p95 across many tools in one batched query and prevents noisy-tool error-category starvation", () => {
+    const { storage, alice } = setup();
+    const baseTs = 1_750_000_000_000;
+
+    // 1. Seed 25 tools with distinct durations to verify batched p95 accuracy and query count.
+    for (let t = 0; t < 25; t++) {
+      for (let i = 1; i <= 20; i++) {
+        const dur = (t + 1) * 10 + i;
+        storage.telemetry.recordToolCall({
+          userId: alice.user.id,
+          botId: alice.bot.id,
+          tool: `batch_tool_${t}`,
+          source: "hub",
+          outcome: "ok",
+          durationMs: dur,
+          startedAt: baseTs + t * 100 + i,
+          endedAt: baseTs + t * 100 + i + dur,
+        });
+      }
+    }
+
+    // 2. Seed a noisy tool with 400 distinct error categories (count=2 each)
+    // and a quiet tool with 1 error category (count=1) — previously starved by global LIMIT 300.
+    for (let c = 0; c < 400; c++) {
+      const cat = `noisy_cat_${String(c).padStart(3, "0")}`;
+      for (let r = 0; r < 2; r++) {
+        storage.telemetry.recordToolCall({
+          userId: alice.user.id,
+          botId: alice.bot.id,
+          tool: "noisy_tool",
+          source: "hub",
+          outcome: "error",
+          errorCategory: cat,
+          durationMs: 10,
+          startedAt: baseTs + 50_000 + c * 2 + r,
+          endedAt: baseTs + 50_000 + c * 2 + r + 10,
+        });
+      }
+    }
+    storage.telemetry.recordToolCall({
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      tool: "quiet_tool",
+      source: "hub",
+      outcome: "error",
+      errorCategory: "rare_failure",
+      durationMs: 5,
+      startedAt: baseTs + 60_000,
+      endedAt: baseTs + 60_005,
+    });
+
+    // Verify p95 accuracy and single batched duration query (zero O(N) per-tool queries).
+    let queryAllCalls = 0;
+    const rawQuery = storage.db.query.bind(storage.db);
+    const countedDb = Object.create(storage.db) as typeof storage.db;
+    countedDb.query = ((...args: Parameters<typeof rawQuery>) => {
+      const stmt = rawQuery(...args);
+      const origAll = stmt.all.bind(stmt);
+      stmt.all = ((...a: Parameters<typeof origAll>) => {
+        queryAllCalls++;
+        return origAll(...a);
+      }) as typeof stmt.all;
+      return stmt;
+    }) as typeof storage.db.query;
+    const countedRepo = telemetryRepo(countedDb);
+    const summary = countedRepo.summarize(alice.user.id, {
+      sortBy: "p95_duration",
+      limit: 50,
+    });
+    // Previously ran 27+ extra per-tool duration queries; now batched into 1 duration query (7 total .all calls).
+    expect(queryAllCalls).toBeLessThanOrEqual(8);
+
+    // For batch_tool_24, 20 samples are 251..270 -> p95 index ceil(0.95 * 20) - 1 = 18 -> 269.
+    const slowest = summary.tools.find((t) => t.tool === "batch_tool_24");
+    expect(slowest?.p95DurationMs).toBe(269);
+    const fastest = summary.tools.find((t) => t.tool === "batch_tool_0");
+    expect(fastest?.p95DurationMs).toBe(29);
+
+    // Noisy tool capped at top 5 error categories, and quiet tool is NOT starved.
+    const noisy = summary.tools.find((t) => t.tool === "noisy_tool");
+    expect(noisy?.topErrorCategories).toHaveLength(5);
+    const quiet = summary.tools.find((t) => t.tool === "quiet_tool");
+    expect(quiet?.topErrorCategories).toEqual([
+      { category: "rare_failure", count: 1 },
+    ]);
   });
 });

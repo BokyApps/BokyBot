@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  CLIENT_FEATURE_RUN_TEXT,
   CLIENT_FEATURE_SECRET_SUDO,
   CLIENT_FEATURE_SECRET_TERMINAL,
   ErrorCode,
@@ -23,7 +24,7 @@ import {
   subscribe,
 } from "../../testing/stream/testing.ts";
 import { captureLogs } from "../../testing/testing.ts";
-import { createEventStream } from "./event-stream.ts";
+import { canDeliverEvent, createEventStream } from "./event-stream.ts";
 
 let hub: StreamHub | undefined;
 afterEach(async () => {
@@ -850,5 +851,216 @@ describe("run-scoped sudo secret cards and older clients (OB-95)", () => {
     );
     expect(await nextEvents(alice, 1)).toEqual([msg]);
     expect(await drainEvents(alice)).toEqual([]);
+  });
+
+  test("post-delete secret.requested, secret.resolved, and task.updated are refused", async () => {
+    hub = await startStreamHub();
+    const h = hub;
+    const deletedConvId = h.alice.conversation.id;
+    expect(h.stream.deleteConversation(h.alice.user.id, deletedConvId)).toBe(
+      true,
+    );
+
+    const req = {
+      ...f.secretRequest,
+      id: newId("secretRequest"),
+      userId: h.alice.user.id,
+      botId: h.alice.bot.id,
+      runId: h.alice.run.id,
+      conversationId: deletedConvId,
+    };
+    expect(() =>
+      h.stream.publish(h.alice.user.id, {
+        type: "secret.requested",
+        data: { request: req },
+      }),
+    ).toThrow("refusing an event for a conversation the user doesn't have");
+
+    expect(() =>
+      h.stream.publish(h.alice.user.id, {
+        type: "secret.resolved",
+        data: { request: { ...req, status: "cancelled" } },
+      }),
+    ).toThrow("refusing an event for a conversation the user doesn't have");
+
+    expect(() =>
+      h.stream.publish(h.alice.user.id, {
+        type: "task.updated",
+        data: {
+          task: {
+            id: newId("task"),
+            userId: h.alice.user.id,
+            botId: h.alice.bot.id,
+            conversationId: deletedConvId,
+            title: "Orphaned task",
+            prompt: "Should be refused",
+            state: "working",
+            createdBy: { kind: "user" },
+            createdAt: T0,
+            updatedAt: T0,
+          },
+        },
+      }),
+    ).toThrow("refusing an event for a conversation the user doesn't have");
+  });
+
+  test("headSeq stays accurate past 2,000 trailing filtered events", async () => {
+    hub = await startStreamHub();
+    const h = hub;
+    const deliverable = h.stream.publish(
+      h.alice.user.id,
+      messageEvent(h, "alice", "deliverable before 2100 filtered events"),
+    );
+
+    // Append 2,100 sudo secret.requested events directly in one transaction (unreadable for client without secret.sudo).
+    h.stream.commit((emit) => {
+      for (let i = 0; i < 2_100; i++) {
+        emit(h.alice.user.id, {
+          type: "secret.requested",
+          data: {
+            request: {
+              ...f.secretRequest,
+              id: newId("secretRequest"),
+              userId: h.alice.user.id,
+              botId: h.alice.bot.id,
+              runId: h.alice.run.id,
+              conversationId: h.alice.conversation.id,
+              use: { kind: "sudo", deviceId: h.alice.device.id },
+            },
+          },
+        });
+      }
+    });
+
+    const rawCounter = h.storage.events.headSeq(h.alice.user.id);
+    expect(rawCounter).toBeGreaterThan(2_100);
+
+    // Client without secret.sudo must get deliverable.seq (NOT rawCounter).
+    const legacy = await h.client("alice", []);
+    const res0 = await subscribe(legacy, 0);
+    expect(res0).toMatchObject({ result: { headSeq: deliverable.seq } });
+    const replayed = await nextEvents(legacy, 2);
+    expect(replayed.at(-1)?.seq).toBe(deliverable.seq);
+    expect(await drainEvents(legacy)).toEqual([]);
+
+    // Resuming from deliverable.seq must return cursor (deliverable.seq), not rawCounter.
+    const legacy2 = await h.client("alice", []);
+    const resAtDeliverable = await subscribe(legacy2, deliverable.seq);
+    expect(resAtDeliverable).toMatchObject({
+      result: { headSeq: deliverable.seq },
+    });
+    expect(await drainEvents(legacy2)).toEqual([]);
+
+    // Client WITH secret.sudo gets rawCounter as headSeq.
+    const modern = await h.client("alice", [CLIENT_FEATURE_SECRET_SUDO]);
+    const resModern = await subscribe(modern, rawCounter - 1);
+    expect(resModern).toMatchObject({ result: { headSeq: rawCounter } });
+  });
+
+  test("emitLive enforces device visibility and unreadable secret feature filters", async () => {
+    hub = await startStreamHub();
+    const h = hub;
+    const oldClient = await h.client("alice", []);
+    const liveClient = await h.client("alice", [
+      CLIENT_FEATURE_RUN_TEXT,
+      CLIENT_FEATURE_SECRET_SUDO,
+      CLIENT_FEATURE_SECRET_TERMINAL,
+    ]);
+    await subscribe(oldClient, 1);
+    await subscribe(liveClient, 1);
+    expect(await drainEvents(oldClient)).toEqual([]);
+    expect(await drainEvents(liveClient)).toEqual([]);
+
+    // 1. Live run.text arrives ONLY on clients advertising CLIENT_FEATURE_RUN_TEXT.
+    h.stream.emitLive?.(h.alice.user.id, {
+      type: "run.text",
+      data: {
+        runId: h.alice.run.id,
+        conversationId: h.alice.conversation.id,
+        text: "streaming draft",
+      },
+    });
+
+    // 2. Invisible device events and unreadable secret cards via emitLive are never sent.
+    h.stream.emitLive?.(h.alice.user.id, {
+      type: "device.status",
+      data: { deviceId: h.bob.device.id, status: "online" },
+    });
+    h.stream.emitLive?.(h.alice.user.id, {
+      type: "secret.requested",
+      data: {
+        request: {
+          ...f.secretRequest,
+          id: newId("secretRequest"),
+          userId: h.alice.user.id,
+          botId: h.alice.bot.id,
+          runId: h.alice.run.id,
+          conversationId: h.alice.conversation.id,
+          use: { kind: "sudo", deviceId: h.alice.device.id },
+        },
+      },
+    });
+
+    const liveEvents = await nextEvents(liveClient, 1);
+    expect(liveEvents.map((e) => e.type)).toEqual(["run.text"]);
+    expect(await drainEvents(liveClient)).toEqual([]);
+    expect(await drainEvents(oldClient)).toEqual([]);
+
+    // 3. Shared visibility gate used by emitLive/replay enforces deviceOf & unreadable filters.
+    const oldSub = {
+      conn: { hello: { features: [] } },
+      includeTraces: "all" as const,
+    };
+    const sudoSub = {
+      conn: { hello: { features: [CLIENT_FEATURE_SECRET_SUDO] } },
+      includeTraces: "all" as const,
+    };
+    const termSub = {
+      conn: { hello: { features: [CLIENT_FEATURE_SECRET_TERMINAL] } },
+      includeTraces: "all" as const,
+    };
+    const sudoReq = {
+      type: "secret.requested" as const,
+      data: {
+        request: {
+          ...f.secretRequest,
+          id: newId("secretRequest"),
+          userId: h.alice.user.id,
+          botId: h.alice.bot.id,
+          runId: h.alice.run.id,
+          conversationId: h.alice.conversation.id,
+          use: { kind: "sudo" as const, deviceId: h.alice.device.id },
+        },
+      },
+    };
+    const termRes = {
+      type: "secret.resolved" as const,
+      data: {
+        request: {
+          ...f.secretRequest,
+          id: newId("secretRequest"),
+          userId: h.alice.user.id,
+          botId: h.alice.bot.id,
+          runId: h.alice.run.id,
+          conversationId: h.alice.conversation.id,
+          use: {
+            kind: "terminal" as const,
+            deviceId: h.alice.device.id,
+            sessionId: "s1",
+          },
+        },
+      },
+    };
+    const devStatus = {
+      type: "device.status" as const,
+      data: { deviceId: h.bob.device.id, status: "online" as const },
+    };
+
+    expect(canDeliverEvent(oldSub, sudoReq, () => true)).toBe(false);
+    expect(canDeliverEvent(sudoSub, sudoReq, () => true)).toBe(true);
+    expect(canDeliverEvent(oldSub, termRes, () => true)).toBe(false);
+    expect(canDeliverEvent(termSub, termRes, () => true)).toBe(true);
+    expect(canDeliverEvent(oldSub, devStatus, () => false)).toBe(false);
+    expect(canDeliverEvent(oldSub, devStatus, () => true)).toBe(true);
   });
 });

@@ -22,6 +22,7 @@ import { CLOSE } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import { StorageError } from "../storage/errors.ts";
+import { describeEvent } from "../storage/events.ts";
 import type { Storage } from "../storage/repos.ts";
 import type { Clock, DistributiveOmit } from "../storage/util.ts";
 import { atomically } from "../storage/util.ts";
@@ -99,43 +100,14 @@ function deviceOf(event: EventInput): Device["id"] | undefined {
   return undefined;
 }
 
-function conversationOf(event: EventInput): ConversationId | undefined {
-  switch (event.type) {
-    case "conversation.created":
-    case "conversation.updated":
-      return event.data.conversation.id;
-    case "message.created":
-    case "message.updated":
-      return event.data.message.conversationId;
-    case "run.started":
-    case "run.updated":
-    case "run.finished":
-      return event.data.run.conversationId;
-    case "run.text":
-      return event.data.conversationId;
-    case "trace.step":
-      return event.data.step.conversationId;
-    case "approval.requested":
-    case "approval.resolved": {
-      const a = event.data.approval;
-      return a.deciderId !== undefined && a.deciderId !== a.userId
-        ? undefined
-        : a.conversationId;
-    }
-    case "screen_session.changed":
-      return event.data.conversationId;
-    case "browser.help":
-      return event.data.help.conversationId;
-    case "desktop.help":
-      return event.data.help.conversationId;
-    case "notifications.cleared":
-      return event.data.conversationId;
-    default:
-      return undefined;
-  }
-}
+type ClientFeaturesConn = {
+  hello?: { features?: readonly string[] | undefined } | undefined;
+};
 
-function unreadable(sub: Pick<Subscriber, "conn">, event: EventInput): boolean {
+function unreadable(
+  sub: { conn: ClientFeaturesConn },
+  event: EventInput,
+): boolean {
   if (event.type !== "secret.requested" && event.type !== "secret.resolved") {
     return false;
   }
@@ -147,6 +119,31 @@ function unreadable(sub: Pick<Subscriber, "conn">, event: EventInput): boolean {
     return !sub.conn.hello?.features?.includes(CLIENT_FEATURE_SECRET_SUDO);
   }
   return false;
+}
+
+export function canDeliverEvent(
+  sub: {
+    conn: ClientFeaturesConn;
+    includeTraces: IncludeTracesMode;
+  },
+  event: EventInput,
+  canSeeDevice: (deviceId: Device["id"]) => boolean,
+): boolean {
+  if (sub.includeTraces === "none" && event.type === "trace.step") {
+    return false;
+  }
+  if (unreadable(sub, event)) return false;
+  if (
+    event.type === "run.text" &&
+    !sub.conn.hello?.features?.includes(CLIENT_FEATURE_RUN_TEXT)
+  ) {
+    return false;
+  }
+  const deviceId = deviceOf(event);
+  if (deviceId !== undefined && !canSeeDevice(deviceId)) {
+    return false;
+  }
+  return true;
 }
 
 export function createEventStream(options: EventStreamOptions): EventStream {
@@ -302,28 +299,36 @@ export function createEventStream(options: EventStreamOptions): EventStream {
   function lastDeliverableSeq(
     userId: UserId,
     counter: number,
+    cursor: number,
     sub: Pick<Subscriber, "conn" | "includeTraces">,
   ): number {
+    if (counter <= cursor) return 0;
     const excludeTraceSteps = sub.includeTraces !== "all";
-    let before: number | undefined;
-    for (let scanned = 0; scanned < 2000; ) {
+    let visibleDevices: Set<string> | undefined;
+    let before = counter + 1;
+    for (;;) {
       const page = storage.events.latest(userId, {
-        limit: 200,
-        ...(before === undefined ? {} : { before }),
+        limit: 500,
+        before,
         excludeTraceSteps,
       });
       if (page.length === 0) return 0;
       for (const event of page) {
-        const deviceId = deviceOf(event);
-        if (unreadable(sub, event)) continue;
-        if (deviceId === undefined || canSeeDevice(userId, deviceId)) {
-          return event.seq;
+        if (event.seq <= cursor) return 0;
+        if (
+          !canDeliverEvent(sub, event, (deviceId) => {
+            visibleDevices ??= visibleDeviceSet(userId);
+            return visibleDevices.has(deviceId);
+          })
+        ) {
+          continue;
         }
+        return event.seq;
       }
-      scanned += page.length;
-      before = (page.at(-1) as Event).seq;
+      const oldestSeq = (page.at(-1) as Event).seq;
+      if (oldestSeq <= cursor + 1) return 0;
+      before = oldestSeq;
     }
-    return counter;
   }
 
   function prepare(userId: UserId, input: EventInput): EventInput {
@@ -333,7 +338,7 @@ export function createEventStream(options: EventStreamOptions): EventStream {
         "conversation.deleted is only emitted by deleteConversation",
       );
     }
-    const conversationId = conversationOf(input);
+    const { conversationId } = describeEvent(input);
     if (
       conversationId !== undefined &&
       storage.conversations.get(userId, conversationId) === null
@@ -507,7 +512,10 @@ export function createEventStream(options: EventStreamOptions): EventStream {
           const mode: IncludeTracesMode = includeTraces ?? "all";
           const headSeq = Math.max(
             cursor,
-            lastDeliverableSeq(userId, counter, { conn, includeTraces: mode }),
+            lastDeliverableSeq(userId, counter, cursor, {
+              conn,
+              includeTraces: mode,
+            }),
           );
           const previous = byConn.get(conn.id);
           if (previous) {
@@ -546,17 +554,24 @@ export function createEventStream(options: EventStreamOptions): EventStream {
     emitLive(userId, input) {
       const subs = byUser.get(userId);
       if (!subs || subs.size === 0) return;
-      const event = { ...input, seq: 0, ts: input.ts ?? now() } as Event;
+      let payload = input;
+      const deviceId = deviceOf(payload);
+      let deviceVisible = true;
+      if (deviceId !== undefined) {
+        const owned = storage.devices.get(userId, deviceId) !== null;
+        deviceVisible = owned || canSeeDevice(userId, deviceId);
+        if (!deviceVisible) return;
+        if (payload.type === "device.updated" && !owned) {
+          const device: Device = { ...payload.data.device, sharedWith: [] };
+          payload = { ...payload, data: { device } };
+        }
+      }
+      const event = { ...payload, seq: 0, ts: payload.ts ?? now() } as Event;
       const frame = encodeValidated(event);
       if (frame === null) return;
       for (const sub of [...subs]) {
         if (sub.replaying) continue;
-        if (
-          input.type === "run.text" &&
-          !sub.conn.hello?.features?.includes(CLIENT_FEATURE_RUN_TEXT)
-        ) {
-          continue;
-        }
+        if (!canDeliverEvent(sub, event, () => deviceVisible)) continue;
         if (sub.conn.backpressured()) continue;
         sub.conn.sendEncoded(frame);
       }

@@ -251,6 +251,8 @@ interface ToolErrorCatRow {
 }
 
 interface DurationRow {
+  tool: string;
+  source: ToolTelemetrySource;
   duration_ms: number;
 }
 
@@ -325,162 +327,104 @@ export function telemetryRepo(db: Database) {
        AND (? IS NULL OR started_at <= ?)`,
   );
 
+  const TOOL_AGG_SELECT = `SELECT
+     tool,
+     source,
+     COUNT(*) AS calls,
+     COALESCE(SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END), 0) AS ok_calls,
+     COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0) AS error_calls,
+     COALESCE(SUM(CASE WHEN outcome = 'timeout' THEN 1 ELSE 0 END), 0) AS timeout_calls,
+     COALESCE(SUM(CASE WHEN outcome = 'denied' THEN 1 ELSE 0 END), 0) AS denied_calls,
+     COALESCE(SUM(CASE WHEN outcome = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled_calls,
+     COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
+     COALESCE(MAX(duration_ms), 0) AS max_duration_ms,
+     COALESCE(SUM(COALESCE(queue_wait_ms, 0)), 0) AS total_queue_wait_ms,
+     COALESCE(SUM(CASE WHEN queue_wait_ms IS NOT NULL THEN 1 ELSE 0 END), 0) AS queue_wait_count,
+     COALESCE(MAX(COALESCE(queue_wait_ms, 0)), 0) AS max_queue_wait_ms
+   FROM tool_telemetry
+   WHERE user_id = ?
+     AND (? IS NULL OR bot_id = ?)
+     AND (? IS NULL OR tool = ?)
+     AND (? IS NULL OR started_at >= ?)
+     AND (? IS NULL OR started_at <= ?)
+   GROUP BY tool, source`;
+
   const qByToolByTotal = db.query<ToolAggRow, (string | number | null)[]>(
-    `SELECT
-       tool,
-       source,
-       COUNT(*) AS calls,
-       COALESCE(SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END), 0) AS ok_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0) AS error_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'timeout' THEN 1 ELSE 0 END), 0) AS timeout_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'denied' THEN 1 ELSE 0 END), 0) AS denied_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled_calls,
-       COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
-       COALESCE(MAX(duration_ms), 0) AS max_duration_ms,
-       COALESCE(SUM(COALESCE(queue_wait_ms, 0)), 0) AS total_queue_wait_ms,
-       COALESCE(SUM(CASE WHEN queue_wait_ms IS NOT NULL THEN 1 ELSE 0 END), 0) AS queue_wait_count,
-       COALESCE(MAX(COALESCE(queue_wait_ms, 0)), 0) AS max_queue_wait_ms
-     FROM tool_telemetry
-     WHERE user_id = ?
-       AND (? IS NULL OR bot_id = ?)
-       AND (? IS NULL OR tool = ?)
-       AND (? IS NULL OR started_at >= ?)
-       AND (? IS NULL OR started_at <= ?)
-     GROUP BY tool, source
+    `${TOOL_AGG_SELECT}
      ORDER BY total_duration_ms DESC, calls DESC
      LIMIT ?`,
   );
 
   const qByToolByAvg = db.query<ToolAggRow, (string | number | null)[]>(
-    `SELECT
-       tool,
-       source,
-       COUNT(*) AS calls,
-       COALESCE(SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END), 0) AS ok_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0) AS error_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'timeout' THEN 1 ELSE 0 END), 0) AS timeout_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'denied' THEN 1 ELSE 0 END), 0) AS denied_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled_calls,
-       COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
-       COALESCE(MAX(duration_ms), 0) AS max_duration_ms,
-       COALESCE(SUM(COALESCE(queue_wait_ms, 0)), 0) AS total_queue_wait_ms,
-       COALESCE(SUM(CASE WHEN queue_wait_ms IS NOT NULL THEN 1 ELSE 0 END), 0) AS queue_wait_count,
-       COALESCE(MAX(COALESCE(queue_wait_ms, 0)), 0) AS max_queue_wait_ms
-     FROM tool_telemetry
-     WHERE user_id = ?
-       AND (? IS NULL OR bot_id = ?)
-       AND (? IS NULL OR tool = ?)
-       AND (? IS NULL OR started_at >= ?)
-       AND (? IS NULL OR started_at <= ?)
-     GROUP BY tool, source
+    `${TOOL_AGG_SELECT}
      ORDER BY CAST(SUM(duration_ms) AS REAL) / COUNT(*) DESC, total_duration_ms DESC
      LIMIT ?`,
   );
 
   const qByToolByCalls = db.query<ToolAggRow, (string | number | null)[]>(
-    `SELECT
-       tool,
-       source,
-       COUNT(*) AS calls,
-       COALESCE(SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END), 0) AS ok_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0) AS error_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'timeout' THEN 1 ELSE 0 END), 0) AS timeout_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'denied' THEN 1 ELSE 0 END), 0) AS denied_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled_calls,
-       COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
-       COALESCE(MAX(duration_ms), 0) AS max_duration_ms,
-       COALESCE(SUM(COALESCE(queue_wait_ms, 0)), 0) AS total_queue_wait_ms,
-       COALESCE(SUM(CASE WHEN queue_wait_ms IS NOT NULL THEN 1 ELSE 0 END), 0) AS queue_wait_count,
-       COALESCE(MAX(COALESCE(queue_wait_ms, 0)), 0) AS max_queue_wait_ms
-     FROM tool_telemetry
-     WHERE user_id = ?
-       AND (? IS NULL OR bot_id = ?)
-       AND (? IS NULL OR tool = ?)
-       AND (? IS NULL OR started_at >= ?)
-       AND (? IS NULL OR started_at <= ?)
-     GROUP BY tool, source
+    `${TOOL_AGG_SELECT}
      ORDER BY calls DESC, total_duration_ms DESC
      LIMIT ?`,
   );
 
   const qByToolByErrors = db.query<ToolAggRow, (string | number | null)[]>(
-    `SELECT
-       tool,
-       source,
-       COUNT(*) AS calls,
-       COALESCE(SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END), 0) AS ok_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0) AS error_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'timeout' THEN 1 ELSE 0 END), 0) AS timeout_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'denied' THEN 1 ELSE 0 END), 0) AS denied_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled_calls,
-       COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
-       COALESCE(MAX(duration_ms), 0) AS max_duration_ms,
-       COALESCE(SUM(COALESCE(queue_wait_ms, 0)), 0) AS total_queue_wait_ms,
-       COALESCE(SUM(CASE WHEN queue_wait_ms IS NOT NULL THEN 1 ELSE 0 END), 0) AS queue_wait_count,
-       COALESCE(MAX(COALESCE(queue_wait_ms, 0)), 0) AS max_queue_wait_ms
-     FROM tool_telemetry
-     WHERE user_id = ?
-       AND (? IS NULL OR bot_id = ?)
-       AND (? IS NULL OR tool = ?)
-       AND (? IS NULL OR started_at >= ?)
-       AND (? IS NULL OR started_at <= ?)
-     GROUP BY tool, source
+    `${TOOL_AGG_SELECT}
      ORDER BY SUM(CASE WHEN outcome != 'ok' THEN 1 ELSE 0 END) DESC, total_duration_ms DESC
      LIMIT ?`,
   );
 
   const qByToolByMax = db.query<ToolAggRow, (string | number | null)[]>(
-    `SELECT
-       tool,
-       source,
-       COUNT(*) AS calls,
-       COALESCE(SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END), 0) AS ok_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0) AS error_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'timeout' THEN 1 ELSE 0 END), 0) AS timeout_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'denied' THEN 1 ELSE 0 END), 0) AS denied_calls,
-       COALESCE(SUM(CASE WHEN outcome = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled_calls,
-       COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
-       COALESCE(MAX(duration_ms), 0) AS max_duration_ms,
-       COALESCE(SUM(COALESCE(queue_wait_ms, 0)), 0) AS total_queue_wait_ms,
-       COALESCE(SUM(CASE WHEN queue_wait_ms IS NOT NULL THEN 1 ELSE 0 END), 0) AS queue_wait_count,
-       COALESCE(MAX(COALESCE(queue_wait_ms, 0)), 0) AS max_queue_wait_ms
-     FROM tool_telemetry
-     WHERE user_id = ?
-       AND (? IS NULL OR bot_id = ?)
-       AND (? IS NULL OR tool = ?)
-       AND (? IS NULL OR started_at >= ?)
-       AND (? IS NULL OR started_at <= ?)
-     GROUP BY tool, source
+    `${TOOL_AGG_SELECT}
      ORDER BY max_duration_ms DESC, total_duration_ms DESC
      LIMIT ?`,
   );
 
   const qToolDurations = db.query<DurationRow, (string | number | null)[]>(
-    `SELECT duration_ms
-     FROM tool_telemetry
-     WHERE user_id = ?
-       AND tool = ?
-       AND source = ?
-       AND (? IS NULL OR bot_id = ?)
-       AND (? IS NULL OR started_at >= ?)
-       AND (? IS NULL OR started_at <= ?)
-     ORDER BY started_at DESC
-     LIMIT ?`,
+    `SELECT tool, source, duration_ms
+     FROM (
+       SELECT
+         tool,
+         source,
+         duration_ms,
+         ROW_NUMBER() OVER (
+           PARTITION BY tool, source
+           ORDER BY started_at DESC, rowid DESC
+         ) AS rn
+       FROM tool_telemetry
+       WHERE user_id = ?
+         AND (? IS NULL OR bot_id = ?)
+         AND (? IS NULL OR tool = ?)
+         AND (? IS NULL OR started_at >= ?)
+         AND (? IS NULL OR started_at <= ?)
+         AND (source || char(0) || tool) IN (SELECT value FROM json_each(?))
+     )
+     WHERE rn <= ?`,
   );
 
   const qToolErrorCats = db.query<ToolErrorCatRow, (string | number | null)[]>(
-    `SELECT tool, source, error_category, COUNT(*) AS count
-     FROM tool_telemetry
-     WHERE user_id = ?
-       AND outcome != 'ok'
-       AND error_category IS NOT NULL
-       AND (? IS NULL OR bot_id = ?)
-       AND (? IS NULL OR tool = ?)
-       AND (? IS NULL OR started_at >= ?)
-       AND (? IS NULL OR started_at <= ?)
-     GROUP BY tool, source, error_category
-     ORDER BY count DESC
-     LIMIT 300`,
+    `SELECT tool, source, error_category, count
+     FROM (
+       SELECT
+         tool,
+         source,
+         error_category,
+         COUNT(*) AS count,
+         ROW_NUMBER() OVER (
+           PARTITION BY tool, source
+           ORDER BY COUNT(*) DESC, error_category ASC
+         ) AS rn
+       FROM tool_telemetry
+       WHERE user_id = ?
+         AND outcome != 'ok'
+         AND error_category IS NOT NULL
+         AND (? IS NULL OR bot_id = ?)
+         AND (? IS NULL OR tool = ?)
+         AND (? IS NULL OR started_at >= ?)
+         AND (? IS NULL OR started_at <= ?)
+       GROUP BY tool, source, error_category
+     )
+     WHERE rn <= 5
+     ORDER BY tool, source, count DESC, error_category ASC`,
   );
 
   const qHotspots = db.query<HotspotRow, (string | number | null)[]>(
@@ -707,23 +651,34 @@ export function telemetryRepo(db: Database) {
         }
       }
 
+      const durationsByKey = new Map<string, number[]>();
+      if (byToolRows.length > 0) {
+        const toolKeysJson = JSON.stringify(
+          byToolRows.map((row) => `${row.source}\0${row.tool}`),
+        );
+        for (const row of qToolDurations.all(
+          userId,
+          botId,
+          botId,
+          toolFilter,
+          toolFilter,
+          sinceMs,
+          sinceMs,
+          untilMs,
+          untilMs,
+          toolKeysJson,
+          MAX_P95_SAMPLES_PER_TOOL,
+        )) {
+          const key = `${row.source}:${row.tool}`;
+          const list = durationsByKey.get(key) ?? [];
+          list.push(row.duration_ms);
+          durationsByKey.set(key, list);
+        }
+      }
+
       const enriched: ToolTelemetryStats[] = byToolRows.map((row) => {
-        const samples = qToolDurations
-          .all(
-            userId,
-            row.tool,
-            row.source,
-            botId,
-            botId,
-            sinceMs,
-            sinceMs,
-            untilMs,
-            untilMs,
-            MAX_P95_SAMPLES_PER_TOOL,
-          )
-          .map((d) => d.duration_ms)
-          .sort((a, b) => a - b);
         const key = `${row.source}:${row.tool}`;
+        const samples = (durationsByKey.get(key) ?? []).sort((a, b) => a - b);
         return {
           tool: row.tool,
           source: row.source,

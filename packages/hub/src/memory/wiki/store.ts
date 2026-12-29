@@ -1013,7 +1013,7 @@ export function createWikiStore(options: {
       const dir = await home(userId);
       const pinnedSlugs = (await idx.listPinnedSlugs(userId))
         .filter((slug) => !slug.startsWith(PLATFORM_PREFIX))
-        .slice(0, 30);
+        .slice(0, MAX_PINNED_PAGES_STORE);
       if (!pinnedSlugs.length) return [];
       const loaded = await Promise.all(
         pinnedSlugs.map(async (slug) => {

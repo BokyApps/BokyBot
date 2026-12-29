@@ -40,6 +40,24 @@ const LOG_DEFAULT_LINES = 25;
 
 export { wikiTextProblem };
 
+export function assertPinnedMutationAllowed(
+  outsideTainted: boolean,
+  existingPinned: boolean,
+  nextPinned: boolean | undefined,
+  toolName: "wiki_write" | "wiki_delete" = "wiki_write",
+): HubToolResult | null {
+  if (!outsideTainted) return null;
+  if (existingPinned || nextPinned === true) {
+    return toolError(
+      "rejected_unsafe",
+      toolName === "wiki_delete"
+        ? "wiki_delete: deleting a pinned page is not allowed during a tainted run; use the Wiki screen instead"
+        : "wiki_write: pinning or modifying a pinned page is not allowed during a tainted run; use the Wiki screen instead",
+    );
+  }
+  return null;
+}
+
 export const wikiSearchDef = defineTool({
   name: "wiki_search",
   description:
@@ -540,7 +558,7 @@ export function wikiTools(store: WikiStore): HubTool[] {
           args.section === undefined ? undefined : str(args.section);
         const outsideTainted = ctx.outsideTaint ?? ctx.tainted;
         const isExistingPinned = async (slug: string): Promise<boolean> => {
-          if (!slug) return false;
+          if (!outsideTainted || !slug) return false;
           try {
             const doc = await store.read(ctx.userId, slug);
             return doc.kind === "page" && doc.page.pinned === true;
@@ -548,11 +566,6 @@ export function wikiTools(store: WikiStore): HubTool[] {
             return false;
           }
         };
-        const pinnedTaintError = () =>
-          toolError(
-            "rejected_unsafe",
-            "wiki_write: pinning or modifying a pinned page is not allowed during a tainted run; use the Wiki screen instead",
-          );
 
         if (sectionArg !== undefined) {
           const slug = str(args.page).trim();
@@ -582,12 +595,13 @@ export function wikiTools(store: WikiStore): HubTool[] {
               "wiki_write: content is required when replacing or appending a section",
             );
           }
-          if (
-            outsideTainted &&
-            (pinned === true || (await isExistingPinned(slug)))
-          ) {
-            return pinnedTaintError();
-          }
+          const blocked = assertPinnedMutationAllowed(
+            outsideTainted,
+            await isExistingPinned(slug),
+            pinned,
+            "wiki_write",
+          );
+          if (blocked) return blocked;
           const out = await store.patchSection(
             ctx.userId,
             {
@@ -641,9 +655,13 @@ export function wikiTools(store: WikiStore): HubTool[] {
               "wiki_write: page is required when pinning or unpinning",
             );
           }
-          if (outsideTainted && pinned === true) {
-            return pinnedTaintError();
-          }
+          const blocked = assertPinnedMutationAllowed(
+            outsideTainted,
+            await isExistingPinned(slug),
+            pinned,
+            "wiki_write",
+          );
+          if (blocked) return blocked;
           const out = await store.setPinned(ctx.userId, slug, pinned, by(ctx));
           return okResult(
             `${out.pinned ? "Pinned" : "Unpinned"} [[${out.slug}]]. ${out.pinned ? "It will auto-load into bots' compact hot cache." : "It will no longer auto-load into context."} The index and log are up to date.`,
@@ -660,12 +678,13 @@ export function wikiTools(store: WikiStore): HubTool[] {
           return toolError("invalid_args", "wiki_write: content is required");
 
         const targetSlug = str(args.page) || slugify(title);
-        if (
-          outsideTainted &&
-          (pinned === true || (await isExistingPinned(targetSlug)))
-        ) {
-          return pinnedTaintError();
-        }
+        const blocked = assertPinnedMutationAllowed(
+          outsideTainted,
+          await isExistingPinned(targetSlug),
+          pinned,
+          "wiki_write",
+        );
+        if (blocked) return blocked;
         const out = await store.write(
           ctx.userId,
           {
@@ -729,6 +748,14 @@ export function wikiTools(store: WikiStore): HubTool[] {
             "wiki_delete: BokyBot's own pages are read-only",
           );
         }
+        const outsideTainted = ctx.outsideTaint ?? ctx.tainted;
+        const blocked = assertPinnedMutationAllowed(
+          outsideTainted,
+          doc.page.pinned === true,
+          undefined,
+          "wiki_delete",
+        );
+        if (blocked) return blocked;
         const out = await store.delete(
           ctx.userId,
           doc.page.slug,
