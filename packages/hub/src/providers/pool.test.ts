@@ -199,4 +199,93 @@ describe("H-43 pool: cancellation", () => {
     expect(a.mock.requests).toHaveLength(0);
     expect(b.mock.requests).toHaveLength(0);
   });
+
+  test("a reasoning/thinking event counts as committed output and prevents failover splice", async () => {
+    const a: { llm: LlmProvider; calls: number; model: string } = {
+      calls: 0,
+      model: "model-a",
+      llm: {
+        async *stream() {
+          a.calls++;
+          yield { type: "reasoning", text: "analyzing..." };
+          yield {
+            type: "error",
+            message: "died during reasoning",
+            code: "http_error",
+          };
+        },
+      },
+    };
+    const b = mock(answer("from B"), "model-b");
+    const pool = createPool([a, b]);
+    const events = await collect(pool.stream(ask));
+    expect(events).toEqual([
+      { type: "reasoning", text: "analyzing..." },
+      { type: "error", message: "died during reasoning", code: "http_error" },
+    ]);
+    expect(a.calls).toBe(1);
+    expect(b.mock.requests).toHaveLength(0);
+    expectContract(events);
+  });
+
+  test("deterministic request/policy errors stop immediately without rotating credentials", async () => {
+    const deterministicCases: Array<{
+      code: LlmErrorCode;
+      message: string;
+    }> = [
+      {
+        code: "context_length_exceeded" as LlmErrorCode,
+        message: "context_length_exceeded",
+      },
+      {
+        code: "content_policy" as LlmErrorCode,
+        message: "content_policy violation",
+      },
+      {
+        code: "invalid_request" as LlmErrorCode,
+        message: "invalid_request parameter",
+      },
+      { code: "refused", message: "refused by safety filter" },
+      { code: "too_large", message: "request payload too large" },
+    ];
+    for (const errCase of deterministicCases) {
+      const a = mock(failure(errCase.message, errCase.code), "model-a");
+      const b = mock(answer("from B"), "model-b");
+      const pool = createPool([a, b]);
+      const events = await collect(pool.stream(ask));
+      expect(events).toEqual([
+        { type: "error", code: errCase.code, message: errCase.message },
+      ]);
+      expect(a.mock.requests).toHaveLength(1);
+      expect(b.mock.requests).toHaveLength(0);
+      expect(pool.startIndex).toBe(0);
+    }
+  });
+
+  test("aborting between attempts halts immediately without trying the next member", async () => {
+    const controller = new AbortController();
+    const a: { llm: LlmProvider; calls: number; model: string } = {
+      calls: 0,
+      model: "model-a",
+      llm: {
+        async *stream() {
+          a.calls++;
+          controller.abort();
+          yield {
+            type: "error",
+            code: "http_error",
+            message: "aborted during first attempt",
+          };
+        },
+      },
+    };
+    const b = mock(answer("from B"), "model-b");
+    const pool = createPool([a, b]);
+    const events = await collect(
+      pool.stream({ ...ask, signal: controller.signal }),
+    );
+    expect(events).toEqual([{ type: "done", reason: "cancelled" }]);
+    expect(a.calls).toBe(1);
+    expect(b.mock.requests).toHaveLength(0);
+  });
 });

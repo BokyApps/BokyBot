@@ -237,25 +237,59 @@ export function interactiveShellCommand(
   };
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
 /** Keeps the first and last part of a long output, counting what fell in between. */
 export class OutputBuffer {
   #head = "";
+  #headFull = false;
   #tail = "";
   #dropped = 0;
   constructor(
     private readonly headMax: number,
     private readonly tailMax: number,
-  ) {}
+  ) {
+    if (headMax <= 0) this.#headFull = true;
+  }
   push(text: string): void {
-    if (this.#head.length < this.headMax) {
-      const room = this.headMax - this.#head.length;
-      this.#head += text.slice(0, room);
-      text = text.slice(room);
+    if (!this.#headFull && this.#head.length < this.headMax) {
+      let room = this.headMax - this.#head.length;
+      if (room < text.length) {
+        if (
+          room > 0 &&
+          isHighSurrogate(text.charCodeAt(room - 1)) &&
+          isLowSurrogate(text.charCodeAt(room))
+        ) {
+          room -= 1;
+        }
+        this.#headFull = true;
+      }
+      if (room > 0) {
+        this.#head += text.slice(0, room);
+        text = text.slice(room);
+      }
+      if (this.#head.length >= this.headMax) {
+        this.#headFull = true;
+      }
     }
     if (text === "") return;
     this.#tail += text;
     if (this.#tail.length > this.tailMax) {
-      const cut = this.#tail.length - this.tailMax;
+      let cut = this.#tail.length - this.tailMax;
+      if (
+        cut > 0 &&
+        cut < this.#tail.length &&
+        isHighSurrogate(this.#tail.charCodeAt(cut - 1)) &&
+        isLowSurrogate(this.#tail.charCodeAt(cut))
+      ) {
+        cut += 1;
+      }
       this.#dropped += cut;
       this.#tail = this.#tail.slice(cut);
     }
@@ -282,15 +316,15 @@ export function killTree(
   child: ChildProcess,
   windows: boolean,
   graceMs: number,
-): void {
+): () => void {
   const pid = child.pid;
-  if (pid === undefined) return;
+  if (pid === undefined) return () => {};
   if (windows) {
     // No process groups on Windows; taskkill walks the tree from the shell down.
     spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
       stdio: "ignore",
     });
-    return;
+    return () => {};
   }
   const signal = (sig: NodeJS.Signals) => {
     try {
@@ -300,7 +334,9 @@ export function killTree(
     }
   };
   signal("SIGTERM");
-  setTimeout(() => signal("SIGKILL"), graceMs).unref();
+  const timer = setTimeout(() => signal("SIGKILL"), graceMs);
+  timer.unref();
+  return () => clearTimeout(timer);
 }
 
 export function registerShellTool(
@@ -453,14 +489,25 @@ function runShell(
 
     let timedOut = false;
     let killed = false;
+    let cancelKill: (() => void) | undefined;
+    let hardSettleTimer: ReturnType<typeof setTimeout> | undefined;
+    let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
       if (killed) return;
       killed = true;
       if (pty && child.pid !== undefined) {
-        killSession(child.pid, deps.proc, deps.killGraceMs);
+        cancelKill = killSession(child.pid, deps.proc, deps.killGraceMs);
       } else {
-        killTree(child, windows, deps.killGraceMs);
+        cancelKill = killTree(child, windows, deps.killGraceMs);
       }
+      // Hard-settle fallback: if an unkillable child (such as a root sudo grandchild)
+      // holds stdout/stderr open past killGraceMs, destroy pipes and settle cleanly.
+      hardSettleTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        stderr?.destroy();
+        settle(null, "SIGKILL");
+      }, deps.killGraceMs + deps.drainMs);
+      hardSettleTimer.unref?.();
     };
     const effectiveTimeoutMs =
       args.timeoutMs ??
@@ -512,6 +559,16 @@ function runShell(
       settled = true;
       clearTimeout(timer);
       if (heartbeat !== undefined) clearInterval(heartbeat);
+      cancelKill?.();
+      cancelKill = undefined;
+      if (hardSettleTimer !== undefined) {
+        clearTimeout(hardSettleTimer);
+        hardSettleTimer = undefined;
+      }
+      if (exitDrainTimer !== undefined) {
+        clearTimeout(exitDrainTimer);
+        exitDrainTimer = undefined;
+      }
       ctx.signal.removeEventListener("abort", onAbort);
       resolve(pty ? pty.finish(result) : result);
     };
@@ -588,11 +645,12 @@ function runShell(
     // (`setsid server &`) would hold the call forever, past any timeout: once the shell
     // itself has exited, give the pipes a moment to drain and then let go of them.
     events.on("exit", (code, signal) => {
-      setTimeout(() => {
+      exitDrainTimer = setTimeout(() => {
         child.stdout?.destroy();
         stderr?.destroy();
         settle(code, signal);
-      }, deps.drainMs).unref();
+      }, deps.drainMs);
+      exitDrainTimer.unref?.();
     });
   });
 }
@@ -827,9 +885,9 @@ function openSudoPty(
                 code: "sudo_anomaly",
                 message: `${event.message}. ${forgot}.`,
               };
-              // Nothing was typed: sudo (or what posed as it) is still asking, so the
-              // command can only wait for its timeout. Stop it now.
-              if (!event.typed) kill();
+              // Stop immediately on any sudo anomaly — whether nothing was typed yet or an
+              // outsideReader / delivery anomaly fired after typing.
+              kill();
               return;
             case "pipeline":
               override = { code: "sudo_in_pipeline", message: event.message };
@@ -879,7 +937,11 @@ const SUDO_POLL_MS = 100;
  * (`killTree`) alone would miss them; the session is what holds them all. A process that
  * left the session (its own `setsid`) is out of reach, as it is on the plain path.
  */
-export function killSession(sid: number, proc: ProcFs, graceMs: number): void {
+export function killSession(
+  sid: number,
+  proc: ProcFs,
+  graceMs: number,
+): () => void {
   const signal = (sig: NodeJS.Signals) => {
     for (const d of proc.list("/proc") ?? []) {
       if (!/^\d+$/.test(d)) continue;
@@ -899,5 +961,7 @@ export function killSession(sid: number, proc: ProcFs, graceMs: number): void {
     }
   };
   signal("SIGTERM");
-  setTimeout(() => signal("SIGKILL"), graceMs).unref();
+  const timer = setTimeout(() => signal("SIGKILL"), graceMs);
+  timer.unref();
+  return () => clearTimeout(timer);
 }

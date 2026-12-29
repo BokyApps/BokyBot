@@ -188,6 +188,8 @@ export interface NodeOptions {
   /** Progress is dropped while this much is already queued on the socket. Default 4 MiB. */
   maxBufferedBytes?: number;
   now?: () => number;
+  /** Monotonic elapsed-time clock for heartbeats and stability checks. Default: `() => performance.now()`. */
+  monotonicNow?: () => number;
   random?: () => number;
   /**
    * MCP servers' tools to list to the Hub after each auth (H-45). Their handlers are
@@ -277,6 +279,7 @@ export class Node {
   private readonly maxInvalidFrames: number;
   private readonly maxBufferedBytes: number;
   private readonly now: () => number;
+  private readonly monotonicNow: () => number;
   private readonly random: () => number;
   /**
    * The node's own sandbox ceiling (SB-04), reported in `node.hello` (SB-03b) so the Hub
@@ -379,6 +382,7 @@ export class Node {
     this.maxInvalidFrames = options.maxInvalidFrames ?? 10;
     this.maxBufferedBytes = options.maxBufferedBytes ?? 4 * 1024 * 1024;
     this.now = options.now ?? Date.now;
+    this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.random = options.random ?? Math.random;
     this.maxSandboxMode = options.policy?.maxSandboxMode;
     this.calls = new CallManager(
@@ -645,6 +649,17 @@ export class Node {
 
   private setState(state: NodeState): void {
     if (this.currentState === state) return;
+    if (this.currentState === "stopped" || this.currentState === "failed") {
+      return;
+    }
+    if (
+      this.stopping &&
+      state !== "stopping" &&
+      state !== "stopped" &&
+      state !== "failed"
+    ) {
+      return;
+    }
     this.currentState = state;
     this.emit("state", state);
   }
@@ -671,7 +686,7 @@ export class Node {
       if (this.stopping || this.fatal) return;
       if (
         authedAt !== undefined &&
-        this.now() - authedAt >= this.reconnectOptions.stableMs
+        this.monotonicNow() - authedAt >= this.reconnectOptions.stableMs
       ) {
         backoff.reset();
       }
@@ -711,15 +726,15 @@ export class Node {
         resolve({ authedAt: undefined });
         return;
       }
-      const now = this.now();
+      const monoNow = this.monotonicNow();
       const conn: Conn = {
         ws,
         authed: false,
         closed: false,
         authedAt: undefined,
         pending: new Map(),
-        lastSentAt: now,
-        lastReceivedAt: now,
+        lastSentAt: monoNow,
+        lastReceivedAt: monoNow,
         invalidFrames: 0,
         heartbeatMs: 0,
         heartbeat: undefined,
@@ -746,18 +761,26 @@ export class Node {
       }, this.handshakeTimeoutMs);
 
       ws.onopen = () => {
+        if (this.stopping || conn.closed) {
+          this.closeConn(conn, CLOSE_NORMAL, "node stopping");
+          return;
+        }
         this.setState("handshaking");
         this.handshake(conn).catch((e: unknown) => {
           if (e instanceof NodeFatalError) {
             this.fatal = e;
             this.log.error(e.message, { reason: e.reason });
             this.emit("fatal", e);
-          } else if (!conn.closed) {
+          } else if (!conn.closed && !this.stopping) {
             this.log.warn("handshake failed", {
               error: e instanceof RpcError ? `rpc ${e.code}` : clip(String(e)),
             });
           }
-          this.closeConn(conn, CLOSE_ERROR, "handshake failed");
+          this.closeConn(
+            conn,
+            this.stopping ? CLOSE_NORMAL : CLOSE_ERROR,
+            this.stopping ? "node stopping" : "handshake failed",
+          );
         });
       };
       ws.onmessage = (event: MessageEvent) => this.onMessage(conn, event.data);
@@ -814,6 +837,10 @@ export class Node {
   // ── Handshake ─────────────────────────────────────────────────────────────────
 
   private async handshake(conn: Conn): Promise<void> {
+    if (this.stopping || conn.closed) {
+      if (!conn.closed) this.closeConn(conn, CLOSE_NORMAL, "node stopping");
+      return;
+    }
     let info: DeviceInfo;
     let tools: string[];
     // SB-03b: the node's own ceiling, so the Hub caps a run before dispatching (SB-04).
@@ -821,6 +848,10 @@ export class Node {
     let features: string[];
     try {
       info = await this.collect();
+      if (this.stopping || conn.closed) {
+        if (!conn.closed) this.closeConn(conn, CLOSE_NORMAL, "node stopping");
+        return;
+      }
       this.deviceInfo = info;
       tools = this.registry.advertised(info.os);
       // OB-92 / OB-95: feature-gated capabilities this node really serves. `shell.sudo`
@@ -871,6 +902,10 @@ export class Node {
       }
       throw e;
     }
+    if (this.stopping || conn.closed) {
+      if (!conn.closed) this.closeConn(conn, CLOSE_NORMAL, "node stopping");
+      return;
+    }
     if (hello.protocolVersion !== PROTOCOL_VERSION) {
       throw new NodeFatalError(
         "unsupported_version",
@@ -886,8 +921,16 @@ export class Node {
         hubVersion: hello.hubVersion,
         hubKeyId: hello.hubKeyId,
       });
+      if (this.stopping || conn.closed) {
+        if (!conn.closed) this.closeConn(conn, CLOSE_NORMAL, "node stopping");
+        return;
+      }
       if (params.method === "device-sig") {
         conn.sessionId = await deriveSessionId(hello.nonce, params.nodeNonce);
+      }
+      if (this.stopping || conn.closed) {
+        if (!conn.closed) this.closeConn(conn, CLOSE_NORMAL, "node stopping");
+        return;
       }
       auth = await this.request(
         conn,
@@ -905,7 +948,10 @@ export class Node {
       }
       throw e;
     }
-    if (conn.closed) return;
+    if (this.stopping || conn.closed) {
+      if (!conn.closed) this.closeConn(conn, CLOSE_NORMAL, "node stopping");
+      return;
+    }
 
     const previous = this.identity?.deviceId;
     this.identity = {
@@ -918,7 +964,7 @@ export class Node {
     }
     clearTimeout(conn.handshakeTimer);
     conn.authed = true;
-    conn.authedAt = this.now();
+    conn.authedAt = this.monotonicNow();
     // The Hub names the interval; keep it within sane bounds either way: not a tight loop,
     // and not so long that a dead connection goes unnoticed.
     conn.heartbeatMs = Math.min(
@@ -948,20 +994,21 @@ export class Node {
   // ── Heartbeat ─────────────────────────────────────────────────────────────────
 
   private startHeartbeat(conn: Conn): void {
+    if (this.stopping || conn.closed) return;
     const every = Math.max(10, Math.floor(conn.heartbeatMs / 2));
     conn.heartbeat = setInterval(() => {
-      if (conn.closed || conn.pinging) return;
-      const now = this.now();
+      if (this.stopping || conn.closed || conn.pinging) return;
+      const elapsedNow = this.monotonicNow();
       // Ping when we have been quiet for a heartbeat, or when we have heard nothing for two
       // (a half-open connection we only write to would otherwise never be noticed).
       if (
-        now - conn.lastSentAt < conn.heartbeatMs &&
-        now - conn.lastReceivedAt < conn.heartbeatMs * 2
+        elapsedNow - conn.lastSentAt < conn.heartbeatMs &&
+        elapsedNow - conn.lastReceivedAt < conn.heartbeatMs * 2
       ) {
         return;
       }
       conn.pinging = true;
-      this.request(conn, "ping", { t: now }, conn.heartbeatMs).then(
+      this.request(conn, "ping", { t: this.now() }, conn.heartbeatMs).then(
         () => {
           conn.pinging = false;
         },
@@ -985,7 +1032,7 @@ export class Node {
     } catch {
       return false;
     }
-    conn.lastSentAt = this.now();
+    conn.lastSentAt = this.monotonicNow();
     return true;
   }
 
@@ -1102,7 +1149,7 @@ export class Node {
 
   private onMessage(conn: Conn, data: unknown): void {
     if (conn.closed) return;
-    conn.lastReceivedAt = this.now();
+    conn.lastReceivedAt = this.monotonicNow();
     if (typeof data !== "string") {
       // The protocol is text frames only.
       this.strike(conn);

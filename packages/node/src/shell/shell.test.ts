@@ -13,6 +13,9 @@ import type { ProgressStream, ToolHandler, ToolOutput } from "../registry.ts";
 import { childEnv } from "./env.ts";
 import {
   interactiveShellCommand,
+  killSession,
+  killTree,
+  OutputBuffer,
   registerShellTool,
   type ShellToolOptions,
   shellCommand,
@@ -309,6 +312,97 @@ describe.skipIf(!POSIX)("N-02 running commands (POSIX)", () => {
     setTimeout(() => ac.abort(), 80);
     const { out: cancelled } = await running;
     expect(cancelled.status).toBe("cancelled");
+  });
+
+  test("killTree and killSession cancel handles stop delayed SIGKILL after clean SIGTERM exit", async () => {
+    const signals: Array<{ pid: number; sig: string | number | undefined }> =
+      [];
+    const origKill = process.kill;
+    process.kill = ((pid: number, sig?: string | number) => {
+      signals.push({ pid, sig });
+      return true;
+    }) as typeof process.kill;
+    try {
+      const cancelTree = killTree(
+        { pid: 4242 } as unknown as Parameters<typeof killTree>[0],
+        false,
+        30,
+      );
+      cancelTree();
+      const cancelSess = killSession(
+        5252,
+        {
+          list: () => [],
+          read: () => null,
+          readlink: () => null,
+          rdev: () => null,
+        },
+        30,
+      );
+      cancelSess();
+      await new Promise((r) => setTimeout(r, 70));
+      expect(signals).toEqual([
+        { pid: -4242, sig: "SIGTERM" },
+        { pid: -5252, sig: "SIGTERM" },
+      ]);
+    } finally {
+      process.kill = origKill;
+    }
+  });
+
+  test("hard-settle fallback settles as timeout/cancelled even when a detached grandchild holds stdout open", async () => {
+    // Detached `setsid sleep 5` escapes the shell's process group and keeps stdout open
+    // past killGraceMs, simulating an unkillable root sudo grandchild holding the pipe.
+    const startedTimeout = performance.now();
+    const { out: timedOut } = await shell({
+      home,
+      killGraceMs: 80,
+      drainMs: 40,
+      heartbeatMs: 0,
+    })({
+      command: "echo before; setsid sh -c 'sleep 5' </dev/null & wait",
+      timeoutMs: 120,
+    });
+    expect(timedOut.status).toBe("timeout");
+    expect(timedOut.error?.code).toBe("timeout");
+    expect(timedOut.output).toContain("before");
+    expect(performance.now() - startedTimeout).toBeLessThan(2000);
+
+    const ac = new AbortController();
+    const startedCancel = performance.now();
+    const pending = shell({
+      home,
+      killGraceMs: 80,
+      drainMs: 40,
+      heartbeatMs: 0,
+    })(
+      { command: "echo running; setsid sh -c 'sleep 5' </dev/null & wait" },
+      ac.signal,
+    );
+    setTimeout(() => ac.abort(), 80);
+    const { out: cancelled } = await pending;
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.output).toContain("running");
+    expect(performance.now() - startedCancel).toBeLessThan(2000);
+  });
+
+  test("OutputBuffer never splits UTF-16 surrogate pairs at head or tail truncation boundaries", () => {
+    // Head cut falls right in the middle of an emoji (4 ASCII + 2-unit emoji vs headMax = 5).
+    const buf = new OutputBuffer(5, 5);
+    buf.push("abcd😀");
+    buf.push("efgh😀ij");
+    const out = buf.toString();
+    expect(out.isWellFormed()).toBe(true);
+    expect(out.startsWith("abcd\n[…")).toBe(true);
+    expect(out.endsWith("😀ij")).toBe(true);
+
+    // Tail cut falls right in the middle of an emoji (tailMax = 5, tail has "x😀1234" -> length 7, cut = 2 lands on low surrogate).
+    const tailBuf = new OutputBuffer(2, 5);
+    tailBuf.push("ab");
+    tailBuf.push("x😀1234");
+    const tailOut = tailBuf.toString();
+    expect(tailOut.isWellFormed()).toBe(true);
+    expect(tailOut.endsWith("1234")).toBe(true);
   });
 });
 

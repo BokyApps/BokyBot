@@ -1,5 +1,31 @@
 import type { LlmEvent, LlmProvider, LlmRequest } from "./types.ts";
 
+const DETERMINISTIC_ERROR_CODES: ReadonlySet<string> = new Set([
+  "refused",
+  "too_large",
+  "unsupported",
+  "context_length_exceeded",
+  "content_policy",
+  "invalid_request",
+]);
+
+const DETERMINISTIC_ERROR_MSG_RE =
+  /(?:context[_ ]length[_ ]exceeded|content[_ ]policy|invalid[_ ]request|maximum context length|prompt is too long|content filter|safety (?:policy|filter|block))/i;
+
+function isDeterministicRequestError(
+  event: Extract<LlmEvent, { type: "error" }>,
+): boolean {
+  const code = (event.code as string | undefined)?.trim().toLowerCase();
+  if (code && DETERMINISTIC_ERROR_CODES.has(code)) return true;
+  if (
+    (code === "http_error" || code === "provider_error" || !code) &&
+    DETERMINISTIC_ERROR_MSG_RE.test(event.message)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface PoolMember {
   llm: LlmProvider;
   model: string;
@@ -47,6 +73,10 @@ export class PoolingProvider implements LlmProvider {
     let lastError: LlmEvent | undefined;
     const first = this.#start;
     for (let attempt = 0; attempt < this.#members.length; attempt++) {
+      if (request.signal?.aborted) {
+        yield { type: "done", reason: "cancelled" };
+        return;
+      }
       const index = (first + attempt) % this.#members.length;
       const member = this.#members[index] as PoolMember;
       let content = false;
@@ -59,32 +89,43 @@ export class PoolingProvider implements LlmProvider {
           terminal = event;
           break;
         }
-        if (
-          event.type === "text" ||
-          event.type === "tool_call" ||
-          event.type === "usage"
-        )
-          content = true;
+        // Any non-terminal event (including thinking, text, tool_call, usage)
+        // commits output so failover never splices two responses together.
+        content = true;
         yield event;
       }
       if (
         !terminal ||
         (terminal.type !== "done" && terminal.type !== "error")
       ) {
-        lastError = {
+        const truncatedError: LlmEvent = {
           type: "error",
           code: "bad_response",
           message: "the provider stream ended without finishing",
         };
+        if (content) {
+          yield truncatedError;
+          return;
+        }
+        lastError = truncatedError;
         continue;
       }
       if (terminal.type === "done" || content) {
         yield terminal;
         return;
       }
+      if (isDeterministicRequestError(terminal)) {
+        yield terminal;
+        return;
+      }
       lastError = terminal;
-      if (terminal.code === "rate_limited")
+      if (terminal.code === "rate_limited") {
         this.#start = (index + 1) % this.#members.length;
+      }
+    }
+    if (request.signal?.aborted) {
+      yield { type: "done", reason: "cancelled" };
+      return;
     }
     if (lastError) yield lastError;
   }

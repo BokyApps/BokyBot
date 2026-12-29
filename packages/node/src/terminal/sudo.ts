@@ -490,7 +490,7 @@ function hiddenReader(
   }
   const uids = parseUids(status);
   if (!uids || [uids.real, uids.effective, uids.saved, uids.fs].includes(uid)) {
-    if (stat && startedBefore(stat.startTime, sessionStart)) return null;
+    if (startedBefore(now.startTime, sessionStart)) return null;
     return `a program of this user's outside the terminal session (pid ${Number(d)}) hides its open files, so it could be reading the terminal`;
   }
   return null;
@@ -717,7 +717,7 @@ export interface SudoWatcher {
 export function createSudoWatcher(options: SudoWatcherOptions): SudoWatcher {
   const maxAttempts = options.maxAttempts ?? MAX_SUDO_ATTEMPTS;
   const pipelineMs = options.pipelineMs ?? SUDO_PIPELINE_MS;
-  const now = options.now ?? Date.now;
+  const now = options.now ?? (() => performance.now());
   const typed = options.typed ?? new Map<string, boolean>();
   const interrupt =
     options.interrupt ??
@@ -761,6 +761,7 @@ export function createSudoWatcher(options: SudoWatcherOptions): SudoWatcher {
     if (stopped) return false;
     // Fast path: normal non-password output has ECHO on, so skip `/proc` completely.
     if (options.echo()) {
+      setExclusive(false);
       pipelineSince = undefined;
       return false;
     }

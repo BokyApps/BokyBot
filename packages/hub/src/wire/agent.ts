@@ -318,6 +318,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     userId: UserId,
     bot: Bot,
     currentBrain: Bot["brain"],
+    triedBrains?: readonly import("@bokybot/protocol").BotBrain[],
   ) =>
     resolveBackupBrainCandidate(
       {
@@ -331,6 +332,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       userId,
       bot,
       currentBrain,
+      triedBrains,
     );
   let agentLoop: ReturnType<typeof createAgentLoop> | undefined;
   const loop = () => wired(agentLoop, "the agent loop");

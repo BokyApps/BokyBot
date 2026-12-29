@@ -725,6 +725,99 @@ describe("OB-95: the run-scoped watcher types at most once, and gives up loudly"
       expect.objectContaining({ kind: "anomaly", typed: false }),
     ]);
   });
+
+  test("releases TIOCEXCL immediately when echo flips back to true after sudo entry", () => {
+    const t = staged([SHELL, SUDO]);
+    const w = t.make();
+    expect(w.onChunk("[sudo] password for sarel: ")).toBe(true);
+    expect(t.exclusive).toEqual([true]);
+    // Sudo turns ECHO back on after reading the password: exclusive lock must release right away.
+    t.echo = true;
+    expect(w.checkNow()).toBe(false);
+    expect(t.exclusive).toEqual([true, false]);
+  });
+
+  test("hiddenReader checks freshly parsed now.startTime instead of stale stat.startTime on PID reuse", () => {
+    // Leader starts at tick 1000. PID 777 had stale startTime 500 (< 1000) during the initial
+    // /proc scan, then got recycled to a new non-dumpable process with startTime 2000 (> 1000).
+    let reads777 = 0;
+    const base = procFs([
+      NODE,
+      { ...SHELL, start: "1000" },
+      { ...SUDO, start: "1100" },
+    ]);
+    const statLine = (pid: number, startTime: string) =>
+      `${pid} (evil) S 1 ${pid} ${pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${startTime} 0 0`;
+    const proc: ProcFs = {
+      list(p) {
+        if (p === "/proc") return [...(base.list(p) ?? []), "777"];
+        if (p === "/proc/777/fd") return null; // non-dumpable: triggers hiddenReader
+        return base.list(p);
+      },
+      read(p) {
+        if (p === "/proc/777/stat") {
+          reads777++;
+          return reads777 === 1 ? statLine(777, "500") : statLine(777, "2000");
+        }
+        if (p === "/proc/777/status") {
+          return `Uid:\t${UID}\t${UID}\t${UID}\t${UID}\n`;
+        }
+        return base.read(p);
+      },
+      readlink: (p) => base.readlink(p),
+      rdev: (p) => base.rdev(p),
+    };
+    const res = checkSudoPrompt({
+      platform: "linux",
+      leaderPid: 100,
+      ctty: true,
+      echo: false,
+      uid: UID,
+      pid: NODE_PID,
+      proc,
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.why).toBe("suspicious");
+      expect(res.message).toContain("pid 777");
+    }
+  });
+
+  test("default pipelineSince timer uses monotonic clock and is immune to backward wall-clock jumps", async () => {
+    const origDateNow = Date.now;
+    let fakeWall = origDateNow();
+    Date.now = () => fakeWall;
+    try {
+      const events: SudoWatchEvent[] = [];
+      const w = createSudoWatcher({
+        platform: "linux",
+        leaderPid: 100,
+        ctty: true,
+        uid: UID,
+        pid: NODE_PID,
+        proc: procFs([
+          NODE,
+          SHELL,
+          SUDO,
+          { ...SUDO, pid: 300, comm: "tail", uid: [UID, UID] },
+        ]),
+        echo: () => false,
+        write: () => 0,
+        secret: "pw-ob95",
+        onEvent: (e) => events.push(e),
+        pipelineMs: 30,
+      });
+      w.checkNow();
+      expect(events).toEqual([]);
+      // Wall clock jumps backward by 1 hour while monotonic time advances 45ms.
+      fakeWall -= 3_600_000;
+      await new Promise((r) => setTimeout(r, 45));
+      w.checkNow();
+      expect(events.map((e) => e.kind)).toEqual(["pipeline"]);
+    } finally {
+      Date.now = origDateNow;
+    }
+  });
 });
 
 // ── A real PTY ───────────────────────────────────────────────────────────────────

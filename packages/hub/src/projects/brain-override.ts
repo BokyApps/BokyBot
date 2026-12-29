@@ -29,6 +29,7 @@ import {
 } from "../agent/error-recovery.ts";
 import type { ModelPrice, PriceTable } from "../agent/prices.ts";
 import { cleanUntrusted } from "../agent/untrusted.ts";
+import { knownDefaultReasoningEffort } from "../providers/reasoning.ts";
 import type { BrainSubtaskGuardrails } from "../storage/runtime-settings.ts";
 
 const HARNESS_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,127}$/;
@@ -103,29 +104,7 @@ function resolveBotPrimaryBrain(
   bot: Bot,
   resolvePresetBrain?: (bot: Bot) => BotBrain | undefined,
 ): BotBrain | undefined {
-  const direct = effectivePrimaryBrain(bot);
-  const attachPresetReasoning = (preset: BotBrain): BotBrain => {
-    if (preset.kind !== "api" || preset.reasoning !== undefined) return preset;
-    const inherited =
-      (direct?.kind === "api" ? direct.reasoning : undefined) ??
-      bot.reasoningEffort;
-    return inherited ? { ...preset, reasoning: inherited } : preset;
-  };
-  if (
-    direct &&
-    direct.kind === "api" &&
-    (!direct.providerId || !direct.model) &&
-    bot.modelPresetId &&
-    resolvePresetBrain
-  ) {
-    const preset = resolvePresetBrain(bot);
-    return preset ? attachPresetReasoning(preset) : direct;
-  }
-  if (!direct && bot.modelPresetId && resolvePresetBrain) {
-    const preset = resolvePresetBrain(bot);
-    return preset ? attachPresetReasoning(preset) : undefined;
-  }
-  return direct;
+  return effectivePrimaryBrain(bot, resolvePresetBrain);
 }
 
 function isHarnessAllowedForBot(
@@ -1165,6 +1144,8 @@ function rankEffort(raw: string | undefined): number | undefined {
 function compareReasoningEffort(
   source: string | undefined,
   target: string | undefined,
+  sourceModel?: string | undefined,
+  targetModel?: string | undefined,
 ): EffortComparison {
   const s = source?.trim().toLowerCase() || undefined;
   const t = target?.trim().toLowerCase() || undefined;
@@ -1178,12 +1159,31 @@ function compareReasoningEffort(
   }
   if (s === undefined && t !== undefined) {
     if (tr === undefined) return "unknown";
-    if (tr <= 2) return "lower";
+    const resolvedSourceDefault = knownDefaultReasoningEffort(sourceModel);
+    if (resolvedSourceDefault !== undefined) {
+      const dr = rankEffort(resolvedSourceDefault);
+      if (dr !== undefined) {
+        if (tr < dr) return "lower";
+        if (tr === dr) return "same";
+        return "higher";
+      }
+    }
+    // When the model's real default effort is unknown, it may default to `none`,
+    // so only `none`/`off` (rank 0) is guaranteed not to raise effort.
+    if (tr === 0) return "lower";
     if (tr >= 4) return "higher";
-    // Unset reasoning might default to none/low on some models, so treat -> medium conservatively.
     return "unknown";
   }
   if (s !== undefined && t === undefined) {
+    const resolvedTargetDefault = knownDefaultReasoningEffort(targetModel);
+    if (resolvedTargetDefault !== undefined && sr !== undefined) {
+      const dr = rankEffort(resolvedTargetDefault);
+      if (dr !== undefined) {
+        if (dr < sr) return "lower";
+        if (dr === sr) return "same";
+        return "higher";
+      }
+    }
     // Clearing an explicit effort level falls back to an unknown model/runtime default.
     return "unknown";
   }
@@ -1436,11 +1436,16 @@ export function classifyBrainOverrideDirection(
     };
   }
 
-  const effortCmp = compareReasoningEffort(source.reasoning, target.reasoning);
   const srcModelRaw = source.model?.trim() || undefined;
   const tgtModelRaw = target.model?.trim() || undefined;
   const srcModel = srcModelRaw?.toLowerCase();
   const tgtModel = tgtModelRaw?.toLowerCase();
+  const effortCmp = compareReasoningEffort(
+    source.reasoning,
+    target.reasoning,
+    srcModelRaw,
+    tgtModelRaw,
+  );
 
   // Same model (including both default/unset)
   if (srcModel === tgtModel) {
@@ -1522,6 +1527,8 @@ export function classifyBrainOverrideDirection(
           modelDirection = "cheaper";
         } else if (tgtTier.rank > srcTier.rank) {
           modelDirection = "pricier";
+        } else {
+          modelDirection = "equal";
         }
       }
     }

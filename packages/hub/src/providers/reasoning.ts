@@ -79,10 +79,10 @@ function hostOf(provider: ReasoningProvider): string | undefined {
 
 const OPENROUTER_HOST_RE = /(^|\.)openrouter\.ai$/i;
 
-function isOpenRouterUrl(provider: ReasoningProvider): boolean {
-  if (!provider.baseUrl) return false;
+export function isOpenRouterUrl(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
   try {
-    const u = new URL(provider.baseUrl);
+    const u = new URL(baseUrl);
     return (
       OPENROUTER_HOST_RE.test(u.hostname) ||
       u.pathname.toLowerCase().includes("/openrouter")
@@ -96,7 +96,7 @@ export function publishesReasoning(provider: ReasoningProvider): boolean {
   const host = hostOf(provider);
   return (
     provider.kind === "openai-compatible" &&
-    (host === "chatgpt.com" || isOpenRouterUrl(provider))
+    (host === "chatgpt.com" || isOpenRouterUrl(provider.baseUrl))
   );
 }
 
@@ -138,7 +138,7 @@ function resolveTable(
   if (provider.kind === "anthropic") return ["anthropic", model];
   if (provider.kind !== "openai-compatible") return undefined;
   const host = hostOf(provider);
-  if (isOpenRouterUrl(provider)) {
+  if (isOpenRouterUrl(provider.baseUrl)) {
     if (model.startsWith("anthropic/")) {
       return [
         "anthropic",
@@ -177,19 +177,93 @@ export function fallbackReasoning(
   return match ? { levels: [...match[1]] } : undefined;
 }
 
+const VENDOR_TABLES: readonly [string, RegExp][] = [
+  ["anthropic", /^anthropic\//i],
+  ["openai", /^openai\//i],
+  ["xai", /^(?:x-ai|xai)\//i],
+];
+
+/**
+ * Looks up a model's known default reasoning effort from the vendored
+ * `reasoning-models.json` table (normalizing vendor prefixes, `:suffix` tags,
+ * and Claude `4.6` -> `4-6` dot notation). Returns `undefined` when unknown.
+ */
+export function knownDefaultReasoningEffort(
+  model: string | undefined,
+): ReasoningEffort | undefined {
+  if (!model) return undefined;
+  const cleaned = model
+    .trim()
+    .toLowerCase()
+    .replace(/^~/, "")
+    .replace(/^models\//, "")
+    .replace(/:[a-z0-9_-]+$/i, "");
+  if (!cleaned) return undefined;
+
+  const tables = vendored as Table;
+  const lookup = (
+    tableName: string,
+    key: string,
+  ): ReasoningEffort | undefined => {
+    const entry = tables[tableName]?.models[key];
+    if (!isObject(entry?.reasoning_options)) return undefined;
+    const parsed = reasoningOf(
+      entry.reasoning_options.efforts,
+      entry.reasoning_options.default,
+    );
+    return parsed?.default;
+  };
+
+  for (const [tableName, prefixRe] of VENDOR_TABLES) {
+    if (prefixRe.test(cleaned)) {
+      const stripped = cleaned.replace(prefixRe, "");
+      const key =
+        tableName === "anthropic"
+          ? stripped.replace(/(\d)\.(\d)/g, "$1-$2")
+          : stripped;
+      return lookup(tableName, key);
+    }
+  }
+
+  for (const tableName of Object.keys(tables)) {
+    const direct = lookup(tableName, cleaned);
+    if (direct !== undefined) return direct;
+    if (tableName === "anthropic") {
+      const dashed = lookup(tableName, cleaned.replace(/(\d)\.(\d)/g, "$1-$2"));
+      if (dashed !== undefined) return dashed;
+    }
+  }
+  return undefined;
+}
+
+export interface ClampEffortOptions {
+  /** When false, never clamp upward above the requested effort. Default: true. */
+  allowUpgrade?: boolean | undefined;
+}
+
 export function clampEffort(
   effort: ReasoningEffort | null | undefined,
   reasoning: ModelReasoning | undefined,
+  options?: ClampEffortOptions,
 ): ReasoningEffort | undefined {
   if (!reasoning) return undefined;
   if (effort == null) return reasoning.default;
+  const targetRank = rank(effort);
+  if (targetRank < 0) return reasoning.default;
+  const allowUpgrade = options?.allowUpgrade !== false;
   let best: ReasoningEffort | undefined;
+  let bestRank = -1;
   for (const level of reasoning.levels) {
+    const levelRank = rank(level);
+    if (levelRank < 0) continue;
+    if (!allowUpgrade && levelRank > targetRank) continue;
     if (
       best === undefined ||
-      Math.abs(rank(level) - rank(effort)) < Math.abs(rank(best) - rank(effort))
-    )
+      Math.abs(levelRank - targetRank) < Math.abs(bestRank - targetRank)
+    ) {
       best = level;
+      bestRank = levelRank;
+    }
   }
   return best;
 }

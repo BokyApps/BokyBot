@@ -536,6 +536,97 @@ describe("reconnect", () => {
       1,
     );
   });
+
+  test("late ws.onopen / handshake completion after stop() stays stopping/stopped with no ready event or leaked timers", async () => {
+    let releaseCollect: (() => void) | undefined;
+    const collectStarted = new Promise<void>((resolve) => {
+      releaseCollect = resolve;
+    });
+    let allowCollectFinish: (() => void) | undefined;
+    const collectGate = new Promise<void>((resolve) => {
+      allowCollectFinish = resolve;
+    });
+    const { hub, node } = await setup(
+      {},
+      {
+        deviceInfo: async () => {
+          releaseCollect?.();
+          await collectGate;
+          return {
+            os: "linux",
+            arch: "x64",
+            hostname: "test-host",
+            username: "tester",
+            homeDir: "/tmp",
+            shells: [],
+            tools: [],
+            nodeVersion: "1.0.0",
+          };
+        },
+      },
+      { start: false },
+    );
+
+    const states: string[] = [];
+    let readyCount = 0;
+    node.on("state", (s) => states.push(s));
+    node.on("ready", () => {
+      readyCount++;
+    });
+
+    node.start();
+    await collectStarted;
+    const stopPromise = node.stop();
+    // Release handshake after stop() has transitioned the node to stopping.
+    allowCollectFinish?.();
+    await stopPromise;
+
+    expect(node.state).toBe("stopped");
+    expect(readyCount).toBe(0);
+    expect(states).not.toContain("ready");
+    // Once stopping started, state must never transition back to handshaking or ready.
+    const stoppingIdx = states.indexOf("stopping");
+    expect(stoppingIdx).toBeGreaterThanOrEqual(0);
+    expect(states.slice(stoppingIdx)).toEqual(["stopping", "stopped"]);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(hub.received.filter((c) => c.method === "ping")).toHaveLength(0);
+  });
+
+  test("backward wall-clock jump does not break heartbeat pings or reconnect stability window", async () => {
+    let wallClock = Date.now();
+    let monoClock = 1_000;
+    const { hub, node } = await setup(
+      { heartbeatMs: 40 },
+      {
+        minHeartbeatMs: 20,
+        now: () => wallClock,
+        monotonicNow: () => monoClock,
+        reconnect: {
+          initialDelayMs: 10,
+          maxDelayMs: 100,
+          jitter: 0,
+          stableMs: 50,
+        },
+      },
+    );
+
+    // Wall clock jumps backward by 1 hour while monotonic clock moves forward past heartbeatMs.
+    wallClock -= 3_600_000;
+    monoClock += 100;
+    await until(() => hub.received.some((c) => c.method === "ping"), 2000);
+    const ping = hub.received.find((c) => c.method === "ping");
+    expect(ping).toBeDefined();
+    // Wire ping timestamp still uses wall-clock `now()`.
+    expect((ping?.params as { t?: number })?.t).toBe(wallClock);
+
+    // Verify reconnect stability uses monotonic clock even after backward wall-clock jump.
+    const delays: number[] = [];
+    node.on("reconnecting", (info) => delays.push(info.delayMs));
+    hub.disconnectNodes();
+    await until(() => delays.length >= 1, 2000);
+    // Because monoClock - authedAt >= stableMs (100 >= 50), backoff reset to initialDelayMs (10).
+    expect(delays[0]).toBe(10);
+  });
 });
 
 describe("tool images as attachments (U-23)", () => {
