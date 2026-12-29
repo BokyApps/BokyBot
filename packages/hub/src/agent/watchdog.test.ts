@@ -15,6 +15,7 @@ import {
   DEFAULT_PROGRESS_CHECK_MS,
   detectDeterministicLoop,
   evaluateDeterministicProgress,
+  isWatchdogNoteStep,
   normalizeCarriageReturns,
   normalizeErrorSignature,
   type ProgressInput,
@@ -25,6 +26,8 @@ import {
   staticWatchNudgePrompt,
   WATCH_NUDGE_FINAL,
   WATCH_NUDGE_FIRST,
+  WATCH_NUDGE_PREFIX,
+  WATCH_PROGRESS_CHECK_PREFIX,
 } from "./watchdog.ts";
 
 const { MockLlm, reply } = mockLlm;
@@ -596,6 +599,30 @@ describe("deterministic zero-token progress watchdog & static-nudge escalation",
     ).toBe(normalizeErrorSignature("2026-12-23T11:22:33Z Failed pid 9999"));
     expect(staticWatchNudgePrompt(1, 2)).toBe(WATCH_NUDGE_FIRST);
     expect(staticWatchNudgePrompt(2, 2)).toBe(WATCH_NUDGE_FINAL);
+    expect(
+      isWatchdogNoteStep({
+        ...base(10),
+        kind: "note",
+        level: "info",
+        text: `${WATCH_PROGRESS_CHECK_PREFIX}10 minutes: still getting somewhere.`,
+      }),
+    ).toBe(true);
+    expect(
+      isWatchdogNoteStep({
+        ...base(11),
+        kind: "note",
+        level: "info",
+        text: `${WATCH_NUDGE_PREFIX}automated check 1/2] No progress.`,
+      }),
+    ).toBe(true);
+    expect(
+      isWatchdogNoteStep({
+        ...base(12),
+        kind: "note",
+        level: "info",
+        text: "Substantive user-visible progress note",
+      }),
+    ).toBe(false);
   });
 
   test("createProgressJudge records token usage via onUsage when the watchdog judge fires", async () => {

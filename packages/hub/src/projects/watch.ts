@@ -406,6 +406,145 @@ export function parseT3ThreadShowOutput(
   };
 }
 
+export interface WatchStallLadderInput {
+  readonly state: TaskCheckinWatchState;
+  readonly baseNext: TaskCheckinWatchState;
+  readonly now: number;
+  readonly stallMs: number;
+  readonly nudgeCooldownMs: number;
+  readonly maxNudges: number;
+  readonly maxCumulativeNudges: number;
+  readonly totalNudgesSent: number;
+  readonly target?: TaskWatchNudgeTarget | undefined;
+  readonly subject: string;
+  readonly snippet: string;
+  /** True when already inside an active post-nudge streak (skips initial stallMs wait and uses startedAt fallback). */
+  readonly inPostNudgeStreak?: boolean | undefined;
+  /** Optional extra fields persisted on `nextState` when emitting a nudge (e.g. T3 pre-nudge counters). */
+  readonly nudgeStateExtra?: Partial<TaskCheckinWatchState> | undefined;
+}
+
+/**
+ * Pure shared stall-escalation ladder for deterministic watches (`t3_thread` and `command`):
+ * enforces stall window, nudge cooldown, per-streak nudge cap, and cumulative nudge cap.
+ */
+export function stepWatchStallLadder(
+  input: WatchStallLadderInput,
+): WatchPollDecision {
+  const {
+    state,
+    baseNext,
+    now,
+    stallMs,
+    nudgeCooldownMs,
+    maxNudges,
+    maxCumulativeNudges,
+    totalNudgesSent,
+    target,
+    subject,
+    snippet,
+    inPostNudgeStreak = false,
+    nudgeStateExtra,
+  } = input;
+
+  const unchangedSince = inPostNudgeStreak
+    ? (state.tailUnchangedSince ?? state.startedAt)
+    : (state.tailUnchangedSince ?? now);
+  const unchangedForMs = Math.max(0, now - unchangedSince);
+
+  if (!inPostNudgeStreak && unchangedForMs < stallMs) {
+    return {
+      action: "rearm",
+      nextState: {
+        ...baseNext,
+        tailUnchangedSince: unchangedSince,
+        totalNudgesSent,
+      },
+    };
+  }
+
+  const canAttemptNudge =
+    target !== undefined &&
+    maxNudges > 0 &&
+    state.nudgesSent < maxNudges &&
+    totalNudgesSent < maxCumulativeNudges;
+
+  if (
+    state.nudgesSent > 0 &&
+    state.lastNudgeAt !== undefined &&
+    now - state.lastNudgeAt < nudgeCooldownMs
+  ) {
+    return {
+      action: "rearm",
+      nextState: {
+        ...baseNext,
+        ...(inPostNudgeStreak ? {} : { tailUnchangedSince: unchangedSince }),
+        totalNudgesSent,
+        lastOutcome: `waiting for nudge ${state.nudgesSent}/${maxNudges} response`,
+      },
+    };
+  }
+
+  if (canAttemptNudge) {
+    const attempt = state.nudgesSent + 1;
+    return {
+      action: "nudge",
+      attempt,
+      maxNudges,
+      target,
+      nextState: {
+        ...baseNext,
+        ...(inPostNudgeStreak ? {} : { tailUnchangedSince: unchangedSince }),
+        nudgesSent: attempt,
+        totalNudgesSent: totalNudgesSent + 1,
+        lastNudgeAt: now,
+        ...nudgeStateExtra,
+        lastOutcome: `sent static nudge ${attempt}/${maxNudges}`,
+      },
+    };
+  }
+
+  const nudgesExhausted = totalNudgesSent > 0;
+  return {
+    action: "wake",
+    reason: nudgesExhausted ? "stall_nudges_exhausted" : "stalled",
+    summary: nudgesExhausted
+      ? `${subject} remained unchanged for ${formatMinutes(unchangedForMs)} after ${totalNudgesSent} automated static nudge(s).`
+      : `${subject} tail remained unchanged for ${formatMinutes(unchangedForMs)}.`,
+    snippet,
+    taintedOutput: true,
+  };
+}
+
+function checkWatchHardDeadline(input: {
+  state: TaskCheckinWatchState;
+  now: number;
+  subject: string;
+  snippet: string;
+}): WatchPollDecision | null {
+  const { state, now, subject, snippet } = input;
+  const nextPollCount = state.pollCount + 1;
+  if (now >= state.maxWaitAt) {
+    return {
+      action: "wake",
+      reason: "max_wait_expired",
+      summary: `${subject} hard max-wait deadline expired.`,
+      snippet,
+      taintedOutput: true,
+    };
+  }
+  if (nextPollCount >= MAX_WATCH_POLLS) {
+    return {
+      action: "wake",
+      reason: "max_wait_expired",
+      summary: `${subject} reached maximum watch poll limit (${MAX_WATCH_POLLS}).`,
+      snippet,
+      taintedOutput: true,
+    };
+  }
+  return null;
+}
+
 /** Evaluate a `t3_thread` watch poll deterministically (0 LLM tokens). */
 export function evaluateT3WatchPoll(input: {
   state: TaskCheckinWatchState;
@@ -417,6 +556,7 @@ export function evaluateT3WatchPoll(input: {
     throw new Error("evaluateT3WatchPoll requires a t3_thread watch");
   }
   const spec = state.spec;
+  const subject = `T3 thread ${spec.threadId}`;
   const stallMs =
     (spec.stallSeconds ?? TASK_WATCH_STALL_DEFAULT_SECONDS) * 1000;
   const nudgeCooldownMs = Math.min(stallMs, WATCH_NUDGE_COOLDOWN_MAX_MS);
@@ -450,7 +590,7 @@ export function evaluateT3WatchPoll(input: {
     return {
       action: "wake",
       reason: "error",
-      summary: `T3 thread ${spec.threadId} reported an error (status: ${snapshot.status || "error"}).`,
+      summary: `${subject} reported an error (status: ${snapshot.status || "error"}).`,
       snippet: clipSnippet(snapshot.error ?? snapshot.latestAssistantText),
       taintedOutput: true,
     };
@@ -460,7 +600,7 @@ export function evaluateT3WatchPoll(input: {
     return {
       action: "wake",
       reason: "waiting_for_input",
-      summary: `T3 thread ${spec.threadId} is waiting for input (${snapshot.pendingRequestCount} pending request(s)).`,
+      summary: `${subject} is waiting for input (${snapshot.pendingRequestCount} pending request(s)).`,
       snippet,
       taintedOutput: true,
     };
@@ -470,7 +610,7 @@ export function evaluateT3WatchPoll(input: {
     return {
       action: "wake",
       reason: "error_regex",
-      summary: `T3 thread ${spec.threadId} assistant output matched errorRegex.`,
+      summary: `${subject} assistant output matched errorRegex.`,
       snippet,
       taintedOutput: true,
     };
@@ -480,7 +620,7 @@ export function evaluateT3WatchPoll(input: {
     return {
       action: "wake",
       reason: "done_regex",
-      summary: `T3 thread ${spec.threadId} assistant output matched doneRegex.`,
+      summary: `${subject} assistant output matched doneRegex.`,
       snippet,
       taintedOutput: true,
     };
@@ -495,7 +635,7 @@ export function evaluateT3WatchPoll(input: {
     return {
       action: "wake",
       reason: "status_directive",
-      summary: `T3 thread ${spec.threadId} reported STATUS: ${directive}.`,
+      summary: `${subject} reported STATUS: ${directive}.`,
       snippet,
       taintedOutput: true,
     };
@@ -510,13 +650,17 @@ export function evaluateT3WatchPoll(input: {
     return {
       action: "wake",
       reason: "completed",
-      summary: `T3 thread ${spec.threadId} is now ${snapshot.status || "idle"} (activeRunId: null). Verify real git diff and tests before trusting idle (false-idle guard).`,
+      summary: `${subject} is now ${snapshot.status || "idle"} (activeRunId: null). Verify real git diff and tests before trusting idle (false-idle guard).`,
       snippet,
       taintedOutput: true,
     };
   }
 
-  // 2. Active/running state: compute assistant-safe tail hash & check post-nudge anti-loop invariant.
+  // 2. Hard wait / poll-cap deadline enforcement (after terminal/error checks, before re-arming or nudging).
+  const deadlineWake = checkWatchHardDeadline({ state, now, subject, snippet });
+  if (deadlineWake) return deadlineWake;
+
+  // 3. Active/running state: compute assistant-safe tail hash & check post-nudge anti-loop invariant.
   const assistantHash = sha256(assistantTail);
   const tailHash = sha256(
     `${snapshot.status}|${snapshot.activeRunId ?? ""}|${snapshot.itemCount}|${assistantHash}`,
@@ -526,7 +670,16 @@ export function evaluateT3WatchPoll(input: {
     pollCount: state.pollCount + 1,
     lastPollAt: now,
     consecutiveProbeErrors: 0,
+    totalNudgesSent,
     lastOutcome: `running (items=${snapshot.itemCount})`,
+  };
+  const target: TaskWatchNudgeTarget = {
+    kind: "t3_thread",
+    threadId: spec.threadId,
+  };
+  const nudgeStateExtra: Partial<TaskCheckinWatchState> = {
+    preNudgeItemCount: snapshot.itemCount,
+    preNudgeAssistantHash: assistantHash,
   };
 
   if (state.nudgesSent > 0 && state.preNudgeItemCount !== undefined) {
@@ -541,6 +694,7 @@ export function evaluateT3WatchPoll(input: {
         lastTailHash: tailHash,
         tailUnchangedSince: now,
         nudgesSent: 0,
+        totalNudgesSent,
         lastOutcome: `resumed after static nudge (items=${snapshot.itemCount})`,
       };
       delete recovered.lastNudgeAt;
@@ -549,46 +703,21 @@ export function evaluateT3WatchPoll(input: {
       return { action: "rearm", nextState: recovered };
     }
 
-    // Worker has NOT advanced beyond our static nudge.
-    if (
-      state.lastNudgeAt !== undefined &&
-      now - state.lastNudgeAt < nudgeCooldownMs
-    ) {
-      return {
-        action: "rearm",
-        nextState: {
-          ...baseNext,
-          lastOutcome: `waiting for nudge ${state.nudgesSent}/${maxNudges} response`,
-        },
-      };
-    }
-
-    if (state.nudgesSent < maxNudges && totalNudgesSent < maxCumulativeNudges) {
-      const attempt = state.nudgesSent + 1;
-      return {
-        action: "nudge",
-        attempt,
-        maxNudges,
-        target: { kind: "t3_thread", threadId: spec.threadId },
-        nextState: {
-          ...baseNext,
-          nudgesSent: attempt,
-          totalNudgesSent: totalNudgesSent + 1,
-          lastNudgeAt: now,
-          preNudgeItemCount: snapshot.itemCount,
-          preNudgeAssistantHash: assistantHash,
-          lastOutcome: `sent static nudge ${attempt}/${maxNudges}`,
-        },
-      };
-    }
-
-    return {
-      action: "wake",
-      reason: "stall_nudges_exhausted",
-      summary: `T3 thread ${spec.threadId} remained unchanged for ${formatMinutes(now - (state.tailUnchangedSince ?? state.startedAt))} after ${totalNudgesSent} automated static nudge(s).`,
+    return stepWatchStallLadder({
+      state,
+      baseNext,
+      now,
+      stallMs,
+      nudgeCooldownMs,
+      maxNudges,
+      maxCumulativeNudges,
+      totalNudgesSent,
+      target,
+      subject,
       snippet,
-      taintedOutput: true,
-    };
+      inPostNudgeStreak: true,
+      nudgeStateExtra,
+    });
   }
 
   // Normal (un-nudged) active progress check.
@@ -603,48 +732,20 @@ export function evaluateT3WatchPoll(input: {
     };
   }
 
-  const unchangedSince = state.tailUnchangedSince ?? now;
-  const unchangedForMs = Math.max(0, now - unchangedSince);
-  if (unchangedForMs < stallMs) {
-    return {
-      action: "rearm",
-      nextState: {
-        ...baseNext,
-        tailUnchangedSince: unchangedSince,
-      },
-    };
-  }
-
-  // Unchanged >= stallMs! Apply static nudge first if enabled and under cumulative cap.
-  if (maxNudges > 0 && totalNudgesSent < maxCumulativeNudges) {
-    return {
-      action: "nudge",
-      attempt: 1,
-      maxNudges,
-      target: { kind: "t3_thread", threadId: spec.threadId },
-      nextState: {
-        ...baseNext,
-        tailUnchangedSince: unchangedSince,
-        nudgesSent: 1,
-        totalNudgesSent: totalNudgesSent + 1,
-        lastNudgeAt: now,
-        preNudgeItemCount: snapshot.itemCount,
-        preNudgeAssistantHash: assistantHash,
-        lastOutcome: `sent static nudge 1/${maxNudges}`,
-      },
-    };
-  }
-
-  return {
-    action: "wake",
-    reason: totalNudgesSent > 0 ? "stall_nudges_exhausted" : "stalled",
-    summary:
-      totalNudgesSent > 0
-        ? `T3 thread ${spec.threadId} stalled again after reaching cumulative static nudge cap (${totalNudgesSent}).`
-        : `T3 thread ${spec.threadId} tail remained unchanged for ${formatMinutes(unchangedForMs)} (static nudges disabled).`,
+  return stepWatchStallLadder({
+    state,
+    baseNext,
+    now,
+    stallMs,
+    nudgeCooldownMs,
+    maxNudges,
+    maxCumulativeNudges,
+    totalNudgesSent,
+    target,
+    subject,
     snippet,
-    taintedOutput: true,
-  };
+    nudgeStateExtra,
+  });
 }
 
 /** Evaluate a generic `command` watch poll deterministically (0 LLM tokens). */
@@ -659,6 +760,7 @@ export function evaluateCommandWatchPoll(input: {
     throw new Error("evaluateCommandWatchPoll requires a command watch");
   }
   const spec = state.spec;
+  const subject = "Watched command";
   const normalized = normalizeCarriageReturns(input.output);
   const bounded =
     normalized.length > MAX_WATCH_MATCH_CHARS
@@ -674,7 +776,7 @@ export function evaluateCommandWatchPoll(input: {
     return {
       action: "wake",
       reason: "error",
-      summary: `Watched command exited with error code ${exitCode}.`,
+      summary: `${subject} exited with error code ${exitCode}.`,
       snippet,
       taintedOutput: true,
     };
@@ -684,7 +786,7 @@ export function evaluateCommandWatchPoll(input: {
     return {
       action: "wake",
       reason: "error_regex",
-      summary: `Watched command output matched errorRegex${exitCode !== undefined ? ` (exit ${exitCode})` : ""}.`,
+      summary: `${subject} output matched errorRegex${exitCode !== undefined ? ` (exit ${exitCode})` : ""}.`,
       snippet,
       taintedOutput: true,
     };
@@ -698,7 +800,7 @@ export function evaluateCommandWatchPoll(input: {
     return {
       action: "wake",
       reason: "completed",
-      summary: `Watched command matched doneExitCodes (exit ${exitCode}).`,
+      summary: `${subject} matched doneExitCodes (exit ${exitCode}).`,
       snippet,
       taintedOutput: true,
     };
@@ -708,13 +810,17 @@ export function evaluateCommandWatchPoll(input: {
     return {
       action: "wake",
       reason: "done_regex",
-      summary: `Watched command output matched doneRegex${exitCode !== undefined ? ` (exit ${exitCode})` : ""}.`,
+      summary: `${subject} output matched doneRegex${exitCode !== undefined ? ` (exit ${exitCode})` : ""}.`,
       snippet,
       taintedOutput: true,
     };
   }
 
-  // 3. Tail-hash stability & static-nudge escalation.
+  // 3. Hard wait / poll-cap deadline enforcement (after terminal/error checks, before re-arming or nudging).
+  const deadlineWake = checkWatchHardDeadline({ state, now, subject, snippet });
+  if (deadlineWake) return deadlineWake;
+
+  // 4. Tail-hash stability & static-nudge escalation.
   const stallMs =
     (spec.stallSeconds ?? TASK_WATCH_STALL_DEFAULT_SECONDS) * 1000;
   const nudgeCooldownMs = Math.min(stallMs, WATCH_NUDGE_COOLDOWN_MAX_MS);
@@ -729,6 +835,7 @@ export function evaluateCommandWatchPoll(input: {
     pollCount: state.pollCount + 1,
     lastPollAt: now,
     consecutiveProbeErrors: 0,
+    totalNudgesSent,
     lastOutcome: `running (exit=${exitCode ?? "?"})`,
   };
 
@@ -746,63 +853,19 @@ export function evaluateCommandWatchPoll(input: {
     return { action: "rearm", nextState: recovered };
   }
 
-  const unchangedSince = state.tailUnchangedSince ?? now;
-  const unchangedForMs = Math.max(0, now - unchangedSince);
-  if (unchangedForMs < stallMs) {
-    return {
-      action: "rearm",
-      nextState: {
-        ...baseNext,
-        tailUnchangedSince: unchangedSince,
-      },
-    };
-  }
-
-  if (
-    spec.nudge &&
-    state.nudgesSent < maxNudges &&
-    totalNudgesSent < maxCumulativeNudges
-  ) {
-    if (
-      state.lastNudgeAt !== undefined &&
-      now - state.lastNudgeAt < nudgeCooldownMs
-    ) {
-      return {
-        action: "rearm",
-        nextState: {
-          ...baseNext,
-          tailUnchangedSince: unchangedSince,
-          lastOutcome: `waiting for nudge ${state.nudgesSent}/${maxNudges} response`,
-        },
-      };
-    }
-    const attempt = state.nudgesSent + 1;
-    return {
-      action: "nudge",
-      attempt,
-      maxNudges,
-      target: spec.nudge,
-      nextState: {
-        ...baseNext,
-        tailUnchangedSince: unchangedSince,
-        nudgesSent: attempt,
-        totalNudgesSent: totalNudgesSent + 1,
-        lastNudgeAt: now,
-        lastOutcome: `sent static nudge ${attempt}/${maxNudges}`,
-      },
-    };
-  }
-
-  return {
-    action: "wake",
-    reason: totalNudgesSent > 0 ? "stall_nudges_exhausted" : "stalled",
-    summary:
-      totalNudgesSent > 0
-        ? `Watched command tail remained unchanged for ${formatMinutes(unchangedForMs)} after ${totalNudgesSent} automated static nudge(s).`
-        : `Watched command tail remained unchanged for ${formatMinutes(unchangedForMs)}.`,
+  return stepWatchStallLadder({
+    state,
+    baseNext,
+    now,
+    stallMs,
+    nudgeCooldownMs,
+    maxNudges,
+    maxCumulativeNudges,
+    totalNudgesSent,
+    target: spec.nudge,
+    subject,
     snippet,
-    taintedOutput: true,
-  };
+  });
 }
 
 /**
