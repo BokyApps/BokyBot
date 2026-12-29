@@ -29,6 +29,14 @@ export function fallbackReason(
   return null;
 }
 
+function sameCandidate(a: ResolvedModel, b: ResolvedModel): boolean {
+  if (a.model !== b.model) return false;
+  if (a.providerId !== undefined || b.providerId !== undefined) {
+    return a.providerId === b.providerId;
+  }
+  return a.llm === b.llm;
+}
+
 export function withFallback(
   primary: ResolvedModel,
   candidates: () => readonly ResolvedModel[],
@@ -49,24 +57,36 @@ export function withFallback(
   let current = primary;
   const emittedBy = new WeakMap<LlmEvent, string>();
   let used = 0;
-  let pending: ResolvedModel[] | undefined;
+  let pending: Array<{ candidate: ResolvedModel; order: number }> | undefined;
+  let lastSortedHasAudio: boolean | undefined;
   const next = (hasAudio: boolean): ResolvedModel | undefined => {
     if (!pending) {
-      const eligible = candidates().filter(
-        (c) =>
-          c.model !== primary.model &&
-          (!isFreeModel(primary.model) || isFreeModel(c.model)),
-      );
-      if (hasAudio) {
-        eligible.sort(
-          (a, b) =>
-            Number(b.audioInput?.supported === true) -
-            Number(a.audioInput?.supported === true),
-        );
+      const seen: ResolvedModel[] = [primary];
+      const eligible: Array<{ candidate: ResolvedModel; order: number }> = [];
+      let order = 0;
+      for (const c of candidates()) {
+        if (isFreeModel(primary.model) && !isFreeModel(c.model)) continue;
+        if (seen.some((prev) => sameCandidate(prev, c))) continue;
+        seen.push(c);
+        eligible.push({ candidate: c, order: order++ });
       }
       pending = eligible;
+      lastSortedHasAudio = undefined;
     }
-    return pending.shift();
+    if (lastSortedHasAudio !== hasAudio) {
+      if (hasAudio) {
+        pending.sort(
+          (a, b) =>
+            Number(b.candidate.audioInput?.supported === true) -
+              Number(a.candidate.audioInput?.supported === true) ||
+            a.order - b.order,
+        );
+      } else {
+        pending.sort((a, b) => a.order - b.order);
+      }
+      lastSortedHasAudio = hasAudio;
+    }
+    return pending.shift()?.candidate;
   };
 
   async function* run(request: LlmRequest): AsyncGenerator<LlmEvent> {

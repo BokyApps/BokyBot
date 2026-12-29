@@ -1425,7 +1425,7 @@ export function createProviderService(options: ProviderServiceOptions) {
       if (!bot) throw notFound();
       if (
         effectiveBrainId(storage, u, current) !==
-        effectiveBrainId(storage, u, { brain: current.brain, model })
+        effectiveBrainId(storage, u, bot)
       )
         storage.runtimeSessions?.dropForBot(current.id);
       const { conversations, messages, modelPresets, runtimeSettings } =

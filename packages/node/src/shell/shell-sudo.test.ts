@@ -288,6 +288,66 @@ echo THREE_TRIES; exit 1`);
     expect(out.output).not.toContain(secret);
   });
 
+  test("an outsideReader anomaly after typing (typed: true) kills the command immediately", async () => {
+    const secret = "[redacted]";
+    const sudo = fakeSudo(`ask 5 && sleep 20 && echo SHOULD_NOT_FINISH`);
+    const baseProc = fakeSetuidProc(sudo.path, uid);
+    // `checkSudoPrompt` reads `/proc/<sudo>/cmdline` right before returning ok.
+    // Once we have seen the fake sudo pass that check, the very next `/proc` scan is the
+    // post-write `outsideReader` scan: inject a rogue outside-session reader on the PTY.
+    let sawFakeSudoCheck = false;
+    let rogueActive = false;
+    const anomalyProc: ProcFs = {
+      list(p) {
+        if (p === "/proc") {
+          const entries = baseProc.list(p) ?? [];
+          if (sawFakeSudoCheck) {
+            rogueActive = true;
+            return [...entries, "999999"];
+          }
+          return entries;
+        }
+        // Return null so `outsideReader` detects pid 999999 as a hidden outside-session reader.
+        if (rogueActive && p === "/proc/999999/fd") return null;
+        return baseProc.list(p);
+      },
+      read(p) {
+        if (rogueActive && p === "/proc/999999/stat") {
+          return "999999 (snooper) S 1 999999 999999 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999999999 0 0";
+        }
+        if (rogueActive && p === "/proc/999999/status") {
+          return `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`;
+        }
+        if (/^\/proc\/\d+\/cmdline$/.test(p)) {
+          const raw = SYSTEM_PROC.read(p);
+          if (raw?.includes(sudo.path)) {
+            sawFakeSudoCheck = true;
+          }
+        }
+        return baseProc.read(p);
+      },
+      readlink: (p) => baseProc.readlink(p),
+      rdev: (p) => baseProc.rdev(p),
+    };
+
+    const { run } = sudo.shell({
+      proc: anomalyProc,
+      killGraceMs: 100,
+      drainMs: 50,
+    });
+    const started = performance.now();
+    const { out } = await run(
+      { command: "sudo whoami", timeoutMs: 15_000 },
+      { sudoSecret: secret },
+    );
+    expect(performance.now() - started).toBeLessThan(3_000);
+    expect(out.status).toBe("error");
+    expect(out.error?.code).toBe("sudo_anomaly");
+    expect(out.sudo).toEqual({ entered: 1, drop: "anomaly" });
+    expect(out.output).not.toContain("SHOULD_NOT_FINISH");
+    expect(out.output).not.toContain(secret);
+  });
+
   test("sudo with a child (its command already running) and a prompt with echo on get nothing, and keep the credential", async () => {
     const relay = fakeSudo(`sleep 2 &
 child=$!

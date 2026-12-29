@@ -21,6 +21,7 @@ import {
   type TraceStep,
   type UserId,
 } from "@bokybot/protocol";
+import { resolvePrimaryBrain } from "../bots/brain.ts";
 import { stripInvisible } from "../tools/types.ts";
 import {
   HUB_RESTART_ERROR_CODE,
@@ -120,7 +121,10 @@ const TRANSIENT_CODES: ReadonlySet<string> = new Set([
 const WALL_TIMEOUT_RE = /\bthe run took longer than\b/i;
 
 const NON_RETRYABLE_MSG_RE =
-  /(?:approval denied|permission denied|denied by (?:the )?user|user (?:denied|cancelled|canceled|stopped)|content[_ ]policy|content filter|safety (?:policy|filter|block)|blocked by (?:safety|policy)|(?:the )?provider refused|command code refused|refused this turn|could not decode the attached image|malformed or incomplete image|unsupported media type|over the size limit|error_max_turns|maximum turn limit|is off on this hub|invalid tool loop|repeated failing tool calls|cancelled by user|canceled by user|failed verification|did not start a session \(|no folder for its runtime|only available to the hub owner|owner-only)/i;
+  /(?:approval denied|permission denied|denied by (?:the )?user|user (?:denied|cancelled|canceled|stopped)|content[_ ]policy|content filter|safety (?:policy|filter|block)|blocked by (?:safety|policy)|could not decode the attached image|malformed or incomplete image|unsupported media type|over the size limit|error_max_turns|maximum turn limit|is off on this hub|invalid tool loop|repeated failing tool calls|cancelled by user|canceled by user|failed verification|did not start a session \(|no folder for its runtime|only available to the hub owner|owner-only)/i;
+
+const GENERIC_REFUSAL_MSG_RE =
+  /(?:(?:the )?provider refused|command code refused|refused this turn)/i;
 
 const BIG_ERROR_QUOTA_RE =
   /(?:reached your [^\n]{0,60}quota|quota(?:_|\s+)exceeded|insufficient_quota|out of credits|no credits|credit balance|payment required|\bHTTP 402\b|billing (?:limit|error|issue|required|exhausted)|usage limit|plan limit|rate[_ ]limit(?:ed| exceeded)?|too many requests|\bHTTP 429\b)/i;
@@ -272,9 +276,14 @@ export function classifyRunError(
     isPermanentUnavailable
   ) {
     const reason =
-      BIG_ERROR_QUOTA_RE.test(message) || code === "rate_limited"
+      BIG_ERROR_QUOTA_RE.test(message) ||
+      code === "rate_limited" ||
+      code === "quota_exceeded" ||
+      code === "billing_error"
         ? "primary brain hit quota or rate limit"
-        : BIG_ERROR_AUTH_RE.test(message) || code === "bad_key"
+        : BIG_ERROR_AUTH_RE.test(message) ||
+            code === "bad_key" ||
+            code === "auth_error"
           ? "primary brain authentication failed"
           : "primary brain is unavailable";
     return {
@@ -282,6 +291,15 @@ export function classifyRunError(
       reason,
       shouldResetSession: true,
       immediateBackupFailover: true,
+    };
+  }
+
+  if (GENERIC_REFUSAL_MSG_RE.test(message)) {
+    return {
+      category: "non_retryable",
+      reason: sanitizeLine(message || code || "stopped", 160),
+      shouldResetSession: false,
+      immediateBackupFailover: false,
     };
   }
 
@@ -347,34 +365,14 @@ export function classifyRunError(
   };
 }
 
-export function effectivePrimaryBrain(bot: Bot): BotBrain | undefined {
-  if (bot.brain) {
-    const norm = normalizeBrain(bot.brain);
-    if (norm.kind === "api") {
-      const sameProvider =
-        !norm.providerId || norm.providerId === bot.model?.providerId;
-      const providerId = norm.providerId ?? bot.model?.providerId;
-      const model = norm.model ?? (sameProvider ? bot.model?.model : undefined);
-      const reasoning =
-        norm.reasoning ?? (sameProvider ? bot.reasoningEffort : undefined);
-      return {
-        kind: "api",
-        ...(providerId ? { providerId } : {}),
-        ...(model ? { model } : {}),
-        ...(reasoning ? { reasoning } : {}),
-      };
-    }
-    return norm;
-  }
-  if (bot.model) {
-    return {
-      kind: "api",
-      providerId: bot.model.providerId,
-      model: bot.model.model,
-      ...(bot.reasoningEffort ? { reasoning: bot.reasoningEffort } : {}),
-    };
-  }
-  return undefined;
+export function effectivePrimaryBrain(
+  bot: Bot,
+  resolvePresetBrain?: (bot: Bot) => BotBrain | undefined,
+): BotBrain | undefined {
+  return resolvePrimaryBrain(
+    bot,
+    resolvePresetBrain ? () => resolvePresetBrain(bot) : undefined,
+  );
 }
 
 export function sameBotBrain(
@@ -472,28 +470,37 @@ export function resolveBackupBrainCandidate(
   userId: UserId,
   bot: Bot,
   currentBrain: BotBrain | undefined,
+  triedBrains?: readonly BotBrain[],
 ): BotBrain | null {
-  const botPrimary = (() => {
-    const raw = effectivePrimaryBrain(bot);
+  const rawPrimary = effectivePrimaryBrain(bot);
+  const botPrimary = effectivePrimaryBrain(bot, deps.resolvePresetBrain);
+  const resolvePresetIfIncomplete = (brain: BotBrain): BotBrain => {
     if (
-      raw &&
-      raw.kind === "api" &&
-      (!raw.providerId || !raw.model) &&
+      brain.kind === "api" &&
+      (!brain.providerId || !brain.model) &&
       bot.modelPresetId
     ) {
-      return deps.resolvePresetBrain?.(bot) ?? raw;
+      return deps.resolvePresetBrain?.(bot) ?? brain;
     }
-    return (
-      raw ?? (bot.modelPresetId ? deps.resolvePresetBrain?.(bot) : undefined)
-    );
-  })();
-  const effectiveCurrent =
-    currentBrain &&
-    currentBrain.kind === "api" &&
-    (!currentBrain.providerId || !currentBrain.model) &&
-    bot.modelPresetId
-      ? (deps.resolvePresetBrain?.(bot) ?? currentBrain)
-      : (currentBrain ?? botPrimary);
+    return brain;
+  };
+  const effectiveCurrent = currentBrain
+    ? bot.modelPresetId &&
+      deps.resolvePresetBrain &&
+      rawPrimary &&
+      botPrimary &&
+      !sameBotBrain(rawPrimary, botPrimary) &&
+      sameBotBrain(currentBrain, rawPrimary)
+      ? botPrimary
+      : resolvePresetIfIncomplete(currentBrain)
+    : botPrimary;
+  const visited: BotBrain[] = [];
+  if (effectiveCurrent) visited.push(effectiveCurrent);
+  if (triedBrains) {
+    for (const seen of triedBrains) {
+      visited.push(resolvePresetIfIncomplete(seen));
+    }
+  }
   const candidates: Array<BotBrain | null | undefined> = [
     bot.backupBrain,
     deps.defaultBackupBrain?.(),
@@ -503,7 +510,7 @@ export function resolveBackupBrainCandidate(
   for (const raw of candidates) {
     if (!raw) continue;
     const norm = normalizeBrain(raw);
-    if (sameBotBrain(norm, effectiveCurrent)) continue;
+    if (visited.some((seen) => sameBotBrain(norm, seen))) continue;
 
     if (norm.kind === "harness") {
       // ToS parity: Antigravity is primary-only and never a backup brain.

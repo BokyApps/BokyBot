@@ -4,6 +4,7 @@
  */
 import { isGoogleGeminiHost, type Provider } from "@bokybot/protocol";
 import type { mockLlm } from "@bokybot/protocol/testing";
+import { isOpenRouterUrl } from "./reasoning.ts";
 
 export type LlmAudio = mockLlm.LlmAudio;
 
@@ -215,7 +216,6 @@ export function codexInputModalities(
 const GEMINI_FAMILY_RE = /^(?:models\/)?gemini-/i;
 const OPENAI_CHAT_AUDIO_FAMILY_RE =
   /^(?:openai\/)?(?:gpt-audio\b|.*-audio-preview\b)/i;
-const OPENROUTER_HOST_RE = /(^|\.)openrouter\.ai$/i;
 
 function providerHost(baseUrl: string | undefined): string | undefined {
   if (!baseUrl) return undefined;
@@ -223,19 +223,6 @@ function providerHost(baseUrl: string | undefined): string | undefined {
     return new URL(baseUrl).hostname.toLowerCase();
   } catch {
     return undefined;
-  }
-}
-
-function isOpenRouterEndpoint(baseUrl: string | undefined): boolean {
-  if (!baseUrl) return false;
-  try {
-    const u = new URL(baseUrl);
-    return (
-      OPENROUTER_HOST_RE.test(u.hostname) ||
-      u.pathname.toLowerCase().includes("/openrouter")
-    );
-  } catch {
-    return false;
   }
 }
 
@@ -262,7 +249,7 @@ export function resolveProviderAudioCapability(
     if (
       provider.auth !== "oauth" &&
       host === "api.openai.com" &&
-      !isOpenRouterEndpoint(provider.baseUrl)
+      !isOpenRouterUrl(provider.baseUrl)
     ) {
       return OPENAI_CHAT_AUDIO_INPUT;
     }

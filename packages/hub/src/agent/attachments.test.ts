@@ -2,12 +2,19 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { newId } from "@bokybot/protocol";
+import { type Attachment, newId } from "@bokybot/protocol";
 import { structuralJpegNormalizer } from "../attachments/jpeg.ts";
 import { createAttachmentStore } from "../attachments/store.ts";
+import { MAX_TRANSCRIBE_BYTES } from "../capabilities/transcribe-limits.ts";
 import { silentLogger } from "../log.ts";
+import { NO_AUDIO_INPUT } from "../providers/audio.ts";
 import { openStorage } from "../storage/index.ts";
-import { attachmentSection, loadAttachments } from "./attachments.ts";
+import {
+  AUDIO_ATTACHMENT_TYPES,
+  attachmentSection,
+  loadAttachments,
+  resolveAudioAttachments,
+} from "./attachments.ts";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -337,5 +344,108 @@ describe("loadAttachments model-read JPEG defense-in-depth", () => {
     expect(secondTurn[0]?.bytes).toEqual(repairedJpeg);
     expect(secondTurn[0]?.temporarilyUnavailable).toBeUndefined();
     expect(attempt).toBe(2);
+  });
+
+  test("loads audio/aac as audio and distinguishes missing/0-byte audio from too_large_for_stt", async () => {
+    expect(AUDIO_ATTACHMENT_TYPES.has("audio/aac")).toBe(true);
+    const user = newId("user");
+    const aacId = newId("attachment");
+    const missingId = newId("attachment");
+    const emptyId = newId("attachment");
+    const hugeId = newId("attachment");
+    const adtsBytes = new Uint8Array([
+      0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc,
+    ]);
+    const store = {
+      async read(_u: typeof user, id: typeof aacId) {
+        if (id === aacId) {
+          return {
+            row: {
+              id,
+              userId: user,
+              callId: "upload",
+              mediaType: "audio/aac" as unknown as Attachment["mediaType"],
+              size: adtsBytes.byteLength,
+              name: "clip.aac",
+              createdAt: 1,
+              claimedAt: 1,
+            },
+            bytes: adtsBytes,
+          };
+        }
+        if (id === emptyId) {
+          return {
+            row: {
+              id,
+              userId: user,
+              callId: "upload",
+              mediaType: "audio/mpeg" as const,
+              size: 0,
+              name: "empty.mp3",
+              createdAt: 1,
+              claimedAt: 1,
+            },
+            bytes: new Uint8Array(0),
+          };
+        }
+        return null;
+      },
+    };
+
+    const loaded = await loadAttachments(store, user, [
+      {
+        id: aacId,
+        mediaType: "audio/aac" as unknown as Attachment["mediaType"],
+        size: adtsBytes.byteLength,
+        name: "clip.aac",
+      },
+      {
+        id: missingId,
+        mediaType: "audio/mpeg",
+        size: 1024,
+        name: "missing.mp3",
+      },
+      {
+        id: emptyId,
+        mediaType: "audio/mpeg",
+        size: 0,
+        name: "empty.mp3",
+      },
+      {
+        id: hugeId,
+        mediaType: "audio/mpeg",
+        size: MAX_TRANSCRIBE_BYTES + 1,
+        name: "huge.mp3",
+      },
+    ]);
+
+    expect(loaded[0]?.kind).toBe("audio");
+    expect(loaded[0]?.bytes).toEqual(adtsBytes);
+
+    let sttCalls = 0;
+    await resolveAudioAttachments(
+      loaded,
+      user,
+      {
+        capability: NO_AUDIO_INPUT,
+        transcribe: async () => {
+          sttCalls++;
+          return { ok: true, text: "hello aac" };
+        },
+      },
+      { full: true },
+    );
+
+    expect(sttCalls).toBe(1);
+    expect(loaded[0]?.transcript).toBe("hello aac");
+    expect(loaded[1]?.audioFallback).toBe("unavailable");
+    expect(loaded[2]?.audioFallback).toBe("unavailable");
+    expect(loaded[3]?.audioFallback).toBe("too_large_for_stt");
+
+    const rendered = attachmentSection(loaded, { full: true });
+    expect(rendered).toContain('Attached audio "missing.mp3"');
+    expect(rendered).toContain("unavailable (missing or empty audio file)");
+    expect(rendered).toContain('Attached audio "empty.mp3"');
+    expect(rendered).toContain("too large for Speech-to-text fallback");
   });
 });

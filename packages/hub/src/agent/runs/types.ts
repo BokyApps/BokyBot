@@ -180,6 +180,7 @@ export interface AgentLoopOptions {
     userId: UserId,
     bot: Bot,
     currentBrain: BotBrain | undefined,
+    triedBrains?: readonly BotBrain[],
   ) => BotBrain | null;
   /** Resolve native audio input capability for a bot's active brain/model (or override). */
   resolveAudioCapability?: (

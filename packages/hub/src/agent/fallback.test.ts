@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import type { ProviderId } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
+import { FULL_AUDIO_INPUT, NO_AUDIO_INPUT } from "../providers/audio.ts";
 import { fallbackReason, withFallback } from "./fallback.ts";
 
 describe("F2 fallbackReason: which pre-output failures may move to another model", () => {
@@ -107,5 +109,135 @@ describe("F2 fallbackReason: which pre-output failures may move to another model
     expect(call).toBeDefined();
     if (call) expect(llm.modelOf(call)).toBe("first");
     expect(llm.model).toBe("second");
+  });
+
+  test("cross-provider same-model fallback is allowed while same-provider duplicates are skipped", async () => {
+    const { MockLlm } = mockLlm;
+    const primaryLlm = new MockLlm([
+      [{ type: "error", code: "rate_limited", message: "429" }],
+    ]);
+    const sameProviderDup = new MockLlm([
+      [{ type: "text", text: "should-not-run" }],
+    ]);
+    const otherProviderLlm = new MockLlm([
+      [{ type: "text", text: "from-other-provider" }],
+    ]);
+    const switches: Array<{ from: string; to: string; answered: boolean }> = [];
+    const llm = withFallback(
+      {
+        llm: primaryLlm,
+        providerId: "prv_openai" as ProviderId,
+        model: "gpt-5",
+      },
+      () => [
+        {
+          llm: sameProviderDup,
+          providerId: "prv_openai" as ProviderId,
+          model: "gpt-5",
+        },
+        {
+          llm: otherProviderLlm,
+          providerId: "prv_openrouter" as ProviderId,
+          model: "gpt-5",
+        },
+      ],
+      (from, _reason, to, answered) => switches.push({ from, to, answered }),
+    );
+    const events = await mockLlm.collect(
+      llm.stream({
+        model: "gpt-5",
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    );
+    const textOf = (evts: readonly { type: string; text?: string }[]) =>
+      evts
+        .filter((e) => e.type === "text")
+        .map((e) => e.text ?? "")
+        .join("");
+    expect(sameProviderDup.requests).toHaveLength(0);
+    expect(otherProviderLlm.requests).toHaveLength(1);
+    expect(textOf(events)).toBe("from-other-provider");
+    expect(switches).toEqual([{ from: "gpt-5", to: "gpt-5", answered: true }]);
+  });
+
+  test("re-sorts remaining unused candidates when hasAudio changes between turns", async () => {
+    const { MockLlm } = mockLlm;
+    const textOf = (evts: readonly { type: string; text?: string }[]) =>
+      evts
+        .filter((e) => e.type === "text")
+        .map((e) => e.text ?? "")
+        .join("");
+    const primaryLlm = new MockLlm([
+      [{ type: "error", code: "rate_limited", message: "429" }],
+    ]);
+    const textFallback1 = new MockLlm([
+      [{ type: "text", text: "turn1-text-ok" }],
+      [{ type: "error", code: "rate_limited", message: "429" }],
+    ]);
+    const textFallback2 = new MockLlm([
+      [{ type: "text", text: "turn2-no-audio" }],
+    ]);
+    const audioFallback = new MockLlm([
+      [{ type: "text", text: "turn2-audio-ok" }],
+    ]);
+    const llm = withFallback(
+      {
+        llm: primaryLlm,
+        providerId: "prv_a" as ProviderId,
+        model: "primary",
+        audioInput: NO_AUDIO_INPUT,
+      },
+      () => [
+        {
+          llm: textFallback1,
+          providerId: "prv_a" as ProviderId,
+          model: "text-1",
+          audioInput: NO_AUDIO_INPUT,
+        },
+        {
+          llm: textFallback2,
+          providerId: "prv_a" as ProviderId,
+          model: "text-2",
+          audioInput: NO_AUDIO_INPUT,
+        },
+        {
+          llm: audioFallback,
+          providerId: "prv_a" as ProviderId,
+          model: "audio-1",
+          audioInput: FULL_AUDIO_INPUT,
+        },
+      ],
+      () => {},
+    );
+
+    // Turn 1 (no audio): picks text-1 in original order, leaving [text-2, audio-1].
+    const turn1 = await mockLlm.collect(
+      llm.stream({
+        model: llm.model,
+        messages: [{ role: "user", content: "plain text" }],
+      }),
+    );
+    expect(textOf(turn1)).toBe("turn1-text-ok");
+    expect(llm.model).toBe("text-1");
+
+    // Turn 2 (with audio): text-1 fails -> remaining candidates re-sort so audio-1 beats text-2.
+    const turn2 = await mockLlm.collect(
+      llm.stream({
+        model: llm.model,
+        messages: [
+          {
+            role: "user",
+            content: "listen",
+            audio: [
+              { mediaType: "audio/mpeg", data: new Uint8Array([1, 2, 3]) },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(textOf(turn2)).toBe("turn2-audio-ok");
+    expect(llm.model).toBe("audio-1");
+    expect(textFallback2.requests).toHaveLength(0);
+    expect(audioFallback.requests).toHaveLength(1);
   });
 });
