@@ -572,7 +572,8 @@ export function createSecretUses(options: SecretUsesOptions) {
                   .filter((p) => p.device === targetId)
                   .map(({ path: p, ro }) => ({ path: p, ro }))
               : [];
-          if (!roots.some((r) => !r.ro && insideFolder(r.path, path))) {
+          const under = roots.filter((r) => insideFolder(r.path, path));
+          if (under.length === 0 || under.some((r) => r.ro)) {
             throw new ToolRouteError(
               "sandbox_confined",
               undefined,

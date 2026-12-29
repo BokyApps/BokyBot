@@ -33,6 +33,7 @@ import {
   type RunId,
   type SandboxPath,
   STARTER_BOT_PRESETS,
+  sandboxPathRefusal,
   type UserId,
 } from "@bokybot/protocol";
 import type { z } from "zod";
@@ -52,7 +53,7 @@ export const MAX_BOTS = 64;
 export const MCP_NAME = /^mcp_[a-z][a-z0-9]{0,15}(?:_[a-z0-9_]{1,46})?$/;
 
 const SANDBOX_RANK = { sandboxed: 0, scoped: 1, host: 2 } as const;
-const HOST_SANDBOX: BotSandbox = { mode: "host" };
+const SANDBOXED: BotSandbox = { mode: "sandboxed" };
 const ACCESS_LABEL: Record<BotSandbox["mode"], string> = {
   sandboxed: "Sandboxed",
   scoped: "Folders",
@@ -468,12 +469,21 @@ export function createBotManager(options: BotManagerOptions): {
     if (willShare && !(f.sharedWith ?? current?.sharedWith)?.length) {
       throw invalid("sharedWith: choose who can use this bot");
     }
+    // T4.24: a host bot would run as the node's user for everyone it is shared with.
+    if ((f.sandbox ?? current?.sandbox)?.mode === "host" && willShare) {
+      throw invalid("sandbox: a host bot can't be shared");
+    }
     if (f.sandbox) {
-      for (const p of newFolders(current?.sandbox ?? HOST_SANDBOX, f.sandbox)) {
+      for (const p of newFolders(current?.sandbox ?? SANDBOXED, f.sandbox)) {
         const d = storage.devices.get(userId, p.device as DeviceId);
         if (!d || d.revokedAt !== undefined) {
           throw invalid("sandbox: not a device of yours");
         }
+        const refused = sandboxPathRefusal(p.path, {
+          home: d.info?.homeDir,
+          hubDataDir: options.hubDataDir,
+        });
+        if (refused) throw invalid(`sandbox: ${refused}`);
       }
     }
     if (f.ownerCanRead === true && !willShare) {
@@ -958,10 +968,7 @@ export function createBotManager(options: BotManagerOptions): {
             : [...creator.allowedDevices]) as Bot["allowedDevices"],
           visibility: "personal",
           sharedWith: [],
-          sandbox:
-            creator.sandbox?.mode === "host"
-              ? HOST_SANDBOX
-              : { mode: "sandboxed" },
+          sandbox: SANDBOXED,
           createdAt: at,
           updatedAt: at,
         });
@@ -1180,7 +1187,22 @@ export function createBotManager(options: BotManagerOptions): {
                     : brainChoice(pick.brain),
                 ),
               );
-          if (!receiptOf() && choices.some((c) => c?.enable)) stepUp(conn);
+          const starterWidensSandbox = p.bots.some((pick) => {
+            const preset = STARTER_BOT_PRESETS.find(
+              (b) => b.id === pick.preset,
+            );
+            return (
+              preset !== undefined &&
+              "sandbox" in preset &&
+              widensSandbox(SANDBOXED, preset.sandbox)
+            );
+          });
+          if (
+            !receiptOf() &&
+            (choices.some((c) => c?.enable) || starterWidensSandbox)
+          ) {
+            stepUp(conn);
+          }
           return stream.commit((emit) => {
             const receipt = receiptOf();
             if (receipt) {
@@ -1280,7 +1302,7 @@ export function createBotManager(options: BotManagerOptions): {
                 ),
                 allowedDevices: "all",
                 sandbox:
-                  "sandbox" in pick.preset ? pick.preset.sandbox : HOST_SANDBOX,
+                  "sandbox" in pick.preset ? pick.preset.sandbox : SANDBOXED,
                 ...("safetyPreset" in pick.preset
                   ? { safetyPreset: pick.preset.safetyPreset }
                   : {}),
@@ -1288,11 +1310,11 @@ export function createBotManager(options: BotManagerOptions): {
                 createdAt: at + i,
                 updatedAt: at + i,
               });
-              if (created.sandbox.mode !== "host") {
+              if (created.sandbox.mode !== "sandboxed") {
                 auditSandbox(
                   userId,
                   created.id,
-                  HOST_SANDBOX,
+                  SANDBOXED,
                   created.sandbox,
                   at,
                 );
@@ -1344,8 +1366,14 @@ export function createBotManager(options: BotManagerOptions): {
             (p.sharedWith?.length ?? 0) > 0,
           );
           if (agy) throw invalid(agy);
-          if (choice?.enable || backup?.enable) stepUp(conn);
           check(userId, withBackup);
+          if (
+            choice?.enable ||
+            backup?.enable ||
+            (p.sandbox !== undefined && widensSandbox(SANDBOXED, p.sandbox))
+          ) {
+            stepUp(conn);
+          }
           if (storage.bots.list(userId).length >= MAX_BOTS) {
             throw new RpcError(ErrorCode.Conflict, `at most ${MAX_BOTS} bots`);
           }
@@ -1382,7 +1410,7 @@ export function createBotManager(options: BotManagerOptions): {
               ...(p.sharedMemory ? { sharedMemory: true as const } : {}),
               ...(p.safetyPreset ? { safetyPreset: p.safetyPreset } : {}),
               ...(proactive ? { proactive } : {}),
-              sandbox: p.sandbox ?? HOST_SANDBOX,
+              sandbox: p.sandbox ?? SANDBOXED,
               ...(choice?.brain.kind === "harness"
                 ? { brain: choice.brain }
                 : {}),
@@ -1402,8 +1430,8 @@ export function createBotManager(options: BotManagerOptions): {
             options.onBotReposChange?.(userId, bot.id, bot.repos, []);
           }
           if (bot.visibility === "shared") introduce(bot);
-          if (bot.sandbox.mode !== "host") {
-            auditSandbox(userId, bot.id, HOST_SANDBOX, bot.sandbox, at);
+          if (bot.sandbox.mode !== "sandboxed") {
+            auditSandbox(userId, bot.id, SANDBOXED, bot.sandbox, at);
           }
           return { bot };
         },
@@ -1463,11 +1491,11 @@ export function createBotManager(options: BotManagerOptions): {
                   (current.sharedWith?.length ?? 0) > 0,
           );
           if (agy) throw invalid(agy);
-          if (choice?.enable || backup?.enable) stepUp(conn);
           check(userId, withBackup, choice ? withoutModel(current) : current);
           const widening =
             fields.sandbox !== undefined &&
             widensSandbox(current.sandbox, fields.sandbox);
+          if (choice?.enable || backup?.enable || widening) stepUp(conn);
           const {
             ownerCanRead,
             sharedMemory,

@@ -96,6 +96,9 @@ export type ToolRouteErrorCode =
   | "conflict"
   | "refused"
   | "sandbox_confined"
+  | "path_outside_sandbox"
+  | "path_read_only"
+  | "invalid_path"
   | "desktop_owner_only"
   | "sudo_password_dropped"
   | "cancelled"
@@ -112,6 +115,9 @@ const ROUTE_MESSAGES: Record<ToolRouteErrorCode, string> = {
   conflict: "the node refused a reused call id",
   refused: "the node refused the call",
   sandbox_confined: "this tool cannot run in a confined run",
+  path_outside_sandbox: "path: outside this bot's folders",
+  path_read_only: "path: this bot may only read that folder",
+  invalid_path: "path: empty or invalid",
   desktop_owner_only:
     "only the device's owner can use its desktop box; use the browser without desktop",
   sudo_password_dropped:

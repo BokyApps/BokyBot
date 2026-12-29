@@ -51,6 +51,8 @@ import { memoryStorage, seedTenant, T0 } from "@bokybot/hub/testing";
 import {
   AUDIT_FILE,
   type DockerSpawn,
+  filesGlob,
+  filesRead,
   Node,
   silentLogger as nodeSilentLogger,
   openAuditLog,
@@ -1469,3 +1471,254 @@ describe("the node's half of a confined call (SB-03b)", () => {
     expect(seen).toEqual(["files_list"]);
   });
 });
+
+describe.skipIf(!posix)(
+  "regression: Joe on Hilda — sandboxed and folder-scoped confinement holds end-to-end",
+  () => {
+    let base: string;
+    let home: string;
+    let vault: string;
+    let vaultBackups: string;
+    let financeData: string;
+    let archiveRo: string;
+    const bot = newId("bot");
+
+    beforeEach(() => {
+      base = realpathSync(mkdtempSync(join(tmpdir(), "boky-joe-reg-")));
+      home = join(base, "home");
+      vault = join(home, "obsidian-vault");
+      vaultBackups = join(home, "obsidian-vault-backups");
+      financeData = join(home, "finance-data");
+      archiveRo = join(vault, "archive");
+      for (const d of [home, vault, vaultBackups, financeData, archiveRo]) {
+        mkdirSync(d, { recursive: true });
+      }
+      writeFileSync(join(vault, "note.md"), "vault note\n");
+      writeFileSync(join(archiveRo, "locked.md"), "archive note\n");
+      writeFileSync(join(vaultBackups, "backup.md"), CANARY);
+      writeFileSync(join(financeData, "tax.txt"), CANARY);
+      writeFileSync(join(home, ".bash_history"), CANARY);
+    });
+
+    afterEach(() => rmSync(base, { recursive: true, force: true }));
+
+    test("a sandboxed bot with a device allowed sees only its scratch folder, never $HOME or /", async () => {
+      const call = confinedFiles(home, { bot, roots: [] });
+      const scratchList = await call("files_list", { path: "~" });
+      expect(scratchList.status).toBe("ok");
+      expect(scratchList.output).toBe("(empty directory)");
+      expect(scratchList.output).not.toContain("obsidian-vault");
+      expect(scratchList.output).not.toContain("finance-data");
+
+      // Omitted path defaults to the scratch folder, never $HOME.
+      const globDefault = await call("files_glob", { pattern: "**/*" });
+      expect(globDefault.status).toBe("ok");
+      expect(globDefault.output).toBe("no files match");
+
+      const grepDefault = await call("files_grep", { pattern: CANARY });
+      expect(grepDefault.status).toBe("ok");
+      expect(grepDefault.output).toContain("no matches");
+
+      for (const target of [home, "/", vault, vaultBackups, financeData]) {
+        const out = await call("files_list", { path: target });
+        expect(out.error?.code).toBe("path_outside_sandbox");
+        expect(out.output).not.toContain(CANARY);
+      }
+    });
+
+    test("a folder-scoped bot blocks prefix collisions, .. traversal, glob/grep pattern escapes, symlinks, and nested ro writes", async () => {
+      const call = confinedFiles(home, {
+        bot,
+        roots: [
+          { path: vault, ro: false },
+          { path: archiveRo, ro: true },
+        ],
+      });
+
+      // Allowed inside obsidian-vault.
+      expect(
+        (await call("files_read", { path: join(vault, "note.md") })).output,
+      ).toBe("vault note");
+
+      // Prefix collision: obsidian-vault-backups must NEVER match obsidian-vault.
+      for (const [name, args] of [
+        ["files_list", { path: vaultBackups }],
+        ["files_read", { path: join(vaultBackups, "backup.md") }],
+        ["files_stat", { path: join(vaultBackups, "backup.md") }],
+        ["files_glob", { path: vaultBackups, pattern: "**/*" }],
+        ["files_grep", { path: vaultBackups, pattern: CANARY }],
+      ] as const) {
+        const out = await call(name, args);
+        expect(out.error?.code).toBe("path_outside_sandbox");
+        expect(out.output).not.toContain(CANARY);
+      }
+
+      // .. traversal escapes via path or glob/grep patterns must be refused.
+      expect(
+        (
+          await call("files_read", {
+            path: `${vault}/../obsidian-vault-backups/backup.md`,
+          })
+        ).error?.code,
+      ).toBe("path_outside_sandbox");
+      expect(
+        (
+          await call("files_glob", {
+            path: vault,
+            pattern: "../obsidian-vault-backups/*",
+          })
+        ).error?.code,
+      ).toBe("path_outside_sandbox");
+      expect(
+        (await call("files_glob", { path: vault, pattern: "../**/*" })).error
+          ?.code,
+      ).toBe("path_outside_sandbox");
+      expect(
+        (
+          await call("files_glob", {
+            path: vault,
+            pattern: `${financeData}/*`,
+          })
+        ).error?.code,
+      ).toBe("path_outside_sandbox");
+      expect(
+        (
+          await call("files_grep", {
+            path: vault,
+            pattern: CANARY,
+            glob: "../**/*",
+          })
+        ).error?.code,
+      ).toBe("path_outside_sandbox");
+
+      // Symlink inside vault pointing to finance-data must be blocked across all tools.
+      const link = join(vault, "sneaky");
+      symlinkSync(financeData, link);
+      expect(
+        (await call("files_read", { path: join(link, "tax.txt") })).error?.code,
+      ).toBe("path_outside_sandbox");
+      const globOut = await call("files_glob", {
+        path: vault,
+        pattern: "**/*",
+      });
+      expect(globOut.status).toBe("ok");
+      expect(globOut.output).not.toContain("tax.txt");
+      const grepOut = await call("files_grep", {
+        path: vault,
+        pattern: CANARY,
+      });
+      expect(grepOut.status).toBe("ok");
+      expect(grepOut.output).not.toContain(CANARY);
+
+      // Nested read-only folder inside a read-write folder fails closed on write.
+      expect(
+        (
+          await call("files_write", {
+            path: join(archiveRo, "locked.md"),
+            content: "tampered",
+          })
+        ).error?.code,
+      ).toBe("path_read_only");
+      expect(readFileSync(join(archiveRo, "locked.md"), "utf8")).toBe(
+        "archive note\n",
+      );
+    });
+
+    test("Hub dispatch blocks sandboxed/scoped files_* escapes before they ever reach the device node", async () => {
+      const storage = memoryStorage();
+      const alice = seedTenant(storage, "alice", "owner");
+      storage.bots.update(alice.user.id, alice.bot.id, {
+        sandbox: {
+          mode: "scoped",
+          paths: [
+            {
+              device: alice.device.id,
+              path: "/home/sarel/obsidian-vault",
+              ro: false,
+            },
+          ],
+        },
+        tools: ["files_list", "files_read", "files_glob"],
+      });
+      const routed: unknown[] = [];
+      const llm = new mockLlm.MockLlm([
+        mockLlm.reply({
+          toolCalls: [
+            { name: "files_list", args: { path: "/" } },
+            { name: "files_list", args: { path: "/home/sarel" } },
+            {
+              name: "files_list",
+              args: { path: "/home/sarel/obsidian-vault-backups" },
+            },
+            {
+              name: "files_glob",
+              args: { path: "/home/sarel/obsidian-vault", pattern: "../**/*" },
+            },
+          ],
+        }),
+        mockLlm.reply({ text: "blocked" }),
+      ]);
+      const agent = createAgentLoop({
+        storage,
+        stream: createEventStream({ storage, logger: silentLogger }),
+        router: {
+          call: async (req) => {
+            const callId = req.callId ?? newId("toolCall");
+            const rewrite = req.beforeDispatch?.({
+              callId,
+              deviceId: alice.device.id,
+              ownerId: alice.user.id,
+              tool: req.tool,
+              risk: req.risk,
+              issuedAt: 0,
+              expiresAt: 60_000,
+              timeoutMs: 60_000,
+            });
+            routed.push(rewrite ?? req);
+            return {
+              callId,
+              deviceId: alice.device.id,
+              status: "ok",
+              output: "should not run",
+              truncated: false,
+              durationMs: 1,
+            };
+          },
+        },
+        devices: (): DeviceDirectory => {
+          const entry = {
+            handle: "hilda",
+            device: alice.device,
+            shared: false,
+          };
+          return {
+            handles: [entry],
+            online: [entry],
+            prompt: () => "",
+            resolve: () => alice.device.id,
+          };
+        },
+        provider: () => ({ llm, model: "m1" }),
+        tools: [tools.filesList, filesRead, filesGlob],
+        authorize: () => ({ decision: "allow" }),
+        logger: silentLogger,
+      });
+      const sent = await agent.send(alice.user.id, {
+        conversationId: alice.conversation.id,
+        text: "list everything",
+      });
+      await sent.done;
+      expect(routed).toHaveLength(0);
+      const toolResults = (llm.requests.at(-1)?.messages ?? [])
+        .filter((m) => m.role === "tool")
+        .map((m) => JSON.parse(String(m.content)) as Record<string, unknown>);
+      expect(toolResults).toHaveLength(4);
+      for (const r of toolResults) {
+        expect(r).toMatchObject({
+          status: "denied",
+          error: { code: "path_outside_sandbox" },
+        });
+      }
+    });
+  },
+);

@@ -292,13 +292,47 @@ export function confinedError(
       message: "path: outside this bot's folders",
     };
   }
-  if (write && under.every((r) => r.ro)) {
+  if (write && under.some((r) => r.ro)) {
     return {
       code: "path_read_only",
       message: "path: this bot may only read that folder",
     };
   }
   return null;
+}
+
+/**
+ * Refuses glob patterns that could escape the search root (absolute paths, `~`, NUL bytes,
+ * or `..` traversal segments).
+ */
+export function globPatternRefusal(
+  pattern: string,
+  platform: NodeJS.Platform,
+  confined: boolean,
+): ErrorInfo | null {
+  if (pattern.includes("\0")) {
+    return {
+      code: "invalid_pattern",
+      message: "pattern: contains a NUL character",
+    };
+  }
+  const slashed = pattern.replaceAll("\\", "/");
+  const isAbsolute =
+    slashed.startsWith("/") ||
+    (platform === "win32" && /^[A-Za-z]:/.test(pattern)) ||
+    /^[A-Za-z]:\//.test(slashed);
+  const escapes =
+    isAbsolute || slashed.startsWith("~") || slashed.split("/").includes("..");
+  if (!escapes) return null;
+  return confined
+    ? {
+        code: "path_outside_sandbox",
+        message: "pattern: outside this bot's folders",
+      }
+    : {
+        code: "invalid_pattern",
+        message: "pattern: must stay inside the search directory",
+      };
 }
 
 /**
