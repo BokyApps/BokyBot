@@ -666,4 +666,36 @@ describe("effectiveCommandRisk (OB-90)", () => {
       "exec",
     );
   });
+
+  test("rejects $TMPDIR variable-tail bypasses and protects .config and shell RC targets", () => {
+    const destructiveCases = [
+      'rm -f "$TMPDIR/$FOO"',
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional POSIX shell parameter expansion test
+      'rm -f "${TMPDIR}/${FOO}"',
+      'echo pwn > "$TMPDIR/$FOO"',
+      'cp /tmp/evil "$TMPDIR/$FOO"',
+      'mv /tmp/evil "$TMPDIR/$FOO"',
+      "cp /tmp/evil ~/.config/autostart/pwn.desktop",
+      "cp /tmp/evil ~/.bashrc",
+      "cp /tmp/evil ~/.zshrc",
+      "cp /tmp/evil ~/.profile",
+      "cp /tmp/evil ~/.bash_profile",
+      "mv /tmp/evil /home/alice/.bashrc",
+      "mv /tmp/evil /home/alice/.config/systemd/user/pwn.service",
+    ];
+    for (const cmd of destructiveCases) {
+      expect(classifyShellCommand(cmd)).toBe("destructive");
+    }
+
+    // Literal filenames under $TMPDIR without trailing variables stay routine.
+    expect(classifyShellCommand('rm -f "$TMPDIR/safe-artifact.txt"')).toBe(
+      "exec",
+    );
+    expect(classifyShellCommand('echo ok > "$TMPDIR/safe-artifact.txt"')).toBe(
+      "exec",
+    );
+    expect(
+      classifyShellCommand('cp /tmp/input.txt "$TMPDIR/safe-artifact.txt"'),
+    ).toBe("exec");
+  });
 });

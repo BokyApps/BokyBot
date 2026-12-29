@@ -9,6 +9,8 @@ export const MAX_WATCH_MATCH_CHARS = 16_384;
 const MAX_GROUP_DEPTH = 6;
 const MAX_QUANTIFIER_BOUND = 100;
 const MAX_UNBOUNDED_QUANTIFIERS = 2;
+const MAX_VARIABLE_QUANTIFIERS = 5;
+const MAX_BOUNDED_BRANCHING_PRODUCT = 10_000;
 
 export type SafeRegexValidation =
   | { ok: true; regex: RegExp }
@@ -48,6 +50,8 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
   let lastTokenWasQuantifier = false;
   let lastClosedGroup: GroupFrame | null = null;
   let unboundedQuantifierCount = 0;
+  let variableQuantifierCount = 0;
+  let boundedBranchingProduct = 1;
 
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
@@ -151,6 +155,8 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
 
       let isRepeatingQuant = ch === "*" || ch === "+";
       let isUnbounded = ch === "*" || ch === "+";
+      let isVariableWidth = ch === "*" || ch === "+" || ch === "?";
+      let boundedSpan = ch === "?" ? 1 : 0;
       if (ch === "{") {
         const closeIdx = pattern.indexOf("}", i + 1);
         if (closeIdx === -1) {
@@ -187,6 +193,8 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
         }
         isRepeatingQuant = max > 1;
         isUnbounded = !Number.isFinite(max);
+        isVariableWidth = max > min;
+        boundedSpan = Number.isFinite(max) ? max - min : 0;
         i = closeIdx;
       }
 
@@ -197,6 +205,25 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
             ok: false,
             error: `Watch regex exceeds maximum of ${MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers`,
           };
+        }
+      }
+
+      if (isVariableWidth) {
+        variableQuantifierCount++;
+        if (variableQuantifierCount > MAX_VARIABLE_QUANTIFIERS) {
+          return {
+            ok: false,
+            error: `Watch regex exceeds maximum of ${MAX_VARIABLE_QUANTIFIERS} variable-width quantifiers`,
+          };
+        }
+        if (!isUnbounded && boundedSpan > 0) {
+          boundedBranchingProduct *= boundedSpan + 1;
+          if (boundedBranchingProduct > MAX_BOUNDED_BRANCHING_PRODUCT) {
+            return {
+              ok: false,
+              error: `Watch regex bounded quantifier branching exceeds maximum of ${MAX_BOUNDED_BRANCHING_PRODUCT}`,
+            };
+          }
         }
       }
 

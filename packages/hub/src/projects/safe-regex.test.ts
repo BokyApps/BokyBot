@@ -14,6 +14,8 @@ describe("ReDoS-safe watch regex validator", () => {
     ["\\b(?:done|complete|finished)\\b"],
     ["step\\s+[0-9]{1,3}/[0-9]{1,3}"],
     ["literal\\{brace\\}"],
+    ["\\d{4}-\\d{2}-\\d{2}\\s+OK"],
+    ["v\\d{1,3}\\.\\d{1,3}\\.?\\d{0,3}\\s+ready"],
   ])("accepts linear-safe pattern %p", (pattern) => {
     const res = validateSafeRegex(pattern);
     expect(res.ok).toBe(true);
@@ -43,6 +45,17 @@ describe("ReDoS-safe watch regex validator", () => {
     ["a++", "stacked quantifiers"],
     ["[unclosed", "unclosed char class"],
     ["(unclosed", "unclosed group"],
+    [`${"a?".repeat(30)}${"a".repeat(30)}`, "exponential optional chain ReDoS"],
+    [
+      `${"(?:a)?".repeat(25)}${"a".repeat(25)}`,
+      "exponential optional group chain ReDoS",
+    ],
+    [`${".{0,100}".repeat(6)}X`, "bounded range branching explosion ReDoS"],
+    [
+      `${".{0,100}".repeat(3)}X`,
+      "bounded range branching product > 10_000 ReDoS",
+    ],
+    ["a?b?c?d?e?f?", "more than 5 variable-width quantifiers"],
   ])("rejects unsafe or invalid pattern %p (%s)", (pattern) => {
     const res = validateSafeRegex(pattern);
     expect(res.ok).toBe(false);

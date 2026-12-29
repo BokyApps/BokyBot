@@ -338,6 +338,7 @@ test("authorize fails closed when aborted or when target device/bot is inaccessi
 function setup(
   opts: {
     judge?: Judge;
+    judgeModelId?: () => string | null | undefined;
     logger?: Logger;
     alwaysAsk?: (deviceId: DeviceId, tool: string) => boolean;
     screenTool?: (tool: string) => boolean;
@@ -386,6 +387,7 @@ function setup(
     stream,
     logger: opts.logger ?? silentLogger,
     ...(opts.judge ? { judge: opts.judge } : {}),
+    ...(opts.judgeModelId ? { judgeModelId: opts.judgeModelId } : {}),
     ...(opts.alwaysAsk ? { alwaysAsk: opts.alwaysAsk } : {}),
     ...(opts.screenTool ? { screenTool: opts.screenTool } : {}),
     ...(opts.screenSessionTool
@@ -2070,6 +2072,253 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
         via: "model",
       });
       expect(judged).toBe(6);
+
+      h.approvals.close();
+      h.storage.close();
+    });
+
+    test("cross-user shared device clamps Yolo owner mode (never Yolo auto-allows destructive, privileged, or tainted calls)", async () => {
+      let judged = 0;
+      const h = setup({
+        judge: async () => {
+          judged++;
+          return { verdict: "allow" as const };
+        },
+      });
+      const alice = h.alice.user.id;
+      const bobTenant = seedTenant(h.storage, "bob", "member");
+      const bob = bobTenant.user.id;
+      h.storage.approvals.delete(bob, bobTenant.approval.id);
+      // Bob is in Yolo mode and shares his device with Alice.
+      h.storage.users.update(bob, { approvalMode: "yolo" });
+      h.storage.devices.update(bob, bobTenant.device.id, {
+        policy: approvalPolicy("yolo"),
+        sharedWith: [alice],
+      });
+      // Alice is ALSO in Yolo mode — cross-user calls MUST still be clamped to at most Auto.
+      h.storage.users.update(alice, { approvalMode: "yolo" });
+
+      const sharedCall = (over: Partial<CallToAuthorize>): CallToAuthorize => ({
+        ...h.privilegedCall(alice),
+        deviceId: bobTenant.device.id,
+        risk: "exec",
+        args: { command: "echo hi" },
+        tainted: false,
+        ...over,
+      });
+
+      // 1. Destructive call on Bob's shared Yolo device MUST NOT Yolo auto-allow (must ask Bob directly).
+      const destVerdict = h.approvals.policyVerdict(
+        sharedCall({
+          risk: "destructive",
+          args: { command: "rm -rf /srv/bob" },
+        }),
+      );
+      expect(destVerdict.decision).toBe("ask");
+
+      const destWaiting = h.approvals.authorize(
+        sharedCall({
+          risk: "destructive",
+          args: { command: "rm -rf /srv/bob" },
+        }),
+      );
+      let destCard: Approval | undefined;
+      for (let i = 0; i < 100; i++) {
+        destCard = h.storage.approvals.listPendingForDecider(bob, 10).at(0);
+        if (destCard) break;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      if (!destCard) {
+        throw new Error("no cross-user approval was raised for bob");
+      }
+      expect(destCard.deciderId).toBe(bob);
+      await h.respond(bob, destCard, "deny");
+      expect((await destWaiting).decision).toBe("deny");
+
+      // 2. Privileged (sudo) call on Bob's shared Yolo device MUST NOT Yolo auto-allow.
+      const privVerdict = h.approvals.policyVerdict(
+        sharedCall({
+          risk: "exec",
+          args: { command: "sudo id" },
+        }),
+      );
+      expect(privVerdict.decision).toBe("ask");
+
+      // 3. Tainted call on Bob's shared Yolo device MUST NOT Yolo auto-allow (goes to ask/judge).
+      const taintedVerdict = h.approvals.policyVerdict(
+        sharedCall({
+          risk: "write",
+          tainted: true,
+          tool: { ...tools.shell.spec, name: "files_write", risk: "write" },
+          args: { path: "note.txt", content: "hi" },
+        }),
+      );
+      expect(taintedVerdict).toEqual({
+        decision: "ask",
+        reason: "tainted",
+        judge: true,
+      });
+
+      // 4. If Alice is stricter (Paranoid) while Bob is Yolo, cross-user clamps to Alice's Paranoid mode.
+      h.storage.users.update(alice, { approvalMode: "paranoid" });
+      const paranoidVerdict = h.approvals.policyVerdict(
+        sharedCall({
+          risk: "exec",
+          tainted: false,
+          args: { command: "ls" },
+        }),
+      );
+      expect(paranoidVerdict).toEqual({
+        decision: "ask",
+        reason: "policy",
+        judge: false,
+      });
+      expect(judged).toBe(0);
+
+      h.approvals.close();
+      h.storage.close();
+    });
+
+    test("pinned wiki (config_only memory) keeps Auto local-workspace fast path active; unpinned memory or web disables it", async () => {
+      let judged = 0;
+      const h = setup({
+        judge: async () => {
+          judged++;
+          return { verdict: "escalate" as const };
+        },
+      });
+      const u = h.alice.user.id;
+      h.storage.users.update(u, { approvalMode: "auto" });
+      h.setMode(u, h.alice.device.id, "auto");
+      const bot =
+        h.storage.bots.update(u, h.alice.bot.id, {
+          sandbox: { mode: "host" },
+        }) ?? h.alice.bot;
+
+      // Simulate loading pinned wiki pages at turn 0 (`fromConfig: true`).
+      h.storage.runs.update(u, h.alice.run.id, { taintSources: ["memory"] });
+      recordRunTaintProvenance(h.alice.run.id, {
+        origin: "config_only",
+        sources: ["memory"],
+        tainted: true,
+        externalTaint: false,
+        active: true,
+      });
+
+      const mkCall = (
+        over: Partial<CallToAuthorize> = {},
+      ): CallToAuthorize => ({
+        ...h.privilegedCall(u),
+        bot,
+        tainted: true,
+        risk: "exec",
+        args: { command: "bun test", cwd: "/workspace/app" },
+        ...over,
+      });
+
+      try {
+        // Pinned wiki alone keeps Auto <1ms local workspace fast path active (0 judge calls).
+        expect(
+          await h.approvals.authorize(
+            mkCall({
+              tool: { ...tools.shell.spec, name: "files_edit", risk: "write" },
+              risk: "write",
+              args: { path: "/workspace/app/src/app.ts", edits: [] },
+            }),
+          ),
+        ).toEqual({ decision: "allow" });
+        expect(await h.approvals.authorize(mkCall())).toEqual({
+          decision: "allow",
+        });
+        expect(judged).toBe(0);
+
+        // Escalating to unpinned wiki (external memory) immediately disables fast path.
+        recordRunTaintProvenance(h.alice.run.id, {
+          origin: "external",
+          sources: ["memory"],
+          tainted: true,
+          externalTaint: true,
+          active: true,
+        });
+        expect(h.approvals.policyVerdict(mkCall())).toEqual({
+          decision: "ask",
+          reason: "tainted",
+          judge: true,
+        });
+      } finally {
+        clearRunTaintProvenance(h.alice.run.id);
+        h.approvals.close();
+        h.storage.close();
+      }
+    });
+
+    test("verdict cache isolates declaredRisk and active Approval brain model, and clears on mode/policy/brain settings change", async () => {
+      let judged = 0;
+      let activeModel = "api:prov_1:model-a:";
+      const h = setup({
+        judge: async () => {
+          judged++;
+          return { verdict: "allow" as const };
+        },
+        judgeModelId: () => activeModel,
+      });
+      const u = h.alice.user.id;
+      h.storage.users.update(u, { approvalMode: "auto" });
+      h.setMode(u, h.alice.device.id, "auto");
+      h.storage.runs.update(u, h.alice.run.id, { taintSources: ["web"] });
+
+      const call = (over: Partial<CallToAuthorize> = {}): CallToAuthorize => ({
+        ...h.privilegedCall(u),
+        args: { command: "make build" },
+        risk: "exec",
+        declaredRisk: "write",
+        tainted: true,
+        ...over,
+      });
+
+      // 1st call populates cache, 2nd identical call hits cache.
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(judged).toBe(1);
+
+      // Different call.declaredRisk (even with identical call.tool.risk) misses cache.
+      expect(
+        await h.approvals.authorize(call({ declaredRisk: "exec" })),
+      ).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(judged).toBe(2);
+
+      // Changing active Approval brain model ID misses cache.
+      activeModel = "api:prov_1:model-b:";
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(judged).toBe(3);
+
+      // user.setApprovalMode clears judgeCache so next identical call re-judges.
+      await h.call(u, "user.setApprovalMode", { mode: "auto" });
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(judged).toBe(4);
+
+      // clearJudgeCache (wired to brain.approval.set) clears cached allow verdicts.
+      h.approvals.clearJudgeCache();
+      expect(await h.approvals.authorize(call())).toEqual({
+        decision: "allow",
+        via: "model",
+      });
+      expect(judged).toBe(5);
 
       h.approvals.close();
       h.storage.close();

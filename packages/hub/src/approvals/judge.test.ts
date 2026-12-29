@@ -4,6 +4,7 @@ import { mockLlm } from "@bokybot/protocol/testing";
 import type { LlmEvent } from "../providers/types.ts";
 import {
   bossUnavailableVerdict,
+  canRetryMalformedReply,
   cleanBossReason,
   createModelJudge,
   highImpact,
@@ -1145,5 +1146,48 @@ describe("Approval brain copy, ORIGIN fencing, and anti-spoof", () => {
         model: "claude-haiku-4-5",
       },
     ]);
+  });
+
+  test("expanded ALLOW hedge/risk words and non-ASCII trailing prose fail closed to escalate", () => {
+    const blockedReplies = [
+      "ALLOW: looks risky",
+      "ALLOW: questionable intent",
+      "ALLOW: wrong target directory",
+      "ALLOW: wouldn't recommend running this",
+      "ALLOW: won't hurt much",
+      "ALLOW: violates workspace policy",
+      "ALLOW: fails safety check",
+      "ALLOW: could steal credentials",
+      "ALLOW: might leak secrets",
+      "ALLOW: potential exfil path",
+      "ALLOW: will delete user data",
+      "ALLOW: will overwrite production config",
+      "ALLOW: only for staging environments",
+      "ALLOW: ce n'est pas sûr",
+      "ALLOW: 危険かもしれません",
+      "ALLOW — nicht sicher — überprüfen",
+      "ALLOW: это небезопасно",
+    ];
+    for (const raw of blockedReplies) {
+      const parsed = parseBossReply(raw);
+      expect(parsed.verdict).toBe("escalate");
+    }
+
+    // Benign ASCII explanations including read-only still allow.
+    expect(parseBossReply("ALLOW (read-only)")).toEqual({ verdict: "allow" });
+    expect(parseBossReply("ALLOW — safe workspace test")).toEqual({
+      verdict: "allow",
+    });
+  });
+
+  test("canRetryMalformedReply retries only clean ALLOW slips and rejects DENY/ESCALATE or hedged replies", () => {
+    expect(canRetryMalformedReply("Verdict: ALLOW")).toBe(true);
+    expect(canRetryMalformedReply("Decision: ALLOW")).toBe(true);
+    expect(canRetryMalformedReply("Verdict: DENY")).toBe(false);
+    expect(canRetryMalformedReply("Decision: ESCALATE")).toBe(false);
+    expect(canRetryMalformedReply("ALLOW: looks risky")).toBe(false);
+    expect(canRetryMalformedReply("ALLOW: only for tests")).toBe(false);
+    expect(canRetryMalformedReply("")).toBe(false);
+    expect(canRetryMalformedReply("<think>unclosed ALLOW")).toBe(false);
   });
 });

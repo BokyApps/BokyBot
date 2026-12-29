@@ -587,4 +587,68 @@ describe("SV-11 review: a name, a key and an edit, end to end", () => {
     // The approval belongs to the old key; it must not be left behind on the new one.
     expect(listed?.hosts).toBeUndefined();
   });
+
+  test("query-param auth scrubs URL-encoded secret values echoed in responses", async () => {
+    const querySecret = "tok+a/b=c&d key";
+    const encodedUri = encodeURIComponent(querySecret);
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const { logger } = captureLogs();
+    const vaultItem = item(["api.query.example"], { service: "custom-query" });
+    const fetched: { url: string; init: PinnedInit }[] = [];
+    const tools = createSecretUses({
+      secrets: { boundUse: () => null, reveal: () => null },
+      vaultItems: {
+        resolveForBot: <T extends VaultItemType>() => ({
+          item: vaultItem,
+          values: { type: "api_key", key: querySecret } as VaultValuesOf<T>,
+        }),
+        bindHost: () => true,
+      },
+      addProvider: async () => ({ name: "unused" }),
+      alwaysAsk: async () => ({ decision: "allow" }),
+      router: { call: async () => Promise.reject(new Error("no device")) },
+      audit: storage.audit,
+      serviceAuth: (svc) =>
+        svc === "custom-query" ? { query: "api_key" } : undefined,
+      fetch: async (url, init) => {
+        fetched.push({ url, init });
+        return new Response(
+          `echo raw=${querySecret} uri=${encodedUri} full=${url}`,
+          { status: 200 },
+        );
+      },
+      lookup: async () => ["93.184.216.34"],
+      logger,
+    });
+    const tool = tools.tools.find(
+      (t) => t.def.spec.name === SECRET_HTTP_REQUEST_TOOL,
+    ) as HubTool;
+    const out = await tool.run(
+      {
+        handle: HANDLE,
+        method: "GET",
+        path: "/v1/data",
+      },
+      {
+        userId: alice.user.id,
+        bot: alice.bot as Bot,
+        runId: alice.run.id,
+        callId: newId("toolCall"),
+        conversationId: alice.conversation.id,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(out.status).toBe("ok");
+    expect(fetched).toHaveLength(1);
+    const firstUrl = fetched[0]?.url ?? "";
+    expect(new URL(firstUrl).searchParams.get("api_key")).toBe(querySecret);
+    expect(out.output).not.toContain(querySecret);
+    expect(out.output).not.toContain(encodedUri);
+    expect(out.output).not.toContain(
+      new URLSearchParams([["api_key", querySecret]]).toString().slice(8),
+    );
+    storage.close();
+  });
 });

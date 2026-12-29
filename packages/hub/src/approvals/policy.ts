@@ -15,40 +15,104 @@ export type Verdict =
   | { decision: "deny"; reason: string }
   | { decision: "ask"; reason: "policy" | "tainted"; judge: boolean };
 
+export type ApprovalGate = "auto" | "ask_judge" | "ask_human" | "deny";
+export type TaintFallbackGate = "ask_judge" | "ask_human";
+
+/**
+ * Runtime policy view extending persisted `DevicePolicy` with an optional
+ * independent `taintFallback` gate so `tighten` is strictly pointwise `max`
+ * without downgrading human-only `ask` to `ask_judge`.
+ */
+export type EffectiveDevicePolicy = DevicePolicy & {
+  taintFallback?: TaintFallbackGate | undefined;
+};
+
+const GATE_RANK: Record<ApprovalGate, number> = {
+  auto: 0,
+  ask_judge: 1,
+  ask_human: 2,
+  deny: 3,
+};
+
+function maxGate(a: ApprovalGate, b: ApprovalGate): ApprovalGate {
+  return GATE_RANK[a] >= GATE_RANK[b] ? a : b;
+}
+
+/** 4-level clean gate (`auto < ask_judge < ask_human < deny`) for one risk. */
+export function cleanGateOf(
+  policy: EffectiveDevicePolicy,
+  risk: Risk,
+): ApprovalGate {
+  const mode = policy[risk];
+  if (mode === "deny") return "deny";
+  if (mode === "ask") {
+    return policy.judge === true && risk === "destructive"
+      ? "ask_judge"
+      : "ask_human";
+  }
+  return "auto";
+}
+
+/** Effective gate when a call runs in a tainted run without `autoWhenTainted`. */
+export function taintFallbackOf(
+  policy: EffectiveDevicePolicy,
+): TaintFallbackGate {
+  if (policy.taintFallback !== undefined) return policy.taintFallback;
+  return policy.judge === true ? "ask_judge" : "ask_human";
+}
+
+/** Effective 4-level gate for `(policy, risk, tainted)`. */
+export function effectiveGateOf(
+  policy: EffectiveDevicePolicy,
+  risk: Risk,
+  tainted: boolean,
+): ApprovalGate {
+  const clean = cleanGateOf(policy, risk);
+  if (!tainted || clean === "deny") return clean;
+  if (risk === "read" || policy.autoWhenTainted.includes(risk)) return clean;
+  return maxGate(clean, taintFallbackOf(policy));
+}
+
 /** Effective approval tier (`yolo`, `auto`, `paranoid`) for a `DevicePolicy`. */
-export function approvalTier(policy: DevicePolicy): ApprovalMode {
+export function approvalTier(policy: EffectiveDevicePolicy): ApprovalMode {
   if (policyMode(policy) === "yolo") return "yolo";
-  return policy.judge === true ? "auto" : "paranoid";
+  return policy.judge === true || policy.taintFallback === "ask_judge"
+    ? "auto"
+    : "paranoid";
 }
 
 export function decide(
-  policy: DevicePolicy,
+  policy: EffectiveDevicePolicy,
   risk: Risk,
   tainted: boolean,
 ): Verdict {
-  const mode = policy[risk];
-  if (mode === "deny") {
+  const clean = cleanGateOf(policy, risk);
+  if (clean === "deny") {
     return {
       decision: "deny",
       reason: `the device's policy doesn't allow ${risk} actions`,
     };
   }
-  if (mode === "ask") {
-    const judge = policy.judge === true && risk === "destructive";
-    return {
-      decision: "ask",
-      reason: judge && tainted ? "tainted" : "policy",
-      judge,
-    };
-  }
-  if (risk === "read" || !tainted || policy.autoWhenTainted.includes(risk)) {
+  const gate = effectiveGateOf(policy, risk, tainted);
+  if (gate === "auto") {
     return { decision: "allow" };
   }
-  return { decision: "ask", reason: "tainted", judge: policy.judge === true };
+  if (gate === "ask_judge") {
+    return {
+      decision: "ask",
+      reason: tainted ? "tainted" : "policy",
+      judge: true,
+    };
+  }
+  return {
+    decision: "ask",
+    reason: clean === "ask_human" ? "policy" : "tainted",
+    judge: false,
+  };
 }
 
-const STRICTNESS = { auto: 0, ask: 1, deny: 2 } as const;
 const RISKS = ["read", "write", "exec", "destructive"] as const;
+const TAINT_SENSITIVE_RISKS = ["write", "exec", "destructive"] as const;
 
 /** Applies a mode preset while preserving only explicit `deny` settings from `policy`. */
 export function keepDenies(
@@ -65,28 +129,81 @@ export function keepDenies(
   return out;
 }
 
-/** Tightens `policy` to at least `preset` for every risk and `autoWhenTainted`. */
+function gateToPolicyMode(gate: ApprovalGate): DevicePolicy["read"] {
+  if (gate === "deny") return "deny";
+  if (gate === "auto") return "auto";
+  return "ask";
+}
+
+/**
+ * Strictly monotonic policy tightening: pointwise `max` across the 4-level
+ * ordered gate (`auto < ask_judge < ask_human < deny`) and independent
+ * `taintFallback` gate, so `widensPolicy(policy, tighten(policy, preset))`
+ * is always `false`.
+ */
 export function tighten(
-  policy: DevicePolicy,
-  preset: DevicePolicy,
-): DevicePolicy {
-  const out: DevicePolicy = { ...policy };
-  for (const risk of RISKS) {
-    if (STRICTNESS[preset[risk]] > STRICTNESS[policy[risk]]) {
-      out[risk] = preset[risk];
-    }
-  }
-  const tightened =
-    RISKS.some((risk) => out[risk] !== policy[risk]) ||
-    policy.autoWhenTainted.some((r) => !preset.autoWhenTainted.includes(r));
-  out.autoWhenTainted = policy.autoWhenTainted.filter((r) =>
+  policy: EffectiveDevicePolicy,
+  preset: EffectiveDevicePolicy,
+): EffectiveDevicePolicy {
+  const clean = {
+    read: maxGate(cleanGateOf(policy, "read"), cleanGateOf(preset, "read")),
+    write: maxGate(cleanGateOf(policy, "write"), cleanGateOf(preset, "write")),
+    exec: maxGate(cleanGateOf(policy, "exec"), cleanGateOf(preset, "exec")),
+    destructive: maxGate(
+      cleanGateOf(policy, "destructive"),
+      cleanGateOf(preset, "destructive"),
+    ),
+  };
+  const autoWhenTainted = policy.autoWhenTainted.filter((r) =>
     preset.autoWhenTainted.includes(r),
   );
-  if (preset.destructive === "ask" && preset.judge !== true) {
-    delete out.judge;
-  } else if (preset.judge === true && tightened) {
+
+  let needsHumanTaintFallback = false;
+  let needsJudgeTaintFallback = false;
+  for (const risk of TAINT_SENSITIVE_RISKS) {
+    if (autoWhenTainted.includes(risk)) continue;
+    const reqTainted = maxGate(
+      effectiveGateOf(policy, risk, true),
+      effectiveGateOf(preset, risk, true),
+    );
+    if (GATE_RANK[reqTainted] > GATE_RANK[clean[risk]]) {
+      if (reqTainted === "ask_human") {
+        needsHumanTaintFallback = true;
+      } else if (reqTainted === "ask_judge") {
+        needsJudgeTaintFallback = true;
+      }
+    }
+  }
+
+  const resolvedTaintFallback: TaintFallbackGate = needsHumanTaintFallback
+    ? "ask_human"
+    : needsJudgeTaintFallback
+      ? "ask_judge"
+      : clean.destructive === "ask_judge"
+        ? "ask_judge"
+        : "ask_human";
+
+  const out: EffectiveDevicePolicy = {
+    read: gateToPolicyMode(clean.read),
+    write: gateToPolicyMode(clean.write),
+    exec: gateToPolicyMode(clean.exec),
+    destructive: gateToPolicyMode(clean.destructive),
+    autoWhenTainted,
+  };
+
+  if (clean.destructive === "ask_judge") {
+    out.judge = true;
+    if (resolvedTaintFallback === "ask_human") {
+      out.taintFallback = "ask_human";
+    }
+  } else if (clean.destructive === "ask_human") {
+    if (resolvedTaintFallback === "ask_judge") {
+      out.taintFallback = "ask_judge";
+    }
+  } else if (resolvedTaintFallback === "ask_judge") {
     out.judge = true;
   }
+
   return out;
 }
 
@@ -98,8 +215,8 @@ function verdictRank(v: Verdict): number {
 
 /** Whether `after` loosens any authorization outcome compared to `before` (OB-94). */
 export function widensPolicy(
-  before: DevicePolicy,
-  after: DevicePolicy,
+  before: EffectiveDevicePolicy,
+  after: EffectiveDevicePolicy,
 ): boolean {
   if (after.autoWhenTainted.some((r) => !before.autoWhenTainted.includes(r))) {
     return true;

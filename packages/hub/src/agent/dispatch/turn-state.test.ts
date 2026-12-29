@@ -39,6 +39,7 @@ describe("TurnState taint (INV-10, OB-68)", () => {
       "markOutsideTaint",
       "markTainted",
       "outsideTaint",
+      "taintOrigin",
       "taintSources",
       "tainted",
     ]);
@@ -105,6 +106,44 @@ describe("TurnState taint (INV-10, OB-68)", () => {
     expect(state.externalTaint).toBe(true);
     state.markTainted(["file"], { localWorkspace: true });
     expect(state.externalTaint).toBe(true);
+  });
+
+  test("escalating an already-present source (localWorkspace file -> external, config memory -> external) fires onTaint and returns true", () => {
+    const fileRun = fresh();
+    expect(fileRun.state.markTainted(["file"], { localWorkspace: true })).toBe(
+      true,
+    );
+    expect(fileRun.state.taintOrigin).toBe("local_workspace");
+    expect(fileRun.state.externalTaint).toBe(false);
+    expect(fileRun.written).toEqual([["file"]]);
+
+    // Repeat localWorkspace mark is a no-op.
+    expect(fileRun.state.markTainted(["file"], { localWorkspace: true })).toBe(
+      false,
+    );
+    expect(fileRun.written).toHaveLength(1);
+
+    // Escalating the same "file" source to external MUST trigger onTaint and return true.
+    expect(fileRun.state.markTainted(["file"])).toBe(true);
+    expect(fileRun.state.taintOrigin).toBe("external");
+    expect(fileRun.state.externalTaint).toBe(true);
+    expect(fileRun.written).toEqual([["file"], ["file"]]);
+
+    // Same for pinned wiki ("memory", fromConfig: true) escalating to unpinned wiki ("memory").
+    const wikiRun = fresh();
+    expect(wikiRun.state.markTainted(["memory"], { fromConfig: true })).toBe(
+      true,
+    );
+    expect(wikiRun.state.taintOrigin).toBe("config_only");
+    expect(wikiRun.state.outsideTaint).toBe(false);
+    expect(wikiRun.state.externalTaint).toBe(false);
+    expect(wikiRun.written).toEqual([["memory"]]);
+
+    expect(wikiRun.state.markTainted(["memory"])).toBe(true);
+    expect(wikiRun.state.taintOrigin).toBe("external");
+    expect(wikiRun.state.outsideTaint).toBe(true);
+    expect(wikiRun.state.externalTaint).toBe(true);
+    expect(wikiRun.written).toEqual([["memory"], ["memory"]]);
   });
 });
 

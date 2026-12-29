@@ -8,6 +8,7 @@ import {
   type Run,
   type TrustSource,
 } from "@bokybot/protocol";
+import { mergeTaintOrigin, type TaintOrigin } from "../provenance.ts";
 
 export interface LogicalDisplaySize {
   readonly width: number;
@@ -101,6 +102,7 @@ export class TurnState {
   readonly #callAttachments = new Map<string, Attachment[]>();
   readonly desktops: MessageDesktop[] = [];
   readonly #taint: Set<TrustSource>;
+  #origin: TaintOrigin;
   #outsideTaint: boolean;
   #externalTaint: boolean;
   readonly #onTaint: ((sources: readonly TrustSource[]) => void) | undefined;
@@ -124,6 +126,7 @@ export class TurnState {
     this.provenance = Object.freeze({ ...init.provenance });
     this.#taint = new Set(init.taintSources ?? []);
     // OB-68: inherited taint lacks config-only/local-only origin metadata, so fail closed as outside & external.
+    this.#origin = this.#taint.size > 0 ? "external" : "clean";
     this.#outsideTaint = this.#taint.size > 0;
     this.#externalTaint = this.#taint.size > 0;
     this.#turnsUsed = init.turnsUsed ?? 0;
@@ -132,6 +135,9 @@ export class TurnState {
 
   get tainted(): boolean {
     return this.#taint.size > 0;
+  }
+  get taintOrigin(): TaintOrigin {
+    return this.#origin;
   }
   get outsideTaint(): boolean {
     return this.#outsideTaint;
@@ -149,24 +155,47 @@ export class TurnState {
   ): boolean {
     const list = [...sources];
     if (!list.length) return false;
-    const before = this.#taint.size;
+    const beforeSize = this.#taint.size;
+    const beforeOutside = this.#outsideTaint;
+    const beforeExternal = this.#externalTaint;
+    const beforeOrigin = this.#origin;
     for (const s of list) this.#taint.add(s);
-    if (opts.fromConfig !== true) this.#outsideTaint = true;
     const allLocalCapable = list.every((s) => LOCAL_WORKSPACE_SOURCES.has(s));
-    if (
-      opts.fromConfig !== true &&
-      !(opts.localWorkspace === true && allLocalCapable)
-    ) {
+    let incomingOrigin: TaintOrigin;
+    if (opts.fromConfig === true) {
+      incomingOrigin = "config_only";
+    } else if (opts.localWorkspace === true && allLocalCapable) {
+      incomingOrigin = "local_workspace";
+      this.#outsideTaint = true;
+    } else {
+      incomingOrigin = "external";
+      this.#outsideTaint = true;
       this.#externalTaint = true;
     }
-    if (this.#taint.size === before) return false;
+    this.#origin = mergeTaintOrigin(this.#origin, incomingOrigin);
+    if (
+      this.#taint.size === beforeSize &&
+      this.#outsideTaint === beforeOutside &&
+      this.#externalTaint === beforeExternal &&
+      this.#origin === beforeOrigin
+    ) {
+      return false;
+    }
     this.#onTaint?.([...this.#taint]);
     return true;
   }
 
   markOutsideTaint(): void {
+    const changed =
+      !this.#outsideTaint ||
+      !this.#externalTaint ||
+      this.#origin !== "external";
     this.#outsideTaint = true;
     this.#externalTaint = true;
+    this.#origin = "external";
+    if (changed && this.#taint.size > 0) {
+      this.#onTaint?.([...this.#taint]);
+    }
   }
 
   recordCallAttachments(

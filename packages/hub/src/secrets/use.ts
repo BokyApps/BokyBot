@@ -66,6 +66,7 @@ export interface SecretUsesOptions {
   maxChars?: number;
   timeoutMs?: number;
   now?: () => number;
+  serviceAuth?: (service: string | undefined) => VaultAuth | undefined;
   logger: Logger;
 }
 
@@ -429,23 +430,36 @@ export function createSecretUses(options: SecretUsesOptions) {
           const headers: Record<string, string> = {
             "user-agent": "BokyBot/0.1 (secret_http_request)",
           };
+          const scrubExtra: string[] = [value];
           if (header !== undefined) {
             headers[header] = `${prefix ?? ""}${value}`;
           } else if (!body?.includes("{{secret}}")) {
-            const auth = authOf(vaultServiceId);
-            if ("query" in auth) url.searchParams.set(auth.query, value);
-            else headers[auth.header] = `${auth.prefix ?? ""}${value}`;
+            const auth =
+              options.serviceAuth?.(vaultServiceId) ?? authOf(vaultServiceId);
+            if ("query" in auth) {
+              url.searchParams.set(auth.query, value);
+              scrubExtra.push(encodeURIComponent(value));
+              const queryEncoded = new URLSearchParams([[auth.query, value]])
+                .toString()
+                .slice(auth.query.length + 1);
+              if (queryEncoded && !scrubExtra.includes(queryEncoded)) {
+                scrubExtra.push(queryEncoded);
+              }
+            } else {
+              headers[auth.header] = `${auth.prefix ?? ""}${value}`;
+            }
           }
           const inBody = encodeBodyValue(value, contentType);
           const sendBody = body?.replaceAll("{{secret}}", inBody);
           if (sendBody !== undefined) {
             headers["content-type"] =
               `${contentType ?? "text/plain"}; charset=utf-8`;
+            scrubExtra.push(inBody);
           }
           return {
             headers,
             body: sendBody,
-            scrubExtra: body !== undefined ? [value, inBody] : [value],
+            scrubExtra,
           };
         },
       });

@@ -40,9 +40,48 @@ export const botUseCtx = (ctx: HubToolContext) => ({
   bot: { id: ctx.bot.id, userId: ctx.bot.userId },
 });
 
-/** Strip default `:443` and lowercase a host for canonical destination comparison. */
+/**
+ * Canonicalize a host[:port] destination: lowercase, strip default `:443`,
+ * strip trailing DNS dots, and reject empty or malformed hosts.
+ */
+export function canonicalHost(host: string): string | null {
+  if (
+    typeof host !== "string" ||
+    host.length === 0 ||
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: reject control chars in hostnames
+    /[\s\x00-\x1f\x7f/?#@\\]/.test(host)
+  ) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`https://${host}`);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return null;
+  }
+  const bareHost = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (bareHost === "" || bareHost.startsWith(".") || bareHost.includes("..")) {
+    return null;
+  }
+  const port = parsed.port;
+  return port && port !== "443" ? `${bareHost}:${port}` : bareHost;
+}
+
+/** Strip default `:443`, trailing dots, and lowercase a host for canonical destination comparison. */
 export function normalizeHost(host: string): string {
-  return host.toLowerCase().replace(/:443$/, "");
+  return (
+    canonicalHost(host) ??
+    host.toLowerCase().replace(/:443$/, "").replace(/\.+$/, "")
+  );
 }
 
 /** Encode a secret value for JSON string or form-urlencoded body substitution. */

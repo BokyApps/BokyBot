@@ -52,6 +52,7 @@ import { type HubTool, type HubToolResult, toolError } from "../tools/types.ts";
 import { VaultError } from "../vault/errors.ts";
 import type { Vault } from "../vault/vault.ts";
 import { createVaultAdd, type VaultAdd } from "../vault-items/service.ts";
+import { canonicalHost } from "./exec-helpers.ts";
 import { secretsRepo } from "./repo.ts";
 import {
   SECRET_STORE_TOOL,
@@ -177,16 +178,19 @@ const NodeSecretAnswer = z.discriminatedUnion("ok", [
   }),
 ]);
 
-function destination(use: SecretUse): string {
+export function destination(use: SecretUse): string | null {
   switch (use.kind) {
     case "provider": {
-      const host = (
-        use.host ?? (use.preset ? presetHost(use.preset) : null)
-      )?.replace(/:443$/, "");
-      return JSON.stringify(["provider", host ?? null]);
+      const raw = use.host ?? (use.preset ? presetHost(use.preset) : null);
+      const host = raw !== null ? canonicalHost(raw) : null;
+      if (host === null) return null;
+      return JSON.stringify(["provider", host]);
     }
-    case "http":
-      return JSON.stringify(["http", use.host.replace(/:443$/, "")]);
+    case "http": {
+      const host = canonicalHost(use.host);
+      if (host === null) return null;
+      return JSON.stringify(["http", host]);
+    }
     case "store":
       return JSON.stringify(["store", use.backend, use.name]);
     case "file":
@@ -1592,7 +1596,12 @@ export function createSecrets(options: SecretsOptions) {
     handler,
     reveal(userId: UserId, handle: string, use: SecretUse): string | null {
       const secret = repo.getSecret(userId, handle);
-      if (!secret || destination(secret.use) !== destination(use)) return null;
+      if (!secret) return null;
+      const boundDest = destination(secret.use);
+      const reqDest = destination(use);
+      if (boundDest === null || reqDest === null || boundDest !== reqDest) {
+        return null;
+      }
       return vault.get(userId, handle);
     },
     boundUse(userId: UserId, handle: string): SecretUse | null {

@@ -27,7 +27,9 @@ export interface JudgeCacheKeyInput {
   deviceId?: string;
   deviceName: string;
   declaredRisk?: Risk;
+  judgeModel?: string;
   args: Record<string, unknown>;
+  shownArgs?: Record<string, unknown>;
   taintSources: readonly (TrustSource | "unknown")[];
   privileged?: boolean;
   secretPlaceAt?: number;
@@ -58,6 +60,9 @@ function sha256Hex(text: string): string {
 export function judgeVerdictCacheKey(input: JudgeCacheKeyInput): string {
   const taintSourcesSorted = [...new Set(input.taintSources)].sort();
   const canonicalArgs = sha256Hex(canonicalJson(input.args));
+  const canonicalShownArgs = sha256Hex(
+    canonicalJson(input.shownArgs ?? input.args),
+  );
   const requestFingerprint = sha256Hex(
     canonicalJson({
       request: input.request,
@@ -75,7 +80,9 @@ export function judgeVerdictCacheKey(input: JudgeCacheKeyInput): string {
     input.deviceId ?? "",
     input.deviceName,
     input.declaredRisk ?? input.risk,
+    input.judgeModel ?? "",
     canonicalArgs,
+    canonicalShownArgs,
     taintSourcesSorted,
     input.privileged === true,
     input.secretPlaceAt ?? null,

@@ -55,7 +55,11 @@ import { harnessOf, waitForRuntimeLimit } from "./harness/helpers.ts";
 import { buildHarnessCallBridge, executeRuntime } from "./harness/runner.ts";
 import { LIST_BOTS_TOOL } from "./list-bots.ts";
 import { buildSystemPrompt } from "./prompt.ts";
-import { emailDescended, isRoutineOriginatedRun } from "./provenance.ts";
+import {
+  emailDescended,
+  isRoutineOriginatedRun,
+  recordRunTaintProvenance,
+} from "./provenance.ts";
 import { createRunAccess } from "./runs/access.ts";
 import { createChatCoordinator } from "./runs/chat.ts";
 import { executeApiConversation } from "./runs/converse.ts";
@@ -545,6 +549,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             : {}),
       },
       onTaint: (sources) => {
+        recordRunTaintProvenance(runId, {
+          origin: state.taintOrigin,
+          sources,
+          tainted: state.tainted,
+          externalTaint: state.externalTaint,
+          active: true,
+        });
         stream.commit((emit) => {
           const updated = storage.runs.update(userId, runId, {
             tainted: true,
@@ -555,6 +566,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         });
       },
     });
+    if (state.tainted) {
+      recordRunTaintProvenance(runId, {
+        origin: state.taintOrigin,
+        sources: state.taintSources,
+        tainted: state.tainted,
+        externalTaint: state.externalTaint,
+        active: true,
+      });
+    }
 
     const convTask = !delegation
       ? (options.taskForConversation?.(userId, conversationId) ?? undefined)

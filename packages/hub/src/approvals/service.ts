@@ -63,6 +63,7 @@ import {
 import {
   isOwnerRequest,
   resolveEffectiveApprovalMode,
+  stricterMode,
 } from "./effective-mode.ts";
 import { isExternalPrivateReadDenied } from "./external-scopes.ts";
 import {
@@ -171,9 +172,13 @@ export interface ApprovalsOptions {
     | "audit"
     | "botDeviceApprovalModes"
   > &
-    Partial<Pick<Storage, "permissionGrants">>;
+    Partial<Pick<Storage, "permissionGrants" | "runtimeSettings">>;
   stream: Pick<EventStream, "commit" | "publish">;
   judge?: Judge;
+  judgeModelId?: (input: {
+    userId: UserId;
+    bot: Bot;
+  }) => string | null | undefined;
   isOwner?: (userId: UserId) => boolean;
   grantPermission?: (
     emit: Emit,
@@ -688,8 +693,8 @@ export function createApprovals(options: ApprovalsOptions) {
       botConfigChange: call.botConfigChange,
     });
     const crossUser = device !== null && device.userId !== call.userId;
-    const mode: ApprovalMode = crossUser
-      ? modeOf(device.userId)
+    const rawMode: ApprovalMode = crossUser
+      ? stricterMode(modeOf(device.userId), modeOf(call.userId))
       : resolveEffectiveApprovalMode(storage, {
           userId: call.userId,
           bot,
@@ -698,9 +703,11 @@ export function createApprovals(options: ApprovalsOptions) {
           ownerRequest,
           tool: call.tool.name,
         });
+    const mode: ApprovalMode = crossUser
+      ? stricterMode(rawMode, "auto")
+      : rawMode;
     const policy = device?.policy ?? approvalPolicy(mode);
     const tainted = call.tainted && call.botConfigChange !== "trusted";
-    const yolo = mode === "yolo" && !crossUser;
     let effective = approvalPolicy(mode);
     const tier = approvalTier(effective);
     const bossDecides = tier === "auto";
@@ -810,8 +817,7 @@ export function createApprovals(options: ApprovalsOptions) {
     const alwaysAsks =
       !asksThePersonItself &&
       (device
-        ? options.alwaysAsk?.(device.id, call.tool.name) === true &&
-          !(yolo && options.screenTool?.(call.tool.name) === true)
+        ? options.alwaysAsk?.(device.id, call.tool.name) === true
         : options.alwaysAskTool?.(call.tool.name) === true);
 
     const screenSessionEligible =
@@ -1168,6 +1174,22 @@ export function createApprovals(options: ApprovalsOptions) {
         ...(context ? { context } : {}),
         signal: call.signal,
       };
+      const shownArgs =
+        call.tool.name === "terminal_send" && terminalLine !== undefined
+          ? { ...call.args, line: terminalLine }
+          : call.args;
+      const activeJudgeModel = (): string => {
+        const explicit = options.judgeModelId?.({ userId, bot: call.bot });
+        if (explicit !== undefined && explicit !== null && explicit !== "") {
+          return explicit;
+        }
+        const ref = storage.runtimeSettings?.approvalBrainRef();
+        if (!ref) return "default";
+        if (ref.kind === "api") {
+          return `api:${ref.providerId ?? ""}:${ref.model ?? ""}:${ref.reasoning ?? ""}`;
+        }
+        return `harness:${ref.runtimeId}:${ref.accountId ?? ""}:${ref.model ?? ""}:${ref.reasoning ?? ""}`;
+      };
       const cacheKeyInput: JudgeCacheKeyInput = {
         userId,
         botId: call.bot.id,
@@ -1176,8 +1198,10 @@ export function createApprovals(options: ApprovalsOptions) {
         risk: judgeInput.risk,
         ...(call.deviceId ? { deviceId: call.deviceId } : {}),
         deviceName: judgeInput.deviceName,
-        declaredRisk: call.tool.risk,
+        declaredRisk: call.declaredRisk ?? call.risk,
+        judgeModel: activeJudgeModel(),
         args: judgeInput.args,
+        shownArgs,
         taintSources: judgeInput.taintSources,
         ...(judgeInput.privileged ? { privileged: true } : {}),
         ...(judgeInput.secretPlaceAt !== undefined
@@ -2368,29 +2392,29 @@ export function createApprovals(options: ApprovalsOptions) {
 
         "device.setPolicy": (conn: ClientConnection, p) => {
           const policy = "mode" in p ? approvalPolicy(p.mode) : p.policy;
-          return {
-            device: updateOwnedDevice(
-              conn.identity.userId,
-              p.deviceId,
-              { policy },
-              "policy.changed",
-              { via: "setPolicy", policy },
-            ),
-          };
+          const updated = updateOwnedDevice(
+            conn.identity.userId,
+            p.deviceId,
+            { policy },
+            "policy.changed",
+            { via: "setPolicy", policy },
+          );
+          judgeCache.clear();
+          return { device: updated };
         },
 
         "device.setBotOnly": (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
           if (!storage.devices.get(userId, p.deviceId)) throw notFound();
-          return {
-            device: updateOwnedDevice(
-              userId,
-              p.deviceId,
-              { botOnly: p.botOnly ? true : null },
-              "policy.changed",
-              { via: "device.setBotOnly", botOnly: p.botOnly },
-            ),
-          };
+          const updated = updateOwnedDevice(
+            userId,
+            p.deviceId,
+            { botOnly: p.botOnly ? true : null },
+            "policy.changed",
+            { via: "device.setBotOnly", botOnly: p.botOnly },
+          );
+          judgeCache.clear();
+          return { device: updated };
         },
 
         "device.share": (conn: ClientConnection, p) => {
@@ -2457,6 +2481,7 @@ export function createApprovals(options: ApprovalsOptions) {
               detail: { via: "approval.setBotDeviceMode", mode: p.mode },
             });
           });
+          judgeCache.clear();
           return {
             botId: bot.id,
             deviceId: device.id,
@@ -2467,7 +2492,7 @@ export function createApprovals(options: ApprovalsOptions) {
 
         "user.setApprovalMode": (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
-          return stream.commit((emit) => {
+          const result = stream.commit((emit) => {
             const user = storage.users.update(userId, { approvalMode: p.mode });
             if (!user) throw notFound();
             const preset = approvalPolicy(p.mode);
@@ -2486,6 +2511,8 @@ export function createApprovals(options: ApprovalsOptions) {
             });
             return { user, devices };
           });
+          judgeCache.clear();
+          return result;
         },
       },
     },
@@ -2501,6 +2528,9 @@ export function createApprovals(options: ApprovalsOptions) {
       }
       judgeCache.clearRun(runId);
       clearRunTaintProvenance(runId);
+    },
+    clearJudgeCache() {
+      judgeCache.clear();
     },
     cancelForConversation,
     policyVerdict: (call: CallToAuthorize): Verdict => verdictFor(call).verdict,

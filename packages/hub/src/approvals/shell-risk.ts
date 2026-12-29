@@ -59,6 +59,7 @@ const PROTECTED_ROOT_DIRS = wordSet(
   "etc boot usr bin sbin lib lib32 lib64 sys proc root",
 );
 const SECRET_DOT_DIRS = wordSet(".ssh .gnupg .aws .kube .config");
+const SHELL_RC_FILES = wordSet(".bashrc .zshrc .profile .bash_profile");
 const SAFE_DEV_TARGETS = wordSet(
   "/dev/null /dev/stdout /dev/stderr /dev/fd/1 /dev/fd/2",
 );
@@ -79,9 +80,14 @@ function isWorkspaceOrTmpPath(word: ShellWord): boolean {
   if (norm === "" || norm === "." || norm === ".." || norm === "/")
     return false;
   if (word.hasVar) {
-    if (/^\$\{?TMPDIR\}?\/[^/]+/.test(norm))
+    if (/^\$\{?TMPDIR\}?\/[^/]+/.test(norm)) {
       norm = norm.replace(/^\$\{?TMPDIR\}?\//, "/tmp/");
-    else return false;
+      if (norm.includes("$") || norm.includes("`")) {
+        return false;
+      }
+    } else {
+      return false;
+    }
   }
   if (norm === "~" || norm.startsWith("~/") || /^[A-Za-z]:/.test(norm))
     return false;
@@ -106,17 +112,18 @@ function isProtectedSystemOrSecretPath(word: ShellWord): boolean {
   const lower = norm.toLowerCase();
   if (
     lower === "~" ||
-    /^(\$\{?home\}?|~)\/\.(ssh|gnupg|aws)(\/|$)/.test(lower) ||
     /^[a-z]:\/(windows|program files|system32)\b/.test(lower)
-  )
+  ) {
     return true;
+  }
   const parts = lower.split("/").filter((p) => p.length > 0 && p !== ".");
-  if (
-    parts.some(
-      (p) => p === ".ssh" || p === ".gnupg" || p === ".aws" || p === ".kube",
-    )
-  )
+  if (parts.some((p) => SECRET_DOT_DIRS.has(p))) {
     return true;
+  }
+  const base = parts.at(-1) ?? "";
+  if (SHELL_RC_FILES.has(base)) {
+    return true;
+  }
   if (norm.startsWith("/")) {
     const root = parts[0] ?? "";
     return PROTECTED_ROOT_DIRS.has(root) || root === "dev";
@@ -391,7 +398,19 @@ function classifyCopyMove(
   const { flags, targets } = splitFlaggedArgs(rest);
   if (flags.some((w) => w.hasVar) || targets.length < 2) return "destructive";
   for (const t of targets) {
-    if (t.hasVar && !/^\$\{?TMPDIR\}?\//.test(t.posix)) return "destructive";
+    if (t.hasVar) {
+      const norm = normalizePathText(t);
+      if (!/^\$\{?TMPDIR\}?\//.test(norm)) return "destructive";
+      const restPath = norm.replace(/^\$\{?TMPDIR\}?\//, "");
+      if (
+        restPath === "" ||
+        restPath.includes("$") ||
+        restPath.includes("`") ||
+        restPath.split("/").includes("..")
+      ) {
+        return "destructive";
+      }
+    }
     if (isProtectedSystemOrSecretPath(t)) return "destructive";
   }
   return "exec";

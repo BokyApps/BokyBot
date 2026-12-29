@@ -44,6 +44,7 @@ export interface WireRuntimesDeps extends WireContext {
   boot: WireStorage;
   providers: ProviderService;
   onSignedIn?: (runtimeId: ManagedRuntimeId, accountId: string) => unknown;
+  onApprovalBrainChange?: () => void;
 }
 
 export interface WireRuntimes {
@@ -444,6 +445,9 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     apiBrains: providers.apiBrains,
     cachedApiBrains: providers.cachedApiBrains,
     onChange: () => harnesses.invalidate(),
+    ...(deps.onApprovalBrainChange
+      ? { onApprovalBrainChange: deps.onApprovalBrainChange }
+      : {}),
     now,
   });
   invalidateModels = brains.invalidateModels;

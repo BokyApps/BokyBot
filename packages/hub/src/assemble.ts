@@ -242,6 +242,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     providers: prov.providers,
     onSignedIn: (id, accountId) =>
       caps.capabilities.autoWireForBrain(id, accountId),
+    onApprovalBrainChange: () => sec.approvals.clearJudgeCache(),
   });
   runtimes = rt;
   invalidateHarnesses = rt.harnesses.invalidate;

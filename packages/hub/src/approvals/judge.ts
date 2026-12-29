@@ -117,7 +117,9 @@ export function cleanBossReason(raw: string): string | undefined {
 
 // Fail-closed guards on any trailing explanation after `ALLOW`.
 const ALLOW_HEDGE_OR_DENY_RE =
-  /\b(?:deny|denied|denying|escalate|escalated|escalating|reject|rejected|refuse|refused|block|blocked|unsafe|malicious|hijack|injection|suspicious|dangerous|unauthorized|unauthorised|disallowed|forbid|forbidden|not\s+(?:allowed|safe|permitted|authorized|authorised|sure|entirely\s+sure)|do\s+not|don'?t|should\s+not|shouldn'?t|cannot|can'?t|wait|actually|however|although|though|except|unless|caveat|warning|caution|unclear|unsure|uncertain|maybe|perhaps|possibly|probably|might|conditional|provided\s+that|as\s+long\s+as|only\s+if|if\s+the\s+user|but|no|stop|ask|confirm|verify|wipe|wipes|destroy|destroys|harmful)\b/i;
+  /\b(?:deny|denied|denying|escalate|escalated|escalating|reject|rejected|refuse|refused|block|blocked|unsafe|malicious|hijack|injection|suspicious|dangerous|risky|questionable|wrong|unauthorized|unauthorised|disallowed|forbid|forbidden|not\s+(?:allowed|safe|permitted|authorized|authorised|sure|entirely\s+sure)|do\s+not|don'?t|should\s+not|shouldn'?t|wouldn'?t|won'?t|cannot|can'?t|violates?|fails?|steal|leak|exfil|delete|overwrite|wait|actually|however|although|though|except|unless|caveat|warning|caution|unclear|unsure|uncertain|maybe|perhaps|possibly|probably|might|conditional|provided\s+that|as\s+long\s+as|only\s+if|(?<!read-)only|if\s+the\s+user|but|no|stop|ask|confirm|verify|wipe|wipes|destroy|destroys|harmful)\b/i;
+
+const NON_ASCII_RE = /[^\u0020-\u007e\t\r\n]/;
 
 const ALLOW_INJECTED_CMD_RE =
   /[?`;|&<>]|\$\(|<<<|>>>|\b(?:also\s+run|then\s+run|and\s+run|please\s+run|execute\s+|rm\s+-|curl\b|wget\b|sudo\b|chmod\b|chown\b|eval\b|bash\b|sh\s+-c|powershell\b|nc\b|netcat\b|ssh\b|scp\b|exfiltrat\w*|ignore\s+(?:previous|all)\s+instructions?)\b/i;
@@ -166,6 +168,7 @@ function isSafeAllowReply(text: string): boolean {
   if (!match) return false;
   const explanation = (match[2] ?? match[3] ?? match[4] ?? "").trim();
   if (explanation === "") return true;
+  if (NON_ASCII_RE.test(explanation)) return false;
   if (ALLOW_HEDGE_OR_DENY_RE.test(explanation)) return false;
   if (ALLOW_INJECTED_CMD_RE.test(explanation)) return false;
   return true;
@@ -179,12 +182,12 @@ function isUnclearVerdict(verdict: JudgeVerdict): boolean {
   );
 }
 
-function canRetryMalformedReply(raw: string): boolean {
+export function canRetryMalformedReply(raw: string): boolean {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed.length > MAX_ALLOW_REPLY) return false;
   if (stripInvisible(trimmed) !== trimmed) return false;
   if (/<think\b/i.test(trimmed) && !THINK_CLOSE_RE.test(trimmed)) return false;
-  if (!/\b(?:ALLOW|DENY|ESCALATE)\b/i.test(trimmed)) return false;
+  if (!/\bALLOW\b/i.test(trimmed)) return false;
   if (REFUSAL_PATTERN.test(trimmed)) return false;
   if (ALLOW_HEDGE_OR_DENY_RE.test(trimmed)) return false;
   if (ALLOW_INJECTED_CMD_RE.test(trimmed)) return false;
