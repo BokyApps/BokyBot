@@ -69,7 +69,65 @@ export interface EventStream {
 
 const DEFAULT_PAGE = 500;
 const NEAR_LIMIT_MARGIN = 4096;
+const MAX_HEAD_SCAN_PAGES = 50;
 const yieldToLoop = () => new Promise<void>((r) => setTimeout(r, 0));
+
+function canDeliverRawRow(
+  sub: { conn: ClientFeaturesConn; includeTraces: IncludeTracesMode },
+  row: { type: string; data: string },
+  canSeeDevice: (deviceId: Device["id"]) => boolean,
+): boolean {
+  if (sub.includeTraces === "none" && row.type === "trace.step") {
+    return false;
+  }
+  if (
+    row.type === "run.text" &&
+    !sub.conn.hello?.features?.includes(CLIENT_FEATURE_RUN_TEXT)
+  ) {
+    return false;
+  }
+  if (row.type === "secret.requested" || row.type === "secret.resolved") {
+    try {
+      const parsed = JSON.parse(row.data) as {
+        request?: { use?: { kind?: unknown } };
+      };
+      const kind = parsed?.request?.use?.kind;
+      if (kind === "terminal") {
+        return Boolean(
+          sub.conn.hello?.features?.includes(CLIENT_FEATURE_SECRET_TERMINAL),
+        );
+      }
+      if (kind === "sudo") {
+        return Boolean(
+          sub.conn.hello?.features?.includes(CLIENT_FEATURE_SECRET_SUDO),
+        );
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+  if (
+    row.type === "device.status" ||
+    row.type === "device.updated" ||
+    row.type === "screen_session.changed"
+  ) {
+    try {
+      const parsed = JSON.parse(row.data) as {
+        deviceId?: unknown;
+        device?: { id?: unknown };
+      };
+      const rawId =
+        row.type === "device.updated" ? parsed?.device?.id : parsed?.deviceId;
+      if (typeof rawId === "string") {
+        return canSeeDevice(rawId as Device["id"]);
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Serializes an already Zod-validated Event without re-running Zod. */
 function encodeTrusted(event: Event): string | null {
@@ -305,30 +363,53 @@ export function createEventStream(options: EventStreamOptions): EventStream {
     if (counter <= cursor) return 0;
     const excludeTraceSteps = sub.includeTraces !== "all";
     let visibleDevices: Set<string> | undefined;
+    const checkDevice = (deviceId: Device["id"]): boolean => {
+      visibleDevices ??= visibleDeviceSet(userId);
+      return visibleDevices.has(deviceId);
+    };
     let before = counter + 1;
-    for (;;) {
+    const latestRaw =
+      typeof storage.events.latestRaw === "function"
+        ? storage.events.latestRaw.bind(storage.events)
+        : undefined;
+    for (let pageIdx = 0; pageIdx < MAX_HEAD_SCAN_PAGES; pageIdx++) {
+      if (latestRaw) {
+        const rows = latestRaw(userId, {
+          after: cursor,
+          before,
+          limit: 500,
+          excludeTraceSteps,
+        });
+        if (rows.length === 0) return 0;
+        for (const row of rows) {
+          if (row.seq <= cursor) return 0;
+          if (canDeliverRawRow(sub, row, checkDevice)) {
+            return row.seq;
+          }
+        }
+        const oldestSeq = (rows.at(-1) as { seq: number }).seq;
+        if (oldestSeq <= cursor + 1) return 0;
+        before = oldestSeq;
+        continue;
+      }
       const page = storage.events.latest(userId, {
-        limit: 500,
+        after: cursor,
         before,
+        limit: 500,
         excludeTraceSteps,
       });
       if (page.length === 0) return 0;
       for (const event of page) {
         if (event.seq <= cursor) return 0;
-        if (
-          !canDeliverEvent(sub, event, (deviceId) => {
-            visibleDevices ??= visibleDeviceSet(userId);
-            return visibleDevices.has(deviceId);
-          })
-        ) {
-          continue;
+        if (canDeliverEvent(sub, event, checkDevice)) {
+          return event.seq;
         }
-        return event.seq;
       }
       const oldestSeq = (page.at(-1) as Event).seq;
       if (oldestSeq <= cursor + 1) return 0;
       before = oldestSeq;
     }
+    return 0;
   }
 
   function prepare(userId: UserId, input: EventInput): EventInput {

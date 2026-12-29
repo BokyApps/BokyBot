@@ -1497,6 +1497,9 @@ export function createProviderService(options: ProviderServiceOptions) {
                   ? preferred
                   : (req.reasoningEffort ?? preferred),
               reasoningFor(p, req.model),
+              reasoningOverride !== undefined
+                ? { allowUpgrade: false }
+                : undefined,
             );
             const { reasoningEffort: _drop, ...rest } = req;
             yield* base.stream({
@@ -1631,6 +1634,7 @@ export function createProviderService(options: ProviderServiceOptions) {
     const effort = clampEffort(
       brain.reasoning ?? storage.providers.getReasoningDefault(),
       reasoningFor(provider, resolved.model),
+      brain.reasoning !== undefined ? { allowUpgrade: false } : undefined,
     );
     const { reasoningEffort: _drop, ...base } = resolved;
     return {

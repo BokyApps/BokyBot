@@ -682,6 +682,19 @@ describe("effectiveCommandRisk (OB-90)", () => {
       "cp /tmp/evil ~/.bash_profile",
       "mv /tmp/evil /home/alice/.bashrc",
       "mv /tmp/evil /home/alice/.config/systemd/user/pwn.service",
+      "rm -f .bashrc",
+      "rm -f .zshrc",
+      "echo pwn > .bashrc",
+      "echo pwn | tee .profile",
+      "rm -f sub/.ssh/id_rsa",
+      "rm -f sub/.config/app.conf",
+      "cp /tmp/evil .bash*",
+      "cp a.txt b.txt -t /etc",
+      "mv a.txt b.txt --target-directory=/home/alice/.config",
+      'rm -f "$TMPDIR}/evil"',
+      'TMPDIR=/etc rm -f "$TMPDIR/passwd"',
+      'export TMPDIR=/etc && rm -f "$TMPDIR/passwd"',
+      'env TMPDIR=/etc rm -f "$TMPDIR/passwd"',
     ];
     for (const cmd of destructiveCases) {
       expect(classifyShellCommand(cmd)).toBe("destructive");

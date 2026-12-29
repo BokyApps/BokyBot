@@ -247,6 +247,17 @@ describe("H-43 pool: cancellation", () => {
       },
       { code: "refused", message: "refused by safety filter" },
       { code: "too_large", message: "request payload too large" },
+      { code: "http_error", message: "the provider answered HTTP 400" },
+      { code: "http_error", message: "the provider answered HTTP 413" },
+      { code: "http_error", message: "the provider answered HTTP 422" },
+      {
+        code: undefined as unknown as LlmErrorCode,
+        message: "an audio clip is over the size limit",
+      },
+      {
+        code: undefined as unknown as LlmErrorCode,
+        message: "this provider does not support native audio input",
+      },
     ];
     for (const errCase of deterministicCases) {
       const a = mock(failure(errCase.message, errCase.code), "model-a");
@@ -254,12 +265,31 @@ describe("H-43 pool: cancellation", () => {
       const pool = createPool([a, b]);
       const events = await collect(pool.stream(ask));
       expect(events).toEqual([
-        { type: "error", code: errCase.code, message: errCase.message },
+        errCase.code
+          ? { type: "error", code: errCase.code, message: errCase.message }
+          : { type: "error", message: errCase.message },
       ]);
       expect(a.mock.requests).toHaveLength(1);
       expect(b.mock.requests).toHaveLength(0);
       expect(pool.startIndex).toBe(0);
     }
+  });
+
+  test("Anthropic HTTP 400 billing exhaustion still fails over to the next credential", async () => {
+    const a = mock(
+      failure(
+        "the provider answered HTTP 400 (insufficient_credits)",
+        "http_error",
+      ),
+      "model-a",
+    );
+    const b = mock(answer("from B"), "model-b");
+    const pool = createPool([a, b]);
+    const events = await collect(pool.stream(ask));
+    expect(textOf(events)).toBe("from B");
+    expect(a.mock.requests).toHaveLength(1);
+    expect(b.mock.requests).toHaveLength(1);
+    expectContract(events);
   });
 
   test("aborting between attempts halts immediately without trying the next member", async () => {

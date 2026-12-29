@@ -248,6 +248,7 @@ export interface TaskServiceOptions {
     userId: UserId,
     bot: Bot,
     currentBrain: BotBrain | undefined,
+    triedBrains?: readonly BotBrain[],
   ) => BotBrain | null;
   /** Optional test overrides for auto-recovery delays (ms). */
   errorRecoveryBackoffMs?: readonly number[] | undefined;
@@ -1180,9 +1181,7 @@ export function createProjectService(options: TaskServiceOptions) {
       }
     }
     // Enforce API-only bot non-escalation even in minimal harnesses without validateBrainOverride wired.
-    const primary =
-      effectivePrimaryBrain(bot) ??
-      (bot.modelPresetId ? options.resolvePresetBrain?.(bot) : undefined);
+    const primary = effectivePrimaryBrain(bot, options.resolvePresetBrain);
     if (
       norm.kind === "harness" &&
       (primary === undefined || normalizeBrain(primary).kind !== "harness")
@@ -1211,7 +1210,9 @@ export function createProjectService(options: TaskServiceOptions) {
     const assignedBot = options.bots.get(userId, persisted.botId);
     const failedPrimary =
       persisted.brainOverride ??
-      (assignedBot ? effectivePrimaryBrain(assignedBot) : undefined);
+      (assignedBot
+        ? effectivePrimaryBrain(assignedBot, options.resolvePresetBrain)
+        : undefined);
     const currentAllowed =
       assignedBot && options.resolveBackupBrain
         ? options.resolveBackupBrain(userId, assignedBot, failedPrimary)
@@ -3150,13 +3151,22 @@ export function createProjectService(options: TaskServiceOptions) {
                 exhaustedPrimary ||
                 checkInSessionOpenExhausted;
               if (wantBackupFailover) {
+                const failedBrain =
+                  latest.brainOverride ??
+                  (assignedBot
+                    ? effectivePrimaryBrain(
+                        assignedBot,
+                        options.resolvePresetBrain,
+                      )
+                    : undefined);
+                const triedBrains = failedBrain ? [failedBrain] : undefined;
                 const backup =
                   assignedBot && options.resolveBackupBrain
                     ? options.resolveBackupBrain(
                         run.userId,
                         assignedBot,
-                        latest.brainOverride ??
-                          effectivePrimaryBrain(assignedBot),
+                        failedBrain,
+                        triedBrains,
                       )
                     : null;
                 if (backup) {

@@ -617,7 +617,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             });
           }
         }
-        const botPrimary = effectivePrimaryBrain(bot);
+        const botPrimary = effectivePrimaryBrain(
+          bot,
+          options.resolvePresetBrain,
+        );
         if (
           norm.kind === "harness" &&
           (botPrimary === undefined ||
@@ -1332,7 +1335,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     // Interactive / non-task runs: bounded in-run self-healing retry (max 1) + automatic Backup Brain failover (max 1).
     let currentBot = initialBot;
     let currentBrainOverride: BotBrain | undefined;
-    let currentBrain = effectivePrimaryBrain(currentBot);
+    let currentBrain = effectivePrimaryBrain(
+      currentBot,
+      options.resolvePresetBrain,
+    );
+    const triedBrains: BotBrain[] = [];
     let primaryRetries = 0;
     let usedBackup = false;
     let resetSession = false;
@@ -1425,7 +1432,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       }
 
       if (!usedBackup && options.resolveBackupBrain) {
-        const backup = options.resolveBackupBrain(userId, bot, currentBrain);
+        if (currentBrain) triedBrains.push(currentBrain);
+        const backup = options.resolveBackupBrain(
+          userId,
+          bot,
+          currentBrain,
+          triedBrains,
+        );
         if (backup) {
           const apiUsable =
             backup.kind !== "api" ||

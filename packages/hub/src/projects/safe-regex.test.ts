@@ -51,11 +51,13 @@ describe("ReDoS-safe watch regex validator", () => {
       "exponential optional group chain ReDoS",
     ],
     [`${".{0,100}".repeat(6)}X`, "bounded range branching explosion ReDoS"],
-    [
-      `${".{0,100}".repeat(3)}X`,
-      "bounded range branching product > 10_000 ReDoS",
-    ],
+    [`${".{0,100}".repeat(3)}X`, "bounded range branching product > cap ReDoS"],
     ["a?b?c?d?e?f?", "more than 5 variable-width quantifiers"],
+    [`${"(a|a)".repeat(10)}X`, "sequential unquantified alternation ReDoS"],
+    ["(a|aa)?X", "optional alternation group ReDoS"],
+    [".*.*.{0,10}X", "2 unbounded + bounded quantifier amplification"],
+    [".{0,10}.*.*X", "bounded + 2 unbounded quantifier amplification"],
+    [".*.{0,100}.{0,100}X", "1 unbounded + large bounded branching ReDoS"],
   ])("rejects unsafe or invalid pattern %p (%s)", (pattern) => {
     const res = validateSafeRegex(pattern);
     expect(res.ok).toBe(false);

@@ -283,9 +283,16 @@ const toWireTool = (tool: LlmToolDef): Json => ({
   input_schema: tool.parameters,
 });
 
+const ANTHROPIC_BILLING_RE =
+  /credit balance is too low|insufficient[_ ]credits|billing/i;
+
 function codeOf(payload: unknown): string | undefined {
   if (!isObject(payload)) return undefined;
   const err = isObject(payload.error) ? payload.error : payload;
+  const msg = asStr(err.message);
+  if (msg && ANTHROPIC_BILLING_RE.test(msg)) {
+    return "insufficient_credits";
+  }
   return safeErrorId(err.type, err.code);
 }
 

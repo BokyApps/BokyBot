@@ -175,6 +175,8 @@ export interface AgentLoopOptions {
     userId: UserId,
     brain: Extract<BotBrain, { kind: "api" }>,
   ) => ResolvedModel | null;
+  /** Resolve a bot's model preset into its canonical API BotBrain when `bot.modelPresetId` is set. */
+  resolvePresetBrain?: ((bot: Bot) => BotBrain | undefined) | undefined;
   /** Resolve an eligible Backup Brain (per-bot or Hub default) for automatic failover. */
   resolveBackupBrain?: (
     userId: UserId,

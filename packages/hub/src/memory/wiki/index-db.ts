@@ -327,27 +327,30 @@ export function createWikiIndex(options: {
           if (
             existing.retired ||
             existing.closed ||
-            ((generations.get(userId) ?? 0) !== gen && attempt === 0)
+            (generations.get(userId) ?? 0) !== gen
           ) {
-            continue;
-          }
-          existing.db.transaction(() => {
-            for (const slug of removed) {
-              deletePageRows(existing.db, slug);
-              existing.stats.delete(slug);
-            }
-            for (const { slug, page } of loaded) {
-              deletePageRows(existing.db, slug);
-              const st = diskStats.get(slug);
-              if (page && st) {
-                writePageRows(existing.db, page);
-                existing.stats.set(slug, st);
-              } else {
+            if (attempt === 0) continue;
+            // On final attempt, release `existing` and fall through to a fresh full rebuild
+            // instead of caching an empty user DB.
+          } else {
+            existing.db.transaction(() => {
+              for (const slug of removed) {
+                deletePageRows(existing.db, slug);
                 existing.stats.delete(slug);
               }
-            }
-          })();
-          return { entry: existing, changed: true };
+              for (const { slug, page } of loaded) {
+                deletePageRows(existing.db, slug);
+                const st = diskStats.get(slug);
+                if (page && st) {
+                  writePageRows(existing.db, page);
+                  existing.stats.set(slug, st);
+                } else {
+                  existing.stats.delete(slug);
+                }
+              }
+            })();
+            return { entry: existing, changed: true };
+          }
         } finally {
           releaseExisting();
         }
@@ -367,13 +370,7 @@ export function createWikiIndex(options: {
       setCache(userId, entry);
       return { entry, changed: true };
     }
-    const existing = cache.get(userId);
-    if (existing && !existing.retired && !existing.closed) {
-      return { entry: existing, changed: false };
-    }
-    const entry = makeEntry(buildUserDb([]), new Map());
-    setCache(userId, entry);
-    return { entry, changed: true };
+    throw new Error("unreachable: wiki index rebuild exhausted");
   }
 
   function ensureEntry(

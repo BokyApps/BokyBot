@@ -9,14 +9,18 @@ const DETERMINISTIC_ERROR_CODES: ReadonlySet<string> = new Set([
   "invalid_request",
 ]);
 
+const NON_DETERMINISTIC_ACCOUNT_RE =
+  /(?:insufficient[_ ]credits|credit balance|billing|quota|rate[_ ]limit|overloaded|capacity|resource_exhausted|unauthorized|forbidden|bad[_ ]key|invalid[_ ]api[_ ]key)/i;
+
 const DETERMINISTIC_ERROR_MSG_RE =
-  /(?:context[_ ]length[_ ]exceeded|content[_ ]policy|invalid[_ ]request|maximum context length|prompt is too long|content filter|safety (?:policy|filter|block))/i;
+  /(?:context[_ ]length[_ ]exceeded|content[_ ]policy|invalid[_ ]request|maximum context length|prompt is too long|content filter|safety (?:policy|filter|block)|\bHTTP (?:400|413|422)\b|does not support native audio|an (?:image|audio clip) (?:has an unsupported media type|is empty|is over the size limit)|the request has more (?:images|audio clips) than allowed)/i;
 
 function isDeterministicRequestError(
   event: Extract<LlmEvent, { type: "error" }>,
 ): boolean {
   const code = (event.code as string | undefined)?.trim().toLowerCase();
   if (code && DETERMINISTIC_ERROR_CODES.has(code)) return true;
+  if (NON_DETERMINISTIC_ACCOUNT_RE.test(event.message)) return false;
   if (
     (code === "http_error" || code === "provider_error" || !code) &&
     DETERMINISTIC_ERROR_MSG_RE.test(event.message)

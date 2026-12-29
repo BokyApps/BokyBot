@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Attachment, newId } from "@bokybot/protocol";
+import { newId } from "@bokybot/protocol";
 import { structuralJpegNormalizer } from "../attachments/jpeg.ts";
 import { createAttachmentStore } from "../attachments/store.ts";
 import { MAX_TRANSCRIBE_BYTES } from "../capabilities/transcribe-limits.ts";
@@ -364,7 +364,7 @@ describe("loadAttachments model-read JPEG defense-in-depth", () => {
               id,
               userId: user,
               callId: "upload",
-              mediaType: "audio/aac" as unknown as Attachment["mediaType"],
+              mediaType: "audio/aac" as const,
               size: adtsBytes.byteLength,
               name: "clip.aac",
               createdAt: 1,
@@ -395,7 +395,7 @@ describe("loadAttachments model-read JPEG defense-in-depth", () => {
     const loaded = await loadAttachments(store, user, [
       {
         id: aacId,
-        mediaType: "audio/aac" as unknown as Attachment["mediaType"],
+        mediaType: "audio/aac",
         size: adtsBytes.byteLength,
         name: "clip.aac",
       },

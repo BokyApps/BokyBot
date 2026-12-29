@@ -181,4 +181,50 @@ describe("wiki/index-db: concurrency, folder-filter cap, and bounded query count
       idx.close();
     }
   });
+
+  test("never caches an empty user DB when concurrent invalidations retire an incremental sync", async () => {
+    const pages = new Map<string, WikiPage>([
+      [
+        "keep-me",
+        makePage("keep-me", {
+          title: "Keep Me",
+          body: "# Keep Me\n\n## Details\n\nImportant surviving wiki content.",
+        }),
+      ],
+    ]);
+    let version = 1;
+    let readCount = 0;
+    const idx = createWikiIndex({
+      platformPages: [],
+      listDiskSlugs: async () => [...pages.keys()],
+      statPages: async (_u, slugs) =>
+        new Map(
+          slugs.map((s) => [
+            s,
+            { size: version, mtimeNs: BigInt(version), ino: 1 },
+          ]),
+        ),
+      readPage: async (u, slug) => {
+        readCount += 1;
+        // Trigger invalidations during both incremental attempts so `existing` is retired.
+        if (readCount === 2 || readCount === 3) {
+          idx.invalidate(u);
+        }
+        return pages.get(slug) ?? null;
+      },
+    });
+
+    try {
+      await idx.sync("usr_a");
+      version = 2;
+      const hits = await idx.search("usr_a", "surviving");
+      expect(hits).toHaveLength(1);
+      expect(hits[0]?.slug).toBe("keep-me");
+      // Follow-up skipSync listMeta must also see the rebuilt page, never an empty DB.
+      const meta = await idx.listMeta("usr_a");
+      expect(meta.map((m) => m.slug)).toContain("keep-me");
+    } finally {
+      idx.close();
+    }
+  });
 });
