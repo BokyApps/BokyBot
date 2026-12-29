@@ -10,6 +10,7 @@ import {
   type TaskLane,
   type TrustSource,
 } from "@bokybot/protocol";
+import fc from "fast-check";
 import {
   memoryStorage,
   seedTenant,
@@ -21,7 +22,9 @@ import { createEventStream } from "../stream/event-stream.ts";
 import {
   canLaneStart,
   classifyTaskLane,
+  compareQueuedTasks,
   computeLaneCaps,
+  createActiveSlotCounts,
   DEFAULT_MAX_CONCURRENT_TASKS,
   effectiveQueuePriority,
   MAX_CONCURRENT_TASKS_LIMIT,
@@ -29,6 +32,7 @@ import {
   type QueuedRankable,
   queuePositions,
   rankQueuedTasks,
+  recordActiveLane,
   resolveMaxConcurrentTasks,
 } from "./queue.ts";
 import { createProjectService, type ProjectService } from "./service.ts";
@@ -64,40 +68,60 @@ describe("Hub-wide task queue scheduler (pure)", () => {
     ).toBe(5);
   });
 
-  test("computeLaneCaps reserves fast-lane slots and caps long-horizon work below total", () => {
+  test("computeLaneCaps reserves coordinator and fast-lane slots and caps long-horizon work below worker budget", () => {
     expect(computeLaneCaps(8)).toEqual({
       maxConcurrent: 8,
+      coordinatorReserve: 1,
+      maxWorkers: 7,
       maxNonQuick: 6,
-      maxLong: 4,
-      quickReserve: 2,
+      maxLong: 3,
+      quickReserve: 1,
     });
-    expect(computeLaneCaps(4)).toEqual({
-      maxConcurrent: 4,
+    expect(computeLaneCaps(5)).toEqual({
+      maxConcurrent: 5,
+      coordinatorReserve: 1,
+      maxWorkers: 4,
       maxNonQuick: 3,
       maxLong: 2,
       quickReserve: 1,
     });
-    expect(computeLaneCaps(3)).toEqual({
-      maxConcurrent: 3,
+    expect(computeLaneCaps(4)).toEqual({
+      maxConcurrent: 4,
+      coordinatorReserve: 1,
+      maxWorkers: 3,
       maxNonQuick: 2,
       maxLong: 1,
       quickReserve: 1,
     });
+    expect(computeLaneCaps(3)).toEqual({
+      maxConcurrent: 3,
+      coordinatorReserve: 1,
+      maxWorkers: 2,
+      maxNonQuick: 2,
+      maxLong: 1,
+      quickReserve: 0,
+    });
     expect(computeLaneCaps(2)).toEqual({
       maxConcurrent: 2,
-      maxNonQuick: 2,
+      coordinatorReserve: 1,
+      maxWorkers: 1,
+      maxNonQuick: 1,
       maxLong: 1,
       quickReserve: 0,
     });
     expect(computeLaneCaps(1)).toEqual({
       maxConcurrent: 1,
+      coordinatorReserve: 0,
+      maxWorkers: 1,
       maxNonQuick: 1,
       maxLong: 1,
       quickReserve: 0,
     });
     expect(computeLaneCaps(8, { maxLong: 3, quickReserve: 3 })).toEqual({
       maxConcurrent: 8,
-      maxNonQuick: 5,
+      coordinatorReserve: 1,
+      maxWorkers: 7,
+      maxNonQuick: 4,
       maxLong: 3,
       quickReserve: 3,
     });
@@ -157,32 +181,141 @@ describe("Hub-wide task queue scheduler (pure)", () => {
     ).toBe("normal");
   });
 
-  test("canLaneStart enforces global cap, quick reserve, and long cap", () => {
-    const caps = computeLaneCaps(8); // maxNonQuick=6, maxLong=4, quickReserve=2
-    // 4 long active -> 5th long blocked, normal & quick allowed
-    expect(canLaneStart("long", { total: 4, nonQuick: 4, long: 4 }, caps)).toBe(
-      false,
-    );
+  test("canLaneStart enforces global cap, coordinator reserve, quick reserve, and long cap", () => {
+    const caps = computeLaneCaps(8); // coordinatorReserve=1, maxWorkers=7, maxNonQuick=6, maxLong=3, quickReserve=1
+    // 3 long workers active -> 4th long worker blocked, normal & quick workers allowed
     expect(
-      canLaneStart("normal", { total: 4, nonQuick: 4, long: 4 }, caps),
+      canLaneStart(
+        "long",
+        { total: 3, workers: 3, coordinators: 0, nonQuick: 3, long: 3 },
+        caps,
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      canLaneStart(
+        "normal",
+        { total: 3, workers: 3, coordinators: 0, nonQuick: 3, long: 3 },
+        caps,
+        false,
+      ),
     ).toBe(true);
     expect(
-      canLaneStart("quick", { total: 4, nonQuick: 4, long: 4 }, caps),
+      canLaneStart(
+        "quick",
+        { total: 3, workers: 3, coordinators: 0, nonQuick: 3, long: 3 },
+        caps,
+        false,
+      ),
     ).toBe(true);
 
-    // 6 non-quick active (4 long + 2 normal) -> normal & long blocked, quick gets reserved 2 fast-lane slots!
+    // 6 non-quick workers active -> normal & long workers blocked, quick gets reserved fast-lane slot
     expect(
-      canLaneStart("normal", { total: 6, nonQuick: 6, long: 4 }, caps),
+      canLaneStart(
+        "normal",
+        { total: 6, workers: 6, coordinators: 0, nonQuick: 6, long: 3 },
+        caps,
+        false,
+      ),
     ).toBe(false);
     expect(
-      canLaneStart("quick", { total: 6, nonQuick: 6, long: 4 }, caps),
+      canLaneStart(
+        "quick",
+        { total: 6, workers: 6, coordinators: 0, nonQuick: 6, long: 3 },
+        caps,
+        false,
+      ),
     ).toBe(true);
+    // 7 workers active (=== maxWorkers) -> ALL workers blocked, but waking coordinator starts in reserved slot!
     expect(
-      canLaneStart("quick", { total: 7, nonQuick: 6, long: 4 }, caps),
-    ).toBe(true);
-    expect(
-      canLaneStart("quick", { total: 8, nonQuick: 6, long: 4 }, caps),
+      canLaneStart(
+        "quick",
+        { total: 7, workers: 7, coordinators: 0, nonQuick: 6, long: 3 },
+        caps,
+        false,
+      ),
     ).toBe(false);
+    expect(
+      canLaneStart(
+        "long",
+        { total: 7, workers: 7, coordinators: 0, nonQuick: 6, long: 3 },
+        caps,
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      canLaneStart(
+        "quick",
+        { total: 8, workers: 7, coordinators: 1, nonQuick: 6, long: 3 },
+        caps,
+        true,
+      ),
+    ).toBe(false);
+
+    // maxConcurrent === 1 sets coordinatorReserve === 0 so 1 worker can still run.
+    const singleCaps = computeLaneCaps(1);
+    expect(singleCaps.coordinatorReserve).toBe(0);
+    expect(singleCaps.maxWorkers).toBe(1);
+    expect(
+      canLaneStart("long", createActiveSlotCounts(), singleCaps, false),
+    ).toBe(true);
+
+    // recordActiveLane tracks coordinators separately so they never consume worker nonQuick/long quotas.
+    const counts = createActiveSlotCounts();
+    recordActiveLane(counts, "long", true);
+    expect(counts).toEqual({
+      total: 1,
+      workers: 0,
+      coordinators: 1,
+      nonQuick: 0,
+      long: 0,
+    });
+    const caps4 = computeLaneCaps(4); // maxWorkers=3, maxNonQuick=2, maxLong=1
+    expect(canLaneStart("long", counts, caps4, false)).toBe(true);
+    recordActiveLane(counts, "long", false);
+    expect(counts).toEqual({
+      total: 2,
+      workers: 1,
+      coordinators: 1,
+      nonQuick: 1,
+      long: 1,
+    });
+  });
+
+  test("compareQueuedTasks satisfies irreflexivity, antisymmetry, and transitivity (fast-check property)", () => {
+    const laneArb = fc.constantFrom<TaskLane>("quick", "normal", "long");
+    const rankableArb = fc.record<QueuedRankable>({
+      id: fc.string({ minLength: 1, maxLength: 12 }).map((s) => s as TaskId),
+      lane: laneArb,
+      isCoordinator: fc.boolean(),
+      queuedAt: fc.integer({ min: 0, max: 1_000_000_000 }),
+      createdAt: fc.integer({ min: 0, max: 1_000_000_000 }),
+    });
+
+    fc.assert(
+      fc.property(
+        rankableArb,
+        rankableArb,
+        rankableArb,
+        fc.integer({ min: 0, max: 2_000_000_000 }),
+        fc.integer({ min: 1, max: 300_000 }),
+        (a, b, c, now, step) => {
+          expect(compareQueuedTasks(a, a, now, step)).toBe(0);
+          const ab = Math.sign(compareQueuedTasks(a, b, now, step));
+          const ba = Math.sign(compareQueuedTasks(b, a, now, step));
+          expect(ab).toBe(ba === 0 ? 0 : -ba);
+          const bc = Math.sign(compareQueuedTasks(b, c, now, step));
+          const ac = Math.sign(compareQueuedTasks(a, c, now, step));
+          if (ab <= 0 && bc <= 0) {
+            expect(ac).toBeLessThanOrEqual(0);
+          }
+          if (ab >= 0 && bc >= 0) {
+            expect(ac).toBeGreaterThanOrEqual(0);
+          }
+        },
+      ),
+      { numRuns: 500 },
+    );
   });
 
   test("fair aging prevents starvation while letting quick wins overtake fresh long jobs", () => {
@@ -190,9 +323,11 @@ describe("Hub-wide task queue scheduler (pure)", () => {
       id: string,
       lane: TaskLane,
       queuedAt: number,
+      isCoordinator = false,
     ): QueuedRankable => ({
       id: id as TaskId,
       lane,
+      isCoordinator,
       queuedAt,
       createdAt: queuedAt,
     });
@@ -230,11 +365,11 @@ describe("Hub-wide task queue scheduler (pure)", () => {
       "quick",
       T0 + 601_000,
     );
-    const caps = computeLaneCaps(4); // maxLong=2
+    const caps = computeLaneCaps(5); // maxWorkers=4, maxLong=2
     expect(
       pickNextDispatchable(
         [longOld, quickLater],
-        { total: 1, nonQuick: 1, long: 1 },
+        { total: 1, workers: 1, coordinators: 0, nonQuick: 1, long: 1 },
         caps,
         T0 + 601_000,
       )?.id,
@@ -244,7 +379,7 @@ describe("Hub-wide task queue scheduler (pure)", () => {
     expect(
       pickNextDispatchable(
         [longOld, quickLater],
-        { total: 2, nonQuick: 2, long: 2 },
+        { total: 2, workers: 2, coordinators: 0, nonQuick: 2, long: 2 },
         caps,
         T0 + 601_000,
       )?.id,
@@ -435,8 +570,8 @@ describe("Hub-wide durable task queue integration", () => {
   }
 
   test("enforces Hub-wide cap across multiple bots, queues overflow instead of failing, and lets quick wins overtake long jobs", async () => {
-    // Hub-wide cap = 4 -> maxLong = 2, maxNonQuick = 3, quickReserve = 1
-    const h = setupQueueHarness({ maxConcurrentTasks: 4 });
+    // Hub-wide cap = 5 -> coordinatorReserve = 1, maxWorkers = 4, maxLong = 2, maxNonQuick = 3, quickReserve = 1
+    const h = setupQueueHarness({ maxConcurrentTasks: 5 });
     const svc = h.boot();
 
     // Spawn 4 long-horizon tasks across 3 DIFFERENT bots
@@ -560,7 +695,7 @@ describe("Hub-wide durable task queue integration", () => {
 
   test("aging prevents starvation of older normal/long tasks when fresh quick tasks arrive", async () => {
     const h = setupQueueHarness({
-      maxConcurrentTasks: 2,
+      maxConcurrentTasks: 3,
       maxLongTasks: 1,
       quickReserveSlots: 0,
       queueAgingStepMs: 10_000,
@@ -628,7 +763,7 @@ describe("Hub-wide durable task queue integration", () => {
   });
 
   test("queued tasks survive Hub restart and drain in priority order with taint and originDeviceId preserved", async () => {
-    const h = setupQueueHarness({ maxConcurrentTasks: 2, maxLongTasks: 1 });
+    const h = setupQueueHarness({ maxConcurrentTasks: 3, maxLongTasks: 1 });
     const svc1 = h.boot();
 
     const active1 = await svc1.createTask(
@@ -763,7 +898,7 @@ describe("Hub-wide durable task queue integration", () => {
   test("transient RateLimited/Conflict on createTask enqueues instead of failing, and lane promotion dispatches immediately", async () => {
     let failOnce = true;
     const h = setupQueueHarness({
-      maxConcurrentTasks: 4,
+      maxConcurrentTasks: 5,
       sendError: () => {
         if (failOnce) {
           failOnce = false;
@@ -832,35 +967,160 @@ describe("Hub-wide durable task queue integration", () => {
   });
 
   test("coordinator tasks bypass worker maxLong/maxNonQuick caps and outrank worker lanes", () => {
-    const caps = computeLaneCaps(4); // maxNonQuick=3, maxLong=2, quickReserve=1
-    // When worker long & nonQuick caps are both full (total=3/4), a coordinator still starts!
+    const caps = computeLaneCaps(4); // coordinatorReserve=1, maxWorkers=3, maxNonQuick=2, maxLong=1, quickReserve=1
+    // When worker budget is 100% saturated (workers=3/3, total=3/4), all workers stop while a waking coordinator starts immediately!
     expect(
-      canLaneStart("long", { total: 3, nonQuick: 3, long: 2 }, caps, false),
+      canLaneStart(
+        "quick",
+        { total: 3, workers: 3, coordinators: 0, nonQuick: 2, long: 1 },
+        caps,
+        false,
+      ),
     ).toBe(false);
     expect(
-      canLaneStart("long", { total: 3, nonQuick: 3, long: 2 }, caps, true),
+      canLaneStart(
+        "long",
+        { total: 3, workers: 3, coordinators: 0, nonQuick: 2, long: 1 },
+        caps,
+        true,
+      ),
     ).toBe(true);
 
     const now = 10_000;
-    const workerQuick = {
+    const workerQuick: QueuedRankable = {
       id: newId("task"),
-      lane: "quick" as const,
+      lane: "quick",
+      isCoordinator: false,
       queuedAt: now,
       createdAt: now,
     };
-    const coordLong = {
+    const coordLong: QueuedRankable = {
       id: newId("task"),
-      lane: "long" as const,
+      lane: "long",
       isCoordinator: true,
       queuedAt: now,
       createdAt: now,
     };
     const picked = pickNextDispatchable(
       [workerQuick, coordLong],
-      { total: 3, nonQuick: 3, long: 2 },
+      { total: 3, workers: 3, coordinators: 0, nonQuick: 2, long: 1 },
       caps,
       now,
     );
     expect(picked?.id).toBe(coordLong.id);
+  });
+
+  test("manual start and handoff of a coordinator immediately use the reserved coordinator slot under worker saturation, and attachQueuePositions ranks queued coordinators ahead of workers", async () => {
+    // maxConcurrent = 3 -> coordinatorReserve = 1, maxWorkers = 2 (quickReserve = 0, maxNonQuick = 2, maxLong = 1)
+    const h = setupQueueHarness({ maxConcurrentTasks: 3 });
+    const svc = h.boot();
+    const u = h.owner.user.id;
+    const userActor = { kind: "user" as const };
+
+    // Create a coordinator task and finish its initial turn while keeping it working.
+    const coord = await svc.createTask(u, userActor, {
+      title: "Coordinator",
+      prompt: "Orchestrate child workers",
+      botId: h.owner.bot.id,
+      lane: "long",
+    });
+    await h.finishRun(svc, coord.id);
+
+    // Spawn 2 child workers from the coordinator's conversation so coord is a coordinator task
+    // AND both worker slots (maxWorkers = 2) are now 100% saturated!
+    const child1 = await svc.createTask(
+      u,
+      { kind: "bot", botId: h.owner.bot.id },
+      {
+        title: "Child 1",
+        prompt: "Worker 1",
+        botId: h.botB.id,
+        lane: "long",
+        sourceConversationId: coord.conversationId,
+      },
+    );
+    const child2 = await svc.createTask(
+      u,
+      { kind: "bot", botId: h.owner.bot.id },
+      {
+        title: "Child 2",
+        prompt: "Worker 2",
+        botId: h.botC.id,
+        lane: "quick",
+        sourceConversationId: coord.conversationId,
+      },
+    );
+    expect(child1.lastRunStatus).toBe("running");
+    expect(child2.lastRunStatus).toBe("running");
+
+    // A 3rd worker MUST queue because maxWorkers = 2 (slot #3 is reserved for coordinators).
+    const worker3 = await svc.createTask(u, userActor, {
+      title: "Worker 3",
+      prompt: "Quick worker",
+      botId: h.owner.bot.id,
+      lane: "quick",
+    });
+    expect(worker3.lastRunStatus).toBe("queued");
+    expect(worker3.queuePosition).toBe(1);
+
+    // Manual start (`runTaskNow`) of the coordinator uses the reserved coordinator slot IMMEDIATELY!
+    const startedCoord = await svc.runTaskNow(u, userActor, {
+      taskId: coord.id,
+      prompt: "Manual resume coordinator",
+    });
+    expect(startedCoord.lastRunStatus).toBe("running");
+    expect(startedCoord.queuedAt).toBeUndefined();
+    expect(h.activeConvs.size).toBe(3);
+
+    // Create a second coordinator while all 3 total slots are full -> it queues and MUST outrank worker3 in attachQueuePositions!
+    const coord2 = await svc.createTask(u, userActor, {
+      title: "Coordinator 2",
+      prompt: "Second coordinator",
+      botId: h.botB.id,
+      lane: "long",
+    });
+    // Attach a child row so coord2 is recognized as a coordinator task.
+    const coord2ChildConv = h.storage.conversations.create(u, {
+      id: newId("conversation"),
+      botId: h.botC.id,
+      title: "Coord2 child",
+      kind: "topic",
+      expiryDays: null,
+      createdAt: h.now(),
+      updatedAt: h.now(),
+    });
+    svc.repo.insert({
+      id: newId("task"),
+      userId: u,
+      botId: h.botC.id,
+      conversationId: coord2ChildConv.id,
+      sourceConversationId: coord2.conversationId,
+      title: "Coord2 child",
+      prompt: "Child work",
+      state: "settled",
+      settledAt: h.now(),
+      createdBy: { kind: "bot", botId: h.botB.id },
+      createdAt: h.now(),
+      updatedAt: h.now(),
+    });
+
+    // attachQueuePositions (via getTask / listTasks) must rank queued coord2 (#1) ahead of queued worker3 (#2), matching drainQueue!
+    expect(svc.getTask(u, userActor, coord2.id).queuePosition).toBe(1);
+    expect(svc.getTask(u, userActor, worker3.id).queuePosition).toBe(2);
+
+    // Free coord's slot -> drainQueue dispatches coord2 (#1), NOT worker3 (#2)!
+    await h.finishRun(svc, coord.id);
+    expect(svc.getTask(u, userActor, coord2.id).lastRunStatus).toBe("running");
+    expect(svc.getTask(u, userActor, worker3.id).lastRunStatus).toBe("queued");
+
+    // Finish coord2 so the reserved coordinator slot is free again, then handoff coord to botB -> starts immediately!
+    await h.finishRun(svc, coord2.id);
+    const handedOff = await svc.handoffTask(u, userActor, {
+      taskId: coord.id,
+      botId: h.botB.id,
+      note: "Continue coordination on botB",
+    });
+    expect(handedOff.lastRunStatus).toBe("running");
+    expect(handedOff.queuedAt).toBeUndefined();
   });
 });

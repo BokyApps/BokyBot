@@ -685,7 +685,8 @@ describe("task recovery after a Hub restart", () => {
 
       const cur = w.task(task.id);
       expect(cur.state).toBe("working");
-      expect(cur.stallRecoveries).toBe(streak);
+      expect(cur.crashRecoveries).toBe(streak);
+      expect(cur.stallRecoveries).toBeUndefined();
       expect(cur.checkinCount).toBeUndefined();
       expect(cur.checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
       expect(cur.checkinAt).toBe(restartAt + BASE + expectedBackoff);
@@ -714,7 +715,8 @@ describe("task recovery after a Hub restart", () => {
     const slowRestartAt = w.now();
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).crashRecoveries).toBe(1);
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
     expect(w.task(task.id).checkinAt).toBe(slowRestartAt + BASE);
   });
 
@@ -746,7 +748,8 @@ describe("task recovery after a Hub restart", () => {
     svc = w.boot();
     svc.start();
     expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
-    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).crashRecoveries).toBe(1);
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
     w.advance(BASE);
     svc.tick();
     await Bun.sleep(0);
@@ -827,26 +830,26 @@ describe("task recovery after a Hub restart", () => {
       await w.crash(svc);
       svc = w.boot();
       svc.start();
-      expect(w.task(task.id).stallRecoveries).toBe(streak);
+      expect(w.task(task.id).crashRecoveries).toBe(streak);
       const dueAt = must(w.task(task.id).checkinAt, "dueAt");
       w.advance(dueAt - w.now());
       svc.tick();
       await Bun.sleep(0);
     }
-    expect(w.task(task.id).stallRecoveries).toBe(4);
+    expect(w.task(task.id).crashRecoveries).toBe(4);
     const runAfter4 = must(w.task(task.id).lastRunId, "run after 4");
 
     // Cancelled and denied tool results must NOT reset crash backoff even after min runtime.
     w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
     w.emitToolResult(svc, runAfter4, task.conversationId, "cancelled");
     w.emitToolResult(svc, runAfter4, task.conversationId, "denied");
-    expect(w.task(task.id).stallRecoveries).toBe(4);
+    expect(w.task(task.id).crashRecoveries).toBe(4);
 
     await w.crash(svc);
     let restartAt = w.now();
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(5);
+    expect(w.task(task.id).crashRecoveries).toBe(5);
     expect(w.task(task.id).checkinAt).toBe(restartAt + BASE + 300_000);
     w.advance(BASE + 300_000);
     svc.tick();
@@ -857,12 +860,12 @@ describe("task recovery after a Hub restart", () => {
     const run5 = must(w.task(task.id).lastRunId, "run 5");
     w.advance(5_000);
     w.emitToolResult(svc, run5, task.conversationId, "ok");
-    expect(w.task(task.id).stallRecoveries).toBe(5);
+    expect(w.task(task.id).crashRecoveries).toBe(5);
     await w.crash(svc);
     restartAt = w.now();
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(6);
+    expect(w.task(task.id).crashRecoveries).toBe(6);
     expect(w.task(task.id).checkinAt).toBe(restartAt + BASE + 300_000);
     w.advance(BASE + 300_000);
     svc.tick();
@@ -872,14 +875,14 @@ describe("task recovery after a Hub restart", () => {
     const run6 = must(w.task(task.id).lastRunId, "run 6");
     w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
     w.emitToolResult(svc, run6, task.conversationId, "ok");
-    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+    expect(w.task(task.id).crashRecoveries).toBeUndefined();
 
     // Next crash starts fresh at streak 1 (+0ms backoff).
     await w.crash(svc);
     restartAt = w.now();
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).crashRecoveries).toBe(1);
     expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
     w.advance(BASE);
     svc.tick();
@@ -890,7 +893,7 @@ describe("task recovery after a Hub restart", () => {
     await w.crash(svc);
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(2);
+    expect(w.task(task.id).crashRecoveries).toBe(2);
     w.advance(BASE + 30_000);
     svc.tick();
     await Bun.sleep(0);
@@ -899,13 +902,13 @@ describe("task recovery after a Hub restart", () => {
     w.emitToolResult(svc, run7, task.conversationId, "error", {
       notifyLive: false,
     });
-    expect(w.task(task.id).stallRecoveries).toBe(2);
+    expect(w.task(task.id).crashRecoveries).toBe(2);
 
     await w.crash(svc);
     restartAt = w.now();
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).crashRecoveries).toBe(1);
     expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
     w.advance(BASE);
     svc.tick();
@@ -915,7 +918,7 @@ describe("task recovery after a Hub restart", () => {
     await w.crash(svc);
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(2);
+    expect(w.task(task.id).crashRecoveries).toBe(2);
     w.advance(BASE + 30_000);
     svc.tick();
     await Bun.sleep(0);
@@ -931,7 +934,7 @@ describe("task recovery after a Hub restart", () => {
     });
     w.advance(RESTART_PROGRESS_MIN_RUNTIME_MS);
     w.emitToolResult(svc, childRun.id, task.conversationId, "ok");
-    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+    expect(w.task(task.id).crashRecoveries).toBeUndefined();
   });
 
   test("clean Hub shutdown mid-crash-loop clears backoff streak while preserving armed check-in, and subsequent crashes start fresh", async () => {
@@ -952,11 +955,11 @@ describe("task recovery after a Hub restart", () => {
       }
     }
     const armedCheckinAt = must(w.task(task.id).checkinAt, "armed checkinAt");
-    expect(w.task(task.id).stallRecoveries).toBe(4);
+    expect(w.task(task.id).crashRecoveries).toBe(4);
 
-    // Clean shutdown while waiting on armed check-in clears stallRecoveries but keeps checkinAt/checkinPrompt.
+    // Clean shutdown while waiting on armed check-in clears crashRecoveries but keeps checkinAt/checkinPrompt.
     await w.gracefulRestart(svc);
-    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+    expect(w.task(task.id).crashRecoveries).toBeUndefined();
     expect(w.task(task.id).checkinAt).toBe(armedCheckinAt);
     expect(w.task(task.id).checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
 
@@ -972,7 +975,7 @@ describe("task recovery after a Hub restart", () => {
     let restartAt = w.now();
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).crashRecoveries).toBe(1);
     expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
     w.advance(BASE);
     svc.tick();
@@ -982,7 +985,7 @@ describe("task recovery after a Hub restart", () => {
     restartAt = w.now();
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(2);
+    expect(w.task(task.id).crashRecoveries).toBe(2);
     expect(w.task(task.id).checkinAt).toBe(restartAt + BASE + 30_000);
     w.advance(BASE + 30_000);
     svc.tick();
@@ -990,20 +993,20 @@ describe("task recovery after a Hub restart", () => {
 
     // Clean shutdown while actively running also clears streak so next restart resumes at +0ms.
     await w.gracefulRestart(svc);
-    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+    expect(w.task(task.id).crashRecoveries).toBeUndefined();
     restartAt = w.now();
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+    expect(w.task(task.id).crashRecoveries).toBeUndefined();
     expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
   });
 
-  test("hub_restart crash backoff and silent stall_timeout recovery counters do not eat into each other", async () => {
+  test("hub_restart crash backoff and silent stall_timeout recovery counters stay strictly independent and report separately in task_inspect", async () => {
     const w = make();
     let svc = w.boot();
     const task = await w.createTask(svc, "Isolated counters");
 
-    // 4 rapid crashes -> stallRecoveries = 4.
+    // 4 rapid crashes -> crashRecoveries = 4, stallRecoveries = undefined.
     for (let streak = 1; streak <= 4; streak += 1) {
       await w.crash(svc);
       svc = w.boot();
@@ -1013,16 +1016,24 @@ describe("task recovery after a Hub restart", () => {
       svc.tick();
       await Bun.sleep(0);
     }
-    expect(w.task(task.id).stallRecoveries).toBe(4);
+    expect(w.task(task.id).crashRecoveries).toBe(4);
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
 
-    // Now the resumed run fails with stall_timeout: must still recover with prevStall = 0 -> 1!
+    // Now the resumed run fails with stall_timeout: stallRecoveries becomes 1 while crashRecoveries stays 4!
     const runAfterCrash = must(w.task(task.id).lastRunId, "run after crash");
     w.finishRun(svc, runAfterCrash, "failed", {
       code: "stall_timeout",
       message: "stalled",
     });
     expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).crashRecoveries).toBe(4);
     expect(w.task(task.id).checkinAt).toBeDefined();
+    expect(
+      svc.inspectTask(w.owner.user.id, { kind: "user" }, task.id),
+    ).toMatchObject({
+      stallRecoveries: 1,
+      crashRecoveries: 4,
+    });
 
     // Advance and fire stall recovery, then fail with stall_timeout again -> reaches MAX_TASK_STALL_RECOVERIES (2).
     w.advance(must(w.task(task.id).checkinAt, "stall checkinAt") - w.now());
@@ -1034,9 +1045,17 @@ describe("task recovery after a Hub restart", () => {
       message: "stalled again",
     });
     expect(w.task(task.id).stallRecoveries).toBe(MAX_TASK_STALL_RECOVERIES);
+    expect(w.task(task.id).crashRecoveries).toBe(4);
     expect(w.task(task.id).checkinAt).toBeDefined();
 
-    // Fire the 2nd stall recovery run, then hard-crash it: crash streak must start at 1 (+0ms), not 3!
+    // Clean shutdown clears ONLY crashRecoveries (0), preserving stallRecoveries (2)!
+    await w.gracefulRestart(svc);
+    expect(w.task(task.id).crashRecoveries).toBeUndefined();
+    expect(w.task(task.id).stallRecoveries).toBe(MAX_TASK_STALL_RECOVERIES);
+
+    // Fire the 2nd stall recovery run, then hard-crash it: crashRecoveries becomes 1 (+0ms) and MUST NOT wipe stallRecoveries (2)!
+    svc = w.boot();
+    svc.start();
     w.advance(must(w.task(task.id).checkinAt, "stall checkinAt 2") - w.now());
     svc.tick();
     await Bun.sleep(0);
@@ -1044,8 +1063,15 @@ describe("task recovery after a Hub restart", () => {
     const restartAt = w.now();
     svc = w.boot();
     svc.start();
-    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).crashRecoveries).toBe(1);
+    expect(w.task(task.id).stallRecoveries).toBe(MAX_TASK_STALL_RECOVERIES);
     expect(w.task(task.id).checkinAt).toBe(restartAt + BASE);
+    expect(
+      svc.inspectTask(w.owner.user.id, { kind: "user" }, task.id),
+    ).toMatchObject({
+      stallRecoveries: MAX_TASK_STALL_RECOVERIES,
+      crashRecoveries: 1,
+    });
   });
 
   test("the runtime watchdog recovers a working task whose run was lost, after the grace period", async () => {
@@ -1069,7 +1095,8 @@ describe("task recovery after a Hub restart", () => {
     expect(ended?.status).toBe("cancelled");
     expect(ended?.error?.code).toBe(HUB_RESTART_ERROR_CODE);
     expect(w.recoveryRuns()).toHaveLength(1);
-    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).crashRecoveries).toBe(1);
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
   });
 
   test("the watchdog leaves a task with a live run alone", async () => {
@@ -1212,7 +1239,7 @@ describe("task recovery after a Hub restart", () => {
     expect(w.task(restartedTask.id).checkinAt).toBe(keepAt);
   });
 
-  test("a succeeded turn resets stallRecoveries even when it scheduled another check-in", async () => {
+  test("a succeeded turn resets crashRecoveries even when it scheduled another check-in", async () => {
     const w = make();
     const first = w.boot();
     const task = await w.createTask(first, "Long healthy task");
@@ -1220,7 +1247,7 @@ describe("task recovery after a Hub restart", () => {
 
     const second = w.boot();
     second.start();
-    expect(w.task(task.id).stallRecoveries).toBe(1);
+    expect(w.task(task.id).crashRecoveries).toBe(1);
     w.advance(BASE);
     second.tick();
     await Bun.sleep(0);
@@ -1233,7 +1260,7 @@ describe("task recovery after a Hub restart", () => {
     w.finishRun(second, run2, "succeeded");
     expect(w.task(task.id).state).toBe("working");
     expect(w.task(task.id).checkinAt).toBeDefined();
-    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+    expect(w.task(task.id).crashRecoveries).toBeUndefined();
   });
 
   test("dueCheckins skips tasks waiting on an approval and archived bots never starve active tasks", async () => {

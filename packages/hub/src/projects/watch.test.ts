@@ -29,7 +29,9 @@ import {
   evaluateT3WatchPoll,
   evaluateTasksWatch,
   isReadOnlyWatchProbeCommand,
+  MAX_WATCH_POLLS,
   parseT3ThreadShowOutput,
+  stepWatchStallLadder,
   type WatchCommandOutput,
 } from "./watch.ts";
 
@@ -1150,6 +1152,324 @@ describe("TaskService deterministic watch integration & restart persistence", ()
       action: "wake",
       reason: "tasks_all_settled",
       taintedOutput: true,
+    });
+  });
+
+  test("evaluateT3WatchPoll and evaluateCommandWatchPoll enforce hard maxWaitAt and MAX_WATCH_POLLS deadlines after terminal checks", () => {
+    const t3State: TaskCheckinWatchState = {
+      version: 1,
+      spec: {
+        kind: "t3_thread",
+        deviceId: DEV_ID,
+        threadId: "mcp:deadline-1",
+        stallSeconds: 600,
+        maxNudges: 2,
+      },
+      pollIntervalMs: 60_000,
+      startedAt: T0,
+      maxWaitAt: T0 + 300_000,
+      pollCount: 1,
+      nudgesSent: 0,
+      totalNudgesSent: 0,
+      consecutiveProbeErrors: 0,
+    };
+    const runningSnap = {
+      threadId: "mcp:deadline-1",
+      status: "running",
+      activeRunId: "run:1",
+      itemCount: 5,
+      pendingRequestCount: 0,
+      waitingForInput: false,
+      settled: false,
+      archived: false,
+      error: null,
+      assistantMessages: ["Still working"],
+      latestAssistantText: "Still working",
+    };
+
+    // T3: wakes at now >= maxWaitAt instead of re-arming.
+    expect(
+      evaluateT3WatchPoll({
+        state: t3State,
+        snapshot: runningSnap,
+        now: T0 + 300_000,
+      }),
+    ).toMatchObject({ action: "wake", reason: "max_wait_expired" });
+
+    // T3: wakes at pollCount + 1 >= MAX_WATCH_POLLS even before maxWaitAt.
+    expect(
+      evaluateT3WatchPoll({
+        state: { ...t3State, pollCount: MAX_WATCH_POLLS - 1 },
+        snapshot: runningSnap,
+        now: T0 + 60_000,
+      }),
+    ).toMatchObject({ action: "wake", reason: "max_wait_expired" });
+
+    // T3: terminal/error checks still take priority over maxWaitAt deadline!
+    expect(
+      evaluateT3WatchPoll({
+        state: t3State,
+        snapshot: { ...runningSnap, status: "idle", activeRunId: null },
+        now: T0 + 300_000,
+      }),
+    ).toMatchObject({ action: "wake", reason: "completed" });
+
+    const cmdState: TaskCheckinWatchState = {
+      version: 1,
+      spec: {
+        kind: "command",
+        deviceId: DEV_ID,
+        command: "tail -n 20 /tmp/job.log",
+        doneRegex: "DONE",
+        errorRegex: "FATAL",
+      },
+      pollIntervalMs: 60_000,
+      startedAt: T0,
+      maxWaitAt: T0 + 300_000,
+      pollCount: 1,
+      nudgesSent: 0,
+      totalNudgesSent: 0,
+      consecutiveProbeErrors: 0,
+    };
+
+    // Command: wakes at now >= maxWaitAt instead of re-arming.
+    expect(
+      evaluateCommandWatchPoll({
+        state: cmdState,
+        output: "still building...",
+        exitCode: 0,
+        now: T0 + 300_000,
+      }),
+    ).toMatchObject({ action: "wake", reason: "max_wait_expired" });
+
+    // Command: wakes at pollCount + 1 >= MAX_WATCH_POLLS even before maxWaitAt.
+    expect(
+      evaluateCommandWatchPoll({
+        state: { ...cmdState, pollCount: MAX_WATCH_POLLS - 1 },
+        output: "still building...",
+        exitCode: 0,
+        now: T0 + 60_000,
+      }),
+    ).toMatchObject({ action: "wake", reason: "max_wait_expired" });
+
+    // Command: terminal errorRegex still takes priority over maxWaitAt deadline!
+    expect(
+      evaluateCommandWatchPoll({
+        state: cmdState,
+        output: "FATAL boom",
+        exitCode: 0,
+        now: T0 + 300_000,
+      }),
+    ).toMatchObject({ action: "wake", reason: "error_regex" });
+  });
+
+  test("legacy T3 watch (totalNudgesSent undefined, nudgesSent: 2) preserves cumulative nudge count across recovery and hits cumulative cap", () => {
+    const snap = (itemCount: number, assistantText: string) => ({
+      threadId: "mcp:legacy-cap",
+      status: "running",
+      activeRunId: "run:1",
+      itemCount,
+      pendingRequestCount: 0,
+      waitingForInput: false,
+      settled: false,
+      archived: false,
+      error: null,
+      assistantMessages: [assistantText],
+      latestAssistantText: assistantText,
+    });
+
+    // Legacy state with maxNudges: 1 -> maxCumulativeNudges = Math.max(1 * 2, 2) = 2,
+    // totalNudgesSent omitted (undefined), nudgesSent = 2!
+    const legacyState: TaskCheckinWatchState = {
+      version: 1,
+      spec: {
+        kind: "t3_thread",
+        deviceId: DEV_ID,
+        threadId: "mcp:legacy-cap",
+        stallSeconds: 600,
+        maxNudges: 1,
+      },
+      pollIntervalMs: 60_000,
+      startedAt: T0,
+      maxWaitAt: T0 + 3_600_000,
+      pollCount: 5,
+      nudgesSent: 2,
+      preNudgeItemCount: 4,
+      preNudgeAssistantHash: "old-hash",
+      lastNudgeAt: T0 + 300_000,
+      tailUnchangedSince: T0 + 60_000,
+      consecutiveProbeErrors: 0,
+    };
+
+    // Worker recovers (new assistant text + itemCount >= preNudgeItemCount + 2):
+    // nudgesSent resets to 0, but totalNudgesSent MUST be preserved as 2!
+    const recovered = evaluateT3WatchPoll({
+      state: legacyState,
+      snapshot: snap(7, "Resumed work"),
+      now: T0 + 400_000,
+    });
+    expect(recovered.action).toBe("rearm");
+    if (recovered.action !== "rearm") return;
+    expect(recovered.nextState.nudgesSent).toBe(0);
+    expect(recovered.nextState.totalNudgesSent).toBe(2);
+
+    // Worker stalls again for 10m -> MUST wake with stall_nudges_exhausted (cumulative cap 2 already reached)!
+    const stalledAgain = evaluateT3WatchPoll({
+      state: recovered.nextState,
+      snapshot: snap(7, "Resumed work"),
+      now: T0 + 400_000 + 600_000,
+    });
+    expect(stalledAgain).toMatchObject({
+      action: "wake",
+      reason: "stall_nudges_exhausted",
+    });
+  });
+
+  test("stepWatchStallLadder enforces stall window, cooldown, streak cap, and cumulative cap", () => {
+    const baseState: TaskCheckinWatchState = {
+      version: 1,
+      spec: {
+        kind: "command",
+        deviceId: DEV_ID,
+        command: "tail -n 20 /tmp/job.log",
+        stallSeconds: 600,
+        maxNudges: 2,
+        nudge: { kind: "t3_thread", threadId: "mcp:ladder-1" },
+      },
+      pollIntervalMs: 60_000,
+      startedAt: T0,
+      maxWaitAt: T0 + 3_600_000,
+      pollCount: 1,
+      tailUnchangedSince: T0,
+      nudgesSent: 0,
+      totalNudgesSent: 0,
+      consecutiveProbeErrors: 0,
+    };
+    const baseNext = (s: TaskCheckinWatchState, now: number) => ({
+      ...s,
+      pollCount: s.pollCount + 1,
+      lastPollAt: now,
+    });
+    const target = { kind: "t3_thread" as const, threadId: "mcp:ladder-1" };
+
+    // 1. Before stall window -> rearm.
+    const beforeStall = stepWatchStallLadder({
+      state: baseState,
+      baseNext: baseNext(baseState, T0 + 300_000),
+      now: T0 + 300_000,
+      stallMs: 600_000,
+      nudgeCooldownMs: 300_000,
+      maxNudges: 2,
+      maxCumulativeNudges: 4,
+      totalNudgesSent: 0,
+      target,
+      subject: "Watched command",
+      snippet: "tail",
+    });
+    expect(beforeStall.action).toBe("rearm");
+
+    // 2. At stall window -> nudge 1/2.
+    const nudge1 = stepWatchStallLadder({
+      state: baseState,
+      baseNext: baseNext(baseState, T0 + 600_000),
+      now: T0 + 600_000,
+      stallMs: 600_000,
+      nudgeCooldownMs: 300_000,
+      maxNudges: 2,
+      maxCumulativeNudges: 4,
+      totalNudgesSent: 0,
+      target,
+      subject: "Watched command",
+      snippet: "tail",
+    });
+    expect(nudge1).toMatchObject({ action: "nudge", attempt: 1, maxNudges: 2 });
+    if (nudge1.action !== "nudge") return;
+
+    // 3. Inside cooldown after nudge 1 -> rearm waiting for response.
+    const cooldownWait = stepWatchStallLadder({
+      state: nudge1.nextState,
+      baseNext: baseNext(nudge1.nextState, T0 + 720_000),
+      now: T0 + 720_000,
+      stallMs: 600_000,
+      nudgeCooldownMs: 300_000,
+      maxNudges: 2,
+      maxCumulativeNudges: 4,
+      totalNudgesSent: 1,
+      target,
+      subject: "Watched command",
+      snippet: "tail",
+    });
+    expect(cooldownWait.action).toBe("rearm");
+
+    // 4. Past cooldown -> nudge 2/2.
+    const nudge2 = stepWatchStallLadder({
+      state: nudge1.nextState,
+      baseNext: baseNext(nudge1.nextState, T0 + 900_000),
+      now: T0 + 900_000,
+      stallMs: 600_000,
+      nudgeCooldownMs: 300_000,
+      maxNudges: 2,
+      maxCumulativeNudges: 4,
+      totalNudgesSent: 1,
+      target,
+      subject: "Watched command",
+      snippet: "tail",
+    });
+    expect(nudge2).toMatchObject({ action: "nudge", attempt: 2, maxNudges: 2 });
+    if (nudge2.action !== "nudge") return;
+
+    // 5. Inside cooldown after final nudge 2/2 -> rearm (give worker time to respond!).
+    const cooldownAfterFinal = stepWatchStallLadder({
+      state: nudge2.nextState,
+      baseNext: baseNext(nudge2.nextState, T0 + 1_020_000),
+      now: T0 + 1_020_000,
+      stallMs: 600_000,
+      nudgeCooldownMs: 300_000,
+      maxNudges: 2,
+      maxCumulativeNudges: 4,
+      totalNudgesSent: 2,
+      target,
+      subject: "Watched command",
+      snippet: "tail",
+    });
+    expect(cooldownAfterFinal.action).toBe("rearm");
+
+    // 6. Past cooldown with streak cap reached -> wake stall_nudges_exhausted.
+    const exhausted = stepWatchStallLadder({
+      state: nudge2.nextState,
+      baseNext: baseNext(nudge2.nextState, T0 + 1_200_000),
+      now: T0 + 1_200_000,
+      stallMs: 600_000,
+      nudgeCooldownMs: 300_000,
+      maxNudges: 2,
+      maxCumulativeNudges: 4,
+      totalNudgesSent: 2,
+      target,
+      subject: "Watched command",
+      snippet: "tail",
+    });
+    expect(exhausted).toMatchObject({
+      action: "wake",
+      reason: "stall_nudges_exhausted",
+    });
+
+    // 7. Cumulative cap reached after prior recovery (nudgesSent = 0, totalNudgesSent = 4) -> wake immediately after stall window.
+    const cumulativeHit = stepWatchStallLadder({
+      state: { ...baseState, nudgesSent: 0, totalNudgesSent: 4 },
+      baseNext: baseNext(baseState, T0 + 600_000),
+      now: T0 + 600_000,
+      stallMs: 600_000,
+      nudgeCooldownMs: 300_000,
+      maxNudges: 2,
+      maxCumulativeNudges: 4,
+      totalNudgesSent: 4,
+      target,
+      subject: "Watched command",
+      snippet: "tail",
+    });
+    expect(cumulativeHit).toMatchObject({
+      action: "wake",
+      reason: "stall_nudges_exhausted",
     });
   });
 });

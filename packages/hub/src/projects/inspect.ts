@@ -90,6 +90,7 @@ export interface TaskInspection {
   settledAt?: string;
   scheduledAt?: string;
   stallRecoveries: number;
+  crashRecoveries: number;
   errorRecoveries: number;
   brainOverride?: string;
   activeBackupBrain?: string;
@@ -632,6 +633,7 @@ export function inspectTaskSnapshot(
       ? { scheduledAt: new Date(task.scheduledAt).toISOString() }
       : {}),
     stallRecoveries: task.stallRecoveries ?? 0,
+    crashRecoveries: task.crashRecoveries ?? 0,
     errorRecoveries: task.errorRecoveries ?? 0,
     ...(brainOverrideLabel ? { brainOverride: brainOverrideLabel } : {}),
     ...(activeBackupBrainLabel
