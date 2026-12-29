@@ -28,6 +28,7 @@ import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import type { PinnedFetch } from "../net/egress.ts";
 import type { Lookup } from "../providers/hosts.ts";
+import { shouldUseHubWebSearch } from "../providers/web-search.ts";
 import { GROK_NO_CREDITS } from "../runtimes/grok.ts";
 import type { Storage } from "../storage/index.ts";
 import { clipOutput, type HubTool, toolError } from "../tools/types.ts";
@@ -896,9 +897,19 @@ export function createCapabilities(options: {
       const rows = CapabilitySlot.options.flatMap((slot) => {
         if (
           slot === "web_search" &&
-          sources?.nativeWebSearch?.(bot) === true &&
-          !webSearchOverrideNative() &&
-          bot.capabilities?.web_search === undefined
+          !shouldUseHubWebSearch({
+            bot,
+            hubOverrideNative: webSearchOverrideNative(),
+            ...(sources?.nativeWebSearch
+              ? {
+                  runtimes: {
+                    get: () => ({
+                      nativeWebSearch: sources.nativeWebSearch?.(bot) === true,
+                    }),
+                  },
+                }
+              : {}),
+          })
         ) {
           return [
             "web_search: built-in native web search (use your native web search tool directly)",

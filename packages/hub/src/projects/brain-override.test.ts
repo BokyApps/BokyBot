@@ -1086,4 +1086,126 @@ describe("zero-secret task brain discovery", () => {
       });
     }
   });
+
+  test("unset bot effort never silently upgrades default:'none' or unknown-default models, and treats equal-rank same-family models as equal", () => {
+    const strictOff = { allowSubtaskModels: false, allowOtherBrains: false };
+
+    // Model with known default "none" (gpt-5.1): undefined -> minimal/low MUST require approval!
+    const gpt51Unset = {
+      kind: "api" as const,
+      providerId: OPENAI_ID,
+      model: "gpt-5.1",
+    };
+    expect(
+      classifyBrainOverrideDirection(gpt51Unset, {
+        ...gpt51Unset,
+        reasoning: "minimal",
+      }).kind,
+    ).toBe("upgrade");
+    expect(
+      evaluateTaskBrainGuardrail(
+        gpt51Unset,
+        { ...gpt51Unset, reasoning: "minimal" },
+        strictOff,
+      ).action,
+    ).toBe("require_approval");
+    expect(
+      classifyBrainOverrideDirection(gpt51Unset, {
+        ...gpt51Unset,
+        reasoning: "low",
+      }).kind,
+    ).toBe("upgrade");
+    expect(
+      evaluateTaskBrainGuardrail(
+        gpt51Unset,
+        { ...gpt51Unset, reasoning: "low" },
+        strictOff,
+      ).action,
+    ).toBe("require_approval");
+    expect(
+      classifyBrainOverrideDirection(gpt51Unset, {
+        ...gpt51Unset,
+        reasoning: "none",
+      }).kind,
+    ).toBe("same");
+
+    // Unknown-default model: undefined -> minimal/low requires approval; undefined -> none is "downgrade" (lower).
+    const unknownDefault = {
+      kind: "api" as const,
+      providerId: OPENAI_ID,
+      model: "vendor-mystery-model",
+    };
+    expect(
+      classifyBrainOverrideDirection(unknownDefault, {
+        ...unknownDefault,
+        reasoning: "minimal",
+      }).kind,
+    ).toBe("unknown_tier");
+    expect(
+      evaluateTaskBrainGuardrail(
+        unknownDefault,
+        { ...unknownDefault, reasoning: "minimal" },
+        strictOff,
+      ).action,
+    ).toBe("require_approval");
+    expect(
+      classifyBrainOverrideDirection(unknownDefault, {
+        ...unknownDefault,
+        reasoning: "low",
+      }).kind,
+    ).toBe("unknown_tier");
+    expect(
+      evaluateTaskBrainGuardrail(
+        unknownDefault,
+        { ...unknownDefault, reasoning: "low" },
+        strictOff,
+      ).action,
+    ).toBe("require_approval");
+    expect(
+      classifyBrainOverrideDirection(unknownDefault, {
+        ...unknownDefault,
+        reasoning: "none",
+      }).kind,
+    ).toBe("downgrade");
+    expect(
+      evaluateTaskBrainGuardrail(
+        unknownDefault,
+        { ...unknownDefault, reasoning: "none" },
+        strictOff,
+      ).action,
+    ).toBe("allow");
+
+    // Equal-rank same-family models (claude-sonnet-4-5 vs claude-sonnet-4-6) are treated as "equal":
+    // lower effort -> downgrade; same effort -> unknown_tier citing equal price.
+    const sonnet45High = {
+      kind: "harness" as const,
+      runtimeId: "claude-code" as const,
+      accountId: "default",
+      model: "claude-sonnet-4-5",
+      reasoning: "high",
+    };
+    const sonnet46Low = {
+      kind: "harness" as const,
+      runtimeId: "claude-code" as const,
+      accountId: "default",
+      model: "claude-sonnet-4-6",
+      reasoning: "low",
+    };
+    const sonnet46High = {
+      kind: "harness" as const,
+      runtimeId: "claude-code" as const,
+      accountId: "default",
+      model: "claude-sonnet-4-6",
+      reasoning: "high",
+    };
+    expect(classifyBrainOverrideDirection(sonnet45High, sonnet46Low).kind).toBe(
+      "downgrade",
+    );
+    const sameEffortDiffSonnet = classifyBrainOverrideDirection(
+      sonnet45High,
+      sonnet46High,
+    );
+    expect(sameEffortDiffSonnet.kind).toBe("unknown_tier");
+    expect(sameEffortDiffSonnet.reason).toContain("equal price");
+  });
 });

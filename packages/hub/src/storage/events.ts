@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { Event, type UserId } from "@bokybot/protocol";
+import { type ConversationId, Event, type UserId } from "@bokybot/protocol";
 import { StorageError } from "./errors.ts";
 import {
   atomically,
@@ -19,8 +19,12 @@ interface EventRow {
 }
 
 export type NewEvent = DistributiveOmit<Event, "seq">;
+export type DescribableEvent = DistributiveOmit<Event, "seq" | "ts">;
 
-function describeEvent(e: Event): { owner?: string; conversationId?: string } {
+export function describeEvent(e: DescribableEvent): {
+  owner?: UserId;
+  conversationId?: ConversationId;
+} {
   switch (e.type) {
     case "conversation.created":
     case "conversation.updated":
@@ -89,8 +93,29 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
       return e.data.conversationId !== undefined
         ? { conversationId: e.data.conversationId }
         : {};
-    default:
+    case "vault.changed":
+    case "vault.removed":
+    case "device.status":
+    case "device.updated":
+    case "device.deleted":
+    case "device.update":
+    case "desktop.updated":
+    case "runtime.login":
+    case "mcpServer.changed":
+    case "hub.settings.changed":
+    case "hub.update.changed":
+    case "user.approvalMode.changed":
+    case "approval.botDeviceMode.changed":
+    case "push.preferences.changed":
+    case "user.preferences.changed":
+    case "bot.deleted":
+    case "gateway.changed":
+    case "gateway.deleted":
       return {};
+    default: {
+      const _exhaustive: never = e;
+      return _exhaustive;
+    }
   }
 }
 
@@ -125,9 +150,17 @@ export function eventsRepo(db: Database) {
      WHERE user_id = ? AND seq > ? AND (? IS NULL OR seq <= ?) AND (? = 0 OR type != 'trace.step')
      ORDER BY seq LIMIT ?`,
   );
-  const qLatest = db.query<EventRow, [string, number, number, number]>(
+  const qLatest = db.query<EventRow, [string, number, number, number, number]>(
     `SELECT seq, ts, type, data FROM events
-     WHERE user_id = ? AND seq < ? AND (? = 0 OR type != 'trace.step')
+     WHERE user_id = ? AND seq > ? AND seq < ? AND (? = 0 OR type != 'trace.step')
+     ORDER BY seq DESC LIMIT ?`,
+  );
+  const qLatestRaw = db.query<
+    { seq: number; type: string; data: string },
+    [string, number, number, number, number]
+  >(
+    `SELECT seq, type, data FROM events
+     WHERE user_id = ? AND seq > ? AND seq < ? AND (? = 0 OR type != 'trace.step')
      ORDER BY seq DESC LIMIT ?`,
   );
   const qHeadSeq = db.query<{ last_seq: number }, [string]>(
@@ -209,6 +242,7 @@ export function eventsRepo(db: Database) {
     latest(
       userId: UserId,
       opts: {
+        after?: number;
         before?: number;
         limit?: number;
         excludeTraceSteps?: boolean;
@@ -217,11 +251,30 @@ export function eventsRepo(db: Database) {
       return qLatest
         .all(
           userId,
+          opts.after ?? 0,
           opts.before ?? Number.MAX_SAFE_INTEGER,
           opts.excludeTraceSteps ? 1 : 0,
           pageSize(opts.limit, 100, 10_000),
         )
         .map((r) => fromRow(userId, r));
+    },
+
+    latestRaw(
+      userId: UserId,
+      opts: {
+        after?: number;
+        before?: number;
+        limit?: number;
+        excludeTraceSteps?: boolean;
+      } = {},
+    ): Array<{ seq: number; type: string; data: string }> {
+      return qLatestRaw.all(
+        userId,
+        opts.after ?? 0,
+        opts.before ?? Number.MAX_SAFE_INTEGER,
+        opts.excludeTraceSteps ? 1 : 0,
+        pageSize(opts.limit, 100, 10_000),
+      );
     },
 
     purgeConversation(userId: UserId, conversationId: string): number {

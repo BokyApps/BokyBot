@@ -6,12 +6,15 @@ import {
   type Risk,
   safetyPresetPolicy,
 } from "@bokybot/protocol";
+import fc from "fast-check";
 import {
   approvalTier,
   decide,
+  type EffectiveDevicePolicy,
   stricterVerdict,
   tighten,
   type Verdict,
+  widensPolicy,
 } from "./policy.ts";
 
 const RISKS: Risk[] = ["read", "write", "exec", "destructive"];
@@ -222,5 +225,133 @@ describe("approvalTier", () => {
       const out = tighten(approvalPolicy(m), safetyPresetPolicy("cautious"));
       expect(approvalTier(out)).toBe("paranoid");
     }
+  });
+});
+
+describe("tighten monotonicity (4-level ordered gate + independent taintFallback)", () => {
+  test("exact counterexample: shrinking autoWhenTainted never downgrades human-only ask to ask_judge", () => {
+    const policy: DevicePolicy = {
+      read: "auto",
+      write: "ask",
+      exec: "ask",
+      destructive: "ask",
+      autoWhenTainted: ["write"],
+    };
+    const preset = approvalPolicy("auto");
+    const out = tighten(policy, preset);
+
+    expect(widensPolicy(policy, out)).toBe(false);
+    expect(widensPolicy(preset, out)).toBe(false);
+    expect(decide(out, "destructive", false)).toEqual({
+      decision: "ask",
+      reason: "policy",
+      judge: false,
+    });
+    expect(decide(out, "destructive", true)).toEqual({
+      decision: "ask",
+      reason: "policy",
+      judge: false,
+    });
+    expect(decide(out, "write", false)).toEqual({
+      decision: "ask",
+      reason: "policy",
+      judge: false,
+    });
+    expect(decide(out, "write", true)).toEqual({
+      decision: "ask",
+      reason: "policy",
+      judge: false,
+    });
+    expect(out.judge).toBeUndefined();
+  });
+
+  test("preserves human-only destructive ask alongside judge-reviewed taintFallback when tightening mixed policies", () => {
+    const policy: DevicePolicy = {
+      read: "auto",
+      write: "auto",
+      exec: "auto",
+      destructive: "ask",
+      autoWhenTainted: ["write", "exec"],
+    };
+    const preset = approvalPolicy("auto");
+    const out = tighten(policy, preset);
+
+    expect(widensPolicy(policy, out)).toBe(false);
+    expect(widensPolicy(preset, out)).toBe(false);
+    // Destructive remains strictly human-only (not downgraded to ask_judge).
+    expect(decide(out, "destructive", false)).toEqual({
+      decision: "ask",
+      reason: "policy",
+      judge: false,
+    });
+    expect(decide(out, "destructive", true)).toEqual({
+      decision: "ask",
+      reason: "policy",
+      judge: false,
+    });
+    // Tainted write/exec are tightened from allow to ask_judge via independent taintFallback.
+    expect(decide(out, "write", true)).toEqual({
+      decision: "ask",
+      reason: "tainted",
+      judge: true,
+    });
+    expect(decide(out, "exec", true)).toEqual({
+      decision: "ask",
+      reason: "tainted",
+      judge: true,
+    });
+  });
+
+  test("property test: tighten is strictly monotonic for all randomized policies and presets", () => {
+    const modeArb = fc.constantFrom<"auto" | "ask" | "deny">(
+      "auto",
+      "ask",
+      "deny",
+    );
+    const riskArb = fc.constantFrom<Risk>(
+      "read",
+      "write",
+      "exec",
+      "destructive",
+    );
+    const policyArb: fc.Arbitrary<EffectiveDevicePolicy> = fc.record(
+      {
+        read: modeArb,
+        write: modeArb,
+        exec: modeArb,
+        destructive: modeArb,
+        autoWhenTainted: fc.uniqueArray(riskArb, { maxLength: 4 }),
+        judge: fc.constantFrom(undefined, false, true),
+        taintFallback: fc.constantFrom(undefined, "ask_judge", "ask_human"),
+      },
+      {
+        requiredKeys: [
+          "read",
+          "write",
+          "exec",
+          "destructive",
+          "autoWhenTainted",
+        ],
+      },
+    );
+
+    fc.assert(
+      fc.property(
+        policyArb,
+        policyArb,
+        policyArb,
+        (policy, presetA, presetB) => {
+          const once = tighten(policy, presetA);
+          expect(widensPolicy(policy, once)).toBe(false);
+          expect(widensPolicy(presetA, once)).toBe(false);
+
+          const twice = tighten(once, presetB);
+          expect(widensPolicy(once, twice)).toBe(false);
+          expect(widensPolicy(policy, twice)).toBe(false);
+          expect(widensPolicy(presetB, twice)).toBe(false);
+        },
+      ),
+      { numRuns: 300 },
+    );
   });
 });

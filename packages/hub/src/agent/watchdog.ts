@@ -14,6 +14,9 @@ export const DEFAULT_MAX_STATIC_NUDGES = 2;
 export const LOOP_REPEAT_THRESHOLD = 3;
 export const ERROR_STORM_THRESHOLD = 4;
 
+/** Prefix shared by periodic Hub progress-check notes so idle/stall tracking never mistakes a watchdog check for worker progress. */
+export const WATCH_PROGRESS_CHECK_PREFIX = "Progress check after ";
+
 /** Prefix shared by all Hub-generated watchdog static nudges so tail hashing never mistakes a nudge for worker progress. */
 export const WATCH_NUDGE_PREFIX = "[BokyBot watchdog — ";
 
@@ -259,7 +262,7 @@ export function normalizeErrorSignature(text: string): string {
 export function isWatchdogNoteStep(step: TraceStep): boolean {
   return (
     step.kind === "note" &&
-    (step.text.startsWith("Progress check after ") ||
+    (step.text.startsWith(WATCH_PROGRESS_CHECK_PREFIX) ||
       step.text.startsWith(WATCH_NUDGE_PREFIX))
   );
 }

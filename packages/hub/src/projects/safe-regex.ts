@@ -9,6 +9,10 @@ export const MAX_WATCH_MATCH_CHARS = 16_384;
 const MAX_GROUP_DEPTH = 6;
 const MAX_QUANTIFIER_BOUND = 100;
 const MAX_UNBOUNDED_QUANTIFIERS = 2;
+const MAX_VARIABLE_QUANTIFIERS = 5;
+const MAX_BOUNDED_BRANCHING_PRODUCT = 256;
+const MAX_BRANCHING_WITH_ONE_UNBOUNDED = 128;
+const MAX_BRANCHING_WITH_TWO_UNBOUNDED = 8;
 
 export type SafeRegexValidation =
   | { ok: true; regex: RegExp }
@@ -17,6 +21,7 @@ export type SafeRegexValidation =
 interface GroupFrame {
   hasQuantifier: boolean;
   hasAlternation: boolean;
+  branches: number;
 }
 
 /**
@@ -48,6 +53,8 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
   let lastTokenWasQuantifier = false;
   let lastClosedGroup: GroupFrame | null = null;
   let unboundedQuantifierCount = 0;
+  let variableQuantifierCount = 0;
+  let boundedBranchingProduct = 1;
 
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
@@ -97,6 +104,13 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
             error: "Lookaround assertions are not allowed in watch regexes",
           };
         }
+        // Advance past non-capturing / flag group prefix `(?...:` so the `?`
+        // syntax marker is not miscounted as an optional quantifier.
+        let j = i + 2;
+        while (j < pattern.length && /[imsux-]+/.test(pattern[j] ?? "")) j++;
+        if (pattern[j] === ":") {
+          i = j;
+        }
       }
       if (stack.length >= MAX_GROUP_DEPTH) {
         return {
@@ -104,7 +118,7 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
           error: `Regex group nesting exceeds maximum depth of ${MAX_GROUP_DEPTH}`,
         };
       }
-      stack.push({ hasQuantifier: false, hasAlternation: false });
+      stack.push({ hasQuantifier: false, hasAlternation: false, branches: 1 });
       lastTokenWasQuantifier = false;
       lastClosedGroup = null;
       continue;
@@ -114,6 +128,15 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
       const closed = stack.pop();
       if (!closed) {
         return { ok: false, error: "Unmatched closing parenthesis in regex" };
+      }
+      if (closed.branches > 1) {
+        boundedBranchingProduct *= closed.branches;
+        if (boundedBranchingProduct > MAX_BOUNDED_BRANCHING_PRODUCT) {
+          return {
+            ok: false,
+            error: `Watch regex alternation branching exceeds maximum of ${MAX_BOUNDED_BRANCHING_PRODUCT}`,
+          };
+        }
       }
       const parent = stack.at(-1);
       if (parent) {
@@ -127,7 +150,10 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
 
     if (ch === "|") {
       const top = stack.at(-1);
-      if (top) top.hasAlternation = true;
+      if (top) {
+        top.hasAlternation = true;
+        top.branches += 1;
+      }
       lastTokenWasQuantifier = false;
       lastClosedGroup = null;
       continue;
@@ -151,6 +177,8 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
 
       let isRepeatingQuant = ch === "*" || ch === "+";
       let isUnbounded = ch === "*" || ch === "+";
+      let isVariableWidth = ch === "*" || ch === "+" || ch === "?";
+      let boundedSpan = ch === "?" ? 1 : 0;
       if (ch === "{") {
         const closeIdx = pattern.indexOf("}", i + 1);
         if (closeIdx === -1) {
@@ -187,6 +215,8 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
         }
         isRepeatingQuant = max > 1;
         isUnbounded = !Number.isFinite(max);
+        isVariableWidth = max > min;
+        boundedSpan = Number.isFinite(max) ? max - min : 0;
         i = closeIdx;
       }
 
@@ -200,20 +230,40 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
         }
       }
 
-      if (isRepeatingQuant) {
-        if (lastClosedGroup?.hasQuantifier) {
+      if (isVariableWidth) {
+        variableQuantifierCount++;
+        if (variableQuantifierCount > MAX_VARIABLE_QUANTIFIERS) {
           return {
             ok: false,
-            error: "Nested quantifiers are not allowed in watch regexes",
+            error: `Watch regex exceeds maximum of ${MAX_VARIABLE_QUANTIFIERS} variable-width quantifiers`,
           };
         }
-        if (lastClosedGroup?.hasAlternation) {
-          return {
-            ok: false,
-            error:
-              "Quantified alternation groups are not allowed in watch regexes",
-          };
+        if (!isUnbounded && boundedSpan > 0) {
+          boundedBranchingProduct *= boundedSpan + 1;
+          if (boundedBranchingProduct > MAX_BOUNDED_BRANCHING_PRODUCT) {
+            return {
+              ok: false,
+              error: `Watch regex bounded quantifier branching exceeds maximum of ${MAX_BOUNDED_BRANCHING_PRODUCT}`,
+            };
+          }
         }
+      }
+
+      if (isRepeatingQuant && lastClosedGroup?.hasQuantifier) {
+        return {
+          ok: false,
+          error: "Nested quantifiers are not allowed in watch regexes",
+        };
+      }
+      if (
+        (isRepeatingQuant || isVariableWidth) &&
+        lastClosedGroup?.hasAlternation
+      ) {
+        return {
+          ok: false,
+          error:
+            "Quantified alternation groups are not allowed in watch regexes",
+        };
       }
 
       // Mark ANY quantifier (including `?` and `{0,1}`) on the enclosing group so `(?:a?a?)+` is caught!
@@ -231,6 +281,32 @@ export function validateSafeRegex(pattern: string): SafeRegexValidation {
 
   if (inCharClass || stack.length > 0) {
     return { ok: false, error: "Unclosed group or character class in regex" };
+  }
+
+  // Enforce order-independent amplification caps when unbounded quantifiers combine
+  // with bounded variable-width quantifiers or alternation groups.
+  if (unboundedQuantifierCount >= 2) {
+    if (variableQuantifierCount > unboundedQuantifierCount) {
+      return {
+        ok: false,
+        error:
+          "Watch regex cannot combine 2 unbounded quantifiers with additional variable-width quantifiers",
+      };
+    }
+    if (boundedBranchingProduct > MAX_BRANCHING_WITH_TWO_UNBOUNDED) {
+      return {
+        ok: false,
+        error: `Watch regex branching with 2 unbounded quantifiers exceeds maximum of ${MAX_BRANCHING_WITH_TWO_UNBOUNDED}`,
+      };
+    }
+  } else if (
+    unboundedQuantifierCount === 1 &&
+    boundedBranchingProduct > MAX_BRANCHING_WITH_ONE_UNBOUNDED
+  ) {
+    return {
+      ok: false,
+      error: `Watch regex branching with an unbounded quantifier exceeds maximum of ${MAX_BRANCHING_WITH_ONE_UNBOUNDED}`,
+    };
   }
 
   try {

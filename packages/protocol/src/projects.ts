@@ -337,6 +337,7 @@ export const Task = z.object({
   checkinWatch: TaskCheckinWatchState.optional(),
   checkinCount: z.number().int().nonnegative().optional(),
   stallRecoveries: z.number().int().nonnegative().optional(),
+  crashRecoveries: z.number().int().nonnegative().optional(),
   errorRecoveries: z.number().int().nonnegative().optional(),
   brainOverride: BotBrain.optional(),
   activeBackupBrain: BotBrain.optional(),

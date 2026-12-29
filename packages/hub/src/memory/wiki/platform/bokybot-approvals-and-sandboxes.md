@@ -26,9 +26,12 @@ after outside content always goes to a person, never to the Approval brain.
 
 Keeping your wiki is never asked about: a bot adds, edits, and deletes its own user's
 unpinned wiki pages without an approval card, tainted or not (see [[bokybot-memory-and-wiki]]).
-Pinning or modifying a **pinned** page is refused during an outside-tainted run (so untrusted
-content cannot persist into the auto-loaded hot cache). That exemption clears no taint, so the
-run's next write or command is still judged as usual.
+Pinning, unpinning, modifying, or deleting a **pinned** page is refused during a tainted run
+(so untrusted content cannot persist into or remove pages from the auto-loaded hot cache).
+Auto-loaded pinned wiki pages keep run provenance at `config_only` rather than external taint,
+preserving the `<1ms` local-workspace fast path until outside content is actually read. That
+exemption clears no taint, so once outside content enters, the run's next write or command is
+judged as usual.
 
 ## Approval cards
 
@@ -55,7 +58,10 @@ All approval and bot-access controls live together under **Settings → Security
   `change_setting`, `change_power`) and `vault_ssh` (which reaches remote hosts outside the
   sandbox), which always follow the user's approval mode to prevent sandbox escape.
 - **Shared bots & member runs:** Member runs on shared bots always resolve to the stricter of
-  the user's mode and the bot owner's account default mode (`paranoid > auto > yolo`).
+  the user's mode and the bot owner's account default mode (`paranoid > auto > yolo`). Cross-user
+  calls on shared devices are clamped to at most **Auto** (never **Yolo**), and policy
+  tightening uses a strictly monotonic 4-level ordered gate (`auto < ask_judge < ask_human < deny`)
+  so tightening can never downgrade human-only approval to auto-judge.
 
 ## Auto mode: deterministic fast paths and the Approval brain
 
@@ -119,10 +125,14 @@ cards always require their consent card (see [[bokybot-vault]]).
 The Hub parses and classifies shell commands conservatively: deletions (`rm`, `rmdir`, `del`,
 `Remove-Item`, `shred`, `dd`, `mkfs`, `truncate`, `find -delete`, `rsync --delete`,
 `git clean`, `git reset --hard`), overwrites (`cp`, `mv`, `install`, `ln -f`, `>`,
-`sed -i`, `perl -pi`), nested shells or inline evals, and obfuscated or unparseable commands
-are elevated from `exec` to **destructive** (ordinary read-only commands, `>>` appends,
-`--help`/`--version`, `chmod`/`chown`, and container/service commands like `docker rm`,
-`docker compose down`, `podman`, and `systemctl` stay `exec`).
+`sed -i`, `perl -pi`), targets touching `.config` or shell RC files (`.bashrc`, `.zshrc`,
+`.profile`, `.bash_profile`), globbed or `-t`/`--target-directory` copy/move targets,
+`$TMPDIR` variable-tail expansions or `TMPDIR=` shadowing, nested shells or inline evals, and
+obfuscated or unparseable commands are elevated from `exec` to **destructive** (ordinary
+read-only commands, `>>` appends, `--help`/`--version`, `chmod`/`chown`, and container/service
+commands like `docker rm`, `docker compose down`, `podman`, and `systemctl` stay `exec`).
+Approval brain replies strictly validate trailing prose after `ALLOW`, and verdict cache keys
+include both the caller's declared risk and the active Approval brain model.
 
 A command that elevates (`sudo`, `doas`, `pkexec`, `su`) is **privileged**. Paranoid asks you
 every time (unless the device is marked **bot-only**); Auto sends it to the Approval brain;

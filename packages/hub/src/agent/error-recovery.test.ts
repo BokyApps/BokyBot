@@ -539,4 +539,97 @@ describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
     expect(prompt).not.toContain("<<<UNTRUSTED-");
     expect(prompt).toContain("[marker removed]");
   });
+
+  test("A -> B -> C backup failover terminates with null instead of ping-ponging B -> C -> B", () => {
+    const bot = makeBot({
+      brain: antigravityBrain,
+      backupBrain: claudeBackup,
+    });
+    const deps = {
+      defaultBackupBrain: () => apiBackup,
+      isOwner: () => true,
+      hasRuntime: () => true,
+      canUseApiBrain: () => true,
+    };
+
+    // Step 1: Primary A fails -> switches to per-bot backup B.
+    const first = resolveBackupBrainCandidate(
+      deps,
+      OWNER,
+      bot,
+      antigravityBrain,
+      [antigravityBrain],
+    );
+    expect(first).toEqual(claudeBackup);
+
+    // Step 2: Backup B fails -> skips A and B, switches to Hub default C.
+    const second = resolveBackupBrainCandidate(deps, OWNER, bot, claudeBackup, [
+      antigravityBrain,
+      claudeBackup,
+    ]);
+    expect(second).toEqual(apiBackup);
+
+    // Step 3: Backup C fails -> all candidates already tried, terminates cleanly (no B -> C -> B ping-pong).
+    const third = resolveBackupBrainCandidate(deps, OWNER, bot, apiBackup, [
+      antigravityBrain,
+      claudeBackup,
+      apiBackup,
+    ]);
+    expect(third).toBeNull();
+  });
+
+  test("classifyRunError does not let generic 'provider refused' shadow quota/billing/auth big errors", () => {
+    const shadowedQuota = classifyRunError({
+      status: "failed",
+      error: {
+        code: "http_error",
+        message:
+          "The provider refused this request: insufficient_quota (HTTP 402)",
+      },
+    });
+    expect(shadowedQuota.category).toBe("big_error");
+    expect(shadowedQuota.immediateBackupFailover).toBe(true);
+    expect(shadowedQuota.shouldResetSession).toBe(true);
+
+    const structuredQuotaRefused = classifyRunError({
+      status: "failed",
+      error: {
+        code: "quota_exceeded",
+        message: "The provider refused this request",
+      },
+    });
+    expect(structuredQuotaRefused.category).toBe("big_error");
+    expect(structuredQuotaRefused.immediateBackupFailover).toBe(true);
+
+    const shadowedAuth = classifyRunError({
+      status: "failed",
+      error: {
+        code: "http_error",
+        message: "The provider refused this request: HTTP 401 unauthorized",
+      },
+    });
+    expect(shadowedAuth.category).toBe("big_error");
+    expect(shadowedAuth.immediateBackupFailover).toBe(true);
+
+    // Plain provider refusal or content policy stays non_retryable.
+    expect(
+      classifyRunError({
+        status: "failed",
+        error: {
+          code: "http_error",
+          message: "The provider refused this request",
+        },
+      }).category,
+    ).toBe("non_retryable");
+    expect(
+      classifyRunError({
+        status: "failed",
+        error: {
+          code: "http_error",
+          message:
+            "The provider refused this request: content_policy violation",
+        },
+      }).category,
+    ).toBe("non_retryable");
+  });
 });

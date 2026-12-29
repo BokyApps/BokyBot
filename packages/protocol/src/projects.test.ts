@@ -69,8 +69,13 @@ describe("tasks protocol", () => {
         checkinPrompt: "Verify package install finished.",
         checkinCount: 2,
         stallRecoveries: 1,
+        crashRecoveries: 3,
       }),
-    ).toMatchObject({ checkinCount: 2, stallRecoveries: 1 });
+    ).toMatchObject({
+      checkinCount: 2,
+      stallRecoveries: 1,
+      crashRecoveries: 3,
+    });
 
     expect(TaskState.options).toEqual(["working", "settled"]);
     expect(TaskOutcome.options).toEqual(["completed", "not_completed"]);

@@ -101,7 +101,8 @@ test("a task run left running by a crashed Hub is swept and scheduled for recove
   expect(recovered?.state).toBe("working");
   expect(recovered?.lastRunStatus).toBe("cancelled");
   expect(recovered?.checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
-  expect(recovered?.stallRecoveries).toBe(1);
+  expect(recovered?.crashRecoveries).toBe(1);
+  expect(recovered?.stallRecoveries).toBeUndefined();
   expect(recovered?.checkinAt).toBeGreaterThan(Date.now());
 
   // A graceful close with nothing running leaves the scheduled recovery intact while
@@ -113,6 +114,7 @@ test("a task run left running by a crashed Hub is swept and scheduled for recove
   const kept = tasksRepo(after.db).get(BOOTSTRAP_USER_ID, task.id);
   expect(kept?.checkinAt).toBe(recovered?.checkinAt);
   expect(kept?.checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
+  expect(kept?.crashRecoveries).toBeUndefined();
   expect(kept?.stallRecoveries).toBeUndefined();
 });
 
@@ -238,7 +240,8 @@ test("assembled Hub applies bounded crash backoff across multiple crashes, reset
   cleanups.push(() => (hub2Closed ? undefined : hub2.close()));
   hub2.projects.start();
   const afterCrash1 = hub2.projects.repo.get(BOOTSTRAP_USER_ID, task.id);
-  expect(afterCrash1?.stallRecoveries).toBe(1);
+  expect(afterCrash1?.crashRecoveries).toBe(1);
+  expect(afterCrash1?.stallRecoveries).toBeUndefined();
   expect(afterCrash1?.checkinAt).toBe(nowMs + STARTUP_RECOVERY_BASE_DELAY_MS);
   expect(afterCrash1?.checkinCount).toBeUndefined();
 
@@ -274,7 +277,8 @@ test("assembled Hub applies bounded crash backoff across multiple crashes, reset
   cleanups.push(() => (hub3Closed ? undefined : hub3.close()));
   hub3.projects.start();
   const afterCrash2 = hub3.projects.repo.get(BOOTSTRAP_USER_ID, task.id);
-  expect(afterCrash2?.stallRecoveries).toBe(2);
+  expect(afterCrash2?.crashRecoveries).toBe(2);
+  expect(afterCrash2?.stallRecoveries).toBeUndefined();
   expect(afterCrash2?.checkinAt).toBe(
     nowMs + STARTUP_RECOVERY_BASE_DELAY_MS + RESTART_CRASH_BACKOFF_MS[0],
   );
@@ -287,6 +291,7 @@ test("assembled Hub applies bounded crash backoff across multiple crashes, reset
   await Bun.sleep(20);
   const afterTool = hub3.projects.repo.get(BOOTSTRAP_USER_ID, task.id);
   expect(afterTool?.lastRunStatus).toBe("running");
+  expect(afterTool?.crashRecoveries).toBeUndefined();
   expect(afterTool?.stallRecoveries).toBeUndefined();
 
   // Graceful shutdown of hub3 while run is active, followed by 4 consecutive graceful restarts:
@@ -309,6 +314,7 @@ test("assembled Hub applies bounded crash backoff across multiple crashes, reset
     expect(resumed?.state).toBe("working");
     expect(resumed?.checkinPrompt).toBe(RESTART_RECOVERY_PROMPT);
     expect(resumed?.checkinAt).toBe(nowMs + STARTUP_RECOVERY_BASE_DELAY_MS);
+    expect(resumed?.crashRecoveries).toBeUndefined();
     expect(resumed?.stallRecoveries).toBeUndefined();
     expect(resumed?.checkinCount).toBeUndefined();
 

@@ -81,6 +81,49 @@ function trimBlankTail(
   return out;
 }
 
+function trimBlankLines(text: string): string {
+  const trimmed = text
+    .replace(/^(?:[ \t]*\n)+/, "")
+    .replace(/(?:\n[ \t]*)+$/, "");
+  return trimmed.trim() ? trimmed : "";
+}
+
+interface FenceState {
+  char: "`" | "~" | null;
+  len: number;
+}
+
+function stepFenceState(line: string, state: FenceState): boolean {
+  if (state.char !== null) {
+    const token = FENCE_CLOSE_RE.exec(line)?.[1];
+    if (token?.[0] === state.char && token.length >= state.len) {
+      state.char = null;
+      state.len = 0;
+    }
+    return true;
+  }
+  const open = FENCE_OPEN_RE.exec(line)?.[1];
+  if (
+    open &&
+    (open[0] === "~" ||
+      !line.slice(line.indexOf(open) + open.length).includes("`"))
+  ) {
+    state.char = open[0] as "`" | "~";
+    state.len = open.length;
+    return true;
+  }
+  return false;
+}
+
+function closeUnclosedFence(text: string): string {
+  const state: FenceState = { char: null, len: 0 };
+  for (const line of text.split("\n")) {
+    stepFenceState(line, state);
+  }
+  if (state.char === null) return text;
+  return `${text}\n${state.char.repeat(state.len)}`;
+}
+
 export function parseSections(body: string): ParsedSections {
   const normalized = body.replace(/\r\n?/g, "\n");
   if (!normalized) return { preamble: "", sections: [] };
@@ -89,29 +132,11 @@ export function parseSections(body: string): ParsedSections {
   ).split("\n");
 
   const headings: { index: number; heading: string }[] = [];
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
+  const fence: FenceState = { char: null, len: 0 };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    if (fenceChar !== null) {
-      const token = FENCE_CLOSE_RE.exec(line)?.[1];
-      if (token?.[0] === fenceChar && token.length >= fenceLen) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
-      continue;
-    }
-    const open = FENCE_OPEN_RE.exec(line)?.[1];
-    if (
-      open &&
-      (open[0] === "~" ||
-        !line.slice(line.indexOf(open) + open.length).includes("`"))
-    ) {
-      fenceChar = open[0] as "`" | "~";
-      fenceLen = open.length;
-      continue;
-    }
+    if (stepFenceState(line, fence)) continue;
     const h2 = H2_RE.exec(line)?.[1];
     if (h2) headings.push({ index: i, heading: h2.trim() });
   }
@@ -132,7 +157,7 @@ export function parseSections(body: string): ParsedSections {
     return {
       heading: cur.heading,
       raw,
-      content: bodyLines.join("\n").trim(),
+      content: trimBlankLines(bodyLines.join("\n")),
       startLine: cur.index + 1,
       endLine: endIdx,
       chars: raw.length,
@@ -212,10 +237,8 @@ export function selectSections(
 }
 
 function cleanPatchContent(rawContent: string, targetHeading: string): string {
-  const trim = (t: string) =>
-    t.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
-  let text = trim(rawContent.replace(/\r\n?/g, "\n"));
-  if (!text.trim()) return "";
+  let text = trimBlankLines(rawContent.replace(/\r\n?/g, "\n"));
+  if (!text) return "";
   const lines = text.split("\n");
   const h2 = H2_RE.exec(lines[0] ?? "")?.[1];
   if (h2) {
@@ -224,11 +247,11 @@ function cleanPatchContent(rawContent: string, targetHeading: string): string {
       h2.trim().toLowerCase() === targetHeading.trim().toLowerCase() ||
       (norm.length > 0 && normalizeHeading(h2) === norm)
     ) {
-      text = trim(lines.slice(1).join("\n"));
-      if (!text.trim()) return "";
+      text = trimBlankLines(lines.slice(1).join("\n"));
+      if (!text) return "";
     }
   }
-  return text;
+  return closeUnclosedFence(text);
 }
 
 export function patchMarkdownSection(

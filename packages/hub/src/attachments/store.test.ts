@@ -1128,4 +1128,10 @@ describe("OB-47: a person's uploads", () => {
       readFileSync(strictStore.fileFor(saved.id)).equals(corruptStored),
     ).toBe(true);
   });
+
+  test("sniffs raw ADTS .aac uploads as audio/aac without breaking MP3 sync detection", () => {
+    const adtsAac = new Uint8Array([0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc]);
+    expect(attachmentMediaType(adtsAac)).toBe("audio/aac");
+    expect(uploadMediaType(adtsAac, "voice.aac")).toBe("audio/aac");
+  });
 });

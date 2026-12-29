@@ -556,8 +556,11 @@ export function createToolExecutionPipeline(
     }
     state.markTainted(carried);
     recordRunTaintProvenance(runId, {
+      origin: state.taintOrigin,
+      sources: state.taintSources,
       tainted: state.tainted,
       externalTaint: state.externalTaint,
+      active: true,
     });
     ctx.putStep({ ...step, endedAt: now() });
 
@@ -875,8 +878,11 @@ export function createToolExecutionPipeline(
       decision = { decision: "allow" };
     } else {
       recordRunTaintProvenance(runId, {
+        origin: state.taintOrigin,
+        sources: state.taintSources,
         tainted: state.tainted,
         externalTaint: state.externalTaint,
+        active: true,
       });
       const authStartedAt = now();
       try {
@@ -1632,9 +1638,12 @@ export function createToolExecutionPipeline(
       state.markTainted([sourceOf(spec.name)]);
     }
     recordRunTaintProvenance(runId, {
+      origin: state.taintOrigin,
+      sources: state.taintSources,
       tainted: state.tainted,
       externalTaint: state.externalTaint,
       wroteInRun: wroteFile,
+      active: true,
     });
     const rawGroundingNote =
       cuCtx && postGroundOpts && result.status === "ok"

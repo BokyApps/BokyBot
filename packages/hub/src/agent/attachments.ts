@@ -9,6 +9,7 @@ import {
 } from "../attachments/store.ts";
 import { MAX_TRANSCRIBE_BYTES } from "../capabilities/transcribe-limits.ts";
 import {
+  ALL_AUDIO_MEDIA_TYPES,
   type AudioInputCapability,
   DEFAULT_MAX_NATIVE_AUDIO_BYTES,
   NO_AUDIO_INPUT,
@@ -20,6 +21,7 @@ export type AudioFallbackReason =
   | "no_stt"
   | "stt_failed"
   | "too_large_for_stt"
+  | "unavailable"
   | "already_transcribed";
 
 export interface LoadedAttachment {
@@ -69,13 +71,8 @@ const IMAGE_TYPES = new Set([
   "image/webp",
   "image/gif",
 ]);
-export const AUDIO_ATTACHMENT_TYPES: ReadonlySet<string> = new Set([
-  "audio/mpeg",
-  "audio/wav",
-  "audio/ogg",
-  "audio/webm",
-  "audio/mp4",
-]);
+export const AUDIO_ATTACHMENT_TYPES: ReadonlySet<string> =
+  ALL_AUDIO_MEDIA_TYPES;
 const LABEL_WS_RE = /[\r\n\t]+/g;
 const MAX_AUDIO_LOAD_BYTES = Math.max(
   DEFAULT_MAX_NATIVE_AUDIO_BYTES,
@@ -306,7 +303,14 @@ export async function resolveAudioAttachments(
       one.audioFallback = "no_stt";
       continue;
     }
-    if (!rawBytes || rawBytes.byteLength > MAX_TRANSCRIBE_BYTES) {
+    if (!rawBytes || rawBytes.byteLength === 0) {
+      one.audioFallback =
+        !rawBytes && one.meta.size > MAX_TRANSCRIBE_BYTES
+          ? "too_large_for_stt"
+          : "unavailable";
+      continue;
+    }
+    if (rawBytes.byteLength > MAX_TRANSCRIBE_BYTES) {
       one.audioFallback = "too_large_for_stt";
       continue;
     }
@@ -375,6 +379,10 @@ export function attachmentSection(
       } else if (one.audioFallback === "too_large_for_stt") {
         lines.push(
           `Attached audio "${name}" (${one.meta.mediaType}, ${one.meta.size} bytes): this brain does not support native audio input, and this clip is too large for Speech-to-text fallback.`,
+        );
+      } else if (one.audioFallback === "unavailable") {
+        lines.push(
+          `Attached audio "${name}" (${one.meta.mediaType}, ${one.meta.size} bytes): unavailable (missing or empty audio file).`,
         );
       } else if (one.audioFallback === "stt_failed") {
         lines.push(

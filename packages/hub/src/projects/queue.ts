@@ -11,16 +11,22 @@ export const TASK_QUEUE_RETRY_MAX_MS = 30_000;
 export interface TaskLaneCaps {
   /** Hub-wide maximum number of active background tasks across all bots. */
   readonly maxConcurrent: number;
-  /** Maximum number of active non-quick (`normal` + `long`) tasks so quick wins keep reserved fast-lane slots. */
+  /** Dedicated slot(s) reserved for waking coordinator tasks so worker saturation never deadlocks child orchestration. */
+  readonly coordinatorReserve: number;
+  /** Maximum number of active non-coordinator worker tasks (`maxConcurrent - coordinatorReserve`). */
+  readonly maxWorkers: number;
+  /** Maximum number of active non-quick (`normal` + `long`) worker tasks so quick wins keep reserved fast-lane slots. */
   readonly maxNonQuick: number;
-  /** Maximum number of active `long` tasks so slow long-horizon work never starves quick or normal tasks. */
+  /** Maximum number of active `long` worker tasks so slow long-horizon work never starves quick or normal tasks. */
   readonly maxLong: number;
-  /** Dedicated fast-lane slots reserved for `quick` tasks (`maxConcurrent - maxNonQuick`). */
+  /** Dedicated fast-lane slots reserved for `quick` worker tasks (`maxWorkers - maxNonQuick`). */
   readonly quickReserve: number;
 }
 
 export interface ActiveSlotCounts {
   total: number;
+  workers: number;
+  coordinators: number;
   nonQuick: number;
   long: number;
 }
@@ -28,7 +34,7 @@ export interface ActiveSlotCounts {
 export interface QueuedRankable {
   readonly id: TaskId;
   readonly lane?: TaskLane | undefined;
-  readonly isCoordinator?: boolean | undefined;
+  readonly isCoordinator: boolean;
   readonly queuedAt: number;
   readonly createdAt: number;
 }
@@ -83,17 +89,27 @@ export function computeLaneCaps(
     1,
     Math.min(MAX_CONCURRENT_TASKS_LIMIT, Math.trunc(maxConcurrent)),
   );
+  const coordinatorReserve = total >= 2 ? 1 : 0;
+  const maxWorkers = total - coordinatorReserve;
   const defaultReserve =
-    total >= 5 ? Math.max(1, Math.floor(total / 4)) : total >= 3 ? 1 : 0;
+    maxWorkers >= 5
+      ? Math.max(1, Math.floor(maxWorkers / 4))
+      : maxWorkers >= 3
+        ? 1
+        : 0;
   const rawReserve =
     overrides?.quickReserve !== undefined &&
     Number.isFinite(overrides.quickReserve)
       ? Math.trunc(overrides.quickReserve)
       : defaultReserve;
-  const quickReserve = Math.max(0, Math.min(total - 1, rawReserve));
-  const maxNonQuick = Math.max(1, total - quickReserve);
+  const quickReserve = Math.max(0, Math.min(maxWorkers - 1, rawReserve));
+  const maxNonQuick = Math.max(1, maxWorkers - quickReserve);
   const defaultMaxLong =
-    total <= 1 ? 1 : total <= 3 ? 1 : Math.max(1, Math.floor(total / 2));
+    maxWorkers <= 1
+      ? 1
+      : maxWorkers <= 3
+        ? 1
+        : Math.max(1, Math.floor(maxWorkers / 2));
   const rawMaxLong =
     overrides?.maxLong !== undefined && Number.isFinite(overrides.maxLong)
       ? Math.trunc(overrides.maxLong)
@@ -101,6 +117,8 @@ export function computeLaneCaps(
   const maxLong = Math.max(1, Math.min(maxNonQuick, rawMaxLong));
   return {
     maxConcurrent: total,
+    coordinatorReserve,
+    maxWorkers,
     maxNonQuick,
     maxLong,
     quickReserve,
@@ -134,14 +152,25 @@ export function classifyTaskLane(input: {
   return "normal";
 }
 
+export function createActiveSlotCounts(): ActiveSlotCounts {
+  return {
+    total: 0,
+    workers: 0,
+    coordinators: 0,
+    nonQuick: 0,
+    long: 0,
+  };
+}
+
 export function canLaneStart(
   lane: TaskLane,
   active: Readonly<ActiveSlotCounts>,
   caps: Readonly<TaskLaneCaps>,
-  isCoordinator = false,
+  isCoordinator: boolean,
 ): boolean {
   if (active.total >= caps.maxConcurrent) return false;
   if (isCoordinator) return true;
+  if (active.workers >= caps.maxWorkers) return false;
   if (lane === "quick") return true;
   if (active.nonQuick >= caps.maxNonQuick) return false;
   if (lane === "normal") return true;
@@ -151,10 +180,43 @@ export function canLaneStart(
 export function recordActiveLane(
   active: ActiveSlotCounts,
   lane: TaskLane,
+  isCoordinator: boolean,
 ): void {
   active.total += 1;
+  if (isCoordinator) {
+    active.coordinators += 1;
+    return;
+  }
+  active.workers += 1;
   if (lane !== "quick") active.nonQuick += 1;
   if (lane === "long") active.long += 1;
+}
+
+/**
+ * Exact integer-scaled priority (`base * step + waitedMs * TASK_QUEUE_AGING_POINTS_PER_STEP`)
+ * so `compareQueuedTasks` defines a strict weak ordering without float rounding or epsilon drift.
+ */
+function scaledQueuePriority(
+  item: QueuedRankable,
+  now: number,
+  agingStepMs = TASK_QUEUE_AGING_STEP_MS,
+): bigint {
+  const base = BigInt(
+    item.isCoordinator
+      ? COORDINATOR_BASE_PRIORITY
+      : LANE_BASE_PRIORITY[effectiveTaskLane(item)],
+  );
+  const safeNow = Number.isFinite(now) ? Math.trunc(now) : 0;
+  const safeQueuedAt = Number.isFinite(item.queuedAt)
+    ? Math.trunc(item.queuedAt)
+    : 0;
+  const waitedMs = BigInt(Math.max(0, safeNow - safeQueuedAt));
+  const step = BigInt(
+    Number.isFinite(agingStepMs)
+      ? Math.max(1, Math.trunc(agingStepMs))
+      : TASK_QUEUE_AGING_STEP_MS,
+  );
+  return base * step + waitedMs * BigInt(TASK_QUEUE_AGING_POINTS_PER_STEP);
 }
 
 /**
@@ -183,12 +245,11 @@ export function compareQueuedTasks(
   now: number,
   agingStepMs = TASK_QUEUE_AGING_STEP_MS,
 ): number {
-  const prioDiff =
-    effectiveQueuePriority(b, now, agingStepMs) -
-    effectiveQueuePriority(a, now, agingStepMs);
-  if (Math.abs(prioDiff) > 1e-9) return prioDiff > 0 ? 1 : -1;
-  if (a.queuedAt !== b.queuedAt) return a.queuedAt - b.queuedAt;
-  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+  const prioA = scaledQueuePriority(a, now, agingStepMs);
+  const prioB = scaledQueuePriority(b, now, agingStepMs);
+  if (prioA !== prioB) return prioB > prioA ? 1 : -1;
+  if (a.queuedAt !== b.queuedAt) return a.queuedAt < b.queuedAt ? -1 : 1;
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 

@@ -51,6 +51,28 @@ interface RunRow {
   finished_at: number | null;
 }
 
+export interface ConversationUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  reasoningTokens: number;
+  costUsd: number;
+  hasCostUsd: boolean;
+  hasUnpriced: boolean;
+}
+
+interface ConversationUsageRow {
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cache_write_input_tokens: number;
+  reasoning_tokens: number;
+  cost_usd: number;
+  has_cost_usd: number | null;
+  has_unpriced: number | null;
+}
+
 export type NewRun = Omit<Input<typeof Run>, "id" | "userId"> & { id: RunId };
 export type RunPatch = Patch<
   Run,
@@ -155,6 +177,48 @@ export function runsRepo(db: Database) {
   );
   const qDeleteForBot = db.query<void, [string]>(
     "DELETE FROM runs WHERE bot_id = ?",
+  );
+  const qConversationUsage = db.query<ConversationUsageRow, [string, string]>(
+    `SELECT
+       COALESCE(SUM(CAST(COALESCE(json_extract(usage, '$.inputTokens'), 0) AS INTEGER)), 0) AS input_tokens,
+       COALESCE(SUM(CAST(COALESCE(json_extract(usage, '$.outputTokens'), 0) AS INTEGER)), 0) AS output_tokens,
+       COALESCE(SUM(CAST(COALESCE(json_extract(usage, '$.cachedInputTokens'), 0) AS INTEGER)), 0) AS cached_input_tokens,
+       COALESCE(SUM(CAST(COALESCE(json_extract(usage, '$.cacheWriteInputTokens'), 0) AS INTEGER)), 0) AS cache_write_input_tokens,
+       COALESCE(SUM(CAST(COALESCE(json_extract(usage, '$.reasoningTokens'), 0) AS INTEGER)), 0) AS reasoning_tokens,
+       COALESCE(SUM(
+         CASE
+           WHEN json_type(usage, '$.costUsd') IN ('integer', 'real')
+             AND CAST(json_extract(usage, '$.costUsd') AS REAL) >= 0
+           THEN CAST(json_extract(usage, '$.costUsd') AS REAL)
+           ELSE 0
+         END
+       ), 0) AS cost_usd,
+       MAX(
+         CASE
+           WHEN json_type(usage, '$.costUsd') IN ('integer', 'real')
+             AND CAST(json_extract(usage, '$.costUsd') AS REAL) >= 0
+           THEN 1
+           ELSE 0
+         END
+       ) AS has_cost_usd,
+       MAX(
+         CASE
+           WHEN (
+             CAST(COALESCE(json_extract(usage, '$.inputTokens'), 0) AS INTEGER) +
+             CAST(COALESCE(json_extract(usage, '$.outputTokens'), 0) AS INTEGER)
+           ) > 0
+             AND NOT (
+               json_type(usage, '$.costUsd') IN ('integer', 'real')
+               AND CAST(json_extract(usage, '$.costUsd') AS REAL) >= 0
+             )
+           THEN 1
+           ELSE 0
+         END
+       ) AS has_unpriced
+     FROM runs
+     WHERE user_id = ?
+       AND conversation_id = ?
+       AND usage IS NOT NULL`,
   );
 
   const runArgs = (r: Run): Bind[] => [
@@ -385,6 +449,23 @@ export function runsRepo(db: Database) {
 
     deleteForBot(botId: BotId): number {
       return qDeleteForBot.run(botId).changes;
+    },
+
+    summarizeConversationUsage(
+      userId: UserId,
+      conversationId: ConversationId,
+    ): ConversationUsageSummary {
+      const row = qConversationUsage.get(userId, conversationId);
+      return {
+        inputTokens: row?.input_tokens ?? 0,
+        outputTokens: row?.output_tokens ?? 0,
+        cachedInputTokens: row?.cached_input_tokens ?? 0,
+        cacheWriteInputTokens: row?.cache_write_input_tokens ?? 0,
+        reasoningTokens: row?.reasoning_tokens ?? 0,
+        costUsd: row?.cost_usd ?? 0,
+        hasCostUsd: row?.has_cost_usd === 1,
+        hasUnpriced: row?.has_unpriced === 1,
+      };
     },
   };
 }

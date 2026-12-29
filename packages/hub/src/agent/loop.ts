@@ -55,7 +55,11 @@ import { harnessOf, waitForRuntimeLimit } from "./harness/helpers.ts";
 import { buildHarnessCallBridge, executeRuntime } from "./harness/runner.ts";
 import { LIST_BOTS_TOOL } from "./list-bots.ts";
 import { buildSystemPrompt } from "./prompt.ts";
-import { emailDescended, isRoutineOriginatedRun } from "./provenance.ts";
+import {
+  emailDescended,
+  isRoutineOriginatedRun,
+  recordRunTaintProvenance,
+} from "./provenance.ts";
 import { createRunAccess } from "./runs/access.ts";
 import { createChatCoordinator } from "./runs/chat.ts";
 import { executeApiConversation } from "./runs/converse.ts";
@@ -545,6 +549,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             : {}),
       },
       onTaint: (sources) => {
+        recordRunTaintProvenance(runId, {
+          origin: state.taintOrigin,
+          sources,
+          tainted: state.tainted,
+          externalTaint: state.externalTaint,
+          active: true,
+        });
         stream.commit((emit) => {
           const updated = storage.runs.update(userId, runId, {
             tainted: true,
@@ -555,6 +566,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         });
       },
     });
+    if (state.tainted) {
+      recordRunTaintProvenance(runId, {
+        origin: state.taintOrigin,
+        sources: state.taintSources,
+        tainted: state.tainted,
+        externalTaint: state.externalTaint,
+        active: true,
+      });
+    }
 
     const convTask = !delegation
       ? (options.taskForConversation?.(userId, conversationId) ?? undefined)
@@ -597,7 +617,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             });
           }
         }
-        const botPrimary = effectivePrimaryBrain(bot);
+        const botPrimary = effectivePrimaryBrain(
+          bot,
+          options.resolvePresetBrain,
+        );
         if (
           norm.kind === "harness" &&
           (botPrimary === undefined ||
@@ -1312,7 +1335,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     // Interactive / non-task runs: bounded in-run self-healing retry (max 1) + automatic Backup Brain failover (max 1).
     let currentBot = initialBot;
     let currentBrainOverride: BotBrain | undefined;
-    let currentBrain = effectivePrimaryBrain(currentBot);
+    let currentBrain = effectivePrimaryBrain(
+      currentBot,
+      options.resolvePresetBrain,
+    );
+    const triedBrains: BotBrain[] = [];
     let primaryRetries = 0;
     let usedBackup = false;
     let resetSession = false;
@@ -1405,7 +1432,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       }
 
       if (!usedBackup && options.resolveBackupBrain) {
-        const backup = options.resolveBackupBrain(userId, bot, currentBrain);
+        if (currentBrain) triedBrains.push(currentBrain);
+        const backup = options.resolveBackupBrain(
+          userId,
+          bot,
+          currentBrain,
+          triedBrains,
+        );
         if (backup) {
           const apiUsable =
             backup.kind !== "api" ||

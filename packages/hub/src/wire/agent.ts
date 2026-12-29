@@ -318,6 +318,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     userId: UserId,
     bot: Bot,
     currentBrain: Bot["brain"],
+    triedBrains?: readonly import("@bokybot/protocol").BotBrain[],
   ) =>
     resolveBackupBrainCandidate(
       {
@@ -331,6 +332,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       userId,
       bot,
       currentBrain,
+      triedBrains,
     );
   let agentLoop: ReturnType<typeof createAgentLoop> | undefined;
   const loop = () => wired(agentLoop, "the agent loop");
@@ -785,7 +787,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     try {
       const visible = storage.bots.getVisible(userId, bot.id);
       if (!visible) return NO_AUDIO_INPUT;
-      const target = brainOverride ?? effectivePrimaryBrain(visible);
+      const target =
+        brainOverride ?? effectivePrimaryBrain(visible, resolvePresetBrain);
       if (target) {
         const norm = normalizeBrain(target);
         if (norm.kind === "harness" || norm.kind === "runtime") {
@@ -873,6 +876,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     provider: modelFor,
     providerForBrain: (bot, userId, brain) =>
       providers.resolveBrainModel(userId, bot, brain),
+    resolvePresetBrain,
     resolveBackupBrain,
     resolveAudioCapability,
     transcribeAudio,

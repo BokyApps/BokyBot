@@ -55,6 +55,7 @@ export interface BrainHandlerOptions {
   apiBrains: (userId: UserId) => Promise<BrainView[]>;
   cachedApiBrains?: ((userId: UserId) => BrainView[]) | undefined;
   onChange?: () => void;
+  onApprovalBrainChange?: () => void;
   now?: () => number;
 }
 
@@ -447,6 +448,7 @@ export function createBrains(options: BrainHandlerOptions): {
             );
           })();
           if (autoEnabled) options.onChange?.();
+          options.onApprovalBrainChange?.();
           return { brain };
         },
         "brain.computerUse.get": (conn) => {

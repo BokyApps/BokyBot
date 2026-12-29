@@ -454,6 +454,7 @@ describe("OB-47 protocol compatibility", () => {
       "audio/ogg",
       "audio/webm",
       "audio/mp4",
+      "audio/aac",
       "video/mp4",
       "video/webm",
       "application/pdf",

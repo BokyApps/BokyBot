@@ -1,7 +1,7 @@
 ---
 title: "Memory and the wiki"
 summary: "What your bots remember: the knowledge wiki, pinned pages, cross-chat history, and device facts"
-updated: "2026-12-28"
+updated: "2026-12-29"
 sources: []
 ---
 # Memory and the wiki
@@ -63,9 +63,9 @@ tool call first.
 
 ### The wiki bot tools
 
-- `wiki_search` — full-text BM25 + Porter-stemmed search across user pages and `bokybot-*` docs (supports optional `scope`, `folder`, and `limit`, default 5); returns matching `##` section names, `[pinned]` markers, and a tight snippet so bots can read only the sections they need.
+- `wiki_search` — full-text BM25 + Porter-stemmed search across user pages and `bokybot-*` docs (supports optional `scope`, `folder`, and `limit`, default 5); runs in at most 2 bounded SQLite queries with pre-cap folder filtering and concurrency-safe index rebuilds, returning matching `##` section names, `[pinned]` markers, and a tight snippet so bots can read only the sections they need.
 - `wiki_read` — progressive-disclosure reader for one page (`page`), up to 8 pages in one batch (`pages`), or `index`, `schema`, `log`, or `raw/<id>`. Supports `sections` (selective `##` sections), `fields` (`meta`, `outline`, `links`, `backlinks`, `body`), and `mode` (`auto`, `compact`, `outline`, `full`): short pages return whole, large multi-section pages (>3,500 chars) auto-outline by default, `index` defaults to a compact folder-grouped list (with optional `scope`/`folder`), `schema` supports `mode: "compact"`, and `log` tails the last 25 entries by default.
-- `wiki_write` — create or replace a page (`title`, `summary`, `content`), patch a single `##` section in place (`page`, `section`, `sectionAction`: `replace`, `append`, or `delete`), or pin/unpin an existing page (`page`, `pinned`: `true` or `false`). Leaving `folder` or `pinned` out keeps the existing page's value (`folder: ""` moves to top level). The index and log update themselves.
+- `wiki_write` — create or replace a page (`title`, `summary`, `content`), patch a single `##` section in place (`page`, `section`, `sectionAction`: `replace`, `append`, or `delete`, preserving leading indentation and closing unclosed code fences so later `##` headings are never swallowed), or pin/unpin an existing page (`page`, `pinned`: `true` or `false`). Tainted runs cannot pin, unpin, edit, or delete pinned pages. Leaving `folder` or `pinned` out keeps the existing page's value (`folder: ""` moves to top level). The index and log update themselves.
 - `wiki_ingest` — keep a source as it was, once, then fold it into the pages it touches.
 - `wiki_delete` — delete a wrong, stale or duplicate user page after folding anything still true into the page that stays.
 

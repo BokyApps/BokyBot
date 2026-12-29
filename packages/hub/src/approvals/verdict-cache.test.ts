@@ -60,6 +60,15 @@ describe("judge verdict cache", () => {
     ).toBe(false);
     expect(cache.hasAllow(base({ request: "different request" }))).toBe(false);
     expect(cache.hasAllow(base({ risk: "destructive" }))).toBe(false);
+    expect(cache.hasAllow(base({ declaredRisk: "write" }))).toBe(false);
+    expect(cache.hasAllow(base({ judgeModel: "api:prov_1:model-b:" }))).toBe(
+      false,
+    );
+    expect(
+      cache.hasAllow(
+        base({ shownArgs: { command: "make build", line: "sudo make build" } }),
+      ),
+    ).toBe(false);
     expect(cache.hasAllow(base({ deviceName: "other" }))).toBe(false);
 
     // Expires after TTL (60s).
@@ -92,5 +101,39 @@ describe("judge verdict cache", () => {
     expect(
       cache.hasAllow(base({ runId: "run_2" as RunId, args: { i: 4 } })),
     ).toBe(true);
+  });
+
+  test("canonicalizes shownArgs key order and isolates judgeModel and declaredRisk", () => {
+    const k1 = judgeVerdictCacheKey(
+      base({
+        declaredRisk: "write",
+        judgeModel: "api:prov_1:claude-sonnet:",
+        shownArgs: { b: 2, a: 1 },
+      }),
+    );
+    const k2 = judgeVerdictCacheKey(
+      base({
+        declaredRisk: "write",
+        judgeModel: "api:prov_1:claude-sonnet:",
+        shownArgs: { a: 1, b: 2 },
+      }),
+    );
+    const kDifferentModel = judgeVerdictCacheKey(
+      base({
+        declaredRisk: "write",
+        judgeModel: "api:prov_1:gpt-5:",
+        shownArgs: { a: 1, b: 2 },
+      }),
+    );
+    const kDifferentDeclared = judgeVerdictCacheKey(
+      base({
+        declaredRisk: "destructive",
+        judgeModel: "api:prov_1:claude-sonnet:",
+        shownArgs: { a: 1, b: 2 },
+      }),
+    );
+    expect(k1).toBe(k2);
+    expect(k1).not.toBe(kDifferentModel);
+    expect(k1).not.toBe(kDifferentDeclared);
   });
 });

@@ -119,6 +119,7 @@ import {
   canLaneStart,
   classifyTaskLane,
   computeLaneCaps,
+  createActiveSlotCounts,
   effectiveTaskLane,
   pickNextDispatchable,
   queuePositions,
@@ -247,6 +248,7 @@ export interface TaskServiceOptions {
     userId: UserId,
     bot: Bot,
     currentBrain: BotBrain | undefined,
+    triedBrains?: readonly BotBrain[],
   ) => BotBrain | null;
   /** Optional test overrides for auto-recovery delays (ms). */
   errorRecoveryBackoffMs?: readonly number[] | undefined;
@@ -601,6 +603,7 @@ function clearCheckinFields(task: Task, clearCounters = true): void {
   if (clearCounters) {
     delete task.checkinCount;
     delete task.stallRecoveries;
+    delete task.crashRecoveries;
     delete task.errorRecoveries;
   }
 }
@@ -676,11 +679,11 @@ export function createProjectService(options: TaskServiceOptions) {
   const pending = new Set<Promise<void>>();
   const dispatchingSlots = new Map<
     TaskId,
-    { conversationId: ConversationId; lane: TaskLane }
+    { conversationId: ConversationId; lane: TaskLane; isCoordinator: boolean }
   >();
   const trackedActiveTasks = new Map<
     TaskId,
-    { conversationId: ConversationId; lane: TaskLane }
+    { conversationId: ConversationId; lane: TaskLane; isCoordinator: boolean }
   >();
   const queuedRetryAfter = new Map<
     TaskId,
@@ -1012,6 +1015,7 @@ export function createProjectService(options: TaskServiceOptions) {
       repo.listQueuedHubWide().map((r) => ({
         id: r.task.id,
         lane: r.task.lane,
+        isCoordinator: isCoordinatorTask(r.task),
         queuedAt: r.queuedAt,
         createdAt: r.task.createdAt,
       })),
@@ -1033,42 +1037,56 @@ export function createProjectService(options: TaskServiceOptions) {
     counts: ActiveSlotCounts;
     activeConversations: Set<ConversationId>;
   } => {
-    const counts: ActiveSlotCounts = { total: 0, nonQuick: 0, long: 0 };
+    const counts: ActiveSlotCounts = createActiveSlotCounts();
     const activeConversations = new Set<ConversationId>();
     if (options.activeTaskConversations) {
       const live = options.activeTaskConversations();
-      const laneByConv = new Map<ConversationId, TaskLane>();
+      const slotByConv = new Map<
+        ConversationId,
+        { lane: TaskLane; isCoordinator: boolean }
+      >();
       for (const entry of trackedActiveTasks.values()) {
-        laneByConv.set(entry.conversationId, entry.lane);
+        slotByConv.set(entry.conversationId, {
+          lane: entry.lane,
+          isCoordinator: entry.isCoordinator,
+        });
       }
       for (const entry of dispatchingSlots.values()) {
-        laneByConv.set(entry.conversationId, entry.lane);
+        slotByConv.set(entry.conversationId, {
+          lane: entry.lane,
+          isCoordinator: entry.isCoordinator,
+        });
       }
       let missing = false;
       for (const convId of live) {
-        if (!laneByConv.has(convId)) {
+        if (!slotByConv.has(convId)) {
           missing = true;
           break;
         }
       }
       if (missing) {
         for (const activeTask of repo.listActiveHubWide()) {
-          if (!laneByConv.has(activeTask.conversationId)) {
-            laneByConv.set(
-              activeTask.conversationId,
-              effectiveTaskLane(activeTask),
-            );
+          if (!slotByConv.has(activeTask.conversationId)) {
+            slotByConv.set(activeTask.conversationId, {
+              lane: effectiveTaskLane(activeTask),
+              isCoordinator: isCoordinatorTask(activeTask),
+            });
           }
         }
       }
       for (const convId of live) {
         activeConversations.add(convId);
-        recordActiveLane(counts, laneByConv.get(convId) ?? "normal");
+        const slot = slotByConv.get(convId);
+        recordActiveLane(
+          counts,
+          slot?.lane ?? "normal",
+          slot?.isCoordinator ?? false,
+        );
       }
       for (const entry of dispatchingSlots.values()) {
         if (activeConversations.has(entry.conversationId)) continue;
         activeConversations.add(entry.conversationId);
-        recordActiveLane(counts, entry.lane);
+        recordActiveLane(counts, entry.lane, entry.isCoordinator);
       }
       return { counts, activeConversations };
     }
@@ -1083,12 +1101,12 @@ export function createProjectService(options: TaskServiceOptions) {
       }
       if (activeConversations.has(entry.conversationId)) continue;
       activeConversations.add(entry.conversationId);
-      recordActiveLane(counts, entry.lane);
+      recordActiveLane(counts, entry.lane, entry.isCoordinator);
     }
     for (const entry of dispatchingSlots.values()) {
       if (activeConversations.has(entry.conversationId)) continue;
       activeConversations.add(entry.conversationId);
-      recordActiveLane(counts, entry.lane);
+      recordActiveLane(counts, entry.lane, entry.isCoordinator);
     }
     return { counts, activeConversations };
   };
@@ -1163,9 +1181,7 @@ export function createProjectService(options: TaskServiceOptions) {
       }
     }
     // Enforce API-only bot non-escalation even in minimal harnesses without validateBrainOverride wired.
-    const primary =
-      effectivePrimaryBrain(bot) ??
-      (bot.modelPresetId ? options.resolvePresetBrain?.(bot) : undefined);
+    const primary = effectivePrimaryBrain(bot, options.resolvePresetBrain);
     if (
       norm.kind === "harness" &&
       (primary === undefined || normalizeBrain(primary).kind !== "harness")
@@ -1194,7 +1210,9 @@ export function createProjectService(options: TaskServiceOptions) {
     const assignedBot = options.bots.get(userId, persisted.botId);
     const failedPrimary =
       persisted.brainOverride ??
-      (assignedBot ? effectivePrimaryBrain(assignedBot) : undefined);
+      (assignedBot
+        ? effectivePrimaryBrain(assignedBot, options.resolvePresetBrain)
+        : undefined);
     const currentAllowed =
       assignedBot && options.resolveBackupBrain
         ? options.resolveBackupBrain(userId, assignedBot, failedPrimary)
@@ -1274,9 +1292,11 @@ export function createProjectService(options: TaskServiceOptions) {
       return persisted ?? task;
     }
     const lane = effectiveTaskLane(persisted);
+    const isCoordinator = isCoordinatorTask(persisted);
     dispatchingSlots.set(task.id, {
       conversationId: persisted.conversationId,
       lane,
+      isCoordinator,
     });
     const mergedTaint = mergeTaskTaint(persisted, runMeta);
     // Re-validate any persisted activeBackupBrain or task brainOverride before dispatch (Opus M2):
@@ -1333,9 +1353,7 @@ export function createProjectService(options: TaskServiceOptions) {
             ...(shouldResetSession
               ? { resetRuntimeSession: true as const }
               : {}),
-            ...(isCoordinatorTask(persisted)
-              ? { isCoordinator: true as const }
-              : {}),
+            ...(isCoordinator ? { isCoordinator: true as const } : {}),
           },
         },
       );
@@ -1343,6 +1361,7 @@ export function createProjectService(options: TaskServiceOptions) {
       trackedActiveTasks.set(task.id, {
         conversationId: task.conversationId,
         lane,
+        isCoordinator,
       });
       void sent.done.finally(() => {
         const cur = trackedActiveTasks.get(task.id);
@@ -1485,9 +1504,10 @@ export function createProjectService(options: TaskServiceOptions) {
     const persisted = repo.get(userId, task.id);
     if (!persisted || persisted.state === "settled") return persisted ?? task;
     const lane = effectiveTaskLane(persisted);
+    const isCoordinator = isCoordinatorTask(persisted);
     const activeState = getActiveSlotState();
     if (
-      !canLaneStart(lane, activeState.counts, laneCaps) ||
+      !canLaneStart(lane, activeState.counts, laneCaps, isCoordinator) ||
       activeState.activeConversations.has(persisted.conversationId)
     ) {
       const queued = enqueueTask(userId, persisted.id, {
@@ -1509,6 +1529,7 @@ export function createProjectService(options: TaskServiceOptions) {
     dispatchingSlots.set(persisted.id, {
       conversationId: persisted.conversationId,
       lane,
+      isCoordinator,
     });
     return startTaskRun(
       userId,
@@ -1575,9 +1596,10 @@ export function createProjectService(options: TaskServiceOptions) {
           dispatchingSlots.set(rec.task.id, {
             conversationId: rec.task.conversationId,
             lane,
+            isCoordinator: picked.isCoordinator,
           });
           activeState.activeConversations.add(rec.task.conversationId);
-          recordActiveLane(activeState.counts, lane);
+          recordActiveLane(activeState.counts, lane, picked.isCoordinator);
           firing.add(rec.task.id);
           if (rec.kind === "checkin" || rec.kind === "restart_recovery") {
             pendingCheckinStarts.set(rec.task.id, {
@@ -2900,11 +2922,11 @@ export function createProjectService(options: TaskServiceOptions) {
       (nextTaint.tainted &&
         (prevSrc.length !== nextTaint.taintSources.length ||
           nextTaint.taintSources.some((s, i) => prevSrc[i] !== s)));
-    const clearsStall =
+    const clearsCrash =
       !inOrphanSweep &&
       event.type === "run.finished" &&
       isHubRestart(run) &&
-      (current.stallRecoveries ?? 0) > 0;
+      (current.crashRecoveries ?? 0) > 0;
     const clearsQueue =
       event.type === "run.started" && current.queuedAt !== undefined;
     if (
@@ -2912,7 +2934,7 @@ export function createProjectService(options: TaskServiceOptions) {
       current.lastRunStatus === run.status &&
       current.state === nextState &&
       !taintChanged &&
-      !clearsStall &&
+      !clearsCrash &&
       !clearsQueue
     ) {
       if (event.type === "run.finished") {
@@ -3009,13 +3031,14 @@ export function createProjectService(options: TaskServiceOptions) {
         if (run.status === "succeeded") {
           clearTransientRetries = true;
           delete next.stallRecoveries;
+          delete next.crashRecoveries;
           delete next.errorRecoveries;
           if (next.state === "settled") {
             clearCheckinFields(next);
             delete next.activeBackupBrain;
           }
         } else if (isHubRestart(run)) {
-          if (!inOrphanSweep) delete next.stallRecoveries;
+          if (!inOrphanSweep) delete next.crashRecoveries;
         } else if (run.status === "cancelled") {
           clearCheckinFields(next, false);
         } else if (
@@ -3025,15 +3048,7 @@ export function createProjectService(options: TaskServiceOptions) {
           latest.checkinAt === undefined &&
           (latest.checkinCount ?? 0) < MAX_TASK_CHECKINS
         ) {
-          const prevErr = repo.previousTopLevelRunErrorCode(
-            run.userId,
-            latest.conversationId,
-            run.id,
-          );
-          const prevStall =
-            prevErr === HUB_RESTART_ERROR_CODE
-              ? 0
-              : (latest.stallRecoveries ?? 0);
+          const prevStall = latest.stallRecoveries ?? 0;
           if (prevStall < MAX_TASK_STALL_RECOVERIES) {
             next.stallRecoveries = prevStall + 1;
             next.checkinAt = next.updatedAt + STALL_RECOVERY_DELAY_MS;
@@ -3136,13 +3151,22 @@ export function createProjectService(options: TaskServiceOptions) {
                 exhaustedPrimary ||
                 checkInSessionOpenExhausted;
               if (wantBackupFailover) {
+                const failedBrain =
+                  latest.brainOverride ??
+                  (assignedBot
+                    ? effectivePrimaryBrain(
+                        assignedBot,
+                        options.resolvePresetBrain,
+                      )
+                    : undefined);
+                const triedBrains = failedBrain ? [failedBrain] : undefined;
                 const backup =
                   assignedBot && options.resolveBackupBrain
                     ? options.resolveBackupBrain(
                         run.userId,
                         assignedBot,
-                        latest.brainOverride ??
-                          effectivePrimaryBrain(assignedBot),
+                        failedBrain,
+                        triedBrains,
                       )
                     : null;
                 if (backup) {
@@ -3419,7 +3443,7 @@ export function createProjectService(options: TaskServiceOptions) {
     }
     if (
       cur.state !== "working" ||
-      (cur.stallRecoveries ?? 0) === 0 ||
+      (cur.crashRecoveries ?? 0) === 0 ||
       cur.lastRunId === undefined
     ) {
       return;
@@ -3433,53 +3457,35 @@ export function createProjectService(options: TaskServiceOptions) {
       return;
     }
     if (now() - currentRun.startedAt < restartProgressMinRuntimeMs) return;
-    if (
-      repo.previousTopLevelRunErrorCode(
-        step.userId,
-        cur.conversationId,
-        cur.lastRunId,
-      ) === "stall_timeout"
-    ) {
-      return;
-    }
     commitTask(step.userId, cur.id, (latest) => {
       if (
         latest.state !== "working" ||
-        (latest.stallRecoveries ?? 0) === 0 ||
+        (latest.crashRecoveries ?? 0) === 0 ||
         latest.lastRunId !== cur.lastRunId
       ) {
         return null;
       }
       const next: Task = { ...latest, updatedAt: now() };
-      delete next.stallRecoveries;
+      delete next.crashRecoveries;
       return next;
     });
   };
 
   const onCleanShutdown = (): void => {
     if (closed) return;
-    const tasksWithStreak = repo.workingWithStallRecoveries();
+    const tasksWithStreak = repo.workingWithCrashRecoveries();
     if (!tasksWithStreak.length) return;
     options.stream.commit((emit) => {
       for (const task of tasksWithStreak) {
         const latest = repo.get(task.userId, task.id);
         if (
           latest?.state !== "working" ||
-          (latest.stallRecoveries ?? 0) === 0
+          (latest.crashRecoveries ?? 0) === 0
         ) {
           continue;
         }
-        if (latest.lastRunId !== undefined && options.runs) {
-          const last = options.runs.get(latest.userId, latest.lastRunId);
-          if (
-            last?.status === "failed" &&
-            last.error?.code === "stall_timeout"
-          ) {
-            continue;
-          }
-        }
         const next: Task = { ...latest };
-        delete next.stallRecoveries;
+        delete next.crashRecoveries;
         const saved = repo.update(latest.userId, next);
         if (saved) emitDecoratedTask(emit, latest.userId, saved);
       }
@@ -3698,7 +3704,7 @@ export function createProjectService(options: TaskServiceOptions) {
         updatedAt: at,
       };
       if (!wasCrashOrOrphan) {
-        delete next.stallRecoveries;
+        delete next.crashRecoveries;
       } else {
         const lastRun =
           cur.lastRunId !== undefined && options.runs
@@ -3715,19 +3721,10 @@ export function createProjectService(options: TaskServiceOptions) {
           lastRun !== null &&
           lastRun !== undefined &&
           at - lastRun.startedAt >= restartRapidWindowMs;
-        const prevErr =
-          cur.lastRunId !== undefined
-            ? repo.previousTopLevelRunErrorCode(
-                cur.userId,
-                cur.conversationId,
-                cur.lastRunId,
-              )
-            : null;
-        const prevStreak =
-          prevErr === "stall_timeout" ? 0 : (cur.stallRecoveries ?? 0);
+        const prevStreak = cur.crashRecoveries ?? 0;
         const streak = madeProgress || notRapid ? 1 : prevStreak + 1;
         backoffMs = restartCrashBackoffMs(streak, crashBackoffStepsMs);
-        next.stallRecoveries = streak;
+        next.crashRecoveries = streak;
       }
       next.checkinAt = at + baseDelayMs + slot * startupStaggerMs + backoffMs;
       outcome = "scheduled";
@@ -3998,6 +3995,7 @@ export function createProjectService(options: TaskServiceOptions) {
     dispatchingSlots.set(task.id, {
       conversationId: task.conversationId,
       lane,
+      isCoordinator: coordinator,
     });
     pendingCheckinStarts.set(task.id, {
       ...(checkinNote !== undefined ? { note: checkinNote } : {}),
@@ -4099,13 +4097,9 @@ export function createProjectService(options: TaskServiceOptions) {
     for (const task of repo.dueScheduled(at)) {
       if (firing.has(task.id)) continue;
       const lane = effectiveTaskLane(task);
+      const coordinator = isCoordinatorTask(task);
       if (
-        !canLaneStart(
-          lane,
-          activeState.counts,
-          laneCaps,
-          isCoordinatorTask(task),
-        ) ||
+        !canLaneStart(lane, activeState.counts, laneCaps, coordinator) ||
         activeState.activeConversations.has(task.conversationId)
       ) {
         enqueueTask(task.userId, task.id, {
@@ -4118,9 +4112,10 @@ export function createProjectService(options: TaskServiceOptions) {
       dispatchingSlots.set(task.id, {
         conversationId: task.conversationId,
         lane,
+        isCoordinator: coordinator,
       });
       activeState.activeConversations.add(task.conversationId);
-      recordActiveLane(activeState.counts, lane);
+      recordActiveLane(activeState.counts, lane, coordinator);
       dispatchTask(task, task.prompt, true, { kind: "scheduled" });
     }
     try {
@@ -4457,14 +4452,11 @@ export function createProjectService(options: TaskServiceOptions) {
         }
       }
       const lane = effectiveTaskLane(task);
+      const coordinator = isCoordinatorTask(task);
       const maxCheckins = maxCheckinsFor(task, false);
       const canStartNow =
-        canLaneStart(
-          lane,
-          activeState.counts,
-          laneCaps,
-          isCoordinatorTask(task),
-        ) && !activeState.activeConversations.has(task.conversationId);
+        canLaneStart(lane, activeState.counts, laneCaps, coordinator) &&
+        !activeState.activeConversations.has(task.conversationId);
       if (!canStartNow) {
         const isRestartRecovery =
           task.checkinPrompt === RESTART_RECOVERY_PROMPT;
@@ -4545,9 +4537,10 @@ export function createProjectService(options: TaskServiceOptions) {
       dispatchingSlots.set(task.id, {
         conversationId: task.conversationId,
         lane,
+        isCoordinator: coordinator,
       });
       activeState.activeConversations.add(task.conversationId);
-      recordActiveLane(activeState.counts, lane);
+      recordActiveLane(activeState.counts, lane, coordinator);
       if (!isErrorRecovery) {
         pendingCheckinStarts.set(task.id, {
           ...(checkinNote !== undefined ? { note: checkinNote } : {}),

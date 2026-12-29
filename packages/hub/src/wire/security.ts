@@ -405,6 +405,22 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
   const approvals = createApprovals({
     storage,
     stream,
+    judgeModelId: ({ userId }) => {
+      const chosen = storage.runtimeSettings.approvalBrainRef();
+      if (!chosen) return "default";
+      if (chosen.kind === "api") {
+        let modelId = chosen.model;
+        if (!modelId && chosen.providerId) {
+          const provider = storage.providers.getUsable(
+            userId,
+            chosen.providerId,
+          );
+          modelId = provider ? approvalModel(provider) : undefined;
+        }
+        return `api:${chosen.providerId ?? ""}:${modelId ?? ""}:${chosen.reasoning ?? ""}`;
+      }
+      return `harness:${chosen.runtimeId}:${chosen.accountId ?? ""}:${chosen.model ?? ""}:${chosen.reasoning ?? ""}`;
+    },
     ...(deps.judge !== null
       ? {
           judge:

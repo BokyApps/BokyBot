@@ -1,11 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { newId, type Task } from "@bokybot/protocol";
+import { type DeviceId, newId, type Task } from "@bokybot/protocol";
 import {
   memoryStorage,
   seedTenant,
   T0,
 } from "../../testing/storage/testing.ts";
 import { HUB_RESTART_ERROR } from "../agent/runs/shared.ts";
+import {
+  WATCH_NUDGE_FIRST,
+  WATCH_PROGRESS_CHECK_PREFIX,
+} from "../agent/watchdog.ts";
+import { inspectTaskSnapshot } from "./inspect.ts";
 import { tasksRepo } from "./repo.ts";
 
 describe("tasksRepo", () => {
@@ -1058,5 +1063,185 @@ describe("tasksRepo", () => {
     expect(
       repo.previousTopLevelRunErrorCode(alice.user.id, conv.id, r3.id),
     ).toBeNull();
+  });
+
+  test("lastSubstantiveStepAt ignores both progress-check notes and watchdog nudges, so inspectTaskSnapshot reports true idle time and stalled state", () => {
+    const { storage, alice, repo, makeConv } = setup();
+    const conv = makeConv(alice.user.id, alice.bot.id, "Watchdog stalled task");
+    const run = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: alice.bot.id,
+      status: "running",
+      trigger: "task",
+      startedAt: T0,
+    });
+    const task = repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: conv.id,
+      title: "Stalled job",
+      prompt: "Run job",
+      state: "working",
+      lastRunId: run.id,
+      lastRunStatus: "running",
+      createdBy: { kind: "user" },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+
+    // Substantive tool result at T0 + 10_000.
+    const substantiveAt = T0 + 10_000;
+    const callId = newId("toolCall");
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run.id,
+      conversationId: conv.id,
+      index: 0,
+      kind: "tool_call",
+      callId,
+      tool: "shell",
+      args: { command: "echo hi" },
+      risk: "exec",
+      startedAt: T0 + 5_000,
+      endedAt: T0 + 6_000,
+    });
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run.id,
+      conversationId: conv.id,
+      index: 1,
+      kind: "tool_result",
+      callId,
+      status: "ok",
+      output: "hi",
+      startedAt: T0 + 6_000,
+      endedAt: substantiveAt,
+    });
+
+    // Periodic progress check at T0 + 310_000 and watchdog nudge at T0 + 610_000.
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run.id,
+      conversationId: conv.id,
+      index: 2,
+      kind: "note",
+      level: "info",
+      text: `${WATCH_PROGRESS_CHECK_PREFIX}5 minutes: checking.`,
+      startedAt: substantiveAt + 300_000,
+    });
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run.id,
+      conversationId: conv.id,
+      index: 3,
+      kind: "note",
+      level: "warn",
+      text: WATCH_NUDGE_FIRST,
+      startedAt: substantiveAt + 600_000,
+    });
+
+    expect(repo.lastSubstantiveStepAt(alice.user.id, run.id)).toBe(
+      substantiveAt,
+    );
+
+    const snap = inspectTaskSnapshot(task, alice.bot.name, {
+      repo,
+      hasActiveRun: () => true,
+      now: substantiveAt + 600_000,
+    });
+    expect(snap.inspection.idleSeconds).toBe(600);
+    expect(snap.inspection.liveState).toBe("stalled");
+    expect(snap.summary.liveState).toBe("stalled");
+  });
+
+  test("workingWithCrashRecoveries returns only working tasks with positive crashRecoveries independent of stallRecoveries", () => {
+    const { alice, repo, makeConv } = setup();
+    const withCrash = repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "With crash streak",
+      prompt: "work",
+      state: "working",
+      crashRecoveries: 2,
+      createdBy: { kind: "user" },
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+    });
+    repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "Only stall streak",
+      prompt: "work",
+      state: "working",
+      stallRecoveries: 2,
+      createdBy: { kind: "user" },
+      createdAt: T0 + 20,
+      updatedAt: T0 + 20,
+    });
+    repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "Settled with crash streak",
+      prompt: "work",
+      state: "settled",
+      settledAt: T0 + 30,
+      crashRecoveries: 3,
+      createdBy: { kind: "user" },
+      createdAt: T0 + 30,
+      updatedAt: T0 + 30,
+    });
+
+    expect(repo.workingWithCrashRecoveries().map((t) => t.id)).toEqual([
+      withCrash.id,
+    ]);
+  });
+
+  test("parseStoredWatch normalizes legacy checkinWatch rows missing totalNudgesSent", () => {
+    const { storage, alice, repo, makeConv } = setup();
+    const task = repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "Legacy watch task",
+      prompt: "watch",
+      state: "working",
+      checkinAt: T0 + 60_000,
+      createdBy: { kind: "user" },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+
+    const legacyWatch = {
+      version: 1,
+      spec: {
+        kind: "t3_thread",
+        deviceId: "dev_0123456789abcdef01234567" as DeviceId,
+        threadId: "mcp:legacy-1",
+        stallSeconds: 600,
+        maxNudges: 2,
+      },
+      pollIntervalMs: 60_000,
+      startedAt: T0,
+      maxWaitAt: T0 + 3_600_000,
+      pollCount: 4,
+      nudgesSent: 2,
+      consecutiveProbeErrors: 0,
+    };
+    storage.db
+      .query("UPDATE tasks SET checkin_watch = ? WHERE id = ?")
+      .run(JSON.stringify(legacyWatch), task.id);
+
+    const loaded = repo.get(alice.user.id, task.id);
+    expect(loaded?.checkinWatch?.nudgesSent).toBe(2);
+    expect(loaded?.checkinWatch?.totalNudgesSent).toBe(2);
   });
 });

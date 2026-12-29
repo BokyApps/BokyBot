@@ -182,6 +182,60 @@ describe("http: healthz and headers", () => {
     expect(res.headers.get("x-frame-options")).toBe("DENY");
   });
 
+  test("desktop routes preserve strict sandbox CSP on SVGs and downloads while serving desktop CSP on HTML", async () => {
+    const hub = await start(
+      {},
+      {
+        routes: (app) => {
+          app.get("/desktop/session/icon.svg", (c) => {
+            c.header("content-type", "image/svg+xml");
+            c.header("content-security-policy", "sandbox");
+            return c.body("<svg/>");
+          });
+          app.get("/desktop/session/report.bin", (c) => {
+            c.header(
+              "content-disposition",
+              'attachment; filename="report.bin"',
+            );
+            c.header("content-security-policy", "sandbox; default-src 'none'");
+            return c.body("data");
+          });
+          app.get("/desktop/session/index.html", (c) =>
+            c.html("<html><body>desktop</body></html>"),
+          );
+        },
+      },
+    );
+
+    const svg = await fetch(`${hub.url}/desktop/session/icon.svg`);
+    expect(svg.status).toBe(200);
+    expect(svg.headers.get("content-security-policy")).toBe("sandbox");
+
+    const dl = await fetch(`${hub.url}/desktop/session/report.bin`);
+    expect(dl.status).toBe(200);
+    expect(dl.headers.get("content-security-policy")).toBe(
+      "sandbox; default-src 'none'",
+    );
+
+    const html = await fetch(`${hub.url}/desktop/session/index.html`);
+    expect(html.status).toBe(200);
+    expect(html.headers.get("content-security-policy")).toContain(
+      "'wasm-unsafe-eval'",
+    );
+    expect(html.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+  });
+
+  test("malformed or empty Content-Length is rejected with 400 Bad Request", async () => {
+    const hub = await start({ maxBodyBytes: 1024 });
+    for (const badCl of ["", "   ", "abc", "-5", "12.5", "10, 10", "1e3"]) {
+      const raw = await rawHttp(
+        hub.port,
+        `POST /healthz HTTP/1.1\r\nHost: 127.0.0.1:${hub.port}\r\nContent-Length: ${badCl}\r\nConnection: close\r\n\r\n`,
+      );
+      expect(raw.status).toBe(400);
+    }
+  });
+
   test("a request body over the cap is refused with 413", async () => {
     const hub = await start({ maxBodyBytes: 1024 });
     const res = await fetch(`${hub.url}/healthz`, {
@@ -1713,5 +1767,94 @@ describe("connection handlers", () => {
       expect(opened).toBe(true);
       ws.close();
     }
+  });
+
+  test("device.enrollKey and device.enroll roll back pending state on failure so retries succeed", async () => {
+    const KEY = Buffer.alloc(32, 1).toString("base64url") as never;
+    const SIG = Buffer.alloc(64, 2).toString("base64url") as never;
+    const KEY_ID = `sha256:${"a".repeat(64)}` as never;
+    let enrollKeyAttempts = 0;
+    let enrollAttempts = 0;
+
+    const hub = await start(
+      {},
+      {
+        pairing: {
+          hubKeyId: KEY_ID,
+          register: async () => {
+            throw new RpcError(ErrorCode.MethodNotFound, "unused");
+          },
+          poll: async () => {
+            throw new RpcError(ErrorCode.MethodNotFound, "unused");
+          },
+          enrollKey: async () => {
+            enrollKeyAttempts++;
+            if (enrollKeyAttempts === 1) {
+              throw new RpcError(ErrorCode.RateLimited, "try again");
+            }
+            return {
+              privateKey: {} as never,
+              result: { hubPublicKey: KEY, sealKey: KEY, sig: SIG },
+            };
+          },
+          enroll: async () => {
+            enrollAttempts++;
+            if (enrollAttempts === 1) {
+              throw new RpcError(ErrorCode.RateLimited, "try again");
+            }
+            return {
+              deviceId: "dev_0000000000000001" as never,
+              userId: "usr_0000000000000001" as never,
+              deviceName: "retry-device",
+              certificate: {
+                v: 0,
+                serial: "abcdefgh12345678",
+                deviceId: "dev_0000000000000001" as never,
+                userId: "usr_0000000000000001" as never,
+                publicKey: KEY,
+                hubKeyId: KEY_ID,
+                issuedAt: 1_791_000_000_000,
+                sig: SIG,
+              },
+              hub: { name: "Home Hub", publicKey: KEY, keyId: KEY_ID },
+            };
+          },
+        },
+      },
+    );
+
+    const socket = await TestSocket.connect(wsUrl(hub, "node"));
+    await socket.call(NodeToHub, "node.hello", {
+      protocolVersion: PROTOCOL_VERSION,
+      device: TEST_DEVICE,
+    });
+
+    // 1. First device.enrollKey fails -> seal rolls back from "pending" so retry succeeds.
+    const ekFail = await socket.call(NodeToHub, "device.enrollKey", {});
+    expect(errorCode(ekFail)).toBe(ErrorCode.RateLimited);
+    const ekOk = await socket.call(NodeToHub, "device.enrollKey", {});
+    expect("result" in ekOk).toBe(true);
+
+    // 2. First device.enroll fails -> joining rolls back from "" so retry succeeds.
+    const enrollParams = {
+      publicKey: KEY,
+      nodeNonce: "node-nonce-0001x" as never,
+      name: "retry-device" as never,
+      loginName: "alice",
+      sealed: {
+        epk: KEY,
+        iv: "AAAAAAAAAAAAAAAA",
+        ct: "c2VhbGVkLWJ5dGVz",
+      },
+      sig: SIG,
+    };
+    const enFail = await socket.call(NodeToHub, "device.enroll", enrollParams);
+    expect(errorCode(enFail)).toBe(ErrorCode.RateLimited);
+    const enOk = await socket.call(NodeToHub, "device.enroll", enrollParams);
+    expect("result" in enOk).toBe(true);
+
+    expect(enrollKeyAttempts).toBe(2);
+    expect(enrollAttempts).toBe(2);
+    socket.close();
   });
 });

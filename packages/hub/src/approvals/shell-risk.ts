@@ -59,6 +59,7 @@ const PROTECTED_ROOT_DIRS = wordSet(
   "etc boot usr bin sbin lib lib32 lib64 sys proc root",
 );
 const SECRET_DOT_DIRS = wordSet(".ssh .gnupg .aws .kube .config");
+const SHELL_RC_FILES = wordSet(".bashrc .zshrc .profile .bash_profile");
 const SAFE_DEV_TARGETS = wordSet(
   "/dev/null /dev/stdout /dev/stderr /dev/fd/1 /dev/fd/2",
 );
@@ -73,15 +74,25 @@ const UNSAFE_PYTHON_INLINE_RE =
 const normalizePathText = (word: ShellWord): string =>
   (word.posix || word.raw).replace(/\\/g, "/").trim();
 
+const TMPDIR_PREFIX_RE = /^(?:\$TMPDIR|\$\{TMPDIR\})\//;
+const TMPDIR_ASSIGN_RE = /^TMPDIR=/;
+const ENV_DECL_CMDS = wordSet("export declare typeset local readonly");
+
 function isWorkspaceOrTmpPath(word: ShellWord): boolean {
   if (word.hasGlob || word.hasBrace) return false;
+  if (isProtectedSystemOrSecretPath(word)) return false;
   let norm = normalizePathText(word);
   if (norm === "" || norm === "." || norm === ".." || norm === "/")
     return false;
   if (word.hasVar) {
-    if (/^\$\{?TMPDIR\}?\/[^/]+/.test(norm))
-      norm = norm.replace(/^\$\{?TMPDIR\}?\//, "/tmp/");
-    else return false;
+    if (/^(?:\$TMPDIR|\$\{TMPDIR\})\/[^/]+/.test(norm)) {
+      norm = norm.replace(TMPDIR_PREFIX_RE, "/tmp/");
+      if (norm.includes("$") || norm.includes("`")) {
+        return false;
+      }
+    } else {
+      return false;
+    }
   }
   if (norm === "~" || norm.startsWith("~/") || /^[A-Za-z]:/.test(norm))
     return false;
@@ -99,24 +110,25 @@ function isWorkspaceOrTmpPath(word: ShellWord): boolean {
 }
 
 function isProtectedSystemOrSecretPath(word: ShellWord): boolean {
-  if (word.hasBrace) return true;
+  if (word.hasBrace || word.hasGlob) return true;
   const norm = normalizePathText(word);
   if (norm === "" || norm === "/") return true;
   if (SAFE_DEV_TARGETS.has(norm)) return false;
   const lower = norm.toLowerCase();
   if (
     lower === "~" ||
-    /^(\$\{?home\}?|~)\/\.(ssh|gnupg|aws)(\/|$)/.test(lower) ||
     /^[a-z]:\/(windows|program files|system32)\b/.test(lower)
-  )
+  ) {
     return true;
+  }
   const parts = lower.split("/").filter((p) => p.length > 0 && p !== ".");
-  if (
-    parts.some(
-      (p) => p === ".ssh" || p === ".gnupg" || p === ".aws" || p === ".kube",
-    )
-  )
+  if (parts.some((p) => SECRET_DOT_DIRS.has(p))) {
     return true;
+  }
+  const base = parts.at(-1) ?? "";
+  if (SHELL_RC_FILES.has(base)) {
+    return true;
+  }
   if (norm.startsWith("/")) {
     const root = parts[0] ?? "";
     return PROTECTED_ROOT_DIRS.has(root) || root === "dev";
@@ -389,9 +401,32 @@ function classifyCopyMove(
 ): "exec" | "destructive" {
   if (cmdQuoted) return "destructive";
   const { flags, targets } = splitFlaggedArgs(rest);
-  if (flags.some((w) => w.hasVar) || targets.length < 2) return "destructive";
+  if (
+    flags.some(
+      (w) =>
+        w.hasVar ||
+        w.posix === "--target-directory" ||
+        w.posix.startsWith("--target-directory=") ||
+        shortClusterHas(w.posix, "t"),
+    ) ||
+    targets.length < 2
+  ) {
+    return "destructive";
+  }
   for (const t of targets) {
-    if (t.hasVar && !/^\$\{?TMPDIR\}?\//.test(t.posix)) return "destructive";
+    if (t.hasVar) {
+      const norm = normalizePathText(t);
+      if (!TMPDIR_PREFIX_RE.test(norm)) return "destructive";
+      const restPath = norm.replace(TMPDIR_PREFIX_RE, "");
+      if (
+        restPath === "" ||
+        restPath.includes("$") ||
+        restPath.includes("`") ||
+        restPath.split("/").includes("..")
+      ) {
+        return "destructive";
+      }
+    }
     if (isProtectedSystemOrSecretPath(t)) return "destructive";
   }
   return "exec";
@@ -498,6 +533,18 @@ function classifyByName(
     return inner.length === 0
       ? "exec"
       : classifySimpleCommand(inner, dialect, depth + 1);
+  }
+  if (ENV_DECL_CMDS.has(name)) {
+    if (rest.some((w) => w.hasVar || TMPDIR_ASSIGN_RE.test(w.posix))) {
+      return "destructive";
+    }
+    return "exec";
+  }
+  if (name === "env") {
+    for (const w of rest) {
+      if (w.posix === "--") break;
+      if (TMPDIR_ASSIGN_RE.test(w.posix)) return "destructive";
+    }
   }
   const wrapper =
     name === "doas" || name === "pkexec" || name === "run0"
@@ -637,7 +684,12 @@ function classifySimpleCommand(
           : "exec";
       }
     }
-    while (start < words.length && words[start]?.isAssign) start++;
+    while (start < words.length && words[start]?.isAssign) {
+      if (TMPDIR_ASSIGN_RE.test(words[start]?.posix ?? "")) {
+        return "destructive";
+      }
+      start++;
+    }
   }
 
   const cmd = words[start];

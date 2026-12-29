@@ -61,21 +61,41 @@ export function mapUsageWindows(
   return out;
 }
 
-/** Bounded LRU-by-insertion snapshot cache for usage readings. */
+/** Bounded LRU snapshot cache for usage readings. */
 export function createUsageCache<T>(maxEntries: number, staleMs: number) {
   const store = new Map<string, { at: number; value: T }>();
   return {
     get(key: string, nowMs: number, maxAgeMs = staleMs): T | undefined {
       const entry = store.get(key);
-      if (!entry || nowMs - entry.at > maxAgeMs) return undefined;
+      if (!entry) return undefined;
+      if (nowMs - entry.at > maxAgeMs) {
+        if (nowMs - entry.at > staleMs) {
+          store.delete(key);
+        }
+        return undefined;
+      }
+      store.delete(key);
+      store.set(key, entry);
       return entry.value;
     },
     set(key: string, value: T, nowMs: number) {
-      if (!store.has(key) && store.size >= maxEntries) {
-        const oldest = store.keys().next().value;
-        if (oldest !== undefined) store.delete(oldest);
+      if (store.has(key)) {
+        store.delete(key);
+      } else if (store.size >= maxEntries) {
+        for (const [k, entry] of store) {
+          if (nowMs - entry.at > staleMs) {
+            store.delete(k);
+          }
+        }
+        while (store.size >= maxEntries) {
+          const oldest = store.keys().next().value;
+          if (oldest === undefined) break;
+          store.delete(oldest);
+        }
       }
-      store.set(key, { at: nowMs, value });
+      if (maxEntries > 0) {
+        store.set(key, { at: nowMs, value });
+      }
     },
     delete: (key: string) => store.delete(key),
   };

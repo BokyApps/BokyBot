@@ -681,6 +681,15 @@ export class Connection {
     } catch (err) {
       if (msg.method === "device.register" && this.joining === "") {
         this.joining = undefined;
+      } else if (
+        msg.method === "device.enroll" &&
+        this.joining === "" &&
+        !(err instanceof RpcError && err.code === ErrorCode.Unauthenticated)
+      ) {
+        this.joining = undefined;
+      }
+      if (msg.method === "device.enrollKey" && this.seal === "pending") {
+        this.seal = undefined;
       }
       if (this.closed) return;
       if (err instanceof RpcError) {

@@ -87,6 +87,7 @@ const isMpegAudioFrameSync = (b: Buffer): boolean => {
 const MAGIC: Record<AttachmentMediaType, (b: Buffer) => boolean> = {
   "audio/mpeg": (b) =>
     b.subarray(0, 3).toString("latin1") === "ID3" || isMpegAudioFrameSync(b),
+  "audio/aac": (b) => isAdtsAacBytes(b),
   "audio/wav": (b) =>
     b.subarray(0, 4).toString("latin1") === "RIFF" &&
     b.subarray(8, 12).toString("latin1") === "WAVE",

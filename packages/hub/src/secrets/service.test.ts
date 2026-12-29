@@ -25,6 +25,7 @@ import type { HubTool, HubToolContext } from "../tools/types.ts";
 import { openVault } from "../vault/index.ts";
 import { vaultItemsRepo } from "../vault-items/repo.ts";
 import { createSecrets, MAX_SECRET_REQUESTS_PER_RUN } from "./index.ts";
+import { destination } from "./service.ts";
 
 const { MockLlm, reply } = mockLlm;
 
@@ -395,7 +396,76 @@ describe("secret_request (H-61)", () => {
     // The tool compares `new URL(baseUrl).host`, which drops a default `:443`.
     expect(reveal("api.example.com")).toBe(CANARY);
     expect(reveal("api.example.com:443")).toBe(CANARY);
+    expect(reveal("API.EXAMPLE.COM")).toBe(CANARY);
+    expect(reveal("API.EXAMPLE.COM.:443")).toBe(CANARY);
+    expect(reveal("api.example.com.")).toBe(CANARY);
     expect(reveal("attacker.example")).toBeNull();
+    expect(reveal("")).toBeNull();
+    expect(reveal("api.example.com/evil")).toBeNull();
+  });
+
+  test("uppercase reveal host matches bound host and unresolved null-host providers never collide", async () => {
+    const h = setup([
+      ask({
+        label: "Upper host key",
+        purpose: "to call an uppercase host provider",
+        use: "provider",
+        host: "api.upper.example",
+      }),
+      reply({ text: "ok" }),
+    ]);
+    const { done } = await h.send("add the upper host key");
+    const { request } = await h.nextRequest();
+    h.call(h.alice.user.id, "secret.submit", {
+      requestId: request.id,
+      secret: CANARY,
+    });
+    await done;
+    const list = h.call(h.alice.user.id, "secret.list", {}).secrets as {
+      handle: string;
+      label: string;
+    }[];
+    const handle = list.find((s) => s.label === "Upper host key")?.handle ?? "";
+    expect(
+      h.secrets.reveal(h.alice.user.id, handle, {
+        kind: "provider",
+        host: "API.UPPER.EXAMPLE",
+      }),
+    ).toBe(CANARY);
+    expect(
+      h.secrets.reveal(h.alice.user.id, handle, {
+        kind: "provider",
+        host: "API.UPPER.EXAMPLE:443",
+      }),
+    ).toBe(CANARY);
+    expect(
+      h.secrets.reveal(h.alice.user.id, handle, {
+        kind: "provider",
+        host: "API.UPPER.EXAMPLE.",
+      }),
+    ).toBe(CANARY);
+
+    // Unresolved/null-host provider uses return null from destination() and never match reveal().
+    expect(
+      destination({ kind: "provider", preset: "unknown-provider-a" }),
+    ).toBeNull();
+    expect(
+      destination({ kind: "provider", preset: "unknown-provider-b" }),
+    ).toBeNull();
+    expect(destination({ kind: "provider" })).toBeNull();
+    expect(destination({ kind: "http", host: "" })).toBeNull();
+    expect(
+      destination({ kind: "provider", host: "API.UPPER.EXAMPLE.:443" }),
+    ).toBe(destination({ kind: "provider", host: "api.upper.example" }));
+    expect(
+      h.secrets.reveal(h.alice.user.id, handle, {
+        kind: "provider",
+        preset: "unknown-provider-a",
+      }),
+    ).toBeNull();
+    expect(
+      h.secrets.reveal(h.alice.user.id, handle, { kind: "provider" }),
+    ).toBeNull();
   });
 
   test("a cancel tells the bot the user said no, and stores nothing", async () => {

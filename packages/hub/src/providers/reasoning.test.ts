@@ -364,6 +364,23 @@ describe("DF-21 the clamp", () => {
     expect(clampEffort(undefined, levels)).toBeUndefined();
     expect(clampEffort("high", undefined)).toBeUndefined();
   });
+  test("invalid effort strings safely return default, and allowUpgrade: false never clamps upward", () => {
+    expect(
+      clampEffort("turbo" as ReasoningEffort, { ...levels, default: "medium" }),
+    ).toBe("medium");
+    expect(clampEffort("turbo" as ReasoningEffort, levels)).toBeUndefined();
+    expect(
+      clampEffort("none", levels, { allowUpgrade: false }),
+    ).toBeUndefined();
+    expect(
+      clampEffort(
+        "medium",
+        { levels: ["low", "high"] },
+        { allowUpgrade: false },
+      ),
+    ).toBe("low");
+    expect(clampEffort("max", levels, { allowUpgrade: false })).toBe("high");
+  });
 });
 
 test("DF-12 the effort a Codex response reports comes back on usage, and an unknown value is dropped", async () => {
