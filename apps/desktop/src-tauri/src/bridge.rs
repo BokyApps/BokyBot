@@ -71,6 +71,7 @@ pub enum DesktopAction {
     NodeRestart,
     NodeUninstall,
     OpenHubManager,
+    CancelLocalSetup,
 }
 
 impl DesktopAction {
@@ -99,6 +100,7 @@ impl DesktopAction {
             "/node.restart" => Self::NodeRestart,
             "/node.uninstall" => Self::NodeUninstall,
             "/desktop.openHubManager" => Self::OpenHubManager,
+            "/desktop.cancelLocalSetup" => Self::CancelLocalSetup,
             _ => return None,
         };
         let expected = format!("{ACTION_SCHEME}://{ACTION_HOST}/{}", action.as_str());
@@ -116,11 +118,12 @@ impl DesktopAction {
             Self::NodeRestart => "node.restart",
             Self::NodeUninstall => "node.uninstall",
             Self::OpenHubManager => "desktop.openHubManager",
+            Self::CancelLocalSetup => "desktop.cancelLocalSetup",
         }
     }
 
     pub fn requires_confirmation(self) -> bool {
-        !matches!(self, Self::OpenHubManager)
+        !matches!(self, Self::OpenHubManager | Self::CancelLocalSetup)
     }
 
     pub fn title(self) -> &'static str {
@@ -130,6 +133,7 @@ impl DesktopAction {
             Self::NodeRestart => "Restart BokyBot Node",
             Self::NodeUninstall => "Uninstall BokyBot Node",
             Self::OpenHubManager => "Open Hub Manager",
+            Self::CancelLocalSetup => "Back to Setup",
         }
     }
 
@@ -144,6 +148,7 @@ impl DesktopAction {
                 ),
                 Self::NodeUninstall => "Stop and disable the local control node for this computer. Your local Hub and pairing keys are kept.".to_string(),
                 Self::OpenHubManager => "Open the BokyBot Hub Manager.".to_string(),
+                Self::CancelLocalSetup => "Stop the local BokyBot Hub and return to setup choices.".to_string(),
             };
         }
         match self {
@@ -158,6 +163,7 @@ impl DesktopAction {
             ),
             Self::NodeUninstall => "Stop and remove the background bokybot-node service and binary. Device pairing keys in your app data folder are kept.".to_string(),
             Self::OpenHubManager => "Open the BokyBot Hub Manager.".to_string(),
+            Self::CancelLocalSetup => "Open the BokyBot Hub Manager.".to_string(),
         }
     }
 }
@@ -312,6 +318,12 @@ mod tests {
             ),
             Some(DesktopAction::OpenHubManager)
         );
+        assert_eq!(
+            DesktopAction::parse_action_url(
+                &Url::parse("bokydesktop://action/desktop.cancelLocalSetup").unwrap()
+            ),
+            Some(DesktopAction::CancelLocalSetup)
+        );
 
         let rejected = [
             "https://action/node.install",
@@ -347,6 +359,7 @@ mod tests {
         assert!(DesktopAction::NodeRestart.requires_confirmation());
         assert!(DesktopAction::NodeUninstall.requires_confirmation());
         assert!(!DesktopAction::OpenHubManager.requires_confirmation());
+        assert!(!DesktopAction::CancelLocalSetup.requires_confirmation());
 
         assert!(origin_matches(
             Some("https://hub.example"),

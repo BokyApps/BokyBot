@@ -27,6 +27,7 @@ export const DESKTOP_ACTIONS = [
   "node.restart",
   "node.uninstall",
   "desktop.openHubManager",
+  "desktop.cancelLocalSetup",
 ] as const;
 
 export type DesktopAction = (typeof DESKTOP_ACTIONS)[number];

@@ -586,6 +586,29 @@ pub fn remove_hub(settings: &mut Settings, hub_id: &str) -> Option<HubEntry> {
     Some(removed)
 }
 
+/// Clears any configured Local Hub entry and disables Local Hub auto-start while keeping all
+/// saved remote Hubs and on-disk `hub-data/` untouched. Returns `true` if `settings` changed.
+pub fn clear_local_hub(settings: &mut Settings) -> bool {
+    let prev_enabled = settings.local_hub.enabled;
+    let prev_len = settings.hubs.len();
+    let prev_active = settings.active_hub_id.clone();
+
+    settings.local_hub.enabled = false;
+    settings
+        .hubs
+        .retain(|h| h.mode != HubMode::Local && h.id != LOCAL_HUB_ID);
+
+    let active_missing = settings
+        .active_hub_id
+        .as_deref()
+        .is_some_and(|id| !settings.hubs.iter().any(|h| h.id == id));
+    if active_missing || settings.active_hub_id.as_deref() == Some(LOCAL_HUB_ID) {
+        settings.active_hub_id = settings.hubs.first().map(|h| h.id.clone());
+    }
+
+    prev_enabled || settings.hubs.len() != prev_len || settings.active_hub_id != prev_active
+}
+
 /// Returns the currently active Hub entry, if one is selected.
 pub fn active_hub(settings: &Settings) -> Option<&HubEntry> {
     let active_id = settings.active_hub_id.as_deref()?;
@@ -1042,6 +1065,53 @@ mod tests {
         assert_eq!(migrated.hubs[0].url, "https://legacy.example");
         let disk = std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap();
         assert!(disk.contains("\"version\": 3"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_local_hub_resets_uncommitted_local_mode_and_preserves_remote_hubs() {
+        let dir = temp_dir("clear-local-hub");
+
+        // 1. First-run accidental Local Hub selection -> clearing returns to blank chooser state.
+        let mut first_run = Settings::default();
+        first_run.local_hub.enabled = true;
+        first_run.local_hub.local_node_enabled = true;
+        upsert_local_hub(&mut first_run, 18080, None, true);
+        save_settings(&dir, &first_run).unwrap();
+
+        assert!(clear_local_hub(&mut first_run));
+        assert!(!first_run.local_hub.enabled);
+        assert!(first_run.hubs.is_empty());
+        assert_eq!(first_run.active_hub_id, None);
+        // Second call is a clean no-op.
+        assert!(!clear_local_hub(&mut first_run));
+
+        // Persisted settings reopen cleanly without trapping the user in Local Hub mode.
+        save_settings(&dir, &first_run).unwrap();
+        let reopened = load_or_init_settings(&dir, None).unwrap();
+        assert!(!reopened.local_hub.enabled);
+        assert!(reopened.hubs.is_empty());
+        assert_eq!(reopened.active_hub_id, None);
+
+        // 2. When remote Hubs exist, clearing Local Hub keeps remote Hubs and selects the first remote.
+        let mut mixed = Settings::default();
+        let remote = add_or_select_hub(
+            &mut mixed,
+            &Url::parse("https://vps.example").unwrap(),
+            Some("My VPS"),
+            HubMode::Remote,
+            None,
+        );
+        mixed.local_hub.enabled = true;
+        upsert_local_hub(&mut mixed, 18080, None, true);
+        assert_eq!(mixed.active_hub_id.as_deref(), Some(LOCAL_HUB_ID));
+
+        assert!(clear_local_hub(&mut mixed));
+        assert!(!mixed.local_hub.enabled);
+        assert_eq!(mixed.hubs.len(), 1);
+        assert_eq!(mixed.hubs[0].id, remote.id);
+        assert_eq!(mixed.active_hub_id.as_deref(), Some(remote.id.as_str()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

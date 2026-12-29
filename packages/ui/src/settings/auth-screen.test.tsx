@@ -10,6 +10,12 @@ import {
   type AndroidNative,
   detectAndroidBridge,
 } from "../android/android-bridge.ts";
+import {
+  type DesktopAction,
+  type DesktopBridge,
+  DesktopBridgeProvider,
+  type DesktopStatus,
+} from "../desktop/desktop-bridge.ts";
 import { QrCode } from "../shared/QrCode.tsx";
 import { AccountPanel, PASSKEY_NAG_KEY } from "./AccountPanel.tsx";
 import { AuthScreen } from "./AuthScreen.tsx";
@@ -221,5 +227,78 @@ describe("auth screens", () => {
     );
     expect(html).not.toContain("<script");
     expect(html).toContain("<rect");
+  });
+
+  test("desktop Local Hub setup screen shows Back button that cancels uncommitted local setup", () => {
+    const triggered: DesktopAction[] = [];
+    const status: DesktopStatus = {
+      version: "0.1.0",
+      os: "linux",
+      arch: "x64",
+      mode: "local",
+      hubId: "local",
+      hubOrigin: "http://127.0.0.1:18080",
+      node: { state: "not_installed", serviceMode: "none" },
+    };
+    const bridge: DesktopBridge = {
+      subscribe: () => () => {},
+      getSnapshot: () => status,
+      trigger: (action) => {
+        triggered.push(action);
+        return true;
+      },
+      destroy: () => {},
+    };
+
+    const view = rtl.render(
+      <DesktopBridgeProvider value={bridge}>
+        <AuthScreen api={offline} mode="setup" onSignedIn={() => {}} />
+      </DesktopBridgeProvider>,
+    );
+    const q = rtl.within(view.container);
+    const backBtn = q.getByRole("button", { name: "Back to setup choices" });
+    expect(backBtn.textContent).toContain("Back");
+    rtl.fireEvent.click(backBtn);
+    expect(triggered).toEqual(["desktop.cancelLocalSetup"]);
+    view.unmount();
+  });
+
+  test("desktop sign-in screen shows Back button that opens Hub Manager, while web browsers hide it", () => {
+    const triggered: DesktopAction[] = [];
+    const status: DesktopStatus = {
+      version: "0.1.0",
+      os: "linux",
+      arch: "x64",
+      mode: "remote",
+      hubId: "hub_1",
+      hubOrigin: "https://hub.example.com",
+      node: { state: "not_installed", serviceMode: "none" },
+    };
+    const bridge: DesktopBridge = {
+      subscribe: () => () => {},
+      getSnapshot: () => status,
+      trigger: (action) => {
+        triggered.push(action);
+        return true;
+      },
+      destroy: () => {},
+    };
+
+    const webHtml = renderToStaticMarkup(
+      <AuthScreen api={offline} mode="signin" onSignedIn={() => {}} />,
+    );
+    expect(webHtml).not.toContain("Back to Hub selection");
+    expect(webHtml).not.toContain("Back to setup choices");
+
+    const view = rtl.render(
+      <DesktopBridgeProvider value={bridge}>
+        <AuthScreen api={offline} mode="signin" onSignedIn={() => {}} />
+      </DesktopBridgeProvider>,
+    );
+    const q = rtl.within(view.container);
+    const backBtn = q.getByRole("button", { name: "Back to Hub selection" });
+    rtl.fireEvent.click(backBtn);
+    expect(triggered).toEqual(["desktop.openHubManager"]);
+    view.unmount();
   });
 });

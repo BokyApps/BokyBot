@@ -11,6 +11,12 @@ import { ErrorCode, type ProviderView } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { renderToStaticMarkup } from "react-dom/server";
 import { App } from "../App.tsx";
+import {
+  type DesktopAction,
+  type DesktopBridge,
+  DesktopBridgeProvider,
+  type DesktopStatus,
+} from "../desktop/desktop-bridge.ts";
 import { authApi } from "../settings/auth-api.ts";
 import {
   FirstRun,
@@ -1406,5 +1412,76 @@ describe("a large catalog in the wizard (DF-40)", () => {
         model: "model-07",
       });
     }
+  });
+});
+
+describe("desktop back navigation during onboarding", () => {
+  const makeDesktopBridge = (triggered: DesktopAction[]): DesktopBridge => {
+    const status: DesktopStatus = {
+      version: "0.1.0",
+      os: "linux",
+      arch: "x64",
+      mode: "local",
+      hubId: "local",
+      hubOrigin: "http://127.0.0.1:18080",
+      node: { state: "not_installed", serviceMode: "none" },
+    };
+    return {
+      subscribe: () => () => {},
+      getSnapshot: () => status,
+      trigger: (action) => {
+        triggered.push(action);
+        return true;
+      },
+      destroy: () => {},
+    };
+  };
+
+  test("FirstRun and OnboardingWizard expose a Back to Hubs button inside the Desktop shell", () => {
+    const triggered: DesktopAction[] = [];
+    const bridge = makeDesktopBridge(triggered);
+
+    const firstRunView = rtl.render(
+      <DesktopBridgeProvider value={bridge}>
+        <FirstRun
+          client={client}
+          api={api}
+          totp={false}
+          origin={origin}
+          live={false}
+          stopped="closed"
+          onFinish={() => {}}
+          onNotNeeded={() => {}}
+        />
+      </DesktopBridgeProvider>,
+    );
+    const fq = rtl.within(firstRunView.container);
+    rtl.fireEvent.click(
+      fq.getByRole("button", { name: "Back to Hub selection" }),
+    );
+    expect(triggered).toEqual(["desktop.openHubManager"]);
+    firstRunView.unmount();
+
+    const wizardView = rtl.render(
+      <DesktopBridgeProvider value={bridge}>
+        <OnboardingWizard
+          client={client}
+          api={api}
+          totp={false}
+          origin={origin}
+          start="passkey"
+          onFinish={() => {}}
+        />
+      </DesktopBridgeProvider>,
+    );
+    const wq = rtl.within(wizardView.container);
+    rtl.fireEvent.click(
+      wq.getByRole("button", { name: "Back to Hub selection" }),
+    );
+    expect(triggered).toEqual([
+      "desktop.openHubManager",
+      "desktop.openHubManager",
+    ]);
+    wizardView.unmount();
   });
 });
