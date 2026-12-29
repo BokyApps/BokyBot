@@ -679,9 +679,12 @@ export class Connection {
         if (!this.closed) this.respond(msg.id, "device.poll", r);
       }
     } catch (err) {
-      if (
-        (msg.method === "device.register" || msg.method === "device.enroll") &&
-        this.joining === ""
+      if (msg.method === "device.register" && this.joining === "") {
+        this.joining = undefined;
+      } else if (
+        msg.method === "device.enroll" &&
+        this.joining === "" &&
+        !(err instanceof RpcError && err.code === ErrorCode.Unauthenticated)
       ) {
         this.joining = undefined;
       }

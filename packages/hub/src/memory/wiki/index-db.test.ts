@@ -48,7 +48,7 @@ describe("wiki/index-db: concurrency, folder-filter cap, and bounded query count
       maxUsers: 1,
       listDiskSlugs: async (userId) =>
         (users.get(userId) ?? []).map((p) => p.slug),
-      statPages: async (userId, slugs) => {
+      statPages: async (_userId, slugs) => {
         await Bun.sleep(5);
         const map = new Map<string, PageStat>();
         for (const s of slugs) {
