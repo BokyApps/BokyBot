@@ -679,8 +679,14 @@ export class Connection {
         if (!this.closed) this.respond(msg.id, "device.poll", r);
       }
     } catch (err) {
-      if (msg.method === "device.register" && this.joining === "") {
+      if (
+        (msg.method === "device.register" || msg.method === "device.enroll") &&
+        this.joining === ""
+      ) {
         this.joining = undefined;
+      }
+      if (msg.method === "device.enrollKey" && this.seal === "pending") {
+        this.seal = undefined;
       }
       if (this.closed) return;
       if (err instanceof RpcError) {

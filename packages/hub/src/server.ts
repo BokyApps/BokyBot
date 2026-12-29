@@ -106,6 +106,12 @@ const tooLarge = () =>
     headers: SECURITY_HEADERS,
   });
 
+const badRequest = (message: string) =>
+  new Response(message, {
+    status: 400,
+    headers: SECURITY_HEADERS,
+  });
+
 export async function startHub(
   config: HubConfig,
   deps: HubDeps = {},
@@ -218,8 +224,11 @@ export async function startHub(
           ? Math.max(config.maxBodyBytes, MAX_TRANSCRIBE_BYTES)
           : config.maxBodyBytes;
       const cl = req.headers.get("content-length");
-      const declared = cl === null ? 0 : Number(cl);
-      if (!upload && Number.isFinite(declared) && declared > cap) {
+      if (cl !== null && !/^\d+$/.test(cl.trim())) {
+        return badRequest("invalid content-length");
+      }
+      const declared = cl === null ? 0 : Number(cl.trim());
+      if (!upload && (!Number.isSafeInteger(declared) || declared > cap)) {
         return tooLarge();
       }
       let request = req;

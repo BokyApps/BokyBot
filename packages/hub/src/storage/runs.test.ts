@@ -194,4 +194,55 @@ describe("runs.abortOrphaned", () => {
     const persisted = storage.runs.get(alice.user.id, run.id);
     expect(persisted?.usage).toEqual(ended[0]?.usage);
   });
+
+  test("summarizeConversationUsage aggregates all runs past 1,000 in one SQL query", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    storage.runs.update(alice.user.id, alice.run.id, {
+      status: "succeeded",
+      finishedAt: T0 + 1,
+      usage: {
+        inputTokens: 100,
+        outputTokens: 50,
+        cachedInputTokens: 20,
+        cacheWriteInputTokens: 10,
+        reasoningTokens: 5,
+        costUsd: 0.01,
+      },
+    });
+
+    // Insert 1,049 more runs (total 1,050 > old COST_RUNS=1,000 cap).
+    storage.db.transaction(() => {
+      for (let i = 0; i < 1_049; i++) {
+        storage.runs.create(alice.user.id, {
+          id: newId("run"),
+          conversationId: alice.conversation.id,
+          botId: alice.bot.id,
+          status: "succeeded",
+          trigger: "user",
+          startedAt: T0 + 10 + i,
+          finishedAt: T0 + 11 + i,
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+            cachedInputTokens: 2,
+            costUsd: 0.001,
+          },
+        });
+      }
+    })();
+
+    const summary = storage.runs.summarizeConversationUsage(
+      alice.user.id,
+      alice.conversation.id,
+    );
+    expect(summary.inputTokens).toBe(100 + 1_049 * 10);
+    expect(summary.outputTokens).toBe(50 + 1_049 * 5);
+    expect(summary.cachedInputTokens).toBe(20 + 1_049 * 2);
+    expect(summary.cacheWriteInputTokens).toBe(10);
+    expect(summary.reasoningTokens).toBe(5);
+    expect(summary.costUsd).toBeCloseTo(0.01 + 1_049 * 0.001, 10);
+    expect(summary.hasCostUsd).toBe(true);
+    expect(summary.hasUnpriced).toBe(false);
+  });
 });

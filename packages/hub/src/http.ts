@@ -87,17 +87,16 @@ export function createApp(options: AppOptions): HubApp {
     const stricter =
       (headers.get("content-type")?.startsWith("image/svg+xml") ?? false) ||
       (headers.get("content-disposition")?.startsWith("attachment") ?? false);
+    const preserveSandbox =
+      stricter &&
+      (headers.get("content-security-policy")?.startsWith("sandbox") ?? false);
     for (const [name, value] of SECURITY_HEADER_ENTRIES) {
-      if (
-        stricter &&
-        name === "content-security-policy" &&
-        headers.get(name)?.startsWith("sandbox")
-      )
-        continue;
+      if (preserveSandbox && name === "content-security-policy") continue;
       headers.set(name, value);
     }
     if (path.startsWith("/desktop/")) {
       for (const [name, value] of DESKTOP_HEADER_ENTRIES) {
+        if (preserveSandbox && name === "content-security-policy") continue;
         headers.set(name, value);
       }
     }

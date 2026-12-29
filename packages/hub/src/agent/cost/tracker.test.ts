@@ -94,7 +94,107 @@ describe("cost/tracker: RunCostTracker and CostAccounting (DA-06, DA-07)", () =>
     // Once child finishes, folding its usage into parent updates parent's total & budget.
     parent.recordChildUsage(child.usage);
     expect(parent.sessionTokens()).toBe(500);
+    expect(parent.sessionUsage()).toEqual({
+      inputTokens: 300,
+      outputTokens: 200,
+    });
     expect(parent.checkBudget()?.code).toBe("budget_exhausted");
+  });
+
+  test("includes child input/output/costUsd in sessionUsage so sessionUsage and sessionTokens agree for costMoney rate", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const prices = parsePriceTable(
+      JSON.stringify({ "test-model": { input: 2, output: 10 } }),
+    );
+    const accounting = createCostAccounting({
+      storage,
+      stream,
+      logger: silentLogger,
+      now: () => T0 + 2_000,
+      sessionBudget: 1_000_000,
+      prices,
+    });
+
+    const parent = accounting.createRunTracker(
+      alice.user.id,
+      alice.conversation.id,
+    );
+    parent.addUsage(200_000, 100_000, 50_000, { costUsd: 1.4 });
+
+    const child = accounting.createRunTracker(
+      alice.user.id,
+      alice.conversation.id,
+      parent.spend,
+    );
+    child.addUsage(300_000, 100_000, 25_000, { costUsd: 1.6 });
+
+    // Before folding, child's sessionUsage agrees with child's sessionTokens.
+    expect(child.sessionTokens()).toBe(700_000);
+    expect(child.sessionUsage()).toEqual({
+      inputTokens: 500_000,
+      outputTokens: 200_000,
+      cachedInputTokens: 75_000,
+      costUsd: 3.0,
+    });
+
+    // After folding child into parent, parent's sessionUsage & sessionTokens agree and costMoney rate is exact.
+    parent.recordChildUsage(child.usage);
+    expect(parent.sessionTokens()).toBe(700_000);
+    expect(parent.sessionUsage()).toEqual({
+      inputTokens: 500_000,
+      outputTokens: 200_000,
+      cachedInputTokens: 75_000,
+      costUsd: 3.0,
+    });
+
+    const money = accounting.costMoney(
+      parent.pricedFor("test-model"),
+      parent.usage,
+      parent.sessionTokens(),
+    );
+    expect(money?.run.total).toBeCloseTo(1.4, 6);
+    expect(money?.session.total).toBeCloseTo(3.0, 6);
+    expect(money?.budget).toBeCloseTo((3.0 / 700_000) * 1_000_000, 6);
+  });
+
+  test("sums more than 1,000 prior runs in a conversation without truncation", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    storage.db.transaction(() => {
+      for (let i = 0; i < 1_050; i++) {
+        storage.runs.create(alice.user.id, {
+          id: newId("run"),
+          conversationId: alice.conversation.id,
+          botId: alice.bot.id,
+          status: "succeeded",
+          trigger: "user",
+          startedAt: T0 + i,
+          finishedAt: T0 + i + 1,
+          usage: { inputTokens: 10, outputTokens: 5 },
+        });
+      }
+    })();
+
+    const accounting = createCostAccounting({
+      storage,
+      stream,
+      logger: silentLogger,
+      now: () => T0 + 2_000,
+      sessionBudget: 20_000,
+      prices: undefined,
+    });
+    const tracker = accounting.createRunTracker(
+      alice.user.id,
+      alice.conversation.id,
+    );
+    expect(tracker.sessionTokens()).toBe(1_050 * 15);
+    expect(tracker.sessionUsage()).toEqual({
+      inputTokens: 1_050 * 10,
+      outputTokens: 1_050 * 5,
+    });
   });
 
   test("computes run/session/budget money when model is priced and undefined otherwise", () => {

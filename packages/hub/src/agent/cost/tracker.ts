@@ -10,13 +10,7 @@ import {
 import type { Logger } from "../../log.ts";
 import type { Storage } from "../../storage/index.ts";
 import type { EventStream } from "../../stream/index.ts";
-import {
-  budgetExhausted,
-  COST_RUNS,
-  type CostMoney,
-  costNote,
-  costOf,
-} from "../cost.ts";
+import { budgetExhausted, type CostMoney, costNote, costOf } from "../cost.ts";
 import { errorName } from "../dispatch/util.ts";
 import {
   computerUseCostUsd,
@@ -25,10 +19,34 @@ import {
   priceOf,
 } from "../prices.ts";
 
+export interface ChildSpendUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  reasoningTokens: number;
+  costUsd: number;
+  hasCostUsd: boolean;
+  hasUnpriced: boolean;
+}
+
 export interface SpendHandle {
   parent: () => number;
+  parentUsage?: () => Usage;
   children: number;
+  childUsage?: ChildSpendUsage;
 }
+
+const emptyChildSpendUsage = (): ChildSpendUsage => ({
+  inputTokens: 0,
+  outputTokens: 0,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 0,
+  reasoningTokens: 0,
+  costUsd: 0,
+  hasCostUsd: false,
+  hasUnpriced: false,
+});
 
 export interface PricedSession {
   model: string;
@@ -172,62 +190,82 @@ export function createCostAccounting(
     inheritedSpend?: SpendHandle,
   ): RunCostTracker {
     const usage: Usage = { inputTokens: 0, outputTokens: 0 };
-    const earlier = storage.runs
-      .list(userId, { conversationId, limit: COST_RUNS })
-      .reduce(
-        (acc, r) => {
-          const c = costOf(r.usage);
-          acc.inputTokens += c.inputTokens;
-          acc.outputTokens += c.outputTokens;
-          acc.cachedInputTokens += r.usage?.cachedInputTokens ?? 0;
-          acc.cacheWriteInputTokens += r.usage?.cacheWriteInputTokens ?? 0;
-          acc.reasoningTokens += r.usage?.reasoningTokens ?? 0;
-          const runTokens =
-            (r.usage?.inputTokens ?? 0) + (r.usage?.outputTokens ?? 0);
-          if (isValidCost(r.usage?.costUsd)) {
-            acc.costUsd += r.usage.costUsd;
-            acc.hasCostUsd = true;
-          } else if (runTokens > 0) {
-            acc.hasUnpriced = true;
-          }
-          return acc;
-        },
-        {
-          inputTokens: 0,
-          outputTokens: 0,
-          cachedInputTokens: 0,
-          cacheWriteInputTokens: 0,
-          reasoningTokens: 0,
-          costUsd: 0,
-          hasCostUsd: false,
-          hasUnpriced: false,
-        },
-      );
+    const earlier = storage.runs.summarizeConversationUsage(
+      userId,
+      conversationId,
+    );
     const earlierTokens = earlier.inputTokens + earlier.outputTokens;
     const delegated = inheritedSpend !== undefined;
-    const spend: SpendHandle = inheritedSpend ?? {
-      parent: () => sessionTokens(),
-      children: 0,
-    };
 
     let runHasUnpriced = false;
+    const spend: SpendHandle = inheritedSpend ?? {
+      parent: () => sessionTokens(),
+      parentUsage: () => sessionUsage(),
+      children: 0,
+      childUsage: emptyChildSpendUsage(),
+    };
+
     const sessionUsage = (): Usage => {
-      const cached = earlier.cachedInputTokens + (usage.cachedInputTokens ?? 0);
+      if (delegated && spend.parentUsage) {
+        const base = spend.parentUsage();
+        const cached =
+          (base.cachedInputTokens ?? 0) + (usage.cachedInputTokens ?? 0);
+        const cacheWrite =
+          (base.cacheWriteInputTokens ?? 0) +
+          (usage.cacheWriteInputTokens ?? 0);
+        const reasoning =
+          (base.reasoningTokens ?? 0) + (usage.reasoningTokens ?? 0);
+        const baseTokens = base.inputTokens + base.outputTokens;
+        const currentTokens = usage.inputTokens + usage.outputTokens;
+        const baseUnpriced = baseTokens > 0 && !isValidCost(base.costUsd);
+        const currentUnpriced =
+          runHasUnpriced || (currentTokens > 0 && !isValidCost(usage.costUsd));
+        const allExact =
+          !baseUnpriced &&
+          !currentUnpriced &&
+          (isValidCost(base.costUsd) || isValidCost(usage.costUsd));
+        const costUsd = (base.costUsd ?? 0) + (usage.costUsd ?? 0);
+        return {
+          inputTokens: base.inputTokens + usage.inputTokens,
+          outputTokens: base.outputTokens + usage.outputTokens,
+          ...(cached > 0 ? { cachedInputTokens: cached } : {}),
+          ...(cacheWrite > 0 ? { cacheWriteInputTokens: cacheWrite } : {}),
+          ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
+          ...(allExact ? { costUsd } : {}),
+        };
+      }
+      const cu = spend.childUsage;
+      const childInput = cu?.inputTokens ?? 0;
+      const childOutput = cu?.outputTokens ?? 0;
+      const cached =
+        earlier.cachedInputTokens +
+        (usage.cachedInputTokens ?? 0) +
+        (cu?.cachedInputTokens ?? 0);
       const cacheWrite =
-        earlier.cacheWriteInputTokens + (usage.cacheWriteInputTokens ?? 0);
-      const reasoning = earlier.reasoningTokens + (usage.reasoningTokens ?? 0);
+        earlier.cacheWriteInputTokens +
+        (usage.cacheWriteInputTokens ?? 0) +
+        (cu?.cacheWriteInputTokens ?? 0);
+      const reasoning =
+        earlier.reasoningTokens +
+        (usage.reasoningTokens ?? 0) +
+        (cu?.reasoningTokens ?? 0);
       const currentTokens = usage.inputTokens + usage.outputTokens;
       const currentUnpriced =
         runHasUnpriced || (currentTokens > 0 && !isValidCost(usage.costUsd));
+      const childUnpriced =
+        (cu?.hasUnpriced ?? false) || spend.children > childInput + childOutput;
       const allExact =
         !earlier.hasUnpriced &&
         !currentUnpriced &&
-        spend.children === 0 &&
-        (earlier.hasCostUsd || isValidCost(usage.costUsd));
-      const costUsd = earlier.costUsd + (usage.costUsd ?? 0);
+        !childUnpriced &&
+        (earlier.hasCostUsd ||
+          isValidCost(usage.costUsd) ||
+          (cu?.hasCostUsd ?? false));
+      const costUsd =
+        earlier.costUsd + (usage.costUsd ?? 0) + (cu?.costUsd ?? 0);
       return {
-        inputTokens: earlier.inputTokens + usage.inputTokens,
-        outputTokens: earlier.outputTokens + usage.outputTokens,
+        inputTokens: earlier.inputTokens + usage.inputTokens + childInput,
+        outputTokens: earlier.outputTokens + usage.outputTokens + childOutput,
         ...(cached > 0 ? { cachedInputTokens: cached } : {}),
         ...(cacheWrite > 0 ? { cacheWriteInputTokens: cacheWrite } : {}),
         ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
@@ -267,7 +305,24 @@ export function createCostAccounting(
         }
       },
       recordChildUsage(childUsage) {
-        spend.children += costOf(childUsage).total;
+        if (!childUsage) return;
+        const c = costOf(childUsage);
+        spend.children += c.total;
+        if (!spend.childUsage) {
+          spend.childUsage = emptyChildSpendUsage();
+        }
+        const cu = spend.childUsage;
+        cu.inputTokens += c.inputTokens;
+        cu.outputTokens += c.outputTokens;
+        cu.cachedInputTokens += childUsage.cachedInputTokens ?? 0;
+        cu.cacheWriteInputTokens += childUsage.cacheWriteInputTokens ?? 0;
+        cu.reasoningTokens += childUsage.reasoningTokens ?? 0;
+        if (isValidCost(childUsage.costUsd)) {
+          cu.costUsd += childUsage.costUsd;
+          cu.hasCostUsd = true;
+        } else if (c.total > 0) {
+          cu.hasUnpriced = true;
+        }
       },
       sessionUsage,
       sessionTokens,

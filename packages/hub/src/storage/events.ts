@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { Event, type UserId } from "@bokybot/protocol";
+import { type ConversationId, Event, type UserId } from "@bokybot/protocol";
 import { StorageError } from "./errors.ts";
 import {
   atomically,
@@ -19,8 +19,12 @@ interface EventRow {
 }
 
 export type NewEvent = DistributiveOmit<Event, "seq">;
+export type DescribableEvent = DistributiveOmit<Event, "seq" | "ts">;
 
-function describeEvent(e: Event): { owner?: string; conversationId?: string } {
+export function describeEvent(e: DescribableEvent): {
+  owner?: UserId;
+  conversationId?: ConversationId;
+} {
   switch (e.type) {
     case "conversation.created":
     case "conversation.updated":
@@ -89,8 +93,29 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
       return e.data.conversationId !== undefined
         ? { conversationId: e.data.conversationId }
         : {};
-    default:
+    case "vault.changed":
+    case "vault.removed":
+    case "device.status":
+    case "device.updated":
+    case "device.deleted":
+    case "device.update":
+    case "desktop.updated":
+    case "runtime.login":
+    case "mcpServer.changed":
+    case "hub.settings.changed":
+    case "hub.update.changed":
+    case "user.approvalMode.changed":
+    case "approval.botDeviceMode.changed":
+    case "push.preferences.changed":
+    case "user.preferences.changed":
+    case "bot.deleted":
+    case "gateway.changed":
+    case "gateway.deleted":
       return {};
+    default: {
+      const _exhaustive: never = e;
+      return _exhaustive;
+    }
   }
 }
 
