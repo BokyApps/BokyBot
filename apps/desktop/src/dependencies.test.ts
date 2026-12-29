@@ -124,6 +124,7 @@ describe("desktop dependency hygiene", () => {
     expect(cap.remote).toBeUndefined();
     for (const perm of [
       "allow-setup-local-hub",
+      "allow-cancel-local-hub-setup",
       "allow-get-local-hub-status",
       "allow-start-local-hub",
       "allow-stop-local-hub",

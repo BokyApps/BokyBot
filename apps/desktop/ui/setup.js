@@ -101,6 +101,7 @@ function formatNodePill(status) {
 
 function shouldPoll(status, mode) {
   if (!status) return false;
+  if (mode === "chooser" && !status.configured) return false;
   if (status.state === "starting" || status.state === "stopping") return true;
   return mode === "splash" && status.configured && status.state !== "error";
 }
@@ -124,6 +125,7 @@ export function mountDesktopUi(env = globalThis) {
     return;
   }
 
+  const chooserHeading = byId("chooser-heading");
   const chooserErrorPanel = byId("chooser-error-panel");
   const chooserErrorText = byId("chooser-error-text");
   const chooserRetryBtn = byId("chooser-retry-btn");
@@ -132,12 +134,16 @@ export function mountDesktopUi(env = globalThis) {
   const chooserLocalNode = byId("chooser-local-node");
   const chooserStartLocalBtn = byId("chooser-start-local");
   const chooserLocalStatus = byId("chooser-local-status");
+  const chooserLocalCancelBtn = byId("chooser-local-cancel-btn");
   const chooserRemoteForm = byId("chooser-remote-form");
   const chooserRemoteLabel = byId("chooser-remote-label");
   const chooserRemoteUrl = byId("chooser-remote-url");
   const chooserRemoteSubmit = byId("chooser-remote-submit");
+  const chooserRemoteCancelBtn = byId("chooser-remote-cancel-btn");
   const chooserRemoteError = byId("chooser-remote-error");
 
+  const splashBackBtn = byId("splash-back-btn");
+  const splashBackLabel = byId("splash-back-label");
   const splashSpinner = byId("splash-spinner");
   const splashHeading = byId("splash-heading");
   const splashStatusText = byId("splash-status");
@@ -154,6 +160,10 @@ export function mountDesktopUi(env = globalThis) {
   const splashManagerBtn = byId("splash-manager-btn");
   const splashLogsBtn = byId("splash-logs-btn");
 
+  const managerBackBar = byId("manager-back-bar");
+  const managerBackBtn = byId("manager-back-btn");
+  const managerBackLabel = byId("manager-back-label");
+  const managerHeading = byId("manager-heading");
   const localErrorBanner = byId("local-error-banner");
   const localErrorText = byId("local-error-text");
   const localErrorRetryBtn = byId("local-error-retry-btn");
@@ -220,8 +230,99 @@ export function mountDesktopUi(env = globalThis) {
   let lastAnnouncedState = null;
   let diagnosticsForcedVisible = false;
   let chooserRetryAction = "load";
+  let localSetupUncommitted = false;
+  let splashReturnTarget = null;
+  let managerReturnTarget = null;
+  let localSetupEpoch = 0;
+  let remoteSubmitEpoch = 0;
+  let backInFlight = false;
 
   const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
+
+  function remoteHubs() {
+    const hubs = Array.isArray(settings?.hubs) ? settings.hubs : [];
+    return hubs.filter((hub) => hub.mode !== "local");
+  }
+
+  function shouldCancelLocalSetupOnBack() {
+    return (
+      localSetupUncommitted ||
+      (localStatus.configured && remoteHubs().length === 0)
+    );
+  }
+
+  function focusHeading(el) {
+    if (el && typeof el.focus === "function") {
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+    }
+  }
+
+  function syncBackControls() {
+    if (splashBackBtn) {
+      const returnToManager =
+        splashReturnTarget === "manager" &&
+        remoteHubs().length > 0 &&
+        !localSetupUncommitted;
+      splashBackBtn.disabled = backInFlight;
+      splashBackBtn.setAttribute(
+        "aria-label",
+        returnToManager ? "Back to Hub Manager" : "Back to setup choices",
+      );
+      if (splashBackLabel) {
+        splashBackLabel.textContent = returnToManager ? "Back to Hubs" : "Back";
+      }
+    }
+
+    if (managerBackBar && managerBackBtn) {
+      const showManagerBack =
+        managerReturnTarget !== null || remoteHubs().length === 0;
+      managerBackBar.hidden = !showManagerBack;
+      const returnToSplash =
+        managerReturnTarget === "splash" &&
+        remoteHubs().length > 0 &&
+        !localSetupUncommitted;
+      managerBackBtn.disabled = backInFlight;
+      managerBackBtn.setAttribute(
+        "aria-label",
+        returnToSplash ? "Back to Local Hub status" : "Back to setup choices",
+      );
+      if (managerBackLabel) {
+        managerBackLabel.textContent = "Back";
+      }
+    }
+  }
+
+  function applyCancelledLocalState(result) {
+    if (result && typeof result === "object" && result.settings) {
+      settings = result.settings;
+    } else {
+      const remaining = remoteHubs();
+      const activeStillExists = remaining.some(
+        (hub) => hub.id === settings?.activeHubId,
+      );
+      settings = {
+        ...settings,
+        activeHubId: activeStillExists
+          ? settings.activeHubId
+          : (remaining[0]?.id ?? null),
+        localHub: {
+          ...(settings?.localHub ?? {}),
+          enabled: false,
+        },
+        hubs: remaining,
+      };
+    }
+
+    if (result && typeof result === "object" && result.status) {
+      localStatus = normalizeLocalStatus(result.status);
+    } else {
+      localStatus = { ...DEFAULT_LOCAL_STATUS };
+    }
+  }
 
   function announce(message) {
     if (!liveStatus || !message) return;
@@ -235,6 +336,7 @@ export function mountDesktopUi(env = globalThis) {
     chooserView.hidden = nextMode !== "chooser";
     splashView.hidden = nextMode !== "splash";
     managerView.hidden = nextMode !== "manager";
+    syncBackControls();
   }
 
   function setBanner(panel, textEl, message) {
@@ -300,11 +402,14 @@ export function mountDesktopUi(env = globalThis) {
 
   async function pollLocalStatus() {
     if (pollingInFlight) return;
+    const epoch = localSetupEpoch;
     pollingInFlight = true;
     try {
       const next = await invoke("get_local_hub_status", {});
+      if (epoch !== localSetupEpoch) return;
       applyLocalStatus(next, { fromPoll: true });
     } catch (reason) {
+      if (epoch !== localSetupEpoch) return;
       if (viewMode === "splash") {
         setBanner(
           splashErrorPanel,
@@ -410,6 +515,7 @@ export function mountDesktopUi(env = globalThis) {
   }
 
   function renderSplash() {
+    syncBackControls();
     const label = formatStateLabel(localStatus);
     splashStatePill.className = `status-pill status-${localStatus.state}`;
     splashStateText.textContent = label;
@@ -648,6 +754,7 @@ export function mountDesktopUi(env = globalThis) {
   function renderManager() {
     renderLocalCard();
     renderRemoteHubs();
+    syncBackControls();
   }
 
   async function loadLogs() {
@@ -721,6 +828,14 @@ export function mountDesktopUi(env = globalThis) {
   }
 
   function openDiagnostics() {
+    if (viewMode === "chooser") {
+      managerReturnTarget = "chooser";
+    } else if (viewMode === "splash") {
+      managerReturnTarget =
+        localSetupUncommitted || remoteHubs().length === 0
+          ? "chooser"
+          : "splash";
+    }
     if (!localStatus.configured) {
       diagnosticsForcedVisible = true;
     }
@@ -742,6 +857,12 @@ export function mountDesktopUi(env = globalThis) {
       }
       return;
     }
+    if (viewMode === "splash") {
+      managerReturnTarget =
+        localSetupUncommitted || remoteHubs().length === 0
+          ? "chooser"
+          : "splash";
+    }
     showView("manager");
     renderManager();
     if (typeof addRemoteSection.scrollIntoView === "function") {
@@ -750,7 +871,158 @@ export function mountDesktopUi(env = globalThis) {
     urlInput.focus();
   }
 
+  async function cancelLocalSetupFromChooser() {
+    if (backInFlight) return;
+    backInFlight = true;
+    localSetupEpoch += 1;
+    clearPoll();
+    syncBackControls();
+    try {
+      const res = await invoke("cancel_local_hub_setup", {});
+      applyCancelledLocalState(res);
+      localSetupUncommitted = false;
+      diagnosticsForcedVisible = false;
+      chooserLocalStatus.hidden = true;
+      chooserLocalCancelBtn.hidden = true;
+      setBanner(chooserErrorPanel, chooserErrorText, "");
+      announce("Cancelled Local Hub startup.");
+      focusHeading(chooserHeading);
+    } catch (reason) {
+      setBanner(
+        chooserErrorPanel,
+        chooserErrorText,
+        errorMessage(reason, "Couldn't cancel Local Hub startup."),
+      );
+    } finally {
+      backInFlight = false;
+      setBusy(false);
+      syncBackControls();
+    }
+  }
+
+  async function handleSplashBack(options = {}) {
+    if (backInFlight) return;
+    backInFlight = true;
+    localSetupEpoch += 1;
+    clearPoll();
+    setBanner(splashErrorPanel, splashErrorText, "");
+    syncBackControls();
+
+    try {
+      if (shouldCancelLocalSetupOnBack()) {
+        const res = await invoke("cancel_local_hub_setup", {});
+        applyCancelledLocalState(res);
+        localSetupUncommitted = false;
+        diagnosticsForcedVisible = false;
+        chooserLocalStatus.hidden = true;
+        chooserLocalCancelBtn.hidden = true;
+        setBanner(chooserErrorPanel, chooserErrorText, "");
+        setBanner(managerErrorBanner, managerErrorText, "");
+        setBanner(localErrorBanner, localErrorText, "");
+
+        if (
+          !options.focusRemote &&
+          splashReturnTarget === "manager" &&
+          remoteHubs().length > 0
+        ) {
+          splashReturnTarget = null;
+          managerReturnTarget = null;
+          showView("manager");
+          renderManager();
+          announce("Returned to Hub Manager. Local Hub setup was cancelled.");
+          focusHeading(managerHeading);
+        } else {
+          splashReturnTarget = null;
+          managerReturnTarget = null;
+          showView("chooser");
+          announce("Returned to setup choices. Local Hub was stopped.");
+          if (options.focusRemote) {
+            focusRemoteSetup();
+          } else {
+            focusHeading(chooserHeading);
+          }
+        }
+      } else {
+        if (localStatus.state === "starting") {
+          const stopped = await invoke("stop_local_hub", {});
+          localStatus = normalizeLocalStatus(stopped);
+        }
+        splashReturnTarget = null;
+        managerReturnTarget = null;
+        showView("manager");
+        renderManager();
+        schedulePollIfNeeded();
+        announce("Returned to Hub Manager.");
+        if (options.focusRemote) {
+          focusRemoteSetup();
+        } else {
+          focusHeading(managerHeading);
+        }
+      }
+    } catch (reason) {
+      const msg = errorMessage(reason, "Couldn't stop the Local Hub.");
+      setBanner(splashErrorPanel, splashErrorText, msg);
+      announce(msg);
+    } finally {
+      backInFlight = false;
+      setBusy(false);
+      syncBackControls();
+    }
+  }
+
+  async function handleManagerBack() {
+    if (backInFlight) return;
+    backInFlight = true;
+    localSetupEpoch += 1;
+    clearPoll();
+    setBanner(managerErrorBanner, managerErrorText, "");
+    syncBackControls();
+
+    try {
+      const returnToSplash =
+        managerReturnTarget === "splash" &&
+        remoteHubs().length > 0 &&
+        !localSetupUncommitted;
+      if (returnToSplash) {
+        managerReturnTarget = null;
+        showView("splash");
+        renderSplash();
+        schedulePollIfNeeded();
+        announce("Returned to Local Hub status.");
+        focusHeading(splashHeading);
+        return;
+      }
+
+      if (localStatus.configured || localSetupUncommitted) {
+        const res = await invoke("cancel_local_hub_setup", {});
+        applyCancelledLocalState(res);
+      }
+      localSetupUncommitted = false;
+      diagnosticsForcedVisible = false;
+      diagnosticsDetails.open = false;
+      chooserLocalStatus.hidden = true;
+      chooserLocalCancelBtn.hidden = true;
+      managerReturnTarget = null;
+      splashReturnTarget = null;
+      setBanner(chooserErrorPanel, chooserErrorText, "");
+      setBanner(splashErrorPanel, splashErrorText, "");
+      setBanner(localErrorBanner, localErrorText, "");
+      showView("chooser");
+      announce("Returned to setup choices.");
+      focusHeading(chooserHeading);
+    } catch (reason) {
+      const msg = errorMessage(reason, "Couldn't return to setup.");
+      setBanner(managerErrorBanner, managerErrorText, msg);
+      announce(msg);
+    } finally {
+      backInFlight = false;
+      setBusy(false);
+      syncBackControls();
+    }
+  }
+
   async function runLocalSetup(enableLocalNode, source) {
+    const epoch = ++localSetupEpoch;
     setBanner(chooserErrorPanel, chooserErrorText, "");
     setBanner(managerErrorBanner, managerErrorText, "");
     setBusy(true);
@@ -758,43 +1030,57 @@ export function mountDesktopUi(env = globalThis) {
       chooserRetryAction = "setup";
       chooserLocalStatus.textContent = "Starting your local Hub…";
       chooserLocalStatus.hidden = false;
+      chooserLocalCancelBtn.hidden = false;
     }
     announce("Setting up Local Hub…");
     try {
       const status = await invoke("setup_local_hub", {
         enableLocalNode: Boolean(enableLocalNode),
       });
+      if (epoch !== localSetupEpoch) return;
       localStatus = normalizeLocalStatus(status);
+      localSetupUncommitted = true;
       try {
         const updated = await invoke("list_hubs", {});
+        if (epoch !== localSetupEpoch) return;
         if (updated && typeof updated === "object") {
           settings = updated;
         }
       } catch {
         // Keep moving with the status returned by setup_local_hub.
       }
+      if (epoch !== localSetupEpoch) return;
+      chooserLocalStatus.hidden = true;
+      chooserLocalCancelBtn.hidden = true;
       if (localStatus.state === "error") {
+        managerReturnTarget = source === "chooser" ? "chooser" : null;
         openDiagnostics();
       } else if (localStatus.state === "starting") {
+        splashReturnTarget = source === "chooser" ? "chooser" : "manager";
         showView("splash");
         renderSplash();
         schedulePollIfNeeded();
       } else {
+        managerReturnTarget = source === "chooser" ? "chooser" : null;
         showView("manager");
         renderManager();
         schedulePollIfNeeded();
       }
     } catch (reason) {
+      if (epoch !== localSetupEpoch) return;
       const msg = errorMessage(reason, "Couldn't set up the Local Hub.");
       if (source === "chooser") {
         setBanner(chooserErrorPanel, chooserErrorText, msg);
         chooserLocalStatus.hidden = true;
+        chooserLocalCancelBtn.hidden = true;
       } else {
         setBanner(managerErrorBanner, managerErrorText, msg);
       }
       announce(msg);
     } finally {
-      setBusy(false);
+      if (epoch === localSetupEpoch) {
+        setBusy(false);
+      }
     }
   }
 
@@ -810,6 +1096,9 @@ export function mountDesktopUi(env = globalThis) {
         args.openWhenReady &&
         localStatus.state === "starting"
       ) {
+        if (viewMode === "manager") {
+          splashReturnTarget = "manager";
+        }
         showView("splash");
         renderSplash();
         schedulePollIfNeeded();
@@ -828,7 +1117,12 @@ export function mountDesktopUi(env = globalThis) {
     }
   }
 
-  async function submitRemoteHub(formLabelInput, formUrlInput, errorTarget) {
+  async function submitRemoteHub(
+    formLabelInput,
+    formUrlInput,
+    errorTarget,
+    options = {},
+  ) {
     setInlineError(errorTarget, "");
     setBanner(managerErrorBanner, managerErrorText, "");
     const rawUrl = formUrlInput.value.trim();
@@ -838,17 +1132,25 @@ export function mountDesktopUi(env = globalThis) {
       return;
     }
     const label = formLabelInput.value.trim();
+    const epoch = ++remoteSubmitEpoch;
     setBusy(true);
+    if (options.fromChooser && chooserRemoteCancelBtn) {
+      chooserRemoteCancelBtn.hidden = false;
+    }
     try {
       await invoke("add_hub", {
         url: rawUrl,
         label: label.length > 0 ? label : null,
       });
     } catch (reason) {
+      if (epoch !== remoteSubmitEpoch) return;
       setInlineError(
         errorTarget,
         errorMessage(reason, "The Hub couldn't be opened."),
       );
+      if (chooserRemoteCancelBtn) {
+        chooserRemoteCancelBtn.hidden = true;
+      }
       setBusy(false);
     }
   }
@@ -924,6 +1226,9 @@ export function mountDesktopUi(env = globalThis) {
   chooserStartLocalBtn.addEventListener("click", () => {
     void runLocalSetup(chooserLocalNode.checked, "chooser");
   });
+  chooserLocalCancelBtn.addEventListener("click", () => {
+    void cancelLocalSetupFromChooser();
+  });
   chooserRetryBtn.addEventListener("click", () => {
     if (chooserRetryAction === "setup") {
       void runLocalSetup(chooserLocalNode.checked, "chooser");
@@ -943,10 +1248,22 @@ export function mountDesktopUi(env = globalThis) {
       chooserRemoteLabel,
       chooserRemoteUrl,
       chooserRemoteError,
+      { fromChooser: true },
     );
+  });
+  chooserRemoteCancelBtn.addEventListener("click", () => {
+    remoteSubmitEpoch += 1;
+    chooserRemoteCancelBtn.hidden = true;
+    setInlineError(chooserRemoteError, "");
+    setBusy(false);
+    announce("Cancelled connecting to remote Hub.");
+    chooserRemoteUrl.focus();
   });
 
   // Splash events
+  splashBackBtn.addEventListener("click", () => {
+    void handleSplashBack();
+  });
   splashOpenBtn.addEventListener("click", () => {
     void runLocalAction(
       "start_local_hub",
@@ -972,15 +1289,26 @@ export function mountDesktopUi(env = globalThis) {
     openDiagnostics();
   });
   splashSwitchRemoteBtn.addEventListener("click", () => {
-    focusRemoteSetup();
+    if (shouldCancelLocalSetupOnBack() && remoteHubs().length === 0) {
+      void handleSplashBack({ focusRemote: true });
+    } else {
+      focusRemoteSetup();
+    }
   });
   splashManagerBtn.addEventListener("click", () => {
+    managerReturnTarget =
+      localSetupUncommitted || remoteHubs().length === 0 ? "chooser" : "splash";
     showView("manager");
     renderManager();
     schedulePollIfNeeded();
   });
   splashLogsBtn.addEventListener("click", () => {
     openDiagnostics();
+  });
+
+  // Manager navigation events
+  managerBackBtn.addEventListener("click", () => {
+    void handleManagerBack();
   });
 
   // Local Hub control events

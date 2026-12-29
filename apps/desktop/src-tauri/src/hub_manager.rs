@@ -1135,6 +1135,7 @@ struct HubManagerInner {
     consecutive_crashes: u32,
     started_at: Option<Instant>,
     instance_lock: Option<InstanceLock>,
+    stop_in_flight: u32,
 }
 
 impl Default for HubManagerInner {
@@ -1156,6 +1157,7 @@ impl Default for HubManagerInner {
             consecutive_crashes: 0,
             started_at: None,
             instance_lock: None,
+            stop_in_flight: 0,
         }
     }
 }
@@ -1379,52 +1381,122 @@ impl HubManager {
 
     /// Stops the Local Hub and Local Node sidecar gracefully in the background.
     pub fn stop_async(&self, app: &AppHandle) -> LocalHubStatusPayload {
+        self.stop_inner(app, false)
+    }
+
+    /// Cancels an uncommitted or in-flight Local Hub setup, stopping any running or starting
+    /// Hub and Node sidecars cleanly and resetting Local Hub runtime fields.
+    pub fn cancel_setup_async(&self, app: &AppHandle) -> LocalHubStatusPayload {
+        self.stop_inner(app, true)
+    }
+
+    fn stop_inner(&self, app: &AppHandle, reset_setup: bool) -> LocalHubStatusPayload {
         let settings = app.state::<crate::AppSettings>().snapshot();
         let app_data_dir = local_storage_dir(app).ok();
 
-        let (hub_child, node_child) = {
+        let (hub_child, node_child, instance_lock, had_children) = {
             let mut guard = self.inner.lock().unwrap();
             guard.hub_gen = guard.hub_gen.wrapping_add(1);
             guard.node_gen = guard.node_gen.wrapping_add(1);
-            guard.state = LocalHubRunState::Stopping;
             guard.boot_id = None;
             guard.local_bootstrap_secret = None;
             guard.error = None;
             guard.node_installing = false;
             guard.node_error = None;
-            (guard.hub_child.take(), guard.node_child.take())
+            guard.consecutive_crashes = 0;
+            guard.started_at = None;
+            let hub_child = guard.hub_child.take();
+            let node_child = guard.node_child.take();
+            let instance_lock = guard.instance_lock.take();
+            let had_children = hub_child.is_some() || node_child.is_some();
+            if reset_setup {
+                guard.port = None;
+                guard.url = None;
+                guard.node_state = NodeState::NotInstalled;
+            }
+            if had_children {
+                guard.state = LocalHubRunState::Stopping;
+                guard.stop_in_flight = guard.stop_in_flight.saturating_add(1);
+            } else {
+                guard.state = LocalHubRunState::Stopped;
+                guard.url = None;
+                if !reset_setup {
+                    guard.node_state = NodeState::Stopped;
+                }
+            }
+            (hub_child, node_child, instance_lock, had_children)
         };
 
         app.state::<crate::ActiveLoginProcess>().stop();
         emit_status_and_rebuild_tray(app);
 
-        let inner = Arc::clone(&self.inner);
-        let app_clone = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                if let Some(mut node) = node_child {
-                    node.stop_graceful(Duration::from_secs(3));
-                }
-                if let Some(mut hub) = hub_child {
-                    hub.stop_graceful(GRACEFUL_SHUTDOWN_TIMEOUT);
-                }
-            })
-            .await;
+        if had_children {
+            let inner = Arc::clone(&self.inner);
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(mut node) = node_child {
+                        node.stop_graceful(Duration::from_secs(3));
+                    }
+                    if let Some(mut hub) = hub_child {
+                        hub.stop_graceful(GRACEFUL_SHUTDOWN_TIMEOUT);
+                    }
+                    drop(instance_lock);
+                })
+                .await;
 
-            {
-                let mut guard = inner.lock().unwrap();
-                if guard.state == LocalHubRunState::Stopping {
-                    guard.state = LocalHubRunState::Stopped;
-                    guard.url = None;
-                    guard.node_state = NodeState::Stopped;
-                    guard.instance_lock = None;
+                {
+                    let mut guard = inner.lock().unwrap();
+                    guard.stop_in_flight = guard.stop_in_flight.saturating_sub(1);
+                    if guard.state == LocalHubRunState::Stopping {
+                        guard.state = LocalHubRunState::Stopped;
+                        guard.url = None;
+                        if reset_setup {
+                            guard.port = None;
+                            guard.node_state = NodeState::NotInstalled;
+                        } else {
+                            guard.node_state = NodeState::Stopped;
+                        }
+                    }
                 }
-            }
-            emit_status_and_rebuild_tray(&app_clone);
-            crate::deliver_status_to_main(&app_clone);
-        });
+                emit_status_and_rebuild_tray(&app_clone);
+                crate::deliver_status_to_main(&app_clone);
+            });
+        } else {
+            drop(instance_lock);
+            crate::deliver_status_to_main(app);
+        }
 
         self.status_payload(&settings, app_data_dir.as_deref())
+    }
+
+    /// Queries the running Local Hub's `/api/setup/state` over loopback and returns `true` only
+    /// when the Hub explicitly reports it has no owner yet (`{"state":"open"}`).
+    pub async fn is_local_hub_open(&self) -> bool {
+        let port = {
+            let guard = self.inner.lock().unwrap();
+            if guard.state != LocalHubRunState::Running {
+                return false;
+            }
+            guard.port
+        };
+        let Some(port) = port else {
+            return false;
+        };
+        let Ok(client) = build_loopback_http_client() else {
+            return false;
+        };
+        let url = format!("http://127.0.0.1:{port}/api/setup/state");
+        let Ok(resp) = client.get(&url).send().await else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let Ok(body) = resp.text().await else {
+            return false;
+        };
+        is_setup_state_open(&body)
     }
 
     /// Restarts the Local Hub cleanly in the background.
@@ -1657,6 +1729,12 @@ pub fn emit_status_and_rebuild_tray(app: &AppHandle) {
 }
 
 fn navigate_main_to_local_hub(app: &AppHandle, url_str: &str) {
+    let snapshot = app.state::<crate::AppSettings>().snapshot();
+    if !snapshot.local_hub.enabled
+        || snapshot.active_hub_id.as_deref() != Some(settings::LOCAL_HUB_ID)
+    {
+        return;
+    }
     let Some(target) = sidecar::parse_hub(url_str) else {
         return;
     };
@@ -1666,6 +1744,14 @@ fn navigate_main_to_local_hub(app: &AppHandle, url_str: &str) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+/// Parses a `/api/setup/state` JSON response and returns `true` only when `state == "open"`.
+pub fn is_setup_state_open(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|val| val.get("state").and_then(|v| v.as_str()).map(str::to_string))
+        .is_some_and(|state| state == "open")
 }
 
 fn navigate_main_to_diagnostics_if_on_local_hub(app: &AppHandle, local_url: Option<&str>) {
@@ -1707,9 +1793,18 @@ async fn run_hub_boot_and_supervise(app: AppHandle, generation: u64, mut open_wh
                 if !is_hub_gen_current(&manager, generation) {
                     return;
                 }
-                // Persist active port into the `"local"` HubEntry if changed.
+                // Persist active port into the `"local"` HubEntry if changed, without ever
+                // resurrecting a Local Hub setup that was cancelled mid-boot.
                 let local_node_enabled = {
-                    let mut next = app.state::<crate::AppSettings>().snapshot();
+                    let app_settings = app.state::<crate::AppSettings>();
+                    let mut settings_guard = app_settings.0.lock().unwrap();
+                    if !is_hub_gen_current(&manager, generation)
+                        || (!settings_guard.local_hub.enabled
+                            && settings::find_local_hub(&settings_guard).is_none())
+                    {
+                        return;
+                    }
+                    let mut next = settings_guard.clone();
                     let prev_url = settings::find_local_hub(&next).map(|h| h.url.clone());
                     let prev_port = settings::find_local_hub(&next).and_then(|h| h.port);
                     next.local_hub.enabled = true;
@@ -1722,7 +1817,7 @@ async fn run_hub_boot_and_supervise(app: AppHandle, generation: u64, mut open_wh
                         }
                     }
                     let enabled = next.local_hub.local_node_enabled;
-                    *app.state::<crate::AppSettings>().0.lock().unwrap() = next;
+                    *settings_guard = next;
                     enabled
                 };
 
@@ -1740,7 +1835,7 @@ async fn run_hub_boot_and_supervise(app: AppHandle, generation: u64, mut open_wh
 
                 emit_status_and_rebuild_tray(&app);
 
-                if open_when_ready {
+                if open_when_ready && is_hub_gen_current(&manager, generation) {
                     open_when_ready = false;
                     navigate_main_to_local_hub(&app, &url);
                 }
@@ -1862,8 +1957,22 @@ pub fn non_retryable_exit_message(code: Option<i32>) -> Option<&'static str> {
 async fn spawn_and_wait_healthy(app: &AppHandle, generation: u64) -> Result<(u16, String), String> {
     let manager = app.state::<HubManager>();
     let app_data_dir = local_storage_dir(app)?;
+    // If a previous Stop / Cancel is still finishing graceful shutdown of an old child, wait
+    // briefly so `local-hub.lock` and the preferred loopback port are cleanly released first.
+    while manager.inner.lock().unwrap().stop_in_flight > 0 {
+        if !is_hub_gen_current(&manager, generation) {
+            return Err("Startup cancelled.".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !is_hub_gen_current(&manager, generation) {
+        return Err("Startup cancelled.".to_string());
+    }
     {
         let mut guard = manager.inner.lock().unwrap();
+        if guard.hub_gen != generation {
+            return Err("Startup cancelled.".to_string());
+        }
         if guard.instance_lock.is_none() {
             guard.instance_lock = Some(InstanceLock::acquire(&app_data_dir, "local-hub.lock")?);
         }
@@ -2568,5 +2677,15 @@ mod tests {
         let third = InstanceLock::acquire(&dir, "local-hub.lock").expect("re-acquire after drop");
         drop(third);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_state_open_parser_accepts_only_explicit_open_state() {
+        assert!(is_setup_state_open(r#"{"state":"open"}"#));
+        assert!(!is_setup_state_open(r#"{"state":"claimed"}"#));
+        assert!(!is_setup_state_open(r#"{"state":"OPEN"}"#));
+        assert!(!is_setup_state_open(r#"{}"#));
+        assert!(!is_setup_state_open("not-json"));
+        assert!(!is_setup_state_open(""));
     }
 }

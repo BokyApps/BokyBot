@@ -49,6 +49,7 @@ import { BrainCards } from "../brains/BrainCards";
 import { apiModelOf } from "../brains/BrainPicker";
 import { ModelPicker } from "../brains/ModelPicker";
 import { ProviderModels } from "../brains/ProviderModels";
+import { useDesktopBridge } from "../desktop/desktop-bridge.ts";
 import { Reauth } from "../settings/AccountPanel";
 import { type AuthApi, authError } from "../settings/auth-api";
 import { BokyLogo } from "../shared/BokyLogo.tsx";
@@ -238,10 +239,39 @@ export function WizardPage({
   contentRef?: React.RefObject<HTMLDivElement | null>;
   children: ReactNode;
 }) {
+  const desktop = useDesktopBridge();
   // W-07: the passkey comes after the admin account is made, so it is named, not counted as
   // step 1 as if the account were still to do.
   return (
     <Frame wide={step === "bots"}>
+      {desktop ? (
+        <div className="mb-3 flex items-center">
+          <button
+            type="button"
+            className="inline-flex min-h-10 items-center gap-1.5 rounded-card border border-border bg-bg px-3 py-1.5 text-sm font-medium text-fg hover:bg-surface"
+            aria-label="Back to Hub selection"
+            onClick={() => {
+              desktop.trigger("desktop.openHubManager");
+            }}
+          >
+            <svg
+              viewBox="0 0 20 20"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              className="shrink-0 rtl:-scale-x-100"
+            >
+              <path d="M12.5 4.5 7 10l5.5 5.5" />
+            </svg>
+            <span>Back to Hubs</span>
+          </button>
+        </div>
+      ) : null}
       <div className="flex items-center gap-2.5">
         <BokyLogo className="size-7" />
         <h1 className="text-xl font-semibold">Set up BokyBot</h1>
@@ -290,6 +320,7 @@ export function FirstRun({
   setTimer?: SetTimer;
 }) {
   const { client, api, live } = props;
+  const desktop = useDesktopBridge();
   const [verdict, setVerdict] = useState<
     "checking" | "open" | "error" | "unreachable"
   >("checking");
@@ -353,6 +384,34 @@ export function FirstRun({
         : undefined;
   return (
     <Frame>
+      {desktop ? (
+        <div className="mb-3 flex items-center">
+          <button
+            type="button"
+            className="inline-flex min-h-10 items-center gap-1.5 rounded-card border border-border bg-bg px-3 py-1.5 text-sm font-medium text-fg hover:bg-surface"
+            aria-label="Back to Hub selection"
+            onClick={() => {
+              desktop.trigger("desktop.openHubManager");
+            }}
+          >
+            <svg
+              viewBox="0 0 20 20"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              className="shrink-0 rtl:-scale-x-100"
+            >
+              <path d="M12.5 4.5 7 10l5.5 5.5" />
+            </svg>
+            <span>Back to Hubs</span>
+          </button>
+        </div>
+      ) : null}
       {problem ? (
         <>
           <p role="alert" className="text-sm text-danger">

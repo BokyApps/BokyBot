@@ -12,6 +12,7 @@ import {
   hasAndroidFeature,
   useAndroidBridge,
 } from "../android/android-bridge.ts";
+import { useDesktopBridge } from "../desktop/desktop-bridge.ts";
 import { BokyLogo } from "../shared/BokyLogo.tsx";
 import { type AuthApi, type AuthResult, authError } from "./auth-api";
 
@@ -39,6 +40,7 @@ export function AuthScreen({
 }: AuthScreenProps) {
   const code = initialCode ?? "";
   const android = useAndroidBridge();
+  const desktop = useDesktopBridge();
   // A WebView cannot run the WebAuthn ceremony in the Hub's page (AA-01 decision 3),
   // so native runs it in a Custom Tab and writes the session cookie itself.
   const androidSignin = hasAndroidFeature(android, "signin");
@@ -87,9 +89,49 @@ export function AuthScreen({
     );
   };
 
+  const isUnclaimedLocalDesktop =
+    mode === "setup" && desktop?.status.mode === "local";
+
   return (
     <div className="flex min-h-full items-center justify-center bg-bg p-4 text-fg">
       <div className="w-full max-w-sm rounded-card border border-border bg-surface p-5">
+        {desktop ? (
+          <div className="mb-3 flex items-center">
+            <button
+              type="button"
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-card border border-border bg-bg px-3 py-1.5 text-sm font-medium text-fg hover:bg-surface disabled:opacity-60"
+              disabled={busy}
+              aria-label={
+                isUnclaimedLocalDesktop
+                  ? "Back to setup choices"
+                  : "Back to Hub selection"
+              }
+              onClick={() => {
+                desktop.trigger(
+                  isUnclaimedLocalDesktop
+                    ? "desktop.cancelLocalSetup"
+                    : "desktop.openHubManager",
+                );
+              }}
+            >
+              <svg
+                viewBox="0 0 20 20"
+                width="16"
+                height="16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                className="shrink-0 rtl:-scale-x-100"
+              >
+                <path d="M12.5 4.5 7 10l5.5 5.5" />
+              </svg>
+              <span>Back</span>
+            </button>
+          </div>
+        ) : null}
         <div className="flex items-center gap-3">
           <BokyLogo className="size-9" />
           <h1 className="text-xl font-semibold">

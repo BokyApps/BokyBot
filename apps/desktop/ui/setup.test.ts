@@ -908,11 +908,14 @@ describe("CSP and accessibility contracts", () => {
     expect(setupCode).not.toMatch(/https?:\/\/(?!127\.0\.0\.1)/i);
   });
 
-  test("setup.css defines visible focus rings, dark mode, responsive stacking, and reduced-motion support", () => {
+  test("setup.css defines visible focus rings, dark mode, responsive stacking, RTL back-arrow flip, and reduced-motion support", () => {
     expect(SETUP_CSS).toContain(":focus-visible");
     expect(SETUP_CSS).toContain("prefers-color-scheme: dark");
     expect(SETUP_CSS).toContain("prefers-reduced-motion: reduce");
     expect(SETUP_CSS).toContain("@media (max-width: 640px)");
+    expect(SETUP_CSS).toContain(".back-btn");
+    expect(SETUP_CSS).toContain(":dir(rtl) .back-icon");
+    expect(SETUP_CSS).toContain('[dir="rtl"] .back-icon');
   });
 
   test("index.html includes semantic landmarks and live regions", () => {
@@ -920,5 +923,359 @@ describe("CSP and accessibility contracts", () => {
     expect(INDEX_HTML).toContain('aria-live="polite"');
     expect(INDEX_HTML).toContain('role="alert"');
     expect(INDEX_HTML).toContain('role="status"');
+  });
+});
+
+describe("Back navigation and Local Hub setup cancellation", () => {
+  test("choosing Start on This Computer -> clicking Back on splash cancels Local Hub setup and allows connecting to a remote Hub", async () => {
+    const app = mountApp({
+      invoke: async (cmd) => {
+        if (cmd === "list_hubs") return DEFAULT_SETTINGS;
+        if (cmd === "get_local_hub_status") return DEFAULT_LOCAL_STATUS;
+        if (cmd === "setup_local_hub") {
+          return makeStatus({
+            configured: true,
+            state: "starting",
+            port: 18080,
+            url: "http://127.0.0.1:18080",
+            localNodeEnabled: true,
+          });
+        }
+        if (cmd === "cancel_local_hub_setup") {
+          return {
+            settings: DEFAULT_SETTINGS,
+            status: DEFAULT_LOCAL_STATUS,
+          };
+        }
+        if (cmd === "add_hub") {
+          return {
+            id: "vps-abc",
+            label: "Existing Hub",
+            mode: "remote",
+            url: "https://existing.example.com",
+          };
+        }
+        return null;
+      },
+    });
+    await flush();
+
+    // Step 1: accidentally pick Local Hub
+    mustGet("chooser-start-local").click();
+    await flush();
+
+    expect(mustGet("splash-view").hidden).toBe(false);
+    expect(mustGet("chooser-view").hidden).toBe(true);
+    expect(app.pendingTimers().length).toBeGreaterThan(0);
+
+    const splashBack = mustGet<HTMLButtonElement>("splash-back-btn");
+    expect(splashBack.hidden).toBe(false);
+    expect(splashBack.disabled).toBe(false);
+    expect(splashBack.getAttribute("aria-label")).toBe("Back to setup choices");
+
+    // Step 2: click Back -> stops/cancels Local Hub and returns cleanly to chooser
+    splashBack.click();
+    await flush();
+
+    expect(app.calls.some((c) => c.cmd === "cancel_local_hub_setup")).toBe(
+      true,
+    );
+    expect(mustGet("chooser-view").hidden).toBe(false);
+    expect(mustGet("splash-view").hidden).toBe(true);
+    expect(app.pendingTimers().length).toBe(0);
+
+    // Step 3: now connect to an existing remote Hub cleanly
+    setInputValue("chooser-remote-label", "Existing Hub");
+    setInputValue("chooser-remote-url", "https://existing.example.com");
+    mustGet<HTMLFormElement>("chooser-remote-form").dispatchEvent(
+      new window.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await flush();
+
+    expect(app.calls.find((c) => c.cmd === "add_hub")?.args).toEqual({
+      url: "https://existing.example.com",
+      label: "Existing Hub",
+    });
+  });
+
+  test("clicking Cancel while setup_local_hub IPC is still in flight cancels setup and ignores late resolution", async () => {
+    const deferred: {
+      resolve?: (value: LocalHubStatusPayload) => void;
+    } = {};
+    const app = mountApp({
+      invoke: async (cmd) => {
+        if (cmd === "list_hubs") return DEFAULT_SETTINGS;
+        if (cmd === "get_local_hub_status") return DEFAULT_LOCAL_STATUS;
+        if (cmd === "setup_local_hub") {
+          return await new Promise<LocalHubStatusPayload>((resolve) => {
+            deferred.resolve = resolve;
+          });
+        }
+        if (cmd === "cancel_local_hub_setup") {
+          return {
+            settings: DEFAULT_SETTINGS,
+            status: DEFAULT_LOCAL_STATUS,
+          };
+        }
+        return null;
+      },
+    });
+    await flush();
+
+    mustGet("chooser-start-local").click();
+    await flush(2);
+
+    const cancelBtn = mustGet<HTMLButtonElement>("chooser-local-cancel-btn");
+    expect(cancelBtn.hidden).toBe(false);
+    expect(cancelBtn.disabled).toBe(false);
+
+    cancelBtn.click();
+    await flush();
+
+    expect(app.calls.some((c) => c.cmd === "cancel_local_hub_setup")).toBe(
+      true,
+    );
+    expect(mustGet("chooser-view").hidden).toBe(false);
+    expect(cancelBtn.hidden).toBe(true);
+
+    // Late resolution from the cancelled setup_local_hub must NOT jump to splash.
+    deferred.resolve?.(
+      makeStatus({
+        configured: true,
+        state: "starting",
+        port: 18080,
+      }),
+    );
+    await flush();
+
+    expect(mustGet("chooser-view").hidden).toBe(false);
+    expect(mustGet("splash-view").hidden).toBe(true);
+    expect(mustGet<HTMLButtonElement>("chooser-start-local").disabled).toBe(
+      false,
+    );
+  });
+
+  test("clicking Back from Diagnostics after a Local Hub startup error cancels Local Hub and returns to chooser", async () => {
+    const app = mountApp({
+      invoke: async (cmd) => {
+        if (cmd === "list_hubs") return DEFAULT_SETTINGS;
+        if (cmd === "get_local_hub_status") return DEFAULT_LOCAL_STATUS;
+        if (cmd === "setup_local_hub") {
+          return makeStatus({
+            configured: true,
+            state: "error",
+            port: 18080,
+            error: "Port bind failed",
+          });
+        }
+        if (cmd === "get_local_hub_logs") {
+          return {
+            hubLog: "bind failed",
+            nodeLog: "",
+            dataDir: "/tmp/boky",
+          } satisfies LocalHubLogsPayload;
+        }
+        if (cmd === "cancel_local_hub_setup") {
+          return {
+            settings: DEFAULT_SETTINGS,
+            status: DEFAULT_LOCAL_STATUS,
+          };
+        }
+        return null;
+      },
+    });
+    await flush();
+
+    mustGet("chooser-start-local").click();
+    await flush();
+
+    expect(mustGet("manager-view").hidden).toBe(false);
+    expect(mustGet("manager-back-bar").hidden).toBe(false);
+
+    mustGet("manager-back-btn").click();
+    await flush();
+
+    expect(app.calls.some((c) => c.cmd === "cancel_local_hub_setup")).toBe(
+      true,
+    );
+    expect(mustGet("chooser-view").hidden).toBe(false);
+    expect(mustGet("manager-view").hidden).toBe(true);
+    expect(mustGet<HTMLDetailsElement>("diagnostics-details").open).toBe(false);
+  });
+
+  test("clicking View logs from chooser error opens diagnostics and Back returns cleanly to chooser without cancelling unconfigured Local Hub", async () => {
+    const app = mountApp({
+      invoke: async (cmd) => {
+        if (cmd === "list_hubs") return DEFAULT_SETTINGS;
+        if (cmd === "get_local_hub_status") return DEFAULT_LOCAL_STATUS;
+        if (cmd === "setup_local_hub") throw "Sidecar binary missing";
+        if (cmd === "get_local_hub_logs") {
+          return {
+            hubLog: "",
+            nodeLog: "",
+            dataDir: "/tmp/boky",
+          } satisfies LocalHubLogsPayload;
+        }
+        return null;
+      },
+    });
+    await flush();
+
+    mustGet("chooser-start-local").click();
+    await flush();
+    expect(mustGet("chooser-error-panel").hidden).toBe(false);
+
+    mustGet("chooser-view-logs-btn").click();
+    await flush();
+    expect(mustGet("manager-view").hidden).toBe(false);
+    expect(mustGet("manager-back-bar").hidden).toBe(false);
+
+    mustGet("manager-back-btn").click();
+    await flush();
+    expect(mustGet("chooser-view").hidden).toBe(false);
+    expect(app.calls.some((c) => c.cmd === "cancel_local_hub_setup")).toBe(
+      false,
+    );
+  });
+
+  test("clicking Back on ?boot=local splash when no remote hubs exist resets Local Hub and opens chooser", async () => {
+    const app = mountApp({
+      search: "?boot=local",
+      invoke: async (cmd) => {
+        if (cmd === "list_hubs") {
+          return makeSettings({
+            activeHubId: "local",
+            localHub: { ...DEFAULT_SETTINGS.localHub, enabled: true },
+            hubs: [
+              {
+                id: "local",
+                label: "This Computer",
+                mode: "local",
+                url: "http://127.0.0.1:18080",
+                port: 18080,
+              },
+            ],
+          });
+        }
+        if (cmd === "get_local_hub_status") {
+          return makeStatus({
+            configured: true,
+            state: "starting",
+            port: 18080,
+          });
+        }
+        if (cmd === "cancel_local_hub_setup") {
+          return {
+            settings: DEFAULT_SETTINGS,
+            status: DEFAULT_LOCAL_STATUS,
+          };
+        }
+        return null;
+      },
+    });
+    await flush();
+
+    expect(mustGet("splash-view").hidden).toBe(false);
+    mustGet("splash-back-btn").click();
+    await flush();
+
+    expect(app.calls.some((c) => c.cmd === "cancel_local_hub_setup")).toBe(
+      true,
+    );
+    expect(mustGet("chooser-view").hidden).toBe(false);
+    expect(mustGet("splash-view").hidden).toBe(true);
+  });
+
+  test("clicking Back from Local Hub setup initiated inside Hub Manager cancels Local Hub and keeps remote Hubs intact", async () => {
+    const remoteSettings = makeSettings({
+      activeHubId: "vps-1",
+      hubs: [
+        {
+          id: "vps-1",
+          label: "Work VPS",
+          mode: "remote",
+          url: "https://work.example.com",
+        },
+      ],
+    });
+    const app = mountApp({
+      invoke: async (cmd) => {
+        if (cmd === "list_hubs") return remoteSettings;
+        if (cmd === "get_local_hub_status") return DEFAULT_LOCAL_STATUS;
+        if (cmd === "setup_local_hub") {
+          return makeStatus({
+            configured: true,
+            state: "starting",
+            port: 18080,
+          });
+        }
+        if (cmd === "cancel_local_hub_setup") {
+          return {
+            settings: remoteSettings,
+            status: DEFAULT_LOCAL_STATUS,
+          };
+        }
+        return null;
+      },
+    });
+    await flush();
+
+    mustGet("setup-card-start-btn").click();
+    await flush();
+    expect(mustGet("splash-view").hidden).toBe(false);
+
+    mustGet("splash-back-btn").click();
+    await flush();
+
+    expect(app.calls.some((c) => c.cmd === "cancel_local_hub_setup")).toBe(
+      true,
+    );
+    expect(mustGet("manager-view").hidden).toBe(false);
+    expect(mustGet("local-hub-setup-card").hidden).toBe(false);
+    expect(mustGet("hub-list").textContent).toContain("Work VPS");
+  });
+
+  test("clicking Cancel while remote Hub connection is in flight re-enables chooser and ignores late rejection", async () => {
+    const deferred: { reject?: (reason: unknown) => void } = {};
+    mountApp({
+      invoke: async (cmd) => {
+        if (cmd === "list_hubs") return DEFAULT_SETTINGS;
+        if (cmd === "get_local_hub_status") return DEFAULT_LOCAL_STATUS;
+        if (cmd === "add_hub") {
+          return await new Promise((_, reject) => {
+            deferred.reject = reject;
+          });
+        }
+        return null;
+      },
+    });
+    await flush();
+
+    setInputValue("chooser-remote-url", "https://slow.example.com");
+    mustGet<HTMLFormElement>("chooser-remote-form").dispatchEvent(
+      new window.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await flush(2);
+
+    const cancelRemote = mustGet<HTMLButtonElement>(
+      "chooser-remote-cancel-btn",
+    );
+    expect(cancelRemote.hidden).toBe(false);
+    expect(mustGet<HTMLButtonElement>("chooser-remote-submit").disabled).toBe(
+      true,
+    );
+
+    cancelRemote.click();
+    await flush();
+
+    expect(cancelRemote.hidden).toBe(true);
+    expect(mustGet<HTMLButtonElement>("chooser-remote-submit").disabled).toBe(
+      false,
+    );
+
+    // Late rejection from cancelled attempt must not show a stale error.
+    deferred.reject?.("Connection timed out");
+    await flush();
+    expect(mustGet("chooser-remote-error").hidden).toBe(true);
   });
 });

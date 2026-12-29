@@ -15,6 +15,7 @@
     "allow-confirm-desktop-action",
     "allow-cancel-desktop-action",
     "allow-setup-local-hub",
+    "allow-cancel-local-hub-setup",
     "allow-get-local-hub-status",
     "allow-start-local-hub",
     "allow-stop-local-hub",

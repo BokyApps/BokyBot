@@ -41,7 +41,7 @@
 
       <section id="chooser-view" class="view" aria-labelledby="chooser-heading" hidden>
         <div class="view-intro">
-          <h1 id="chooser-heading" class="page-title">Welcome to BokyBot</h1>
+          <h1 id="chooser-heading" class="page-title" tabindex="-1">Welcome to BokyBot</h1>
           <p class="lead">
             Choose how you want to run your personal AI assistant. You can switch
             or add Hubs anytime.
@@ -90,7 +90,18 @@
               <button id="chooser-start-local" type="button" class="primary">
                 Start on This Computer
               </button>
-              <p id="chooser-local-status" class="helper-text" aria-live="polite" hidden></p>
+              <div class="chooser-inline-progress">
+                <p id="chooser-local-status" class="helper-text" aria-live="polite" hidden></p>
+                <button
+                  id="chooser-local-cancel-btn"
+                  type="button"
+                  class="ghost cancel-inline-btn"
+                  aria-label="Cancel starting Local Hub"
+                  hidden
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           </section>
 
@@ -131,6 +142,15 @@
                 <button id="chooser-remote-submit" type="submit" class="secondary">
                   Connect &amp; Open
                 </button>
+                <button
+                  id="chooser-remote-cancel-btn"
+                  type="button"
+                  class="ghost cancel-inline-btn"
+                  aria-label="Cancel connecting to remote Hub"
+                  hidden
+                >
+                  Cancel
+                </button>
                 <p id="chooser-remote-error" class="inline-error" role="alert" hidden></p>
               </div>
             </form>
@@ -139,9 +159,33 @@
       </section>
 
       <section id="splash-view" class="view splash-view" aria-labelledby="splash-heading" hidden>
+        <div class="view-nav">
+          <button
+            id="splash-back-btn"
+            type="button"
+            class="back-btn"
+            aria-label="Back to setup choices"
+          >
+            <svg
+              class="back-icon"
+              viewBox="0 0 20 20"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12.5 4.5 7 10l5.5 5.5" />
+            </svg>
+            <span id="splash-back-label">Back</span>
+          </button>
+        </div>
         <div class="panel splash-panel">
           <div id="splash-spinner" class="spinner" aria-hidden="true"></div>
-          <h1 id="splash-heading" class="page-title">Starting Local BokyBot…</h1>
+          <h1 id="splash-heading" class="page-title" tabindex="-1">Starting Local BokyBot…</h1>
           <p id="splash-status" class="lead" role="status" aria-live="polite">
             Preparing your private Hub on this computer…
           </p>
@@ -182,8 +226,32 @@
       </section>
 
       <section id="manager-view" class="view" aria-labelledby="manager-heading" hidden>
+        <div id="manager-back-bar" class="view-nav" hidden>
+          <button
+            id="manager-back-btn"
+            type="button"
+            class="back-btn"
+            aria-label="Back to setup choices"
+          >
+            <svg
+              class="back-icon"
+              viewBox="0 0 20 20"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12.5 4.5 7 10l5.5 5.5" />
+            </svg>
+            <span id="manager-back-label">Back</span>
+          </button>
+        </div>
         <div class="view-intro">
-          <h1 id="manager-heading" class="page-title">BokyBot Hubs</h1>
+          <h1 id="manager-heading" class="page-title" tabindex="-1">BokyBot Hubs</h1>
           <p class="lead">
             Manage your local Hub or switch between saved remote Hubs. Each Hub
             keeps its own session and device identity.

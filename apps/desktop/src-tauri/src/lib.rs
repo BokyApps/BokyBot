@@ -159,6 +159,7 @@ pub fn run() {
             confirm_desktop_action,
             cancel_desktop_action,
             setup_local_hub,
+            cancel_local_hub_setup,
             get_local_hub_status,
             start_local_hub,
             stop_local_hub,
@@ -489,6 +490,66 @@ fn setup_local_hub(
     app.state::<HubManager>()
         .sync_local_node(&app, enable_local_node);
     Ok(status)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelLocalSetupPayload {
+    settings: settings::Settings,
+    status: LocalHubStatusPayload,
+}
+
+#[tauri::command]
+fn cancel_local_hub_setup(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<CancelLocalSetupPayload, String> {
+    require_app_page(&window)?;
+    cancel_local_hub_setup_internal(&app)
+}
+
+fn cancel_local_hub_setup_internal(app: &AppHandle) -> Result<CancelLocalSetupPayload, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "The app has no data folder.".to_string())?;
+
+    let next = {
+        let app_settings = app.state::<AppSettings>();
+        let mut settings_guard = app_settings.0.lock().unwrap();
+        let mut updated = settings_guard.clone();
+        let changed = settings::clear_local_hub(&mut updated);
+        if changed {
+            settings::save_settings(&dir, &updated)
+                .map_err(|_| "Local Hub settings couldn't be updated.".to_string())?;
+        }
+        *settings_guard = updated.clone();
+        updated
+    };
+
+    *app.state::<CurrentPageOrigin>().0.lock().unwrap() = None;
+    app.state::<ActiveLoginProcess>().stop();
+    app.state::<LoginOutput>().0.lock().unwrap().clear();
+    *app.state::<PendingConfirmation>().0.lock().unwrap() = None;
+    {
+        let node_state = app.state::<NodeStatusState>();
+        let mut rt = node_state.0.lock().unwrap();
+        rt.last_error = None;
+        rt.cached = None;
+    }
+
+    let status = app.state::<HubManager>().cancel_setup_async(app);
+    tray::rebuild_menu(app);
+
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        refresh_node_status(handle).await;
+    });
+
+    Ok(CancelLocalSetupPayload {
+        settings: next,
+        status,
+    })
 }
 
 #[tauri::command]
@@ -835,7 +896,20 @@ async fn handle_action_navigation(app: AppHandle, action: bridge::DesktopAction)
     }
 
     if !action.requires_confirmation() {
-        open_hub_manager_window(&app);
+        match action {
+            bridge::DesktopAction::CancelLocalSetup => {
+                if hub.mode == settings::HubMode::Local
+                    && app.state::<HubManager>().is_local_hub_open().await
+                {
+                    let _ = cancel_local_hub_setup_internal(&app);
+                }
+                open_hub_manager_window(&app);
+            }
+            bridge::DesktopAction::OpenHubManager => {
+                open_hub_manager_window(&app);
+            }
+            _ => {}
+        }
         return;
     }
 
@@ -1178,7 +1252,8 @@ async fn execute_desktop_action(
                 hub_manager::emit_status_and_rebuild_tray(&app);
                 deliver_status_to_main(&app);
             }
-            bridge::DesktopAction::OpenHubManager => {}
+            bridge::DesktopAction::OpenHubManager
+            | bridge::DesktopAction::CancelLocalSetup => {}
         }
         return;
     }
@@ -1374,7 +1449,9 @@ async fn execute_desktop_action(
             }
             refresh_node_status(app).await;
         }
-        bridge::DesktopAction::NodeUninstall | bridge::DesktopAction::OpenHubManager => {}
+        bridge::DesktopAction::NodeUninstall
+        | bridge::DesktopAction::OpenHubManager
+        | bridge::DesktopAction::CancelLocalSetup => {}
     }
 }
 
