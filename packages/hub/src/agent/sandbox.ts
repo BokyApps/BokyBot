@@ -1,4 +1,8 @@
-/** Effective sandbox mode resolution and confined dispatch rewrite (SB-03, INV-26). */
+/**
+ * Effective sandbox mode resolution, confined dispatch rewrite, and Hub-side fail-closed
+ * file-path validation (SB-03, INV-26).
+ */
+import path from "node:path";
 import type { Bot, BotSandbox, DeviceId, UserId } from "@bokybot/protocol";
 import { CONFINABLE_TOOLS } from "@bokybot/protocol";
 import type { DispatchRewrite } from "../nodes/router.ts";
@@ -19,6 +23,18 @@ const RANK: Record<SandboxMode, number> = { sandboxed: 0, scoped: 1, host: 2 };
 const MAX_MOUNTS = 16;
 const TRAILING_SLASHES_RE = /\/+$/;
 const NO_ENGINE = new Set(["docker_unavailable", "sandbox_unconfined"]);
+const WIN_ABS_RE = /^[A-Za-z]:\//;
+const WIN_DRIVE_REL_RE = /^[A-Za-z]:(?![\\/])/;
+const FILES_TOOLS = new Set([
+  "files_read",
+  "files_write",
+  "files_edit",
+  "files_list",
+  "files_glob",
+  "files_grep",
+  "files_stat",
+]);
+const FILES_WRITE_TOOLS = new Set(["files_write", "files_edit"]);
 
 export const SANDBOX_TOOL = "sandbox";
 export const SANDBOX_UNAVAILABLE = "sandbox_unavailable";
@@ -28,12 +44,40 @@ export const SANDBOX_UNAVAILABLE_ERROR = {
     "this bot runs in a sandbox, and that device has no container engine (Docker) it can use; install Docker there, or change the bot's Access setting",
 } as const;
 
-export function resolveSandboxMode(_input: {
+function narrower(a: SandboxMode, b: SandboxMode): SandboxMode {
+  return RANK[a] <= RANK[b] ? a : b;
+}
+
+/** The rule that takes `host` away (INV-26). Every check fails closed. */
+function hostDemotion(input: {
+  bot: Pick<Bot, "sandbox" | "visibility" | "userId">;
+  userId: UserId;
+  deviceOwnerId: UserId | null;
+}): SandboxDemotion | null {
+  if (input.bot.visibility === "shared") return "shared_bot";
+  if (input.bot.userId !== input.userId) return "not_bot_owner";
+  if (input.deviceOwnerId !== input.userId) return "not_device_owner";
+  return null;
+}
+
+export function resolveSandboxMode(input: {
   bot: Pick<Bot, "sandbox" | "visibility" | "userId">;
   userId: UserId;
   deviceOwnerId: UserId | null;
   ceiling?: SandboxMode | undefined;
 }): SandboxResolution {
+  const own = input.bot.sandbox.mode;
+  if (own !== "host") {
+    if (input.ceiling !== undefined && narrower(own, input.ceiling) !== own) {
+      return { mode: input.ceiling, demoted: true, reason: "node_ceiling" };
+    }
+    return { mode: own, demoted: false };
+  }
+  const reason = hostDemotion(input);
+  if (reason) return { mode: "sandboxed", demoted: true, reason };
+  if (input.ceiling !== undefined && input.ceiling !== "host") {
+    return { mode: input.ceiling, demoted: true, reason: "node_ceiling" };
+  }
   return { mode: "host", demoted: false };
 }
 
@@ -42,21 +86,71 @@ export const narrowerResolution = (
   b: SandboxResolution,
 ): SandboxResolution => (RANK[b.mode] < RANK[a.mode] ? b : a);
 
+function normalizeLexical(raw: string): string {
+  const slashed = raw.replaceAll("\\", "/");
+  if (WIN_ABS_RE.test(slashed)) {
+    const drive = slashed.slice(0, 2).toLowerCase();
+    const rest = path.posix.normalize(slashed.slice(2));
+    const trimmed =
+      rest.length > 1 ? rest.replace(TRAILING_SLASHES_RE, "") : rest;
+    return `${drive}${trimmed}`;
+  }
+  const norm = path.posix.normalize(slashed);
+  return norm.length > 1 ? norm.replace(TRAILING_SLASHES_RE, "") : norm;
+}
+
+function scopedRootsForDevice(
+  bot: Pick<Bot, "sandbox">,
+  deviceId: DeviceId,
+): { path: string; ro: boolean }[] {
+  if (bot.sandbox.mode !== "scoped") return [];
+  return bot.sandbox.paths
+    .filter((p) => p.device === deviceId)
+    .map(({ path: folder, ro }) => ({ path: folder, ro }));
+}
+
+/**
+ * Intersects snapshot and live scoped roots on `deviceId` so removing a folder or
+ * downgrading `rw` to `ro` mid-run takes effect immediately without widening an active run.
+ */
+export function effectiveScopedRoots(
+  bot: Pick<Bot, "sandbox">,
+  liveBot: Pick<Bot, "sandbox"> | undefined,
+  deviceId: DeviceId,
+): { path: string; ro: boolean }[] {
+  const base = scopedRootsForDevice(bot, deviceId);
+  if (!liveBot || liveBot.sandbox.mode === "host") {
+    return base.slice(0, MAX_MOUNTS);
+  }
+  const live = scopedRootsForDevice(liveBot, deviceId);
+  const byKey = new Map<string, { path: string; ro: boolean }>();
+  for (const r of live) {
+    const key = normalizeLexical(r.path);
+    const prev = byKey.get(key);
+    byKey.set(key, { path: r.path, ro: prev ? prev.ro || r.ro : r.ro });
+  }
+  const out: { path: string; ro: boolean }[] = [];
+  for (const r of base) {
+    const match = byKey.get(normalizeLexical(r.path));
+    if (!match) continue;
+    out.push({ path: r.path, ro: r.ro || match.ro });
+  }
+  return out.slice(0, MAX_MOUNTS);
+}
+
 export function sandboxDispatch(input: {
   tool: string;
   args: Record<string, unknown>;
   bot: Pick<Bot, "id" | "sandbox">;
+  liveBot?: Pick<Bot, "id" | "sandbox"> | undefined;
   mode: Exclude<SandboxMode, "host">;
   deviceId: DeviceId;
 }): DispatchRewrite {
   const { bot } = input;
-  const roots = (
-    input.mode === "scoped" && bot.sandbox.mode === "scoped"
-      ? bot.sandbox.paths
-          .filter((p) => p.device === input.deviceId)
-          .map(({ path, ro }) => ({ path, ro }))
-      : []
-  ).slice(0, MAX_MOUNTS);
+  const roots =
+    input.mode === "scoped"
+      ? effectiveScopedRoots(bot, input.liveBot, input.deviceId)
+      : [];
   const sandbox = { bot: bot.id, roots };
   if (input.tool === SANDBOX_TOOL) {
     const { mounts: _asked, cwd: _cwd, ...rest } = input.args;
@@ -82,6 +176,112 @@ export function sandboxDispatch(input: {
   };
 }
 
+function globEscapesRoot(pattern: string): boolean {
+  if (pattern.includes("\0")) return true;
+  const slashed = pattern.replaceAll("\\", "/");
+  if (
+    slashed.startsWith("/") ||
+    slashed.startsWith("~") ||
+    WIN_ABS_RE.test(slashed) ||
+    WIN_DRIVE_REL_RE.test(pattern)
+  ) {
+    return true;
+  }
+  return slashed.split("/").includes("..");
+}
+
+/**
+ * Hub-side defense-in-depth validation for confined `files_*` calls before dispatch.
+ * Blocks absolute paths outside allowed roots, `..` traversal, prefix collisions,
+ * read-only writes, and escaping glob patterns even before the RPC leaves the Hub.
+ */
+export type ConfinedFileErrorCode =
+  | "path_outside_sandbox"
+  | "path_read_only"
+  | "invalid_path";
+
+export function checkConfinedFileCall(input: {
+  tool: string;
+  args: Record<string, unknown>;
+  mode: Exclude<SandboxMode, "host">;
+  roots: readonly { path: string; ro: boolean }[];
+}): { code: ConfinedFileErrorCode; message: string } | null {
+  if (!FILES_TOOLS.has(input.tool)) return null;
+  if (
+    input.tool === "files_glob" &&
+    typeof input.args.pattern === "string" &&
+    globEscapesRoot(input.args.pattern)
+  ) {
+    return {
+      code: "path_outside_sandbox",
+      message: "pattern: outside this bot's folders",
+    };
+  }
+  if (
+    input.tool === "files_grep" &&
+    typeof input.args.glob === "string" &&
+    globEscapesRoot(input.args.glob)
+  ) {
+    return {
+      code: "path_outside_sandbox",
+      message: "glob: outside this bot's folders",
+    };
+  }
+  const rawPath = input.args.path;
+  if (rawPath === undefined) return null;
+  if (typeof rawPath !== "string" || rawPath.length === 0) {
+    return { code: "invalid_path", message: "path: empty or invalid" };
+  }
+  if (rawPath.includes("\0")) {
+    return { code: "invalid_path", message: "path: contains a NUL character" };
+  }
+  const slashed = rawPath.replaceAll("\\", "/");
+  if (slashed.startsWith("//") || WIN_DRIVE_REL_RE.test(rawPath)) {
+    return {
+      code: "path_outside_sandbox",
+      message: "path: outside this bot's folders",
+    };
+  }
+  const isAbsolute = slashed.startsWith("/") || WIN_ABS_RE.test(slashed);
+  if (!isAbsolute) {
+    let rel = slashed;
+    if (rel === "~") return null;
+    if (rel.startsWith("~/")) {
+      rel = rel.slice(2);
+    } else if (rel.startsWith("~")) {
+      return { code: "invalid_path", message: "path: ~user is not supported" };
+    }
+    const norm = path.posix.normalize(rel);
+    if (norm === ".." || norm.startsWith("../")) {
+      return {
+        code: "path_outside_sandbox",
+        message: "path: outside this bot's folders",
+      };
+    }
+    return null;
+  }
+  if (input.mode !== "scoped" || input.roots.length === 0) {
+    return {
+      code: "path_outside_sandbox",
+      message: "path: outside this bot's folders",
+    };
+  }
+  const under = input.roots.filter((r) => insideFolder(r.path, rawPath));
+  if (under.length === 0) {
+    return {
+      code: "path_outside_sandbox",
+      message: "path: outside this bot's folders",
+    };
+  }
+  if (FILES_WRITE_TOOLS.has(input.tool) && under.some((r) => r.ro)) {
+    return {
+      code: "path_read_only",
+      message: "path: this bot may only read that folder",
+    };
+  }
+  return null;
+}
+
 function confinementArgs(roots: readonly { path: string; ro: boolean }[]): {
   mounts?: { host: string; ro: boolean }[];
   cwd?: string;
@@ -102,9 +302,17 @@ function confinementArgs(roots: readonly { path: string; ro: boolean }[]): {
   };
 }
 
-export function insideFolder(folder: string, path: string): boolean {
-  const f = folder.replaceAll("\\", "/").replace(TRAILING_SLASHES_RE, "");
-  const p = path.replaceAll("\\", "/");
+export function insideFolder(folder: string, target: string): boolean {
+  const f = normalizeLexical(folder);
+  const p = normalizeLexical(target);
+  if (f === "/") return p.startsWith("/");
+  if (WIN_ABS_RE.test(f) || WIN_ABS_RE.test(p)) {
+    const fl = f.toLowerCase();
+    const pl = p.toLowerCase();
+    if (!pl.startsWith(fl)) return false;
+    const rest = pl.slice(fl.length);
+    return rest === "" || rest.startsWith("/");
+  }
   if (!p.startsWith(f)) return false;
   const rest = p.slice(f.length);
   return rest === "" || rest.startsWith("/");

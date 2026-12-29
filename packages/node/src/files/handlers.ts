@@ -34,6 +34,10 @@ import {
 import type { GrepJob, GrepMessage } from "./grep-core.ts";
 import {
   type Confinement,
+  confinedError,
+  confinementFor,
+  globPatternRefusal,
+  inside,
   type PathContext,
   protectedError,
   realAllowed,
@@ -323,13 +327,24 @@ export function registerFilesTools(
    */
   const resolve = async (
     input: string,
-    _call: ToolContext,
+    call: ToolContext,
     write = false,
   ): Promise<Checked & { confinement?: Confinement }> => {
     const [protectedReal, allowedReal] = await Promise.all([prot(), allow()]);
-    const here = ctx;
-    const check: PathCheck = (real) =>
+    let here = ctx;
+    let check: PathCheck = (real) =>
       protectedError(real, ctx, protectedReal, allowedReal);
+    let confinement: Confinement | undefined;
+    if (call.sandbox) {
+      const c = await confinementFor(call.sandbox, ctx, protectedReal);
+      if ("code" in c) return { ok: false, error: c };
+      const scoped = { ...ctx, home: c.roots[0].path };
+      here = scoped;
+      confinement = c;
+      check = (real, w = false) =>
+        protectedError(real, scoped, protectedReal, allowedReal) ??
+        confinedError(real, c, scoped, w);
+    }
     const resolved = resolveToolPath(input, here);
     if (!resolved.ok) return resolved;
     const real = await realTarget(resolved.path, here);
@@ -341,6 +356,7 @@ export function registerFilesTools(
       real,
       ctx: here,
       check,
+      ...(confinement ? { confinement } : {}),
     };
   };
   /** Whether a directory still resolves where it was judged, after it was read. */
@@ -534,6 +550,12 @@ export function registerFilesTools(
   node.registerTool(filesGlob, async (args, call) => {
     const r = await resolve(args.path ?? "~", call);
     if (!r.ok) return fail(r.error);
+    const patternErr = globPatternRefusal(
+      args.pattern,
+      r.ctx.platform,
+      r.confinement !== undefined,
+    );
+    if (patternErr) return fail(patternErr);
     let glob: InstanceType<typeof Bun.Glob>;
     try {
       glob = new Bun.Glob(args.pattern);
@@ -560,6 +582,10 @@ export function registerFilesTools(
         followSymlinks: false,
       })) {
         if (call.signal.aborted) break;
+        const real = await realTarget(path.join(r.path, rel), r.ctx);
+        if (!inside(real, r.real, r.ctx) || r.check(real, false) !== null) {
+          continue;
+        }
         if (found.length >= limit) {
           more = true;
           break;
@@ -586,6 +612,14 @@ export function registerFilesTools(
   node.registerTool(filesGrep, async (args, call) => {
     const r = await resolve(args.path ?? "~", call);
     if (!r.ok) return fail(r.error);
+    if (args.glob !== undefined) {
+      const globErr = globPatternRefusal(
+        args.glob,
+        r.ctx.platform,
+        r.confinement !== undefined,
+      );
+      if (globErr) return fail(globErr);
+    }
     let isFile: boolean;
     try {
       isFile = (await stat(r.path)).isFile();

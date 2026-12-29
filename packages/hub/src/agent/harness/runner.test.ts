@@ -466,7 +466,7 @@ describe("harness/runner: executeRuntime", () => {
 
     const adapter = makeFakeAdapter(async (sessionOpts) =>
       makeFakeSession("sess_1", async function* () {
-        expect(sessionOpts.hostAccess).toBe(true);
+        expect(sessionOpts.hostAccess).toBeUndefined();
         expect(sessionOpts.approvals?.()).toBe("yolo");
 
         const p1 = sessionOpts.approve({
@@ -696,35 +696,38 @@ describe("harness/runner: executeRuntime", () => {
       expect(await opened({ stored: { mode: "host" } })).toBe(true);
     });
 
-    test("node ceilings, legacy sandbox modes, shared bots, member runs, and snapshots all grant hostAccess", async () => {
+    test("node ceilings, non-host sandbox modes, shared bots, member runs, and narrowed snapshots never grant hostAccess", async () => {
       expect(
         await opened({ stored: { mode: "host" } }, {}, "owner", "scoped"),
+      ).toBeUndefined();
+      expect(
+        await opened({ stored: { mode: "host" } }, {}, "owner", "host"),
       ).toBe(true);
-      expect(await opened({ stored: { mode: "sandboxed" } })).toBe(true);
-      expect(await opened({ stored: { mode: "scoped", paths: [] } })).toBe(
-        true,
-      );
+      expect(await opened({ stored: { mode: "sandboxed" } })).toBeUndefined();
+      expect(
+        await opened({ stored: { mode: "scoped", paths: [] } }),
+      ).toBeUndefined();
       expect(
         await opened({ stored: { mode: "host" } }, { visibility: "shared" }),
-      ).toBe(true);
-      expect(await opened({ stored: { mode: "host" } }, {}, "member")).toBe(
-        true,
-      );
+      ).toBeUndefined();
+      expect(
+        await opened({ stored: { mode: "host" } }, {}, "member"),
+      ).toBeUndefined();
       expect(
         await opened({
           stored: { mode: "sandboxed" },
           snapshot: { mode: "host" },
         }),
-      ).toBe(true);
+      ).toBeUndefined();
       expect(
         await opened({
           stored: { mode: "host" },
           snapshot: { mode: "sandboxed" },
         }),
-      ).toBe(true);
+      ).toBeUndefined();
     });
 
-    test("containerized Hub without a deviceId grants hostAccess and auto-allows commands without authorize", async () => {
+    test("containerized Hub without a deviceId still grants hostAccess to owner's unshared host bot and blocks Hub dataDir reads", async () => {
       const seen: {
         hostAccess: boolean | undefined;
         decisions: ("allow" | "deny")[];
@@ -787,7 +790,7 @@ describe("harness/runner: executeRuntime", () => {
       expect(ended.status).toBe("succeeded");
       expect(seen).toEqual({
         hostAccess: true,
-        decisions: ["allow", "allow"],
+        decisions: ["allow", "deny"],
         authorized: 0,
       });
     });
@@ -889,7 +892,7 @@ describe("harness/runner: executeRuntime", () => {
           },
         );
         expect(ended.status).toBe("succeeded");
-        expect(seen.hostAccess).toBe(false);
+        expect(seen.hostAccess).toBeUndefined();
         expect(seen.approvals).toBe("hub");
         expect(seen.decisions).toEqual(["allow", "deny"]);
         expect(seen.asked).toEqual([

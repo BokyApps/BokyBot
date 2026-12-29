@@ -78,6 +78,7 @@ import {
   type FinishRunFn,
   type TaskExecutionContext,
 } from "../runs/types.ts";
+import { resolveSandboxMode } from "../sandbox.ts";
 import { HANDOFF_TOOL } from "../specialists.ts";
 import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
 import { runtimeSourceOf, runtimeToolName } from "./helpers.ts";
@@ -585,7 +586,32 @@ export async function executeRuntime(
     decisions = next.catch(() => undefined);
     return next;
   };
-  const hostAccess = !external && ownerUnshared && bot.sandbox.mode === "host";
+  const hubDeviceId = folders.deviceId;
+  const hubDevice = hubDeviceId
+    ? storage.devices.getAccessible(userId, hubDeviceId)
+    : null;
+  const hubOwner =
+    storage.users.get(userId)?.role === "owner" &&
+    (hubDeviceId === undefined || hubDevice?.userId === userId)
+      ? userId
+      : null;
+  const hubCeiling = hubDeviceId
+    ? options.sandboxCeiling?.(hubDeviceId)
+    : undefined;
+  const onHost = (b: Bot) =>
+    resolveSandboxMode({
+      bot: b,
+      userId,
+      deviceOwnerId: hubOwner,
+      ceiling: hubCeiling,
+    }).mode === "host";
+  const storedBot = storage.bots.getVisible(userId, bot.id);
+  const hostAccess =
+    !external &&
+    ownerUnshared &&
+    onHost(bot) &&
+    storedBot !== null &&
+    onHost(storedBot);
 
   const approvalsNow = (): HarnessApprovals => {
     const current = storage.bots.getVisible(userId, bot.id);
@@ -816,7 +842,7 @@ export async function executeRuntime(
         rules: rulesDir,
         ...(runMedia ? { runMedia: runMedia.dir } : {}),
       }),
-      hostAccess,
+      ...(hostAccess ? { hostAccess: true } : {}),
       mcp,
       signal,
       instructions,

@@ -375,6 +375,7 @@ describe("secret_write_file (H-62)", () => {
       mode: "scoped",
       paths: [
         { device: deviceId, path: "/srv/app", ro: false },
+        { device: deviceId, path: "/srv/app/readonly", ro: true },
         { device: deviceId, path: "/srv/docs", ro: true },
       ],
     };
@@ -392,14 +393,21 @@ describe("secret_write_file (H-62)", () => {
           bot: ok.bot.id,
           roots: [
             { path: "/srv/app", ro: false },
+            { path: "/srv/app/readonly", ro: true },
             { path: "/srv/docs", ro: true },
           ],
         },
       },
     ]);
-    // A read-only folder, a lookalike sibling and a path outside every folder are each
-    // refused, even though the secret is bound to that path and a person approved it.
-    for (const path of ["/srv/docs/.env", "/srv/app-old/.env", "/etc/token"]) {
+    // A read-only folder (including nested inside a rw root), a lookalike sibling and a path
+    // outside every folder are each refused, even though the secret is bound to that path and
+    // a person approved it.
+    for (const path of [
+      "/srv/app/readonly/.env",
+      "/srv/docs/.env",
+      "/srv/app-old/.env",
+      "/etc/token",
+    ]) {
       const h = setup({ kind: "file", deviceId, path }, { sandbox });
       const refused = await h.run(SECRET_WRITE_FILE_TOOL, {
         handle: HANDLE,

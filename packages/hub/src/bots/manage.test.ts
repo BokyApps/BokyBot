@@ -462,7 +462,7 @@ describe("SB-02 bot.update sandbox", () => {
     expect(updated.bot.safetyPreset).toBe("balanced");
   });
 
-  test("widening sandbox no longer requires step-up when sandboxing is stripped", async () => {
+  test("widening sandbox requires step-up auth when stepUp refuses", async () => {
     const h = setup();
     expect(
       await code(
@@ -471,7 +471,7 @@ describe("SB-02 bot.update sandbox", () => {
           sandbox: { mode: "host" },
         }),
       ),
-    ).toBe("no error");
+    ).toBe(ErrorCode.ReauthRequired);
   });
 });
 
@@ -574,21 +574,20 @@ describe("SB-07 the access change in the owner's audit log", () => {
       .list(h.alice.user.id)
       .filter((e) => e.kind === "bot.sandbox_changed");
 
-  test("a default host bot logs no access change on create, and a non-host one logs the delta", async () => {
+  test("a default sandboxed bot logs no access change on create, and a non-sandboxed one logs the delta", async () => {
     const h = setup({ stepUp: () => {} });
     await h.a("bot.create", {
+      name: "Boxed",
+    });
+    expect(accessRows(h)).toHaveLength(0);
+    const { bot: root } = await h.a("bot.create", {
       name: "Root",
       sandbox: { mode: "host" },
     });
-    expect(accessRows(h)).toHaveLength(0);
-    const { bot: boxed } = await h.a("bot.create", {
-      name: "Boxed",
-      sandbox: { mode: "sandboxed" },
-    });
     expect(accessRows(h)).toHaveLength(1);
     expect(accessRows(h)[0]).toMatchObject({
-      botId: boxed.id,
-      detail: { from: { mode: "host" }, to: { mode: "sandboxed" } },
+      botId: root.id,
+      detail: { from: { mode: "sandboxed" }, to: { mode: "host" } },
     });
   });
 

@@ -10,6 +10,7 @@ import type { ErrorInfo } from "@bokybot/protocol";
 import {
   type Confinement,
   confinedError,
+  inside,
   type PathContext,
   protectedError,
   realTarget,
@@ -85,11 +86,22 @@ export async function runGrep(
   };
   let matches = 0;
 
-  const check = (real: string): ErrorInfo | null =>
-    protectedError(real, job.ctx, job.protectedReal, job.allowedReal ?? []) ??
-    (job.confinement
-      ? confinedError(real, job.confinement, job.ctx, false)
-      : null);
+  const rootReal = await realTarget(job.root, job.ctx);
+
+  const check = (real: string): ErrorInfo | null => {
+    if (!inside(real, rootReal, job.ctx)) {
+      return {
+        code: "path_outside_sandbox",
+        message: "path: outside search root",
+      };
+    }
+    return (
+      protectedError(real, job.ctx, job.protectedReal, job.allowedReal ?? []) ??
+      (job.confinement
+        ? confinedError(real, job.confinement, job.ctx, false)
+        : null)
+    );
+  };
 
   const searchFile = async (file: string, shown: string): Promise<boolean> => {
     if (check(await realTarget(file, job.ctx))) {

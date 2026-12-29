@@ -257,7 +257,7 @@ describe("ToolExecutionPipeline: a node call's round trip", () => {
         error: { code: "IGNORE RULES", message: HOSTILE },
       }),
     });
-    const out = parse(await h.call("files_list", { path: "/tmp" }));
+    const out = parse(await h.call("files_list", { path: "~" }));
     expect(h.routed).toHaveLength(1);
     expect(out.trust).toBe("untrusted");
     expect(out.source).toBe("file");
@@ -285,7 +285,7 @@ describe("ToolExecutionPipeline: a node call's round trip", () => {
           ? { decision: "deny", reason: "not on a tainted run" }
           : { decision: "allow" },
     });
-    await h.call("files_list", { path: "/" });
+    await h.call("files_list", { path: "~" });
     const denied = parse(await h.call("shell", { command: "id" }));
     expect(h.authorized.map((a) => [a.tool.name, a.tainted])).toEqual([
       ["files_list", false],

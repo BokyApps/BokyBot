@@ -45,22 +45,21 @@ function device(
   };
 }
 
-describe("the access section of the run prompt (unsandboxed host mode)", () => {
-  test("every bot gets direct host access without container instructions", () => {
+describe("the access section of the run prompt (SB-09)", () => {
+  test("a sandboxed bot is told it runs in a container with only /work", () => {
     const text = accessSection({
       bot: bot("sandboxed"),
       userId: alice,
       devices: [device(pc)],
     });
     expect(text).toContain("## Access");
-    expect(text).toContain("pc (host)");
-    expect(text).toContain("that device's own user (the node's user)");
-    expect(text).toContain("full host access");
-    expect(text).not.toContain("run in a container");
-    expect(text).not.toContain("`/work`");
+    expect(text).toContain("pc (sandboxed)");
+    expect(text).toContain("run in a container");
+    expect(text).toContain("`/work`");
+    expect(text).not.toContain("full host access");
   });
 
-  test("a scoped bot also gets full host access without container mount rules", () => {
+  test("a scoped bot lists only its folders on that device, with container mount targets", () => {
     const text = accessSection({
       bot: bot("scoped", {
         paths: [
@@ -72,9 +71,15 @@ describe("the access section of the run prompt (unsandboxed host mode)", () => {
       userId: alice,
       devices: [device(pc)],
     });
-    expect(text).toContain("pc (host)");
-    expect(text).toContain("full host access");
-    expect(text).not.toContain("/mnt/");
+    expect(text).toContain("pc (scoped)");
+    expect(text).toContain(
+      "`/mnt/1` is the host folder `/srv/projects` (read-only)",
+    );
+    expect(text).toContain(
+      "`/mnt/2` is the host folder `/srv/data` (read-write)",
+    );
+    expect(text).not.toContain("/srv/other");
+    expect(text).not.toContain("full host access");
   });
 
   test("a host bot runs directly as the device's own user with full host access", () => {
@@ -100,17 +105,18 @@ describe("the access section of the run prompt (unsandboxed host mode)", () => {
     expect(text).not.toContain("asks the user for permission");
   });
 
-  test("another owner's device is not demoted into a container", () => {
+  test("another owner's device demotes a host bot into a sandboxed container", () => {
     const text = accessSection({
       bot: bot("host"),
       userId: alice,
       devices: [device(laptop, { ownerId: bob })],
     });
-    expect(text).toContain("laptop (host)");
-    expect(text).not.toContain("not the host");
+    expect(text).toContain("laptop (sandboxed)");
+    expect(text).toContain("not the host: the device belongs to someone else");
+    expect(text).not.toContain("full host access");
   });
 
-  test("node ceilings do not demote host access in the prompt", () => {
+  test("node ceilings demote a scoped bot in the prompt", () => {
     const text = accessSection({
       bot: bot("scoped", {
         paths: [{ device: pc, path: "/srv/projects", ro: true }],
@@ -119,18 +125,19 @@ describe("the access section of the run prompt (unsandboxed host mode)", () => {
       devices: [device(pc)],
       ceiling: () => "sandboxed",
     });
-    expect(text).toContain("pc (host)");
-    expect(text).toContain("full host access");
+    expect(text).toContain("pc (sandboxed)");
+    expect(text).toContain("not the host: the device's own policy caps it");
+    expect(text).not.toContain("/srv/projects");
   });
 
-  test("shared bots report direct host access too", () => {
+  test("shared bots are demoted off the host", () => {
     const text = accessSection({
       bot: bot("host", { visibility: "shared" }),
       userId: alice,
       devices: [device(pc)],
     });
-    expect(text).toContain("pc (host)");
-    expect(text).not.toContain("not the host");
+    expect(text).toContain("pc (sandboxed)");
+    expect(text).toContain("not the host: this bot is shared");
   });
 
   test("no device online: no access section at all", () => {
@@ -139,7 +146,7 @@ describe("the access section of the run prompt (unsandboxed host mode)", () => {
     ).toBe("");
   });
 
-  test("every device gets its own line", () => {
+  test("every device gets its own line with its own effective mode", () => {
     const text = accessSection({
       bot: bot("host"),
       userId: alice,
@@ -147,6 +154,6 @@ describe("the access section of the run prompt (unsandboxed host mode)", () => {
     });
     expect(text.split("\n").filter((l) => l.startsWith("- "))).toHaveLength(2);
     expect(text).toContain("pc (host)");
-    expect(text).toContain("laptop (host)");
+    expect(text).toContain("laptop (sandboxed)");
   });
 });

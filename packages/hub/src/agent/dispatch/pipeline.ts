@@ -67,6 +67,7 @@ import { reaches } from "../reach.ts";
 import type { RunAccess } from "../runs/access.ts";
 import {
   canRunConfined,
+  checkConfinedFileCall,
   isNoSandboxEngine,
   narrowerResolution,
   resolveSandboxMode,
@@ -1359,14 +1360,29 @@ export function createToolExecutionPipeline(
                 );
               }
               if (sandbox.mode === "host") return;
-              registerHelp(info);
-              return sandboxDispatch({
+              const rewrite = sandboxDispatch({
                 tool: spec.name,
                 args: outboundArgs,
                 bot: dispatchBot,
+                liveBot: dispatchBot === bot ? liveBot : bot,
                 mode: sandbox.mode,
                 deviceId: info.deviceId,
               });
+              const fileRefusal = checkConfinedFileCall({
+                tool: spec.name,
+                args: outboundArgs,
+                mode: sandbox.mode,
+                roots: rewrite.sandbox?.roots ?? [],
+              });
+              if (fileRefusal) {
+                throw new ToolRouteError(
+                  fileRefusal.code,
+                  undefined,
+                  fileRefusal.message,
+                );
+              }
+              registerHelp(info);
+              return rewrite;
             },
           }),
           sourceOf(spec.name),

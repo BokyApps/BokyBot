@@ -1,7 +1,7 @@
 ---
 title: "Approvals and sandboxes"
 summary: "Why bots ask before acting, unified approval modes, deterministic Auto fast paths, the Approval brain, fail-closed parsing, and sandbox isolation"
-updated: "2026-12-24"
+updated: "2026-12-29"
 sources: []
 ---
 # Approvals and sandboxes
@@ -139,9 +139,15 @@ conversation so a sequence of Computer Use actions asks once; Stop ends it immed
 
 Each bot has one sandbox mode, and the device's own ceiling can lower it:
 
-- **Sandboxed** (the default): commands run in a container with a per-bot scratch directory.
+- **Sandboxed** (the default): commands run in a container with a per-bot scratch directory,
+  and `files_*` tools are confined strictly to that scratch directory (relative paths and `~`
+  resolve there, never to the host home directory).
 - **Folders** (the protocol's `scoped`): that container plus chosen host folders, each
-  read-only or read-write, with `files_*` confined to them.
+  read-only or read-write, with `files_*` confined to the scratch directory and those folders
+  only. Both the Hub and the device node enforce folder boundaries fail-closed, blocking
+  prefix collisions (e.g. `vault` vs `vault-backups`), `..` traversal, symlink escapes,
+  escaping `files_glob`/`files_grep` patterns, writes into nested read-only folders, and
+  mid-run folder removals or `rw` → `ro` downgrades.
 - **Full access** (the protocol's `host`): the node's own user, with no container — the bot
   can do whatever you can do on that device. Pick it for coder, security, or sysadmin bots.
   Whichever brain or model drives the bot, Full access stays Full access. A shared bot is

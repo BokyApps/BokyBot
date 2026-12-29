@@ -209,6 +209,23 @@ describe("create_bot", () => {
     expect(bot.primary).toBeUndefined();
   });
 
+  test("even a host-mode creator always creates new bots sandboxed", async () => {
+    const h = setup();
+    const hostBoss = { ...h.boss, sandbox: { mode: "host" as const } };
+    const r = await h.call(
+      CREATE_BOT_TOOL,
+      {
+        name: "NotesHelper",
+        instructions: "Help with notes.",
+      },
+      { bot: hostBoss },
+    );
+    expect(r.status).toBe("ok");
+    const created = r.json().created as { id: BotId };
+    const bot = h.storage.bots.get(h.alice.user.id, created.id) as Bot;
+    expect(bot.sandbox).toEqual({ mode: "sandboxed" });
+  });
+
   test("filters unknown or retired tools out of creator's inheritable tools so create_bot never fails on legacy entries", async () => {
     const h = setup();
     // Simulate a legacy Boss row still carrying a retired tool name alongside an MCP tool.

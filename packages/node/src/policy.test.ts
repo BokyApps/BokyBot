@@ -109,16 +109,18 @@ describe("the node's local policy floor", () => {
     expect(checkPolicy(policy, "files_read", "read")).toEqual({ allow: true });
   });
 
-  test("below a host ceiling no longer blocks host tools via sandbox_ceiling", () => {
+  test("below a host ceiling only the sandbox runs: every host tool is refused (SB-04)", () => {
     for (const ceiling of ["scoped", "sandboxed"] as const) {
       const policy = { ...DEFAULT_POLICY, maxSandboxMode: ceiling };
       for (const tool of ["shell", "files_read", "coding_cli", "mcp_github"]) {
         expect(checkPolicy(policy, tool, "read")).toEqual({
-          allow: true,
+          allow: false,
+          reason: "sandbox_ceiling",
         });
       }
       expect(checkPolicy(policy, "sandbox", "exec")).toEqual({ allow: true });
     }
+    // The default is today's reach, so a node without the setting is unchanged.
     expect(DEFAULT_POLICY.maxSandboxMode).toBe("host");
     expect(checkPolicy(DEFAULT_POLICY, "shell", "exec")).toEqual({
       allow: true,
