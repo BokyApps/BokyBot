@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "Bots, API and harness brains, live model discovery, per-task routing, subtask guardrails, swarms, and Backup Brain failover"
-updated: "2026-12-28"
+updated: "2026-12-29"
 sources: []
 ---
 # Bots and brains
@@ -37,8 +37,16 @@ A brain is what a bot thinks with. There are two kinds:
   account has its own home folder, and several accounts can exist for one harness (not for
   Antigravity, which has one).
 
-Every bot has its own brain, a model from that brain's real list, a reasoning level from that
-model's real levels and an optional backup brain (there is no Hub default brain). **Settings > Brains** is where the owner adds, signs in, renames, removes and
+Every bot has its own brain (resolved through one canonical primary-brain helper across
+session keying, guardrails, audio capability, and backup failover, with model presets taking
+precedence over legacy fields), a model from that brain's real list, a reasoning level from
+that model's real levels (explicit reasoning overrides never silently upgrade upward, and
+guardrails resolve unset defaults to the model's real default effort), and an optional backup
+brain (failover tracks the full set of already-tried brains to prevent ping-pong loops; API
+credential pools treat reasoning tokens as committed output so failover never splices
+mid-response, halt immediately on deterministic 4xx/policy/validation errors, and still fail
+over on per-key billing exhaustion). Native audio attachments support `audio/mpeg`,
+`audio/wav`, `audio/ogg`, `audio/webm`, `audio/mp4`, and raw ADTS `audio/aac`. **Settings > Brains** is where the owner adds, signs in, renames, removes and
 tests brains and chooses the Approval brain: one column of cards, each with the brain's logo, its name
 and small labels (subscription or API, Ready or its problem, Approvals when used for approvals, and how many bots use
 it), and tapping the card opens its actions — **Rename**, **Use for approvals** (for supported signed-in harnesses), **Enabled** / **Disabled** (the whole harness, for all its accounts), **Update** when a

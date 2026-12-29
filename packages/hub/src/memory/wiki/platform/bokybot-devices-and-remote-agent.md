@@ -1,7 +1,7 @@
 ---
 title: "Devices and the remote agent"
 summary: "How devices join, Windows System Tray & battery-safe installs, Linux/macOS nodes, Computer Use batching, and decoupled SHA-256 node releases"
-updated: "2026-12-24"
+updated: "2026-12-29"
 sources: []
 ---
 # Devices and the remote agent
@@ -9,9 +9,11 @@ sources: []
 ## What a node is
 
 A node is the small agent that runs on a device you own. It connects **out** to the Hub over
-an encrypted WebSocket, so the device needs no inbound port, no port forwarding and no VPN
-just for BokyBot. The Hub signs every call for that device, connection and exact arguments.
-A node that cannot prove it is talking to your Hub does not run the call.
+an encrypted WebSocket (using monotonic clocks for heartbeat and reconnect timers so wall-clock
+jumps never break connectivity, and ignoring late handshake opens once stopping), so the device
+needs no inbound port, no port forwarding and no VPN just for BokyBot. The Hub signs every call
+for that device, connection and exact arguments. A node that cannot prove it is talking to your
+Hub does not run the call.
 
 Where a node runs:
 
@@ -44,7 +46,8 @@ Revoking a device takes one click. A revoked device cannot reconnect until it jo
   timeout (configurable via `timeoutSeconds` or `timeoutMs` up to **30 minutes** through the
   Hub), stream quiet-period progress heartbeats so long builds and test suites stay alive
   without false stall timeouts, and terminate the entire process group cleanly on timeout or
-  cancel.
+  cancel (including root `sudo` children holding stdout/stderr pipes open, cancelling delayed
+  hard-kill timers cleanly on normal exit).
 - **Open apps and URLs**, including a command in the user's terminal.
 - **Read device facts**: OS, version, desktop (Wayland, X11 or Windows), and facts the Hub
   already knows.
@@ -134,7 +137,9 @@ message names its process id), or if
 the device refused counts as one.
 
 When you press Submit, the device checks again that the same sudo is still waiting and only
-then types what you entered, followed by Enter, once. It is not saved in the vault, the bot
+then types what you entered, followed by Enter, once. The exclusive terminal lock is released
+as soon as echo returns, and if an unexpected outside reader is detected immediately after
+password entry the command is terminated at once. It is not saved in the vault, the bot
 never sees it (it is told only that it was entered), and it is masked if a program prints it
 back in that terminal, however short it is. If the foreground changed just as it was typed,
 the card says it **may** have been typed rather than that it was. While it is being typed the card says so and can't be cancelled. If the device refuses,

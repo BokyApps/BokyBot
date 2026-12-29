@@ -1,7 +1,7 @@
 ---
 title: "Background tasks, queues, and check-ins"
 summary: "How BokyBot runs background tasks: lanes, concurrency, zero-token check-ins, session reuse, stall watchdogs, steering, handoffs, live progress bars, and recovery"
-updated: "2026-12-28"
+updated: "2026-12-29"
 sources: []
 ---
 # Background tasks, queues, and check-ins
@@ -22,9 +22,10 @@ wins:
 - **Fast-lane & coordinator reservation:** Dedicated `quick` reserve slots keep quick tasks
   moving even when the queue is busy, while `long` tasks are capped (at most half of total
   slots) so long-horizon audits, builds, or swarms never starve `quick` or `normal` work.
-  **Coordinator tasks** (supervising active child tasks) outrank worker lanes and bypass the
-  worker `long` cap (and Antigravity reserves a dedicated coordinator runtime slot) so
-  supervisors steering or settling workers are never starved behind worker slots.
+  **Coordinator tasks** (supervising active child tasks) outrank worker lanes, reserve a
+  dedicated coordinator slot in the task queue so workers can never occupy 100% of slots and
+  starve waking coordinators, and bypass the worker `long` cap (with Antigravity also reserving
+  a dedicated coordinator runtime slot).
 - **Queue aging:** Waiting tasks accumulate **+10 priority points every 60 seconds**, ensuring
   lower-priority work always advances instead of starving. Retried queue dispatches use
   bounded backoff (2 s up to 30 s).
@@ -171,11 +172,17 @@ watched supervision tasks) and ends its turn:
   (high step count, high input tokens, or screenshot accumulation) or a context-length /
   corrupted-session error, it resets the runtime session and continues with a sanitized,
   fenced handoff summary.
+- **Separate recovery counters & accurate idle tracking:** Stall recoveries and crash-restart
+  recoveries use separate persistent counters so crash restarts never prematurely exhaust stall
+  budgets (or vice versa), watchdog nudge messages are ignored when measuring last real task
+  activity so nudges never mask stalled tasks, and watch evaluators enforce hard `maxWaitSeconds`
+  deadlines with unified stall-escalation ladders and cumulative nudge preservation.
 - **Backup Brain failover:** On "big" errors (quota/credits/429, auth/401/403, unavailable
   model/404) or once primary retries are exhausted, tasks automatically fail over to the
-  configured **Backup Brain** (up to **1** backup retry; **4** total recoveries max). Failover
-  only switches brain/model fields — sandbox, device access, tools, approvals, and sticky
-  taint are never relaxed, and Antigravity is never used as a Backup Brain.
+  configured **Backup Brain** (tracking the full set of already-tried brains to prevent
+  ping-pong loops; up to **1** backup retry; **4** total recoveries max). Failover only
+  switches brain/model fields — sandbox, device access, tools, approvals, and sticky taint are
+  never relaxed, and Antigravity is never used as a Backup Brain.
 
 ## Live granular progress bars
 
