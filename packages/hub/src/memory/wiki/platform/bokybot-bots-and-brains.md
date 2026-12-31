@@ -171,8 +171,11 @@ up there in a new chat.
 ## Live model discovery, per-task routing, and subtask guardrails
 
 - **Live model and effort discovery (never hardcoded):** Providers and harnesses query
-  available chat models and per-model reasoning effort levels live (filtering out non-chat,
-  decision-only, and retired models, and probing per-model effort levels for Antigravity and
+  available chat models and per-model reasoning effort levels live — including Codex,
+  OpenRouter, NanoGPT (`?detailed=true`), Vercel AI Gateway, OpenCode Zen, and any
+  compatible gateway publishing structured effort metadata (filtering out non-chat,
+  decision-only, and retired models, omitting models that only expose a binary toggle
+  with no effort levels, and probing per-model effort levels for Antigravity and
   Command Code). Results are cached briefly and refreshed on sign-in, install, or explicit
   refresh.
 - **Per-task brain, model, and effort override:** When spawning a background task

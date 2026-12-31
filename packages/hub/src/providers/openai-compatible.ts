@@ -1,7 +1,12 @@
 // H-04: OpenAI-compatible POST /chat/completions streaming adapter.
 import { randomUUID } from "node:crypto";
 import { audioInputFormat, base64Audio } from "./audio.ts";
-import { clampEffort, fallbackReasoning } from "./reasoning.ts";
+import {
+  clampEffort,
+  fallbackReasoning,
+  isNanoGptUrl,
+  isVercelAiGatewayUrl,
+} from "./reasoning.ts";
 import type {
   FetchLike,
   LlmErrorCode,
@@ -94,6 +99,8 @@ export function statusCode(status: number): LlmErrorCode {
 export class OpenAiCompatibleProvider implements LlmProvider {
   readonly #t: ReturnType<typeof initTransport>;
   readonly #isOpenRouter: boolean;
+  readonly #isNanoGpt: boolean;
+  readonly #isVercelAiGateway: boolean;
   readonly #apiKey: string | undefined;
   readonly #headers: Readonly<Record<string, string>>;
   readonly #streamUsage: boolean;
@@ -120,6 +127,8 @@ export class OpenAiCompatibleProvider implements LlmProvider {
         Object.keys(options.headers ?? {}).some((k) =>
           k.toLowerCase().startsWith("x-openrouter-"),
         ));
+    this.#isNanoGpt = isNanoGptUrl(this.#t.base.href);
+    this.#isVercelAiGateway = isVercelAiGatewayUrl(this.#t.base.href);
     this.#apiKey = apiKey;
     this.#headers = options.headers ?? {};
     this.#streamUsage = options.streamUsage ?? true;
@@ -177,7 +186,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
     const effort = request.reasoningEffort;
     let sentEffort: string | undefined;
     if (request.disableReasoning) {
-      if (this.#isOpenRouter) {
+      if (this.#isOpenRouter || this.#isNanoGpt || this.#isVercelAiGateway) {
         body.reasoning = { enabled: false };
         sentEffort = "none";
       } else {
@@ -193,8 +202,11 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       }
     } else if (effort !== undefined) {
       sentEffort = effort;
-      if (this.#isOpenRouter) body.reasoning = { effort };
-      else body.reasoning_effort = effort;
+      if (this.#isOpenRouter || this.#isVercelAiGateway) {
+        body.reasoning = { effort };
+      } else {
+        body.reasoning_effort = effort;
+      }
     }
     const isOpenAiReasoningModel =
       !this.#isOpenRouter && REASONING_GPT_RE.test(request.model);

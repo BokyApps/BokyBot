@@ -971,10 +971,14 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
   Omitted updates keep the current value. The Hub default starts null.
   `ProviderView.reasoning` and `provider.test.reasoning` are optional records keyed by
   model id, with `{ levels: ReasoningEffort[], default?: ReasoningEffort }` per model.
-  Codex `/models?client_version=...` and OpenRouter `/api/v1/models` supply live
-  capabilities, cached per provider for one hour and refreshed by `provider.test`.
+  Codex `/models?client_version=...`, OpenRouter `/api/v1/models`, NanoGPT
+  `/api/v1/models?detailed=true`, Vercel AI Gateway `/v1/models`, OpenCode Zen
+  `/zen/v1/models`, and any compatible OpenAI gateway publishing structured effort
+  metadata supply live capabilities, cached per provider for one hour and refreshed
+  by `provider.test`.
   `provider.list` refreshes an expired cache before returning it. A successful live
-  list is authoritative, including a model without levels; otherwise the Hub uses
+  list is authoritative, including a model without levels (such as toggle-only or
+  non-reasoning models); otherwise the Hub uses
   its vendored catalog and family fallback. Unknown endpoints/models have no knob.
   A bot override wins over the Hub default. A preference outside the supported list
   is clamped to the nearest level by rank (lower on a tie), without changing storage;
@@ -982,8 +986,9 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
   model default is sent and reported by DF-12; otherwise it says provider default.
   The picker shows exactly the list
   plus Hub default, marks the model default and explains an unavailable saved choice.
-  Responses sends `reasoning.effort`, Chat Completions `reasoning_effort`, OpenRouter
-  `reasoning.effort`, and native Anthropic `output_config.effort` with adaptive
+  Responses sends `reasoning.effort`, Chat Completions (including NanoGPT and OpenCode
+  Zen) sends `reasoning_effort`, OpenRouter and Vercel AI Gateway send
+  `reasoning.effort`, and native Anthropic sends `output_config.effort` with adaptive
   thinking on supported models. Adaptive-only Claude models never receive a saved
   `budget_tokens`; older models retain their supported budget behavior.
   Each model request includes the bot name, provider display name, model id and the

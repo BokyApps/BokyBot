@@ -2390,4 +2390,219 @@ describe("live catalog token pricing (OpenRouter, NanoGPT, auto-refresh)", () =>
       h.storage.close();
     }
   });
+
+  test("NanoGPT discovers live reasoning effort levels via ?detailed=true, omits toggle-only models, and forwards clamped reasoning_effort", async () => {
+    const h = harness({
+      reply: (sent) => {
+        if (sent.url === "https://nano-gpt.com/api/v1/models?detailed=true") {
+          return {
+            body: JSON.stringify({
+              data: [
+                {
+                  id: "deepseek/deepseek-v4.1-flash-1214-abliterated",
+                  capabilities: { reasoning: true },
+                  reasoning: {
+                    default_enabled: true,
+                    toggleable: true,
+                    supports_budget: false,
+                  },
+                },
+                {
+                  id: "lyber/deepseek-v4.1-flash-1214-abliterated",
+                  capabilities: { reasoning: true },
+                  reasoning: {
+                    supported_efforts: ["none", "low", "high", "xhigh", "max"],
+                    default_enabled: false,
+                    toggleable: true,
+                  },
+                  reasoning_efforts: ["none", "low", "high", "xhigh", "max"],
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          contentType: "text/event-stream",
+          body: 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        };
+      },
+    });
+    try {
+      const { provider } = await h.add(h.alice.user.id, {
+        name: "NanoGPT",
+        baseUrl: "https://nano-gpt.com/api/v1",
+      });
+      h.storage.providers.update(h.alice.user.id, provider.id, {
+        models: [
+          "deepseek/deepseek-v4.1-flash-1214-abliterated",
+          "lyber/deepseek-v4.1-flash-1214-abliterated",
+        ],
+      });
+
+      const listed = await h.call(h.alice.user.id, "provider.list", {});
+      const pv = listed.providers.find((p) => p.id === provider.id);
+      expect(pv?.reasoning).toEqual({
+        "lyber/deepseek-v4.1-flash-1214-abliterated": {
+          levels: ["none", "low", "high", "xhigh", "max"],
+        },
+      });
+
+      const brains = await h.service.apiBrains(h.alice.user.id);
+      const nanoBrain = brains.find((b) => b.id === `api:${provider.id}`);
+      expect(
+        nanoBrain?.models.find(
+          (m) => m.id === "lyber/deepseek-v4.1-flash-1214-abliterated",
+        )?.reasoning,
+      ).toEqual(["none", "low", "high", "xhigh", "max"]);
+      expect(
+        nanoBrain?.models.find(
+          (m) => m.id === "deepseek/deepseek-v4.1-flash-1214-abliterated",
+        )?.reasoning,
+      ).toEqual([]);
+
+      const bot = h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+        model: {
+          providerId: provider.id,
+          model: "lyber/deepseek-v4.1-flash-1214-abliterated",
+        },
+        reasoningEffort: "xhigh",
+      });
+      if (!bot) throw new Error("expected bot");
+
+      const resolved = h.service.resolveModel(h.alice.user.id, bot);
+      expect(resolved?.reasoningEffort).toBe("xhigh");
+      if (!resolved) throw new Error("expected resolved model");
+      for await (const _ev of resolved.llm.stream({
+        model: resolved.model,
+        messages: [{ role: "user", content: "hi" }],
+      })) {
+        // drain
+      }
+      const chatReq = h.sent.at(-1);
+      const parsed = JSON.parse(chatReq?.body ?? "{}") as {
+        reasoning_effort?: string;
+        reasoning?: unknown;
+      };
+      expect(parsed.reasoning_effort).toBe("xhigh");
+      expect(parsed.reasoning).toBeUndefined();
+    } finally {
+      h.storage.close();
+    }
+  });
+
+  test("Vercel AI Gateway discovers live reasoning_options and sends reasoning.effort on live streams", async () => {
+    const h = harness({
+      reply: (sent) => {
+        if (sent.url === "https://ai-gateway.vercel.sh/v1/models") {
+          return {
+            body: JSON.stringify({
+              data: [
+                {
+                  id: "deepseek/deepseek-v3.2",
+                  reasoning_options: [
+                    { type: "toggle" },
+                    {
+                      type: "effort",
+                      values: ["none", "low", "medium", "high"],
+                    },
+                  ],
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          contentType: "text/event-stream",
+          body: 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        };
+      },
+    });
+    try {
+      const { provider } = await h.add(h.alice.user.id, {
+        name: "Vercel AI Gateway",
+        baseUrl: "https://ai-gateway.vercel.sh/v1",
+      });
+      const tested = await h.call(h.alice.user.id, "provider.test", {
+        providerId: provider.id,
+      });
+      expect(tested.ok).toBe(true);
+      expect(tested.reasoning).toEqual({
+        "deepseek/deepseek-v3.2": {
+          levels: ["none", "low", "medium", "high"],
+        },
+      });
+
+      const bot = h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+        model: {
+          providerId: provider.id,
+          model: "deepseek/deepseek-v3.2",
+        },
+        reasoningEffort: "high",
+      });
+      if (!bot) throw new Error("expected bot");
+
+      const resolved = h.service.resolveModel(h.alice.user.id, bot);
+      expect(resolved?.reasoningEffort).toBe("high");
+      if (!resolved) throw new Error("expected resolved model");
+      for await (const _ev of resolved.llm.stream({
+        model: resolved.model,
+        messages: [{ role: "user", content: "hi" }],
+      })) {
+        // drain
+      }
+      const chatReq = h.sent.at(-1);
+      const parsed = JSON.parse(chatReq?.body ?? "{}") as {
+        reasoning?: { effort?: string };
+        reasoning_effort?: string;
+      };
+      expect(parsed.reasoning).toEqual({ effort: "high" });
+      expect(parsed.reasoning_effort).toBeUndefined();
+    } finally {
+      h.storage.close();
+    }
+  });
+
+  test("custom OpenAI-compatible gateway publishing reasoning.supported_efforts is discovered dynamically without hardcoded hosts", async () => {
+    const h = harness({
+      reply: (sent) => {
+        if (sent.url === "https://gateway.example/v1/models") {
+          return {
+            body: JSON.stringify({
+              data: [
+                {
+                  id: "deepseek/deepseek-v4.1-flash",
+                  reasoning: {
+                    supported_efforts: ["none", "low", "high", "max"],
+                    default_effort: "high",
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          contentType: "text/event-stream",
+          body: 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        };
+      },
+    });
+    try {
+      const { provider } = await h.add(h.alice.user.id, {
+        name: "Custom Gateway",
+        baseUrl: "https://gateway.example/v1",
+      });
+      const tested = await h.call(h.alice.user.id, "provider.test", {
+        providerId: provider.id,
+      });
+      expect(tested.ok).toBe(true);
+      expect(tested.reasoning).toEqual({
+        "deepseek/deepseek-v4.1-flash": {
+          levels: ["none", "low", "high", "max"],
+          default: "high",
+        },
+      });
+    } finally {
+      h.storage.close();
+    }
+  });
 });

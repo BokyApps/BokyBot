@@ -1305,6 +1305,26 @@ describe("OpenRouter detection, reasoning disable, maxTokens, cache breakpoints,
     expect(openaiPlain.sent[0]?.body.reasoning).toBeUndefined();
     expect(openaiPlain.sent[0]?.body.temperature).toBe(0);
     expect(openaiPlain.sent[0]?.body.max_tokens).toBe(64);
+
+    // NanoGPT and Vercel AI Gateway disable reasoning via reasoning: { enabled: false }.
+    for (const baseUrl of [
+      "https://nano-gpt.com/api/v1",
+      "https://ai-gateway.vercel.sh/v1",
+    ]) {
+      const gatewayOff = fakeFetch({
+        parts: sse([delta({ content: "ok" }, "stop")]),
+      });
+      await collect(
+        provider(gatewayOff.fetch, { baseUrl }).stream({
+          model: "deepseek/deepseek-v4.1-flash-1214-abliterated",
+          messages: [{ role: "user", content: "hi" }],
+          reasoningEffort: "high",
+          disableReasoning: true,
+        }),
+      );
+      expect(gatewayOff.sent[0]?.body.reasoning).toEqual({ enabled: false });
+      expect(gatewayOff.sent[0]?.body.reasoning_effort).toBeUndefined();
+    }
   });
 
   test("OpenRouter emits ephemeral cache_control breakpoints for Anthropic and Google routes only, without mutating input", async () => {

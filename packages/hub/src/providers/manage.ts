@@ -99,10 +99,10 @@ import {
   publishesPricing,
 } from "./pricing.ts";
 import {
+  catalogReasoning,
   clampEffort,
   codexReasoning,
   fallbackReasoning,
-  openRouterReasoning,
   publishesReasoning,
 } from "./reasoning.ts";
 import { type ProviderToken, ResponsesProvider } from "./responses.ts";
@@ -399,11 +399,16 @@ function parseModelList(
     chars += m.length;
     return chars <= MAX_MODELS_CHARS;
   });
-  const live = !publishesReasoning(p)
-    ? undefined
-    : codex
-      ? codexReasoning(obj?.models)
-      : openRouterReasoning(list);
+  const parsedReasoning = codex
+    ? codexReasoning(obj?.models)
+    : p.kind === "openai-compatible"
+      ? catalogReasoning(list)
+      : undefined;
+  const live = publishesReasoning(p)
+    ? parsedReasoning
+    : parsedReasoning && parsedReasoning.size > 0
+      ? parsedReasoning
+      : undefined;
   const modalities = codex
     ? codexInputModalities(obj?.models)
     : openRouterInputModalities(list);
@@ -1734,7 +1739,7 @@ export function createProviderService(options: ProviderServiceOptions) {
       (botId ? storage.bots.get(u, botId)?.reasoningEffort : undefined) ??
       storage.providers.getReasoningDefault();
     const withEffort = (base: LlmProvider): LlmProvider =>
-      !publishesReasoning(endpoint(p))
+      !publishesReasoning(endpoint(p)) && !liveReasoning.get(p.id)?.models
         ? base
         : {
             async *stream(req) {

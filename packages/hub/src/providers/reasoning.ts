@@ -52,52 +52,137 @@ export function codexReasoning(models: unknown): Map<string, ModelReasoning> {
   return out;
 }
 
-export function openRouterReasoning(
-  data: unknown,
-): Map<string, ModelReasoning> {
-  const out = new Map<string, ModelReasoning>();
-  if (!Array.isArray(data)) return out;
-  for (const m of data) {
-    if (!isObject(m) || typeof m.id !== "string" || !isObject(m.reasoning))
-      continue;
+function catalogEntryReasoning(
+  m: Record<string, unknown>,
+): ModelReasoning | undefined {
+  // OpenRouter & NanoGPT (`?detailed=true`): `reasoning.supported_efforts` + `reasoning.default_effort`
+  // (NanoGPT also mirrors the list as top-level `reasoning_efforts`).
+  if (isObject(m.reasoning)) {
     const r = reasoningOf(
       m.reasoning.supported_efforts,
       m.reasoning.default_effort,
     );
+    if (r) return r;
+  }
+  if (Array.isArray(m.reasoning_efforts)) {
+    const r = reasoningOf(
+      m.reasoning_efforts,
+      isObject(m.reasoning) ? m.reasoning.default_effort : undefined,
+    );
+    if (r) return r;
+  }
+  // Vercel AI Gateway: `reasoning_options: [{ type: "effort", values: [...] }]`.
+  if (Array.isArray(m.reasoning_options)) {
+    for (const opt of m.reasoning_options) {
+      if (!isObject(opt) || opt.type !== "effort") continue;
+      const r = reasoningOf(opt.values, opt.default);
+      if (r) return r;
+    }
+  }
+  // OpenCode Zen: `capabilities.reasoning.effort` + optional `default: { type: "effort", value }`.
+  if (isObject(m.capabilities) && isObject(m.capabilities.reasoning)) {
+    const cap = m.capabilities.reasoning;
+    const def =
+      isObject(cap.default) && cap.default.type === "effort"
+        ? cap.default.value
+        : undefined;
+    const r = reasoningOf(cap.effort, def);
+    if (r) return r;
+  }
+  return undefined;
+}
+
+/**
+ * Dynamically extracts per-model reasoning effort levels from any OpenAI-compatible
+ * `/models` catalog publishing structured effort metadata (OpenRouter, NanoGPT
+ * `?detailed=true`, Vercel AI Gateway, OpenCode Zen, and compatible gateways).
+ * Models with only a binary toggle or fixed always-on reasoning (no effort list)
+ * are omitted rather than guessed.
+ */
+export function catalogReasoning(data: unknown): Map<string, ModelReasoning> {
+  const out = new Map<string, ModelReasoning>();
+  if (!Array.isArray(data)) return out;
+  for (const m of data) {
+    if (!isObject(m) || typeof m.id !== "string") continue;
+    const r = catalogEntryReasoning(m);
     if (r) out.set(m.id, r);
   }
   return out;
 }
 
-function hostOf(provider: ReasoningProvider): string | undefined {
+export function openRouterReasoning(
+  data: unknown,
+): Map<string, ModelReasoning> {
+  return catalogReasoning(data);
+}
+
+function parseUrl(baseUrl: string | undefined): URL | undefined {
+  if (!baseUrl) return undefined;
   try {
-    return new URL(provider.baseUrl ?? "").hostname;
+    return new URL(baseUrl);
   } catch {
     return undefined;
   }
 }
 
+function hostOf(provider: ReasoningProvider): string | undefined {
+  return parseUrl(provider.baseUrl)?.hostname;
+}
+
 const OPENROUTER_HOST_RE = /(^|\.)openrouter\.ai$/i;
+const NANOGPT_HOST_RE = /(^|\.)nano-gpt\.com$/i;
 export const VERCEL_AI_GATEWAY_HOST_RE = /(^|\.)ai-gateway\.vercel\.sh$/i;
+const OPENCODE_HOST_RE = /(^|\.)opencode\.ai$/i;
+const OPENCODE_GO_PATH_RE = /\/zen\/go(\/|$)/i;
+const OPENCODE_ZEN_PATH_RE = /\/zen\/v1(\/|$)/i;
 
 export function isOpenRouterUrl(baseUrl: string | undefined): boolean {
-  if (!baseUrl) return false;
-  try {
-    const u = new URL(baseUrl);
-    return (
-      OPENROUTER_HOST_RE.test(u.hostname) ||
-      u.pathname.toLowerCase().includes("/openrouter")
-    );
-  } catch {
-    return false;
-  }
+  const u = parseUrl(baseUrl);
+  if (!u) return false;
+  return (
+    OPENROUTER_HOST_RE.test(u.hostname) ||
+    u.pathname.toLowerCase().includes("/openrouter")
+  );
+}
+
+export function isNanoGptUrl(baseUrl: string | undefined): boolean {
+  const u = parseUrl(baseUrl);
+  return u !== undefined && NANOGPT_HOST_RE.test(u.hostname);
+}
+
+export function isVercelAiGatewayUrl(baseUrl: string | undefined): boolean {
+  const u = parseUrl(baseUrl);
+  return u !== undefined && VERCEL_AI_GATEWAY_HOST_RE.test(u.hostname);
+}
+
+export function isOpenCodeGoUrl(baseUrl: string | undefined): boolean {
+  const u = parseUrl(baseUrl);
+  return (
+    u !== undefined &&
+    OPENCODE_HOST_RE.test(u.hostname) &&
+    OPENCODE_GO_PATH_RE.test(u.pathname)
+  );
+}
+
+export function isOpenCodeZenUrl(baseUrl: string | undefined): boolean {
+  const u = parseUrl(baseUrl);
+  return (
+    u !== undefined &&
+    OPENCODE_HOST_RE.test(u.hostname) &&
+    OPENCODE_ZEN_PATH_RE.test(u.pathname) &&
+    !OPENCODE_GO_PATH_RE.test(u.pathname)
+  );
 }
 
 export function publishesReasoning(provider: ReasoningProvider): boolean {
   const host = hostOf(provider);
   return (
     provider.kind === "openai-compatible" &&
-    (host === "chatgpt.com" || isOpenRouterUrl(provider.baseUrl))
+    (host === "chatgpt.com" ||
+      isOpenRouterUrl(provider.baseUrl) ||
+      isNanoGptUrl(provider.baseUrl) ||
+      isVercelAiGatewayUrl(provider.baseUrl) ||
+      isOpenCodeZenUrl(provider.baseUrl))
   );
 }
 

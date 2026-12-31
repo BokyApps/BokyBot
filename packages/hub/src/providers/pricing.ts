@@ -6,7 +6,20 @@ import {
   type PriceTable,
   priceOf,
 } from "../agent/prices.ts";
-import { isOpenRouterUrl, VERCEL_AI_GATEWAY_HOST_RE } from "./reasoning.ts";
+import {
+  isNanoGptUrl,
+  isOpenCodeGoUrl,
+  isOpenCodeZenUrl,
+  isOpenRouterUrl,
+  isVercelAiGatewayUrl,
+} from "./reasoning.ts";
+
+export {
+  isNanoGptUrl,
+  isOpenCodeGoUrl,
+  isOpenCodeZenUrl,
+  isVercelAiGatewayUrl,
+};
 
 export interface PricingProvider {
   kind: string;
@@ -16,10 +29,6 @@ export interface PricingProvider {
 }
 
 const MAX_RATE_USD_PER_MILLION = 1_000_000;
-const NANOGPT_HOST_RE = /(^|\.)nano-gpt\.com$/i;
-const OPENCODE_HOST_RE = /(^|\.)opencode\.ai$/i;
-const OPENCODE_GO_PATH_RE = /\/zen\/go(\/|$)/i;
-const OPENCODE_ZEN_PATH_RE = /\/zen\/v1(\/|$)/i;
 
 const NON_TOKEN_CHARGE_KEYS = [
   "request",
@@ -43,44 +52,6 @@ const CACHE_WRITE_KEYS = ["input_cache_write", "cache_write"] as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-
-function parseUrl(baseUrl: string | undefined): URL | undefined {
-  if (!baseUrl) return undefined;
-  try {
-    return new URL(baseUrl);
-  } catch {
-    return undefined;
-  }
-}
-
-export function isNanoGptUrl(baseUrl: string | undefined): boolean {
-  const u = parseUrl(baseUrl);
-  return u !== undefined && NANOGPT_HOST_RE.test(u.hostname);
-}
-
-export function isVercelAiGatewayUrl(baseUrl: string | undefined): boolean {
-  const u = parseUrl(baseUrl);
-  return u !== undefined && VERCEL_AI_GATEWAY_HOST_RE.test(u.hostname);
-}
-
-export function isOpenCodeGoUrl(baseUrl: string | undefined): boolean {
-  const u = parseUrl(baseUrl);
-  return (
-    u !== undefined &&
-    OPENCODE_HOST_RE.test(u.hostname) &&
-    OPENCODE_GO_PATH_RE.test(u.pathname)
-  );
-}
-
-export function isOpenCodeZenUrl(baseUrl: string | undefined): boolean {
-  const u = parseUrl(baseUrl);
-  return (
-    u !== undefined &&
-    OPENCODE_HOST_RE.test(u.hostname) &&
-    OPENCODE_ZEN_PATH_RE.test(u.pathname) &&
-    !OPENCODE_GO_PATH_RE.test(u.pathname)
-  );
-}
 
 /**
  * Subscription-billed providers (OAuth subscriptions like ChatGPT/Grok or monthly-plan

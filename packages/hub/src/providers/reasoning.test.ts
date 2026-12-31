@@ -4,10 +4,12 @@ import { mockLlm } from "@bokybot/protocol/testing";
 import { AnthropicProvider } from "./anthropic.ts";
 import { OpenAiCompatibleProvider } from "./openai-compatible.ts";
 import {
+  catalogReasoning,
   clampEffort,
   codexReasoning,
   fallbackReasoning,
   openRouterReasoning,
+  publishesReasoning,
 } from "./reasoning.ts";
 import { ResponsesProvider } from "./responses.ts";
 import type { FetchLike, LlmProvider } from "./types.ts";
@@ -111,6 +113,33 @@ describe("DF-21 each provider gets the effort in its own parameter", () => {
     const routed = await openRouter("openai/gpt-5.2", "xhigh");
     expect(routed.reasoning).toEqual({ effort: "xhigh" });
     expect(routed).not.toHaveProperty("reasoning_effort");
+
+    const nanoGpt = capture(
+      (fetch) =>
+        new OpenAiCompatibleProvider({
+          baseUrl: "https://nano-gpt.com/api/v1",
+          fetch,
+        }),
+      completed.chat,
+    );
+    const nanoSent = await nanoGpt(
+      "lyber/deepseek-v4.1-flash-1214-abliterated",
+      "xhigh",
+    );
+    expect(nanoSent.reasoning_effort).toBe("xhigh");
+    expect(nanoSent).not.toHaveProperty("reasoning");
+
+    const vercel = capture(
+      (fetch) =>
+        new OpenAiCompatibleProvider({
+          baseUrl: "https://ai-gateway.vercel.sh/v1",
+          fetch,
+        }),
+      completed.chat,
+    );
+    const vercelSent = await vercel("deepseek/deepseek-v3.2", "high");
+    expect(vercelSent.reasoning).toEqual({ effort: "high" });
+    expect(vercelSent).not.toHaveProperty("reasoning_effort");
   });
 
   test("Anthropic sends output_config.effort with adaptive thinking and drops the temperature, but not adaptive on Opus 4.5", async () => {
@@ -232,6 +261,126 @@ describe("DF-21 the live model lists", () => {
         default: "high",
       },
     });
+  });
+
+  test("catalogReasoning parses NanoGPT, Vercel AI Gateway, and OpenCode Zen effort metadata while omitting toggle-only models", () => {
+    const parsed = catalogReasoning([
+      // NanoGPT detailed model with effort levels
+      {
+        id: "lyber/deepseek-v4.1-flash-1214-abliterated",
+        reasoning: {
+          supported_efforts: ["none", "low", "high", "xhigh", "max"],
+          default_enabled: false,
+          toggleable: true,
+        },
+        reasoning_efforts: ["none", "low", "high", "xhigh", "max"],
+      },
+      // NanoGPT top-level reasoning_efforts only
+      {
+        id: "custom/top-level-efforts",
+        reasoning_efforts: ["high", "none"],
+      },
+      // NanoGPT toggle-only model (no effort knob — must NOT fabricate effort levels)
+      {
+        id: "deepseek/deepseek-v4.1-flash-1214-abliterated",
+        capabilities: { reasoning: true },
+        reasoning: {
+          default_enabled: true,
+          toggleable: true,
+          supports_budget: false,
+        },
+      },
+      // Vercel AI Gateway reasoning_options
+      {
+        id: "alibaba/qwen3.5-plus",
+        reasoning_options: [
+          { type: "toggle" },
+          {
+            type: "effort",
+            values: [
+              "none",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+            ],
+          },
+          { type: "budget_tokens", min: 1, max: 81920 },
+        ],
+      },
+      // Vercel AI Gateway toggle-only model
+      {
+        id: "alibaba/qwen-3-14b",
+        reasoning_options: [{ type: "toggle" }],
+      },
+      // OpenCode Zen capabilities.reasoning.effort with default
+      {
+        id: "claude-haiku-5-5",
+        capabilities: {
+          reasoning: {
+            supported: true,
+            default: { type: "effort", value: "medium" },
+            toggle: true,
+            effort: ["low", "medium", "high", "xhigh", "max"],
+          },
+        },
+      },
+      // OpenCode Zen toggle-only / no effort array
+      {
+        id: "mimo-v2.6-flash-free",
+        capabilities: {
+          reasoning: { supported: true },
+        },
+      },
+    ]);
+    expect(Object.fromEntries(parsed)).toEqual({
+      "lyber/deepseek-v4.1-flash-1214-abliterated": {
+        levels: ["none", "low", "high", "xhigh", "max"],
+      },
+      "custom/top-level-efforts": {
+        levels: ["none", "high"],
+      },
+      "alibaba/qwen3.5-plus": {
+        levels: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      },
+      "claude-haiku-5-5": {
+        levels: ["low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      },
+    });
+  });
+
+  test("publishesReasoning recognizes Codex, OpenRouter, NanoGPT, Vercel AI Gateway, and OpenCode Zen", () => {
+    for (const baseUrl of [
+      "https://chatgpt.com/backend-api/codex",
+      "https://openrouter.ai/api/v1",
+      "https://proxy.example/openrouter/v1",
+      "https://nano-gpt.com/api/v1",
+      "https://ai-gateway.vercel.sh/v1",
+      "https://opencode.ai/zen/v1",
+    ]) {
+      expect(publishesReasoning({ kind: "openai-compatible", baseUrl })).toBe(
+        true,
+      );
+    }
+    for (const baseUrl of [
+      "https://api.openai.com/v1",
+      "https://api.x.ai/v1",
+      "https://opencode.ai/zen/go/v1",
+      "https://custom.example/v1",
+    ]) {
+      expect(publishesReasoning({ kind: "openai-compatible", baseUrl })).toBe(
+        false,
+      );
+    }
+    expect(
+      publishesReasoning({
+        kind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+      }),
+    ).toBe(false);
   });
 });
 
