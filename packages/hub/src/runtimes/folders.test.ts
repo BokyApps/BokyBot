@@ -198,4 +198,28 @@ describe("folders send_file may read from (OB-31)", () => {
       hubSendFolders({ ...hub(), ceiling: () => "sandboxed" }, OWNER, bot()),
     ).not.toBeNull();
   });
+
+  test("a Sandboxed owner bot can send from its isolated Hub scratch folder even with zero devices, while members cannot", () => {
+    const workspace = (id: string) => `/data/bots/${id}/workspace`;
+    const sandboxed = {
+      id: "bot_sb" as Bot["id"],
+      userId: OWNER,
+      allowedDevices: [] as Bot["allowedDevices"],
+      sandbox: { mode: "sandboxed" } as Bot["sandbox"],
+    };
+    expect(
+      hubSendFolders({ ...hub(), ownerId: OWNER, workspace }, OWNER, sandboxed),
+    ).toEqual({
+      cwd: "/data/bots/bot_sb/workspace",
+      roots: ["/data/bots/bot_sb/workspace"],
+      workspace: "/data/bots/bot_sb/workspace",
+    });
+    expect(
+      hubSendFolders(
+        { ...hub(), ownerId: OWNER, workspace },
+        MEMBER,
+        sandboxed,
+      ),
+    ).toBeNull();
+  });
 });

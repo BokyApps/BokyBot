@@ -119,7 +119,7 @@ export const CONTAINER_PREFIX = "bokybot-sb-";
 export const sandboxTool = defineTool({
   name: "sandbox",
   description:
-    "Run a command line in a throwaway Docker container (default image, /work is the mounted working directory, other folders the run may use are mounted under /mnt, no network unless asked) and return its output and exit code. The container is removed when the command ends. stdin is closed.",
+    "Run a command line in a throwaway container via Docker or Podman (default image, /work is the mounted working directory, other folders the run may use are mounted under /mnt, no network unless asked) and return its output and exit code. The container is removed when the command ends. stdin is closed.",
   params: z.object({
     command: z
       .string()
@@ -232,12 +232,21 @@ const DOCKER_CLI_ENV = [
   "SystemRoot",
   "TEMP",
   "TMP",
+  "TMPDIR",
   "XDG_RUNTIME_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
   "DOCKER_HOST",
   "DOCKER_CONTEXT",
   "DOCKER_CONFIG",
   "DOCKER_CERT_PATH",
   "DOCKER_TLS_VERIFY",
+  "CONTAINER_HOST",
+  "CONTAINERS_CONF",
+  "CONTAINERS_STORAGE_CONF",
+  "CONTAINERS_REGISTRIES_CONF",
+  "PODMAN_CONNECTIONS_CONF",
 ];
 
 /** A name the docker CLI itself reads, so it can't also carry a container's value. */
@@ -286,16 +295,43 @@ export interface DockerProc {
 const defaultSpawn: DockerSpawn = (file, args, options) =>
   spawn(file, args, options);
 
-export function defaultKill(dockerFile: string, name: string): void {
+export type ContainerEngineKind = "docker" | "podman";
+
+export function isPodmanBinary(file: string): boolean {
+  return /^podman(?:\.exe)?$/i.test(path.basename(file));
+}
+
+export function defaultKill(
+  dockerFile: string,
+  name: string,
+  source?: Readonly<Record<string, string | undefined>>,
+): void {
+  const cliEnv = source ? dockerCliEnv(source) : undefined;
   try {
-    spawnSync(dockerFile, ["kill", name], { stdio: "ignore" });
+    spawnSync(dockerFile, ["kill", name], {
+      stdio: "ignore",
+      timeout: 5_000,
+      ...(cliEnv ? { env: cliEnv } : {}),
+    });
   } catch {
-    // Already gone, or docker is gone too: either way there is nothing to stop.
+    // Already gone, or engine is gone too: either way there is nothing to stop.
+  }
+  if (isPodmanBinary(dockerFile)) {
+    try {
+      spawnSync(dockerFile, ["rm", "-f", name], {
+        stdio: "ignore",
+        timeout: 5_000,
+        ...(cliEnv ? { env: cliEnv } : {}),
+      });
+    } catch {
+      // Best-effort cleanup when `--rm` races with `kill`.
+    }
   }
 }
 
 /**
- * Runs `docker info` and returns its stdout, or null when the call fails (N-12).
+ * Runs `docker info` / `podman info` and returns normalized security options JSON,
+ * or null when the call fails (N-12).
  *
  * Async on purpose (N-12b): the check used to be a blocking `spawnSync` with a five second
  * timeout, so every sandbox call froze the node's event loop for up to five seconds and
@@ -303,61 +339,164 @@ export function defaultKill(dockerFile: string, name: string): void {
  */
 export type DockerInfo = (dockerFile: string) => Promise<string | null>;
 
-/** How long the daemon may take to answer `docker info` before it counts as unreadable. */
+/** How long the daemon may take to answer `info` before it counts as unreadable. */
 export const DOCKER_INFO_TIMEOUT_MS = 5_000;
 
-/**
- * Asks the daemon for its security options, without blocking the node (N-12b).
- *
- * `execFile` is asynchronous, so the event loop keeps running while the daemon answers,
- * and its own timeout ends a daemon that never answers. A failed or timed-out call
- * answers null: the caller then refuses the run (fail closed), never a guess.
- */
-export function defaultDockerInfo(
-  dockerFile: string,
+export type EngineProbeResult =
+  | { ok: true; engine: ContainerEngineKind; info: string }
+  | { ok: false; reason: "daemon_unreachable" | "unconfined" };
+
+const DAEMON_UNREACHABLE_RE =
+  /permission denied|cannot connect to the docker daemon|is the docker daemon running|dial unix|connect: no such file|connect: connection refused|cannot connect to podman|unable to connect to podman|error connecting to/i;
+
+const PODMAN_WRAPPER_RE =
+  /emulate docker cli using podman|\*define\.Info|can't evaluate field SecurityOptions/i;
+
+function parsePodmanSecurityJson(stdout: string): string | null {
+  try {
+    const security = JSON.parse(stdout) as {
+      rootless?: boolean;
+      seccompEnabled?: boolean;
+      seccompProfilePath?: string;
+    };
+    const seccompOn =
+      security.seccompEnabled === true &&
+      security.seccompProfilePath !== "unconfined";
+    return JSON.stringify([
+      ...(security.rootless === true ? ["name=rootless"] : []),
+      ...(seccompOn ? ["name=seccomp"] : []),
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+function execInfoRaw(
+  file: string,
+  format: string,
   env: Readonly<Record<string, string | undefined>>,
-  timeoutMs: number = DOCKER_INFO_TIMEOUT_MS,
-): Promise<string | null> {
-  const podman = /^podman(?:\.exe)?$/.test(path.basename(dockerFile));
+  timeoutMs: number,
+): Promise<{
+  ok: boolean;
+  killed: boolean;
+  stdout: string;
+  stderr: string;
+}> {
   return new Promise((resolve) => {
     try {
       execFile(
-        dockerFile,
-        [
-          "info",
-          "--format",
-          podman ? "{{json .Host.Security}}" : "{{json .SecurityOptions}}",
-        ],
+        file,
+        ["info", "--format", format],
         {
           encoding: "utf8",
           timeout: timeoutMs,
           windowsHide: true,
           env: dockerCliEnv(env),
         },
-        (error, stdout) => {
-          if (error || typeof stdout !== "string") return resolve(null);
-          if (!podman) return resolve(stdout);
-          // DF-17: Podman reports the same capabilities under Host.Security.
-          try {
-            const security = JSON.parse(stdout) as {
-              rootless?: boolean;
-              seccompEnabled?: boolean;
-            };
-            resolve(
-              JSON.stringify([
-                ...(security.rootless === true ? ["name=rootless"] : []),
-                ...(security.seccompEnabled === true ? ["name=seccomp"] : []),
-              ]),
-            );
-          } catch {
-            resolve(null);
-          }
+        (error, stdout, stderr) => {
+          resolve({
+            ok: !error && typeof stdout === "string",
+            killed: Boolean(error && "killed" in error && error.killed),
+            stdout: typeof stdout === "string" ? stdout : "",
+            stderr: typeof stderr === "string" ? stderr : "",
+          });
         },
       );
     } catch {
-      resolve(null);
+      resolve({ ok: false, killed: false, stdout: "", stderr: "" });
     }
   });
+}
+
+/**
+ * Probes a container engine binary (`docker` or `podman`, including `podman-docker`
+ * shims where `/usr/bin/docker` delegates to Podman) without blocking the event loop.
+ */
+export async function probeContainerEngine(
+  file: string,
+  env: Readonly<Record<string, string | undefined>>,
+  timeoutMs: number = DOCKER_INFO_TIMEOUT_MS,
+): Promise<EngineProbeResult> {
+  if (isPodmanBinary(file)) {
+    const res = await execInfoRaw(
+      file,
+      "{{json .Host.Security}}",
+      env,
+      timeoutMs,
+    );
+    if (!res.ok) {
+      if (
+        !res.killed &&
+        DAEMON_UNREACHABLE_RE.test(`${res.stderr}\n${res.stdout}`)
+      ) {
+        return { ok: false, reason: "daemon_unreachable" };
+      }
+      return { ok: false, reason: "unconfined" };
+    }
+    const normalized = parsePodmanSecurityJson(res.stdout);
+    if (normalized === null) return { ok: false, reason: "unconfined" };
+    return { ok: true, engine: "podman", info: normalized };
+  }
+
+  const res = await execInfoRaw(
+    file,
+    "{{json .SecurityOptions}}",
+    env,
+    timeoutMs,
+  );
+  if (res.ok) {
+    const parsed = securityOptions(res.stdout);
+    if (parsed !== null) {
+      const emulatedPodman = PODMAN_WRAPPER_RE.test(res.stderr);
+      return {
+        ok: true,
+        engine: emulatedPodman ? "podman" : "docker",
+        info: res.stdout,
+      };
+    }
+  }
+  // Handle `podman-docker` wrappers: `/usr/bin/docker` runs Podman, which lacks `.SecurityOptions`.
+  if (!res.killed && PODMAN_WRAPPER_RE.test(`${res.stderr}\n${res.stdout}`)) {
+    const podmanRes = await execInfoRaw(
+      file,
+      "{{json .Host.Security}}",
+      env,
+      timeoutMs,
+    );
+    if (!podmanRes.ok) {
+      if (
+        !podmanRes.killed &&
+        DAEMON_UNREACHABLE_RE.test(`${podmanRes.stderr}\n${podmanRes.stdout}`)
+      ) {
+        return { ok: false, reason: "daemon_unreachable" };
+      }
+      return { ok: false, reason: "unconfined" };
+    }
+    const normalized = parsePodmanSecurityJson(podmanRes.stdout);
+    if (normalized === null) return { ok: false, reason: "unconfined" };
+    return { ok: true, engine: "podman", info: normalized };
+  }
+  if (
+    !res.ok &&
+    !res.killed &&
+    DAEMON_UNREACHABLE_RE.test(`${res.stderr}\n${res.stdout}`)
+  ) {
+    return { ok: false, reason: "daemon_unreachable" };
+  }
+  return { ok: false, reason: "unconfined" };
+}
+
+/**
+ * Asks the container engine for its security options without blocking the node (N-12b).
+ * Supports Docker, Podman, and `podman-docker` shims; returns null on failure (fail closed).
+ */
+export async function defaultDockerInfo(
+  dockerFile: string,
+  env: Readonly<Record<string, string | undefined>>,
+  timeoutMs: number = DOCKER_INFO_TIMEOUT_MS,
+): Promise<string | null> {
+  const probed = await probeContainerEngine(dockerFile, env, timeoutMs);
+  return probed.ok ? probed.info : null;
 }
 
 /**
@@ -470,12 +609,21 @@ export function dockerArgs(
      */
     envByName?: boolean;
     user?: string | undefined;
+    /** Container engine kind: Docker (default) or Podman. */
+    engine?: ContainerEngineKind | undefined;
   } & (
     | { command: string }
     // Exec form, no shell: an MCP server's own command line (SEC-41).
     | { argv: readonly [string, ...string[]] }
   ),
 ): string[] {
+  const engine: ContainerEngineKind = options.engine ?? "docker";
+  let networkMode = "none";
+  if (options.network) {
+    networkMode = engine === "podman" ? "private" : "bridge";
+  }
+  const roMountSuffix =
+    engine === "podman" ? ",readonly" : ",readonly,bind-recursive=readonly";
   const args = [
     "run",
     "--rm",
@@ -488,7 +636,7 @@ export function dockerArgs(
     "--security-opt",
     "no-new-privileges",
     "--network",
-    options.network ? "bridge" : "none",
+    networkMode,
     "--read-only",
     "--tmpfs",
     "/tmp:rw,nosuid,size=64m",
@@ -516,7 +664,7 @@ export function dockerArgs(
     ...(options.mounts ?? []).flatMap((mount) => [
       "--mount",
       `type=bind,source=${mount.host},target=${mount.target}${
-        mount.ro ? ",readonly,bind-recursive=readonly" : ""
+        mount.ro ? roMountSuffix : ""
       }`,
     ]),
   ];
@@ -540,14 +688,19 @@ export function registerSandboxTool(
   const windows = platform === "win32";
   const which =
     options.which ?? ((command: string) => whichFor(command, source, windows));
-  const dockerInfo =
-    options.dockerInfo ??
-    ((dockerFile: string) =>
-      defaultDockerInfo(
-        dockerFile,
-        source,
-        options.dockerInfoTimeoutMs ?? DOCKER_INFO_TIMEOUT_MS,
-      ));
+  const infoTimeoutMs = options.dockerInfoTimeoutMs ?? DOCKER_INFO_TIMEOUT_MS;
+  const probeEngine = async (file: string): Promise<EngineProbeResult> => {
+    if (options.dockerInfo) {
+      const info = await options.dockerInfo(file);
+      if (info === null) return { ok: false, reason: "unconfined" };
+      return {
+        ok: true,
+        engine: isPodmanBinary(file) ? "podman" : "docker",
+        info,
+      };
+    }
+    return probeContainerEngine(file, source, infoTimeoutMs);
+  };
   const protectedPaths = options.protectedPaths ?? [];
   const allowedSubpaths = options.allowedSubpaths ?? [];
   const maxSandboxMode = options.maxSandboxMode ?? "host";
@@ -576,7 +729,9 @@ export function registerSandboxTool(
       which,
       defaultImage: options.defaultImage ?? DEFAULT_IMAGE,
       spawnDocker: options.spawnDocker ?? defaultSpawn,
-      killContainer: options.killContainer ?? defaultKill,
+      killContainer:
+        options.killContainer ??
+        ((file, name) => defaultKill(file, name, source)),
       drainMs: options.drainMs ?? 250,
       protectedPaths: options.protectedPaths ?? [],
       allowedSubpaths,
@@ -585,7 +740,7 @@ export function registerSandboxTool(
       // Asked on every call, never cached: `docker context use` can point the CLI at a
       // rootful daemon without restarting the node, and a stale "rootless" would then run
       // the container as host root (N-12).
-      dockerInfo,
+      probeEngine,
     });
   });
 }
@@ -668,7 +823,7 @@ interface RunDeps {
   protectedPaths: readonly string[];
   allowedSubpaths: readonly string[];
   user: string | undefined;
-  dockerInfo: DockerInfo;
+  probeEngine: (file: string) => Promise<EngineProbeResult>;
   maxSandboxMode: SandboxCeiling;
 }
 
@@ -717,38 +872,86 @@ async function runSandbox(
       message: "image: a name[:tag] or name@sha256:<digest>",
     });
   }
-  const dockerFile = deps.which("docker") ?? deps.which("podman");
-  if (!dockerFile) {
+  const candidates: string[] = [];
+  const dockerBin = deps.which("docker");
+  if (dockerBin) candidates.push(dockerBin);
+  const podmanBin = deps.which("podman");
+  if (podmanBin && podmanBin !== dockerBin) candidates.push(podmanBin);
+  if (candidates.length === 0) {
     return fail({
       code: "docker_unavailable",
-      message: "sandbox: install Docker or rootless Podman on this device",
+      message:
+        "sandbox: no container engine (Docker or Podman) is installed on this device",
     });
   }
-  // The daemon's answer, awaited here and nowhere else (N-12b). The check used to be a
-  // blocking `spawnSync`, which froze the node's event loop for up to five seconds on
-  // every call: heartbeats, progress and cancels did not arrive. It is asked before the
-  // path checks on purpose, so that from the last check to the spawn nothing awaits and
-  // no other tool call of this node can swap the workdir in between (the check-then-mount
-  // race, T8.06).
-  const info = await deps.dockerInfo(dockerFile);
-  // A call cancelled while the daemon was asked starts nothing.
-  if (ctx.signal.aborted) return { status: "cancelled", output: "" };
-  if (dockerReportsUnconfined(info)) {
+  // The container engine's answer, awaited here and nowhere else (N-12b). Asked before the
+  // path checks so that from the last check to the spawn nothing awaits and no other tool
+  // call of this node can swap the workdir in between (the check-then-mount race, T8.06).
+  // Try every installed engine (`docker`, then `podman`) so a machine where Docker is
+  // installed but unreachable/permission-denied seamlessly falls back to rootless Podman.
+  let selected: {
+    file: string;
+    engine: ContainerEngineKind;
+    info: string;
+  } | null = null;
+  const failureReasons: Array<"daemon_unreachable" | "unconfined"> = [];
+  for (const candidate of candidates) {
+    const probed = await deps.probeEngine(candidate);
+    if (ctx.signal.aborted) return { status: "cancelled", output: "" };
+    if (probed.ok && !dockerReportsUnconfined(probed.info)) {
+      // If `/usr/bin/docker` is a `podman-docker` wrapper and native `podman` is also
+      // installed, prefer native `podman` so stderr is not polluted with shim warnings.
+      if (
+        probed.engine === "podman" &&
+        !isPodmanBinary(candidate) &&
+        podmanBin &&
+        podmanBin !== candidate
+      ) {
+        const nativePodman = await deps.probeEngine(podmanBin);
+        if (ctx.signal.aborted) return { status: "cancelled", output: "" };
+        if (nativePodman.ok && !dockerReportsUnconfined(nativePodman.info)) {
+          selected = {
+            file: podmanBin,
+            engine: "podman",
+            info: nativePodman.info,
+          };
+          break;
+        }
+      }
+      selected = { file: candidate, engine: probed.engine, info: probed.info };
+      break;
+    }
+    failureReasons.push(probed.ok ? "unconfined" : probed.reason);
+  }
+  if (selected === null) {
+    const allUnreachable =
+      failureReasons.length > 0 &&
+      failureReasons.every((reason) => reason === "daemon_unreachable");
+    if (allUnreachable) {
+      return fail({
+        code: "sandbox_daemon_unreachable",
+        message:
+          "sandbox: Docker or Podman is installed on this device, but the container engine is not running or not reachable (check daemon status or socket permissions)",
+      });
+    }
     return fail({
       code: "sandbox_unconfined",
-      message: "docker: seccomp is off or cannot be confirmed for this daemon",
+      message:
+        "sandbox: seccomp is off or cannot be confirmed for this container engine",
     });
   }
+  const dockerFile = selected.file;
+  const engine = selected.engine;
+  const info = selected.info;
   // SB-04: the container must run as this device's own user, or a read-write mount
-  // would leave root-owned files on the host. A rootless daemon maps container root to
+  // would leave root-owned files on the host. A rootless engine maps container root to
   // the node user, so `--user 0:0` is used there (N-12, D-14); a rootful one needs the
   // uid, and a device whose user cannot be named is refused rather than run as root.
   const rootless = dockerReportsRootless(info);
   if (!rootless && deps.user === undefined && deps.platform !== "win32") {
     return fail({
       code: "sandbox_user_unknown",
-      message:
-        "docker: this device's user is unknown, so the container would run as root",
+      message: `${engine}: this device's user is unknown, so the container would run as root`,
     });
   }
   // From here to the spawn nothing awaits: the checks and the mount are one step.
@@ -911,9 +1114,10 @@ async function runSandbox(
     network: args.network,
     pull: args.pull,
     env: childEnv(deps.source, args.env ?? {}, deps.platform),
-    // Explicitly override the image USER: under rootless Docker, container root maps
-    // to the node user and can write owner-only bind mounts (SB-04).
+    // Explicitly override the image USER: under rootless Docker/Podman, container root
+    // maps to the node user and can write owner-only bind mounts (SB-04).
     user: rootless ? "0:0" : deps.user,
+    engine,
   });
 
   return new Promise((resolve) => {
@@ -935,7 +1139,7 @@ async function runSandbox(
         output: "",
         error: {
           code: "spawn_failed",
-          message: "docker: the container could not be started",
+          message: `${engine}: the container could not be started`,
         },
       });
       return;
@@ -995,7 +1199,7 @@ async function runSandbox(
         output: output.toString(),
         error: {
           code: "spawn_failed",
-          message: "docker: the container could not be started",
+          message: `${engine}: the container could not be started`,
         },
       }),
     );

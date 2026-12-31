@@ -22,7 +22,11 @@ export type SandboxResolution =
 const RANK: Record<SandboxMode, number> = { sandboxed: 0, scoped: 1, host: 2 };
 const MAX_MOUNTS = 16;
 const TRAILING_SLASHES_RE = /\/+$/;
-const NO_ENGINE = new Set(["docker_unavailable", "sandbox_unconfined"]);
+const NO_ENGINE = new Set([
+  "docker_unavailable",
+  "sandbox_daemon_unreachable",
+  "sandbox_unconfined",
+]);
 const WIN_ABS_RE = /^[A-Za-z]:\//;
 const WIN_DRIVE_REL_RE = /^[A-Za-z]:(?![\\/])/;
 const FILES_TOOLS = new Set([
@@ -41,8 +45,37 @@ export const SANDBOX_UNAVAILABLE = "sandbox_unavailable";
 export const SANDBOX_UNAVAILABLE_ERROR = {
   code: SANDBOX_UNAVAILABLE,
   message:
-    "this bot runs in a sandbox, and that device has no container engine (Docker) it can use; install Docker there, or change the bot's Access setting",
+    "this bot runs in a sandbox, and that device has no container engine (Docker or Podman) it can use; install Docker or rootless Podman there, or change the bot's Access setting",
 } as const;
+
+/** Honest `sandbox_unavailable` diagnostic distinguishing missing engine vs unreachable daemon vs unconfirmed seccomp. */
+export function sandboxUnavailableError(nodeCode?: string): {
+  code: typeof SANDBOX_UNAVAILABLE;
+  message: string;
+} {
+  if (nodeCode === "docker_unavailable") {
+    return {
+      code: SANDBOX_UNAVAILABLE,
+      message:
+        "this bot runs in a sandbox, and that device has no container engine (Docker or Podman) installed; install Docker or rootless Podman there, or change the bot's Access setting",
+    };
+  }
+  if (nodeCode === "sandbox_daemon_unreachable") {
+    return {
+      code: SANDBOX_UNAVAILABLE,
+      message:
+        "this bot runs in a sandbox; Docker or Podman is installed on that device, but the container engine is not running or not reachable (start it or check permissions, or change the bot's Access setting)",
+    };
+  }
+  if (nodeCode === "sandbox_unconfined") {
+    return {
+      code: SANDBOX_UNAVAILABLE,
+      message:
+        "this bot runs in a sandbox, and that device's container engine could not confirm seccomp isolation; check its container security settings, or change the bot's Access setting",
+    };
+  }
+  return { ...SANDBOX_UNAVAILABLE_ERROR };
+}
 
 function narrower(a: SandboxMode, b: SandboxMode): SandboxMode {
   return RANK[a] <= RANK[b] ? a : b;

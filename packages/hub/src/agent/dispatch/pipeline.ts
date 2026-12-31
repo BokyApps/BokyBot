@@ -73,6 +73,7 @@ import {
   resolveSandboxMode,
   SANDBOX_UNAVAILABLE_ERROR,
   sandboxDispatch,
+  sandboxUnavailableError,
 } from "../sandbox.ts";
 import { SUBAGENT_TOOL } from "../subagent.ts";
 import { cleanUntrusted, safeErrorCode } from "../untrusted.ts";
@@ -1496,7 +1497,7 @@ export function createToolExecutionPipeline(
       if (step?.kind === "tool_call")
         ctx.putStep({ ...step, endedAt: errEndedAt });
       if (noEngine) {
-        const { code, message } = SANDBOX_UNAVAILABLE_ERROR;
+        const { code, message } = sandboxUnavailableError(route?.code);
         ctx.note("warn", `${spec.name} was not run: ${message}`);
         return refusal(code, message);
       }
@@ -1536,10 +1537,8 @@ export function createToolExecutionPipeline(
       ...(approvalWaitMs !== undefined ? { queueWaitMs: approvalWaitMs } : {}),
     });
     if (result.noEngine) {
-      ctx.note(
-        "warn",
-        `${spec.name} did not run: ${SANDBOX_UNAVAILABLE_ERROR.message}`,
-      );
+      const noEngineErr = sandboxUnavailableError(result.errorCode);
+      ctx.note("warn", `${spec.name} did not run: ${noEngineErr.message}`);
     }
     if (auditId !== undefined) {
       storage.audit.close(userId, auditId, {
@@ -1624,7 +1623,9 @@ export function createToolExecutionPipeline(
     };
     const { cleaned, error } = declassify(dispatched, (r) => {
       const text = masked(ctx.untrustedText(masked(r.output), found));
-      const raw = result.noEngine ? { ...SANDBOX_UNAVAILABLE_ERROR } : r.error;
+      const raw = result.noEngine
+        ? sandboxUnavailableError(r.error?.code)
+        : r.error;
       return {
         cleaned: text,
         error: raw

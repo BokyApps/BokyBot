@@ -54,6 +54,7 @@ import { BOOTSTRAP_USER_ID, createTokenAuthenticator } from "../auth.ts";
 import { CHANGE_POWER_TOOL } from "../bots/config-tools.ts";
 import { resolveLiveHistoryRetentionDays } from "../config/resolve.ts";
 import { sweepExpiredTopics } from "../conversations/topics.ts";
+import { ownerScratchDir } from "../files/scratch.ts";
 import type { NodeService } from "../nodes/index.ts";
 import type { TerminalSessions } from "../nodes/terminal-sessions.ts";
 import { deviceSigAuthenticator } from "../pairing/index.ts";
@@ -64,6 +65,7 @@ import {
   type StoredSweep,
 } from "../quarantine/index.ts";
 import { harnessNotReady } from "../runtimes/brains.ts";
+import { botWorkspace } from "../runtimes/folders.ts";
 import { harnessEnv } from "../runtimes/scan.ts";
 import {
   createSecretStore,
@@ -788,6 +790,9 @@ export function wireSecrets(deps: WireSecretsDeps): WireSecrets {
     router: nodes.router,
     audit: storage.audit,
     sandboxCeiling: (deviceId) => nodes.registry.get(deviceId)?.maxSandboxMode,
+    scratchDir: (ctx) =>
+      ownerScratchDir((botId) => botWorkspace(config.dataDir, botId), ctx),
+    maxDownloadBytes: config.fileMaxBytes,
     ...(config.httpRequestAllow ? { allow: config.httpRequestAllow } : {}),
     logger,
     now,

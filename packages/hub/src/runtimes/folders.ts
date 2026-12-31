@@ -77,23 +77,58 @@ export function hubRuntimeFolders(
 export function hubSendFolders(
   hub: Parameters<typeof hubRuntimeFolders>[0],
   userId: UserId,
-  bot: Pick<Bot, "id" | "allowedDevices" | "sandbox">,
+  bot: Pick<Bot, "id" | "allowedDevices" | "sandbox"> & { userId?: UserId },
   allowedDevices: Bot["allowedDevices"] = bot.allowedDevices,
 ): {
-  deviceId: DeviceId;
+  deviceId?: DeviceId;
   cwd: string;
   roots: string[];
   workspace?: string;
 } | null {
+  const ownerWorkspace = (): {
+    cwd: string;
+    roots: string[];
+    workspace: string;
+  } | null => {
+    if (!hub.workspace || bot.userId === undefined || bot.userId !== userId) {
+      return null;
+    }
+    const workspace = hub.workspace(bot.id);
+    return { cwd: workspace, roots: [workspace], workspace };
+  };
   const device = hub.deviceId ? hub.getAccessible(userId, hub.deviceId) : null;
-  if (!device || !deviceAllowed(bot, allowedDevices, device.id)) return null;
+  if (!device) {
+    if (
+      hub.ownerId !== undefined &&
+      userId === hub.ownerId &&
+      (bot.userId === undefined || bot.userId === userId) &&
+      hub.workspace
+    ) {
+      const workspace = hub.workspace(bot.id);
+      return { cwd: workspace, roots: [workspace], workspace };
+    }
+    return bot.sandbox.mode === "sandboxed" ? ownerWorkspace() : null;
+  }
+  if (!deviceAllowed(bot, allowedDevices, device.id)) {
+    // A Sandboxed bot owns its isolated Hub scratch folder even with zero device access.
+    return bot.sandbox.mode === "sandboxed" ? ownerWorkspace() : null;
+  }
   if (bot.sandbox.mode === "scoped") {
     const paths = bot.sandbox.paths.filter((p) => p.device === device.id);
     const roots = [
       ...paths.filter((p) => !p.ro).map((p) => p.path),
       ...paths.filter((p) => p.ro).map((p) => p.path),
     ];
-    return roots[0] ? { deviceId: device.id, cwd: roots[0], roots } : null;
+    const ws = ownerWorkspace();
+    if (roots[0]) {
+      return {
+        deviceId: device.id,
+        cwd: roots[0],
+        roots: ws ? [...roots, ws.workspace] : roots,
+        ...(ws ? { workspace: ws.workspace } : {}),
+      };
+    }
+    return ws ? { deviceId: device.id, ...ws } : null;
   }
   return scopedWorkspace(hub, device, bot);
 }

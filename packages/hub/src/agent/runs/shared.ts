@@ -53,6 +53,7 @@ export const ABORT_REASON_SHUTDOWN = "hub_shutdown";
 /** SV-04..SV-07: Hub tools offered to every conversation run (never routines, SEC-33). */
 export const ALWAYS_OFFERED_TOOLS: ReadonlySet<string> = new Set([
   "secret_request",
+  "secret_http_request",
   "vault_list",
   "vault_sign_in",
   "vault_fill_totp",

@@ -135,6 +135,7 @@ export function createVaultUses(options: VaultUsesOptions) {
         ...(ctx.externalApp ? { externalApp: true } : {}),
         callId,
         signal: ctx.signal,
+        ignoreYolo: true,
         summary: `Use "${item.name}" as $${envName} in a command on ${deviceName}`,
       });
       if (decision.decision === "deny") {

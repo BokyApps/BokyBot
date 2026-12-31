@@ -57,3 +57,33 @@ export function scrubError<E extends { code: string; message: string }>(
     message: scrubValues(logger, error.message, ...values),
   };
 }
+
+/**
+ * Whether raw response bytes contain any raw or encoded spelling of `values`
+ * (or, for non-NUL text payloads, any Hub-registered secret detected by `logger.scrub`).
+ * Used to fail closed before writing a `secret_http_request` response to scratch disk.
+ */
+export function containsSecretForm(
+  bytes: Uint8Array,
+  logger: Logger,
+  ...values: string[]
+): boolean {
+  if (bytes.byteLength === 0) return false;
+  const forms = values
+    .flatMap((value) => secretForms(value))
+    .filter((form) => form.length > 0);
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (const form of forms) {
+    const needle = Buffer.from(form, "utf8");
+    if (needle.byteLength > 0 && buf.indexOf(needle) !== -1) {
+      return true;
+    }
+  }
+  // For text-like payloads (no NUL bytes), also check the redactor and Hub logger scrubber.
+  if (buf.indexOf(0) === -1) {
+    const text = new TextDecoder().decode(bytes);
+    if (createRedactor(values).redact(text) !== text) return true;
+    if (logger.scrub(text) !== text) return true;
+  }
+  return false;
+}
