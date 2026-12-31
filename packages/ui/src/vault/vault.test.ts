@@ -14,6 +14,9 @@ import {
   splitHosts,
   sshInstallCommand,
   totpSecondsLeft,
+  VAULT_API_KEY_HOSTS_DUPLICATE_ERROR,
+  VAULT_API_KEY_HOSTS_ERROR,
+  VAULT_API_KEY_HOSTS_LIMIT_ERROR,
   VAULT_CARD_NUMBER_ERROR,
   VAULT_EXPIRY_OPTIONS,
   VAULT_KEY_ERROR,
@@ -43,6 +46,7 @@ import {
   type VaultApiKeyDraft,
   type VaultCardDraft,
   type VaultLoginDraft,
+  validateApiKeyHostEntry,
   vaultBotsText,
   vaultErrorText,
   vaultExpiresIn,
@@ -1124,5 +1128,107 @@ describe("SSH keys in Vault helpers", () => {
         new RpcError(ErrorCode.InvalidParams, "values.sudoPassword: invalid"),
       ),
     ).toBe(VAULT_SSH_SUDO_PASSWORD_ERROR);
+  });
+});
+
+describe("API key allowed sites helpers", () => {
+  test("validateApiKeyHostEntry normalizes hosts and https URLs and rejects invalid/private/duplicate/over-limit entries", () => {
+    expect(validateApiKeyHostEntry("api.tavily.com", [])).toEqual({
+      ok: true,
+      host: "api.tavily.com",
+    });
+    expect(
+      validateApiKeyHostEntry("https://OceanOfPDF.com:443/book?id=1", []),
+    ).toEqual({
+      ok: true,
+      host: "oceanofpdf.com",
+    });
+    expect(validateApiKeyHostEntry("API.Example.org:8443", [])).toEqual({
+      ok: true,
+      host: "api.example.org:8443",
+    });
+
+    expect(
+      validateApiKeyHostEntry("https://API.Tavily.com/v1", ["api.tavily.com"]),
+    ).toEqual({
+      ok: false,
+      error: VAULT_API_KEY_HOSTS_DUPLICATE_ERROR,
+    });
+
+    const full = Array.from({ length: 16 }, (_, i) => `h${i}.example.com`);
+    expect(validateApiKeyHostEntry("h16.example.com", full)).toEqual({
+      ok: false,
+      error: VAULT_API_KEY_HOSTS_LIMIT_ERROR,
+    });
+
+    for (const bad of [
+      "",
+      "http://api.example.com",
+      "127.0.0.1",
+      "169.254.169.254",
+      "localhost",
+      "metadata.google.internal",
+      "*.example.com",
+    ]) {
+      const res = validateApiKeyHostEntry(bad, []);
+      expect(res.ok).toBe(false);
+    }
+  });
+
+  test("vaultPayload includes normalized explicit hosts for api_key and maps server host errors cleanly", () => {
+    const withHosts = vaultPayload(
+      "api_key",
+      apiDraft({
+        name: "Custom",
+        key: "custom-key",
+        hosts: ["https://API.Custom.Org/v1", "api2.custom.org:8443"],
+      }),
+      NOW,
+    );
+    expect(withHosts.ok).toBe(true);
+    if (withHosts.ok) {
+      expect(withHosts.fields.hosts).toEqual([
+        "api.custom.org",
+        "api2.custom.org:8443",
+      ]);
+    }
+
+    const dupHosts = vaultPayload(
+      "api_key",
+      apiDraft({
+        name: "Custom",
+        key: "custom-key",
+        hosts: ["api.custom.org", "https://API.CUSTOM.ORG:443/search"],
+      }),
+      NOW,
+    );
+    expect(dupHosts).toEqual({
+      ok: false,
+      error: VAULT_API_KEY_HOSTS_DUPLICATE_ERROR,
+    });
+
+    expect(
+      vaultErrorText(
+        new RpcError(ErrorCode.InvalidParams, "fields.hosts: duplicate host"),
+      ),
+    ).toBe("Allowed sites: remove duplicate sites and try again.");
+    expect(
+      vaultErrorText(
+        new RpcError(
+          ErrorCode.InvalidParams,
+          "fields.hosts: IP addresses aren't allowed for API keys",
+        ),
+      ),
+    ).toBe(
+      "Allowed sites: IP addresses aren't allowed for API keys. Enter a domain name.",
+    );
+    expect(
+      vaultErrorText(
+        new RpcError(
+          ErrorCode.InvalidParams,
+          "fields.hosts: Enter a valid domain name",
+        ),
+      ),
+    ).toBe(VAULT_API_KEY_HOSTS_ERROR);
   });
 });

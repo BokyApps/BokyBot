@@ -25,10 +25,14 @@ import { ToolName } from "./tools.ts";
 import { VaultRequestForm } from "./vault.ts";
 
 export {
+  type ApiKeyHostErrorCode,
+  type ApiKeyHostResult,
   MAX_TERMINAL_SECRET_CHARS,
+  parseApiKeyHost,
   SECRET_VALUE_MAX,
   SecretHandle,
   SecretHost,
+  VaultHostInput,
 } from "./secret-primitives.ts";
 
 /*

@@ -91,6 +91,7 @@ export function judgeVerdictCacheKey(input: JudgeCacheKeyInput): string {
 }
 
 interface CacheEntry {
+  userId: UserId;
   runId: RunId;
   expiresAt: number;
 }
@@ -99,6 +100,7 @@ export interface JudgeVerdictCache {
   hasAllow(input: JudgeCacheKeyInput): boolean;
   recordAllow(input: JudgeCacheKeyInput): void;
   clearRun(runId: RunId): void;
+  clearUser(userId: UserId): void;
   clear(): void;
   readonly size: number;
 }
@@ -144,12 +146,22 @@ export function createJudgeVerdictCache(
         if (oldest === undefined) break;
         entries.delete(oldest);
       }
-      entries.set(key, { runId: input.runId, expiresAt: at + ttlMs });
+      entries.set(key, {
+        userId: input.userId,
+        runId: input.runId,
+        expiresAt: at + ttlMs,
+      });
     },
 
     clearRun(runId) {
       for (const [key, entry] of entries) {
         if (entry.runId === runId) entries.delete(key);
+      }
+    },
+
+    clearUser(userId) {
+      for (const [key, entry] of entries) {
+        if (entry.userId === userId) entries.delete(key);
       }
     },
 

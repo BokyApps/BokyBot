@@ -2590,6 +2590,9 @@ export function createApprovals(options: ApprovalsOptions) {
     clearJudgeCache() {
       judgeCache.clear();
     },
+    clearJudgeCacheForUser(userId: UserId) {
+      judgeCache.clearUser(userId);
+    },
     cancelForConversation,
     policyVerdict: (call: CallToAuthorize): Verdict => verdictFor(call).verdict,
     takeStepUpSession(callId: ToolCallId): string | undefined {

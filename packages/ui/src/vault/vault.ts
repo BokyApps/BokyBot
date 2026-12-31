@@ -19,6 +19,7 @@ import {
   DeviceId as DeviceIdSchema,
   ErrorCode,
   MAX_TERMINAL_SECRET_CHARS,
+  parseApiKeyHost,
   SECRET_VALUE_MAX,
   type SecretHandle,
   SecretHandle as SecretHandleSchema,
@@ -335,8 +336,10 @@ export interface VaultFormBase {
 }
 
 export interface VaultApiKeyDraft extends VaultFormBase {
-  /** SV-11: only a name and a key. The Hub detects the service and derives the rest. */
+  /** SV-11: a name and a key; optional explicit allowed sites (`hosts`). */
   key: string;
+  /** Optional explicit allowed sites for this API key (canonical host[:port]). */
+  hosts?: readonly string[];
 }
 
 /** One site as the edit form edits it, so each keeps its own match rule. */
@@ -425,6 +428,13 @@ export const VAULT_NAME_ERROR =
   "Enter a name (up to 128 characters, with no hidden characters).";
 export const VAULT_BOTS_ERROR = "Choose at least one bot.";
 export const VAULT_KEY_ERROR = "Enter a key.";
+export const VAULT_API_KEY_HOSTS_MAX = 16;
+export const VAULT_API_KEY_HOSTS_ERROR =
+  "Allowed sites: enter valid domain names or https:// URLs (up to 16 sites, no IP addresses or private hosts).";
+export const VAULT_API_KEY_HOSTS_DUPLICATE_ERROR =
+  "That site is already in the list.";
+export const VAULT_API_KEY_HOSTS_LIMIT_ERROR =
+  "You can add up to 16 sites per API key. Remove one first.";
 export const VAULT_LOGIN_VALUE_ERROR = "Enter a user name or a password.";
 export const VAULT_SITES_ERROR =
   "Enter at least one site, like example.com, one per line or comma-separated.";
@@ -477,6 +487,25 @@ export const VAULT_SSH_HOSTS_ERROR =
   "Enter up to 16 valid hosts (like 203.0.113.10 or prod.example.com:2222), or leave empty.";
 export const VAULT_NOTE_ERROR =
   "That note is too long: keep it under 16 000 characters.";
+
+/**
+ * Validates and normalizes one site typed or pasted into an API key's Allowed sites field.
+ * Returns a fixed, actionable error sentence without repeating the raw input.
+ */
+export function validateApiKeyHostEntry(
+  raw: string,
+  existing: readonly string[],
+): { ok: true; host: string } | { ok: false; error: string } {
+  const parsed = parseApiKeyHost(raw);
+  if (!parsed.ok) return { ok: false, error: parsed.message };
+  if (existing.includes(parsed.host)) {
+    return { ok: false, error: VAULT_API_KEY_HOSTS_DUPLICATE_ERROR };
+  }
+  if (existing.length >= VAULT_API_KEY_HOSTS_MAX) {
+    return { ok: false, error: VAULT_API_KEY_HOSTS_LIMIT_ERROR };
+  }
+  return { ok: true, host: parsed.host };
+}
 
 /** Splits a hosts/sites field on commas and whitespace and lowercases each part. */
 export function splitHosts(text: string): string[] {
@@ -542,8 +571,35 @@ export function vaultPayload(
     case "api_key": {
       const d = draft as VaultApiKeyDraft;
       if (d.key === "") return { ok: false, error: VAULT_KEY_ERROR };
-      // SV-11: no service, hosts, env name, use-for or note is asked for or sent. The
-      // name and key are the whole item; the Hub works the rest out (`items/detect.ts`).
+      let normalizedHosts: string[] | undefined;
+      if (d.hosts !== undefined && d.hosts.length > 0) {
+        if (d.hosts.length > VAULT_API_KEY_HOSTS_MAX) {
+          return { ok: false, error: VAULT_API_KEY_HOSTS_LIMIT_ERROR };
+        }
+        const seen = new Set<string>();
+        normalizedHosts = [];
+        for (const rawHost of d.hosts) {
+          const parsedHost = parseApiKeyHost(rawHost);
+          if (!parsedHost.ok) {
+            return { ok: false, error: parsedHost.message };
+          }
+          if (seen.has(parsedHost.host)) {
+            return { ok: false, error: VAULT_API_KEY_HOSTS_DUPLICATE_ERROR };
+          }
+          seen.add(parsedHost.host);
+          normalizedHosts.push(parsedHost.host);
+        }
+      }
+      const fields =
+        normalizedHosts !== undefined
+          ? VaultItemFieldsSchema.safeParse({
+              ...base.fields,
+              hosts: normalizedHosts,
+            })
+          : { success: true as const, data: base.fields };
+      if (!fields.success) {
+        return { ok: false, error: VAULT_API_KEY_HOSTS_ERROR };
+      }
       const values = VaultValuesSchema.safeParse({
         type: "api_key",
         key: d.key,
@@ -552,7 +608,7 @@ export function vaultPayload(
       return {
         ok: true,
         type,
-        fields: base.fields,
+        fields: fields.data,
         values: values.data,
         expiresIn: expiry.value,
       };
@@ -1138,7 +1194,27 @@ function invalidParamsText(error: {
   if (msg.startsWith("fields.sshitem:")) {
     return "SSH credential: choose one of your SSH credentials.";
   }
-  if (msg.startsWith("fields.hosts:")) return VAULT_SSH_HOSTS_ERROR;
+  if (msg.startsWith("fields.hosts:")) {
+    if (msg.includes("duplicate")) {
+      return "Allowed sites: remove duplicate sites and try again.";
+    }
+    if (msg.includes("ip address")) {
+      return "Allowed sites: IP addresses aren't allowed for API keys. Enter a domain name.";
+    }
+    if (msg.includes("local") || msg.includes("private")) {
+      return "Allowed sites: local or private addresses aren't allowed for API keys. Enter a public domain name.";
+    }
+    if (msg.includes("wildcard")) {
+      return "Allowed sites: wildcard hosts aren't allowed. Enter the exact host name.";
+    }
+    if (msg.includes("https")) {
+      return "Allowed sites: only https:// sites are allowed for API keys.";
+    }
+    if (msg.includes("api key") || msg.includes("domain")) {
+      return VAULT_API_KEY_HOSTS_ERROR;
+    }
+    return VAULT_SSH_HOSTS_ERROR;
+  }
   if (msg.startsWith("fields.sites:")) return VAULT_SITES_ERROR;
   if (msg.startsWith("fields.device:")) {
     if (msg.includes("ssh")) return VAULT_SUDO_SSH_TARGET_ERROR;

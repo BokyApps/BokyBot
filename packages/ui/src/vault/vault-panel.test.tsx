@@ -1469,3 +1469,196 @@ describe("SSH keys in Vault panel", () => {
     });
   });
 });
+
+describe("API key allowed sites in Vault Add & Edit forms", () => {
+  test("edits a Tavily key to remove remembered extra hosts, add a host via URL, clear all hosts, and restore defaults", async () => {
+    const tavilyWithExtras: VaultItem = {
+      ...f.vaultApiKey,
+      name: "Tavily",
+      hosts: ["api.tavily.com", "oceanofpdf.com", "annas-archive.org"],
+    };
+    const s = await open({ items: [tavilyWithExtras] });
+    await until(() => s.q.queryByText("Tavily"), "the Tavily row");
+    expect(s.row("Tavily").getByText(/oceanofpdf\.com/)).toBeTruthy();
+    expect(s.row("Tavily").getByText(/annas-archive\.org/)).toBeTruthy();
+
+    // 1. Open Edit and verify pills + Default badge + accessible remove buttons.
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Tavily").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    const editHeading = await until(
+      () => s.q.queryByText("Edit Tavily"),
+      "the edit form",
+    );
+    const form = rtl.within(editHeading.closest("form") as HTMLFormElement);
+    expect(form.getByText("Default")).toBeTruthy();
+    expect(
+      form.getByRole("button", { name: "Remove oceanofpdf.com" }),
+    ).toBeTruthy();
+    expect(
+      form.getByRole("button", { name: "Remove annas-archive.org" }),
+    ).toBeTruthy();
+
+    // 2. Inline validation rejects unsafe hosts without modifying chips.
+    await s.act(() =>
+      rtl.fireEvent.input(form.getByLabelText("Add site"), {
+        target: { value: "http://evil.example" },
+      }),
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(form.getByRole("button", { name: "Add site" })),
+    );
+    expect(form.getByRole("alert").textContent).toContain("https://");
+
+    await s.act(() =>
+      rtl.fireEvent.input(form.getByLabelText("Add site"), {
+        target: { value: "127.0.0.1" },
+      }),
+    );
+    await s.act(() =>
+      rtl.fireEvent.keyDown(form.getByLabelText("Add site"), {
+        key: "Enter",
+      }),
+    );
+    expect(form.getByRole("alert").textContent).toContain("IP addresses");
+
+    // 3. Remove the two extra hosts and add a new normalized https URL via Enter.
+    await s.act(() =>
+      rtl.fireEvent.click(
+        form.getByRole("button", { name: "Remove oceanofpdf.com" }),
+      ),
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(
+        form.getByRole("button", { name: "Remove annas-archive.org" }),
+      ),
+    );
+    expect(
+      form.queryByRole("button", { name: "Remove oceanofpdf.com" }),
+    ).toBeNull();
+
+    await s.act(() =>
+      rtl.fireEvent.input(form.getByLabelText("Add site"), {
+        target: { value: "https://Search.Custom.Org/v1?q=test" },
+      }),
+    );
+    await s.act(() =>
+      rtl.fireEvent.keyDown(form.getByLabelText("Add site"), {
+        key: "Enter",
+      }),
+    );
+    expect(
+      form.getByRole("button", { name: "Remove search.custom.org" }),
+    ).toBeTruthy();
+
+    // Duplicate detection on normalized host.
+    await s.act(() =>
+      rtl.fireEvent.input(form.getByLabelText("Add site"), {
+        target: { value: "API.TAVILY.COM:443" },
+      }),
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(form.getByRole("button", { name: "Add site" })),
+    );
+    expect(form.getByRole("alert").textContent).toContain(
+      "already in the list",
+    );
+    await s.act(() =>
+      rtl.fireEvent.input(form.getByLabelText("Add site"), {
+        target: { value: "" },
+      }),
+    );
+
+    // Save changes and verify payload + updated row subtitle.
+    await s.act(() =>
+      rtl.fireEvent.click(form.getByRole("button", { name: "Save changes" })),
+    );
+    await until(() => s.q.queryByText("Edit Tavily") === null, "edit closed");
+    expect(s.updates.at(-1)?.fields?.hosts).toEqual([
+      "api.tavily.com",
+      "search.custom.org",
+    ]);
+    await until(
+      () => s.row("Tavily").queryByText(/search\.custom\.org/) !== null,
+      "updated subtitle",
+    );
+    expect(s.row("Tavily").queryByText(/oceanofpdf\.com/)).toBeNull();
+
+    // 4. Re-open Edit, remove ALL hosts (including default), see Restore default, then clear and save.
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Tavily").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    const editHeading2 = await until(
+      () => s.q.queryByText("Edit Tavily"),
+      "the edit form again",
+    );
+    const form2 = rtl.within(editHeading2.closest("form") as HTMLFormElement);
+    await s.act(() =>
+      rtl.fireEvent.click(
+        form2.getByRole("button", { name: "Remove api.tavily.com" }),
+      ),
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(
+        form2.getByRole("button", { name: "Remove search.custom.org" }),
+      ),
+    );
+    const restoreBtn = form2.getByRole("button", {
+      name: /Restore Tavily default/,
+    });
+    expect(restoreBtn).toBeTruthy();
+
+    // Test Restore default button puts api.tavily.com back, then remove again and save empty (null).
+    await s.act(() => rtl.fireEvent.click(restoreBtn));
+    expect(
+      form2.getByRole("button", { name: "Remove api.tavily.com" }),
+    ).toBeTruthy();
+    await s.act(() =>
+      rtl.fireEvent.click(
+        form2.getByRole("button", { name: "Remove api.tavily.com" }),
+      ),
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(form2.getByRole("button", { name: "Save changes" })),
+    );
+    await until(
+      () => s.q.queryByText("Edit Tavily") === null,
+      "cleared edit closed",
+    );
+    expect(s.updates.at(-1)?.fields?.hosts).toBeNull();
+  });
+
+  test("adds a custom API key with pre-bound allowed sites right from the Add form", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.click("Add");
+    await s.click("API key");
+
+    await s.input("Name", "Custom Books API");
+    await s.input("Key", "custom-token-xyz");
+    await s.input("Add site", "https://API.Books.Example/v2");
+    await s.click("Add site");
+    expect(
+      s.q.getByRole("button", { name: "Remove api.books.example" }),
+    ).toBeTruthy();
+
+    await s.click("Add item");
+    await until(
+      () => s.q.queryByText("Custom Books API"),
+      "the new custom key",
+    );
+    const sent = s.hub.received.find((c) => c.method === "vault.add");
+    expect(sent?.params).toMatchObject({
+      type: "api_key",
+      fields: {
+        name: "Custom Books API",
+        bots: "all",
+        hosts: ["api.books.example"],
+      },
+    });
+  });
+});

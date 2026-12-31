@@ -174,6 +174,7 @@ import {
   nodeAuthSigningInput,
   PRE_AUTH_METHODS,
   PROTOCOL_VERSION,
+  parseApiKeyHost,
   parseInbound,
   parseResult,
   publicKeyBytes,
@@ -2978,8 +2979,13 @@ export class FakeHub {
     const keep = <T>(next: T | undefined, prev: T | undefined) => next ?? prev;
     if (keep(patch.service, current.service) !== undefined)
       merged.service = keep(patch.service, current.service);
-    const nextHosts =
-      patch.hosts === null ? undefined : keep(patch.hosts, current.hosts);
+    const hostsCleared =
+      patch.hosts === null ||
+      (Array.isArray(patch.hosts) && patch.hosts.length === 0);
+    const hostsExplicit = patch.hosts !== undefined;
+    const nextHosts = hostsCleared
+      ? undefined
+      : keep(patch.hosts, current.hosts);
     if (nextHosts !== undefined) merged.hosts = nextHosts;
     if (keep(patch.envName, current.envName) !== undefined)
       merged.envName = keep(patch.envName, current.envName);
@@ -3025,6 +3031,7 @@ export class FakeHub {
       updatedAt: this.now(),
       fields,
       values,
+      hostsExplicit: hostsExplicit || current.type === "api_key",
       expiresAt,
       ...(current.lastUsedAt !== undefined
         ? { lastUsedAt: current.lastUsedAt }
@@ -3113,10 +3120,20 @@ export class FakeHub {
     updatedAt: number;
     fields: VaultItemFields;
     values: VaultValues;
+    hostsExplicit?: boolean;
     expiresAt: number | undefined;
     lastUsedAt?: number;
   }): VaultItem {
-    const { id, source, status, createdAt, updatedAt, fields, values } = args;
+    const {
+      id,
+      source,
+      status,
+      createdAt,
+      updatedAt,
+      fields,
+      values,
+      hostsExplicit,
+    } = args;
     let derived: Record<string, unknown> = {};
     let service: string | undefined;
     const draft: Record<string, unknown> = {
@@ -3142,11 +3159,27 @@ export class FakeHub {
         if (fields.service !== undefined && !svc)
           throw invalid("service: choose one of the known services");
         service = svc?.id ?? "custom";
+        let normalizedHosts: string[] | undefined;
+        if (fields.hosts !== undefined) {
+          const seen = new Set<string>();
+          normalizedHosts = [];
+          for (const rawHost of fields.hosts) {
+            const parsedHost = parseApiKeyHost(rawHost);
+            if (!parsedHost.ok) {
+              throw invalid(`fields.hosts: ${parsedHost.message}`);
+            }
+            if (seen.has(parsedHost.host)) {
+              throw invalid("fields.hosts: duplicate host");
+            }
+            seen.add(parsedHost.host);
+            normalizedHosts.push(parsedHost.host);
+          }
+        }
         derived = {
           service,
-          ...(fields.hosts !== undefined
-            ? { hosts: fields.hosts }
-            : svc !== undefined && svc.hosts.length > 0
+          ...(normalizedHosts !== undefined
+            ? { hosts: normalizedHosts }
+            : !hostsExplicit && svc !== undefined && svc.hosts.length > 0
               ? { hosts: [...svc.hosts] }
               : {}),
           envName: fields.envName ?? svc?.env ?? "CUSTOM_API_KEY",

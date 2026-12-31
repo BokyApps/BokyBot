@@ -7,6 +7,7 @@
  * keys are inspected/generated asynchronously via `ssh.ts` before entering SQLite commits.
  */
 import type { Database } from "bun:sqlite";
+import { isIP } from "node:net";
 import {
   type BotId,
   type ClientToHub,
@@ -14,6 +15,7 @@ import {
   defineTool,
   ErrorCode,
   LIMITS,
+  parseApiKeyHost,
   presetHost,
   RpcError,
   type SecretHandle,
@@ -32,6 +34,7 @@ import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import type { Quarantine } from "../quarantine/index.ts";
+import { canonicalHost } from "../secrets/exec-helpers.ts";
 import { secretsRepo } from "../secrets/repo.ts";
 import type { AuditRepo } from "../storage/index.ts";
 import { compact, parseStored, readJson } from "../storage/util.ts";
@@ -98,6 +101,8 @@ export interface VaultItemsOptions {
     Partial<Pick<Quarantine, "keepInVault">>;
   logger: Logger;
   ownsDevice?: OwnsDevice | undefined;
+  /** Called whenever a vault secret's host bindings or active status changes (e.g. invalidate approval caches). */
+  onSecretPolicyChanged?: (userId: UserId, handle?: SecretHandle) => void;
   now?: () => number;
 }
 
@@ -254,12 +259,56 @@ function derive(
 
 interface ResolveOptions {
   key?: string | undefined;
+  hostsExplicit?: boolean | undefined;
   takenEnvNames?: readonly string[] | undefined;
   passkeyRpId?: string | undefined;
   sshAuth?: "key" | "password" | undefined;
   ownsDevice?: ((deviceId: DeviceId) => boolean) | undefined;
   ownsSshItem?: ((id: SecretHandle) => boolean) | undefined;
   sudoPasswordMultiline?: boolean | undefined;
+}
+
+function normalizeApiKeyHosts(rawHosts: readonly string[]): string[] {
+  if (rawHosts.length > 16) {
+    throw invalid("fields.hosts", "at most 16 allowed sites");
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of rawHosts) {
+    const parsed = parseApiKeyHost(raw);
+    if (!parsed.ok) {
+      throw invalid("fields.hosts", parsed.message);
+    }
+    const canonical = canonicalHost(parsed.host);
+    if (canonical === null) {
+      throw invalid(
+        "fields.hosts",
+        "enter a valid domain name or https:// URL",
+      );
+    }
+    const bare = canonical.split(":")[0] ?? "";
+    if (isIP(bare) !== 0) {
+      throw invalid("fields.hosts", "IP addresses aren't allowed for API keys");
+    }
+    if (seen.has(canonical)) {
+      throw invalid("fields.hosts", "duplicate host");
+    }
+    seen.add(canonical);
+    normalized.push(canonical);
+  }
+  return normalized;
+}
+
+function validateSshOrSudoHosts(rawHosts: readonly string[]): string[] {
+  if (rawHosts.length > 16) {
+    throw invalid("fields.hosts", "at most 16 hosts");
+  }
+  for (const raw of rawHosts) {
+    if (!SecretHost.safeParse(raw).success) {
+      throw invalid("fields.hosts", "enter valid host names or IP addresses");
+    }
+  }
+  return [...rawHosts];
 }
 
 function resolveFields(
@@ -281,14 +330,23 @@ function resolveFields(
           ? detectService(options.key, fields.name)
           : undefined;
       const known = explicit ?? detected;
+      const normalizedHosts =
+        fields.hosts !== undefined
+          ? normalizeApiKeyHosts(fields.hosts)
+          : undefined;
       if (known !== undefined && known.id !== "custom") {
+        const resolvedHosts =
+          options.hostsExplicit === true
+            ? normalizedHosts
+            : normalizedHosts !== undefined && normalizedHosts.length > 0
+              ? normalizedHosts
+              : [...known.hosts];
         return {
           ...base,
           service: known.id,
-          hosts:
-            fields.hosts !== undefined && fields.hosts.length > 0
-              ? fields.hosts
-              : [...known.hosts],
+          ...(resolvedHosts !== undefined && resolvedHosts.length > 0
+            ? { hosts: resolvedHosts }
+            : {}),
           envName: fields.envName ?? known.env,
           useFor: fields.useFor ?? [...known.powers],
         };
@@ -296,8 +354,8 @@ function resolveFields(
       return {
         ...base,
         service: "custom",
-        ...(fields.hosts !== undefined && fields.hosts.length > 0
-          ? { hosts: fields.hosts }
+        ...(normalizedHosts !== undefined && normalizedHosts.length > 0
+          ? { hosts: normalizedHosts }
           : {}),
         envName:
           fields.envName ??
@@ -334,7 +392,11 @@ function resolveFields(
       ) {
         throw invalid("fields.sshItem", "must be one of your SSH credentials");
       }
-      const hasHosts = fields.hosts !== undefined && fields.hosts.length > 0;
+      const validHosts =
+        fields.hosts !== undefined && fields.hosts.length > 0
+          ? validateSshOrSudoHosts(fields.hosts)
+          : undefined;
+      const hasHosts = validHosts !== undefined && validHosts.length > 0;
       if (
         fields.device === undefined &&
         fields.sshItem === undefined &&
@@ -358,7 +420,7 @@ function resolveFields(
         ...base,
         ...(fields.device !== undefined ? { device: fields.device } : {}),
         ...(fields.sshItem !== undefined ? { sshItem: fields.sshItem } : {}),
-        ...(hasHosts ? { hosts: fields.hosts } : {}),
+        ...(hasHosts ? { hosts: validHosts } : {}),
         ...(fields.sshUsername !== undefined
           ? { sshUsername: fields.sshUsername }
           : {}),
@@ -371,13 +433,17 @@ function resolveFields(
           "an SSH password credential needs a username",
         );
       }
+      const validHosts =
+        fields.hosts !== undefined && fields.hosts.length > 0
+          ? validateSshOrSudoHosts(fields.hosts)
+          : undefined;
       return {
         ...base,
         ...(fields.sshUsername !== undefined
           ? { sshUsername: fields.sshUsername }
           : {}),
-        ...(fields.hosts !== undefined && fields.hosts.length > 0
-          ? { hosts: fields.hosts }
+        ...(validHosts !== undefined && validHosts.length > 0
+          ? { hosts: validHosts }
           : {}),
         ...(options.sshAuth === "password" &&
         fields.sudoUsesSshPassword === true
@@ -394,19 +460,26 @@ function fieldsForKeyEdit(
   name: string,
   key: string,
   stored: VaultValues | undefined,
-): PlainFields {
+  hostsCleared: boolean,
+): { fields: PlainFields; keepCurrent: boolean } {
   const previousKey = stored?.type === "api_key" ? stored.key : undefined;
   const sameKey = previousKey !== undefined && previousKey === key;
   const detected = sameKey ? undefined : detectService(key, name);
   const keep = sameKey || detected?.id === current.service;
-  return compact({
-    name,
-    bots: patch.bots ?? current.bots,
-    service: patch.service ?? (keep ? current.service : undefined),
-    hosts: patch.hosts ?? (keep ? current.hosts : undefined),
-    envName: patch.envName ?? (keep ? current.envName : undefined),
-    useFor: patch.useFor ?? (keep ? current.useFor : undefined),
-  }) as unknown as PlainFields;
+  const hosts = hostsCleared
+    ? undefined
+    : (patch.hosts ?? (keep ? current.hosts : undefined));
+  return {
+    keepCurrent: keep,
+    fields: compact({
+      name,
+      bots: patch.bots ?? current.bots,
+      service: patch.service ?? (keep ? current.service : undefined),
+      hosts,
+      envName: patch.envName ?? (keep ? current.envName : undefined),
+      useFor: patch.useFor ?? (keep ? current.useFor : undefined),
+    }) as unknown as PlainFields,
+  };
 }
 
 function buildItem(raw: Record<string, unknown>): VaultItem {
@@ -578,7 +651,13 @@ export function createVaultAdd(options: VaultAddOptions) {
       options.audit,
       userId,
       "vault.added",
-      { handle: created.id, name: created.name },
+      {
+        handle: created.id,
+        name: created.name,
+        ...(created.type === "api_key" && created.hosts !== undefined
+          ? { hosts: created.hosts }
+          : {}),
+      },
       at,
     );
     emit(userId, { type: "vault.changed", data: { item: created } });
@@ -838,13 +917,17 @@ export function createVaultItems(options: VaultItemsOptions) {
     const rawPatch = (p.fields ?? {}) as {
       [K in keyof PlainFields]?: PlainFields[K] | null | undefined;
     };
+    const hostsCleared =
+      rawPatch.hosts === null ||
+      (Array.isArray(rawPatch.hosts) && rawPatch.hosts.length === 0);
+    const hostsExplicit = rawPatch.hosts !== undefined;
     const pickNullable = <K extends keyof PlainFields>(k: K) =>
       rawPatch[k] === null ? undefined : (rawPatch[k] ?? current[k]);
     const patch = compact({
       name: rawPatch.name ?? undefined,
       bots: rawPatch.bots ?? undefined,
       service: rawPatch.service ?? undefined,
-      hosts: rawPatch.hosts ?? undefined,
+      hosts: hostsCleared ? undefined : (rawPatch.hosts ?? undefined),
       envName: rawPatch.envName ?? undefined,
       sites: rawPatch.sites ?? undefined,
       useFor: rawPatch.useFor ?? undefined,
@@ -853,7 +936,7 @@ export function createVaultItems(options: VaultItemsOptions) {
       sshUsername: rawPatch.sshUsername ?? undefined,
       sudoUsesSshPassword: rawPatch.sudoUsesSshPassword ?? undefined,
     }) as Partial<PlainFields>;
-    const nextHosts = pickNullable("hosts");
+    const nextHosts = hostsCleared ? undefined : pickNullable("hosts");
     const nextSshItem = pickNullable("sshItem");
     const merged = compact({
       name: patch.name ?? current.name,
@@ -904,10 +987,18 @@ export function createVaultItems(options: VaultItemsOptions) {
           item.envName !== undefined,
       )
       .map((item) => item.envName as string);
-    const plain =
+    const keyEdit =
       keyUpdate === undefined
-        ? merged
-        : fieldsForKeyEdit(current, patch, merged.name, keyUpdate.key, stored);
+        ? undefined
+        : fieldsForKeyEdit(
+            current,
+            patch,
+            merged.name,
+            keyUpdate.key,
+            stored,
+            hostsCleared,
+          );
+    const plain = keyEdit === undefined ? merged : keyEdit.fields;
     const sudoPwForCheck =
       current.type === "sudo"
         ? nextValues?.type === "sudo"
@@ -937,6 +1028,10 @@ export function createVaultItems(options: VaultItemsOptions) {
           }
         : {}),
       ...(keyUpdate === undefined ? {} : { key: keyUpdate.key, takenEnvNames }),
+      hostsExplicit:
+        hostsExplicit ||
+        (current.type === "api_key" &&
+          (keyEdit === undefined || keyEdit.keepCurrent)),
       ownsDevice: (deviceId) => options.ownsDevice?.(userId, deviceId) === true,
       ownsSshItem: (sshItemId) => {
         const target = repo.get(userId, sshItemId, at);
@@ -998,15 +1093,53 @@ export function createVaultItems(options: VaultItemsOptions) {
         }),
       );
       repo.update(userId, updated);
+      const prevHosts = current.hosts ?? [];
+      const nextHostsList = updated.hosts ?? [];
+      const prevHostSet = new Set(prevHosts);
+      const nextHostSet = new Set(nextHostsList);
+      const addedHosts = nextHostsList.filter((h) => !prevHostSet.has(h));
+      const removedHosts = prevHosts.filter((h) => !nextHostSet.has(h));
+      const hostsChanged =
+        current.type === "api_key" &&
+        (addedHosts.length > 0 || removedHosts.length > 0);
       audit(
         userId,
         "vault.updated",
-        { handle: updated.id, name: updated.name },
+        {
+          handle: updated.id,
+          name: updated.name,
+          ...(hostsChanged
+            ? { hosts: nextHostsList, addedHosts, removedHosts }
+            : {}),
+        },
         at,
       );
+      if (hostsChanged) {
+        audit(
+          userId,
+          "vault.hostsUpdated",
+          {
+            handle: updated.id,
+            name: updated.name,
+            added: addedHosts,
+            removed: removedHosts,
+            hosts: nextHostsList,
+          },
+          at,
+        );
+      }
       emit(userId, { type: "vault.changed", data: { item: updated } });
       return updated;
     });
+    const prevHosts = current.hosts ?? [];
+    const nextHostsList = item.hosts ?? [];
+    const hostsOrBotsChanged =
+      prevHosts.length !== nextHostsList.length ||
+      prevHosts.some((h, i) => nextHostsList[i] !== h) ||
+      JSON.stringify(current.bots) !== JSON.stringify(item.bots);
+    if (hostsOrBotsChanged) {
+      options.onSecretPolicyChanged?.(userId, item.id);
+    }
     return { item };
   };
 
@@ -1196,6 +1329,9 @@ export function createVaultItems(options: VaultItemsOptions) {
         }
         emitRemoved(emit, userId, gone);
       });
+      if (gone.length > 0) {
+        options.onSecretPolicyChanged?.(userId);
+      }
       return { deleted: gone.length };
     },
 
@@ -1220,6 +1356,9 @@ export function createVaultItems(options: VaultItemsOptions) {
           changed++;
         }
       });
+      if (changed > 0) {
+        options.onSecretPolicyChanged?.(userId);
+      }
       return { changed };
     },
 
@@ -1278,6 +1417,9 @@ export function createVaultItems(options: VaultItemsOptions) {
         return { items, legacy };
       });
       const quarantines = options.quarantine.discardAll(userId);
+      if (items.length + legacy.length > 0) {
+        options.onSecretPolicyChanged?.(userId);
+      }
       return { deleted: items.length + legacy.length + quarantines };
     },
 
@@ -1347,7 +1489,13 @@ export function createVaultItems(options: VaultItemsOptions) {
     resolveForOwner,
     webSearchItems,
     bindHost(userId: UserId, id: string, host: string, at: number): boolean {
-      const parsedHost = SecretHost.safeParse(host);
+      const parsedApiHost = parseApiKeyHost(host);
+      if (!parsedApiHost.ok) return false;
+      const canonical = canonicalHost(parsedApiHost.host);
+      if (canonical === null) return false;
+      const bare = canonical.split(":")[0] ?? "";
+      if (isIP(bare) !== 0) return false;
+      const parsedHost = SecretHost.safeParse(canonical);
       if (!parsedHost.success) return false;
       const item = repo.get(userId, id, at);
       if (item === null || item.type !== "api_key" || item.status !== "active")
@@ -1355,7 +1503,7 @@ export function createVaultItems(options: VaultItemsOptions) {
       const hosts = item.hosts ?? [];
       if (hosts.includes(parsedHost.data)) return true;
       if (hosts.length >= 16) return false;
-      return stream.commit((emit) => {
+      const bound = stream.commit((emit) => {
         const updated = buildItem({
           ...item,
           hosts: [...hosts, parsedHost.data],
@@ -1371,6 +1519,10 @@ export function createVaultItems(options: VaultItemsOptions) {
         emit(userId, { type: "vault.changed", data: { item: updated } });
         return true;
       });
+      if (bound) {
+        options.onSecretPolicyChanged?.(userId, item.id);
+      }
+      return bound;
     },
     add: (userId: UserId, input: VaultAddInput): VaultItem =>
       vaultAdd.add(userId, input),

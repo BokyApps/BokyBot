@@ -37,6 +37,7 @@ import {
   type Event,
   RpcError,
   type UserId,
+  type VaultItem,
 } from "@bokybot/protocol";
 import { secretsRepo } from "../../packages/hub/src/secrets/repo.ts";
 
@@ -423,5 +424,69 @@ describe("SV-02: a value never leaves the vault", () => {
     expect(tool.output).toContain(item.id);
     expect(tool.output).not.toContain(CANARY);
     expect(tool.output).not.toContain("alice");
+  });
+});
+
+describe("API key host-binding security (isolation, validation, audit)", () => {
+  test("another user cannot modify or widen host bindings, and audit logs never leak the secret value", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: {
+        name: "Tavily",
+        bots: "all",
+        hosts: ["api.tavily.com", "oceanofpdf.com"],
+      },
+      values: { type: "api_key", key: CANARY },
+    });
+
+    // Cross-user update is indistinguishable from unknown id and leaves Alice's bindings untouched.
+    const crossErr = rpc(() =>
+      h.callAfterStepUp(h.bob.user.id, "vault.update", {
+        id: item.id,
+        fields: { hosts: ["api.tavily.com", "evil.example"] },
+      }),
+    );
+    expect(crossErr.code).toBe(ErrorCode.NotFound);
+    const aliceItem = (
+      h.call(h.alice.user.id, "vault.list", {}).items as VaultItem[]
+    ).find((i) => i.id === item.id);
+    expect(aliceItem?.hosts).toEqual(["api.tavily.com", "oceanofpdf.com"]);
+
+    // Unsafe hosts fail closed on update.
+    for (const unsafeHost of [
+      "127.0.0.1",
+      "169.254.169.254",
+      "10.0.0.1",
+      "localhost",
+      "metadata.google.internal",
+      "*.example.com",
+      "http://evil.example",
+    ]) {
+      const badErr = rpc(() =>
+        h.callAfterStepUp(h.alice.user.id, "vault.update", {
+          id: item.id,
+          fields: { hosts: [unsafeHost] },
+        }),
+      );
+      expect(badErr.code).toBe(ErrorCode.InvalidParams);
+    }
+
+    // Owner removes oceanofpdf.com: audit records the change cleanly without leaking CANARY.
+    const updated = h.callAfterStepUp(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { hosts: ["api.tavily.com"] },
+    }).item;
+    expect(updated.hosts).toEqual(["api.tavily.com"]);
+
+    const audits = h.storage.audit.list(h.alice.user.id);
+    expect(JSON.stringify(audits)).not.toContain(CANARY);
+    expect(
+      audits.some(
+        (row) =>
+          row.kind === "vault.hostsUpdated" &&
+          JSON.stringify(row.detail).includes("oceanofpdf.com"),
+      ),
+    ).toBe(true);
   });
 });

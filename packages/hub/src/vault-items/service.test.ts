@@ -65,6 +65,7 @@ function setup() {
     logger,
     now,
   });
+  const policyChanges: { userId: UserId; handle?: string }[] = [];
   const items = createVaultItems({
     db: storage.db,
     vault,
@@ -73,6 +74,9 @@ function setup() {
     quarantine,
     logger,
     ownsDevice: (uid, did) => uid === alice.user.id && did === TEST_DEVICE,
+    onSecretPolicyChanged: (userId, handle) => {
+      policyChanges.push({ userId, ...(handle ? { handle } : {}) });
+    },
     now,
   });
   // biome-ignore lint/suspicious/noExplicitAny: test-only dispatch across method types
@@ -146,6 +150,7 @@ function setup() {
     legacy,
     secrets,
     events,
+    policyChanges,
     logger,
     now,
     advance,
@@ -1342,5 +1347,190 @@ describe("secret.saveToVault", () => {
         )
         .get(h.alice.user.id)?.n,
     ).toBe(0);
+  });
+});
+
+describe("API key host bindings CRUD, validation, cache invalidation, and audit", () => {
+  test("creates a custom API key with normalized pre-bound hosts and audits them without leaking the key", () => {
+    const h = setup();
+    const secretKey = "custom-secret-value-0123456789";
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: {
+        name: "My Custom API",
+        bots: "all",
+        hosts: [
+          "https://API.Example.COM/v1/search?q=1",
+          "api2.example.org:8443",
+        ],
+      },
+      values: { type: "api_key", key: secretKey },
+    });
+    expect(item.service).toBe("custom");
+    expect(item.hosts).toEqual(["api.example.com", "api2.example.org:8443"]);
+
+    const auditRows = h.storage.audit.list(h.alice.user.id);
+    expect(JSON.stringify(auditRows)).not.toContain(secretKey);
+    const added = auditRows.find((r) => r.kind === "vault.added");
+    expect(added?.detail).toMatchObject({
+      handle: item.id,
+      hosts: ["api.example.com", "api2.example.org:8443"],
+    });
+  });
+
+  test("removes remembered extra hosts, adds new hosts, clears all hosts, and keeps empty hosts across renames", () => {
+    const h = setup();
+    const key = "tvly-bindings-test-0123456789";
+
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: { name: "Tavily", bots: "all" },
+      values: { type: "api_key", key },
+    }) as VaultItem;
+    expect(item.hosts).toEqual(["api.tavily.com"]);
+
+    // Simulate remembered extra hosts from prior approvals.
+    expect(
+      h.items.bindHost(h.alice.user.id, item.id, "oceanofpdf.com", h.now()),
+    ).toBe(true);
+    expect(
+      h.items.bindHost(h.alice.user.id, item.id, "annas-archive.org", h.now()),
+    ).toBe(true);
+
+    // 1. Remove extra hosts while keeping default (sending values too, as VaultEditForm does).
+    const trimmed = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { name: "Tavily", bots: "all", hosts: ["api.tavily.com"] },
+      values: { type: "api_key", key },
+    }).item as VaultItem;
+    expect(trimmed.service).toBe("tavily");
+    expect(trimmed.hosts).toEqual(["api.tavily.com"]);
+    expect(h.policyChanges.some((c) => c.handle === item.id)).toBe(true);
+
+    const hostAudits = h.storage.audit
+      .list(h.alice.user.id)
+      .filter((r) => r.kind === "vault.hostsUpdated");
+    expect(hostAudits).toHaveLength(1);
+    expect(hostAudits[0]?.detail).toMatchObject({
+      handle: item.id,
+      added: [],
+      removed: ["oceanofpdf.com", "annas-archive.org"],
+      hosts: ["api.tavily.com"],
+    });
+    expect(JSON.stringify(hostAudits)).not.toContain(key);
+
+    // 2. Add a host via https:// URL normalization.
+    const addedHost = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: {
+        name: "Tavily",
+        bots: "all",
+        hosts: ["api.tavily.com", "https://Search.Custom.Org:8443/v1"],
+      },
+      values: { type: "api_key", key },
+    }).item as VaultItem;
+    expect(addedHost.hosts).toEqual([
+      "api.tavily.com",
+      "search.custom.org:8443",
+    ]);
+
+    // 3. Clear ALL hosts via `null` on a recognized service key (must NOT re-add api.tavily.com!).
+    const clearedNull = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { name: "Tavily", bots: "all", hosts: null },
+      values: { type: "api_key", key },
+    }).item as VaultItem;
+    expect(clearedNull.service).toBe("tavily");
+    expect(clearedNull.hosts).toBeUndefined();
+
+    // 4. Subsequent rename without touching `hosts` must keep hosts cleared (NOT re-add default!).
+    const renamed = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { name: "Tavily (locked)", bots: "all" },
+      values: { type: "api_key", key },
+    }).item as VaultItem;
+    expect(renamed.service).toBe("tavily");
+    expect(renamed.hosts).toBeUndefined();
+
+    // 5. Re-add via update, then clear via `hosts: []` as well.
+    const restored = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { hosts: ["api.tavily.com"] },
+    }).item as VaultItem;
+    expect(restored.hosts).toEqual(["api.tavily.com"]);
+
+    const clearedEmpty = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { hosts: [] },
+      values: { type: "api_key", key },
+    }).item as VaultItem;
+    expect(clearedEmpty.hosts).toBeUndefined();
+  });
+
+  test("rejects invalid, private, IP-literal, wildcard, and duplicate hosts on add, update, and bindHost", () => {
+    const h = setup();
+    const key = "custom-fail-closed-0123456789";
+    const badHostCases = [
+      ["127.0.0.1"],
+      ["169.254.169.254"],
+      ["10.0.0.1"],
+      ["192.168.1.1"],
+      ["8.8.8.8"],
+      ["localhost"],
+      ["api.localhost"],
+      ["metadata.google.internal"],
+      ["printer.local"],
+      ["*.example.com"],
+      ["http://api.example.com"],
+      ["api.example.com", "https://API.EXAMPLE.COM:443/v1"],
+      Array.from({ length: 17 }, (_, i) => `h${i}.example.com`),
+    ];
+
+    for (const badHosts of badHostCases) {
+      const err = rpc(() =>
+        h.add(h.alice.user.id, {
+          type: "api_key",
+          fields: { name: "Bad", bots: "all", hosts: badHosts },
+          values: { type: "api_key", key },
+        }),
+      );
+      expect(err.code).toBe(ErrorCode.InvalidParams);
+      expect(err.message).toContain("fields.hosts");
+    }
+
+    const valid = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: { name: "Good", bots: "all", hosts: ["api.example.com"] },
+      values: { type: "api_key", key },
+    });
+    for (const badHosts of badHostCases) {
+      const err = rpc(() =>
+        h.call(h.alice.user.id, "vault.update", {
+          id: valid.id,
+          fields: { hosts: badHosts },
+        }),
+      );
+      expect(err.code).toBe(ErrorCode.InvalidParams);
+      expect(err.message).toContain("fields.hosts");
+    }
+    // Existing valid binding stays intact after refused updates.
+    const listed = h
+      .call(h.alice.user.id, "vault.list", {})
+      .items.find((i: VaultItem) => i.id === valid.id);
+    expect(listed?.hosts).toEqual(["api.example.com"]);
+
+    // bindHost also fails closed on private/IP/invalid hosts.
+    for (const bad of [
+      "127.0.0.1",
+      "169.254.169.254",
+      "localhost",
+      "metadata.google.internal",
+      "*.example.com",
+      "http://evil.example",
+    ]) {
+      expect(h.items.bindHost(h.alice.user.id, valid.id, bad, h.now())).toBe(
+        false,
+      );
+    }
   });
 });

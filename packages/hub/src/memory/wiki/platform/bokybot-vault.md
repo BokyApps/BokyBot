@@ -35,7 +35,9 @@ section).
   again. For a single waiting terminal prompt, `use: { kind: "terminal", sessionId }` types
   it once. Never use `use: "file"` for a sudo password. Sudo only, on a Linux device the
   person owns. See [[bokybot-devices-and-remote-agent]].
-- **From Settings.** Secret Vault → Add, per type. An API key asks for a name and a key too.
+- **From Settings.** Secret Vault → Add, per type. An API key asks for a name, a key, and
+  optional **Allowed sites** (leave empty to auto-detect a known service's default site, or
+  add domain names / `https://…` URLs up front so bots can use them without a first-use prompt).
   **Sudo password** can target a **Paired device** (`device`) and/or **SSH hosts / an SSH
   credential** (`sshItem`, `hosts`, and optional `sshUsername`). Device-targeted rows work
   only when a bot runs with Full access on that paired device (and each root command still
@@ -45,17 +47,23 @@ section).
   it, revoke or delete the item. A Bitwarden JSON import (logins, cards and passkeys) is
   planned, but not built yet.
 - An item can **expire** (10 minutes to a date); after that it is gone.
-- An API key is **a name and a key**. BokyBot recognises the service from the key's prefix
-  (`sk-ant-`, `tvly-`, …) or a word in the name ("NanoGPT", "grok", …) and knows where that
-  service lives and how it wants the key sent. A name that mentions two providers at once
-  ("NanoGPT (OpenAI compatible)") names neither: the key is treated as unrecognised rather
-  than guessed. A key it doesn't recognise works too: it starts with no sites, and the first
-  time a bot uses it on a site the person is asked once and BokyBot remembers that site for
-  that key. **Editing** an API key with the same key keeps its sites, including ones the
-  person approved later; typing a different key re-checks the service, so a different
-  provider's key gets that provider's sites and an unrecognised one starts with none and
-  asks again. An item's row says "Works with NanoGPT (nano-gpt.com)", or "Works with: not
-  used yet".
+- An API key is **a name and a key** (with optional **Allowed sites**). BokyBot recognises the
+  service from the key's prefix (`sk-ant-`, `tvly-`, …) or a word in the name ("NanoGPT",
+  "grok", …) and knows where that service lives and how it wants the key sent. A name that
+  mentions two providers at once ("NanoGPT (OpenAI compatible)") names neither: the key is
+  treated as unrecognised rather than guessed. A key it doesn't recognise works too: it starts
+  with no sites (unless you add them up front), and the first time a bot uses it on a site the
+  person is asked once and BokyBot remembers that site for that key. **Editing** an API key in
+  Settings → Secret Vault lets you view, add, or remove any bound site (including previously
+  remembered extra sites and built-in service defaults, with one-click restore for service
+  defaults). Only public domain names or `https://…` URLs are accepted — IP addresses, local or
+  private hosts, and wildcards are blocked. Removing a site takes effect immediately on
+  `secret_http_request`, clears cached approval verdicts for that user, and is recorded in the
+  audit log (never logging the secret value). Editing an API key without changing its sites
+  keeps them when the key stays the same; typing a different provider's key re-checks the
+  service, so a different provider's key gets that provider's sites and an unrecognised one
+  starts with none and asks again. An item's row says "Works with NanoGPT (nano-gpt.com)", or
+  "Works with: not used yet".
 
 ## Using one
 

@@ -112,6 +112,7 @@ interface KeySnapshot {
   id: string;
   digest: string;
   bots: string;
+  hosts: string;
   status: string;
 }
 
@@ -122,6 +123,7 @@ const matchesSnapshot = (item: VaultItem, key: string, snap: KeySnapshot) =>
   item.id === snap.id &&
   item.status === snap.status &&
   JSON.stringify(item.bots) === snap.bots &&
+  JSON.stringify(item.hosts ?? []) === snap.hosts &&
   digestOf(key) === snap.digest;
 
 export function createSecretUses(options: SecretUsesOptions) {
@@ -477,6 +479,7 @@ export function createSecretUses(options: SecretUsesOptions) {
             id: first.item.id,
             digest: digestOf(first.values.key),
             bots: JSON.stringify(first.item.bots),
+            hosts: JSON.stringify(first.item.hosts ?? []),
             status: first.item.status,
           };
           const decision = await options.alwaysAsk({

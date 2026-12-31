@@ -136,4 +136,17 @@ describe("judge verdict cache", () => {
     expect(k1).not.toBe(kDifferentModel);
     expect(k1).not.toBe(kDifferentDeclared);
   });
+
+  test("clearUser evicts only that user's cached verdicts", () => {
+    const cache = createJudgeVerdictCache({ now: () => 1000 });
+    const alice = base({ userId: "usr_alice" as UserId });
+    const bob = base({ userId: "usr_bob" as UserId });
+    cache.recordAllow(alice);
+    cache.recordAllow(bob);
+    expect(cache.hasAllow(alice)).toBe(true);
+    expect(cache.hasAllow(bob)).toBe(true);
+    cache.clearUser("usr_alice" as UserId);
+    expect(cache.hasAllow(alice)).toBe(false);
+    expect(cache.hasAllow(bob)).toBe(true);
+  });
 });

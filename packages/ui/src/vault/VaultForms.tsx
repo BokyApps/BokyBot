@@ -14,17 +14,21 @@ import {
   type VaultBots,
   type VaultItem,
   type VaultValues,
+  vaultService,
 } from "@bokybot/protocol";
 import {
   type CSSProperties,
   type FormEvent,
   type ReactElement,
   useId,
+  useRef,
   useState,
 } from "react";
 import {
   bitwardenPasskeys,
   DEFAULT_EXPIRY,
+  VAULT_API_KEY_HOSTS_LIMIT_ERROR,
+  VAULT_API_KEY_HOSTS_MAX,
   VAULT_CARD_WARNING,
   VAULT_EXPIRY_OPTIONS,
   VAULT_PASSKEY_HELP,
@@ -39,6 +43,7 @@ import {
   type VaultSiteDraft,
   type VaultSshKeyDraft,
   type VaultSudoDraft,
+  validateApiKeyHostEntry,
   vaultErrorText,
   vaultPayload,
   vaultSshGeneratePayload,
@@ -294,24 +299,243 @@ function ErrorLine({ error }: { error: string | undefined }) {
   ) : null;
 }
 
+interface ApiKeyHostsEditorProps {
+  hosts: readonly string[];
+  mode: "add" | "edit";
+  serviceName?: string | undefined;
+  defaultHosts?: readonly string[] | undefined;
+  pendingSite: string;
+  hostError?: string | undefined;
+  onPendingSiteChange: (value: string) => void;
+  onAddHost: (raw: string) => boolean;
+  onRemoveHost: (host: string) => void;
+  onRestoreDefaults?: (() => void) | undefined;
+  disabled: boolean;
+}
+
+function ApiKeyHostsEditor({
+  hosts,
+  mode,
+  serviceName,
+  defaultHosts,
+  pendingSite,
+  hostError,
+  onPendingSiteChange,
+  onAddHost,
+  onRemoveHost,
+  onRestoreDefaults,
+  disabled,
+}: ApiKeyHostsEditorProps) {
+  const inputId = useId();
+  const helpId = useId();
+  const errorId = useId();
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const removeRefs = useRef(new Map<string, HTMLButtonElement>());
+  const [announcement, setAnnouncement] = useState("");
+  const defaultSet = new Set(defaultHosts ?? []);
+  const missingDefaults = (defaultHosts ?? []).filter(
+    (host) => !hosts.includes(host),
+  );
+  const describedBy = hostError !== undefined ? `${helpId} ${errorId}` : helpId;
+  const atLimit = hosts.length >= VAULT_API_KEY_HOSTS_MAX;
+
+  const commitInput = () => {
+    const ok = onAddHost(pendingSite);
+    if (ok) {
+      setAnnouncement("Site added.");
+    }
+  };
+
+  const removeAt = (host: string, index: number) => {
+    const nextFocusHost = hosts[index + 1] ?? hosts[index - 1];
+    onRemoveHost(host);
+    setAnnouncement(`Removed ${host}.`);
+    queueMicrotask(() => {
+      if (nextFocusHost !== undefined) {
+        removeRefs.current.get(nextFocusHost)?.focus();
+      } else {
+        inputRef.current?.focus();
+      }
+    });
+  };
+
+  return (
+    <fieldset className="flex min-w-0 flex-col gap-2">
+      <legend className="text-xs font-medium text-muted">Allowed sites</legend>
+      <p id={helpId} className="text-xs text-muted">
+        {mode === "add"
+          ? "Optional. Leave empty to use the detected service's default site, or add sites now."
+          : serviceName !== undefined
+            ? "Only these sites can receive this key. Remove any site you don't want it sent to, or add a new one."
+            : "Only these sites can receive this key. Leave empty to ask before first use."}
+      </p>
+      {hosts.length > 0 ? (
+        <ul aria-label="Allowed sites" className="flex min-w-0 flex-wrap gap-2">
+          {hosts.map((host, index) => (
+            <li
+              key={host}
+              className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border border-border bg-surface ps-3 pe-1 text-sm text-fg"
+            >
+              <span className="min-w-0 break-all font-mono text-xs leading-5 text-fg sm:text-sm">
+                {host}
+              </span>
+              {defaultSet.has(host) ? (
+                <span className="shrink-0 rounded-full bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-muted">
+                  Default
+                </span>
+              ) : null}
+              <button
+                ref={(el) => {
+                  if (el) removeRefs.current.set(host, el);
+                  else removeRefs.current.delete(host);
+                }}
+                type="button"
+                disabled={disabled}
+                aria-label={`Remove ${host}`}
+                onClick={() => removeAt(host, index)}
+                className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-surface-2 hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-50"
+              >
+                <span aria-hidden="true" className="text-base leading-none">
+                  ×
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : mode === "edit" ? (
+        <p className="rounded-card border border-dashed border-border bg-surface/50 px-3 py-2 text-xs text-muted">
+          No sites allowed yet. Bots will ask before sending this key to any
+          site.
+        </p>
+      ) : null}
+      {mode === "edit" &&
+      missingDefaults.length > 0 &&
+      onRestoreDefaults !== undefined ? (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => {
+            onRestoreDefaults();
+            setAnnouncement(`Restored ${missingDefaults.join(", ")}.`);
+          }}
+          className="min-h-10 self-start rounded-card border border-border px-3 text-xs font-medium text-fg hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-50"
+        >
+          Restore {serviceName ?? "service"} default (
+          {missingDefaults.join(", ")})
+        </button>
+      ) : null}
+      <div className="flex min-w-0 flex-col gap-1">
+        <label htmlFor={inputId} className="text-xs text-muted">
+          Add site
+        </label>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <input
+            ref={inputRef}
+            id={inputId}
+            type="text"
+            inputMode="url"
+            value={pendingSite}
+            disabled={disabled}
+            placeholder="api.example.com"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            aria-describedby={describedBy}
+            aria-invalid={hostError !== undefined ? true : undefined}
+            onChange={(e) => onPendingSiteChange(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitInput();
+              }
+            }}
+            className={`${inputClass} min-w-[12rem] flex-1`}
+          />
+          <button
+            type="button"
+            disabled={disabled || atLimit}
+            onClick={commitInput}
+            className="min-h-11 shrink-0 rounded-card border border-border px-4 text-sm font-medium text-fg hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-50"
+          >
+            Add site
+          </button>
+        </div>
+      </div>
+      {atLimit ? (
+        <p className="text-xs text-muted">
+          Maximum of {VAULT_API_KEY_HOSTS_MAX} allowed sites reached.
+        </p>
+      ) : null}
+      {hostError !== undefined ? (
+        <p id={errorId} role="alert" className="text-xs text-danger">
+          {hostError}
+        </p>
+      ) : null}
+      <p role="status" aria-live="polite" className="sr-only">
+        {announcement}
+      </p>
+    </fieldset>
+  );
+}
+
 interface ApiKeyFieldsProps {
   draft: VaultApiKeyDraft;
   set: (patch: Partial<VaultApiKeyDraft>) => void;
+  mode: "add" | "edit";
+  hosts: readonly string[];
+  serviceName?: string | undefined;
+  defaultHosts?: readonly string[] | undefined;
+  pendingSite: string;
+  hostError?: string | undefined;
+  onPendingSiteChange: (value: string) => void;
+  onAddHost: (raw: string) => boolean;
+  onRemoveHost: (host: string) => void;
+  onRestoreDefaults?: (() => void) | undefined;
   disabled: boolean;
 }
 
 /**
- * SV-11: an API key asks for a name (above, with every type) and the key. The Hub works out
- * the service, the sites it may go to and the environment name; none of them is a field.
+ * SV-11 + host bindings: an API key asks for a name (above), the key, and optional
+ * explicit allowed sites (defaulting to the detected service's host when omitted on add).
  */
-function ApiKeyFields({ draft, set, disabled }: ApiKeyFieldsProps) {
+function ApiKeyFields({
+  draft,
+  set,
+  mode,
+  hosts,
+  serviceName,
+  defaultHosts,
+  pendingSite,
+  hostError,
+  onPendingSiteChange,
+  onAddHost,
+  onRemoveHost,
+  onRestoreDefaults,
+  disabled,
+}: ApiKeyFieldsProps) {
   return (
-    <SecretInput
-      label="Key"
-      value={draft.key}
-      disabled={disabled}
-      onChange={(key) => set({ key })}
-    />
+    <>
+      <SecretInput
+        label="Key"
+        value={draft.key}
+        disabled={disabled}
+        onChange={(key) => set({ key })}
+      />
+      <ApiKeyHostsEditor
+        hosts={hosts}
+        mode={mode}
+        serviceName={serviceName}
+        defaultHosts={defaultHosts}
+        pendingSite={pendingSite}
+        hostError={hostError}
+        onPendingSiteChange={onPendingSiteChange}
+        onAddHost={onAddHost}
+        onRemoveHost={onRemoveHost}
+        onRestoreDefaults={onRestoreDefaults}
+        disabled={disabled}
+      />
+    </>
   );
 }
 
@@ -1015,8 +1239,11 @@ export function VaultAddForm({
   const [botsValue, setBotsValue] = useState<VaultBots>("all");
   const [expiry, setExpiry] = useState<VaultExpiryChoice>(base.expiry);
   const [fieldError, setFieldError] = useState<string>();
-  // API key (SV-11: a name and a key, nothing else)
+  // API key (SV-11 + optional explicit allowed sites)
   const [key, setKey] = useState("");
+  const [apiHosts, setApiHosts] = useState<string[]>([]);
+  const [pendingApiSite, setPendingApiSite] = useState("");
+  const [apiHostError, setApiHostError] = useState<string>();
   const [note, setNote] = useState("");
   // Login
   const [sites, setSites] = useState("");
@@ -1064,6 +1291,23 @@ export function VaultAddForm({
   const canGenerateSsh = client.vaultSshGenerate !== undefined;
   const effectiveSshMode =
     sshMode === "generate" && !canGenerateSsh ? "import" : sshMode;
+  const addApiHost = (raw: string): boolean => {
+    const res = validateApiKeyHostEntry(raw, apiHosts);
+    if (!res.ok) {
+      setApiHostError(res.error);
+      return false;
+    }
+    setApiHosts((prev) => [...prev, res.host]);
+    setPendingApiSite("");
+    setApiHostError(undefined);
+    setFieldError(undefined);
+    return true;
+  };
+  const removeApiHost = (host: string) => {
+    setApiHosts((prev) => prev.filter((item) => item !== host));
+    setApiHostError(undefined);
+    setFieldError(undefined);
+  };
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (
@@ -1096,6 +1340,18 @@ export function VaultAddForm({
         (res) => onSshGenerated?.(res.item),
       );
       return;
+    }
+    let finalApiHosts = apiHosts;
+    if (type === "api_key" && pendingApiSite.trim() !== "") {
+      const res = validateApiKeyHostEntry(pendingApiSite, apiHosts);
+      if (!res.ok) {
+        setApiHostError(res.error);
+        return;
+      }
+      finalApiHosts = [...apiHosts, res.host];
+      setApiHosts(finalApiHosts);
+      setPendingApiSite("");
+      setApiHostError(undefined);
     }
     const draft:
       | VaultApiKeyDraft
@@ -1137,6 +1393,7 @@ export function VaultAddForm({
                 bots: botsValue,
                 expiry,
                 key,
+                ...(finalApiHosts.length > 0 ? { hosts: finalApiHosts } : {}),
               }
             : type === "login"
               ? {
@@ -1323,11 +1580,22 @@ export function VaultAddForm({
             bots: botsValue,
             expiry,
             key,
+            ...(apiHosts.length > 0 ? { hosts: apiHosts } : {}),
           }}
           set={(patch) => {
             if (patch.name !== undefined) setName(patch.name);
             if (patch.key !== undefined) setKey(patch.key);
           }}
+          mode="add"
+          hosts={apiHosts}
+          pendingSite={pendingApiSite}
+          hostError={apiHostError}
+          onPendingSiteChange={(value) => {
+            setPendingApiSite(value);
+            if (apiHostError !== undefined) setApiHostError(undefined);
+          }}
+          onAddHost={addApiHost}
+          onRemoveHost={removeApiHost}
           disabled={busy}
         />
       ) : type === "login" ? (
@@ -1518,8 +1786,21 @@ export function VaultEditForm({
   const [expiryValue, setExpiryValue] = useState<VaultExpiryChoice>(expiry);
   // The stored `expiresAt` is precise; only a touched picker may replace it with a TTL.
   const [expiryTouched, setExpiryTouched] = useState(false);
-  // API key (SV-11: a name and a key; the rest is the Hub's)
+  // API key (SV-11 + editable allowed sites)
   const [key, setKey] = useState(values.type === "api_key" ? values.key : "");
+  const [apiHosts, setApiHosts] = useState<string[]>(
+    item.type === "api_key" ? [...(item.hosts ?? [])] : [],
+  );
+  // Only send `fields.hosts` when touched, so a rename or provider key swap keeps SV-11 behavior.
+  const [apiHostsTouched, setApiHostsTouched] = useState(false);
+  const [pendingApiSite, setPendingApiSite] = useState("");
+  const [apiHostError, setApiHostError] = useState<string>();
+  const knownApiService =
+    item.type === "api_key" &&
+    item.service !== undefined &&
+    item.service !== "custom"
+      ? vaultService(item.service)
+      : undefined;
   // Login: one row per site, so an unrelated edit keeps each site's own match rule.
   const [sites, setSites] = useState<VaultSiteDraft[]>(
     item.sites?.map((site) => ({ host: site.host, match: site.match })) ?? [],
@@ -1598,8 +1879,57 @@ export function VaultEditForm({
     setPassphrase("");
     setSudoPassword("");
   };
+  const addApiHost = (raw: string): boolean => {
+    const res = validateApiKeyHostEntry(raw, apiHosts);
+    if (!res.ok) {
+      setApiHostError(res.error);
+      return false;
+    }
+    setApiHosts((prev) => [...prev, res.host]);
+    setApiHostsTouched(true);
+    setPendingApiSite("");
+    setApiHostError(undefined);
+    setFieldError(undefined);
+    return true;
+  };
+  const removeApiHost = (host: string) => {
+    setApiHosts((prev) => prev.filter((entry) => entry !== host));
+    setApiHostsTouched(true);
+    setApiHostError(undefined);
+    setFieldError(undefined);
+  };
+  const restoreDefaultApiHosts = () => {
+    if (!knownApiService) return;
+    const missing = knownApiService.hosts.filter(
+      (host) => !apiHosts.includes(host),
+    );
+    if (missing.length === 0) return;
+    if (apiHosts.length + missing.length > VAULT_API_KEY_HOSTS_MAX) {
+      setApiHostError(VAULT_API_KEY_HOSTS_LIMIT_ERROR);
+      return;
+    }
+    setApiHosts((prev) => [...missing, ...prev]);
+    setApiHostsTouched(true);
+    setApiHostError(undefined);
+    setFieldError(undefined);
+  };
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    let finalApiHosts = apiHosts;
+    let finalApiHostsTouched = apiHostsTouched;
+    if (item.type === "api_key" && pendingApiSite.trim() !== "") {
+      const res = validateApiKeyHostEntry(pendingApiSite, apiHosts);
+      if (!res.ok) {
+        setApiHostError(res.error);
+        return;
+      }
+      finalApiHosts = [...apiHosts, res.host];
+      finalApiHostsTouched = true;
+      setApiHosts(finalApiHosts);
+      setApiHostsTouched(true);
+      setPendingApiSite("");
+      setApiHostError(undefined);
+    }
     const draft:
       | VaultApiKeyDraft
       | VaultLoginDraft
@@ -1640,6 +1970,9 @@ export function VaultEditForm({
                 bots: botsValue,
                 expiry: expiryValue,
                 key,
+                ...(finalApiHostsTouched && finalApiHosts.length > 0
+                  ? { hosts: finalApiHosts }
+                  : {}),
               }
             : item.type === "login"
               ? {
@@ -1692,7 +2025,12 @@ export function VaultEditForm({
               hosts: payload.fields.hosts ?? null,
               sudoUsesSshPassword: payload.fields.sudoUsesSshPassword ?? null,
             }
-          : payload.fields;
+          : item.type === "api_key" && finalApiHostsTouched
+            ? {
+                ...payload.fields,
+                hosts: finalApiHosts.length > 0 ? finalApiHosts : null,
+              }
+            : payload.fields;
     setFieldError(undefined);
     void run(clearSecrets, () =>
       client.vaultUpdate({
@@ -1813,10 +2151,28 @@ export function VaultEditForm({
             bots: botsValue,
             expiry: expiryValue,
             key,
+            ...(apiHostsTouched && apiHosts.length > 0
+              ? { hosts: apiHosts }
+              : {}),
           }}
           set={(patch) => {
             if (patch.key !== undefined) setKey(patch.key);
           }}
+          mode="edit"
+          hosts={apiHosts}
+          serviceName={knownApiService?.name}
+          defaultHosts={knownApiService?.hosts}
+          pendingSite={pendingApiSite}
+          hostError={apiHostError}
+          onPendingSiteChange={(value) => {
+            setPendingApiSite(value);
+            if (apiHostError !== undefined) setApiHostError(undefined);
+          }}
+          onAddHost={addApiHost}
+          onRemoveHost={removeApiHost}
+          onRestoreDefaults={
+            knownApiService !== undefined ? restoreDefaultApiHosts : undefined
+          }
           disabled={busy}
         />
       ) : item.type === "login" ? (

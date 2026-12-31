@@ -701,6 +701,7 @@ export function wireSecrets(deps: WireSecretsDeps): WireSecrets {
     logger,
     ownsDevice: (userId, deviceId) =>
       ownedDevice(userId, deviceId)?.owned === true,
+    onSecretPolicyChanged: (userId) => approvals.clearJudgeCacheForUser(userId),
     now,
   });
   const secrets = createSecrets({

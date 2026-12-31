@@ -7,6 +7,7 @@ import {
   SECRET_VALUE_MAX,
   SecretHandle,
   SecretHost,
+  VaultHostInput,
 } from "./secret-primitives.ts";
 
 /*
@@ -361,8 +362,8 @@ export const VaultItemFields = z.object({
   name: ItemName,
   /** `api_key`: a `VAULT_SERVICES` id. */
   service: VaultServiceId.optional(),
-  /** `api_key` / `ssh_key` / `sudo`: where the credential may go. Required for `custom` API keys; optional allowlist for `ssh_key` and SSH-enabled `sudo` items. */
-  hosts: z.array(SecretHost).min(1).max(16).optional(),
+  /** `api_key` / `ssh_key` / `sudo`: where the credential may go. Optional explicit host allowlist for API keys, SSH keys, and SSH-enabled sudo items. */
+  hosts: z.array(VaultHostInput).min(1).max(16).optional(),
   /** `api_key`: the env name for use as is. Defaults to the service's. */
   envName: VaultEnvName.optional(),
   /** `login`: where it may be filled. `passkey`: the Hub sets it from the `rpId`. */
@@ -385,10 +386,10 @@ export const VaultItemFields = z.object({
 });
 export type VaultItemFields = z.infer<typeof VaultItemFields>;
 
-/** Editable metadata fields for `vault.update`; `null` clears optional restrictions. */
+/** Editable metadata fields for `vault.update`; `null` or `[]` clears optional restrictions. */
 export const VaultItemUpdateFields = VaultItemFields.partial().extend({
-  /** `null` clears host restrictions on an edit (absent keeps existing hosts). */
-  hosts: z.array(SecretHost).min(1).max(16).nullable().optional(),
+  /** `null` or `[]` clears host restrictions on an edit (absent keeps existing hosts). */
+  hosts: z.array(VaultHostInput).max(16).nullable().optional(),
   /** `null` clears device binding when moving a `sudo` item to SSH-only. */
   device: DeviceId.nullable().optional(),
   /** `null` clears linked SSH credential on a `sudo` item. */
@@ -404,6 +405,8 @@ export type VaultItemUpdateFields = z.infer<typeof VaultItemUpdateFields>;
 export const VaultItem = VaultItemFields.extend({
   id: SecretHandle,
   type: VaultItemType,
+  /** Stored/emitted hosts are always canonical `SecretHost` entries (omitted when empty). */
+  hosts: z.array(SecretHost).min(1).max(16).optional(),
   bots: VaultBots,
   status: z.enum(["active", "revoked"]),
   source: VaultItemSource,

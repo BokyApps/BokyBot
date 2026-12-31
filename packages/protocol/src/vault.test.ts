@@ -8,11 +8,13 @@ import {
   HubToNode,
   type MethodTable,
   NodeToHub,
+  parseApiKeyHost,
   SecretRequest,
   SshUsername,
   VAULT_SERVICES,
   VaultEnvName,
   VaultItem,
+  VaultItemUpdateFields,
   VaultRequestForm,
   VaultSite,
   VaultValues,
@@ -398,5 +400,96 @@ describe("sites and request cards", () => {
     expect(purge.safeParse({ confirm: "PURGE" }).success).toBe(true);
     expect(purge.safeParse({ confirm: "purge" }).success).toBe(false);
     expect(purge.safeParse({}).success).toBe(false);
+  });
+
+  test("parseApiKeyHost normalizes bare hosts and https URLs and fails closed on unsafe inputs", () => {
+    expect(parseApiKeyHost("api.tavily.com")).toEqual({
+      ok: true,
+      host: "api.tavily.com",
+    });
+    expect(parseApiKeyHost("  API.Tavily.COM.:443  ")).toEqual({
+      ok: true,
+      host: "api.tavily.com",
+    });
+    expect(parseApiKeyHost("api.example.com:8443")).toEqual({
+      ok: true,
+      host: "api.example.com:8443",
+    });
+    expect(parseApiKeyHost("https://OceanOfPDF.com/book/123?q=1#top")).toEqual({
+      ok: true,
+      host: "oceanofpdf.com",
+    });
+    expect(parseApiKeyHost("HTTPS://API.Example.Org:8443/v1")).toEqual({
+      ok: true,
+      host: "api.example.org:8443",
+    });
+
+    for (const bad of [
+      "",
+      "   ",
+      "http://api.example.com",
+      "ftp://api.example.com",
+      "javascript:alert(1)",
+      "https://user:pass@api.example.com",
+      "*.example.com",
+      "https://*.example.com",
+      "127.0.0.1",
+      "10.0.0.1",
+      "169.254.169.254",
+      "192.168.1.1",
+      "172.16.0.1",
+      "8.8.8.8",
+      "0.0.0.0",
+      "0x7f.1",
+      "2130706433",
+      "0177.0.0.1",
+      "https://127.0.0.1/admin",
+      "https://169.254.169.254/latest/meta-data",
+      "[::1]",
+      "https://[::1]/x",
+      "[fe80::1]",
+      "[fd00:ec2::254]",
+      "localhost",
+      "api.localhost",
+      "https://localhost/v1",
+      "printer.local",
+      "foo.localdomain",
+      "metadata.google.internal",
+      "metadata.goog",
+      "router.home.arpa",
+      "intranet",
+      "api.example.com/path",
+      "api.example.com?q=1",
+      "api.example.com:0",
+      "api.example.com:65536",
+      "api.example.com:",
+      "bad host.com",
+      "api.example.com\r\nX-Evil: 1",
+    ]) {
+      expect(parseApiKeyHost(bad).ok).toBe(false);
+    }
+  });
+
+  test("VaultItemUpdateFields accepts null, empty array, and https URLs while VaultItem enforces canonical SecretHost", () => {
+    expect(VaultItemUpdateFields.safeParse({ hosts: null }).success).toBe(true);
+    expect(VaultItemUpdateFields.safeParse({ hosts: [] }).success).toBe(true);
+    expect(
+      VaultItemUpdateFields.safeParse({
+        hosts: ["https://api.example.com/v1", "api.tavily.com"],
+      }).success,
+    ).toBe(true);
+    expect(
+      VaultItemUpdateFields.safeParse({ hosts: ["http://evil.example"] })
+        .success,
+    ).toBe(false);
+    expect(
+      VaultItemUpdateFields.safeParse({ hosts: ["*.example.com"] }).success,
+    ).toBe(false);
+    expect(
+      VaultItem.safeParse({
+        ...f.vaultItem,
+        hosts: ["https://api.example.com"],
+      }).success,
+    ).toBe(false);
   });
 });

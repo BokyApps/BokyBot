@@ -651,4 +651,115 @@ describe("SV-11 review: a name, a key and an edit, end to end", () => {
     );
     storage.close();
   });
+
+  test("removing a host binding takes effect immediately on secret_http_request while remaining hosts still work", async () => {
+    const h = setupReal();
+    const key = "tvly-revoke-host-0123456789";
+    const item = h.add({
+      type: "api_key",
+      fields: { name: "Tavily", bots: "all" },
+      values: { type: "api_key", key },
+    });
+    // First-use approval binds oceanofpdf.com.
+    const boundRun = await h.run({
+      handle: item.id,
+      method: "GET",
+      path: "/search",
+      host: "oceanofpdf.com",
+    });
+    expect(boundRun.status).toBe("ok");
+    expect(h.asks).toHaveLength(1);
+    expect(h.list().find((i) => i.id === item.id)?.hosts).toEqual([
+      "api.tavily.com",
+      "oceanofpdf.com",
+    ]);
+
+    // Owner removes oceanofpdf.com in Settings -> Vault -> Edit.
+    const updated = h.call("vault.update", {
+      id: item.id,
+      fields: { name: "Tavily", bots: "all", hosts: ["api.tavily.com"] },
+      values: { type: "api_key", key },
+    }).item as VaultItem;
+    expect(updated.hosts).toEqual(["api.tavily.com"]);
+
+    // Removed host is immediately treated as unbound (prompts again, and deny sends nothing).
+    h.answer({ decision: "deny", reason: "user removed this site" });
+    const blocked = await h.run({
+      handle: item.id,
+      method: "GET",
+      path: "/search",
+      host: "oceanofpdf.com",
+    });
+    expect(blocked.error?.code).toBe("denied");
+    expect(h.asks).toHaveLength(2);
+    expect(h.fetched).toHaveLength(1);
+
+    // Remaining bound host (api.tavily.com) still works with zero prompt.
+    const allowed = await h.run({
+      handle: item.id,
+      method: "POST",
+      path: "/search",
+      host: "api.tavily.com",
+    });
+    expect(allowed.status).toBe("ok");
+    expect(h.asks).toHaveLength(2);
+    expect(h.fetched).toHaveLength(2);
+  });
+
+  test("pre-bound hosts on a custom key work immediately without a first-use prompt", async () => {
+    const h = setupReal();
+    const item = h.add({
+      type: "api_key",
+      fields: {
+        name: "My Books API",
+        bots: "all",
+        hosts: ["https://API.Books.Example/v1"],
+      },
+      values: { type: "api_key", key: "custom-prebound-0123456789" },
+    });
+    expect(item.hosts).toEqual(["api.books.example"]);
+
+    const out = await h.run({
+      handle: item.id,
+      method: "GET",
+      path: "/v1/items",
+      host: "api.books.example",
+    });
+    expect(out.status).toBe("ok");
+    expect(h.asks).toHaveLength(0);
+    expect(h.fetched).toHaveLength(1);
+  });
+
+  test("editing host bindings while an approval card is waiting invalidates the stale card", async () => {
+    const h = setupReal();
+    const key = "custom-race-key-0123456789";
+    const item = h.add({
+      type: "api_key",
+      fields: {
+        name: "Race Key",
+        bots: "all",
+        hosts: ["api.allowed.example"],
+      },
+      values: { type: "api_key", key },
+    });
+    h.whileAsking(() => {
+      h.call("vault.update", {
+        id: item.id,
+        fields: { hosts: null },
+        values: { type: "api_key", key },
+      });
+    });
+    const out = await h.run({
+      handle: item.id,
+      method: "GET",
+      path: "/v1/data",
+      host: "api.other.example",
+    });
+    expect(out.error?.code).toBe("unknown_handle");
+    expect(out.output).toContain(
+      "the key changed while the card was waiting; ask again",
+    );
+    expect(h.fetched).toHaveLength(0);
+    expect(h.list().find((i) => i.id === item.id)?.hosts).toBeUndefined();
+  });
 });
