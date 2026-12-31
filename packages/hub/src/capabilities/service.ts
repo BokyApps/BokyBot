@@ -34,7 +34,9 @@ import type { Storage } from "../storage/index.ts";
 import { clipOutput, type HubTool, toolError } from "../tools/types.ts";
 import type { SearchBackend } from "../tools/web/search.ts";
 import type { VaultItems } from "../vault-items/index.ts";
+import { antigravityMediaAdapter } from "./antigravity.ts";
 import { claudeSearchAdapter } from "./claude.ts";
+import { codexMediaAdapter } from "./codex.ts";
 import { audioAttachment, isPublicHttpUrl } from "./http.ts";
 import { openAiCapabilityAdapters } from "./openai-compatible.ts";
 import {
@@ -57,10 +59,14 @@ import {
   effectiveCapability,
 } from "./registry.ts";
 import {
+  type AntigravityMedia,
+  type AntigravityMediaRunInput,
   brainOffers,
   builtinOffers,
   type CapabilitySourceAdapter,
   type ClaudeRunInput,
+  type CodexMedia,
+  type CodexMediaRunInput,
   capabilityHints,
   capabilityVaultKeys,
   FREE_WEB_SEARCH_BUILTIN_ID,
@@ -99,6 +105,10 @@ export interface CapabilitySourcesOptions {
   grokRun?: (input: GrokRunInput) => Promise<string>;
   grokMediaRun?: (input: GrokMediaRunInput) => Promise<GrokMedia>;
   claudeRun?: (input: ClaudeRunInput) => Promise<string>;
+  antigravityMediaRun?: (
+    input: AntigravityMediaRunInput,
+  ) => Promise<AntigravityMedia>;
+  codexMediaRun?: (input: CodexMediaRunInput) => Promise<CodexMedia>;
   vaultItems?: Pick<VaultItems, "list" | "resolveForBot" | "resolveForOwner">;
   recipes?: readonly RecipeEntry[] | (() => readonly RecipeEntry[]);
   reportRecipeUse?: (recipeId: string, result: CapabilityResult) => void;
@@ -310,6 +320,19 @@ export function createCapabilities(options: {
       if (!sources?.grokMediaRun)
         return { error: "Grok image generation is not available on this Hub" };
       adapter = grokMediaAdapter({ slot, run: sources.grokMediaRun });
+    } else if (brain.runtimeId === "antigravity" && slot === "image") {
+      if (!sources?.antigravityMediaRun)
+        return {
+          error: "Antigravity image generation is not available on this Hub",
+        };
+      adapter = antigravityMediaAdapter({
+        slot,
+        run: sources.antigravityMediaRun,
+      });
+    } else if (brain.runtimeId === "codex" && slot === "image") {
+      if (!sources?.codexMediaRun)
+        return { error: "Codex image generation is not available on this Hub" };
+      adapter = codexMediaAdapter({ slot, run: sources.codexMediaRun });
     } else if (brain.runtimeId === "claude-code" && slot === "web_search") {
       if (!sources?.claudeRun)
         return { error: "Claude Code search is not available on this Hub" };

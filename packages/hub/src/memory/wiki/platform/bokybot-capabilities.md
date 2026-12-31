@@ -1,7 +1,7 @@
 ---
 title: "Capabilities"
 summary: "How to give each capability a brain, a subscription, a vault key or a recipe, and what a bot does when one is missing"
-updated: "2026-12-23"
+updated: "2026-12-31"
 sources: []
 ---
 # Capabilities
@@ -36,17 +36,18 @@ Each slot has one select. The choices are grouped:
 
 - **Built-in (free)** — Hub-provided keyless services such as **Free web search (no API key)**,
   ready with zero setup for models without native web search.
-- **Your brains** — a signed-in harness. Grok adds **Image generation**, **X search** and
-  optional **Web search** through your SuperGrok / X Premium subscription (signing in to Grok
-  auto-wires **X search** and **Image generation** only, never general **Web search**), and
-  Claude Code adds optional **Web search** through its own web search tool and your Claude
-  subscription. The label says which account and subscription it is.
+- **Your brains** — a signed-in harness. **Antigravity** and **Codex** add **Image generation**
+  through your signed-in account, **Grok** adds **Image generation**, **X search** and optional
+  **Web search** through your SuperGrok / X Premium subscription (signing in to Grok auto-wires
+  **X search** and **Image generation** only, never general **Web search**), and **Claude Code**
+  adds optional **Web search** through its own web search tool and your Claude subscription. The
+  label says which account and subscription it is.
   Grok cannot make video for you: its command-line tool has no text-to-video tool, only one that
   starts from a picture.
-- **Vault keys** — an API key from the Secret Vault, one group per key (for example
-  `NanoGPT key "Work"`). Inside it are the key itself plus every recipe that runs with it, such
-  as **NanoGPT images**. A Tavily, Brave or Exa key adds web search; an OpenAI, NanoGPT, Groq,
-  Google AI or ElevenLabs key adds the slots it can serve.
+- **API (from Vault)** — pick this option to open a dedicated Vault API key picker for that
+  capability without cluttering the main dropdown with unrelated keys. Inside it are your
+  ready-to-use Vault keys and recipes (such as OpenAI, xAI, Tavily, Brave, Exa, NanoGPT, Groq,
+  Google AI, or ElevenLabs), plus any custom Vault keys you can ask Boss to set up.
 - **Providers** — an API provider you added yourself. This is the same list as before.
 
 There is no endpoint, header, base URL or key field. Choose the source, choose a model only when
@@ -93,14 +94,14 @@ Boss to fix it."
 ### Set up a service from this screen
 
 Keys for services BokyBot already knows (NanoGPT, OpenAI, Google AI, ElevenLabs, Tavily and the
-others) offer what they can do straight away, from the built-in recipes. For a key BokyBot
-doesn't know (an "Other" key such as Replicate), the select offers an entry such as
-**Set up Replicate for video generation…** under each capability. Picking it does not save
-anything: Settings closes, Boss's main chat opens and the message is already typed — "Set up
-my Replicate key for video generation." You can edit it and press Send, or ignore it. The **Ask Boss to add a service…**
-button beside the Capabilities heading starts the same kind of draft for a service you have
-not added yet. Boss does the rest: it reads the provider's docs, builds and tests the recipe,
-and saves it when the test passes.
+others) offer what they can do straight away under **API (from Vault)**, from the built-in
+recipes. For a key BokyBot doesn't know (an "Other" key such as Replicate), choose **API (from
+Vault)** and pick that key under **Set up another vault key with Boss**, then click **Set up
+… with Boss…**. That does not save anything: Settings closes, Boss's main chat opens and the
+message is already typed — "Set up my Replicate key for video generation." You can edit it and
+press Send, or ignore it. The **Ask Boss to add a service…** button beside the Capabilities
+heading starts the same kind of draft for a service you have not added yet. Boss does the rest:
+it reads the provider's docs, builds and tests the recipe, and saves it when the test passes.
 
 ### Ask Boss to set up a service
 
@@ -135,12 +136,15 @@ Built-in services are files and are always available, so they are not listed the
 ## What each source does
 
 - **A brain** spends your own signed-in subscription. A subscription brain serves only the Hub
-  owner's own bots that are not shared with anyone else. Grok image generation runs the Grok CLI in that
-  account's own home with only its image tool allowed; the picture it saves is kept as an
-  attachment in the chat. Grok search runs the same CLI with only a search tool allowed. Claude
-  Code search runs the Claude Code CLI there with only its own web search tool; it answers in
-  text, so the results are a best effort and a link is only shown when it is a real `http` or
-  `https` address.
+  owner's own bots that are not shared with anyone else. Antigravity image generation runs the
+  sandboxed Antigravity CLI in that account's profile using its built-in image generator and cleans
+  up temporary conversation artifacts afterwards. Codex image generation runs an ephemeral,
+  read-only `codex app-server` turn with tool execution disabled and reads the generated image
+  safely. Grok image generation runs the Grok CLI in that account's own home with only its image
+  tool allowed; the picture it saves is kept as an attachment in the chat. Grok search runs the
+  same CLI with only a search tool allowed. Claude Code search runs the Claude Code CLI there
+  with only its own web search tool; it answers in text, so the results are a best effort and a
+  link is only shown when it is a real `http` or `https` address.
 - **A vault key** stays in the Secret Vault. The Hub reads it only for the call and sends it only
   to the service's own host (for a recipe, only to the hosts that key is already allowed to reach).
   A bot must be on the key's **allowed bots** list (all of your bots by default). The item's status

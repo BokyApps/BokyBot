@@ -23,6 +23,13 @@ const providers = await registry.list([
 const brains: CapabilityOffer[] = [
   {
     slot: "image",
+    source: { kind: "brain", brainId: "harness:antigravity:default" },
+    label: "Antigravity · Google sub",
+    providerName: "Antigravity · Google sub",
+    models: ["default"],
+  },
+  {
+    slot: "image",
     source: { kind: "brain", brainId: "harness:codex:default" },
     label: "Codex · ChatGPT sub",
     providerName: "Codex · ChatGPT sub",

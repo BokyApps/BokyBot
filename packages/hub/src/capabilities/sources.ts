@@ -71,6 +71,8 @@ const RUNTIME_NAMES: Readonly<Record<string, string>> = {
 export const GROK_DEFAULT_MODEL = "default";
 export const GROK_MEDIA_MODEL = "default";
 export const CLAUDE_DEFAULT_MODEL = "default";
+export const ANTIGRAVITY_MEDIA_MODEL = "default";
+export const CODEX_MEDIA_MODEL = "default";
 export const FREE_WEB_SEARCH_BUILTIN_ID = "free_web_search" as const;
 export const FREE_WEB_SEARCH_MODEL = "default";
 export const FREE_WEB_SEARCH_LABEL = "Free web search (no API key)";
@@ -148,15 +150,37 @@ export function brainOffers(brains: readonly BrainView[]): CapabilityOffer[] {
   const offers: CapabilityOffer[] = [];
   for (const brain of brains) {
     if (brain.ref.kind !== "harness" || !brain.ready) continue;
-    const isClaude = brain.ref.runtimeId === "claude-code";
-    if (!isClaude && brain.ref.runtimeId !== "grok") continue;
-    const label = cleanUntrusted(
-      `${brain.label} · ${isClaude ? "Claude sub" : "SuperGrok sub"}`,
-    ).slice(0, LIMITS.name);
-    const slots: readonly CapabilitySlot[] = isClaude
-      ? ["web_search"]
-      : ["x_search", "web_search", "image"];
-    const model = isClaude ? CLAUDE_DEFAULT_MODEL : GROK_DEFAULT_MODEL;
+    let suffix: string;
+    let slots: readonly CapabilitySlot[];
+    let model: string;
+    switch (brain.ref.runtimeId) {
+      case "claude-code":
+        suffix = "Claude sub";
+        slots = ["web_search"];
+        model = CLAUDE_DEFAULT_MODEL;
+        break;
+      case "grok":
+        suffix = "SuperGrok sub";
+        slots = ["x_search", "web_search", "image"];
+        model = GROK_DEFAULT_MODEL;
+        break;
+      case "antigravity":
+        suffix = "Google sub";
+        slots = ["image"];
+        model = ANTIGRAVITY_MEDIA_MODEL;
+        break;
+      case "codex":
+        suffix = brain.authMode === "api-key" ? "API key" : "ChatGPT sub";
+        slots = ["image"];
+        model = CODEX_MEDIA_MODEL;
+        break;
+      default:
+        continue;
+    }
+    const label = cleanUntrusted(`${brain.label} · ${suffix}`).slice(
+      0,
+      LIMITS.name,
+    );
     for (const slot of slots)
       offers.push({
         slot,
@@ -214,7 +238,7 @@ const HINTS: Readonly<Record<CapabilitySlot, string>> = {
   stt: "Speech needs an xAI API key in the vault (your Grok subscription doesn't include speech in the CLI). An OpenAI key also works.",
   tts: "Speech needs an xAI API key in the vault (your Grok subscription doesn't include speech in the CLI). An OpenAI key also works.",
   image:
-    "Sign in to Grok, or add an OpenAI or xAI key to the vault, to generate images.",
+    "Sign in to Antigravity, Codex, or Grok, or add an OpenAI or xAI key to the vault, to generate images.",
   video:
     "Add an xAI key to the vault to generate video. Grok's CLI has no text-to-video tool.",
   x_search: "Sign in to Grok or add an xAI key to the vault to search X.",
@@ -304,6 +328,10 @@ export interface GrokMedia {
   bytes: Uint8Array;
   mediaType: AttachmentMediaType;
 }
+export type AntigravityMediaRunInput = GrokMediaRunInput;
+export type AntigravityMedia = GrokMedia;
+export type CodexMediaRunInput = GrokMediaRunInput;
+export type CodexMedia = GrokMedia;
 
 export function brainSourceAdapter(options: {
   slot: CapabilitySlot;

@@ -68,6 +68,7 @@ export interface WireRuntimes {
   login: RuntimeLoginService;
   isolation: AccountIsolation;
   brains: ReturnType<typeof createBrains>;
+  codexAuth: () => CodexAuthMode;
   claudeCode: ReturnType<typeof claudeCodeRuntime>;
   codex: ReturnType<typeof codexRuntime>;
   grok: ReturnType<typeof grokRuntime>;
@@ -482,6 +483,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     login,
     isolation,
     brains,
+    codexAuth,
     claudeCode,
     codex,
     grok,
