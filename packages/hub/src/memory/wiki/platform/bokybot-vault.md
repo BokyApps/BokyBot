@@ -79,8 +79,12 @@ section).
     files from the bot's isolated scratch folder), and `saveTo` to save binary or large responses
     safely into the bot's isolated Hub scratch folder (bounded size, symlink/traversal fail-closed,
     refused if the response echoes any secret, externally tainted) for sharing via `send_file`.
-    The first time a key is sent to a site it has not used, the person is always asked once
-    (even in Sandboxed or Yolo mode) and BokyBot remembers only that site; a refusal sends nothing.
+    Known-service keys with canonical catalog hosts (such as Tavily, Exa, Brave, or GitHub) are
+    hard-locked to their official API host(s): attempting to send one to an unrelated website
+    returns `catalog_host_locked` immediately with **no approval card** (use `web_fetch` for public
+    web pages instead). For custom keys without a catalog host, the first time a key is sent to a
+    site it has not used, the person is always asked once (even in Sandboxed or Yolo mode) and
+    BokyBot remembers only that site; a refusal sends nothing.
     The approval belongs to the key it was raised for: if the key is changed while the card
     is open, the yes binds and sends nothing and you are told to ask again. A routine can't
     approve a new site, so ask the person in a conversation first.

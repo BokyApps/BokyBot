@@ -201,6 +201,39 @@ up there in a new chat.
   - **Swarm control:** **Allow swarm** on each brain card controls whether background tasks on
     that brain may spawn multiple parallel subagents or at most one focused worker.
 
+## Built-in API-brain harness (NanoGPT, OpenRouter, Vercel, Anthropic, OpenAI, Gemini)
+
+Bots running directly on metered API brains share a full built-in agent harness designed for
+long multi-step reliability, low token cost, and high prompt-cache hit rates:
+
+- **Dynamic model-aware budgets:** Reads live context-window and max-output limits from each
+  provider's `/models` catalog (with conservative family fallbacks instead of a fixed 32K
+  ceiling or 4K Anthropic output cap), reserves serialized tool schemas and output headroom,
+  anchors `max_tokens` to provider-reported usage, and refits cleanly on overflow or model switch.
+- **Cache-stable two-stage compaction:** Keeps the system prompt and message prefix byte-identical
+  below an 85% high-water mark (including run-scoped deterministic untrusted fences so live tool
+  outputs match cross-turn rehydrated history for KV prompt caching). When compaction triggers, it
+  drops oldest complete prior-turn chat units first before shortening older *already-read* tool
+  outputs with informative JSON stubs, and never elides the newest unread tool batch.
+- **Higher split step budgets, doom-loop protection, and graceful wrap-up:** Defaults to **40
+  tool rounds** in normal chat and **120** inside background tasks, detects repeated or alternating
+  tool loops, injects a wrap-up warning near the limit, runs a `toolChoice: "none"` synthesis
+  turn (keeping tool definitions intact so caches stay warm), and retries once on empty answers.
+- **Malformed tool-call recovery:** Returns structured error feedback for truncated/invalid JSON
+  tool arguments instead of aborting the run, skips subsequent write calls in the same batch, and
+  deterministically disambiguates duplicate call IDs.
+- **Provider-native multi-turn reasoning replay:** Preserves pre-tool assistant text and
+  provider-native reasoning (`reasoning_content`, `reasoning_details`, Anthropic signed `thinking`
+  / `redacted_thinking`, Gemini `extra_content` / `thought_signature`, and OpenAI Responses
+  reasoning items) across active tool rounds, scrubbing secrets and stripping incompatible blocks
+  on model or protocol fallback.
+- **Failed-run rehydration:** Rehydrates completed tool batches (and flags unfinished calls) from
+  failed or stopped runs on the next user turn, merging taint fail-closed before any content.
+- **Prompt clarity & default recommended tools:** Generates a concise `## Choosing a tool` guide
+  only for tools actually offered to the bot (plus parallel read-batching guidance and UTC date).
+  New custom bots default to recommended tools (`COMMON_TOOLS` + `web_search` + `web_fetch` where
+  available), and **Settings > Bots > Tools** offers a one-click **Add recommended tools** button.
+
 ## Pre-output fallback, self-healing retries, and Backup Brain failover
 
 - **Pre-output API fallback:** Before any output token is emitted, an API run can make up to
