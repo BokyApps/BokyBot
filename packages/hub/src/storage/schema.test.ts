@@ -176,6 +176,7 @@ describe("child rows are tied to their parent's user by composite foreign keys (
   const { db } = memoryStorage();
   const composite: [string, string[], string][] = [
     ["device_shares", ["device_id", "user_id"], "devices"],
+    ["device_pending_updates", ["device_id", "user_id"], "devices"],
     ["messages", ["conversation_id", "user_id"], "conversations"],
     [
       "conversation_participant_bots",

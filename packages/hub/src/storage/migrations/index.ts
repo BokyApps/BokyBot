@@ -51,6 +51,7 @@ import { v147WebSearchRouting } from "./v147_web_search_routing.ts";
 import { v148AntigravityConcurrency } from "./v148_antigravity_concurrency.ts";
 import { v149HistoryRetentionAndToolTelemetry } from "./v149_history_retention_and_tool_telemetry.ts";
 import { v150TaskCrashRecoveries } from "./v150_task_crash_recoveries.ts";
+import { v151DevicePendingUpdates } from "./v151_device_pending_updates.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -107,6 +108,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v148AntigravityConcurrency,
   v149HistoryRetentionAndToolTelemetry,
   v150TaskCrashRecoveries,
+  v151DevicePendingUpdates,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

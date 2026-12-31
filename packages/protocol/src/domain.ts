@@ -283,6 +283,12 @@ export const DeviceUpdateView = z.object({
   errorCode: DeviceUpdateErrorCode.optional(),
   updateId: NodeUpdateId.optional(),
   queuedAt: Timestamp.optional(),
+  /** Target release version recorded when queued (for status display), or null for rolling/unknown. */
+  targetVersion: UntrustedLabel.nullable().optional(),
+  /** Number of automatic reconnect update attempts made for the pending update. */
+  attemptCount: z.number().int().min(0).max(100).optional(),
+  /** True once automatic reconnect retries hit the safety cap and paused until pushed again. */
+  autoRetryExhausted: z.boolean().optional(),
   /** When `stage` last changed. */
   changedAt: Timestamp.optional(),
 });

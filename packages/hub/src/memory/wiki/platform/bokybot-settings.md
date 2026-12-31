@@ -1,7 +1,7 @@
 ---
 title: "Settings"
 summary: "The Settings sections, the overlay they open in, and where each control lives"
-updated: "2026-12-28"
+updated: "2026-12-31"
 sources: []
 ---
 # Settings
@@ -75,8 +75,7 @@ conversations. See [[bokybot-memory-and-wiki]].
 
 ## Devices
 
-The devices that have joined this Hub, their online state, the install panel with this Hub's
-commands and downloads, the "pair a device" login form and each device's settings: name, online state, revoke and delete (per-bot device access and approval modes live in **Security and Approvals**). The owner also manages folder roots
+The devices that have joined this Hub, their online state, **Push update to nodes** (which updates online nodes immediately and queues offline self-updatable nodes in SQLite so they automatically pull and apply the update on reconnect), the install panel with this Hub's commands and downloads, the "pair a device" login form and each device's settings: name, online state, revoke and delete (per-bot device access and approval modes live in **Security and Approvals**). The owner also manages folder roots
 here. See [[bokybot-devices-and-remote-agent]].
 
 ## Registry

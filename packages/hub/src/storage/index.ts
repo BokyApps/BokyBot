@@ -25,6 +25,11 @@ export {
   type VerifyMigrationsInDirOptions,
   verifyMigrationsInDir,
 } from "./db.ts";
+export type {
+  DevicePendingUpdate,
+  DevicePendingUpdatesRepo,
+  UpsertDevicePendingUpdate,
+} from "./device-pending-updates.ts";
 export type { DevicePatch, DevicesRepo, NewDevice } from "./devices.ts";
 export {
   isConstraintError,

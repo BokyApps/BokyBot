@@ -10,6 +10,7 @@ import { botDeviceApprovalModesRepo } from "./bot-device-approval-modes.ts";
 import { botsRepo } from "./bots.ts";
 import { conversationsRepo } from "./conversations.ts";
 import { type OpenDbOptions, openDb } from "./db.ts";
+import { devicePendingUpdatesRepo } from "./device-pending-updates.ts";
 import { devicesRepo } from "./devices.ts";
 import { eventsRepo } from "./events.ts";
 import { folderRootsRepo } from "./folder-roots.ts";
@@ -38,6 +39,7 @@ export interface Repos {
   users: ReturnType<typeof usersRepo>;
   uiPreferences: ReturnType<typeof uiPreferencesRepo>;
   devices: ReturnType<typeof devicesRepo>;
+  devicePendingUpdates: ReturnType<typeof devicePendingUpdatesRepo>;
   providers: ReturnType<typeof providersRepo>;
   modelPresets: ReturnType<typeof modelPresetsRepo>;
   recipes: ReturnType<typeof recipesRepo>;
@@ -77,6 +79,7 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
     users: usersRepo(db, opts.dir),
     uiPreferences: uiPreferencesRepo(db, now),
     devices: devicesRepo(db),
+    devicePendingUpdates: devicePendingUpdatesRepo(db),
     providers: providersRepo(db),
     modelPresets: modelPresetsRepo(db),
     recipes: recipesRepo(db, now),

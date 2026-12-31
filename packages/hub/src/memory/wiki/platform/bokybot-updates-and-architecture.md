@@ -1,7 +1,7 @@
 ---
 title: "Hub updates and deployment architecture"
 summary: "How BokyBot builds slim Hub images, runs pre-flight migration checks, snapshots rollbacks, streams live update progress, and ships decoupled node binaries"
-updated: "2026-12-23"
+updated: "2026-12-31"
 sources: []
 ---
 # Hub updates and deployment architecture
@@ -58,6 +58,12 @@ baked into the Hub container image:
   against its expected SHA-256 digest. Devices can fetch binaries directly from GitHub
   Releases or through the Hub's on-demand `/data/node-cache` proxy (`/install/node/...`),
   so nodes on restricted networks still update cleanly without bloating the Hub image.
+- **Persistent offline node update queue:** Triggering **Push update to nodes** from
+  **Settings > Devices** updates online outdated owned nodes immediately and stores durable
+  pending updates in SQLite (`device_pending_updates`) for offline self-updatable nodes.
+  Pending updates survive Hub restarts, auto-apply on reconnect once the node completes its
+  handshake, clear automatically if the node connects on the target version or newer, and
+  enforce a retry cap + cooldown so a failing node never enters an infinite update loop.
 
 ## Related
 
