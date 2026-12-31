@@ -55,6 +55,8 @@ interface BotRow {
   backup_brain: string | null;
   proactive: string | null;
   shared_devices: string | null;
+  allow_subtask_models: number | null;
+  allow_other_brains: number | null;
 }
 
 export type NewBot = Omit<Input<typeof Bot>, "id" | "userId"> & { id: BotId };
@@ -86,6 +88,8 @@ export type BotPatch = Patch<
   | "brain"
   | "backupBrain"
   | "proactive"
+  | "allowSubtaskModels"
+  | "allowOtherBrains"
 >;
 const MUTABLE = [
   "name",
@@ -114,6 +118,8 @@ const MUTABLE = [
   "brain",
   "backupBrain",
   "proactive",
+  "allowSubtaskModels",
+  "allowOtherBrains",
 ];
 
 const legacyBrain = (stored: unknown): unknown =>
@@ -144,6 +150,8 @@ const normalizeStoredBot = (b: Bot): Bot =>
     primary: b.primary ? true : undefined,
     sharedWith: b.sharedWith ?? [],
     sharedDevices: b.sharedDevices ? [...new Set(b.sharedDevices)] : undefined,
+    allowSubtaskModels: b.allowSubtaskModels ? true : undefined,
+    allowOtherBrains: b.allowOtherBrains ? true : undefined,
     brain: brainOf(b),
   }) as Bot;
 
@@ -190,11 +198,13 @@ export function botsRepo(
       backupBrain: j("backup_brain", r.backup_brain),
       proactive: j("proactive", r.proactive),
       sharedDevices: j("shared_devices", r.shared_devices) ?? undefined,
+      allowSubtaskModels: fromFlagBit(r.allow_subtask_models),
+      allowOtherBrains: fromFlagBit(r.allow_other_brains),
     }),
   );
 
   const qGet = db.query<BotRow, [string, string]>(
-    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices FROM bots WHERE id = ? AND user_id = ?`,
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices, allow_subtask_models, allow_other_brains FROM bots WHERE id = ? AND user_id = ?`,
   );
   const qOwnerOf = db.query<{ user_id: string }, [string]>(
     "SELECT user_id FROM bots WHERE id = ?",
@@ -205,21 +215,21 @@ export function botsRepo(
        visibility = ?, shared_with = ?, updated_at = ?, archived_at = ?, owner_read_since = ?,
        shared_memory = ?, safety_preset = ?, sandbox = ?, sandbox_migrated = ?,
        untrusted_model_ack = ?, reasoning_effort = ?, capabilities = ?, brain = ?,
-       backup_brain = ?, proactive = ?, shared_devices = ?
+       backup_brain = ?, proactive = ?, shared_devices = ?, allow_subtask_models = ?, allow_other_brains = ?
      WHERE id = ? AND user_id = ?`,
   );
   const qInsert = db.query<void, Bind[]>(
     `INSERT INTO bots (id, user_id, created_at, is_primary, name, avatar, instructions, personality, model, model_preset_id,
        tools, skills, allowed_devices, repos, visibility, shared_with, updated_at, archived_at, owner_read_since,
        shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, reasoning_effort, capabilities,
-       brain, backup_brain, proactive, shared_devices)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       brain, backup_brain, proactive, shared_devices, allow_subtask_models, allow_other_brains)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const qList = db.query<BotRow, [string, number]>(
-    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices FROM bots WHERE user_id = ? AND (? = 1 OR archived_at IS NULL) ORDER BY created_at, id`,
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices, allow_subtask_models, allow_other_brains FROM bots WHERE user_id = ? AND (? = 1 OR archived_at IS NULL) ORDER BY created_at, id`,
   );
   const qWithDevice = db.query<BotRow, [string, string, string]>(
-    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices FROM bots
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices, allow_subtask_models, allow_other_brains FROM bots
      WHERE instr(allowed_devices, ?) > 0 OR instr(sandbox, ?) > 0
        OR instr(COALESCE(shared_devices, ''), ?) > 0`,
   );
@@ -236,13 +246,13 @@ export function botsRepo(
     "INSERT INTO bot_order (user_id, bot_id, position) VALUES (?, ?, ?)",
   );
   const qGetVisible = db.query<BotRow, [string, string, number, string]>(
-    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices FROM bots
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices, allow_subtask_models, allow_other_brains FROM bots
      WHERE id = ? AND archived_at IS NULL AND (user_id = ? OR (? = 1 AND visibility = 'shared'
        AND EXISTS (SELECT 1 FROM users u WHERE u.id = bots.user_id AND u.disabled = 0)
        AND EXISTS (SELECT 1 FROM json_each(bots.shared_with) WHERE value = ?)))`,
   );
   const qListVisible = db.query<BotRow, [string, number, string]>(
-    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices FROM bots
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices, allow_subtask_models, allow_other_brains FROM bots
      WHERE archived_at IS NULL AND (user_id = ? OR (? = 1 AND visibility = 'shared'
        AND EXISTS (SELECT 1 FROM users u WHERE u.id = bots.user_id AND u.disabled = 0)
        AND EXISTS (SELECT 1 FROM json_each(bots.shared_with) WHERE value = ?)))
@@ -276,6 +286,8 @@ export function botsRepo(
     jsonOrNull(b.backupBrain),
     jsonOrNull(b.proactive),
     jsonOrNull(b.sharedDevices),
+    flagBit(b.allowSubtaskModels),
+    flagBit(b.allowOtherBrains),
   ];
 
   const get = (userId: UserId, id: BotId): Bot | null => {

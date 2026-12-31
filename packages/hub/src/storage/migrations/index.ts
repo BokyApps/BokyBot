@@ -56,6 +56,7 @@ import { v152MultiuserRuntimeAccounts } from "./v152_multiuser_runtime_accounts.
 import { v153ShareableBrains } from "./v153_shareable_brains.ts";
 import { v154BotSharedDevices } from "./v154_bot_shared_devices.ts";
 import { v155MultiUserRooms } from "./v155_multi_user_rooms.ts";
+import { v156BotSubtaskGuardrails } from "./v156_bot_subtask_guardrails.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -117,6 +118,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v153ShareableBrains,
   v154BotSharedDevices,
   v155MultiUserRooms,
+  v156BotSubtaskGuardrails,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

@@ -513,6 +513,15 @@ describe("zero-secret task brain discovery", () => {
 
     const payload = formatTaskBrainsToolPayload(brains, harnessBot);
     expect(payload.defaultBrain).toBe("Antigravity (gemini-4-neon:high)");
+    expect(payload.allowSubtaskModels).toBe(false);
+    expect(payload.allowOtherBrains).toBe(false);
+    const permissivePayload = formatTaskBrainsToolPayload(brains, {
+      ...harnessBot,
+      allowSubtaskModels: true,
+      allowOtherBrains: true,
+    });
+    expect(permissivePayload.allowSubtaskModels).toBe(true);
+    expect(permissivePayload.allowOtherBrains).toBe(true);
     const raw = JSON.stringify(payload);
     expect(raw).not.toContain("owner-secret@example.com");
     expect(raw).not.toContain("gemini-decision-2");

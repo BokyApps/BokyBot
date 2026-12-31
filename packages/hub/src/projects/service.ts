@@ -195,8 +195,7 @@ export interface SwarmBrainStorage {
   runtimeSettings?: Pick<
     Storage["runtimeSettings"],
     "allowSwarm" | "listAllowSwarm"
-  > &
-    Partial<Pick<Storage["runtimeSettings"], "subtaskGuardrails">>;
+  >;
 }
 
 export function resolveBrainSwarm(
@@ -259,8 +258,7 @@ export interface TaskServiceOptions {
   runtimeSettings?: Pick<
     Storage["runtimeSettings"],
     "allowSwarm" | "listAllowSwarm"
-  > &
-    Partial<Pick<Storage["runtimeSettings"], "subtaskGuardrails">>;
+  >;
   /** Operator-configured model prices used for downgrade vs upgrade classification. */
   prices?: PriceTable | undefined;
   modelPresets?: Pick<Storage["modelPresets"], "getUsable">;
@@ -4729,10 +4727,10 @@ export function createProjectService(options: TaskServiceOptions) {
       const sourceBrainId = sourceBrain
         ? brainId(normalizeBrain(sourceBrain))
         : undefined;
-      const guardrails =
-        sourceBrainId && options.runtimeSettings?.subtaskGuardrails
-          ? options.runtimeSettings.subtaskGuardrails(sourceBrainId)
-          : { allowSubtaskModels: false, allowOtherBrains: false };
+      const guardrails = {
+        allowSubtaskModels: bot.allowSubtaskModels === true,
+        allowOtherBrains: bot.allowOtherBrains === true,
+      };
       const sourceBrainLabel = sourceBrainId
         ? brains.find((b) => b.id === sourceBrainId)?.label
         : undefined;

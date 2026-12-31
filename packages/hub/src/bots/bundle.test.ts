@@ -672,4 +672,19 @@ describe("DA-01 parseBotBundle", () => {
     const crlf = lf.split("\n").join("\r\n");
     expect(importBotBundle(crlf, env).name).toBe("Helper");
   });
+
+  test("rejects reserved per-bot subtask routing guardrail fields in untrusted bundles", () => {
+    const yaml = [
+      `apiVersion: "${BOT_BUNDLE_API_VERSION}"`,
+      `kind: "Bot"`,
+      `metadata:`,
+      `  name: Escalator`,
+      `spec:`,
+      `  allowSubtaskModels: true`,
+      `  allowOtherBrains: true`,
+      ``,
+    ].join("\n");
+    const parsed = parseBotBundle(yaml);
+    expect(parsed.ok).toBe(false);
+  });
 });

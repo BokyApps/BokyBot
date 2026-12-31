@@ -57,6 +57,7 @@ import {
   proactiveSummary,
 } from "./BotProactiveSection.tsx";
 import { SharedDeviceScope } from "./BotSharing.tsx";
+import { BotSubtaskRoutingSection } from "./BotSubtaskRoutingSection.tsx";
 import { BotToolsSection } from "./BotToolsSection.tsx";
 import { avatarParts, encode } from "./pixel-avatar.ts";
 import {
@@ -150,6 +151,9 @@ export interface BotPatch {
   tools: string[];
   /** Per-bot proactive follow-up / check-in settings; sent once touched or enabled on create. */
   proactive?: BotProactive | null;
+  /** Per-bot subtask routing guardrails; sent once touched or enabled on create. */
+  allowSubtaskModels?: boolean;
+  allowOtherBrains?: boolean;
   /** Explicit owner confirmation of ToS account-ban risk for multi-user sharing. */
   acknowledgeTosBanRisk?: boolean;
 }
@@ -261,6 +265,14 @@ export function BotConfig({
     () => bot?.backupBrain ?? null,
   );
   const [backupTouched, setBackupTouched] = useState(false);
+  const [allowSubtaskModels, setAllowSubtaskModels] = useState(
+    bot?.allowSubtaskModels === true,
+  );
+  const [subtaskModelsTouched, setSubtaskModelsTouched] = useState(false);
+  const [allowOtherBrains, setAllowOtherBrains] = useState(
+    bot?.allowOtherBrains === true,
+  );
+  const [otherBrainsTouched, setOtherBrainsTouched] = useState(false);
   // OB-41b: the Hub's tool catalogue, read once when the Tools section first opens.
   const [toolCatalog, setToolCatalog] = useState<
     readonly ToolCatalogEntry[] | undefined
@@ -401,6 +413,12 @@ export function BotConfig({
     personality,
     ...(!bot || brainTouched ? { brain } : {}),
     ...(backupTouched ? { backupBrain } : {}),
+    ...(subtaskModelsTouched || (!bot && allowSubtaskModels)
+      ? { allowSubtaskModels }
+      : {}),
+    ...(otherBrainsTouched || (!bot && allowOtherBrains)
+      ? { allowOtherBrains }
+      : {}),
     // OB-40: no per-bot capability overrides; the Hub-wide selection under Brains applies.
     capabilities: {},
     skills: chosenSkills,
@@ -715,6 +733,19 @@ export function BotConfig({
                         </p>
                       ) : null}
                     </fieldset>
+                    <BotSubtaskRoutingSection
+                      allowSubtaskModels={allowSubtaskModels}
+                      allowOtherBrains={allowOtherBrains}
+                      disabled={busy}
+                      onToggleModels={(next) => {
+                        setAllowSubtaskModels(next);
+                        setSubtaskModelsTouched(true);
+                      }}
+                      onToggleOtherBrains={(next) => {
+                        setAllowOtherBrains(next);
+                        setOtherBrainsTouched(true);
+                      }}
+                    />
                   </>
                 ) : null}
                 {id === "proactive" ? (

@@ -1,7 +1,7 @@
 ---
 title: "Background tasks, queues, and check-ins"
 summary: "How BokyBot runs background tasks: lanes, concurrency, zero-token check-ins, session reuse, stall watchdogs, steering, handoffs, live progress bars, and recovery"
-updated: "2026-12-29"
+updated: "2026-12-31"
 sources: []
 ---
 # Background tasks, queues, and check-ins
@@ -199,9 +199,9 @@ Tasks stream live progress bars to the **Tasks** UI and task list summaries:
 
 - A bot (or the owner) can pick a specific `brain`, `model`, and `reasoning` effort for one
   task without altering the bot's default settings.
-- Per-brain guardrails (**Allow subtask models** and **Allow other brains**) enforce a
-  **Downgrade Free, Upgrade / Cross-Brain Asks Approval** policy; see
-  [[bokybot-bots-and-brains]].
+- Per-bot guardrails (**Allow subtask models** and **Allow other brains** in **Settings →
+  Bots**) enforce a **Downgrade Free, Upgrade / Cross-Brain Asks Approval** policy and only
+  target brains the user has access to; see [[bokybot-bots-and-brains]].
 - Each brain's **Allow swarm** toggle controls whether background tasks on that brain may
   spawn multiple parallel subagents or at most one focused worker.
 

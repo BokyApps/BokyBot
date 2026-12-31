@@ -445,6 +445,12 @@ export function BotsPanel({
         ...(patch.backupBrain !== undefined
           ? { backupBrain: patch.backupBrain }
           : {}),
+        ...(patch.allowSubtaskModels !== undefined
+          ? { allowSubtaskModels: patch.allowSubtaskModels }
+          : {}),
+        ...(patch.allowOtherBrains !== undefined
+          ? { allowOtherBrains: patch.allowOtherBrains }
+          : {}),
         // RA-24/OB-41b: every enabled tool, device and other alike.
         tools: patch.tools,
         ...(patch.proactive !== undefined

@@ -361,6 +361,20 @@ export function createBotManager(options: BotManagerOptions): {
     storage.audit.close(userId, id, { status, closedAt: ts });
   };
 
+  const auditSubtaskGuardrails = (
+    userId: UserId,
+    botId: BotId,
+    allowSubtaskModels: boolean,
+    allowOtherBrains: boolean,
+    at: number,
+  ) =>
+    auditDone(userId, at, {
+      kind: "bot.subtask_guardrails",
+      botId,
+      detail: { allowSubtaskModels, allowOtherBrains },
+      summary: `Updated subtask routing guardrails (models: ${allowSubtaskModels ? "on" : "off"}, other brains: ${allowOtherBrains ? "on" : "off"})`,
+    });
+
   const auditSandbox = (
     userId: UserId,
     botId: BotId,
@@ -1541,6 +1555,8 @@ export function createBotManager(options: BotManagerOptions): {
           if (
             choice?.enable ||
             backup?.enable ||
+            p.allowSubtaskModels === true ||
+            p.allowOtherBrains === true ||
             (p.sandbox !== undefined && widensSandbox(SANDBOXED, p.sandbox))
           ) {
             stepUp(conn);
@@ -1589,6 +1605,12 @@ export function createBotManager(options: BotManagerOptions): {
                 ? { brain: choice.brain }
                 : {}),
               ...(backup?.brain ? { backupBrain: backup.brain } : {}),
+              ...(p.allowSubtaskModels === true
+                ? { allowSubtaskModels: true }
+                : {}),
+              ...(p.allowOtherBrains === true
+                ? { allowOtherBrains: true }
+                : {}),
               createdAt: at,
               updatedAt: at,
             });
@@ -1622,6 +1644,18 @@ export function createBotManager(options: BotManagerOptions): {
           if (bot.visibility === "shared") introduce(bot);
           if (bot.sandbox.mode !== "sandboxed") {
             auditSandbox(userId, bot.id, SANDBOXED, bot.sandbox, at);
+          }
+          if (
+            bot.allowSubtaskModels === true ||
+            bot.allowOtherBrains === true
+          ) {
+            auditSubtaskGuardrails(
+              userId,
+              bot.id,
+              bot.allowSubtaskModels === true,
+              bot.allowOtherBrains === true,
+              at,
+            );
           }
           return { bot };
         },
@@ -1723,7 +1757,13 @@ export function createBotManager(options: BotManagerOptions): {
           const widening =
             fields.sandbox !== undefined &&
             widensSandbox(current.sandbox, fields.sandbox);
-          if (choice?.enable || backup?.enable || widening) stepUp(conn);
+          const widensGuardrails =
+            (fields.allowSubtaskModels === true &&
+              current.allowSubtaskModels !== true) ||
+            (fields.allowOtherBrains === true &&
+              current.allowOtherBrains !== true);
+          if (choice?.enable || backup?.enable || widening || widensGuardrails)
+            stepUp(conn);
           const {
             ownerCanRead,
             sharedMemory,
@@ -1913,6 +1953,20 @@ export function createBotManager(options: BotManagerOptions): {
                 b.id,
                 current.sandbox,
                 b.sandbox,
+                b.updatedAt,
+              );
+            }
+            if (
+              (current.allowSubtaskModels === true) !==
+                (b.allowSubtaskModels === true) ||
+              (current.allowOtherBrains === true) !==
+                (b.allowOtherBrains === true)
+            ) {
+              auditSubtaskGuardrails(
+                userId,
+                b.id,
+                b.allowSubtaskModels === true,
+                b.allowOtherBrains === true,
                 b.updatedAt,
               );
             }

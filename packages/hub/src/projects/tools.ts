@@ -306,13 +306,14 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
           return null;
         }
         const bots = service.listBotsForUser(ctx.userId);
+        const callerBot = bots.find((b) => b.id === ctx.bot.id) ?? ctx.bot;
         let targetBot: Bot;
         if (args.bot !== undefined) {
           const res = resolveBotRef(bots, args.bot);
           if (!res.ok) return null;
           targetBot = res.bot;
         } else {
-          targetBot = bots.find((b) => b.id === ctx.bot.id) ?? ctx.bot;
+          targetBot = callerBot;
         }
         const evaluated = await service.evaluateBrainOverrideGuardrail(
           ctx.userId,
@@ -325,7 +326,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               : {}),
           },
           args.title,
-          ctx.bot,
+          callerBot,
         );
         if (!evaluated.ok || !evaluated.guardrail) return null;
         if (evaluated.guardrail.action === "require_approval") {
@@ -345,13 +346,14 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
           true,
           async (args, actor) => {
             const bots = service.listBotsForUser(ctx.userId);
+            const callerBot = bots.find((b) => b.id === ctx.bot.id) ?? ctx.bot;
             let targetBot: Bot;
             if (args.bot !== undefined) {
               const res = resolveBotRef(bots, args.bot);
               if (!res.ok) return toolError("invalid_params", res.error);
               targetBot = res.bot;
             } else {
-              targetBot = bots.find((b) => b.id === ctx.bot.id) ?? ctx.bot;
+              targetBot = callerBot;
             }
             let scheduledAt: number | undefined;
             if (args.scheduledAt !== undefined) {
@@ -391,7 +393,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
                     : {}),
                 },
                 args.title,
-                ctx.bot,
+                callerBot,
               );
               if (!evaluated.ok) {
                 return toolError("invalid_params", evaluated.error);

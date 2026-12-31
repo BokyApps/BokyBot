@@ -7,6 +7,7 @@ import {
   type BrainAccountId,
   DeviceId,
   ErrorCode,
+  isBrainBudgetSpent,
   LIMITS,
   ManagedRuntimeId,
   normalizeBrain,
@@ -95,6 +96,7 @@ import {
   NO_AUDIO_INPUT,
 } from "../providers/audio.ts";
 import { brainAccess } from "../providers/brain-access.ts";
+import { brainBudgetOf } from "../providers/brain-spend.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { servedBotRunner } from "../proxy/served.ts";
 import { createLlmProxy } from "../proxy/service.ts";
@@ -309,6 +311,23 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         resolvePresetBrain,
         isApiModelEnabled: (u, providerId, model) => {
           const access = brainAccess(storage, u, providerId);
+          if (
+            access?.share &&
+            storage.brainShares &&
+            isBrainBudgetSpent(
+              brainBudgetOf(
+                { brainShares: storage.brainShares },
+                u,
+                access.share,
+                now(),
+              ),
+            )
+          ) {
+            return {
+              ok: false,
+              error: "Your spending limit on this shared brain is used up",
+            };
+          }
           return checkProviderModelEnabled(
             access?.share
               ? { enabled: true, models: access.models }

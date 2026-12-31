@@ -2262,3 +2262,74 @@ describe("Proactive & Follow-ups section", () => {
     expect(p2.updated[0]?.proactive).toBeNull();
   });
 });
+
+describe("Per-bot background task routing toggles in Brain section", () => {
+  afterEach(async () => {
+    await rtl.act(async () => rtl.cleanup());
+  });
+
+  test("renders Allow subtask models and Allow other brains in Brain section, defaults off, reflects saved values, and sends only touched fields", async () => {
+    const b = bot();
+    const { q, updated, save } = panel({
+      bots: [b],
+      editing: b.id,
+      open: ["brain"],
+    });
+
+    const modelsSwitch = q.getByRole("switch", {
+      name: /Allow subtask models/i,
+    });
+    const brainsSwitch = q.getByRole("switch", {
+      name: /Allow other brains/i,
+    });
+    expect(modelsSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(brainsSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(modelsSwitch.className).toContain("text-start");
+    expect(modelsSwitch.className).toContain("min-h-11");
+    expect(modelsSwitch.innerHTML).toContain("rtl:-translate-x-0.5");
+
+    // Saving without touching either toggle omits them from bot.update
+    await save();
+    expect(updated).toHaveLength(1);
+    expect("allowSubtaskModels" in (updated[0] ?? {})).toBe(false);
+    expect("allowOtherBrains" in (updated[0] ?? {})).toBe(false);
+
+    // Toggle both ON and save
+    await rtl.act(async () => rtl.cleanup());
+    const p2 = panel({ bots: [b], editing: b.id, open: ["brain"] });
+    const m2 = p2.q.getByRole("switch", { name: /Allow subtask models/i });
+    const br2 = p2.q.getByRole("switch", { name: /Allow other brains/i });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(m2);
+      rtl.fireEvent.click(br2);
+    });
+    expect(m2.getAttribute("aria-checked")).toBe("true");
+    expect(br2.getAttribute("aria-checked")).toBe("true");
+    expect(m2.innerHTML).toContain("rtl:-translate-x-6");
+    await p2.save();
+    expect(p2.updated[0]?.allowSubtaskModels).toBe(true);
+    expect(p2.updated[0]?.allowOtherBrains).toBe(true);
+
+    // Re-open bot with both flags persisted ON, then turn Allow other brains OFF
+    await rtl.act(async () => rtl.cleanup());
+    const enabledBot = bot({
+      allowSubtaskModels: true,
+      allowOtherBrains: true,
+    });
+    const p3 = panel({
+      bots: [enabledBot],
+      editing: enabledBot.id,
+      open: ["brain"],
+    });
+    const m3 = p3.q.getByRole("switch", { name: /Allow subtask models/i });
+    const br3 = p3.q.getByRole("switch", { name: /Allow other brains/i });
+    expect(m3.getAttribute("aria-checked")).toBe("true");
+    expect(br3.getAttribute("aria-checked")).toBe("true");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(br3);
+    });
+    await p3.save();
+    expect("allowSubtaskModels" in (p3.updated[0] ?? {})).toBe(false);
+    expect(p3.updated[0]?.allowOtherBrains).toBe(false);
+  });
+});

@@ -121,10 +121,6 @@ export const RuntimeAccountView = z.object({
   reason: z.string().max(240).optional(),
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm: z.boolean().optional(),
-  /** Whether subtasks on this brain may switch to bigger/unknown models without asking approval. */
-  allowSubtaskModels: z.boolean().optional(),
-  /** Whether subtasks on this brain may route to other brains without asking approval. */
-  allowOtherBrains: z.boolean().optional(),
 });
 export type RuntimeAccountView = z.infer<typeof RuntimeAccountView>;
 
@@ -211,10 +207,6 @@ export const BrainView = z.object({
   authMode: z.enum(["subscription", "api-key"]).optional(),
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm: z.boolean().optional(),
-  /** Whether subtasks on this brain may switch to bigger/unknown models without asking approval. */
-  allowSubtaskModels: z.boolean().optional(),
-  /** Whether subtasks on this brain may route to other brains without asking approval. */
-  allowOtherBrains: z.boolean().optional(),
   /** Set when another user shares this brain with the viewer, who can use it but not manage it. */
   sharedBy: BrainSharedBy.optional(),
 });

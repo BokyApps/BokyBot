@@ -72,10 +72,6 @@ export interface HarnessScanOptions {
     email: string | null,
   ): void;
   allowSwarm?(id: ManagedRuntimeId, accountId: string): boolean;
-  subtaskGuardrails?(
-    id: ManagedRuntimeId,
-    accountId: string,
-  ): { allowSubtaskModels: boolean; allowOtherBrains: boolean };
   dataDir: string;
   env: Readonly<Record<string, string | undefined>>;
   managed(
@@ -437,7 +433,6 @@ export function harnessScanner(options: HarnessScanOptions) {
                           : undefined;
             const email = status.account ?? null;
             options.accountStatus?.(id, a.id, email);
-            const guardrails = options.subtaskGuardrails?.(id, a.id);
             return {
               id: a.id,
               label: a.label || email || a.id,
@@ -448,12 +443,6 @@ export function harnessScanner(options: HarnessScanOptions) {
               ready: !reason,
               ...(reason ? { reason } : {}),
               ...(options.allowSwarm?.(id, a.id) ? { allowSwarm: true } : {}),
-              ...(guardrails?.allowSubtaskModels
-                ? { allowSubtaskModels: true }
-                : {}),
-              ...(guardrails?.allowOtherBrains
-                ? { allowOtherBrains: true }
-                : {}),
             };
           }),
         );

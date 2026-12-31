@@ -863,7 +863,7 @@ test("DF-25 preserves existing bots and attachments while adding unconfigured ca
     102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
     117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131,
     132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146,
-    147, 148, 149, 150, 151, 152, 153, 154, 155,
+    147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
   ]);
   expect(history().slice(0, 64)).toEqual(beforeHistory);
   expect(db.query("SELECT * FROM users").all()).toEqual(beforeUsers);
@@ -880,6 +880,8 @@ test("DF-25 preserves existing bots and attachments while adding unconfigured ca
     repos: null,
     proactive: null,
     shared_devices: null,
+    allow_subtask_models: null,
+    allow_other_brains: null,
     // SV-02 (version 83) offers `vault_list` to every bot, as 78 did the wiki tools.
     tools: '["shell","vault_list"]',
   });
@@ -944,7 +946,7 @@ test("DF-24 adds optional avatars without changing existing users and keeps them
     102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
     117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131,
     132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146,
-    147, 148, 149, 150, 151, 152, 153, 154, 155,
+    147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
   ]);
   expect(migrate(db).applied).toEqual([]);
   expect(
@@ -1046,7 +1048,7 @@ test("DF-49 upgrades every Hub with Claude Code off, even one with Claude Code b
     105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
     120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134,
     135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
-    150, 151, 152, 153, 154, 155,
+    150, 151, 152, 153, 154, 155, 156,
   ]);
   const settings = runtimeSettingsRepo(db);
   expect(settings.enabled("claude-code")).toBe(false);
@@ -1085,6 +1087,7 @@ test("OB-11 lets Grok have accounts and an owner switch, keeps every runtime row
     111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125,
     126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
     141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+    156,
   ]);
   expect(
     db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
@@ -1169,7 +1172,7 @@ test("OB-59 creates the profile-migration ledger and takes memory_update out of 
     104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
     119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133,
     134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148,
-    149, 150, 151, 152, 153, 154, 155,
+    149, 150, 151, 152, 153, 154, 155, 156,
   ]);
   const tools = (id: string) =>
     JSON.parse(
@@ -1211,7 +1214,7 @@ test("OB-12 lets OpenCode have accounts and an owner switch and keeps every runt
     96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
     112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
     127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-    142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+    142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
   ]);
   expect([
     db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
@@ -1259,7 +1262,7 @@ test("OB-29 lets Command Code have accounts and an owner switch and keeps every 
     98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
     113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
     128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
-    143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+    143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
   ]);
   expect([
     db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
@@ -1317,7 +1320,7 @@ test("OB-31 lets attachments be sent files up to 1 GiB, keeps every row, and giv
     99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
     114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128,
     129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
-    144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+    144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
   ]);
   expect(
     db
@@ -1899,7 +1902,7 @@ test("DF-65 adds the owner's switches as a new table, with every feature off and
     110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
     125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
     140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
-    155,
+    155, 156,
   ]);
   for (const [name, rows] of Object.entries(before)) {
     // Version 102 (OB-89) drops the default brain's table, 104 (OB-96) drops the
@@ -1961,7 +1964,7 @@ test("AA-03 adds a subscription's content mode, existing rows read as content-fr
     101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
     116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130,
     131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145,
-    146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+    146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
   ]);
   expect(
     db
@@ -2088,7 +2091,7 @@ test("OB-66 keeps a card run's record when the Project Mode bot it ran under is 
     107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
     122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
     137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
-    152, 153, 154, 155,
+    152, 153, 154, 155, 156,
   ]);
   expect(
     db.query("SELECT id, run_record FROM conversations ORDER BY id").all(),
@@ -2146,7 +2149,7 @@ test("OB-66 purges archived chats and archived bots once, and keeps a card run's
     107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
     122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
     137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
-    152, 153, 154, 155,
+    152, 153, 154, 155, 156,
   ]);
   // Archived chats are gone with their messages and events; live ones stay.
   expect(
@@ -2539,9 +2542,9 @@ describe("RF-14: v100_hub_config_settings", () => {
       100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114,
       115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129,
       130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144,
-      145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(migrate(db).applied).toEqual([]);
 
     const repo = hubConfigSettingsRepo(db, () => 1_700_000_000_000);
@@ -2612,9 +2615,9 @@ describe("v101_approval_brain", () => {
       101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
       116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130,
       131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145,
-      146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(migrate(db).applied).toEqual([]);
     const settings = runtimeSettingsRepo(db);
     expect(settings.approvalBrainRef()).toBeNull();
@@ -2732,7 +2735,7 @@ describe("v102_drop_default_brain (OB-89)", () => {
       102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
       117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131,
       132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146,
-      147, 148, 149, 150, 151, 152, 153, 154, 155,
+      147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
     const after = rows();
     for (const id of ["b_bare", "b_null", "b_effort"])
@@ -2885,7 +2888,7 @@ describe("v104_drop_model_trust (OB-96)", () => {
       104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
       119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133,
       134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148,
-      149, 150, 151, 152, 153, 154, 155,
+      149, 150, 151, 152, 153, 154, 155, 156,
     ]);
     expect(
       db
@@ -2926,7 +2929,7 @@ describe("v105_wiki_delete_tool (OB-97)", () => {
       105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
       120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134,
       135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
-      150, 151, 152, 153, 154, 155,
+      150, 151, 152, 153, 154, 155, 156,
     ]);
     const tools = (id: string) =>
       JSON.parse(
@@ -2961,7 +2964,7 @@ describe("v106_runtime_antigravity (OB-99)", () => {
       106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
       121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
       136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
-      151, 152, 153, 154, 155,
+      151, 152, 153, 154, 155, 156,
     ]);
     db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('antigravity', 1);
       INSERT INTO runtime_accounts (id, runtime_id, label, created_at) VALUES ('default', 'antigravity', '', 8);`);
@@ -3012,7 +3015,7 @@ describe("v107_vault_sudo (SV-12)", () => {
       107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
       122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
       137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
-      152, 153, 154, 155,
+      152, 153, 154, 155, 156,
     ]);
     expect(db.query("SELECT * FROM vault_items").all()).toEqual(before);
     db.exec(row("vlt_0000000000000000000000000b", "sudo"));
@@ -3126,9 +3129,9 @@ describe("v110_git_repos", () => {
       110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
       125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
       140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
-      155,
+      155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(migrate(db).applied).toEqual([]);
     const tables = db
       .query<{ name: string }, []>(
@@ -3180,8 +3183,9 @@ describe("v111_vault_ssh_key", () => {
       111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125,
       126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
       141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(migrate(db).applied).toEqual([]);
     expect(db.query("SELECT * FROM vault_items").all()).toEqual(before);
     db.exec(row("vlt_0000000000000000000000000b", "ssh_key"));
@@ -3220,9 +3224,9 @@ describe("v112_git_account_unverified", () => {
     expect(migrate(db).applied).toEqual([
       112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
       127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-      142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(migrate(db).applied).toEqual([]);
     expect(db.query("SELECT * FROM git_accounts").all()).toEqual(before);
     db.exec(insertAccount("git_0000000000000000000000000b", "unverified"));
@@ -3354,9 +3358,9 @@ describe("v114_tasks_and_brain_swarm", () => {
     expect(migrate(db).applied).toEqual([
       114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128,
       129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
-      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(migrate(db).applied).toEqual([]);
 
     expect(db.query("SELECT id, status FROM git_accounts").all()).toEqual([
@@ -4636,9 +4640,9 @@ describe("v125_reliability_security", () => {
     expect(migrate(db).applied).toEqual([
       125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
       140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
-      155,
+      155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(migrate(db).applied).toEqual([]);
 
     expect(
@@ -4740,8 +4744,9 @@ describe("v126_three_mode_approvals", () => {
     expect(migrate(db).applied).toEqual([
       126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
       141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(
       db
         .query<{ id: string; approval_mode: string | null }, []>(
@@ -4815,6 +4820,7 @@ describe("v126_three_mode_approvals", () => {
     expect(migrate(db).applied).toEqual([
       126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
       141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      156,
     ]);
     expect(
       db
@@ -4841,9 +4847,9 @@ describe("v127_bot_device_approval_modes", () => {
     );
     expect(migrate(db).applied).toEqual([
       127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-      142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     db.exec(`
       INSERT INTO users (id, display_name, role, created_at, disabled) VALUES
@@ -4938,9 +4944,9 @@ describe("v128_user_ui_preferences", () => {
     );
     expect(migrate(db).applied).toEqual([
       128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
-      143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     db.exec(
       "INSERT INTO users (id, display_name, role, disabled, created_at) VALUES ('usr_theme1', 'Theme User', 'owner', 0, 1)",
@@ -5005,9 +5011,9 @@ describe("v129_device_default_name", () => {
     );
     expect(migrate(db).applied).toEqual([
       129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
-      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     expect(
       db
@@ -5065,9 +5071,9 @@ describe("v130_user_dictation_preferences", () => {
     );
     expect(migrate(db).applied).toEqual([
       130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144,
-      145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     expect(
       db
@@ -5144,9 +5150,9 @@ describe("v131_task_cancel_tool", () => {
     );
     expect(migrate(db).applied).toEqual([
       131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145,
-      146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(migrate(db).applied).toEqual([]);
     const read = db.query<{ tools: string }, [string]>(
       "SELECT tools FROM bots WHERE id = ?",
@@ -5174,9 +5180,9 @@ describe("v132_message_replies", () => {
     );
     expect(migrate(db).applied).toEqual([
       132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146,
-      147, 148, 149, 150, 151, 152, 153, 154, 155,
+      147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(
       db
         .query(
@@ -5237,9 +5243,9 @@ describe("v133_mcp_oauth_static_client_and_google_presets", () => {
     );
     expect(migrate(db).applied).toEqual([
       133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147,
-      148, 149, 150, 151, 152, 153, 154, 155,
+      148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     expect(
       db
@@ -5328,9 +5334,9 @@ describe("v134_quarantine_context", () => {
     );
     expect(migrate(db).applied).toEqual([
       134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148,
-      149, 150, 151, 152, 153, 154, 155,
+      149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     const cols = db
       .query<{ name: string }, []>("PRAGMA table_info(secret_quarantines)")
@@ -5369,9 +5375,9 @@ describe("v135_message_desktops", () => {
     );
     expect(migrate(db).applied).toEqual([
       135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
-      150, 151, 152, 153, 154, 155,
+      150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     expect(
       db.query("SELECT id, desktops FROM messages WHERE id = 'msg_d1'").get(),
@@ -5415,9 +5421,9 @@ describe("v136_boss_desktop_tool", () => {
     );
     expect(migrate(db).applied).toEqual([
       136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
-      151, 152, 153, 154, 155,
+      151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     const toolsOf = (id: string): string[] => {
       const row = db
@@ -5468,9 +5474,9 @@ describe("v138_task_queue_lanes", () => {
     );
     expect(migrate(db).applied).toEqual([
       138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152,
-      153, 154, 155,
+      153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     expect(
       db
@@ -5524,9 +5530,9 @@ describe("v139_bot_permission_grants", () => {
     );
     expect(migrate(db).applied).toEqual([
       139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153,
-      154, 155,
+      154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     const approvalCols = db
       .query<{ name: string }, []>("PRAGMA table_info(approvals)")
@@ -5574,9 +5580,9 @@ describe("v140_task_outcome", () => {
     );
     expect(migrate(db).applied).toEqual([
       140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154,
-      155,
+      155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     expect(
       db.query("SELECT id, outcome FROM tasks WHERE id = 'tsk_o1'").get(),
@@ -5611,8 +5617,9 @@ describe("v141_computer_use_brain", () => {
     );
     expect(migrate(db).applied).toEqual([
       141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     const settings = runtimeSettingsRepo(db);
     expect(settings.computerUseBrainRef()).toBeNull();
@@ -5656,9 +5663,9 @@ describe("v142_error_recovery_and_backup_brain", () => {
       "error_recovery_and_backup_brain",
     );
     expect(migrate(db).applied).toEqual([
-      142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     const settings = runtimeSettingsRepo(db);
     expect(settings.backupBrainRef()).toBeNull();
@@ -5711,9 +5718,9 @@ describe("v143_task_brain_override", () => {
       "task_brain_override",
     );
     expect(migrate(db).applied).toEqual([
-      143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     expect(
       db
@@ -5760,9 +5767,9 @@ describe("v143_task_brain_override", () => {
     ).run("harness:antigravity:default", 1, 1_000);
 
     expect(migrate(db).applied).toEqual([
-      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     expect(
       db
@@ -5854,9 +5861,9 @@ describe("v145_memory_overhaul", () => {
       "memory_overhaul",
     );
     expect(migrate(db).applied).toEqual([
-      145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     // Legacy "memory_search" is stripped from bots.tools and bot_permission_grants.
     expect(db.query("SELECT id, tools FROM bots ORDER BY id").all()).toEqual([
@@ -6146,9 +6153,9 @@ describe("v146_task_checkin_watch", () => {
       "task_checkin_watch",
     );
     expect(migrate(db).applied).toEqual([
-      146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+      146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
     expect(
       db.query("SELECT id, checkin_watch FROM tasks WHERE id = 'tsk_w1'").get(),
     ).toEqual({ id: "tsk_w1", checkin_watch: null });
@@ -6190,9 +6197,9 @@ describe("v147_web_search_routing", () => {
       "web_search_routing",
     );
     expect(migrate(db).applied).toEqual([
-      147, 148, 149, 150, 151, 152, 153, 154, 155,
+      147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     const row = db
       .query<
@@ -6235,9 +6242,9 @@ describe("v148_antigravity_concurrency", () => {
       "antigravity_concurrency",
     );
     expect(migrate(db).applied).toEqual([
-      148, 149, 150, 151, 152, 153, 154, 155,
+      148, 149, 150, 151, 152, 153, 154, 155, 156,
     ]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(schemaVersion(db)).toBe(156);
 
     const preserved = db
       .query<{ value: string }, [string]>(
@@ -6291,8 +6298,10 @@ describe("v149_history_retention_and_tool_telemetry", () => {
     expect(MIGRATIONS.find((m) => m.version === 149)?.name).toBe(
       "history_retention_and_tool_telemetry",
     );
-    expect(migrate(db).applied).toEqual([149, 150, 151, 152, 153, 154, 155]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(migrate(db).applied).toEqual([
+      149, 150, 151, 152, 153, 154, 155, 156,
+    ]);
+    expect(schemaVersion(db)).toBe(156);
 
     const preserved = db
       .query<{ value: string }, [string]>(
@@ -6352,8 +6361,8 @@ describe("v149_history_retention_and_tool_telemetry", () => {
     const db = new Database(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
     const res = migrate(db);
-    expect(res.version).toBe(155);
-    expect(schemaVersion(db)).toBe(155);
+    expect(res.version).toBe(156);
+    expect(schemaVersion(db)).toBe(156);
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(db.query("PRAGMA integrity_check").all()).toEqual([
       { integrity_check: "ok" },
@@ -6385,8 +6394,8 @@ describe("v150_task_crash_recoveries", () => {
     expect(MIGRATIONS.find((m) => m.version === 150)?.name).toBe(
       "task_crash_recoveries",
     );
-    expect(migrate(db).applied).toEqual([150, 151, 152, 153, 154, 155]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(migrate(db).applied).toEqual([150, 151, 152, 153, 154, 155, 156]);
+    expect(schemaVersion(db)).toBe(156);
 
     const row = db
       .query<{ stall_recoveries: number; crash_recoveries: number }, [string]>(
@@ -6419,8 +6428,8 @@ describe("v150_task_crash_recoveries", () => {
     const db = new Database(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
     const res = migrate(db);
-    expect(res.version).toBe(155);
-    expect(schemaVersion(db)).toBe(155);
+    expect(res.version).toBe(156);
+    expect(schemaVersion(db)).toBe(156);
     const cols = (
       db.query("PRAGMA table_info(tasks)").all() as { name: string }[]
     ).map((c) => c.name);
@@ -6453,8 +6462,8 @@ describe("v151_device_pending_updates", () => {
     expect(MIGRATIONS.find((m) => m.version === 151)?.name).toBe(
       "device_pending_updates",
     );
-    expect(migrate(db).applied).toEqual([151, 152, 153, 154, 155]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(migrate(db).applied).toEqual([151, 152, 153, 154, 155, 156]);
+    expect(schemaVersion(db)).toBe(156);
 
     db.exec(`
       INSERT INTO device_pending_updates (user_id, device_id, target_version, target_commit, target_sha256, target_tag, requested_at, attempt_count, last_attempt_at, last_error_code, updated_at)
@@ -6497,8 +6506,8 @@ describe("v151_device_pending_updates", () => {
     const db = new Database(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
     const res = migrate(db);
-    expect(res.version).toBe(155);
-    expect(schemaVersion(db)).toBe(155);
+    expect(res.version).toBe(156);
+    expect(schemaVersion(db)).toBe(156);
     const cols = (
       db.query("PRAGMA table_info(device_pending_updates)").all() as {
         name: string;
@@ -6546,8 +6555,8 @@ describe("v152..v155 multi-user support migrations", () => {
       VALUES ('bot_pisnoka', 'usr_owner', 'Pisnoka', 'preset:a', 'Hi', '[]', '[]', '["dev_school"]', 'shared', 10, 10);
     `);
 
-    expect(migrate(db).applied).toEqual([152, 153, 154, 155]);
-    expect(schemaVersion(db)).toBe(155);
+    expect(migrate(db).applied).toEqual([152, 153, 154, 155, 156]);
+    expect(schemaVersion(db)).toBe(156);
 
     // v152 backfills existing runtime accounts to the Hub owner and allows per-user accounts.
     const ownerAcct = db
@@ -6621,8 +6630,172 @@ describe("v152..v155 multi-user support migrations", () => {
     const db = new Database(":memory:");
     db.exec("PRAGMA foreign_keys = ON;");
     const res = migrate(db);
-    expect(res.version).toBe(155);
+    expect(res.version).toBe(156);
+    expect(schemaVersion(db)).toBe(156);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(db.query("PRAGMA integrity_check").all()).toEqual([
+      { integrity_check: "ok" },
+    ]);
+    db.close();
+  });
+});
+
+describe("v156 per-bot subtask routing guardrails migration", () => {
+  test("upgrades from v155 carrying over brain_settings flags onto matching bots while respecting multi-user isolation", () => {
+    const db = new Database(":memory:");
+    db.exec("PRAGMA foreign_keys = ON;");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 156),
+    );
     expect(schemaVersion(db)).toBe(155);
+
+    db.exec(`
+      INSERT INTO users (id, display_name, role, created_at, disabled)
+      VALUES
+        ('usr_owner', 'Owner', 'owner', 1, 0),
+        ('usr_member', 'Alice', 'member', 2, 0);
+
+      INSERT INTO runtime_accounts (id, runtime_id, label, email, created_at, owner_user_id)
+      VALUES
+        ('a-personal', 'antigravity', 'Personal', 'owner@example.com', 10, 'usr_owner'),
+        ('default', 'claude-code', 'Default', 'owner@example.com', 10, 'usr_owner');
+
+      INSERT INTO providers (id, user_id, kind, name, base_url, auth, models, enabled, created_at)
+      VALUES
+        ('prv_owner_or', 'usr_owner', 'openai-compatible', 'OpenRouter', 'https://openrouter.ai/api/v1', 'api_key', '["deepseek/deepseek-r1"]', 1, 10),
+        ('prv_owner_shared', 'usr_owner', 'openai-compatible', 'Shared API', 'https://openrouter.ai/api/v1', 'api_key', '["fast-model"]', 1, 10);
+
+      INSERT INTO model_presets (id, user_id, scope, name, provider_id, model, created_at)
+      VALUES
+        ('prs_owner_or', 'usr_owner', 'user', 'DeepSeek Preset', 'prv_owner_or', 'deepseek/deepseek-r1', 10);
+
+      INSERT INTO brain_settings (brain_id, allow_swarm, allow_subtask_models, allow_other_brains, updated_at)
+      VALUES
+        ('harness:antigravity:a-personal', 1, 1, 1, 20),
+        ('harness:claude-code:default', 0, 1, 0, 20),
+        ('api:prv_owner_or', 0, 0, 1, 20),
+        ('api:prv_owner_shared', 0, 1, 1, 20);
+
+      -- 1. Terry on Antigravity – Personal (both flags enabled)
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, brain, created_at, updated_at)
+      VALUES ('bot_terry', 'usr_owner', 'Terry', 'preset:coder', 'Hi', '[]', '[]', '[]', 'personal', '{"kind":"harness","runtimeId":"antigravity","accountId":"a-personal","model":"gemini-4-neon"}', 10, 10);
+
+      -- 2. Legacy runtime-kind harness bot on claude-code default account (only allow_subtask_models = 1)
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, brain, created_at, updated_at)
+      VALUES ('bot_legacy_rt', 'usr_owner', 'LegacyClaude', 'preset:coder', 'Hi', '[]', '[]', '[]', 'personal', '{"kind":"runtime","runtimeId":"claude-code"}', 10, 10);
+
+      -- 3. Owner bot using API brain directly (only allow_other_brains = 1)
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, brain, model, created_at, updated_at)
+      VALUES ('bot_api', 'usr_owner', 'ApiBot', 'preset:coder', 'Hi', '[]', '[]', '[]', 'personal', '{"kind":"api"}', '{"providerId":"prv_owner_or","model":"deepseek/deepseek-r1"}', 10, 10);
+
+      -- 4. Owner bot using a model preset pointing to prv_owner_or (allow_other_brains = 1)
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, model_preset_id, created_at, updated_at)
+      VALUES ('bot_preset', 'usr_owner', 'PresetBot', 'preset:coder', 'Hi', '[]', '[]', '[]', 'personal', 'prs_owner_or', 10, 10);
+
+      -- 5. Owner bot on a brain with NO brain_settings row -> stays NULL (false)
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, brain, created_at, updated_at)
+      VALUES ('bot_plain', 'usr_owner', 'PlainBot', 'preset:coder', 'Hi', '[]', '[]', '[]', 'personal', '{"kind":"harness","runtimeId":"codex","accountId":"default"}', 10, 10);
+
+      -- 6. Member bot pointing to Owner's shared API brain -> MUST NOT inherit Owner's old brain-level flags!
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, brain, model, created_at, updated_at)
+      VALUES ('bot_member_shared', 'usr_member', 'AliceBot', 'preset:coder', 'Hi', '[]', '[]', '[]', 'personal', '{"kind":"api","providerId":"prv_owner_shared","model":"fast-model"}', '{"providerId":"prv_owner_shared","model":"fast-model"}', 10, 10);
+    `);
+
+    expect(migrate(db).applied).toEqual([156]);
+    expect(schemaVersion(db)).toBe(156);
+
+    const flagsOf = (botId: string) =>
+      db
+        .query<
+          {
+            allow_subtask_models: number | null;
+            allow_other_brains: number | null;
+          },
+          [string]
+        >(
+          "SELECT allow_subtask_models, allow_other_brains FROM bots WHERE id = ?",
+        )
+        .get(botId);
+
+    // Terry keeps both flags enabled automatically
+    expect(flagsOf("bot_terry")).toEqual({
+      allow_subtask_models: 1,
+      allow_other_brains: 1,
+    });
+    // Legacy runtime bot inherits allow_subtask_models only
+    expect(flagsOf("bot_legacy_rt")).toEqual({
+      allow_subtask_models: 1,
+      allow_other_brains: null,
+    });
+    // API bot and preset bot inherit allow_other_brains only
+    expect(flagsOf("bot_api")).toEqual({
+      allow_subtask_models: null,
+      allow_other_brains: 1,
+    });
+    expect(flagsOf("bot_preset")).toEqual({
+      allow_subtask_models: null,
+      allow_other_brains: 1,
+    });
+    // Plain bot remains NULL/NULL (false/false)
+    expect(flagsOf("bot_plain")).toEqual({
+      allow_subtask_models: null,
+      allow_other_brains: null,
+    });
+    // Member bot using owner's shared brain does NOT inherit owner's flags
+    expect(flagsOf("bot_member_shared")).toEqual({
+      allow_subtask_models: null,
+      allow_other_brains: null,
+    });
+
+    // Legacy brain_settings guardrail columns are cleared while allow_swarm is preserved
+    const agyRow = db
+      .query<
+        {
+          allow_swarm: number;
+          allow_subtask_models: number | null;
+          allow_other_brains: number | null;
+        },
+        []
+      >(
+        "SELECT allow_swarm, allow_subtask_models, allow_other_brains FROM brain_settings WHERE brain_id = 'harness:antigravity:a-personal'",
+      )
+      .get();
+    expect(agyRow).toEqual({
+      allow_swarm: 1,
+      allow_subtask_models: null,
+      allow_other_brains: null,
+    });
+
+    // CHECK constraints enforce 0/1/NULL
+    expect(() =>
+      db.exec(
+        "UPDATE bots SET allow_subtask_models = 2 WHERE id = 'bot_plain'",
+      ),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      db.exec("UPDATE bots SET allow_other_brains = -1 WHERE id = 'bot_plain'"),
+    ).toThrow(/CHECK/);
+
+    expect(migrate(db).applied).toEqual([]);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(db.query("PRAGMA integrity_check").all()).toEqual([
+      { integrity_check: "ok" },
+    ]);
+    db.close();
+  });
+
+  test("applies v156 cleanly on a fresh database", () => {
+    const db = new Database(":memory:");
+    db.exec("PRAGMA foreign_keys = ON;");
+    const res = migrate(db);
+    expect(res.version).toBe(156);
+    expect(schemaVersion(db)).toBe(156);
+    const cols = (
+      db.query("PRAGMA table_info(bots)").all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    expect(cols).toContain("allow_subtask_models");
+    expect(cols).toContain("allow_other_brains");
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(db.query("PRAGMA integrity_check").all()).toEqual([
       { integrity_check: "ok" },

@@ -20,7 +20,7 @@ One card per bot: avatar, name, brain, security and device access. Tap the card 
 config, collapsed into sections:
 
 - **Instructions and Personality** — what the bot is for, and its voice and tone.
-- **Brain** — brain, model, reasoning and backup brain.
+- **Brain** — brain, model, reasoning, backup brain, and background task routing toggles (**Allow subtask models** and **Allow other brains**).
 - **Proactive & Follow-ups** — scheduled reminders and optional check-ins.
 - **Email** — a Purelymail or AgentMail address for this bot ([[bokybot-email]]).
 - **Messaging Gateways** — outbound-only Telegram, Discord, Slack, WhatsApp, Matrix, and ntfy
@@ -49,7 +49,7 @@ the Approval brain, test or enable a provider, and manage capabilities. Each bra
 card in a single column — its logo, its name and a row of labels (subscription or API, Ready
 or its problem, Approvals when used for approvals, bots using it) — and tapping the card opens its actions (Rename,
 Use for approvals on supported signed-in harnesses, the harness's Enabled/Disabled toggle, Update when one is available,
-Sign in or Sign out, Remove; API brains also have Edit and Test), plus per-brain **Allow swarm**, **Allow subtask models**, and **Allow other brains** toggles for background tasks. Harnesses are listed like
+Sign in or Sign out, Remove; API brains also have Edit and Test), plus the per-brain **Allow swarm** toggle for background tasks. Harnesses are listed like
 with like and the API brains last; a card holds its version and install source as one muted
 line. Credentials never come back out of the vault. See [[bokybot-bots-and-brains]],
 [[bokybot-capabilities]] and [[bokybot-subscriptions-and-usage]].

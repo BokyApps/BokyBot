@@ -280,35 +280,27 @@ describe("tasks protocol", () => {
     });
   });
 
-  test("brain.subtaskGuardrails.set RPC schema validates partial toggles and rejects empty patches", () => {
-    const ref = {
-      kind: "harness" as const,
-      runtimeId: "antigravity" as const,
-      accountId: "default",
-    };
+  test("bot.create and bot.update accept per-bot subtask routing guardrails while brain.subtaskGuardrails.set is removed", () => {
+    expect("brain.subtaskGuardrails.set" in ClientToHub).toBe(false);
     expect(
-      ClientToHub["brain.subtaskGuardrails.set"].params.safeParse({
-        brain: ref,
+      ClientToHub["bot.create"].params.safeParse({
+        name: "Terry",
         allowSubtaskModels: true,
-      }).success,
-    ).toBe(true);
-    expect(
-      ClientToHub["brain.subtaskGuardrails.set"].params.safeParse({
-        brain: ref,
         allowOtherBrains: false,
       }).success,
     ).toBe(true);
     expect(
-      ClientToHub["brain.subtaskGuardrails.set"].params.safeParse({
-        brain: ref,
+      ClientToHub["bot.update"].params.safeParse({
+        botId: "bot_0123456789ab",
+        allowSubtaskModels: false,
+        allowOtherBrains: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      ClientToHub["bot.update"].params.safeParse({
+        botId: "bot_0123456789ab",
+        allowSubtaskModels: "yes",
       }).success,
     ).toBe(false);
-    expect(
-      ClientToHub["brain.subtaskGuardrails.set"].result.safeParse({
-        brain: ref,
-        allowSubtaskModels: true,
-        allowOtherBrains: false,
-      }).success,
-    ).toBe(true);
   });
 });

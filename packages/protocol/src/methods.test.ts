@@ -784,26 +784,6 @@ const samples: Record<
         ],
       },
     },
-    "brain.subtaskGuardrails.set": {
-      params: {
-        brain: {
-          kind: "harness",
-          runtimeId: "claude-code",
-          accountId: "default",
-        },
-        allowSubtaskModels: true,
-        allowOtherBrains: false,
-      },
-      result: {
-        brain: {
-          kind: "harness",
-          runtimeId: "claude-code",
-          accountId: "default",
-        },
-        allowSubtaskModels: true,
-        allowOtherBrains: false,
-      },
-    },
     "runtime.install": { params: { runtimeId: "codex" }, result: { ok: true } },
     "runtime.cancel": { params: { runtimeId: "codex" }, result: { ok: true } },
     "runtime.enable": {

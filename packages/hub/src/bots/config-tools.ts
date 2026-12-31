@@ -261,6 +261,19 @@ function describeBrain(raw: unknown, s: ConfigState, u: UserId): string {
 const PRESET_RANK = { cautious: 0, balanced: 1, full_access: 2 } as const;
 
 function botUpdateVerdict(cur: Bot, p: Record<string, unknown>): Verdict {
+  if (
+    p.sandbox &&
+    typeof p.sandbox === "object" &&
+    widensSandbox(cur.sandbox, p.sandbox as Bot["sandbox"])
+  ) {
+    return "step_up";
+  }
+  if (
+    (p.allowSubtaskModels === true && cur.allowSubtaskModels !== true) ||
+    (p.allowOtherBrains === true && cur.allowOtherBrains !== true)
+  ) {
+    return "step_up";
+  }
   if (Array.isArray(p.tools) && !subset(p.tools.map(String), cur.tools)) {
     return "power";
   }
@@ -300,13 +313,6 @@ function botUpdateVerdict(cur: Bot, p: Record<string, unknown>): Verdict {
         ? PRESET_RANK.full_access
         : PRESET_RANK[cur.safetyPreset];
     if (PRESET_RANK[wanted] > from) return "power";
-  }
-  if (
-    p.sandbox &&
-    typeof p.sandbox === "object" &&
-    widensSandbox(cur.sandbox, p.sandbox as Bot["sandbox"])
-  ) {
-    return "step_up";
   }
   return "setting";
 }
@@ -363,6 +369,20 @@ function describeBotUpdate(
   }
   if (p.sharedMemory !== undefined) {
     parts.push(p.sharedMemory ? "share its memory" : "keep memory private");
+  }
+  if (typeof p.allowSubtaskModels === "boolean") {
+    parts.push(
+      p.allowSubtaskModels
+        ? "allow other models on its brain for subtasks without asking"
+        : "require approval for bigger/unknown models on its brain for subtasks",
+    );
+  }
+  if (typeof p.allowOtherBrains === "boolean") {
+    parts.push(
+      p.allowOtherBrains
+        ? "allow routing subtasks to other accessible brains without asking"
+        : "require approval before routing subtasks to other brains",
+    );
   }
   return parts.join(", ") || "no change";
 }
@@ -502,6 +522,8 @@ export const CONFIG_ACTIONS = {
       "safetyPreset",
       "ownerCanRead",
       "sharedMemory",
+      "allowSubtaskModels",
+      "allowOtherBrains",
     ],
     judge: (p, s, u) => {
       const cur = s.bot(u, String(p.botId ?? "") as BotId);
@@ -566,32 +588,6 @@ export const CONFIG_ACTIONS = {
     p.brain == null
       ? "Clear the Hub default Backup brain"
       : `Use ${describeBrain(p.brain, s, u)} as the Hub default Backup brain`,
-  ),
-  "brain.subtaskGuardrails.set": pwr(
-    "brain.subtaskGuardrails.set",
-    (p, s, u) => {
-      const b = objectOf(p.brain);
-      const target =
-        b.kind === "api"
-          ? providerNameOf(s, u, b.providerId)
-          : describeBrain(p.brain, s, u);
-      const changes: string[] = [];
-      if (typeof p.allowSubtaskModels === "boolean") {
-        changes.push(
-          p.allowSubtaskModels
-            ? "allow other models on this brain for subtasks without asking"
-            : "require approval for bigger/unknown models on this brain for subtasks",
-        );
-      }
-      if (typeof p.allowOtherBrains === "boolean") {
-        changes.push(
-          p.allowOtherBrains
-            ? "allow routing subtasks to other brains without asking"
-            : "require approval before routing subtasks to other brains",
-        );
-      }
-      return `On ${target}: ${changes.join(" and ") || "update subtask guardrails"}`;
-    },
   ),
   "runtime.install": pwr(
     "runtime.install",
@@ -986,8 +982,6 @@ async function snapshot(
       ready: b.ready,
       ...(b.reason !== undefined ? { reason: noEmail(b.reason) } : {}),
       allowSwarm: b.allowSwarm === true,
-      allowSubtaskModels: b.allowSubtaskModels === true,
-      allowOtherBrains: b.allowOtherBrains === true,
       models: b.models.length,
     }));
   }
@@ -1091,6 +1085,8 @@ async function snapshot(
           safetyPreset: e.safetyPreset,
           ownerReadSince: e.ownerReadSince,
           sharedMemory: e.sharedMemory === true,
+          allowSubtaskModels: e.allowSubtaskModels === true,
+          allowOtherBrains: e.allowOtherBrains === true,
           gateways: {
             count: gw?.count ?? 0,
             enabledCount: gw?.enabledCount ?? 0,

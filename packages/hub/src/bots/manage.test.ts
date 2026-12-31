@@ -1399,3 +1399,105 @@ describe("bot proactive settings", () => {
     ).toBe(ErrorCode.InvalidParams);
   });
 });
+
+describe("per-bot subtask routing guardrails (allowSubtaskModels / allowOtherBrains)", () => {
+  test("default off on create, require step-up when widening, allow tightening without step-up, and redact from shared-bot recipients", async () => {
+    const h = setup();
+
+    // Newly created bots default both toggles off without requiring step-up
+    const createdDefault = await h.a("bot.create", { name: "DefaultBot" });
+    expect(createdDefault.bot.allowSubtaskModels).toBeUndefined();
+    expect(createdDefault.bot.allowOtherBrains).toBeUndefined();
+
+    // Widening on create requires step-up auth
+    expect(
+      await code(
+        h.a("bot.create", {
+          name: "PermissiveCreate",
+          allowSubtaskModels: true,
+        }),
+      ),
+    ).toBe(ErrorCode.ReauthRequired);
+    expect(
+      await code(
+        h.a("bot.create", {
+          name: "OtherBrainsCreate",
+          allowOtherBrains: true,
+        }),
+      ),
+    ).toBe(ErrorCode.ReauthRequired);
+
+    // Widening on update requires step-up auth
+    expect(
+      await code(
+        h.a("bot.update", {
+          botId: createdDefault.bot.id,
+          allowSubtaskModels: true,
+        }),
+      ),
+    ).toBe(ErrorCode.ReauthRequired);
+    expect(
+      await code(
+        h.a("bot.update", {
+          botId: createdDefault.bot.id,
+          allowOtherBrains: true,
+        }),
+      ),
+    ).toBe(ErrorCode.ReauthRequired);
+
+    // With fresh step-up, both flags persist cleanly
+    const fresh = setup({ stepUp: () => {} });
+    const shared = await fresh.a("bot.create", {
+      name: "SharedTerry",
+      allowSubtaskModels: true,
+      allowOtherBrains: true,
+      visibility: "shared",
+      sharedWith: [fresh.bob.user.id],
+    });
+    expect(shared.bot.allowSubtaskModels).toBe(true);
+    expect(shared.bot.allowOtherBrains).toBe(true);
+
+    // Recipient of shared bot never sees the owner's subtask routing flags
+    const bobList = await fresh.b("bot.list", {});
+    const bobView = bobList.bots.find((b) => b.id === shared.bot.id);
+    expect(bobView).toBeDefined();
+    expect(bobView?.allowSubtaskModels).toBeUndefined();
+    expect(bobView?.allowOtherBrains).toBeUndefined();
+
+    // Recipient cannot update the owner's bot
+    expect(
+      await code(
+        fresh.b("bot.update", {
+          botId: shared.bot.id,
+          allowOtherBrains: false,
+        }),
+      ),
+    ).toBe(ErrorCode.NotFound);
+
+    // Tightening (turning off) does NOT require step-up
+    const locked = setup();
+    const bot = locked.storage.bots.update(
+      locked.alice.user.id,
+      locked.alice.bot.id,
+      { allowSubtaskModels: true, allowOtherBrains: true },
+    );
+    expect(bot?.allowSubtaskModels).toBe(true);
+    const tightened = await locked.a("bot.update", {
+      botId: locked.alice.bot.id,
+      allowSubtaskModels: false,
+      allowOtherBrains: false,
+    });
+    expect(tightened.bot.allowSubtaskModels).toBeUndefined();
+    expect(tightened.bot.allowOtherBrains).toBeUndefined();
+
+    // Subtask guardrail changes are recorded in the owner's audit log
+    const audits = locked.storage.audit.list(locked.alice.user.id, {
+      kind: "bot.subtask_guardrails",
+    });
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.detail).toEqual({
+      allowSubtaskModels: false,
+      allowOtherBrains: false,
+    });
+  });
+});

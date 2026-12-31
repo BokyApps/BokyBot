@@ -1,7 +1,7 @@
 ---
 title: "BokyBot FAQ"
 summary: "Short answers to the questions people and bots ask most"
-updated: "2026-12-23"
+updated: "2026-12-31"
 sources: []
 ---
 # BokyBot FAQ
@@ -148,9 +148,10 @@ See [[bokybot-tasks]] for the full architecture.
   **Settled** once finished.
 - You (or a bot via `task_handoff`) can hand off a task thread to another active bot at any
   time — the receiving bot inherits the full conversation history under a context divider.
-- Each brain in **Settings → Brains** has **Allow swarm**, **Allow subtask models**, and
-  **Allow other brains** toggles controlling parallel subagents and per-task model/brain
-  routing. See [[bokybot-tasks]] and [[bokybot-bots-and-brains]].
+- Each bot's **Brain** section in **Settings → Bots** has **Allow subtask models** and
+  **Allow other brains** toggles controlling per-task model/brain routing, while each brain
+  in **Settings → Brains** has **Allow swarm** controlling parallel subagents. See
+  [[bokybot-tasks]] and [[bokybot-bots-and-brains]].
 
 ## A bot cannot see my device. Why?
 

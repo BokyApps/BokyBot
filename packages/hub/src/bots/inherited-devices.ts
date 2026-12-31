@@ -144,8 +144,16 @@ export function recipientBotView<B extends InheritableBot>(
   bot: B,
 ): B {
   const reached = inheritedDeviceIds(devices, viewerId, bot);
+  const {
+    allowSubtaskModels: _m,
+    allowOtherBrains: _b,
+    ...rest
+  } = bot as B & {
+    allowSubtaskModels?: boolean;
+    allowOtherBrains?: boolean;
+  };
   return {
-    ...bot,
+    ...(rest as B),
     sharedWith: [],
     sharedDevices: reached.length > 0 ? reached : undefined,
   };

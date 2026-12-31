@@ -180,20 +180,23 @@ up there in a new chat.
   `reasoning` level for that task thread alone. Overrides are strictly owner-only, never
   mutate the bot's saved settings, never enable a disabled runtime, and never escalate an
   API-only bot into a harness runtime with native local tools.
-- **Per-brain subtask toggles & Downgrade-Free policy:** Each brain card in **Settings →
-  Brains** exposes **Allow subtask models**, **Allow other brains**, and **Allow swarm**:
+- **Per-bot subtask toggles & Downgrade-Free policy:** Each bot's **Brain** section in
+  **Settings → Bots** exposes **Allow subtask models** and **Allow other brains** (while
+  each brain card in **Settings → Brains** keeps **Allow swarm**):
   - **Downgrade Free:** Choosing the same brain with the same or a cheaper/lighter model
     (within the same model family or lower price tier) and non-higher reasoning effort is
     always allowed automatically with no prompt.
   - **Upgrade or unknown tier asks approval:** Picking a pricier/larger model, higher
     reasoning effort, or an unrecognized cost tier on the same brain runs automatically only
-    when **Allow subtask models** is on; otherwise it shows a user approval card naming the
-    exact proposed brain, model, and effort.
+    when **Allow subtask models** is on for the bot; otherwise it shows a user approval card
+    naming the exact proposed brain, model, and effort.
   - **Cross-brain asks approval:** Routing a task to a different brain, account, or provider
-    runs automatically only when **Allow other brains** is on; otherwise it asks the user
-    first.
-  - **Swarm control:** **Allow swarm** controls whether background tasks on that brain may
-    spawn multiple parallel subagents or at most one focused worker.
+    runs automatically only when **Allow other brains** is on for the bot; otherwise it asks
+    the user first. Even when enabled, subtasks can only reach brains the user owns or has
+    been explicitly granted via brain sharing (enforcing allowed-model subsets, per-user spend
+    caps, and ToS rules).
+  - **Swarm control:** **Allow swarm** on each brain card controls whether background tasks on
+    that brain may spawn multiple parallel subagents or at most one focused worker.
 
 ## Pre-output fallback, self-healing retries, and Backup Brain failover
 

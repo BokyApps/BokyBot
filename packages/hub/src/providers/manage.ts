@@ -509,11 +509,6 @@ export function createProviderService(options: ProviderServiceOptions) {
     if (pricing) out.pricing = pricing;
     if (storage.runtimeSettings?.allowSwarm(`api:${p.id}`))
       out.allowSwarm = true;
-    const guardrails = storage.runtimeSettings?.subtaskGuardrails(
-      `api:${p.id}`,
-    );
-    if (guardrails?.allowSubtaskModels) out.allowSubtaskModels = true;
-    if (guardrails?.allowOtherBrains) out.allowOtherBrains = true;
     return out;
   };
 
@@ -2008,9 +2003,6 @@ export function createProviderService(options: ProviderServiceOptions) {
       out.reason =
         p.models.length > 0 ? "No model is turned on for it" : "Test it first";
     if (storage.runtimeSettings?.allowSwarm(id)) out.allowSwarm = true;
-    const guardrails = storage.runtimeSettings?.subtaskGuardrails(id);
-    if (guardrails?.allowSubtaskModels) out.allowSubtaskModels = true;
-    if (guardrails?.allowOtherBrains) out.allowOtherBrains = true;
     return out;
   };
 

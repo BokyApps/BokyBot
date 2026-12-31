@@ -30,7 +30,11 @@ import {
 import type { ModelPrice, PriceTable } from "../agent/prices.ts";
 import { cleanUntrusted } from "../agent/untrusted.ts";
 import { knownDefaultReasoningEffort } from "../providers/reasoning.ts";
-import type { BrainSubtaskGuardrails } from "../storage/runtime-settings.ts";
+
+export interface BotSubtaskGuardrails {
+  allowSubtaskModels: boolean;
+  allowOtherBrains: boolean;
+}
 
 const HARNESS_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,127}$/;
 const RUNTIME_REASONING_RE = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -984,8 +988,6 @@ export interface TaskBrainDiscoveryEntry {
   accountId?: string;
   providerId?: string;
   isBotDefault?: boolean;
-  allowSubtaskModels?: boolean;
-  allowOtherBrains?: boolean;
   models: Array<{
     id: string;
     label?: string;
@@ -1003,6 +1005,8 @@ export function formatTaskBrainsToolPayload(
   opts: TaskBrainResolveOptions = {},
 ): {
   defaultBrain: string | null;
+  allowSubtaskModels: boolean;
+  allowOtherBrains: boolean;
   brains: TaskBrainDiscoveryEntry[];
 } {
   const botPrimary = resolveBotPrimaryBrain(bot, opts.resolvePresetBrain);
@@ -1029,8 +1033,6 @@ export function formatTaskBrainsToolPayload(
         ? { runtimeId: b.ref.runtimeId, accountId: b.ref.accountId }
         : { providerId: b.ref.providerId }),
       ...(isDefault ? { isBotDefault: true } : {}),
-      ...(b.allowSubtaskModels ? { allowSubtaskModels: true } : {}),
-      ...(b.allowOtherBrains ? { allowOtherBrains: true } : {}),
       models,
     });
   }
@@ -1048,6 +1050,8 @@ export function formatTaskBrainsToolPayload(
           includeReasoning: true,
         })
       : null,
+    allowSubtaskModels: bot.allowSubtaskModels === true,
+    allowOtherBrains: bot.allowOtherBrains === true,
     brains: entries,
   };
 }
@@ -1626,7 +1630,7 @@ function formatProposedSpec(
 export function evaluateTaskBrainGuardrail(
   sourceBrain: BotBrain | undefined,
   targetBrain: BotBrain,
-  guardrails: BrainSubtaskGuardrails,
+  guardrails: BotSubtaskGuardrails,
   opts: TaskBrainGuardrailOptions = {},
 ): TaskBrainGuardrailDecision {
   const direction = classifyBrainOverrideDirection(
@@ -1672,8 +1676,8 @@ export function evaluateTaskBrainGuardrail(
 }
 
 /**
- * Resolves the source brain's `brainId` (`harness:<runtime>:<account>` or `api:<provider>`)
- * used to look up per-brain subtask guardrails.
+ * Resolves the source brain used as the baseline for downgrade/upgrade/cross-brain
+ * classification against a bot's per-bot subtask guardrails.
  */
 export function resolvePrimaryBrainForGuardrail(
   bot: Bot,

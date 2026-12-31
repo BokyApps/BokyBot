@@ -1198,10 +1198,6 @@ export const ProviderView = Provider.omit({
   pricing: ProviderPricing.optional(),
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm: z.boolean().optional(),
-  /** Whether subtasks on this brain may switch to bigger/unknown models without asking approval. */
-  allowSubtaskModels: z.boolean().optional(),
-  /** Whether subtasks on this brain may route to other brains without asking approval. */
-  allowOtherBrains: z.boolean().optional(),
 });
 export type ProviderView = z.infer<typeof ProviderView>;
 
@@ -1331,6 +1327,10 @@ export const BotFields = z.object({
    * brain is refused as pointless.
    */
   backupBrain: BotBrain.nullable().optional(),
+  /** Whether subtasks for this bot may pick bigger/unknown models on its brain without asking approval. Defaults off. */
+  allowSubtaskModels: z.boolean().optional(),
+  /** Whether subtasks for this bot may route to other accessible brains without asking approval. Defaults off. */
+  allowOtherBrains: z.boolean().optional(),
   capabilities: CapabilitySelections.optional(),
   tools: z.array(ToolName).max(LIMITS.list).optional(),
   skills: z.array(SkillName).max(LIMITS.list).optional(),
@@ -1577,26 +1577,6 @@ export const ClientToHub = {
   ),
   /** Spend per recipient on the caller's brains, and the caller's own budget on shared ones. */
   "brain.spend.summary": request(BrainSpendSummaryParams, BrainSpendSummary),
-  /** Configure per-brain subtask model/brain routing guardrails (owner only). */
-  "brain.subtaskGuardrails.set": request(
-    z
-      .object({
-        brain: BrainRef,
-        allowSubtaskModels: z.boolean().optional(),
-        allowOtherBrains: z.boolean().optional(),
-      })
-      .refine(
-        (v) =>
-          v.allowSubtaskModels !== undefined ||
-          v.allowOtherBrains !== undefined,
-        { message: "at least one guardrail toggle is required" },
-      ),
-    z.object({
-      brain: BrainRef,
-      allowSubtaskModels: z.boolean(),
-      allowOtherBrains: z.boolean(),
-    }),
-  ),
   "runtime.install": request(
     z.object({ runtimeId: ManagedRuntimeId }),
     z.object({ ok: z.boolean() }),

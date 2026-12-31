@@ -829,6 +829,10 @@ export const Bot = z.object({
   brain: BotBrain.optional(),
   /** OB-41: the brain a run moves to when the main brain is unavailable (failover lands in OB-43). */
   backupBrain: BotBrain.optional(),
+  /** Whether background tasks spawned by/for this bot may pick bigger or unknown models on its brain without asking approval. */
+  allowSubtaskModels: z.boolean().optional(),
+  /** Whether background tasks spawned by/for this bot may route to other accessible brains without asking approval. */
+  allowOtherBrains: z.boolean().optional(),
   capabilities: CapabilitySelections.optional(),
   /** Enabled tool names. The bot can call nothing else. */
   tools: z.array(ToolName).max(LIMITS.list).default([]),

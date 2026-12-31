@@ -294,7 +294,6 @@ export function createBrains(options: BrainHandlerOptions): {
       for (const a of accounts) {
         const idKey = `harness:${id.data}:${a.id}`;
         const allowSwarm = storage.runtimeSettings.allowSwarm(idKey);
-        const guardrails = storage.runtimeSettings.subtaskGuardrails(idKey);
         const hasCustomLabel =
           Boolean(a.label) &&
           a.label !== "default" &&
@@ -311,8 +310,6 @@ export function createBrains(options: BrainHandlerOptions): {
           h.mode === "api-key" ||
           enabled ||
           allowSwarm ||
-          guardrails.allowSubtaskModels ||
-          guardrails.allowOtherBrains ||
           used.has(idKey);
         if (!configuredOrUsed) continue;
         pending.push({
@@ -330,10 +327,6 @@ export function createBrains(options: BrainHandlerOptions): {
             ...(a.reason ? { reason: a.reason } : {}),
             ...(h.mode ? { authMode: h.mode } : {}),
             ...(allowSwarm ? { allowSwarm: true } : {}),
-            ...(guardrails.allowSubtaskModels
-              ? { allowSubtaskModels: true }
-              : {}),
-            ...(guardrails.allowOtherBrains ? { allowOtherBrains: true } : {}),
           },
         });
       }
@@ -635,63 +628,6 @@ export function createBrains(options: BrainHandlerOptions): {
           options.onChange?.();
           return { brain: normalized, allowSwarm };
         },
-        "brain.subtaskGuardrails.set": (
-          conn,
-          { brain, allowSubtaskModels, allowOtherBrains },
-        ) => {
-          const userId = conn.identity.userId;
-          owner(userId);
-          let id: string;
-          let normalized: BrainRef;
-          if (brain.kind === "harness") {
-            const parsed = ManagedRuntimeId.safeParse(brain.runtimeId);
-            if (!parsed.success)
-              throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
-            if (!ownsAccount(storage, userId, parsed.data, brain.accountId))
-              throw new RpcError(ErrorCode.NotFound, "account not found");
-            id = `harness:${parsed.data}:${brain.accountId}`;
-            normalized = {
-              kind: "harness",
-              runtimeId: parsed.data,
-              accountId: brain.accountId,
-            };
-          } else {
-            if (!storage.providers.get(userId, brain.providerId))
-              throw new RpcError(ErrorCode.NotFound, "provider not found");
-            id = `api:${brain.providerId}`;
-            normalized = { kind: "api", providerId: brain.providerId };
-          }
-          const updated = storage.db.transaction(() => {
-            const ts = now();
-            const next = storage.runtimeSettings.setSubtaskGuardrails(
-              id,
-              {
-                ...(allowSubtaskModels !== undefined
-                  ? { allowSubtaskModels }
-                  : {}),
-                ...(allowOtherBrains !== undefined ? { allowOtherBrains } : {}),
-              },
-              ts,
-            );
-            audit(
-              userId,
-              "brain.subtask_guardrails",
-              {
-                brain: id,
-                allowSubtaskModels: next.allowSubtaskModels,
-                allowOtherBrains: next.allowOtherBrains,
-              },
-              ts,
-            );
-            return next;
-          })();
-          options.onChange?.();
-          return {
-            brain: normalized,
-            allowSubtaskModels: updated.allowSubtaskModels,
-            allowOtherBrains: updated.allowOtherBrains,
-          };
-        },
       },
     },
   };
@@ -719,7 +655,6 @@ export function createBrains(options: BrainHandlerOptions): {
       for (const a of accounts) {
         const idKey = `harness:${id.data}:${a.id}`;
         const allowSwarm = storage.runtimeSettings.allowSwarm(idKey);
-        const guardrails = storage.runtimeSettings.subtaskGuardrails(idKey);
         const hasCustomLabel =
           Boolean(a.label) &&
           a.label !== "default" &&
@@ -736,8 +671,6 @@ export function createBrains(options: BrainHandlerOptions): {
           h.mode === "api-key" ||
           enabled ||
           allowSwarm ||
-          guardrails.allowSubtaskModels ||
-          guardrails.allowOtherBrains ||
           used.has(idKey);
         if (!configuredOrUsed) continue;
         const cached = models.get(`${id.data}:${a.id}`);
@@ -751,10 +684,6 @@ export function createBrains(options: BrainHandlerOptions): {
           ready: a.reason === undefined,
           ...(a.reason ? { reason: a.reason } : {}),
           ...(allowSwarm ? { allowSwarm: true } : {}),
-          ...(guardrails.allowSubtaskModels
-            ? { allowSubtaskModels: true }
-            : {}),
-          ...(guardrails.allowOtherBrains ? { allowOtherBrains: true } : {}),
           models: a.reason ? [] : (cached?.list ?? []),
         });
       }

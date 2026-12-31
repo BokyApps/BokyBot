@@ -25,7 +25,8 @@ const BOT_BUNDLE_MAX_BYTES = 64 * 1024;
 const MAX_DEPTH = 2;
 const SECRET_FIELD =
   /token|secret|password|passphrase|api[-_]?key|private[-_]?key|credential|cookie/i;
-const RESERVED_FIELD = /^(?:ownerCanRead|sharedMemory)$/;
+const RESERVED_FIELD =
+  /^(?:ownerCanRead|sharedMemory|allowSubtaskModels|allowOtherBrains)$/;
 const KEY_RE = /^([A-Za-z0-9_-]+):(?:[ \t]+(.*))?$/;
 const ALLOWED_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "t", "r"]);
 
@@ -36,6 +37,8 @@ const BundleSpecSchema = BotFields.omit({
   modelPresetId: true,
   sandbox: true,
   backupBrain: true,
+  allowSubtaskModels: true,
+  allowOtherBrains: true,
 });
 
 const BotBundleSchema = z.object({

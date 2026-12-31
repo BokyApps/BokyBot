@@ -2029,25 +2029,6 @@ export class HubClient {
     return this.#request("brain.swarm.set", { brain, allowSwarm });
   }
 
-  /** Configures per-brain subtask model/brain routing guardrails. */
-  brainSubtaskGuardrailsSet(
-    brain: BrainRef,
-    patch: {
-      allowSubtaskModels?: boolean | undefined;
-      allowOtherBrains?: boolean | undefined;
-    },
-  ): Promise<ResultOf<typeof ClientToHub, "brain.subtaskGuardrails.set">> {
-    return this.#request("brain.subtaskGuardrails.set", {
-      brain,
-      ...(patch.allowSubtaskModels !== undefined
-        ? { allowSubtaskModels: patch.allowSubtaskModels }
-        : {}),
-      ...(patch.allowOtherBrains !== undefined
-        ? { allowOtherBrains: patch.allowOtherBrains }
-        : {}),
-    });
-  }
-
   /** The caller's grants on their own brains, and the people they can share with. */
   brainShareList(
     brain?: BrainRef,

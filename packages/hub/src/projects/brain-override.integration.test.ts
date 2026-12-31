@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   type BotBrain,
   type BrainView,
+  isBrainBudgetSpent,
   newId,
   type ProviderId,
   type Run,
@@ -25,9 +26,15 @@ import {
   type SendParams,
 } from "../agent/loop.ts";
 import { silentLogger } from "../log.ts";
+import { brainAccess } from "../providers/brain-access.ts";
+import { brainBudgetOf } from "../providers/brain-spend.ts";
+import { ownsAccount } from "../runtimes/account-access.ts";
 import { runtimeRegistry } from "../runtimes/index.ts";
 import { createEventStream } from "../stream/event-stream.ts";
-import { validateTaskBrainOverrideSync } from "./brain-override.ts";
+import {
+  checkProviderModelEnabled,
+  validateTaskBrainOverrideSync,
+} from "./brain-override.ts";
 import { createProjectService } from "./service.ts";
 import { createProjectTools } from "./tools.ts";
 
@@ -1134,8 +1141,8 @@ describe("Per-task brain/model/effort override lifecycle", () => {
         .some((t) => t.title === "Cross-brain audit"),
     ).toBe(false);
 
-    // Turn 5: enable allowSubtaskModels on OpenRouter -> upgrade runs without prompting
-    storage.runtimeSettings.setSubtaskGuardrails(`api:${openrouterId}`, {
+    // Turn 5: enable allowSubtaskModels on RouterBot -> upgrade runs without prompting
+    storage.bots.update(owner.user.id, apiBot.id, {
       allowSubtaskModels: true,
     });
     const r5 = await loop.send(owner.user.id, {
@@ -1150,8 +1157,8 @@ describe("Per-task brain/model/effort override lifecycle", () => {
         .some((t) => t.title === "Allowed upgrade after toggle"),
     ).toBe(true);
 
-    // Turn 6: enable allowOtherBrains on OpenRouter -> cross-brain runs without prompting
-    storage.runtimeSettings.setSubtaskGuardrails(`api:${openrouterId}`, {
+    // Turn 6: enable allowOtherBrains on RouterBot -> cross-brain runs without prompting
+    storage.bots.update(owner.user.id, apiBot.id, {
       allowOtherBrains: true,
     });
     const r6 = await loop.send(owner.user.id, {
@@ -1276,6 +1283,21 @@ describe("Per-task brain/model/effort override lifecycle", () => {
     expect(launderBlocked.status).toBe("error");
     expect(launderBlocked.error?.code).toBe("approval_required");
 
+    // Mid-run revocation check: even if ctx.bot snapshot still has allowOtherBrains: true,
+    // turning it off in storage takes effect immediately for cross-bot task_spawn.
+    const stalePermissiveCaller = { ...lockedBot, allowOtherBrains: true };
+    const revokedReq = await guardrailSpawn.approvalFor?.(
+      {
+        title: "Revoked mid-run",
+        prompt: "Try routing after toggle disabled mid-run",
+        bot: apiBot.name,
+        model: "helium",
+        reasoning: "low",
+      },
+      { userId: owner.user.id, bot: stalePermissiveCaller },
+    );
+    expect(revokedReq?.alwaysAsk).toBe(true);
+
     await loop.close();
   });
 
@@ -1377,5 +1399,214 @@ describe("Per-task brain/model/effort override lifecycle", () => {
     });
     expect(unattendedRes.decision).toBe("deny");
     approvals.close();
+  });
+
+  test("multi-user isolation: even with allowOtherBrains ON, subtasks only reach accessible brains and enforce shared allowlists, spend caps, and ownership", () => {
+    const storage = memoryStorage();
+    const owner = seedTenant(storage, "owner", "owner");
+    const member = seedTenant(storage, "member", "member");
+    const nowMs = T0;
+
+    // Owner has a permissive harness bot with allowOtherBrains: true
+    const ownerBot = storage.bots.create(owner.user.id, {
+      id: newId("bot"),
+      name: "Terry",
+      avatar: "preset:coder",
+      instructions: "Owner coding bot",
+      tools: ["task_spawn"],
+      allowedDevices: "all",
+      visibility: "shared",
+      sharedWith: [member.user.id],
+      brain: {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "a-owner",
+        model: "gemini-4-neon",
+        reasoning: "high",
+      },
+      allowSubtaskModels: true,
+      allowOtherBrains: true,
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    storage.runtimeSettings.setEnabled("antigravity", true);
+    storage.runtimeSettings.setEnabled("claude-code", true);
+    storage.runtimeAccounts.add("antigravity", "a-owner", T0, owner.user.id);
+    // Member owns an unshared harness account and an unshared API provider
+    storage.runtimeAccounts.add("claude-code", "a-member", T0, member.user.id);
+    const memberPrivateProvider = storage.providers.create(member.user.id, {
+      id: newId("provider"),
+      scope: "user",
+      kind: "openai-compatible",
+      name: "Member Private API",
+      baseUrl: "https://api.example.com/v1",
+      auth: "api_key",
+      enabled: true,
+      models: ["member-secret-model"],
+      createdAt: T0,
+    });
+
+    // Member shares a second API provider with Owner, limited to one model and a $1/day cap
+    const sharedProvider = storage.providers.create(member.user.id, {
+      id: newId("provider"),
+      scope: "user",
+      kind: "openai-compatible",
+      name: "Shared Family API",
+      baseUrl: "https://openrouter.ai/api/v1",
+      auth: "api_key",
+      enabled: true,
+      models: ["fast-allowed", "expensive-blocked"],
+      createdAt: T0,
+    });
+    storage.brainShares.upsert(member.user.id, {
+      brainId: `api:${sharedProvider.id}`,
+      targetKind: "user",
+      targetUserId: owner.user.id,
+      allowedModels: ["fast-allowed"],
+      dailyLimitUsd: 1.0,
+      monthlyLimitUsd: 10.0,
+      at: T0,
+    });
+
+    const validate = (userId: UserId, bot: typeof ownerBot, brain: BotBrain) =>
+      validateTaskBrainOverrideSync(
+        {
+          isOwner: (u) => u === owner.user.id,
+          hasRuntime: (runtimeId, accountId, u) =>
+            ownsAccount(
+              storage,
+              u,
+              runtimeId as "antigravity" | "claude-code",
+              accountId,
+            ),
+          isApiModelEnabled: (u, providerId, model) => {
+            const access = brainAccess(storage, u, providerId);
+            if (
+              access?.share &&
+              isBrainBudgetSpent(
+                brainBudgetOf(
+                  { brainShares: storage.brainShares },
+                  u,
+                  access.share,
+                  nowMs,
+                ),
+              )
+            ) {
+              return {
+                ok: false,
+                error: "Your spending limit on this shared brain is used up",
+              };
+            }
+            return checkProviderModelEnabled(
+              access?.share
+                ? { enabled: true, models: access.models }
+                : access?.provider,
+              model,
+            );
+          },
+          canUseApiBrain: (u, b, br) => {
+            if (b.userId !== u || !br.providerId || !br.model) return false;
+            const access = brainAccess(storage, u, br.providerId);
+            return Boolean(access?.models.includes(br.model));
+          },
+        },
+        userId,
+        bot,
+        brain,
+      );
+
+    // 1. Even with allowOtherBrains: true, Owner CANNOT reach Member's unshared API provider
+    expect(
+      validate(owner.user.id, ownerBot, {
+        kind: "api",
+        providerId: memberPrivateProvider.id,
+        model: "member-secret-model",
+      }).ok,
+    ).toBe(false);
+
+    // 2. Even with allowOtherBrains: true, Owner CANNOT reach Member's unshared harness account
+    expect(
+      validate(owner.user.id, ownerBot, {
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "a-member",
+      }).ok,
+    ).toBe(false);
+
+    // 3. Shared API brain: disallowed model outside allowedModels is REJECTED
+    expect(
+      validate(owner.user.id, ownerBot, {
+        kind: "api",
+        providerId: sharedProvider.id,
+        model: "expensive-blocked",
+      }).ok,
+    ).toBe(false);
+
+    // 4. Shared API brain: allowed model under daily spend cap is ALLOWED
+    expect(
+      validate(owner.user.id, ownerBot, {
+        kind: "api",
+        providerId: sharedProvider.id,
+        model: "fast-allowed",
+      }).ok,
+    ).toBe(true);
+
+    // 5. Shared API brain: once daily spend cap is exhausted, override is REJECTED synchronously
+    storage.brainShares.addSpend({
+      brainId: `api:${sharedProvider.id}`,
+      ownerUserId: member.user.id,
+      consumerUserId: owner.user.id,
+      botId: ownerBot.id,
+      model: "fast-allowed",
+      inputTokens: 10_000,
+      outputTokens: 5_000,
+      cachedInputTokens: 0,
+      costUsd: 1.25,
+      at: nowMs,
+    });
+    const budgetBlocked = validate(owner.user.id, ownerBot, {
+      kind: "api",
+      providerId: sharedProvider.id,
+      model: "fast-allowed",
+    });
+    expect(budgetBlocked.ok).toBe(false);
+    if (!budgetBlocked.ok) {
+      expect(budgetBlocked.error).toContain("spending limit");
+    }
+
+    // 6. Member chatting with Owner's shared bot CANNOT override its brain
+    expect(
+      validate(member.user.id, ownerBot, {
+        kind: "api",
+        providerId: memberPrivateProvider.id,
+        model: "member-secret-model",
+      }).ok,
+    ).toBe(false);
+
+    // 7. Member's own bot with allowOtherBrains: true CANNOT reach Owner's unshared brains
+    const memberBot = storage.bots.create(member.user.id, {
+      id: newId("bot"),
+      name: "MemberBot",
+      avatar: "preset:coder",
+      instructions: "Member bot",
+      tools: [],
+      allowedDevices: [],
+      visibility: "personal",
+      brain: {
+        kind: "api",
+        providerId: memberPrivateProvider.id,
+        model: "member-secret-model",
+      },
+      allowOtherBrains: true,
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    expect(
+      validate(member.user.id, memberBot, {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "a-owner",
+      }).ok,
+    ).toBe(false);
   });
 });

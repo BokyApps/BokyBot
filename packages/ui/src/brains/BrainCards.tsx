@@ -175,9 +175,7 @@ export function shouldShowOnboardingHarness({
         a.refused ||
         a.signIn === "signed-in" ||
         a.signIn === "refused" ||
-        a.allowSwarm === true ||
-        a.allowSubtaskModels === true ||
-        a.allowOtherBrains === true,
+        a.allowSwarm === true,
     );
   }
   return false;

@@ -218,11 +218,6 @@ const SAMPLE: Record<keyof typeof CONFIG_ACTIONS, Record<string, unknown>> = {
   "brain.backup.set": {
     brain: { kind: "api", providerId: "prv_sample", model: "mock-1" },
   },
-  "brain.subtaskGuardrails.set": {
-    brain: { kind: "api", providerId: "prv_sample" },
-    allowSubtaskModels: true,
-    allowOtherBrains: false,
-  },
   "runtime.install": { runtimeId: "codex" },
   "runtime.check": {},
   "runtime.account.rename": {
@@ -1396,42 +1391,47 @@ describe("OB-52: read_settings", () => {
     }
   });
 
-  test("Boss read_settings reports per-brain guardrails and change_power updates brain.subtaskGuardrails.set with step-up", async () => {
+  test("Boss read_settings reports per-bot guardrails, change_power requires step-up to enable, and change_setting allows turning off", async () => {
     const dispatched: Array<{
       method: string;
       params: Record<string, unknown>;
       session?: string | undefined;
     }> = [];
-    const providerId = newId("provider");
+    const botId = newId("bot");
+    const currentBot = {
+      id: botId,
+      userId: owner,
+      name: "Terry",
+      avatar: "preset:coder",
+      instructions: "Help out",
+      tools: [],
+      skills: [],
+      allowedDevices: "all" as const,
+      visibility: "personal" as const,
+      sandbox: { mode: "sandboxed" as const },
+      allowSubtaskModels: false,
+      allowOtherBrains: true,
+      createdAt: 1,
+      updatedAt: 1,
+    };
     const tools = configTools({
       isOwner: () => true,
       dispatch: async (_userId, method, params, session) => {
         dispatched.push({ method, params, session });
-        if (method === "brain.list") {
-          return {
-            brains: [
-              {
-                id: "harness:antigravity:default",
-                ref: {
-                  kind: "harness",
-                  runtimeId: "antigravity",
-                  accountId: "default",
-                },
-                label: "Antigravity",
-                ready: true,
-                allowSwarm: true,
-                allowSubtaskModels: true,
-                allowOtherBrains: false,
-                models: [{ id: "gemini-4-neon", reasoning: ["low", "high"] }],
-              },
-            ],
-          };
+        if (method === "bot.list") {
+          return { bots: [currentBot] };
         }
-        if (method === "brain.subtaskGuardrails.set") {
+        if (method === "bot.update") {
           return {
-            brain: params.brain,
-            allowSubtaskModels: params.allowSubtaskModels ?? false,
-            allowOtherBrains: params.allowOtherBrains ?? false,
+            bot: {
+              ...currentBot,
+              ...(typeof params.allowSubtaskModels === "boolean"
+                ? { allowSubtaskModels: params.allowSubtaskModels }
+                : {}),
+              ...(typeof params.allowOtherBrains === "boolean"
+                ? { allowOtherBrains: params.allowOtherBrains }
+                : {}),
+            },
           };
         }
         return {};
@@ -1439,22 +1439,9 @@ describe("OB-52: read_settings", () => {
       stepUpSession: (callId) =>
         callId ? "step-up-session-digest" : undefined,
       state: {
-        bot: () => null,
+        bot: (_u, id) => (id === botId ? (currentBot as never) : null),
         device: () => null,
-        provider: (_u, id) =>
-          id === providerId
-            ? ({
-                id: providerId,
-                userId: owner,
-                name: "OpenRouter",
-                kind: "openai-compatible",
-                auth: "api_key",
-                enabled: true,
-                models: ["deepseek/deepseek-r1"],
-                createdAt: 1,
-                updatedAt: 1,
-              } as never)
-            : null,
+        provider: () => null,
         preset: () => null,
         routine: () => null,
         selections: () => ({}),
@@ -1478,43 +1465,40 @@ describe("OB-52: read_settings", () => {
       throw new Error("missing Boss config tools");
     }
 
-    const readRes = await readTool.run({ section: "brains" }, context());
+    const readRes = await readTool.run({ section: "bots" }, context());
     expect(readRes.status).toBe("ok");
     const snap = JSON.parse(readRes.output) as {
-      brains: Array<{
+      bots: Array<{
         id: string;
-        allowSwarm: boolean;
         allowSubtaskModels: boolean;
         allowOtherBrains: boolean;
       }>;
     };
-    expect(snap.brains[0]).toMatchObject({
-      id: "harness:antigravity:default",
-      allowSwarm: true,
-      allowSubtaskModels: true,
-      allowOtherBrains: false,
+    expect(snap.bots[0]).toMatchObject({
+      id: botId,
+      allowSubtaskModels: false,
+      allowOtherBrains: true,
     });
 
-    const actionArgs = {
-      action: "brain.subtaskGuardrails.set",
+    const widenArgs = {
+      action: "bot.update",
       params: {
-        brain: { kind: "api", providerId },
+        botId,
         allowSubtaskModels: true,
-        allowOtherBrains: false,
       },
     };
-    expect(powerTool.summarize?.(actionArgs, owner)).toContain("OpenRouter");
-    expect(powerTool.summarize?.(actionArgs, owner)).toContain(
-      "allow other models on this brain for subtasks without asking",
+    expect(powerTool.summarize?.(widenArgs, owner)).toContain("Terry");
+    expect(powerTool.summarize?.(widenArgs, owner)).toContain(
+      "allow other models on its brain for subtasks without asking",
     );
 
-    // change_setting refuses because brain.subtaskGuardrails.set requires step-up
-    const deniedSetting = await settingTool.run(actionArgs, context());
+    // change_setting refuses widening because enabling subtask guardrails requires step-up
+    const deniedSetting = await settingTool.run(widenArgs, context());
     expect(deniedSetting.status).toBe("error");
     expect(deniedSetting.output).toContain("change_power");
 
     // change_power succeeds with step-up session
-    const okPower = await powerTool.run(actionArgs, {
+    const okPower = await powerTool.run(widenArgs, {
       ...context(),
       callId: newId("toolCall"),
     });
@@ -1522,8 +1506,24 @@ describe("OB-52: read_settings", () => {
     expect(
       dispatched.some(
         (d) =>
-          d.method === "brain.subtaskGuardrails.set" &&
+          d.method === "bot.update" &&
+          d.params.allowSubtaskModels === true &&
           d.session === "step-up-session-digest",
+      ),
+    ).toBe(true);
+
+    // Tightening (turning off allowOtherBrains) succeeds via change_setting without step-up
+    const okTighten = await settingTool.run(
+      {
+        action: "bot.update",
+        params: { botId, allowOtherBrains: false },
+      },
+      context(),
+    );
+    expect(okTighten.status).toBe("ok");
+    expect(
+      dispatched.some(
+        (d) => d.method === "bot.update" && d.params.allowOtherBrains === false,
       ),
     ).toBe(true);
   });

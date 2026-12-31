@@ -52,7 +52,6 @@ export const STEP_UP_METHODS = [
   "brain.computerUse.set",
   "brain.backup.set",
   "brain.swarm.set",
-  "brain.subtaskGuardrails.set",
   "brain.share.upsert",
   "runtime.account.add",
   "runtime.account.rename",
@@ -266,20 +265,6 @@ export function widensBrainSwarm(params: unknown): boolean {
   return (params as { allowSwarm?: unknown } | null)?.allowSwarm !== false;
 }
 
-export function widensBrainSubtaskGuardrails(params: unknown): boolean {
-  if (!params || typeof params !== "object") return true;
-  const p = params as {
-    allowSubtaskModels?: unknown;
-    allowOtherBrains?: unknown;
-  };
-  const m = p.allowSubtaskModels;
-  const b = p.allowOtherBrains;
-  const mValid = m === undefined || typeof m === "boolean";
-  const bValid = b === undefined || typeof b === "boolean";
-  if (!mValid || !bValid || (m === undefined && b === undefined)) return true;
-  return m === true || b === true;
-}
-
 export type DirectionalPredicate = (
   conn: ClientConnection,
   params: unknown,
@@ -299,8 +284,6 @@ export const DIRECTIONAL_STEP_UP: Readonly<
   "skill.setCuratorConfig": (_conn, params, state) =>
     widensCuratorConfig(params, state),
   "brain.swarm.set": (_conn, params) => widensBrainSwarm(params),
-  "brain.subtaskGuardrails.set": (_conn, params) =>
-    widensBrainSubtaskGuardrails(params),
 };
 
 export const STEP_UP_WHEN: Readonly<
