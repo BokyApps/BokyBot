@@ -1,7 +1,7 @@
 ---
 title: "Secret Vault"
 summary: "Where API keys, logins, passkeys, cards and sudo passwords live, how a person adds them, and how a bot uses one without seeing it"
-updated: "2026-11-29"
+updated: "2026-12-31"
 sources: []
 ---
 # Secret Vault
@@ -62,10 +62,17 @@ section).
 - `vault_list` shows the items you may use: names, types, services, sites and handles, never a
   value. Look there before asking the person for a key again.
 - **API keys:**
-  - `secret_http_request` with the handle calls the key's service, or a site the person
-    approved for it. You name the `host`; leave `header` and `prefix` out and the Hub sends
-    the key the way its service expects. The first time a key is sent to a site it has not
-    used, the person is asked once and BokyBot remembers the site; a refusal sends nothing.
+  - `secret_http_request` is always offered alongside `vault_list` in conversations — including
+    for **Sandboxed** bots with **zero device or shell access**. It runs directly from the Hub
+    with the handle and calls the key's service or a site the person approved for it. You name
+    the `host`; leave `header` and `prefix` out and the Hub sends the key the way its service
+    expects. It supports standard REST methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`),
+    optional non-framing `headers`, JSON / form / `multipart` request bodies (including uploading
+    files from the bot's isolated scratch folder), and `saveTo` to save binary or large responses
+    safely into the bot's isolated Hub scratch folder (bounded size, symlink/traversal fail-closed,
+    refused if the response echoes any secret, externally tainted) for sharing via `send_file`.
+    The first time a key is sent to a site it has not used, the person is always asked once
+    (even in Sandboxed or Yolo mode) and BokyBot remembers only that site; a refusal sends nothing.
     The approval belongs to the key it was raised for: if the key is changed while the card
     is open, the yes binds and sends nothing and you are told to ask again. A routine can't
     approve a new site, so ask the person in a conversation first.

@@ -14,8 +14,10 @@ import {
   checkConfinedFileCall,
   effectiveScopedRoots,
   insideFolder,
+  isNoSandboxEngine,
   resolveSandboxMode,
   sandboxDispatch,
+  sandboxUnavailableError,
 } from "./sandbox.ts";
 
 const alice = newId("user") as UserId;
@@ -390,5 +392,29 @@ describe("sandboxDispatch (SB-03)", () => {
         { path: "/srv/docs", ro: true },
       ],
     });
+  });
+});
+
+describe("sandboxUnavailableError diagnostics", () => {
+  test("distinguishes missing engine, unreachable daemon, and unconfirmed seccomp", () => {
+    expect(isNoSandboxEngine("docker_unavailable")).toBe(true);
+    expect(isNoSandboxEngine("sandbox_daemon_unreachable")).toBe(true);
+    expect(isNoSandboxEngine("sandbox_unconfined")).toBe(true);
+
+    const missing = sandboxUnavailableError("docker_unavailable");
+    expect(missing.code).toBe("sandbox_unavailable");
+    expect(missing.message).toContain("Docker or Podman");
+    expect(missing.message).toContain("installed");
+    expect(missing.message).toContain("Access setting");
+
+    const unreachable = sandboxUnavailableError("sandbox_daemon_unreachable");
+    expect(unreachable.code).toBe("sandbox_unavailable");
+    expect(unreachable.message).toContain("not running or not reachable");
+    expect(unreachable.message).toContain("Access setting");
+
+    const unconfined = sandboxUnavailableError("sandbox_unconfined");
+    expect(unconfined.code).toBe("sandbox_unavailable");
+    expect(unconfined.message).toContain("seccomp");
+    expect(unconfined.message).toContain("Access setting");
   });
 });

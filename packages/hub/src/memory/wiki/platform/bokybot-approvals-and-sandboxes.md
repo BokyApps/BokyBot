@@ -1,7 +1,7 @@
 ---
 title: "Approvals and sandboxes"
 summary: "Why bots ask before acting, unified approval modes, deterministic Auto fast paths, the Approval brain, fail-closed parsing, and sandbox isolation"
-updated: "2026-12-29"
+updated: "2026-12-31"
 sources: []
 ---
 # Approvals and sandboxes
@@ -149,9 +149,13 @@ conversation so a sequence of Computer Use actions asks once; Stop ends it immed
 
 Each bot has one sandbox mode, and the device's own ceiling can lower it:
 
-- **Sandboxed** (the default): commands run in a container with a per-bot scratch directory,
-  and `files_*` tools are confined strictly to that scratch directory (relative paths and `~`
-  resolve there, never to the host home directory).
+- **Sandboxed** (the default): commands run in an isolated container (via **Docker or rootless
+  Podman**) with a per-bot scratch directory, and `files_*` tools are confined strictly to that
+  scratch directory (relative paths and `~` resolve there, never to the host home directory).
+  Even with **zero device or shell access**, a Sandboxed bot can call host-scoped Vault HTTPS
+  APIs directly from the Hub via `secret_http_request` (offered automatically alongside
+  `vault_list`), fetch or download public files via `web_fetch` (`saveTo`), save responses
+  safely into its own isolated Hub scratch folder, and share them with the user via `send_file`.
 - **Folders** (the protocol's `scoped`): that container plus chosen host folders, each
   read-only or read-write, with `files_*` confined to the scratch directory and those folders
   only. Both the Hub and the device node enforce folder boundaries fail-closed, blocking
@@ -168,8 +172,11 @@ The same choice covers a Codex or Claude Code brain running on the Hub's own mac
 
 A path added in Folders is refused if it is `/`, your home or a parent of either, or is,
 contains or sits inside `~/.ssh`, `/etc`, the Docker socket, the node's config or state
-directory, or the Hub's data directory. With no sandbox engine the call fails; it never
-silently falls back to the host.
+directory, or the Hub's data directory. The device node auto-detects both **Docker** and **Podman** (falling back to rootless Podman
+when Docker is absent or unreachable, and handling `podman-docker` shims). If no usable
+container engine is available, the call fails with `sandbox_unavailable` (distinguishing
+"no engine installed" from "daemon not running or unreachable" from "seccomp unconfirmed");
+it never silently falls back to the host.
 
 ## Secrets
 

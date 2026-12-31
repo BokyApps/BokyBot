@@ -9,7 +9,7 @@ import { isIP, type LookupFunction } from "node:net";
 import { addressGroups, classifyAddress } from "../providers/hosts.ts";
 
 export interface PinnedInit {
-  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
   headers: Record<string, string>;
   body?: string | Uint8Array<ArrayBuffer>;
   redirect: "manual";
@@ -145,10 +145,15 @@ export const pinnedFetch: PinnedFetch = (url, init, addresses) =>
           return;
         }
         resolve(
-          new Response(NULL_BODY.has(status) ? null : toStream(res), {
-            status,
-            headers: toHeaders(res.rawHeaders),
-          }),
+          new Response(
+            init.method === "HEAD" || NULL_BODY.has(status)
+              ? null
+              : toStream(res),
+            {
+              status,
+              headers: toHeaders(res.rawHeaders),
+            },
+          ),
         );
       },
     );

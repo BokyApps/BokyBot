@@ -3,6 +3,7 @@
  * without ever exposing secret values to the model, trace, events, or logs.
  */
 import { createHash } from "node:crypto";
+import { basename } from "node:path";
 import {
   type DeviceId,
   defineTool,
@@ -17,20 +18,32 @@ import {
 import { z } from "zod";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
 import { insideFolder, type SandboxMode } from "../agent/sandbox.ts";
+import {
+  DEFAULT_MAX_SCRATCH_DOWNLOAD_BYTES,
+  DEFAULT_MAX_SCRATCH_UPLOAD_BYTES,
+  readScratchFileBounded,
+  validateScratchPath,
+} from "../files/scratch.ts";
 import type { Logger } from "../log.ts";
 import { egressPolicy, type PinnedFetch, pinnedFetch } from "../net/egress.ts";
 import { ToolRouteError, type ToolRouter } from "../nodes/router.ts";
 import { defaultLookup, type Lookup } from "../providers/hosts.ts";
 import type { Storage } from "../storage/index.ts";
-import { type HubTool, toolError } from "../tools/types.ts";
+import {
+  type HubTool,
+  type HubToolContext,
+  toolError,
+} from "../tools/types.ts";
 import type { VaultItems } from "../vault-items/index.ts";
 import {
   auditDeniedCall,
   botUseCtx,
   dispatchAuditedDeviceCall,
   encodeBodyValue,
+  encodeMultipartFormData,
   Handle,
   invalidArgs,
+  type MultipartEncodedPart,
   normalizeHost,
   runPinnedSecretHttp,
 } from "./exec-helpers.ts";
@@ -64,6 +77,9 @@ export interface SecretUsesOptions {
   allow?: readonly string[];
   maxBytes?: number;
   maxChars?: number;
+  maxDownloadBytes?: number;
+  maxUploadBytes?: number;
+  scratchDir?: (ctx: Pick<HubToolContext, "userId" | "bot">) => string | null;
   timeoutMs?: number;
   now?: () => number;
   serviceAuth?: (service: string | undefined) => VaultAuth | undefined;
@@ -76,7 +92,16 @@ const FRAMING_HEADERS = new Set([
   "transfer-encoding",
   "connection",
   "upgrade",
+  "proxy-connection",
+  "proxy-authorization",
+  "keep-alive",
+  "te",
+  "trailer",
+  "accept-encoding",
 ]);
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control chars prevents header injection
+const HEADER_CONTROL_RE = /[\x00-\x1f\x7f]/;
 
 type VaultAuth = { header: string; prefix?: string } | { query: string };
 const BEARER: VaultAuth = { header: "Authorization", prefix: "Bearer " };
@@ -106,6 +131,10 @@ export function createSecretUses(options: SecretUsesOptions) {
   const policy = egressPolicy(options.allow);
   const maxBytes = options.maxBytes ?? 2 * 1024 * 1024;
   const maxChars = options.maxChars ?? 60_000;
+  const maxDownloadBytes =
+    options.maxDownloadBytes ?? DEFAULT_MAX_SCRATCH_DOWNLOAD_BYTES;
+  const maxUploadBytes =
+    options.maxUploadBytes ?? DEFAULT_MAX_SCRATCH_UPLOAD_BYTES;
   const timeoutMs = options.timeoutMs ?? 20_000;
   const now = options.now ?? Date.now;
 
@@ -174,9 +203,26 @@ export function createSecretUses(options: SecretUsesOptions) {
     },
   };
 
+  const multipartPartSchema = z.union([
+    z
+      .object({
+        name: z.string().min(1).max(128),
+        value: z.string().max(65_536),
+      })
+      .strict(),
+    z
+      .object({
+        name: z.string().min(1).max(128),
+        scratchPath: z.string().min(1).max(256),
+        filename: z.string().min(1).max(128).optional(),
+        contentType: z.string().min(1).max(128).optional(),
+      })
+      .strict(),
+  ]);
+
   const httpParams = z.object({
     handle: Handle,
-    method: z.enum(["GET", "POST"]),
+    method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]),
     path: z.string().startsWith("/").max(2048),
     host: SecretHost.optional(),
     header: z
@@ -187,6 +233,10 @@ export function createSecretUses(options: SecretUsesOptions) {
       .string()
       .regex(/^[A-Za-z0-9 _-]{1,32}$/)
       .optional(),
+    headers: z
+      .record(z.string().regex(/^[A-Za-z0-9-]{1,64}$/), z.string().max(4096))
+      .refine((h) => Object.keys(h).length <= 16, "at most 16 custom headers")
+      .optional(),
     body: z.string().max(65_536).optional(),
     contentType: z
       .enum([
@@ -195,21 +245,26 @@ export function createSecretUses(options: SecretUsesOptions) {
         "text/plain",
       ])
       .optional(),
+    multipart: z.array(multipartPartSchema).min(1).max(16).optional(),
+    saveTo: z.string().min(1).max(256).optional(),
   });
 
   const httpRequest: HubTool = {
     def: defineTool({
       name: SECRET_HTTP_REQUEST_TOOL,
       description: [
-        "Send an https request that carries the secret behind a `vlt_…` handle, to the host the",
-        "handle was made for: in a header (`header`, with an optional `prefix` such as",
-        '"Bearer "), or in the body (write `{{secret}}` where the value goes). `header` and',
-        "`prefix` may be left out: the Hub then sends the key the way its service expects",
-        "(for an unknown key, `Authorization: Bearer `). `path` is the path and query only.",
+        "Send an authenticated HTTPS request directly from the Hub using a Vault API key (`vlt_…` handle),",
+        "with no device or shell required (works in Sandboxed bots too).",
+        "The Hub injects the secret into a header (`header`, with an optional `prefix` such as",
+        '"Bearer "), or into `body` / `multipart` text fields (write `{{secret}}` where the value goes).',
+        "Leave `header` and `prefix` out to let the Hub send the key the way its service expects",
+        "(default `Authorization: Bearer `). `path` is the path and query only.",
+        "Supports GET, POST, PUT, PATCH, DELETE, HEAD, optional non-framing `headers`, JSON/form/`multipart` bodies,",
+        "and optional `saveTo` (relative path inside the bot's isolated scratch folder, e.g. `report.pdf`)",
+        "to download binary or large responses safely for `send_file`.",
         "A Secret Vault API key has no sites until one is approved: name the site with `host`,",
-        "and the user is asked to let that key go there the first time, and only that site is",
-        "remembered. A key from before the vault may only be sent to its one bound host.",
-        "Redirects are refused; the response is scrubbed of the secret.",
+        "and the user is asked once and only that site is remembered.",
+        "Redirects are refused; responses are scrubbed of the secret.",
       ].join(" "),
       params: httpParams,
       targetable: false,
@@ -227,8 +282,11 @@ export function createSecretUses(options: SecretUsesOptions) {
         host: askedHost,
         header,
         prefix,
+        headers: extraHeaders,
         body,
         contentType,
+        multipart,
+        saveTo,
       } = parsed.data;
       const legacy = secrets.boundUse(ctx.userId, handle);
       if (legacy !== null && legacy.kind !== "http") {
@@ -237,10 +295,31 @@ export function createSecretUses(options: SecretUsesOptions) {
           `${SECRET_HTTP_REQUEST_TOOL}: no http secret by that handle`,
         );
       }
-      if (method === "GET" && body !== undefined) {
+      if (
+        (method === "GET" || method === "HEAD") &&
+        (body !== undefined || multipart !== undefined)
+      ) {
         return toolError(
           "invalid_args",
-          `${SECRET_HTTP_REQUEST_TOOL}: a GET request takes no body`,
+          `${SECRET_HTTP_REQUEST_TOOL}: a ${method} request takes no body`,
+        );
+      }
+      if (method === "HEAD" && saveTo !== undefined) {
+        return toolError(
+          "invalid_args",
+          `${SECRET_HTTP_REQUEST_TOOL}: saveTo cannot be used with a HEAD request`,
+        );
+      }
+      if (body !== undefined && multipart !== undefined) {
+        return toolError(
+          "invalid_args",
+          `${SECRET_HTTP_REQUEST_TOOL}: pass either body or multipart, not both`,
+        );
+      }
+      if (multipart !== undefined && contentType !== undefined) {
+        return toolError(
+          "invalid_args",
+          `${SECRET_HTTP_REQUEST_TOOL}: contentType cannot be set together with multipart`,
         );
       }
       if (header !== undefined && FRAMING_HEADERS.has(header.toLowerCase())) {
@@ -249,16 +328,99 @@ export function createSecretUses(options: SecretUsesOptions) {
           `${SECRET_HTTP_REQUEST_TOOL}: header: not one the request is framed by`,
         );
       }
+      const normalizedExtraHeaders: Record<string, string> = {};
+      if (extraHeaders !== undefined) {
+        for (const [key, val] of Object.entries(extraHeaders)) {
+          const lower = key.toLowerCase();
+          if (FRAMING_HEADERS.has(lower)) {
+            return toolError(
+              "invalid_args",
+              `${SECRET_HTTP_REQUEST_TOOL}: headers: "${key}" is a framing header and cannot be set`,
+            );
+          }
+          if (HEADER_CONTROL_RE.test(val)) {
+            return toolError(
+              "invalid_args",
+              `${SECRET_HTTP_REQUEST_TOOL}: headers: value contains control characters`,
+            );
+          }
+          if (header !== undefined && lower === header.toLowerCase()) {
+            return toolError(
+              "invalid_args",
+              `${SECRET_HTTP_REQUEST_TOOL}: headers: cannot duplicate the secret header`,
+            );
+          }
+          if (
+            lower === "content-type" &&
+            (multipart !== undefined || contentType !== undefined)
+          ) {
+            return toolError(
+              "invalid_args",
+              `${SECRET_HTTP_REQUEST_TOOL}: headers: cannot override content-type when contentType or multipart is set`,
+            );
+          }
+          normalizedExtraHeaders[lower] = val;
+        }
+      }
+
+      const multipartHasSecret =
+        multipart?.some(
+          (part) => "value" in part && part.value.includes("{{secret}}"),
+        ) ?? false;
       const legacyUse = legacy?.kind === "http" ? legacy : null;
       if (
         legacyUse !== null &&
         header === undefined &&
-        !body?.includes("{{secret}}")
+        !body?.includes("{{secret}}") &&
+        !multipartHasSecret
       ) {
         return toolError(
           "invalid_args",
           `${SECRET_HTTP_REQUEST_TOOL}: give a header, or a body with {{secret}}`,
         );
+      }
+
+      const needsScratch =
+        saveTo !== undefined ||
+        (multipart?.some((part) => "scratchPath" in part) ?? false);
+      const scratchRoot = needsScratch
+        ? (options.scratchDir?.(ctx) ?? null)
+        : null;
+      let validatedSavePath: string | undefined;
+      if (saveTo !== undefined) {
+        const checked = validateScratchPath(saveTo);
+        if (!checked.ok) {
+          return toolError(
+            checked.code,
+            `${SECRET_HTTP_REQUEST_TOOL}: saveTo: ${checked.message}`,
+          );
+        }
+        if (scratchRoot === null) {
+          return toolError(
+            "no_folders",
+            `${SECRET_HTTP_REQUEST_TOOL}: this bot has no isolated scratch folder available for saveTo`,
+          );
+        }
+        validatedSavePath = checked.relPath;
+      }
+      if (multipart !== undefined) {
+        for (const part of multipart) {
+          if ("scratchPath" in part) {
+            const checked = validateScratchPath(part.scratchPath);
+            if (!checked.ok) {
+              return toolError(
+                checked.code,
+                `${SECRET_HTTP_REQUEST_TOOL}: multipart scratchPath: ${checked.message}`,
+              );
+            }
+            if (scratchRoot === null) {
+              return toolError(
+                "no_folders",
+                `${SECRET_HTTP_REQUEST_TOOL}: this bot has no isolated scratch folder available for multipart files`,
+              );
+            }
+          }
+        }
       }
 
       let host: string;
@@ -330,6 +492,7 @@ export function createSecretUses(options: SecretUsesOptions) {
             ...(ctx.externalApp ? { externalApp: true } : {}),
             callId,
             signal: ctx.signal,
+            ignoreYolo: true,
             summary: `Let "${first.item.name}" be sent to ${chosen}? BokyBot will remember this site for this key.`,
           });
           if (decision.decision === "deny") {
@@ -409,6 +572,54 @@ export function createSecretUses(options: SecretUsesOptions) {
         );
       }
 
+      let loadedMultipartParts: MultipartEncodedPart[] | undefined;
+      if (multipart !== undefined) {
+        loadedMultipartParts = [];
+        let totalUploadBytes = 0;
+        for (const part of multipart) {
+          if ("value" in part) {
+            loadedMultipartParts.push({
+              kind: "field",
+              name: part.name,
+              value: part.value,
+            });
+          } else {
+            if (scratchRoot === null) {
+              return toolError(
+                "no_folders",
+                `${SECRET_HTTP_REQUEST_TOOL}: this bot has no isolated scratch folder available for multipart files`,
+              );
+            }
+            const remaining = maxUploadBytes - totalUploadBytes;
+            if (remaining <= 0) {
+              return toolError(
+                "file_too_large",
+                `${SECRET_HTTP_REQUEST_TOOL}: multipart files exceed the upload size limit`,
+              );
+            }
+            const read = await readScratchFileBounded({
+              rootDir: scratchRoot,
+              relPath: part.scratchPath,
+              maxBytes: remaining,
+            });
+            if (!read.ok) {
+              return toolError(
+                read.code,
+                `${SECRET_HTTP_REQUEST_TOOL}: ${read.message}`,
+              );
+            }
+            totalUploadBytes += read.bytes.byteLength;
+            loadedMultipartParts.push({
+              kind: "file",
+              name: part.name,
+              filename: part.filename ?? basename(read.relPath),
+              contentType: part.contentType ?? "application/octet-stream",
+              bytes: read.bytes,
+            });
+          }
+        }
+      }
+
       return runPinnedSecretHttp({
         toolName: SECRET_HTTP_REQUEST_TOOL,
         url,
@@ -421,6 +632,15 @@ export function createSecretUses(options: SecretUsesOptions) {
         timeoutMs,
         maxBytes,
         maxChars,
+        ...(validatedSavePath !== undefined && scratchRoot !== null
+          ? {
+              saveTo: {
+                rootDir: scratchRoot,
+                relPath: validatedSavePath,
+                maxDownloadBytes,
+              },
+            }
+          : {}),
         buildRequest: () => {
           const value =
             legacyUse !== null
@@ -428,12 +648,13 @@ export function createSecretUses(options: SecretUsesOptions) {
               : (vaultValue ?? null);
           if (value === null) return null;
           const headers: Record<string, string> = {
+            ...normalizedExtraHeaders,
             "user-agent": "BokyBot/0.1 (secret_http_request)",
           };
           const scrubExtra: string[] = [value];
           if (header !== undefined) {
             headers[header] = `${prefix ?? ""}${value}`;
-          } else if (!body?.includes("{{secret}}")) {
+          } else if (!body?.includes("{{secret}}") && !multipartHasSecret) {
             const auth =
               options.serviceAuth?.(vaultServiceId) ?? authOf(vaultServiceId);
             if ("query" in auth) {
@@ -446,8 +667,31 @@ export function createSecretUses(options: SecretUsesOptions) {
                 scrubExtra.push(queryEncoded);
               }
             } else {
+              // Remove any case-insensitive custom header collision before applying auth header.
+              const authLower = auth.header.toLowerCase();
+              if (authLower in headers && authLower !== auth.header) {
+                delete headers[authLower];
+              }
               headers[auth.header] = `${auth.prefix ?? ""}${value}`;
             }
+          }
+          if (loadedMultipartParts !== undefined) {
+            const substituted: MultipartEncodedPart[] =
+              loadedMultipartParts.map((part) =>
+                part.kind === "field"
+                  ? {
+                      ...part,
+                      value: part.value.replaceAll("{{secret}}", value),
+                    }
+                  : part,
+              );
+            const encoded = encodeMultipartFormData(substituted);
+            headers["content-type"] = encoded.contentType;
+            return {
+              headers,
+              body: encoded.body,
+              scrubExtra,
+            };
           }
           const inBody = encodeBodyValue(value, contentType);
           const sendBody = body?.replaceAll("{{secret}}", inBody);
@@ -521,6 +765,7 @@ export function createSecretUses(options: SecretUsesOptions) {
         ...(ctx.externalApp ? { externalApp: true } : {}),
         callId,
         signal: ctx.signal,
+        ignoreYolo: true,
       });
       if (decision.decision === "deny") {
         auditDeniedCall(options.audit, now, {

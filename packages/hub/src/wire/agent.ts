@@ -64,6 +64,7 @@ import {
 } from "../computer-use/index.ts";
 import { resolveLiveHistoryRetentionDays } from "../config/resolve.ts";
 import { featureTool } from "../features.ts";
+import { ownerScratchDir } from "../files/scratch.ts";
 import { sendFileTool } from "../files/send.ts";
 import { gatewayTools } from "../gateways/index.ts";
 import { scrubCredentials } from "../log.ts";
@@ -706,7 +707,11 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       attachments,
       maxBytes: config.fileMaxBytes,
     }),
-    webFetchTool(),
+    webFetchTool({
+      scratchDir: (ctx) =>
+        ownerScratchDir((botId) => botWorkspace(config.dataDir, botId), ctx),
+      maxDownloadBytes: config.fileMaxBytes,
+    }),
     ...connectorHubTools,
     ...agentMail.tools,
     ...gitRepos.tools,

@@ -6,6 +6,12 @@
 import { defineTool } from "@bokybot/protocol";
 import { z } from "zod";
 import {
+  DEFAULT_MAX_SCRATCH_DOWNLOAD_BYTES,
+  validateScratchPath,
+  writeScratchFileAtomic,
+} from "../../files/scratch.ts";
+import { humanSize } from "../../files/send.ts";
+import {
   egressPolicy,
   type PinnedFetch,
   pinnedFetch,
@@ -18,6 +24,7 @@ import {
 import {
   clipOutput,
   type HubTool,
+  type HubToolContext,
   type HubToolResult,
   stripControls,
   toolError,
@@ -27,8 +34,11 @@ import { htmlToMarkdown } from "./html.ts";
 export const webFetchDef = defineTool({
   name: "web_fetch",
   description:
-    "Fetch a public web page (http or https) and return its main text as markdown. Runs on the Hub, not on a device. Pages on private networks can't be fetched.",
-  params: z.object({ url: z.url({ protocol: /^https?$/ }).max(2048) }),
+    "Fetch a public web page or file (http or https) from the Hub, not on a device. Without saveTo, returns the page text as markdown. With saveTo (a relative path in the bot's isolated scratch folder, e.g. report.pdf), downloads the response safely to scratch so it can be shared with send_file. Private networks are blocked.",
+  params: z.object({
+    url: z.url({ protocol: /^https?$/ }).max(2048),
+    saveTo: z.string().min(1).max(256).optional(),
+  }),
   targetable: false,
   risk: "read",
   egress: true,
@@ -39,9 +49,11 @@ export interface WebFetchOptions {
   lookup?: Lookup;
   allow?: readonly string[];
   maxBytes?: number;
+  maxDownloadBytes?: number;
   maxChars?: number;
   timeoutMs?: number;
   maxRedirects?: number;
+  scratchDir?: (ctx: Pick<HubToolContext, "userId" | "bot">) => string | null;
 }
 
 const HTML_TYPES = new Set(["text/html", "application/xhtml+xml"]);
@@ -68,19 +80,38 @@ export function webFetchTool(options: WebFetchOptions = {}): HubTool {
   const lookup = options.lookup ?? defaultLookup;
   const policy = egressPolicy(options.allow);
   const maxBytes = options.maxBytes ?? 2 * 1024 * 1024;
+  const maxDownloadBytes =
+    options.maxDownloadBytes ?? DEFAULT_MAX_SCRATCH_DOWNLOAD_BYTES;
   const maxChars = options.maxChars ?? 60_000;
   const timeoutMs = options.timeoutMs ?? 20_000;
   const maxRedirects = options.maxRedirects ?? 5;
 
   async function run(
     args: Record<string, unknown>,
-    ctx: { signal: AbortSignal },
+    ctx: HubToolContext,
   ): Promise<HubToolResult> {
     let url: URL;
     try {
       url = new URL(String(args.url));
     } catch {
       return toolError("invalid_url", "web_fetch: not a valid URL");
+    }
+    const rawSaveTo = typeof args.saveTo === "string" ? args.saveTo : undefined;
+    let validatedSaveTo: string | undefined;
+    let scratchRoot: string | null = null;
+    if (rawSaveTo !== undefined) {
+      const checked = validateScratchPath(rawSaveTo);
+      if (!checked.ok) {
+        return toolError(checked.code, `web_fetch: saveTo: ${checked.message}`);
+      }
+      scratchRoot = options.scratchDir?.(ctx) ?? null;
+      if (scratchRoot === null) {
+        return toolError(
+          "no_folders",
+          "web_fetch: this bot has no isolated scratch folder available for saveTo",
+        );
+      }
+      validatedSaveTo = checked.relPath;
     }
     const controller = new AbortController();
     const onAbort = () => controller.abort();
@@ -158,6 +189,52 @@ export function webFetchTool(options: WebFetchOptions = {}): HubTool {
           );
         }
         const contentType = response.headers.get("content-type") ?? "";
+        if (validatedSaveTo !== undefined && scratchRoot !== null) {
+          const downloaded = await readUpTo(
+            response,
+            maxDownloadBytes,
+            controller.signal,
+          );
+          if (controller.signal.aborted) {
+            return toolError(
+              ctx.signal.aborted ? "cancelled" : "timeout",
+              "web_fetch: the download did not finish in time",
+            );
+          }
+          if (downloaded.cut) {
+            return toolError(
+              "response_too_large",
+              `web_fetch: the download exceeded the ${humanSize(maxDownloadBytes)} scratch limit`,
+            );
+          }
+          const saved = await writeScratchFileAtomic({
+            rootDir: scratchRoot,
+            relPath: validatedSaveTo,
+            bytes: downloaded.bytes,
+            maxBytes: maxDownloadBytes,
+          });
+          if (!saved.ok) {
+            return toolError(saved.code, `web_fetch: ${saved.message}`);
+          }
+          const cleanType = stripControls(
+            (contentType.split(";")[0] ?? "").trim(),
+          );
+          const meta = [
+            cleanType ? `Content-Type: ${cleanType}` : undefined,
+            humanSize(saved.size),
+          ]
+            .filter((part): part is string => part !== undefined)
+            .join(", ");
+          return {
+            status: "ok",
+            output: [
+              `Downloaded ${url.href} (${meta})`,
+              `Saved to scratch: ${saved.relPath}`,
+              `Use send_file with ${JSON.stringify([saved.relPath])} to share it with the user.`,
+            ].join("\n"),
+            truncated: false,
+          };
+        }
         const mime = (contentType.split(";")[0] ?? "").trim().toLowerCase();
         const isHtml = HTML_TYPES.has(mime) || mime === "";
         if (!isHtml && !TEXT_TYPES.has(mime)) {

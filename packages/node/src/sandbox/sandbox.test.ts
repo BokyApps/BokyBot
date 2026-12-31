@@ -19,7 +19,10 @@ import {
   type DockerSpawn,
   defaultDockerInfo,
   dockerArgs,
+  dockerCliEnv,
   dockerReportsRootless,
+  dockerReportsUnconfined,
+  probeContainerEngine,
   registerSandboxTool,
   sandboxName,
   sandboxTool,
@@ -1059,4 +1062,215 @@ describe("SB-04 the container's user", () => {
     proc?.emit("close", 0, null);
     await expect(promise).resolves.toMatchObject({ status: "ok" });
   });
+});
+
+describe("Podman + Docker multi-engine detection, fallback, and diagnostics", () => {
+  test("dockerArgs emits Podman-compatible --network private and readonly mounts without bind-recursive=readonly", () => {
+    const podmanArgs = dockerArgs({
+      name: "bokybot-sb-podman",
+      image: "alpine:3.21",
+      command: "echo hi",
+      hostDir: "/tmp/work",
+      mounts: [{ host: "/tmp/docs", target: "/mnt/1", ro: true }],
+      network: true,
+      env: {},
+      user: "0:0",
+      engine: "podman",
+    });
+    expect(podmanArgs[podmanArgs.indexOf("--network") + 1]).toBe("private");
+    expect(podmanArgs).toContain(
+      "type=bind,source=/tmp/docs,target=/mnt/1,readonly",
+    );
+    expect(podmanArgs.join(" ")).not.toContain("bind-recursive=readonly");
+    expect(podmanArgs).toContain("--cap-drop");
+    expect(podmanArgs).toContain("ALL");
+    expect(podmanArgs).toContain("no-new-privileges");
+    expect(podmanArgs).toContain("--read-only");
+
+    const podmanNoNet = dockerArgs({
+      name: "bokybot-sb-podman-off",
+      image: "alpine:3.21",
+      command: "echo hi",
+      hostDir: "/tmp/work",
+      network: false,
+      env: {},
+      user: "0:0",
+      engine: "podman",
+    });
+    expect(podmanNoNet[podmanNoNet.indexOf("--network") + 1]).toBe("none");
+  });
+
+  test("dockerCliEnv forwards Podman rootless/config variables while keeping BOKY_* secrets out", () => {
+    const env = dockerCliEnv({
+      PATH: "/usr/bin",
+      XDG_RUNTIME_DIR: "/run/user/1000",
+      XDG_CONFIG_HOME: "/home/u/.config",
+      XDG_DATA_HOME: "/home/u/.local/share",
+      CONTAINERS_CONF: "/home/u/containers.conf",
+      BOKY_TOKEN: "top-secret",
+      AWS_SECRET_ACCESS_KEY: "nope",
+    });
+    expect(env.XDG_RUNTIME_DIR).toBe("/run/user/1000");
+    expect(env.XDG_CONFIG_HOME).toBe("/home/u/.config");
+    expect(env.XDG_DATA_HOME).toBe("/home/u/.local/share");
+    expect(env.CONTAINERS_CONF).toBe("/home/u/containers.conf");
+    expect(env.BOKY_TOKEN).toBeUndefined();
+    expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+  });
+
+  test.skipIf(!POSIX)(
+    "falls back from unreachable Docker (permission denied) to working rootless Podman (Hilda scenario)",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sb-fallback-"));
+      ownedHomes.push(dir);
+      const fakeDocker = join(dir, "docker");
+      const fakePodman = join(dir, "podman");
+      writeFileSync(
+        fakeDocker,
+        '#!/bin/sh\necho "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2\nexit 1\n',
+      );
+      writeFileSync(
+        fakePodman,
+        `#!/bin/sh\necho '{"rootless":true,"seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json"}'\n`,
+      );
+      chmodSync(fakeDocker, 0o755);
+      chmodSync(fakePodman, 0o755);
+
+      const work = join(dir, "work");
+      mkdirSync(work);
+      let handler: Handler | undefined;
+      const spawned: Array<{ file: string; args: string[] }> = [];
+      registerSandboxTool(
+        {
+          registerTool: (_def: unknown, fn: Handler) => {
+            handler = fn;
+          },
+        } as unknown as Parameters<typeof registerSandboxTool>[0],
+        {
+          home: dir,
+          platform: "linux",
+          which: (cmd) =>
+            cmd === "docker"
+              ? fakeDocker
+              : cmd === "podman"
+                ? fakePodman
+                : undefined,
+          spawnDocker: (file, args) => {
+            spawned.push({ file, args });
+            const p = new FakeProc();
+            queueMicrotask(() => p.emit("close", 0, null));
+            return p as unknown as ChildProcess;
+          },
+          killContainer: () => {},
+        },
+      );
+      if (!handler) throw new Error("sandbox handler not registered");
+      const out = await handler(
+        { command: "echo ok", cwd: work, network: true },
+        { signal: new AbortController().signal, progress: () => {} },
+      );
+      expect(out.status).toBe("ok");
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]?.file).toBe(fakePodman);
+      expect(spawned[0]?.args[spawned[0].args.indexOf("--user") + 1]).toBe(
+        "0:0",
+      );
+      expect(spawned[0]?.args[spawned[0].args.indexOf("--network") + 1]).toBe(
+        "private",
+      );
+    },
+  );
+
+  test.skipIf(!POSIX)(
+    "detects podman-docker shim on /usr/bin/docker and probes Host.Security cleanly (Yankee scenario)",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sb-podman-shim-"));
+      ownedHomes.push(dir);
+      const fakeShim = join(dir, "docker");
+      writeFileSync(
+        fakeShim,
+        `#!/bin/sh
+echo "Emulate Docker CLI using podman." >&2
+if [ "$3" = "{{json .SecurityOptions}}" ]; then
+  echo "Error: template: info:1:2: executing "info" at <.SecurityOptions>: can't evaluate field SecurityOptions in type *define.Info" >&2
+  exit 125
+fi
+echo '{"rootless":true,"seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json"}'
+`,
+      );
+      chmodSync(fakeShim, 0o755);
+      const probed = await probeContainerEngine(fakeShim, process.env);
+      expect(probed).toEqual({
+        ok: true,
+        engine: "podman",
+        info: '["name=rootless","name=seccomp"]',
+      });
+    },
+  );
+
+  test.skipIf(!POSIX)(
+    "reports sandbox_daemon_unreachable when Docker is installed but socket is denied and Podman is absent",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sb-unreachable-"));
+      ownedHomes.push(dir);
+      const fakeDocker = join(dir, "docker");
+      writeFileSync(
+        fakeDocker,
+        '#!/bin/sh\necho "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2\nexit 1\n',
+      );
+      chmodSync(fakeDocker, 0o755);
+
+      const work = join(dir, "work");
+      mkdirSync(work);
+      let handler: Handler | undefined;
+      registerSandboxTool(
+        {
+          registerTool: (_def: unknown, fn: Handler) => {
+            handler = fn;
+          },
+        } as unknown as Parameters<typeof registerSandboxTool>[0],
+        {
+          home: dir,
+          platform: "linux",
+          which: (cmd) => (cmd === "docker" ? fakeDocker : undefined),
+          spawnDocker: () => {
+            throw new Error("should not spawn");
+          },
+          killContainer: () => {},
+        },
+      );
+      if (!handler) throw new Error("sandbox handler not registered");
+      const out = await handler(
+        { command: "echo ok", cwd: work },
+        { signal: new AbortController().signal, progress: () => {} },
+      );
+      expect(out).toMatchObject({
+        status: "error",
+        error: { code: "sandbox_daemon_unreachable" },
+      });
+    },
+  );
+
+  test.skipIf(!POSIX)(
+    "fails closed when Podman reports seccomp disabled or unconfined",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sb-podman-unconfined-"));
+      ownedHomes.push(dir);
+      const fakePodman = join(dir, "podman");
+      writeFileSync(
+        fakePodman,
+        `#!/bin/sh\necho '{"rootless":true,"seccompEnabled":true,"seccompProfilePath":"unconfined"}'\n`,
+      );
+      chmodSync(fakePodman, 0o755);
+      const probed = await probeContainerEngine(fakePodman, process.env);
+      expect(probed).toEqual({
+        ok: true,
+        engine: "podman",
+        info: '["name=rootless"]',
+      });
+      expect(dockerReportsUnconfined(probed.ok ? probed.info : null)).toBe(
+        true,
+      );
+    },
+  );
 });

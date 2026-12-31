@@ -1014,7 +1014,7 @@ export function createVaultItems(options: VaultItemsOptions) {
     name: "vault_list",
     description: [
       "List the Secret Vault items you may use for this user. Each one has a handle",
-      "(vlt_…) that the secret tools take in place of a value: an API key, a website login,",
+      "(vlt_…) that the secret tools take in place of a value: an API key (call its HTTPS API directly from the Hub with `secret_http_request` — no device or shell needed, works in Sandboxed bots too — or pass it to a command with `vault_run`), a website login,",
       "a passkey, a card, or an SSH credential (`ssh_key`, holding either an SSH private",
       "key or an SSH username + password, optionally paired with a remote sudo password,",
       "used with `vault_ssh`). A `sudo` item can hold a paired device's sudo password (used",

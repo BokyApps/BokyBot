@@ -6,10 +6,13 @@
  * auditing, SB-03/SB-03b sandbox confinement auditing, scrubbed error/output reporting,
  * and pinned-egress HTTP execution.
  */
+import { randomBytes } from "node:crypto";
 import type { DeviceId } from "@bokybot/protocol";
 import { z } from "zod";
 import type { Authorization } from "../agent/loop.ts";
 import { resolveSandboxMode, type SandboxMode } from "../agent/sandbox.ts";
+import { writeScratchFileAtomic } from "../files/scratch.ts";
+import { humanSize } from "../files/send.ts";
 import type { Logger } from "../log.ts";
 import type { EgressPolicy, PinnedFetch, PinnedInit } from "../net/egress.ts";
 import {
@@ -27,7 +30,7 @@ import {
   toolError,
 } from "../tools/types.ts";
 import { readUpTo, withAbort } from "../tools/web/fetch.ts";
-import { scrubError, scrubValues } from "./redact.ts";
+import { containsSecretForm, scrubError, scrubValues } from "./redact.ts";
 
 export const Handle = z.string().regex(/^vlt_[0-9a-hjkmnp-tv-z]{26}$/);
 
@@ -232,14 +235,76 @@ export async function dispatchAuditedDeviceCall(params: {
   }
 }
 
+export type MultipartEncodedPart =
+  | { kind: "field"; name: string; value: string }
+  | {
+      kind: "file";
+      name: string;
+      filename: string;
+      contentType: string;
+      bytes: Uint8Array;
+    };
+
+function sanitizeDispositionValue(raw: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control chars prevents header injection
+  return raw.replace(/[\x00-\x1f\x7f"\\]/g, "_").slice(0, 128);
+}
+
+/** Encodes RFC 7578 `multipart/form-data` into a contiguous `Uint8Array<ArrayBuffer>`. */
+export function encodeMultipartFormData(
+  parts: readonly MultipartEncodedPart[],
+): { contentType: string; body: Uint8Array<ArrayBuffer> } {
+  const boundary = `----BokyBotBoundary${randomBytes(16).toString("hex")}`;
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+
+  for (const part of parts) {
+    const safeName = sanitizeDispositionValue(part.name);
+    if (part.kind === "field") {
+      chunks.push(
+        encoder.encode(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${part.value}\r\n`,
+        ),
+      );
+    } else {
+      const safeFile = sanitizeDispositionValue(part.filename || "file");
+      const safeType =
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: reject CR/LF header injection
+        part.contentType.replace(/[\x00-\x1f\x7f]/g, "").trim() ||
+        "application/octet-stream";
+      chunks.push(
+        encoder.encode(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${safeFile}"\r\nContent-Type: ${safeType}\r\n\r\n`,
+        ),
+      );
+      chunks.push(part.bytes);
+      chunks.push(encoder.encode("\r\n"));
+    }
+  }
+  chunks.push(encoder.encode(`--${boundary}--\r\n`));
+
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  const body = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body,
+  };
+}
+
 /** Shared pinned-egress HTTP execution helper for `secret_http_request`. */
 export async function runPinnedSecretHttp(params: {
   toolName: string;
   url: URL;
-  method: "GET" | "POST";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
   buildRequest: () => {
     headers: Record<string, string>;
-    body?: string | undefined;
+    body?: string | Uint8Array<ArrayBuffer> | undefined;
     scrubExtra?: readonly string[];
   } | null;
   policy: EgressPolicy;
@@ -250,6 +315,11 @@ export async function runPinnedSecretHttp(params: {
   timeoutMs: number;
   maxBytes: number;
   maxChars: number;
+  saveTo?: {
+    rootDir: string;
+    relPath: string;
+    maxDownloadBytes: number;
+  };
 }): Promise<HubToolResult> {
   const { toolName, url, signal } = params;
   const controller = new AbortController();
@@ -307,6 +377,93 @@ export async function runPinnedSecretHttp(params: {
         `${toolName}: the host answered with a redirect, which is refused`,
       );
     }
+
+    if (params.saveTo !== undefined) {
+      if (!response.ok) {
+        const errRead = await readUpTo(
+          response,
+          params.maxBytes,
+          controller.signal,
+        );
+        const errText = stripControls(new TextDecoder().decode(errRead.bytes));
+        const scrubbedErr = scrubValues(
+          params.logger,
+          errText,
+          ...(built.scrubExtra ?? []),
+        );
+        const clippedErr = clipOutput(
+          `HTTP ${response.status} (not saved to scratch)\n\n${scrubbedErr}`,
+          params.maxChars,
+        );
+        return {
+          status: "error",
+          output: clippedErr.output,
+          truncated: clippedErr.truncated || errRead.cut,
+          error: {
+            code: "http_error",
+            message: `${toolName}: the host answered HTTP ${response.status}; nothing was saved`,
+          },
+        };
+      }
+      const downloaded = await readUpTo(
+        response,
+        params.saveTo.maxDownloadBytes,
+        controller.signal,
+      );
+      if (controller.signal.aborted) {
+        return toolError(
+          signal.aborted ? "cancelled" : "timeout",
+          `${toolName}: no answer in time`,
+        );
+      }
+      if (downloaded.cut) {
+        return toolError(
+          "response_too_large",
+          `${toolName}: the response exceeded the ${humanSize(params.saveTo.maxDownloadBytes)} scratch download limit`,
+        );
+      }
+      if (
+        containsSecretForm(
+          downloaded.bytes,
+          params.logger,
+          ...(built.scrubExtra ?? []),
+        )
+      ) {
+        return toolError(
+          "secret_in_response",
+          `${toolName}: the response echoed a secret, so it was not saved to scratch`,
+        );
+      }
+      const saved = await writeScratchFileAtomic({
+        rootDir: params.saveTo.rootDir,
+        relPath: params.saveTo.relPath,
+        bytes: downloaded.bytes,
+        maxBytes: params.saveTo.maxDownloadBytes,
+      });
+      if (!saved.ok) {
+        return toolError(saved.code, `${toolName}: ${saved.message}`);
+      }
+      const rawContentType = response.headers.get("content-type") ?? "";
+      const cleanContentType = stripControls(
+        (rawContentType.split(";")[0] ?? "").trim(),
+      );
+      const meta = [
+        cleanContentType ? `Content-Type: ${cleanContentType}` : undefined,
+        humanSize(saved.size),
+      ]
+        .filter((part): part is string => part !== undefined)
+        .join(", ");
+      return {
+        status: "ok",
+        output: [
+          `HTTP ${response.status} (${meta})`,
+          `Saved to scratch: ${saved.relPath}`,
+          `Use send_file with ${JSON.stringify([saved.relPath])} to share it with the user.`,
+        ].join("\n"),
+        truncated: false,
+      };
+    }
+
     const read = await readUpTo(response, params.maxBytes, controller.signal);
     const text = stripControls(new TextDecoder().decode(read.bytes));
     const scrubbed = scrubValues(
