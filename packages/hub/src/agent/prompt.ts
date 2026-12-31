@@ -539,6 +539,7 @@ function toolGuideSection(
   }
   if (bullets.length === 0) return "";
   bullets.push(
+    "- Batch independent read-only calls (reads, searches, fetches) in the same turn to finish faster.",
     "- Text emitted alongside a tool call is internal and not shown to the user; put everything they need in your final answer. If an approach fails twice, change strategy or explain what blocked you.",
   );
   return ["## Choosing a tool", ...bullets].join("\n");
