@@ -10,7 +10,7 @@ import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import type { Device, DeviceId } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { authApi } from "../settings/auth-api.ts";
-import { DevicesTab } from "../shell/DevicesTab.tsx";
+import { DevicesTab, formatPushAllSummary } from "../shell/DevicesTab.tsx";
 
 withDom();
 
@@ -236,7 +236,7 @@ test("refreshes status after reconnect, dispatches updates and renders live prog
   expect(calls.at(-1)).toEqual([f.vm.id, { queueIfOffline: true }]);
   await click("Cancel update");
   expect(calls.at(-1)).toEqual(["cancel", f.vm.id]);
-  await click("Update all nodes (1)");
+  await click("Push update to nodes");
   expect(calls.at(-1)).toEqual(["all", { queueIfOffline: true }]);
   expect(view.container.textContent).not.toContain("private remote error");
   expect(q.getByText("Couldn't do that. Try again.")).toBeTruthy();
@@ -253,6 +253,75 @@ test("refreshes status after reconnect, dispatches updates and renders live prog
     ]);
   });
   expect(q.getByText(/Downloading.*40%/)).toBeTruthy();
+});
+
+test("Push update to nodes reports online and queued offline counts cleanly", async () => {
+  expect(formatPushAllSummary(2, 1)).toBe(
+    "Updating 2 online, queued for 1 offline.",
+  );
+  expect(formatPushAllSummary(1, 0)).toBe("Updating 1 online.");
+  expect(formatPushAllSummary(0, 3)).toBe("Queued update for 3 offline.");
+  expect(formatPushAllSummary(0, 0)).toBe(
+    "No eligible nodes needed an update.",
+  );
+
+  const store = createStore({
+    ...initialState,
+    devices: { [f.vm.id]: f.vm, [f.pc.id]: { ...f.pc, status: "offline" } },
+  });
+  const client = {
+    store,
+    connection: { state: "live", user: f.owner },
+    subscribeConnection: () => () => {},
+    deviceUpdateStatus: async () => {
+      store.setDeviceUpdates([
+        { ...f.deviceUpdate, deviceId: f.vm.id, stage: "idle", online: true },
+        { ...f.deviceUpdate, deviceId: f.pc.id, stage: "idle", online: false },
+      ]);
+    },
+    deviceUpdatePushAll: async () => {
+      store.setDeviceUpdates([
+        {
+          ...f.deviceUpdate,
+          deviceId: f.vm.id,
+          stage: "pushing",
+          online: true,
+        },
+        {
+          ...f.deviceUpdate,
+          deviceId: f.pc.id,
+          stage: "queued",
+          online: false,
+        },
+      ]);
+      return {
+        pushed: [f.vm.id],
+        queued: [f.pc.id],
+        skipped: [],
+        devices: [],
+      };
+    },
+  } as unknown as HubClient;
+  const view = rtl.render(
+    <HubProvider client={client} autoConnect={false}>
+      <DevicesTab auth={undefined} initialManageDeviceId={undefined} />
+    </HubProvider>,
+  );
+  const q = rtl.within(view.container);
+  await rtl.waitFor(() => {
+    expect(
+      q.getByRole("button", { name: "Push update to nodes" }),
+    ).toBeTruthy();
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      q.getByRole("button", { name: "Push update to nodes" }),
+    );
+  });
+  expect(q.getByRole("status").textContent).toBe(
+    "Updating 1 online, queued for 1 offline.",
+  );
+  expect(q.getByText("Update queued — will update when online")).toBeTruthy();
 });
 
 describe("DevicesTab inline rename flow", () => {

@@ -344,14 +344,23 @@ describe("remote node updates", () => {
       "1.2.0",
       "abcdef12",
       "Update available",
-      "Update all nodes (1)",
+      "Push update to nodes",
       ">Update<",
       "min-h-11",
     ])
       expect(online).toContain(text);
-    expect(render({ stage: "idle", online: false })).toContain("Queue update");
+    const offlineIdle = render({ stage: "idle", online: false });
+    expect(offlineIdle).toContain("Queue update");
+    expect(offlineIdle).toContain("Push update to nodes");
+    expect(offlineIdle).toContain("1 offline behind");
+
+    const offlineQueued = render({ stage: "queued", online: false });
+    expect(offlineQueued).toContain("Update queued — will update when online");
+    expect(offlineQueued).toContain("Cancel update");
+    expect(offlineQueued).not.toContain("Push update to nodes");
+
     expect(render({ stage: "queued" })).toContain("Cancel update");
-    expect(render({ stage: "queued" })).not.toContain("Update all nodes");
+    expect(render({ stage: "queued" })).not.toContain("Push update to nodes");
     expect(render({ stage: "idle", updateAvailable: false })).toContain(
       "Up to date",
     );
@@ -375,7 +384,7 @@ describe("remote node updates", () => {
           ? "Sending update"
           : stage[0]?.toUpperCase() + stage.slice(1),
       );
-      expect(html).not.toContain("Update all nodes");
+      expect(html).not.toContain("Push update to nodes");
     }
     const fields = {
       stage: "failed",
@@ -385,6 +394,28 @@ describe("remote node updates", () => {
     expect(render(fields)).toContain("signed checksum");
     expect(render(fields)).toContain("Retry update");
     expect(render(fields)).not.toContain(fields.message);
+
+    const exhausted = render({
+      stage: "failed",
+      online: false,
+      errorCode: "still_old",
+      attemptCount: 2,
+      autoRetryExhausted: true,
+    });
+    expect(exhausted).toContain("previous version");
+    expect(exhausted).toContain("Auto-update paused after repeated failures");
+    expect(exhausted).toContain("Push update to nodes");
+
+    const retryingOffline = render({
+      stage: "failed",
+      online: false,
+      errorCode: "download_failed",
+      queuedAt: T0,
+      attemptCount: 1,
+      autoRetryExhausted: false,
+    });
+    expect(retryingOffline).toContain("download was interrupted");
+    expect(retryingOffline).toContain("Will retry automatically when online");
   });
   test("unsupported devices get guidance instead of update buttons", () => {
     for (const [unsupportedReason, copy] of [
@@ -399,7 +430,7 @@ describe("remote node updates", () => {
         unsupportedReason,
       });
       expect(html).toContain(copy);
-      expect(html).not.toContain("Update all nodes");
+      expect(html).not.toContain("Push update to nodes");
       expect(html).not.toContain(">Update<");
     }
   });

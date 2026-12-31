@@ -324,6 +324,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   });
   const nodeUpdates = createNodeUpdates({
     devices: boot.storage.devices,
+    pendingUpdates: boot.storage.devicePendingUpdates,
     registry: nodeW.nodes.registry,
     catalog: nodeCatalog,
     hubDeviceId: nodeW.hubNode.deviceId,

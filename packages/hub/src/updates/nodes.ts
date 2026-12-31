@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   type ClientToHub,
@@ -26,6 +26,10 @@ import type { PeerHandler } from "../handler.ts";
 import type { NodeCatalog } from "../install/catalog.ts";
 import { type Logger, silentLogger } from "../log.ts";
 import type { LiveNode, NodeRegistry } from "../nodes/registry.ts";
+import type {
+  DevicePendingUpdate,
+  DevicePendingUpdatesRepo,
+} from "../storage/device-pending-updates.ts";
 import type { DevicesRepo } from "../storage/devices.ts";
 import type { NewEvent } from "../storage/events.ts";
 import type { Storage } from "../storage/repos.ts";
@@ -33,11 +37,15 @@ import { commitsMatch, readSafeJson, sanitizeUpdateText } from "./service.ts";
 
 export const PUSH_TIMEOUT_MS = 180_000;
 export const RESTART_TIMEOUT_MS = 90_000;
+export const MAX_AUTO_UPDATE_ATTEMPTS = 2;
+export const AUTO_UPDATE_RETRY_COOLDOWN_MS = 60_000;
+
 const SIGNED_FOR_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 20_000;
-const QUEUE_FILE = "node-queue.json";
-const MAX_QUEUE_BYTES = 256 * 1024;
+const LEGACY_QUEUE_FILE = "node-queue.json";
+const MAX_LEGACY_QUEUE_BYTES = 256 * 1024;
 const PROGRESS_STEP = 10;
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)$/;
 
 const ACTIVE: ReadonlySet<DeviceUpdateStage> = new Set([
   "pushing",
@@ -47,7 +55,12 @@ const ACTIVE: ReadonlySet<DeviceUpdateStage> = new Set([
   "restarting",
 ]);
 
-const QueueFile = z.object({
+const NON_RETRYABLE_ERRORS: ReadonlySet<DeviceUpdateErrorCode> = new Set([
+  "unsupported",
+  "not_writable",
+]);
+
+const LegacyQueueFile = z.object({
   v: z.literal(1),
   entries: z
     .array(
@@ -70,35 +83,68 @@ interface UpdateState {
   errorCode?: DeviceUpdateErrorCode;
   queuedAt?: number;
   targetSha?: string;
+  targetVersion?: string | null;
+  attemptCount?: number;
+  autoRetryExhausted?: boolean;
   timer?: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Compares two strict `v?MAJOR.MINOR.PATCH` semver labels.
+ * Returns positive if `a > b`, negative if `a < b`, 0 if equal, or null if either is not semver.
+ */
+export function compareSemver(a: string, b: string): number | null {
+  const ma = SEMVER_RE.exec(a.trim());
+  const mb = SEMVER_RE.exec(b.trim());
+  if (!ma || !mb) return null;
+  const aParts = [Number(ma[1]), Number(ma[2]), Number(ma[3])];
+  const bParts = [Number(mb[1]), Number(mb[2]), Number(mb[3])];
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (aParts[i] ?? 0) - (bParts[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
 }
 
 export interface NodeUpdatesOptions {
   devices: DevicesRepo;
+  pendingUpdates: DevicePendingUpdatesRepo;
   registry: NodeRegistry;
   catalog: NodeCatalog;
   hubDeviceId: () => DeviceId | undefined;
   sign: (input: Uint8Array) => Promise<string>;
   events: { publish(userId: UserId, event: NewEvent): unknown };
   audit?: Pick<Storage["audit"], "open" | "close"> | undefined;
-  dataDir: string;
+  dataDir?: string | undefined;
   logger?: Logger | undefined;
   now?: (() => number) | undefined;
   pushTimeoutMs?: number | undefined;
   restartTimeoutMs?: number | undefined;
   requestTimeoutMs?: number | undefined;
+  maxAutoAttempts?: number | undefined;
+  retryCooldownMs?: number | undefined;
 }
 
 export function createNodeUpdates(options: NodeUpdatesOptions) {
-  const { devices, registry, catalog } = options;
+  const { devices, pendingUpdates, registry, catalog } = options;
   const log = options.logger ?? silentLogger;
   const now = options.now ?? Date.now;
   const pushTimeoutMs = options.pushTimeoutMs ?? PUSH_TIMEOUT_MS;
   const restartTimeoutMs = options.restartTimeoutMs ?? RESTART_TIMEOUT_MS;
   const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
-  const updatesDir = join(options.dataDir, "updates");
-  const queuePath = join(updatesDir, QUEUE_FILE);
+  const maxAutoAttempts = Math.max(
+    1,
+    options.maxAutoAttempts ?? MAX_AUTO_UPDATE_ATTEMPTS,
+  );
+  const retryCooldownMs = Math.max(
+    0,
+    options.retryCooldownMs ?? AUTO_UPDATE_RETRY_COOLDOWN_MS,
+  );
+  const legacyQueuePath = options.dataDir
+    ? join(options.dataDir, "updates", LEGACY_QUEUE_FILE)
+    : undefined;
   const states = new Map<DeviceId, UpdateState>();
+  const dispatching = new Set<DeviceId>();
   let closed = false;
 
   const liveFor = (device: Device): LiveNode | undefined => {
@@ -129,9 +175,16 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
     target: NodeUpdateTarget,
     meta: { version: string; commit: string },
   ): boolean => {
+    if (info.nodeVersion === "0.0.0") return true;
+    if (info.nodeVersion && meta.version && meta.version !== "dev") {
+      const cmp = compareSemver(info.nodeVersion, meta.version);
+      if (cmp !== null) {
+        if (cmp > 0) return false;
+        if (cmp < 0) return true;
+      }
+    }
     if (info.nodeBinarySha256 && target.sha256)
       return info.nodeBinarySha256 !== target.sha256;
-    if (info.nodeVersion === "0.0.0") return true;
     if (info.nodeCommit && meta.commit)
       return !commitsMatch(info.nodeCommit, meta.commit);
     return !(meta.version !== "dev" && info.nodeVersion === meta.version);
@@ -170,7 +223,44 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
     else if (!self.writable || self.reason === "not_writable")
       reason = "not_writable";
     else if (!self.supported) reason = "unsupported_os";
-    return { target, updateAvailable, reason };
+    return { target, meta, updateAvailable, reason };
+  };
+
+  const stateFromPending = (pending: DevicePendingUpdate): UpdateState => {
+    const exhausted = pending.attemptCount >= maxAutoAttempts;
+    if (pending.lastErrorCode !== null) {
+      return {
+        userId: pending.userId,
+        stage: "failed",
+        changedAt: pending.updatedAt,
+        queuedAt: pending.requestedAt,
+        errorCode: pending.lastErrorCode,
+        targetVersion: pending.targetVersion,
+        attemptCount: pending.attemptCount,
+        autoRetryExhausted: exhausted,
+      };
+    }
+    if (exhausted) {
+      return {
+        userId: pending.userId,
+        stage: "failed",
+        changedAt: pending.updatedAt,
+        queuedAt: pending.requestedAt,
+        errorCode: "timeout",
+        targetVersion: pending.targetVersion,
+        attemptCount: pending.attemptCount,
+        autoRetryExhausted: true,
+      };
+    }
+    return {
+      userId: pending.userId,
+      stage: "queued",
+      changedAt: pending.updatedAt,
+      queuedAt: pending.requestedAt,
+      targetVersion: pending.targetVersion,
+      attemptCount: pending.attemptCount,
+      autoRetryExhausted: false,
+    };
   };
 
   const view = async (device: Device): Promise<DeviceUpdateView> => {
@@ -192,6 +282,13 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
       ...(s?.errorCode ? { errorCode: s.errorCode } : {}),
       ...(s?.updateId ? { updateId: s.updateId } : {}),
       ...(s?.queuedAt !== undefined ? { queuedAt: s.queuedAt } : {}),
+      ...(s?.targetVersion !== undefined
+        ? { targetVersion: s.targetVersion }
+        : {}),
+      ...(s?.attemptCount !== undefined && s.attemptCount > 0
+        ? { attemptCount: s.attemptCount }
+        : {}),
+      ...(s?.autoRetryExhausted ? { autoRetryExhausted: true } : {}),
       ...(s ? { changedAt: s.changedAt } : {}),
     };
   };
@@ -236,9 +333,42 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
   const fail = (deviceId: DeviceId, errorCode: DeviceUpdateErrorCode): void => {
     const s = states.get(deviceId);
     if (!s) return;
+    let pending: DevicePendingUpdate | null = null;
+    try {
+      const existing = pendingUpdates.get(s.userId, deviceId);
+      if (existing) {
+        const minAttemptCount = NON_RETRYABLE_ERRORS.has(errorCode)
+          ? maxAutoAttempts
+          : 0;
+        pending = pendingUpdates.recordError(
+          s.userId,
+          deviceId,
+          errorCode,
+          now(),
+          { minAttemptCount },
+        );
+      }
+    } catch (err) {
+      log.error("couldn't persist node update failure", { deviceId, err });
+    }
+    const attempts = pending?.attemptCount ?? s.attemptCount;
+    const exhausted =
+      pending !== null
+        ? pending.attemptCount >= maxAutoAttempts
+        : s.autoRetryExhausted;
     setStage(deviceId, s.userId, "failed", {
       errorCode,
       ...(s.updateId ? { updateId: s.updateId } : {}),
+      ...(pending
+        ? {
+            queuedAt: pending.requestedAt,
+            targetVersion: pending.targetVersion,
+          }
+        : s.queuedAt !== undefined
+          ? { queuedAt: s.queuedAt }
+          : {}),
+      ...(attempts !== undefined ? { attemptCount: attempts } : {}),
+      ...(exhausted !== undefined ? { autoRetryExhausted: exhausted } : {}),
     });
     void publish(s.userId, deviceId);
   };
@@ -261,33 +391,34 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
     state.timer.unref?.();
   };
 
-  // Synchronous atomic update prevents races across concurrent reconnects/cancels.
-  const changeQueue = (deviceId: DeviceId, next?: UpdateState) => {
-    const prev = states.get(deviceId);
-    if (next) states.set(deviceId, next);
-    else states.delete(deviceId);
-    const tmp = join(updatesDir, `${QUEUE_FILE}.tmp.${randomUUID()}`);
+  const errorCodeFor = (err: unknown): DeviceUpdateErrorCode => {
+    if (!(err instanceof RpcError)) return "rejected";
+    if (err.code === ErrorCode.PermissionDenied) return "not_writable";
+    return err.code === ErrorCode.Conflict ? "busy" : "rejected";
+  };
+
+  const persistPending = (
+    device: Device,
+    target: NodeUpdateTarget,
+    meta: { version: string; commit: string; tag: string | null },
+  ): DevicePendingUpdate => {
+    const at = now();
     try {
-      const entries = [...states.entries()]
-        .filter(([, s]) => s.stage === "queued")
-        .map(([id, s]) => ({
-          deviceId: id,
-          userId: s.userId,
-          queuedAt: s.queuedAt ?? s.changedAt,
-        }));
-      const data = JSON.stringify(QueueFile.parse({ v: 1, entries }));
-      if (Buffer.byteLength(data) > MAX_QUEUE_BYTES)
-        throw new Error("queue full");
-      mkdirSync(updatesDir, { recursive: true, mode: 0o700 });
-      writeFileSync(tmp, data, { mode: 0o600, flag: "wx" });
-      renameSync(tmp, queuePath);
+      return pendingUpdates.upsert({
+        userId: device.userId,
+        deviceId: device.id,
+        targetVersion: meta.version || null,
+        targetCommit: meta.commit || null,
+        targetSha256: target.sha256 ?? null,
+        targetTag: meta.tag ?? null,
+        requestedAt: at,
+        updatedAt: at,
+      });
     } catch (err) {
-      if (prev) states.set(deviceId, prev);
-      else states.delete(deviceId);
-      try {
-        rmSync(tmp, { force: true });
-      } catch {}
-      log.error("couldn't save the node update queue", { err });
+      log.error("couldn't save the node update queue", {
+        deviceId: device.id,
+        err,
+      });
       throw new RpcError(
         ErrorCode.Internal,
         "couldn't save the node update queue",
@@ -295,16 +426,23 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
     }
   };
 
-  const errorCodeFor = (err: unknown): DeviceUpdateErrorCode => {
-    if (!(err instanceof RpcError)) return "rejected";
-    if (err.code === ErrorCode.PermissionDenied) return "not_writable";
-    return err.code === ErrorCode.Conflict ? "busy" : "rejected";
+  const clearPendingSafe = (userId: UserId, deviceId: DeviceId): boolean => {
+    try {
+      return pendingUpdates.clear(userId, deviceId);
+    } catch (err) {
+      log.error("couldn't clear pending node update", { deviceId, err });
+      throw new RpcError(
+        ErrorCode.Internal,
+        "couldn't save the node update queue",
+      );
+    }
   };
 
   const dispatch = async (
     device: Device,
     live: LiveNode,
     target: NodeUpdateTarget,
+    opts: { pending?: DevicePendingUpdate } = {},
   ): Promise<void> => {
     const { sessionId } = live.conn;
     const { sha256 } = target;
@@ -332,10 +470,18 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
     ) {
       throw new RpcError(ErrorCode.Conflict, "device disconnected");
     }
-    if (states.get(device.id)?.stage === "queued") changeQueue(device.id);
+    const pending = opts.pending;
     const state = setStage(device.id, device.userId, "pushing", {
       updateId,
       targetSha: sha256,
+      ...(pending
+        ? {
+            queuedAt: pending.requestedAt,
+            targetVersion: pending.targetVersion ?? (meta.version || null),
+            attemptCount: pending.attemptCount,
+            autoRetryExhausted: false,
+          }
+        : {}),
     });
     arm(device.id, state, pushTimeoutMs, "timeout");
     if (options.audit) {
@@ -428,25 +574,24 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
       );
     }
     if (!a.updateAvailable) {
-      if (state?.stage === "queued") changeQueue(deviceId);
+      clearPendingSafe(userId, deviceId);
+      if (state?.stage === "queued" || state?.stage === "failed") {
+        clearTimer(state);
+        states.delete(deviceId);
+      }
       return view(device);
     }
     if (live) {
+      clearPendingSafe(userId, deviceId);
       await dispatch(device, live, a.target);
       return view(device);
     }
     if (!queueIfOffline)
       throw new RpcError(ErrorCode.Conflict, "the device is offline");
-    if (state?.stage !== "queued") {
-      const at = now();
-      changeQueue(device.id, {
-        userId: device.userId,
-        stage: "queued",
-        changedAt: at,
-        queuedAt: at,
-      });
-      void publish(device.userId, device.id);
-    }
+    const persisted = persistPending(device, a.target, a.meta);
+    clearTimer(state);
+    states.set(device.id, stateFromPending(persisted));
+    void publish(device.userId, device.id);
     return view(device);
   };
 
@@ -465,9 +610,10 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
             skipped.push({ deviceId, reason: "in_progress" });
           else if (v.unsupportedReason)
             skipped.push({ deviceId, reason: v.unsupportedReason });
-          else if (!v.updateAvailable)
+          else if (!v.updateAvailable) {
+            clearPendingSafe(userId, deviceId);
             skipped.push({ deviceId, reason: "up_to_date" });
-          else if (!v.online && !queueIfOffline)
+          } else if (!v.online && !queueIfOffline)
             skipped.push({ deviceId, reason: "offline" });
           else {
             const res = await push(userId, deviceId, queueIfOffline);
@@ -492,9 +638,15 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
   const cancel = async (userId: UserId, deviceId: DeviceId) => {
     await loaded;
     const device = ownDevice(userId, deviceId);
-    if (states.get(deviceId)?.stage !== "queued")
+    const state = states.get(deviceId);
+    if (state && ACTIVE.has(state.stage))
       return { cancelled: false, device: await view(device) };
-    changeQueue(deviceId);
+    const hadPending = clearPendingSafe(userId, deviceId);
+    const wasQueued = state?.stage === "queued";
+    if (!hadPending && !wasQueued)
+      return { cancelled: false, device: await view(device) };
+    clearTimer(state);
+    states.delete(deviceId);
     await publish(userId, deviceId);
     return { cancelled: true, device: await view(device) };
   };
@@ -527,16 +679,37 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
     )
       return;
     const state = states.get(device.id);
-    if (!state || state.userId !== device.userId) return;
-    if (state.stage === "restarting") {
+    if (
+      state &&
+      state.userId === device.userId &&
+      state.stage === "restarting"
+    ) {
       const meta = await catalog.releaseMeta();
       const reported = device.info?.nodeBinarySha256;
-      const updated = reported
-        ? reported === state.targetSha
-        : !!device.info?.nodeCommit &&
-          commitsMatch(device.info.nodeCommit, meta.commit || catalog.commit);
+      const semverAhead =
+        device.info?.nodeVersion &&
+        meta.version &&
+        meta.version !== "dev" &&
+        (compareSemver(device.info.nodeVersion, meta.version) ?? -1) > 0;
+      const updated =
+        semverAhead ||
+        (reported
+          ? reported === state.targetSha
+          : !!device.info?.nodeCommit &&
+            commitsMatch(
+              device.info.nodeCommit,
+              meta.commit || catalog.commit,
+            ));
       if (updated) {
         log.info("a node came back updated", { deviceId: device.id });
+        try {
+          pendingUpdates.clear(device.userId, device.id);
+        } catch (err) {
+          log.error("couldn't clear completed pending update", {
+            deviceId: device.id,
+            err,
+          });
+        }
         setStage(device.id, device.userId, "updated", {
           ...(state.updateId ? { updateId: state.updateId } : {}),
         });
@@ -549,36 +722,116 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
       }
       return;
     }
-    if (state.stage !== "queued") return;
-    const a = await assess(device, node);
-    if (
-      closed ||
-      states.get(device.id) !== state ||
-      liveFor(device) !== node ||
-      !current(device.userId, device.id)
-    )
-      return;
-    if (a.target?.available && !a.updateAvailable && !a.reason) {
-      changeQueue(device.id);
-      setStage(device.id, device.userId, "updated");
-      return publish(device.userId, device.id);
-    }
-    if (a.reason !== undefined || !a.target) {
-      changeQueue(device.id);
-      setStage(device.id, device.userId, "failed", {
-        errorCode: "unsupported",
-      });
-      return publish(device.userId, device.id);
-    }
+
+    if (state && ACTIVE.has(state.stage)) return;
+    const pending = pendingUpdates.get(device.userId, device.id);
+    if (!pending) return;
+    if (dispatching.has(device.id)) return;
+    dispatching.add(device.id);
     try {
-      await dispatch(device, node, a.target);
-    } catch (err) {
-      log.warn("a queued node update couldn't be sent", {
-        deviceId: device.id,
-        err,
-      });
-      if (states.get(device.id)?.stage !== "queued")
-        fail(device.id, "rejected");
+      const a = await assess(device, node);
+      if (
+        closed ||
+        liveFor(device) !== node ||
+        !current(device.userId, device.id)
+      )
+        return;
+      const latestPending = pendingUpdates.get(device.userId, device.id);
+      if (!latestPending) return;
+      const latestState = states.get(device.id);
+      if (latestState && ACTIVE.has(latestState.stage)) return;
+
+      if (a.target?.available && !a.updateAvailable && !a.reason) {
+        pendingUpdates.clear(device.userId, device.id);
+        setStage(device.id, device.userId, "updated");
+        await publish(device.userId, device.id);
+        return;
+      }
+
+      if (a.reason !== undefined || !a.target) {
+        const errorCode: DeviceUpdateErrorCode =
+          a.reason === "not_writable" ? "not_writable" : "unsupported";
+        const recorded = pendingUpdates.recordError(
+          device.userId,
+          device.id,
+          errorCode,
+          now(),
+          { minAttemptCount: maxAutoAttempts },
+        );
+        if (recorded) {
+          clearTimer(latestState);
+          states.set(device.id, stateFromPending(recorded));
+        } else {
+          setStage(device.id, device.userId, "failed", {
+            errorCode,
+            autoRetryExhausted: true,
+          });
+        }
+        await publish(device.userId, device.id);
+        return;
+      }
+
+      if (latestPending.attemptCount >= maxAutoAttempts) {
+        const synced = stateFromPending(latestPending);
+        if (
+          latestState?.stage !== synced.stage ||
+          latestState.errorCode !== synced.errorCode ||
+          latestState.autoRetryExhausted !== synced.autoRetryExhausted
+        ) {
+          clearTimer(latestState);
+          states.set(device.id, synced);
+          await publish(device.userId, device.id);
+        }
+        return;
+      }
+
+      if (
+        latestPending.lastAttemptAt !== null &&
+        now() - latestPending.lastAttemptAt < retryCooldownMs
+      ) {
+        log.debug("skipping auto node update during retry cooldown", {
+          deviceId: device.id,
+          attemptCount: latestPending.attemptCount,
+        });
+        return;
+      }
+
+      const attempted = pendingUpdates.recordAttempt(
+        device.userId,
+        device.id,
+        now(),
+      );
+      if (!attempted) return;
+
+      try {
+        await dispatch(device, node, a.target, { pending: attempted });
+      } catch (err) {
+        log.warn("a queued node update couldn't be sent", {
+          deviceId: device.id,
+          err,
+        });
+        if (!ACTIVE.has(states.get(device.id)?.stage ?? "idle")) {
+          const errorCode = errorCodeFor(err);
+          const recorded = pendingUpdates.recordError(
+            device.userId,
+            device.id,
+            errorCode,
+            now(),
+            {
+              minAttemptCount: NON_RETRYABLE_ERRORS.has(errorCode)
+                ? maxAutoAttempts
+                : 0,
+            },
+          );
+          if (recorded) {
+            clearTimer(states.get(device.id));
+            states.set(device.id, stateFromPending(recorded));
+            await publish(device.userId, device.id);
+          }
+        }
+      }
+    } finally {
+      dispatching.delete(device.id);
     }
   };
 
@@ -592,26 +845,65 @@ export function createNodeUpdates(options: NodeUpdatesOptions) {
   });
 
   const loaded: Promise<void> = (async () => {
-    const parsed = QueueFile.safeParse(
-      await readSafeJson(queuePath, MAX_QUEUE_BYTES),
-    );
-    if (closed || !parsed.success) return;
-    for (const entry of parsed.data.entries) {
-      if (
-        current(entry.userId, entry.deviceId) &&
-        !states.has(entry.deviceId)
-      ) {
-        states.set(entry.deviceId, {
-          userId: entry.userId,
-          stage: "queued",
-          queuedAt: entry.queuedAt,
-          changedAt: entry.queuedAt,
-        });
+    if (legacyQueuePath) {
+      const parsed = LegacyQueueFile.safeParse(
+        await readSafeJson(legacyQueuePath, MAX_LEGACY_QUEUE_BYTES),
+      );
+      if (!closed && parsed.success) {
+        for (const entry of parsed.data.entries) {
+          if (
+            current(entry.userId, entry.deviceId) &&
+            !pendingUpdates.get(entry.userId, entry.deviceId)
+          ) {
+            try {
+              pendingUpdates.upsert({
+                userId: entry.userId,
+                deviceId: entry.deviceId,
+                requestedAt: entry.queuedAt,
+                updatedAt: entry.queuedAt,
+              });
+            } catch (err) {
+              log.warn("couldn't migrate legacy queued node update", {
+                deviceId: entry.deviceId,
+                err,
+              });
+            }
+          }
+        }
+        try {
+          rmSync(legacyQueuePath, { force: true });
+        } catch {}
+      }
+    }
+    if (closed) return;
+    for (const entry of pendingUpdates.listAll()) {
+      if (!current(entry.userId, entry.deviceId)) {
+        try {
+          pendingUpdates.clear(entry.userId, entry.deviceId);
+        } catch {}
+        continue;
+      }
+      if (!states.has(entry.deviceId)) {
+        if (
+          entry.lastErrorCode === null &&
+          entry.attemptCount >= maxAutoAttempts
+        ) {
+          const marked = pendingUpdates.recordError(
+            entry.userId,
+            entry.deviceId,
+            "timeout",
+            now(),
+            { minAttemptCount: maxAutoAttempts },
+          );
+          states.set(entry.deviceId, stateFromPending(marked ?? entry));
+        } else {
+          states.set(entry.deviceId, stateFromPending(entry));
+        }
       }
     }
   })().then(() => {
+    if (closed) return;
     for (const [deviceId, state] of [...states]) {
-      if (state.stage !== "queued") continue;
       const device = current(state.userId, deviceId);
       const live = device ? liveFor(device) : undefined;
       if (device && live) void onLive(live, device).catch(() => {});

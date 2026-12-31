@@ -160,7 +160,11 @@ function eligible(update?: DeviceUpdateView) {
 function updateStatus(update: DeviceUpdateView) {
   if (update.stage === "failed")
     return `Update failed. ${UPDATE_ERRORS[update.errorCode ?? "internal"]}`;
-  if (update.stage === "queued") return "Update queued";
+  if (update.stage === "queued") {
+    return update.online
+      ? "Update queued"
+      : "Update queued — will update when online";
+  }
   if (update.stage === "updated" && !update.updateAvailable) return "Updated";
   if (update.stage === "updated" || update.stage === "idle") {
     if (update.updateAvailable) return "Update available";
@@ -176,6 +180,30 @@ function updateStatus(update: DeviceUpdateView) {
   return update.progressPct === undefined
     ? stage
     : `${stage} · ${update.progressPct}%`;
+}
+
+function updateSubtext(update: DeviceUpdateView): string | null {
+  if (update.stage === "failed" && update.autoRetryExhausted) {
+    return "Auto-update paused after repeated failures. Push update to try again.";
+  }
+  if (
+    update.stage === "failed" &&
+    update.queuedAt !== undefined &&
+    !update.online
+  ) {
+    return "Will retry automatically when online.";
+  }
+  return null;
+}
+
+function pushBannerSummary(onlineCount: number, offlineCount: number): string {
+  if (onlineCount > 0 && offlineCount > 0) {
+    return `${onlineCount} online, ${offlineCount} offline behind. Online nodes update now; offline nodes will update automatically when they come online.`;
+  }
+  if (onlineCount > 0) {
+    return `${onlineCount} online behind. Online nodes update now and restart; any offline nodes will update when they come online.`;
+  }
+  return `${offlineCount} offline behind. Offline nodes will pull and apply the update as soon as they come online.`;
 }
 
 export interface DevicesViewProps {
@@ -241,7 +269,12 @@ export function DevicesView({
     mayManage(device) && device.revokedAt === undefined
       ? updates?.[device.id]
       : undefined;
-  const count = devices.filter((d) => eligible(updateFor(d))).length;
+  const eligibleDevices = devices.filter((d) => eligible(updateFor(d)));
+  const eligibleOnline = eligibleDevices.filter(
+    (d) => updateFor(d)?.online === true,
+  ).length;
+  const eligibleOffline = eligibleDevices.length - eligibleOnline;
+  const count = eligibleDevices.length;
   const [renamingId, setRenamingId] = useState<Device["id"]>();
   const [initialRenameName, setInitialRenameName] = useState("");
   const [draftName, setDraftName] = useState("");
@@ -352,8 +385,7 @@ export function DevicesView({
       {count > 0 && onUpdateAll ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border bg-surface-2 p-3">
           <p className="min-w-0 flex-1 basis-44 text-sm">
-            Nodes restart after updating. Offline nodes update when they
-            reconnect.
+            {pushBannerSummary(eligibleOnline, eligibleOffline)}
           </p>
           <button
             type="button"
@@ -361,7 +393,7 @@ export function DevicesView({
             onClick={onUpdateAll}
             className="min-h-11 max-w-full rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg disabled:opacity-50"
           >
-            Update all nodes ({count})
+            Push update to nodes
           </button>
         </div>
       ) : null}
@@ -502,15 +534,28 @@ export function DevicesView({
                       className="min-w-0 flex-1 basis-36 text-sm"
                       aria-live="polite"
                     >
-                      <p
-                        className={
-                          update.stage === "failed"
-                            ? "text-danger"
-                            : "font-medium"
-                        }
-                      >
-                        {updateStatus(update)}
-                      </p>
+                      {update.stage === "queued" ? (
+                        <p className="m-0">
+                          <span className="inline-flex max-w-full items-center rounded-card border border-border bg-surface-2 px-2 py-0.5 text-xs font-medium text-fg">
+                            {updateStatus(update)}
+                          </span>
+                        </p>
+                      ) : (
+                        <p
+                          className={
+                            update.stage === "failed"
+                              ? "text-danger"
+                              : "font-medium"
+                          }
+                        >
+                          {updateStatus(update)}
+                        </p>
+                      )}
+                      {updateSubtext(update) ? (
+                        <p className="mt-0.5 text-xs text-muted">
+                          {updateSubtext(update)}
+                        </p>
+                      ) : null}
                       {update.unsupportedReason ? (
                         <p className="text-muted">
                           {UPDATE_GUIDANCE[update.unsupportedReason]}

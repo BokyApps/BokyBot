@@ -1,7 +1,7 @@
 ---
 title: "Devices and the remote agent"
 summary: "How devices join, Windows System Tray & battery-safe installs, Linux/macOS nodes, Computer Use batching, and decoupled SHA-256 node releases"
-updated: "2026-12-29"
+updated: "2026-12-31"
 sources: []
 ---
 # Devices and the remote agent
@@ -204,6 +204,15 @@ battery-safe PowerShell installer (`/install/node.ps1`):
   self-updates verify every binary's SHA-256 checksum, downloading either directly from
   GitHub Releases or through the Hub's on-demand `/data/node-cache` proxy (see
   [[bokybot-updates-and-architecture]]).
+- **Persistent Push update to nodes (online + offline):** In **Settings > Devices**, clicking
+  **Push update to nodes** immediately dispatches signed, SHA-256-verified updates to all
+  currently online outdated nodes you own and persists queued updates in SQLite for offline
+  self-updatable nodes (surviving Hub restarts). As soon as an offline device reconnects, it
+  automatically pulls and applies the update — or clears the queue cleanly if it is already
+  on the target version or newer. Built-in anti-loop protection (bounded retry cap with
+  cooldown, plus immediate pause on permanent errors like non-writable install directories)
+  prevents infinite restart loops and surfaces clear error details in **Settings > Devices**
+  until you push again.
 - **Planned Desktop App:** A full dual-mode desktop client app (pairing wizard, local Hub
   mode, and node management) is planned on top of the same headless/tray node engine.
 

@@ -38,6 +38,19 @@ const ACTION_FAILED = "Couldn't do that. Try again.";
  */
 const NEEDS_ACCOUNT = "Sign in with your account to change this.";
 
+export function formatPushAllSummary(pushed: number, queued: number): string {
+  if (pushed > 0 && queued > 0) {
+    return `Updating ${pushed} online, queued for ${queued} offline.`;
+  }
+  if (pushed > 0) {
+    return `Updating ${pushed} online.`;
+  }
+  if (queued > 0) {
+    return `Queued update for ${queued} offline.`;
+  }
+  return "No eligible nodes needed an update.";
+}
+
 /**
  * The devices tab (U-05, U-13): the list and one device's settings (sharing, proxy tokens,
  * allowed bots, device facts). Desktop controls live in the bot chat window header, and
@@ -317,7 +330,7 @@ export function DevicesTab({
               queueIfOffline: true,
             });
             setMessage(
-              `${result.pushed.length} started, ${result.queued.length} queued, ${result.skipped.length} skipped.`,
+              formatPushAllSummary(result.pushed.length, result.queued.length),
             );
           })
         }
