@@ -20,7 +20,14 @@ import {
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useState } from "react";
 import { HARNESS_NAMES } from "./BrainCards.tsx";
-import { ModelPicker, type ModelPickerClient } from "./ModelPicker";
+import {
+  ModelPicker,
+  type ModelPickerClient,
+  ModelSearch,
+  SEARCH_FROM,
+} from "./ModelPicker";
+import { formatModelOptionLabel, ModelPriceBadge } from "./ModelPricing.tsx";
+import { SharedByNote } from "./SharedBrains.tsx";
 import { useProviderRead } from "./useProviderRead.ts";
 
 const select =
@@ -58,7 +65,8 @@ export function brainLabel(b: BrainView): string {
       : b.account && !b.label.endsWith(b.account)
         ? `${b.label} – ${b.account}`
         : b.label;
-  return b.ready ? name : `${name} (${b.reason ?? "not ready"})`;
+  const named = b.sharedBy ? `${name} – from ${b.sharedBy.ownerName}` : name;
+  return b.ready ? named : `${named} (${b.reason ?? "not ready"})`;
 }
 
 /**
@@ -167,13 +175,24 @@ export function BrainPicker({
   // API brains are the providers the model control can use, tested or not: it tests one when
   // it is picked. Only enabled ones: a disabled provider runs nothing.
   const apis = (providers ?? []).filter((p) => p.enabled);
+  // A brain someone shares isn't in `provider.list`: its models and budget come with it.
+  const lentBrains = (list?.brains ?? []).filter(
+    (b) => b.ref.kind === "api" && b.sharedBy !== undefined,
+  );
   const key = brainKey(value);
   const harness = harnesses.find((b) => b.id === key);
-  const models = harness?.models ?? [];
-  const model =
-    value?.kind === "harness" || value?.kind === "runtime"
-      ? value.model
-      : undefined;
+  const lent = lentBrains.find((b) => b.id === key);
+  const picked = harness ?? lent;
+  // The user's own API provider picks its model in `ModelPicker`, which can test it.
+  const ownApi = value?.kind === "api" && lent === undefined;
+  const notShared =
+    ownApi &&
+    value.providerId !== undefined &&
+    list !== undefined &&
+    providers !== undefined &&
+    !providers.some((p) => p.id === value.providerId);
+  const models = picked?.models ?? [];
+  const model = value && !ownApi ? value.model : undefined;
   const levels = models.find((m) => m.id === model)?.reasoning ?? [];
   const failed = brainRead.failed || providerRead.failed;
 
@@ -184,7 +203,7 @@ export function BrainPicker({
   // Switching to a model without levels drops the level in the Model select's own handler.
   const known = models.some((m) => m.id === model);
   useEffect(() => {
-    if (!explicitReasoning || !value || value.kind === "api" || !known) return;
+    if (!explicitReasoning || !value || ownApi || !known) return;
     if (levels.length === 0) {
       // The list names the model and gives it no levels: there is none to keep.
       if (value.reasoning !== undefined) {
@@ -196,7 +215,7 @@ export function BrainPicker({
     if (value.reasoning && levels.includes(value.reasoning)) return;
     const fallback = fallbackLevel(levels);
     if (fallback !== undefined) onChange({ ...value, reasoning: fallback });
-  }, [explicitReasoning, known, levels, onChange, value]);
+  }, [explicitReasoning, known, levels, onChange, ownApi, value]);
 
   const shownReasoning =
     explicitReasoning && levels.length > 0
@@ -220,6 +239,26 @@ export function BrainPicker({
         runtimeId: b.ref.runtimeId,
         accountId: b.ref.accountId,
       });
+  };
+
+  const pickModel = (next: string) => {
+    if (!value) return;
+    const { model: _m, reasoning, ...rest } = value;
+    if (next === "") return onChange(rest);
+    const nextLevels = models.find((m) => m.id === next)?.reasoning ?? [];
+    // A level the new model doesn't take is dropped, not sent to a CLI that would refuse
+    // it. OB-40: a bot always keeps one when the model has levels.
+    const kept =
+      reasoning && nextLevels.includes(reasoning)
+        ? reasoning
+        : explicitReasoning
+          ? fallbackLevel(nextLevels)
+          : undefined;
+    onChange({
+      ...rest,
+      model: next,
+      ...(kept === undefined ? {} : { reasoning: kept as ReasoningEffort }),
+    });
   };
 
   return (
@@ -255,6 +294,14 @@ export function BrainPicker({
               {p.name} (API)
             </option>
           ))}
+          {lentBrains.map((b) => (
+            <option key={b.id} value={b.id} disabled={!b.ready && b.id !== key}>
+              {brainLabel(b)}
+            </option>
+          ))}
+          {notShared ? (
+            <option value={key}>API brain (not available now)</option>
+          ) : null}
         </select>
       </label>
       {failed ? (
@@ -274,50 +321,52 @@ export function BrainPicker({
           </button>
         </div>
       ) : null}
-      {value && value.kind !== "api" ? (
+      {lent?.sharedBy ? <SharedByNote sharedBy={lent.sharedBy} /> : null}
+      {notShared ? (
+        <p role="alert" className="text-sm text-danger">
+          You can't use this brain any more. Pick another one.
+        </p>
+      ) : null}
+      {value && !ownApi ? (
         <>
-          <label className="flex flex-col gap-1 text-sm">
-            <span className="text-muted">Model</span>
-            <select
-              className={select}
-              aria-label="Model"
+          {lent && models.length >= SEARCH_FROM ? (
+            <ModelSearch
+              models={models.map((m) => m.id)}
+              pricing={Object.fromEntries(
+                models.flatMap((m) => (m.pricing ? [[m.id, m.pricing]] : [])),
+              )}
               value={model ?? ""}
               disabled={disabled}
-              onChange={(e) => {
-                const { model: _m, reasoning, ...rest } = value;
-                const next = e.target.value;
-                const nextLevels =
-                  models.find((m) => m.id === next)?.reasoning ?? [];
-                // A level the new model doesn't take is dropped, not sent to a CLI that
-                // would refuse it. OB-40: a bot always keeps one when the model has levels.
-                const kept =
-                  reasoning && nextLevels.includes(reasoning)
-                    ? reasoning
-                    : explicitReasoning
-                      ? fallbackLevel(nextLevels)
-                      : undefined;
-                onChange(
-                  next === ""
-                    ? rest
-                    : {
-                        ...rest,
-                        model: next,
-                        ...(kept === undefined ? {} : { reasoning: kept }),
-                      },
-                );
-              }}
-            >
-              <option value="">Brain's default</option>
-              {model && !models.some((m) => m.id === model) ? (
-                <option value={model}>{model}</option>
-              ) : null}
-              {models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label ?? m.id}
+              onPick={pickModel}
+            />
+          ) : (
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-muted">Model</span>
+              <select
+                className={select}
+                aria-label="Model"
+                value={model ?? ""}
+                disabled={disabled}
+                onChange={(e) => pickModel(e.target.value)}
+              >
+                <option value="">
+                  {lent ? "Choose a model" : "Brain's default"}
                 </option>
-              ))}
-            </select>
-          </label>
+                {model && !known ? (
+                  <option value={model}>{model}</option>
+                ) : null}
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {formatModelOptionLabel(m.label ?? m.id, m.pricing)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <ModelPriceBadge
+            pricing={models.find((m) => m.id === model)?.pricing}
+            showLabel
+          />
           {levels.length > 0 ||
           (!explicitReasoning &&
             value.reasoning !== undefined &&
@@ -334,7 +383,10 @@ export function BrainPicker({
                   onChange(
                     e.target.value === ""
                       ? rest
-                      : { ...rest, reasoning: e.target.value },
+                      : {
+                          ...rest,
+                          reasoning: e.target.value as ReasoningEffort,
+                        },
                   );
                 }}
               >
@@ -354,7 +406,7 @@ export function BrainPicker({
           ) : null}
         </>
       ) : null}
-      {value?.kind === "api" && value.providerId ? (
+      {ownApi && !notShared && value.providerId ? (
         <ModelPicker
           key={value.providerId}
           client={client}

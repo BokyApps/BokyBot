@@ -780,7 +780,9 @@ function invalidatesReadCache(method: string): boolean {
     method !== "brain.list" &&
     method !== "brain.approval.get" &&
     method !== "brain.computerUse.get" &&
-    method !== "brain.default.get"
+    method !== "brain.default.get" &&
+    method !== "brain.share.list" &&
+    method !== "brain.spend.summary"
   )
     return true;
   if (method.startsWith("capability.") && method !== "capability.list")
@@ -2041,6 +2043,34 @@ export class HubClient {
         ? { allowOtherBrains: patch.allowOtherBrains }
         : {}),
     });
+  }
+
+  /** The caller's grants on their own brains, and the people they can share with. */
+  brainShareList(
+    brain?: BrainRef,
+  ): Promise<ResultOf<typeof ClientToHub, "brain.share.list">> {
+    return this.#request("brain.share.list", brain ? { brain } : {});
+  }
+
+  /** Shares one of the caller's own brains, or changes that share. Never carries a key. */
+  brainShareUpsert(
+    share: ParamsIn<typeof ClientToHub, "brain.share.upsert">,
+  ): Promise<ResultOf<typeof ClientToHub, "brain.share.upsert">> {
+    return this.#request("brain.share.upsert", share);
+  }
+
+  /** Stops sharing a brain with one person, or with all members. */
+  brainShareRemove(
+    shareId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "brain.share.remove">> {
+    return this.#request("brain.share.remove", { shareId });
+  }
+
+  /** Spend per recipient on the caller's brains, and their own budget on shared ones. */
+  brainSpendSummary(
+    brain?: BrainRef,
+  ): Promise<ResultOf<typeof ClientToHub, "brain.spend.summary">> {
+    return this.#request("brain.spend.summary", brain ? { brain } : {});
   }
 
   /** A device asking to join (H-12): its name and key fingerprint, never its check code. */

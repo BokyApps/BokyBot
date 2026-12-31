@@ -16,6 +16,7 @@ import {
 } from "./android/android-bridge.ts";
 import { BotsSection } from "./bots/BotsPanel";
 import { BrainsPanel } from "./brains/BrainsPanel";
+import { MemberBrainsPanel } from "./brains/MemberBrainsPanel";
 import { applyStoredChatFontSize } from "./chat/chat-font.ts";
 import { useHubDictationSync } from "./chat/dictation-preferences.ts";
 import { clearAllDrafts } from "./chat/drafts.ts";
@@ -459,11 +460,16 @@ function Root() {
                       owner={phase.owner}
                     />
                   ) : null,
-                  // SEC-60: providers are the owner's, set up once for everyone; a
-                  // member's bots run on the shared ones and the Hub refuses them
-                  // management.
+                  // The Hub's subscriptions and Hub-wide roles are the owner's (SEC-60); a
+                  // member manages only their own API brains and sees those shared with them.
                   brains:
-                    phase.owner && phase.client ? (
+                    phase.client && !phase.owner ? (
+                      <MemberBrainsPanel
+                        client={phase.client}
+                        api={api}
+                        totp={phase.totp}
+                      />
+                    ) : phase.client ? (
                       <>
                         <BrainsPanel
                           client={phase.client}

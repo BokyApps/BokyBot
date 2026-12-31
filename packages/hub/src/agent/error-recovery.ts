@@ -13,6 +13,9 @@
 import {
   type Bot,
   type BotBrain,
+  BRAIN_PRICE_UNKNOWN_ERROR_CODE,
+  BRAIN_SHARE_DENIED_ERROR_CODE,
+  BRAIN_SPEND_CAP_ERROR_CODE,
   type ErrorInfo,
   normalizeBrain,
   type Run,
@@ -91,6 +94,9 @@ const NON_RETRYABLE_CODES: ReadonlySet<string> = new Set([
   "budget_exceeded",
   "session_budget",
   "token_budget",
+  BRAIN_SPEND_CAP_ERROR_CODE,
+  BRAIN_PRICE_UNKNOWN_ERROR_CODE,
+  BRAIN_SHARE_DENIED_ERROR_CODE,
   "no_bot",
 ]);
 

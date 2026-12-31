@@ -392,9 +392,9 @@ describe("H-16 provider.list", () => {
     expect(providers.map((p) => p.id)).not.toContain(shared.id);
   });
 
-  test("SEC-60: a member can't add, share, change, test or remove any provider, and the refusal is the same whether it exists or not", async () => {
+  test("a member adds only public providers of their own, and someone else's reads like one that doesn't exist", async () => {
     const lan = harness({ lookup: async () => ["192.168.1.10"] });
-    const shared = (
+    const owners = (
       await lan.add(lan.alice.user.id, { shared: true, allowPrivateHost: true })
     ).provider;
     const sent = lan.sent.length;
@@ -407,28 +407,22 @@ describe("H-16 provider.list", () => {
       const err = await lan.failure(() =>
         lan.add(bob, { allowPrivateHost: true, ...extra }),
       );
-      expect(err.code).toBe(ErrorCode.Forbidden);
+      expect(err.code).toBe(ErrorCode.InvalidParams);
+      expect(err.data).toEqual({ reason: "owner_only" });
     }
-    const ids = [
-      lan.bob.provider.id,
-      shared.id,
-      newId("provider") as ProviderId,
-    ];
-    for (const providerId of ids) {
-      for (const err of [
-        await lan.failure(() =>
-          lan.call(bob, "provider.update", { providerId, shared: true }),
-        ),
-        await lan.failure(() =>
-          lan.call(bob, "provider.remove", { providerId }),
-        ),
-        await lan.failure(() => lan.call(bob, "provider.test", { providerId })),
-      ]) {
+    for (const providerId of [owners.id, newId("provider") as ProviderId]) {
+      for (const method of ["provider.update", "provider.test"] as const) {
+        const err = await lan.failure(() =>
+          lan.call(bob, method, { providerId }),
+        );
         expect([err.code, err.message]).toEqual([
-          ErrorCode.Forbidden,
-          "only the Hub owner manages providers",
+          ErrorCode.NotFound,
+          "not found",
         ]);
       }
+      expect(await lan.call(bob, "provider.remove", { providerId })).toEqual({
+        removed: false,
+      });
     }
     expect(lan.sent).toHaveLength(sent);
     expect(lan.storage.providers.list(bob)).toEqual([lan.bob.provider]);
@@ -493,7 +487,7 @@ describe("H-16 provider.update and provider.remove", () => {
         apiKey: "sk-bob-hijack-0000000000000000",
       }),
     );
-    expect(update.code).toBe(ErrorCode.Forbidden);
+    expect(update.code).toBe(ErrorCode.NotFound);
     const missing = await h.failure(() =>
       h.call(h.bob.user.id, "provider.update", {
         providerId: newId("provider") as ProviderId,
@@ -501,10 +495,11 @@ describe("H-16 provider.update and provider.remove", () => {
       }),
     );
     expect(missing.message).toBe(update.message);
-    const removed = await h.failure(() =>
-      h.call(h.bob.user.id, "provider.remove", { providerId: provider.id }),
-    );
-    expect(removed.code).toBe(ErrorCode.Forbidden);
+    expect(
+      await h.call(h.bob.user.id, "provider.remove", {
+        providerId: provider.id,
+      }),
+    ).toEqual({ removed: false });
     const row = h.storage.providers.get(h.alice.user.id, provider.id);
     expect(row?.scope).toBe("user");
     expect(h.vault.get(h.alice.user.id, row?.secretRef ?? "")).toBe(KEY);
@@ -651,13 +646,13 @@ describe("H-16 provider.test", () => {
     expect(JSON.stringify(result)).not.toContain(KEY);
   });
 
-  test("SEC-60: a member can't test even a shared provider, and nothing is fetched on the owner's key", async () => {
+  test("SEC-60: a member can't test someone else's provider, and nothing is fetched on the owner's key", async () => {
     const h = harness();
     const { provider } = await h.add(h.alice.user.id, { shared: true });
     const err = await h.failure(() =>
       h.call(h.bob.user.id, "provider.test", { providerId: provider.id }),
     );
-    expect(err.code).toBe(ErrorCode.Forbidden);
+    expect(err.code).toBe(ErrorCode.NotFound);
     expect(h.sent).toHaveLength(0);
   });
 
@@ -1860,7 +1855,7 @@ describe("DF-29 provider model filters", () => {
     }
   });
 
-  test("a member cannot change any filter and an owner cannot update another user's provider", async () => {
+  test("neither a member nor the owner can change a filter on another user's provider", async () => {
     const h = harness();
     try {
       const params = {
@@ -1873,7 +1868,7 @@ describe("DF-29 provider model filters", () => {
             h.call(h.bob.user.id, "provider.update", params),
           )
         ).code,
-      ).toBe(ErrorCode.Forbidden);
+      ).toBe(ErrorCode.NotFound);
       expect(
         (
           await h.failure(() =>

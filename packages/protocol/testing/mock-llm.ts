@@ -143,7 +143,10 @@ export type LlmErrorCode =
   | "refused"
   | "too_large"
   | "provider_error"
-  | "http_error";
+  | "http_error"
+  | "brain_spend_cap_exceeded"
+  | "brain_price_unknown"
+  | "brain_share_denied";
 
 /**
  * The contract every provider keeps:

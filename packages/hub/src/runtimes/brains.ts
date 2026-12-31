@@ -10,6 +10,7 @@ import {
   isApprovalChatModel,
   isDecisionModel,
   ManagedRuntimeId,
+  makeBrainBudget,
   modelEnabled,
   normalizeBrain,
   RpcError,
@@ -46,7 +47,8 @@ export interface BrainHandlerOptions {
     | "providers"
     | "runtimeSettings"
     | "runtimeAccounts"
-  >;
+  > &
+    Partial<Pick<Storage, "brainShares">>;
   scan: () => Promise<HarnessView[]>;
   adapter: (
     id: ManagedRuntimeId,
@@ -115,6 +117,47 @@ export function createBrains(options: BrainHandlerOptions): {
   };
   const owner = (userId: UserId) =>
     assertOwner(storage.users, userId, RpcError, ErrorCode.Forbidden);
+
+  const isOwner = (userId: UserId): boolean => {
+    const user = storage.users.get(userId);
+    return user?.role === "owner" && !user.disabled;
+  };
+
+  /**
+   * Subscription brains shared with `userId`. They sign in as their owner, so until members
+   * have runtimes of their own a recipient sees the share but can't run a bot on it.
+   */
+  const sharedHarnessBrains = (userId: UserId): BrainView[] =>
+    (storage.brainShares?.received(userId) ?? []).flatMap((share) => {
+      const [kind, runtime, ...account] = share.brainId.split(":");
+      const id = ManagedRuntimeId.safeParse(runtime);
+      if (kind !== "harness" || !id.success) return [];
+      return [
+        {
+          id: share.brainId,
+          ref: {
+            kind: "harness" as const,
+            runtimeId: id.data,
+            accountId: account.join(":"),
+          },
+          label: NAMES[id.data],
+          ready: false,
+          reason: "Shared subscriptions can't run on members' own bots yet",
+          models: [],
+          sharedBy: {
+            ownerName:
+              storage.users.get(share.ownerUserId)?.displayName ??
+              "Another member",
+            budget: makeBrainBudget({
+              dailyLimitUsd: null,
+              monthlyLimitUsd: null,
+              dailySpentUsd: 0,
+              monthlySpentUsd: 0,
+            }),
+          },
+        },
+      ];
+    });
 
   const audit = (
     userId: UserId,
@@ -345,7 +388,9 @@ export function createBrains(options: BrainHandlerOptions): {
     includeModels: boolean,
   ): Promise<BrainList> => {
     const [harnesses, apis] = await Promise.all([
-      harnessBrains(userId, includeModels),
+      isOwner(userId)
+        ? harnessBrains(userId, includeModels)
+        : sharedHarnessBrains(userId),
       options.apiBrains(userId),
     ]);
     return { brains: [...harnesses, ...apis].slice(0, 64) };
@@ -354,10 +399,7 @@ export function createBrains(options: BrainHandlerOptions): {
   const handler: ConnectionHandler = {
     client: {
       methods: {
-        "brain.list": async (conn) => {
-          owner(conn.identity.userId);
-          return listWith(conn.identity.userId, true);
-        },
+        "brain.list": (conn) => listWith(conn.identity.userId, true),
         "brain.approval.get": (conn) => {
           owner(conn.identity.userId);
           return { brain: storage.runtimeSettings.approvalBrainRef() };
@@ -648,6 +690,8 @@ export function createBrains(options: BrainHandlerOptions): {
     },
   };
   const cachedList = (userId: UserId): BrainView[] => {
+    const apis = options.cachedApiBrains?.(userId) ?? [];
+    if (!isOwner(userId)) return [...sharedHarnessBrains(userId), ...apis];
     const used = assignedHarnessBrains(userId);
     const harnesses: BrainView[] = [];
     for (const h of lastScan) {
@@ -708,7 +752,6 @@ export function createBrains(options: BrainHandlerOptions): {
         });
       }
     }
-    const apis = options.cachedApiBrains?.(userId) ?? [];
     return [...harnesses, ...apis].slice(0, 64);
   };
 

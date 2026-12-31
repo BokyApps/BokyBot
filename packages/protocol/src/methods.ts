@@ -1,5 +1,14 @@
 import { z } from "zod";
 import {
+  BrainShareListParams,
+  BrainShareListResult,
+  BrainShareRemoveParams,
+  BrainShareUpsertParams,
+  BrainShareView,
+  BrainSpendSummary,
+  BrainSpendSummaryParams,
+} from "./brain-shares.ts";
+import {
   BRIDGE_MAX_APPS,
   BridgeCreateParams,
   BridgeTestWebhookResult,
@@ -1480,8 +1489,9 @@ export const ClientToHub = {
   ),
   "runtime.check": request(z.object({}), z.object({ ok: z.boolean() })),
   /**
-   * DF-57: every brain the owner could give a bot (each ready harness account from the scan,
-   * then each enabled API provider), each with its status, models and levels. Owner only.
+   * DF-57: every brain the caller could give a bot: for the Hub owner each ready harness account
+   * from the scan, then the caller's enabled API providers and the brains shared with them, each
+   * with its status, models and levels.
    * (OB-89: there is no Hub default brain; every bot carries its own.)
    */
   "brain.list": request(
@@ -1528,6 +1538,23 @@ export const ClientToHub = {
     z.object({ brain: BrainRef, allowSwarm: z.boolean() }),
     z.object({ brain: BrainRef, allowSwarm: z.boolean() }),
   ),
+  /** The grants on the caller's own brains, and the people they can share with. */
+  "brain.share.list": request(BrainShareListParams, BrainShareListResult),
+  /**
+   * Share one of the caller's own brains, or change that share. Never exposes the key.
+   * A personal subscription needs `confirmTosRisk`, or it fails with `TosBanRiskErrorData`.
+   */
+  "brain.share.upsert": request(
+    BrainShareUpsertParams,
+    z.object({ share: BrainShareView }),
+  ),
+  /** Stop sharing. Takes effect on the recipient's next model call. */
+  "brain.share.remove": request(
+    BrainShareRemoveParams,
+    z.object({ removed: z.boolean() }),
+  ),
+  /** Spend per recipient on the caller's brains, and the caller's own budget on shared ones. */
+  "brain.spend.summary": request(BrainSpendSummaryParams, BrainSpendSummary),
   /** Configure per-brain subtask model/brain routing guardrails (owner only). */
   "brain.subtaskGuardrails.set": request(
     z

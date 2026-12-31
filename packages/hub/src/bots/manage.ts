@@ -1,5 +1,5 @@
 /**
- * H-20/OB-01/SB-02: owner-only bot management RPCs (`bot.list`, `bot.create`, `bot.update`,
+ * H-20/OB-01/SB-02: bot management RPCs (`bot.list`, `bot.create`, `bot.update`,
  * `bot.delete`, `bot.starters.create`, `bot.reorder`, `tool.catalog`) and `BotAuthoring`.
  */
 import {
@@ -30,6 +30,7 @@ import {
   type ModelRef,
   newId,
   normalizeBrain,
+  type ProviderId,
   type ReasoningEffort,
   RpcError,
   type RunId,
@@ -45,7 +46,12 @@ import { brainFieldsChanged, storeBrainBoundaries } from "../agent/boundary.ts";
 import { isForbiddenJitTool } from "../approvals/permission-policy.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
-import { checkModel, checkModelPreset } from "../providers/manage.ts";
+import { isSharedWithUser } from "../providers/brain-access.ts";
+import {
+  checkBotModel,
+  checkModelPreset,
+  sharedBrainOnSharedBot,
+} from "../providers/manage.ts";
 import { isTimeZone } from "../routines/cron.ts";
 import type { Storage } from "../storage/index.ts";
 import { widerRepoPermission } from "../storage/permission-grants.ts";
@@ -394,6 +400,24 @@ export function createBotManager(options: BotManagerOptions): {
     return out;
   };
 
+  /** True when the bot would think with a brain someone else shares with its owner. */
+  const usesLentBrain = (
+    userId: UserId,
+    f: Fields,
+    current: Bot | undefined,
+  ): boolean => {
+    const model =
+      f.model ?? (f.modelPresetId === undefined ? current?.model : undefined);
+    const backup =
+      f.backupBrain === undefined ? current?.backupBrain : f.backupBrain;
+    const backupProvider =
+      backup?.kind === "api" ? backup.providerId : undefined;
+    return [model?.providerId, backupProvider].some(
+      (id) =>
+        id !== undefined && isSharedWithUser(storage, userId, id as ProviderId),
+    );
+  };
+
   const check = (userId: UserId, f: Fields, current?: Bot): void => {
     if (
       f.personality !== undefined &&
@@ -450,7 +474,9 @@ export function createBotManager(options: BotManagerOptions): {
       f.model !== undefined &&
       current?.model?.providerId === f.model.providerId &&
       current.model.model === f.model.model;
-    if (f.model && !sameModel) checkModel(storage, userId, f.model as ModelRef);
+    if (f.model && !sameModel) {
+      checkBotModel(storage, userId, f.model as ModelRef);
+    }
     if (f.modelPresetId !== undefined) {
       checkModelPreset(storage, userId, f.modelPresetId as ModelPresetId);
     }
@@ -471,6 +497,9 @@ export function createBotManager(options: BotManagerOptions): {
     }
     if (willShare && !(f.sharedWith ?? current?.sharedWith)?.length) {
       throw invalid("sharedWith: choose who can use this bot");
+    }
+    if (willShare && usesLentBrain(userId, f, current)) {
+      throw sharedBrainOnSharedBot();
     }
     // T4.24: a host bot would run as the node's user for everyone it is shared with.
     if ((f.sandbox ?? current?.sandbox)?.mode === "host" && willShare) {
@@ -546,7 +575,7 @@ export function createBotManager(options: BotManagerOptions): {
           "backupBrain: decision-only models cannot be used as a backup chat brain",
         );
       }
-      checkModel(storage, userId, {
+      checkBotModel(storage, userId, {
         providerId: brain.providerId,
         model: brain.model,
       });
@@ -638,6 +667,31 @@ export function createBotManager(options: BotManagerOptions): {
         ErrorCode.Forbidden,
         "only the Hub owner manages bots",
       );
+    }
+  };
+
+  /**
+   * Members keep bots of their own, private and sandboxed, on API brains. Subscription
+   * sign-ins, host access and bot sharing stay with the Hub owner.
+   */
+  const checkMemberBot = (
+    userId: UserId,
+    f: Pick<
+      Fields,
+      "brain" | "backupBrain" | "sandbox" | "visibility" | "sharedWith"
+    >,
+  ): void => {
+    if (options.isOwner(userId)) return;
+    const refuse = (message: string) =>
+      new RpcError(ErrorCode.Forbidden, message);
+    if ([f.brain, f.backupBrain].some((b) => b && b.kind !== "api")) {
+      throw refuse("brain: only the Hub owner can use a subscription brain");
+    }
+    if (f.sandbox && f.sandbox.mode !== "sandboxed") {
+      throw refuse("sandbox: only the Hub owner can give a bot more access");
+    }
+    if (f.visibility === "shared" || f.sharedWith?.length) {
+      throw refuse("sharedWith: only the Hub owner can share a bot");
     }
   };
 
@@ -1374,7 +1428,7 @@ export function createBotManager(options: BotManagerOptions): {
 
         "bot.create": async (conn: ClientConnection, given) => {
           const userId = conn.identity.userId;
-          ownerOnly(userId);
+          checkMemberBot(userId, given);
           const {
             brain: sent,
             backupBrain: backupSent,
@@ -1517,7 +1571,7 @@ export function createBotManager(options: BotManagerOptions): {
 
         "bot.update": async (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
-          ownerOnly(userId);
+          checkMemberBot(userId, p);
           const {
             botId,
             brain: sent,
@@ -1822,7 +1876,6 @@ export function createBotManager(options: BotManagerOptions): {
 
         "bot.delete": (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
-          ownerOnly(userId);
           const current = storage.bots.get(userId, p.botId as BotId);
           if (!current || current.archivedAt !== undefined) {
             return { deleted: false };

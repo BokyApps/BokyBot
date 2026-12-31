@@ -78,6 +78,7 @@ function hostOf(provider: ReasoningProvider): string | undefined {
 }
 
 const OPENROUTER_HOST_RE = /(^|\.)openrouter\.ai$/i;
+export const VERCEL_AI_GATEWAY_HOST_RE = /(^|\.)ai-gateway\.vercel\.sh$/i;
 
 export function isOpenRouterUrl(baseUrl: string | undefined): boolean {
   if (!baseUrl) return false;
@@ -138,7 +139,10 @@ function resolveTable(
   if (provider.kind === "anthropic") return ["anthropic", model];
   if (provider.kind !== "openai-compatible") return undefined;
   const host = hostOf(provider);
-  if (isOpenRouterUrl(provider.baseUrl)) {
+  if (
+    isOpenRouterUrl(provider.baseUrl) ||
+    VERCEL_AI_GATEWAY_HOST_RE.test(host ?? "")
+  ) {
     if (model.startsWith("anthropic/")) {
       return [
         "anthropic",
@@ -150,6 +154,7 @@ function resolveTable(
     }
     if (model.startsWith("openai/")) return ["openai", model.slice(7)];
     if (model.startsWith("x-ai/")) return ["xai", model.slice(5)];
+    if (model.startsWith("xai/")) return ["xai", model.slice(4)];
     return undefined;
   }
   if (host === "api.openai.com" || host === "chatgpt.com")

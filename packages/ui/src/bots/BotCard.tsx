@@ -51,7 +51,7 @@ export interface BotCardProps {
   devices: readonly Device[];
   /** The providers, so a disabled model can say so. */
   providers: readonly ProviderView[];
-  /** The Hub owner: the card is a button that opens the config. A member's is read-only. */
+  /** The bot is the viewer's: the card opens its config. One shared with them is read-only. */
   owner: boolean;
   onOpen: (opener: HTMLElement) => void;
 }

@@ -12,6 +12,7 @@ import {
   evaluateBotTosSharingTransition,
   formatTosBanRiskMessage,
   isBotShared,
+  isBrainBudgetSpent,
   isChatModel,
   isComputerUseHost,
   isDecisionModel,
@@ -31,6 +32,7 @@ import {
   type ProviderView,
   type ReasoningEffort,
   RpcError,
+  type RunId,
   resolveDecisionsEndpoint,
   TOS_BAN_RISK_ERROR_CODE,
   type TosBanRiskErrorData,
@@ -45,7 +47,7 @@ import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import { type PinnedInit, pinnedFetch } from "../net/egress.ts";
-import type { Storage } from "../storage/index.ts";
+import type { BrainSharesRepo, Storage } from "../storage/index.ts";
 import type { EventStream } from "../stream/event-stream.ts";
 import type { Vault } from "../vault/index.ts";
 import {
@@ -61,6 +63,19 @@ import {
   openRouterInputModalities,
   resolveProviderAudioCapability,
 } from "./audio.ts";
+import {
+  apiBrainId,
+  apiProviderIdOf,
+  type BrainAccess,
+  type BrainAccessStorage,
+  brainAccess,
+  type ReceivedBrain,
+} from "./brain-access.ts";
+import {
+  brainBudgetOf,
+  createBrainSpend,
+  type SharedBrainUse,
+} from "./brain-spend.ts";
 import {
   classifyAddress,
   classifyHost,
@@ -110,6 +125,7 @@ export interface ProviderServiceOptions {
       Pick<
         Storage,
         | "audit"
+        | "brainShares"
         | "users"
         | "runtimeSettings"
         | "runtimeSessions"
@@ -141,6 +157,8 @@ export interface ResolvedProviderModel {
   providerName?: string;
   reasoningEffort?: ReasoningEffort;
   audioInput?: AudioInputCapability;
+  /** Set when someone else shares this brain: its caps, and the adapter that bills a run. */
+  sharedBrain?: SharedBrainUse;
   fallbacks?: () => ResolvedProviderModel[];
 }
 
@@ -152,6 +170,7 @@ const MAX_MODELS = 1024;
 const MAX_MODELS_CHARS = MAX_MODELS * LIMITS.name;
 const MAX_PROVIDERS = 64;
 const MAX_PRESETS = 64;
+const MAX_LISTED_BRAINS = 32;
 const MAX_LISTED = 256;
 const MAX_LIST_CHARS = 512 * 1024;
 const MIN_KEY_LEN = 16;
@@ -219,6 +238,27 @@ export function checkModel(
       "model: not one of this provider's models; test it to refresh the list",
     );
 }
+
+/** {@link checkModel} for a bot's own brain, which may also be one shared with its owner. */
+export function checkBotModel(
+  storage: BrainAccessStorage,
+  userId: UserId,
+  model: ModelRef,
+): BrainAccess {
+  const access = brainAccess(storage, userId, model.providerId);
+  if (!access) throw notFound();
+  if (!access.share) {
+    checkModel(storage, userId, model);
+  } else if (!access.models.includes(model.model)) {
+    throw invalid("model: not one of the models shared with you");
+  }
+  return access;
+}
+
+export const sharedBrainOnSharedBot = () =>
+  invalid(
+    "brain: a brain someone shares with you works only on your private bots",
+  );
 
 export function checkModelPreset(
   storage: Pick<Storage, "modelPresets">,
@@ -438,9 +478,18 @@ export function createProviderService(options: ProviderServiceOptions) {
     if (!isOwner(u))
       throw new RpcError(
         ErrorCode.Forbidden,
-        "only the Hub owner manages providers",
+        "only the Hub owner can do that with providers",
       );
   };
+  const spend = storage.brainShares
+    ? createBrainSpend({
+        storage: { ...storage, brainShares: storage.brainShares },
+        logger,
+        now,
+        refreshPricing: (p) => refreshReasoning(p),
+        pricingOf: (p, model) => pricingFor(p, model),
+      })
+    : undefined;
   const privateOk = (p: Provider) =>
     p.privateHost === true && isOwner(p.userId) === true;
 
@@ -1057,7 +1106,8 @@ export function createProviderService(options: ProviderServiceOptions) {
     u: UserId,
     params: z.infer<typeof ProviderAddParams>,
   ): Promise<ProviderView> {
-    ownerOnly(u);
+    const hubOwner = isOwner(u);
+    if (params.apiKeyRef !== undefined) ownerOnly(u);
     if (storage.providers.list(u).length >= MAX_PROVIDERS)
       throw conflict(`at most ${MAX_PROVIDERS} providers per user`);
     const baseUrl =
@@ -1073,8 +1123,8 @@ export function createProviderService(options: ProviderServiceOptions) {
     if (params.kind === "anthropic" && !key)
       throw invalid("apiKey: an anthropic provider needs a key");
     const cls = await checkHost(baseUrl, {
-      owner: true,
-      private: params.allowPrivateHost === true,
+      owner: hubOwner,
+      private: hubOwner && params.allowPrivateHost === true,
     });
     const draft: Provider = {
       id: newId("provider") as ProviderId,
@@ -1106,10 +1156,7 @@ export function createProviderService(options: ProviderServiceOptions) {
     u: UserId,
     params: { providerId: ProviderId; chatModel?: string | undefined },
   ) {
-    ownerOnly(u);
-    const row =
-      storage.providers.get(u, params.providerId) ??
-      storage.providers.getUsable(u, params.providerId);
+    const row = storage.providers.get(u, params.providerId);
     if (!row) throw notFound();
     const p = endpoint(row);
     if (testing.has(u)) throw conflict("a provider test is already running");
@@ -1220,10 +1267,23 @@ export function createProviderService(options: ProviderServiceOptions) {
     botId: BotId | undefined,
     label: string,
   ) {
-    const p = storage.providers.getUsable(u, ref.providerId);
+    const access = brainAccess(storage, u, ref.providerId);
+    const p = access?.provider;
     if (p?.kind !== "openai-compatible" && p?.kind !== "anthropic") return null;
+    const shared = access?.share !== undefined;
+    // A lent brain answers only the person it was lent to, never the users of their bot.
+    if (
+      shared &&
+      (!spend || requester !== u || !access.models.includes(ref.model))
+    ) {
+      return null;
+    }
     try {
-      const llm = adapter(p, keyOf(p));
+      const base = adapter(p, keyOf(p));
+      const metered = (runId?: RunId): LlmProvider =>
+        shared && spend
+          ? spend.meter(base, { userId: u, providerId: p.id, botId, runId })
+          : base;
       if (p.auth === "oauth" && storage.audit) {
         const ts = now();
         const id = storage.audit.open({
@@ -1240,7 +1300,18 @@ export function createProviderService(options: ProviderServiceOptions) {
         });
         storage.audit.close(requester, id, { status: "used", closedAt: ts });
       }
-      return { p, llm };
+      return {
+        p,
+        llm: metered(),
+        ...(shared && spend
+          ? {
+              shared: {
+                check: () => spend.check(u, p.id, ref.model),
+                llmFor: metered,
+              },
+            }
+          : {}),
+      };
     } catch (e) {
       logger.warn(label, {
         providerId: p.id,
@@ -1309,7 +1380,6 @@ export function createProviderService(options: ProviderServiceOptions) {
     }),
     "provider.update": (conn, params) => {
       const u = conn.identity.userId;
-      ownerOnly(u);
       const current = storage.providers.get(u, params.providerId);
       if (!current) throw notFound();
       if (current.auth === "oauth" && params.apiKey !== undefined)
@@ -1356,7 +1426,6 @@ export function createProviderService(options: ProviderServiceOptions) {
     },
     "provider.remove": (conn, params) => {
       const u = conn.identity.userId;
-      ownerOnly(u);
       const current = storage.providers.get(u, params.providerId);
       if (!current) return { removed: false };
       const removed = storage.providers.delete(u, params.providerId);
@@ -1364,9 +1433,9 @@ export function createProviderService(options: ProviderServiceOptions) {
         liveReasoning.delete(params.providerId);
         liveModalities.delete(params.providerId);
         livePricing.delete(params.providerId);
-        storage.runtimeSettings?.deleteBrainSettings(
-          `api:${params.providerId}`,
-        );
+        const brainId = apiBrainId(params.providerId);
+        storage.runtimeSettings?.deleteBrainSettings(brainId);
+        storage.brainShares?.removeForBrain(u, brainId);
         if (current.secretRef) {
           if (current.auth === "oauth") subs.forget(u, current.secretRef);
           else dropKey(u, current.secretRef);
@@ -1574,9 +1643,10 @@ export function createProviderService(options: ProviderServiceOptions) {
       const u = conn.identity.userId;
       const model = params.model as ModelRef;
       assertNotDecisionChatModel(model.model);
-      checkModel(storage, u, model);
+      const access = checkBotModel(storage, u, model);
       const current = storage.bots.get(u, params.botId as BotId);
       if (!current || current.archivedAt !== undefined) throw notFound();
+      if (access.share && isBotShared(current)) throw sharedBrainOnSharedBot();
       const transition = evaluateBotTosSharingTransition(
         current,
         {
@@ -1663,44 +1733,46 @@ export function createProviderService(options: ProviderServiceOptions) {
       "a provider could not be used",
     );
     if (!opened) return null;
-    const { p, llm: base } = opened;
+    const { p } = opened;
     void refreshReasoning(p);
     const preferred =
       (botId ? storage.bots.get(u, botId)?.reasoningEffort : undefined) ??
       storage.providers.getReasoningDefault();
-    const llm: LlmProvider = !publishesReasoning(endpoint(p))
-      ? base
-      : {
-          async *stream(req) {
-            if (req.disableReasoning) {
-              yield* base.stream(req);
-              return;
-            }
-            await refreshReasoning(p);
-            const effort = clampEffort(
-              reasoningOverride !== undefined
-                ? reasoningOverride
-                : botId
-                  ? preferred
-                  : (req.reasoningEffort ?? preferred),
-              reasoningFor(p, req.model),
-              reasoningOverride !== undefined
-                ? { allowUpgrade: false }
-                : undefined,
-            );
-            const { reasoningEffort: _drop, ...rest } = req;
-            yield* base.stream({
-              ...rest,
-              ...(effort !== undefined && { reasoningEffort: effort }),
-            });
-          },
-        };
+    const withEffort = (base: LlmProvider): LlmProvider =>
+      !publishesReasoning(endpoint(p))
+        ? base
+        : {
+            async *stream(req) {
+              if (req.disableReasoning) {
+                yield* base.stream(req);
+                return;
+              }
+              await refreshReasoning(p);
+              const effort = clampEffort(
+                reasoningOverride !== undefined
+                  ? reasoningOverride
+                  : botId
+                    ? preferred
+                    : (req.reasoningEffort ?? preferred),
+                reasoningFor(p, req.model),
+                reasoningOverride !== undefined
+                  ? { allowUpgrade: false }
+                  : undefined,
+              );
+              const { reasoningEffort: _drop, ...rest } = req;
+              yield* base.stream({
+                ...rest,
+                ...(effort !== undefined && { reasoningEffort: effort }),
+              });
+            },
+          };
     const effort = clampEffort(
       storage.providers.getReasoningDefault(),
       reasoningFor(p, ref.model),
     );
+    const { shared } = opened;
     const out: ResolvedProviderModel = {
-      llm,
+      llm: withEffort(opened.llm),
       model: ref.model,
       providerId: ref.providerId,
       providerName: p.name,
@@ -1710,6 +1782,12 @@ export function createProviderService(options: ProviderServiceOptions) {
         liveModalitiesFor(p.id),
       ),
     };
+    if (shared) {
+      out.sharedBrain = {
+        check: shared.check,
+        llmFor: (runId) => withEffort(shared.llmFor(runId)),
+      };
+    }
     if (effort !== undefined) out.reasoningEffort = effort;
     if (preset?.temperature !== undefined) out.temperature = preset.temperature;
     if (preset?.thinkingBudget !== undefined)
@@ -1733,7 +1811,7 @@ export function createProviderService(options: ProviderServiceOptions) {
       m: ResolvedProviderModel | null,
     ): ResolvedProviderModel | null => {
       if (!m) return null;
-      const provider = storage.providers.getUsable(payer, ref.providerId);
+      const provider = brainAccess(storage, payer, ref.providerId)?.provider;
       const effort = provider
         ? clampEffort(
             visible.reasoningEffort ?? storage.providers.getReasoningDefault(),
@@ -1751,9 +1829,10 @@ export function createProviderService(options: ProviderServiceOptions) {
     return {
       ...resolved,
       fallbacks() {
-        const own = storage.providers.getUsable(payer, ref.providerId);
+        const access = brainAccess(storage, payer, ref.providerId);
+        const listed = access?.share ? access.models : access?.provider.models;
         const cands: { ref: ModelRef; preset?: ModelPreset }[] = [
-          ...(own?.models ?? [])
+          ...(listed ?? [])
             .filter(isFreeModel)
             .map((model) => ({ ref: { providerId: ref.providerId, model } })),
           ...storage.modelPresets
@@ -1798,16 +1877,9 @@ export function createProviderService(options: ProviderServiceOptions) {
     // Match wire/security.ts: backup API keys are only resolved for the bot owner's own runs.
     if (visible.userId !== u) return null;
     const payer = visible.userId;
-    const provider = storage.providers.getUsable(payer, brain.providerId);
-    if (!provider) return null;
-    if (
-      provider.models.length === 0 ||
-      !enabledModels(provider.models, provider.modelFilter).includes(
-        brain.model,
-      )
-    ) {
-      return null;
-    }
+    const access = brainAccess(storage, payer, brain.providerId);
+    if (!access?.models.includes(brain.model)) return null;
+    const { provider } = access;
     const ref: ModelRef = { providerId: brain.providerId, model: brain.model };
     const resolved = resolveRef(
       payer,
@@ -1895,54 +1967,103 @@ export function createProviderService(options: ProviderServiceOptions) {
     };
   }
 
-  const formatApiBrains = (u: UserId): BrainView[] => {
-    const own = storage.providers
+  const brainModels = (p: Provider, models: readonly string[]) =>
+    models.slice(0, 1024).map((m) => {
+      const pricing = pricingFor(p, m);
+      return {
+        id: m,
+        reasoning: reasoningFor(p, m)?.levels ?? [],
+        ...(pricing ? { pricing } : {}),
+      };
+    });
+
+  const ownApiProviders = (u: UserId): Provider[] =>
+    storage.providers
       .list(u)
       .filter((p) => p.enabled)
-      .slice(0, 32);
-    return own.map((p) => {
-      const models = enabledModels(p.models, p.modelFilter)
-        .slice(0, 1024)
-        .map((m) => {
-          const pricing = pricingFor(p, m);
-          return {
-            id: m,
-            reasoning: reasoningFor(p, m)?.levels ?? [],
-            ...(pricing ? { pricing } : {}),
-          };
-        });
-      const out: BrainView = {
-        id: `api:${p.id}`,
-        ref: { kind: "api", providerId: p.id },
-        label: p.name,
-        ready: models.length > 0,
-        models,
-      };
-      if (models.length === 0)
-        out.reason =
-          p.models.length > 0
-            ? "No model is turned on for it"
-            : "Test it first";
-      if (storage.runtimeSettings?.allowSwarm(`api:${p.id}`))
-        out.allowSwarm = true;
-      const guardrails = storage.runtimeSettings?.subtaskGuardrails(
-        `api:${p.id}`,
-      );
-      if (guardrails?.allowSubtaskModels) out.allowSubtaskModels = true;
-      if (guardrails?.allowOtherBrains) out.allowOtherBrains = true;
-      return out;
-    });
+      .slice(0, MAX_LISTED_BRAINS);
+
+  const receivedApiBrains = (u: UserId): ReceivedBrain[] =>
+    (storage.brainShares?.received(u) ?? [])
+      .flatMap((share) => {
+        const providerId = apiProviderIdOf(share.brainId);
+        const access = providerId && brainAccess(storage, u, providerId);
+        return access && access.share?.id === share.id
+          ? [{ ...access, share }]
+          : [];
+      })
+      .slice(0, MAX_LISTED_BRAINS);
+
+  const ownBrainView = (p: Provider): BrainView => {
+    const id = apiBrainId(p.id);
+    const models = brainModels(p, enabledModels(p.models, p.modelFilter));
+    const out: BrainView = {
+      id,
+      ref: { kind: "api", providerId: p.id },
+      label: p.name,
+      ready: models.length > 0,
+      models,
+    };
+    if (models.length === 0)
+      out.reason =
+        p.models.length > 0 ? "No model is turned on for it" : "Test it first";
+    if (storage.runtimeSettings?.allowSwarm(id)) out.allowSwarm = true;
+    const guardrails = storage.runtimeSettings?.subtaskGuardrails(id);
+    if (guardrails?.allowSubtaskModels) out.allowSubtaskModels = true;
+    if (guardrails?.allowOtherBrains) out.allowOtherBrains = true;
+    return out;
+  };
+
+  /** What a recipient sees of a brain: its name, models and their own budget. */
+  const sharedBrainView = (
+    brainShares: BrainSharesRepo,
+    u: UserId,
+    { provider: p, models: usable, share }: ReceivedBrain,
+  ): BrainView => {
+    const budget = brainBudgetOf({ brainShares }, u, share, now());
+    const models = brainModels(p, usable);
+    const reason =
+      models.length === 0
+        ? "None of its models is shared with you right now"
+        : isBrainBudgetSpent(budget)
+          ? "Your spending limit is used up"
+          : undefined;
+    return {
+      id: share.brainId,
+      ref: { kind: "api", providerId: p.id },
+      label: p.name,
+      ready: reason === undefined,
+      ...(reason ? { reason } : {}),
+      models,
+      sharedBy: {
+        ownerName:
+          storage.users?.get(share.ownerUserId)?.displayName ??
+          "Another member",
+        budget,
+      },
+    };
+  };
+
+  const formatApiBrains = (u: UserId): BrainView[] => {
+    const own = ownApiProviders(u).map(ownBrainView);
+    const { brainShares } = storage;
+    if (!brainShares) return own;
+    return [
+      ...own,
+      ...receivedApiBrains(u).map((r) => sharedBrainView(brainShares, u, r)),
+    ];
   };
 
   return {
     handler: { client: { methods } },
     cachedApiBrains: formatApiBrains,
     apiBrains: async (u: UserId): Promise<BrainView[]> => {
-      const own = storage.providers
-        .list(u)
-        .filter((p) => p.enabled)
-        .slice(0, 32);
-      await Promise.all(own.map(refreshReasoning));
+      await Promise.all(
+        [
+          ...ownApiProviders(u),
+          ...receivedApiBrains(u).map((r) => r.provider),
+        ].map(refreshReasoning),
+      );
       return formatApiBrains(u);
     },
     addProvider,
@@ -2007,15 +2128,15 @@ export function createProviderService(options: ProviderServiceOptions) {
           : visible.model;
       }
       if (!ref) return NO_AUDIO_INPUT;
-      const p = storage.providers.getUsable(payer, ref.providerId);
-      if (!p) return NO_AUDIO_INPUT;
+      const access = brainAccess(storage, payer, ref.providerId);
+      if (!access || (access.share && payer !== u)) return NO_AUDIO_INPUT;
       if (
-        brainOverride &&
-        (p.models.length === 0 ||
-          !enabledModels(p.models, p.modelFilter).includes(ref.model))
+        (brainOverride || access.share) &&
+        !access.models.includes(ref.model)
       ) {
         return NO_AUDIO_INPUT;
       }
+      const p = access.provider;
       const ep = endpoint(p);
       if (publishesReasoning(ep) && !liveModalitiesFor(p.id)?.has(ref.model)) {
         await refreshReasoningImpl(p, true);

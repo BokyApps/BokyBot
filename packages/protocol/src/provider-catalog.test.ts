@@ -16,6 +16,7 @@ describe("the provider catalog (H-46)", () => {
       "commandcode",
       "nanogpt",
       "openrouter",
+      "vercel-ai-gateway",
       "ollama-local",
       "speaches-local",
       "ollama-cloud",
@@ -25,6 +26,20 @@ describe("the provider catalog (H-46)", () => {
       expect(ids).toContain(id);
     }
     expect(ids.at(-1)).toBe("custom");
+  });
+
+  test("Vercel AI Gateway is a one-key preset at its own address", () => {
+    const preset = PROVIDER_PRESETS.find((p) => p.id === "vercel-ai-gateway");
+    expect(preset).toEqual({
+      id: "vercel-ai-gateway",
+      label: "Vercel AI Gateway",
+      description:
+        "Unified API gateway for hundreds of models with live pricing.",
+      auth: "api_key",
+      kind: "openai-compatible",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      keyUrl: "https://vercel.com/dashboard/ai-gateway",
+    });
   });
 
   test("every key or keyless preset is something provider.add accepts as it is", () => {

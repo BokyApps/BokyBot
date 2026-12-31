@@ -17,6 +17,17 @@ export type ConfigStepUpCall = (
   call: { tool: string; args: Record<string, unknown> },
 ) => boolean;
 
+/** How a harness is paid for: an API key is metered, a subscription is a personal account. */
+export const runtimeAuthModeOf =
+  (config: Pick<HubConfig, "claudeCodeAuth" | "codexAuth">) =>
+  (runtimeId: string): "subscription" | "api-key" | undefined => {
+    if (runtimeId === "claude-code") {
+      return config.claudeCodeAuth ?? "subscription";
+    }
+    if (runtimeId === "codex") return config.codexAuth ?? "subscription";
+    return undefined;
+  };
+
 export function wired<T>(service: T | undefined, name: string): T {
   if (service === undefined) throw new Error(`${name} is not wired yet`);
   return service;

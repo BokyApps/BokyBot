@@ -6,6 +6,7 @@ import {
   type ModelRef,
   type ReasoningEffort,
   type Run,
+  type RunId,
   type ToolSpec,
   type TraceStep,
   type Usage,
@@ -70,6 +71,12 @@ import {
 } from "./types.ts";
 
 const MAX_PARALLEL_READ_CALLS = 6;
+
+/** A shared brain bills each of this run's calls to the run; any other is used as it is. */
+const billedToRun = (model: ResolvedModel, runId: RunId): ResolvedModel =>
+  model.sharedBrain
+    ? { ...model, llm: model.sharedBrain.llmFor(runId) }
+    : model;
 
 const NON_PARALLEL_READ_TOOLS: ReadonlySet<string> = new Set([
   SUBAGENT_TOOL,
@@ -234,8 +241,8 @@ export async function executeApiConversation(
     patchRun({ model });
   };
 
-  const resolved: ResolvedModel | null =
-    params.modelOverride ?? options.provider(bot, userId);
+  const chosen = params.modelOverride ?? options.provider(bot, userId);
+  const resolved = chosen && billedToRun(chosen, runId);
   if (!resolved) {
     logger.warn("a run was refused: its bot has no model", {
       runId,
@@ -246,6 +253,8 @@ export async function executeApiConversation(
       message: "this bot has no brain; pick one for it in Settings → Bots",
     });
   }
+
+  costTracker.limitTo(resolved.sharedBrain);
 
   // Stop fallback/turns if the bot is deleted mid-run.
   const mayUse = (): Promise<boolean> =>
@@ -278,9 +287,9 @@ export async function executeApiConversation(
   const llm = withFallback(
     resolved,
     () =>
-      (resolved.fallbacks?.() ?? []).filter(
-        (c) => contextOf(c.model) >= budgetTokens,
-      ),
+      (resolved.fallbacks?.() ?? [])
+        .filter((c) => contextOf(c.model) >= budgetTokens)
+        .map((c) => billedToRun(c, runId)),
     (from, reason, to, answered) =>
       note(
         "warn",
@@ -408,7 +417,9 @@ export async function executeApiConversation(
       if (budgetError) {
         note(
           "warn",
-          `the run stopped: this conversation has used its ${sessionBudget}-token budget`,
+          budgetError.code === "budget_exhausted"
+            ? `the run stopped: this conversation has used its ${sessionBudget}-token budget`
+            : `the run stopped: ${budgetError.message}`,
         );
         return { kind: "failed", error: budgetError };
       }

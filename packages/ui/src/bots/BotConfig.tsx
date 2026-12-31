@@ -94,6 +94,13 @@ const BASE_SECTIONS: readonly { id: BotSection; title: string }[] = [
   { id: "avatar", title: "Avatar" },
 ];
 
+/** What a member may set on their own private bot; the rest is the Hub owner's. */
+const MEMBER_SECTIONS: ReadonlySet<BotSection> = new Set([
+  "instructions",
+  "brain",
+  "avatar",
+]);
+
 /**
  * OB-41b: the protocol now carries `personality` and `backupBrain`, so the slots OB-40 left
  * are wired. The tool catalogue feeds the "Other tools" checklist: every tool a bot may
@@ -210,13 +217,15 @@ export function BotConfig({
 }: BotConfigProps) {
   const sharing = useFeature("sharing");
   const openSecuritySettings = useOpenSecuritySettings();
-  const sections = sharing
-    ? [
-        ...BASE_SECTIONS.slice(0, 5),
-        { id: "sharing" as const, title: "Sharing" },
-        ...BASE_SECTIONS.slice(5),
-      ]
-    : BASE_SECTIONS;
+  const sections = !owner
+    ? BASE_SECTIONS.filter((s) => MEMBER_SECTIONS.has(s.id))
+    : sharing
+      ? [
+          ...BASE_SECTIONS.slice(0, 5),
+          { id: "sharing" as const, title: "Sharing" },
+          ...BASE_SECTIONS.slice(5),
+        ]
+      : BASE_SECTIONS;
   const [open, setOpen] = useState<ReadonlySet<BotSection>>(
     () => new Set(initialOpenSections),
   );
@@ -881,7 +890,11 @@ export function BotConfig({
         );
       })}
 
-      {bot ? (
+      {!owner ? (
+        <p className="text-xs text-muted">
+          Only you can use this bot. It runs Sandboxed.
+        </p>
+      ) : bot ? (
         <button
           type="button"
           onClick={() => {

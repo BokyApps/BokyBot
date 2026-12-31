@@ -10,6 +10,7 @@
 import {
   type BotBrain,
   brainId,
+  classifyBrainTosRisk,
   ErrorCode,
   type HarnessView,
   isApprovalChatModel,
@@ -35,6 +36,7 @@ import {
   signInStartError,
   useRuntimeSignIn,
 } from "./BrainCards.tsx";
+import type { ShareableBrain } from "./BrainShareModal.tsx";
 import { BrainUsage, brainUsers } from "./BrainUsage";
 import {
   type ApprovalModelOption,
@@ -514,6 +516,7 @@ export function HarnessBrainCard({
   defaultOpen = false,
   onApproval,
   onComputerUse,
+  onShare,
 }: {
   brains: HarnessBrains;
   runtimeId: ManagedRuntimeId;
@@ -524,6 +527,8 @@ export function HarnessBrainCard({
   onApproval?: (brain: BotBrain | null) => void;
   /** The Hub's Computer Use brain after this card changed it, so every card's badge follows. */
   onComputerUse?: (brain: BotBrain | null) => void;
+  /** Opens the page's share dialog on this brain. */
+  onShare?: (brain: ShareableBrain) => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [label, setLabel] = useState(account.label);
@@ -801,6 +806,31 @@ export function HarnessBrainCard({
               )
             }
           />
+          {onShare && account.ready ? (
+            <button
+              type="button"
+              className={button}
+              aria-label={`Share ${name} – ${account.label}`}
+              disabled={busy}
+              onClick={() => {
+                const ref = {
+                  kind: "harness" as const,
+                  runtimeId,
+                  accountId: account.id,
+                };
+                onShare({
+                  ref,
+                  label: `${name} – ${account.label}`,
+                  models: null,
+                  risk: classifyBrainTosRisk(ref, {
+                    runtimeAuthMode: () => harness.mode,
+                  }),
+                });
+              }}
+            >
+              Share brain
+            </button>
+          ) : null}
           {runtime ? (
             <button
               type="button"

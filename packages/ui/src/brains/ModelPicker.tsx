@@ -41,7 +41,7 @@ const select =
  * From how many models the model control becomes searchable (D-04). Below it a native select
  * is quicker to scan; above it (Nous lists 422) scrolling a select is the only way in.
  */
-const SEARCH_FROM = 20;
+export const SEARCH_FROM = 20;
 
 /** How many times a refused listing is tried, and how long the picker waits between tries. */
 const LIST_ATTEMPTS = 3;
@@ -454,7 +454,7 @@ export function ModelPicker({
  * types, in the ARIA combobox pattern so it works by keyboard, by touch and with a screen reader.
  * Only a listed model can be chosen; text that names none is dropped when the field is left.
  */
-function ModelSearch({
+export function ModelSearch({
   models,
   pricing,
   value,

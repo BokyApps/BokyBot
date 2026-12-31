@@ -236,19 +236,54 @@ describe("H-20 bot.create", () => {
   });
 });
 
-describe("H-20 one admin: a member uses bots but doesn't manage them", () => {
-  test("a member can't create, edit or delete a bot, not even one that is theirs", async () => {
+describe("H-20: a member manages only their own private, sandboxed bots", () => {
+  test("a member creates, edits and deletes a bot of their own, on their own API brain", async () => {
     const h = setup();
-    expect(await code(h.b("bot.create", { name: "Mine" }))).toBe(
-      ErrorCode.Forbidden,
-    );
-    expect(
-      await code(h.b("bot.update", { botId: h.bob.bot.id, name: "x" })),
-    ).toBe(ErrorCode.Forbidden);
-    expect(await code(h.b("bot.delete", { botId: h.bob.bot.id }))).toBe(
-      ErrorCode.Forbidden,
-    );
+    const { bot } = await h.b("bot.create", { name: "Mine" });
+    expect(bot).toMatchObject({
+      userId: h.bob.user.id,
+      visibility: "personal",
+      sandbox: { mode: "sandboxed" },
+    });
+    const renamed = await h.b("bot.update", { botId: bot.id, name: "Ours" });
+    expect(renamed.bot.name).toBe("Ours");
+    expect(await h.b("bot.delete", { botId: bot.id })).toEqual({
+      deleted: true,
+    });
     expect(h.storage.bots.list(h.bob.user.id)).toEqual([h.bob.bot]);
+  });
+
+  test("a member can't share a bot, leave the sandbox, use a subscription brain or touch the owner's bot", async () => {
+    const h = setup();
+    const claude = {
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+    } as const;
+    for (const wider of [
+      { sharedWith: [h.alice.user.id] },
+      { visibility: "shared" as const },
+      { sandbox: { mode: "host" as const } },
+      { brain: claude },
+      { backupBrain: claude },
+    ]) {
+      expect(await code(h.b("bot.create", { name: "Wide", ...wider }))).toBe(
+        ErrorCode.Forbidden,
+      );
+      expect(
+        await code(h.b("bot.update", { botId: h.bob.bot.id, ...wider })),
+      ).toBe(ErrorCode.Forbidden);
+    }
+    expect(
+      await code(h.b("bot.update", { botId: h.alice.bot.id, name: "x" })),
+    ).toBe(ErrorCode.NotFound);
+    expect(await h.b("bot.delete", { botId: h.alice.bot.id })).toEqual({
+      deleted: false,
+    });
+    expect(h.storage.bots.list(h.bob.user.id)).toEqual([h.bob.bot]);
+    expect(h.storage.bots.get(h.alice.user.id, h.alice.bot.id)).toEqual(
+      h.alice.bot,
+    );
   });
 
   test("sharing a bot gives each member a conversation with it, once", async () => {
@@ -1049,7 +1084,7 @@ test("D-09 a bot effort persists, omitted updates keep it, and null restores Hub
     ).toBe("high");
     expect(
       await code(h.b("bot.update", { botId: bot.id, reasoningEffort: "off" })),
-    ).toBe(ErrorCode.Forbidden);
+    ).toBe(ErrorCode.NotFound);
     expect(
       (await h.a("bot.update", { botId: bot.id, reasoningEffort: null })).bot
         .reasoningEffort,

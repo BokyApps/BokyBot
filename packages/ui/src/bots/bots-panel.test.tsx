@@ -328,7 +328,7 @@ describe("the bots list (OB-40)", () => {
     expect(html).toContain("Boss");
     expect(html).toContain("Run the household.");
     expect(html).not.toContain("shared with you");
-    expect(html).toContain("Switch between them in Chat.");
+    expect(html).toContain("the ones other people share with you");
     expect(html).not.toContain("New bot");
     expect(html).not.toContain("Configure");
     expect(html).not.toContain("Delete");
@@ -441,6 +441,40 @@ describe("the bots list (OB-40)", () => {
       ),
     );
     expect(html).toContain("model disabled in provider settings");
+  });
+
+  test("a member opens their own bot, but not one shared with them, and can make another", () => {
+    const me = "usr_member00001" as Bot["userId"];
+    const own = bot({
+      id: "bot_mine00000001" as BotId,
+      userId: me,
+      name: "Mine",
+    });
+    const view = rtl.render(
+      <BotsPanel
+        client={{
+          botList: never,
+          botCreate: never,
+          botUpdate: never,
+          botDelete: never,
+          skillCuratorStatus: never,
+          providerList: never,
+          providerTest: never,
+        }}
+        api={api}
+        owner={false}
+        me={me}
+        initialBots={[bot(), own]}
+      />,
+    );
+    const names = rtl
+      .within(view.container)
+      .getAllByRole("button")
+      .map((b) => b.getAttribute("aria-label") ?? b.textContent);
+    rtl.cleanup();
+    expect(names).toContain("Configure Mine");
+    expect(names).not.toContain("Configure Boss");
+    expect(names).toContain("New bot");
   });
 
   test("the New bot button is the owner's alone", () => {
@@ -1766,7 +1800,7 @@ describe("D-06 sharing a bot with chosen people", () => {
     const html = renderToStaticMarkup(
       withList([bot({ visibility: "shared" })], { owner: false }),
     );
-    expect(html).toContain("Their owner pays for the model");
+    expect(html).toContain("The owner of a shared bot pays for its model");
     expect(html).not.toContain("Share this bot");
     expect(html).not.toContain(">Edit<");
   });

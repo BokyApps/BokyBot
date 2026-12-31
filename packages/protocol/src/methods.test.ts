@@ -68,6 +68,29 @@ const toolCall = {
 };
 
 /** One sample call (params, and result for requests) per method in every table. */
+const lentBrain = { kind: "api", providerId: f.ids.provider } as const;
+const brainBudget = {
+  dailyLimitUsd: 2,
+  monthlyLimitUsd: null,
+  dailySpentUsd: 0.5,
+  monthlySpentUsd: 6,
+  dailyRemainingUsd: 1.5,
+  monthlyRemainingUsd: null,
+};
+const brainShare = {
+  id: "bsh_0123456789ab",
+  brainId: `api:${f.ids.provider}`,
+  brain: lentBrain,
+  targetKind: "user",
+  targetUserId: f.member.id,
+  targetName: "Kim",
+  allowedModels: ["deepseek-chat"],
+  dailyLimitUsd: 2,
+  monthlyLimitUsd: null,
+  createdAt: 1_791_000_000_000,
+  updatedAt: 1_791_000_000_000,
+};
+
 const samples: Record<
   string,
   Record<string, { params: unknown; result?: unknown }>
@@ -702,6 +725,63 @@ const samples: Record<
           accountId: "default",
         },
         allowSwarm: true,
+      },
+    },
+    "brain.share.list": {
+      params: { brain: lentBrain },
+      result: {
+        shares: [brainShare],
+        recipients: [{ userId: f.member.id, displayName: "Kim" }],
+      },
+    },
+    "brain.share.upsert": {
+      params: {
+        brain: lentBrain,
+        targetKind: "user",
+        targetUserId: f.member.id,
+        allowedModels: ["deepseek-chat"],
+        dailyLimitUsd: 2,
+        monthlyLimitUsd: null,
+      },
+      result: { share: brainShare },
+    },
+    "brain.share.remove": {
+      params: { shareId: brainShare.id },
+      result: { removed: true },
+    },
+    "brain.spend.summary": {
+      params: {},
+      result: {
+        owned: [
+          {
+            brainId: brainShare.brainId,
+            label: "DeepSeek",
+            dailySpentUsd: 0.5,
+            monthlySpentUsd: 6,
+            totalSpentUsd: 9,
+            recipients: [
+              {
+                ...brainBudget,
+                userId: f.member.id,
+                displayName: "Kim",
+                active: true,
+                totalSpentUsd: 9,
+                inputTokens: 1200,
+                outputTokens: 300,
+                cachedInputTokens: 0,
+                runCount: 4,
+              },
+            ],
+          },
+        ],
+        received: [
+          {
+            brainId: brainShare.brainId,
+            label: "DeepSeek",
+            ownerName: "Sam",
+            budget: brainBudget,
+          },
+        ],
       },
     },
     "brain.subtaskGuardrails.set": {
