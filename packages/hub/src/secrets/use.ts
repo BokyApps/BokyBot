@@ -480,9 +480,7 @@ export function createSecretUses(options: SecretUsesOptions) {
             ? catalogService.hosts.map(normalizeHost)
             : undefined;
         const effectiveAllowed = catalogAllowed
-          ? first.item.hosts !== undefined
-            ? allowed.filter((h) => catalogAllowed.includes(h))
-            : catalogAllowed
+          ? allowed.filter((h) => catalogAllowed.includes(h))
           : allowed;
         const chosen =
           (askedHost === undefined ? undefined : normalizeHost(askedHost)) ??

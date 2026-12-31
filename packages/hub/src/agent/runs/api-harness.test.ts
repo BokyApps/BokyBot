@@ -561,4 +561,154 @@ describe("API-brain harness upgrades", () => {
       encrypted_content: "enc_blob",
     });
   });
+
+  test("preserves Gemini extra_content (thought_signature) on Turn 2 of the same primary model even without reasoning_content", async () => {
+    const h = createApiHarness([
+      [
+        {
+          type: "tool_call",
+          callId: "c_gem_1",
+          name: "demo_read",
+          args: { q: "sig" },
+          extraContent: { google: { thought_signature: "sig_gem_ok" } },
+        },
+        { type: "done", reason: "tool_calls" },
+      ],
+      reply({ text: "Gemini Turn 2 ok." }),
+    ]);
+
+    const sent = await h.loop.send(h.alice.user.id, {
+      conversationId: h.alice.conversation.id,
+      text: "Run Gemini read",
+    });
+    const run = await sent.done;
+    expect(run.status).toBe("succeeded");
+    const secondReq = h.llm.requests[1];
+    const asst = secondReq?.messages.find(
+      (m) => m.role === "assistant" && (m.toolCalls?.length ?? 0) > 0,
+    );
+    expect(asst?.role).toBe("assistant");
+    if (asst?.role === "assistant") {
+      expect(asst.toolCalls?.[0]?.extraContent).toEqual({
+        google: { thought_signature: "sig_gem_ok" },
+      });
+    }
+  });
+
+  test("OpenAiCompatibleProvider merges streamed reasoning_details chunks and classifies provider overflow messages", async () => {
+    const encoder = new TextEncoder();
+    const sseBody =
+      [
+        'data: {"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"step "}]}}]}',
+        'data: {"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"one","signature":"sig_final"}]}}]}',
+        'data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}',
+        "data: [DONE]",
+      ].join("\n\n") + "\n\n";
+    const provider = new OpenAiCompatibleProvider({
+      baseUrl: "https://openrouter.ai/api/v1",
+      apiKey: "sk-or-test",
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(sseBody));
+              c.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+    const blocks: unknown[] = [];
+    for await (const ev of provider.stream({
+      model: "anthropic/claude-sonnet-5",
+      messages: [{ role: "user", content: "hi" }],
+    })) {
+      if (ev.type === "reasoning_block") blocks.push(ev.block);
+    }
+    expect(blocks).toEqual([
+      {
+        type: "reasoning_details",
+        items: [
+          {
+            type: "reasoning.text",
+            index: 0,
+            text: "step one",
+            signature: "sig_final",
+          },
+        ],
+      },
+    ]);
+
+    const overflowProvider = new OpenAiCompatibleProvider({
+      baseUrl: "https://nano-gpt.com/api/v1",
+      apiKey: "sk-ng-test",
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              type: "invalid_request_error",
+              message: "This model's maximum context length is 128000 tokens.",
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const errs: string[] = [];
+    for await (const ev of overflowProvider.stream({
+      model: "deepseek/deepseek-v4",
+      messages: [{ role: "user", content: "hi" }],
+    })) {
+      if (ev.type === "error") errs.push(ev.message);
+    }
+    expect(errs[0]).toContain("context_length_exceeded");
+  });
+
+  test("ResponsesProvider skips unencrypted rs_* reasoning items when replaying under store: false", async () => {
+    let captured: Record<string, unknown> | undefined;
+    const provider = new ResponsesProvider({
+      baseUrl: "https://api.openai.com/v1",
+      token: async () => ({ access: "tok" }),
+      fetch: async (_url, init) => {
+        captured = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(
+          'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    for await (const _ev of provider.stream({
+      model: "gpt-5",
+      messages: [
+        { role: "user", content: "hi" },
+        {
+          role: "assistant",
+          content: "ok",
+          reasoning: {
+            origin: { protocol: "responses", model: "gpt-5" },
+            blocks: [
+              {
+                type: "responses_item",
+                item: { type: "reasoning", id: "rs_unencrypted" },
+              },
+              {
+                type: "responses_item",
+                item: {
+                  type: "reasoning",
+                  id: "rs_encrypted",
+                  encrypted_content: "enc_blob_123",
+                },
+              },
+            ],
+          },
+        },
+        { role: "user", content: "next" },
+      ],
+    })) {
+      // drain
+    }
+    expect(captured?.include).toEqual(["reasoning.encrypted_content"]);
+    const input = (captured?.input ?? []) as Array<Record<string, unknown>>;
+    expect(input.some((i) => i.id === "rs_unencrypted")).toBe(false);
+    expect(input.some((i) => i.id === "rs_encrypted")).toBe(true);
+  });
 });

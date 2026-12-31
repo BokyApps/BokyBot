@@ -382,6 +382,9 @@ class Turn extends TurnBase {
   #finish: LlmFinishReason | undefined;
   #sawDone = false;
   #usage: UsageInfo | undefined;
+  #reasoningDetails = new Map<string, Json>();
+  #reasoningDetailOrder: string[] = [];
+  #rawReasoningDetails: unknown[] = [];
 
   onDoneMarker(): void {
     this.#sawDone = true;
@@ -413,11 +416,60 @@ class Turn extends TurnBase {
   }
 
   *end(): Generator<LlmEvent> {
+    const mergedDetails: unknown[] = [];
+    for (const k of this.#reasoningDetailOrder) {
+      const item = this.#reasoningDetails.get(k);
+      if (item) mergedDetails.push(item);
+    }
+    for (const raw of this.#rawReasoningDetails) mergedDetails.push(raw);
+    if (mergedDetails.length > 0) {
+      yield {
+        type: "reasoning_block",
+        block: {
+          type: "reasoning_details",
+          items: mergedDetails,
+        },
+      };
+    }
     yield* this.finishTurn(
       this.#finish !== undefined || this.#sawDone,
       this.#usage,
       this.#finish ?? "stop",
     );
+  }
+
+  #mergeReasoningDetails(items: readonly unknown[]): void {
+    for (const raw of items) {
+      if (!isObject(raw)) {
+        this.#rawReasoningDetails.push(raw);
+        continue;
+      }
+      const type = asStr(raw.type) ?? "unknown";
+      const idx =
+        typeof raw.index === "number"
+          ? String(raw.index)
+          : (asStr(raw.id) ?? "0");
+      const key = `${type}:${idx}`;
+      const existing = this.#reasoningDetails.get(key);
+      if (!existing) {
+        this.#reasoningDetails.set(key, { ...raw });
+        this.#reasoningDetailOrder.push(key);
+        continue;
+      }
+      for (const [field, value] of Object.entries(raw)) {
+        if (value === undefined || value === null) continue;
+        if (
+          (field === "text" || field === "summary" || field === "data") &&
+          typeof value === "string"
+        ) {
+          const prev =
+            typeof existing[field] === "string" ? existing[field] : "";
+          existing[field] = `${prev}${value}`;
+        } else if (typeof value !== "string" || value.length > 0) {
+          existing[field] = value;
+        }
+      }
+    }
   }
 
   *#delta(delta: unknown): Generator<LlmEvent> {
@@ -428,10 +480,7 @@ class Turn extends TurnBase {
       Array.isArray(delta.reasoning_details) &&
       delta.reasoning_details.length > 0
     ) {
-      yield {
-        type: "reasoning_block",
-        block: { type: "reasoning_details", items: delta.reasoning_details },
-      };
+      this.#mergeReasoningDetails(delta.reasoning_details);
     }
     const content = asStr(delta.content);
     if (content) yield { type: "text", text: content };

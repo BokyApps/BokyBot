@@ -11,6 +11,7 @@ import { withAbort } from "../tools/web/fetch.ts";
 import { checkRequestAudio } from "./audio.ts";
 import { defaultLookup, type Lookup, resolveHost } from "./hosts.ts";
 import { base64Image, checkRequestImages, type LlmImage } from "./images.ts";
+import { CONTEXT_OVERFLOW_MSG_RE } from "./limits.ts";
 import { readSse, StreamLimitError } from "./sse.ts";
 import type {
   FetchLike,
@@ -86,9 +87,12 @@ export function safeErrorId(...candidates: unknown[]): string | undefined {
 
 export const errorCodeOf = (payload: unknown): string | undefined => {
   const root = Array.isArray(payload) ? payload[0] : payload;
-  return isObject(root) && isObject(root.error)
-    ? safeErrorId(root.error.code, root.error.type, root.error.status)
-    : undefined;
+  if (!isObject(root) || !isObject(root.error)) return undefined;
+  const msg = asStr(root.error.message);
+  if (msg && CONTEXT_OVERFLOW_MSG_RE.test(msg)) {
+    return "context_length_exceeded";
+  }
+  return safeErrorId(root.error.code, root.error.type, root.error.status);
 };
 
 export function validateBaseUrl(

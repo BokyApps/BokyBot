@@ -1,5 +1,6 @@
 // H-24: Native Anthropic Messages API streaming adapter.
 import { base64Image } from "./images.ts";
+import { CONTEXT_OVERFLOW_MSG_RE } from "./limits.ts";
 import { type ProviderLimits, statusCode } from "./openai-compatible.ts";
 import type {
   FetchLike,
@@ -167,8 +168,9 @@ export class AnthropicProvider implements LlmProvider {
             ]
           : system;
     }
+    const canEnableThinking = !hasActiveAssistantWithoutThinking(messages);
     const effort = request.reasoningEffort;
-    if (request.disableReasoning) {
+    if (request.disableReasoning || !canEnableThinking) {
       if (request.temperature !== undefined)
         body.temperature = request.temperature;
     } else {
@@ -179,18 +181,22 @@ export class AnthropicProvider implements LlmProvider {
       ) {
         body.thinking = { type: "adaptive" };
       } else if (request.thinkingBudget !== undefined) {
-        body.thinking = {
-          type: "enabled",
-          budget_tokens: request.thinkingBudget,
-        };
         const boosted = Math.min(
           Math.max(this.#maxTokens, request.thinkingBudget + 1024),
           MAX_TOKENS_LIMIT,
         );
-        body.max_tokens =
+        const finalMax =
           requestedMax !== undefined
             ? Math.min(boosted, requestedMax)
             : boosted;
+        const clampedBudget = Math.min(request.thinkingBudget, finalMax - 1024);
+        body.max_tokens = finalMax;
+        if (clampedBudget >= 1024) {
+          body.thinking = {
+            type: "enabled",
+            budget_tokens: clampedBudget,
+          };
+        }
       } else if (effort !== undefined && !OPUS_4_5_RE.test(request.model)) {
         body.thinking = { type: "adaptive" };
       } else if (request.temperature !== undefined) {
@@ -215,6 +221,31 @@ export class AnthropicProvider implements LlmProvider {
 }
 
 const EPHEMERAL_CACHE = { type: "ephemeral" } as const;
+
+function hasActiveAssistantWithoutThinking(
+  turns: readonly { role: "user" | "assistant"; content: readonly Json[] }[],
+): boolean {
+  let lastRealUser = -1;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i];
+    if (t?.role === "user" && t.content.some((b) => b.type !== "tool_result")) {
+      lastRealUser = i;
+      break;
+    }
+  }
+  for (let i = lastRealUser + 1; i < turns.length; i++) {
+    const t = turns[i];
+    if (t?.role !== "assistant") continue;
+    const first = t.content[0];
+    if (
+      !first ||
+      (first.type !== "thinking" && first.type !== "redacted_thinking")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function applyAnthropicMessageCacheControl(
   turns: { role: "user" | "assistant"; content: Json[] }[],
@@ -325,6 +356,9 @@ function codeOf(payload: unknown): string | undefined {
   const msg = asStr(err.message);
   if (msg && ANTHROPIC_BILLING_RE.test(msg)) {
     return "insufficient_credits";
+  }
+  if (msg && CONTEXT_OVERFLOW_MSG_RE.test(msg)) {
+    return "context_length_exceeded";
   }
   return safeErrorId(err.type, err.code);
 }

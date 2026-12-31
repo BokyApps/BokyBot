@@ -344,6 +344,11 @@ function requestBody(request: LlmRequest, defaultInstructions?: string): Json {
   } else if (request.reasoningEffort !== undefined) {
     body.reasoning = { effort: request.reasoningEffort };
     body.include = ["reasoning.encrypted_content"];
+  } else {
+    body.include = ["reasoning.encrypted_content"];
+  }
+  if (minReasoningActive) {
+    body.include = ["reasoning.encrypted_content"];
   }
   if (
     request.maxTokens !== undefined &&
@@ -401,7 +406,10 @@ function toInputItems(m: LlmMessage): Json[] {
       ? (m.reasoning.blocks ?? [])
           .filter(
             (b): b is Extract<typeof b, { type: "responses_item" }> =>
-              b.type === "responses_item",
+              b.type === "responses_item" &&
+              (b.item.type !== "reasoning" ||
+                (typeof b.item.encrypted_content === "string" &&
+                  b.item.encrypted_content.length > 0)),
           )
           .map((b) => b.item)
       : [];

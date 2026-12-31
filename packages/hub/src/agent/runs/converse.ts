@@ -506,8 +506,11 @@ export async function executeApiConversation(
         }
       | undefined;
 
-    const stripThinkingBlocks = (list: LlmMessage[]): void => {
-      for (let i = 0; i < list.length; i++) {
+    const stripThinkingBlocksBefore = (
+      list: LlmMessage[],
+      limit: number,
+    ): void => {
+      for (let i = 0; i < limit && i < list.length; i++) {
         const m = list[i];
         if (m?.role === "assistant" && m.reasoning?.blocks?.length) {
           const { reasoning: _drop, ...rest } = m;
@@ -552,9 +555,10 @@ export async function executeApiConversation(
         const delta = prevLen - msgs.length;
         if (delta > 0) {
           o.runStart = Math.max(1, o.runStart - delta);
-          // Anthropic rejects thinking blocks if earlier prefix changed during compaction.
+          // Strip thinking blocks only from compacted prior turns (< o.runStart); active-turn
+          // Anthropic tool steps MUST retain their signed thinking blocks while thinking is active.
           if (activeModel.protocol === "anthropic") {
-            stripThinkingBlocks(msgs);
+            stripThinkingBlocksBefore(msgs, o.runStart);
           }
         }
         lastAnchor = undefined;
@@ -757,10 +761,26 @@ export async function executeApiConversation(
       };
     };
 
+    const scrubToolCallsForReplay = (
+      rawCalls: readonly LlmToolCall[],
+    ): LlmToolCall[] =>
+      rawCalls.map((c) => {
+        if (c.extraContent === undefined) return c;
+        try {
+          const serialized = JSON.stringify(c.extraContent);
+          if (scrub(serialized) === serialized) return c;
+        } catch {
+          // Drop unserializable metadata below.
+        }
+        const { extraContent: _drop, ...cleanCall } = c;
+        return cleanCall;
+      });
+
     const buildSafeReasoning = (
       usedModel: ResolvedModel,
       reasoningText: string,
       reasoningBlocks: readonly LlmThinkingBlock[],
+      hasExtraContent = false,
     ): LlmMessageReasoning | undefined => {
       const scrubbedText = reasoningText ? scrub(reasoningText) : "";
       const safeBlocks: LlmThinkingBlock[] = [];
@@ -775,7 +795,9 @@ export async function executeApiConversation(
           // Drop unserializable block.
         }
       }
-      if (!scrubbedText && safeBlocks.length === 0) return undefined;
+      if (!scrubbedText && safeBlocks.length === 0 && !hasExtraContent) {
+        return undefined;
+      }
       return {
         origin: {
           protocol: usedModel.protocol ?? "chat",
@@ -960,15 +982,20 @@ export async function executeApiConversation(
 
       if (text.trim()) note("info", text.trim());
       const beforeTurn = msgs.slice();
+      const safeCalls = scrubToolCallsForReplay(calls);
+      const hasExtraContent = safeCalls.some(
+        (c) => c.extraContent !== undefined,
+      );
       const safeReasoning = buildSafeReasoning(
         usedModel,
         reasoningText,
         reasoningBlocks,
+        hasExtraContent,
       );
       msgs.push({
         role: "assistant",
         content: text,
-        toolCalls: calls,
+        toolCalls: safeCalls,
         ...(safeReasoning ? { reasoning: safeReasoning } : {}),
       });
 
@@ -1039,7 +1066,13 @@ export async function executeApiConversation(
         }
         if (sawMalformedInBatch) {
           const spec = stepAllowed.find((s) => s.name === call.name);
-          if (spec && spec.risk !== "read") {
+          const isSideEffectingDelegation =
+            call.name === SUBAGENT_TOOL ||
+            call.name === DELEGATE_TOOL ||
+            call.name === HANDOFF_TOOL ||
+            call.name === "order" ||
+            call.name === "task_spawn";
+          if (!spec || spec.risk !== "read" || isSideEffectingDelegation) {
             await flushReadBatch();
             results[i] = refusal(
               "skipped_after_malformed",

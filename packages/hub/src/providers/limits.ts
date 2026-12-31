@@ -301,8 +301,8 @@ export function fitRequestMaxOutputTokens(params: {
   return Math.min(desired, Math.max(MIN_REQUEST_OUTPUT_TOKENS, remainingRoom));
 }
 
-const CONTEXT_OVERFLOW_MSG_RE =
-  /(?:context[_ ]length[_ ]exceeded|maximum context length|prompt is too long|too many tokens|exceeds? (?:the )?(?:max(?:imum)? )?context|input is too long|request too large|\bHTTP 413\b)/i;
+export const CONTEXT_OVERFLOW_MSG_RE =
+  /(?:context[_ ]length[_ ]exceeded|maximum context length|prompt is too long|too many tokens|exceeds? (?:the )?(?:max(?:imum)? )?(?:number of )?(?:context |input )?tokens?|exceeds? (?:the )?(?:max(?:imum)? )?context|input (?:is too long|token count)|token limit|request[_ ]too[_ ]large|request too large|\bHTTP 413\b)/i;
 
 /** Returns true when a provider error indicates prompt/context overflow eligible for shrink-retry. */
 export function isContextOverflowError(

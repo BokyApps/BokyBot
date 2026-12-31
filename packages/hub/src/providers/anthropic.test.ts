@@ -386,7 +386,7 @@ describe("H-24 request: what goes on the wire", () => {
     );
     expect(thinking.sent[0]?.body.thinking).toEqual({
       type: "enabled",
-      budget_tokens: 2_000_000,
+      budget_tokens: 1_000_000 - 1024,
     });
     expect(thinking.sent[0]?.body.max_tokens).toBe(1_000_000);
   });

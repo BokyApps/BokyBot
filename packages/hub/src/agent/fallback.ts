@@ -37,8 +37,7 @@ export function stripIncompatibleReasoning(
     const hasExtraOnCall = m.toolCalls?.some(
       (c) => c.extraContent !== undefined,
     );
-    if (compatible && !hasExtraOnCall) return m;
-    if (compatible && hasExtraOnCall) return m;
+    if (compatible) return m;
     const { reasoning: _drop, ...rest } = m;
     if (!hasExtraOnCall) return rest;
     const cleanCalls = m.toolCalls?.map((c) => {

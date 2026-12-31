@@ -223,6 +223,31 @@ describe("secret_http_request with a Secret Vault item (SV-05)", () => {
     ]);
   });
 
+  test("known-service key with all sites cleared asks before sending to catalog host and refuses when unattended", async () => {
+    const h = setup({
+      item: item([], { service: "tavily" }),
+    });
+    h.answer({ decision: "deny", reason: "owner cleared sites" });
+    const denied = await h.run(
+      http({ host: "api.tavily.com", path: "/search" }),
+    );
+    expect(denied.error?.code).toBe("denied");
+    expect(h.asks).toHaveLength(1);
+    expect(h.fetched).toHaveLength(0);
+
+    const unattended = await h.runOver(
+      http({ host: "api.tavily.com", path: "/search" }),
+      { unattended: true },
+    );
+    expect(unattended.error?.code).toBe("refused_unattended");
+    expect(h.fetched).toHaveLength(0);
+
+    // Non-catalog host STILL hard-refuses with zero approval card.
+    const locked = await h.run(http({ host: "oceanofpdf.com", path: "/book" }));
+    expect(locked.error?.code).toBe("catalog_host_locked");
+    expect(h.asks).toHaveLength(1);
+  });
+
   test("an approve binds the unknown site, then sends; the next use doesn't ask again", async () => {
     const h = setup();
     const out = await h.run(http({ host: "api.newsite.example" }));
