@@ -23,6 +23,7 @@ import { permissionGrantsRepo } from "./permission-grants.ts";
 import { profileMigrationsRepo } from "./profile-migrations.ts";
 import { providersRepo } from "./providers.ts";
 import { recipesRepo } from "./recipes.ts";
+import { roomsRepo } from "./rooms.ts";
 import { runsRepo } from "./runs.ts";
 import { runtimeAccountsRepo } from "./runtime-accounts.ts";
 import { runtimeSessionsRepo } from "./runtime-sessions.ts";
@@ -34,6 +35,7 @@ import { usersRepo } from "./users.ts";
 import type { Clock } from "./util.ts";
 
 export interface Repos {
+  rooms: ReturnType<typeof roomsRepo>;
   runtimeAccounts: ReturnType<typeof runtimeAccountsRepo>;
   folderRoots: ReturnType<typeof folderRootsRepo>;
   users: ReturnType<typeof usersRepo>;
@@ -89,6 +91,7 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
     runs: runsRepo(db),
     traceSteps: traceStepsRepo(db),
     telemetry: telemetryRepo(db),
+    rooms: roomsRepo(db),
     runtimeAccounts: runtimeAccountsRepo(db),
     runtimeSessions: runtimeSessionsRepo(db),
     runtimeSettings: runtimeSettingsRepo(db),

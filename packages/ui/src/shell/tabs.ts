@@ -12,6 +12,7 @@ export type Tab =
   | "wiki"
   | "routines"
   | "tasks"
+  | "rooms"
   | "devices"
   | "registry"
   | "settings";
@@ -26,6 +27,7 @@ export const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: "wiki", label: "Wiki", icon: "📖" },
   { id: "routines", label: "Routines", icon: "⏰" },
   { id: "tasks", label: "Tasks", icon: "🗂" },
+  { id: "rooms", label: "Rooms", icon: "👥" },
   { id: "devices", label: "Devices", icon: "🖥" },
   { id: "registry", label: "Registry", icon: "🧩" },
   { id: "settings", label: "Settings", icon: "⚙" },

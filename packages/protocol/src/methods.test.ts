@@ -1660,6 +1660,78 @@ const samples: Record<
       params: { routineId: f.ids.routine, limit: 10 },
       result: { runs: [f.routineRun] },
     },
+    "room.list": {
+      params: {},
+      result: {
+        rooms: [
+          {
+            room: f.roomSnapshot.room,
+            memberCount: 2,
+            botCount: 1,
+            pendingForMeCount: 1,
+            governance: f.roomSnapshot.governance,
+          },
+        ],
+      },
+    },
+    "room.get": {
+      params: { roomId: f.ids.room, messageLimit: 50 },
+      result: { detail: f.roomDetail },
+    },
+    "room.create": {
+      params: {
+        title: "Design sync",
+        turnPolicy: "human_gated",
+        maxAutonomousHops: 4,
+        memberUserIds: [f.ids.member],
+        botIds: [f.ids.boss],
+      },
+      result: { detail: f.roomDetail },
+    },
+    "room.update": {
+      params: { roomId: f.ids.room, title: "Design sync 2", status: "active" },
+      result: { snapshot: f.roomSnapshot },
+    },
+    "room.member.add": {
+      params: { roomId: f.ids.room, userId: f.ids.member },
+      result: { snapshot: f.roomSnapshot },
+    },
+    "room.member.remove": {
+      params: { roomId: f.ids.room, userId: f.ids.member },
+      result: { ok: true },
+    },
+    "room.bot.add": {
+      params: { roomId: f.ids.room, botId: f.ids.boss },
+      result: { snapshot: f.roomSnapshot },
+    },
+    "room.bot.remove": {
+      params: { roomId: f.ids.room, botId: f.ids.boss },
+      result: { snapshot: f.roomSnapshot },
+    },
+    "room.message.send": {
+      params: {
+        roomId: f.ids.room,
+        text: "Can the bots draft the plan?",
+        targetBotId: f.ids.boss,
+      },
+      result: { message: f.roomMessage, turn: f.roomTurn },
+    },
+    "room.turn.request": {
+      params: { roomId: f.ids.room, botId: f.ids.boss, note: "Please draft" },
+      result: { turn: f.roomTurn },
+    },
+    "room.turn.approve": {
+      params: { turnId: f.ids.roomTurn },
+      result: { turn: { ...f.roomTurn, status: "running" } },
+    },
+    "room.turn.decline": {
+      params: { turnId: f.ids.roomTurn },
+      result: { turn: { ...f.roomTurn, status: "declined" } },
+    },
+    "room.turn.cancel": {
+      params: { turnId: f.ids.roomTurn },
+      result: { turn: { ...f.roomTurn, status: "cancelled" } },
+    },
     "followup.list": {
       params: { botId: f.ids.boss },
       result: {

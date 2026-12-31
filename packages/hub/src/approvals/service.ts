@@ -172,7 +172,7 @@ export interface ApprovalsOptions {
     | "audit"
     | "botDeviceApprovalModes"
   > &
-    Partial<Pick<Storage, "permissionGrants" | "runtimeSettings">>;
+    Partial<Pick<Storage, "permissionGrants" | "runtimeSettings" | "rooms">>;
   stream: Pick<EventStream, "commit" | "publish">;
   judge?: Judge;
   judgeModelId?: (input: {
@@ -684,14 +684,19 @@ export function createApprovals(options: ApprovalsOptions) {
     }
 
     const bot = current ?? call.bot;
-    const ownerRequest = isOwnerRequest({
-      userId: call.userId,
-      bot,
-      device,
-      emailRun: call.emailRun,
-      externalApp: call.externalApp,
-      botConfigChange: call.botConfigChange,
-    });
+    // Multi-user rooms: a bot taking a room turn reads other people's words, so it is never
+    // an "owner request" and never runs in Yolo, whatever its owner's own default is.
+    const roomRun = storage.rooms?.turnByRunId(call.runId) != null;
+    const ownerRequest =
+      !roomRun &&
+      isOwnerRequest({
+        userId: call.userId,
+        bot,
+        device,
+        emailRun: call.emailRun,
+        externalApp: call.externalApp,
+        botConfigChange: call.botConfigChange,
+      });
     const crossUser = device !== null && device.userId !== call.userId;
     const rawMode: ApprovalMode = crossUser
       ? stricterMode(modeOf(device.userId), modeOf(call.userId))
@@ -703,9 +708,8 @@ export function createApprovals(options: ApprovalsOptions) {
           ownerRequest,
           tool: call.tool.name,
         });
-    const mode: ApprovalMode = crossUser
-      ? stricterMode(rawMode, "auto")
-      : rawMode;
+    const mode: ApprovalMode =
+      crossUser || roomRun ? stricterMode(rawMode, "auto") : rawMode;
     const policy = device?.policy ?? approvalPolicy(mode);
     const tainted = call.tainted && call.botConfigChange !== "trusted";
     let effective = approvalPolicy(mode);

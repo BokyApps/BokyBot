@@ -111,6 +111,9 @@ export function describeEvent(e: DescribableEvent): {
     case "bot.deleted":
     case "gateway.changed":
     case "gateway.deleted":
+    case "room.updated":
+    case "room.message.created":
+    case "room.turn.updated":
       return {};
     default: {
       const _exhaustive: never = e;

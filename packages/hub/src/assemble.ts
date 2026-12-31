@@ -461,6 +461,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       nodeW.desktopHelp?.close();
       nodeW.desktop.close();
       sweeps.storedSweep.close();
+      await agentW.rooms.close();
       await agentW.agent.close();
       sec.approvals.close();
       secretsW.secrets.close();

@@ -26,6 +26,7 @@ import {
   ConversationId,
   DesktopHelpId,
   DeviceId,
+  RoomId,
   RunId,
   SecretRequestId,
   TaskId,
@@ -34,6 +35,7 @@ import {
 import { NotificationPreferences } from "./notifications.ts";
 import { Task } from "./projects.ts";
 import { RecipeView } from "./recipe.ts";
+import { RoomMessage, RoomSnapshot, RoomTurn } from "./rooms.ts";
 import { RuntimeLogin } from "./runtimes.ts";
 import { SecretHandle, SecretQuarantine, SecretRequest } from "./secrets.ts";
 import { UiPreferences } from "./ui-preferences.ts";
@@ -437,6 +439,28 @@ export const BotGatewayDeleted = event(
   z.object({ gatewayId: BotGatewayId, botId: BotId }),
 );
 
+/**
+ * Multi-user rooms: a room, its members, bots or ToS governance changed. Sent to EVERY
+ * active member. `snapshot: null` tells a user who just lost access (removed / left) to drop
+ * the room; it never carries room content.
+ */
+export const RoomUpdated = event(
+  "room.updated",
+  z.object({ roomId: RoomId, snapshot: RoomSnapshot.nullable() }),
+);
+
+/** Multi-user rooms: a message was posted (person, bot reply or system notice). Active members only. */
+export const RoomMessageCreated = event(
+  "room.message.created",
+  z.object({ roomId: RoomId, message: RoomMessage }),
+);
+
+/** Multi-user rooms: a bot turn was requested / approved / declined / ran / ended. Active members only. */
+export const RoomTurnUpdated = event(
+  "room.turn.updated",
+  z.object({ roomId: RoomId, turn: RoomTurn }),
+);
+
 export const Event = z.discriminatedUnion("type", [
   ConversationCreated,
   ConversationUpdated,
@@ -480,6 +504,9 @@ export const Event = z.discriminatedUnion("type", [
   BotDeleted,
   BotGatewayChanged,
   BotGatewayDeleted,
+  RoomUpdated,
+  RoomMessageCreated,
+  RoomTurnUpdated,
 ]);
 export type Event = z.infer<typeof Event>;
 export type EventType = Event["type"];
