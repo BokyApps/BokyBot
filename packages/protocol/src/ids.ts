@@ -53,6 +53,13 @@ export const ID_PREFIXES = {
   externalBridgeMessage: "ebm",
   // Per-Bot Messaging Gateways: one bot-scoped messaging platform binding.
   botGateway: "bgw",
+  // Shareable brains: one brain-sharing grant and spend ledger record.
+  brainShare: "bsh",
+  brainSpend: "bsp",
+  // Multi-user cross-user bot-to-bot collaboration rooms.
+  room: "rm",
+  roomMessage: "rmm",
+  roomTurn: "rmt",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -137,6 +144,16 @@ export const ExternalBridgeMessageId = idSchema("externalBridgeMessage");
 export type ExternalBridgeMessageId = z.infer<typeof ExternalBridgeMessageId>;
 export const BotGatewayId = idSchema("botGateway");
 export type BotGatewayId = z.infer<typeof BotGatewayId>;
+export const BrainShareId = idSchema("brainShare");
+export type BrainShareId = z.infer<typeof BrainShareId>;
+export const BrainSpendId = idSchema("brainSpend");
+export type BrainSpendId = z.infer<typeof BrainSpendId>;
+export const RoomId = idSchema("room");
+export type RoomId = z.infer<typeof RoomId>;
+export const RoomMessageId = idSchema("roomMessage");
+export type RoomMessageId = z.infer<typeof RoomMessageId>;
+export const RoomTurnId = idSchema("roomTurn");
+export type RoomTurnId = z.infer<typeof RoomTurnId>;
 
 const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"; // Crockford base32, lowercase
 

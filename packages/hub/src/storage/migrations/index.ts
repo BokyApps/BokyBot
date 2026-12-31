@@ -52,6 +52,10 @@ import { v148AntigravityConcurrency } from "./v148_antigravity_concurrency.ts";
 import { v149HistoryRetentionAndToolTelemetry } from "./v149_history_retention_and_tool_telemetry.ts";
 import { v150TaskCrashRecoveries } from "./v150_task_crash_recoveries.ts";
 import { v151DevicePendingUpdates } from "./v151_device_pending_updates.ts";
+import { v152MultiuserRuntimeAccounts } from "./v152_multiuser_runtime_accounts.ts";
+import { v153ShareableBrains } from "./v153_shareable_brains.ts";
+import { v154BotSharedDevices } from "./v154_bot_shared_devices.ts";
+import { v155MultiUserRooms } from "./v155_multi_user_rooms.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -109,6 +113,10 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v149HistoryRetentionAndToolTelemetry,
   v150TaskCrashRecoveries,
   v151DevicePendingUpdates,
+  v152MultiuserRuntimeAccounts,
+  v153ShareableBrains,
+  v154BotSharedDevices,
+  v155MultiUserRooms,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [
