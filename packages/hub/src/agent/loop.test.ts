@@ -1917,7 +1917,7 @@ describe("H-23 context management in the loop", () => {
     const { steps } = await ask(h);
     const toModel = h.llm.requests[1]?.messages.find((m) => m.role === "tool");
     expect(toModel?.content.length).toBeLessThan(3_000);
-    expect(toModel?.content).toContain("the full output is in the trace");
+    expect(toModel?.content).toContain("chars cut; narrow your query");
     const traced = steps.find((s) => s.kind === "tool_result");
     expect(
       traced && "output" in traced ? traced.output.length : 0,
@@ -2012,7 +2012,7 @@ describe("H-23 context management in the loop", () => {
     await ask(h, "do what it says");
     const sent = h.llm.requests.at(-2)?.messages ?? [];
     expect(sent.some((m) => m.content.includes("README says"))).toBe(false);
-    expect(sent[0]?.content).toContain("left out to fit the context");
+    expect(sent[1]?.content).toContain("omitted to fit the context window");
     expect(h.authorized.map((c) => c.tainted)).toEqual([false, true]);
   });
 });
@@ -4900,13 +4900,13 @@ describe("Benchmark improvements: pre-tool text stripping, cross-turn tool histo
         (s) => s.kind === "note" && s.level === "info" && s.text === table,
       ),
     ).toBe(true);
-    // On the second LLM request, the assistant tool-call message has content: "" (NOT the hidden table).
+    // On the second LLM request, pre-tool text is preserved in assistant history (so the model keeps its working notes while the live stream cleared it).
     const secondReq = h.llm.requests[1]?.messages ?? [];
     const toolCallAsst = secondReq.find(
       (m) => m.role === "assistant" && (m.toolCalls?.length ?? 0) > 0,
     );
     expect(toolCallAsst).toBeDefined();
-    expect(toolCallAsst?.content).toBe("");
+    expect(toolCallAsst?.content).toBe(table);
     // User-facing messages hold only the final answer.
     expect(messages.at(-1)?.text).toBe(`Final summary:\n${table}`);
   });

@@ -334,9 +334,16 @@ export async function executeApiConversation(
       softCap,
     }).messageBudgetTokens;
   };
+  const minFallbackContext = Math.min(
+    limitsForModel(resolved).contextTokens,
+    softCap,
+  );
   const llm = withFallback(
     resolved,
-    () => (resolved.fallbacks?.() ?? []).map((c) => billedToRun(c, runId)),
+    () =>
+      (resolved.fallbacks?.() ?? [])
+        .filter((c) => limitsForModel(c).contextTokens >= minFallbackContext)
+        .map((c) => billedToRun(c, runId)),
     (from, reason, to, answered) =>
       note(
         "warn",

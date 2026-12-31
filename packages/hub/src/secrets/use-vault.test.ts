@@ -676,33 +676,41 @@ describe("SV-11 review: a name, a key and an edit, end to end", () => {
 
   test("removing a host binding takes effect immediately on secret_http_request while remaining hosts still work", async () => {
     const h = setupReal();
-    const key = "tvly-revoke-host-0123456789";
+    const key = "custom-search-secret-999";
     const item = h.add({
       type: "api_key",
-      fields: { name: "Tavily", bots: "all" },
+      fields: {
+        name: "Custom Search API",
+        bots: "all",
+        hosts: ["api.custom-search.example"],
+      },
       values: { type: "api_key", key },
     });
-    // First-use approval binds oceanofpdf.com.
+    // First-use approval binds mirror.custom-search.example.
     const boundRun = await h.run({
       handle: item.id,
       method: "GET",
       path: "/search",
-      host: "oceanofpdf.com",
+      host: "mirror.custom-search.example",
     });
     expect(boundRun.status).toBe("ok");
     expect(h.asks).toHaveLength(1);
     expect(h.list().find((i) => i.id === item.id)?.hosts).toEqual([
-      "api.tavily.com",
-      "oceanofpdf.com",
+      "api.custom-search.example",
+      "mirror.custom-search.example",
     ]);
 
-    // Owner removes oceanofpdf.com in Settings -> Vault -> Edit.
+    // Owner removes mirror.custom-search.example in Settings -> Vault -> Edit.
     const updated = h.call("vault.update", {
       id: item.id,
-      fields: { name: "Tavily", bots: "all", hosts: ["api.tavily.com"] },
+      fields: {
+        name: "Custom Search API",
+        bots: "all",
+        hosts: ["api.custom-search.example"],
+      },
       values: { type: "api_key", key },
     }).item as VaultItem;
-    expect(updated.hosts).toEqual(["api.tavily.com"]);
+    expect(updated.hosts).toEqual(["api.custom-search.example"]);
 
     // Removed host is immediately treated as unbound (prompts again, and deny sends nothing).
     h.answer({ decision: "deny", reason: "user removed this site" });
@@ -710,18 +718,18 @@ describe("SV-11 review: a name, a key and an edit, end to end", () => {
       handle: item.id,
       method: "GET",
       path: "/search",
-      host: "oceanofpdf.com",
+      host: "mirror.custom-search.example",
     });
     expect(blocked.error?.code).toBe("denied");
     expect(h.asks).toHaveLength(2);
     expect(h.fetched).toHaveLength(1);
 
-    // Remaining bound host (api.tavily.com) still works with zero prompt.
+    // Remaining bound host (api.custom-search.example) still works with zero prompt.
     const allowed = await h.run({
       handle: item.id,
       method: "POST",
       path: "/search",
-      host: "api.tavily.com",
+      host: "api.custom-search.example",
     });
     expect(allowed.status).toBe("ok");
     expect(h.asks).toHaveLength(2);
