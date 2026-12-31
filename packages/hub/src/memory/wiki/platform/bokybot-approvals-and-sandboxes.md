@@ -117,8 +117,10 @@ own access or power, writing to an external secret store, an MCP tool set to alw
 screen control, a write by an email-started run, an external app call, and a destructive or
 root action on a shared device. Some limits hold in every mode, **Yolo included**: secrets
 are redacted from logs and output, an explicit **deny** policy still denies, a `sudo`
-password is still requested on the secure card, and vault logins, keys, passkeys, and payment
-cards always require their consent card (see [[bokybot-vault]]).
+password is still requested on the secure card, creating, running, changing, or cancelling
+routines or scheduled follow-ups in a conversation that has read outside content always asks
+you on an approval card (never auto-approved by Yolo or the Approval brain), and vault logins,
+keys, passkeys, and payment cards always require their consent card (see [[bokybot-vault]]).
 
 ## Shell risk and privileged commands
 

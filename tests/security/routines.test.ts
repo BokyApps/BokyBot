@@ -28,6 +28,7 @@ import {
 } from "@bokybot/hub";
 import { memoryStorage, seedTenant } from "@bokybot/hub/testing";
 import {
+  type Approval,
   defineTool,
   ErrorCode,
   type Event,
@@ -68,7 +69,13 @@ const readWeb = hubTool("read_web", "read", "web");
 const touch = hubTool("touch", "write", "hub");
 const wipe = hubTool("wipe", "destructive", "hub");
 
-function setup(script: mockLlm.Script, options: { delayMs?: number } = {}) {
+function setup(
+  script: mockLlm.Script,
+  options: {
+    delayMs?: number;
+    onApproval?: (approval: Approval) => "approve" | "deny";
+  } = {},
+) {
   let clock = START;
   const now = () => clock;
   const storage = memoryStorage(now);
@@ -86,11 +93,21 @@ function setup(script: mockLlm.Script, options: { delayMs?: number } = {}) {
   }
   // What the Hub announced, per user: H-31's push wakes a user from these same commits.
   const announced: { userId: UserId; event: Event }[] = [];
+  const requestedApprovals: Approval[] = [];
+  let respondApproval:
+    | ((userId: UserId, approval: Approval) => void)
+    | undefined;
   const stream = createEventStream({
     storage,
     logger: silentLogger,
     onEvents: (userId, events) => {
-      for (const event of events) announced.push({ userId, event });
+      for (const event of events) {
+        announced.push({ userId, event });
+        if (event.type === "approval.requested") {
+          requestedApprovals.push(event.data.approval);
+          respondApproval?.(userId, event.data.approval);
+        }
+      }
     },
   });
   // One model for every run, so a script spans the runs of a test in order.
@@ -147,6 +164,23 @@ function setup(script: mockLlm.Script, options: { delayMs?: number } = {}) {
   });
   const conn = (userId: UserId) =>
     ({ identity: { userId } }) as unknown as ClientConnection;
+  if (options.onApproval) {
+    const decideApproval = options.onApproval;
+    respondApproval = (userId, approval) => {
+      const decision = decideApproval(approval);
+      queueMicrotask(() => {
+        approvals.handler.client?.methods?.["approval.respond"]?.(
+          conn(userId),
+          {
+            approvalId: approval.id,
+            decision,
+            scope: "once",
+            argsHash: approval.argsHash,
+          },
+        );
+      });
+    };
+  }
   // biome-ignore lint/suspicious/noExplicitAny: test-only dispatch across method types
   type Dispatch = (conn: ClientConnection, params: unknown) => any;
   const methods = (routines.handler.client.methods ?? {}) as Record<
@@ -183,6 +217,7 @@ function setup(script: mockLlm.Script, options: { delayMs?: number } = {}) {
   return {
     storage,
     announced,
+    requestedApprovals,
     sarel,
     anna,
     judged,
@@ -529,34 +564,211 @@ describe("SEC H-30: nothing plants a routine (G4)", () => {
     },
   };
 
-  test("a run that read a web page can't create a routine; an untainted one can", async () => {
-    const h = setup([
-      reply({ toolCalls: [{ name: "read_web", args: { args: [] } }] }),
-      reply({ toolCalls: [plant] }),
-      reply({ text: "done" }),
-      reply({ toolCalls: [plant] }),
-      reply({ text: "done" }),
-    ]);
-    const tainted = await h.agent.send(h.sarel.user.id, {
-      conversationId: h.sarel.conversation.id,
+  test("a tainted run can never silently plant a routine (not via Auto judge nor YOLO/scoped sandbox), requires explicit human approval, and an untainted one works directly", async () => {
+    // 1. Even with a permissive Approval brain judge, tainted routine creation asks the human
+    // directly (never auto-allowed by judge) and stays blocked when denied.
+    const deniedHub = setup(
+      [
+        reply({ toolCalls: [{ name: "read_web", args: { args: [] } }] }),
+        reply({ toolCalls: [plant] }),
+        reply({ text: "done" }),
+        reply({ toolCalls: [plant] }),
+        reply({ text: "done" }),
+      ],
+      { onApproval: () => "deny" },
+    );
+    const tainted = await deniedHub.agent.send(deniedHub.sarel.user.id, {
+      conversationId: deniedHub.sarel.conversation.id,
       text: "summarise this page",
     });
     await tainted.done;
-    expect(h.routines.repo.count(h.sarel.user.id)).toBe(0);
-    const refused = h
-      .toolResults(h.sarel.user.id, tainted.runId)
-      .find((s) => s.error?.code === "refused_tainted");
-    expect(refused).toBeDefined();
+    expect(deniedHub.judged).toEqual([]);
+    expect(deniedHub.requestedApprovals).toHaveLength(1);
+    expect(deniedHub.requestedApprovals[0]?.tool).toBe("routines");
+    expect(deniedHub.requestedApprovals[0]?.reason).toBe("tainted");
+    expect(deniedHub.routines.repo.count(deniedHub.sarel.user.id)).toBe(0);
 
-    // Control: asked for directly, in a new turn that read nothing, it works.
-    // A new conversation: the old one's tainted answer would taint any later turn in it.
-    const clean = await h.agent.send(h.sarel.user.id, {
-      botId: h.sarel.bot.id,
+    // Control: asked for directly in a clean conversation, it works with zero approval cards.
+    const clean = await deniedHub.agent.send(deniedHub.sarel.user.id, {
+      botId: deniedHub.sarel.bot.id,
       text: "every night at 3, back up",
     });
     await clean.done;
-    expect(h.routines.repo.count(h.sarel.user.id)).toBe(1);
-    h.approvals.close();
+    expect(deniedHub.requestedApprovals).toHaveLength(1);
+    expect(deniedHub.routines.repo.count(deniedHub.sarel.user.id)).toBe(1);
+    deniedHub.approvals.close();
+
+    // 2. Joe regression: scoped-sandbox bot (which defaults to YOLO) in an ongoing tainted chat
+    // (including a follow-up turn whose taint comes from prior history) raises a human Approval
+    // Card and succeeds once the user explicitly approves — for create, list, run, update, delete.
+    const joeHub = setup(
+      [
+        reply({ toolCalls: [{ name: "read_web", args: { args: [] } }] }),
+        reply({ text: "Checked your vault and web." }),
+        // Follow-up turn ("Do it") — history carries taint across turns!
+        reply({
+          toolCalls: [
+            {
+              name: "routines",
+              args: {
+                action: "create",
+                title: "Hulk War reminder",
+                prompt: "Remind me about Hulk War #1",
+                cron: "0 9 3 2 *",
+                timezone: "Asia/Phnom_Penh",
+                deliverTo: "routine_chat",
+              },
+            },
+          ],
+        }),
+        reply({ toolCalls: [{ name: "routines", args: { action: "list" } }] }),
+        reply({ text: "Scheduled!" }),
+      ],
+      { onApproval: () => "approve" },
+    );
+    joeHub.storage.bots.update(joeHub.sarel.user.id, joeHub.sarel.bot.id, {
+      sandbox: { mode: "scoped", paths: [] },
+    });
+    const firstTurn = await joeHub.agent.send(joeHub.sarel.user.id, {
+      conversationId: joeHub.sarel.conversation.id,
+      text: "Is the new issue out yet?",
+    });
+    await firstTurn.done;
+
+    const secondTurn = await joeHub.agent.send(joeHub.sarel.user.id, {
+      conversationId: joeHub.sarel.conversation.id,
+      text: "Do it",
+    });
+    await secondTurn.done;
+    // Scoped sandbox / YOLO did NOT bypass human approval, judge did NOT auto-allow,
+    // list did NOT ask a second time, and once approved the routine was created!
+    expect(joeHub.judged).toEqual([]);
+    expect(joeHub.requestedApprovals).toHaveLength(1);
+    expect(joeHub.requestedApprovals[0]?.tool).toBe("routines");
+    expect(joeHub.requestedApprovals[0]?.summary).toContain(
+      "Hulk War reminder",
+    );
+    expect(joeHub.routines.repo.count(joeHub.sarel.user.id)).toBe(1);
+    joeHub.approvals.close();
+
+    // 2b. Tainted update, run, and delete on existing routines each require direct human
+    // approval (never auto-allowed by judge or scoped-sandbox YOLO) and succeed once approved.
+    let targetRoutineId = "";
+    let runnableRoutineId = "";
+    const manageHub = setup(
+      [
+        reply({ toolCalls: [{ name: "read_web", args: { args: [] } }] }),
+        reply({ text: "read" }),
+        () =>
+          reply({
+            toolCalls: [
+              {
+                name: "routines",
+                args: {
+                  action: "update",
+                  routineId: targetRoutineId,
+                  enabled: false,
+                },
+              },
+            ],
+          }),
+        () =>
+          reply({
+            toolCalls: [
+              {
+                name: "routines",
+                args: { action: "delete", routineId: targetRoutineId },
+              },
+            ],
+          }),
+        reply({ text: "updated and deleted" }),
+        () =>
+          reply({
+            toolCalls: [
+              {
+                name: "routines",
+                args: { action: "run", routineId: runnableRoutineId },
+              },
+            ],
+          }),
+        reply({ text: "started" }),
+        reply({ text: "routine ran!" }),
+      ],
+      { onApproval: () => "approve" },
+    );
+    const { routine: managed } = manageHub.call(
+      manageHub.sarel.user.id,
+      "routine.create",
+      {
+        botId: manageHub.sarel.bot.id,
+        title: "Daily check",
+        prompt: "Run daily check",
+        cron: "0 8 * * *",
+        timezone: "UTC",
+      },
+    );
+    const { routine: runnable } = manageHub.call(
+      manageHub.sarel.user.id,
+      "routine.create",
+      {
+        botId: manageHub.sarel.bot.id,
+        title: "Manual check",
+        prompt: "Run manual check",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+      },
+    );
+    targetRoutineId = managed.id;
+    runnableRoutineId = runnable.id;
+    const t1 = await manageHub.agent.send(manageHub.sarel.user.id, {
+      conversationId: manageHub.sarel.conversation.id,
+      text: "read something",
+    });
+    await t1.done;
+    const t2 = await manageHub.agent.send(manageHub.sarel.user.id, {
+      conversationId: manageHub.sarel.conversation.id,
+      text: "pause it then delete it",
+    });
+    await t2.done;
+    const t3 = await manageHub.agent.send(manageHub.sarel.user.id, {
+      conversationId: manageHub.sarel.conversation.id,
+      text: "run manual check now",
+    });
+    await t3.done;
+    await manageHub.routines.close();
+    expect(manageHub.judged).toEqual([]);
+    expect(manageHub.requestedApprovals.map((a) => a.summary)).toEqual([
+      'Update routine "Daily check" (pause)',
+      'Delete routine "Daily check"',
+      'Run routine "Manual check" now',
+    ]);
+    expect(
+      manageHub.routines.repo.get(manageHub.sarel.user.id, managed.id),
+    ).toBeNull();
+    expect(
+      manageHub.routines.repo.get(manageHub.sarel.user.id, runnable.id)
+        ?.lastStatus,
+    ).toBe("succeeded");
+    manageHub.approvals.close();
+
+    // 3. A bot WITHOUT "routines" permission is still strictly blocked from calling it.
+    const unpermitted = setup([
+      reply({ toolCalls: [plant] }),
+      reply({ text: "blocked" }),
+    ]);
+    unpermitted.storage.bots.update(
+      unpermitted.sarel.user.id,
+      unpermitted.sarel.bot.id,
+      { tools: ["read_web"] },
+    );
+    const blockedRun = await unpermitted.agent.send(unpermitted.sarel.user.id, {
+      conversationId: unpermitted.sarel.conversation.id,
+      text: "schedule a routine anyway",
+    });
+    await blockedRun.done;
+    expect(unpermitted.routines.repo.count(unpermitted.sarel.user.id)).toBe(0);
+    expect(unpermitted.requestedApprovals).toHaveLength(0);
+    unpermitted.approvals.close();
   });
 
   test("a routine's own run can't create, change or delete routines", async () => {

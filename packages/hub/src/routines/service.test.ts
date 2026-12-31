@@ -625,4 +625,172 @@ describe("the routines tool (H-30)", () => {
     );
     expect(deleted.status).toBe("ok");
   });
+
+  test("routines tool supports action run, riskFor read/write split, approvalFor on outside taint, and approvedByUser unlock", async () => {
+    const h = setup([reply({ text: "Ran on demand!" })]);
+    expect(
+      h.routines.tool.riskFor?.(
+        { action: "list" },
+        { userId: h.owner.user.id, bot: h.owner.bot },
+      ),
+    ).toBe("read");
+    expect(
+      h.routines.tool.riskFor?.(
+        { action: "create" },
+        { userId: h.owner.user.id, bot: h.owner.bot },
+      ),
+    ).toBe("write");
+    expect(
+      h.routines.tool.riskFor?.(
+        { action: "run" },
+        { userId: h.owner.user.id, bot: h.owner.bot },
+      ),
+    ).toBe("write");
+
+    const createArgs = {
+      action: "create",
+      title: "Comic reminder",
+      prompt: "Remind me about the issue drop",
+      cron: "0 9 3 2 *",
+      timezone: "Asia/Phnom_Penh",
+      deliverTo: "main_chat",
+    };
+
+    // Clean, config-only, hub-only, list, and unattended never force a human card via approvalFor.
+    expect(
+      h.routines.tool.approvalFor?.(createArgs, {
+        userId: h.owner.user.id,
+        bot: h.owner.bot,
+        tainted: false,
+        outsideTaint: false,
+        taintSources: [],
+      }),
+    ).toBeNull();
+    expect(
+      h.routines.tool.approvalFor?.(createArgs, {
+        userId: h.owner.user.id,
+        bot: h.owner.bot,
+        tainted: true,
+        outsideTaint: false,
+        taintSources: ["memory"],
+      }),
+    ).toBeNull();
+    expect(
+      h.routines.tool.approvalFor?.(createArgs, {
+        userId: h.owner.user.id,
+        bot: h.owner.bot,
+        tainted: true,
+        outsideTaint: true,
+        taintSources: ["hub"],
+      }),
+    ).toBeNull();
+    expect(
+      h.routines.tool.approvalFor?.(
+        { action: "list" },
+        {
+          userId: h.owner.user.id,
+          bot: h.owner.bot,
+          tainted: true,
+          outsideTaint: true,
+          taintSources: ["file"],
+        },
+      ),
+    ).toBeNull();
+    expect(
+      h.routines.tool.approvalFor?.(createArgs, {
+        userId: h.owner.user.id,
+        bot: h.owner.bot,
+        unattended: true,
+        tainted: true,
+        outsideTaint: true,
+        taintSources: ["file"],
+      }),
+    ).toBeNull();
+
+    // Outside-tainted mutating call requires direct human approval with a clear summary.
+    const req = h.routines.tool.approvalFor?.(createArgs, {
+      userId: h.owner.user.id,
+      bot: h.owner.bot,
+      tainted: true,
+      outsideTaint: true,
+      taintSources: ["file", "memory"],
+    });
+    expect(req).toEqual({
+      alwaysAsk: true,
+      summary: 'Create routine "Comic reminder" (0 9 3 2 *, Asia/Phnom_Penh)',
+    });
+
+    // Defense-in-depth: direct run without approvedByUser still fails closed on outside taint.
+    const unapproved = await h.routines.tool.run(
+      createArgs,
+      ctx(h, { tainted: true, outsideTaint: true, taintSources: ["file"] }),
+    );
+    expect(unapproved.status).toBe("error");
+    expect(unapproved.error?.code).toBe("refused_tainted");
+
+    // Once explicitly approved by the user, create/update/run/delete succeed on a tainted turn.
+    const approvedCtx = ctx(h, {
+      tainted: true,
+      outsideTaint: true,
+      taintSources: ["file", "memory"],
+      approvedByUser: true,
+    });
+    const created = await h.routines.tool.run(
+      { ...createArgs, deliverTo: "routine_chat" },
+      approvedCtx,
+    );
+    expect(created.status).toBe("ok");
+    const [routine] = h.routines.repo.list(h.owner.user.id);
+    if (!routine) throw new Error("expected created routine");
+
+    const runReq = h.routines.tool.approvalFor?.(
+      { action: "run", routineId: routine.id },
+      {
+        userId: h.owner.user.id,
+        bot: h.owner.bot,
+        tainted: true,
+        outsideTaint: true,
+        taintSources: ["file"],
+      },
+    );
+    expect(runReq).toEqual({
+      alwaysAsk: true,
+      summary: 'Run routine "Comic reminder" now',
+    });
+
+    const ran = await h.routines.tool.run(
+      { action: "run", routineId: routine.id },
+      approvedCtx,
+    );
+    expect(ran.status).toBe("ok");
+    expect(ran.output).toContain(routine.id);
+    await h.settle();
+    expect(h.routines.repo.get(h.owner.user.id, routine.id)?.lastStatus).toBe(
+      "succeeded",
+    );
+
+    // Scoped to this bot only: another bot cannot run this routine.
+    const otherBot = { ...h.owner.bot, id: "bot_other000001" as never };
+    const foreignRun = await h.routines.tool.run(
+      { action: "run", routineId: routine.id },
+      ctx(h, { bot: otherBot }),
+    );
+    expect(foreignRun.status).toBe("error");
+    expect(foreignRun.error?.code).toBe("not_found");
+
+    // Unattended runs can never trigger action "run" either.
+    const unattendedRun = await h.routines.tool.run(
+      { action: "run", routineId: routine.id },
+      ctx(h, { unattended: true }),
+    );
+    expect(unattendedRun.status).toBe("error");
+    expect(unattendedRun.error?.code).toBe("refused_unattended");
+
+    const deleted = await h.routines.tool.run(
+      { action: "delete", routineId: routine.id },
+      approvedCtx,
+    );
+    expect(deleted.status).toBe("ok");
+    await h.agent.close();
+  });
 });

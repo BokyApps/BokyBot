@@ -22,7 +22,12 @@ import { cleanUntrusted } from "../agent/untrusted.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import type { Storage } from "../storage/index.ts";
-import { type HubTool, toolError } from "../tools/types.ts";
+import {
+  type HubTool,
+  hasOutsideTaint,
+  stripInvisible,
+  toolError,
+} from "../tools/types.ts";
 import { isInQuietHours } from "./quiet-hours.ts";
 import { createProactiveRepo, type ProactiveCheckInCandidate } from "./repo.ts";
 
@@ -139,6 +144,41 @@ export function createProactiveService(options: ProactiveServiceOptions) {
       status: f.status,
     });
 
+  const cleanLabel = (value: unknown, max = 60): string => {
+    if (typeof value !== "string") return "";
+    const cleaned = stripInvisible(value).replace(/\s+/g, " ").trim();
+    if (!cleaned) return "";
+    return cleaned.length <= max ? cleaned : `${cleaned.slice(0, max - 1)}…`;
+  };
+
+  const summarize = (
+    raw: Record<string, unknown>,
+    userId: BotFollowup["userId"],
+  ): string => {
+    const parsed = RemindUserArgs.safeParse(raw);
+    if (!parsed.success) return "Manage follow-ups";
+    const args = parsed.data;
+    if (args.action === "list") return "List follow-ups";
+    if (args.action === "cancel") {
+      const id = FollowupId.safeParse(args.followupId);
+      const existing = id.success ? repo.getFollowup(userId, id.data) : null;
+      const label =
+        (existing ? cleanLabel(existing.title) : "") ||
+        cleanLabel(args.followupId, 40) ||
+        "follow-up";
+      return `Cancel follow-up "${label}"`;
+    }
+    const title = cleanLabel(args.title) || "follow-up";
+    if (args.delayMinutes !== undefined) {
+      return `Schedule follow-up "${title}" in ${args.delayMinutes}m`;
+    }
+    const when =
+      typeof args.runAt === "string" ? cleanLabel(args.runAt, 40) : "";
+    return when
+      ? `Schedule follow-up "${title}" at ${when}`
+      : `Schedule follow-up "${title}"`;
+  };
+
   const tool: HubTool = {
     def: toolDef,
     source: "hub",
@@ -146,6 +186,19 @@ export function createProactiveService(options: ProactiveServiceOptions) {
       bot?.proactive?.mode === "follow_ups" ||
       bot?.proactive?.mode === "proactive",
     riskFor: (args) => (args.action === "list" ? "read" : "write"),
+    summarize,
+    approvalFor: (raw, ctx) => {
+      const parsed = RemindUserArgs.safeParse(raw);
+      if (!parsed.success || parsed.data.action === "list") return null;
+      if (ctx.unattended || ctx.emailRun) return null;
+      const mode = ctx.bot.proactive?.mode;
+      if (mode !== "follow_ups" && mode !== "proactive") return null;
+      if (!hasOutsideTaint(ctx)) return null;
+      return {
+        alwaysAsk: true,
+        summary: summarize(raw, ctx.userId),
+      };
+    },
     async run(raw, ctx) {
       const parsed = RemindUserArgs.safeParse(raw);
       if (!parsed.success) {
@@ -167,21 +220,16 @@ export function createProactiveService(options: ProactiveServiceOptions) {
           truncated: false,
         };
       }
-      if (ctx.unattended) {
+      if (ctx.unattended || ctx.emailRun) {
         return toolError(
           "refused_unattended",
           "remind_user: an unattended run cannot schedule or cancel follow-ups",
         );
       }
-      const sources = ctx.taintSources ?? [];
-      if (
-        ctx.tainted &&
-        ctx.approvedByUser !== true &&
-        (sources.length === 0 || sources.some((s) => s !== "hub"))
-      ) {
+      if (hasOutsideTaint(ctx) && ctx.approvedByUser !== true) {
         return toolError(
           "refused_tainted",
-          "remind_user: this turn has read web pages, files, or other outside content, so it cannot schedule or cancel follow-ups; ask in a fresh message",
+          "remind_user: this conversation has read outside content, so scheduling or cancelling follow-ups requires explicit user approval",
         );
       }
       const mode = ctx.bot.proactive?.mode;

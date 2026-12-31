@@ -37,8 +37,15 @@ export function featureTool(
   feature: HubFeature,
   on: (feature: HubFeature) => boolean,
 ): HubTool {
+  const innerApprovalFor = tool.approvalFor;
   return {
     ...tool,
+    ...(innerApprovalFor
+      ? {
+          approvalFor: (args, ctx) =>
+            on(feature) ? innerApprovalFor(args, ctx) : null,
+        }
+      : {}),
     offeredTo: (userId, bot) =>
       on(feature) && (tool.offeredTo?.(userId, bot) ?? true),
     run: async (args, ctx) =>

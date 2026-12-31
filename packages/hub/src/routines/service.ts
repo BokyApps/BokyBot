@@ -27,7 +27,12 @@ import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import type { Storage } from "../storage/index.ts";
 import type { Emit, EventStream } from "../stream/event-stream.ts";
-import { type HubTool, toolError } from "../tools/types.ts";
+import {
+  type HubTool,
+  hasOutsideTaint,
+  stripInvisible,
+  toolError,
+} from "../tools/types.ts";
 import { isTimeZone, nextRun, parseCron, shortestGap } from "./cron.ts";
 import { type RoutinesRepo, routinesRepo } from "./repo.ts";
 
@@ -429,7 +434,7 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
   }
 
   const ToolArgs = z.object({
-    action: z.enum(["create", "list", "update", "delete"]),
+    action: z.enum(["create", "list", "update", "delete", "run"]),
     routineId: z.string().max(80).optional(),
     title: z.string().max(LIMITS.name).optional(),
     prompt: z.string().max(4000).optional(),
@@ -442,11 +447,50 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
   const toolDef = defineTool({
     name: "routines",
     description:
-      'Schedule a prompt to run as you on a 5-field cron schedule (min 5m gap). action "create" needs title, prompt, cron, timezone (optional deliverTo: "routine_chat"|"main_chat"); "list", "update" (by routineId), "delete". Reply "[[SILENT]]" when nothing needs attention.',
+      'Schedule a prompt to run as you on a 5-field cron schedule (min 5m gap). action "create" needs title, prompt, cron, timezone (optional deliverTo: "routine_chat"|"main_chat"); "list", "update" (by routineId), "delete", "run" (run an existing routine now by routineId). Reply "[[SILENT]]" when nothing needs attention.',
     params: ToolArgs,
     targetable: false,
     risk: "write",
   });
+
+  const cleanLabel = (value: unknown, max = 60): string => {
+    if (typeof value !== "string") return "";
+    const cleaned = stripInvisible(value).replace(/\s+/g, " ").trim();
+    return cleaned ? clip(cleaned, max) : "";
+  };
+
+  const summarize = (raw: Record<string, unknown>, userId: UserId): string => {
+    const parsed = ToolArgs.safeParse(raw);
+    if (!parsed.success) return "Manage routines";
+    const args = parsed.data;
+    if (args.action === "list") return "List routines";
+    if (args.action === "create") {
+      const title = cleanLabel(args.title) || "untitled";
+      const cron = cleanLabel(args.cron, 40);
+      const tz = cleanLabel(args.timezone, 40);
+      const schedule = [cron, tz].filter(Boolean).join(", ");
+      return schedule
+        ? `Create routine "${title}" (${schedule})`
+        : `Create routine "${title}"`;
+    }
+    const id = RoutineId.safeParse(args.routineId);
+    const existing = id.success ? repo.get(userId, id.data) : null;
+    const label =
+      (existing ? cleanLabel(existing.title) : "") ||
+      cleanLabel(args.title) ||
+      cleanLabel(args.routineId, 40) ||
+      "routine";
+    if (args.action === "delete") return `Delete routine "${label}"`;
+    if (args.action === "run") return `Run routine "${label}" now`;
+    const details: string[] = [];
+    if (args.enabled === false) details.push("pause");
+    if (args.enabled === true) details.push("resume");
+    const cron = cleanLabel(args.cron, 40);
+    if (cron) details.push(cron);
+    return details.length > 0
+      ? `Update routine "${label}" (${details.join(", ")})`
+      : `Update routine "${label}"`;
+  };
 
   const describe = (r: Routine) =>
     JSON.stringify({
@@ -469,6 +513,18 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
   const tool: HubTool = {
     def: toolDef,
     source: "hub",
+    riskFor: (args) => (args.action === "list" ? "read" : "write"),
+    summarize,
+    approvalFor: (raw, ctx) => {
+      const parsed = ToolArgs.safeParse(raw);
+      if (!parsed.success || parsed.data.action === "list") return null;
+      if (ctx.unattended || ctx.emailRun) return null;
+      if (!hasOutsideTaint(ctx)) return null;
+      return {
+        alwaysAsk: true,
+        summary: summarize(raw, ctx.userId),
+      };
+    },
     async run(raw, ctx) {
       const parsed = ToolArgs.safeParse(raw);
       if (!parsed.success) {
@@ -484,21 +540,16 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
           truncated: false,
         };
       }
-      if (ctx.unattended) {
+      if (ctx.unattended || ctx.emailRun) {
         return toolError(
           "refused_unattended",
-          "routines: a routine's run can't create or change routines",
+          "routines: a routine's run can't create, run, or change routines",
         );
       }
-      const outsideTainted = ctx.outsideTaint ?? ctx.tainted;
-      const sources = ctx.taintSources ?? [];
-      if (
-        outsideTainted &&
-        (sources.length === 0 || sources.some((s) => s !== "hub"))
-      ) {
+      if (hasOutsideTaint(ctx) && ctx.approvedByUser !== true) {
         return toolError(
           "refused_tainted",
-          "routines: this conversation turn has read web pages, files or other outside content, so it can't create or change routines; the user can ask again in a new message, or use the Routines screen",
+          "routines: this conversation has read outside content, so creating, running, or changing routines requires explicit user approval",
         );
       }
       try {
@@ -552,6 +603,19 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
           remove(ctx.userId, target.id);
           return { status: "ok", output: "Deleted.", truncated: false };
         }
+        if (args.action === "run") {
+          const started = await runNow(ctx.userId, target.id);
+          return {
+            status: "ok",
+            output: `Started: ${JSON.stringify({
+              routineId: target.id,
+              title: target.title,
+              runId: started.runId,
+              conversationId: started.conversationId,
+            })}`,
+            truncated: false,
+          };
+        }
         const change = RoutineFields.partial().safeParse(changeFrom(args));
         if (!change.success) {
           const f = change.error.issues[0]?.path.join(".") ?? "arguments";
@@ -565,7 +629,13 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
         };
       } catch (e) {
         if (e instanceof RpcError) {
-          return toolError("invalid_args", `routines: ${e.message}`);
+          const code =
+            e.code === ErrorCode.Conflict
+              ? "busy"
+              : e.code === ErrorCode.Forbidden
+                ? "forbidden"
+                : "invalid_args";
+          return toolError(code, `routines: ${e.message}`);
         }
         throw e;
       }

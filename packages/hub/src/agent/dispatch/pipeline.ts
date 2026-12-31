@@ -125,6 +125,7 @@ const KEPT_TEXT_ARGS: Record<string, readonly string[]> = {
   task_checkin: ["note"],
   task_handoff: ["note"],
   remind_user: ["title", "prompt"],
+  routines: ["title", "prompt"],
   external_app_send: ["text"],
 };
 
@@ -905,7 +906,10 @@ export function createToolExecutionPipeline(
           ...(provenance.unattended && !provenance.emailRun
             ? { unattended: true }
             : {}),
+          ...(provenance.emailRun ? { emailRun: true } : {}),
           ...(state.tainted ? { tainted: true } : {}),
+          outsideTaint: state.outsideTaint,
+          taintSources: state.taintSources,
         });
       } catch {
         dynamicApproval = {

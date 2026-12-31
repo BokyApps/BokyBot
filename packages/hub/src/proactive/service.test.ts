@@ -687,6 +687,97 @@ describe("proactive scheduler", () => {
       },
     );
     expect(approved.status).toBe("ok");
+
+    // Config-only taint (pinned wiki: tainted=true, outsideTaint=false) allows without approvalFor.
+    expect(
+      h.proactive.tool.approvalFor?.(
+        {
+          action: "schedule",
+          title: "Call Smiths",
+          prompt: "Remind user to call Smiths",
+          delayMinutes: 5,
+        },
+        {
+          userId: h.owner.user.id,
+          bot,
+          tainted: true,
+          outsideTaint: false,
+          taintSources: ["memory"],
+        },
+      ),
+    ).toBeNull();
+
+    // Outside-tainted schedule/cancel forces a human approval card; list/unattended do not.
+    expect(
+      h.proactive.tool.approvalFor?.(
+        {
+          action: "schedule",
+          title: "Call Smiths",
+          prompt: "Remind user to call Smiths",
+          delayMinutes: 5,
+        },
+        {
+          userId: h.owner.user.id,
+          bot,
+          tainted: true,
+          outsideTaint: true,
+          taintSources: ["file"],
+        },
+      ),
+    ).toEqual({
+      alwaysAsk: true,
+      summary: 'Schedule follow-up "Call Smiths" in 5m',
+    });
+    expect(
+      h.proactive.tool.approvalFor?.(
+        { action: "list" },
+        {
+          userId: h.owner.user.id,
+          bot,
+          tainted: true,
+          outsideTaint: true,
+          taintSources: ["file"],
+        },
+      ),
+    ).toBeNull();
+    expect(
+      h.proactive.tool.approvalFor?.(
+        {
+          action: "schedule",
+          title: "Call Smiths",
+          prompt: "Remind user to call Smiths",
+          delayMinutes: 5,
+        },
+        {
+          userId: h.owner.user.id,
+          bot,
+          unattended: true,
+          tainted: true,
+          outsideTaint: true,
+          taintSources: ["file"],
+        },
+      ),
+    ).toBeNull();
+
+    const configOnlyOk = await h.proactive.tool.run(
+      {
+        action: "schedule",
+        title: "Pinned-safe followup",
+        prompt: "Check status",
+        delayMinutes: 5,
+      },
+      {
+        userId: h.owner.user.id,
+        bot,
+        conversationId: h.owner.conversation.id,
+        tainted: true,
+        outsideTaint: false,
+        taintSources: ["memory"],
+        signal: new AbortController().signal,
+      },
+    );
+    expect(configOnlyOk.status).toBe("ok");
+
     await h.proactive.close();
     await h.agent.close();
   });

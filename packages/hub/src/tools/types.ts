@@ -64,7 +64,15 @@ export interface HubTool {
    */
   approvalFor?(
     args: Record<string, unknown>,
-    ctx: { userId: UserId; bot: Bot; unattended?: boolean; tainted?: boolean },
+    ctx: {
+      userId: UserId;
+      bot: Bot;
+      unattended?: boolean;
+      emailRun?: boolean;
+      tainted?: boolean;
+      outsideTaint?: boolean;
+      taintSources?: readonly string[];
+    },
   ):
     | Promise<HubToolApprovalRequirement | null>
     | HubToolApprovalRequirement
@@ -88,6 +96,18 @@ export interface HubTool {
     args: Record<string, unknown>,
     ctx: HubToolContext,
   ): Promise<HubToolResult>;
+}
+
+/** True when a run has outside taint beyond Hub-internal-only sources (fail-closed if `outsideTaint` omitted). */
+export function hasOutsideTaint(ctx: {
+  tainted?: boolean;
+  outsideTaint?: boolean;
+  taintSources?: readonly string[];
+}): boolean {
+  const outside = ctx.outsideTaint ?? ctx.tainted === true;
+  if (!outside) return false;
+  const sources = ctx.taintSources ?? [];
+  return sources.length === 0 || sources.some((s) => s !== "hub");
 }
 
 export function stripControls(text: string): string {
