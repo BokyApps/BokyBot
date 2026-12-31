@@ -443,6 +443,7 @@ describe("OB-47 protocol compatibility", () => {
       "memory",
       "node_info",
       "other_user",
+      "shared_bot",
     ]);
     expect(AttachmentMediaType.options).toEqual([
       "image/png",

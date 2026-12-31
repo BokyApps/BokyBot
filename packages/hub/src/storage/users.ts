@@ -90,6 +90,21 @@ export function usersRepo(db: Database, dataDir?: string) {
       return (actor.role === "owner" ? qAll.all() : [actor]).map(fromRow);
     },
 
+    /**
+     * Multi-user S3: the other enabled users `actingUserId` may share a bot they own with, by
+     * display name only — never a role, sign-in name or account state.
+     */
+    shareTargets(
+      actingUserId: UserId,
+    ): { userId: UserId; displayName: string }[] {
+      if (!qById.get(actingUserId)) return [];
+      return qAll
+        .all()
+        .map(fromRow)
+        .filter((u) => u.id !== actingUserId && !u.disabled)
+        .map((u) => ({ userId: u.id, displayName: u.displayName }));
+    },
+
     update(userId: UserId, patch: UserPatch): User | null {
       const next = patchEntity("user", User, get(userId), patch, MUTABLE);
       if (!next) return null;

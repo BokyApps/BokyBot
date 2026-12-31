@@ -146,10 +146,21 @@ export function toolError(code: string, message: string): HubToolResult {
   };
 }
 
-/** INV-14: persistent memory writes block on taint (sharedMemory exempts `other_user` only). */
+/** Taint a shared bot's one memory is for: other users and runs on the shared bot (S3). */
+const SHARED_MEMORY_TAINT: ReadonlySet<string> = new Set([
+  "other_user",
+  "shared_bot",
+]);
+
+/**
+ * INV-14: persistent memory writes block on taint. A sharedMemory bot exempts only the
+ * taint that comes from the people it is shared with (`other_user`, `shared_bot`).
+ */
 export function memoryWriteBlocked(ctx: HubToolContext): boolean {
   if (!ctx.tainted) return false;
   if (ctx.bot.sharedMemory !== true) return true;
   const sources = ctx.taintSources ?? [];
-  return sources.length === 0 || sources.some((s) => s !== "other_user");
+  return (
+    sources.length === 0 || sources.some((s) => !SHARED_MEMORY_TAINT.has(s))
+  );
 }

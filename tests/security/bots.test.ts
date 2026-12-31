@@ -1,6 +1,8 @@
 /**
  * H-20 abuse cases. One admin manages bots (Sarel, 2026-10-10): only the Hub owner creates,
- * edits, shares or deletes them, and members use what is shared with them. The user comes
+ * edits or deletes them, and members use what is shared with them. Multi-user S3 lets any
+ * bot owner share or unshare a bot they own, and nothing else about it (see
+ * `shared-bot-inherited-devices.test.ts`). The user comes
  * from the connection, never from a parameter (INV-03). A member can't change, delete or
  * share their way into any bot, or archive other people's conversations; the owner can't
  * put a device or provider on a bot that isn't theirs to reach. No error echoes the value
@@ -66,7 +68,7 @@ function setup() {
   return { storage, alice, bob, call, failure };
 }
 
-test("a member can't create, change, share or delete any bot, theirs or the owner's, and each stays as it was", async () => {
+test("a member can't create, change or delete any bot, nor share the owner's, and each stays as it was", async () => {
   const h = setup();
   const { bot: home } = (await h.call(h.alice.user.id, "bot.create", {
     name: "Home",
@@ -91,7 +93,14 @@ test("a member can't create, change, share or delete any bot, theirs or the owne
       ["bot.delete", { botId }],
     ] as const) {
       const err = await h.failure(h.call(h.bob.user.id, method, params));
-      expect(err.code).toBe(ErrorCode.Forbidden);
+      // S3: Bob may share his own bot, but never with himself.
+      const ownShare =
+        owner === h.bob.user.id &&
+        method === "bot.update" &&
+        "sharedWith" in params;
+      expect(err.code).toBe(
+        ownShare ? ErrorCode.InvalidParams : ErrorCode.Forbidden,
+      );
     }
     expect(h.storage.bots.get(owner, botId as never)).toEqual(before);
   }

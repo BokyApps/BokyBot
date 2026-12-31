@@ -863,6 +863,12 @@ export function ConversationPane({
     bot.modelPresetId === undefined &&
     (bot.brain === undefined || bot.brain.kind === "api");
   const headerFor = bot ?? headerBot;
+  // Multi-user S3: a bot shared with the caller that reaches some of its owner's devices.
+  const sharedView = starting ?? headerBot;
+  const inheritedDeviceCount =
+    sharedView !== undefined && me !== undefined && sharedView.userId !== me
+      ? (sharedView.sharedDevices?.length ?? 0)
+      : 0;
   const modelMeta =
     brainLabel(selected ? lastRun : undefined, headerFor, { providers }) ?? "";
   const hasFlowCards = asking > 0 || liveScreenSessions.length > 0;
@@ -1513,6 +1519,22 @@ export function ConversationPane({
         />
       ) : null}
 
+      {inheritedDeviceCount > 0 ? (
+        <p
+          role="note"
+          className="flex items-start gap-2 border-b border-border bg-surface-2 px-4 py-2 text-xs text-muted"
+        >
+          <span aria-hidden="true">🖥️</span>
+          <span>
+            This bot can work on{" "}
+            {inheritedDeviceCount === 1
+              ? "one of its owner's devices"
+              : `${inheritedDeviceCount} of its owner's devices`}{" "}
+            for you, only inside its sandbox. Risky actions there wait for the
+            owner's approval, and the owner can see what ran.
+          </span>
+        </p>
+      ) : null}
       {(starting ?? headerBot)?.visibility === "shared" ? (
         <p className="border-b border-border px-4 py-2 text-xs text-muted">
           This bot uses its owner's provider and model; the owner pays. Your

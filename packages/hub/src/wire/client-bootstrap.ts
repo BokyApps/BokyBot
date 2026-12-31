@@ -29,6 +29,7 @@ import {
 } from "@bokybot/protocol";
 import type { Context } from "hono";
 import { authenticateSession } from "../accounts/session-auth.ts";
+import { recipientBotView } from "../bots/inherited-devices.ts";
 import type { HubApp, HubEnv } from "../http.ts";
 import type { ProjectService } from "../projects/index.ts";
 import { secretsRepo } from "../secrets/repo.ts";
@@ -209,7 +210,7 @@ function listOrderedBots(
     ...own,
     ...visible
       .filter((b) => b.userId !== userId)
-      .map((b) => ({ ...b, sharedWith: [] })),
+      .map((b) => recipientBotView(storage.devices, userId, b)),
   ];
   const position = new Map(
     storage.bots.order(userId).map((id, i) => [id as string, i]),

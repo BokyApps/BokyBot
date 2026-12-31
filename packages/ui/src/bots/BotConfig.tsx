@@ -18,6 +18,8 @@ import {
   type CapabilitySelections,
   classifyBotTosSharingRisk,
   DEVICE_TOOL_NAMES,
+  type Device,
+  type DeviceId,
   evaluateBotTosSharingTransition,
   type HarnessId,
   isBotShared,
@@ -54,6 +56,7 @@ import {
   type ProactiveDraft,
   proactiveSummary,
 } from "./BotProactiveSection.tsx";
+import { SharedDeviceScope } from "./BotSharing.tsx";
 import { BotToolsSection } from "./BotToolsSection.tsx";
 import { avatarParts, encode } from "./pixel-avatar.ts";
 import {
@@ -118,6 +121,11 @@ export interface ToolCatalogEntry {
 export interface BotPatch {
   name: string;
   sharedWith: UserId[];
+  /**
+   * Multi-user S3: which of the bot's devices the people it is shared with inherit; null
+   * inherits them all. Sent only for a saved bot that is shared.
+   */
+  sharedDevices?: DeviceId[] | null;
   ownerCanRead: boolean;
   sharedMemory: boolean;
   avatar?: string;
@@ -158,6 +166,8 @@ export interface BotConfigProps {
     Partial<BotGatewaysPanelClient>;
   members: readonly Member[] | undefined;
   membersError: boolean;
+  /** The owner's own devices, so the sharing summary names the ones recipients inherit. */
+  devices?: readonly Device[];
   /** The Hub's installed skills (U-31), so the owner can turn one on for this bot. */
   skills: readonly SkillCuratorEntry[] | undefined;
   /** The providers the picker starts from, for a static render or a test. */
@@ -199,6 +209,7 @@ export function BotConfig({
   client,
   members,
   membersError,
+  devices = [],
   skills,
   initialProviders,
   initialToolCatalog,
@@ -226,6 +237,9 @@ export function BotConfig({
     bot?.ownerReadSince !== undefined,
   );
   const [sharedMemory, setSharedMemory] = useState(bot?.sharedMemory === true);
+  const [sharedDevices, setSharedDevices] = useState<DeviceId[] | null>(
+    bot?.sharedDevices ? [...bot.sharedDevices] : null,
+  );
   // U-12: what the builder edits, starting from the bot's look. The avatar is only sent
   // once it is touched, so renaming a bot keeps whatever key it has, even one this build
   // draws as the plain head (a newer Hub's, an upload).
@@ -381,6 +395,7 @@ export function BotConfig({
     sharedWith,
     ownerCanRead: sharedWith.length > 0 && ownerCanRead,
     sharedMemory: sharedWith.length > 0 && sharedMemory,
+    ...(bot && sharedWith.length > 0 ? { sharedDevices } : {}),
     ...(touched ? { avatar: `preset:${encode(parts)}` } : {}),
     instructions,
     personality,
@@ -835,6 +850,19 @@ export function BotConfig({
                           />
                           Share this bot's memory between everyone using it
                         </label>
+                        {bot && sandboxMode !== "host" ? (
+                          <SharedDeviceScope
+                            bot={{
+                              allowedDevices: bot.allowedDevices,
+                              sandbox: bot.sandbox,
+                            }}
+                            devices={devices}
+                            value={sharedDevices}
+                            onChange={setSharedDevices}
+                            disabled={busy}
+                            idPrefix={`bot-${bot.id}`}
+                          />
+                        ) : null}
                       </>
                     ) : null}
                   </fieldset>

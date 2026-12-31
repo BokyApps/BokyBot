@@ -1,4 +1,8 @@
 import type { Device, DeviceId, NodeToHub, UserId } from "@bokybot/protocol";
+import {
+  type InheritedDeviceScope,
+  inheritedDevice,
+} from "../bots/inherited-devices.ts";
 import type { NodeConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import { mcpSpecs } from "./mcp.ts";
@@ -48,7 +52,14 @@ export interface NodeService {
   registry: NodeRegistry;
   router: ToolRouter;
   onlineDevices(userId: UserId): Device[];
-  deviceDirectory(userId: UserId): DeviceDirectory;
+  /**
+   * The devices `userId` can target. `inherited` (multi-user S3) adds the devices a shared
+   * bot's run inherits from the bot's owner, for that run only.
+   */
+  deviceDirectory(
+    userId: UserId,
+    inherited?: InheritedDeviceScope | null,
+  ): DeviceDirectory;
   devicePrompt(userId: UserId, options?: DevicePromptOptions): string;
   refreshMcp(deviceId: DeviceId): void;
   close(): void;
@@ -68,11 +79,18 @@ export function createNodeService(options: NodeServiceOptions): NodeService {
   router = tools;
   const listed = new WeakSet<NodeConnection>();
 
-  const deviceDirectory = (userId: UserId): DeviceDirectory => {
-    const handles = assignDeviceHandles(
-      options.devices.listAccessible(userId),
-      userId,
-    );
+  const deviceDirectory = (
+    userId: UserId,
+    inherited?: InheritedDeviceScope | null,
+  ): DeviceDirectory => {
+    const accessible = options.devices.listAccessible(userId);
+    const seen = new Set<DeviceId>(accessible.map((d) => d.id));
+    const borrowed = (inherited?.deviceIds ?? [])
+      .filter((id) => !seen.has(id))
+      .map((id) => inheritedDevice(options.devices, userId, inherited, id))
+      .filter((d): d is Device => d !== null)
+      .map((d) => ({ ...d, sharedWith: [] }));
+    const handles = assignDeviceHandles([...accessible, ...borrowed], userId);
     const online = handles.filter((h) => registry.isOnline(h.device.id));
     return {
       handles,

@@ -456,6 +456,7 @@ export const SOURCE_LABEL: Record<string, string> = {
   memory: "a memory",
   node_info: "a device",
   other_user: "another user",
+  shared_bot: "a bot shared by another user",
 };
 
 function permissionGrantDescription(
