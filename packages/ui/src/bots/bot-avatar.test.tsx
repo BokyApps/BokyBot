@@ -4,10 +4,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { AvatarBuilder } from "./AvatarBuilder.tsx";
 import { BotAvatar, createTicker } from "./BotAvatar.tsx";
 import {
+  ANIME_BASE,
+  ANIME_PRESETS,
   avatarParts,
   BASE,
   encode,
   frameUrl,
+  MONSTER_BASE,
+  MONSTER_PRESETS,
   PRESETS,
 } from "./pixel-avatar.ts";
 
@@ -161,5 +165,51 @@ describe("AvatarBuilder extras gating", () => {
     expect(humanHtml).not.toContain('aria-label="Mouth: Wave"');
     expect(humanHtml).toContain('aria-label="Skin tone: Honey"');
     expect(humanHtml).not.toContain('aria-label="Chassis: Steel"');
+  });
+
+  test("renders Monster pixel-art builder controls and crisp pixelated sprite", () => {
+    const monsterCode = encode(MONSTER_PRESETS[0]?.s ?? MONSTER_BASE);
+    const spriteHtml = render({ avatar: `preset:${monsterCode}` });
+    expect(spriteHtml).toContain(`data-avatar="${monsterCode}"`);
+    expect(spriteHtml).toContain("pixel-sprite");
+    expect(spriteHtml).not.toContain("anime-sprite");
+    expect(spriteHtml).not.toMatch(/<(svg|img|canvas)[\s>]/i);
+
+    const builderHtml = renderToStaticMarkup(
+      <AvatarBuilder parts={MONSTER_BASE} onChange={() => {}} />,
+    );
+    expect(builderHtml).toContain('aria-label="Head type: Monster"');
+    expect(builderHtml).toContain('aria-label="Monster head: Goblin"');
+    expect(builderHtml).toContain('aria-label="Monster head: Brute"');
+    expect(builderHtml).toContain('aria-label="Monster head: Slime"');
+    expect(builderHtml).toContain('aria-label="Eyes: Cyclops"');
+    expect(builderHtml).toContain('aria-label="Mouth: Fangs"');
+    expect(builderHtml).toContain(">Horns &amp; hair<");
+    expect(builderHtml).toContain(">Randomize<");
+  });
+
+  test("renders experimental Anime avatars smoothly without pixel-sprite class and exposes customizable parts", () => {
+    const animeCode = encode(ANIME_PRESETS[0]?.s ?? ANIME_BASE);
+    const spriteHtml = render({
+      avatar: `preset:${animeCode}`,
+      state: "thinking",
+    });
+    expect(spriteHtml).toContain(`data-avatar="${animeCode}"`);
+    expect(spriteHtml).toContain("anime-sprite");
+    expect(spriteHtml).not.toContain("pixel-sprite");
+    expect(spriteHtml).toContain("/avatars/anime/head_soft_peach.webp");
+    expect(spriteHtml).not.toMatch(/<(svg|img|canvas)[\s>]/i);
+
+    const builderHtml = renderToStaticMarkup(
+      <AvatarBuilder parts={ANIME_BASE} onChange={() => {}} />,
+    );
+    expect(builderHtml).toContain('aria-label="Head type: Anime"');
+    expect(builderHtml).toContain('aria-label="Face shape: Classic"');
+    expect(builderHtml).toContain('aria-label="Face shape: Sharp"');
+    expect(builderHtml).toContain('aria-label="Face shape: Round"');
+    expect(builderHtml).toContain('aria-label="Hairstyle: Spiky"');
+    expect(builderHtml).toContain('aria-label="Eyes: Starry"');
+    expect(builderHtml).toContain('aria-label="Mouth: Cat :3"');
+    expect(builderHtml).toContain('aria-label="Accessories: Cyber visor"');
   });
 });

@@ -5,11 +5,13 @@
  */
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
+  animeFrameBackground,
   avatarParts,
   badgeFrameUrl,
   encode,
   FPS,
   frameUrl,
+  isAnimeParts,
   type Parts,
   STATES,
   type State,
@@ -138,19 +140,19 @@ export function PixelSprite({
 }) {
   const f = useSyncExternalStore(ticker.subscribe, ticker.frame, still);
   const displayed = useDoneOnce(state, doneRunId, f, onDone);
+  const anime = isAnimeParts(parts);
+  const activeFrame = frame ?? displayed.frame ?? Math.max(f, 0);
+  const reduced = f < 0;
   return (
     <span
       aria-hidden="true"
       data-avatar={encode(parts)}
       data-state={displayed.state}
-      className={`pixel-sprite block shrink-0 ${className}`}
+      className={`${anime ? "anime-sprite" : "pixel-sprite"} block shrink-0 ${className}`}
       style={{
-        backgroundImage: frameUrl(
-          parts,
-          displayed.state,
-          frame ?? displayed.frame ?? Math.max(f, 0),
-          f < 0,
-        ),
+        backgroundImage: anime
+          ? animeFrameBackground(parts, displayed.state, activeFrame, reduced)
+          : frameUrl(parts, displayed.state, activeFrame, reduced),
       }}
     />
   );

@@ -9,175 +9,66 @@
  * file's tables alone.
  */
 
-type RGB = readonly [number, number, number];
-type Grid = (RGB | undefined)[];
-type Mat = readonly string[];
-type Mask = Set<number>;
-type Pt = readonly [number, number, string];
-type Tex = (x: number, y: number) => string | null;
-type Spec = readonly (readonly number[])[];
-export type Parts = Readonly<Record<string, string | number>>;
-export interface Opt {
-  readonly k: string | number;
-  readonly n: string;
-}
+import {
+  ANIME_BASE,
+  ANIME_PRESETS,
+  decodeAnime,
+  encodeAnime,
+  isAnimeParts,
+  randomAnime,
+} from "./anime-avatar.ts";
+import {
+  createMonsterCodec,
+  MONSTER_BASE,
+  MONSTER_PRESETS,
+  renderMonsterHead,
+} from "./monster-avatar.ts";
+import {
+  BL,
+  byK,
+  C,
+  type Colour,
+  DY,
+  GRID_SIZE,
+  type Grid,
+  kxy,
+  type Look,
+  type Mask,
+  type Mat,
+  MIX,
+  minus,
+  mirrorPts,
+  mk,
+  type Opt,
+  ok,
+  P,
+  type Parts,
+  type Pt,
+  paint,
+  type RGB,
+  rowsFrom,
+  shape,
+  str,
+  type Tex,
+  union,
+} from "./pixel-kit.ts";
 
-/* ---------- grid + pixel helpers ---------- */
-const N = 32;
-export const GRID_SIZE = N;
-const DY = 3; // design rows are shifted down 3 so hats and antennas fit
-const CC = new Map<string, RGB>();
-function C(c: string | RGB): RGB {
-  if (typeof c !== "string") return c;
-  let v = CC.get(c);
-  if (!v) {
-    const n = Number.parseInt(c.slice(1), 16);
-    v = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-    CC.set(c, v);
-  }
-  return v;
-}
-function MIX(a: string | RGB, b: string | RGB, t: number): RGB {
-  const p = C(a);
-  const q = C(b);
-  const m = (u: number, v: number) => Math.round(u + (v - u) * t);
-  return [m(p[0], q[0]), m(p[1], q[1]), m(p[2], q[2])];
-}
-const kxy = (x: number, y: number) => (y + DY) * N + x;
-const ok = (x: number, y: number) =>
-  x >= 0 && x < N && y + DY >= 0 && y + DY < N;
-function P(B: Grid, x: number, y: number, c: string | RGB | undefined) {
-  if (c === undefined || !ok(x, y)) return;
-  B[kxy(x, y)] = C(c);
-}
-function BL(B: Grid, x: number, y: number, c: string, a: number) {
-  if (!ok(x, y)) return;
-  const k = kxy(x, y);
-  const o = B[k];
-  if (o) B[k] = MIX(o, c, a);
-  else if (a >= 0.5) B[k] = C(c);
-}
-// mask from row spans [y, x0, x1, x0, x1...]; mirrored around the vertical centre by default
-function mk(spec: Spec, mirror = true): Mask {
-  const m: Mask = new Set();
-  for (const [y = 0, ...xs] of spec)
-    for (let i = 0; i + 1 < xs.length; i += 2)
-      for (let x = xs[i] ?? 0; x <= (xs[i + 1] ?? -1); x++) {
-        if (ok(x, y)) m.add(kxy(x, y));
-        if (mirror && ok(31 - x, y)) m.add(kxy(31 - x, y));
-      }
-  return m;
-}
-const minus = (a: Mask, b: Mask) => {
-  const m = new Set(a);
-  for (const k of b) m.delete(k);
-  return m;
-};
-const union = (...ms: Mask[]) => new Set(ms.flatMap((s) => [...s]));
-const mirrorPts = (list: readonly Pt[]): Pt[] =>
-  list.concat(list.map(([x, y, c]) => [31 - x, y, c] as const));
-const shape = (rows: readonly string[], ox: number, oy: number) => {
-  const m: Mask = new Set();
-  rows.forEach((r, y) => {
-    [...r].forEach((ch, x) => {
-      if (ch !== "." && ok(ox + x, oy + y)) m.add(kxy(ox + x, oy + y));
-    });
-  });
-  return m;
+export * from "./anime-avatar.ts";
+export * from "./monster-avatar.ts";
+export type { Opt, Parts };
+export {
+  ANIME_BASE,
+  ANIME_PRESETS,
+  GRID_SIZE,
+  isAnimeParts,
+  MONSTER_BASE,
+  MONSTER_PRESETS,
 };
 
-interface PaintOpts {
-  mode?: "auto" | "outer" | "flat" | undefined;
-  px?: readonly Pt[] | undefined;
-  tex?: Tex | null | undefined;
-  top?: boolean | undefined;
-  /** Combined silhouette mask for seamless shading across connected parts (e.g. front+back hair). */
-  ctx?: Mask | undefined;
-}
-/* paint a mask with a 4-shade material [outline, shade, base, light], light from the top-left.
-   auto: outline on the mask's own edge.  outer: fill, then outline just outside.  flat: fill only. */
-function paint(B: Grid, m: Mask | undefined, mat: Mat, o: PaintOpts = {}) {
-  if (!m?.size) return;
-  const ref = o.ctx ?? m;
-  const has = (x: number, y: number) => ok(x, y) && ref.has(kxy(x, y));
-  let x0 = 99;
-  let x1 = -99;
-  let y0 = 99;
-  let y1 = -99;
-  for (const k of ref) {
-    const x = k % N;
-    const y = (k - x) / N - DY;
-    x0 = Math.min(x0, x);
-    x1 = Math.max(x1, x);
-    y0 = Math.min(y0, y);
-    y1 = Math.max(y1, y);
-  }
-  const list: [number, number][] = [];
-  for (const k of m) {
-    const x = k % N;
-    const y = (k - x) / N - DY;
-    list.push([x, y]);
-  }
-  const cx = (x0 + x1) / 2;
-  const cy = (y0 + y1) / 2;
-  const mode = o.mode ?? "auto";
-  const px = o.px
-    ? new Map(o.px.map(([x, y, c]) => [kxy(x, y), c]))
-    : undefined;
-  for (const [x, y] of list) {
-    const L = has(x - 1, y);
-    const R = has(x + 1, y);
-    const U = has(x, y - 1);
-    const D = has(x, y + 1);
-    let c: number;
-    if (mode === "auto") {
-      if (!L || !R || !D || (!U && o.top !== false)) c = 0;
-      else if (!has(x + 2, y) || !has(x, y + 2) || !has(x + 1, y + 1)) c = 1;
-      else if (
-        (!has(x - 2, y) || !has(x, y - 2) || !has(x - 1, y - 1)) &&
-        y <= cy &&
-        x <= cx + 1
-      )
-        c = 3;
-      else c = 2;
-    } else if (!D || (!R && x > cx)) c = 1;
-    else if ((!U || (!L && x < cx)) && y <= cy) c = 3;
-    else c = 2;
-    if (c === 2 && o.tex) {
-      const t = o.tex(x, y);
-      if (t === "s") c = 1;
-      else if (t === "l") c = 3;
-      else if (t) {
-        P(B, x, y, t);
-        continue;
-      }
-    }
-    const q = px?.get(kxy(x, y));
-    if (q !== undefined && (c !== 0 || q === "o")) {
-      // A one-letter shade (outline, shade, base, light), or a colour of its own.
-      const qi = q.length === 1 ? "osbl".indexOf(q) : -1;
-      if (qi < 0) {
-        P(B, x, y, q);
-        continue;
-      }
-      c = qi;
-    }
-    P(B, x, y, mat[c]);
-  }
-  if (mode === "outer")
-    for (const [x, y] of list)
-      for (const [dx, dy] of [
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
-      ] as const)
-        if (!has(x + dx, y + dy)) P(B, x + dx, y + dy, mat[0]);
-}
+const N = GRID_SIZE;
 
-/* ---------- palettes ---------- */
-interface Colour extends Opt {
-  readonly c: Mat;
+export function isMonsterParts(s: Parts): boolean {
+  return s.style === "monster";
 }
 // biome-ignore format: pixel data, one part per line as in the POC
 export const SKINS: readonly Colour[] = [
@@ -287,11 +178,6 @@ const INNER = "#5a1a1a";
 const TEETH = "#fff4e6";
 
 /* ---------- part geometry (design coords, 0..31 wide) ---------- */
-const rowsFrom = (a: number, b: number, x0: number, x1: number) => {
-  const r: number[][] = [];
-  for (let y = a; y <= b; y++) r.push([y, x0, x1]);
-  return r;
-};
 // biome-ignore format: pixel data, one part per line as in the POC
 const HEAD = mk([[4, 12, 15], [5, 10, 15], [6, 9, 15], [7, 8, 15], [8, 8, 15], ...rowsFrom(9, 20, 7, 15), [21, 8, 15], [22, 8, 15], [23, 9, 15], [24, 10, 15], [25, 12, 15]]);
 // biome-ignore format: pixel data, one part per line as in the POC
@@ -440,9 +326,6 @@ const WEARM = {
 };
 
 /* ---------- eyes ---------- */
-const byK = <T extends Opt>(list: readonly T[], k: unknown): T =>
-  list.find((o) => o.k === k) ?? (list[0] as T);
-type Look = readonly [number, number];
 const SIDES = [
   [11, -1],
   [19, 1],
@@ -786,7 +669,6 @@ type Overlay =
   | "waves"
   | "speech"
   | "sparkle";
-const str = (v: string | number | undefined) => String(v ?? "");
 function shapeHairForHat(
   m: Mask | undefined,
   hairKey: string,
@@ -852,6 +734,12 @@ function shapeHairForHat(
 
 function render(s: Parts, an: Partial<Anim> = {}): Grid {
   const B: Grid = new Array(N * N).fill(undefined);
+  if (isMonsterParts(s)) {
+    const hat = byK(HATS, s.hat);
+    const hatc = byK(HATC, s.hatc).c;
+    renderMonsterHead(B, s, an, hat.cut, drawWear, drawHat, hatc);
+    return B;
+  }
   const robot = !!s.robot;
   const chassis = byK(CHASSIS, s.skin);
   const sk = robot ? chassis.c : byK(SKINS, s.skin).c;
@@ -1211,7 +1099,11 @@ export function stateFrame(st: State, s: Parts, f: number, rm: boolean): Anim {
       break;
     }
     case "working":
-      a.eyes = s.eyes === "glowing" ? "glowing" : "determined";
+      if (isMonsterParts(s)) {
+        a.glow = true;
+      } else {
+        a.eyes = s.eyes === "glowing" ? "glowing" : "determined";
+      }
       a.look = [0, 1];
       a.ov.push(["gear", rm ? 0 : Math.floor(f / 2) % 2]);
       break;
@@ -1742,8 +1634,21 @@ const BIT: readonly Opt[] = [
 const FIELDS: readonly (readonly [string, readonly Opt[]])[] = [["robot", BIT], ["skin", SKINS], ["hair", HAIRS], ["hairc", HAIRC], ["eyes", EYES], ["eyec", EYEC], ["brows", BROWS], ["mouth", MOUTHS], ["beard", BEARDS], ["beardc", BEARDC], ["eyewear", WEAR], ["hat", HATS], ["hatc", HATC], ...FLAGS.map((f) => [str(f.k), BIT] as const)];
 const MAX = FIELDS.reduce((m, [, l]) => m * l.length, 1);
 
-/** The short code for a set of parts: `px1-` and one base-36 number, 13 characters at most. */
+const { encodeMonster, decodeMonster, randomMonster } = createMonsterCodec(
+  WEAR,
+  HATS,
+  HATC,
+);
+
+/**
+ * The short code for a set of parts:
+ * - Human & Robot: `px1-<base36>` (backwards-compatible with all existing bots)
+ * - Monster: `pxm1-<base36>`
+ * - Experimental Anime: `an1-<base36>`
+ */
 export function encode(s: Parts): string {
+  if (isMonsterParts(s)) return encodeMonster(s);
+  if (isAnimeParts(s)) return encodeAnime(s);
   let n = 0;
   for (let i = FIELDS.length - 1; i >= 0; i--) {
     const [k, list] = FIELDS[i] as (typeof FIELDS)[number];
@@ -1759,6 +1664,8 @@ export function encode(s: Parts): string {
 
 /** The parts a code names, or undefined for anything that isn't one this build can read. */
 export function decode(code: string): Parts | undefined {
+  if (code.startsWith("pxm1-")) return decodeMonster(code);
+  if (code.startsWith("an1-")) return decodeAnime(code);
   if (!/^px1-[0-9a-z]{1,9}$/.test(code)) return undefined;
   let n = Number.parseInt(code.slice(4), 36);
   if (n >= MAX) return undefined;
@@ -1768,6 +1675,60 @@ export function decode(code: string): Parts | undefined {
     n = Math.floor(n / list.length);
   }
   return s;
+}
+
+/** Randomizes customizable parts while staying inside the avatar's current style category. */
+export function randomParts(
+  current: Parts,
+  rand: () => number = Math.random,
+): Parts {
+  if (isMonsterParts(current)) return randomMonster(rand);
+  if (isAnimeParts(current)) return randomAnime(rand);
+  const pick = <T extends Opt>(list: readonly T[]): string | number =>
+    (list[Math.floor(rand() * list.length)] ?? (list[0] as T)).k;
+  const robot = current.robot ? 1 : 0;
+  if (robot) {
+    return {
+      ...BASE,
+      robot: 1,
+      skin: pick(CHASSIS),
+      eyes: pick(EYES),
+      eyec: pick(EYEC),
+      mouth: pick(ROBOT_MOUTHS),
+      eyewear: rand() < 0.25 ? pick(WEAR) : "none",
+      hat: rand() < 0.4 ? pick(HATS) : "none",
+      hatc: pick(HATC),
+      antenna: rand() < 0.5 ? 1 : 0,
+      stareye: 0,
+      blush: 0,
+      freckles: 0,
+      starclip: 0,
+      earring: 0,
+    };
+  }
+  const eyewear = rand() < 0.3 ? pick(WEAR) : "none";
+  return {
+    ...BASE,
+    robot: 0,
+    skin: pick(SKINS),
+    hair: pick(HAIRS),
+    hairc: pick(HAIRC),
+    eyes: pick(EYES),
+    eyec: pick(EYEC),
+    brows: pick(BROWS),
+    mouth: pick(MOUTHS),
+    beard: rand() < 0.3 ? pick(BEARDS) : "none",
+    beardc: rand() < 0.7 ? "hair" : pick(BEARDC),
+    eyewear,
+    hat: rand() < 0.4 ? pick(HATS) : "none",
+    hatc: pick(HATC),
+    freckles: rand() < 0.25 ? 1 : 0,
+    blush: rand() < 0.5 ? 1 : 0,
+    starclip: rand() < 0.2 ? 1 : 0,
+    earring: rand() < 0.2 ? 1 : 0,
+    stareye: eyewear === "none" && rand() < 0.15 ? 1 : 0,
+    antenna: rand() < 0.15 ? 1 : 0,
+  };
 }
 
 export interface Preset {
