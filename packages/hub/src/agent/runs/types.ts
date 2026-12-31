@@ -170,7 +170,11 @@ export interface AgentLoopOptions {
     >;
   stream: Pick<EventStream, "commit" | "deleteConversation" | "emitLive">;
   router: Pick<ToolRouter, "call">;
-  devices: (userId: UserId) => DeviceDirectory;
+  /**
+   * The devices a run for `userId` can target. With `bot` (multi-user S3), a recipient's run
+   * on someone else's shared bot also sees the devices it inherits through that bot only.
+   */
+  devices: (userId: UserId, bot?: Bot) => DeviceDirectory;
   provider: (bot: Bot, userId: UserId) => ResolvedModel | null;
   /** Resolve an explicit API backup brain for `bot` without mutating stored bot fields. */
   providerForBrain?: (

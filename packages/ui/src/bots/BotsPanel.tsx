@@ -4,8 +4,8 @@
  * five collapsible sections (Instructions and Personality, Brain, Security, Tools and Skills,
  * Avatar) and one Save.
  *
- * Everyone manages their own bots. A bot someone else shares is a read-only card, used from
- * Chat. Sharing a bot and choosing its skills stay gated appropriately per owner.
+ * Everyone manages their own bots and any bot owner may share their own non-host bots
+ * (multi-user S1 + S3). A bot someone else shares is a read-only card, used from Chat.
  *
  * The security logic lives in `BotConfig`: the access confirmation before a widening and the
  * sharing fieldset (OB-96 removed SB-11's untrusted-model tick). Widening
@@ -56,6 +56,11 @@ import {
   type ToolCatalogEntry,
 } from "./BotConfig.tsx";
 import type { BotReposClient } from "./BotRepos.tsx";
+import {
+  BotSharingPanel,
+  type SharePerson,
+  type SharingPatch,
+} from "./BotSharing.tsx";
 import { BOT_EDIT_REQUESTED, takeBotEditRequest } from "./bot-edit-request.ts";
 import { TosBanRiskDialog } from "./TosSharingWarning.tsx";
 
@@ -88,8 +93,10 @@ export interface BotsPanelProps {
   totp?: boolean;
   /** Whether the caller is the Hub owner. */
   owner: boolean;
-  /** The signed-in user, who may create bots and edit or delete their own. */
+  /** The signed-in user, who may create, edit, delete, and share their own bots. */
   userId?: UserId | undefined;
+  /** Alias for `userId` kept for multi-user S3 callers and tests. */
+  me?: UserId | undefined;
   /**
    * The caller's own devices: a folder may only be mounted on one of them (SB-02). The
    * panel itself is given them, so it renders without a live connection (the proof does).
@@ -140,6 +147,7 @@ export function BotsPanel({
   totp = false,
   owner,
   userId,
+  me,
   devices = [],
   initialBots,
   initialMembers,
@@ -151,10 +159,11 @@ export function BotsPanel({
 }: BotsPanelProps) {
   // DF-65: with sharing off a save leaves a bot's stored sharing exactly as it is.
   const sharing = useFeature("sharing");
-  const canCreate = owner || userId !== undefined;
+  const callerId = userId ?? me;
+  const canCreate = owner || callerId !== undefined;
   const isMine = useCallback(
-    (b: Bot) => (userId === undefined ? owner : b.userId === userId),
-    [owner, userId],
+    (b: Bot) => (callerId === undefined ? owner : b.userId === callerId),
+    [owner, callerId],
   );
   const [members, setMembers] = useState<readonly Member[] | undefined>(
     initialMembers,
@@ -203,6 +212,16 @@ export function BotsPanel({
   const [tosFallback, setTosFallback] = useState<{
     data: TosBanRiskErrorData;
     patch: BotPatch;
+  } | null>(null);
+  // Multi-user S3: the member's own bot whose sharing controls are open, and the people
+  // they may share it with.
+  const [sharingId, setSharingId] = useState<BotId>();
+  const [people, setPeople] = useState<readonly SharePerson[]>();
+  const [peopleError, setPeopleError] = useState(false);
+  const [shareTos, setShareTos] = useState<{
+    data: TosBanRiskErrorData;
+    botId: BotId;
+    patch: SharingPatch;
   } | null>(null);
   // DF-18/OB-40: "new", or the id of the bot whose card was opened; the config replaces the
   // list rather than opening inside a row.
@@ -340,6 +359,62 @@ export function BotsPanel({
 
   const current = bots?.find((b) => b.id === editing && isMine(b));
 
+  /** A member's own bot they may share: not full access and not their primary bot. */
+  const shareable = (b: Bot): boolean =>
+    sharing &&
+    !owner &&
+    callerId !== undefined &&
+    b.userId === callerId &&
+    b.sandbox.mode !== "host" &&
+    b.primary !== true;
+
+  const openSharing = (b: Bot) => {
+    setSharingId(b.id);
+    setPeopleError(false);
+    if (!client.request) {
+      setPeopleError(true);
+      return;
+    }
+    client.request("bot.shareTargets", {}).then(
+      (r) => setPeople(r.people),
+      () => setPeopleError(true),
+    );
+  };
+
+  const closeSharing = () => {
+    const id = sharingId;
+    setSharingId(undefined);
+    if (id !== undefined) document.getElementById(`bot-share-${id}`)?.focus();
+  };
+
+  const saveSharing = (
+    botId: BotId,
+    patch: SharingPatch,
+    acknowledge = false,
+  ) => {
+    guarded(`share:${botId}`, async () => {
+      try {
+        await client.botUpdate({
+          botId,
+          sharedWith: patch.sharedWith,
+          ...(patch.sharedWith.length > 0
+            ? { sharedDevices: patch.sharedDevices }
+            : {}),
+          ...(acknowledge ? { acknowledgeTosBanRisk: true } : {}),
+        });
+      } catch (err) {
+        const tosErr = parseTosBanRiskError(err);
+        if (tosErr) {
+          setShareTos({ data: tosErr, botId, patch });
+          return;
+        }
+        throw err;
+      }
+      closeSharing();
+      await load();
+    });
+  };
+
   const save = (patch: BotPatch) => {
     guarded(editing === "new" ? "create" : `edit:${editing}`, async () => {
       // Bot Settings never sends sandbox, allowedDevices, repos, or safetyPreset so saving
@@ -354,6 +429,9 @@ export function BotsPanel({
               sharedWith: patch.sharedWith,
               ownerCanRead: patch.ownerCanRead,
               sharedMemory: patch.sharedMemory,
+              ...(patch.sharedDevices !== undefined
+                ? { sharedDevices: patch.sharedDevices }
+                : {}),
             }
           : {}),
         instructions: patch.instructions,
@@ -419,6 +497,7 @@ export function BotsPanel({
             client={client}
             members={members}
             membersError={membersError}
+            devices={devices}
             skills={skills}
             {...(initialProviders === undefined
               ? providers.length > 0
@@ -489,13 +568,26 @@ export function BotsPanel({
             <ul className="flex flex-col gap-3">
               {bots.map((b) => (
                 <li key={b.id}>
-                  <BotCard
-                    bot={b}
-                    devices={devices}
-                    providers={providers}
-                    canEdit={isMine(b)}
-                    onOpen={(opener) => openConfig(b.id, opener)}
-                  />
+                  {sharingId === b.id ? (
+                    <BotSharingPanel
+                      bot={b}
+                      devices={devices}
+                      people={people}
+                      peopleError={peopleError}
+                      busy={busy !== undefined}
+                      onCancel={closeSharing}
+                      onSave={(patch) => saveSharing(b.id, patch)}
+                    />
+                  ) : (
+                    <BotCard
+                      bot={b}
+                      devices={devices}
+                      providers={providers}
+                      canEdit={isMine(b)}
+                      onOpen={(opener) => openConfig(b.id, opener)}
+                      onShare={shareable(b) ? () => openSharing(b) : undefined}
+                    />
+                  )}
                 </li>
               ))}
             </ul>
@@ -515,6 +607,18 @@ export function BotsPanel({
             const again = reauth;
             setReauth(undefined);
             if (ok) await again();
+          }}
+        />
+      ) : null}
+      {shareTos ? (
+        <TosBanRiskDialog
+          data={shareTos.data}
+          busy={busy !== undefined}
+          onCancel={() => setShareTos(null)}
+          onConfirm={() => {
+            const { botId, patch } = shareTos;
+            setShareTos(null);
+            saveSharing(botId, patch, true);
           }}
         />
       ) : null}

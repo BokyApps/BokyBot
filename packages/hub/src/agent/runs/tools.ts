@@ -213,7 +213,7 @@ export function prepareRunTools(params: {
   const { storage } = options;
   const { hubTools, catalogue, presetTools, actsOn } = tools;
 
-  const directory = options.devices(userId);
+  const directory = options.devices(userId, bot);
   const dynamicHubTools = options.hubToolsFor?.(userId, bot) ?? [];
   const runHubTools = new Map(hubTools);
   for (const tool of dynamicHubTools) {

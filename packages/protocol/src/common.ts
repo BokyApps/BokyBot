@@ -185,6 +185,7 @@ export const TrustSource = z.enum([
   "memory",
   "node_info",
   "other_user",
+  "shared_bot",
 ]);
 export type TrustSource = z.infer<typeof TrustSource>;
 

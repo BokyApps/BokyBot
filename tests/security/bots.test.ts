@@ -1,6 +1,7 @@
 /**
- * H-20 abuse cases. Every enabled user manages their own bots; only the Hub owner's primary bot
- * reaches Hub settings. The user comes from the connection, never from a parameter (INV-03).
+ * H-20 abuse cases. Every enabled user manages their own bots and may share their own
+ * non-host bots peer-to-peer (multi-user S1 + S3); only the Hub owner's primary bot reaches
+ * Hub settings. The user comes from the connection, never from a parameter (INV-03).
  * A member can't change, delete or share their way into anyone else's bot, or delete other
  * people's conversations; nobody puts a device or provider on a bot that isn't theirs to reach.
  * No error echoes the value it refused.
@@ -86,6 +87,15 @@ test("a member can't change, share or delete the owner's bots, and each stays as
     });
     expect(h.storage.bots.get(h.alice.user.id, botId as never)).toEqual(before);
   }
+  // Bob may share his own bot, but never with himself.
+  const selfShare = await h.failure(
+    h.call(h.bob.user.id, "bot.update", {
+      botId: h.bob.bot.id,
+      visibility: "shared",
+      sharedWith: [h.bob.user.id],
+    }),
+  );
+  expect(selfShare.code).toBe(ErrorCode.InvalidParams);
 });
 
 test("a member's answer is the same for a bot that exists and one that doesn't", async () => {

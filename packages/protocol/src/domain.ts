@@ -847,6 +847,14 @@ export const Bot = z.object({
   visibility: z.enum(["personal", "shared"]).default("personal"),
   /** D-06: explicit grants; redacted for members. Visibility alone grants nothing. */
   sharedWith: z.array(UserId).max(LIMITS.list).optional(),
+  /**
+   * Which of the owner's own devices the people a shared bot is shared with inherit through
+   * it, always inside the bot's sandbox (never `host`). Absent or `null`: every owner-owned
+   * device in `allowedDevices`; `[]`: none. Inherited devices are reachable only inside this
+   * bot's runs, never listed or attachable elsewhere. On a recipient's view it holds the
+   * resolved device ids the bot can reach for them.
+   */
+  sharedDevices: z.array(DeviceId).max(LIMITS.list).nullable().optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
   archivedAt: Timestamp.optional(),

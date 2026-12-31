@@ -54,6 +54,11 @@ export interface BotCardProps {
   /** The caller's own bot: the card is a button that opens the config. Otherwise read-only. */
   canEdit: boolean;
   onOpen: (opener: HTMLElement) => void;
+  /**
+   * Multi-user S3: a member's own bot that can be shared (not full access, not their
+   * primary bot) gets a Share button that opens the sharing controls.
+   */
+  onShare?: ((opener: HTMLElement) => void) | undefined;
 }
 
 export function BotCard({
@@ -62,6 +67,7 @@ export function BotCard({
   providers,
   canEdit,
   onOpen,
+  onShare,
 }: BotCardProps) {
   const personality = bot.personality;
   const disabled =
@@ -174,6 +180,25 @@ export function BotCard({
     return (
       <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-4">
         {body}
+        {onShare ? (
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              id={`bot-share-${bot.id}`}
+              className="min-h-11 rounded-card border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-surface-2"
+              onClick={(e) => onShare(e.currentTarget)}
+            >
+              Share
+            </button>
+            <span className="text-sm text-muted">
+              {isBotShared(bot)
+                ? `Shared with ${bot.sharedWith?.length ?? 0} ${
+                    bot.sharedWith?.length === 1 ? "person" : "people"
+                  }`
+                : "Only you use this bot"}
+            </span>
+          </div>
+        ) : null}
       </div>
     );
 

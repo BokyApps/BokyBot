@@ -1326,6 +1326,12 @@ export const BotFields = z.object({
   /** Replace the chosen Hub users; empty revokes every grant (D-06). */
   sharedWith: z.array(UserId).max(LIMITS.list).optional(),
   /**
+   * Which of the owner's own devices recipients inherit through the shared bot, inside its
+   * sandbox. `null` (or never set) inherits every owner-owned device in `allowedDevices`;
+   * `[]` inherits none; otherwise a subset of `allowedDevices` the owner owns.
+   */
+  sharedDevices: z.array(DeviceId).max(LIMITS.list).nullable().optional(),
+  /**
    * A shared bot's owner may read the conversations other users hold with it, from the
    * moment this turns on (decisions.md 2026-10-09). Off by default; turning it off, or
    * unsharing the bot, ends it, and turning it on again starts a new window.
@@ -2974,6 +2980,18 @@ export const ClientToHub = {
    * `ownerReadSince` is set: those active since then, newest first. NotFound for a bot that
    * isn't the caller's, isn't shared or hasn't the setting on (alike).
    */
+  /**
+   * Multi-user S3: the people the caller may share a bot they own with — every other enabled
+   * Hub user, by display name only (no roles, sign-in names or account state).
+   */
+  "bot.shareTargets": request(
+    z.object({}),
+    z.object({
+      people: z
+        .array(z.object({ userId: UserId, displayName: Name }))
+        .max(LIMITS.list),
+    }),
+  ),
   "bot.memberConversations": request(
     z.object({ botId: BotId }),
     z.object({ conversations: z.array(Conversation).max(200) }),

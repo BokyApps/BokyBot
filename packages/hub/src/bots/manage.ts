@@ -62,6 +62,7 @@ import type { Storage } from "../storage/index.ts";
 import { widerRepoPermission } from "../storage/permission-grants.ts";
 import type { Emit, EventStream } from "../stream/event-stream.ts";
 import { effectiveBrainId } from "./brain.ts";
+import { recipientBotView } from "./inherited-devices.ts";
 import { BOT_AUTHORING_TOOLS } from "./tools.ts";
 
 export const MAX_BOTS = 64;
@@ -77,6 +78,26 @@ const ACCESS_LABEL: Record<BotSandbox["mode"], string> = {
 
 const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
 const invalid = (m: string) => new RpcError(ErrorCode.InvalidParams, m);
+
+/**
+ * S3 peer-to-peer sharing: the `bot.update` fields any bot owner (not only the Hub owner)
+ * may send for their own bot. Everything else about a bot stays the Hub owner's (H-20).
+ */
+const PEER_SHARING_FIELDS: ReadonlySet<string> = new Set([
+  "visibility",
+  "sharedWith",
+  "sharedDevices",
+  "acknowledgeTosBanRisk",
+]);
+
+/** The audit form of a bot's inherited-device scope (bounded to fit an audit row). */
+const shareScopeDetail = (bot: Pick<Bot, "sharedDevices">) =>
+  bot.sharedDevices
+    ? {
+        sharedDevices: bot.sharedDevices.slice(0, 32),
+        sharedDeviceCount: bot.sharedDevices.length,
+      }
+    : { sharedDevices: "inherit" as const };
 const pathsOf = (s: BotSandbox): SandboxPath[] =>
   s.mode === "scoped" ? s.paths : [];
 
@@ -480,6 +501,26 @@ export function createBotManager(options: BotManagerOptions): {
     ) {
       throw invalid("allowedDevices: not a device you can reach");
     }
+    if (f.sharedDevices) {
+      // S3: only devices the bot's owner owns and the bot may already use can be shared.
+      const allowed = f.allowedDevices ?? current?.allowedDevices ?? [];
+      const refused = added(f.sharedDevices, current?.sharedDevices ?? []).some(
+        (id) => {
+          const d = storage.devices.get(userId, id as DeviceId);
+          return (
+            !d ||
+            d.userId !== userId ||
+            d.revokedAt !== undefined ||
+            (allowed !== "all" && !allowed.includes(id))
+          );
+        },
+      );
+      if (refused) {
+        throw invalid(
+          "sharedDevices: choose devices you own that this bot already uses",
+        );
+      }
+    }
     if (f.repos !== undefined) normalizeRepos(userId, f.repos);
     const sameModel =
       f.model !== undefined &&
@@ -495,12 +536,6 @@ export function createBotManager(options: BotManagerOptions): {
       f.sharedWith !== undefined
         ? f.sharedWith.length > 0
         : (f.visibility ?? current?.visibility ?? "personal") === "shared";
-    if (willShare && !options.isOwner(userId)) {
-      throw new RpcError(
-        ErrorCode.Forbidden,
-        "only the Hub owner can share bots",
-      );
-    }
     if (
       f.sharedWith?.some((id) => {
         const u = storage.users.get(id);
@@ -715,8 +750,10 @@ export function createBotManager(options: BotManagerOptions): {
   const introduce = (bot: Bot): void => {
     stream.commit((emit) => {
       const at = now();
-      for (const user of storage.users.list(bot.userId)) {
-        if (!bot.sharedWith?.includes(user.id) || user.disabled) continue;
+      // S3: a member's bot is introduced to its recipients too, not only the Hub owner's.
+      for (const id of new Set(bot.sharedWith ?? [])) {
+        const user = storage.users.get(id);
+        if (!user || user.disabled) continue;
         if (
           storage.conversations
             .list(user.id, { limit: 1000 })
@@ -734,14 +771,28 @@ export function createBotManager(options: BotManagerOptions): {
     bot: Bot,
     before: readonly UserId[],
     at: number,
+    previous?: Pick<Bot, "sharedDevices">,
   ): void => {
     const after = bot.sharedWith ?? [];
+    const scope = shareScopeDetail(bot);
     for (const target of new Set([...before, ...after])) {
       if (before.includes(target) === after.includes(target)) continue;
       auditDone(userId, at, {
         botId: bot.id,
         kind: after.includes(target) ? "bot.shared" : "bot.unshared",
-        detail: { targetUserId: target },
+        detail: { targetUserId: target, ...scope },
+      });
+    }
+    if (
+      previous !== undefined &&
+      after.length > 0 &&
+      JSON.stringify(previous.sharedDevices ?? null) !==
+        JSON.stringify(bot.sharedDevices ?? null)
+    ) {
+      auditDone(userId, at, {
+        botId: bot.id,
+        kind: "bot.share_scope_changed",
+        detail: { recipientCount: after.length, ...scope },
       });
     }
   };
@@ -1229,7 +1280,7 @@ export function createBotManager(options: BotManagerOptions): {
             ...own,
             ...visible
               .filter((b) => b.userId !== userId)
-              .map((b) => ({ ...b, sharedWith: [] })),
+              .map((b) => recipientBotView(storage.devices, userId, b)),
           ];
           const pos = new Map(
             storage.bots.order(userId).map((id, i) => [id as string, i]),
@@ -1238,6 +1289,13 @@ export function createBotManager(options: BotManagerOptions): {
           return {
             bots: listed.sort((a, b) => at(a) - at(b)),
             ...(primary ? { primaryBotId: primary.id } : {}),
+          };
+        },
+
+        "bot.shareTargets": (conn: ClientConnection) => {
+          const userId = conn.identity.userId;
+          return {
+            people: storage.users.shareTargets(userId).slice(0, LIMITS.list),
           };
         },
 
@@ -1530,6 +1588,9 @@ export function createBotManager(options: BotManagerOptions): {
               ...(repos?.length ? { repos } : {}),
               visibility: p.sharedWith?.length ? "shared" : "personal",
               sharedWith: [...new Set(p.sharedWith ?? [])],
+              ...(p.sharedDevices
+                ? { sharedDevices: [...new Set(p.sharedDevices)] }
+                : {}),
               ...(p.ownerCanRead ? { ownerReadSince: at } : {}),
               ...(p.sharedMemory ? { sharedMemory: true as const } : {}),
               ...(p.safetyPreset ? { safetyPreset: p.safetyPreset } : {}),
@@ -1696,6 +1757,12 @@ export function createBotManager(options: BotManagerOptions): {
           ) {
             throw invalid("sharedWith: choose who can use this bot");
           }
+          if (rest.sharedDevices !== undefined) {
+            patch.sharedDevices =
+              rest.sharedDevices === null
+                ? null
+                : [...new Set(rest.sharedDevices)];
+          }
           if (rest.modelPresetId !== undefined) patch.model = null;
           else if (rest.model !== undefined) patch.modelPresetId = null;
           if (choice) {
@@ -1744,6 +1811,7 @@ export function createBotManager(options: BotManagerOptions): {
               "sandbox",
               "safetyPreset",
               "proactive",
+              "sharedDevices",
             ].some((k) => patch[k] !== undefined);
           const removedGrantRepos: BotRepoAccess[] = [];
           const bot = stream.commit((emit) => {
@@ -1756,7 +1824,13 @@ export function createBotManager(options: BotManagerOptions): {
               storage.runtimeSettings.setEnabled(choice.enable, true);
             if (backup?.enable)
               storage.runtimeSettings.setEnabled(backup.enable, true);
-            auditShares(userId, b, current.sharedWith ?? [], b.updatedAt);
+            auditShares(
+              userId,
+              b,
+              current.sharedWith ?? [],
+              b.updatedAt,
+              current,
+            );
             if (tosRiskAck) {
               auditDone(userId, b.updatedAt, {
                 botId: b.id,

@@ -39,6 +39,11 @@ import {
   isRunExternallyTainted,
 } from "../agent/provenance.ts";
 import type { ClientIdentity } from "../auth.ts";
+import {
+  inheritedDevice,
+  inheritedDeviceScope,
+  narrowerInheritedScope,
+} from "../bots/inherited-devices.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
@@ -62,6 +67,7 @@ import {
 } from "../vault-items/names.ts";
 import {
   isOwnerRequest,
+  NON_OWNER_MODE_CEILING,
   resolveEffectiveApprovalMode,
   stricterMode,
 } from "./effective-mode.ts";
@@ -555,9 +561,30 @@ export function createApprovals(options: ApprovalsOptions) {
     return cancelled;
   };
 
+  // S3: a device the caller reaches only because the bot is someone else's shared bot that
+  // inherits it, re-derived from the live bot so unsharing takes effect immediately.
+  const inheritedFor = (
+    call: CallToAuthorize,
+    deviceId: DeviceId,
+  ): Device | null => {
+    if (call.bot.userId === call.userId) return null;
+    const live = storage.bots.getVisible(call.userId, call.bot.id);
+    if (!live) return null;
+    const scope = narrowerInheritedScope(
+      inheritedDeviceScope(storage.devices, call.userId, {
+        ...live,
+        allowedDevices: call.bot.allowedDevices,
+      }),
+      inheritedDeviceScope(storage.devices, call.userId, live),
+    );
+    return inheritedDevice(storage.devices, call.userId, scope, deviceId);
+  };
+
   const reachable = (call: CallToAuthorize): Device | "unreachable" | null => {
     if (call.deviceId === undefined) return null;
-    const device = storage.devices.getAccessible(call.userId, call.deviceId);
+    const device =
+      storage.devices.getAccessible(call.userId, call.deviceId) ??
+      inheritedFor(call, call.deviceId);
     if (!device) return "unreachable";
     const allowed = call.bot.allowedDevices;
     if (allowed === "all" || allowed.includes(device.id)) {
@@ -693,19 +720,20 @@ export function createApprovals(options: ApprovalsOptions) {
       botConfigChange: call.botConfigChange,
     });
     const crossUser = device !== null && device.userId !== call.userId;
-    const rawMode: ApprovalMode = crossUser
-      ? stricterMode(modeOf(device.userId), modeOf(call.userId))
-      : resolveEffectiveApprovalMode(storage, {
-          userId: call.userId,
-          bot,
-          deviceId: device?.id ?? null,
-          devicePolicy: device?.policy,
-          ownerRequest,
-          tool: call.tool.name,
-        });
-    const mode: ApprovalMode = crossUser
-      ? stricterMode(rawMode, "auto")
-      : rawMode;
+    // S3: caller, bot owner and device owner each get a say; a cross-user call is never Yolo.
+    const rawMode: ApprovalMode = resolveEffectiveApprovalMode(storage, {
+      userId: call.userId,
+      bot,
+      deviceId: device?.id ?? null,
+      devicePolicy: device?.policy,
+      ...(device ? { deviceOwnerId: device.userId } : {}),
+      ownerRequest,
+      tool: call.tool.name,
+    });
+    const mode: ApprovalMode =
+      crossUser || bot.userId !== call.userId
+        ? stricterMode(rawMode, NON_OWNER_MODE_CEILING)
+        : rawMode;
     const policy = device?.policy ?? approvalPolicy(mode);
     const tainted = call.tainted && call.botConfigChange !== "trusted";
     let effective = approvalPolicy(mode);
@@ -1374,7 +1402,17 @@ export function createApprovals(options: ApprovalsOptions) {
             (call.tool.name === "terminal_send" && terminalLine !== undefined
               ? `${call.tool.name} (${call.risk}) on ${where}: ${terminalLine}`
               : `${call.tool.name} (${call.risk}) on ${where}`));
-    const rawSummary = `${baseSummary}${held}`;
+    // S3: the device owner deciding someone else's call sees who asked and through which bot.
+    const requesterName = (
+      storage.users.get(userId)?.displayName ?? "another Hub user"
+    ).slice(0, 64);
+    const requester =
+      decider !== userId
+        ? `From ${requesterName} via ${
+            call.bot.userId === userId ? "their bot" : "the shared bot"
+          } "${call.bot.name}": `
+        : "";
+    const rawSummary = `${requester}${baseSummary}${held}`;
     const summary =
       rawSummary.length > 2000 ? `${rawSummary.slice(0, 1999)}…` : rawSummary;
 

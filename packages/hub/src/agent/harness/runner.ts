@@ -402,7 +402,8 @@ export async function executeRuntime(
         historyAudioRouting,
       );
   markTainted(delegation ? delegation.taint : (past?.taint ?? []));
-  if (bot.userId !== userId) markTainted(["other_user"]);
+  // S3: a run on someone else's shared bot is always externally tainted.
+  if (bot.userId !== userId) markTainted(["other_user", "shared_bot"]);
   const lastUser = past
     ? past.messages.findLastIndex((m) => m.role === "user")
     : -1;

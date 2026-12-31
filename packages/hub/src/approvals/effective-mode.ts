@@ -72,7 +72,18 @@ export function isOwnerRequest(input: {
   );
 }
 
-/** Effective approval mode for `bot` on `deviceId` (null = Hub tool) for `userId`. */
+/**
+ * The ceiling on any call that is not the owner's own direct request (multi-user S3): never
+ * Yolo. A cross-user shared bot run, a call on someone else's device, an email run or an
+ * external-app run asks at least as an Auto run does, or Paranoid if any party is.
+ */
+export const NON_OWNER_MODE_CEILING: ApprovalMode = "auto";
+
+/**
+ * Effective approval mode for `bot` on `deviceId` (null = Hub tool) for `userId`. When the
+ * call isn't the owner's own request it is the strictest of the caller's, the bot owner's
+ * and the device owner's modes, clamped to never be Yolo.
+ */
 export function resolveEffectiveApprovalMode(
   storage: ModeStorage,
   input: {
@@ -80,6 +91,8 @@ export function resolveEffectiveApprovalMode(
     bot: Pick<Bot, "id" | "sandbox"> & Partial<Pick<Bot, "userId">>;
     deviceId: DeviceId | null;
     devicePolicy?: DevicePolicy | undefined;
+    /** The target device's owner, when known; they are a party to a cross-user call. */
+    deviceOwnerId?: UserId | undefined;
     ownerRequest: boolean;
     tool?: string | undefined;
   },
@@ -98,7 +111,13 @@ export function resolveEffectiveApprovalMode(
     if (input.bot.userId !== undefined && input.bot.userId !== input.userId) {
       mode = stricterMode(mode, defaultModeOf(storage, input.bot.userId));
     }
-    return mode;
+    if (
+      input.deviceOwnerId !== undefined &&
+      input.deviceOwnerId !== input.userId
+    ) {
+      mode = stricterMode(mode, defaultModeOf(storage, input.deviceOwnerId));
+    }
+    return stricterMode(mode, NON_OWNER_MODE_CEILING);
   }
   // Hub config changes and `vault_ssh` (leaves local sandbox to remote hosts) never inherit sandbox Yolo.
   const leavesSandbox =

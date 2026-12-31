@@ -140,6 +140,25 @@ export function pathSummary(
     .join(", ");
 }
 
+/**
+ * Where a shared bot may act on the devices the people it is shared with inherit (multi-user
+ * S3), as the owner reads it: never wider than the bot's own sandbox.
+ */
+export function sandboxScopeSummary(
+  sandbox: BotSandbox,
+  devices: readonly Device[],
+): string {
+  if (sandbox.mode === "scoped") {
+    return sandbox.paths.length > 0
+      ? `only inside ${pathSummary(sandbox.paths, devices)}`
+      : "only inside its own sandbox folder";
+  }
+  if (sandbox.mode === "sandboxed") {
+    return "only inside its own sandbox, with none of the device's folders";
+  }
+  return "nowhere: a bot with full access can't be shared";
+}
+
 export interface BotAccessProps {
   client?: Pick<HubClient, "request"> | undefined;
   /** The bot's sandbox as the form holds it. */

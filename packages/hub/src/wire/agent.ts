@@ -49,6 +49,7 @@ import {
   configTools,
 } from "../bots/config-tools.ts";
 import { createBotManager } from "../bots/index.ts";
+import { inheritedDeviceScope } from "../bots/inherited-devices.ts";
 import { MCP_NAME } from "../bots/manage.ts";
 import { botTools } from "../bots/tools.ts";
 import { bridgeTools } from "../bridge/index.ts";
@@ -890,7 +891,11 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     storage,
     stream,
     router: nodes.router,
-    devices: (userId) => nodes.deviceDirectory(userId),
+    devices: (userId, bot) =>
+      nodes.deviceDirectory(
+        userId,
+        bot ? inheritedDeviceScope(storage.devices, userId, bot) : null,
+      ),
     provider: modelFor,
     providerForBrain: (bot, userId, brain) =>
       providers.resolveBrainModel(userId, bot, brain),

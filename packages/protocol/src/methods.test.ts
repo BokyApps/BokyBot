@@ -1341,6 +1341,10 @@ const samples: Record<
       params: { botIds: [f.ids.boss] },
       result: { botIds: [f.ids.boss] },
     },
+    "bot.shareTargets": {
+      params: {},
+      result: { people: [{ userId: f.ids.member, displayName: "Sam" }] },
+    },
     "bot.memberConversations": {
       params: { botId: f.ids.boss },
       result: { conversations: [f.conversation] },
