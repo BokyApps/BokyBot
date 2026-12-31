@@ -140,7 +140,7 @@ describe("OB-21: wiki abuse cases", () => {
     );
   });
 
-  test("someone else's bot, used by a user it was shared with, can't read or write that user's wiki, nor its owner's", async () => {
+  test("a shared bot reads and writes the wiki of the person using it, and nothing of its owner's", async () => {
     const w = await setup();
     await w.write.run(
       {
@@ -150,24 +150,47 @@ describe("OB-21: wiki abuse cases", () => {
       },
       ctx("usr_owner"),
     );
-    const shared = ctx("usr_guest", "usr_owner");
-    for (const t of [w.search, w.read, w.write, w.ingest]) {
-      expect(t.offeredTo?.(shared.userId, shared.bot)).toBe(false);
-      expect(t.offeredTo?.("usr_owner" as UserId, shared.bot)).toBe(true);
-    }
-    const out = await w.read.run({ page: "secret-plans" }, shared);
-    expect(out.error?.code).toBe("not_your_bot");
-    expect(out.output).not.toContain("surprise");
-    expect(
-      (await w.write.run({ title: "x", summary: "", content: "x" }, shared))
-        .error?.code,
-    ).toBe("not_your_bot");
-    // And one user's wiki is never another's: the guest's own bot finds the guest's pages,
-    // never the owner's (the Hub's public BokyBot pages are the only ones it shares).
-    const guest = (await w.search.run({ query: "secret" }, ctx("usr_guest")))
+    const ownersIndex = (await w.read.run({ page: "index" }, ctx("usr_owner")))
       .output;
-    expect(guest).not.toContain("[[secret-plans]]");
-    expect(guest).not.toContain("surprise");
+    const shared = ctx("usr_guest", "usr_owner");
+
+    // Nothing of the owner's is readable, searchable or listed.
+    const out = await w.read.run({ page: "secret-plans" }, shared);
+    expect(out.status).toBe("error");
+    expect(out.output).not.toContain("surprise");
+    for (const page of ["index", "log"])
+      expect((await w.read.run({ page }, shared)).output).not.toContain(
+        "secret-plans",
+      );
+    const found = (await w.search.run({ query: "secret" }, shared)).output;
+    expect(found).not.toContain("[[secret-plans]]");
+    expect(found).not.toContain("surprise");
+
+    // A write under the same name lands in the guest's wiki and leaves the owner's page alone.
+    const wrote = await w.write.run(
+      {
+        page: "secret-plans",
+        title: "Secret plans",
+        summary: "",
+        content: "# Secret plans\n\nguest notes",
+      },
+      shared,
+    );
+    expect(wrote.status).toBe("ok");
+    const kept = await w.ingest.run(
+      { title: "Guest source", text: "guest source text" },
+      shared,
+    );
+    expect(kept.status).toBe("ok");
+    expect(
+      (await w.read.run({ page: "secret-plans" }, ctx("usr_guest"))).output,
+    ).toContain("guest notes");
+    const owners = await w.read.run({ page: "secret-plans" }, ctx("usr_owner"));
+    expect(owners.output).toContain("surprise party");
+    expect(owners.output).not.toContain("guest notes");
+    expect((await w.read.run({ page: "index" }, ctx("usr_owner"))).output).toBe(
+      ownersIndex,
+    );
   });
 
   test("hidden characters are stripped before a page is kept", async () => {

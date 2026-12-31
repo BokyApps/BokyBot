@@ -33,7 +33,7 @@ import {
   NO_AUDIO_INPUT,
   STDIO_AUDIO_INPUT,
 } from "../providers/audio.ts";
-import { accountDirs } from "./account-home.ts";
+import { accountDirs, checkedAccountHome } from "./account-home.ts";
 import { type AcpSpawn, type AcpTransport, acpSpawn } from "./acp.ts";
 import {
   ACP_AUTH_REQUIRED,
@@ -106,6 +106,7 @@ export const ANTIGRAVITY_CLIENT_INFO = Object.freeze({
   title: "BokyBot",
   version: "0.0.1",
 });
+/** The Hub owner's first account. Every other user signs in to their own `a-…` account. */
 export const ANTIGRAVITY_ACCOUNT = "default";
 export const ANTIGRAVITY_SIGN_IN_REQUIRED =
   "Sign in to Antigravity in Settings before you continue.";
@@ -148,10 +149,8 @@ export function antigravityRunRefusal(
     "ownerOnly" | "personTyped" | "servedProxy" | "accountId"
   >,
 ): string | null {
-  if ((spec.accountId ?? ANTIGRAVITY_ACCOUNT) !== ANTIGRAVITY_ACCOUNT)
-    return "Antigravity uses the Hub's one Antigravity account only";
   if (spec.ownerOnly !== true)
-    return "Antigravity serves only the Hub owner's own bots, not one owned by or shared with another user";
+    return "Antigravity serves only its account owner's own bots, not one owned by or shared with another user";
   if (spec.servedProxy === true)
     return "Antigravity cannot be served as an OpenAI-compatible model proxy; it must run its own official agent loop";
   return null;
@@ -1347,7 +1346,10 @@ export interface AntigravityRuntimeOptions {
   env: Readonly<Record<string, string | undefined>>;
   detect(): Promise<RuntimeInstall>;
   enabled(): boolean;
-  ownerOnly(botId: BotId): boolean;
+  /** The bot's owner is the user who owns this account. */
+  ownerOnly(botId: BotId, accountId?: string): boolean;
+  /** Absent: only the `default` account exists. */
+  accountExists?(accountId: string): boolean;
   logger: Pick<Logger, "warn">;
   spawn?: AcpSpawn;
   bwrap?: () => Promise<string | undefined>;
@@ -1588,18 +1590,32 @@ export function antigravityRuntime(
     });
   };
 
+  /** The account's own folders, refusing an unknown account or a home that was moved. */
+  async function readyAccount(accountId: string) {
+    if (
+      accountId !== ANTIGRAVITY_ACCOUNT &&
+      !options.accountExists?.(accountId)
+    )
+      throw new RuntimeRefused("This account is not ready: account not found");
+    await checkedAccountHome(options.dataDir, "antigravity", accountId).catch(
+      () => {
+        throw new RuntimeRefused(
+          "This account is not ready: account home unavailable",
+        );
+      },
+    );
+    return accountDirs(options.dataDir, "antigravity", accountId);
+  }
+
   async function probeModels(accountId: string): Promise<RuntimeModel[]> {
     const existing = probing.get(accountId);
     if (existing) return existing;
     let run: Promise<RuntimeModel[]> | undefined;
     run = (async (): Promise<RuntimeModel[]> => {
       const install = await options.detect();
-      if (
-        !verifiedAntigravityInstall(install) ||
-        accountId !== ANTIGRAVITY_ACCOUNT
-      )
-        return [];
-      const dirs = accountDirs(options.dataDir, "antigravity", accountId);
+      if (!verifiedAntigravityInstall(install)) return [];
+      const dirs = await readyAccount(accountId).catch(() => undefined);
+      if (!dirs) return [];
       if (!(await antigravitySignedIn(dirs.home))) return [];
       const coordinator = getAccountCoordinator(dirs.home);
       try {
@@ -1760,18 +1776,15 @@ export function antigravityRuntime(
   async function openSession(spec: SessionSpec): Promise<RuntimeSession> {
     const refused = antigravityRunRefusal(spec);
     if (refused) throw new RuntimeRefused(refused);
-    const dirs = accountDirs(
-      options.dataDir,
-      "antigravity",
-      ANTIGRAVITY_ACCOUNT,
-    );
+    const accountId = spec.accountId ?? ANTIGRAVITY_ACCOUNT;
+    const dirs = await readyAccount(accountId);
     if (!options.enabled())
       throw new RuntimeRefused(
         "Antigravity is off on this Hub; the Hub admin can turn it on in Settings",
       );
-    if (!options.ownerOnly(spec.botId))
+    if (!options.ownerOnly(spec.botId, accountId))
       throw new RuntimeRefused(
-        "Antigravity serves only the Hub owner's own bots, not one owned by or shared with another user",
+        "Antigravity serves only its account owner's own bots, not one owned by or shared with another user",
       );
     const install = await options.detect();
     if (!install.path || install.status !== "managed")
@@ -1888,7 +1901,7 @@ export function antigravityRuntime(
         offeredModels,
         reasoningByModel,
       );
-      if (list.length) catalogs.set(ANTIGRAVITY_ACCOUNT, list);
+      if (list.length) catalogs.set(accountId, list);
     };
 
     const connectRpc = (t: AcpTransport) =>
@@ -2773,16 +2786,12 @@ export function antigravityRuntime(
         ? cached.map((m) => ({ ...m, reasoning: [...m.reasoning] }))
         : [];
     },
-    usage: async () => {
+    usage: async (accountId = ANTIGRAVITY_ACCOUNT) => {
       const startedAt = now();
       const timeoutMs = options.usageTimeoutMs ?? ANTIGRAVITY_USAGE_TIMEOUT_MS;
       const install = await options.detect();
       if (!verifiedAntigravityInstall(install)) return null;
-      const dirs = accountDirs(
-        options.dataDir,
-        "antigravity",
-        ANTIGRAVITY_ACCOUNT,
-      );
+      const dirs = await readyAccount(accountId);
       const staleFallback = async () => {
         const cached = await cachedAntigravityUsage(dirs.home, { now });
         return cached ? { windows: cached } : null;
@@ -2811,11 +2820,11 @@ export function antigravityRuntime(
     },
     // Empirically verified: Antigravity ACP ships native `search_web`.
     nativeWebSearch: true,
-    audioInput: async () => {
+    audioInput: async (_model, accountId = ANTIGRAVITY_ACCOUNT) => {
       if (probedTakesAudio === undefined) {
         if (!options.enabled()) return NO_AUDIO_INPUT;
         // Fail closed until ACP `initialize` actually advertises `promptCapabilities.audio: true`.
-        await probeModels(ANTIGRAVITY_ACCOUNT).catch(() => []);
+        await probeModels(accountId).catch(() => []);
       }
       return probedTakesAudio === true ? STDIO_AUDIO_INPUT : NO_AUDIO_INPUT;
     },

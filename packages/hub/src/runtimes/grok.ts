@@ -108,7 +108,8 @@ export interface GrokRuntimeOptions {
   detect(): Promise<RuntimeInstall>;
   accountExists?(accountId: string): boolean;
   enabled(): boolean;
-  ownerOnly(botId: BotId): boolean;
+  /** The bot's owner is the user who owns this account. */
+  ownerOnly(botId: BotId, accountId?: string): boolean;
   logger: Pick<Logger, "warn">;
   listModels?: typeof run;
   acp?: Pick<AcpRuntimeOptions, "spawn" | "bwrap" | "setupMs">;

@@ -128,7 +128,7 @@ test("only chosen members can chat, using the owner's private model without rece
       botId: bot.id,
       instructions: "attack",
     }),
-  ).rejects.toMatchObject({ code: ErrorCode.Forbidden });
+  ).rejects.toMatchObject({ code: ErrorCode.NotFound });
   expect(
     h.providers.resolveRef(h.member.user.id, {
       providerId: h.owner.provider.id,

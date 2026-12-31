@@ -64,6 +64,7 @@ import {
   createStoredSweep,
   type StoredSweep,
 } from "../quarantine/index.ts";
+import { isHubOwnersAccount } from "../runtimes/account-access.ts";
 import { harnessNotReady } from "../runtimes/brains.ts";
 import { botWorkspace } from "../runtimes/folders.ts";
 import { harnessEnv } from "../runtimes/scan.ts";
@@ -189,7 +190,12 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     now,
     ...(deps.harnessRun ? { run: deps.harnessRun } : {}),
     binary: async (id) => await deps.runtimes().runtimeManager.managed(id),
-    accounts: (id) => storage.runtimeAccounts.list(id).map((a) => a.id),
+    // The judge is Hub-wide, so it runs only on the Hub owner's accounts.
+    accounts: (id) =>
+      storage.runtimeAccounts
+        .list(id)
+        .map((a) => a.id)
+        .filter((accountId) => isHubOwnersAccount(storage, id, accountId)),
     onAccountBroken: () => deps.runtimes().harnesses?.invalidate?.(),
     enabled: (id) => storage.runtimeSettings.enabled(id),
     env: (id, accountId) => {
@@ -209,9 +215,9 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
         : base;
     },
     accountExists: (id, accountId) =>
-      accountId === "default" ||
-      storage.runtimeAccounts.get(id, accountId) !== undefined,
+      isHubOwnersAccount(storage, id, accountId),
     accountReady: async (id, accountId) => {
+      if (!isHubOwnersAccount(storage, id, accountId)) return false;
       const harnesses = deps.runtimes().harnesses;
       if (!harnesses) return true;
       const row = (await harnesses.scan()).find((h) => h.id === id);

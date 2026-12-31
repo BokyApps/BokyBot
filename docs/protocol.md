@@ -674,13 +674,13 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `modelPreset.remove` | request | `{ modelPresetId }` → `{ removed }`: false for an unknown or someone else's id. A bot pointing at it fails closed at run time, rather than the delete being blocked |
 | `model.trust.list` | request | Deprecated (OB-96, 2026-11-27): model trust is removed and every brain or model the owner adds is trusted. `{}` → `{ trusted: [] }`, always empty; kept for older clients |
 | `model.trust.set` | request | Deprecated (OB-96): `{ trusted }` → `{ trusted: [] }`; stores nothing, audits nothing, needs no step-up. Kept for older clients |
-| `tool.catalog` | request | `{}` → `{ tools: [{ name, summary }] }` (OB-41): every tool a bot may enable, sorted by name, each with a one-line summary (≤200 characters, control characters stripped) from the tool's own catalogue description. Hub owner only (Forbidden for a member, before any lookup): the Tools checklist in Settings > Bots reads it |
+| `tool.catalog` | request | `{}` → `{ tools: [{ name, summary }] }` (OB-41): every tool a bot may enable, sorted by name, each with a one-line summary (≤200 characters, control characters stripped) from the tool's own catalogue description. Any enabled user; a member's answer leaves out the Hub settings and recipe tools, which only the Hub owner's primary bot has. The Tools checklist in Settings > Bots reads it |
 | `bot.setModel` | request | `{ botId, model: { providerId, model }, acceptUntrustedModel? }` → `{ bot }`. Bot owner only. Clears any named model, since an inline model replaces it. A model change stores a `brain` divider in the caller's conversations with the bot (OB-62). `acceptUntrustedModel` is deprecated and ignored (OB-96: any model the owner adds is trusted) |
 | `bot.list` | request | `{}` → `{ bots: Bot[], primaryBotId? }`: the caller's own bots, then bots other users share; never archived ones (H-20). Then sorted by the caller's `bot.reorder` order, when they set one (OB-86). `primaryBotId` is the caller's own Boss: the bot flagged `primary` (D-03), never matched by name |
 | `bot.starters.create` | request | `{ bots: [{ preset, model?, brain?, avatar? }] }` → `{ bots, primaryBotId }` (W-03): owner only, first-run setup in one transaction. Boss is required and becomes primary; preset ids must be known and unique (1–16 picks). Each pick carries its own brain (OB-89: there is no Hub default brain): `brain` is checked exactly as `bot.create`'s (a ready harness account, `invalid_params` otherwise; a harness that is off is turned on, which needs step-up (an active signed-in session); an `api` brain names a provider and one of its models), and `model` must be usable by the caller. A pick with neither is `invalid_params` (`brain: choose a brain for each bot`). `avatar` (D-05) is a preset key as in `bot.create`; absent, the preset's own avatar. All bots start personal and sandboxed; suggested skills grant nothing. A durable receipt makes retries return the original result, including after reconnect/restart; existing bots without a receipt give Conflict. |
-| `bot.create` | request | `{ name, avatar? ("preset:<slug>": "preset:boss", or the pixel builder's "preset:px1-<base36>"), instructions?, personality?, model?, modelPresetId?, brain?, backupBrain?, tools?, skills?, allowedDevices? ("all" or device ids), visibility?, sharedWith? (user ids), ownerCanRead?, sharedMemory?, safetyPreset? ("cautious" \| "balanced" \| "full_access") }` → `{ bot, warnings? }`: a new bot owned by the caller, who must be the Hub owner (Forbidden for a member: one admin manages bots). Omitted lists start empty (no tools, no devices). `personality` is the bot's voice and tone (≤4000 characters, appended after its instructions), and may hold tab and newlines only. `backupBrain` is the brain a run moves to when the main brain is unavailable (failover lands in OB-43): validated exactly like `brain`, and refused when it equals the main brain. `sharedWith` names the chosen enabled users; each gets a separate conversation if they have none (`conversation.created`). Empty revokes all grants; `visibility` alone never grants access. InvalidParams names the field for an unknown tool or skill or a device the caller can't reach, or a named model they can't use; NotFound for a provider they can't use; Conflict past 64 bots |
-| `bot.update` | request | `{ botId, …any bot.create field }` → `{ bot, warnings? }`: changes the caller's own bot; Hub owner only (Forbidden for a member, before any lookup). Omitted fields stay. Only names the change adds are checked, so a bot keeps a tool, skill or device it already lists. `personality` follows the same rule as `instructions`; `backupBrain: null` clears the backup brain. Turning it `shared` opens a conversation for each member who has none with it. `safetyPreset: null` clears the preset, leaving each device's own policy alone. A change to the bot's brain (runtime/harness, account, provider, `model`, `modelPresetId` or `reasoningEffort`) stores a `brain` divider in each of the caller's non-archived conversations with it that has a message, sent as a `message.created` (OB-62). NotFound for an unknown or archived bot |
-| `bot.delete` | request | `{ botId }` → `{ deleted }`: Hub owner only (Forbidden for a member). Deletes the bot and every chat led by it, for every user, in one operation (OB-66): each chat gets `conversation.deleted` on its own owner's stream, a group where the bot was only a participant keeps its chat and loses the bot from its participants (`conversation.updated`), its routines, memory rows and runs go with it, and every user whose list held it gets `bot.deleted` so `bot.list` is read again. A user left with no conversation gets one with the oldest bot they can still see. Audit rows stay (INV-20). False for an unknown or archived bot; Conflict for the caller's `primary` bot (Boss is required, D-03; it can still be renamed and re-avatared) |
+| `bot.create` | request | `{ name, avatar? ("preset:<slug>": "preset:boss", or the pixel builder's "preset:px1-<base36>"), instructions?, personality?, model?, modelPresetId?, brain?, backupBrain?, tools?, skills?, allowedDevices? ("all" or device ids), visibility?, sharedWith? (user ids), ownerCanRead?, sharedMemory?, safetyPreset? ("cautious" \| "balanced" \| "full_access") }` → `{ bot, warnings? }`: a new bot owned by the caller, any enabled user. It starts `sandboxed` and `personal`. Only the Hub owner may share one (Forbidden for a member), turn a harness on with it, or give it a capability source other than their own provider or a built-in. Omitted lists start empty (no tools, no devices). `personality` is the bot's voice and tone (≤4000 characters, appended after its instructions), and may hold tab and newlines only. `backupBrain` is the brain a run moves to when the main brain is unavailable (failover lands in OB-43): validated exactly like `brain`, and refused when it equals the main brain. `sharedWith` names the chosen enabled users; each gets a separate conversation if they have none (`conversation.created`). Empty revokes all grants; `visibility` alone never grants access. InvalidParams names the field for an unknown tool or skill or a device the caller can't reach, or a named model they can't use; NotFound for a provider they can't use; Conflict past 64 bots |
+| `bot.update` | request | `{ botId, …any bot.create field }` → `{ bot, warnings? }`: changes the caller's own bot, with `bot.create`'s rules (NotFound for anyone else's, a shared one included). Omitted fields stay. Only names the change adds are checked, so a bot keeps a tool, skill or device it already lists. `personality` follows the same rule as `instructions`; `backupBrain: null` clears the backup brain. Turning it `shared` opens a conversation for each member who has none with it. `safetyPreset: null` clears the preset, leaving each device's own policy alone. A change to the bot's brain (runtime/harness, account, provider, `model`, `modelPresetId` or `reasoningEffort`) stores a `brain` divider in each of the caller's non-archived conversations with it that has a message, sent as a `message.created` (OB-62). NotFound for an unknown or archived bot |
+| `bot.delete` | request | `{ botId }` → `{ deleted }`: the caller's own bot only (false for anyone else's). Deletes the bot and every chat led by it, for every user, in one operation (OB-66): each chat gets `conversation.deleted` on its own owner's stream, a group where the bot was only a participant keeps its chat and loses the bot from its participants (`conversation.updated`), its routines, memory rows and runs go with it, and every user whose list held it gets `bot.deleted` so `bot.list` is read again. A user left with no conversation gets one with the oldest bot they can still see. Audit rows stay (INV-20). False for an unknown or archived bot; Conflict for the caller's `primary` bot (Boss is required, D-03; it can still be renamed and re-avatared) |
 | `bot.reorder` | request | `{ botIds }` → `{ botIds }`: the caller's own order for their bot list, top first (OB-86). Any signed-in user, for the bots `bot.list` shows them; an id they can't see, or a repeat, is dropped rather than refused, and the result is the order as stored. Per user: a shared bot sits wherever each person put it. `bot.list` then lists in that order, and a bot it doesn't name keeps its default place after the named ones. A deleted bot leaves the order with it |
 | `bot.memberConversations` | request | `{ botId }` → `{ conversations: Conversation[] }` (≤200): other users' live conversations with the caller's **shared** bot, active since its `ownerReadSince`, newest first. NotFound when the bot isn't the caller's, isn't shared or hasn't *owner can read* on (alike) |
 | `bot.readConversation` | request | `{ botId, conversationId }` → `{ conversation, messages }`: one of those, with only the messages sent since `ownerReadSince`. Each call writes a `conversation.read_by_owner` row into the **member's** audit log (they see it in `audit.list`). NotFound as above, or for a conversation with another bot |
@@ -1910,7 +1910,8 @@ Every user's own, picked from the session; no parameter names another user (INV-
   under `to`, all or none. `from` may not be `""`; a result too deep, or `BokyBot` on either
   side, is InvalidParams.
 - `wiki.pending` (`{}` → `{writes}`): **Deprecated (OB-97):** bots write, ingest and delete
-  wiki pages without asking, so nothing new is staged; the method (with `wiki.pendingText`,
+  wiki pages without asking (a bot shared by someone else asks, and works on the wiki of the
+  person using it, never its owner's), so nothing new is staged; the method (with `wiki.pendingText`,
   `wiki.approve` and `wiki.discard`) stays to drain changes already waiting and for existing
   clients. OB-64. The caller's wiki changes waiting for a decision,
   oldest first (at most 20; the Hub keeps at most 20 a user). A `WikiPendingWrite` is
@@ -1948,7 +1949,8 @@ its own app server's `account/rateLimits/read`, Grok from its agent's `_x.ai/bil
 
 `runtime.list` (`{}` → `{runtimes}`), `runtime.check` (`{}` → `{ok}`),
 `runtime.install` and `runtime.cancel` (`{runtimeId: "claude-code" | "codex" | "grok" | "antigravity" | "opencode" | "commandcode"}` →
-`{ok}`) are owner-only. Every change needs an active signed-in session (step-up); `runtime.list` and
+`{ok}`) are owner-only, except that `runtime.list` answers any enabled user, naming only their own
+bots. Every change needs an active signed-in session (step-up); `runtime.list` and
 `runtime.scan` only read, so they don't (DF-55: setup's cards and an install's
 progress poll must keep working on a session older than ten minutes). Runtime rows
 contain `id`, `status` (`managed`, `system`, `missing`), optional `path`, `version`,
@@ -1964,7 +1966,8 @@ with an atomic pointer rename after artifact, file and version verification.
 `runtime.install` refuses them. OpenCode has no sign-in (`runtime.login.start` refuses
 it): its free models need no account, so a found OpenCode scans as `signed-in`.
 
-`runtime.scan` (`{}` → `{harnesses, activeLogin?}`, DF-47) is owner-only; as a read it needs
+`runtime.scan` (`{}` → `{harnesses, activeLogin?}`, DF-47) answers any enabled user with their own
+`accounts` only (a member's rows also leave out `path`, `mode` and the `default` account's sign-in); as a read it needs
 no recent sign-in (DF-55). `activeLogin` is the caller's own guided sign-in still
 running or starting. A reloaded page or another device can show its link and paste
 box. A later scan can replace or clear that view. A terminal event for the same
@@ -1990,11 +1993,17 @@ account keeps id `default` and its existing `runtimes/<id>/home`; no files move.
 Each account is a separate `brain.list` entry, labelled "Claude Code – <label>"
 or "Codex – <label>".
 `bot.create`, `bot.update` and `bot.starters.create` reject a nonexistent
-or refused account on the server. Subscription accounts still serve only the
-owner's own unshared bots. There is no automatic account selection or rotation,
+or refused account on the server, and another user's exactly like a nonexistent one.
+A subscription account serves only the bots of the user who owns it; the Hub owner may
+share such a bot after confirming the account-ban warning. There is no automatic account selection or rotation,
 including when a CLI reports a usage limit; waits belong to the selected account.
 
-Account RPCs (DF-58), all owner-only:
+Account RPCs (DF-58). Every enabled user has their own accounts (`owner_user_id`,
+migration 152) and reaches no one else's: another user's is `not_found`, the Hub owner's
+`default` `forbidden`, and the Hub owner has no way into a member's. A member adds one only
+for a harness the Hub owner has on. Every CLI on a member's account runs in bubblewrap with
+the Hub's data folder hidden but for that account and the bot's own folder; where bubblewrap
+doesn't work, adding one is `conflict` and its bots are refused.
 
 - `runtime.account.list`: `{runtimeId}` → `{accounts}` (same entries as the scan).
   This read needs no recent sign-in.
@@ -2003,10 +2012,9 @@ Account RPCs (DF-58), all owner-only:
   anything. A sign-in already running or starting returns `conflict` and leaves
   no new account or folder. On success the Hub creates an account ID and an empty
   `runtimes/<id>/accounts/<accountId>/home` with mode 0700, then starts that
-  harness's guided login there. Five accounts including `default` is the cap;
-  a sixth is `conflict`. Failed or cancelled login leaves an account to retry
-  or remove. `antigravity` is always `conflict` (OB-99): it has one account per
-  Hub, `default`, signed in with `runtime.login.start`, and no rotation.
+  harness's guided login there. Five accounts a user (the Hub owner's including
+  `default`) is the cap for each harness; a sixth is `conflict`. Failed or cancelled
+  login leaves an account to retry or remove.
 - `runtime.account.rename`: `{runtimeId, accountId, label}` → `{ok}`. Labels
   have at most 128 characters; empty resets the display label to the email.
 - `runtime.account.remove`: `{runtimeId, accountId, confirm?}` →
@@ -2016,8 +2024,8 @@ Account RPCs (DF-58), all owner-only:
   in that account, then deletes only its validated home (no symlink aliases;
   realpath must be inside that harness's `accounts/`). Failed logout leaves
   the home and assignments intact.
-  Bots move to the harness's ready `default`, otherwise they are left with no
-  brain (OB-89: the owner picks one). An Approval brain on the removed account
+  The Hub owner's bots move to the harness's ready `default`; otherwise, and for a
+  member, they are left with no brain (OB-89: their owner picks one). An Approval brain on the removed account
   is left as it was (OB-88): the stale selection is kept, and every decision
   goes to a person until the owner picks another brain. All affected bots' old
   native sessions are cleared.
@@ -2044,8 +2052,8 @@ to `<runtimeId>:default:<botId>`. New sessions use
 `<runtimeId>:<accountId>:<botId>`; changing a bot's brain clears its old native
 sessions so an account switch starts fresh.
 
-`brain.list` (`{}` → `{brains}`, DF-57, owner only) is every brain a
-bot can think with (`docs/design/brains.md`): first each `ready` harness from
+`brain.list` (`{}` → `{brains}`, DF-57) is every brain a
+bot of the caller's can think with, on harness accounts and providers they may use (`docs/design/brains.md`): first each `ready` harness from
 the scan as `harness:<runtimeId>:<accountId>`, with `ready` false and a `reason`
 ("Not installed", "Not signed in", …) when it can't be picked now, and the
 harness's own models and their reasoning levels (`RuntimeAdapter.models()`,
@@ -2098,16 +2106,16 @@ task runs cap helper delegation at a single focused subagent (`allowSwarm` absen
 
 `runtime.enable` audit
 line. Every `runtime.list` row carries `enabled`. While a runtime is off,
-sessions of its existing bots are refused. Turned on, it still serves only the owner's own unshared
-bots. Same owner and session (step-up) rules as the other runtime methods.
+sessions of its existing bots are refused. Turned on, each account serves only the bots of the
+user who owns it. Same owner and session (step-up) rules as the other runtime methods.
 
 **Antigravity (OB-99, "Subscription, guarded").** `antigravity` is Google's Antigravity CLI
-(`agy` ≥ 1.5.12) over ACP, on the owner's own subscription. Under Google's Dec 1, 2026
-Clause 6 Terms, the Hub keeps it on the Hub owner's own single `default` account and
-unmodified official `agy` loop (`docs/design/antigravity-brain.md`): one account per Hub
-(`default`; `runtime.account.add`, and `runtime.login.start`/`signOut` for any other
-`accountId`, are `conflict`); its bots are the owner's own and unshared (`bot.create`/
-`bot.update` refuse a shared Antigravity bot or another account, `invalid_params`); it is
+(`agy` ≥ 1.5.12) over ACP, on the user's own subscription. Under Google's Dec 1, 2026
+Clause 6 Terms, the Hub keeps each account to the user who signed in to it and the
+unmodified official `agy` loop (`docs/design/antigravity-brain.md`): each user adds accounts
+of their own as for any other harness (below), with `HOME` and `GEMINI_HOME` pinned to that
+account's home and no rotation between accounts; `bot.create`/`bot.update` refuse another
+user's account (`invalid_params`); it is
 never a `backupBrain` or the Approval brain (`invalid_params`); and any request served over
 DA-05's OpenAI-compatible model proxy (`servedProxy`) is refused before `agy` starts.
 Owner chats, owner routines, owner delegations/handoffs, and owner Project Mode runs are

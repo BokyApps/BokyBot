@@ -198,6 +198,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
       scan: runtimes.harnesses.scan,
       invalidate: runtimes.harnesses.invalidate,
       login: runtimes.login,
+      isolation: runtimes.isolation,
       now,
     }),
     runtimes.brains.handler,

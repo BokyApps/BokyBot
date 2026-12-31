@@ -98,6 +98,7 @@ import { servedBotRunner } from "../proxy/served.ts";
 import { createLlmProxy } from "../proxy/service.ts";
 import { usageRepo } from "../proxy/usage.ts";
 import { createRoutines } from "../routines/index.ts";
+import { ownsAccount } from "../runtimes/account-access.ts";
 import { accountDirs } from "../runtimes/account-home.ts";
 import { readAntigravityTranscriptUsageSync } from "../runtimes/antigravity-transcript.ts";
 import { runtimeSandbox } from "../runtimes/approval.ts";
@@ -273,15 +274,13 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   const hasManagedRuntime = (
     runtimeId: import("@bokybot/protocol").RuntimeId,
     accountId: string,
+    userId: UserId,
   ): boolean => {
     if (runtimeRegistry.get(runtimeId) === undefined) return false;
     const managed = ManagedRuntimeId.safeParse(runtimeId);
-    if (!managed.success) return true;
+    if (!managed.success) return isOwner(userId);
     if (!storage.runtimeSettings.enabled(managed.data)) return false;
-    return (
-      accountId === "default" ||
-      storage.runtimeAccounts.get(managed.data, accountId) !== null
-    );
+    return ownsAccount(storage, userId, managed.data, accountId);
   };
   const resolvePresetBrain = (b: Bot) => {
     if (!b.modelPresetId) return undefined;
@@ -798,13 +797,17 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       if (target) {
         const norm = normalizeBrain(target);
         if (norm.kind === "harness" || norm.kind === "runtime") {
-          // Harness runtimes are owner-only and never probed on behalf of non-owners.
-          if (visible.userId !== userId || !isOwner(userId)) {
+          // Never probe a harness for anyone but the owner of both the bot and the account.
+          const accountId = norm.accountId ?? "default";
+          if (
+            visible.userId !== userId ||
+            !hasManagedRuntime(norm.runtimeId, accountId, userId)
+          ) {
             return NO_AUDIO_INPUT;
           }
           const adapter = runtimeRegistry.get(norm.runtimeId);
           return (
-            (await adapter?.audioInput?.(norm.model, norm.accountId)) ??
+            (await adapter?.audioInput?.(norm.model, accountId)) ??
             NO_AUDIO_INPUT
           );
         }

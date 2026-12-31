@@ -242,7 +242,7 @@ test("a bot that is not the Hub owner's own is refused in either mode, before an
   const cwd = await folder();
   await expect(
     setup(fake).openSession(spec(cwd, { ownerOnly: false })),
-  ).rejects.toThrow("only the Hub owner's own bots");
+  ).rejects.toThrow("only its account owner's own bots");
   const { ownerOnly: _, ...unmarked } = spec(cwd);
   await expect(setup(fake).openSession(unmarked)).rejects.toThrow(
     RuntimeRefused,
@@ -250,13 +250,13 @@ test("a bot that is not the Hub owner's own is refused in either mode, before an
   // The Hub's own check (shared with, or owned by, another user) is asked too.
   await expect(
     setup(fake, { ownerOnly: false }).openSession(spec(cwd)),
-  ).rejects.toThrow("only the Hub owner's own bots");
+  ).rejects.toThrow("only its account owner's own bots");
   await expect(
     setup(fake, {
       ownerOnly: false,
       auth: { mode: "api-key", apiKey: "sk-1" },
     }).openSession(spec(cwd)),
-  ).rejects.toThrow("only the Hub owner's own bots");
+  ).rejects.toThrow("only its account owner's own bots");
   expect(fake.spawned).toHaveLength(0);
 });
 

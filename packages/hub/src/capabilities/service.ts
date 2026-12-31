@@ -337,7 +337,11 @@ export function createCapabilities(options: {
     const source = capabilitySelectionSource(selection);
     if (!source) return { error: "the selected capability has no source" };
     if (source.kind === "provider") {
-      const provider = storage.providers.getUsable(ownerId, source.providerId);
+      // A member's own bot reaches only what that member can: never the Hub owner's private provider.
+      const provider = storage.providers.getUsable(
+        bot?.userId ?? ownerId,
+        source.providerId,
+      );
       if (!provider)
         return { error: "the selected provider was removed or disabled" };
       const adapter = registry.match(slot, provider);

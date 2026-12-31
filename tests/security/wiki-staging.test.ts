@@ -334,7 +334,7 @@ describe("OB-97: what wiki_delete can never remove", () => {
     expect((await h.store.read(h.alice.user.id, "index")).kind).toBe("index");
   });
 
-  test("a bot that isn't the user's own can't delete their page, and the page stays", async () => {
+  test("someone using a shared bot can't delete its owner's page, and the page stays", async () => {
     const h = await setup([reply({ text: "unused" })]);
     await h.write.run(writeArgs("owned", "# Owned\n\nmine"), h.ctx);
     const out = await h.remove.run(
@@ -342,7 +342,7 @@ describe("OB-97: what wiki_delete can never remove", () => {
       { ...h.ctx, userId: h.bob.user.id },
     );
     expect(out.status).toBe("error");
-    expect(out.error?.code).toBe("not_your_bot");
+    expect(out.error?.code).toBe("not_found");
     expect(await h.pageBody("owned")).toBe("# Owned\n\nmine\n");
   });
 

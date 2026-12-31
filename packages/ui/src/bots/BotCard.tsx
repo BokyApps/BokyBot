@@ -1,7 +1,7 @@
 /**
  * OB-40: one bot in Settings' bots list, as a card. The whole card is the button that opens
- * the bot's config: the owner reads who the bot is and what it runs on at a glance, and a
- * member sees the same card without anything to open (the Hub refuses them management).
+ * the bot's config: its owner reads who the bot is and what it runs on at a glance. A bot
+ * someone else shares is the same card with nothing to open (the Hub refuses changes to it).
  *
  * Every line here is text off the Hub: the name, the instructions and the model id are
  * rendered as text children, never as markup.
@@ -51,8 +51,8 @@ export interface BotCardProps {
   devices: readonly Device[];
   /** The providers, so a disabled model can say so. */
   providers: readonly ProviderView[];
-  /** The Hub owner: the card is a button that opens the config. A member's is read-only. */
-  owner: boolean;
+  /** The caller's own bot: the card is a button that opens the config. Otherwise read-only. */
+  canEdit: boolean;
   onOpen: (opener: HTMLElement) => void;
 }
 
@@ -60,7 +60,7 @@ export function BotCard({
   bot,
   devices,
   providers,
-  owner,
+  canEdit,
   onOpen,
 }: BotCardProps) {
   const personality = bot.personality;
@@ -71,7 +71,7 @@ export function BotCard({
       providers.find((p) => p.id === bot.model?.providerId)?.modelFilter,
     );
   const tosRiskyBrains =
-    owner && isBotShared(bot)
+    canEdit && isBotShared(bot)
       ? classifyBotTosSharingRisk(bot, { providers })
       : [];
 
@@ -148,7 +148,7 @@ export function BotCard({
             ) : null}
           </span>
         </span>
-        {owner ? (
+        {canEdit ? (
           <span aria-hidden="true" className="shrink-0 self-center text-muted">
             <svg
               viewBox="0 0 20 20"
@@ -170,7 +170,7 @@ export function BotCard({
     </>
   );
 
-  if (!owner)
+  if (!canEdit)
     return (
       <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-4">
         {body}

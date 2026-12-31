@@ -484,6 +484,7 @@ test("OB-89: a starter with no brain is refused and nothing is made; a harness t
     runtimeId: "codex",
     accountId: "work",
   } as const;
+  h.storage.runtimeAccounts.add("codex", harness.accountId, 1, h.owner.id);
   // Off, with no step-up wired: refused like `runtime.enable`, and nothing is turned on.
   await expect(
     h.call([{ preset: "boss", brain: harness }], h.owner.id, { raw: true }),

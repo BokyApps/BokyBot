@@ -1,6 +1,6 @@
 /** DF-58: symlink-safe per-account home directory management (INV-07). */
-import { lstat, mkdir, realpath, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
+import { join, resolve, sep } from "node:path";
 import { BrainAccountId, ManagedRuntimeId } from "@bokybot/protocol";
 
 export function accountDirs(
@@ -34,7 +34,21 @@ export async function checkedAccountHome(
     if ((await lstat(p)).isSymbolicLink() || (await realpath(p)) !== p)
       throw new Error("account home is not contained");
   }
+  await dropEscapingLinks(expected);
   return expected;
+}
+
+/**
+ * The Hub resets a few settings folders inside an account home. A CLI could have swapped one for a
+ * link to someone else's files, so any that lead out of the home are unlinked before it does.
+ */
+async function dropEscapingLinks(home: string) {
+  for (const entry of await readdir(home, { withFileTypes: true })) {
+    if (!entry.isSymbolicLink()) continue;
+    const path = join(home, entry.name);
+    const target = await realpath(path).catch(() => null);
+    if (!target?.startsWith(`${home}${sep}`)) await rm(path, { force: true });
+  }
 }
 
 export async function createAccountHome(

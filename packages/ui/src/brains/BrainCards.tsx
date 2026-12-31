@@ -227,8 +227,10 @@ export function signInStartError(
       return "Another sign-in is already in progress (in another tab, on another device, or from before a reload). Restart sign-in to stop it and start again here.";
     if (/not installed|not ready for sign-in/i.test(m))
       return `${name} needs to be installed before you can sign in.`;
-    if (/allows one account/i.test(m))
-      return "Antigravity allows one account per Hub. Sign in to its first account instead.";
+    if (/harness is off/i.test(m))
+      return `${name} is turned off on this Hub. Ask the Hub owner to turn it on.`;
+    if (/bubblewrap/i.test(m))
+      return `${name} accounts need a process sandbox on the Hub that isn't set up. Ask the Hub owner to install bubblewrap.`;
     if (/no sign-in/i.test(m))
       return `${name} doesn't need a sign-in: its free models work without an account.`;
     if (/not available/i.test(m))
@@ -239,7 +241,7 @@ export function signInStartError(
   if (code === ErrorCode.NotFound)
     return "That account wasn't found. Refresh and try again.";
   if (code === ErrorCode.Forbidden)
-    return `Only the Hub's owner can sign in to ${name}.`;
+    return `You can't sign in to that ${name} account.`;
   return `Couldn't start signing in to ${name}. Check your connection and try again.`;
 }
 

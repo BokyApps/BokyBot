@@ -191,6 +191,9 @@ export function botsRepo(
   const qGet = db.query<BotRow, [string, string]>(
     `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive FROM bots WHERE id = ? AND user_id = ?`,
   );
+  const qOwnerOf = db.query<{ user_id: string }, [string]>(
+    "SELECT user_id FROM bots WHERE id = ?",
+  );
   const qUpdate = db.query<void, Bind[]>(
     `UPDATE bots SET name = ?, avatar = ?, instructions = ?, personality = ?, model = ?,
        model_preset_id = ?, tools = ?, skills = ?, allowed_devices = ?, repos = ?,
@@ -303,6 +306,10 @@ export function botsRepo(
     },
 
     get,
+
+    /** Whose bot this is. Hub-internal: it says nothing about who may see the bot. */
+    ownerOf: (id: BotId): UserId | null =>
+      (qOwnerOf.get(id)?.user_id as UserId | undefined) ?? null,
 
     list(userId: UserId, opts: { includeArchived?: boolean } = {}): Bot[] {
       return qList.all(userId, opts.includeArchived ? 1 : 0).map(fromRow);

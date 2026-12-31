@@ -148,7 +148,7 @@ export interface BotPatch {
 
 export interface BotConfigProps {
   busy: boolean;
-  /** The caller is the Hub owner: the only one who may read the tool catalogue (OB-41). */
+  /** The caller is the Hub owner: the only one who may share a bot or pick its skills. */
   owner: boolean;
   /** Absent for a new bot. */
   bot?: Bot | undefined;
@@ -168,7 +168,7 @@ export interface BotConfigProps {
   initialOpenSections?: readonly BotSection[];
   onCancel: () => void;
   onSave: (patch: BotPatch) => void;
-  /** Owner-only, and never for the primary bot. */
+  /** Never offered for the primary bot. */
   onDelete?: ((bot: Bot) => void) | undefined;
   deleting?: boolean;
 }
@@ -210,13 +210,14 @@ export function BotConfig({
 }: BotConfigProps) {
   const sharing = useFeature("sharing");
   const openSecuritySettings = useOpenSecuritySettings();
-  const sections = sharing
-    ? [
-        ...BASE_SECTIONS.slice(0, 5),
-        { id: "sharing" as const, title: "Sharing" },
-        ...BASE_SECTIONS.slice(5),
-      ]
-    : BASE_SECTIONS;
+  const sections =
+    sharing && owner
+      ? [
+          ...BASE_SECTIONS.slice(0, 5),
+          { id: "sharing" as const, title: "Sharing" },
+          ...BASE_SECTIONS.slice(5),
+        ]
+      : BASE_SECTIONS;
   const [open, setOpen] = useState<ReadonlySet<BotSection>>(
     () => new Set(initialOpenSections),
   );
@@ -295,7 +296,6 @@ export function BotConfig({
   // Load providers, harness auth modes, and model presets when available so
   // ToS account-ban risk banners and confirmation prompts stay accurate.
   useEffect(() => {
-    if (!owner) return;
     let alive = true;
     if (
       initialProviders === undefined &&
@@ -327,10 +327,10 @@ export function BotConfig({
     return () => {
       alive = false;
     };
-  }, [client, initialProviders, owner]);
+  }, [client, initialProviders]);
 
   // OB-41b: the Tools checklist's catalogue, read once, the first time the section opens.
-  // Owner-only (the Hub refuses a member), and never for a static render that was handed
+  // The Hub answers with what the caller's bots may use. Never for a static render handed
   // `initialToolCatalog` instead. A failure leaves the stored list untouched on save. The
   // answer is kept for as long as the config is open, not just until the open sections
   // change: toggling another section mid-read used to drop it for good (Sol, #442).
@@ -343,7 +343,7 @@ export function BotConfig({
   }, []);
   useEffect(() => {
     if (!open.has("tools") || catalogAsked.current) return;
-    if (!owner || client.request === undefined) return;
+    if (client.request === undefined) return;
     catalogAsked.current = true;
     client.request("tool.catalog", {}).then(
       (r) => {
@@ -353,7 +353,7 @@ export function BotConfig({
         if (mounted.current) setCatalogFailed(true);
       },
     );
-  }, [open, owner, client]);
+  }, [open, client]);
 
   // OB-41: the Hub refuses a backup equal to the main brain, so the form says why first. A
   // null main brain is none of its own, which the Hub reads as an empty API brain.
@@ -842,6 +842,7 @@ export function BotConfig({
                 {id === "tools" ? (
                   <BotToolsSection
                     busy={busy}
+                    canPickSkills={owner}
                     skills={skills}
                     chosenSkills={chosenSkills}
                     onToggleSkill={(skillName, on) =>
