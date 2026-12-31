@@ -848,8 +848,10 @@ export function createToolExecutionPipeline(
       }
     }
 
-    // OB-97: owner's wiki/projects bypass approval prompts (external apps and dynamic guardrails still ask).
+    // OB-97: a person's own bot keeps their wiki/projects without prompts (external apps and dynamic
+    // guardrails still ask). A shared bot runs on someone else's instructions, so there it asks.
     const ownHubStore =
+      bot.userId === userId &&
       !spec.targetable &&
       !provenance.externalApp &&
       dynamicApproval === null &&

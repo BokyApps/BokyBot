@@ -228,7 +228,8 @@ export function prepareRunTools(params: {
     !unattended &&
     !fromRoutine &&
     bot.primary === true &&
-    bot.userId === userId;
+    bot.userId === userId &&
+    storage.users.get(userId)?.role === "owner";
 
   const permitted = (name: string): boolean => {
     if (external) {
@@ -241,6 +242,7 @@ export function prepareRunTools(params: {
         return false;
       }
     }
+    // Hub settings and recipes: the Hub owner's primary bot only, whatever a bot's tool list says.
     if (BOSS_CONFIG_TOOLS.has(name) || BOSS_RECIPE_TOOLS.has(name)) {
       return isPrimaryOwnerChat;
     }

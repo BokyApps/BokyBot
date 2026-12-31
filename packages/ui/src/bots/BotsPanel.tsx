@@ -4,9 +4,9 @@
  * five collapsible sections (Instructions and Personality, Brain, Security, Tools and Skills,
  * Avatar) and one Save.
  *
- * Management is the Hub owner's (H-20's scope): only the owner creates bots, so every bot
- * the owner sees is the owner's own, and every bot a member sees is one the owner shares with
- * them. A member gets the same cards read-only, and switches between those bots in Chat.
+ * Everyone manages their own bots. A bot someone else shares is a read-only card, used from
+ * Chat. Sharing a bot and choosing its skills stay with the Hub owner, so a member's config
+ * leaves those out and a member's save never sends them.
  *
  * The security logic lives in `BotConfig`: the access confirmation before a widening and the
  * sharing fieldset (OB-96 removed SB-11's untrusted-model tick). Widening
@@ -15,7 +15,7 @@
  * (SB-02).
  *
  * No `bot.*` method needs a recent sign-in today (the Hub's `STEP_UP_METHODS` lists none):
- * `bot.create`, `bot.update` and `bot.delete` are gated on being the Hub owner. Should the
+ * `bot.create`, `bot.update` and `bot.delete` only ever reach the caller's own bots. Should the
  * Hub start asking, a `ReauthRequired` still lands in the same confirm-it's-you flow the rest
  * of Settings uses, then the change is retried once. Deleting is the sharpest: OB-66's
  * `bot.delete` deletes the bot and every chat anyone has with it, members' included, and the
@@ -32,6 +32,7 @@ import {
   parseTosBanRiskError,
   type SkillCuratorEntry,
   type TosBanRiskErrorData,
+  type UserId,
 } from "@bokybot/protocol";
 import {
   useCallback,
@@ -67,6 +68,9 @@ const codeOf = (e: unknown) =>
     ? (e as { code: number }).code
     : undefined;
 
+const SHARED_BOTS =
+  "The bots the Hub's owner lets you use. Their owner pays for the model. Your chats stay separate. Switch between them in Chat.";
+
 /** A client with no store (a static render, a test double) never changes `botsVersion`. */
 const noSubscription = () => () => {};
 
@@ -83,8 +87,10 @@ export interface BotsPanelProps {
   api: AuthApi;
   /** Whether the user has TOTP on, for the re-auth prompt. */
   totp?: boolean;
-  /** Whether the caller is the Hub owner: the only one who may create, edit or delete. */
+  /** Whether the caller is the Hub owner: the only one who may share bots and pick skills. */
   owner: boolean;
+  /** The signed-in user, who may create bots and edit or delete their own. */
+  userId?: UserId | undefined;
   /**
    * The caller's own devices: a folder may only be mounted on one of them (SB-02). The
    * panel itself is given them, so it renders without a live connection (the proof does).
@@ -121,6 +127,7 @@ export function BotsSection(props: BotsPanelProps) {
   return (
     <BotsPanel
       {...props}
+      userId={user?.id}
       devices={devices.filter(
         (d) => d.userId === user?.id && d.revokedAt === undefined,
       )}
@@ -133,6 +140,7 @@ export function BotsPanel({
   api,
   totp = false,
   owner,
+  userId,
   devices = [],
   initialBots,
   initialMembers,
@@ -144,6 +152,11 @@ export function BotsPanel({
 }: BotsPanelProps) {
   // DF-65: with sharing off a save leaves a bot's stored sharing exactly as it is.
   const sharing = useFeature("sharing");
+  const canCreate = owner || userId !== undefined;
+  const isMine = useCallback(
+    (b: Bot) => (userId === undefined ? owner : b.userId === userId),
+    [owner, userId],
+  );
   const [members, setMembers] = useState<readonly Member[] | undefined>(
     initialMembers,
   );
@@ -201,12 +214,14 @@ export function BotsPanel({
   // OB-08b: "edit this bot" from Brains. Opened once the list is here and holds it, so a
   // slow `bot.list` still opens it; an already-mounted panel hears the request.
   const openRequested = useCallback(() => {
-    if (!owner || !bots) return;
-    const id = takeBotEditRequest((botId) => bots.some((b) => b.id === botId));
+    if (!bots) return;
+    const id = takeBotEditRequest((botId) =>
+      bots.some((b) => b.id === botId && isMine(b)),
+    );
     if (id === undefined) return;
     returning.current = id;
     editor.open(id, document.getElementById(`bot-edit-${id}`) ?? undefined);
-  }, [owner, bots, editor.open]);
+  }, [isMine, bots, editor.open]);
   useEffect(() => {
     openRequested();
     window.addEventListener(BOT_EDIT_REQUESTED, openRequested);
@@ -324,7 +339,7 @@ export function BotsPanel({
     target?.focus();
   }, [editing]);
 
-  const current = bots?.find((b) => b.id === editing);
+  const current = bots?.find((b) => b.id === editing && isMine(b));
 
   const save = (patch: BotPatch) => {
     guarded(editing === "new" ? "create" : `edit:${editing}`, async () => {
@@ -335,7 +350,7 @@ export function BotsPanel({
         ...(patch.avatar ? { avatar: patch.avatar } : {}),
         // DF-57: the brain carries the model and effort.
         ...(patch.brain !== undefined ? { brain: patch.brain } : {}),
-        ...(sharing
+        ...(sharing && owner
           ? {
               sharedWith: patch.sharedWith,
               ownerCanRead: patch.ownerCanRead,
@@ -392,6 +407,8 @@ export function BotsPanel({
     });
   };
 
+  const hasShared = bots?.some((b) => !isMine(b)) === true;
+
   return (
     <section className="flex flex-col gap-3">
       {editing !== undefined ? (
@@ -417,9 +434,7 @@ export function BotsPanel({
               : { initialOpenSections })}
             onCancel={editor.close}
             onSave={save}
-            {...(owner
-              ? { onDelete: (b: Bot) => void remove(b) }
-              : { onDelete: undefined })}
+            onDelete={(b) => void remove(b)}
             deleting={busy === `delete:${editing}`}
           />
         </div>
@@ -428,12 +443,14 @@ export function BotsPanel({
           <div>
             <h2 className="text-lg font-semibold">Bots</h2>
             <p className="text-sm text-muted">
-              {owner
+              {canCreate
                 ? "Your bots. Each one has its own instructions, tools and skills."
-                : "The bots the Hub's owner lets you use. Their owner pays for the model. Your chats stay separate. Switch between them in Chat."}
+                : null}
+              {canCreate && hasShared ? " " : null}
+              {!canCreate || hasShared ? SHARED_BOTS : null}
             </p>
           </div>
-          {owner ? (
+          {canCreate ? (
             <div>
               <button
                 type="button"
@@ -465,7 +482,7 @@ export function BotsPanel({
             <p className="text-sm text-muted">Reading bots…</p>
           ) : bots.length === 0 ? (
             <p className="text-sm text-muted">
-              {owner
+              {canCreate
                 ? "No bots yet. Make one and it is here."
                 : "No bot has been shared with you yet."}
             </p>
@@ -477,7 +494,7 @@ export function BotsPanel({
                     bot={b}
                     devices={devices}
                     providers={providers}
-                    owner={owner}
+                    canEdit={isMine(b)}
                     onOpen={(opener) => openConfig(b.id, opener)}
                   />
                 </li>
@@ -526,7 +543,7 @@ export function BotsPanel({
 function why(e: unknown, what: string): string {
   const code = codeOf(e);
   if (code === ErrorCode.Forbidden) {
-    return `Only the Hub's owner can do that (${what}).`;
+    return `You can't do that on this Hub (${what}).`;
   }
   if (code === ErrorCode.InvalidParams) {
     return what === "skills"

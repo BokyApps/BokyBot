@@ -95,8 +95,8 @@ export function DeviceApprove({
   /** The desktop app's own sidecar is the joining device (U-20): its codes and key. */
   local?: Pick<JoinPrompt, "checkCode" | "fingerprint">;
   /**
-   * RA-17: the Hub owner picks which bots may use the device before it joins. Absent (a
-   * member, who can't change bots): the bots keep their own device sets.
+   * RA-17: the person approving picks which of their bots may use the device before it
+   * joins. Absent (nobody signed in yet): the bots keep their own device sets.
    */
   botAccess?: {
     client: BotsClient;

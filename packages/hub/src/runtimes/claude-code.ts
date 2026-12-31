@@ -4,6 +4,7 @@
  * Invariants: scrubbed env (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), no `@file` mentions,
  * rules loaded from Hub's `cwd/CLAUDE.md` (OB-98), owner-only experimental gate.
  */
+import { spawn as spawnChild } from "node:child_process";
 import type {
   EffortLevel,
   Options,
@@ -11,12 +12,14 @@ import type {
   Query,
   SDKMessage,
   SDKUserMessage,
+  SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { BotId, Risk } from "@bokybot/protocol";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
 import { NO_AUDIO_INPUT } from "../providers/audio.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
+import type { AccountIsolation } from "./account-isolation.ts";
 import { discoveryShapes } from "./mcp.ts";
 import { ancestorRulesFiles } from "./rules.ts";
 import {
@@ -87,13 +90,15 @@ export interface ClaudeCodeOptions {
   detect(): Promise<RuntimeInstall>;
   auth(): ClaudeAuthMode;
   enabled(): boolean;
-  ownerOnly(botId: BotId): boolean;
+  /** The bot's owner is the user who owns this account. */
+  ownerOnly(botId: BotId, accountId?: string): boolean;
   denyAccounts?: readonly string[];
   historyRetentionDays?: number | (() => number | undefined) | undefined;
   logger: Pick<Logger, "warn" | "addSecret">;
   query?: ClaudeQueryFn;
   bwrap?: () => Promise<string | undefined>;
   platform?: NodeJS.Platform;
+  isolation?: AccountIsolation;
 }
 
 const EFFORTS: readonly EffortLevel[] = [
@@ -113,6 +118,26 @@ const HUB_SERVER = "hub";
 const START_TIMEOUT_MS = 60_000;
 const MIN_VERSION = [2, 1, 299] as const;
 const SESSION_LOST = /no conversation found with session id/i;
+
+function spawnIsolatedClaude(
+  isolation: AccountIsolation,
+  o: SpawnOptions,
+  onStderr: (text: string) => void,
+) {
+  const [command = o.command, ...args] = isolation.wrap(
+    [o.command, ...o.args],
+    o.env,
+    o.cwd,
+  );
+  const child = spawnChild(command, args, {
+    env: o.env as NodeJS.ProcessEnv,
+    signal: o.signal,
+    stdio: ["pipe", "pipe", "pipe"],
+    ...(o.cwd ? { cwd: o.cwd } : {}),
+  });
+  child.stderr.setEncoding("utf8").on("data", onStderr);
+  return child;
+}
 
 export const claudeSupported = (version: string | undefined) =>
   semverAtLeast(version, MIN_VERSION);
@@ -225,7 +250,10 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
   const getQuery = async (): Promise<ClaudeQueryFn> =>
     options.query ?? (await loadSdk()).query;
 
-  async function base(auth: ClaudeAuthMode): Promise<{ options: Options }> {
+  async function base(
+    auth: ClaudeAuthMode,
+    onStderr?: (text: string) => void,
+  ): Promise<{ options: Options }> {
     const install = await options.detect();
     if (install.status === "missing" || !install.path)
       throw new RuntimeRefused("Claude Code is not installed");
@@ -240,28 +268,39 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
     if (isLinux && !(await checkBwrap())) {
       throw new RuntimeRefused(CLAUDE_BWRAP_MISSING_REASON);
     }
+    const env = {
+      ...hubChildEnv(options.env),
+      HOME: shellHome,
+      CLAUDE_CONFIG_DIR: home,
+      DISABLE_AUTOUPDATER: "1",
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
+      CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+      ...(auth.mode === "api-key" && auth.apiKey
+        ? { ANTHROPIC_API_KEY: auth.apiKey }
+        : {}),
+    };
+    const isolation = options.isolation;
+    const stderr = (text: string) => {
+      onStderr?.(text);
+      options.logger.warn("claude code wrote to stderr", {
+        text: text.slice(0, 2000),
+      });
+    };
     return {
       options: {
         pathToClaudeCodeExecutable: install.path,
-        env: {
-          ...hubChildEnv(options.env),
-          HOME: shellHome,
-          CLAUDE_CONFIG_DIR: home,
-          DISABLE_AUTOUPDATER: "1",
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
-          CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
-          ...(auth.mode === "api-key" && auth.apiKey
-            ? { ANTHROPIC_API_KEY: auth.apiKey }
-            : {}),
-        },
+        env,
+        ...(isolation?.restricts(env)
+          ? {
+              spawnClaudeCodeProcess: (o: SpawnOptions) =>
+                spawnIsolatedClaude(isolation, o, stderr),
+            }
+          : {}),
         verbatimPrompts: true,
         settingSources: [],
         strictMcpConfig: true,
         permissionMode: "default" as PermissionMode,
-        stderr: (text) =>
-          options.logger.warn("claude code wrote to stderr", {
-            text: text.slice(0, 2000),
-          }),
+        stderr,
       },
     };
   }
@@ -374,15 +413,13 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                 ]
               : [];
           });
-          const { options: shared } = await base(auth);
+          const { options: shared } = await base(auth, (text) => {
+            if (resume && SESSION_LOST.test(text)) lost = true;
+          });
           q = query({
             prompt,
             options: {
               ...shared,
-              stderr: (text) => {
-                if (resume && SESSION_LOST.test(text)) lost = true;
-                shared.stderr?.(text);
-              },
               cwd: spec.cwd,
               permissionMode: "bypassPermissions",
               allowDangerouslySkipPermissions: true,

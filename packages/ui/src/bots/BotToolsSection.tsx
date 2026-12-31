@@ -14,6 +14,8 @@ const wraps = "min-w-0 wrap-anywhere";
 
 export interface BotToolsSectionProps {
   busy: boolean;
+  /** The Hub owner: only they may read the Hub's skills and turn one on. */
+  canPickSkills: boolean;
   skills: readonly SkillCuratorEntry[] | undefined;
   chosenSkills: readonly string[];
   onToggleSkill: (name: string, enabled: boolean) => void;
@@ -28,6 +30,7 @@ export interface BotToolsSectionProps {
 
 export function BotToolsSection({
   busy,
+  canPickSkills,
   skills,
   chosenSkills,
   onToggleSkill,
@@ -45,9 +48,11 @@ export function BotToolsSection({
       <fieldset aria-label="Skills" className="flex flex-col gap-2">
         <legend className="text-sm font-medium">Skills</legend>
         <p className="text-xs text-muted">
-          Installed on this Hub — enable the ones this bot should use.
+          {canPickSkills
+            ? "Installed on this Hub — enable the ones this bot should use."
+            : "The Hub owner manages this Hub's skills."}
         </p>
-        {skills === undefined ? (
+        {!canPickSkills ? null : skills === undefined ? (
           <p className="text-sm text-muted">Reading skills…</p>
         ) : skills.length === 0 ? (
           <p className="text-sm text-muted">

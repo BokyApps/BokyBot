@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { newId, type RuntimeLogin } from "@bokybot/protocol";
+import { ErrorCode, newId, type RuntimeLogin } from "@bokybot/protocol";
 import { testConfig } from "../../testing/testing.ts";
 import { assembleHub } from "../assemble.ts";
 import type { ClientConnection } from "../connection.ts";
@@ -92,6 +92,10 @@ function wired(login: Partial<RuntimeLoginService>) {
       get: (id: string) =>
         id === ownerId ? { role: "owner", disabled: false } : undefined,
     },
+    runtimeAccounts: {
+      getForUser: (_runtimeId: string, id: string, userId: string) =>
+        id === "a-1" && userId === ownerId ? { id } : undefined,
+    },
   } as unknown as Parameters<typeof runtimeHandler>[1];
   const handler = runtimeHandler(
     {} as RuntimeManager,
@@ -155,4 +159,12 @@ test("runtime.login.start passes replace through, and leaves it off otherwise", 
     [ownerId, "claude-code", "a-1", { replace: true }],
     [ownerId, "codex", undefined, {}],
   ]);
+  // An account that isn't the caller's never reaches the sign-in service.
+  await expect(
+    methods["runtime.login.start"]?.(conn, {
+      runtimeId: "claude-code",
+      accountId: "a-someone-else",
+    }),
+  ).rejects.toMatchObject({ code: ErrorCode.NotFound });
+  expect(calls).toHaveLength(2);
 });

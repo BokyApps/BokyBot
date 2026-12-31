@@ -153,10 +153,15 @@ test("brain.list lists each ready harness with its own models and levels, a harn
   expect(h.modelReads()).toBe(1);
 });
 
-test("only the owner reads the brains, and the Hub default's methods are gone (OB-89)", async () => {
+test("a member's brain list never holds the Hub owner's harness account, and the Hub default's methods are gone (OB-89)", async () => {
   const h = setup([ready("claude-code")]);
-  const e = await h.failure(() => h.call("brain.list", {}, h.member.user.id));
-  expect(e.code).toBe(ErrorCode.Forbidden);
+  h.storage.runtimeSettings.setEnabled("claude-code", true);
+  const harnesses = async (userId: UserId) =>
+    (await h.call("brain.list", {}, userId)).brains.filter((b) =>
+      b.id.startsWith("harness:"),
+    );
+  expect(await harnesses(h.owner.user.id)).toHaveLength(1);
+  expect(await harnesses(h.member.user.id)).toEqual([]);
   for (const method of ["brain.default.get", "brain.default.set"]) {
     expect(Object.keys(ClientToHub)).not.toContain(method);
     await expect(h.call(method as never, {})).rejects.toThrow(`no ${method}`);

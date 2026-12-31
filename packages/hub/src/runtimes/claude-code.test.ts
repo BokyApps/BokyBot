@@ -442,7 +442,7 @@ describe("claude code runtime (DF-35)", () => {
       const h = harness([], { ownerOnly: false, auth });
       const opened = h.adapter.openSession(h.spec());
       await expect(opened).rejects.toBeInstanceOf(RuntimeRefused);
-      await expect(opened).rejects.toThrow("only the Hub owner's own bots");
+      await expect(opened).rejects.toThrow("only its account owner's own bots");
       expect(h.sdk.started).toHaveLength(0);
       const owners = harness([], { auth });
       await owners.adapter.openSession(owners.spec());

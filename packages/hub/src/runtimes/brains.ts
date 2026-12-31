@@ -18,6 +18,12 @@ import {
 import type { ConnectionHandler } from "../handler.ts";
 import { checkModel } from "../providers/manage.ts";
 import type { Storage } from "../storage/index.ts";
+import {
+  assertEnabledUser,
+  harnessesForUser,
+  isEnabledHubOwner,
+  ownsAccount,
+} from "./account-access.ts";
 import { assertOwner } from "./stdio-rpc.ts";
 import type { RuntimeAdapter } from "./types.ts";
 
@@ -229,10 +235,13 @@ export function createBrains(options: BrainHandlerOptions): {
       accountId: string;
       reason: string | undefined;
     }[] = [];
-    for (const h of await scanCached()) {
+    const mine = harnessesForUser(storage, userId, await scanCached());
+    const hubOwner = isEnabledHubOwner(storage, userId);
+    for (const h of mine) {
       const id = ManagedRuntimeId.safeParse(h.id);
       if (!id.success || h.adapter !== "ready") continue;
       const enabled = storage.runtimeSettings.enabled(id.data);
+      if (!enabled && !hubOwner) continue;
       const accounts = h.accounts ?? [
         {
           id: "default",
@@ -309,7 +318,8 @@ export function createBrains(options: BrainHandlerOptions): {
       const id = ManagedRuntimeId.safeParse(brain.runtimeId);
       if (!id.success)
         throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
-      const row = (await scanCached()).find((h) => h.id === id.data);
+      const mine = harnessesForUser(storage, userId, await scanCached());
+      const row = mine.find((h) => h.id === id.data);
       if (
         row?.adapter !== "ready" ||
         (row.accounts
@@ -355,7 +365,7 @@ export function createBrains(options: BrainHandlerOptions): {
     client: {
       methods: {
         "brain.list": async (conn) => {
-          owner(conn.identity.userId);
+          assertEnabledUser(storage, conn.identity.userId);
           return listWith(conn.identity.userId, true);
         },
         "brain.approval.get": (conn) => {
@@ -502,7 +512,7 @@ export function createBrains(options: BrainHandlerOptions): {
           if (sent && sent.kind !== "api" && sent.runtimeId === "antigravity")
             throw new RpcError(
               ErrorCode.InvalidParams,
-              "backup brain: Antigravity can't be a backup brain; it runs only as a primary brain for the Hub owner",
+              "backup brain: Antigravity can't be a backup brain; it runs only as a primary brain",
             );
           const brain = sent === null ? null : await validBrain(userId, sent);
           if (
@@ -560,10 +570,7 @@ export function createBrains(options: BrainHandlerOptions): {
             const parsed = ManagedRuntimeId.safeParse(brain.runtimeId);
             if (!parsed.success)
               throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
-            if (
-              brain.accountId !== "default" &&
-              !storage.runtimeAccounts.get(parsed.data, brain.accountId)
-            )
+            if (!ownsAccount(storage, userId, parsed.data, brain.accountId))
               throw new RpcError(ErrorCode.NotFound, "account not found");
             id = `harness:${parsed.data}:${brain.accountId}`;
             normalized = {
@@ -596,10 +603,7 @@ export function createBrains(options: BrainHandlerOptions): {
             const parsed = ManagedRuntimeId.safeParse(brain.runtimeId);
             if (!parsed.success)
               throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
-            if (
-              brain.accountId !== "default" &&
-              !storage.runtimeAccounts.get(parsed.data, brain.accountId)
-            )
+            if (!ownsAccount(storage, userId, parsed.data, brain.accountId))
               throw new RpcError(ErrorCode.NotFound, "account not found");
             id = `harness:${parsed.data}:${brain.accountId}`;
             normalized = {
@@ -650,10 +654,12 @@ export function createBrains(options: BrainHandlerOptions): {
   const cachedList = (userId: UserId): BrainView[] => {
     const used = assignedHarnessBrains(userId);
     const harnesses: BrainView[] = [];
-    for (const h of lastScan) {
+    const hubOwner = isEnabledHubOwner(storage, userId);
+    for (const h of harnessesForUser(storage, userId, lastScan)) {
       const id = ManagedRuntimeId.safeParse(h.id);
       if (!id.success || h.adapter !== "ready") continue;
       const enabled = storage.runtimeSettings.enabled(id.data);
+      if (!enabled && !hubOwner) continue;
       const accounts = h.accounts ?? [
         {
           id: "default",

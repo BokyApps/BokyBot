@@ -236,9 +236,28 @@ describe("H-20 bot.create", () => {
   });
 });
 
-describe("H-20 one admin: a member uses bots but doesn't manage them", () => {
-  test("a member can't create, edit or delete a bot, not even one that is theirs", async () => {
+describe("H-20: everyone manages their own bots, and only the Hub owner shares one", () => {
+  test("a member creates, edits and deletes their own bot, which starts sandboxed and private", async () => {
     const h = setup();
+    const { bot } = await h.b("bot.create", { name: "Mine" });
+    expect(bot).toMatchObject({
+      userId: h.bob.user.id,
+      sandbox: { mode: "sandboxed" },
+      visibility: "personal",
+      allowedDevices: [],
+    });
+    expect(bot.primary).not.toBe(true);
+    const edited = await h.b("bot.update", { botId: bot.id, name: "Renamed" });
+    expect(edited.bot.name).toBe("Renamed");
+    expect(await h.b("bot.delete", { botId: bot.id })).toEqual({
+      deleted: true,
+    });
+    expect(h.storage.bots.list(h.bob.user.id)).toEqual([h.bob.bot]);
+  });
+
+  test("a disabled member manages nothing", async () => {
+    const h = setup();
+    h.storage.users.update(h.bob.user.id, { disabled: true });
     expect(await code(h.b("bot.create", { name: "Mine" }))).toBe(
       ErrorCode.Forbidden,
     );
@@ -248,7 +267,6 @@ describe("H-20 one admin: a member uses bots but doesn't manage them", () => {
     expect(await code(h.b("bot.delete", { botId: h.bob.bot.id }))).toBe(
       ErrorCode.Forbidden,
     );
-    expect(h.storage.bots.list(h.bob.user.id)).toEqual([h.bob.bot]);
   });
 
   test("sharing a bot gives each member a conversation with it, once", async () => {
@@ -1049,7 +1067,7 @@ test("D-09 a bot effort persists, omitted updates keep it, and null restores Hub
     ).toBe("high");
     expect(
       await code(h.b("bot.update", { botId: bot.id, reasoningEffort: "off" })),
-    ).toBe(ErrorCode.Forbidden);
+    ).toBe(ErrorCode.NotFound);
     expect(
       (await h.a("bot.update", { botId: bot.id, reasoningEffort: null })).bot
         .reasoningEffort,

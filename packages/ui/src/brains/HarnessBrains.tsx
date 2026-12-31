@@ -4,7 +4,8 @@
  * This is DF-50/DF-58/DF-59's scanning, install following and relayed sign-in moved out of
  * `BrainCards` so the page can put every brain in one ordered list (Sarel's reference image:
  * a logo card each, no runtime group headers). Nothing here selects or signs in a brain by
- * itself: every account and update comes from an owner click. `BrainCards` keeps the
+ * itself: every account and update comes from a click. A member sees only their own accounts,
+ * without the controls that change the harness for the whole Hub. `BrainCards` keeps the
  * onboarding cards, which are a different, taller shape.
  */
 import {
@@ -92,7 +93,10 @@ export const installable = (id: string) =>
 export function accountsOf(
   harness: HarnessView,
   state: CardState,
+  owner = true,
 ): RuntimeAccountView[] {
+  // The stand-in card below is the Hub owner's `default` account, never a member's.
+  if (!owner) return harness.accounts ?? [];
   if (harness.accounts?.length) return harness.accounts;
   return [
     {
@@ -257,11 +261,14 @@ export function updateLabel(
  */
 export function useHarnessBrains({
   client,
+  owner = true,
   settings,
   onChange,
   initialHarnesses,
 }: {
   client: BrainClient;
+  /** The Hub owner, who alone installs harnesses and sets Hub-wide switches. */
+  owner?: boolean;
   settings: BrainSettings | undefined;
   /** After a card changed the Hub, so Settings' other reads follow it. */
   onChange?: () => void;
@@ -344,7 +351,7 @@ export function useHarnessBrains({
       if (rpc === ErrorCode.ReauthRequired)
         setPending(() => () => call(fn, failed));
       else if (typeof failed === "function") setMessage(failed(rpc, said));
-      // Harness cards are the owner's: anyone else sees none (DF-50).
+      // A refused read (a disabled user, say) leaves no cards to act on (DF-50).
       else if (rpc === ErrorCode.Forbidden) setHidden(true);
       else setMessage(failed);
     } finally {
@@ -471,6 +478,7 @@ export function useHarnessBrains({
 
   return {
     client,
+    owner,
     settings,
     harnesses,
     hidden,
@@ -530,7 +538,8 @@ export function HarnessBrainCard({
   const [removal, setRemoval] = useState<{
     bots: { id: string; name: string }[];
   }>();
-  const { settings, client, call, refresh, startAccount, endSignIn } = brains;
+  const { owner, settings, client, call, refresh, startAccount, endSignIn } =
+    brains;
   if (!settings) return null;
   const busy = brains.busy || !!brains.pending;
   const name = HARNESS_NAMES[runtimeId];
@@ -581,7 +590,7 @@ export function HarnessBrainCard({
     account.ready &&
     !account.refused &&
     canLogin;
-  const canApprove = isApproval || approvalReady;
+  const canApprove = owner && (isApproval || approvalReady);
   const approvalUnavailable = isApproval && !approvalReady;
   // Ready non-Antigravity harness accounts may be assigned to Computer Use
   // (Antigravity ToS forbids automated background sub-calls).
@@ -596,7 +605,7 @@ export function HarnessBrainCard({
     account.ready &&
     !account.refused &&
     canLogin;
-  const canComputerUse = isComputerUse || computerUseReady;
+  const canComputerUse = owner && (isComputerUse || computerUseReady);
   const computerUseUnavailable = isComputerUse && !computerUseReady;
   // A harness with no stored account rows has nothing on the Hub to rename.
   const stored = !!harness.accounts;
@@ -610,9 +619,8 @@ export function HarnessBrainCard({
       await fn();
       await refresh();
     }, message);
-  const update = installable(runtimeId)
-    ? updateLabel(harness, runtime)
-    : undefined;
+  const update =
+    owner && installable(runtimeId) ? updateLabel(harness, runtime) : undefined;
   const progressing = brains.installing === runtimeId || !!runtime?.progress;
   const source =
     harness.found === "none"
@@ -663,7 +671,7 @@ export function HarnessBrainCard({
             {state.detail}
           </p>
         ) : null}
-        {runtimeId === "antigravity" ? (
+        {owner && runtimeId === "antigravity" ? (
           <p className="text-xs text-muted">
             {
               "Antigravity can't be used as the Approval brain because automated approval checks risk breaching Google's Terms of Service. Pick Claude Code, Codex, Grok, or an API brain instead."
@@ -782,26 +790,28 @@ export function HarnessBrainCard({
               <ComputerUseTooltip id={`harness-${runtimeId}-${account.id}`} />
             </>
           ) : null}
-          <SwarmToggle
-            active={account.allowSwarm === true}
-            className={button}
-            disabled={busy}
-            onToggle={() =>
-              action(
-                () =>
-                  client.request("brain.swarm.set", {
-                    brain: {
-                      kind: "harness",
-                      runtimeId,
-                      accountId: account.id,
-                    },
-                    allowSwarm: account.allowSwarm !== true,
-                  }),
-                "Couldn't change the swarm setting.",
-              )
-            }
-          />
-          {runtime ? (
+          {owner ? (
+            <SwarmToggle
+              active={account.allowSwarm === true}
+              className={button}
+              disabled={busy}
+              onToggle={() =>
+                action(
+                  () =>
+                    client.request("brain.swarm.set", {
+                      brain: {
+                        kind: "harness",
+                        runtimeId,
+                        accountId: account.id,
+                      },
+                      allowSwarm: account.allowSwarm !== true,
+                    }),
+                  "Couldn't change the swarm setting.",
+                )
+              }
+            />
+          ) : null}
+          {owner && runtime ? (
             <button
               type="button"
               aria-pressed={runtime.enabled === true}
@@ -880,39 +890,41 @@ export function HarnessBrainCard({
             </button>
           ) : null}
         </div>
-        <SubtaskGuardrailsSection
-          allowSubtaskModels={account.allowSubtaskModels === true}
-          allowOtherBrains={account.allowOtherBrains === true}
-          disabled={busy}
-          onToggleModels={(next) =>
-            action(
-              () =>
-                client.request("brain.subtaskGuardrails.set", {
-                  brain: {
-                    kind: "harness",
-                    runtimeId,
-                    accountId: account.id,
-                  },
-                  allowSubtaskModels: next,
-                }),
-              "Couldn't update the subtask model setting.",
-            )
-          }
-          onToggleOtherBrains={(next) =>
-            action(
-              () =>
-                client.request("brain.subtaskGuardrails.set", {
-                  brain: {
-                    kind: "harness",
-                    runtimeId,
-                    accountId: account.id,
-                  },
-                  allowOtherBrains: next,
-                }),
-              "Couldn't update the cross-brain subtask setting.",
-            )
-          }
-        />
+        {owner ? (
+          <SubtaskGuardrailsSection
+            allowSubtaskModels={account.allowSubtaskModels === true}
+            allowOtherBrains={account.allowOtherBrains === true}
+            disabled={busy}
+            onToggleModels={(next) =>
+              action(
+                () =>
+                  client.request("brain.subtaskGuardrails.set", {
+                    brain: {
+                      kind: "harness",
+                      runtimeId,
+                      accountId: account.id,
+                    },
+                    allowSubtaskModels: next,
+                  }),
+                "Couldn't update the subtask model setting.",
+              )
+            }
+            onToggleOtherBrains={(next) =>
+              action(
+                () =>
+                  client.request("brain.subtaskGuardrails.set", {
+                    brain: {
+                      kind: "harness",
+                      runtimeId,
+                      accountId: account.id,
+                    },
+                    allowOtherBrains: next,
+                  }),
+                "Couldn't update the cross-brain subtask setting.",
+              )
+            }
+          />
+        ) : null}
         {isApproval && !approvalUnavailable ? (
           <ApprovalModelPicker
             id={`approval-model-harness-${runtimeId}-${account.id}`}
@@ -948,7 +960,7 @@ export function HarnessBrainCard({
             Approvals use {approvalModelLabel ?? "Auto (recommended)"}.
           </p>
         ) : null}
-        {runtime ? (
+        {owner && runtime ? (
           <p className="text-xs text-muted">
             Turns {name} on or off for all its accounts.
           </p>
@@ -1042,9 +1054,10 @@ export function HarnessBrainCard({
         {removal ? (
           <div role="dialog" aria-label="Remove account">
             <p>
-              Remove {account.label}? These bots will move to{" "}
-              {HARNESS_NAMES[runtimeId]}'s first account, or need a new brain if
-              it can't be used:
+              Remove {account.label}?{" "}
+              {owner
+                ? `These bots will move to ${name}'s first account, or need a new brain if it can't be used:`
+                : "These bots will need a new brain:"}
             </p>
             {removal.bots.length ? (
               <ul>

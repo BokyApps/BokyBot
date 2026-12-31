@@ -1,6 +1,7 @@
 /**
  * Wiki bot tools (OB-21): search, read, write, ingest, and delete.
- * Scoped to the run user's own bots (INV-03/04); non-platform reads taint the run (INV-10).
+ * Always the wiki of the person the run is for (`ctx.userId`), on their own bots and on bots
+ * shared with them, never the bot owner's (INV-03/04); non-platform reads taint the run (INV-10).
  */
 import { defineTool, WikiFolder } from "@bokybot/protocol";
 import { z } from "zod";
@@ -158,8 +159,6 @@ const VALID_FIELDS = new Set<ReadField>([
   "backlinks",
   "body",
 ]);
-const offeredTo = (userId: string, bot?: { userId: string }) =>
-  !bot || bot.userId === userId;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const by = (ctx: HubToolContext) => str(ctx.bot.name) || "a bot";
 const strArray = (v: unknown) =>
@@ -216,12 +215,6 @@ export function wikiTools(store: WikiStore): HubTool[] {
       args: Record<string, unknown>,
       ctx: HubToolContext,
     ): Promise<HubToolResult> => {
-      if (ctx.bot.userId !== ctx.userId) {
-        return toolError(
-          "not_your_bot",
-          `${name}: only your own bots can use your wiki`,
-        );
-      }
       try {
         return await fn(args, ctx);
       } catch (e) {
@@ -362,7 +355,6 @@ export function wikiTools(store: WikiStore): HubTool[] {
     {
       def: wikiSearchDef,
       source: "memory",
-      offeredTo,
       run: guarded("wiki_search", async (args, ctx) => {
         const limit =
           typeof args.limit === "number" && Number.isFinite(args.limit)
@@ -401,7 +393,6 @@ export function wikiTools(store: WikiStore): HubTool[] {
       def: wikiReadDef,
       source: "memory",
       taints: false,
-      offeredTo,
       run: guarded("wiki_read", async (args, ctx) => {
         const targets = [
           ...new Set(
@@ -507,7 +498,6 @@ export function wikiTools(store: WikiStore): HubTool[] {
       source: "hub",
       taints: false,
       ownWiki: true,
-      offeredTo,
       summarize: (args) => {
         const sec = str(args.section);
         if (sec) {
@@ -708,7 +698,6 @@ export function wikiTools(store: WikiStore): HubTool[] {
       source: "hub",
       taints: false,
       ownWiki: true,
-      offeredTo,
       summarize: (args) =>
         `Keep "${str(args.title).slice(0, 80)}" as a wiki source`,
       run: guarded("wiki_ingest", async (args, ctx) => {
@@ -731,7 +720,6 @@ export function wikiTools(store: WikiStore): HubTool[] {
       source: "hub",
       taints: false,
       ownWiki: true,
-      offeredTo,
       summarize: (args) =>
         `Delete the wiki page "${str(args.page).slice(0, 80)}"`,
       run: guarded("wiki_delete", async (args, ctx) => {

@@ -8,8 +8,8 @@
  * explicit list of the user's other devices, so it keeps those but no longer picks up new
  * devices by itself; the screen says so before anything is saved.
  *
- * Bot names are the owner's own text, rendered as text children (INV-21). Only the Hub owner
- * may change bots (`bot.update`), so the parents show this to the owner only.
+ * Bot names are the owner's own text, rendered as text children (INV-21). Everyone changes
+ * only their own bots (`bot.update`), so a bot shared by someone else is never listed.
  */
 import type { HubClient } from "@bokybot/client";
 import type { Bot, BotId, DeviceId, UserId } from "@bokybot/protocol";

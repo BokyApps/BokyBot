@@ -59,7 +59,7 @@ export async function guardHarnessSession(
     dataDir: string;
     accountExists?: ((id: string) => boolean) | undefined;
     enabled(): boolean;
-    ownerOnly(botId: SessionSpec["botId"]): boolean;
+    ownerOnly(botId: SessionSpec["botId"], accountId?: string): boolean;
     ensureHome?: boolean;
     requireSpecOwnerOnly?: boolean;
   },
@@ -86,10 +86,10 @@ export async function guardHarnessSession(
     );
   if (
     (opts.requireSpecOwnerOnly !== false && spec.ownerOnly !== true) ||
-    !opts.ownerOnly(spec.botId)
+    !opts.ownerOnly(spec.botId, accountId)
   )
     throw new RuntimeRefused(
-      `${opts.name} is experimental and serves only the Hub owner's own bots, not one owned by or shared with another user`,
+      `${opts.name} is experimental and serves only its account owner's own bots, not one owned by or shared with another user`,
     );
   return accountId;
 }

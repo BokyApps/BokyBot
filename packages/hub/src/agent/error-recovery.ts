@@ -446,8 +446,9 @@ export function brainDisplayLabel(
 export interface BackupBrainResolverDeps {
   defaultBackupBrain?: (() => BotBrain | null) | undefined;
   isOwner?: ((userId: UserId) => boolean) | undefined;
+  /** The harness is on and `userId` owns the account. */
   hasRuntime?:
-    | ((runtimeId: RuntimeId, accountId: string) => boolean)
+    | ((runtimeId: RuntimeId, accountId: string, userId: UserId) => boolean)
     | undefined;
   resolvePresetBrain?: ((bot: Bot) => BotBrain | undefined) | undefined;
   canUseApiBrain?: (
@@ -463,7 +464,7 @@ export interface BackupBrainResolverDeps {
  * 2. Hub-wide default `backup_brain` singleton
  *
  * Never returns Antigravity, never returns the same brain that just failed,
- * and respects owner-only harness boundaries.
+ * and never leaves the harness accounts the user owns.
  */
 export function resolveBackupBrainCandidate(
   deps: BackupBrainResolverDeps,
@@ -520,14 +521,15 @@ export function resolveBackupBrainCandidate(
         ? normalizeBrain(botPrimary).kind
         : undefined;
       if (primaryKind !== "harness") continue;
-      // Harness brains run with host credentials and are owner-only on owner's bots.
-      if (!owner || bot.userId !== userId) continue;
-      if (
-        deps.hasRuntime &&
-        !deps.hasRuntime(norm.runtimeId, norm.accountId ?? "default")
-      ) {
-        continue;
-      }
+      // Harness brains run on their own owner's account, so only on that person's own bots.
+      if (bot.userId !== userId) continue;
+      const usable =
+        deps.hasRuntime?.(
+          norm.runtimeId,
+          norm.accountId ?? "default",
+          userId,
+        ) ?? owner;
+      if (!usable) continue;
       return norm;
     }
 

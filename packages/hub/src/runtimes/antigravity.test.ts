@@ -83,7 +83,7 @@ describe("Antigravity version, env, and login helpers", () => {
     expect(Object.isFrozen(ANTIGRAVITY_CLIENT_INFO)).toBe(true);
   });
 
-  test("allows owner chats/routines/projects on the one account and refuses servedProxy, non-owner, and extra accounts", () => {
+  test("allows the account owner's chats/routines/projects on any of their accounts and refuses servedProxy and non-owner", () => {
     const owned = {
       ownerOnly: true,
       personTyped: true,
@@ -97,9 +97,7 @@ describe("Antigravity version, env, and login helpers", () => {
       antigravityRunRefusal({ ownerOnly: true, personTyped: false }),
     ).toBeNull();
     expect(antigravityRunRefusal({ ownerOnly: true })).toBeNull();
-    expect(antigravityRunRefusal({ ...owned, accountId: "work" })).toContain(
-      "one Antigravity account",
-    );
+    expect(antigravityRunRefusal({ ...owned, accountId: "a-work" })).toBeNull();
     expect(antigravityRunRefusal({ ...owned, ownerOnly: false })).toContain(
       "owner",
     );
@@ -598,7 +596,7 @@ function makeSpec(
 }
 
 describe("antigravityRuntime ACP lifecycle", () => {
-  test("refuses disabled, non-owner, servedProxy, other-account and too-old sessions before spawning agy", async () => {
+  test("refuses disabled, non-owner, servedProxy, unknown-account and too-old sessions before spawning agy", async () => {
     const dataDir = await tempDir();
     const cwd = await tempDir();
     const { spawn, spawned } = makeFakeSpawn({ onFrame: () => {} });
@@ -644,7 +642,7 @@ describe("antigravityRuntime ACP lifecycle", () => {
       antigravityRuntime(base).openSession(
         makeSpec(cwd, { accountId: "second" }),
       ),
-    ).rejects.toThrow("one Antigravity account");
+    ).rejects.toThrow("account not found");
 
     await expect(
       antigravityRuntime({

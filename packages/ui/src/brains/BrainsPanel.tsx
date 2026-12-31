@@ -7,7 +7,10 @@
  *
  * Harness accounts keep DF-50/DF-58's flows (`HarnessBrains`) and API brains keep U-32's
  * (`ApiBrains`), so every action is moved, not copied. Nothing here picks or signs in a brain
- * by itself: every account and key comes from an owner click.
+ * by itself: every account and key comes from a click.
+ *
+ * A member gets the same page for their own harness accounts only. API brains, installs, the
+ * on/off switches and the Hub-wide Approval, Computer Use and backup brains stay with the owner.
  */
 import type { HubClient } from "@bokybot/client";
 import {
@@ -98,6 +101,7 @@ export function BrainsPanel({
   client,
   api,
   totp,
+  owner = true,
   initialSettings,
   initialHarnesses,
   initialProviders,
@@ -109,6 +113,8 @@ export function BrainsPanel({
   client: HubClient;
   api: AuthApi;
   totp: boolean;
+  /** The Hub owner. A member manages their own harness accounts and nothing Hub-wide. */
+  owner?: boolean;
   /**
    * OB-76/OB-79: seeded reads for the visual proof. A static render runs no effects, so the
    * page a screenshot shows has to be handed its state (as `ProvidersPanel` is).
@@ -139,6 +145,12 @@ export function BrainsPanel({
       : undefined,
   );
   const load = useCallback(async (): Promise<BrainPage> => {
+    // The Hub refuses a member its Hub-wide choices, so theirs read as unset.
+    const unset = Promise.resolve({ brain: null });
+    const noCapabilities: Pick<
+      Awaited<ReturnType<HubClient["capabilityList"]>>,
+      "selections" | "offers"
+    > = { selections: {}, offers: [] };
     const [
       bots,
       approval,
@@ -151,15 +163,19 @@ export function BrainsPanel({
       brainList,
     ] = await Promise.all([
       client.botList(),
-      client.request("brain.approval.get", {}),
-      client
-        .request("brain.computerUse.get", {})
-        .catch(() => ({ brain: null })),
-      client.request("brain.backup.get", {}).catch(() => ({ brain: null })),
+      owner ? client.request("brain.approval.get", {}) : unset,
+      owner
+        ? client
+            .request("brain.computerUse.get", {})
+            .catch(() => ({ brain: null }))
+        : unset,
+      owner
+        ? client.request("brain.backup.get", {}).catch(() => ({ brain: null }))
+        : unset,
       client.request("runtime.list", {}),
       client.request("modelPreset.list", {}),
       client.providerList(),
-      client.capabilityList(),
+      owner ? client.capabilityList() : noCapabilities,
       client
         .request("brain.list", {})
         .catch(() => ({ brains: [] as BrainView[] })),
@@ -230,7 +246,7 @@ export function BrainsPanel({
         ]),
       ),
     };
-  }, [client]);
+  }, [client, owner]);
   const accept = useCallback((value: BrainPage) => setData(value), []);
   const { failed, retry } = useProviderRead(client, load, accept);
   useEffect(() => {
@@ -242,6 +258,7 @@ export function BrainsPanel({
     window.dispatchEvent(new window.Event("provider-models-changed"));
   const brains = useHarnessBrains({
     client: client as BrainClient,
+    owner,
     settings: data?.settings,
     onChange: announce,
     initialHarnesses,
@@ -297,7 +314,7 @@ export function BrainsPanel({
         const runtime = settings.runtimes.find((r) => r.id === id);
         const state = cardState(harness);
         let shown = 0;
-        for (const account of accountsOf(harness, state)) {
+        for (const account of accountsOf(harness, state, owner)) {
           const key = `harness:${id}:${account.id}`;
           const signingIn =
             brains.signIn?.id === id &&
@@ -341,10 +358,10 @@ export function BrainsPanel({
             ),
           });
         }
-        if (shown === 0) hiddenHarnesses.push(id);
+        if (shown === 0 && owner) hiddenHarnesses.push(id);
       });
     }
-    for (const provider of data.providers) {
+    for (const provider of owner ? data.providers : []) {
       entries.push({
         key: `api:${provider.id}`,
         group: API_GROUP,
@@ -537,6 +554,13 @@ export function BrainsPanel({
     }
   }
   const ordered = orderBrains(entries);
+  // Only the Hub owner installs a harness or turns one on, so a member adds to what is ready.
+  const addable = (data?.settings.runtimes ?? []).filter(
+    (r) => r.status !== "missing" && (owner || r.enabled === true),
+  );
+  const accountCounts = new Map(
+    (brains.harnesses ?? []).map((h) => [h.id, h.accounts?.length ?? 0]),
+  );
 
   return (
     <section
@@ -548,8 +572,11 @@ export function BrainsPanel({
       <p className="text-sm text-muted">
         Connect what your bots think with. Each bot picks its own brain in its
         settings.
+        {owner
+          ? null
+          : " Accounts you sign in to here are yours alone: nobody else on this Hub can see or use them."}
       </p>
-      {data ? (
+      {data && owner ? (
         <div className="flex flex-wrap items-center gap-1 rounded-card border border-border bg-surface px-3 py-1.5 text-sm">
           <span className="font-medium">Computer Use brain:</span>
           <span className="text-muted">
@@ -562,7 +589,7 @@ export function BrainsPanel({
           <ComputerUseTooltip id="brains-panel-summary" />
         </div>
       ) : null}
-      {data
+      {data && owner
         ? (() => {
             const backup = data.settings.backup;
             const backupUnavailable =
@@ -691,42 +718,44 @@ export function BrainsPanel({
         >
           Add a brain
         </button>
-        <button
-          type="button"
-          className={button}
-          disabled={brains.busy || !!brains.pending}
-          onClick={brains.checkUpdates}
-        >
-          Check for updates
-        </button>
+        {owner ? (
+          <button
+            type="button"
+            className={button}
+            disabled={brains.busy || !!brains.pending}
+            onClick={brains.checkUpdates}
+          >
+            Check for updates
+          </button>
+        ) : null}
       </div>
       {adding ? (
         <fieldset
           aria-label="Add a brain"
           className="flex min-w-0 max-w-[45rem] flex-wrap gap-2 rounded-card border border-border p-3"
         >
-          {data?.settings.runtimes
-            // OB-99: one Antigravity account per Hub, so there is never "another".
-            .filter((r) => r.status !== "missing" && r.id !== "antigravity")
-            .map((r) => {
-              const mark = harnessMark(r.id);
-              return (
-                <button
-                  key={r.id}
-                  type="button"
-                  className={`${button} inline-flex items-center gap-2`}
-                  onClick={() => {
-                    setAccount({ runtimeId: r.id });
-                    setAdding(false);
-                  }}
-                >
-                  {mark.icon ? (
-                    <BrainMarkGlyph icon={mark.icon} size={16} />
-                  ) : null}
-                  Another {HARNESS_NAMES[r.id]} account
-                </button>
-              );
-            })}
+          {addable.map((r) => {
+            const mark = harnessMark(r.id);
+            const another = owner || (accountCounts.get(r.id) ?? 0) > 0;
+            return (
+              <button
+                key={r.id}
+                type="button"
+                className={`${button} inline-flex items-center gap-2`}
+                onClick={() => {
+                  setAccount({ runtimeId: r.id });
+                  setAdding(false);
+                }}
+              >
+                {mark.icon ? (
+                  <BrainMarkGlyph icon={mark.icon} size={16} />
+                ) : null}
+                {another
+                  ? `Another ${HARNESS_NAMES[r.id]} account`
+                  : `${HARNESS_NAMES[r.id]} account`}
+              </button>
+            );
+          })}
           {hiddenHarnesses.map((id) => {
             const mark = harnessMark(id);
             return (
@@ -747,16 +776,22 @@ export function BrainsPanel({
               </button>
             );
           })}
-          <button
-            type="button"
-            className={button}
-            onClick={() => {
-              setApiAdd(true);
-              setAdding(false);
-            }}
-          >
-            API key
-          </button>
+          {owner ? (
+            <button
+              type="button"
+              className={button}
+              onClick={() => {
+                setApiAdd(true);
+                setAdding(false);
+              }}
+            >
+              API key
+            </button>
+          ) : addable.length === 0 ? (
+            <p className="w-full text-sm text-muted">
+              The Hub owner hasn't turned on any harness yet.
+            </p>
+          ) : null}
           <p className="w-full text-sm text-muted">
             You sign in with the harness's own login. Nothing is selected
             automatically.
@@ -804,7 +839,7 @@ export function BrainsPanel({
           ) : null}
           {ordered.length === 0 &&
           brains.harnesses !== undefined &&
-          data.providers.length === 0 ? (
+          (!owner || data.providers.length === 0) ? (
             <p className="text-sm text-muted">No brains yet. Add one above.</p>
           ) : null}
           <ul

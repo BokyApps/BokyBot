@@ -15,7 +15,7 @@ export interface RuntimeAdapter {
   authStatus(): Promise<RuntimeAuth>;
   signIn(mode: "device" | "link"): AsyncIterable<SignInStep>;
   models(accountId?: string): Promise<RuntimeModel[]>;
-  usage(): Promise<RuntimeUsage | null>;
+  usage(accountId?: string): Promise<RuntimeUsage | null>;
   audioInput?(
     model?: string,
     accountId?: string,
@@ -81,6 +81,7 @@ export interface SessionSpec {
   signal?: AbortSignal;
   model?: string;
   reasoning?: string;
+  /** The bot's owner owns the harness account, and may let this run's user use the bot. */
   ownerOnly?: boolean;
   personTyped?: boolean;
   servedProxy?: boolean;

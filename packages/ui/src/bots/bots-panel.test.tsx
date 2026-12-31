@@ -19,6 +19,7 @@ import {
   ReasoningEffort,
   RpcError,
   type SkillCuratorEntry,
+  type UserId,
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -96,6 +97,7 @@ interface PanelOptions {
   bots?: readonly Bot[];
   editing?: string;
   owner?: boolean;
+  userId?: UserId;
   devices?: readonly Device[];
   providers?: readonly ProviderView[];
   skills?: readonly SkillCuratorEntry[];
@@ -145,6 +147,7 @@ function panel(o: PanelOptions = {}) {
       }}
       api={o.api ?? api}
       owner={o.owner ?? true}
+      {...(o.userId === undefined ? {} : { userId: o.userId })}
       devices={o.devices ?? []}
       {...(o.bots === undefined ? {} : { initialBots: o.bots })}
       {...(o.editing === undefined ? {} : { initialEditing: o.editing })}
@@ -332,6 +335,35 @@ describe("the bots list (OB-40)", () => {
     expect(html).not.toContain("New bot");
     expect(html).not.toContain("Configure");
     expect(html).not.toContain("Delete");
+  });
+
+  test("a member creates, edits and deletes their own bot, while a shared one stays read-only", async () => {
+    const me = f.member.id;
+    const mine = bot({
+      id: "bot_mine00000001" as BotId,
+      userId: me,
+      name: "Mine",
+    });
+    const shared = bot({ visibility: "shared", sharedWith: [me] });
+    const p = panel({
+      owner: false,
+      userId: me,
+      bots: [mine, shared],
+      providers: [],
+    });
+    expect(p.q.getByRole("button", { name: "Configure Mine" })).toBeTruthy();
+    expect(p.q.queryByRole("button", { name: "Configure Boss" })).toBeNull();
+    expect(p.q.getByRole("button", { name: /New bot/ })).toBeTruthy();
+
+    await p.open("Mine");
+    // Sharing stays with the Hub owner: not shown, and never sent.
+    expect(p.q.queryByRole("button", { name: /^Sharing/ })).toBeNull();
+    expect(p.q.getByRole("button", { name: /^Delete/ })).toBeTruthy();
+    await p.save();
+    expect(p.updated).toHaveLength(1);
+    expect(p.updated[0]?.botId).toBe(mine.id);
+    expect(p.updated[0]).not.toHaveProperty("sharedWith");
+    expect(p.updated[0]).not.toHaveProperty("visibility");
   });
 
   test("a long unbroken name wraps inside its card instead of widening the page", () => {

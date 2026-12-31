@@ -1625,7 +1625,7 @@ describe("SEC-20: every client method refuses another user's objects, on the ass
 });
 
 describe("SEC-20: a member can't make themselves the owner", () => {
-  test("over the socket: no bot, no shared provider, no budget, and the owner's usage stays private", async () => {
+  test("over the socket: no shared bot, no shared provider, no budget, and the owner's usage stays private", async () => {
     const h = await hub();
     const m = h.memberPeer.peer;
     const mine = seedOwned(
@@ -1635,8 +1635,14 @@ describe("SEC-20: a member can't make themselves the owner", () => {
       h.assembled,
     );
     for (const [method, params] of [
-      ["bot.create", { name: "Mine" }],
-      ["bot.create", { name: "Ours", visibility: "shared" }],
+      [
+        "bot.create",
+        {
+          name: "Ours",
+          visibility: "shared",
+          sharedWith: [h.ownerPeer.userId],
+        },
+      ],
       ["provider.update", { providerId: mine.provider.id, shared: true }],
       [
         "usage.setBudget",
@@ -1648,6 +1654,16 @@ describe("SEC-20: a member can't make themselves the owner", () => {
         ErrorCode.Forbidden,
       );
     }
+    // A bot of their own is private, sandboxed and never the primary one.
+    const own = await m.callRaw("bot.create", { name: "Mine", primary: true });
+    expect(own.kind === "result" && own.result).toMatchObject({
+      bot: {
+        userId: h.memberPeer.userId,
+        visibility: "personal",
+        sandbox: { mode: "sandboxed" },
+      },
+    });
+    expect(JSON.stringify(own)).not.toContain('"primary":true');
     expect(
       h.assembled.storage.providers.get(h.memberPeer.userId, mine.provider.id)
         ?.scope,
@@ -1817,7 +1833,7 @@ describe("OB-59: a shared bot keeps each user's wiki their own (profile memory i
     );
   });
 
-  test("the member's words never reach the owner's wiki, the owner's pages never reach the member, and a refused write is audited per user", async () => {
+  test("the member's words land only in their own wiki, the owner's pages never reach the member, and each write is audited per user", async () => {
     const memberWords = "my bank PIN is 4321";
     const h = await hub({
       script: [
@@ -1895,14 +1911,11 @@ describe("OB-59: a shared bot keeps each user's wiki their own (profile memory i
       (r) => JSON.stringify(r),
     );
     expect(memberCall).toContain(memberWords);
-    // The member's run is not offered wiki_write on someone else's bot: the call is refused
-    // before the policy, so nothing reaches the owner's wiki.
-    expect(memberAfter).toContain("unknown_tool");
+    expect(memberAfter).toContain("Created [[leak]]");
     expect(ownerAfter).toContain("Created [[homelab]]");
     expect(ownerCall).not.toContain(memberWords);
 
-    // The owner's own wiki has their page; the member's wiki never does, and neither wiki
-    // holds the member's refused words.
+    // Each wiki has the page its own user's run wrote, and nothing of the other's.
     const ownerPages = (
       (await h.ownerPeer.peer.callRaw("wiki.list", {})) as {
         result: { pages: { slug: string; platform?: true }[] };
@@ -1914,21 +1927,22 @@ describe("OB-59: a shared bot keeps each user's wiki their own (profile memory i
       }
     ).result.pages;
     expect(ownerPages.map((p) => p.slug)).toContain("homelab");
+    expect(ownerPages.map((p) => p.slug)).not.toContain("leak");
+    expect(memberPages.map((p) => p.slug)).toContain("leak");
     expect(memberPages.map((p) => p.slug)).not.toContain("homelab");
     const ownerPage = (await h.ownerPeer.peer.callRaw("wiki.read", {
       slug: "homelab",
     })) as { result: { page: { body: string } } };
     expect(ownerPage.result.page.body).toContain("the safe code is 9876");
-    for (const p of memberPages) {
+    for (const p of ownerPages) {
       if (p.platform === true) continue;
-      const read = (await h.memberPeer.peer.callRaw("wiki.read", {
+      const read = (await h.ownerPeer.peer.callRaw("wiki.read", {
         slug: p.slug,
       })) as { result: { page: { body: string } } };
       expect(read.result.page.body).not.toContain(memberWords);
     }
 
-    // Each call is audited for the user who ran it: the owner's write is a call, the
-    // member's refused one is a refusal, and neither row carries the member's words.
+    // Each call is audited for the user who ran it, and no row carries the member's words.
     const newOwnerRows = s.audit
       .list(ownerId)
       .filter((e) => !ownerAuditBefore.has(e.id));
@@ -1936,7 +1950,7 @@ describe("OB-59: a shared bot keeps each user's wiki their own (profile memory i
       .list(memberId)
       .filter((e) => !memberAuditBefore.has(e.id));
     expect(newOwnerRows.map((e) => e.kind)).toContain("tool.call");
-    expect(newMemberRows.map((e) => e.kind)).toContain("tool.refused");
+    expect(newMemberRows.map((e) => e.kind)).toContain("tool.call");
     expect(JSON.stringify(newOwnerRows)).not.toContain(memberWords);
     expect(JSON.stringify(newMemberRows)).not.toContain(memberWords);
   });

@@ -11,6 +11,7 @@ import {
   hashArgs,
   LIMITS,
   MAX_ATTACHMENTS,
+  ManagedRuntimeId,
   newId,
   type Run,
   type RuntimeId,
@@ -30,6 +31,8 @@ import {
 import { attachmentMediaType } from "../../attachments/store.ts";
 import { DEFAULT_MAX_AUDIO, NO_AUDIO_INPUT } from "../../providers/audio.ts";
 import { safeCommandHint } from "../../quarantine/index.ts";
+import { ownsAccount } from "../../runtimes/account-access.ts";
+import { isolatedSocketParent } from "../../runtimes/account-isolation.ts";
 import {
   runtimeApprovalPolicy,
   runtimeSandbox,
@@ -517,7 +520,14 @@ export async function executeRuntime(
   deps.onToolProgressRegister?.(() => {
     lastActivityAt = now();
   });
+  const hubOwnersBot = storage.users.get(bot.userId)?.role === "owner";
   const mcp = createHubMcp({
+    // A member's harness is isolated from the shared temp folder, so its socket goes in the bot's.
+    ...(hubOwnersBot
+      ? {}
+      : {
+          socketParent: isolatedSocketParent(runtimeOptions.dataDir, bot.id),
+        }),
     specs: ctx.specs,
     devices: ctx.devices,
     addSecret: (value) => logger.addSecret(value),
@@ -570,12 +580,24 @@ export async function executeRuntime(
     storage.users.get(userId)?.role === "owner" &&
     (options.sharing?.() === false ||
       (bot.visibility !== "shared" && !bot.sharedWith?.length));
-  // Direct subscription harnesses serve bots owned by the Hub owner, including
-  // explicitly shared bots after the owner confirms the ToS account-ban warning.
+  // A subscription harness serves bots of the person who signed in to the account. Only the Hub
+  // owner's bots may be shared on one, after they confirm the ToS account-ban warning.
+  const managedRuntime = ManagedRuntimeId.safeParse(runtimeId);
+  const { runtimeAccounts, users } = storage;
+  const ownsBrainAccount =
+    managedRuntime.success && runtimeAccounts
+      ? ownsAccount(
+          { runtimeAccounts, users },
+          bot.userId,
+          managedRuntime.data,
+          brain.accountId ?? "default",
+        )
+      : hubOwnersBot;
   const ownerManagedBot =
-    storage.users.get(bot.userId)?.role === "owner" &&
+    ownsBrainAccount &&
     (bot.userId === userId ||
-      (bot.visibility === "shared" &&
+      (hubOwnersBot &&
+        bot.visibility === "shared" &&
         (bot.sharedWith?.includes(userId) ?? false)));
   const fallbackWorkspace = botWorkspace(runtimeOptions.dataDir, bot.id);
   const effectiveFolders: NonNullable<typeof folders> = folders ?? {

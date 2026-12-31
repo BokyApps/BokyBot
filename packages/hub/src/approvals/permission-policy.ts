@@ -12,13 +12,11 @@ export const JIT_NESTING_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Tools that can NEVER be requested via Just-In-Time (JIT) permission cards:
- * Boss Hub-config tools, bot-authoring tools, Boss recipe tools, nesting tools,
- * and `request_permission` itself.
+ * Tools that act on the Hub itself: only the Hub owner's primary bot is ever offered them.
  *
  * Kept free of module-graph cycles (verified against live sets in tests).
  */
-export const FORBIDDEN_JIT_TOOLS: ReadonlySet<string> = new Set([
+export const HUB_OWNER_TOOLS: ReadonlySet<string> = new Set([
   // BOSS_CONFIG_TOOLS
   "read_settings",
   "change_setting",
@@ -35,6 +33,15 @@ export const FORBIDDEN_JIT_TOOLS: ReadonlySet<string> = new Set([
   "recipe_save",
   "recipe_list",
   "recipe_delete",
+]);
+
+/**
+ * Tools that can NEVER be requested via Just-In-Time (JIT) permission cards:
+ * Boss Hub-config tools, bot-authoring tools, Boss recipe tools, nesting tools,
+ * and `request_permission` itself.
+ */
+export const FORBIDDEN_JIT_TOOLS: ReadonlySet<string> = new Set([
+  ...HUB_OWNER_TOOLS,
   // NESTING_TOOLS
   "subagent",
   "delegate",

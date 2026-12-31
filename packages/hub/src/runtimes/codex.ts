@@ -82,7 +82,8 @@ export interface CodexOptions {
   detect: () => Promise<RuntimeInstall>;
   auth(): CodexAuthMode;
   enabled(): boolean;
-  ownerOnly(botId: BotId): boolean;
+  /** The bot's owner is the user who owns this account. */
+  ownerOnly(botId: BotId, accountId?: string): boolean;
   denyAccounts?: readonly string[];
   logger: Pick<Logger, "warn" | "addSecret" | "scrub">;
   spawn?: CodexSpawn;
