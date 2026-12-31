@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
-summary: "Bots, API and harness brains, live model discovery, per-task routing, subtask guardrails, swarms, and Backup Brain failover"
-updated: "2026-12-29"
+summary: "Bots, API and harness brains, live model discovery and token pricing, per-task routing, subtask guardrails, swarms, and Backup Brain failover"
+updated: "2026-12-31"
 sources: []
 ---
 # Bots and brains
@@ -31,7 +31,14 @@ A brain is what a bot thinks with. There are two kinds:
 
 - **API brains.** A provider and a key: OpenAI-compatible endpoints, Anthropic or Gemini.
   The Hub's own agent loop runs the turn. Keys stay in the Hub's vault and are never sent to
-  a device or shown back to you.
+  a device or shown back to you. Providers that publish live per-model pricing (including
+  OpenRouter, NanoGPT via its detailed catalog, OpenCode Zen, and compatible gateways, plus
+  any operator-configured price table or built-in Decisions API rates) automatically show
+  normalized USD per-1M-token indicators (`In / Out / Cache`, or `Free` only when explicitly
+  zero-cost) in **Settings > Brains** (AI Accounts) model selectors and enabled-model lists,
+  as well as Brain/Model pickers, the chat composer model menu, and `Cmd+K` quick switching.
+  Unknown or malformed pricing is omitted rather than shown as `$0`, and subscription
+  harnesses or OAuth/monthly subscriptions never display per-token API pricing.
 - **Harness brains.** A signed-in CLI agent: Claude Code, Codex, Grok, Antigravity, OpenCode
   or Command Code, depending on what your Hub has turned on and signed in. Each harness
   account has its own home folder, and several accounts can exist for one harness (not for

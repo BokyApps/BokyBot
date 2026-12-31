@@ -21,6 +21,7 @@ import {
   brainOfBot,
   sameBrain,
 } from "../brains/BrainPicker.tsx";
+import { ModelPriceBadge } from "../brains/ModelPricing.tsx";
 import {
   buildQuickBrainOptions,
   type QuickBrainOption,
@@ -438,13 +439,20 @@ export function ComposerBrainPill({
                           aria-pressed={active}
                           disabled={saving}
                           onClick={() => void applyBrain(opt.brain, true)}
-                          className={`flex min-h-9 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-card px-2 py-1.5 text-left text-xs transition-colors disabled:opacity-50 ${
+                          className={`flex min-h-9 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-card px-2 py-1.5 text-start text-xs transition-colors disabled:opacity-50 ${
                             active
                               ? "bg-accent/15 font-medium text-accent"
                               : "text-fg hover:bg-surface-2"
                           }`}
                         >
-                          <span className="min-w-0 truncate">{opt.label}</span>
+                          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <span className="min-w-0 truncate">
+                              {opt.label}
+                            </span>
+                            {opt.pricing ? (
+                              <ModelPriceBadge pricing={opt.pricing} compact />
+                            ) : null}
+                          </span>
                           {active ? (
                             <span
                               aria-hidden="true"

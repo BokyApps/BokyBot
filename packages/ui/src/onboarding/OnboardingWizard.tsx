@@ -676,6 +676,7 @@ function BrainStep({
                     models: nextModels,
                     ...(r.modelFilter ? { modelFilter: r.modelFilter } : {}),
                     ...(r.reasoning ? { reasoning: r.reasoning } : {}),
+                    ...(r.pricing ? { pricing: r.pricing } : {}),
                   }
                 : q,
             ),
@@ -890,7 +891,7 @@ function BrainStep({
                   <TestProvider
                     client={client}
                     provider={p}
-                    onTested={(models, modelFilter) => {
+                    onTested={(models, modelFilter, reasoning, pricing) => {
                       setProviders((prev) =>
                         prev.map((q) =>
                           q.id === p.id
@@ -898,6 +899,8 @@ function BrainStep({
                                 ...q,
                                 models,
                                 ...(modelFilter ? { modelFilter } : {}),
+                                ...(reasoning ? { reasoning } : {}),
+                                ...(pricing ? { pricing } : {}),
                               }
                             : q,
                         ),
@@ -1112,8 +1115,13 @@ export function TestProvider({
   onTested,
 }: {
   client: Pick<WizardClient, "providerTest">;
-  /** DF-40: with the enable list the Hub set on this first test (DF-29). */
-  onTested?: (models: string[], modelFilter?: ModelFilter) => void;
+  /** DF-40: with the enable list, reasoning, and pricing the Hub set on this test (DF-29). */
+  onTested?: (
+    models: string[],
+    modelFilter?: ModelFilter,
+    reasoning?: ProviderView["reasoning"],
+    pricing?: ProviderView["pricing"],
+  ) => void;
   provider: ProviderView;
   /** The wait between two tries, for a test that must not sit on the clock. */
   sleep?: ((ms: number) => Promise<void>) | undefined;
@@ -1134,7 +1142,7 @@ export function TestProvider({
         () => client.providerTest(provider.id),
         sleep,
       );
-      if (r.ok) onTested?.(r.models, r.modelFilter);
+      if (r.ok) onTested?.(r.models, r.modelFilter, r.reasoning, r.pricing);
       else onTested?.([]);
       // F1: the status number says which; the Hub's text stays unshown, as above.
       const status = /\bHTTP (\d{3})\b/.exec(r.error?.message ?? "")?.[1];

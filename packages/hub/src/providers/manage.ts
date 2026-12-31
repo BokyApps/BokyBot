@@ -16,6 +16,7 @@ import {
   LIMITS,
   type ModelPreset,
   type ModelPresetId,
+  type ModelPricing,
   type ModelReasoning,
   type ModelRef,
   newId,
@@ -31,6 +32,7 @@ import {
 } from "@bokybot/protocol";
 import type { z } from "zod";
 import { brainFieldsChanged, storeBrainBoundaries } from "../agent/boundary.ts";
+import type { PriceTable } from "../agent/prices.ts";
 import { effectiveBrainId } from "../bots/brain.ts";
 import { isXaiProvider } from "../capabilities/xai.ts";
 import type { ClientConnection } from "../connection.ts";
@@ -69,6 +71,12 @@ import {
   statusCode,
 } from "./openai-compatible.ts";
 import { createPool, type PoolMember } from "./pool.ts";
+import {
+  extractCatalogPricing,
+  fallbackPricing,
+  isNanoGptUrl,
+  publishesPricing,
+} from "./pricing.ts";
 import {
   clampEffort,
   codexReasoning,
@@ -113,6 +121,7 @@ export interface ProviderServiceOptions {
   streamIdleTimeoutMs?: number;
   lookupTimeoutMs?: number;
   subscriptions?: SubscriptionConfig;
+  prices?: PriceTable;
   external?: { load(ref: string): Promise<string | null> };
   isOwner?: (userId: UserId) => boolean;
   onChange?: () => void;
@@ -141,7 +150,7 @@ const MAX_LISTED = 256;
 const MAX_LIST_CHARS = 512 * 1024;
 const MIN_KEY_LEN = 16;
 const LOOKUP_MS = 5_000;
-const MAX_MODELS_BYTES = 2 * 1024 * 1024;
+const MAX_MODELS_BYTES = 4 * 1024 * 1024;
 const MAX_ANTHROPIC_PAGES = 5;
 const TEST_MS = 15_000;
 const REASONING_TTL_MS = 60 * 60 * 1000;
@@ -352,6 +361,7 @@ function parseModelList(
   const modalities = codex
     ? codexInputModalities(obj?.models)
     : openRouterInputModalities(list);
+  const pricing = codex ? undefined : extractCatalogPricing(list, p);
   const nextCursor =
     p.kind === "anthropic" &&
     obj?.has_more === true &&
@@ -365,6 +375,7 @@ function parseModelList(
     models: kept,
     ...(live ? { reasoning: live } : {}),
     ...(modalities.size > 0 ? { inputModalities: modalities } : {}),
+    ...(pricing && pricing.size > 0 ? { pricing } : {}),
     ...(nextCursor ? { nextCursor } : {}),
   };
 }
@@ -394,6 +405,10 @@ export function createProviderService(options: ProviderServiceOptions) {
   const liveModalities = new Map<
     ProviderId,
     { at: number; models?: Map<string, readonly string[]> }
+  >();
+  const livePricing = new Map<
+    ProviderId,
+    { at: number; models?: Map<string, ModelPricing> }
   >();
   const liveModalitiesFor = (
     providerId: ProviderId,
@@ -427,6 +442,7 @@ export function createProviderService(options: ProviderServiceOptions) {
     p: Provider,
     u: UserId,
     reasoning?: ProviderView["reasoning"],
+    pricing?: ProviderView["pricing"],
   ): ProviderView => {
     const { secretRef, userId: owner, ...rest } = p;
     const out: ProviderView = {
@@ -435,6 +451,7 @@ export function createProviderService(options: ProviderServiceOptions) {
       hasKey: secretRef !== undefined,
     };
     if (reasoning) out.reasoning = reasoning;
+    if (pricing) out.pricing = pricing;
     if (storage.runtimeSettings?.allowSwarm(`api:${p.id}`))
       out.allowSwarm = true;
     const guardrails = storage.runtimeSettings?.subtaskGuardrails(
@@ -651,6 +668,21 @@ export function createProviderService(options: ProviderServiceOptions) {
     }
     return Object.keys(out).length > 0 ? out : undefined;
   };
+  const pricingFor = (p: Provider, model: string): ModelPricing | undefined => {
+    const ep = endpoint(p);
+    return (
+      livePricing.get(p.id)?.models?.get(model) ??
+      fallbackPricing(ep, model, options.prices)
+    );
+  };
+  const pricingView = (p: Provider): ProviderView["pricing"] => {
+    const out: Record<string, ModelPricing> = Object.create(null);
+    for (const m of p.models) {
+      const pr = pricingFor(p, m);
+      if (pr) out[m] = pr;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
 
   async function tokenFor(p: Provider): Promise<ProviderToken | undefined> {
     if (p.auth === "oauth") {
@@ -700,7 +732,9 @@ export function createProviderService(options: ProviderServiceOptions) {
             : "?limit=1000"
           : codex
             ? "?client_version=99.0.0"
-            : "";
+            : isNanoGptUrl(p.baseUrl)
+              ? "?detailed=true"
+              : "";
       const res = await sendJson(
         p,
         `${apiBase(p)}/models${query}`,
@@ -763,6 +797,7 @@ export function createProviderService(options: ProviderServiceOptions) {
       ...(first.inputModalities
         ? { inputModalities: first.inputModalities }
         : {}),
+      ...(first.pricing ? { pricing: first.pricing } : {}),
     };
   }
 
@@ -782,21 +817,39 @@ export function createProviderService(options: ProviderServiceOptions) {
   ): Promise<void> {
     const p = endpoint(row);
     const canRefreshModels = p.kind === "anthropic";
+    const wantsReasoning = publishesReasoning(p);
+    const wantsPricing = publishesPricing(p);
     if (
       !p.enabled ||
       (!allowEmptyModels && p.models.length === 0) ||
-      (!publishesReasoning(p) && !canRefreshModels)
+      (!wantsReasoning && !wantsPricing && !canRefreshModels)
     )
       return;
     const pending = refreshing.get(p.id);
     if (pending) return pending;
     const cached = liveReasoning.get(p.id);
-    if (cached && now() - cached.at < REASONING_TTL_MS) return;
+    const cachedPrice = livePricing.get(p.id);
+    const reasoningFresh =
+      (!wantsReasoning && !canRefreshModels) ||
+      (cached !== undefined && now() - cached.at < REASONING_TTL_MS);
+    const pricingFresh =
+      !wantsPricing ||
+      (cachedPrice !== undefined && now() - cachedPrice.at < REASONING_TTL_MS);
+    if (reasoningFresh && pricingFresh) return;
     const prevModels = cached?.models;
-    liveReasoning.set(p.id, {
-      at: now() - REASONING_TTL_MS + ERROR_BACKOFF_MS,
-      ...(prevModels && { models: prevModels }),
-    });
+    const prevPricing = cachedPrice?.models;
+    if (wantsReasoning || canRefreshModels) {
+      liveReasoning.set(p.id, {
+        at: now() - REASONING_TTL_MS + ERROR_BACKOFF_MS,
+        ...(prevModels && { models: prevModels }),
+      });
+    }
+    if (wantsPricing) {
+      livePricing.set(p.id, {
+        at: now() - REASONING_TTL_MS + ERROR_BACKOFF_MS,
+        ...(prevPricing && { models: prevPricing }),
+      });
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const task = (async () => {
@@ -804,10 +857,18 @@ export function createProviderService(options: ProviderServiceOptions) {
       if ("error" in listed) return;
       if (listed.reasoning && listed.reasoning.size > 0) {
         liveReasoning.set(p.id, { at: now(), models: listed.reasoning });
-      } else {
+      } else if (wantsReasoning || canRefreshModels) {
         liveReasoning.set(p.id, {
           at: now(),
           ...(prevModels && { models: prevModels }),
+        });
+      }
+      if (listed.pricing && listed.pricing.size > 0) {
+        livePricing.set(p.id, { at: now(), models: listed.pricing });
+      } else if (wantsPricing) {
+        livePricing.set(p.id, {
+          at: now(),
+          ...(prevPricing && { models: prevPricing }),
         });
       }
       if (listed.inputModalities) {
@@ -1107,7 +1168,15 @@ export function createProviderService(options: ProviderServiceOptions) {
       if (listed.inputModalities) {
         liveModalities.set(p.id, { at: now(), models: listed.inputModalities });
       }
+      if (listed.pricing && listed.pricing.size > 0) {
+        livePricing.set(p.id, { at: now(), models: listed.pricing });
+      } else if (publishesPricing(p)) {
+        livePricing.set(p.id, { at: now() });
+      } else {
+        livePricing.delete(p.id);
+      }
       const reasoning = reasoningView({ ...p, models: listed.models });
+      const pricing = pricingView({ ...p, models: listed.models });
       const chat = params.chatModel
         ? isDecisionModel(params.chatModel)
           ? await decisionTest(
@@ -1129,6 +1198,7 @@ export function createProviderService(options: ProviderServiceOptions) {
         models: listed.models,
         modelFilter: storage.providers.get(u, p.id)?.modelFilter,
         ...(reasoning && { reasoning }),
+        ...(pricing && { pricing }),
         ...(tried && { chat: tried }),
       };
     } finally {
@@ -1213,7 +1283,7 @@ export function createProviderService(options: ProviderServiceOptions) {
         i++
       ) {
         const p = latest[i] as Provider;
-        const v = view(p, u, reasoningView(p));
+        const v = view(p, u, reasoningView(p), pricingView(p));
         chars += JSON.stringify(v).length;
         if (chars > MAX_LIST_CHARS) break;
         providers.push(v);
@@ -1265,8 +1335,18 @@ export function createProviderService(options: ProviderServiceOptions) {
       if (rekeyed && current.secretRef) dropKey(u, current.secretRef);
       liveReasoning.delete(params.providerId);
       liveModalities.delete(params.providerId);
+      if (rekeyed || params.enabled !== undefined) {
+        livePricing.delete(params.providerId);
+      }
       options.onChange?.();
-      return { provider: view(updated, u, reasoningView(updated)) };
+      return {
+        provider: view(
+          updated,
+          u,
+          reasoningView(updated),
+          pricingView(updated),
+        ),
+      };
     },
     "provider.remove": (conn, params) => {
       const u = conn.identity.userId;
@@ -1277,6 +1357,7 @@ export function createProviderService(options: ProviderServiceOptions) {
       if (removed) {
         liveReasoning.delete(params.providerId);
         liveModalities.delete(params.providerId);
+        livePricing.delete(params.providerId);
         storage.runtimeSettings?.deleteBrainSettings(
           `api:${params.providerId}`,
         );
@@ -1716,7 +1797,14 @@ export function createProviderService(options: ProviderServiceOptions) {
     return own.map((p) => {
       const models = enabledModels(p.models, p.modelFilter)
         .slice(0, 1024)
-        .map((m) => ({ id: m, reasoning: reasoningFor(p, m)?.levels ?? [] }));
+        .map((m) => {
+          const pricing = pricingFor(p, m);
+          return {
+            id: m,
+            reasoning: reasoningFor(p, m)?.levels ?? [],
+            ...(pricing ? { pricing } : {}),
+          };
+        });
       const out: BrainView = {
         id: `api:${p.id}`,
         ref: { kind: "api", providerId: p.id },

@@ -38,6 +38,11 @@ import {
   SwarmToggle,
 } from "./brain-card.tsx";
 import { BrainLogo, providerMark } from "./brain-logos.tsx";
+import {
+  formatModelOptionLabel,
+  ModelPriceBadge,
+  providerModelPricing,
+} from "./ModelPricing.tsx";
 import { ProviderModels } from "./ProviderModels";
 import {
   defaultModel,
@@ -325,93 +330,101 @@ export function ApiBrainCard({
         ) : null}
         {note ? <p className="text-xs text-muted">{note}</p> : null}
         {p.enabled && enabled.length > 0 && tested !== false ? (
-          <div className="flex flex-wrap items-end gap-2">
-            <label className="flex min-w-0 flex-col gap-1">
-              Model for {p.name}
-              <select
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="flex min-w-0 max-w-full flex-col gap-1">
+                Model for {p.name}
+                <select
+                  className={`${button} w-full min-w-0 max-w-full truncate`}
+                  value={picked ?? ""}
+                  onChange={(e) => setModel(e.currentTarget.value)}
+                >
+                  {enabled.map((m) => (
+                    <option key={m} value={m}>
+                      {formatModelOptionLabel(m, providerModelPricing(p, m))}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {/* The Approval brain judges with the model picked above (or Auto when a non-chat model is selected for Computer Use). */}
+              <ApprovalToggle
+                active={isApproval}
                 className={button}
-                value={picked ?? ""}
-                onChange={(e) => setModel(e.currentTarget.value)}
-              >
-                {enabled.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {/* The Approval brain judges with the model picked above (or Auto when a non-chat model is selected for Computer Use). */}
-            <ApprovalToggle
-              active={isApproval}
-              className={button}
-              disabled={
-                busy !== undefined ||
-                (!isApproval && approvalEligibleModels.length === 0)
-              }
-              onToggle={() => {
-                if (isApproval) {
-                  setApproval(null, "turning off approvals");
-                } else if (picked && isApprovalChatModel(picked)) {
-                  setApproval(
-                    { kind: "api", providerId: p.id, model: picked },
-                    "using it for approvals",
-                  );
-                } else if (approvalEligibleModels.length > 0) {
-                  setApproval(
-                    { kind: "api", providerId: p.id },
-                    "using it for approvals",
-                  );
+                disabled={
+                  busy !== undefined ||
+                  (!isApproval && approvalEligibleModels.length === 0)
                 }
-              }}
-            />
-            {isApproval &&
-            picked &&
-            isApprovalChatModel(picked) &&
-            picked !== approvalModel ? (
-              <button
-                type="button"
+                onToggle={() => {
+                  if (isApproval) {
+                    setApproval(null, "turning off approvals");
+                  } else if (picked && isApprovalChatModel(picked)) {
+                    setApproval(
+                      { kind: "api", providerId: p.id, model: picked },
+                      "using it for approvals",
+                    );
+                  } else if (approvalEligibleModels.length > 0) {
+                    setApproval(
+                      { kind: "api", providerId: p.id },
+                      "using it for approvals",
+                    );
+                  }
+                }}
+              />
+              {isApproval &&
+              picked &&
+              isApprovalChatModel(picked) &&
+              picked !== approvalModel ? (
+                <button
+                  type="button"
+                  className={button}
+                  disabled={busy !== undefined}
+                  onClick={() =>
+                    setApproval(
+                      { kind: "api", providerId: p.id, model: picked },
+                      "changing the approvals model",
+                    )
+                  }
+                >
+                  Use {picked} for approvals
+                </button>
+              ) : null}
+              <ComputerUseToggle
+                active={isComputerUse}
                 className={button}
-                disabled={busy !== undefined}
-                onClick={() =>
-                  setApproval(
-                    { kind: "api", providerId: p.id, model: picked },
-                    "changing the approvals model",
-                  )
-                }
-              >
-                Use {picked} for approvals
-              </button>
-            ) : null}
-            <ComputerUseToggle
-              active={isComputerUse}
-              className={button}
-              disabled={busy !== undefined || (!isComputerUse && !picked)}
-              onToggle={() => {
-                if (isComputerUse) {
-                  setComputerUse(null, "turning off computer use");
-                } else if (picked) {
-                  setComputerUse(
-                    { kind: "api", providerId: p.id, model: picked },
-                    "using it for computer use",
-                  );
-                }
-              }}
-            />
-            <ComputerUseTooltip id={`api-${p.id}`} />
-            {isComputerUse && picked && picked !== computerUseModel ? (
-              <button
-                type="button"
-                className={button}
-                disabled={busy !== undefined}
-                onClick={() =>
-                  setComputerUse(
-                    { kind: "api", providerId: p.id, model: picked },
-                    "changing the computer use model",
-                  )
-                }
-              >
-                Use {picked} for computer use
-              </button>
+                disabled={busy !== undefined || (!isComputerUse && !picked)}
+                onToggle={() => {
+                  if (isComputerUse) {
+                    setComputerUse(null, "turning off computer use");
+                  } else if (picked) {
+                    setComputerUse(
+                      { kind: "api", providerId: p.id, model: picked },
+                      "using it for computer use",
+                    );
+                  }
+                }}
+              />
+              <ComputerUseTooltip id={`api-${p.id}`} />
+              {isComputerUse && picked && picked !== computerUseModel ? (
+                <button
+                  type="button"
+                  className={button}
+                  disabled={busy !== undefined}
+                  onClick={() =>
+                    setComputerUse(
+                      { kind: "api", providerId: p.id, model: picked },
+                      "changing the computer use model",
+                    )
+                  }
+                >
+                  Use {picked} for computer use
+                </button>
+              ) : null}
+            </div>
+            {picked ? (
+              <ModelPriceBadge
+                pricing={providerModelPricing(p, picked)}
+                showLabel
+              />
             ) : null}
           </div>
         ) : isApproval || isComputerUse ? (
@@ -444,7 +457,13 @@ export function ApiBrainCard({
           <ApprovalModelPicker
             id={`approval-model-api-${p.id}`}
             value={approvalModel}
-            options={approvalEligibleModels.map((m) => ({ id: m }))}
+            options={approvalEligibleModels.map((m) => {
+              const pricing = providerModelPricing(p, m);
+              return {
+                id: m,
+                ...(pricing ? { pricing } : {}),
+              };
+            })}
             disabled={busy !== undefined}
             onSelect={(nextModel) =>
               setApproval(

@@ -2222,3 +2222,177 @@ describe("live stream idle timeout and proxy OpenRouter detection", () => {
     }
   });
 });
+
+describe("live catalog token pricing (OpenRouter, NanoGPT, auto-refresh)", () => {
+  test("OpenRouter populates normalized pricing on provider.test, provider.list, and apiBrains — and auto-refreshes already-configured accounts", async () => {
+    let modelCalls = 0;
+    const h = harness({
+      reply: (sent) => {
+        if (sent.url === "https://openrouter.ai/api/v1/models") {
+          modelCalls++;
+          return {
+            body: JSON.stringify({
+              data: [
+                {
+                  id: "moonshotai/kimi-k3.2-flash",
+                  pricing: {
+                    prompt: "0.0000003",
+                    completion: "0.0000012",
+                    input_cache_read: "0.000000006",
+                  },
+                },
+                {
+                  id: "prime-intellect/intellect-4:free",
+                  pricing: { prompt: "0", completion: "0" },
+                },
+                {
+                  id: "openrouter/auto",
+                  pricing: { prompt: "-1", completion: "-1" },
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          body: JSON.stringify({
+            choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
+          }),
+        };
+      },
+    });
+    try {
+      const { provider } = await h.add(h.alice.user.id, {
+        name: "OpenRouter",
+        baseUrl: "https://openrouter.ai/api/v1",
+      });
+      // Simulate an already-configured account stored in SQLite before pricing shipped.
+      h.storage.providers.update(h.alice.user.id, provider.id, {
+        models: [
+          "moonshotai/kimi-k3.2-flash",
+          "prime-intellect/intellect-4:free",
+          "openrouter/auto",
+        ],
+      });
+      const listed = await h.call(h.alice.user.id, "provider.list", {});
+      expect(modelCalls).toBe(1);
+      const pv = listed.providers.find((p) => p.id === provider.id);
+      expect(pv?.pricing).toMatchObject({
+        "moonshotai/kimi-k3.2-flash": {
+          input: 0.3,
+          output: 1.2,
+          cached: 0.006,
+        },
+        "prime-intellect/intellect-4:free": { input: 0, output: 0 },
+        "google/gemini-decision-2": { input: 0.1, output: 0, cached: 0.01 },
+        "typesafe/jev-1.16": { input: 0.2, output: 0.8, cached: 0.02 },
+      });
+      // Dynamic router (-1) must be omitted.
+      expect(pv?.pricing?.["openrouter/auto"]).toBeUndefined();
+
+      // apiBrains exposes pricing on BrainView.models too.
+      const brains = await h.service.apiBrains(h.alice.user.id);
+      const orBrain = brains.find((b) => b.id === `api:${provider.id}`);
+      expect(
+        orBrain?.models.find((m) => m.id === "moonshotai/kimi-k3.2-flash")
+          ?.pricing,
+      ).toEqual({ input: 0.3, output: 1.2, cached: 0.006 });
+      expect(
+        orBrain?.models.find((m) => m.id === "openrouter/auto")?.pricing,
+      ).toBeUndefined();
+
+      // Toggling modelFilter via provider.update preserves live pricing without flicker.
+      const updated = await h.call(h.alice.user.id, "provider.update", {
+        providerId: provider.id,
+        modelFilter: { mode: "only", ids: ["moonshotai/kimi-k3.2-flash"] },
+      });
+      expect(updated.provider.pricing?.["moonshotai/kimi-k3.2-flash"]).toEqual({
+        input: 0.3,
+        output: 1.2,
+        cached: 0.006,
+      });
+
+      // provider.test also returns pricing in ProviderTestResult.
+      const tested = await h.call(h.alice.user.id, "provider.test", {
+        providerId: provider.id,
+      });
+      expect(tested.ok).toBe(true);
+      expect(tested.pricing?.["moonshotai/kimi-k3.2-flash"]).toEqual({
+        input: 0.3,
+        output: 1.2,
+        cached: 0.006,
+      });
+    } finally {
+      h.storage.close();
+    }
+  });
+
+  test("NanoGPT requests ?detailed=true, normalizes per-1k cached reads, and auto-refreshes existing accounts", async () => {
+    const requestedUrls: string[] = [];
+    const h = harness({
+      reply: (sent) => {
+        requestedUrls.push(sent.url);
+        if (sent.url === "https://nano-gpt.com/api/v1/models?detailed=true") {
+          return {
+            body: JSON.stringify({
+              data: [
+                {
+                  id: "particle-ai/particle-1",
+                  pricing: {
+                    prompt: 0.25,
+                    completion: 1,
+                    cacheReadInputPer1kTokens: 0.00003,
+                    currency: "USD",
+                    unit: "per_million_tokens",
+                  },
+                },
+                {
+                  id: "nano-gpt-help",
+                  pricing: {
+                    prompt: 0,
+                    completion: 0,
+                    currency: "USD",
+                    unit: "per_million_tokens",
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          body: JSON.stringify({
+            choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
+          }),
+        };
+      },
+    });
+    try {
+      const { provider } = await h.add(h.alice.user.id, {
+        name: "NanoGPT",
+        baseUrl: "https://nano-gpt.com/api/v1",
+      });
+      // Pre-existing NanoGPT account with cached model names only.
+      h.storage.providers.update(h.alice.user.id, provider.id, {
+        models: ["particle-ai/particle-1", "nano-gpt-help"],
+      });
+
+      const listed = await h.call(h.alice.user.id, "provider.list", {});
+      expect(requestedUrls).toContain(
+        "https://nano-gpt.com/api/v1/models?detailed=true",
+      );
+      const pv = listed.providers.find((p) => p.id === provider.id);
+      expect(pv?.pricing).toEqual({
+        "particle-ai/particle-1": { input: 0.25, output: 1, cached: 0.03 },
+        "nano-gpt-help": { input: 0, output: 0 },
+      });
+
+      const brains = await h.service.apiBrains(h.alice.user.id);
+      const nanoBrain = brains.find((b) => b.id === `api:${provider.id}`);
+      expect(
+        nanoBrain?.models.find((m) => m.id === "particle-ai/particle-1")
+          ?.pricing,
+      ).toEqual({ input: 0.25, output: 1, cached: 0.03 });
+    } finally {
+      h.storage.close();
+    }
+  });
+});

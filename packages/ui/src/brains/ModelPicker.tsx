@@ -26,6 +26,11 @@ import {
   useState,
 } from "react";
 
+import {
+  formatModelOptionLabel,
+  ModelPriceBadge,
+  providerModelPricing,
+} from "./ModelPricing.tsx";
 import { DisabledModelWarning } from "./ProviderModels";
 import { type ProviderConnection, useProviderRead } from "./useProviderRead.ts";
 
@@ -49,14 +54,20 @@ export type ModelPickerClient = Pick<
 > &
   ProviderConnection;
 
-/** A provider with a model list the picker fetched, and the efforts that came with it. */
+/** A provider with a model list the picker fetched, plus the efforts and pricing that came with it. */
 function withModels(
   p: ProviderView,
   models: string[],
   reasoning: ProviderView["reasoning"],
+  pricing: ProviderView["pricing"],
 ): ProviderView {
-  const { reasoning: _previous, ...rest } = p;
-  return { ...rest, models, ...(reasoning ? { reasoning } : {}) };
+  const { reasoning: _previous, pricing: _prevPricing, ...rest } = p;
+  return {
+    ...rest,
+    models,
+    ...(reasoning ? { reasoning } : {}),
+    ...(pricing ? { pricing } : {}),
+  };
 }
 
 export function ModelPicker({
@@ -138,7 +149,9 @@ export function ModelPicker({
           if (found && found.models.length > 0) {
             setProviders((prev) =>
               prev?.map((p) =>
-                p.id === id ? withModels(p, found.models, found.reasoning) : p,
+                p.id === id
+                  ? withModels(p, found.models, found.reasoning, found.pricing)
+                  : p,
               ),
             );
             setLoading(false);
@@ -164,6 +177,7 @@ export function ModelPicker({
                   },
                   r.models,
                   r.reasoning,
+                  r.pricing,
                 )
               : p,
           ),
@@ -184,7 +198,7 @@ export function ModelPicker({
           const kept = prev?.find((q) => q.id === p.id);
           const fetched = kept?.models ?? [];
           return !refresh && p.models.length === 0 && fetched.length > 0
-            ? withModels(p, fetched, kept?.reasoning)
+            ? withModels(p, fetched, kept?.reasoning, kept?.pricing)
             : p;
         }),
       );
@@ -315,6 +329,12 @@ export function ModelPicker({
           {offered.length >= SEARCH_FROM && !modelDisabled ? (
             <ModelSearch
               models={offered}
+              pricing={
+                provider?.auth === "oauth" ||
+                provider?.subscription !== undefined
+                  ? undefined
+                  : provider?.pricing
+              }
               value={model}
               disabled={disabled}
               onPick={choose}
@@ -343,12 +363,21 @@ export function ModelPicker({
                 ) : null}
                 {offered.map((m) => (
                   <option key={m} value={m}>
-                    {m}
+                    {formatModelOptionLabel(
+                      m,
+                      providerModelPricing(provider, m),
+                    )}
                   </option>
                 ))}
               </select>
             </label>
           )}
+          {model !== "" && !modelDisabled ? (
+            <ModelPriceBadge
+              pricing={providerModelPricing(provider, model)}
+              showLabel
+            />
+          ) : null}
           {onReasoningChange &&
           model !== "" &&
           !(explicitReasoning && efforts.length === 0) ? (
@@ -427,11 +456,13 @@ export function ModelPicker({
  */
 function ModelSearch({
   models,
+  pricing,
   value,
   disabled,
   onPick,
 }: {
   models: readonly string[];
+  pricing?: ProviderView["pricing"] | undefined;
   value: string;
   disabled: boolean;
   onPick: (model: string) => void;
@@ -549,7 +580,7 @@ function ModelSearch({
               role="option"
               tabIndex={-1}
               aria-selected={m === value}
-              className={`flex min-h-11 cursor-pointer items-center break-all px-3 ${
+              className={`flex min-h-11 min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-3 py-1.5 ${
                 i === active ? "bg-border" : ""
               }`}
               // Keep focus in the field on a mouse press, so the field stays the one control.
@@ -562,7 +593,12 @@ function ModelSearch({
                 }
               }}
             >
-              {m}
+              <span className="min-w-0 break-all">{m}</span>
+              <ModelPriceBadge
+                pricing={pricing?.[m]}
+                compact
+                tone={i === active ? "fg" : "muted"}
+              />
             </div>
           ))}
         </div>

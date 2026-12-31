@@ -227,6 +227,7 @@ import {
   NotificationPreferencesPatch,
 } from "./notifications.ts";
 import { DeviceCertificate, KeyCheckCode, UserCode } from "./pairing.ts";
+import { ModelPricing } from "./pricing.ts";
 import {
   BotFollowup,
   BotProactive,
@@ -1152,6 +1153,15 @@ export const ProviderReasoning = z
   .record(z.string().max(LIMITS.name), ModelReasoning)
   .refine((r) => Object.keys(r).length <= 1024, "at most 1024 models");
 
+/**
+ * Per-model token pricing (USD per 1M tokens) keyed by model id, populated from the
+ * provider's live catalog (or operator price table) when genuinely known.
+ */
+export const ProviderPricing = z
+  .record(z.string().max(LIMITS.name), ModelPricing)
+  .refine((r) => Object.keys(r).length <= 1024, "at most 1024 models");
+export type ProviderPricing = z.infer<typeof ProviderPricing>;
+
 export const ProviderView = Provider.omit({
   secretRef: true,
   userId: true,
@@ -1160,6 +1170,7 @@ export const ProviderView = Provider.omit({
   /** A key is stored for it. The key itself never leaves the Hub. */
   hasKey: z.boolean(),
   reasoning: ProviderReasoning.optional(),
+  pricing: ProviderPricing.optional(),
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm: z.boolean().optional(),
   /** Whether subtasks on this brain may switch to bigger/unknown models without asking approval. */
@@ -1344,6 +1355,8 @@ export const ProviderTestResult = z.object({
   models: z.array(z.string().max(LIMITS.name)).max(1024),
   /** DF-21: the listed models' effort levels, as `ProviderView.reasoning`. */
   reasoning: ProviderReasoning.optional(),
+  /** Per-model token pricing (USD per 1M tokens), as `ProviderView.pricing`. */
+  pricing: ProviderPricing.optional(),
   error: ErrorInfo.optional(),
   /** Only when a chat test was asked for. */
   chat: z

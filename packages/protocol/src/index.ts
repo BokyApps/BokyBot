@@ -22,6 +22,7 @@ export * from "./methods.ts";
 export * from "./node-update.ts";
 export * from "./notifications.ts";
 export * from "./pairing.ts";
+export * from "./pricing.ts";
 export * from "./proactive.ts";
 export * from "./projects.ts";
 export * from "./provider-catalog.ts";

@@ -5,6 +5,7 @@ import {
   type ProviderView,
 } from "@bokybot/protocol";
 import { useState } from "react";
+import { ModelPriceBadge, providerModelPricing } from "./ModelPricing.tsx";
 
 export function DisabledModelWarning() {
   return (
@@ -154,25 +155,32 @@ export function ProviderModels({
           </div>
         ) : null}
         <ul className="flex min-w-0 flex-col divide-y divide-border">
-          {matching.slice(current * 30, (current + 1) * 30).map((model) => (
-            <li key={model} className="flex min-w-0 flex-col gap-1 py-2">
-              <label className="flex min-h-11 items-center gap-2">
-                <input
-                  type="checkbox"
-                  aria-label={`Enable ${model}`}
-                  checked={modelEnabled(model, filter)}
-                  disabled={busy}
-                  onChange={(e) => change([model], e.target.checked)}
-                />
-                <span className="min-w-0 break-all">{model}</span>
-              </label>
-              <span className="text-xs text-muted">
-                Reasoning:{" "}
-                {provider.reasoning?.[model]?.levels.join(", ") ||
-                  "No effort setting"}
-              </span>
-            </li>
-          ))}
+          {matching.slice(current * 30, (current + 1) * 30).map((model) => {
+            const pricing = providerModelPricing(provider, model);
+            return (
+              <li key={model} className="flex min-w-0 flex-col gap-1 py-2">
+                <label className="flex min-h-11 min-w-0 items-center gap-2">
+                  <input
+                    type="checkbox"
+                    className="shrink-0"
+                    aria-label={`Enable ${model}`}
+                    checked={modelEnabled(model, filter)}
+                    disabled={busy}
+                    onChange={(e) => change([model], e.target.checked)}
+                  />
+                  <span className="min-w-0 break-all">{model}</span>
+                </label>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="text-xs text-muted">
+                    Reasoning:{" "}
+                    {provider.reasoning?.[model]?.levels.join(", ") ||
+                      "No effort setting"}
+                  </span>
+                  <ModelPriceBadge pricing={pricing} />
+                </div>
+              </li>
+            );
+          })}
         </ul>
         <div className="flex items-center gap-2">
           <button

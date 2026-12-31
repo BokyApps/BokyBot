@@ -5,7 +5,9 @@
  * mounted and `hidden`, so `aria-controls` never dangles and its controls are out of the tab
  * order while the card is closed.
  */
+import type { ModelPricing } from "@bokybot/protocol";
 import { type ReactNode, useEffect, useId, useState } from "react";
+import { formatModelOptionLabel, ModelPriceBadge } from "./ModelPricing.tsx";
 
 /**
  * Small chips beside a title: quiet by default, danger for a problem, and
@@ -113,6 +115,7 @@ export function ApprovalToggle({
 export interface ApprovalModelOption {
   id: string;
   label?: string;
+  pricing?: ModelPricing | undefined;
 }
 
 const CUSTOM_MODEL_SENTINEL = "__boky_custom_approval_model__";
@@ -188,13 +191,19 @@ export function ApprovalModelPicker({
         {value && !known ? <option value={value}>{value}</option> : null}
         {visibleOptions.map((opt) => (
           <option key={opt.id} value={opt.id}>
-            {opt.label ?? opt.id}
+            {formatModelOptionLabel(opt.label ?? opt.id, opt.pricing)}
           </option>
         ))}
         {allowCustom ? (
           <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
         ) : null}
       </select>
+      {!customOpen && value ? (
+        <ModelPriceBadge
+          pricing={visibleOptions.find((opt) => opt.id === value)?.pricing}
+          showLabel
+        />
+      ) : null}
       {allowCustom && customOpen ? (
         <form
           className="flex min-w-0 flex-wrap items-center gap-2"

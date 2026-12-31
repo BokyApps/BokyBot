@@ -2,6 +2,7 @@ import { z } from "zod";
 import { LIMITS, Timestamp } from "./common.ts";
 import { BrainAccountId, BrainRef } from "./domain.ts";
 import { BotId } from "./ids.ts";
+import { ModelPricing } from "./pricing.ts";
 
 /**
  * DF-33: the harnesses with Hub accounts and a sign-in. Claude Code and Codex the Hub can also
@@ -183,6 +184,8 @@ export const BrainModel = z.object({
   label: z.string().max(LIMITS.name).optional(),
   /** Empty: the model has no reasoning knob, so the picker hides it. */
   reasoning: z.array(z.string().max(32)).max(16),
+  /** Optional API per-model token pricing (USD per 1M tokens); omitted for subscription harnesses. */
+  pricing: ModelPricing.optional(),
 });
 export type BrainModel = z.infer<typeof BrainModel>;
 

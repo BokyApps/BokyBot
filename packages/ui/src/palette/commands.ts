@@ -11,6 +11,8 @@ import {
   type BrainView,
   type Conversation,
   enabledModels,
+  formatModelPricingCompact,
+  type ModelPricing,
   type ProviderView,
   type ReasoningEffort,
   type Routine,
@@ -275,6 +277,7 @@ export interface QuickBrainOption {
   readonly id: string;
   readonly label: string;
   readonly subtitle?: string | undefined;
+  readonly pricing?: ModelPricing | undefined;
   readonly brain: BotBrain;
 }
 
@@ -339,10 +342,15 @@ export function buildQuickBrainOptions(
             : (modelEfforts[Math.floor(modelEfforts.length / 2)] as
                 | ReasoningEffort
                 | undefined);
+      const pricing =
+        p.auth === "oauth" || p.subscription !== undefined
+          ? undefined
+          : p.pricing?.[modelId];
       options.push({
         id: `api:${p.id}:${modelId}`,
         label: modelId,
         subtitle: `${p.name} API`,
+        ...(pricing ? { pricing } : {}),
         brain: {
           kind: "api",
           providerId: p.id,
@@ -611,13 +619,22 @@ export function buildPaletteCommands(
             current.runtimeId === opt.brain.runtimeId &&
             current.accountId === opt.brain.accountId &&
             (current.model ?? "") === (opt.brain.model ?? "")));
+      const priceLabel = opt.pricing
+        ? formatModelPricingCompact(opt.pricing)
+        : undefined;
+      const subtitleParts = [
+        opt.subtitle ? visible(opt.subtitle) : undefined,
+        priceLabel,
+        visible(bot.name),
+      ].filter((part): part is string => Boolean(part));
       cmds.push({
         id: `model:${opt.id}`,
         section: "Brain & Effort",
         title: `Switch Model: ${visible(opt.label)}`,
-        subtitle: opt.subtitle
-          ? `${visible(opt.subtitle)} · ${visible(bot.name)}`
-          : `For ${visible(bot.name)}`,
+        subtitle:
+          subtitleParts.length > 1
+            ? subtitleParts.join(" · ")
+            : `For ${visible(bot.name)}`,
         ...(isCurrent ? { badge: "Current" } : {}),
         keywords: ["model", "brain", "switch", opt.label, opt.subtitle ?? ""],
         run: () => changeBrain(bot.id, opt.brain),

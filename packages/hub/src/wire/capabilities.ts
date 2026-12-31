@@ -65,6 +65,7 @@ export async function wireProviders(
     vault,
     logger,
     ...(config.subscriptions ? { subscriptions: config.subscriptions } : {}),
+    ...(config.modelPrices ? { prices: config.modelPrices } : {}),
     isOwner: (userId: UserId) => userId === BOOTSTRAP_USER_ID,
     ...(external ? { external } : {}),
     onChange: deps.onHarnessChange,
