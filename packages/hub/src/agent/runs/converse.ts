@@ -1072,7 +1072,7 @@ export async function executeApiConversation(
             call.name === HANDOFF_TOOL ||
             call.name === "order" ||
             call.name === "task_spawn";
-          if (!spec || spec.risk !== "read" || isSideEffectingDelegation) {
+          if (spec?.risk !== "read" || isSideEffectingDelegation) {
             await flushReadBatch();
             results[i] = refusal(
               "skipped_after_malformed",
