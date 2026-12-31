@@ -107,7 +107,8 @@ export function hubSendFolders(
       const workspace = hub.workspace(bot.id);
       return { cwd: workspace, roots: [workspace], workspace };
     }
-    return bot.sandbox.mode === "sandboxed" ? ownerWorkspace() : null;
+    // Without the Hub's own device, a person's own bot still gets its workspace and nothing else.
+    return ownerWorkspace();
   }
   if (!deviceAllowed(bot, allowedDevices, device.id)) {
     // A Sandboxed bot owns its isolated Hub scratch folder even with zero device access.

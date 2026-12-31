@@ -456,9 +456,9 @@ function hub() {
       request("provider.remove", { providerId }),
     providerAdd: (p: Record<string, unknown>) => request("provider.add", p),
   } as unknown as HubClient;
-  const open = async (auth = api) => {
+  const open = async (auth = api, owner = true) => {
     const view = rtl.render(
-      <BrainsPanel client={client} api={auth} totp={false} />,
+      <BrainsPanel client={client} api={auth} totp={false} owner={owner} />,
     );
     await rtl.act(async () => {});
     return rtl.within(view.container);
@@ -534,6 +534,48 @@ test("Brains is one left-aligned column of logo cards ordered like with like, wi
   expect(q.queryAllByRole("img")).toHaveLength(0);
   expect(q.getAllByText("API", { exact: true })).toHaveLength(2);
   expect(q.getAllByText("Subscription")).toHaveLength(8);
+});
+
+test("a member sees only their own harness accounts, can add one for any harness that is on, and gets nothing Hub-wide", async () => {
+  const h = hub();
+  // What the Hub answers a member: installs, and none of the owner's accounts.
+  h.state.harnesses = h.state.harnesses.map((row) => ({
+    ...row,
+    signIn: "unknown",
+    accounts: row.id === "claude-code" ? [account("a-mine", "Mine")] : [],
+  }));
+  h.state.runtimes.push({
+    id: "antigravity",
+    status: "managed",
+    version: "1.5.14",
+    enabled: true,
+    bots: [],
+  });
+  h.state.providers = [];
+  const q = await h.open(api, false);
+  expect(titles(q)).toEqual(["Claude Code – Mine"]);
+  const card = await open(row(q, "Claude Code – Mine"));
+  expect(card.getByRole("button", { name: "Sign out" })).toBeTruthy();
+  expect(card.queryByRole("button", { name: /swarm|update/i })).toBeNull();
+  expect(q.queryByRole("button", { name: "Check for updates" })).toBeNull();
+
+  await click(q, "Add a brain");
+  expect(
+    q.getByRole("button", { name: "Another Claude Code account" }),
+  ).toBeTruthy();
+  expect(q.getByRole("button", { name: "Antigravity account" })).toBeTruthy();
+  // Not installed, so there is nothing for a member to sign in to.
+  expect(q.queryByRole("button", { name: /Codex/ })).toBeNull();
+  // Members can also add their own API key brains alongside their own harness accounts (S1 + S2).
+  expect(q.getByRole("button", { name: "API key" })).toBeTruthy();
+  const asked = h.state.calls.map(([method]) => method);
+  for (const method of [
+    "brain.approval.get",
+    "brain.computerUse.get",
+    "brain.backup.get",
+    "capability.list",
+  ])
+    expect(asked).not.toContain(method);
 });
 
 test("a card's header is one button that opens its actions and closes them again, for a keyboard or screen reader", async () => {

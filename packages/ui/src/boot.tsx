@@ -205,17 +205,16 @@ function ConnectedDeviceApprove(
 ) {
   const user = useConnection().user;
   const devices = useDevices();
-  // RA-17: the Hub owner picks the device's bots here; a member can't change bots.
-  const botAccess =
-    user?.role === "owner"
-      ? {
-          client: props.client,
-          ownerId: user.id,
-          otherDevices: devices
-            .filter((d) => d.userId === user.id && d.revokedAt === undefined)
-            .map((d) => d.id),
-        }
-      : undefined;
+  // RA-17: whoever adds the device picks which of their own bots may use it.
+  const botAccess = user
+    ? {
+        client: props.client,
+        ownerId: user.id,
+        otherDevices: devices
+          .filter((d) => d.userId === user.id && d.revokedAt === undefined)
+          .map((d) => d.id),
+      }
+    : undefined;
   return (
     <DeviceApprove
       {...props}
@@ -449,8 +448,8 @@ function Root() {
               <SettingsPage
                 title={false}
                 sections={{
-                  // U-11: bots, for everyone — a member's list is the shared ones, and
-                  // switching between them is what the chat's picker offers.
+                  // U-11: bots, for everyone: their own to manage, and the shared ones to
+                  // switch between in the chat's picker.
                   bots: phase.client ? (
                     <BotsSection
                       client={phase.client}
@@ -459,20 +458,22 @@ function Root() {
                       owner={phase.owner}
                     />
                   ) : null,
-                  // SEC-60: providers are the owner's, set up once for everyone; a
-                  // member's bots run on the shared ones and the Hub refuses them
-                  // management.
-                  brains:
-                    phase.owner && phase.client ? (
-                      <>
-                        <BrainsPanel
-                          client={phase.client}
-                          api={api}
-                          totp={phase.totp}
-                        />
+                  // SEC-60: Hub-wide roles (Approval/Computer Use/Backup/Capabilities) stay with
+                  // the Hub owner. Every user manages their own harness accounts, own API brains,
+                  // brain shares/spend, and sees brains shared with them.
+                  brains: phase.client ? (
+                    <>
+                      <BrainsPanel
+                        client={phase.client}
+                        api={api}
+                        totp={phase.totp}
+                        owner={phase.owner}
+                      />
+                      {phase.owner ? (
                         <CapabilitiesPanel client={phase.client} />
-                      </>
-                    ) : null,
+                      ) : null}
+                    </>
+                  ) : null,
                   // CN-04a: mail accounts and calendar feeds. A connector's secret goes to
                   // the vault; the tile shows only the account and where it goes.
                   // External Bot Bridge: other programs linked to some of the user's

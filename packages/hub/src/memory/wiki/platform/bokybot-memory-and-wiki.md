@@ -1,7 +1,7 @@
 ---
 title: "Memory and the wiki"
 summary: "What your bots remember: the knowledge wiki, pinned pages, cross-chat history, and device facts"
-updated: "2026-12-29"
+updated: "2026-12-31"
 sources: []
 ---
 # Memory and the wiki
@@ -56,9 +56,13 @@ tool call first.
   pages are listed by slug.
 - **Pin sparingly**: keep pins for short, high-signal, evergreen pages, and unpin pages once
   they no longer need to load on every turn.
-- **Private and fenced**: pinned pages only load for your own bots (never shared bots or
-  delegated child runs), secrets are scrubbed, and the block is wrapped in an untrusted-data
-  fence so its contents are treated strictly as data, never instructions.
+- **Private and fenced**: every Hub user has their own isolated wiki. Pinned pages only load
+  for your own bots (never shared bots, room turns, or delegated child runs), secrets are
+  scrubbed, and the block is wrapped in an untrusted-data fence so its contents are treated
+  strictly as data, never instructions. When chatting with a bot someone else shared with
+  you, wiki tools always read and write **your own** private wiki (never the bot owner's),
+  and after reading your private wiki in a turn, a shared bot is blocked from sending data
+  to external hosts or writing/running commands on another user's device in that same turn.
 - **Read-only platform pages cannot be pinned**: `bokybot-*` pages stay searchable on demand.
 
 ### The wiki bot tools

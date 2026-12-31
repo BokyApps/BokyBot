@@ -68,6 +68,16 @@ export interface ExtraUsage {
   costUsd?: number | undefined;
 }
 
+export interface BudgetRefusal {
+  code: string;
+  message: string;
+}
+
+/** Compares a shared brain's caps with prior spend plus everything this run has spent. */
+export interface BrainSpendGuard {
+  check(): BudgetRefusal | null;
+}
+
 export interface RunCostTracker {
   readonly usage: Usage;
   readonly spend: SpendHandle;
@@ -81,7 +91,10 @@ export interface RunCostTracker {
   sessionUsage(): Usage;
   sessionTokens(): number;
   pricedFor(model: string): PricedSession;
-  checkBudget(): { code: string; message: string } | null;
+  /** Holds this run to the caps of a brain someone else shares with the user. */
+  limitTo(brain: BrainSpendGuard | undefined): void;
+  /** Why the next model call must not start: a used-up token budget or shared-brain cap. */
+  checkBudget(): BudgetRefusal | null;
 }
 
 export interface CostAccounting {
@@ -198,6 +211,7 @@ export function createCostAccounting(
     const delegated = inheritedSpend !== undefined;
 
     let runHasUnpriced = false;
+    let brainGuard: BrainSpendGuard | undefined;
     const spend: SpendHandle = inheritedSpend ?? {
       parent: () => sessionTokens(),
       parentUsage: () => sessionUsage(),
@@ -327,10 +341,13 @@ export function createCostAccounting(
       sessionUsage,
       sessionTokens,
       pricedFor: (model) => ({ model, session: sessionUsage() }),
+      limitTo(brain) {
+        brainGuard = brain;
+      },
       checkBudget: () =>
         sessionBudget > 0 && sessionTokens() >= sessionBudget
           ? budgetExhausted(sessionBudget)
-          : null,
+          : (brainGuard?.check() ?? null),
     };
   }
 

@@ -13,6 +13,7 @@ import { z } from "zod";
 import { hubChildEnv } from "../child-env.ts";
 import type { RuntimeAccount } from "../storage/runtime-accounts.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
+import type { AccountIsolation } from "./account-isolation.ts";
 import { antigravityEnv, antigravitySupported } from "./antigravity.ts";
 import { antigravitySignedIn } from "./antigravity-paths.ts";
 import {
@@ -25,10 +26,12 @@ import {
   type CodexAuthMode,
   type CodexSpawn,
   codexSignIn,
+  codexSpawn,
   codexSupported,
 } from "./codex.ts";
 import { commandcodeSupported } from "./commandcode.ts";
 import { runBounded } from "./stdio-rpc.ts";
+import { RuntimeRefused } from "./types.ts";
 
 const HARNESSES: readonly {
   id: HarnessId;
@@ -83,6 +86,8 @@ export interface HarnessScanOptions {
   codexAuth?(): CodexAuthMode;
   codexSpawn?: CodexSpawn;
   bwrap?: () => Promise<string | undefined>;
+  /** Holds a member's CLI to its own account while its sign-in is read. */
+  isolation?: AccountIsolation;
   platform?: NodeJS.Platform;
   denyAccounts?: readonly string[];
   systemDirs?: readonly string[];
@@ -220,6 +225,9 @@ export function harnessScanner(options: HarnessScanOptions) {
   const childEnv = (id: HarnessId, accountId = "default") =>
     harnessEnv(options.dataDir, options.env, id, accountId);
 
+  const runAs = (argv: string[], env: Record<string, string>) =>
+    run(options.isolation?.wrap(argv, env) ?? argv, env, timeoutMs);
+
   async function version(id: HarnessId, path: string) {
     const out = await run([path, "--version"], childEnv(id), timeoutMs);
     const found = out?.code === 0 && /\d+\.\d+\.\d+/.exec(out.stdout)?.[0];
@@ -230,10 +238,9 @@ export function harnessScanner(options: HarnessScanOptions) {
     path: string,
     accountId: string,
   ): Promise<Pick<HarnessView, "signIn" | "account">> {
-    const out = await run(
+    const out = await runAs(
       [path, "auth", "status", "--json"],
       childEnv("claude-code", accountId),
-      timeoutMs,
     );
     let status: z.infer<typeof AuthStatus> | undefined;
     try {
@@ -327,11 +334,7 @@ export function harnessScanner(options: HarnessScanOptions) {
     if (id === "commandcode") {
       if (tooOld) return view;
       await mkdir(dirs.home, { recursive: true, mode: 0o700 });
-      const out = await run(
-        [path, "status"],
-        childEnv(id, accountId),
-        timeoutMs,
-      );
+      const out = await runAs([path, "status"], childEnv(id, accountId));
       const signIn =
         out?.code === 0 &&
         !/Not authenticated|not logged in/i.test(out.stdout) &&
@@ -347,11 +350,7 @@ export function harnessScanner(options: HarnessScanOptions) {
     }
     if (id === "grok") {
       await mkdir(dirs.home, { recursive: true, mode: 0o700 });
-      const out = await run(
-        [path, "models"],
-        childEnv(id, accountId),
-        timeoutMs,
-      );
+      const out = await runAs([path, "models"], childEnv(id, accountId));
       const first = out?.code === 0 ? out.stdout.split("\n", 1)[0] : undefined;
       return {
         ...view,
@@ -377,7 +376,11 @@ export function harnessScanner(options: HarnessScanOptions) {
           ...(options.denyAccounts
             ? { denyAccounts: options.denyAccounts }
             : {}),
-          ...(options.codexSpawn ? { spawn: options.codexSpawn } : {}),
+          spawn: (argv, o) =>
+            (options.codexSpawn ?? codexSpawn)(
+              options.isolation?.wrap(argv, o.env, o.cwd) ?? argv,
+              o,
+            ),
         })),
       };
     await mkdir(dirs.home, { recursive: true, mode: 0o700 });
@@ -408,9 +411,11 @@ export function harnessScanner(options: HarnessScanOptions) {
         const accounts: RuntimeAccountView[] = await Promise.all(
           options.accounts(id).map(async (a) => {
             let status: HarnessView;
+            let refusal: string | undefined;
             try {
               status = a.id === "default" ? first : await one(h, a.id);
-            } catch {
+            } catch (e) {
+              if (e instanceof RuntimeRefused) refusal = e.message;
               const { account: _account, ...install } = first;
               status = { ...install, signIn: "unknown" };
             }
@@ -421,13 +426,15 @@ export function harnessScanner(options: HarnessScanOptions) {
                   ? id === "commandcode"
                     ? "Too old: update the Hub image or Command Code CLI"
                     : "Too old: update it in Settings"
-                  : status.signIn === "refused"
-                    ? "This account can't be used here"
-                    : status.signIn !== "signed-in"
-                      ? "Not signed in"
-                      : bwrapMissing
-                        ? CLAUDE_BWRAP_MISSING_REASON
-                        : undefined;
+                  : refusal !== undefined
+                    ? refusal
+                    : status.signIn === "refused"
+                      ? "This account can't be used here"
+                      : status.signIn !== "signed-in"
+                        ? "Not signed in"
+                        : bwrapMissing
+                          ? CLAUDE_BWRAP_MISSING_REASON
+                          : undefined;
             const email = status.account ?? null;
             options.accountStatus?.(id, a.id, email);
             const guardrails = options.subtaskGuardrails?.(id, a.id);

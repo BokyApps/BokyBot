@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { BrainSharedBy } from "./brain-shares.ts";
 import { LIMITS, Timestamp } from "./common.ts";
 import { BrainAccountId, BrainRef } from "./domain.ts";
 import { BotId } from "./ids.ts";
@@ -214,5 +215,7 @@ export const BrainView = z.object({
   allowSubtaskModels: z.boolean().optional(),
   /** Whether subtasks on this brain may route to other brains without asking approval. */
   allowOtherBrains: z.boolean().optional(),
+  /** Set when another user shares this brain with the viewer, who can use it but not manage it. */
+  sharedBy: BrainSharedBy.optional(),
 });
 export type BrainView = z.infer<typeof BrainView>;

@@ -54,6 +54,7 @@ import type {
   AudioInputCapability,
   LlmMessage,
   LlmProvider,
+  SharedBrainUse,
 } from "../../providers/index.ts";
 import type { Quarantine } from "../../quarantine/index.ts";
 import type { RuntimeRegistry } from "../../runtimes/index.ts";
@@ -137,6 +138,8 @@ export interface ResolvedModel {
   providerName?: string;
   reasoningEffort?: ReasoningEffort;
   audioInput?: AudioInputCapability;
+  /** Set when someone else shares this brain with the user. */
+  sharedBrain?: SharedBrainUse;
   fallbacks?: () => readonly ResolvedModel[];
 }
 
@@ -167,7 +170,11 @@ export interface AgentLoopOptions {
     >;
   stream: Pick<EventStream, "commit" | "deleteConversation" | "emitLive">;
   router: Pick<ToolRouter, "call">;
-  devices: (userId: UserId) => DeviceDirectory;
+  /**
+   * The devices a run for `userId` can target. With `bot` (multi-user S3), a recipient's run
+   * on someone else's shared bot also sees the devices it inherits through that bot only.
+   */
+  devices: (userId: UserId, bot?: Bot) => DeviceDirectory;
   provider: (bot: Bot, userId: UserId) => ResolvedModel | null;
   /** Resolve an explicit API backup brain for `bot` without mutating stored bot fields. */
   providerForBrain?: (
@@ -483,6 +490,7 @@ export type RunOrigin =
   | {
       queued: {
         messageId: MessageId;
+        runId?: RunId;
         isTask?: boolean;
         taintSources?: readonly TrustSource[];
       };

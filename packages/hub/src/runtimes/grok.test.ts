@@ -94,8 +94,8 @@ describe("OB-11: Grok as a brain", () => {
   test("off, not the owner's own unshared bot, an unknown account or no Grok: refused before anything starts", async () => {
     for (const [over, sessionOver, message] of [
       [{ enabled: () => false }, {}, "off on this Hub"],
-      [{ ownerOnly: () => false }, {}, "only the Hub owner's own bots"],
-      [{}, { ownerOnly: false }, "only the Hub owner's own bots"],
+      [{ ownerOnly: () => false }, {}, "only its account owner's own bots"],
+      [{}, { ownerOnly: false }, "only its account owner's own bots"],
       [{}, { accountId: "other" }, "account not found"],
       [
         { detect: async () => ({ status: "missing" as const }) },

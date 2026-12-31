@@ -1,13 +1,28 @@
-import { ErrorCode, type HarnessView, RpcError } from "@bokybot/protocol";
+import {
+  ErrorCode,
+  type HarnessView,
+  type ManagedRuntimeId,
+  RpcError,
+  type UserId,
+} from "@bokybot/protocol";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Storage } from "../storage/index.ts";
+import {
+  assertEnabledUser,
+  assertOwnsAccount,
+  harnessesForUser,
+  isEnabledHubOwner,
+} from "./account-access.ts";
 import type { RuntimeLoginService } from "./login.ts";
 import type { RuntimeManager } from "./manager.ts";
 import { assertOwner } from "./stdio-rpc.ts";
 
 export function runtimeHandler(
   manager: RuntimeManager,
-  storage: Pick<Storage, "db" | "users" | "bots" | "audit" | "runtimeSettings">,
+  storage: Pick<
+    Storage,
+    "db" | "users" | "bots" | "audit" | "runtimeSettings" | "runtimeAccounts"
+  >,
   scan: (options?: { fresh?: boolean }) => Promise<HarnessView[]>,
   now: () => number = Date.now,
   login?: RuntimeLoginService,
@@ -15,8 +30,13 @@ export function runtimeHandler(
 ): ConnectionHandler {
   const owner = (userId: string) =>
     assertOwner(storage.users, userId, RpcError, ErrorCode.Forbidden);
-  const signIn = (userId: string) => {
-    owner(userId);
+  /** Each user drives sign-in for their own accounts only. */
+  const signIn = (
+    userId: UserId,
+    runtimeId: ManagedRuntimeId,
+    accountId = "default",
+  ) => {
+    assertOwnsAccount(storage, userId, runtimeId, accountId);
     if (!login)
       throw new RpcError(ErrorCode.Conflict, "sign-in is not available");
     return login;
@@ -25,7 +45,7 @@ export function runtimeHandler(
     client: {
       methods: {
         "runtime.list": async (conn) => {
-          owner(conn.identity.userId);
+          assertEnabledUser(storage, conn.identity.userId);
           const bots = storage.bots.list(conn.identity.userId, {
             includeArchived: true,
           });
@@ -45,8 +65,13 @@ export function runtimeHandler(
           };
         },
         "runtime.scan": async (conn, params) => {
-          owner(conn.identity.userId);
-          const harnesses = await scan({ fresh: params.fresh ?? true });
+          const userId = conn.identity.userId;
+          assertEnabledUser(storage, userId);
+          const harnesses = harnessesForUser(
+            storage,
+            userId,
+            await scan({ fresh: params.fresh ?? true }),
+          );
           const activeLogin = login?.active(conn.identity.userId);
           return { harnesses, ...(activeLogin ? { activeLogin } : {}) };
         },
@@ -115,8 +140,18 @@ export function runtimeHandler(
           conn,
           { runtimeId, accountId, replace },
         ) => {
-          const attemptId = await signIn(conn.identity.userId).start(
-            conn.identity.userId,
+          const userId = conn.identity.userId;
+          const service = signIn(userId, runtimeId, accountId);
+          if (
+            !isEnabledHubOwner(storage, userId) &&
+            !storage.runtimeSettings.enabled(runtimeId)
+          )
+            throw new RpcError(
+              ErrorCode.Conflict,
+              "this harness is off on this Hub; ask the Hub owner to turn it on",
+            );
+          const attemptId = await service.start(
+            userId,
             runtimeId,
             accountId,
             replace ? { replace: true } : {},
@@ -124,15 +159,29 @@ export function runtimeHandler(
           return { ok: true, attemptId };
         },
         "runtime.login.submit": (conn, { runtimeId, code, accountId }) => {
-          signIn(conn.identity.userId).submit(runtimeId, code, accountId);
+          const userId = conn.identity.userId;
+          signIn(userId, runtimeId, accountId).submit(
+            runtimeId,
+            code,
+            accountId ?? "default",
+            userId,
+          );
           return { ok: true };
         },
         "runtime.login.cancel": (conn, { runtimeId, accountId }) => {
-          signIn(conn.identity.userId).cancel(runtimeId, accountId);
+          const userId = conn.identity.userId;
+          signIn(userId, runtimeId, accountId).cancel(
+            runtimeId,
+            accountId ?? "default",
+            userId,
+          );
           return { ok: true };
         },
         "runtime.login.signOut": async (conn, { runtimeId, accountId }) => {
-          await signIn(conn.identity.userId).signOut(runtimeId, accountId);
+          await signIn(conn.identity.userId, runtimeId, accountId).signOut(
+            runtimeId,
+            accountId,
+          );
           return { ok: true };
         },
       },

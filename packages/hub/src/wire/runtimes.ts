@@ -4,14 +4,23 @@ import type {
   BotId,
   ManagedRuntimeId,
   SubscriptionUsage,
+  UserId,
 } from "@bokybot/protocol";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import { resolveLiveHistoryRetentionDays } from "../config/resolve.ts";
 import type { ProviderService } from "../providers/index.ts";
-import { accountDirs, checkedAccountHome } from "../runtimes/account-home.ts";
-import { findBwrap } from "../runtimes/acp.ts";
 import {
-  ANTIGRAVITY_ACCOUNT,
+  isEnabledHubOwner,
+  isHubOwnersAccount,
+  ownsAccount,
+} from "../runtimes/account-access.ts";
+import { accountDirs, checkedAccountHome } from "../runtimes/account-home.ts";
+import {
+  type AccountIsolation,
+  createAccountIsolation,
+} from "../runtimes/account-isolation.ts";
+import { type AcpSpawn, acpSpawn, findBwrap } from "../runtimes/acp.ts";
+import {
   antigravityRuntime,
   verifiedAntigravityInstall,
 } from "../runtimes/antigravity.ts";
@@ -26,8 +35,12 @@ import {
   type CodexAuthMode,
   type CodexOptions,
   codexRuntime,
+  codexSpawn,
 } from "../runtimes/codex.ts";
-import { commandcodeRuntime } from "../runtimes/commandcode.ts";
+import {
+  commandcodeRuntime,
+  commandcodeSpawn,
+} from "../runtimes/commandcode.ts";
 import { grokRuntime } from "../runtimes/grok.ts";
 import { grokPlanUsage } from "../runtimes/grok-usage.ts";
 import { usageView } from "../runtimes/limits.ts";
@@ -35,7 +48,7 @@ import { type RuntimeLoginService, runtimeLogin } from "../runtimes/login.ts";
 import { createRuntimeManager } from "../runtimes/manager.ts";
 import { opencodeRuntime } from "../runtimes/opencode.ts";
 import { opencodeGoKey, opencodeGoUsage } from "../runtimes/opencode-usage.ts";
-import { harnessEnv, harnessScanner } from "../runtimes/scan.ts";
+import { harnessEnv, harnessScanner, run } from "../runtimes/scan.ts";
 import { subscriptionUsage } from "../runtimes/usage.ts";
 import type { WireContext } from "./common.ts";
 import type { WireStorage } from "./storage.ts";
@@ -43,6 +56,7 @@ import type { WireStorage } from "./storage.ts";
 export interface WireRuntimesDeps extends WireContext {
   boot: WireStorage;
   providers: ProviderService;
+  /** Only for the Hub owner's accounts: it may wire one into Hub-wide capabilities. */
   onSignedIn?: (runtimeId: ManagedRuntimeId, accountId: string) => unknown;
   onApprovalBrainChange?: () => void;
 }
@@ -52,6 +66,7 @@ export interface WireRuntimes {
   subscriptions: ReturnType<typeof subscriptionUsage>;
   harnesses: ReturnType<typeof harnessScanner>;
   login: RuntimeLoginService;
+  isolation: AccountIsolation;
   brains: ReturnType<typeof createBrains>;
   claudeCode: ReturnType<typeof claudeCodeRuntime>;
   codex: ReturnType<typeof codexRuntime>;
@@ -89,14 +104,38 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     },
   });
 
-  // Owner-created bots (personal or explicitly shared after ToS ban-risk confirmation)
-  // may run on the Hub owner's harnesses; non-owner bots remain refused.
-  const ownerOnly = (botId: BotId) => {
-    const bot = storage.bots
-      .list(BOOTSTRAP_USER_ID)
-      .find((b) => b.id === botId);
-    return bot?.userId === BOOTSTRAP_USER_ID;
+  // A bot runs only on accounts its own owner signed in to. The Hub owner's bots keep this when
+  // explicitly shared, after the owner confirms the ToS account-ban warning.
+  const ownerOnly =
+    (id: ManagedRuntimeId) =>
+    (botId: BotId, accountId = "default") => {
+      const botOwner = storage.bots.ownerOf(botId);
+      return botOwner !== null && ownsAccount(storage, botOwner, id, accountId);
+    };
+  const isolation = createAccountIsolation({
+    dataDir: config.dataDir,
+    PATH: env.PATH,
+    hide: [config.vault.secretFile, config.vault.previousSecretFile].filter(
+      (p) => p !== undefined,
+    ),
+    restricted: (id, accountId) => !isHubOwnersAccount(storage, id, accountId),
+  });
+  const isolatedAcp: AcpSpawn = (o) => {
+    const [path = o.path, ...args] = isolation.wrap(
+      [o.path, ...o.args],
+      o.env,
+      o.cwd,
+    );
+    return acpSpawn({ ...o, path, args });
   };
+  const isolatedRun: typeof run = (argv, childEnv, timeoutMs, o) =>
+    run(isolation.wrap(argv, childEnv, o?.cwd), childEnv, timeoutMs, o);
+  /** Subscription usage is the Hub owner's page, so it only ever asks about their accounts. */
+  const hubOwnerAccounts = (id: ManagedRuntimeId) =>
+    storage.runtimeAccounts
+      .list(id)
+      .filter((a) => isHubOwnersAccount(storage, id, a.id))
+      .slice(0, 16);
   const claudeAuth = (): ClaudeAuthMode => {
     if (config.claudeCodeAuth !== "api-key") return { mode: "subscription" };
     const provider = storage.providers
@@ -130,7 +169,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     env,
     detect: () => runtimeManager.detect(id),
     enabled: () => enabled(id),
-    ownerOnly,
+    ownerOnly: ownerOnly(id),
     logger,
   });
   const deny = config.runtimeDenyAccounts
@@ -139,6 +178,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
   const claudeCode = claudeCodeRuntime({
     ...baseRt("claude-code"),
     auth: claudeAuth,
+    isolation,
     historyRetentionDays: () =>
       resolveLiveHistoryRetentionDays(config, storage.hubConfigSettings),
     ...deny,
@@ -146,15 +186,28 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
   const codexOptions: CodexOptions = {
     ...baseRt("codex"),
     auth: codexAuth,
+    spawn: (argv, o) => codexSpawn(isolation.wrap(argv, o.env, o.cwd), o),
     ...deny,
   };
   const codex = codexRuntime(codexOptions);
-  const grok = grokRuntime(baseRt("grok"));
-  const opencode = opencodeRuntime(baseRt("opencode"));
-  const commandcode = commandcodeRuntime(baseRt("commandcode"));
+  const grok = grokRuntime({
+    ...baseRt("grok"),
+    listModels: isolatedRun,
+    acp: { spawn: isolatedAcp },
+  });
+  const opencode = opencodeRuntime({
+    ...baseRt("opencode"),
+    listModels: isolatedRun,
+    acp: { spawn: isolatedAcp },
+  });
+  const commandcode = commandcodeRuntime({
+    ...baseRt("commandcode"),
+    run: isolatedRun,
+    spawn: (argv, o) => commandcodeSpawn(isolation.wrap(argv, o.env, o.cwd), o),
+  });
   const antigravity = antigravityRuntime({
-    dataDir: config.dataDir,
-    env,
+    ...baseRt("antigravity"),
+    spawn: isolatedAcp,
     maxConcurrent: () => {
       if (env.BOKY_ANTIGRAVITY_MAX_CONCURRENT?.trim()) return undefined;
       const stored = storage.hubConfigSettings?.get("antigravityMaxConcurrent");
@@ -168,12 +221,8 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
       }
       return config.antigravityMaxConcurrent;
     },
-    detect: () => runtimeManager.detect("antigravity"),
-    enabled: () => enabled("antigravity"),
-    ownerOnly,
     referencedSessions: () =>
       storage.runtimeSessions.listResumeIds("antigravity"),
-    logger,
     now,
   });
 
@@ -200,7 +249,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
   const opencodeGo = async (): Promise<SubscriptionUsage | null> => {
     if (!enabled("opencode")) return null;
     const accounts: SubscriptionUsage["accounts"] = [];
-    for (const a of storage.runtimeAccounts.list("opencode").slice(0, 16)) {
+    for (const a of hubOwnerAccounts("opencode")) {
       bwrapFound ??= findBwrap(env.PATH);
       const key = await opencodeGoKey(
         accountDirs(config.dataDir, "opencode", a.id).home,
@@ -226,34 +275,27 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     if (!path) return null;
     const accounts = (
       await Promise.all(
-        storage.runtimeAccounts
-          .list("grok")
-          .slice(0, 16)
-          .map(
-            async (
-              a,
-            ): Promise<SubscriptionUsage["accounts"][number] | null> => {
-              const home = accountDirs(config.dataDir, "grok", a.id).home;
-              if (
-                !(await Bun.file(join(home, ".grok", "auth.json")).exists())
-              ) {
-                return null;
-              }
-              const label = a.label || a.email || "Grok";
-              try {
-                const windows = await grokPlanUsage({
-                  path,
-                  env: harnessEnv(config.dataDir, env, "grok", a.id),
-                  cwd: await checkedAccountHome(config.dataDir, "grok", a.id),
-                });
-                if (windows) return { label, windows };
-              } catch {
-                // Fall through to unavailable.
-              }
-              unavailable("grok");
-              return { label, windows: [], unavailable: true };
-            },
-          ),
+        hubOwnerAccounts("grok").map(
+          async (a): Promise<SubscriptionUsage["accounts"][number] | null> => {
+            const home = accountDirs(config.dataDir, "grok", a.id).home;
+            if (!(await Bun.file(join(home, ".grok", "auth.json")).exists())) {
+              return null;
+            }
+            const label = a.label || a.email || "Grok";
+            try {
+              const windows = await grokPlanUsage({
+                path,
+                env: harnessEnv(config.dataDir, env, "grok", a.id),
+                cwd: await checkedAccountHome(config.dataDir, "grok", a.id),
+              });
+              if (windows) return { label, windows };
+            } catch {
+              // Fall through to unavailable.
+            }
+            unavailable("grok");
+            return { label, windows: [], unavailable: true };
+          },
+        ),
       )
     ).filter((a) => a !== null);
     return accounts.length ? { id: "grok", checkedAt: now(), accounts } : null;
@@ -265,44 +307,29 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     ) {
       return null;
     }
-    const dirs = accountDirs(
-      config.dataDir,
-      "antigravity",
-      ANTIGRAVITY_ACCOUNT,
-    );
-    if (!(await antigravitySignedIn(dirs.home))) return null;
-    const account = storage.runtimeAccounts.get(
-      "antigravity",
-      ANTIGRAVITY_ACCOUNT,
-    );
-    const label = account?.label || account?.email || "Antigravity";
-    try {
-      const raw = await antigravity.usage();
+    const accounts: SubscriptionUsage["accounts"] = [];
+    for (const a of hubOwnerAccounts("antigravity")) {
+      const { home } = accountDirs(config.dataDir, "antigravity", a.id);
+      if (!(await antigravitySignedIn(home))) continue;
+      const label = a.label || a.email || "Antigravity";
+      const raw = await antigravity.usage(a.id).catch(() => null);
       const windows = raw ? (usageView(raw, now())?.windows ?? []) : [];
       if (windows.length) {
-        return {
-          id: "antigravity",
-          checkedAt: now(),
-          accounts: [{ label, windows }],
-        };
+        accounts.push({ label, windows });
+        continue;
       }
-    } catch {
-      // Fall through to unavailable.
+      unavailable("antigravity");
+      accounts.push({ label, windows: [], unavailable: true });
     }
-    unavailable("antigravity");
-    return {
-      id: "antigravity",
-      checkedAt: now(),
-      accounts: [{ label, windows: [], unavailable: true }],
-    };
+    return accounts.length
+      ? { id: "antigravity", checkedAt: now(), accounts }
+      : null;
   };
   const claudeUsage = async (): Promise<SubscriptionUsage | null> => {
     if (!enabled("claude-code")) return null;
     const accounts = (
       await Promise.all(
-        storage.runtimeAccounts
-          .list("claude-code")
-          .slice(0, 16)
+        hubOwnerAccounts("claude-code")
           .filter(
             (a) => a.id !== "default" || claudeAuth().mode === "subscription",
           )
@@ -331,9 +358,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     if (!enabled("codex")) return null;
     const accounts = (
       await Promise.all(
-        storage.runtimeAccounts
-          .list("codex")
-          .slice(0, 16)
+        hubOwnerAccounts("codex")
           .filter(
             (a) => a.id !== "default" || codexAuth().mode === "subscription",
           )
@@ -407,12 +432,15 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     managed: (id, signal) => runtimeManager.managed(id, signal),
     claudeAuth,
     codexAuth,
+    isolation,
     ...deny,
   });
   invalidate = harnesses.invalidate;
   const login = runtimeLogin({
-    onSignedIn: async (id, accountId) => {
+    onSignedIn: async (id, accountId, _email, userId: UserId) => {
       invalidateModels?.(id);
+      // A member's sign-in changes nothing for the rest of the Hub.
+      if (!isEnabledHubOwner(storage, userId)) return;
       if (!enabled(id)) storage.runtimeSettings.setEnabled(id, true);
       await deps.onSignedIn?.(id, accountId);
     },
@@ -420,6 +448,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
       !!storage.runtimeAccounts.get(id, accountId),
     dataDir: config.dataDir,
     env,
+    isolation,
     scan: harnesses.scan,
     invalidate: harnesses.invalidate,
     publish: (userId, event) =>
@@ -455,6 +484,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     subscriptions,
     harnesses,
     login,
+    isolation,
     brains,
     claudeCode,
     codex,

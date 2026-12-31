@@ -4,9 +4,8 @@
  * five collapsible sections (Instructions and Personality, Brain, Security, Tools and Skills,
  * Avatar) and one Save.
  *
- * Management is the Hub owner's (H-20's scope): only the owner creates bots, so every bot
- * the owner sees is the owner's own, and every bot a member sees is one the owner shares with
- * them. A member gets the same cards read-only, and switches between those bots in Chat.
+ * Everyone manages their own bots and any bot owner may share their own non-host bots
+ * (multi-user S1 + S3). A bot someone else shares is a read-only card, used from Chat.
  *
  * The security logic lives in `BotConfig`: the access confirmation before a widening and the
  * sharing fieldset (OB-96 removed SB-11's untrusted-model tick). Widening
@@ -15,7 +14,7 @@
  * (SB-02).
  *
  * No `bot.*` method needs a recent sign-in today (the Hub's `STEP_UP_METHODS` lists none):
- * `bot.create`, `bot.update` and `bot.delete` are gated on being the Hub owner. Should the
+ * `bot.create`, `bot.update` and `bot.delete` only ever reach the caller's own bots. Should the
  * Hub start asking, a `ReauthRequired` still lands in the same confirm-it's-you flow the rest
  * of Settings uses, then the change is retried once. Deleting is the sharpest: OB-66's
  * `bot.delete` deletes the bot and every chat anyone has with it, members' included, and the
@@ -32,6 +31,7 @@ import {
   parseTosBanRiskError,
   type SkillCuratorEntry,
   type TosBanRiskErrorData,
+  type UserId,
 } from "@bokybot/protocol";
 import {
   useCallback,
@@ -56,6 +56,11 @@ import {
   type ToolCatalogEntry,
 } from "./BotConfig.tsx";
 import type { BotReposClient } from "./BotRepos.tsx";
+import {
+  BotSharingPanel,
+  type SharePerson,
+  type SharingPatch,
+} from "./BotSharing.tsx";
 import { BOT_EDIT_REQUESTED, takeBotEditRequest } from "./bot-edit-request.ts";
 import { TosBanRiskDialog } from "./TosSharingWarning.tsx";
 
@@ -66,6 +71,9 @@ const codeOf = (e: unknown) =>
   typeof (e as { code?: unknown })?.code === "number"
     ? (e as { code: number }).code
     : undefined;
+
+const SHARED_BOTS =
+  "The ones other people share with you. The owner of a shared bot pays for its model. Your chats stay separate. Switch between them in Chat.";
 
 /** A client with no store (a static render, a test double) never changes `botsVersion`. */
 const noSubscription = () => () => {};
@@ -83,8 +91,12 @@ export interface BotsPanelProps {
   api: AuthApi;
   /** Whether the user has TOTP on, for the re-auth prompt. */
   totp?: boolean;
-  /** Whether the caller is the Hub owner: the only one who may create, edit or delete. */
+  /** Whether the caller is the Hub owner. */
   owner: boolean;
+  /** The signed-in user, who may create, edit, delete, and share their own bots. */
+  userId?: UserId | undefined;
+  /** Alias for `userId` kept for multi-user S3 callers and tests. */
+  me?: UserId | undefined;
   /**
    * The caller's own devices: a folder may only be mounted on one of them (SB-02). The
    * panel itself is given them, so it renders without a live connection (the proof does).
@@ -121,6 +133,7 @@ export function BotsSection(props: BotsPanelProps) {
   return (
     <BotsPanel
       {...props}
+      userId={user?.id}
       devices={devices.filter(
         (d) => d.userId === user?.id && d.revokedAt === undefined,
       )}
@@ -133,6 +146,8 @@ export function BotsPanel({
   api,
   totp = false,
   owner,
+  userId,
+  me,
   devices = [],
   initialBots,
   initialMembers,
@@ -144,6 +159,12 @@ export function BotsPanel({
 }: BotsPanelProps) {
   // DF-65: with sharing off a save leaves a bot's stored sharing exactly as it is.
   const sharing = useFeature("sharing");
+  const callerId = userId ?? me;
+  const canCreate = owner || callerId !== undefined;
+  const isMine = useCallback(
+    (b: Bot) => (callerId === undefined ? owner : b.userId === callerId),
+    [owner, callerId],
+  );
   const [members, setMembers] = useState<readonly Member[] | undefined>(
     initialMembers,
   );
@@ -192,6 +213,16 @@ export function BotsPanel({
     data: TosBanRiskErrorData;
     patch: BotPatch;
   } | null>(null);
+  // Multi-user S3: the member's own bot whose sharing controls are open, and the people
+  // they may share it with.
+  const [sharingId, setSharingId] = useState<BotId>();
+  const [people, setPeople] = useState<readonly SharePerson[]>();
+  const [peopleError, setPeopleError] = useState(false);
+  const [shareTos, setShareTos] = useState<{
+    data: TosBanRiskErrorData;
+    botId: BotId;
+    patch: SharingPatch;
+  } | null>(null);
   // DF-18/OB-40: "new", or the id of the bot whose card was opened; the config replaces the
   // list rather than opening inside a row.
   const editor = useInlineEditor<string>(initialEditing);
@@ -201,12 +232,14 @@ export function BotsPanel({
   // OB-08b: "edit this bot" from Brains. Opened once the list is here and holds it, so a
   // slow `bot.list` still opens it; an already-mounted panel hears the request.
   const openRequested = useCallback(() => {
-    if (!owner || !bots) return;
-    const id = takeBotEditRequest((botId) => bots.some((b) => b.id === botId));
+    if (!bots) return;
+    const id = takeBotEditRequest((botId) =>
+      bots.some((b) => b.id === botId && isMine(b)),
+    );
     if (id === undefined) return;
     returning.current = id;
     editor.open(id, document.getElementById(`bot-edit-${id}`) ?? undefined);
-  }, [owner, bots, editor.open]);
+  }, [isMine, bots, editor.open]);
   useEffect(() => {
     openRequested();
     window.addEventListener(BOT_EDIT_REQUESTED, openRequested);
@@ -324,7 +357,63 @@ export function BotsPanel({
     target?.focus();
   }, [editing]);
 
-  const current = bots?.find((b) => b.id === editing);
+  const current = bots?.find((b) => b.id === editing && isMine(b));
+
+  /** A member's own bot they may share: not full access and not their primary bot. */
+  const shareable = (b: Bot): boolean =>
+    sharing &&
+    !owner &&
+    callerId !== undefined &&
+    b.userId === callerId &&
+    b.sandbox.mode !== "host" &&
+    b.primary !== true;
+
+  const openSharing = (b: Bot) => {
+    setSharingId(b.id);
+    setPeopleError(false);
+    if (!client.request) {
+      setPeopleError(true);
+      return;
+    }
+    client.request("bot.shareTargets", {}).then(
+      (r) => setPeople(r.people),
+      () => setPeopleError(true),
+    );
+  };
+
+  const closeSharing = () => {
+    const id = sharingId;
+    setSharingId(undefined);
+    if (id !== undefined) document.getElementById(`bot-share-${id}`)?.focus();
+  };
+
+  const saveSharing = (
+    botId: BotId,
+    patch: SharingPatch,
+    acknowledge = false,
+  ) => {
+    guarded(`share:${botId}`, async () => {
+      try {
+        await client.botUpdate({
+          botId,
+          sharedWith: patch.sharedWith,
+          ...(patch.sharedWith.length > 0
+            ? { sharedDevices: patch.sharedDevices }
+            : {}),
+          ...(acknowledge ? { acknowledgeTosBanRisk: true } : {}),
+        });
+      } catch (err) {
+        const tosErr = parseTosBanRiskError(err);
+        if (tosErr) {
+          setShareTos({ data: tosErr, botId, patch });
+          return;
+        }
+        throw err;
+      }
+      closeSharing();
+      await load();
+    });
+  };
 
   const save = (patch: BotPatch) => {
     guarded(editing === "new" ? "create" : `edit:${editing}`, async () => {
@@ -335,11 +424,14 @@ export function BotsPanel({
         ...(patch.avatar ? { avatar: patch.avatar } : {}),
         // DF-57: the brain carries the model and effort.
         ...(patch.brain !== undefined ? { brain: patch.brain } : {}),
-        ...(sharing
+        ...(sharing && owner
           ? {
               sharedWith: patch.sharedWith,
               ownerCanRead: patch.ownerCanRead,
               sharedMemory: patch.sharedMemory,
+              ...(patch.sharedDevices !== undefined
+                ? { sharedDevices: patch.sharedDevices }
+                : {}),
             }
           : {}),
         instructions: patch.instructions,
@@ -392,6 +484,8 @@ export function BotsPanel({
     });
   };
 
+  const hasShared = bots?.some((b) => !isMine(b)) === true;
+
   return (
     <section className="flex flex-col gap-3">
       {editing !== undefined ? (
@@ -403,6 +497,7 @@ export function BotsPanel({
             client={client}
             members={members}
             membersError={membersError}
+            devices={devices}
             skills={skills}
             {...(initialProviders === undefined
               ? providers.length > 0
@@ -417,9 +512,7 @@ export function BotsPanel({
               : { initialOpenSections })}
             onCancel={editor.close}
             onSave={save}
-            {...(owner
-              ? { onDelete: (b: Bot) => void remove(b) }
-              : { onDelete: undefined })}
+            onDelete={(b: Bot) => void remove(b)}
             deleting={busy === `delete:${editing}`}
           />
         </div>
@@ -428,12 +521,14 @@ export function BotsPanel({
           <div>
             <h2 className="text-lg font-semibold">Bots</h2>
             <p className="text-sm text-muted">
-              {owner
+              {canCreate
                 ? "Your bots. Each one has its own instructions, tools and skills."
-                : "The bots the Hub's owner lets you use. Their owner pays for the model. Your chats stay separate. Switch between them in Chat."}
+                : null}
+              {canCreate && hasShared ? " " : null}
+              {!canCreate || hasShared ? SHARED_BOTS : null}
             </p>
           </div>
-          {owner ? (
+          {canCreate ? (
             <div>
               <button
                 type="button"
@@ -465,7 +560,7 @@ export function BotsPanel({
             <p className="text-sm text-muted">Reading bots…</p>
           ) : bots.length === 0 ? (
             <p className="text-sm text-muted">
-              {owner
+              {canCreate
                 ? "No bots yet. Make one and it is here."
                 : "No bot has been shared with you yet."}
             </p>
@@ -473,13 +568,26 @@ export function BotsPanel({
             <ul className="flex flex-col gap-3">
               {bots.map((b) => (
                 <li key={b.id}>
-                  <BotCard
-                    bot={b}
-                    devices={devices}
-                    providers={providers}
-                    owner={owner}
-                    onOpen={(opener) => openConfig(b.id, opener)}
-                  />
+                  {sharingId === b.id ? (
+                    <BotSharingPanel
+                      bot={b}
+                      devices={devices}
+                      people={people}
+                      peopleError={peopleError}
+                      busy={busy !== undefined}
+                      onCancel={closeSharing}
+                      onSave={(patch) => saveSharing(b.id, patch)}
+                    />
+                  ) : (
+                    <BotCard
+                      bot={b}
+                      devices={devices}
+                      providers={providers}
+                      canEdit={isMine(b)}
+                      onOpen={(opener) => openConfig(b.id, opener)}
+                      onShare={shareable(b) ? () => openSharing(b) : undefined}
+                    />
+                  )}
                 </li>
               ))}
             </ul>
@@ -499,6 +607,18 @@ export function BotsPanel({
             const again = reauth;
             setReauth(undefined);
             if (ok) await again();
+          }}
+        />
+      ) : null}
+      {shareTos ? (
+        <TosBanRiskDialog
+          data={shareTos.data}
+          busy={busy !== undefined}
+          onCancel={() => setShareTos(null)}
+          onConfirm={() => {
+            const { botId, patch } = shareTos;
+            setShareTos(null);
+            saveSharing(botId, patch, true);
           }}
         />
       ) : null}
@@ -526,7 +646,7 @@ export function BotsPanel({
 function why(e: unknown, what: string): string {
   const code = codeOf(e);
   if (code === ErrorCode.Forbidden) {
-    return `Only the Hub's owner can do that (${what}).`;
+    return `You can't do that on this Hub (${what}).`;
   }
   if (code === ErrorCode.InvalidParams) {
     return what === "skills"

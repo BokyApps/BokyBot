@@ -140,6 +140,13 @@ export function supportedEffortsForBrain(
     const model = harness.models?.find((m) => m.id === brain.model);
     return (model?.reasoning ?? []) as readonly ReasoningEffort[];
   }
+  const lent = brains.find(
+    (b) => b.sharedBy !== undefined && b.id === `api:${brain.providerId}`,
+  );
+  if (lent) {
+    const model = lent.models.find((m) => m.id === brain.model);
+    return (model?.reasoning ?? []) as readonly ReasoningEffort[];
+  }
   const provider = providers.find((p) => p.id === brain.providerId);
   if (provider?.reasoning && brain.model) {
     if (Object.hasOwn(provider.reasoning, brain.model)) {

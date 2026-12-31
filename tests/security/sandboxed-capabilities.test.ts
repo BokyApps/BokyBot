@@ -287,13 +287,19 @@ function createHarness(opts: HarnessOptions) {
     string,
     (c: ClientConnection, p: unknown) => Promise<unknown>
   >;
-  const respond = async (a: Approval, decision: "approve" | "deny") =>
-    await approvalMethods["approval.respond"]?.(conn(alice.user.id), {
+  const respondAs = async (
+    userId: UserId,
+    a: Approval,
+    decision: "approve" | "deny",
+  ) =>
+    await approvalMethods["approval.respond"]?.(conn(userId), {
       approvalId: a.id,
       decision,
       argsHash: a.argsHash,
       scope: "once",
     });
+  const respond = async (a: Approval, decision: "approve" | "deny") =>
+    await respondAs(alice.user.id, a, decision);
 
   return {
     dataDir,
@@ -311,6 +317,7 @@ function createHarness(opts: HarnessOptions) {
         storage.approvals.list(alice.user.id, { status: "pending" }).at(0),
       ),
     respond,
+    respondAs,
     start: () =>
       agent.send(
         runUser,
@@ -697,6 +704,23 @@ describe("Sandboxed bot Vault HTTPS + isolated scratch + zero-device send_file",
       },
     });
     const sent = await h.start();
+    // S3: a member's run on someone else's shared bot is never Yolo, so its calls ask.
+    // Approving every one of them must still reach none of the owner's folders.
+    let finished = false;
+    void sent.done.then(() => {
+      finished = true;
+    });
+    while (!finished) {
+      for (const t of [h.alice, h.bob]) {
+        const waiting = h.storage.approvals.list(t.user.id, {
+          status: "pending",
+        });
+        for (const a of waiting) {
+          await h.respondAs(t.user.id, a, "approve");
+        }
+      }
+      await Bun.sleep(5);
+    }
     await sent.done;
 
     expect(existsSync(join(h.scratchDir, "member-write.txt"))).toBe(false);

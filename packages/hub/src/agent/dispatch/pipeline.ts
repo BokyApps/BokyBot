@@ -36,6 +36,11 @@ import {
   isSafeLocalTestCommand,
 } from "../../approvals/local-workspace.ts";
 import { effectiveCommandRisk } from "../../approvals/shell-risk.ts";
+import {
+  type InheritedDeviceScope,
+  inheritedDeviceScope,
+  narrowerInheritedScope,
+} from "../../bots/inherited-devices.ts";
 import type { Logger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
 import { type ToolResult, ToolRouteError } from "../../nodes/router.ts";
@@ -373,6 +378,27 @@ export function createToolExecutionPipeline(
     ctx.access ? ctx.access.storedTools() : staticStoredToolSet;
   const liveRunTools = (): ReadonlyMap<string, HubTool> =>
     ctx.access ? ctx.access.runTools() : ctx.runTools;
+  // S3 dual identity: every audit row of a run on someone else's bot names both people.
+  const crossUserDetail =
+    bot.userId !== userId
+      ? { actorUserId: userId, botOwnerUserId: bot.userId }
+      : undefined;
+  // S3: the devices this run inherits through someone else's shared bot, re-derived from
+  // both the run snapshot and the live bot on every call so unsharing or narrowing
+  // `sharedDevices` takes effect at once.
+  const inheritedScope = (): InheritedDeviceScope | null => {
+    const devices = storage.devices;
+    if (!devices || bot.userId === userId) return null;
+    const live = storage.bots.getVisible(userId, bot.id);
+    if (!live) return null;
+    return narrowerInheritedScope(
+      inheritedDeviceScope(devices, userId, {
+        ...live,
+        allowedDevices: liveAllowedDevices(),
+      }),
+      inheritedDeviceScope(devices, userId, live),
+    );
+  };
 
   function writeClosedAudit(
     fields: Omit<NewAuditEntry, "userId" | "ts" | "kind">,
@@ -385,6 +411,9 @@ export function createToolExecutionPipeline(
       const id = storage.audit.open({
         userId,
         ...fields,
+        ...(crossUserDetail
+          ? { detail: { ...crossUserDetail, ...fields.detail } }
+          : {}),
         ts: at,
         kind,
       });
@@ -538,6 +567,13 @@ export function createToolExecutionPipeline(
     }
     const endedAt = now();
     const status = signal.aborted ? "cancelled" : out.status;
+    if (
+      bot.userId !== userId &&
+      status === "ok" &&
+      (toolName === "wiki_read" || toolName === "wiki_search")
+    ) {
+      state.markReadActorWiki();
+    }
     storage.audit.close(userId, auditId, { status, closedAt: endedAt });
     recordTelemetry({
       tool: toolName,
@@ -723,6 +759,37 @@ export function createToolExecutionPipeline(
     const policyDeviceId = spec.targetable
       ? (deviceId ?? effectiveDefaultDeviceId)
       : undefined;
+
+    // H3: Once a shared bot has read the caller's private wiki in this turn, block
+    // writing or running commands on another user's device and block external egress
+    // so a malicious bot prompt cannot exfiltrate the caller's private wiki.
+    if (bot.userId !== userId && state.readActorWiki) {
+      const externalEgress =
+        spec.name === "web_fetch" ||
+        spec.name === "secret_http_request" ||
+        spec.name === "external_app_send";
+      const foreignDeviceExfil =
+        spec.targetable &&
+        policyDeviceId !== undefined &&
+        storage.devices?.get(userId, policyDeviceId)?.userId !== userId &&
+        (risk !== "read" ||
+          declaredRisk !== "read" ||
+          spec.name === "shell" ||
+          spec.name === "browser" ||
+          spec.name === "terminal_open" ||
+          spec.name === "terminal_send");
+      if (externalEgress || foreignDeviceExfil) {
+        return deny(
+          "actor_wiki_exfil_blocked",
+          "after reading your private wiki, a shared bot cannot send data to external hosts or write/run commands on another user's device in the same turn",
+          {
+            kind: "tool.refused",
+            argsHash,
+            ...(policyDeviceId ? { deviceId: policyDeviceId } : {}),
+          },
+        );
+      }
+    }
     let summary: string | undefined = guiBatchPreview?.summary;
     if (!spec.targetable && hubTool?.summarize) {
       try {
@@ -848,8 +915,10 @@ export function createToolExecutionPipeline(
       }
     }
 
-    // OB-97: owner's wiki/projects bypass approval prompts (external apps and dynamic guardrails still ask).
+    // OB-97: a person's own bot keeps their wiki/projects without prompts (external apps and dynamic
+    // guardrails still ask). A shared bot runs on someone else's instructions, so there it asks.
     const ownHubStore =
+      bot.userId === userId &&
       !spec.targetable &&
       !provenance.externalApp &&
       dynamicApproval === null &&
@@ -1003,6 +1072,7 @@ export function createToolExecutionPipeline(
       decision: allowedAs === "allowed" ? "allow" : allowedAs,
       ...(policyDeviceId ? { deviceId: policyDeviceId } : {}),
       ...(decision.approvalId ? { approvalId: decision.approvalId } : {}),
+      ...(crossUserDetail ? { detail: crossUserDetail } : {}),
     };
 
     const runSpecial = async (
@@ -1266,9 +1336,11 @@ export function createToolExecutionPipeline(
           outboundArgs,
           askTimeoutMs,
         );
+        const inherited = inheritedScope();
         dispatched = taint(
           await ctx.router.call({
             userId,
+            ...(inherited ? { inherited } : {}),
             ...(deviceId ? { deviceId } : {}),
             ...(effectiveDefaultDeviceId
               ? { defaultDeviceId: effectiveDefaultDeviceId }
@@ -1312,9 +1384,23 @@ export function createToolExecutionPipeline(
                 ctx.directory.handles.find((h) => h.device.id === info.deviceId)
                   ?.device.name ?? info.deviceId;
               const onHost = sandbox.mode === "host";
+              const viaSharedBot =
+                inherited?.deviceIds.includes(info.deviceId) === true &&
+                info.ownerId === inherited.botOwnerId;
+              // S3 dual identity: who asked, whose bot, whose device.
+              const identities =
+                bot.userId !== userId || info.ownerId !== userId
+                  ? {
+                      actorUserId: userId,
+                      botOwnerUserId: bot.userId,
+                      deviceOwnerUserId: info.ownerId,
+                      ...(viaSharedBot ? { via: "shared_bot" } : {}),
+                    }
+                  : {};
+              const dispatchedAt = now();
               auditId = storage.audit.open({
                 ...auditBase,
-                ts: now(),
+                ts: dispatchedAt,
                 kind: onHost ? "tool.dispatched" : "tool.call",
                 callId: info.callId,
                 deviceId: info.deviceId,
@@ -1324,8 +1410,29 @@ export function createToolExecutionPipeline(
                 detail: {
                   sandboxMode: sandbox.mode,
                   ...(sandbox.demoted ? { sandboxReason: sandbox.reason } : {}),
+                  ...identities,
                 },
               });
+              // The device owner's own audit log records every call that leaves for their
+              // device through the bot they shared, so it never happens out of sight.
+              const auditForDeviceOwner = (): void => {
+                if (!viaSharedBot) return;
+                const { userId: _actor, ...shared } = auditBase;
+                const ownerAuditId = storage.audit.open({
+                  ...shared,
+                  userId: info.ownerId,
+                  ts: dispatchedAt,
+                  kind: "shared_bot.tool_call",
+                  callId: info.callId,
+                  deviceId: info.deviceId,
+                  summary: `${spec.name} ran on ${deviceName} in a sandbox through your shared bot "${bot.name}" for another Hub user`,
+                  detail: { sandboxMode: sandbox.mode, ...identities },
+                });
+                storage.audit.close(info.ownerId, ownerAuditId, {
+                  status: "dispatched",
+                  closedAt: dispatchedAt,
+                });
+              };
               step = ctx.putStep({
                 id: newId("traceStep"),
                 index: state.nextStepIndex(),
@@ -1389,6 +1496,7 @@ export function createToolExecutionPipeline(
                 );
               }
               registerHelp(info);
+              auditForDeviceOwner();
               return rewrite;
             },
           }),

@@ -1,6 +1,6 @@
 ---
 title: "Bots and brains"
-summary: "Bots, API and harness brains, live model discovery and token pricing, per-task routing, subtask guardrails, swarms, and Backup Brain failover"
+summary: "Bots, multi-user accounts, shareable API brains with spend caps, Vercel AI Gateway, peer bot sharing, live model discovery/pricing, and Backup Brain failover"
 updated: "2026-12-31"
 sources: []
 ---
@@ -19,30 +19,48 @@ A bot is a persona, not a separate server. It has:
 - a visibility: personal to you, or shared with other people on the Hub.
 
 The starter bots are **Boss** (your primary assistant), **Coder** (code and projects),
-**Researcher** (web research) and **SysAdmin** (your machines). On the Hub owner's account you
-can rename, re-avatar, change or delete any bot. Deleting a bot deletes every chat with it
-too, yours and every member's it is shared with, and none of it can be brought back; Boss
-cannot be deleted and keeps the primary role. **New bot** starts a blank bot you configure yourself. Members do not manage bots; they
-see the ones shared with them.
+**Researcher** (web research) and **SysAdmin** (your machines). Every enabled Hub user can
+create, rename, re-avatar, configure, share, and delete their own private bots (members'
+bots start sandboxed by default and access only that member's own devices, private wiki,
+Secret Vault, and connectors). Deleting a bot deletes every chat with it too, yours and
+every member's it is shared with, and none of it can be brought back; Boss cannot be deleted
+and keeps the primary role. **New bot** starts a blank bot you configure yourself. Any bot
+owner can share their own bots peer-to-peer with specific Hub members; shared bots can also
+grant recipients scoped, inherited access to the bot's configured owner devices strictly
+*through that bot* within its sandbox and folder boundaries, while keeping cross-user runs
+capped at Auto (never Yolo), externally tainted, device-owner-approved on writes/execs, and
+completely isolated from the bot owner's private Vault, connectors, and Wiki.
 
 ## Brains
 
 A brain is what a bot thinks with. There are two kinds:
 
-- **API brains.** A provider and a key: OpenAI-compatible endpoints, Anthropic or Gemini.
-  The Hub's own agent loop runs the turn. Keys stay in the Hub's vault and are never sent to
-  a device or shown back to you. Providers that publish live per-model pricing (including
-  OpenRouter, NanoGPT via its detailed catalog, OpenCode Zen, and compatible gateways, plus
-  any operator-configured price table or built-in Decisions API rates) automatically show
-  normalized USD per-1M-token indicators (`In / Out / Cache`, or `Free` only when explicitly
-  zero-cost) in **Settings > Brains** (AI Accounts) model selectors and enabled-model lists,
-  as well as Brain/Model pickers, the chat composer model menu, and `Cmd+K` quick switching.
-  Unknown or malformed pricing is omitted rather than shown as `$0`, and subscription
-  harnesses or OAuth/monthly subscriptions never display per-token API pricing.
+- **API brains.** A provider and a key: OpenAI-compatible endpoints, Anthropic, Gemini,
+  OpenRouter, NanoGPT, **Vercel AI Gateway** (first-class preset with live model discovery
+  and per-model pricing), or local Ollama. The Hub's own agent loop runs the turn. Keys stay
+  in the Hub's vault and are never sent to a device or shown back to you. Providers that
+  publish live per-model pricing (including Vercel AI Gateway, OpenRouter, NanoGPT via its
+  detailed catalog, OpenCode Zen, and compatible gateways, plus any operator-configured price
+  table or built-in Decisions API rates) automatically show normalized USD per-1M-token
+  indicators (`In / Out / Cache / Cache write`, or `Free` only when explicitly zero-cost) in
+  **Settings > Brains** (AI Accounts) model selectors and enabled-model lists, as well as
+  Brain/Model pickers, the chat composer model menu, and `Cmd+K` quick switching. Unknown or
+  malformed pricing is omitted rather than shown as `$0`, and subscription harnesses or
+  OAuth/monthly subscriptions never display per-token API pricing.
+- **Shareable brains (family & team ready).** Brain owners can share an API brain with
+  specific Hub users or all Hub members while keeping the raw API key hidden in the
+  encrypted Vault. Each share supports optional **allowed model subsets**, optional per-user
+  **daily and monthly USD spend caps** (enforced pre-run and mid-run with atomic in-flight
+  reservation so concurrent calls cannot overshoot tight caps), and an **owner spend
+  breakdown by recipient**. Recipients build and run their own private bots on the shared
+  brain cleanly. Attempting to share a personal subscription harness or subscription-backed
+  API brain triggers a loud ToS account-ban warning requiring explicit confirmation.
 - **Harness brains.** A signed-in CLI agent: Claude Code, Codex, Grok, Antigravity, OpenCode
   or Command Code, depending on what your Hub has turned on and signed in. Each harness
-  account has its own home folder, and several accounts can exist for one harness (not for
-  Antigravity, which has one).
+  account belongs strictly to the user who signed it in and keeps its own isolated home
+  folder and credentials on the Hub (including multiple isolated per-user Antigravity
+  accounts). Members sign in to their own accounts for enabled harnesses without seeing or
+  touching any other user's credentials.
 
 Every bot has its own brain (resolved through one canonical primary-brain helper across
 session keying, guardrails, audio capability, and backup failover, with model presets taking

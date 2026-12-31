@@ -153,10 +153,34 @@ test("brain.list lists each ready harness with its own models and levels, a harn
   expect(h.modelReads()).toBe(1);
 });
 
-test("only the owner reads the brains, and the Hub default's methods are gone (OB-89)", async () => {
-  const h = setup([ready("claude-code")]);
-  const e = await h.failure(() => h.call("brain.list", {}, h.member.user.id));
-  expect(e.code).toBe(ErrorCode.Forbidden);
+test("a member never sees the owner's harness accounts unless explicitly shared, and the Hub default's methods are gone (OB-89)", async () => {
+  const h = setup([ready("claude-code", { account: "me@example.com" })]);
+  h.storage.runtimeSettings.setEnabled("claude-code", true);
+  const harnesses = async (userId: UserId = h.member.user.id) =>
+    (await h.call("brain.list", {}, userId)).brains.filter(
+      (b) => b.ref.kind === "harness",
+    );
+  expect(await harnesses(h.owner.user.id)).toHaveLength(1);
+  expect(await harnesses(h.member.user.id)).toEqual([]);
+  h.storage.brainShares.upsert(h.owner.user.id, {
+    brainId: "harness:claude-code:default",
+    targetKind: "user",
+    targetUserId: h.member.user.id,
+    allowedModels: null,
+    dailyLimitUsd: null,
+    monthlyLimitUsd: null,
+    tosRiskAckAt: 1,
+    at: 1,
+  });
+  const [lent, ...rest] = await harnesses(h.member.user.id);
+  expect(rest).toEqual([]);
+  expect(lent).toMatchObject({
+    id: "harness:claude-code:default",
+    ready: false,
+    models: [],
+    sharedBy: { ownerName: "owner" },
+  });
+  expect(JSON.stringify(lent)).not.toContain("me@example.com");
   for (const method of ["brain.default.get", "brain.default.set"]) {
     expect(Object.keys(ClientToHub)).not.toContain(method);
     await expect(h.call(method as never, {})).rejects.toThrow(`no ${method}`);
@@ -1325,4 +1349,56 @@ test("invalidateModels clears cached harness models immediately so upgraded Clau
   ]);
   expect(claudeReads).toBe(2);
   expect(codexReads).toBe(1);
+});
+
+test("P1-3: a member's own signed-in harness account appears in brain.list for that member", async () => {
+  const storage = memoryStorage();
+  seedTenant(storage, "owner", "owner");
+  const member = seedTenant(storage, "member");
+  storage.runtimeSettings.setEnabled("claude-code", true);
+  storage.runtimeAccounts.add(
+    "claude-code",
+    "a-member1234",
+    1_700_000_000_000,
+    member.user.id,
+  );
+  const scan = async (): Promise<HarnessView[]> => [
+    {
+      ...ready("claude-code"),
+      accounts: [
+        {
+          id: "default",
+          label: "Personal",
+          email: "owner@example.com",
+          createdAt: 1_700_000_000_000,
+          signIn: "signed-in",
+          refused: false,
+          ready: true,
+        },
+        {
+          id: "a-member1234",
+          label: "Member Claude",
+          email: "member@example.com",
+          createdAt: 1_700_000_000_000,
+          signIn: "signed-in",
+          refused: false,
+          ready: true,
+        },
+      ],
+    },
+  ];
+  const brains = createBrains({
+    storage,
+    scan,
+    adapter: () => ({ models: async () => [] }),
+    apiBrains: async () => [],
+  });
+
+  const memberList = await brains.list(member.user.id);
+  expect(memberList.brains.map((b) => b.id)).toContain(
+    "harness:claude-code:a-member1234",
+  );
+  expect(memberList.brains.map((b) => b.id)).not.toContain(
+    "harness:claude-code:default",
+  );
 });

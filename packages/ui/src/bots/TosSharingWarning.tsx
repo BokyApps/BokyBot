@@ -84,7 +84,7 @@ export function TosBanRiskBanner({
   compact = false,
 }: {
   riskyBrains: readonly TosRiskyBrainEntry[];
-  context: "sharing" | "brain" | "bot_card" | "gateway";
+  context: "sharing" | "brain" | "bot_card" | "gateway" | "brain_share";
   sharedUserCount?: number | undefined;
   compact?: boolean | undefined;
 }) {
@@ -108,14 +108,18 @@ export function TosBanRiskBanner({
       ? `Account ban risk: multi-user groups use ${brainNames}`
       : context === "brain"
         ? `Account ban risk: this shared bot runs on ${brainNames}`
-        : `Account ban risk: sharing this bot uses ${brainNames}`;
+        : context === "brain_share"
+          ? `Account ban risk: ${brainNames} is a personal subscription`
+          : `Account ban risk: sharing this bot uses ${brainNames}`;
 
   const detail =
     context === "gateway"
       ? "Allowing multi-user gateway groups on a personal subscription can violate provider Terms of Service and get your account permanently banned. Consider switching this bot to a metered API brain (OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT)."
-      : sharedUserCount && sharedUserCount > 0
-        ? `This bot is shared with ${pluralPeople(sharedUserCount)} using a personal subscription. Sharing personal subscriptions across multiple users can violate provider Terms of Service and get your account permanently banned. Switch to a metered API brain (OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) to stay safe.`
-        : "Sharing a personal subscription across multiple users can violate provider Terms of Service and get your account permanently banned. Switch to a metered API brain (OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) to stay safe.";
+      : context === "brain_share"
+        ? "Letting other people use your personal subscription can violate provider Terms of Service and get your account permanently banned. Share a metered API brain (Vercel AI Gateway, OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) to stay safe."
+        : sharedUserCount && sharedUserCount > 0
+          ? `This bot is shared with ${pluralPeople(sharedUserCount)} using a personal subscription. Sharing personal subscriptions across multiple users can violate provider Terms of Service and get your account permanently banned. Switch to a metered API brain (OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) to stay safe.`
+          : "Sharing a personal subscription across multiple users can violate provider Terms of Service and get your account permanently banned. Switch to a metered API brain (OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) to stay safe.";
 
   return (
     <div
@@ -194,13 +198,15 @@ export function TosBanRiskDialog({
   const botLabel = data.botName ? `"${data.botName}"` : "this bot";
 
   const leadText =
-    data.trigger === "change_brain"
-      ? `${botLabel} is already shared with ${pluralPeople(Math.max(data.sharedUserCount, 1))}. Switching it to ${brainNames} puts your personal subscription at risk.`
-      : data.trigger === "gateway_group"
-        ? `${botLabel} uses ${brainNames}. Adding it to ${pluralGroups(Math.max(data.sharedUserCount, 1))} lets multiple people use your personal subscription.`
-        : data.trigger === "update_preset"
-          ? `Shared named model ${botLabel} points to ${brainNames}, which uses a personal subscription.`
-          : `You are about to share ${botLabel} with ${pluralPeople(Math.max(data.sharedUserCount, 1))} while it uses ${brainNames}.`;
+    data.trigger === "share_brain"
+      ? `You are about to share your personal ${brainNames} brain with ${pluralPeople(Math.max(data.sharedUserCount, 1))}.`
+      : data.trigger === "change_brain"
+        ? `${botLabel} is already shared with ${pluralPeople(Math.max(data.sharedUserCount, 1))}. Switching it to ${brainNames} puts your personal subscription at risk.`
+        : data.trigger === "gateway_group"
+          ? `${botLabel} uses ${brainNames}. Adding it to ${pluralGroups(Math.max(data.sharedUserCount, 1))} lets multiple people use your personal subscription.`
+          : data.trigger === "update_preset"
+            ? `Shared named model ${botLabel} points to ${brainNames}, which uses a personal subscription.`
+            : `You are about to share ${botLabel} with ${pluralPeople(Math.max(data.sharedUserCount, 1))} while it uses ${brainNames}.`;
 
   const cancelLabel =
     data.trigger === "change_brain" ? "Keep previous brain" : "Cancel";
@@ -311,12 +317,15 @@ export function TosBanRiskDialog({
 
           <div className="rounded-card border border-border bg-surface p-3 text-sm leading-relaxed text-fg">
             <p className={wraps}>
-              <strong>Safer option:</strong> Switch this shared bot to a metered{" "}
+              <strong>Safer option:</strong>{" "}
+              {data.trigger === "share_brain"
+                ? "Share a metered"
+                : "Switch this shared bot to a metered"}{" "}
               <strong>API brain</strong> instead — such as{" "}
-              <strong>OpenRouter</strong>, <strong>Anthropic API</strong>,{" "}
-              <strong>OpenAI API</strong>, <strong>Google Gemini API</strong>,
-              or <strong>NanoGPT</strong>. API brains bill per token and are
-              built for multi-user bots.
+              <strong>Vercel AI Gateway</strong>, <strong>OpenRouter</strong>,{" "}
+              <strong>Anthropic API</strong>, <strong>OpenAI API</strong>,{" "}
+              <strong>Google Gemini API</strong>, or <strong>NanoGPT</strong>.
+              API brains bill per token and are built for multi-user bots.
             </p>
           </div>
 

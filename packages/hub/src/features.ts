@@ -81,8 +81,12 @@ function needs(
   }
   if (
     method === "device.share" ||
+    method === "bot.shareTargets" ||
     method === "bot.memberConversations" ||
     method === "bot.readConversation" ||
+    method.startsWith("brain.share.") ||
+    method.startsWith("brain.spend.") ||
+    method.startsWith("room.") ||
     ((method === "bot.create" || method === "bot.update") &&
       ((p.visibility !== undefined && p.visibility !== "personal") ||
         (p.sharedWith?.length ?? 0) > 0)) ||

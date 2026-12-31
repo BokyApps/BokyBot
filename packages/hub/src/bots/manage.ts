@@ -1,6 +1,7 @@
 /**
- * H-20/OB-01/SB-02: owner-only bot management RPCs (`bot.list`, `bot.create`, `bot.update`,
+ * H-20/OB-01/SB-02: bot management RPCs (`bot.list`, `bot.create`, `bot.update`,
  * `bot.delete`, `bot.starters.create`, `bot.reorder`, `tool.catalog`) and `BotAuthoring`.
+ * Every enabled user manages their own bots; starter bots and bot authoring stay with the Hub owner.
  */
 import {
   type Bot,
@@ -30,6 +31,7 @@ import {
   type ModelRef,
   newId,
   normalizeBrain,
+  type ProviderId,
   type ReasoningEffort,
   RpcError,
   type RunId,
@@ -42,15 +44,25 @@ import {
 } from "@bokybot/protocol";
 import type { z } from "zod";
 import { brainFieldsChanged, storeBrainBoundaries } from "../agent/boundary.ts";
-import { isForbiddenJitTool } from "../approvals/permission-policy.ts";
+import {
+  HUB_OWNER_TOOLS,
+  isForbiddenJitTool,
+} from "../approvals/permission-policy.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
-import { checkModel, checkModelPreset } from "../providers/manage.ts";
+import { isSharedWithUser } from "../providers/brain-access.ts";
+import {
+  checkBotModel,
+  checkModelPreset,
+  sharedBrainOnSharedBot,
+} from "../providers/manage.ts";
 import { isTimeZone } from "../routines/cron.ts";
+import { assertEnabledUser, ownsAccount } from "../runtimes/account-access.ts";
 import type { Storage } from "../storage/index.ts";
 import { widerRepoPermission } from "../storage/permission-grants.ts";
 import type { Emit, EventStream } from "../stream/event-stream.ts";
 import { effectiveBrainId } from "./brain.ts";
+import { recipientBotView } from "./inherited-devices.ts";
 import { BOT_AUTHORING_TOOLS } from "./tools.ts";
 
 export const MAX_BOTS = 64;
@@ -66,6 +78,15 @@ const ACCESS_LABEL: Record<BotSandbox["mode"], string> = {
 
 const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
 const invalid = (m: string) => new RpcError(ErrorCode.InvalidParams, m);
+
+/** The audit form of a bot's inherited-device scope (bounded to fit an audit row). */
+const shareScopeDetail = (bot: Pick<Bot, "sharedDevices">) =>
+  bot.sharedDevices
+    ? {
+        sharedDevices: bot.sharedDevices.slice(0, 32),
+        sharedDeviceCount: bot.sharedDevices.length,
+      }
+    : { sharedDevices: "inherit" as const };
 const pathsOf = (s: BotSandbox): SandboxPath[] =>
   s.mode === "scoped" ? s.paths : [];
 
@@ -120,6 +141,7 @@ export interface BotManagerOptions {
     | "modelPresets"
     | "providers"
     | "runs"
+    | "runtimeAccounts"
     | "runtimeSessions"
     | "runtimeSettings"
     | "users"
@@ -201,14 +223,6 @@ function effectiveMainBrain(b: {
       : {}),
     ...(b.reasoningEffort ? { reasoning: b.reasoningEffort } : {}),
   };
-}
-
-function antigravityAccountRefusal(main: BotBrain): string | null {
-  const n = normalizeBrain(main);
-  if (n.kind !== "harness" || n.runtimeId !== "antigravity") return null;
-  if (n.accountId !== "default")
-    return "brain: Antigravity has one account per Hub";
-  return null;
 }
 
 function sameBrain(a: BotBrain, b: BotBrain): boolean {
@@ -394,6 +408,24 @@ export function createBotManager(options: BotManagerOptions): {
     return out;
   };
 
+  /** True when the bot would think with a brain someone else shares with its owner. */
+  const usesLentBrain = (
+    userId: UserId,
+    f: Fields,
+    current: Bot | undefined,
+  ): boolean => {
+    const model =
+      f.model ?? (f.modelPresetId === undefined ? current?.model : undefined);
+    const backup =
+      f.backupBrain === undefined ? current?.backupBrain : f.backupBrain;
+    const backupProvider =
+      backup?.kind === "api" ? backup.providerId : undefined;
+    return [model?.providerId, backupProvider].some(
+      (id) =>
+        id !== undefined && isSharedWithUser(storage, userId, id as ProviderId),
+    );
+  };
+
   const check = (userId: UserId, f: Fields, current?: Bot): void => {
     if (
       f.personality !== undefined &&
@@ -416,12 +448,25 @@ export function createBotManager(options: BotManagerOptions): {
         continue;
       const src = capabilitySelectionSource(selection);
       if (
+        !options.isOwner(userId) &&
+        src?.kind !== "provider" &&
+        src?.kind !== "builtin"
+      )
+        throw invalid(
+          "capabilities: choose one of your own providers or a built-in source",
+        );
+      if (
         src?.kind === "provider" &&
         !storage.providers.getUsable(userId, src.providerId)
       )
         throw notFound();
     }
     if (f.tools) {
+      if (
+        !options.isOwner(userId) &&
+        f.tools.some((t) => HUB_OWNER_TOOLS.has(t))
+      )
+        throw invalid("tools: not a tool this Hub has");
       const known = options.toolNames(userId);
       if (
         added(f.tools, current?.tools).some(
@@ -445,12 +490,34 @@ export function createBotManager(options: BotManagerOptions): {
     ) {
       throw invalid("allowedDevices: not a device you can reach");
     }
+    if (f.sharedDevices) {
+      // S3: only devices the bot's owner owns and the bot may already use can be shared.
+      const allowed = f.allowedDevices ?? current?.allowedDevices ?? [];
+      const refused = added(f.sharedDevices, current?.sharedDevices ?? []).some(
+        (id) => {
+          const d = storage.devices.get(userId, id as DeviceId);
+          return (
+            !d ||
+            d.userId !== userId ||
+            d.revokedAt !== undefined ||
+            (allowed !== "all" && !allowed.includes(id))
+          );
+        },
+      );
+      if (refused) {
+        throw invalid(
+          "sharedDevices: choose devices you own that this bot already uses",
+        );
+      }
+    }
     if (f.repos !== undefined) normalizeRepos(userId, f.repos);
     const sameModel =
       f.model !== undefined &&
       current?.model?.providerId === f.model.providerId &&
       current.model.model === f.model.model;
-    if (f.model && !sameModel) checkModel(storage, userId, f.model as ModelRef);
+    if (f.model && !sameModel) {
+      checkBotModel(storage, userId, f.model as ModelRef);
+    }
     if (f.modelPresetId !== undefined) {
       checkModelPreset(storage, userId, f.modelPresetId as ModelPresetId);
     }
@@ -471,6 +538,9 @@ export function createBotManager(options: BotManagerOptions): {
     }
     if (willShare && !(f.sharedWith ?? current?.sharedWith)?.length) {
       throw invalid("sharedWith: choose who can use this bot");
+    }
+    if (willShare && usesLentBrain(userId, f, current)) {
+      throw sharedBrainOnSharedBot();
     }
     // T4.24: a host bot would run as the node's user for everyone it is shared with.
     if ((f.sandbox ?? current?.sandbox)?.mode === "host" && willShare) {
@@ -498,7 +568,10 @@ export function createBotManager(options: BotManagerOptions): {
     validateProactive(f.proactive);
   };
 
-  const brainChoice = async (sent: BotBrain | null): Promise<BrainChoice> => {
+  const brainChoice = async (
+    userId: UserId,
+    sent: BotBrain | null,
+  ): Promise<BrainChoice> => {
     if (sent === null) return { brain: { kind: "api" } };
     const brain = normalizeBrain(sent);
     if (brain.kind === "api") {
@@ -518,14 +591,20 @@ export function createBotManager(options: BotManagerOptions): {
     if (brain.kind !== "harness") throw invalid("brain: not a brain");
     const id = ManagedRuntimeId.safeParse(brain.runtimeId);
     if (!id.success) throw invalid("brain: not a brain this Hub has");
-    const ready = options.accountReady
-      ? await options.accountReady(id.data, brain.accountId)
-      : brain.accountId === "default";
+    // Another person's account answers exactly like one that doesn't exist.
+    const ready =
+      ownsAccount(storage, userId, id.data, brain.accountId) &&
+      (options.accountReady
+        ? await options.accountReady(id.data, brain.accountId)
+        : brain.accountId === "default");
     if (!ready) throw invalid("brain: not an account this Hub has");
-    return {
-      brain,
-      ...(storage.runtimeSettings.enabled(id.data) ? {} : { enable: id.data }),
-    };
+    if (storage.runtimeSettings.enabled(id.data)) return { brain };
+    if (!options.isOwner(userId)) {
+      throw invalid(
+        "brain: that harness is turned off; the Hub owner turns it on in Settings > Brains",
+      );
+    }
+    return { brain, enable: id.data };
   };
 
   const backupChoice = async (
@@ -546,7 +625,7 @@ export function createBotManager(options: BotManagerOptions): {
           "backupBrain: decision-only models cannot be used as a backup chat brain",
         );
       }
-      checkModel(storage, userId, {
+      checkBotModel(storage, userId, {
         providerId: brain.providerId,
         model: brain.model,
       });
@@ -554,10 +633,10 @@ export function createBotManager(options: BotManagerOptions): {
     }
     if (brain.kind === "harness" && brain.runtimeId === "antigravity") {
       throw invalid(
-        "backupBrain: Antigravity can't be a backup brain; it runs only as a primary brain for the Hub owner",
+        "backupBrain: Antigravity can't be a backup brain; it runs only as a primary brain",
       );
     }
-    const c = await brainChoice(brain);
+    const c = await brainChoice(userId, brain);
     return { brain: c.brain, ...(c.enable ? { enable: c.enable } : {}) };
   };
 
@@ -641,6 +720,9 @@ export function createBotManager(options: BotManagerOptions): {
     }
   };
 
+  /** Every other lookup below is keyed by `userId`, so this never reaches someone else's bot. */
+  const ownBots = (userId: UserId): void => assertEnabledUser(storage, userId);
+
   const readable = (userId: UserId, botId: string) => {
     const bot = storage.bots.get(userId, botId as BotId);
     if (
@@ -657,8 +739,10 @@ export function createBotManager(options: BotManagerOptions): {
   const introduce = (bot: Bot): void => {
     stream.commit((emit) => {
       const at = now();
-      for (const user of storage.users.list(bot.userId)) {
-        if (!bot.sharedWith?.includes(user.id) || user.disabled) continue;
+      // S3: a member's bot is introduced to its recipients too, not only the Hub owner's.
+      for (const id of new Set(bot.sharedWith ?? [])) {
+        const user = storage.users.get(id);
+        if (!user || user.disabled) continue;
         if (
           storage.conversations
             .list(user.id, { limit: 1000 })
@@ -676,14 +760,28 @@ export function createBotManager(options: BotManagerOptions): {
     bot: Bot,
     before: readonly UserId[],
     at: number,
+    previous?: Pick<Bot, "sharedDevices">,
   ): void => {
     const after = bot.sharedWith ?? [];
+    const scope = shareScopeDetail(bot);
     for (const target of new Set([...before, ...after])) {
       if (before.includes(target) === after.includes(target)) continue;
       auditDone(userId, at, {
         botId: bot.id,
         kind: after.includes(target) ? "bot.shared" : "bot.unshared",
-        detail: { targetUserId: target },
+        detail: { targetUserId: target, ...scope },
+      });
+    }
+    if (
+      previous !== undefined &&
+      after.length > 0 &&
+      JSON.stringify(previous.sharedDevices ?? null) !==
+        JSON.stringify(bot.sharedDevices ?? null)
+    ) {
+      auditDone(userId, at, {
+        botId: bot.id,
+        kind: "bot.share_scope_changed",
+        detail: { recipientCount: after.length, ...scope },
       });
     }
   };
@@ -744,10 +842,11 @@ export function createBotManager(options: BotManagerOptions): {
     });
 
   const authoredChoice = async (
+    userId: UserId,
     sent: BotBrain | undefined,
   ): Promise<BrainChoice | undefined> => {
     if (sent === undefined) return undefined;
-    const c = await brainChoice(sent);
+    const c = await brainChoice(userId, sent);
     if (c.enable) {
       throw invalid(
         "brain: that harness is turned off; the owner turns it on in Settings > Brains",
@@ -941,7 +1040,7 @@ export function createBotManager(options: BotManagerOptions): {
                   : {}),
               }
             : undefined);
-      const choice = await authoredChoice(inherited);
+      const choice = await authoredChoice(userId, inherited);
       const backup =
         profile.backupBrain !== undefined
           ? await backupChoice(userId, profile.backupBrain)
@@ -1045,7 +1144,7 @@ export function createBotManager(options: BotManagerOptions): {
           "brain: this bot has more than a sandbox; the owner changes its brain in Settings",
         );
       }
-      const choice = await authoredChoice(profile.brain);
+      const choice = await authoredChoice(userId, profile.brain);
       const backup =
         profile.backupBrain !== undefined
           ? await backupChoice(userId, profile.backupBrain)
@@ -1170,7 +1269,7 @@ export function createBotManager(options: BotManagerOptions): {
             ...own,
             ...visible
               .filter((b) => b.userId !== userId)
-              .map((b) => ({ ...b, sharedWith: [] })),
+              .map((b) => recipientBotView(storage.devices, userId, b)),
           ];
           const pos = new Map(
             storage.bots.order(userId).map((id, i) => [id as string, i]),
@@ -1179,6 +1278,13 @@ export function createBotManager(options: BotManagerOptions): {
           return {
             bots: listed.sort((a, b) => at(a) - at(b)),
             ...(primary ? { primaryBotId: primary.id } : {}),
+          };
+        },
+
+        "bot.shareTargets": (conn: ClientConnection) => {
+          const userId = conn.identity.userId;
+          return {
+            people: storage.users.shareTargets(userId).slice(0, LIMITS.list),
           };
         },
 
@@ -1194,7 +1300,8 @@ export function createBotManager(options: BotManagerOptions): {
 
         "tool.catalog": (conn: ClientConnection) => {
           const userId = conn.identity.userId;
-          ownerOnly(userId);
+          ownBots(userId);
+          const hubOwner = options.isOwner(userId);
           const summaries = new Map(
             (options.toolCatalog?.(userId) ?? []).map((t) => [
               t.name,
@@ -1202,10 +1309,13 @@ export function createBotManager(options: BotManagerOptions): {
             ]),
           );
           return {
-            tools: [...options.toolNames(userId)].sort().map((name) => ({
-              name,
-              summary: catalogueSummary(summaries.get(name) ?? ""),
-            })),
+            tools: [...options.toolNames(userId)]
+              .filter((name) => hubOwner || !HUB_OWNER_TOOLS.has(name))
+              .sort()
+              .map((name) => ({
+                name,
+                summary: catalogueSummary(summaries.get(name) ?? ""),
+              })),
           };
         },
 
@@ -1224,7 +1334,7 @@ export function createBotManager(options: BotManagerOptions): {
                 p.bots.map((pick) =>
                   pick.brain === undefined
                     ? undefined
-                    : brainChoice(pick.brain),
+                    : brainChoice(userId, pick.brain),
                 ),
               );
           const starterWidensSandbox = p.bots.some((pick) => {
@@ -1374,7 +1484,7 @@ export function createBotManager(options: BotManagerOptions): {
 
         "bot.create": async (conn: ClientConnection, given) => {
           const userId = conn.identity.userId;
-          ownerOnly(userId);
+          ownBots(userId);
           const {
             brain: sent,
             backupBrain: backupSent,
@@ -1382,7 +1492,7 @@ export function createBotManager(options: BotManagerOptions): {
             ...fields
           } = given;
           const choice =
-            sent === undefined ? undefined : await brainChoice(sent);
+            sent === undefined ? undefined : await brainChoice(userId, sent);
           const p = choice ? brainFields(fields, choice) : fields;
           const backup =
             backupSent === undefined
@@ -1406,8 +1516,6 @@ export function createBotManager(options: BotManagerOptions): {
           if (backup?.brain && sameBrain(backup.brain, main)) {
             throw invalid("backupBrain: same as the main brain");
           }
-          const agy = antigravityAccountRefusal(main);
-          if (agy) throw invalid(agy);
           check(userId, withBackup);
           const createdGrants = [...new Set(p.sharedWith ?? [])];
           const tosRiskAck = checkTosSharingRisk(
@@ -1469,6 +1577,9 @@ export function createBotManager(options: BotManagerOptions): {
               ...(repos?.length ? { repos } : {}),
               visibility: p.sharedWith?.length ? "shared" : "personal",
               sharedWith: [...new Set(p.sharedWith ?? [])],
+              ...(p.sharedDevices
+                ? { sharedDevices: [...new Set(p.sharedDevices)] }
+                : {}),
               ...(p.ownerCanRead ? { ownerReadSince: at } : {}),
               ...(p.sharedMemory ? { sharedMemory: true as const } : {}),
               ...(p.safetyPreset ? { safetyPreset: p.safetyPreset } : {}),
@@ -1517,7 +1628,7 @@ export function createBotManager(options: BotManagerOptions): {
 
         "bot.update": async (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
-          ownerOnly(userId);
+          ownBots(userId);
           const {
             botId,
             brain: sent,
@@ -1526,7 +1637,7 @@ export function createBotManager(options: BotManagerOptions): {
             ...given
           } = p;
           const choice =
-            sent === undefined ? undefined : await brainChoice(sent);
+            sent === undefined ? undefined : await brainChoice(userId, sent);
           const backup =
             backupSent === undefined
               ? undefined
@@ -1566,8 +1677,6 @@ export function createBotManager(options: BotManagerOptions): {
           if (backupAfter && sameBrain(backupAfter, main)) {
             throw invalid("backupBrain: same as the main brain");
           }
-          const agy = antigravityAccountRefusal(main);
-          if (agy) throw invalid(agy);
           check(userId, withBackup, choice ? withoutModel(current) : current);
           const nextSharedWith =
             fields.visibility === "personal"
@@ -1637,6 +1746,12 @@ export function createBotManager(options: BotManagerOptions): {
           ) {
             throw invalid("sharedWith: choose who can use this bot");
           }
+          if (rest.sharedDevices !== undefined) {
+            patch.sharedDevices =
+              rest.sharedDevices === null
+                ? null
+                : [...new Set(rest.sharedDevices)];
+          }
           if (rest.modelPresetId !== undefined) patch.model = null;
           else if (rest.model !== undefined) patch.modelPresetId = null;
           if (choice) {
@@ -1685,6 +1800,7 @@ export function createBotManager(options: BotManagerOptions): {
               "sandbox",
               "safetyPreset",
               "proactive",
+              "sharedDevices",
             ].some((k) => patch[k] !== undefined);
           const removedGrantRepos: BotRepoAccess[] = [];
           const bot = stream.commit((emit) => {
@@ -1697,7 +1813,13 @@ export function createBotManager(options: BotManagerOptions): {
               storage.runtimeSettings.setEnabled(choice.enable, true);
             if (backup?.enable)
               storage.runtimeSettings.setEnabled(backup.enable, true);
-            auditShares(userId, b, current.sharedWith ?? [], b.updatedAt);
+            auditShares(
+              userId,
+              b,
+              current.sharedWith ?? [],
+              b.updatedAt,
+              current,
+            );
             if (tosRiskAck) {
               auditDone(userId, b.updatedAt, {
                 botId: b.id,
@@ -1822,7 +1944,7 @@ export function createBotManager(options: BotManagerOptions): {
 
         "bot.delete": (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
-          ownerOnly(userId);
+          ownBots(userId);
           const current = storage.bots.get(userId, p.botId as BotId);
           if (!current || current.archivedAt !== undefined) {
             return { deleted: false };

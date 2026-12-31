@@ -4,11 +4,11 @@
  * Google's terms restrict third-party/proxy serving and account rotation, and T3 Code's
  * users were warned their accounts could be flagged for a client that read the token and
  * polled Google itself (docs/design/antigravity-brain.md). So, each enforced here:
- * the Hub never reads the token or calls Google; one account, the owner's (`default`),
- * signed in through a validated Google link; only the Hub owner's own unshared bots
- * running the official `agy` loop (chats, routines, delegations, Project Mode) — never a
- * served (OpenAI-compatible) proxy request, a member or shared bot, the Approval brain, or
- * a backup brain; and symlinked token or conversation files are never followed.
+ * the Hub never reads the token or calls Google; each user signs in to accounts of their
+ * own, through a validated Google link; an account serves only its owner's bots running the
+ * official `agy` loop (chats, routines, delegations, Project Mode) — never a served
+ * (OpenAI-compatible) proxy request, another user's bot, the Approval brain, or a backup
+ * brain; and symlinked token or conversation files are never followed.
  */
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -43,7 +43,10 @@ import { botManager } from "../../packages/hub/src/bots/manage.ts";
 import type { ClientConnection } from "../../packages/hub/src/connection.ts";
 import { silentLogger } from "../../packages/hub/src/log.ts";
 import { createRoutines } from "../../packages/hub/src/routines/service.ts";
-import { accountDirs } from "../../packages/hub/src/runtimes/account-home.ts";
+import {
+  accountDirs,
+  createAccountHome,
+} from "../../packages/hub/src/runtimes/account-home.ts";
 import { runtimeAccountHandler } from "../../packages/hub/src/runtimes/accounts.ts";
 import type { AcpSpawn } from "../../packages/hub/src/runtimes/acp.ts";
 import {
@@ -196,8 +199,8 @@ describe("the Hub never reads the Antigravity token or talks to Google itself", 
   });
 });
 
-describe("sign-in: one account, through a validated Google link only", () => {
-  function setup() {
+describe("sign-in: each to their own account, through a validated Google link only", () => {
+  function setup(known: readonly string[] = []) {
     const root = scratch();
     const dataDir = join(root, "data");
     const bin = join(root, "bin");
@@ -222,13 +225,13 @@ while IFS= read -r line; do printf '%s\\n' "$line" >> "$HOME/pasted"; done
       env: { PATH: `${bin}:/usr/bin:/bin` },
       scan: async () => [readyRow(agy)],
       publish: (_u, e) => events.push(e),
-      accountExists: (_id, a) => a === "default",
+      accountExists: (_id, a) => a === "default" || known.includes(a),
       timeoutMs: 10_000,
       logger: silentLogger,
     });
     cleanup.push(() => void login.close());
     const home = accountDirs(dataDir, "antigravity", "default").home;
-    return { login, events, home };
+    return { login, events, home, dataDir };
   }
   const code = async (p: Promise<unknown> | (() => unknown)) => {
     try {
@@ -239,11 +242,11 @@ while IFS= read -r line; do printf '%s\\n' "$line" >> "$HOME/pasted"; done
     return "no error";
   };
 
-  test("a second account can't even start, a forged link is never shown, and a foreign or forged paste never reaches agy", async () => {
+  test("an unknown account can't even start, a forged link is never shown, and a foreign or forged paste never reaches agy", async () => {
     const { login, events, home } = setup();
     const owner = newId("user");
     expect(await code(login.start(owner, "antigravity", "second"))).toBe(
-      ErrorCode.Conflict,
+      ErrorCode.NotFound,
     );
     expect(events).toEqual([]);
 
@@ -264,14 +267,20 @@ while IFS= read -r line; do printf '%s\\n' "$line" >> "$HOME/pasted"; done
       "4/0Ab-ok\nrm -rf ~",
       "",
     ])
-      expect(await code(() => login.submit("antigravity", forged))).toBe(
-        ErrorCode.InvalidParams,
-      );
-    expect(
-      await code(() => login.submit("antigravity", "4/0Ab-ok", "second")),
-    ).toBe(ErrorCode.Conflict);
+      expect(
+        await code(() => login.submit("antigravity", forged, "default", owner)),
+      ).toBe(ErrorCode.InvalidParams);
+    for (const [account, user] of [
+      ["second", owner],
+      ["default", newId("user")],
+    ] as const)
+      expect(
+        await code(() =>
+          login.submit("antigravity", "4/0Ab-ok", account, user),
+        ),
+      ).toBe(ErrorCode.Conflict);
 
-    login.submit("antigravity", "4/0Ab-real_code");
+    login.submit("antigravity", "4/0Ab-real_code", "default", owner);
     const pasted = join(home, "pasted");
     for (let n = 0; n < 300 && !existsSync(pasted); n++) await Bun.sleep(10);
     for (let n = 0; n < 50; n++) {
@@ -282,18 +291,45 @@ while IFS= read -r line; do printf '%s\\n' "$line" >> "$HOME/pasted"; done
     expect(got).toContain("4/0Ab-real_code");
     expect(got).not.toContain("stolen");
     expect(got).not.toContain("rm -rf");
-    login.cancel("antigravity");
+    login.cancel("antigravity", "default", owner);
   });
 
-  test("sign-out of a second account is refused", async () => {
+  test("sign-out of an unknown account is refused", async () => {
     const { login } = setup();
     expect(await code(login.signOut("antigravity", "second"))).toBe(
-      ErrorCode.Conflict,
+      ErrorCode.NotFound,
     );
+  });
+
+  test("two users sign in to accounts of their own, and each code lands only in that account's home", async () => {
+    const accounts = [
+      { id: "a-alice", user: newId("user"), code: "4/0Ab-alice_code" },
+      { id: "a-bob", user: newId("user"), code: "4/0Ab-bob_code" },
+    ];
+    const { login, events, home, dataDir } = setup(accounts.map((a) => a.id));
+    const pasted = (id: string) =>
+      join(accountDirs(dataDir, "antigravity", id).home, "pasted");
+    for (const a of accounts) {
+      await createAccountHome(dataDir, "antigravity", a.id);
+      await login.start(a.user, "antigravity", a.id);
+      const shown = () =>
+        events.some((e) => e.accountId === a.id && e.url !== undefined);
+      for (let n = 0; n < 300 && !shown(); n++) await Bun.sleep(10);
+      login.submit("antigravity", a.code, a.id, a.user);
+      const arrived = () =>
+        existsSync(pasted(a.id)) &&
+        readFileSync(pasted(a.id), "utf8").includes(a.code);
+      for (let n = 0; n < 300 && !arrived(); n++) await Bun.sleep(10);
+      login.cancel("antigravity", a.id, a.user);
+    }
+    expect(readFileSync(pasted("a-alice"), "utf8")).not.toContain("bob_code");
+    expect(readFileSync(pasted("a-bob"), "utf8")).toContain("4/0Ab-bob_code");
+    expect(readFileSync(pasted("a-bob"), "utf8")).not.toContain("alice_code");
+    expect(existsSync(join(home, "pasted"))).toBe(false);
   });
 });
 
-describe("settings: one account, own unshared bots, never routines, approvals or a backup", () => {
+describe("settings: own accounts on own bots, never approvals or a backup", () => {
   function setup() {
     const storage = memoryStorage();
     enableAllFeatures(storage);
@@ -386,7 +422,7 @@ describe("settings: one account, own unshared bots, never routines, approvals or
     };
   }
 
-  test("an Antigravity bot requires explicit ToS ban-risk confirmation to share, still refuses a second account, and allows sharing once confirmed", async () => {
+  test("an Antigravity bot requires explicit ToS ban-risk confirmation to share, refuses another user's account, and allows sharing once confirmed", async () => {
     const h = setup();
     const before = h.storage.bots.list(h.owner.user.id).length;
     const shared = await h.failure(() =>
@@ -398,14 +434,20 @@ describe("settings: one account, own unshared bots, never routines, approvals or
     );
     expect(shared.code).toBe(ErrorCode.Conflict);
     expect(shared.message).toContain("permanent account ban");
-    const other = await h.failure(() =>
-      h.call("bot.create", {
-        name: "Work Gemini",
-        brain: { ...AGY, accountId: "work" },
-      }),
+    h.storage.runtimeAccounts.add("antigravity", "a-bob", T0, h.member.user.id);
+    // A member's account answers exactly like one that doesn't exist.
+    const refusals = await Promise.all(
+      ["a-bob", "a-unknown"].map((accountId) =>
+        h.failure(() =>
+          h.call("bot.create", {
+            name: "Work Gemini",
+            brain: { ...AGY, accountId },
+          }),
+        ),
+      ),
     );
-    expect(other.code).toBe(ErrorCode.InvalidParams);
-    expect(other.message).toContain("one account");
+    expect(refusals[0]?.code).toBe(ErrorCode.InvalidParams);
+    expect(refusals[0]?.message).toBe(refusals[1]?.message ?? "");
     expect(h.storage.bots.list(h.owner.user.id)).toHaveLength(before);
 
     const made = await h.call("bot.create", { name: "Gemini", brain: AGY });
@@ -436,7 +478,7 @@ describe("settings: one account, own unshared bots, never routines, approvals or
     expect(confirmed.bot.sharedWith).toEqual([h.member.user.id]);
   });
 
-  test("switching a shared bot to Antigravity requires ToS confirmation, succeeds once confirmed, and a member still can't manage bots", async () => {
+  test("switching a shared bot to Antigravity requires ToS confirmation, succeeds once confirmed, and a member can't use the owner's account", async () => {
     const h = setup();
     const made = await h.call("bot.create", {
       name: "Family",
@@ -466,7 +508,26 @@ describe("settings: one account, own unshared bots, never routines, approvals or
     const member = await h.failure(() =>
       h.call("bot.create", { name: "Mine", brain: AGY }, h.member.user.id),
     );
-    expect(member.code).toBe(ErrorCode.Forbidden);
+    expect(member.code).toBe(ErrorCode.InvalidParams);
+  });
+
+  test("a member puts their own Antigravity account on their own bot once the Hub owner has it on, and never turns it on", async () => {
+    const h = setup();
+    h.storage.runtimeAccounts.add("antigravity", "a-bob", T0, h.member.user.id);
+    const brain = { ...AGY, accountId: "a-bob" };
+    const create = () =>
+      h.call("bot.create", { name: "Mine", brain }, h.member.user.id);
+    const off = await h.failure(create);
+    expect(off.code).toBe(ErrorCode.InvalidParams);
+    expect(h.storage.runtimeSettings.enabled("antigravity")).toBe(false);
+    h.storage.runtimeSettings.setEnabled("antigravity", true);
+    const made = await create();
+    if (!("bot" in made)) throw new Error("expected a bot");
+    expect(made.bot).toMatchObject({
+      userId: h.member.user.id,
+      brain,
+      sandbox: { mode: "sandboxed" },
+    });
   });
 
   test("Antigravity can't be a backup brain", async () => {
@@ -496,16 +557,19 @@ describe("settings: one account, own unshared bots, never routines, approvals or
     expect(h.storage.runtimeSettings.enabled("antigravity")).toBe(false);
   });
 
-  test("no second Antigravity account can be added", async () => {
+  test("the owner and a member each add an Antigravity account, a member only while it is on", async () => {
     const h = setup();
-    const refused = await h.failure(() =>
-      h.call("runtime.account.add", { runtimeId: "antigravity" }),
-    );
-    expect(refused.code).toBe(ErrorCode.Conflict);
-    expect(
-      h.storage.runtimeAccounts.list("antigravity").map((a) => a.id),
-    ).not.toContain("account-2");
+    const add = (userId: UserId) =>
+      h.call("runtime.account.add", { runtimeId: "antigravity" }, userId);
+    const off = await h.failure(() => add(h.member.user.id));
+    expect(off.code).toBe(ErrorCode.Conflict);
     expect(h.logins()).toBe(0);
+    h.storage.runtimeSettings.setEnabled("antigravity", true);
+    const mine = await add(h.owner.user.id);
+    const theirs = await add(h.member.user.id);
+    expect(mine.accountId).toMatch(/^a-[0-9a-f]{24}$/);
+    expect(theirs.accountId).not.toBe(mine.accountId);
+    expect(h.logins()).toBe(2);
   });
 
   test("an owner can make a routine for their own Antigravity bot, while a member cannot", async () => {
@@ -553,7 +617,7 @@ describe("settings: one account, own unshared bots, never routines, approvals or
   });
 });
 
-describe("runs: owner chats, routines, and delegations reach agy; served proxy, shared, and member bots are refused", () => {
+describe("runs: chats, routines, and delegations reach agy on the bot owner's own account; served proxy and borrowed accounts are refused", () => {
   /**
    * The real Antigravity adapter behind a spawn that only counts: a turn that gets as far
    * as starting `agy` counts one, and every refusal must count none.
@@ -566,8 +630,10 @@ describe("runs: owner chats, routines, and delegations reach agy; served proxy, 
     const member = seedTenant(storage, "member", "member");
     const specs: SessionSpec[] = [];
     let spawned = 0;
-    const spawn: AcpSpawn = () => {
+    const homes: (string | undefined)[] = [];
+    const spawn: AcpSpawn = (o) => {
       spawned++;
+      homes.push(o.env.HOME, o.env.GEMINI_HOME);
       throw new Error("agy started (counted)");
     };
     const real = antigravityRuntime({
@@ -580,6 +646,8 @@ describe("runs: owner chats, routines, and delegations reach agy; served proxy, 
       }),
       enabled: () => true,
       ownerOnly: () => true,
+      accountExists: (id) =>
+        storage.runtimeAccounts.get("antigravity", id) !== undefined,
       logger: silentLogger,
       spawn,
       bwrap: async () => "/usr/bin/bwrap",
@@ -663,6 +731,8 @@ describe("runs: owner chats, routines, and delegations reach agy; served proxy, 
       fake,
       specs,
       spawned: () => spawned,
+      homes,
+      dataDir: join(root, "data"),
       chatWith,
     };
   }
@@ -832,7 +902,7 @@ describe("runs: owner chats, routines, and delegations reach agy; served proxy, 
     expect(h.spawned()).toBe(1);
   });
 
-  test("a member's own Antigravity bot is refused before agy starts, while the Hub owner's explicitly shared bot is allowed to run", async () => {
+  test("a member's bot on the Hub owner's Antigravity account is refused before agy starts, while the Hub owner's explicitly shared bot is allowed to run", async () => {
     const h = setup();
     const theirs = h.mk(h.member.user.id, "Sneaky");
     const c1 = h.chatWith(h.member.user.id, theirs.id);
@@ -859,6 +929,27 @@ describe("runs: owner chats, routines, and delegations reach agy; served proxy, 
     ).done;
     expect(h.specs.map((s) => s.ownerOnly)).toEqual([false, true, true]);
     expect(h.spawned()).toBe(2);
+  });
+
+  test("a member's bot runs agy on their own account in its own home, and the Hub owner's bot can't borrow it", async () => {
+    const h = setup();
+    await createAccountHome(h.dataDir, "antigravity", "a-bob");
+    h.storage.runtimeAccounts.add("antigravity", "a-bob", T0, h.member.user.id);
+    const brain = { ...AGY, accountId: "a-bob" };
+    for (const userId of [h.member.user.id, h.owner.user.id]) {
+      const bot = h.mk(userId, "Gemini", { brain });
+      const c = h.chatWith(userId, bot.id);
+      await (await h.agent.send(userId, { conversationId: c.id, text: "hi" }))
+        .done;
+    }
+    expect(h.specs.map((s) => [s.accountId, s.ownerOnly])).toEqual([
+      ["a-bob", true],
+      ["a-bob", false],
+    ]);
+    expect(h.spawned()).toBe(1);
+    const { home } = accountDirs(h.dataDir, "antigravity", "a-bob");
+    expect(h.homes[0]).toBe(home);
+    for (const used of h.homes) expect(used?.startsWith(home)).toBe(true);
   });
 });
 

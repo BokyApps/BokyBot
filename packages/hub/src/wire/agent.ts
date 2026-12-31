@@ -49,6 +49,7 @@ import {
   configTools,
 } from "../bots/config-tools.ts";
 import { createBotManager } from "../bots/index.ts";
+import { inheritedDeviceScope } from "../bots/inherited-devices.ts";
 import { MCP_NAME } from "../bots/manage.ts";
 import { botTools } from "../bots/tools.ts";
 import { bridgeTools } from "../bridge/index.ts";
@@ -93,11 +94,14 @@ import {
   type AudioInputCapability,
   NO_AUDIO_INPUT,
 } from "../providers/audio.ts";
+import { brainAccess } from "../providers/brain-access.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { servedBotRunner } from "../proxy/served.ts";
 import { createLlmProxy } from "../proxy/service.ts";
 import { usageRepo } from "../proxy/usage.ts";
+import { createRooms } from "../rooms/index.ts";
 import { createRoutines } from "../routines/index.ts";
+import { ownsAccount } from "../runtimes/account-access.ts";
 import { accountDirs } from "../runtimes/account-home.ts";
 import { readAntigravityTranscriptUsageSync } from "../runtimes/antigravity-transcript.ts";
 import { runtimeSandbox } from "../runtimes/approval.ts";
@@ -114,6 +118,7 @@ import type { WireCapabilities } from "./capabilities.ts";
 import {
   type ConfigStepUpCall,
   type ModelFor,
+  runtimeAuthModeOf,
   type WireContext,
   wired,
 } from "./common.ts";
@@ -150,6 +155,7 @@ export interface WireAgentDeps extends WireContext {
 export interface WireAgent {
   agent: ReturnType<typeof createAgentLoop>;
   routines: ReturnType<typeof createRoutines>;
+  rooms: ReturnType<typeof createRooms>;
   proactive: ProactiveService;
   projects: ProjectService;
   proxy: ReturnType<typeof createLlmProxy>;
@@ -273,15 +279,13 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   const hasManagedRuntime = (
     runtimeId: import("@bokybot/protocol").RuntimeId,
     accountId: string,
+    userId: UserId,
   ): boolean => {
     if (runtimeRegistry.get(runtimeId) === undefined) return false;
     const managed = ManagedRuntimeId.safeParse(runtimeId);
-    if (!managed.success) return true;
+    if (!managed.success) return isOwner(userId);
     if (!storage.runtimeSettings.enabled(managed.data)) return false;
-    return (
-      accountId === "default" ||
-      storage.runtimeAccounts.get(managed.data, accountId) !== null
-    );
+    return ownsAccount(storage, userId, managed.data, accountId);
   };
   const resolvePresetBrain = (b: Bot) => {
     if (!b.modelPresetId) return undefined;
@@ -303,11 +307,15 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         isOwner,
         hasRuntime: hasManagedRuntime,
         resolvePresetBrain,
-        isApiModelEnabled: (u, providerId, model) =>
-          checkProviderModelEnabled(
-            storage.providers.getUsable(u, providerId),
+        isApiModelEnabled: (u, providerId, model) => {
+          const access = brainAccess(storage, u, providerId);
+          return checkProviderModelEnabled(
+            access?.share
+              ? { enabled: true, models: access.models }
+              : access?.provider,
             model,
-          ),
+          );
+        },
         canUseApiBrain: (u, b, br) =>
           providers.resolveBrainModel(u, b, br) !== null,
       },
@@ -426,7 +434,10 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       (await deps.runtimes.brains.list(userId)).brains,
     validateBrainOverride: validateTaskBrainOverride,
     resolveProviderName: (userId, providerId) =>
-      storage.providers.get(userId, providerId)?.name,
+      (
+        storage.providers.get(userId, providerId) ??
+        brainAccess(storage, userId, providerId)?.provider
+      )?.name,
     runtimeEnabled: (runtimeId) => storage.runtimeSettings.enabled(runtimeId),
     resolvePresetBrain,
     resolveWatchDevice,
@@ -798,13 +809,17 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       if (target) {
         const norm = normalizeBrain(target);
         if (norm.kind === "harness" || norm.kind === "runtime") {
-          // Harness runtimes are owner-only and never probed on behalf of non-owners.
-          if (visible.userId !== userId || !isOwner(userId)) {
+          // Never probe a harness for anyone but the owner of both the bot and the account.
+          const accountId = norm.accountId ?? "default";
+          if (
+            visible.userId !== userId ||
+            !hasManagedRuntime(norm.runtimeId, accountId, userId)
+          ) {
             return NO_AUDIO_INPUT;
           }
           const adapter = runtimeRegistry.get(norm.runtimeId);
           return (
-            (await adapter?.audioInput?.(norm.model, norm.accountId)) ??
+            (await adapter?.audioInput?.(norm.model, accountId)) ??
             NO_AUDIO_INPUT
           );
         }
@@ -878,7 +893,11 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     storage,
     stream,
     router: nodes.router,
-    devices: (userId) => nodes.deviceDirectory(userId),
+    devices: (userId, bot) =>
+      nodes.deviceDirectory(
+        userId,
+        bot ? inheritedDeviceScope(storage.devices, userId, bot) : null,
+      ),
     provider: modelFor,
     providerForBrain: (bot, userId, brain) =>
       providers.resolveBrainModel(userId, bot, brain),
@@ -1026,6 +1045,19 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     now,
   });
 
+  const runtimeAuthMode = runtimeAuthModeOf(config);
+
+  // Multi-user rooms: every bot turn runs on its own owner's account via the ordinary agent loop.
+  const rooms = createRooms({
+    storage,
+    stream,
+    send: (userId, params, origin) => agent.send(userId, params, origin),
+    cancel: (userId, runId) => agent.cancel(userId, runId),
+    runtimeAuthMode,
+    logger,
+    now,
+  });
+
   const bots = createBotManager({
     storage,
     stream,
@@ -1045,16 +1077,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         (a) => a.id === accountId && a.ready && !a.refused,
       );
     },
-    runtimeAuthMode: (runtimeId) =>
-      runtimeId === "claude-code"
-        ? (config.claudeCodeAuth ?? "subscription")
-        : runtimeId === "codex"
-          ? (config.codexAuth ?? "subscription")
-          : undefined,
+    runtimeAuthMode,
     beforeBotDelete: (bot, chats) => {
       routines.deleteForBot(bot.id);
       proactive.deleteForBot(bot.id);
       projects.beforeBotDelete(bot.id);
+      rooms.onBotDeleted(bot.id);
       void gateways.deleteForBot(bot.id).catch((err) => {
         logger.warn("gateway: deleteForBot cleanup failed", {
           botId: bot.id,
@@ -1074,6 +1102,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   return {
     agent,
     routines,
+    rooms,
     proactive,
     projects,
     proxy,

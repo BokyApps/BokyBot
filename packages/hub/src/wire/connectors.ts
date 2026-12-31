@@ -21,7 +21,7 @@ import {
 import { renderQrSvg } from "../gateways/qr.ts";
 import { createGitService, type GitService } from "../git/index.ts";
 import type { VaultItems } from "../vault-items/index.ts";
-import type { WireContext } from "./common.ts";
+import { runtimeAuthModeOf, type WireContext } from "./common.ts";
 import type { WireStorage } from "./storage.ts";
 
 export interface WireConnectorsDeps extends WireContext {
@@ -99,12 +99,7 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     attachments,
     logger,
     now,
-    runtimeAuthMode: (runtimeId) =>
-      runtimeId === "claude-code"
-        ? (config.claudeCodeAuth ?? "subscription")
-        : runtimeId === "codex"
-          ? (config.codexAuth ?? "subscription")
-          : undefined,
+    runtimeAuthMode: runtimeAuthModeOf(config),
     adapters: deps.gatewayAdapters ?? createDefaultGatewayAdapterRegistry(),
     renderQrSvg,
   });

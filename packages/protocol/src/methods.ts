@@ -1,5 +1,14 @@
 import { z } from "zod";
 import {
+  BrainShareListParams,
+  BrainShareListResult,
+  BrainShareRemoveParams,
+  BrainShareUpsertParams,
+  BrainShareView,
+  BrainSpendSummary,
+  BrainSpendSummaryParams,
+} from "./brain-shares.ts";
+import {
   BRIDGE_MAX_APPS,
   BridgeCreateParams,
   BridgeTestWebhookResult,
@@ -203,6 +212,8 @@ import {
   PushSubscriptionId,
   QuarantineId,
   RecipeId,
+  RoomId,
+  RoomTurnId,
   RoutineId,
   RunId,
   SecretRequestId,
@@ -245,6 +256,20 @@ import {
 } from "./projects.ts";
 import { ModelReasoning, ReasoningEffort } from "./reasoning.ts";
 import { Recipe, RecipeView } from "./recipe.ts";
+import {
+  ROOM_MAX_BOTS,
+  ROOM_MAX_MEMBERS,
+  ROOM_USER_MESSAGE_MAX,
+  RoomDetail,
+  RoomMaxHops,
+  RoomMessage,
+  RoomSnapshot,
+  RoomStatus,
+  RoomSummary,
+  RoomTitle,
+  RoomTurn,
+  RoomTurnPolicy,
+} from "./rooms.ts";
 import { ROUTINE_MAX_PER_USER, Routine, RoutineFields } from "./routines.ts";
 import { notification, request } from "./rpc.ts";
 import {
@@ -1317,6 +1342,12 @@ export const BotFields = z.object({
   /** Replace the chosen Hub users; empty revokes every grant (D-06). */
   sharedWith: z.array(UserId).max(LIMITS.list).optional(),
   /**
+   * Which of the owner's own devices recipients inherit through the shared bot, inside its
+   * sandbox. `null` (or never set) inherits every owner-owned device in `allowedDevices`;
+   * `[]` inherits none; otherwise a subset of `allowedDevices` the owner owns.
+   */
+  sharedDevices: z.array(DeviceId).max(LIMITS.list).nullable().optional(),
+  /**
    * A shared bot's owner may read the conversations other users hold with it, from the
    * moment this turns on (decisions.md 2026-10-09). Off by default; turning it off, or
    * unsharing the bot, ends it, and turning it on again starts a new window.
@@ -1480,8 +1511,9 @@ export const ClientToHub = {
   ),
   "runtime.check": request(z.object({}), z.object({ ok: z.boolean() })),
   /**
-   * DF-57: every brain the owner could give a bot (each ready harness account from the scan,
-   * then each enabled API provider), each with its status, models and levels. Owner only.
+   * DF-57: every brain the caller could give a bot: for the Hub owner each ready harness account
+   * from the scan, then the caller's enabled API providers and the brains shared with them, each
+   * with its status, models and levels.
    * (OB-89: there is no Hub default brain; every bot carries its own.)
    */
   "brain.list": request(
@@ -1528,6 +1560,23 @@ export const ClientToHub = {
     z.object({ brain: BrainRef, allowSwarm: z.boolean() }),
     z.object({ brain: BrainRef, allowSwarm: z.boolean() }),
   ),
+  /** The grants on the caller's own brains, and the people they can share with. */
+  "brain.share.list": request(BrainShareListParams, BrainShareListResult),
+  /**
+   * Share one of the caller's own brains, or change that share. Never exposes the key.
+   * A personal subscription needs `confirmTosRisk`, or it fails with `TosBanRiskErrorData`.
+   */
+  "brain.share.upsert": request(
+    BrainShareUpsertParams,
+    z.object({ share: BrainShareView }),
+  ),
+  /** Stop sharing. Takes effect on the recipient's next model call. */
+  "brain.share.remove": request(
+    BrainShareRemoveParams,
+    z.object({ removed: z.boolean() }),
+  ),
+  /** Spend per recipient on the caller's brains, and the caller's own budget on shared ones. */
+  "brain.spend.summary": request(BrainSpendSummaryParams, BrainSpendSummary),
   /** Configure per-brain subtask model/brain routing guardrails (owner only). */
   "brain.subtaskGuardrails.set": request(
     z
@@ -2947,6 +2996,18 @@ export const ClientToHub = {
    * `ownerReadSince` is set: those active since then, newest first. NotFound for a bot that
    * isn't the caller's, isn't shared or hasn't the setting on (alike).
    */
+  /**
+   * Multi-user S3: the people the caller may share a bot they own with — every other enabled
+   * Hub user, by display name only (no roles, sign-in names or account state).
+   */
+  "bot.shareTargets": request(
+    z.object({}),
+    z.object({
+      people: z
+        .array(z.object({ userId: UserId, displayName: Name }))
+        .max(LIMITS.list),
+    }),
+  ),
   "bot.memberConversations": request(
     z.object({ botId: BotId }),
     z.object({ conversations: z.array(Conversation).max(200) }),
@@ -3612,6 +3673,111 @@ export const ClientToHub = {
       limit: z.number().int().min(1).max(100).optional(),
     }),
     z.object({ runs: z.array(Run).max(100) }),
+  ),
+  /**
+   * Multi-user rooms the caller is an active member of, most recently active first.
+   * Each row carries the ToS governance (effective turn mode) and how many bot turns wait
+   * for the caller's approval.
+   */
+  "room.list": request(
+    z.object({}),
+    z.object({ rooms: z.array(RoomSummary).max(200) }),
+  ),
+  /** One room with members, bots, governance and recent transcript. NotFound unless the caller is an active member. */
+  "room.get": request(
+    z.object({
+      roomId: RoomId,
+      messageLimit: z.number().int().min(1).max(500).optional(),
+    }),
+    z.object({ detail: RoomDetail }),
+  ),
+  /**
+   * Create a room (the caller becomes its owner). Optionally invite Hub users and attach
+   * the caller's OWN bots. `autonomous_api` is refused (Conflict) while any attached bot
+   * runs on a personal subscription brain.
+   */
+  "room.create": request(
+    z.object({
+      title: RoomTitle,
+      turnPolicy: RoomTurnPolicy.optional(),
+      maxAutonomousHops: RoomMaxHops.optional(),
+      memberUserIds: z.array(UserId).max(ROOM_MAX_MEMBERS).optional(),
+      botIds: z.array(BotId).max(ROOM_MAX_BOTS).optional(),
+    }),
+    z.object({ detail: RoomDetail }),
+  ),
+  /** Room owner only: change title, turn policy, hop cap or archive. */
+  "room.update": request(
+    z.object({
+      roomId: RoomId,
+      title: RoomTitle.optional(),
+      turnPolicy: RoomTurnPolicy.optional(),
+      maxAutonomousHops: RoomMaxHops.optional(),
+      status: RoomStatus.optional(),
+    }),
+    z.object({ snapshot: RoomSnapshot }),
+  ),
+  /** Room owner only: add a Hub user to the room. */
+  "room.member.add": request(
+    z.object({ roomId: RoomId, userId: UserId }),
+    z.object({ snapshot: RoomSnapshot }),
+  ),
+  /** Room owner removes anyone; a member may remove only themselves. Their bots leave too. */
+  "room.member.remove": request(
+    z.object({ roomId: RoomId, userId: UserId }),
+    z.object({ ok: z.literal(true) }),
+  ),
+  /** Attach one of the CALLER'S OWN bots. A bot owned by someone else is refused (Forbidden). */
+  "room.bot.add": request(
+    z.object({ roomId: RoomId, botId: BotId }),
+    z.object({ snapshot: RoomSnapshot }),
+  ),
+  /** The bot's owner or the room owner detaches a bot and cancels its open turns. */
+  "room.bot.remove": request(
+    z.object({ roomId: RoomId, botId: BotId }),
+    z.object({ snapshot: RoomSnapshot }),
+  ),
+  /**
+   * Post a message. With `targetBotId` it also asks that bot to take a turn (same rules as
+   * `room.turn.request`). A message from a person resets the autonomous hop counter.
+   */
+  "room.message.send": request(
+    z.object({
+      roomId: RoomId,
+      text: z.string().trim().min(1).max(ROOM_USER_MESSAGE_MAX),
+      targetBotId: BotId.optional(),
+    }),
+    z.object({
+      message: RoomMessage,
+      turn: RoomTurn.optional(),
+    }),
+  ),
+  /**
+   * Ask one room bot to respond. Another user's bot (or any bot in a room with a personal
+   * subscription brain) gets a `pending_owner` turn only ITS owner can approve.
+   */
+  "room.turn.request": request(
+    z.object({
+      roomId: RoomId,
+      botId: BotId,
+      note: z.string().trim().max(500).optional(),
+    }),
+    z.object({ turn: RoomTurn }),
+  ),
+  /** Only the target bot's OWNER: run that bot's pending turn on the owner's own brain. */
+  "room.turn.approve": request(
+    z.object({ turnId: RoomTurnId }),
+    z.object({ turn: RoomTurn }),
+  ),
+  /** Only the target bot's OWNER: decline a pending turn. */
+  "room.turn.decline": request(
+    z.object({ turnId: RoomTurnId }),
+    z.object({ turn: RoomTurn }),
+  ),
+  /** The room owner or the target bot's owner stops a turn (and halts an autonomous chain). */
+  "room.turn.cancel": request(
+    z.object({ turnId: RoomTurnId }),
+    z.object({ turn: RoomTurn }),
   ),
   /**
    * Lists the caller's scheduled one-shot bot follow-ups, soonest `runAt` first.

@@ -1,5 +1,6 @@
 export * from "./boss-review.ts";
 export * from "./bot-presets.ts";
+export * from "./brain-shares.ts";
 export * from "./bridge.ts";
 export * from "./browser-help.ts";
 export * from "./capabilities.ts";
@@ -28,6 +29,7 @@ export * from "./projects.ts";
 export * from "./provider-catalog.ts";
 export * from "./reasoning.ts";
 export * from "./recipe.ts";
+export * from "./rooms.ts";
 export * from "./routines.ts";
 export * from "./rpc.ts";
 export * from "./secret-mask.ts";

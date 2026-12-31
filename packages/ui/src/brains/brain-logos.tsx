@@ -900,6 +900,8 @@ export function providerMark(p: {
   if (/portkey/i.test(text)) return { icon: "portkey", name: "Portkey" };
   if (/helicone/i.test(text)) return { icon: "helicone", name: "Helicone" };
   if (/requesty/i.test(text)) return { icon: "requesty", name: "Requesty" };
+  if (/ai-gateway\.vercel\.sh|vercel ai gateway/i.test(text))
+    return { icon: "vercel", name: "Vercel AI Gateway" };
   if (/vercel/i.test(text)) return { icon: "vercel", name: "Vercel AI" };
   if (/cloudflare|workers\.ai|workers\s+ai/i.test(text))
     return { icon: "cloudflare", name: "Cloudflare Workers AI" };

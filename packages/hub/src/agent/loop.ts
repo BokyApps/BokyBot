@@ -819,7 +819,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     });
 
     if (delegation) state.markTainted(delegation.taint);
-    if (bot.userId !== userId) state.markTainted(["other_user"]);
+    // S3: a run on someone else's shared bot is always externally tainted, so it can never
+    // auto-allow a tainted call or touch pinned wiki pages.
+    if (bot.userId !== userId) state.markTainted(["other_user", "shared_bot"]);
 
     const accumulatedUsage: Usage = { inputTokens: 0, outputTokens: 0 };
 

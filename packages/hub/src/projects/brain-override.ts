@@ -61,8 +61,9 @@ export type TaskBrainResolveResult =
 
 export interface SyncTaskBrainValidationDeps {
   isOwner: (userId: UserId) => boolean;
+  /** The harness is on and `userId` owns the account. */
   hasRuntime?:
-    | ((runtimeId: RuntimeId, accountId: string) => boolean)
+    | ((runtimeId: RuntimeId, accountId: string, userId: UserId) => boolean)
     | undefined;
   resolvePresetBrain?: ((bot: Bot) => BotBrain | undefined) | undefined;
   canUseApiBrain?: (
@@ -868,7 +869,7 @@ export function validateTaskBrainOverrideSync(
     }
     if (
       deps.hasRuntime &&
-      !deps.hasRuntime(brain.runtimeId, brain.accountId ?? "default")
+      !deps.hasRuntime(brain.runtimeId, brain.accountId ?? "default", userId)
     ) {
       return {
         ok: false,

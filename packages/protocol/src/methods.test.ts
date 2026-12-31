@@ -68,6 +68,29 @@ const toolCall = {
 };
 
 /** One sample call (params, and result for requests) per method in every table. */
+const lentBrain = { kind: "api", providerId: f.ids.provider } as const;
+const brainBudget = {
+  dailyLimitUsd: 2,
+  monthlyLimitUsd: null,
+  dailySpentUsd: 0.5,
+  monthlySpentUsd: 6,
+  dailyRemainingUsd: 1.5,
+  monthlyRemainingUsd: null,
+};
+const brainShare = {
+  id: "bsh_0123456789ab",
+  brainId: `api:${f.ids.provider}`,
+  brain: lentBrain,
+  targetKind: "user",
+  targetUserId: f.member.id,
+  targetName: "Kim",
+  allowedModels: ["deepseek-chat"],
+  dailyLimitUsd: 2,
+  monthlyLimitUsd: null,
+  createdAt: 1_791_000_000_000,
+  updatedAt: 1_791_000_000_000,
+};
+
 const samples: Record<
   string,
   Record<string, { params: unknown; result?: unknown }>
@@ -704,6 +727,63 @@ const samples: Record<
         allowSwarm: true,
       },
     },
+    "brain.share.list": {
+      params: { brain: lentBrain },
+      result: {
+        shares: [brainShare],
+        recipients: [{ userId: f.member.id, displayName: "Kim" }],
+      },
+    },
+    "brain.share.upsert": {
+      params: {
+        brain: lentBrain,
+        targetKind: "user",
+        targetUserId: f.member.id,
+        allowedModels: ["deepseek-chat"],
+        dailyLimitUsd: 2,
+        monthlyLimitUsd: null,
+      },
+      result: { share: brainShare },
+    },
+    "brain.share.remove": {
+      params: { shareId: brainShare.id },
+      result: { removed: true },
+    },
+    "brain.spend.summary": {
+      params: {},
+      result: {
+        owned: [
+          {
+            brainId: brainShare.brainId,
+            label: "DeepSeek",
+            dailySpentUsd: 0.5,
+            monthlySpentUsd: 6,
+            totalSpentUsd: 9,
+            recipients: [
+              {
+                ...brainBudget,
+                userId: f.member.id,
+                displayName: "Kim",
+                active: true,
+                totalSpentUsd: 9,
+                inputTokens: 1200,
+                outputTokens: 300,
+                cachedInputTokens: 0,
+                runCount: 4,
+              },
+            ],
+          },
+        ],
+        received: [
+          {
+            brainId: brainShare.brainId,
+            label: "DeepSeek",
+            ownerName: "Sam",
+            budget: brainBudget,
+          },
+        ],
+      },
+    },
     "brain.subtaskGuardrails.set": {
       params: {
         brain: {
@@ -1261,6 +1341,10 @@ const samples: Record<
       params: { botIds: [f.ids.boss] },
       result: { botIds: [f.ids.boss] },
     },
+    "bot.shareTargets": {
+      params: {},
+      result: { people: [{ userId: f.ids.member, displayName: "Sam" }] },
+    },
     "bot.memberConversations": {
       params: { botId: f.ids.boss },
       result: { conversations: [f.conversation] },
@@ -1659,6 +1743,78 @@ const samples: Record<
     "routine.runs": {
       params: { routineId: f.ids.routine, limit: 10 },
       result: { runs: [f.routineRun] },
+    },
+    "room.list": {
+      params: {},
+      result: {
+        rooms: [
+          {
+            room: f.roomSnapshot.room,
+            memberCount: 2,
+            botCount: 1,
+            pendingForMeCount: 1,
+            governance: f.roomSnapshot.governance,
+          },
+        ],
+      },
+    },
+    "room.get": {
+      params: { roomId: f.ids.room, messageLimit: 50 },
+      result: { detail: f.roomDetail },
+    },
+    "room.create": {
+      params: {
+        title: "Design sync",
+        turnPolicy: "human_gated",
+        maxAutonomousHops: 4,
+        memberUserIds: [f.ids.member],
+        botIds: [f.ids.boss],
+      },
+      result: { detail: f.roomDetail },
+    },
+    "room.update": {
+      params: { roomId: f.ids.room, title: "Design sync 2", status: "active" },
+      result: { snapshot: f.roomSnapshot },
+    },
+    "room.member.add": {
+      params: { roomId: f.ids.room, userId: f.ids.member },
+      result: { snapshot: f.roomSnapshot },
+    },
+    "room.member.remove": {
+      params: { roomId: f.ids.room, userId: f.ids.member },
+      result: { ok: true },
+    },
+    "room.bot.add": {
+      params: { roomId: f.ids.room, botId: f.ids.boss },
+      result: { snapshot: f.roomSnapshot },
+    },
+    "room.bot.remove": {
+      params: { roomId: f.ids.room, botId: f.ids.boss },
+      result: { snapshot: f.roomSnapshot },
+    },
+    "room.message.send": {
+      params: {
+        roomId: f.ids.room,
+        text: "Can the bots draft the plan?",
+        targetBotId: f.ids.boss,
+      },
+      result: { message: f.roomMessage, turn: f.roomTurn },
+    },
+    "room.turn.request": {
+      params: { roomId: f.ids.room, botId: f.ids.boss, note: "Please draft" },
+      result: { turn: f.roomTurn },
+    },
+    "room.turn.approve": {
+      params: { turnId: f.ids.roomTurn },
+      result: { turn: { ...f.roomTurn, status: "running" } },
+    },
+    "room.turn.decline": {
+      params: { turnId: f.ids.roomTurn },
+      result: { turn: { ...f.roomTurn, status: "declined" } },
+    },
+    "room.turn.cancel": {
+      params: { turnId: f.ids.roomTurn },
+      result: { turn: { ...f.roomTurn, status: "cancelled" } },
     },
     "followup.list": {
       params: { botId: f.ids.boss },

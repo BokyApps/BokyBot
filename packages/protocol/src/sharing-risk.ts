@@ -48,6 +48,7 @@ export const TosBanRiskTrigger = z.enum([
   "change_brain",
   "update_preset",
   "gateway_group",
+  "share_brain",
 ]);
 export type TosBanRiskTrigger = z.infer<typeof TosBanRiskTrigger>;
 
@@ -249,6 +250,9 @@ export function classifyBotTosSharingRisk(
   return found;
 }
 
+/** Canonical short name for `classifyBotTosSharingRisk` (an empty array means metered API only). */
+export const classifyBotTosRisk = classifyBotTosSharingRisk;
+
 /** True when a bot is shared with other users. */
 export function isBotShared(
   bot: Pick<BotRiskShape, "visibility" | "sharedWith">,
@@ -339,6 +343,9 @@ export function formatRiskyBrainNames(
 /** Plain-English error message for Hub RPC rejections lacking explicit confirmation. */
 export function formatTosBanRiskMessage(data: TosBanRiskErrorData): string {
   const brains = formatRiskyBrainNames(data.riskyBrains);
+  if (data.trigger === "share_brain") {
+    return `Sharing your personal ${brains} brain with other people risks a permanent account ban for violating provider Terms of Service. Share a metered API brain (Vercel AI Gateway, OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) instead, or retry with confirmTosRisk: true.`;
+  }
   const target = data.botName ? `"${data.botName}"` : "this bot";
   const subject =
     data.trigger === "update_preset"

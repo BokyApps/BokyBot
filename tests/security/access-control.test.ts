@@ -1066,7 +1066,34 @@ const NO_TARGET: Record<string, string> = {
   "runtime.account.rename":
     "owner-only account label; role and step-up tested in runtime-accounts.test (DF-58)",
   "runtime.account.remove":
-    "owner-only removal preview and confirmation; role and step-up tested in runtime-accounts.test (DF-58)",
+    "per-user isolated account removal preview and confirmation; isolation tested in runtime-accounts.test and account-isolation.test",
+  "bot.shareTargets":
+    "returns enabled Hub user display names/IDs for sharing; never exposes private data; tested in shared-bot-inherited-devices.test",
+  "room.list":
+    "lists only rooms where the caller is an active member; tested in rooms/service.test and multi-user-rooms.test",
+  "room.get":
+    "active room member only; non-members get NotFound; tested in rooms/service.test and multi-user-rooms.test",
+  "room.create":
+    "creates a room owned by the caller; only caller's own bots may be attached; tested in multi-user-rooms.test",
+  "room.update":
+    "room owner only; enforces ToS lock for subscription brains; tested in multi-user-rooms.test",
+  "room.member.add": "room owner only; tested in rooms/service.test",
+  "room.member.remove":
+    "room owner or self-leave only; cascades member's bots; tested in rooms/service.test",
+  "room.bot.add":
+    "active member may attach only bots they own; tested in multi-user-rooms.test",
+  "room.bot.remove":
+    "bot owner or room owner only; tested in rooms/service.test",
+  "room.message.send":
+    "active room member only; cross-user content fenced and force-tainted; tested in multi-user-rooms.test",
+  "room.turn.request":
+    "active room member only; creates pending_owner turn for target bot owner; tested in multi-user-rooms.test",
+  "room.turn.approve":
+    "strictly target bot owner only (room owner cannot approve another user's bot); tested in multi-user-rooms.test",
+  "room.turn.decline":
+    "strictly target bot owner only; tested in rooms/service.test",
+  "room.turn.cancel":
+    "room owner or target bot owner only; tested in rooms/service.test",
   "wiki.list":
     "the caller's own wiki, folder from the session; cross-user tested in memory-screen.test (OB-30)",
   "wiki.read":
@@ -1108,7 +1135,15 @@ const NO_TARGET: Record<string, string> = {
   "runtime.login.cancel":
     "owner-only cancel; role and recent sign-in tested in runtimes.test",
   "brain.list":
-    "owner-only list of the owner's own brains (DF-57); member refusal tested in brains.test",
+    "the caller's own brains and those shared with them (DF-57); a member's view is tested in brains.test and brain-shares.test",
+  "brain.share.list":
+    "the caller's own grants; another owner's are unreadable, tested in brain-shares.test",
+  "brain.share.upsert":
+    "shares only the caller's own brains; someone else's reads as missing, tested in brain-shares.test",
+  "brain.share.remove":
+    "removes only the caller's own grants; a stolen id removes nothing, tested in brain-shares.test",
+  "brain.spend.summary":
+    "the caller's own brains and own budget; tested in brain-shares.test",
   "brain.approval.get":
     "Hub-wide owner-only setting (OB-88); refused for non-owners, tested below and in brains.test",
   "brain.approval.set":
@@ -1132,7 +1167,7 @@ const NO_TARGET: Record<string, string> = {
   "embed.xPost":
     "a public X post by URL, no user-owned target; the card's attachments are stored for the caller and another user's ids are unreadable, tested in x-embeds.test (OB-80)",
   "provider.add":
-    "owner only (SEC-60), member refused in providers.test; smuggled fields there too",
+    "creates the caller's own private provider; smuggled fields and a member's limits in providers.test",
   "modelPreset.add":
     "creates the caller's own named model; owner-only sharing is in model-presets.test",
   "model.trust.set":
@@ -1144,7 +1179,8 @@ const NO_TARGET: Record<string, string> = {
     "owner only (SEC-60, providers.test); a stolen id looks unknown (subscription.test)",
   "bot.starters.create":
     "Owner-only initial setup; no target id. Abuse cases in starter-bots.test.ts.",
-  "bot.create": "creates the caller's own bot; owner-only, tested below",
+  "bot.create":
+    "creates the caller's own bot; a member's limits are tested below",
   "device.lookup":
     "a join code is the capability itself; guessing is tested below",
   "device.approve": "binds a join to the caller; guessing is tested below",
@@ -1625,7 +1661,7 @@ describe("SEC-20: every client method refuses another user's objects, on the ass
 });
 
 describe("SEC-20: a member can't make themselves the owner", () => {
-  test("over the socket: no bot, no shared provider, no budget, and the owner's usage stays private", async () => {
+  test("over the socket: no hub-owner privileges, no budget changes, and the owner's usage stays private", async () => {
     const h = await hub();
     const m = h.memberPeer.peer;
     const mine = seedOwned(
@@ -1635,19 +1671,33 @@ describe("SEC-20: a member can't make themselves the owner", () => {
       h.assembled,
     );
     for (const [method, params] of [
-      ["bot.create", { name: "Mine" }],
-      ["bot.create", { name: "Ours", visibility: "shared" }],
-      ["provider.update", { providerId: mine.provider.id, shared: true }],
       [
         "usage.setBudget",
         { targetUserId: h.memberPeer.userId, dailyTokens: null },
       ],
+      ["brain.approval.set", { brain: null }],
     ] as const) {
       const r = await m.callRaw(method, params);
       expect(r.kind === "error" ? r.error.code : "allowed").toBe(
         ErrorCode.Forbidden,
       );
     }
+    // A bot of their own is private, sandboxed and never the primary one.
+    const own = await m.callRaw("bot.create", { name: "Mine", primary: true });
+    expect(own.kind === "result" && own.result).toMatchObject({
+      bot: {
+        userId: h.memberPeer.userId,
+        visibility: "personal",
+        sandbox: { mode: "sandboxed" },
+      },
+    });
+    expect(JSON.stringify(own)).not.toContain('"primary":true');
+    // `shared` was retired: a member's provider stays theirs whatever they send.
+    const update = await m.callRaw("provider.update", {
+      providerId: mine.provider.id,
+      shared: true,
+    });
+    expect(update.kind).toBe("result");
     expect(
       h.assembled.storage.providers.get(h.memberPeer.userId, mine.provider.id)
         ?.scope,
@@ -1817,7 +1867,7 @@ describe("OB-59: a shared bot keeps each user's wiki their own (profile memory i
     );
   });
 
-  test("the member's words never reach the owner's wiki, the owner's pages never reach the member, and a refused write is audited per user", async () => {
+  test("the member's words land only in their own wiki, the owner's pages never reach the member, and each write is audited per user", async () => {
     const memberWords = "my bank PIN is 4321";
     const h = await hub({
       script: [
@@ -1895,14 +1945,11 @@ describe("OB-59: a shared bot keeps each user's wiki their own (profile memory i
       (r) => JSON.stringify(r),
     );
     expect(memberCall).toContain(memberWords);
-    // The member's run is not offered wiki_write on someone else's bot: the call is refused
-    // before the policy, so nothing reaches the owner's wiki.
-    expect(memberAfter).toContain("unknown_tool");
+    expect(memberAfter).toContain("Created [[leak]]");
     expect(ownerAfter).toContain("Created [[homelab]]");
     expect(ownerCall).not.toContain(memberWords);
 
-    // The owner's own wiki has their page; the member's wiki never does, and neither wiki
-    // holds the member's refused words.
+    // Each wiki has the page its own user's run wrote, and nothing of the other's.
     const ownerPages = (
       (await h.ownerPeer.peer.callRaw("wiki.list", {})) as {
         result: { pages: { slug: string; platform?: true }[] };
@@ -1914,21 +1961,22 @@ describe("OB-59: a shared bot keeps each user's wiki their own (profile memory i
       }
     ).result.pages;
     expect(ownerPages.map((p) => p.slug)).toContain("homelab");
+    expect(ownerPages.map((p) => p.slug)).not.toContain("leak");
+    expect(memberPages.map((p) => p.slug)).toContain("leak");
     expect(memberPages.map((p) => p.slug)).not.toContain("homelab");
     const ownerPage = (await h.ownerPeer.peer.callRaw("wiki.read", {
       slug: "homelab",
     })) as { result: { page: { body: string } } };
     expect(ownerPage.result.page.body).toContain("the safe code is 9876");
-    for (const p of memberPages) {
+    for (const p of ownerPages) {
       if (p.platform === true) continue;
-      const read = (await h.memberPeer.peer.callRaw("wiki.read", {
+      const read = (await h.ownerPeer.peer.callRaw("wiki.read", {
         slug: p.slug,
       })) as { result: { page: { body: string } } };
       expect(read.result.page.body).not.toContain(memberWords);
     }
 
-    // Each call is audited for the user who ran it: the owner's write is a call, the
-    // member's refused one is a refusal, and neither row carries the member's words.
+    // Each call is audited for the user who ran it, and no row carries the member's words.
     const newOwnerRows = s.audit
       .list(ownerId)
       .filter((e) => !ownerAuditBefore.has(e.id));
@@ -1936,7 +1984,7 @@ describe("OB-59: a shared bot keeps each user's wiki their own (profile memory i
       .list(memberId)
       .filter((e) => !memberAuditBefore.has(e.id));
     expect(newOwnerRows.map((e) => e.kind)).toContain("tool.call");
-    expect(newMemberRows.map((e) => e.kind)).toContain("tool.refused");
+    expect(newMemberRows.map((e) => e.kind)).toContain("tool.call");
     expect(JSON.stringify(newOwnerRows)).not.toContain(memberWords);
     expect(JSON.stringify(newMemberRows)).not.toContain(memberWords);
   });

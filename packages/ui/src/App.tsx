@@ -12,6 +12,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -25,6 +26,8 @@ import {
 } from "./android/android-share.ts";
 import type { ComposerSeed } from "./chat/index";
 import { RoutinesPanel } from "./connectors/RoutinesPanel";
+import { RoomsPanel } from "./rooms/RoomsPanel.tsx";
+import type { DirectoryEntry } from "./rooms/rooms-model.ts";
 import type { AuthApi } from "./settings/auth-api";
 import { HubKeyGuard } from "./settings/HubKeyWarning";
 import { HubSettingsProvider } from "./shared/features.tsx";
@@ -352,6 +355,30 @@ function AppInner({
   );
 
   const reason = hubReason ?? "no-token";
+  // Rooms (P1-6): use `bot.shareTargets` so EVERY enabled Hub user (owner and members) can
+  // pick room invitees by display name, falling back to `auth.api.members()` when unavailable.
+  const roomsAuthApi = auth?.api;
+  const loadRoomDirectory = useMemo(() => {
+    if (client === undefined && roomsAuthApi === undefined) return undefined;
+    return async (): Promise<DirectoryEntry[]> => {
+      if (client) {
+        try {
+          const res = await client.request("bot.shareTargets", {});
+          return res.people.map((u) => ({
+            userId: u.userId,
+            name: u.displayName,
+          }));
+        } catch {
+          // Fall through to owner-only members API when shareTargets is unavailable.
+        }
+      }
+      if (!roomsAuthApi) return [];
+      const members = await roomsAuthApi.members();
+      return members
+        .filter((member) => !member.disabled)
+        .map((member) => ({ userId: member.userId, name: member.loginName }));
+    };
+  }, [client, roomsAuthApi]);
   // OB-44: Routines, Tasks and Wiki share the pane beside the one bot bar, so the bar
   // never disappears and there is always a way back. OB-77: Settings is an overlay now, so
   // the chat stays in the pane and is dimmed behind it instead of being replaced. OB-81: the
@@ -389,6 +416,9 @@ function AppInner({
       // OB-55: Sarel's vault. The screen asks the Hub for its pages itself (wiki.list has
       // no event), so the tab only decides when it is on.
       <WikiScreen client={client} {...(initialWiki ?? {})} />
+    ) : client && screen === "rooms" ? (
+      // Multi-user Rooms: rooms, members and bots arrive over `room.*` calls and events.
+      <RoomsPanel client={client} loadDirectory={loadRoomDirectory} />
     ) : undefined;
   // The chat screen fills the column (its message list scrolls, its composer stays put), so it
   // skips the padded, scrolling wrapper the other screens use.
@@ -441,6 +471,7 @@ function AppInner({
         show("tasks");
       }}
       onOpenWiki={() => show("wiki")}
+      onOpenRooms={() => show("rooms")}
     />
   ) : (
     hubNoticeFor(reason, tab)

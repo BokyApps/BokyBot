@@ -258,15 +258,13 @@ export function DevicesTab({
           }}
           onClose={editor.close}
         />
-        {/* RA-17: which bots may use it. Only the Hub owner may change bots. */}
-        {owner.role === "owner" ? (
-          <DeviceBotsEditor
-            client={client}
-            ownerId={owner.id}
-            deviceId={open.id}
-            otherDevices={ownDeviceIds}
-          />
-        ) : null}
+        {/* RA-17: which of this person's own bots may use it. */}
+        <DeviceBotsEditor
+          client={client}
+          ownerId={owner.id}
+          deviceId={open.id}
+          otherDevices={ownDeviceIds}
+        />
         <DeviceFactsPanel
           client={client}
           deviceId={open.id}
@@ -387,7 +385,7 @@ export function DevicesTab({
               totp={auth.totp}
               heading={false}
               showCommand={false}
-              {...(owner?.role === "owner"
+              {...(owner
                 ? {
                     botAccess: {
                       client,

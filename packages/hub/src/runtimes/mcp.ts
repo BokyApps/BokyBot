@@ -143,6 +143,8 @@ export function createHubMcp(options: {
   now?: () => number;
   addSecret?: (value: string) => () => void;
   logger?: Pick<Logger, "warn">;
+  /** Where the socket's private folder goes; the system temp folder when absent. */
+  socketParent?: string;
 }): HubMcpEndpoint & {
   catalog(): HubToolEntry[];
   addSpecs(incoming: readonly ToolSpec[]): HubToolEntry[];
@@ -321,7 +323,9 @@ export function createHubMcp(options: {
       const isWin = process.platform === "win32";
       const sockName = isWin ? "s" : "bridge.sock";
       if (!bridge) {
-        dir = mkdtempSync(join(tmpdir(), isWin ? "bm-" : "boky-mcp-"));
+        dir = mkdtempSync(
+          join(options.socketParent ?? tmpdir(), isWin ? "bm-" : "boky-mcp-"),
+        );
         if (!isWin) chmodSync(dir, 0o700);
         bridge = Bun.serve({
           unix: join(dir, sockName),

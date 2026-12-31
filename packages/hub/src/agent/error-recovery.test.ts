@@ -431,21 +431,28 @@ describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
       ),
     ).toBeNull();
 
-    // Non-owner cannot use harness backup brain, falls through to usable API backup.
+    // A member uses a harness backup only on an account of their own; someone else's falls
+    // through to a usable API backup.
     const memberBot = makeBot({ userId: MEMBER, backupBrain: claudeBackup });
-    expect(
-      resolveBackupBrainCandidate(
-        {
-          defaultBackupBrain: () => apiBackup,
-          isOwner: () => false,
-          hasRuntime: () => true,
-          canUseApiBrain: () => true,
-        },
-        MEMBER,
-        memberBot,
-        antigravityBrain,
-      ),
-    ).toEqual(apiBackup);
+    for (const [accountOwner, expected] of [
+      [OWNER, apiBackup],
+      [MEMBER, claudeBackup],
+    ] as const) {
+      expect(
+        resolveBackupBrainCandidate(
+          {
+            defaultBackupBrain: () => apiBackup,
+            isOwner: () => false,
+            hasRuntime: (_runtimeId, _accountId, userId) =>
+              userId === accountOwner,
+            canUseApiBrain: () => true,
+          },
+          MEMBER,
+          memberBot,
+          antigravityBrain,
+        ),
+      ).toEqual(expected);
+    }
 
     // Security invariant (H2): an API-primary bot NEVER escalates to a harness backup brain.
     const apiPrimaryBot = makeBot({

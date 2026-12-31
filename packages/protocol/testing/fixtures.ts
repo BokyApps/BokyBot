@@ -25,6 +25,10 @@ import type {
   ModelPreset,
   Provider,
   RecipeView,
+  RoomDetail,
+  RoomMessage,
+  RoomSnapshot,
+  RoomTurn,
   Routine,
   Run,
   SecretQuarantine,
@@ -52,6 +56,9 @@ import {
   QuarantineId,
   quarantinePlaceholder,
   RecipeId,
+  RoomId,
+  RoomMessageId,
+  RoomTurnId,
   RoutineId,
   RunId,
   SecretRequestId,
@@ -101,6 +108,9 @@ export const ids = {
   desktopHelp: DesktopHelpId.parse("dhf_help0001"),
   gitAccount: GitAccountId.parse("git_forgejo01"),
   botGateway: BotGatewayId.parse("bgw_tg000001"),
+  room: RoomId.parse("rm_room0001"),
+  roomMessage: RoomMessageId.parse("rmm_msg0001"),
+  roomTurn: RoomTurnId.parse("rmt_turn0001"),
   step: (n: number) =>
     TraceStepId.parse(`stp_step${String(n).padStart(4, "0")}`),
 };
@@ -682,6 +692,94 @@ export const gitRepo: GitRepoSummary = {
   cloneUrl: "https://git.example.com/acme/web-app.git",
 };
 
+export const roomSnapshot: RoomSnapshot = {
+  room: {
+    id: ids.room,
+    title: "Design sync",
+    createdByUserId: ids.owner,
+    turnPolicy: "human_gated",
+    maxAutonomousHops: 4,
+    autonomousHopsUsed: 0,
+    status: "active",
+    createdAt: T0,
+    updatedAt: T0,
+  },
+  members: [
+    {
+      roomId: ids.room,
+      userId: ids.owner,
+      displayName: "Sarel",
+      role: "owner",
+      status: "active",
+      joinedAt: T0,
+    },
+    {
+      roomId: ids.room,
+      userId: ids.member,
+      displayName: "Partner",
+      role: "member",
+      status: "active",
+      joinedAt: T0 + 1000,
+    },
+  ],
+  bots: [
+    {
+      roomId: ids.room,
+      botId: ids.boss,
+      ownerUserId: ids.owner,
+      name: "Boss",
+      ownerDisplayName: "Sarel",
+      brainKind: "api",
+      riskyBrains: [],
+      addedAt: T0,
+    },
+  ],
+  governance: {
+    requestedTurnPolicy: "human_gated",
+    effectiveTurnMode: "human_gated",
+    subscriptionHarnessInRoom: false,
+    autonomousLocked: false,
+    subscriptionBots: [],
+    maxAutonomousHops: 4,
+    autonomousHopsUsed: 0,
+    autonomousHopsRemaining: 0,
+    reason:
+      "Each bot turn waits for its own owner to approve it. Switch the room to autonomous API mode to let metered API bots reply to each other for a few hops.",
+  },
+};
+
+export const roomMessage: RoomMessage = {
+  id: ids.roomMessage,
+  roomId: ids.room,
+  senderKind: "user",
+  senderUserId: ids.owner,
+  senderName: "Sarel",
+  text: "Can the bots draft the plan?",
+  createdAt: T0 + 2000,
+};
+
+export const roomTurn: RoomTurn = {
+  id: ids.roomTurn,
+  roomId: ids.room,
+  targetBotId: ids.boss,
+  targetBotName: "Boss",
+  targetOwnerUserId: ids.owner,
+  targetOwnerDisplayName: "Sarel",
+  requestedByUserId: ids.member,
+  sourceMessageId: ids.roomMessage,
+  mode: "human_gated",
+  hopNumber: 0,
+  status: "pending_owner",
+  createdAt: T0 + 3000,
+  updatedAt: T0 + 3000,
+};
+
+export const roomDetail: RoomDetail = {
+  ...roomSnapshot,
+  messages: [roomMessage],
+  turns: [roomTurn],
+};
+
 export const botGateway: BotGatewayView = {
   id: ids.botGateway,
   userId: ids.owner,
@@ -1045,5 +1143,23 @@ export const events: Event[] = [
     ts: T0 + 119_000,
     type: "notifications.cleared",
     data: { conversationId: ids.conversation, scope: "conversation" },
+  },
+  {
+    seq: 52,
+    ts: T0 + 120_000,
+    type: "room.updated",
+    data: { roomId: ids.room, snapshot: roomSnapshot },
+  },
+  {
+    seq: 53,
+    ts: T0 + 121_000,
+    type: "room.message.created",
+    data: { roomId: ids.room, message: roomMessage },
+  },
+  {
+    seq: 54,
+    ts: T0 + 122_000,
+    type: "room.turn.updated",
+    data: { roomId: ids.room, turn: roomTurn },
   },
 ];

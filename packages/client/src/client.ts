@@ -44,6 +44,8 @@ import type {
   RecipeId,
   RequestMethods,
   ResultOf,
+  RoomId,
+  RoomTurnId,
   RoutineId,
   RunId,
   ScreenPreviewClientFrame,
@@ -57,6 +59,7 @@ import type {
   TakeoverViewport,
   TraceStep,
   User,
+  UserId,
 } from "@bokybot/protocol";
 import {
   CLIENT_FEATURE_RUN_TEXT,
@@ -780,7 +783,9 @@ function invalidatesReadCache(method: string): boolean {
     method !== "brain.list" &&
     method !== "brain.approval.get" &&
     method !== "brain.computerUse.get" &&
-    method !== "brain.default.get"
+    method !== "brain.default.get" &&
+    method !== "brain.share.list" &&
+    method !== "brain.spend.summary"
   )
     return true;
   if (method.startsWith("capability.") && method !== "capability.list")
@@ -2043,6 +2048,34 @@ export class HubClient {
     });
   }
 
+  /** The caller's grants on their own brains, and the people they can share with. */
+  brainShareList(
+    brain?: BrainRef,
+  ): Promise<ResultOf<typeof ClientToHub, "brain.share.list">> {
+    return this.#request("brain.share.list", brain ? { brain } : {});
+  }
+
+  /** Shares one of the caller's own brains, or changes that share. Never carries a key. */
+  brainShareUpsert(
+    share: ParamsIn<typeof ClientToHub, "brain.share.upsert">,
+  ): Promise<ResultOf<typeof ClientToHub, "brain.share.upsert">> {
+    return this.#request("brain.share.upsert", share);
+  }
+
+  /** Stops sharing a brain with one person, or with all members. */
+  brainShareRemove(
+    shareId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "brain.share.remove">> {
+    return this.#request("brain.share.remove", { shareId });
+  }
+
+  /** Spend per recipient on the caller's brains, and their own budget on shared ones. */
+  brainSpendSummary(
+    brain?: BrainRef,
+  ): Promise<ResultOf<typeof ClientToHub, "brain.spend.summary">> {
+    return this.#request("brain.spend.summary", brain ? { brain } : {});
+  }
+
   /** A device asking to join (H-12): its name and key fingerprint, never its check code. */
   deviceLookup(
     userCode: string,
@@ -2547,6 +2580,103 @@ export class HubClient {
     routineId: RoutineId,
   ): Promise<ResultOf<typeof ClientToHub, "routine.delete">> {
     return this.#request("routine.delete", { routineId });
+  }
+
+  /** Multi-user rooms the caller is an active member of, with ToS governance. */
+  roomList(): Promise<ResultOf<typeof ClientToHub, "room.list">> {
+    return this.#request("room.list", {});
+  }
+
+  /** One room: members, bots, governance and the recent transcript. */
+  roomGet(
+    roomId: RoomId,
+    messageLimit?: number,
+  ): Promise<ResultOf<typeof ClientToHub, "room.get">> {
+    return this.#request("room.get", {
+      roomId,
+      ...(messageLimit !== undefined ? { messageLimit } : {}),
+    });
+  }
+
+  /** Creates a room; the caller owns it and may invite members and attach their own bots. */
+  roomCreate(
+    params: ParamsIn<typeof ClientToHub, "room.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "room.create">> {
+    return this.#request("room.create", params);
+  }
+
+  /** Room owner: title, turn policy, hop cap or archive. */
+  roomUpdate(
+    params: ParamsIn<typeof ClientToHub, "room.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "room.update">> {
+    return this.#request("room.update", params);
+  }
+
+  /** Room owner: add a Hub user to a room. */
+  roomMemberAdd(
+    roomId: RoomId,
+    userId: UserId,
+  ): Promise<ResultOf<typeof ClientToHub, "room.member.add">> {
+    return this.#request("room.member.add", { roomId, userId });
+  }
+
+  /** Room owner removes anyone; a member may remove only themselves. */
+  roomMemberRemove(
+    roomId: RoomId,
+    userId: UserId,
+  ): Promise<ResultOf<typeof ClientToHub, "room.member.remove">> {
+    return this.#request("room.member.remove", { roomId, userId });
+  }
+
+  /** Attach one of the caller's OWN bots to a room. */
+  roomBotAdd(
+    roomId: RoomId,
+    botId: BotId,
+  ): Promise<ResultOf<typeof ClientToHub, "room.bot.add">> {
+    return this.#request("room.bot.add", { roomId, botId });
+  }
+
+  /** Detach a bot (its owner or the room owner). */
+  roomBotRemove(
+    roomId: RoomId,
+    botId: BotId,
+  ): Promise<ResultOf<typeof ClientToHub, "room.bot.remove">> {
+    return this.#request("room.bot.remove", { roomId, botId });
+  }
+
+  /** Posts a message; with `targetBotId` it also asks that bot to take a turn. */
+  roomMessageSend(
+    params: ParamsIn<typeof ClientToHub, "room.message.send">,
+  ): Promise<ResultOf<typeof ClientToHub, "room.message.send">> {
+    return this.#request("room.message.send", params);
+  }
+
+  /** Asks one room bot to respond (its owner must approve unless the room is autonomous). */
+  roomTurnRequest(
+    params: ParamsIn<typeof ClientToHub, "room.turn.request">,
+  ): Promise<ResultOf<typeof ClientToHub, "room.turn.request">> {
+    return this.#request("room.turn.request", params);
+  }
+
+  /** Bot owner only: run the caller's own bot's pending turn. */
+  roomTurnApprove(
+    turnId: RoomTurnId,
+  ): Promise<ResultOf<typeof ClientToHub, "room.turn.approve">> {
+    return this.#request("room.turn.approve", { turnId });
+  }
+
+  /** Bot owner only: decline a pending turn. */
+  roomTurnDecline(
+    turnId: RoomTurnId,
+  ): Promise<ResultOf<typeof ClientToHub, "room.turn.decline">> {
+    return this.#request("room.turn.decline", { turnId });
+  }
+
+  /** Room owner or bot owner: stop a turn and halt an autonomous chain. */
+  roomTurnCancel(
+    turnId: RoomTurnId,
+  ): Promise<ResultOf<typeof ClientToHub, "room.turn.cancel">> {
+    return this.#request("room.turn.cancel", { turnId });
   }
 
   /**

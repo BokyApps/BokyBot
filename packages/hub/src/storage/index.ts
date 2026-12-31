@@ -8,6 +8,14 @@ export type {
 } from "./audit.ts";
 export type { BotDeviceApprovalModesRepo } from "./bot-device-approval-modes.ts";
 export type { BotPatch, BotsRepo, NewBot } from "./bots.ts";
+export {
+  type BrainShareInput,
+  type BrainSharesRepo,
+  type BrainSpendEntry,
+  type BrainSpendWindows,
+  brainSpendWindows,
+  type RecipientSpendRow,
+} from "./brain-shares.ts";
 export type {
   ConversationHistoryListOptions,
   ConversationHistorySummary,
@@ -95,6 +103,18 @@ export {
   type Repos,
   type Storage,
 } from "./repos.ts";
+export type {
+  NewRoom,
+  NewRoomMessage,
+  NewRoomTurn,
+  RoomPatch,
+  RoomsRepo,
+  StoredRoomBot,
+  StoredRoomMember,
+  StoredRoomMessage,
+  StoredRoomTurn,
+  TurnTransition,
+} from "./rooms.ts";
 export type { NewRun, RunPatch, RunsRepo } from "./runs.ts";
 export {
   type ErrorCategoryCount,

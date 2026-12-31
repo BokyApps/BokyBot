@@ -39,6 +39,11 @@ import {
   isRunExternallyTainted,
 } from "../agent/provenance.ts";
 import type { ClientIdentity } from "../auth.ts";
+import {
+  inheritedDevice,
+  inheritedDeviceScope,
+  narrowerInheritedScope,
+} from "../bots/inherited-devices.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
@@ -62,6 +67,7 @@ import {
 } from "../vault-items/names.ts";
 import {
   isOwnerRequest,
+  NON_OWNER_MODE_CEILING,
   resolveEffectiveApprovalMode,
   stricterMode,
 } from "./effective-mode.ts";
@@ -172,7 +178,7 @@ export interface ApprovalsOptions {
     | "audit"
     | "botDeviceApprovalModes"
   > &
-    Partial<Pick<Storage, "permissionGrants" | "runtimeSettings">>;
+    Partial<Pick<Storage, "permissionGrants" | "runtimeSettings" | "rooms">>;
   stream: Pick<EventStream, "commit" | "publish">;
   judge?: Judge;
   judgeModelId?: (input: {
@@ -555,9 +561,30 @@ export function createApprovals(options: ApprovalsOptions) {
     return cancelled;
   };
 
+  // S3: a device the caller reaches only because the bot is someone else's shared bot that
+  // inherits it, re-derived from the live bot so unsharing takes effect immediately.
+  const inheritedFor = (
+    call: CallToAuthorize,
+    deviceId: DeviceId,
+  ): Device | null => {
+    if (call.bot.userId === call.userId) return null;
+    const live = storage.bots.getVisible(call.userId, call.bot.id);
+    if (!live) return null;
+    const scope = narrowerInheritedScope(
+      inheritedDeviceScope(storage.devices, call.userId, {
+        ...live,
+        allowedDevices: call.bot.allowedDevices,
+      }),
+      inheritedDeviceScope(storage.devices, call.userId, live),
+    );
+    return inheritedDevice(storage.devices, call.userId, scope, deviceId);
+  };
+
   const reachable = (call: CallToAuthorize): Device | "unreachable" | null => {
     if (call.deviceId === undefined) return null;
-    const device = storage.devices.getAccessible(call.userId, call.deviceId);
+    const device =
+      storage.devices.getAccessible(call.userId, call.deviceId) ??
+      inheritedFor(call, call.deviceId);
     if (!device) return "unreachable";
     const allowed = call.bot.allowedDevices;
     if (allowed === "all" || allowed.includes(device.id)) {
@@ -664,6 +691,7 @@ export function createApprovals(options: ApprovalsOptions) {
         terminal,
         risk,
         tier: "paranoid" as ApprovalMode,
+        roomRun: false,
       };
     }
 
@@ -680,32 +708,50 @@ export function createApprovals(options: ApprovalsOptions) {
         terminal,
         risk,
         tier: "paranoid" as ApprovalMode,
+        roomRun: false,
       };
     }
 
     const bot = current ?? call.bot;
-    const ownerRequest = isOwnerRequest({
+    // Multi-user rooms (H1 / P0-1): walk `parentRunId` so delegated/ordered/child runs of a room
+    // turn never escape the room safety clamp (fail-closed on missing parent or depth limit).
+    const roomRun = ((): boolean => {
+      if (!storage.rooms) return false;
+      let cursor: RunId | undefined = call.runId;
+      for (let hops = 0; cursor !== undefined; hops++) {
+        if (hops >= 16) return true;
+        if (storage.rooms.turnByRunId(cursor) != null) return true;
+        const runRow = storage.runs.get(call.userId, cursor);
+        if (!runRow) return hops > 0;
+        cursor = runRow.parentRunId;
+      }
+      return false;
+    })();
+    const ownerRequest =
+      !roomRun &&
+      isOwnerRequest({
+        userId: call.userId,
+        bot,
+        device,
+        emailRun: call.emailRun,
+        externalApp: call.externalApp,
+        botConfigChange: call.botConfigChange,
+      });
+    const crossUser = device !== null && device.userId !== call.userId;
+    // S3 + S4: caller, bot owner and device owner each get a say; any cross-user or multi-user room call is never Yolo.
+    const rawMode: ApprovalMode = resolveEffectiveApprovalMode(storage, {
       userId: call.userId,
       bot,
-      device,
-      emailRun: call.emailRun,
-      externalApp: call.externalApp,
-      botConfigChange: call.botConfigChange,
+      deviceId: device?.id ?? null,
+      devicePolicy: device?.policy,
+      ...(device ? { deviceOwnerId: device.userId } : {}),
+      ownerRequest,
+      tool: call.tool.name,
     });
-    const crossUser = device !== null && device.userId !== call.userId;
-    const rawMode: ApprovalMode = crossUser
-      ? stricterMode(modeOf(device.userId), modeOf(call.userId))
-      : resolveEffectiveApprovalMode(storage, {
-          userId: call.userId,
-          bot,
-          deviceId: device?.id ?? null,
-          devicePolicy: device?.policy,
-          ownerRequest,
-          tool: call.tool.name,
-        });
-    const mode: ApprovalMode = crossUser
-      ? stricterMode(rawMode, "auto")
-      : rawMode;
+    const mode: ApprovalMode =
+      crossUser || bot.userId !== call.userId || roomRun
+        ? stricterMode(rawMode, NON_OWNER_MODE_CEILING)
+        : rawMode;
     const policy = device?.policy ?? approvalPolicy(mode);
     const tainted = call.tainted && call.botConfigChange !== "trusted";
     let effective = approvalPolicy(mode);
@@ -719,6 +765,7 @@ export function createApprovals(options: ApprovalsOptions) {
       terminal,
       risk,
       tier,
+      roomRun,
     };
 
     for (const action of [risk, declaredRisk, call.dispatchedRisk]) {
@@ -1011,12 +1058,9 @@ export function createApprovals(options: ApprovalsOptions) {
   };
 
   const bossStillDecides = (call: CallToAuthorize): boolean => {
-    const { device, verdict, risk, privileged } = verdictFor(call);
-    if (
-      device !== null &&
-      device.userId !== call.userId &&
-      (privileged || risk === "destructive")
-    ) {
+    const { device, verdict, risk, roomRun } = verdictFor(call);
+    if (roomRun) return false;
+    if (device !== null && device.userId !== call.userId && risk !== "read") {
       return false;
     }
     return (
@@ -1050,6 +1094,7 @@ export function createApprovals(options: ApprovalsOptions) {
       terminalLine,
       terminal,
       risk,
+      roomRun,
     } = verdictFor(call);
 
     if (privileged && verdict.decision === "allow") {
@@ -1078,11 +1123,14 @@ export function createApprovals(options: ApprovalsOptions) {
 
     const sharedDevice = device !== null && device.userId !== userId;
     const highImpactCall = risk === "destructive" || privileged;
+    // M1 + M7: the device owner (never the LLM judge) decides every non-read call on an
+    // inherited/shared device, and room runs never feed attacker room text into the judge.
     const bossCannotReview =
+      roomRun ||
+      (sharedDevice && risk !== "read") ||
       (highImpactCall &&
-        ((call.tool.name === "terminal_send" &&
-          (!terminal?.submitted || !terminal.reliable)) ||
-          sharedDevice)) ||
+        call.tool.name === "terminal_send" &&
+        (!terminal?.submitted || !terminal.reliable)) ||
       (privileged && device === null && !call.runtime);
     const bossReviews =
       verdict.judge && options.judge !== undefined && !bossCannotReview;
@@ -1374,7 +1422,17 @@ export function createApprovals(options: ApprovalsOptions) {
             (call.tool.name === "terminal_send" && terminalLine !== undefined
               ? `${call.tool.name} (${call.risk}) on ${where}: ${terminalLine}`
               : `${call.tool.name} (${call.risk}) on ${where}`));
-    const rawSummary = `${baseSummary}${held}`;
+    // S3: the device owner deciding someone else's call sees who asked and through which bot.
+    const requesterName = (
+      storage.users.get(userId)?.displayName ?? "another Hub user"
+    ).slice(0, 64);
+    const requester =
+      decider !== userId
+        ? `From ${requesterName} via ${
+            call.bot.userId === userId ? "their bot" : "the shared bot"
+          } "${call.bot.name}": `
+        : "";
+    const rawSummary = `${requester}${baseSummary}${held}`;
     const summary =
       rawSummary.length > 2000 ? `${rawSummary.slice(0, 1999)}…` : rawSummary;
 

@@ -15,7 +15,7 @@ export interface RuntimeAdapter {
   authStatus(): Promise<RuntimeAuth>;
   signIn(mode: "device" | "link"): AsyncIterable<SignInStep>;
   models(accountId?: string): Promise<RuntimeModel[]>;
-  usage(): Promise<RuntimeUsage | null>;
+  usage(accountId?: string): Promise<RuntimeUsage | null>;
   audioInput?(
     model?: string,
     accountId?: string,
@@ -81,6 +81,7 @@ export interface SessionSpec {
   signal?: AbortSignal;
   model?: string;
   reasoning?: string;
+  /** The bot's owner owns the harness account, and may let this run's user use the bot. */
   ownerOnly?: boolean;
   personTyped?: boolean;
   servedProxy?: boolean;
@@ -93,6 +94,11 @@ export interface SessionSpec {
    * with the Hub `web_search` tool (defaults to false).
    */
   disableNativeWebSearch?: boolean;
+  /**
+   * True on externally-tainted cross-user runs (e.g. multi-user rooms): adapters MUST disable
+   * native host shell/file/web tools and never pass bypass/skip-permission flags.
+   */
+  disableNativeTools?: boolean;
   approvals?: () => HarnessApprovals;
   approve(req: RuntimeApproval): Promise<"allow" | "deny">;
 }

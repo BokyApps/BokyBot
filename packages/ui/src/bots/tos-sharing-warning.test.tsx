@@ -498,7 +498,7 @@ describe("BotsPanel & BotConfig multi-user ToS warning flows", () => {
         bot={sharedRisky}
         devices={[]}
         providers={[openrouterProvider]}
-        owner
+        canEdit
         onOpen={() => {}}
       />,
     );
@@ -512,7 +512,7 @@ describe("BotsPanel & BotConfig multi-user ToS warning flows", () => {
         bot={safeShared}
         devices={[]}
         providers={[openrouterProvider]}
-        owner
+        canEdit
         onOpen={() => {}}
       />,
     );
@@ -524,7 +524,7 @@ describe("BotsPanel & BotConfig multi-user ToS warning flows", () => {
         bot={personalRisky}
         devices={[]}
         providers={[openrouterProvider]}
-        owner
+        canEdit
         onOpen={() => {}}
       />,
     );

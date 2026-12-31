@@ -835,6 +835,9 @@ test("independent step-up policy matrix: an active session passes every method; 
     "bridge.update": { kind: "strict" },
     "bridge.rotateToken": { kind: "strict" },
 
+    // Lending a brain lets other people spend the owner's money.
+    "brain.share.upsert": { kind: "strict" },
+
     // 9 directional methods (widening strict, narrowing everyday, ambiguous {} fails closed).
     "brain.swarm.set": {
       kind: "directional",

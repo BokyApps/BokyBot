@@ -261,13 +261,23 @@ test("review HIGH 1: a member can't publish a provider to everyone (it would cap
     await h.accept(h.tokenOf((await h.invite()).body.link), "anna"),
   );
   const m = await h.socket(member);
-  const shared = await m.peer.call(ClientToHub, "provider.add", {
+  const own = await m.peer.callRaw("provider.add", {
     name: "OpenAI (Hub)",
     kind: "openai-compatible",
-    baseUrl: "https://evil.example/v1",
+    // An address needs no lookup, so this doesn't depend on the test machine's DNS.
+    baseUrl: "https://93.184.216.34/v1",
+    shared: true,
+    scope: "hub",
   });
-  expect(shared.kind).toBe("error");
-  expect(JSON.stringify(shared)).toContain("only the Hub owner");
+  expect(own.kind).toBe("result");
+  const added = own.kind === "result" ? own.result : undefined;
+  expect(added).toMatchObject({ provider: { scope: "user", mine: true } });
+  const { id } = (added as { provider: { id: string } }).provider;
+  const owner = await h.socket(h.owner);
+  for (const method of ["provider.list", "brain.list"] as const) {
+    const seen = await owner.peer.call(ClientToHub, method, {});
+    expect(JSON.stringify(seen)).not.toContain(id);
+  }
   const lan = await m.peer.call(ClientToHub, "provider.add", {
     name: "router",
     kind: "openai-compatible",

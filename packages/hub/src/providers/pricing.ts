@@ -6,7 +6,7 @@ import {
   type PriceTable,
   priceOf,
 } from "../agent/prices.ts";
-import { isOpenRouterUrl } from "./reasoning.ts";
+import { isOpenRouterUrl, VERCEL_AI_GATEWAY_HOST_RE } from "./reasoning.ts";
 
 export interface PricingProvider {
   kind: string;
@@ -39,6 +39,8 @@ const CACHE_READ_KEYS = [
   "cachedInput",
 ] as const;
 
+const CACHE_WRITE_KEYS = ["input_cache_write", "cache_write"] as const;
+
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -54,6 +56,11 @@ function parseUrl(baseUrl: string | undefined): URL | undefined {
 export function isNanoGptUrl(baseUrl: string | undefined): boolean {
   const u = parseUrl(baseUrl);
   return u !== undefined && NANOGPT_HOST_RE.test(u.hostname);
+}
+
+export function isVercelAiGatewayUrl(baseUrl: string | undefined): boolean {
+  const u = parseUrl(baseUrl);
+  return u !== undefined && VERCEL_AI_GATEWAY_HOST_RE.test(u.hostname);
 }
 
 export function isOpenCodeGoUrl(baseUrl: string | undefined): boolean {
@@ -97,6 +104,7 @@ export function publishesPricing(provider: PricingProvider): boolean {
     !isSubscriptionApiProvider(provider) &&
     (isOpenRouterUrl(provider.baseUrl) ||
       isNanoGptUrl(provider.baseUrl) ||
+      isVercelAiGatewayUrl(provider.baseUrl) ||
       isOpenCodeZenUrl(provider.baseUrl))
   );
 }
@@ -157,6 +165,7 @@ function multiplierForPricingObject(
   }
   if (isNanoGptUrl(provider.baseUrl)) return 1;
   if (isOpenRouterUrl(provider.baseUrl)) return 1_000_000;
+  if (isVercelAiGatewayUrl(provider.baseUrl)) return 1_000_000;
   // OpenRouter-compatible gateways serialize per-token USD rates as strings ("0.0000003").
   if (
     typeof pricing.prompt === "string" &&
@@ -190,8 +199,16 @@ function parsePricingObject(
   const multiplier = multiplierForPricingObject(pricing, provider);
   if (multiplier === undefined) return undefined;
 
-  const input = normalizeRate(pricing.prompt, multiplier);
-  const output = normalizeRate(pricing.completion, multiplier);
+  // Vercel AI Gateway names its rates `input`/`output`; the others follow OpenRouter.
+  const vercel = isVercelAiGatewayUrl(provider.baseUrl);
+  const input = normalizeRate(
+    vercel ? (pricing.input ?? pricing.prompt) : pricing.prompt,
+    multiplier,
+  );
+  const output = normalizeRate(
+    vercel ? (pricing.output ?? pricing.completion) : pricing.completion,
+    multiplier,
+  );
   if (input === undefined || output === undefined) return undefined;
 
   // Never mislabel per-request or media-billed models (prompt=0, completion=0, request=0.1) as Free.
@@ -211,7 +228,17 @@ function parsePricingObject(
     }
   }
 
-  return cached !== undefined ? { input, output, cached } : { input, output };
+  const writeKey = CACHE_WRITE_KEYS.find((key) => pricing[key] !== undefined);
+  const cacheWrite = writeKey
+    ? normalizeRate(pricing[writeKey], multiplier)
+    : undefined;
+
+  return {
+    input,
+    output,
+    ...(cached !== undefined ? { cached } : {}),
+    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+  };
 }
 
 function parseOpenCodeCostObject(
@@ -234,6 +261,7 @@ function parseOpenCodeCostObject(
  * Extracts normalized per-1M-token USD pricing from a live `/models` `data` array.
  * Supports OpenRouter (`pricing.prompt`/`completion`/`input_cache_read` per token),
  * NanoGPT `?detailed=true` (`pricing` per 1M + `cacheReadInputPer1kTokens` per 1k),
+ * Vercel AI Gateway (`pricing.input`/`output`/`input_cache_read`/`input_cache_write` per token),
  * OpenCode Zen (`cost.text.{input,output}` per 1M), and compatible OpenAI gateways.
  * Fails closed per model: malformed, negative, NaN, or unknown-unit entries are omitted.
  */
@@ -259,9 +287,12 @@ export function extractCatalogPricing(
 }
 
 function toModelPricing(price: ModelPrice): ModelPricing {
-  return price.cachedInput !== price.input
-    ? { input: price.input, output: price.output, cached: price.cachedInput }
-    : { input: price.input, output: price.output };
+  return {
+    input: price.input,
+    output: price.output,
+    ...(price.cachedInput !== price.input ? { cached: price.cachedInput } : {}),
+    ...(price.cacheWrite !== undefined ? { cacheWrite: price.cacheWrite } : {}),
+  };
 }
 
 /**

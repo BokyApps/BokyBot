@@ -37,6 +37,7 @@ import {
   ErrorCode,
   type HarnessId,
   isApprovalChatModel,
+  type UserId,
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
@@ -74,7 +75,7 @@ export type SecurityClient = Pick<
 const LOAD_FAILED = "Couldn't load your approval settings. Try again.";
 const SAVE_FAILED = "Couldn't save that. Try again.";
 const SIGNED_OUT = "Your sign-in has ended. Sign in again to change this.";
-const FORBIDDEN_SAVE = "Only the Hub's owner can change bot access.";
+const FORBIDDEN_SAVE = "Only a bot's owner can change its access.";
 const INVALID_SAVE =
   "The Hub refused that: check the access mode, folders, devices, or repositories.";
 const BOTS_LOAD_FAILED = "Couldn't load full bot access details. Try again.";
@@ -227,8 +228,10 @@ export function useOpenSecuritySettings(): () => void {
 
 export interface SecurityApprovalsPanelProps {
   client: SecurityClient;
-  /** Whether the caller is the Hub owner (may edit bot access, folders, devices, repos). */
+  /** The Hub owner, whose full bot list is all theirs. */
   owner?: boolean;
+  /** The signed-in user, who may edit access, folders, devices and repos of their own bots. */
+  userId?: UserId | undefined;
   /** The caller's own non-revoked devices (for folder mounting and device access). */
   devices?: readonly Device[];
   /** Optional bot id to expand initially (for tests). */
@@ -247,6 +250,7 @@ export function SecurityApprovalsSection(
   return (
     <SecurityApprovalsPanel
       {...props}
+      userId={user?.id}
       devices={devices.filter(
         (d) => d.userId === user?.id && d.revokedAt === undefined,
       )}
@@ -257,6 +261,7 @@ export function SecurityApprovalsSection(
 export function SecurityApprovalsPanel({
   client,
   owner = false,
+  userId,
   devices = [],
   initialExpandedBotId,
 }: SecurityApprovalsPanelProps) {
@@ -355,8 +360,13 @@ export function SecurityApprovalsPanel({
   }, [openRequested]);
 
   const fullBotById = useMemo(
-    () => new Map((fullBots ?? []).map((b) => [b.id, b] as const)),
-    [fullBots],
+    () =>
+      new Map(
+        (fullBots ?? [])
+          .filter((b) => userId === undefined || b.userId === userId)
+          .map((b) => [b.id, b] as const),
+      ),
+    [fullBots, userId],
   );
 
   const failed = (e: unknown) => {
@@ -491,7 +501,9 @@ export function SecurityApprovalsPanel({
   }
 
   const canManageBots =
-    owner && Boolean(client.botUpdate) && fullBots !== undefined;
+    (owner || userId !== undefined) &&
+    Boolean(client.botUpdate) &&
+    fullBots !== undefined;
   const fullAccess = settings.bots.filter((b) => b.sandboxMode === "host");
   const boxedIn = settings.bots.filter((b) => b.sandboxMode !== "host");
 

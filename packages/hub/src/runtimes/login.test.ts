@@ -189,7 +189,7 @@ test("the Claude Code login relays only the sign-in URL and the paste prompt; th
     url: URL,
     paste: true,
   });
-  login.submit("claude-code", CODE);
+  login.submit("claude-code", CODE, "default", OWNER);
   expect(await until("signed-in")).toEqual({
     attemptId: expect.any(String),
     runtimeId: "claude-code",
@@ -236,7 +236,7 @@ test("the login runs under the Hub's own CLAUDE_CONFIG_DIR with the child-env al
   );
   expect(env).not.toContain("hub-secret");
   expect(env).not.toContain(join(root, "home"));
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
 });
 
 test("a wrong pasted code fails the login and nothing is signed in", async () => {
@@ -244,7 +244,7 @@ test("a wrong pasted code fails the login and nothing is signed in", async () =>
   await knobs(bin, { ACCOUNT: "owner@example.com" });
   await login.start(OWNER, "claude-code");
   await until("url");
-  login.submit("claude-code", "wrong-code-0000");
+  login.submit("claude-code", "wrong-code-0000", "default", OWNER);
   expect(await until("failed")).toEqual({
     attemptId: expect.any(String),
     runtimeId: "claude-code",
@@ -258,7 +258,7 @@ test("an account on the acct2 deny list is signed out again and reported refused
   await knobs(bin, { ACCOUNT: "Work@corp.example" });
   await login.start(OWNER, "claude-code");
   await until("url");
-  login.submit("claude-code", CODE);
+  login.submit("claude-code", CODE, "default", OWNER);
   expect(await until("refused")).toEqual({
     attemptId: expect.any(String),
     runtimeId: "claude-code",
@@ -287,9 +287,11 @@ test("a login nobody finishes is killed at the timeout and reported timed-out", 
   });
   expect(await killed(root)).toBe(true);
   // The slot is free again, and the killed child can't be written to.
-  expect(() => login.submit("claude-code", CODE)).toThrow(RpcError);
+  expect(() => login.submit("claude-code", CODE, "default", OWNER)).toThrow(
+    RpcError,
+  );
   await login.start(OWNER, "claude-code");
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
 });
 
 test("cancel kills the recorded child, frees the slot, and a second start while one runs is refused", async () => {
@@ -303,7 +305,7 @@ test("cancel kills the recorded child, frees the slot, and a second start while 
   } catch (e) {
     expect((e as RpcError).code).toBe(ErrorCode.Conflict);
   }
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
   expect(events.at(-1)).toEqual({
     attemptId: expect.any(String),
     runtimeId: "claude-code",
@@ -312,7 +314,9 @@ test("cancel kills the recorded child, frees the slot, and a second start while 
   expect(await killed(root)).toBe(true);
   // Killed, not left running: no later event, and nothing to submit to.
   expect(events.at(-1)?.state).toBe("cancelled");
-  expect(() => login.submit("claude-code", CODE)).toThrow(RpcError);
+  expect(() => login.submit("claude-code", CODE, "default", OWNER)).toThrow(
+    RpcError,
+  );
 });
 
 test("a flow configured as parked is refused before anything is spawned", async () => {
@@ -342,7 +346,7 @@ test("Codex's sign-in is open since DF-36 and runs in the Hub's own CODEX_HOME, 
   expect((await readFile(join(home, "seen"), "utf8")).trim()).toBe(
     `${home}|${home}|none|none`,
   );
-  login.cancel("codex");
+  login.cancel("codex", "default", OWNER);
 });
 
 test("only the code after Codex's one-time-code line is relayed, never another code-like word it prints", async () => {
@@ -356,7 +360,7 @@ test("only the code after Codex's one-time-code line is relayed, never another c
   );
   await login.start(OWNER, "codex");
   expect((await until("code"))?.deviceCode).toBe("ABCD-12345");
-  login.cancel("codex");
+  login.cancel("codex", "default", OWNER);
 });
 
 test("a Codex sign-in nobody finishes is killed at the timeout and reported timed-out", async () => {
@@ -379,7 +383,7 @@ test("the device-code flow relays the link and the one-time code, with nothing t
     url: "https://auth.openai.com/codex/device",
     deviceCode: "ABCD-12345",
   });
-  login.cancel("codex");
+  login.cancel("codex", "default", OWNER);
 });
 
 test("OB-11: Grok's device-code sign-in relays its x.ai link and the code it asks to confirm", async () => {
@@ -392,7 +396,7 @@ test("OB-11: Grok's device-code sign-in relays its x.ai link and the code it ask
     url: "https://accounts.x.ai/oauth2/device?user_code=BF9Z-CAS6",
     deviceCode: "BF9Z-CAS6",
   });
-  login.cancel("grok");
+  login.cancel("grok", "default", OWNER);
 });
 
 test("OB-12: OpenCode has no sign-in to start (its free models need no account), and nothing is spawned", async () => {
@@ -442,7 +446,7 @@ esac
     state: "waiting",
     paste: true,
   });
-  login.submit("commandcode", "cc-secret-key-123");
+  login.submit("commandcode", "cc-secret-key-123", "default", OWNER);
   expect(await until("signed-in")).toMatchObject({
     runtimeId: "commandcode",
     state: "signed-in",
@@ -550,12 +554,16 @@ if (cmd === "login") {
   });
 
   // Invalid keys with whitespace-only or control chars are rejected upfront.
-  expect(() => login.submit("commandcode", "   ")).toThrow(RpcError);
-  expect(() => login.submit("commandcode", "bad\nkey")).toThrow(RpcError);
+  expect(() => login.submit("commandcode", "   ", "default", OWNER)).toThrow(
+    RpcError,
+  );
+  expect(() =>
+    login.submit("commandcode", "bad\nkey", "default", OWNER),
+  ).toThrow(RpcError);
 
   // Submitting an invalid key surfaces a fixed Hub-authored error (no raw CLI text).
   const beforeSubmit = events.length;
-  login.submit("commandcode", "bad_key_raw_token");
+  login.submit("commandcode", "bad_key_raw_token", "default", OWNER);
   const withErr = await (async () => {
     for (let i = 0; i < 400; i++) {
       const hit = events.slice(beforeSubmit).find((e) => e.error);
@@ -570,7 +578,7 @@ if (cmd === "login") {
   expect(withErr.error).not.toContain("raw_secret_marker");
 
   // Retry clears stale error immediately, clears Ink input via Ctrl+U, and completes sign-in.
-  login.submit("commandcode", "  user_good_key_456 ");
+  login.submit("commandcode", "  user_good_key_456 ", "default", OWNER);
   expect(events.at(-1)?.error).toBeUndefined();
   expect(await until("signed-in")).toEqual({
     attemptId: expect.any(String),
@@ -613,7 +621,7 @@ test("DF-50: Sign out runs the CLI's own sign-out under the Hub's config dir, an
   await expect(login.signOut("claude-code")).rejects.toMatchObject({
     code: ErrorCode.Conflict,
   });
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
   await rm(join(bin, "claude"));
   await expect(login.signOut("claude-code")).rejects.toMatchObject({
     code: ErrorCode.Conflict,
@@ -627,7 +635,7 @@ test("OB-58: a finished sign-in drops the cached scan, so the picker's next read
   expect(await claudeRow(scan)).toMatchObject({ signIn: "signed-out" });
   await login.start(OWNER, "claude-code");
   await until("url");
-  login.submit("claude-code", CODE);
+  login.submit("claude-code", CODE, "default", OWNER);
   await until("signed-in");
   expect(await claudeRow(scan)).toMatchObject({
     signIn: "signed-in",
@@ -640,7 +648,7 @@ test("OB-58: a sign-out drops the cached scan too", async () => {
   await knobs(bin, { ACCOUNT: "owner@example.com" });
   await login.start(OWNER, "claude-code");
   await until("url");
-  login.submit("claude-code", CODE);
+  login.submit("claude-code", CODE, "default", OWNER);
   await until("signed-in");
   expect(await claudeRow(scan)).toMatchObject({ signIn: "signed-in" });
   await login.signOut("claude-code");
@@ -705,7 +713,7 @@ test("Claude Code 2.1.348: its OSC 8 hyperlinked, colored link is relayed with t
     url: URL_348,
     paste: true,
   });
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
   const sent = JSON.stringify(events);
   for (const absent of [LEAK, "Opening", "browser", "\u001b"])
     expect(sent).not.toContain(absent);
@@ -732,7 +740,7 @@ test("an OSC 8 hyperlink whose visible text is not a URL still relays its allow-
     url: target,
     paste: true,
   });
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
   expect(JSON.stringify(events)).not.toContain("evil.example");
 });
 
@@ -744,7 +752,7 @@ test("active() is the owner's running sign-in only, and nothing once it ends", a
   const waiting = await until("url");
   expect(login.active(OWNER)).toEqual(waiting);
   expect(login.active("user_other" as UserId)).toBeUndefined();
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
   expect(login.active(OWNER)).toBeUndefined();
 });
 
@@ -784,7 +792,7 @@ test("replace stops the owner's running sign-in (killing its CLI) and starts the
     deviceCode: "ABCD-12345",
   });
   expect(login.active(OWNER)?.runtimeId).toBe("codex");
-  login.cancel("codex");
+  login.cancel("codex", "default", OWNER);
 });
 
 test("replace never cancels the running sign-in for an invalid target, and never another user's sign-in", async () => {
@@ -811,10 +819,17 @@ test("replace never cancels the running sign-in for an invalid target, and never
     ).rejects.toMatchObject({ code: ErrorCode.Conflict });
   await expect(
     login.start(OTHER, "antigravity", "a-second", { replace: true }),
-  ).rejects.toMatchObject({ code: ErrorCode.Conflict });
+  ).rejects.toMatchObject({ code: ErrorCode.NotFound });
+  expect(login.active(OTHER)?.state).toBe("waiting");
+  // Another user can neither answer nor stop it, even naming the right account.
+  expect(() => login.submit("claude-code", CODE, "default", OWNER)).toThrow(
+    RpcError,
+  );
+  login.cancel("claude-code", "default", OWNER);
   expect(login.active(OTHER)?.state).toBe("waiting");
   expect(events.some((e) => e.state === "cancelled")).toBe(false);
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OTHER);
+  expect(login.active(OTHER)).toBeUndefined();
 });
 
 test("a start cancelled while scanning publishes its own cancellation and cannot reclaim the slot", async () => {
@@ -840,7 +855,7 @@ test("a start cancelled while scanning publishes its own cancellation and cannot
   await expect(
     login.start(OWNER, "codex", "default", { replace: true }),
   ).rejects.toMatchObject({ code: ErrorCode.Conflict });
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
   expect(login.hasActive()).toBe(false);
   const next = await login.start(OWNER, "codex");
   gate.resolve([
@@ -863,7 +878,7 @@ test("a start cancelled while scanning publishes its own cancellation and cannot
   await expect(
     readFile(join(root, "data", "runtimes", "claude-code", "home", "pid")),
   ).rejects.toThrow();
-  login.cancel("codex");
+  login.cancel("codex", "default", OWNER);
 });
 
 test("every view of an attempt carries its attemptId: start's answer, active() and its events, and a replacement is a new attempt", async () => {
@@ -889,7 +904,7 @@ test("every view of an attempt carries its attemptId: start's answer, active() a
   });
   for (const e of after.slice(1)) expect(e.attemptId).toBe(second);
   expect(login.active(OWNER)?.attemptId).toBe(second);
-  login.cancel("codex");
+  login.cancel("codex", "default", OWNER);
   expect(events.at(-1)).toEqual({
     runtimeId: "codex",
     state: "cancelled",
@@ -950,13 +965,13 @@ test("a replacement whose target is missing, too old or can't be prepared leaves
   unharmed();
 
   // Nothing was left holding the slot: once the real sign-in ends, a new one starts.
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
   expect(login.active(OWNER)).toBeUndefined();
   expect(login.hasActive()).toBe(false);
   await rm(join(root, "data", "runtimes", "codex", "home"));
   await login.start(OWNER, "codex");
   await until("code");
-  login.cancel("codex");
+  login.cancel("codex", "default", OWNER);
 });
 
 test("a start whose preparation throws leaves no phantom sign-in behind", async () => {
@@ -982,7 +997,7 @@ test("a start whose preparation throws leaves no phantom sign-in behind", async 
   await rm(join(root, "data", "runtimes", "codex", "home"));
   await login.start(OWNER, "codex");
   await until("code");
-  login.cancel("codex");
+  login.cancel("codex", "default", OWNER);
 });
 
 test("a preparation failure closes the starting view already returned to another device", async () => {
@@ -1026,5 +1041,5 @@ test("malformed OSC 8 and visible URLs with embedded controls are never relayed"
     paste: true,
   });
   expect(events.some((e) => e.url)).toBe(false);
-  login.cancel("claude-code");
+  login.cancel("claude-code", "default", OWNER);
 });

@@ -18,6 +18,10 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { AttachmentStore } from "../attachments/store.ts";
+import {
+  type InheritedDeviceScope,
+  inheritedDevice,
+} from "../bots/inherited-devices.ts";
 import { CLOSE, type NodeConnection } from "../connection.ts";
 import { type Logger, silentLogger } from "../log.ts";
 import type { DevicesRepo } from "../storage/devices.ts";
@@ -34,6 +38,12 @@ export interface ToolCallRequest {
   args: Record<string, unknown>;
   risk: Risk;
   botId?: BotId | undefined;
+  /**
+   * Multi-user S3: the Hub-verified devices this call may reach only because `botId` is a
+   * bot shared with `userId` that inherits them from its owner. Calls to them must run
+   * confined (a sandbox rewrite), never with sudo and never on a desktop box.
+   */
+  inherited?: InheritedDeviceScope | undefined;
   timeoutMs?: number | undefined;
   onProgress?: ((progress: ToolProgress) => void | Promise<void>) | undefined;
   signal?: AbortSignal | undefined;
@@ -406,7 +416,15 @@ export function createToolRouter(
     if (req.signal?.aborted) throw new ToolRouteError("cancelled");
     if (req.allowedDevices !== "all" && !req.allowedDevices.includes(target))
       throw new ToolRouteError("device_not_found");
-    const device = devices.getAccessible(req.userId, target);
+    const accessible = devices.getAccessible(req.userId, target);
+    const inherited =
+      accessible === null &&
+      req.inherited !== undefined &&
+      req.botId !== undefined &&
+      req.inherited.botId === req.botId
+        ? inheritedDevice(devices, req.userId, req.inherited, target)
+        : null;
+    const device = accessible ?? inherited;
     if (!device) throw new ToolRouteError("device_not_found");
     const node = registry.get(target);
     if (!node) throw new ToolRouteError("device_offline");
@@ -421,7 +439,7 @@ export function createToolRouter(
       throw new ToolRouteError("unknown_tool");
     if (drivesDesktopBox(tool, args) && req.userId !== device.userId)
       throw new ToolRouteError("desktop_owner_only");
-    return { device, node };
+    return { device, node, inherited: inherited !== null };
   };
 
   const parseParams = (raw: unknown) => {
@@ -484,6 +502,12 @@ export function createToolRouter(
         const again = resolveTarget(req, target, params.tool, params.args);
         if (again.device.userId !== first.device.userId)
           throw new ToolRouteError("device_not_found");
+        // S3: an inherited device is only ever reached inside the shared bot's sandbox.
+        if (
+          (first.inherited || again.inherited) &&
+          params.sandbox === undefined
+        )
+          throw new ToolRouteError("sandbox_confined");
         if (pending.has(params.callId) || completed.has(params.callId))
           throw new ToolRouteError("invalid_request");
         node = again.node;

@@ -128,6 +128,7 @@ export function ChatTab({
   onOpenTasks,
   onOpenTask,
   onOpenWiki,
+  onOpenRooms,
 }: {
   initialTraceRunId: string | undefined;
   initialBots: readonly Bot[] | undefined;
@@ -160,6 +161,8 @@ export function ChatTab({
   onOpenTask?: ((taskId: TaskId) => void) | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
+  /** Multi-user Rooms: its button in the bar's foot. */
+  onOpenRooms?: (() => void) | undefined;
 }) {
   const client = useHubClient();
   const nav = useNav();
@@ -180,6 +183,7 @@ export function ChatTab({
   const isOwner = currentUser?.role === "owner";
   const routinesOn = useFeature("routines");
   const projectsOn = useFeature("projects");
+  const sharingOn = useFeature("sharing");
   // OB-66: a deleted bot and its chats are gone, and an expired topic is deleted, so the
   // live set is everything the sidebar can show. Card-run conversations are archived and
   // never chats.
@@ -1255,6 +1259,7 @@ export function ChatTab({
             taskNeedsAttention={taskNeedsAttention}
             auth={auth}
             onOpenWiki={onOpenWiki}
+            onOpenRooms={sharingOn ? onOpenRooms : undefined}
             onOpenRoutines={onOpenRoutines}
             onOpenTasks={onOpenTasks}
             onOpenSettings={onOpenSettings}

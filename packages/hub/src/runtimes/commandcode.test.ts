@@ -320,7 +320,7 @@ describe("OB-29 Command Code adapter", () => {
     const shared = await setup();
     await expect(
       shared.adapter.openSession(shared.spec(undefined, { ownerOnly: false })),
-    ).rejects.toThrow("only the Hub owner's own bots");
+    ).rejects.toThrow("only its account owner's own bots");
     const bare = await setup({}, { bwrap: async () => undefined });
     const session = await bare.adapter.openSession(bare.spec());
     await collect(session.turn({ text: "x" }, new AbortController().signal));

@@ -111,6 +111,7 @@ export class TurnState {
   #subagentsStarted = 0;
   #delegating = 0;
   #handoffStarted = false;
+  #readActorWiki = false;
   #computerUseUsage: ComputerUseUsage | undefined;
   readonly #displaySizes = new Map<string, LogicalDisplaySize>();
   readonly #decisions: Record<CallDecision, number> = {
@@ -144,6 +145,12 @@ export class TurnState {
   }
   get externalTaint(): boolean {
     return this.#externalTaint;
+  }
+  get readActorWiki(): boolean {
+    return this.#readActorWiki;
+  }
+  markReadActorWiki(): void {
+    this.#readActorWiki = true;
   }
   get taintSources(): TrustSource[] {
     return [...this.#taint];

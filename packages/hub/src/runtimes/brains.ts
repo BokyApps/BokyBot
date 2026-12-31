@@ -10,6 +10,7 @@ import {
   isApprovalChatModel,
   isDecisionModel,
   ManagedRuntimeId,
+  makeBrainBudget,
   modelEnabled,
   normalizeBrain,
   RpcError,
@@ -18,6 +19,12 @@ import {
 import type { ConnectionHandler } from "../handler.ts";
 import { checkModel } from "../providers/manage.ts";
 import type { Storage } from "../storage/index.ts";
+import {
+  assertEnabledUser,
+  harnessesForUser,
+  isEnabledHubOwner,
+  ownsAccount,
+} from "./account-access.ts";
 import { assertOwner } from "./stdio-rpc.ts";
 import type { RuntimeAdapter } from "./types.ts";
 
@@ -46,7 +53,8 @@ export interface BrainHandlerOptions {
     | "providers"
     | "runtimeSettings"
     | "runtimeAccounts"
-  >;
+  > &
+    Partial<Pick<Storage, "brainShares">>;
   scan: () => Promise<HarnessView[]>;
   adapter: (
     id: ManagedRuntimeId,
@@ -115,6 +123,42 @@ export function createBrains(options: BrainHandlerOptions): {
   };
   const owner = (userId: UserId) =>
     assertOwner(storage.users, userId, RpcError, ErrorCode.Forbidden);
+
+  /**
+   * Subscription brains shared with `userId`. Members see their own signed-in harnesses via
+   * `harnessBrains(userId)`; shared harnesses appear read-only unless backed by the user's own sign-in.
+   */
+  const sharedHarnessBrains = (userId: UserId): BrainView[] =>
+    (storage.brainShares?.received(userId) ?? []).flatMap((share) => {
+      const [kind, runtime, ...account] = share.brainId.split(":");
+      const id = ManagedRuntimeId.safeParse(runtime);
+      if (kind !== "harness" || !id.success) return [];
+      return [
+        {
+          id: share.brainId,
+          ref: {
+            kind: "harness" as const,
+            runtimeId: id.data,
+            accountId: account.join(":"),
+          },
+          label: NAMES[id.data],
+          ready: false,
+          reason: "Shared subscriptions can't run on members' own bots yet",
+          models: [],
+          sharedBy: {
+            ownerName:
+              storage.users.get(share.ownerUserId)?.displayName ??
+              "Another member",
+            budget: makeBrainBudget({
+              dailyLimitUsd: null,
+              monthlyLimitUsd: null,
+              dailySpentUsd: 0,
+              monthlySpentUsd: 0,
+            }),
+          },
+        },
+      ];
+    });
 
   const audit = (
     userId: UserId,
@@ -229,10 +273,13 @@ export function createBrains(options: BrainHandlerOptions): {
       accountId: string;
       reason: string | undefined;
     }[] = [];
-    for (const h of await scanCached()) {
+    const mine = harnessesForUser(storage, userId, await scanCached());
+    const hubOwner = isEnabledHubOwner(storage, userId);
+    for (const h of mine) {
       const id = ManagedRuntimeId.safeParse(h.id);
       if (!id.success || h.adapter !== "ready") continue;
       const enabled = storage.runtimeSettings.enabled(id.data);
+      if (!enabled && !hubOwner) continue;
       const accounts = h.accounts ?? [
         {
           id: "default",
@@ -309,7 +356,8 @@ export function createBrains(options: BrainHandlerOptions): {
       const id = ManagedRuntimeId.safeParse(brain.runtimeId);
       if (!id.success)
         throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
-      const row = (await scanCached()).find((h) => h.id === id.data);
+      const mine = harnessesForUser(storage, userId, await scanCached());
+      const row = mine.find((h) => h.id === id.data);
       if (
         row?.adapter !== "ready" ||
         (row.accounts
@@ -344,10 +392,16 @@ export function createBrains(options: BrainHandlerOptions): {
     userId: UserId,
     includeModels: boolean,
   ): Promise<BrainList> => {
-    const [harnesses, apis] = await Promise.all([
+    const [ownHarnesses, apis] = await Promise.all([
       harnessBrains(userId, includeModels),
       options.apiBrains(userId),
     ]);
+    const sharedHarnesses = sharedHarnessBrains(userId);
+    const seen = new Set(ownHarnesses.map((b) => b.id));
+    const harnesses = [
+      ...ownHarnesses,
+      ...sharedHarnesses.filter((b) => !seen.has(b.id)),
+    ];
     return { brains: [...harnesses, ...apis].slice(0, 64) };
   };
 
@@ -355,7 +409,7 @@ export function createBrains(options: BrainHandlerOptions): {
     client: {
       methods: {
         "brain.list": async (conn) => {
-          owner(conn.identity.userId);
+          assertEnabledUser(storage, conn.identity.userId);
           return listWith(conn.identity.userId, true);
         },
         "brain.approval.get": (conn) => {
@@ -502,7 +556,7 @@ export function createBrains(options: BrainHandlerOptions): {
           if (sent && sent.kind !== "api" && sent.runtimeId === "antigravity")
             throw new RpcError(
               ErrorCode.InvalidParams,
-              "backup brain: Antigravity can't be a backup brain; it runs only as a primary brain for the Hub owner",
+              "backup brain: Antigravity can't be a backup brain; it runs only as a primary brain",
             );
           const brain = sent === null ? null : await validBrain(userId, sent);
           if (
@@ -560,10 +614,7 @@ export function createBrains(options: BrainHandlerOptions): {
             const parsed = ManagedRuntimeId.safeParse(brain.runtimeId);
             if (!parsed.success)
               throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
-            if (
-              brain.accountId !== "default" &&
-              !storage.runtimeAccounts.get(parsed.data, brain.accountId)
-            )
+            if (!ownsAccount(storage, userId, parsed.data, brain.accountId))
               throw new RpcError(ErrorCode.NotFound, "account not found");
             id = `harness:${parsed.data}:${brain.accountId}`;
             normalized = {
@@ -596,10 +647,7 @@ export function createBrains(options: BrainHandlerOptions): {
             const parsed = ManagedRuntimeId.safeParse(brain.runtimeId);
             if (!parsed.success)
               throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
-            if (
-              brain.accountId !== "default" &&
-              !storage.runtimeAccounts.get(parsed.data, brain.accountId)
-            )
+            if (!ownsAccount(storage, userId, parsed.data, brain.accountId))
               throw new RpcError(ErrorCode.NotFound, "account not found");
             id = `harness:${parsed.data}:${brain.accountId}`;
             normalized = {
@@ -648,12 +696,15 @@ export function createBrains(options: BrainHandlerOptions): {
     },
   };
   const cachedList = (userId: UserId): BrainView[] => {
+    const apis = options.cachedApiBrains?.(userId) ?? [];
     const used = assignedHarnessBrains(userId);
     const harnesses: BrainView[] = [];
-    for (const h of lastScan) {
+    const hubOwner = isEnabledHubOwner(storage, userId);
+    for (const h of harnessesForUser(storage, userId, lastScan)) {
       const id = ManagedRuntimeId.safeParse(h.id);
       if (!id.success || h.adapter !== "ready") continue;
       const enabled = storage.runtimeSettings.enabled(id.data);
+      if (!enabled && !hubOwner) continue;
       const accounts = h.accounts ?? [
         {
           id: "default",
@@ -708,8 +759,11 @@ export function createBrains(options: BrainHandlerOptions): {
         });
       }
     }
-    const apis = options.cachedApiBrains?.(userId) ?? [];
-    return [...harnesses, ...apis].slice(0, 64);
+    const seen = new Set(harnesses.map((b) => b.id));
+    const sharedHarnesses = sharedHarnessBrains(userId).filter(
+      (b) => !seen.has(b.id),
+    );
+    return [...harnesses, ...sharedHarnesses, ...apis].slice(0, 64);
   };
 
   return {

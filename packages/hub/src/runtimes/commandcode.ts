@@ -75,7 +75,8 @@ export interface CommandcodeRuntimeOptions {
   detect(): Promise<RuntimeInstall>;
   accountExists?(accountId: string): boolean;
   enabled(): boolean;
-  ownerOnly(botId: BotId): boolean;
+  /** The bot's owner is the user who owns this account. */
+  ownerOnly(botId: BotId, accountId?: string): boolean;
   logger: Pick<Logger, "warn">;
   run?: typeof run;
   spawn?: CommandcodeSpawn;
@@ -374,7 +375,7 @@ async function lockAccount(home: string): Promise<() => void> {
   };
 }
 
-const defaultSpawn: CommandcodeSpawn = (argv, options) => {
+export const commandcodeSpawn: CommandcodeSpawn = (argv, options) => {
   const child = Bun.spawn(argv, {
     env: options.env,
     cwd: options.cwd,
@@ -444,7 +445,7 @@ export function commandcodeWindows(
 export function commandcodeRuntime(
   options: CommandcodeRuntimeOptions,
 ): RuntimeAdapter {
-  const spawn = options.spawn ?? defaultSpawn;
+  const spawn = options.spawn ?? commandcodeSpawn;
   const runCli = options.run ?? run;
   const env = (accountId: string) =>
     harnessEnv(options.dataDir, options.env, "commandcode", accountId);
@@ -578,7 +579,7 @@ export function commandcodeRuntime(
         "--skip-onboarding",
         "--no-auto-update",
         "--no-skills",
-        "--yolo",
+        ...(spec.disableNativeTools === true ? [] : ["--yolo"]),
         ...(model ? ["-m", model] : []),
         ...(cliEffort ? ["--effort", cliEffort] : []),
         ...(resumeId ? ["--resume", resumeId] : []),

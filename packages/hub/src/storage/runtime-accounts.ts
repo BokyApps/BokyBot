@@ -1,9 +1,15 @@
 import type { Database } from "bun:sqlite";
-import type { BrainAccountId, ManagedRuntimeId } from "@bokybot/protocol";
+import type {
+  BrainAccountId,
+  ManagedRuntimeId,
+  UserId,
+} from "@bokybot/protocol";
 
 export interface RuntimeAccount {
   id: BrainAccountId;
   runtimeId: ManagedRuntimeId;
+  /** Who signed in to this account. `null` is a legacy or `default` row: the Hub owner's. */
+  ownerUserId: UserId | null;
   label: string;
   email: string | null;
   createdAt: number;
@@ -11,11 +17,26 @@ export interface RuntimeAccount {
 
 export function runtimeAccountsRepo(db: Database) {
   const qList = db.query<RuntimeAccount, [string]>(
-    `SELECT id, runtime_id AS runtimeId, label, email, created_at AS createdAt
+    `SELECT id, runtime_id AS runtimeId, owner_user_id AS ownerUserId, label, email,
+            created_at AS createdAt
      FROM runtime_accounts WHERE runtime_id = ? ORDER BY id = 'default' DESC, created_at, id`,
   );
-  const qAdd = db.query<void, [string, string, number]>(
-    "INSERT INTO runtime_accounts (runtime_id, id, created_at) VALUES (?, ?, ?)",
+  const qListForOwner = db.query<RuntimeAccount, [string, string]>(
+    `SELECT id, runtime_id AS runtimeId, owner_user_id AS ownerUserId, label, email,
+            created_at AS createdAt
+     FROM runtime_accounts
+     WHERE runtime_id = ? AND (owner_user_id IS NULL OR owner_user_id = ?)
+     ORDER BY id = 'default' DESC, created_at, id`,
+  );
+  const qListForMember = db.query<RuntimeAccount, [string, string]>(
+    `SELECT id, runtime_id AS runtimeId, owner_user_id AS ownerUserId, label, email,
+            created_at AS createdAt
+     FROM runtime_accounts
+     WHERE runtime_id = ? AND owner_user_id = ? AND id <> 'default'
+     ORDER BY created_at, id`,
+  );
+  const qAdd = db.query<void, [string, string, number, string | null]>(
+    "INSERT INTO runtime_accounts (runtime_id, id, created_at, owner_user_id) VALUES (?, ?, ?, ?)",
   );
   const qEnsure = db.query<void, [string, number]>(
     "INSERT OR IGNORE INTO runtime_accounts (runtime_id, id, created_at) VALUES (?, 'default', ?)",
@@ -34,12 +55,34 @@ export function runtimeAccountsRepo(db: Database) {
   );
 
   const list = (runtimeId: ManagedRuntimeId) => qList.all(runtimeId);
+  const listForUser = (
+    runtimeId: ManagedRuntimeId,
+    userId: UserId,
+    isHubOwner: boolean,
+  ) =>
+    isHubOwner
+      ? qListForOwner.all(runtimeId, userId)
+      : qListForMember.all(runtimeId, userId);
   return {
+    /** Every user's accounts. Only for Hub-internal work; never return it to a client. */
     list,
     get: (runtimeId: ManagedRuntimeId, id: BrainAccountId) =>
       list(runtimeId).find((a) => a.id === id),
-    add(runtimeId: ManagedRuntimeId, id: BrainAccountId, at: number) {
-      qAdd.run(runtimeId, id, at);
+    /** The accounts `userId` owns. Rows without an owner are the Hub owner's alone. */
+    listForUser,
+    getForUser: (
+      runtimeId: ManagedRuntimeId,
+      id: BrainAccountId,
+      userId: UserId,
+      isHubOwner: boolean,
+    ) => listForUser(runtimeId, userId, isHubOwner).find((a) => a.id === id),
+    add(
+      runtimeId: ManagedRuntimeId,
+      id: BrainAccountId,
+      at: number,
+      ownerUserId?: UserId | null,
+    ) {
+      qAdd.run(runtimeId, id, at, ownerUserId ?? null);
     },
     ensureDefault(runtimeId: ManagedRuntimeId, at: number) {
       qEnsure.run(runtimeId, at);

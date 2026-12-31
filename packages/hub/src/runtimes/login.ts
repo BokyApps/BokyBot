@@ -11,6 +11,7 @@ import {
 } from "@bokybot/protocol";
 import type { Logger } from "../log.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
+import type { AccountIsolation } from "./account-isolation.ts";
 import {
   type AntigravityAuthorizationUrl,
   antigravityEnv,
@@ -21,6 +22,7 @@ import {
 import { clearAntigravityAuth } from "./antigravity-paths.ts";
 import { harnessEnv, run } from "./scan.ts";
 import { killProcessGroup } from "./stdio-rpc.ts";
+import { RuntimeRefused } from "./types.ts";
 
 interface LoginFlow {
   args: readonly string[];
@@ -133,11 +135,13 @@ export interface RuntimeLoginOptions {
     id: ManagedRuntimeId,
     accountId: string,
     email: string | null,
+    userId: UserId,
   ): Promise<void>;
   publish(userId: UserId, login: RuntimeLogin): void;
   logger: Logger;
   timeoutMs?: number;
   parked?: readonly ManagedRuntimeId[];
+  isolation?: AccountIsolation;
 }
 
 interface Running {
@@ -166,18 +170,24 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     accountDirs(options.dataDir, id, accountId);
     if (options.accountExists && !options.accountExists(id, accountId))
       throw new RpcError(ErrorCode.NotFound, "account not found");
-    if (accountId !== "default")
-      await checkedAccountHome(options.dataDir, id, accountId);
+    if (accountId === "default") return;
+    await checkedAccountHome(options.dataDir, id, accountId).catch(() => {
+      throw new RpcError(ErrorCode.NotFound, "account not found");
+    });
   };
-  const guardAntigravitySingleAccount = (
-    id: ManagedRuntimeId,
-    accountId: string,
-  ) => {
-    if (id === "antigravity" && accountId !== "default")
-      throw new RpcError(
-        ErrorCode.Conflict,
-        "Antigravity allows one account per Hub",
-      );
+  /** A member's CLI starts isolated or not at all. */
+  const isolated = (
+    argv: string[],
+    env: Record<string, string>,
+    cwd?: string,
+  ): string[] => {
+    try {
+      return options.isolation?.wrap(argv, env, cwd) ?? argv;
+    } catch (e) {
+      if (e instanceof RuntimeRefused)
+        throw new RpcError(ErrorCode.Conflict, e.message);
+      throw e;
+    }
   };
   const publish = (r: Running, view: RuntimeLogin) => {
     r.view = { ...view, attemptId: r.attemptId };
@@ -201,11 +211,8 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       );
       return true;
     }
-    const out = await run(
-      [path, ...flow.logout],
-      harnessEnv(options.dataDir, options.env, id, accountId),
-      10_000,
-    );
+    const env = harnessEnv(options.dataDir, options.env, id, accountId);
+    const out = await run(isolated([path, ...flow.logout], env), env, 10_000);
     if (out?.code === 0) return true;
     options.logger.warn("runtime sign-out failed", { runtimeId: id });
     return false;
@@ -256,7 +263,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       } else if (code === 0 && row && row.signIn !== "signed-out") {
         view = { runtimeId: r.id, state: "signed-in", ...account };
         await options
-          .onSignedIn?.(r.id, r.accountId, row.account ?? null)
+          .onSignedIn?.(r.id, r.accountId, row.account ?? null, r.userId)
           .catch((e: unknown) =>
             options.logger.warn("after-sign-in step failed", {
               runtimeId: r.id,
@@ -292,7 +299,6 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       createAccount?: () => Promise<void>;
     } = {},
   ): Promise<string> {
-    guardAntigravitySingleAccount(id, accountId);
     if (!startOptions.createAccount) await validate(id, accountId);
     if (parked.has(id))
       throw new RpcError(ErrorCode.Conflict, "sign-in is not available yet");
@@ -439,7 +445,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
             ...(id === "commandcode" ? { BROWSER: "false" } : {}),
           };
     try {
-      r.child = Bun.spawn([path, ...spawnArgs], {
+      r.child = Bun.spawn(isolated([path, ...spawnArgs], spawnEnv), {
         env: spawnEnv,
         terminal: { cols: 2000, rows: 24, data },
       });
@@ -449,6 +455,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
         error: e,
       });
       stop(r, "failed");
+      if (e instanceof RpcError) throw e;
       return attemptId;
     }
     const child = r.child;
@@ -461,12 +468,19 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     return attemptId;
   }
 
-  function submit(id: ManagedRuntimeId, code: string, accountId = "default") {
+  /** `userId` is whose sign-in this is: nobody can answer or stop another user's. */
+  function submit(
+    id: ManagedRuntimeId,
+    code: string,
+    accountId: string,
+    userId: UserId,
+  ) {
     const r = current;
     if (
       !r?.child?.terminal ||
       r.id !== id ||
       r.accountId !== accountId ||
+      r.userId !== userId ||
       r.done
     )
       throw new RpcError(ErrorCode.Conflict, "no sign-in is running");
@@ -537,16 +551,19 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     },
     hasActive: () => current !== null || preparing !== null,
     submit,
-    cancel(id: ManagedRuntimeId, accountId = "default") {
+    cancel(id: ManagedRuntimeId, accountId: string, userId: UserId) {
       for (const r of [preparing, current])
-        if (r?.id === id && r.accountId === accountId) stop(r, "cancelled");
+        if (r?.id === id && r.accountId === accountId && r.userId === userId)
+          stop(r, "cancelled");
     },
     async signOut(id: ManagedRuntimeId, accountId = "default") {
-      guardAntigravitySingleAccount(id, accountId);
       await validate(id, accountId);
       if (parked.has(id))
         throw new RpcError(ErrorCode.Conflict, "sign-in is not available yet");
-      if (current?.id === id || preparing?.id === id)
+      const signingIn = [current, preparing].some(
+        (r) => r?.id === id && r.accountId === accountId,
+      );
+      if (signingIn)
         throw new RpcError(ErrorCode.Conflict, "a sign-in is already running");
       const row = (await options.scan({ fresh: true })).find(
         (h) => h.id === id,

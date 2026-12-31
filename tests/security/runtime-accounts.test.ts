@@ -259,7 +259,7 @@ function setup() {
         n++
       )
         await Bun.sleep(10);
-      login.submit(id, "allow", r.accountId);
+      login.submit(id, "allow", r.accountId, owner.user.id);
       await until(r.accountId, "signed-in");
     }
     return r.accountId;
@@ -740,28 +740,56 @@ test("limited accounts wait on themselves and never rotate to another account", 
   expect(limits.until("claude-code", "a-one")).toBe(T0 + 1000);
 });
 
-test("only the owner can read or change accounts, and credential changes require a live session", async () => {
+test("a member never reads or changes the Hub owner's accounts, and credential changes require a live session", async () => {
   const h = setup();
-  for (const [method, params] of [
-    ["runtime.account.list", { runtimeId: "claude-code" }],
-    ["runtime.account.add", { runtimeId: "claude-code" }],
-    [
-      "runtime.account.rename",
-      { runtimeId: "claude-code", accountId: "default", label: "Personal" },
-    ],
-    [
-      "runtime.account.remove",
-      { runtimeId: "claude-code", accountId: "other" },
-    ],
-    ["runtime.login.start", { runtimeId: "claude-code", accountId: "default" }],
-    [
-      "runtime.login.signOut",
-      { runtimeId: "claude-code", accountId: "default" },
-    ],
+  const memberId = h.member.user.id;
+  await createAccountHome(h.dataDir, "claude-code", "a-owners");
+  h.storage.runtimeAccounts.add("claude-code", "a-owners", T0, h.owner.user.id);
+  h.invalidate();
+  expect(
+    (
+      await h.call(
+        "runtime.account.list",
+        { runtimeId: "claude-code" },
+        memberId,
+      )
+    ).accounts,
+  ).toEqual([]);
+  const scanned = JSON.stringify(await h.call("runtime.scan", {}, memberId));
+  for (const secret of ["a@example.com", "a-owners", h.dataDir])
+    expect(scanned).not.toContain(secret);
+  // Off on this Hub: a member can't turn it on by adding an account.
+  await expect(
+    h.call("runtime.account.add", { runtimeId: "claude-code" }, memberId),
+  ).rejects.toMatchObject({ code: ErrorCode.Conflict });
+  expect(h.storage.runtimeSettings.enabled("claude-code")).toBe(false);
+  for (const [accountId, code] of [
+    ["default", ErrorCode.Forbidden],
+    ["a-owners", ErrorCode.NotFound],
+    ["a-unknown", ErrorCode.NotFound],
   ] as const)
-    await expect(
-      h.call(method, params, h.member.user.id),
-    ).rejects.toMatchObject({ code: ErrorCode.Forbidden });
+    for (const method of [
+      "runtime.account.rename",
+      "runtime.login.start",
+      "runtime.login.signOut",
+    ] as const)
+      await expect(
+        h.call(
+          method,
+          { runtimeId: "claude-code", accountId, label: "Mine" },
+          memberId,
+        ),
+      ).rejects.toMatchObject({ code });
+  await expect(
+    h.call(
+      "runtime.account.remove",
+      { runtimeId: "claude-code", accountId: "a-owners", confirm: true },
+      memberId,
+    ),
+  ).rejects.toMatchObject({ code: ErrorCode.NotFound });
+  expect(
+    existsSync(accountDirs(h.dataDir, "claude-code", "a-owners").home),
+  ).toBe(true);
   const wrapped = requireRecentAuth(
     { client: { methods: h.methods } },
     { claimed: () => true, recent: () => false, trusted: () => false },
@@ -832,6 +860,7 @@ test("the versioned migration rekeys old sessions to default in a temp database 
     {
       id: "default",
       runtimeId: "claude-code",
+      ownerUserId: null,
       label: "",
       email: null,
       createdAt: T0,

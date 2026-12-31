@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type DeviceId,
+  deviceCheckCode,
   deviceRegisterSigningInput,
   exportPublicKey,
   generateSigningKeyPair,
@@ -7,7 +9,7 @@ import {
   newNonce,
   sign,
 } from "@bokybot/protocol";
-import { memoryStorage } from "../../testing/storage/testing.ts";
+import { memoryStorage, seedTenant } from "../../testing/storage/testing.ts";
 import { addressGroup, clientAddress } from "../net/client-address.ts";
 import { createPairing } from "./service.ts";
 
@@ -33,7 +35,7 @@ async function setup(maxPending: number) {
     const publicKey = await exportPublicKey(keys.publicKey);
     const nonce = newNonce();
     const nodeNonce = newNonce();
-    return pairing.register(
+    const started = await pairing.register(
       { nonce, remoteAddress: address },
       {
         publicKey,
@@ -51,6 +53,7 @@ async function setup(maxPending: number) {
         ),
       },
     );
+    return { ...started, publicKey };
   };
   const lookupMethod = pairing.handler.client?.methods?.["device.lookup"];
   if (!lookupMethod) throw new Error("no device.lookup handler");
@@ -61,8 +64,45 @@ async function setup(maxPending: number) {
         p: { userCode: string },
       ) => unknown
     )({}, { userCode: code });
-  return { pairing, register, lookup };
+  return { storage, pairing, register, lookup };
 }
+
+describe("members enrol and manage their own devices", () => {
+  test("an approved device belongs to whoever approved it, and nobody else can see, revoke or delete it", async () => {
+    const h = await setup(3);
+    const owner = seedTenant(h.storage, "owner", "owner").user.id;
+    const bob = seedTenant(h.storage, "bob").user.id;
+    const methods = h.pairing.handler.client?.methods as unknown as Record<
+      string,
+      (c: unknown, p: unknown) => Promise<Record<string, unknown>>
+    >;
+    const call = (userId: string, method: string, params: object) =>
+      methods[method]?.({ identity: { role: "client", userId } }, params);
+    const join = await h.register("198.51.100.1");
+    const approved = await call(bob, "device.approve", {
+      userCode: join.userCode,
+      checkCode: await deviceCheckCode(join.publicKey),
+      userId: owner,
+    });
+    const deviceId = approved?.deviceId as DeviceId;
+    expect(h.storage.devices.get(bob, deviceId)?.userId).toBe(bob);
+    // Being the Hub owner opens no way into a member's device.
+    expect(h.storage.devices.getAccessible(owner, deviceId)).toBeNull();
+    expect(await call(owner, "device.revoke", { deviceId })).toEqual({
+      revoked: false,
+    });
+    expect(await call(owner, "device.delete", { deviceId })).toEqual({
+      deleted: false,
+    });
+    expect(h.storage.devices.get(bob, deviceId)?.revokedAt).toBeUndefined();
+    expect(await call(bob, "device.revoke", { deviceId })).toEqual({
+      revoked: true,
+    });
+    expect(await call(bob, "device.delete", { deviceId })).toEqual({
+      deleted: true,
+    });
+  });
+});
 
 describe("join request limits (H-12 review M1)", () => {
   test("a full Hub makes room by dropping the oldest request nobody opened, never one a user is looking at", async () => {
