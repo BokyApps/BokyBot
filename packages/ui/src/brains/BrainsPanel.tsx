@@ -9,8 +9,9 @@
  * (`ApiBrains`), so every action is moved, not copied. Nothing here picks or signs in a brain
  * by itself: every account and key comes from a click.
  *
- * A member gets the same page for their own harness accounts only. API brains, installs, the
- * on/off switches and the Hub-wide Approval, Computer Use and backup brains stay with the owner.
+ * A member gets the same page for their own harness accounts, their own API brains,
+ * brain sharing, spend breakdown, and brains shared with them. Installs, the on/off
+ * switches and the Hub-wide Approval, Computer Use and backup brains stay with the owner.
  */
 import type { HubClient } from "@bokybot/client";
 import {
@@ -115,6 +116,7 @@ export function BrainsPanel({
   initialApprovalBrain = null,
   initialComputerUseBrain = null,
   initialBackupBrain = null,
+  initialReceived,
   initialSpend,
 }: {
   client: HubClient;
@@ -134,6 +136,7 @@ export function BrainsPanel({
   initialApprovalBrain?: BotBrain | null;
   initialComputerUseBrain?: BotBrain | null;
   initialBackupBrain?: BotBrain | null;
+  initialReceived?: readonly BrainView[];
   initialSpend?: BrainSpendSummary;
 }) {
   const [data, setData] = useState<BrainPage | undefined>(
@@ -149,7 +152,7 @@ export function BrainsPanel({
           extraModels: {},
           uses: [],
           presetRefs: {},
-          received: [],
+          received: initialReceived ? [...initialReceived] : [],
         }
       : undefined,
   );

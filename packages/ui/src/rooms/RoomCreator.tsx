@@ -202,7 +202,7 @@ export function RoomCreator({
                 <button
                   type="button"
                   aria-label={`Remove ${displayName(member.name)}`}
-                  className="px-1 text-muted hover:text-fg"
+                  className="-my-1.5 -mr-2 flex min-h-11 min-w-11 items-center justify-center rounded-full text-muted hover:text-fg"
                   onClick={() =>
                     setInvited((prev) =>
                       prev.filter((m) => m.userId !== member.userId),

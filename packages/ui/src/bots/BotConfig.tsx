@@ -97,13 +97,6 @@ const BASE_SECTIONS: readonly { id: BotSection; title: string }[] = [
   { id: "avatar", title: "Avatar" },
 ];
 
-/** What a member may set on their own private bot; the rest is the Hub owner's. */
-const MEMBER_SECTIONS: ReadonlySet<BotSection> = new Set([
-  "instructions",
-  "brain",
-  "avatar",
-]);
-
 /**
  * OB-41b: the protocol now carries `personality` and `backupBrain`, so the slots OB-40 left
  * are wired. The tool catalogue feeds the "Other tools" checklist: every tool a bot may
@@ -163,7 +156,7 @@ export interface BotPatch {
 
 export interface BotConfigProps {
   busy: boolean;
-  /** The caller is the Hub owner: the only one who may share a bot or pick its skills. */
+  /** The caller is the Hub owner (controls Hub-wide skill picking; any bot owner may share their own bot). */
   owner: boolean;
   /** Absent for a new bot. */
   bot?: Bot | undefined;

@@ -183,6 +183,7 @@ export function ChatTab({
   const isOwner = currentUser?.role === "owner";
   const routinesOn = useFeature("routines");
   const projectsOn = useFeature("projects");
+  const sharingOn = useFeature("sharing");
   // OB-66: a deleted bot and its chats are gone, and an expired topic is deleted, so the
   // live set is everything the sidebar can show. Card-run conversations are archived and
   // never chats.
@@ -1258,7 +1259,7 @@ export function ChatTab({
             taskNeedsAttention={taskNeedsAttention}
             auth={auth}
             onOpenWiki={onOpenWiki}
-            onOpenRooms={onOpenRooms}
+            onOpenRooms={sharingOn ? onOpenRooms : undefined}
             onOpenRoutines={onOpenRoutines}
             onOpenTasks={onOpenTasks}
             onOpenSettings={onOpenSettings}

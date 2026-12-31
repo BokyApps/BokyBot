@@ -41,10 +41,11 @@ export const v155MultiUserRooms: Migration = {
       ON multi_user_room_members (user_id, room_id);
 
     CREATE TABLE multi_user_room_bots (
-      room_id       TEXT NOT NULL REFERENCES multi_user_rooms (id) ON DELETE CASCADE,
-      bot_id        TEXT NOT NULL REFERENCES bots (id) ON DELETE CASCADE,
-      owner_user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-      added_at      INTEGER NOT NULL CHECK (added_at >= 0),
+      room_id            TEXT NOT NULL REFERENCES multi_user_rooms (id) ON DELETE CASCADE,
+      bot_id             TEXT NOT NULL REFERENCES bots (id) ON DELETE CASCADE,
+      owner_user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+      autonomous_consent INTEGER NOT NULL CHECK (autonomous_consent IN (0, 1)),
+      added_at           INTEGER NOT NULL CHECK (added_at >= 0),
       PRIMARY KEY (room_id, bot_id),
       FOREIGN KEY (room_id, owner_user_id)
         REFERENCES multi_user_room_members (room_id, user_id) ON DELETE CASCADE
@@ -89,5 +90,8 @@ export const v155MultiUserRooms: Migration = {
       ON multi_user_room_turns (room_id, created_at);
     CREATE INDEX idx_multi_user_room_turns_owner_pending
       ON multi_user_room_turns (target_owner_user_id, status, updated_at);
+    CREATE INDEX idx_multi_user_room_turns_run
+      ON multi_user_room_turns (run_id)
+      WHERE run_id IS NOT NULL;
   `,
 };

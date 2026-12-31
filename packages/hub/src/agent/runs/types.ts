@@ -490,6 +490,7 @@ export type RunOrigin =
   | {
       queued: {
         messageId: MessageId;
+        runId?: RunId;
         isTask?: boolean;
         taintSources?: readonly TrustSource[];
       };

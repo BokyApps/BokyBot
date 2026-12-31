@@ -124,14 +124,9 @@ export function createBrains(options: BrainHandlerOptions): {
   const owner = (userId: UserId) =>
     assertOwner(storage.users, userId, RpcError, ErrorCode.Forbidden);
 
-  const isOwner = (userId: UserId): boolean => {
-    const user = storage.users.get(userId);
-    return user?.role === "owner" && !user.disabled;
-  };
-
   /**
-   * Subscription brains shared with `userId`. They sign in as their owner, so until members
-   * have runtimes of their own a recipient sees the share but can't run a bot on it.
+   * Subscription brains shared with `userId`. Members see their own signed-in harnesses via
+   * `harnessBrains(userId)`; shared harnesses appear read-only unless backed by the user's own sign-in.
    */
   const sharedHarnessBrains = (userId: UserId): BrainView[] =>
     (storage.brainShares?.received(userId) ?? []).flatMap((share) => {
@@ -397,12 +392,16 @@ export function createBrains(options: BrainHandlerOptions): {
     userId: UserId,
     includeModels: boolean,
   ): Promise<BrainList> => {
-    const [harnesses, apis] = await Promise.all([
-      isOwner(userId)
-        ? harnessBrains(userId, includeModels)
-        : sharedHarnessBrains(userId),
+    const [ownHarnesses, apis] = await Promise.all([
+      harnessBrains(userId, includeModels),
       options.apiBrains(userId),
     ]);
+    const sharedHarnesses = sharedHarnessBrains(userId);
+    const seen = new Set(ownHarnesses.map((b) => b.id));
+    const harnesses = [
+      ...ownHarnesses,
+      ...sharedHarnesses.filter((b) => !seen.has(b.id)),
+    ];
     return { brains: [...harnesses, ...apis].slice(0, 64) };
   };
 
@@ -698,7 +697,6 @@ export function createBrains(options: BrainHandlerOptions): {
   };
   const cachedList = (userId: UserId): BrainView[] => {
     const apis = options.cachedApiBrains?.(userId) ?? [];
-    if (!isOwner(userId)) return [...sharedHarnessBrains(userId), ...apis];
     const used = assignedHarnessBrains(userId);
     const harnesses: BrainView[] = [];
     const hubOwner = isEnabledHubOwner(storage, userId);
@@ -761,7 +759,11 @@ export function createBrains(options: BrainHandlerOptions): {
         });
       }
     }
-    return [...harnesses, ...apis].slice(0, 64);
+    const seen = new Set(harnesses.map((b) => b.id));
+    const sharedHarnesses = sharedHarnessBrains(userId).filter(
+      (b) => !seen.has(b.id),
+    );
+    return [...harnesses, ...sharedHarnesses, ...apis].slice(0, 64);
   };
 
   return {

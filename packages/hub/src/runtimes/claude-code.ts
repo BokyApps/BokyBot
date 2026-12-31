@@ -416,16 +416,43 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
           const { options: shared } = await base(auth, (text) => {
             if (resume && SESSION_LOST.test(text)) lost = true;
           });
+          const noNative = spec.disableNativeTools === true;
           q = query({
             prompt,
             options: {
               ...shared,
               cwd: spec.cwd,
-              permissionMode: "bypassPermissions",
-              allowDangerouslySkipPermissions: true,
-              additionalDirectories: spec.sandbox.writableRoots,
+              ...(noNative
+                ? {
+                    permissionMode: "dontAsk" as PermissionMode,
+                    tools: [],
+                    disallowedTools: [
+                      "Bash",
+                      "Read",
+                      "Edit",
+                      "Write",
+                      "MultiEdit",
+                      "Glob",
+                      "Grep",
+                      "WebFetch",
+                      "WebSearch",
+                      "NotebookEdit",
+                      "Agent",
+                      "Task",
+                      "TodoWrite",
+                    ],
+                    settingSources: [],
+                  }
+                : {
+                    permissionMode: "bypassPermissions",
+                    allowDangerouslySkipPermissions: true,
+                    additionalDirectories: spec.sandbox.writableRoots,
+                    settingSources: ["project"],
+                    ...(spec.disableNativeWebSearch
+                      ? { disallowedTools: ["WebSearch"] }
+                      : {}),
+                  }),
               systemPrompt: { type: "preset", preset: "claude_code" },
-              settingSources: ["project"],
               settings: {
                 claudeMdExcludes: ancestorRulesFiles(spec.cwd),
                 cleanupPeriodDays: resolveCleanupPeriodDays(),
@@ -437,9 +464,6 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                 }),
               },
               allowedTools: tools.map((t) => `mcp__${HUB_SERVER}__${t.name}`),
-              ...(spec.disableNativeWebSearch
-                ? { disallowedTools: ["WebSearch"] }
-                : {}),
               includePartialMessages: true,
               ...(resume ? { resume } : {}),
               ...(spec.model ? { model: spec.model } : {}),

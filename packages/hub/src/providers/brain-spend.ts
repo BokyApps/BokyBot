@@ -105,9 +105,41 @@ export function brainBudgetOf(
 
 export function createBrainSpend(options: BrainSpendOptions) {
   const { storage, logger, now } = options;
+  /** M5: in-flight spend reservations keyed by `brainId\0consumerUserId` so parallel calls cannot overshoot tight caps. */
+  const reserved = new Map<string, number>();
+  const reserveKey = (brainId: string, userId: UserId): string =>
+    `${brainId}\0${userId}`;
+  const reservedFor = (brainId: string, userId: UserId): number =>
+    reserved.get(reserveKey(brainId, userId)) ?? 0;
+  const adjustReserved = (
+    brainId: string,
+    userId: UserId,
+    deltaUsd: number,
+  ): void => {
+    if (deltaUsd === 0) return;
+    const key = reserveKey(brainId, userId);
+    const next = Math.max(0, (reserved.get(key) ?? 0) + deltaUsd);
+    if (next <= 1e-12) reserved.delete(key);
+    else reserved.set(key, next);
+  };
 
   const ownerName = (share: BrainShare): string =>
     storage.users?.get(share.ownerUserId)?.displayName ?? "its owner";
+
+  function effectiveBudget(userId: UserId, share: BrainShare): BrainBudget {
+    const spent = storage.brainShares.spent(
+      userId,
+      share.brainId,
+      brainSpendWindows(now()),
+    );
+    const inflight = reservedFor(share.brainId, userId);
+    return makeBrainBudget({
+      dailyLimitUsd: share.dailyLimitUsd,
+      monthlyLimitUsd: share.monthlyLimitUsd,
+      dailySpentUsd: spent.dailyUsd + inflight,
+      monthlySpentUsd: spent.monthlyUsd + inflight,
+    });
+  }
 
   function capRefusal(
     userId: UserId,
@@ -115,7 +147,7 @@ export function createBrainSpend(options: BrainSpendOptions) {
     label: string,
   ): BrainSpendRefusal | null {
     if (!isCapped(share)) return null;
-    const budget = brainBudgetOf(storage, userId, share, now());
+    const budget = effectiveBudget(userId, share);
     const window =
       budget.monthlyRemainingUsd === 0
         ? { name: "monthly", limit: budget.monthlyLimitUsd, resets: "month" }
@@ -189,6 +221,53 @@ export function createBrainSpend(options: BrainSpendOptions) {
         return;
       }
 
+      // M5: Atomically reserve estimated call cost before streaming so concurrent calls
+      // cannot race past a tight daily or monthly cap.
+      let reservedUsd = 0;
+      if (isCapped(access.share) && pricing) {
+        const price = {
+          input: pricing.input,
+          output: pricing.output,
+          cachedInput: pricing.cached ?? pricing.input,
+          ...(pricing.cacheWrite !== undefined
+            ? { cacheWrite: pricing.cacheWrite }
+            : {}),
+        };
+        const budget = effectiveBudget(use.userId, access.share);
+        const remainingCandidates = [
+          budget.dailyRemainingUsd,
+          budget.monthlyRemainingUsd,
+        ].filter((v): v is number => v !== null);
+        const remaining =
+          remainingCandidates.length > 0
+            ? Math.min(...remainingCandidates)
+            : Number.POSITIVE_INFINITY;
+        const promptCost = moneyOf(
+          { inputTokens: promptTokens(request), outputTokens: 0 },
+          price,
+        ).total;
+        if (promptCost > remaining + 1e-12) {
+          const cap = capRefusal(use.userId, access.share, provider.name) ?? {
+            code: BRAIN_SPEND_CAP_ERROR_CODE,
+            message: `your spend limit on the shared brain "${provider.name}" is used up; ask ${ownerName(access.share)} to raise it`,
+          };
+          yield { type: "error", ...cap };
+          return;
+        }
+        const estimated = moneyOf(
+          {
+            inputTokens: promptTokens(request),
+            outputTokens: Math.min(request.maxTokens ?? 1024, 4096),
+          },
+          price,
+        ).total;
+        reservedUsd = Math.max(
+          promptCost,
+          Math.min(remaining, Math.max(estimated, 0.0001)),
+        );
+        adjustReserved(access.share.brainId, use.userId, reservedUsd);
+      }
+
       let reported: CallTokens | undefined;
       let written = 0;
       let refusedUpstream = false;
@@ -206,6 +285,10 @@ export function createBrainSpend(options: BrainSpendOptions) {
                 outputTokens: Math.ceil(written / CHARS_PER_TOKEN),
               });
         if (tokens) record(access, request.model, tokens, pricing);
+        if (reservedUsd > 0) {
+          adjustReserved(access.share.brainId, use.userId, -reservedUsd);
+          reservedUsd = 0;
+        }
       };
       try {
         for await (const event of base.stream(request)) {

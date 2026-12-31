@@ -29,7 +29,8 @@ export function isFreePricing(pricing: ModelPricing): boolean {
   return (
     pricing.input === 0 &&
     pricing.output === 0 &&
-    (pricing.cached === undefined || pricing.cached === 0)
+    (pricing.cached === undefined || pricing.cached === 0) &&
+    (pricing.cacheWrite === undefined || pricing.cacheWrite === 0)
   );
 }
 
@@ -71,6 +72,9 @@ export function formatModelPricingCompact(pricing: ModelPricing): string {
   if (pricing.cached !== undefined) {
     parts.push(`Cache ${formatTokenPriceUsd(pricing.cached)}`);
   }
+  if (pricing.cacheWrite !== undefined) {
+    parts.push(`Cache write ${formatTokenPriceUsd(pricing.cacheWrite)}`);
+  }
   return `${parts.join(" · ")} /1M`;
 }
 
@@ -83,6 +87,9 @@ export function formatModelPricingAria(pricing: ModelPricing): string {
   ];
   if (pricing.cached !== undefined) {
     parts.push(`Cached input ${formatTokenPriceUsd(pricing.cached)}`);
+  }
+  if (pricing.cacheWrite !== undefined) {
+    parts.push(`Cache write ${formatTokenPriceUsd(pricing.cacheWrite)}`);
   }
   return `Token cost per 1M tokens: ${parts.join(", ")}`;
 }

@@ -1911,6 +1911,7 @@ export function antigravityRuntime(
           getSessionId: () => sessionId,
           getTurn: () => turn,
           ignorePermission: (call) =>
+            spec.disableNativeTools === true ||
             call.toolCallId.startsWith("interaction_"),
           onConfigUpdate: (cfg) => {
             configOptions = cfg;
@@ -1978,9 +1979,15 @@ export function antigravityRuntime(
                 );
                 mcpConfig ??= spec.mcp.stdio();
                 tempDir = await makeSessionTemp(dirs.home);
-                transport = spawnAcp(install, dirs.home, spec.cwd, tempDir, [
-                  "--dangerously-skip-permissions",
-                ]);
+                transport = spawnAcp(
+                  install,
+                  dirs.home,
+                  spec.cwd,
+                  tempDir,
+                  spec.disableNativeTools === true
+                    ? []
+                    : ["--dangerously-skip-permissions"],
+                );
                 rpc = connectRpc(transport);
                 stage = "initialize";
                 const init = AcpInit.parse(

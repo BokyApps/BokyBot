@@ -28,7 +28,7 @@ import {
   type ShareableBrain,
 } from "./BrainShareModal.tsx";
 import { BrainSpendBreakdown } from "./BrainSpendBreakdown.tsx";
-import { MemberBrainsPanel } from "./MemberBrainsPanel.tsx";
+import { BrainsPanel } from "./BrainsPanel.tsx";
 import { budgetLeft, formatUsd, SharedWithYou } from "./SharedBrains.tsx";
 
 withDom();
@@ -437,7 +437,7 @@ describe("what a recipient sees", () => {
     expect(screen().queryByRole("button", { name: /test/i })).toBeNull();
   });
 
-  test("a member's Brains page has their own API brains and the shared ones, and no subscription sign-in", async () => {
+  test("a member's Brains page has their own API brains and the shared ones", async () => {
     const own: ProviderView = {
       id: "prv_own000000001" as ProviderId,
       scope: "user",
@@ -451,18 +451,31 @@ describe("what a recipient sees", () => {
       mine: true,
       hasKey: true,
     };
+    const storeState = { runtimeLogins: {}, runtimeInstalls: {} };
     const client = {
       botList: never,
       providerList: never,
       providerTest: never,
       request: never,
+      store: {
+        subscribe: () => () => {},
+        getState: () => storeState,
+      },
     } as unknown as HubClient;
     rtl.render(
-      <MemberBrainsPanel
+      <BrainsPanel
         client={client}
         api={api}
         totp={false}
-        initialData={{ bots: [], providers: [own], brains: [lent] }}
+        owner={false}
+        initialSettings={{
+          bots: [],
+          runtimes: [],
+          presets: {},
+        }}
+        initialHarnesses={[]}
+        initialProviders={[own]}
+        initialReceived={[lent]}
         initialSpend={{ owned: [], received: [] }}
       />,
     );
@@ -470,11 +483,10 @@ describe("what a recipient sees", () => {
       screen().getByRole("list", { name: "Shared with you" }).textContent,
     ).toContain("Shared by Sam");
     expect(
-      screen().getByRole("list", { name: "Your brains" }).textContent,
+      screen().getByRole("region", { name: "Brains" }).textContent,
     ).toContain("My OpenRouter");
-    await click("button", "Add an API brain");
+    await click("button", "Add a brain");
     const page = screen().getByRole("region", { name: "Brains" });
     expect(page.textContent).toContain("Vercel AI Gateway");
-    expect(page.textContent).not.toContain("ChatGPT");
   });
 });

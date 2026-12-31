@@ -691,6 +691,7 @@ export function createApprovals(options: ApprovalsOptions) {
         terminal,
         risk,
         tier: "paranoid" as ApprovalMode,
+        roomRun: false,
       };
     }
 
@@ -707,13 +708,25 @@ export function createApprovals(options: ApprovalsOptions) {
         terminal,
         risk,
         tier: "paranoid" as ApprovalMode,
+        roomRun: false,
       };
     }
 
     const bot = current ?? call.bot;
-    // Multi-user rooms: a bot taking a room turn reads other people's words, so it is never
-    // an "owner request" and never runs in Yolo, whatever its owner's own default is.
-    const roomRun = storage.rooms?.turnByRunId(call.runId) != null;
+    // Multi-user rooms (H1 / P0-1): walk `parentRunId` so delegated/ordered/child runs of a room
+    // turn never escape the room safety clamp (fail-closed on missing parent or depth limit).
+    const roomRun = ((): boolean => {
+      if (!storage.rooms) return false;
+      let cursor: RunId | undefined = call.runId;
+      for (let hops = 0; cursor !== undefined; hops++) {
+        if (hops >= 16) return true;
+        if (storage.rooms.turnByRunId(cursor) != null) return true;
+        const runRow = storage.runs.get(call.userId, cursor);
+        if (!runRow) return hops > 0;
+        cursor = runRow.parentRunId;
+      }
+      return false;
+    })();
     const ownerRequest =
       !roomRun &&
       isOwnerRequest({
@@ -732,7 +745,7 @@ export function createApprovals(options: ApprovalsOptions) {
       deviceId: device?.id ?? null,
       devicePolicy: device?.policy,
       ...(device ? { deviceOwnerId: device.userId } : {}),
-      ownerRequest: ownerRequest && !roomRun,
+      ownerRequest,
       tool: call.tool.name,
     });
     const mode: ApprovalMode =
@@ -752,6 +765,7 @@ export function createApprovals(options: ApprovalsOptions) {
       terminal,
       risk,
       tier,
+      roomRun,
     };
 
     for (const action of [risk, declaredRisk, call.dispatchedRisk]) {
@@ -1044,12 +1058,9 @@ export function createApprovals(options: ApprovalsOptions) {
   };
 
   const bossStillDecides = (call: CallToAuthorize): boolean => {
-    const { device, verdict, risk, privileged } = verdictFor(call);
-    if (
-      device !== null &&
-      device.userId !== call.userId &&
-      (privileged || risk === "destructive")
-    ) {
+    const { device, verdict, risk, roomRun } = verdictFor(call);
+    if (roomRun) return false;
+    if (device !== null && device.userId !== call.userId && risk !== "read") {
       return false;
     }
     return (
@@ -1083,6 +1094,7 @@ export function createApprovals(options: ApprovalsOptions) {
       terminalLine,
       terminal,
       risk,
+      roomRun,
     } = verdictFor(call);
 
     if (privileged && verdict.decision === "allow") {
@@ -1111,11 +1123,14 @@ export function createApprovals(options: ApprovalsOptions) {
 
     const sharedDevice = device !== null && device.userId !== userId;
     const highImpactCall = risk === "destructive" || privileged;
+    // M1 + M7: the device owner (never the LLM judge) decides every non-read call on an
+    // inherited/shared device, and room runs never feed attacker room text into the judge.
     const bossCannotReview =
+      roomRun ||
+      (sharedDevice && risk !== "read") ||
       (highImpactCall &&
-        ((call.tool.name === "terminal_send" &&
-          (!terminal?.submitted || !terminal.reliable)) ||
-          sharedDevice)) ||
+        call.tool.name === "terminal_send" &&
+        (!terminal?.submitted || !terminal.reliable)) ||
       (privileged && device === null && !call.runtime);
     const bossReviews =
       verdict.judge && options.judge !== undefined && !bossCannotReview;

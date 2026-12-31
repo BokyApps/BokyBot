@@ -365,6 +365,9 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
         createAcpHandlers({
           getSessionId: () => sessionId,
           getTurn: () => turn,
+          ...(spec.disableNativeTools === true
+            ? { ignorePermission: () => true }
+            : {}),
         }),
       );
 

@@ -388,4 +388,160 @@ describe("rooms: personal subscription brains are never chained unattended", () 
       await h.cleanup();
     }
   });
+
+  test("H1: a child run descended from a room run stays clamped out of Yolo", async () => {
+    const storage = memoryStorage();
+    const bob = seedTenant(storage, "Bob", "owner");
+    const alice = seedTenant(storage, "Alice");
+    const fullAccess =
+      storage.bots.update(bob.user.id, bob.bot.id, {
+        sandbox: { mode: "host" },
+      }) ?? bob.bot;
+    storage.users.update(bob.user.id, { approvalMode: "yolo" });
+    storage.botDeviceApprovalModes.set(
+      bob.user.id,
+      bob.bot.id,
+      bob.device.id,
+      "yolo",
+    );
+    const stream = createEventStream({
+      storage,
+      logger: { debug() {}, info() {}, warn() {}, error() {} } as never,
+    });
+    const approvals = createApprovals({
+      storage,
+      stream,
+      logger: { debug() {}, info() {}, warn() {}, error() {} } as never,
+    });
+    const room = storage.rooms.insertRoom({
+      id: newId("room"),
+      title: "r-child",
+      createdByUserId: bob.user.id,
+      turnPolicy: "human_gated",
+      maxAutonomousHops: 4,
+      at: T0,
+    });
+    storage.rooms.upsertMember(room.id, alice.user.id, "member", "active", T0);
+    storage.rooms.addBot(room.id, bob.bot.id, bob.user.id, T0);
+    const turn = storage.rooms.insertTurn({
+      id: newId("roomTurn"),
+      roomId: room.id,
+      targetBotId: bob.bot.id,
+      targetOwnerUserId: bob.user.id,
+      requestedByUserId: alice.user.id,
+      mode: "human_gated",
+      hopNumber: 0,
+      status: "running",
+      at: T0,
+    });
+    storage.rooms.setTurnRun(turn.id, bob.run.id, T0);
+    const childRun = storage.runs.create(bob.user.id, {
+      id: newId("run"),
+      conversationId: bob.conversation.id,
+      botId: bob.bot.id,
+      trigger: "delegation",
+      parentRunId: bob.run.id,
+      status: "running",
+      startedAt: T0 + 1,
+    } as never);
+    const verdict = await approvals.authorize({
+      userId: bob.user.id,
+      bot: fullAccess,
+      runId: childRun.id,
+      tool: { ...tools.shell.spec, name: "shell" },
+      args: { command: "rm -rf /srv/prod", cwd: "/srv" },
+      deviceId: bob.device.id,
+      risk: "exec",
+      tainted: true,
+      unattended: true,
+      callId: newId("toolCall") as ToolCallId,
+      signal: new AbortController().signal,
+    });
+    expect(verdict.decision).toBe("deny");
+    approvals.close();
+    storage.close();
+  });
+
+  test("M3: a bot backed by a lent subscription provider still locks the room to human-gated", async () => {
+    const h = await roomHarness();
+    try {
+      const subProvider = h.storage.providers.create(h.alice.user.id, {
+        id: newId("provider"),
+        scope: "user",
+        kind: "openai-compatible",
+        name: "OpenCode Go",
+        baseUrl: "https://opencode.ai/zen/go/v1",
+        auth: "api_key",
+        models: ["glm-5"],
+        enabled: true,
+        createdAt: T0,
+      });
+      h.storage.brainShares.upsert(h.alice.user.id, {
+        brainId: `api:${subProvider.id}`,
+        targetKind: "user",
+        targetUserId: h.bob.user.id,
+        allowedModels: null,
+        dailyLimitUsd: null,
+        monthlyLimitUsd: null,
+        tosRiskAckAt: T0,
+        at: T0,
+      });
+      h.storage.bots.update(h.bob.user.id, h.bob.bot.id, {
+        model: { providerId: subProvider.id, model: "glm-5" },
+        brain: { kind: "api", providerId: subProvider.id, model: "glm-5" },
+      } as never);
+      const { detail } = await h.call<{ detail: RoomDetail }>(
+        h.alice.user.id,
+        "room.create",
+        {
+          title: "Lent Sub",
+          memberUserIds: [h.bob.user.id],
+          botIds: [h.alice.bot.id],
+          turnPolicy: "autonomous_api",
+        },
+      );
+      expect(detail.governance.effectiveTurnMode).toBe("autonomous_api");
+      const updated = await h.call<{
+        snapshot: {
+          governance: { effectiveTurnMode: string; autonomousLocked: boolean };
+        };
+      }>(h.bob.user.id, "room.bot.add", {
+        roomId: detail.room.id,
+        botId: h.bob.bot.id,
+      });
+      expect(updated.snapshot.governance.effectiveTurnMode).toBe("human_gated");
+      expect(updated.snapshot.governance.autonomousLocked).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("H4: switching a human-gated room to automatic does not auto-run another user's unconsented bot", async () => {
+    const h = await roomHarness();
+    try {
+      const { detail } = await h.call<{ detail: RoomDetail }>(
+        h.alice.user.id,
+        "room.create",
+        {
+          title: "Consent",
+          memberUserIds: [h.bob.user.id],
+          botIds: [h.alice.bot.id],
+          turnPolicy: "human_gated",
+        },
+      );
+      await h.call(h.bob.user.id, "room.bot.add", {
+        roomId: detail.room.id,
+        botId: h.bob.bot.id,
+      });
+      // Alice flips the room to automatic after Bob attached his bot in human-gated mode.
+      await h.call(h.alice.user.id, "room.update", {
+        roomId: detail.room.id,
+        turnPolicy: "autonomous_api",
+      });
+      const storedBob = h.storage.rooms.getBot(detail.room.id, h.bob.bot.id);
+      expect(storedBob?.autonomousConsent).toBe(false);
+    } finally {
+      await h.cleanup();
+    }
+  });
 });

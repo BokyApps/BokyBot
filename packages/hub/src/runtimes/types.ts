@@ -94,6 +94,11 @@ export interface SessionSpec {
    * with the Hub `web_search` tool (defaults to false).
    */
   disableNativeWebSearch?: boolean;
+  /**
+   * True on externally-tainted cross-user runs (e.g. multi-user rooms): adapters MUST disable
+   * native host shell/file/web tools and never pass bypass/skip-permission flags.
+   */
+  disableNativeTools?: boolean;
   approvals?: () => HarnessApprovals;
   approve(req: RuntimeApproval): Promise<"allow" | "deny">;
 }

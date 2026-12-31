@@ -579,7 +579,7 @@ export function commandcodeRuntime(
         "--skip-onboarding",
         "--no-auto-update",
         "--no-skills",
-        "--yolo",
+        ...(spec.disableNativeTools === true ? [] : ["--yolo"]),
         ...(model ? ["-m", model] : []),
         ...(cliEffort ? ["--effort", cliEffort] : []),
         ...(resumeId ? ["--resume", resumeId] : []),

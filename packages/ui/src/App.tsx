@@ -355,17 +355,30 @@ function AppInner({
   );
 
   const reason = hubReason ?? "no-token";
-  // Rooms: only the Hub owner may read the People list; everyone else invites by user ID.
+  // Rooms (P1-6): use `bot.shareTargets` so EVERY enabled Hub user (owner and members) can
+  // pick room invitees by display name, falling back to `auth.api.members()` when unavailable.
   const roomsAuthApi = auth?.api;
   const loadRoomDirectory = useMemo(() => {
-    if (roomsAuthApi === undefined) return undefined;
+    if (client === undefined && roomsAuthApi === undefined) return undefined;
     return async (): Promise<DirectoryEntry[]> => {
+      if (client) {
+        try {
+          const res = await client.request("bot.shareTargets", {});
+          return res.people.map((u) => ({
+            userId: u.userId,
+            name: u.displayName,
+          }));
+        } catch {
+          // Fall through to owner-only members API when shareTargets is unavailable.
+        }
+      }
+      if (!roomsAuthApi) return [];
       const members = await roomsAuthApi.members();
       return members
         .filter((member) => !member.disabled)
         .map((member) => ({ userId: member.userId, name: member.loginName }));
     };
-  }, [roomsAuthApi]);
+  }, [client, roomsAuthApi]);
   // OB-44: Routines, Tasks and Wiki share the pane beside the one bot bar, so the bar
   // never disappears and there is always a way back. OB-77: Settings is an overlay now, so
   // the chat stays in the pane and is dimmed behind it instead of being replaced. OB-81: the

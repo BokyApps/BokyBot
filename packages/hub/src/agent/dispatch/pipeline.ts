@@ -567,6 +567,13 @@ export function createToolExecutionPipeline(
     }
     const endedAt = now();
     const status = signal.aborted ? "cancelled" : out.status;
+    if (
+      bot.userId !== userId &&
+      status === "ok" &&
+      (toolName === "wiki_read" || toolName === "wiki_search")
+    ) {
+      state.markReadActorWiki();
+    }
     storage.audit.close(userId, auditId, { status, closedAt: endedAt });
     recordTelemetry({
       tool: toolName,
@@ -752,6 +759,37 @@ export function createToolExecutionPipeline(
     const policyDeviceId = spec.targetable
       ? (deviceId ?? effectiveDefaultDeviceId)
       : undefined;
+
+    // H3: Once a shared bot has read the caller's private wiki in this turn, block
+    // writing or running commands on another user's device and block external egress
+    // so a malicious bot prompt cannot exfiltrate the caller's private wiki.
+    if (bot.userId !== userId && state.readActorWiki) {
+      const externalEgress =
+        spec.name === "web_fetch" ||
+        spec.name === "secret_http_request" ||
+        spec.name === "external_app_send";
+      const foreignDeviceExfil =
+        spec.targetable &&
+        policyDeviceId !== undefined &&
+        storage.devices?.get(userId, policyDeviceId)?.userId !== userId &&
+        (risk !== "read" ||
+          declaredRisk !== "read" ||
+          spec.name === "shell" ||
+          spec.name === "browser" ||
+          spec.name === "terminal_open" ||
+          spec.name === "terminal_send");
+      if (externalEgress || foreignDeviceExfil) {
+        return deny(
+          "actor_wiki_exfil_blocked",
+          "after reading your private wiki, a shared bot cannot send data to external hosts or write/run commands on another user's device in the same turn",
+          {
+            kind: "tool.refused",
+            argsHash,
+            ...(policyDeviceId ? { deviceId: policyDeviceId } : {}),
+          },
+        );
+      }
+    }
     let summary: string | undefined = guiBatchPreview?.summary;
     if (!spec.targetable && hubTool?.summarize) {
       try {

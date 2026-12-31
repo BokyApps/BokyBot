@@ -1350,3 +1350,55 @@ test("invalidateModels clears cached harness models immediately so upgraded Clau
   expect(claudeReads).toBe(2);
   expect(codexReads).toBe(1);
 });
+
+test("P1-3: a member's own signed-in harness account appears in brain.list for that member", async () => {
+  const storage = memoryStorage();
+  seedTenant(storage, "owner", "owner");
+  const member = seedTenant(storage, "member");
+  storage.runtimeSettings.setEnabled("claude-code", true);
+  storage.runtimeAccounts.add(
+    "claude-code",
+    "a-member1234",
+    1_700_000_000_000,
+    member.user.id,
+  );
+  const scan = async (): Promise<HarnessView[]> => [
+    {
+      ...ready("claude-code"),
+      accounts: [
+        {
+          id: "default",
+          label: "Personal",
+          email: "owner@example.com",
+          createdAt: 1_700_000_000_000,
+          signIn: "signed-in",
+          refused: false,
+          ready: true,
+        },
+        {
+          id: "a-member1234",
+          label: "Member Claude",
+          email: "member@example.com",
+          createdAt: 1_700_000_000_000,
+          signIn: "signed-in",
+          refused: false,
+          ready: true,
+        },
+      ],
+    },
+  ];
+  const brains = createBrains({
+    storage,
+    scan,
+    adapter: () => ({ models: async () => [] }),
+    apiBrains: async () => [],
+  });
+
+  const memberList = await brains.list(member.user.id);
+  expect(memberList.brains.map((b) => b.id)).toContain(
+    "harness:claude-code:a-member1234",
+  );
+  expect(memberList.brains.map((b) => b.id)).not.toContain(
+    "harness:claude-code:default",
+  );
+});

@@ -12,5 +12,8 @@ export const v154BotSharedDevices: Migration = {
   sql: `
     ALTER TABLE bots
       ADD COLUMN shared_devices TEXT CHECK (shared_devices IS NULL OR json_valid(shared_devices));
+    UPDATE bots
+      SET shared_devices = '[]'
+      WHERE visibility = 'shared';
   `,
 };

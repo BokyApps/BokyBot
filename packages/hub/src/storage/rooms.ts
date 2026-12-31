@@ -46,6 +46,7 @@ interface BotRow {
   room_id: string;
   bot_id: string;
   owner_user_id: string;
+  autonomous_consent: number;
   added_at: number;
 }
 
@@ -90,6 +91,7 @@ export interface StoredRoomBot {
   roomId: RoomId;
   botId: BotId;
   ownerUserId: UserId;
+  autonomousConsent: boolean;
   addedAt: number;
 }
 
@@ -201,6 +203,7 @@ export function roomsRepo(db: Database) {
     roomId: parseStored(RoomId, "room bot", r.room_id, r.room_id),
     botId: parseStored(BotId, "room bot", r.room_id, r.bot_id),
     ownerUserId: parseStored(UserId, "room bot", r.room_id, r.owner_user_id),
+    autonomousConsent: r.autonomous_consent === 1,
     addedAt: r.added_at,
   });
 
@@ -353,12 +356,6 @@ export function roomsRepo(db: Database) {
       });
     },
 
-    touchRoom(id: RoomId, at: number): void {
-      db.query<void, [number, string]>(
-        "UPDATE multi_user_rooms SET updated_at = ? WHERE id = ?",
-      ).run(at, id);
-    },
-
     /** A person spoke: the autonomous chain starts over. */
     resetHops(id: RoomId, at: number): void {
       db.query<void, [number, string]>(
@@ -442,7 +439,7 @@ export function roomsRepo(db: Database) {
     listBots(roomId: RoomId): StoredRoomBot[] {
       return db
         .query<BotRow, [string]>(
-          "SELECT room_id, bot_id, owner_user_id, added_at FROM multi_user_room_bots WHERE room_id = ? ORDER BY added_at, bot_id",
+          "SELECT room_id, bot_id, owner_user_id, autonomous_consent, added_at FROM multi_user_room_bots WHERE room_id = ? ORDER BY added_at, bot_id",
         )
         .all(roomId)
         .map(botFromRow);
@@ -451,7 +448,7 @@ export function roomsRepo(db: Database) {
     getBot(roomId: RoomId, botId: BotId): StoredRoomBot | null {
       const row = db
         .query<BotRow, [string, string]>(
-          "SELECT room_id, bot_id, owner_user_id, added_at FROM multi_user_room_bots WHERE room_id = ? AND bot_id = ?",
+          "SELECT room_id, bot_id, owner_user_id, autonomous_consent, added_at FROM multi_user_room_bots WHERE room_id = ? AND bot_id = ?",
         )
         .get(roomId, botId);
       return row ? botFromRow(row) : null;
@@ -462,10 +459,33 @@ export function roomsRepo(db: Database) {
       botId: BotId,
       ownerUserId: UserId,
       at: number,
+      autonomousConsent = false,
     ): void {
-      db.query<void, [string, string, string, number]>(
-        "INSERT OR IGNORE INTO multi_user_room_bots (room_id, bot_id, owner_user_id, added_at) VALUES (?, ?, ?, ?)",
-      ).run(roomId, botId, ownerUserId, at);
+      db.query<void, [string, string, string, number, number]>(
+        "INSERT OR IGNORE INTO multi_user_room_bots (room_id, bot_id, owner_user_id, autonomous_consent, added_at) VALUES (?, ?, ?, ?, ?)",
+      ).run(roomId, botId, ownerUserId, autonomousConsent ? 1 : 0, at);
+    },
+
+    setBotAutonomousConsent(
+      roomId: RoomId,
+      botId: BotId,
+      consent: boolean,
+    ): void {
+      db.query<void, [number, string, string]>(
+        "UPDATE multi_user_room_bots SET autonomous_consent = ? WHERE room_id = ? AND bot_id = ?",
+      ).run(consent ? 1 : 0, roomId, botId);
+    },
+
+    clearAutonomousConsent(roomId: RoomId, keepOwnerUserId?: UserId): void {
+      if (keepOwnerUserId !== undefined) {
+        db.query<void, [string, string]>(
+          "UPDATE multi_user_room_bots SET autonomous_consent = 0 WHERE room_id = ? AND owner_user_id <> ?",
+        ).run(roomId, keepOwnerUserId);
+        return;
+      }
+      db.query<void, [string]>(
+        "UPDATE multi_user_room_bots SET autonomous_consent = 0 WHERE room_id = ?",
+      ).run(roomId);
     },
 
     removeBot(roomId: RoomId, botId: BotId): boolean {
@@ -475,6 +495,20 @@ export function roomsRepo(db: Database) {
             "DELETE FROM multi_user_room_bots WHERE room_id = ? AND bot_id = ?",
           )
           .run(roomId, botId).changes > 0
+      );
+    },
+
+    removeBotEverywhere(botId: BotId): RoomId[] {
+      const rows = db
+        .query<{ room_id: string }, [string]>(
+          "SELECT DISTINCT room_id FROM multi_user_room_bots WHERE bot_id = ?",
+        )
+        .all(botId);
+      db.query<void, [string]>(
+        "DELETE FROM multi_user_room_bots WHERE bot_id = ?",
+      ).run(botId);
+      return rows.map((r) =>
+        parseStored(RoomId, "room bot", r.room_id, r.room_id),
       );
     },
 

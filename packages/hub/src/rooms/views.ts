@@ -8,6 +8,9 @@ import {
   evaluateRoomTosGovernance,
   LIMITS,
   type MultiUserRoom,
+  normalizeBrain,
+  type Provider,
+  type ProviderId,
   type RoomBot,
   type RoomDetail,
   type RoomId,
@@ -18,8 +21,10 @@ import {
   type RoomTosGovernance,
   type RoomTurn,
   type TosRiskyBrainEntry,
+  type TosRiskyBrainSlot,
   type UserId,
 } from "@bokybot/protocol";
+import { apiBrainId, brainAccess } from "../providers/brain-access.ts";
 import type {
   Storage,
   StoredRoomBot,
@@ -35,7 +40,8 @@ export interface RoomViewsOptions {
   storage: Pick<
     Storage,
     "rooms" | "users" | "bots" | "providers" | "modelPresets"
-  >;
+  > &
+    Partial<Pick<Storage, "brainShares">>;
   runtimeAuthMode?: RuntimeAuthMode | undefined;
 }
 
@@ -60,12 +66,86 @@ export function createRoomViews(options: RoomViewsOptions) {
     botId: BotId,
   ): TosRiskyBrainEntry[] {
     const bot = storage.bots.get(ownerUserId, botId);
-    if (!bot) return [];
-    return classifyBotTosRisk(bot, {
-      providers: storage.providers.listUsable(ownerUserId),
-      modelPresets: storage.modelPresets.listUsable(ownerUserId, 256),
+    if (!bot || bot.archivedAt !== undefined) return [];
+    const modelPresets = storage.modelPresets.listUsable(ownerUserId, 256);
+    const providersById = new Map<ProviderId, Provider>();
+    for (const p of storage.providers.listUsable(ownerUserId)) {
+      providersById.set(p.id, p);
+    }
+
+    const referenced: { slot: TosRiskyBrainSlot; providerId: ProviderId }[] =
+      [];
+    const normalizedPrimary = bot.brain ? normalizeBrain(bot.brain) : undefined;
+    if (bot.modelPresetId) {
+      const preset = modelPresets.find((p) => p.id === bot.modelPresetId);
+      if (preset) {
+        referenced.push({ slot: "preset", providerId: preset.providerId });
+      }
+    } else if (
+      normalizedPrimary?.kind === "api" &&
+      normalizedPrimary.providerId
+    ) {
+      referenced.push({
+        slot: "primary",
+        providerId: normalizedPrimary.providerId,
+      });
+    } else if (bot.model?.providerId) {
+      referenced.push({ slot: "primary", providerId: bot.model.providerId });
+    }
+    if (bot.backupBrain) {
+      const normalizedBackup = normalizeBrain(bot.backupBrain);
+      if (normalizedBackup.kind === "api" && normalizedBackup.providerId) {
+        referenced.push({
+          slot: "backup",
+          providerId: normalizedBackup.providerId,
+        });
+      }
+    }
+
+    const unresolved: TosRiskyBrainEntry[] = [];
+    for (const ref of referenced) {
+      if (providersById.has(ref.providerId)) continue;
+      let resolved =
+        storage.providers.get(ownerUserId, ref.providerId) ??
+        brainAccess(storage, ownerUserId, ref.providerId)?.provider ??
+        null;
+      if (!resolved && storage.brainShares) {
+        const grant = storage.brainShares.grantFor(
+          ownerUserId,
+          apiBrainId(ref.providerId),
+        );
+        if (grant) {
+          resolved = storage.providers.get(grant.ownerUserId, ref.providerId);
+        }
+      }
+      if (resolved) {
+        providersById.set(resolved.id, resolved);
+      } else {
+        // Fail closed: an unresolvable provider ref cannot unlock autonomous mode.
+        unresolved.push({
+          slot: ref.slot,
+          brainId: apiBrainId(ref.providerId),
+          label: "Unverified brain",
+          sourceKind: "subscription_api",
+          providerId: ref.providerId,
+        });
+      }
+    }
+
+    const classified = classifyBotTosRisk(bot, {
+      providers: [...providersById.values()],
+      modelPresets,
       runtimeAuthMode: options.runtimeAuthMode,
-    }).slice(0, 8);
+    });
+    const seen = new Set(classified.map((e) => `${e.slot}:${e.brainId}`));
+    for (const entry of unresolved) {
+      const key = `${entry.slot}:${entry.brainId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        classified.push(entry);
+      }
+    }
+    return classified.slice(0, 8);
   }
 
   function botName(ownerUserId: UserId, botId: BotId): string {

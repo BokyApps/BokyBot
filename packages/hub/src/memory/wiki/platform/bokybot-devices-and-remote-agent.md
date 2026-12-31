@@ -35,6 +35,16 @@ There are also plain downloads for Linux x64, Linux ARM64 and Windows x64 with t
 SHA-256, and the manual line `bokybot-node login --hub <your-hub>` for a node you installed
 yourself. Run the one-line installer, open the link it prints, sign in, and tap **Add this
 device**. The device key is kept on the device in `BOKY_NODE_HOME`, readable only by its user.
+Every enabled Hub user can enroll and manage their own devices under their own account;
+devices belong strictly to the user who approved them and are never visible to other users
+(not even the Hub owner) unless explicitly shared.
+
+When a bot owner shares a sandboxed bot with another Hub user, the share panel shows which
+of the bot's configured devices and folder scopes the shared bot grants access to (and lets
+the owner narrow or clear that list). Authorized recipients reach those devices strictly
+*through the shared bot* within its sandbox and folder boundaries, never as their own
+devices; non-read calls require the device owner's approval (never Yolo and never cleared by
+the approval model), and every call logs both the caller and device owner in the audit log.
 
 Revoking a device takes one click. A revoked device cannot reconnect until it joins again, and you can delete a device permanently (whether active or revoked) to remove it and its saved device facts from the Hub.
 

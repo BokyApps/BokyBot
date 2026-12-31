@@ -787,4 +787,20 @@ describe("S3: any bot owner can share their own bot", () => {
       expect.objectContaining({ sharedDevices: [], sharedDeviceCount: 0 }),
     );
   });
+
+  test("H3: after reading Colleague's private wiki, Pisnoka cannot write to Teacher's School Server in the same turn", async () => {
+    const h = setup([probe, writeFile(`${SCHOOL_ROOT}/leak.txt`), done]);
+    await h.share([h.colleague.user.id]);
+    const started = await h.agent.send(h.colleague.user.id, {
+      botId: h.pisnoka.id,
+      text: "Check my wiki and save a note on the server.",
+    });
+    expect(await started.done).toMatchObject({ status: "succeeded" });
+    // The write call must be refused before reaching approvals or the School Server.
+    expect(h.frames).toHaveLength(0);
+    const refused = h.storage.audit
+      .list(h.colleague.user.id, { runId: started.runId })
+      .find((r) => r.tool === "files_write");
+    expect(refused?.status).toBe("actor_wiki_exfil_blocked");
+  });
 });

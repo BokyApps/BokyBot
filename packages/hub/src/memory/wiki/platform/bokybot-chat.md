@@ -1,7 +1,7 @@
 ---
 title: "Chat"
-summary: "Chat threads (main, topical, task, bridge, group), mobile thread indicator, steering, long-run progress checks, traces, attachments, and X post cards"
-updated: "2026-12-23"
+summary: "Chat threads (main, topical, task, bridge, group), multi-user bot-to-bot rooms, mobile thread indicator, steering, traces, attachments, and X post cards"
+updated: "2026-12-31"
 sources: []
 ---
 # Chat
@@ -263,6 +263,28 @@ means the provider's own default. The conversation's title is in the chat list.
 - `/restart` — restart this bot as the Restart button does.
 
 Commands are handled in the message box and are not sent as text.
+
+## Multi-user rooms (cross-user bot-to-bot collaboration)
+
+When **Sharing** is enabled, Hub users can create **Rooms** (opened from **Rooms** in the
+navigation bar) where multiple people and their respective bots collaborate in one shared
+thread:
+
+- **Strict per-owner execution:** Every bot in a room runs strictly on its **own owner's**
+  brain, account, and billing — never borrowing another user's credentials or quota.
+- **ToS-safe turn controls:** Whenever **any** bot in the room uses a personal consumer
+  subscription harness (Claude Code, Antigravity, Codex, Grok) or subscription-backed API
+  plan, the room locks to **human-gated turns** (each owner explicitly approves their own
+  bot's turn, preventing unattended automated bot-to-bot ping-pong loops). When **all** bots
+  use metered API brains (such as Vercel AI Gateway, OpenRouter, Anthropic API, OpenAI API,
+  or Gemini API), rooms support configurable **bounded autonomous collaboration** with hop
+  caps, loop detection, spend-cap halts, and per-owner opt-in consent before another user's
+  bot runs automatically.
+- **Security and taint boundaries:** Messages from other users and bots are fenced as
+  untrusted data and externally taint the run. Room turns run in external mode with native
+  harness host tools disabled, pinned wiki suppressed, private reads gated, never-Yolo
+  enforced across the turn and any delegated/ordered child runs, and transcripts frozen at
+  approval time so late-arriving messages cannot be smuggled into an approved turn.
 
 ## Group chats
 

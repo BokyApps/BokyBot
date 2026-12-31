@@ -16,7 +16,6 @@ import {
 } from "./android/android-bridge.ts";
 import { BotsSection } from "./bots/BotsPanel";
 import { BrainsPanel } from "./brains/BrainsPanel";
-import { MemberBrainsPanel } from "./brains/MemberBrainsPanel";
 import { applyStoredChatFontSize } from "./chat/chat-font.ts";
 import { useHubDictationSync } from "./chat/dictation-preferences.ts";
 import { clearAllDrafts } from "./chat/drafts.ts";

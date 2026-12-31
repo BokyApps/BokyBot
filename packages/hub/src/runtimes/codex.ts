@@ -804,13 +804,15 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
           "Codex is signed in with ChatGPT but this Hub uses it in API-key mode; sign out in Settings > Runtimes",
         );
       const mcp = spec.mcp.stdio();
+      const noNative = spec.disableNativeTools === true;
       const thread = {
-        approvalPolicy: "never",
+        approvalPolicy: noNative ? "on-request" : "never",
         ...(model ? { model } : {}),
-        sandbox: "danger-full-access",
+        sandbox: noNative ? "read-only" : "danger-full-access",
         cwd: spec.cwd,
         config: {
-          web_search: spec.disableNativeWebSearch ? "disabled" : "live",
+          web_search:
+            noNative || spec.disableNativeWebSearch ? "disabled" : "live",
           mcp_servers: {
             hub: {
               command: mcp.command,

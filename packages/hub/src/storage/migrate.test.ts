@@ -6575,11 +6575,11 @@ describe("v152..v155 multi-user support migrations", () => {
       `),
     ).toThrow(/CHECK/);
 
-    // v154 shared_devices defaults to NULL and validates JSON.
+    // v154 backfills existing shared bots to '[]' so upgrades never silently expose owner devices.
     const botRow = db
       .query("SELECT shared_devices FROM bots WHERE id = 'bot_pisnoka'")
       .get() as { shared_devices: string | null };
-    expect(botRow.shared_devices).toBeNull();
+    expect(botRow.shared_devices).toBe("[]");
     db.exec(
       `UPDATE bots SET shared_devices = '["dev_school"]' WHERE id = 'bot_pisnoka'`,
     );
@@ -6595,8 +6595,8 @@ describe("v152..v155 multi-user support migrations", () => {
       VALUES ('rm_123456', 'Collab', 'usr_owner', 'human_gated', 4, 0, 'active', 30, 30);
       INSERT INTO multi_user_room_members (room_id, user_id, role, status, joined_at)
       VALUES ('rm_123456', 'usr_owner', 'owner', 'active', 30);
-      INSERT INTO multi_user_room_bots (room_id, bot_id, owner_user_id, added_at)
-      VALUES ('rm_123456', 'bot_pisnoka', 'usr_owner', 30);
+      INSERT INTO multi_user_room_bots (room_id, bot_id, owner_user_id, autonomous_consent, added_at)
+      VALUES ('rm_123456', 'bot_pisnoka', 'usr_owner', 0, 30);
       INSERT INTO multi_user_room_messages (id, room_id, sender_kind, sender_user_id, sender_bot_id, run_id, text, metadata, created_at)
       VALUES ('rmm_123456', 'rm_123456', 'user', 'usr_owner', NULL, NULL, 'Hello room', NULL, 31);
       INSERT INTO multi_user_room_turns (id, room_id, target_bot_id, target_owner_user_id, requested_by_user_id, source_message_id, mode, hop_number, status, prompt_note, run_id, error, created_at, updated_at)
@@ -6604,8 +6604,8 @@ describe("v152..v155 multi-user support migrations", () => {
     `);
     expect(() =>
       db.exec(`
-        INSERT INTO multi_user_room_bots (room_id, bot_id, owner_user_id, added_at)
-        VALUES ('rm_123456', 'bot_pisnoka', 'usr_member', 33);
+        INSERT INTO multi_user_room_bots (room_id, bot_id, owner_user_id, autonomous_consent, added_at)
+        VALUES ('rm_123456', 'bot_pisnoka', 'usr_member', 0, 33);
       `),
     ).toThrow(/FOREIGN KEY|UNIQUE|PRIMARY KEY/);
 

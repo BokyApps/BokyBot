@@ -597,8 +597,7 @@ export async function executeRuntime(
   const ownerManagedBot =
     ownsBrainAccount &&
     (bot.userId === userId ||
-      (hubOwnersBot &&
-        bot.visibility === "shared" &&
+      (bot.visibility === "shared" &&
         (bot.sharedWith?.includes(userId) ?? false)));
   const fallbackWorkspace = botWorkspace(runtimeOptions.dataDir, bot.id);
   const effectiveFolders: NonNullable<typeof folders> = folders ?? {
@@ -894,6 +893,7 @@ export async function executeRuntime(
       mcp.catalog().some((t) => t.target === "web_search")
         ? { disableNativeWebSearch: true }
         : {}),
+      ...(external ? { disableNativeTools: true } : {}),
       approvals: approvalsNow,
       ownerOnly: ownerManagedBot,
       approve: async (req) => {

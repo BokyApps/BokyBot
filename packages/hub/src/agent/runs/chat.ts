@@ -509,7 +509,7 @@ export function createChatCoordinator(
     }
 
     const messageId = queuedMessage ? queuedMessage.id : newId("message");
-    const runId = newId("run");
+    const runId = fromQueue?.runId ?? newId("run");
     const text = queuedMessage
       ? queuedMessage.text
       : held(params.text, {

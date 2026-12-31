@@ -31,6 +31,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { ConnectionHandler } from "../handler.ts";
+import { ownsAccount } from "../runtimes/account-access.ts";
 import {
   brainSpendWindows,
   type RecipientSpendRow,
@@ -120,13 +121,11 @@ export function brainShareHandler(
         models: enabledModels(provider.models, provider.modelFilter),
       };
     }
-    // Harness sign-ins belong to the Hub owner; to anyone else they don't exist.
+    // Harness sign-ins belong only to the user who signed them in.
     const runtime = ManagedRuntimeId.safeParse(ref.runtimeId);
     if (
-      !options.isOwner(userId) ||
       !runtime.success ||
-      (ref.accountId !== "default" &&
-        !storage.runtimeAccounts.get(runtime.data, ref.accountId))
+      !ownsAccount(storage, userId, runtime.data, ref.accountId)
     ) {
       throw notFound();
     }

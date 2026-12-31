@@ -1045,12 +1045,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     now,
   });
 
-  const runtimeAuthMode = (runtimeId: string) =>
-    runtimeId === "claude-code"
-      ? (config.claudeCodeAuth ?? "subscription")
-      : runtimeId === "codex"
-        ? (config.codexAuth ?? "subscription")
-        : undefined;
+  const runtimeAuthMode = runtimeAuthModeOf(config);
 
   // Multi-user rooms: every bot turn runs on its own owner's account via the ordinary agent loop.
   const rooms = createRooms({
@@ -1087,6 +1082,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       routines.deleteForBot(bot.id);
       proactive.deleteForBot(bot.id);
       projects.beforeBotDelete(bot.id);
+      rooms.onBotDeleted(bot.id);
       void gateways.deleteForBot(bot.id).catch((err) => {
         logger.warn("gateway: deleteForBot cleanup failed", {
           botId: bot.id,

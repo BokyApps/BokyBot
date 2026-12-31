@@ -16,6 +16,7 @@
  */
 import {
   type BotId,
+  BRAIN_SPEND_CAP_ERROR_CODE,
   type ClientToHub,
   type ConversationId,
   DEFAULT_TOPIC_EXPIRY_DAYS,
@@ -57,7 +58,6 @@ import { buildRoomPrompt, ROOM_PROMPT_MESSAGES } from "./prompt.ts";
 import { createRoomViews, type RuntimeAuthMode } from "./views.ts";
 
 export const ROOM_AUTONOMOUS_LOCKED_CODE = "room_autonomous_locked" as const;
-const SPEND_CAP_RE = /budget|spend|cap\b|quota|credit|insufficient|billing/i;
 
 export interface RoomServiceOptions {
   storage: Pick<
@@ -69,7 +69,8 @@ export interface RoomServiceOptions {
     | "messages"
     | "providers"
     | "modelPresets"
-  >;
+  > &
+    Partial<Pick<Storage, "brainShares">>;
   stream: Pick<EventStream, "commit">;
   send: AgentLoop["send"];
   cancel: (userId: UserId, runId: RunId) => boolean;
@@ -82,6 +83,8 @@ export interface RoomService {
   readonly handler: {
     client: PeerHandler<typeof ClientToHub, ClientConnection>;
   };
+  /** Clean up room attachments and open turns when a bot is deleted. */
+  onBotDeleted(botId: BotId): void;
   /** Settles when every started bot turn has ended. */
   close(): Promise<void>;
   /** Resolves once the turn's run (and any autonomous chain it starts) has settled. */
@@ -328,9 +331,9 @@ export function createRooms(options: RoomServiceOptions): RoomService {
     return turn;
   }
 
-  function startTurn(turn: StoredRoomTurn): void {
+  function startTurn(turn: StoredRoomTurn, approvedAt?: number): void {
     if (closing) return;
-    const task: Promise<void> = runTurn(turn)
+    const task: Promise<void> = runTurn(turn, approvedAt)
       .catch((error: unknown) => {
         logger.error("room turn crashed", {
           turnId: turn.id,
@@ -367,16 +370,23 @@ export function createRooms(options: RoomServiceOptions): RoomService {
     );
   }
 
-  async function runTurn(turn: StoredRoomTurn): Promise<void> {
+  async function runTurn(
+    turn: StoredRoomTurn,
+    approvedAt?: number,
+  ): Promise<void> {
     const owner = turn.targetOwnerUserId;
     const room = storage.rooms.getRoom(turn.roomId);
     // Strictly the OWNER's own bot, on the OWNER's own account; never anyone else's.
+    const ownerUser = storage.users.get(owner);
     const bot = storage.bots.get(owner, turn.targetBotId);
     const roomBot = storage.rooms.getBot(turn.roomId, turn.targetBotId);
     if (
       room?.status !== "active" ||
+      !ownerUser ||
+      ownerUser.disabled ||
       !bot ||
       bot.userId !== owner ||
+      bot.archivedAt !== undefined ||
       !roomBot ||
       roomBot.ownerUserId !== owner ||
       !storage.rooms.isActiveMember(room.id, owner)
@@ -394,9 +404,15 @@ export function createRooms(options: RoomServiceOptions): RoomService {
       );
     }
 
-    const messages = storage.rooms
+    const allMessages = storage.rooms
       .listMessages(room.id, ROOM_PROMPT_MESSAGES)
       .map(views.message);
+    // L2: When the owner explicitly approved a pending turn, freeze the transcript to what
+    // existed at approval time so messages posted afterward are never smuggled into this turn.
+    const messages =
+      approvedAt !== undefined
+        ? allMessages.filter((m) => m.createdAt <= approvedAt)
+        : allMessages;
     // Anything said by someone other than the owner (or asked for by someone else) is outside data.
     const foreign =
       storage.rooms.hasMessageFromOthers(room.id, owner) ||
@@ -449,14 +465,28 @@ export function createRooms(options: RoomServiceOptions): RoomService {
       emit(owner, { type: "message.created", data: { message: created } });
     });
 
+    // P0-1: Pre-bind the run ID on the room turn row BEFORE starting the agent loop so
+    // the very first tool authorization check sees `roomRun = true` with zero race window.
+    const runId = newId("run");
+    storage.rooms.setTurnRun(turn.id, runId, at);
+
     let sent: Awaited<ReturnType<AgentLoop["send"]>>;
     try {
       sent = await options.send(
         owner,
-        { conversationId, text: prompt },
+        {
+          conversationId,
+          text: prompt,
+          // Multi-user room turns always run in external/untrusted mode with zero private
+          // read scopes: disables native harness tools, suppresses pinned-wiki injection,
+          // and blocks delegation/task/vault/private-read tools.
+          external: true,
+          externalReadScopes: [],
+        },
         {
           queued: {
             messageId,
+            runId,
             taintSources: foreign ? ["other_user"] : [],
           },
         },
@@ -466,7 +496,9 @@ export function createRooms(options: RoomServiceOptions): RoomService {
         error instanceof RpcError ? error.message : "it could not start";
       return failTurn(turn, reason);
     }
-    storage.rooms.setTurnRun(turn.id, sent.runId, now());
+    if (sent.runId !== runId) {
+      storage.rooms.setTurnRun(turn.id, sent.runId, now());
+    }
     const live = storage.rooms.getTurn(turn.id);
     if (live) emitTurn(live);
     if (live?.status !== "running") {
@@ -494,7 +526,9 @@ export function createRooms(options: RoomServiceOptions): RoomService {
     }
     if (run.status !== "succeeded") {
       const message = run.error?.message ?? "the run did not finish";
-      const spendCap = SPEND_CAP_RE.test(`${run.error?.code ?? ""} ${message}`);
+      const spendCap =
+        run.error?.code === BRAIN_SPEND_CAP_ERROR_CODE ||
+        run.error?.code === "budget_exhausted";
       failTurn(
         turn,
         spendCap ? `the spend cap was reached (${message})` : message,
@@ -611,7 +645,50 @@ export function createRooms(options: RoomServiceOptions): RoomService {
       return;
     }
     const target = verdict.target;
+    const targetRoomBot = storage.rooms.getBot(roomId, target.botId);
+    const targetBotRecord = storage.bots.get(target.ownerUserId, target.botId);
+    // M4: Never auto-chain a bot backed by a lent brain whose lender is outside this room.
+    const lentOutsideRoom = ((): boolean => {
+      if (!targetBotRecord || !storage.brainShares) return false;
+      const primaryProviderId =
+        targetBotRecord.brain?.kind === "api"
+          ? targetBotRecord.brain.providerId
+          : targetBotRecord.model?.providerId;
+      if (!primaryProviderId) return false;
+      const own = storage.providers.get(target.ownerUserId, primaryProviderId);
+      if (own && own.userId === target.ownerUserId) return false;
+      const grant = storage.brainShares.grantFor(
+        target.ownerUserId,
+        `api:${primaryProviderId}`,
+      );
+      if (!grant) return false;
+      return !storage.rooms.isActiveMember(roomId, grant.ownerUserId);
+    })();
+    const consented =
+      !lentOutsideRoom &&
+      (target.ownerUserId === room.createdByUserId ||
+        targetRoomBot?.autonomousConsent === true);
     const used = storage.rooms.getRoom(roomId)?.autonomousHopsUsed ?? 1;
+    if (!consented) {
+      // H4: Never auto-spend another user's API brain unless they opted their bot into
+      // automatic turns (by adding it to an already-autonomous room). Fall back to owner approval.
+      createTurn({
+        room,
+        botId: target.botId,
+        ownerUserId: target.ownerUserId,
+        requestedByUserId: turn.targetOwnerUserId,
+        sourceMessageId: posted.id,
+        mode: "human_gated",
+        hopNumber: used,
+        status: "pending_owner",
+      });
+      notice(
+        roomId,
+        `${target.name} is waiting for ${target.ownerDisplayName} to approve this turn because it hasn't been opted into automatic turns.`,
+      );
+      emitSnapshot(roomId);
+      return;
+    }
     const next = createTurn({
       room,
       botId: target.botId,
@@ -679,7 +756,9 @@ export function createRooms(options: RoomServiceOptions): RoomService {
     for (const memberId of members) {
       storage.rooms.upsertMember(roomId, memberId, "member", "active", at);
     }
-    for (const botId of botIds) storage.rooms.addBot(roomId, botId, userId, at);
+    for (const botId of botIds) {
+      storage.rooms.addBot(roomId, botId, userId, at, true);
+    }
     emitSnapshot(roomId);
     const detail = views.detail(roomId);
     if (!detail) throw notFound();
@@ -707,6 +786,15 @@ export function createRooms(options: RoomServiceOptions): RoomService {
       },
       now(),
     );
+    if (p.turnPolicy !== undefined && p.turnPolicy !== room.turnPolicy) {
+      storage.rooms.clearAutonomousConsent(room.id, room.createdByUserId);
+      if (p.turnPolicy === "autonomous_api") {
+        notice(
+          room.id,
+          "Automatic bot-to-bot turns are now enabled. Other members' bots still need their owners' approval until re-added to this automatic room.",
+        );
+      }
+    }
     if (p.turnPolicy === "human_gated") haltChain(room.id);
     if (p.status === "archived") {
       cancelOpenTurns(room.id, () => true, "the room was archived");
@@ -774,7 +862,9 @@ export function createRooms(options: RoomServiceOptions): RoomService {
     if (storage.rooms.listBots(room.id).length >= ROOM_MAX_BOTS) {
       throw conflict("the room has too many bots");
     }
-    storage.rooms.addBot(room.id, bot.id, userId, now());
+    const autonomousConsent =
+      room.turnPolicy === "autonomous_api" || userId === room.createdByUserId;
+    storage.rooms.addBot(room.id, bot.id, userId, now(), autonomousConsent);
     const risky = views.riskyBrainsOf(userId, bot.id).length > 0;
     if (risky && room.turnPolicy === "autonomous_api") {
       // A personal subscription just joined: unattended chaining is no longer allowed.
@@ -819,11 +909,13 @@ export function createRooms(options: RoomServiceOptions): RoomService {
   ): { message: RoomMessage; turn?: RoomTurn } {
     const room = requireMember(userId, p.roomId);
     requireActiveRoom(room);
-    if (
-      p.targetBotId !== undefined &&
-      !storage.rooms.getBot(room.id, p.targetBotId)
-    ) {
-      throw invalid("targetBotId: that bot is not in this room");
+    if (p.targetBotId !== undefined) {
+      if (!storage.rooms.getBot(room.id, p.targetBotId)) {
+        throw invalid("targetBotId: that bot is not in this room");
+      }
+      if (openTurnFor(room.id, p.targetBotId)) {
+        throw conflict("that bot already has a turn waiting or running");
+      }
     }
     const row = post({
       roomId: room.id,
@@ -831,8 +923,13 @@ export function createRooms(options: RoomServiceOptions): RoomService {
       userId,
       text: p.text,
     });
-    // A person spoke: any automatic chain starts over.
-    storage.rooms.resetHops(room.id, now());
+    // A person spoke: start a fresh hop budget unless an automatic turn is already mid-flight.
+    const chainRunning = storage.rooms
+      .openTurns(room.id)
+      .some((t) => t.status === "running" && t.mode === "autonomous_api");
+    if (!chainRunning) {
+      storage.rooms.resetHops(room.id, now());
+    }
     const message = views.message(row);
     if (p.targetBotId === undefined) {
       emitSnapshot(room.id);
@@ -884,15 +981,16 @@ export function createRooms(options: RoomServiceOptions): RoomService {
     if (!storage.rooms.getBot(turn.roomId, turn.targetBotId)) {
       throw conflict("that bot is no longer in the room");
     }
+    const approvedAt = now();
     const running = storage.rooms.transitionTurn(
       turn.id,
       ["pending_owner"],
       "running",
-      { at: now() },
+      { at: approvedAt },
     );
     if (!running) throw conflict("this turn is no longer waiting for approval");
     emitTurn(running);
-    startTurn(running);
+    startTurn(running, approvedAt);
     return { turn: views.turn(running) };
   }
 
@@ -987,8 +1085,21 @@ export function createRooms(options: RoomServiceOptions): RoomService {
     },
   };
 
+  function onBotDeleted(botId: BotId): void {
+    const affectedRooms = storage.rooms.removeBotEverywhere(botId);
+    for (const roomId of affectedRooms) {
+      cancelOpenTurns(
+        roomId,
+        (turn) => turn.targetBotId === botId,
+        "the bot was deleted",
+      );
+      emitSnapshot(roomId);
+    }
+  }
+
   return {
     handler,
+    onBotDeleted,
     async idle() {
       while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
     },
