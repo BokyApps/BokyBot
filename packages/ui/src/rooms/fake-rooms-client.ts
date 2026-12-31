@@ -215,7 +215,7 @@ export function fakeRoomsClient(options: FakeRoomsOptions = {}) {
       calls.push(["room.message.send", params]);
       const message: RoomMessage = {
         id: `rmm_sent${calls.length}` as RoomMessage["id"],
-        roomId: params.roomId,
+        roomId: params.roomId as RoomMessage["roomId"],
         senderKind: "user",
         senderUserId: userId,
         senderName: userNamed(userId).displayName ?? "You",

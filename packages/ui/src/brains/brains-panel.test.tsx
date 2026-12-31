@@ -566,7 +566,8 @@ test("a member sees only their own harness accounts, can add one for any harness
   expect(q.getByRole("button", { name: "Antigravity account" })).toBeTruthy();
   // Not installed, so there is nothing for a member to sign in to.
   expect(q.queryByRole("button", { name: /Codex/ })).toBeNull();
-  expect(q.queryByRole("button", { name: "API key" })).toBeNull();
+  // Members can also add their own API key brains alongside their own harness accounts (S1 + S2).
+  expect(q.getByRole("button", { name: "API key" })).toBeTruthy();
   const asked = h.state.calls.map(([method]) => method);
   for (const method of [
     "brain.approval.get",

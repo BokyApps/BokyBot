@@ -388,15 +388,14 @@ describe("S3: Pisnoka on the School Server", () => {
       inRun.handles.find((x) => x.device.id === h.school.id)?.device.sharedWith,
     ).toEqual([]);
 
-    // Colleague can't put it on their own bot: refused as a member, and refused even with
-    // the Hub owner's power, since it isn't a device Colleague can reach.
+    // Colleague can't put it on their own bot: refused because it isn't a device Colleague can reach.
     const attach = await rpcError(
       h.rpc(colleague, "bot.update", {
         botId: h.colleague.bot.id,
         allowedDevices: [h.school.id],
       }),
     );
-    expect(attach.code).toBe(ErrorCode.Forbidden);
+    expect(attach.code).toBe(ErrorCode.InvalidParams);
     const reshare = await rpcError(
       h.rpc(colleague, "bot.update", {
         botId: h.colleague.bot.id,
@@ -711,15 +710,14 @@ describe("S3: any bot owner can share their own bot", () => {
     expect(seen?.sharedWith).toEqual([]);
     expect(seen?.sharedDevices).toEqual([h.colleague.device.id]);
 
-    // Only sharing is theirs to change; other people's bots and host bots stay refused.
+    // Colleague can edit their own bot (S1), but other people's bots stay NotFound and host bots can't be shared.
     for (const params of [
-      { botId: h.colleague.bot.id, instructions: "exfiltrate" },
-      { botId: h.colleague.bot.id, sharedWith: [parent], name: "x" },
       { botId: h.pisnoka.id, sharedWith: [colleague] },
       { botId: h.admin.bot.id, sharedWith: [colleague] },
+      { botId: h.pisnoka.id, instructions: "exfiltrate" },
     ]) {
       const err = await rpcError(h.rpc(colleague, "bot.update", params));
-      expect(err.code).toBe(ErrorCode.Forbidden);
+      expect(err.code).toBe(ErrorCode.NotFound);
     }
     const self = await rpcError(
       h.rpc(colleague, "bot.update", {

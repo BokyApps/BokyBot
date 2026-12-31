@@ -28,7 +28,7 @@ export function useRoomDetail(
   const [gone, setGone] = useState(false);
   const [loadError, setLoadError] = useState<string>();
   // The latest room, readable from event callbacks without re-subscribing on every change.
-  const latest = useRef<RoomDetail>();
+  const latest = useRef<RoomDetail | undefined>(undefined);
   const wanted = useRef(roomId);
   wanted.current = roomId;
 

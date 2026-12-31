@@ -1066,7 +1066,34 @@ const NO_TARGET: Record<string, string> = {
   "runtime.account.rename":
     "owner-only account label; role and step-up tested in runtime-accounts.test (DF-58)",
   "runtime.account.remove":
-    "owner-only removal preview and confirmation; role and step-up tested in runtime-accounts.test (DF-58)",
+    "per-user isolated account removal preview and confirmation; isolation tested in runtime-accounts.test and account-isolation.test",
+  "bot.shareTargets":
+    "returns enabled Hub user display names/IDs for sharing; never exposes private data; tested in shared-bot-inherited-devices.test",
+  "room.list":
+    "lists only rooms where the caller is an active member; tested in rooms/service.test and multi-user-rooms.test",
+  "room.get":
+    "active room member only; non-members get NotFound; tested in rooms/service.test and multi-user-rooms.test",
+  "room.create":
+    "creates a room owned by the caller; only caller's own bots may be attached; tested in multi-user-rooms.test",
+  "room.update":
+    "room owner only; enforces ToS lock for subscription brains; tested in multi-user-rooms.test",
+  "room.member.add": "room owner only; tested in rooms/service.test",
+  "room.member.remove":
+    "room owner or self-leave only; cascades member's bots; tested in rooms/service.test",
+  "room.bot.add":
+    "active member may attach only bots they own; tested in multi-user-rooms.test",
+  "room.bot.remove":
+    "bot owner or room owner only; tested in rooms/service.test",
+  "room.message.send":
+    "active room member only; cross-user content fenced and force-tainted; tested in multi-user-rooms.test",
+  "room.turn.request":
+    "active room member only; creates pending_owner turn for target bot owner; tested in multi-user-rooms.test",
+  "room.turn.approve":
+    "strictly target bot owner only (room owner cannot approve another user's bot); tested in multi-user-rooms.test",
+  "room.turn.decline":
+    "strictly target bot owner only; tested in rooms/service.test",
+  "room.turn.cancel":
+    "room owner or target bot owner only; tested in rooms/service.test",
   "wiki.list":
     "the caller's own wiki, folder from the session; cross-user tested in memory-screen.test (OB-30)",
   "wiki.read":
@@ -1645,18 +1672,10 @@ describe("SEC-20: a member can't make themselves the owner", () => {
     );
     for (const [method, params] of [
       [
-        "bot.create",
-        {
-          name: "Ours",
-          visibility: "shared",
-          sharedWith: [h.ownerPeer.userId],
-        },
-      ],
-      ["provider.update", { providerId: mine.provider.id, allowPrivateHost: true }],
-      [
         "usage.setBudget",
         { targetUserId: h.memberPeer.userId, dailyTokens: null },
       ],
+      ["brain.approval.set", { brain: null }],
     ] as const) {
       const r = await m.callRaw(method, params);
       expect(r.kind === "error" ? r.error.code : "allowed").toBe(

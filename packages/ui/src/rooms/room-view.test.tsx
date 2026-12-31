@@ -94,7 +94,7 @@ describe("RoomView attribution and security", () => {
       bots: [boss, coder],
       messages: [
         messageFrom({
-          id: "rmm_person001",
+          id: "rmm_person001" as never,
           text: "Can the bots draft the plan?",
         }),
         botMessage({
@@ -150,7 +150,7 @@ describe("RoomView attribution and security", () => {
     const detail = roomDetail({
       messages: [
         messageFrom({
-          id: "rmm_xss00001",
+          id: "rmm_xss00001" as never,
           text: '<img src=x onerror="alert(1)"> **bold**',
         }),
       ],
@@ -348,7 +348,7 @@ describe("RoomView live events", () => {
       fake.emit("room.message.created", {
         roomId: f.ids.room,
         message: messageFrom({
-          id: "rmm_live0001",
+          id: "rmm_live0001" as never,
           senderUserId: PARTNER,
           senderName: "Partner",
           text: "Live hello",
@@ -358,7 +358,7 @@ describe("RoomView live events", () => {
       fake.emit("room.message.created", {
         roomId: "rm_otherroom",
         message: messageFrom({
-          id: "rmm_other001",
+          id: "rmm_other001" as never,
           roomId: "rm_otherroom" as never,
           text: "Not for this room",
         }),

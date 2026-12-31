@@ -79,17 +79,6 @@ const ACCESS_LABEL: Record<BotSandbox["mode"], string> = {
 const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
 const invalid = (m: string) => new RpcError(ErrorCode.InvalidParams, m);
 
-/**
- * S3 peer-to-peer sharing: the `bot.update` fields any bot owner (not only the Hub owner)
- * may send for their own bot. Everything else about a bot stays the Hub owner's (H-20).
- */
-const PEER_SHARING_FIELDS: ReadonlySet<string> = new Set([
-  "visibility",
-  "sharedWith",
-  "sharedDevices",
-  "acknowledgeTosBanRisk",
-]);
-
 /** The audit form of a bot's inherited-device scope (bounded to fit an audit row). */
 const shareScopeDetail = (bot: Pick<Bot, "sharedDevices">) =>
   bot.sharedDevices

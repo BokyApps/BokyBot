@@ -73,7 +73,7 @@ const codeOf = (e: unknown) =>
     : undefined;
 
 const SHARED_BOTS =
-  "The bots the Hub's owner lets you use. Their owner pays for the model. Your chats stay separate. Switch between them in Chat.";
+  "The ones other people share with you. The owner of a shared bot pays for its model. Your chats stay separate. Switch between them in Chat.";
 
 /** A client with no store (a static render, a test double) never changes `botsVersion`. */
 const noSubscription = () => () => {};

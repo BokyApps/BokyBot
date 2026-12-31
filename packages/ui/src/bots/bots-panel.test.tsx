@@ -331,7 +331,7 @@ describe("the bots list (OB-40)", () => {
     expect(html).toContain("Boss");
     expect(html).toContain("Run the household.");
     expect(html).not.toContain("shared with you");
-    expect(html).toContain("the ones other people share with you");
+    expect(html).toContain("The ones other people share with you");
     expect(html).not.toContain("New bot");
     expect(html).not.toContain("Configure");
     expect(html).not.toContain("Delete");

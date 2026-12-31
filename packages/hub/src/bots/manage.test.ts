@@ -269,26 +269,28 @@ describe("H-20: everyone manages their own bots", () => {
     );
   });
 
-  test("a member can't share a bot, leave the sandbox, use a subscription brain or touch the owner's bot", async () => {
+  test("a member can't use the owner's harness account, share a host bot, or touch the owner's bot", async () => {
     const h = setup();
     const claude = {
       kind: "harness",
       runtimeId: "claude-code",
       accountId: "default",
     } as const;
-    for (const wider of [
-      { sharedWith: [h.alice.user.id] },
-      { visibility: "shared" as const },
-      { sandbox: { mode: "host" as const } },
+    for (const invalidInput of [
+      {
+        visibility: "shared" as const,
+        sharedWith: [h.alice.user.id],
+        sandbox: { mode: "host" as const },
+      },
       { brain: claude },
       { backupBrain: claude },
     ]) {
-      expect(await code(h.b("bot.create", { name: "Wide", ...wider }))).toBe(
-        ErrorCode.Forbidden,
-      );
       expect(
-        await code(h.b("bot.update", { botId: h.bob.bot.id, ...wider })),
-      ).toBe(ErrorCode.Forbidden);
+        await code(h.b("bot.create", { name: "Wide", ...invalidInput })),
+      ).toBe(ErrorCode.InvalidParams);
+      expect(
+        await code(h.b("bot.update", { botId: h.bob.bot.id, ...invalidInput })),
+      ).toBe(ErrorCode.InvalidParams);
     }
     expect(
       await code(h.b("bot.update", { botId: h.alice.bot.id, name: "x" })),

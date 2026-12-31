@@ -373,7 +373,7 @@ export function BrainsPanel({
         if (shown === 0 && owner) hiddenHarnesses.push(id);
       });
     }
-    for (const provider of owner ? data.providers : []) {
+    for (const provider of data.providers) {
       entries.push({
         key: `api:${provider.id}`,
         group: API_GROUP,
@@ -384,7 +384,7 @@ export function BrainsPanel({
             client={client}
             api={api}
             totp={totp}
-            owner={true}
+            owner={owner}
             provider={provider}
             brains={settings}
             extraModels={data.extraModels[provider.id] ?? []}
@@ -789,25 +789,19 @@ export function BrainsPanel({
               </button>
             );
           })}
-          {owner ? (
-            <button
-              type="button"
-              className={button}
-              onClick={() => {
-                setApiAdd(true);
-                setAdding(false);
-              }}
-            >
-              API key
-            </button>
-          ) : addable.length === 0 ? (
-            <p className="w-full text-sm text-muted">
-              The Hub owner hasn't turned on any harness yet.
-            </p>
-          ) : null}
+          <button
+            type="button"
+            className={button}
+            onClick={() => {
+              setApiAdd(true);
+              setAdding(false);
+            }}
+          >
+            API key
+          </button>
           <p className="w-full text-sm text-muted">
-            You sign in with the harness's own login. Nothing is selected
-            automatically.
+            Sign in with a harness account or add your own API key. Nothing is
+            selected automatically.
           </p>
         </fieldset>
       ) : null}
@@ -817,7 +811,7 @@ export function BrainsPanel({
             client={client}
             api={api}
             totp={totp}
-            owner={true}
+            owner={owner}
             onAdded={added}
             onCancel={() => setApiAdd(false)}
           />
@@ -852,7 +846,7 @@ export function BrainsPanel({
           ) : null}
           {ordered.length === 0 &&
           brains.harnesses !== undefined &&
-          (!owner || data.providers.length === 0) ? (
+          data.providers.length === 0 ? (
             <p className="text-sm text-muted">No brains yet. Add one above.</p>
           ) : null}
           <ul
