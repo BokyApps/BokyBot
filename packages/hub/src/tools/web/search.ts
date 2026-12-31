@@ -14,7 +14,7 @@ import { readUpTo } from "./fetch.ts";
 export const webSearchDef = defineTool({
   name: "web_search",
   description:
-    "Search the web. Returns titles, links and short snippets; use web_fetch to read a page. Runs on the Hub.",
+    "Search the web and return titles, links, and short snippets. The default way to look something up; runs on the Hub with no key, device, or shell needed. Use web_fetch to read a result page.",
   params: z.object({
     query: z.string().min(1).max(400),
     count: z.number().int().min(1).max(10).optional(),

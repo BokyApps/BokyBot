@@ -34,7 +34,7 @@ import { htmlToMarkdown } from "./html.ts";
 export const webFetchDef = defineTool({
   name: "web_fetch",
   description:
-    "Fetch a public web page or file (http or https) from the Hub, not on a device. Without saveTo, returns the page text as markdown. With saveTo (a relative path in the bot's isolated scratch folder, e.g. report.pdf), downloads the response safely to scratch so it can be shared with send_file. Private networks are blocked.",
+    "Fetch a public web page or file (http or https) directly from the Hub — no key, device, or shell needed. Without saveTo, returns the page text as markdown. With saveTo (a relative path in the bot's isolated scratch folder, e.g. report.pdf), downloads the file safely for send_file. Sends no cookies or sign-in: if a site blocks it, say so and never retry with a Vault API key. Private networks are blocked.",
   params: z.object({
     url: z.url({ protocol: /^https?$/ }).max(2048),
     saveTo: z.string().min(1).max(256).optional(),

@@ -50,6 +50,8 @@ import { systemMessageFenceSource } from "./email.ts";
 
 /** Generous byte/char ceiling for cross-turn rehydrated tool outputs before high-water compaction. */
 export const DEFAULT_MAX_TOOL_HISTORY_CHARS = 512_000;
+const MAX_FAILED_RUNS_REHYDRATED = 2;
+const MAX_FAILED_RUN_CHARS = 32_000;
 
 const SAFE_CALL_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
 
@@ -234,6 +236,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     run: Run,
     steps: readonly TraceStep[],
     seenCallIds: Set<string>,
+    includeUnfinished = false,
   ): RehydratedToolBatch[] {
     const resultsByCallId = new Map<string, ToolResultTraceStep>();
     for (const step of steps) {
@@ -252,7 +255,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       let chars = 0;
       for (const callStep of pendingCalls) {
         const resStep = resultsByCallId.get(callStep.callId);
-        if (!resStep) continue;
+        if (!resStep && !includeUnfinished) continue;
         const callId = rehydratedCallId(
           callStep.callId,
           run.id,
@@ -261,20 +264,39 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
         );
         const args = scrubDeep(callStep.args, scrub) as Record<string, unknown>;
         calls.push({ callId, name: callStep.tool, args });
-        const formatted = formatRehydratedResult(
-          userId,
-          conversationId,
-          run,
-          callStep,
-          resStep,
-          callId,
-        );
-        results.push(formatted.content);
-        chars +=
-          callStep.tool.length +
-          JSON.stringify(args).length +
-          formatted.content.length;
-        if (formatted.taintSource) taintSources.push(formatted.taintSource);
+        if (resStep) {
+          const formatted = formatRehydratedResult(
+            userId,
+            conversationId,
+            run,
+            callStep,
+            resStep,
+            callId,
+          );
+          results.push(formatted.content);
+          chars +=
+            callStep.tool.length +
+            JSON.stringify(args).length +
+            formatted.content.length;
+          if (formatted.taintSource) taintSources.push(formatted.taintSource);
+        } else {
+          const unknownPayload = hubAuthored(
+            JSON.stringify({
+              status: "error",
+              error: { code: "unknown_outcome" },
+              truncated: false,
+              trust: "trusted",
+              source: "hub",
+              output:
+                "Outcome unknown: the previous run stopped before this tool call returned. Check current state before retrying.",
+            }),
+          );
+          results.push(unknownPayload);
+          chars +=
+            callStep.tool.length +
+            JSON.stringify(args).length +
+            unknownPayload.length;
+        }
       }
       pendingCalls = [];
       if (calls.length > 0) {
@@ -301,8 +323,11 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     for (const step of steps) {
       if (isNestedChild(step.index)) continue;
       if (step.kind === "tool_call") {
-        // Skip native harness runtime calls and incomplete calls with no persisted result.
-        if (step.runtime !== undefined || !resultsByCallId.has(step.callId)) {
+        // Skip native harness runtime calls; include unfinished calls only when requested for failed runs.
+        if (
+          step.runtime !== undefined ||
+          (!includeUnfinished && !resultsByCallId.has(step.callId))
+        ) {
           continue;
         }
         pendingCalls.push(step);
@@ -406,6 +431,70 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       }
     }
 
+    // Identify up to 2 recent failed/cancelled runs (without a final assistant reply)
+    // triggered by user messages in this history slice so the model remembers what it tried
+    // AND inherits all taint from those runs BEFORE any content is emitted.
+    const answeredRunIds = new Set<RunId>();
+    for (const m of all) {
+      if (m.role === "assistant" && m.final && m.runId) {
+        answeredRunIds.add(m.runId);
+      }
+    }
+    const userMsgIds = new Set<MessageId>();
+    for (const m of all) {
+      if (
+        !m.boundary &&
+        m.role === "user" &&
+        !excluded?.has(m.id) &&
+        m.id !== triggerMessageId
+      ) {
+        userMsgIds.add(m.id);
+      }
+    }
+    const failedRunsByTrigger = new Map<MessageId, Run[]>();
+    const failedRunIds: RunId[] = [];
+    if (
+      storage.traceSteps &&
+      userMsgIds.size > 0 &&
+      typeof storage.runs.list === "function"
+    ) {
+      const convRuns = storage.runs.list(userId, {
+        conversationId,
+        limit: 20,
+      });
+      // Walk newest-first; stop at the first succeeded run with a final reply, or after cap.
+      const sortedDesc = [...convRuns].sort(
+        (a, b) => b.startedAt - a.startedAt,
+      );
+      const picked: Run[] = [];
+      for (const r of sortedDesc) {
+        if (r.conversationId !== conversationId) continue;
+        if (botId !== undefined && r.botId !== botId) continue;
+        if (r.status === "succeeded" && answeredRunIds.has(r.id)) break;
+        if (
+          (r.status === "failed" || r.status === "cancelled") &&
+          !answeredRunIds.has(r.id) &&
+          r.triggerMessageId &&
+          userMsgIds.has(r.triggerMessageId)
+        ) {
+          picked.push(r);
+          if (picked.length >= MAX_FAILED_RUNS_REHYDRATED) break;
+        }
+      }
+      for (const r of picked.reverse()) {
+        const trig = r.triggerMessageId;
+        if (!trig) continue;
+        const list = failedRunsByTrigger.get(trig) ?? [];
+        list.push(r);
+        failedRunsByTrigger.set(trig, list);
+        failedRunIds.push(r.id);
+        if (!seenEligibleRuns.has(r.id)) {
+          seenEligibleRuns.add(r.id);
+          eligibleRunIds.push(r.id);
+        }
+      }
+    }
+
     const toolStepsByRun = new Map<RunId, TraceStep[]>();
     if (storage.traceSteps && eligibleRunIds.length > 0) {
       if (typeof storage.traceSteps.listToolStepsForRuns === "function") {
@@ -428,6 +517,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       RunId,
       { batches: RehydratedToolBatch[]; totalChars: number }
     >();
+    const failedRunIdSet = new Set(failedRunIds);
     for (const m of all) {
       if (m.boundary || m.role !== "assistant" || !m.final || !m.runId)
         continue;
@@ -447,6 +537,47 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       for (const b of batches) totalChars += b.chars;
       batchesByRun.set(source.id, { batches, totalChars });
     }
+    for (const runList of failedRunsByTrigger.values()) {
+      for (const failedRun of runList) {
+        if (batchesByRun.has(failedRun.id)) continue;
+        // STRICT TAINT-FIRST INVARIANT: merge failed-run taint BEFORE building/rendering batches.
+        addRunTaint(taint, failedRun, true);
+        const steps = toolStepsByRun.get(failedRun.id);
+        if (!steps?.length) continue;
+        const rawBatches = buildRunToolBatches(
+          userId,
+          conversationId,
+          failedRun,
+          steps,
+          seenCallIds,
+          true,
+        );
+        if (rawBatches.length === 0) continue;
+        // Merge all batch-level taint before applying any per-run character cap.
+        for (const b of rawBatches) {
+          for (const t of b.taintSources) taint.add(t);
+        }
+        // Keep newest batches within MAX_FAILED_RUN_CHARS so long failed runs stay bounded.
+        const keptBatches: RehydratedToolBatch[] = [];
+        let keptChars = 0;
+        for (let i = rawBatches.length - 1; i >= 0; i--) {
+          const b = rawBatches[i];
+          if (!b) continue;
+          if (
+            keptBatches.length > 0 &&
+            keptChars + b.chars > MAX_FAILED_RUN_CHARS
+          ) {
+            break;
+          }
+          keptBatches.unshift(b);
+          keptChars += b.chars;
+        }
+        batchesByRun.set(failedRun.id, {
+          batches: keptBatches,
+          totalChars: keptChars,
+        });
+      }
+    }
 
     const includedToolRuns = new Set<RunId>();
     let budgetLeft = maxToolHistoryChars;
@@ -455,9 +586,11 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       if (!rid) continue;
       const entry = batchesByRun.get(rid);
       if (!entry) continue;
-      if (entry.totalChars > budgetLeft) break;
-      includedToolRuns.add(rid);
-      budgetLeft -= entry.totalChars;
+      if (entry.totalChars > budgetLeft && !failedRunIdSet.has(rid)) break;
+      if (entry.totalChars <= budgetLeft) {
+        includedToolRuns.add(rid);
+        budgetLeft -= entry.totalChars;
+      }
     }
 
     // Precompute newest-first native audio load budget so old history audio files are never read from disk.
@@ -556,6 +689,34 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
           ...(images.length > 0 ? { images } : {}),
           ...(audio.length > 0 ? { audio } : {}),
         });
+        const failedForMsg = failedRunsByTrigger.get(m.id);
+        if (failedForMsg) {
+          for (const failedRun of failedForMsg) {
+            if (emittedToolRuns.has(failedRun.id)) continue;
+            const runBatches = batchesByRun.get(failedRun.id);
+            if (!runBatches || !includedToolRuns.has(failedRun.id)) continue;
+            emittedToolRuns.add(failedRun.id);
+            for (const batch of runBatches.batches) {
+              messages.push({
+                role: "assistant",
+                content: "",
+                toolCalls: batch.calls,
+              });
+              appendToolResults(messages, batch.calls, batch.results, {
+                scrub,
+                missing: () =>
+                  refusal("missing_result", "tool result unavailable"),
+              });
+            }
+            const safeReason = safeErrorCode(
+              failedRun.error?.code ?? failedRun.status,
+            );
+            messages.push({
+              role: "assistant",
+              content: `[Previous attempt stopped (${safeReason}) after executing the tool calls above; no final answer was sent to the user.]`,
+            });
+          }
+        }
         continue;
       }
       if (m.role === "assistant" && m.final) {

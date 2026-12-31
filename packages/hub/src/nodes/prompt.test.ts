@@ -269,7 +269,8 @@ describe("device prompt", () => {
   test("no devices online says so instead of an empty fence", () => {
     const prompt = renderDevicePrompt([]);
     expect(prompt).not.toContain(DEVICE_FENCE_OPEN);
-    expect(prompt).toContain("No devices are online");
+    expect(prompt).toContain("You have no online device to act on");
+    expect(prompt).toContain("Hub tools that need no device");
   });
 });
 
@@ -347,13 +348,16 @@ describe("RA-21 working on a device", () => {
     expect(prompt).not.toContain("`shell` runs one command");
   });
 
-  test("with no device online there is no guidance, whatever the run is offered", () => {
+  test("with no assigned device online there is no device-tool guidance and reach wording is honest", () => {
     const prompt = renderDevicePrompt([], {
       tools: ALL_DEVICE_TOOLS,
       reach: true,
     });
     expect(prompt).not.toContain("Working on a device");
-    expect(prompt).toContain("No devices are online");
+    expect(prompt).toContain(
+      "None of your assigned devices is ready right now",
+    );
+    expect(prompt).toContain("Other devices may be online");
   });
 
   test("the GUI line needs all four screen tools, so a run is never told to call one it lacks", () => {

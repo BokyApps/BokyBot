@@ -90,6 +90,7 @@ import {
   DEFAULT_MAX_CALLS_PER_TURN,
   DEFAULT_MAX_STEPS,
   DEFAULT_REASONING_FLUSH_MS,
+  DEFAULT_TASK_MAX_STEPS,
   type Delegation,
   type HandoffContext,
   type LoopLimits,
@@ -175,11 +176,25 @@ function addUsage(target: Usage, extra: Usage | undefined): Usage {
   return target;
 }
 
-function summarizeRunStepsForRecovery(steps: readonly TraceStep[]): string[] {
+function summarizeRunStepsForRecovery(
+  steps: readonly TraceStep[],
+  scrub: (text: string) => string = (t) => t,
+): string[] {
   const out: string[] = [];
   for (const s of steps) {
     if (s.kind === "tool_call") {
-      out.push(`Called ${s.tool}`);
+      let argSummary = "";
+      try {
+        const raw = scrub(JSON.stringify(s.args));
+        argSummary = raw.length > 100 ? `${raw.slice(0, 100)}…` : raw;
+      } catch {
+        argSummary = "";
+      }
+      out.push(
+        argSummary && argSummary !== "{}"
+          ? `Called ${s.tool}(${argSummary})`
+          : `Called ${s.tool}`,
+      );
     } else if (s.kind === "tool_result") {
       out.push(
         s.status === "ok"
@@ -188,7 +203,7 @@ function summarizeRunStepsForRecovery(steps: readonly TraceStep[]): string[] {
       );
     }
   }
-  return out.slice(-8);
+  return out.slice(-12);
 }
 
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
@@ -684,9 +699,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       ? intersectDevices(fromHandoff.allowedDevices, bot.allowedDevices)
       : (delegation?.allowedDevices ?? bot.allowedDevices);
     const ceiling = delegation?.ceiling;
+    const baseStepBudget =
+      taskContext && options.maxSteps === undefined
+        ? DEFAULT_TASK_MAX_STEPS
+        : limits.maxSteps;
     const stepBudget = fromHandoff
-      ? Math.min(limits.maxSteps, Math.max(1, fromHandoff.remainingTurns))
-      : limits.maxSteps;
+      ? Math.min(baseStepBudget, Math.max(1, fromHandoff.remainingTurns))
+      : baseStepBudget;
 
     const localTranscriptCache = createAudioTranscriptCache(32);
     const buildAudioRouting = (
@@ -1250,6 +1269,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               signal,
               timedOut,
               unattended,
+              isTask: Boolean(taskContext),
+              isHandoff: Boolean(fromHandoff),
               stepBudget,
               delegation,
               helperTurns,
@@ -1387,7 +1408,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         return finish(userId, runId, "failed", res.error, accumulatedUsage);
       }
 
-      const recentSteps = summarizeRunStepsForRecovery(steps);
+      const recentSteps = summarizeRunStepsForRecovery(steps, sanitizers.scrub);
 
       const canRetryInRun =
         classification.category === "session_poisoned" ||

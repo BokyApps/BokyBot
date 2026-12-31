@@ -432,7 +432,7 @@ describe("runs/history: cross-turn append-only tool history rehydration", () => 
     expect(parsed.error).toEqual({ code: "tool_error" });
     expect(parsed.output).toContain("[marker removed]");
     expect(parsed.output).toContain("[secret held]");
-    expect(parsed.output).toContain("the full output is in the trace");
+    expect(parsed.output).toContain("chars cut; narrow your query");
   });
 
   test("enforces maxToolHistoryChars keeping recent runs while preserving taint from older skipped runs", async () => {

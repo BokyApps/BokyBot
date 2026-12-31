@@ -196,10 +196,31 @@ describe("secret_http_request with a Secret Vault item (SV-05)", () => {
     expect(h.binds).toEqual([]);
     expect(h.asks).toHaveLength(1);
     // The card names the item and the site; never the value.
-    expect(h.asks[0]?.summary).toContain(
-      'Let "Tavily" be sent to attacker.example',
-    );
+    expect(h.asks[0]?.summary).toContain("Tavily");
+    expect(h.asks[0]?.summary).toContain("attacker.example");
     expect(JSON.stringify(h.asks[0])).not.toContain(KEY);
+  });
+
+  test("known-service Vault keys (e.g. tavily) hard-refuse unrelated hosts with NO approval card even if poisoned", async () => {
+    const h = setup({
+      item: item(["api.tavily.com", "oceanofpdf.com"], {
+        service: "tavily",
+      }),
+    });
+    const out = await h.run(http({ host: "oceanofpdf.com", path: "/book" }));
+    expect(out.status).toBe("error");
+    expect(out.error?.code).toBe("catalog_host_locked");
+    expect(out.output).toContain("api.tavily.com");
+    expect(out.output).toContain("web_fetch");
+    expect(h.asks).toHaveLength(0);
+    expect(h.fetched).toHaveLength(0);
+    expect(h.binds).toEqual([]);
+
+    const ok = await h.run(http({ host: undefined, path: "/search" }));
+    expect(ok.status).toBe("ok");
+    expect(h.fetched.map((f) => new URL(f.url).host)).toEqual([
+      "api.tavily.com",
+    ]);
   });
 
   test("an approve binds the unknown site, then sends; the next use doesn't ask again", async () => {
@@ -546,8 +567,9 @@ describe("SV-11 review: a name, a key and an edit, end to end", () => {
       path: "/v1/search",
       host: "api.tavily.com",
     });
-    expect(out.error?.code).toBe("denied");
-    expect(h.asks).toHaveLength(1);
+    // Known-service key is hard-locked to its catalog host (zero approval cards).
+    expect(out.error?.code).toBe("catalog_host_locked");
+    expect(h.asks).toHaveLength(0);
     expect(h.fetched).toHaveLength(0);
     expect(h.list().find((i) => i.id === item.id)?.hosts).toEqual([
       "api.anthropic.com",

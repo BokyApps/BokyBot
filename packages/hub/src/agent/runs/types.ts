@@ -54,6 +54,8 @@ import type {
   AudioInputCapability,
   LlmMessage,
   LlmProvider,
+  LlmReasoningProtocol,
+  ModelTokenLimits,
   SharedBrainUse,
 } from "../../providers/index.ts";
 import type { Quarantine } from "../../quarantine/index.ts";
@@ -75,7 +77,8 @@ import type { SandboxMode } from "../sandbox.ts";
 import type { Specialist } from "../specialists.ts";
 import type { ProgressJudge } from "../watchdog.ts";
 
-export const DEFAULT_MAX_STEPS = 12;
+export const DEFAULT_MAX_STEPS = 40;
+export const DEFAULT_TASK_MAX_STEPS = 120;
 export const DEFAULT_MAX_CALLS_PER_TURN = 8;
 export const DEFAULT_REASONING_FLUSH_MS = 250;
 export const DEFAULT_HISTORY_MESSAGES = 50;
@@ -138,6 +141,10 @@ export interface ResolvedModel {
   providerName?: string;
   reasoningEffort?: ReasoningEffort;
   audioInput?: AudioInputCapability;
+  /** Per-model context window & output limits for dynamic budget sizing. */
+  limits?: ModelTokenLimits;
+  /** Wire protocol dialect for provider-native reasoning replay. */
+  protocol?: LlmReasoningProtocol;
   /** Set when someone else shares this brain with the user. */
   sharedBrain?: SharedBrainUse;
   fallbacks?: () => readonly ResolvedModel[];

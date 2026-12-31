@@ -14,15 +14,25 @@ import {
   validateArgs,
 } from "@bokybot/protocol";
 import type { DeviceHandle } from "../../nodes/prompt.ts";
-import type {
-  LlmEvent,
-  LlmMessage,
-  LlmToolCall,
-  LlmToolDef,
+import {
+  CHAT_CONTEXT_SOFT_CAP,
+  computeTurnBudget,
+  fitRequestMaxOutputTokens,
+  isContextOverflowError,
+  type LlmEvent,
+  type LlmMessage,
+  type LlmMessageReasoning,
+  type LlmThinkingBlock,
+  type LlmToolCall,
+  type LlmToolChoice,
+  type LlmToolDef,
+  type ModelTokenLimits,
+  resolveModelLimits,
+  TASK_CONTEXT_SOFT_CAP,
 } from "../../providers/index.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
 import { accessSection } from "../access.ts";
-import { DEFAULT_CONTEXT_TOKENS, fitContext } from "../context.ts";
+import { fitContext, messageTokens } from "../context.ts";
 import type { RunCostTracker } from "../cost/tracker.ts";
 import { DELEGATE_PROMPT, DELEGATE_TOOL } from "../delegate.ts";
 import { appendToolResults } from "../dispatch/messages.ts";
@@ -50,6 +60,7 @@ import {
 import { SUBAGENT_TOOL } from "../subagent.ts";
 import type { RunAccess } from "./access.ts";
 import type { ConverseFn, DelegationHandlers } from "./delegation.ts";
+import { DoomLoopTracker } from "./doom-loop.ts";
 import type { HandoffCoordinator } from "./handoff.ts";
 import {
   createReasoningFlusher,
@@ -124,6 +135,8 @@ export interface ExecuteApiConversationParams {
   signal: AbortSignal;
   timedOut: () => boolean;
   unattended: boolean;
+  isTask?: boolean | undefined;
+  isHandoff?: boolean | undefined;
   stepBudget: number;
   delegation: Delegation | undefined;
   helperTurns: { used: number };
@@ -178,6 +191,8 @@ export async function executeApiConversation(
     run,
     signal,
     timedOut,
+    isTask = false,
+    isHandoff = false,
     stepBudget,
     delegation,
     helperTurns,
@@ -279,17 +294,49 @@ export async function executeApiConversation(
     });
   }
 
-  const contextOf = (model: string): number =>
-    typeof options.contextTokens === "function"
-      ? options.contextTokens(model)
-      : (options.contextTokens ?? DEFAULT_CONTEXT_TOKENS);
-  const budgetTokens = contextOf(resolved.model);
+  const softCap = isTask ? TASK_CONTEXT_SOFT_CAP : CHAT_CONTEXT_SOFT_CAP;
+  const limitsForModel = (model: ResolvedModel): ModelTokenLimits => {
+    if (options.contextTokens !== undefined) {
+      const explicit =
+        typeof options.contextTokens === "function"
+          ? options.contextTokens(model.model)
+          : options.contextTokens;
+      return {
+        contextTokens: explicit,
+        maxOutputTokens: Math.min(
+          16_384,
+          Math.max(1_024, Math.floor(explicit / 4)),
+        ),
+        source: "catalog",
+      };
+    }
+    return model.limits ?? resolveModelLimits(model.model);
+  };
+  const budgetForModel = (
+    model: ResolvedModel,
+    toolsList: readonly LlmToolDef[],
+  ): number => {
+    if (options.contextTokens !== undefined) {
+      return typeof options.contextTokens === "function"
+        ? options.contextTokens(model.model)
+        : options.contextTokens;
+    }
+    if (model.limits === undefined && resolved.limits === undefined) {
+      return computeTurnBudget({
+        limits: resolveModelLimits(model.model),
+        tools: toolsList,
+        softCap,
+      }).messageBudgetTokens;
+    }
+    return computeTurnBudget({
+      limits: limitsForModel(model),
+      tools: toolsList,
+      softCap,
+    }).messageBudgetTokens;
+  };
   const llm = withFallback(
     resolved,
-    () =>
-      (resolved.fallbacks?.() ?? [])
-        .filter((c) => contextOf(c.model) >= budgetTokens)
-        .map((c) => billedToRun(c, runId)),
+    () => (resolved.fallbacks?.() ?? []).map((c) => billedToRun(c, runId)),
     (from, reason, to, answered) =>
       note(
         "warn",
@@ -303,6 +350,36 @@ export async function executeApiConversation(
       ]
         .filter(Boolean)
         .join("\n\n"),
+    async (candidate, req) => {
+      const candidateBudget = budgetForModel(candidate, req.tools ?? []);
+      const refitRunStart = Math.max(
+        1,
+        req.messages.findLastIndex((m) => m.role === "user"),
+      );
+      const refitted = await fitContext(req.messages, {
+        budgetTokens: candidateBudget,
+        runStart: refitRunStart,
+      });
+      const candidateMessages =
+        refitted.dropped > 0 || refitted.elided > 0
+          ? refitted.messages
+          : req.messages;
+      if (candidate.limits === undefined) {
+        return { ...req, messages: candidateMessages };
+      }
+      let estTokens = 0;
+      for (const m of candidateMessages) estTokens += messageTokens(m);
+      const maxTokens = fitRequestMaxOutputTokens({
+        limits: candidate.limits,
+        measuredPrefixTokens: 0,
+        unmeasuredEstimatedTokens: estTokens,
+      });
+      return {
+        ...req,
+        messages: candidateMessages,
+        maxTokens,
+      };
+    },
   );
   setModelInUse(() => llm.model);
   const runUsage = (): Usage =>
@@ -361,6 +438,7 @@ export async function executeApiConversation(
     ...(pinnedWiki ? { pinnedWiki } : {}),
     tools: enabled.map((s) => s.name),
     ...(primaryBotName ? { primaryBotName } : {}),
+    now,
   });
   const messages: LlmMessage[] = [
     {
@@ -407,38 +485,57 @@ export async function executeApiConversation(
   ): Promise<Outcome> {
     let trimNoted = false;
     let handoffAnswer: string | undefined;
-    for (let turn = 0; turn < o.maxTurns; turn++) {
-      if (signal.aborted) return { kind: "stopped" };
-      if (o.depth === 0) await takeSteering(msgs);
-      if (signal.aborted) return { kind: "stopped" };
-      if (o.depth === 0) state.countTurn();
+    const doomLoop = new DoomLoopTracker();
+    let stepWarned = false;
+    let emptyRetries = 0;
+    let budgetScale = 1;
+    let overflowRetried = false;
+    let lastAnchor:
+      | {
+          model: string;
+          providerId?: string | undefined;
+          inputTokens: number;
+          msgCount: number;
+        }
+      | undefined;
 
-      const budgetError = costTracker.checkBudget();
-      if (budgetError) {
-        note(
-          "warn",
-          budgetError.code === "budget_exhausted"
-            ? `the run stopped: this conversation has used its ${sessionBudget}-token budget`
-            : `the run stopped: ${budgetError.message}`,
-        );
-        return { kind: "failed", error: budgetError };
+    const stripThinkingBlocks = (list: LlmMessage[]): void => {
+      for (let i = 0; i < list.length; i++) {
+        const m = list[i];
+        if (m?.role === "assistant" && m.reasoning?.blocks?.length) {
+          const { reasoning: _drop, ...rest } = m;
+          list[i] = rest;
+        }
       }
-      if (o.depth > 0 && helperTurns.used++ >= subagentTurnsPerRun) {
-        note(
-          "warn",
-          `a subagent stopped: the run's subagents used their ${subagentTurnsPerRun} model turns`,
-        );
-        return {
-          kind: "failed",
-          error: {
-            code: "max_steps",
-            message: "the run's subagents used their model turns",
-          },
-        };
-      }
+    };
 
+    const runModelCall = async (callOpts: {
+      stepTools: LlmToolDef[];
+      toolChoice?: LlmToolChoice | undefined;
+      streamToUser: boolean;
+    }): Promise<
+      | { kind: "stopped" }
+      | { kind: "failed"; error: { code: string; message: string } }
+      | {
+          kind: "turn";
+          text: string;
+          calls: LlmToolCall[];
+          emittedBy: WeakMap<LlmToolCall, string>;
+          reasoningText: string;
+          reasoningBlocks: LlmThinkingBlock[];
+          reportedEffort: ReasoningEffort | undefined;
+          terminal: Extract<LlmEvent, { type: "done" }>;
+          usedModel: ResolvedModel;
+        }
+    > => {
+      const activeModel = llm.currentModel;
+      const baseBudget = budgetForModel(activeModel, callOpts.stepTools);
+      const effectiveBudget = Math.max(
+        1_536,
+        Math.floor(baseBudget * budgetScale),
+      );
       const fitted = await fitContext(msgs, {
-        budgetTokens,
+        budgetTokens: effectiveBudget,
         runStart: o.runStart,
         summarize: options.summarize && o.depth === 0 ? summaryFor : undefined,
       });
@@ -448,7 +545,12 @@ export async function executeApiConversation(
         const delta = prevLen - msgs.length;
         if (delta > 0) {
           o.runStart = Math.max(1, o.runStart - delta);
+          // Anthropic rejects thinking blocks if earlier prefix changed during compaction.
+          if (activeModel.protocol === "anthropic") {
+            stripThinkingBlocks(msgs);
+          }
         }
+        lastAnchor = undefined;
         if (!trimNoted) {
           trimNoted = true;
           note(
@@ -457,17 +559,37 @@ export async function executeApiConversation(
           );
         }
       }
-      if (!storage.bots.getVisible(userId, bot.id)) throw notFound();
-      const stepTools =
-        o.depth === 0 && params.access ? params.access.llmTools() : tools;
-      const stepAllowed =
-        o.depth === 0 && params.access ? params.access.enabled() : allowed;
+
+      let maxTokens: number | undefined;
+      if (activeModel.limits !== undefined) {
+        const anchor = lastAnchor;
+        const sameAnchor =
+          anchor !== undefined &&
+          anchor.model === activeModel.model &&
+          anchor.providerId === activeModel.providerId &&
+          anchor.msgCount <= msgs.length;
+        const measuredPrefixTokens = sameAnchor ? anchor.inputTokens : 0;
+        const startIdx = sameAnchor ? anchor.msgCount : 0;
+        let unmeasured = 0;
+        for (let i = startIdx; i < msgs.length; i++) {
+          const item = msgs[i];
+          if (item) unmeasured += messageTokens(item);
+        }
+        maxTokens = fitRequestMaxOutputTokens({
+          limits: activeModel.limits,
+          measuredPrefixTokens,
+          unmeasuredEstimatedTokens: unmeasured,
+        });
+      }
 
       let text = "";
+      let reasoningText = "";
+      const reasoningBlocks: LlmThinkingBlock[] = [];
       const calls: LlmToolCall[] = [];
       // OB-92: pin the emitting model per call before parallel subagents can trigger fallback.
       const emittedBy = new WeakMap<LlmToolCall, string>();
       let reportedEffort: ReasoningEffort | undefined;
+      let latestInputTokens: number | undefined;
       const reasoning = createReasoningFlusher({
         putStep,
         state,
@@ -480,14 +602,20 @@ export async function executeApiConversation(
       const iterator = llm
         .stream({
           model: llm.model,
-          messages: fitted.messages,
-          ...(stepTools.length > 0 ? { tools: stepTools } : {}),
+          messages: msgs,
+          ...(callOpts.stepTools.length > 0
+            ? { tools: callOpts.stepTools }
+            : {}),
+          ...(callOpts.toolChoice !== undefined
+            ? { toolChoice: callOpts.toolChoice }
+            : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
           signal,
         })
         [Symbol.asyncIterator]();
       const abortRace = raceAbort(signal);
       const replyStreamer =
-        o.depth === 0 && !delegation
+        callOpts.streamToUser && o.depth === 0 && !delegation
           ? createReplyStreamer({
               stream: options.stream,
               scrub,
@@ -509,7 +637,10 @@ export async function executeApiConversation(
           if (next === "aborted" || next.done) break;
           const event = next.value;
           if (event.type === "reasoning") {
+            reasoningText += event.text;
             reasoning.append(event.text);
+          } else if (event.type === "reasoning_block") {
+            reasoningBlocks.push(event.block);
           } else if (event.type === "text") {
             text += event.text;
             replyStreamer?.append(event.text);
@@ -519,6 +650,7 @@ export async function executeApiConversation(
             if (model !== undefined) emittedBy.set(event, model);
             calls.push(event);
           } else if (event.type === "usage") {
+            latestInputTokens = event.inputTokens;
             costTracker.addUsage(
               event.inputTokens,
               event.outputTokens,
@@ -568,7 +700,6 @@ export async function executeApiConversation(
         };
       }
       if (terminal.type === "error") {
-        note("error", `the model failed: ${terminal.message}`);
         return {
           kind: "failed",
           error: {
@@ -577,15 +708,194 @@ export async function executeApiConversation(
           },
         };
       }
-      if (terminal.type === "done" && terminal.reason === "cancelled") {
+      if (terminal.type !== "done") {
+        return {
+          kind: "failed",
+          error: {
+            code: "provider_error",
+            message: "the model's stream ended without finishing",
+          },
+        };
+      }
+      if (terminal.reason === "cancelled") {
         return { kind: "stopped" };
+      }
+      const usedModel = llm.currentModel;
+      if (latestInputTokens !== undefined && latestInputTokens > 0) {
+        lastAnchor = {
+          model: usedModel.model,
+          providerId: usedModel.providerId,
+          inputTokens: latestInputTokens,
+          msgCount: msgs.length,
+        };
       }
       if (o.depth === 0) {
         recordEffort(reportedEffort ?? llm.reasoningEffort);
-        if (resolved?.providerId) {
+        if (usedModel.providerId) {
+          recordModel({ providerId: usedModel.providerId, model: llm.model });
+        } else if (resolved?.providerId) {
           recordModel({ providerId: resolved.providerId, model: llm.model });
         }
       }
+      return {
+        kind: "turn",
+        text,
+        calls,
+        emittedBy,
+        reasoningText,
+        reasoningBlocks,
+        reportedEffort,
+        terminal,
+        usedModel,
+      };
+    };
+
+    const buildSafeReasoning = (
+      usedModel: ResolvedModel,
+      reasoningText: string,
+      reasoningBlocks: readonly LlmThinkingBlock[],
+    ): LlmMessageReasoning | undefined => {
+      const scrubbedText = reasoningText ? scrub(reasoningText) : "";
+      const safeBlocks: LlmThinkingBlock[] = [];
+      for (const b of reasoningBlocks) {
+        try {
+          const serialized = JSON.stringify(b);
+          // Signed / opaque blocks must never be mutated; drop if scrubbing would alter them.
+          if (scrub(serialized) === serialized) {
+            safeBlocks.push(b);
+          }
+        } catch {
+          // Drop unserializable block.
+        }
+      }
+      if (!scrubbedText && safeBlocks.length === 0) return undefined;
+      return {
+        origin: {
+          protocol: usedModel.protocol ?? "chat",
+          ...(usedModel.providerId ? { providerId: usedModel.providerId } : {}),
+          model: usedModel.model,
+        },
+        ...(scrubbedText ? { text: scrubbedText } : {}),
+        ...(safeBlocks.length > 0 ? { blocks: safeBlocks } : {}),
+      };
+    };
+
+    const attemptWrapUp = async (
+      reasonText: string,
+      fallbackError: { code: string; message: string },
+    ): Promise<Outcome> => {
+      if (
+        o.depth !== 0 ||
+        isHandoff ||
+        signal.aborted ||
+        costTracker.checkBudget()
+      ) {
+        note("error", fallbackError.message);
+        return { kind: "failed", error: fallbackError };
+      }
+      const stepTools = params.access ? params.access.llmTools() : tools;
+      msgs.push({ role: "user", content: reasonText });
+      const res = await runModelCall({
+        stepTools,
+        toolChoice: "none",
+        streamToUser: true,
+      });
+      if (res.kind === "stopped") return res;
+      if (res.kind === "turn") {
+        const answer = res.text.trim();
+        if (answer) {
+          note("warn", fallbackError.message);
+          return { kind: "answer", text: answer };
+        }
+      }
+      note("error", fallbackError.message);
+      return { kind: "failed", error: fallbackError };
+    };
+
+    let forcedStopReason: string | undefined;
+
+    for (let turn = 0; turn < o.maxTurns; turn++) {
+      if (signal.aborted) return { kind: "stopped" };
+      const preSteerLen = msgs.length;
+      if (o.depth === 0) await takeSteering(msgs);
+      if (msgs.length > preSteerLen) doomLoop.reset();
+      if (signal.aborted) return { kind: "stopped" };
+      if (o.depth === 0) state.countTurn();
+
+      const budgetError = costTracker.checkBudget();
+      if (budgetError) {
+        note(
+          "warn",
+          budgetError.code === "budget_exhausted"
+            ? `the run stopped: this conversation has used its ${sessionBudget}-token budget`
+            : `the run stopped: ${budgetError.message}`,
+        );
+        return { kind: "failed", error: budgetError };
+      }
+      if (o.depth > 0 && helperTurns.used++ >= subagentTurnsPerRun) {
+        note(
+          "warn",
+          `a subagent stopped: the run's subagents used their ${subagentTurnsPerRun} model turns`,
+        );
+        return {
+          kind: "failed",
+          error: {
+            code: "max_steps",
+            message: "the run's subagents used their model turns",
+          },
+        };
+      }
+
+      const warnAt = isTask ? 5 : 3;
+      const remaining = o.maxTurns - turn;
+      if (
+        o.depth === 0 &&
+        !stepWarned &&
+        o.maxTurns >= warnAt * 2 &&
+        remaining <= warnAt
+      ) {
+        stepWarned = true;
+        msgs.push({
+          role: "user",
+          content: `[Notice: ${remaining} tool step(s) remain in this turn. Wrap up your remaining checks and prepare a clear final answer.]`,
+        });
+      }
+
+      if (!storage.bots.getVisible(userId, bot.id)) throw notFound();
+      const stepTools =
+        o.depth === 0 && params.access ? params.access.llmTools() : tools;
+      const stepAllowed =
+        o.depth === 0 && params.access ? params.access.enabled() : allowed;
+
+      let stepRes = await runModelCall({ stepTools, streamToUser: true });
+      if (
+        stepRes.kind === "failed" &&
+        !overflowRetried &&
+        isContextOverflowError(stepRes.error.code, stepRes.error.message)
+      ) {
+        overflowRetried = true;
+        budgetScale = 0.75;
+        note(
+          "warn",
+          "context overflow from provider; compacting to 75% and retrying turn",
+        );
+        stepRes = await runModelCall({ stepTools, streamToUser: true });
+      }
+      if (stepRes.kind === "stopped") return stepRes;
+      if (stepRes.kind === "failed") {
+        note("error", `the model failed: ${stepRes.error.message}`);
+        return stepRes;
+      }
+
+      const {
+        text,
+        calls,
+        emittedBy,
+        reasoningText,
+        reasoningBlocks,
+        terminal,
+        usedModel,
+      } = stepRes;
 
       if (calls.length === 0) {
         const answer = text.trim();
@@ -596,6 +906,37 @@ export async function executeApiConversation(
           return { kind: "answer", text: "" };
         }
         if (!answer) {
+          if (emptyRetries < 1 && turn + 1 < o.maxTurns && !signal.aborted) {
+            emptyRetries++;
+            const savedLen = msgs.length;
+            const safeReasoning = buildSafeReasoning(
+              usedModel,
+              reasoningText,
+              reasoningBlocks,
+            );
+            if (safeReasoning) {
+              msgs.push({
+                role: "assistant",
+                content: "",
+                reasoning: safeReasoning,
+              });
+            }
+            msgs.push({
+              role: "user",
+              content:
+                "[Your previous response contained no text. Provide your direct final answer now.]",
+            });
+            const reask = await runModelCall({
+              stepTools,
+              toolChoice: "none",
+              streamToUser: true,
+            });
+            msgs.length = savedLen;
+            if (reask.kind === "stopped") return reask;
+            if (reask.kind === "turn" && reask.text.trim()) {
+              return { kind: "answer", text: reask.text.trim() };
+            }
+          }
           return {
             kind: "failed",
             error: {
@@ -604,7 +945,7 @@ export async function executeApiConversation(
             },
           };
         }
-        if (terminal.type === "done" && terminal.reason === "length") {
+        if (terminal.reason === "length") {
           note("warn", "the answer was cut off at the model's output limit");
         }
         return { kind: "answer", text: answer };
@@ -612,9 +953,23 @@ export async function executeApiConversation(
 
       if (text.trim()) note("info", text.trim());
       const beforeTurn = msgs.slice();
-      // Pre-tool text was cleared from the live reply stream and never shown to the user,
-      // so omit it from assistant history so the model knows it has not yet answered.
-      msgs.push({ role: "assistant", content: "", toolCalls: calls });
+      const safeReasoning = buildSafeReasoning(
+        usedModel,
+        reasoningText,
+        reasoningBlocks,
+      );
+      msgs.push({
+        role: "assistant",
+        content: text,
+        toolCalls: calls,
+        ...(safeReasoning ? { reasoning: safeReasoning } : {}),
+      });
+
+      const malformedCount = calls.filter(
+        (c) => c.malformed !== undefined,
+      ).length;
+      const allMalformed = malformedCount === calls.length;
+      const malformedVerdict = doomLoop.recordTurnMalformed(allMalformed);
 
       const results: (FencedToolContent | Promise<FencedToolContent>)[] =
         new Array(calls.length);
@@ -660,8 +1015,32 @@ export async function executeApiConversation(
 
       const stepRunTools = params.access ? params.access.runTools() : undefined;
       let subagents = 0;
+      let sawMalformedInBatch = false;
       for (const [i, call] of calls.entries()) {
         if (signal.aborted) break;
+        if (call.malformed) {
+          await flushReadBatch();
+          sawMalformedInBatch = true;
+          const preview = call.malformed.rawPreview
+            ? ` Raw preview: ${scrub(call.malformed.rawPreview)}`
+            : "";
+          results[i] = refusal(
+            call.malformed.code,
+            `${call.name}: ${call.malformed.detail}.${preview} Re-call with a valid JSON object matching the tool schema.`,
+          );
+          continue;
+        }
+        if (sawMalformedInBatch) {
+          const spec = stepAllowed.find((s) => s.name === call.name);
+          if (spec && spec.risk !== "read") {
+            await flushReadBatch();
+            results[i] = refusal(
+              "skipped_after_malformed",
+              `${call.name}: skipped because an earlier tool call in this turn had malformed JSON arguments. Fix the earlier call and retry.`,
+            );
+            continue;
+          }
+        }
         if (i >= maxCallsPerTurn) {
           await flushReadBatch();
           results[i] = tooMany(call.name);
@@ -804,16 +1183,50 @@ export async function executeApiConversation(
       if (handoffAnswer !== undefined) {
         return { kind: "answer", text: handoffAnswer };
       }
+
+      if (malformedVerdict.kind === "stop") {
+        forcedStopReason = malformedVerdict.message;
+        break;
+      }
+
+      let loopWarn: string | undefined;
+      for (let i = 0; i < calls.length; i++) {
+        const call = calls[i];
+        const res = settled[i];
+        if (!call || call.malformed || res === undefined) continue;
+        const verdict = doomLoop.recordCall(call.name, call.args, String(res));
+        if (verdict.kind === "stop") {
+          forcedStopReason = verdict.message;
+          break;
+        }
+        if (verdict.kind === "warn" && !loopWarn) {
+          loopWarn = verdict.message;
+        }
+      }
+      if (forcedStopReason) break;
+      if (loopWarn) {
+        note("warn", loopWarn);
+        msgs.push({ role: "user", content: `[Notice: ${loopWarn}]` });
+      }
     }
 
-    note("error", `stopped after ${o.maxTurns} steps without an answer`);
-    return {
-      kind: "failed",
-      error: {
+    if (forcedStopReason) {
+      return attemptWrapUp(
+        `[Notice: ${forcedStopReason} Do not call any more tools. Summarize concisely for the user what you found and what blocked you.]`,
+        {
+          code: "invalid_tool_loop",
+          message: forcedStopReason,
+        },
+      );
+    }
+
+    return attemptWrapUp(
+      `[Notice: You reached the ${o.maxTurns}-step tool limit for this turn. Without calling any more tools, give the user a clear, concise summary of what you completed, what you found, and what remains or blocked you.]`,
+      {
         code: "max_steps",
         message: `no answer after ${o.maxTurns} steps`,
       },
-    };
+    );
   }
 
   bindApiContext({ system, converse });

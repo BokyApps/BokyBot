@@ -594,12 +594,12 @@ describe("H-04 stream: tool calls", () => {
   });
 
   test.each([
-    ["not JSON", '{"cmd": "rm -rf /'],
-    ["a JSON array", '["rm","-rf","/"]'],
-    ["a JSON string", '"rm -rf /"'],
+    ["not JSON", '{"cmd": "rm -rf /', "bad_json"],
+    ["a JSON array", '["rm","-rf","/"]', "not_object"],
+    ["a JSON string", '"rm -rf /"', "not_object"],
   ])(
-    "arguments that are %s are an error, never a call with guessed arguments",
-    async (_, args) => {
+    "arguments that are %s are marked malformed for loop feedback, never executed with guessed arguments",
+    async (_, args, code) => {
       const { fetch } = fakeFetch({
         parts: sse([
           delta({
@@ -615,12 +615,59 @@ describe("H-04 stream: tool calls", () => {
         ]),
       });
       const events = await collect(provider(fetch).stream(ask));
-      expect(events.some((e) => e.type === "tool_call")).toBe(false);
-      expect(events.at(-1)?.type).toBe("error");
-      expect(errors(events).join()).not.toContain("rm");
+      const call = events.find((e) => e.type === "tool_call");
+      expect(call).toMatchObject({
+        type: "tool_call",
+        callId: "c1",
+        name: "shell",
+        malformed: { code },
+      });
       expectContract(events);
     },
   );
+
+  test("safely repairs fenced, trailing-comma, and double-encoded JSON tool arguments", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({
+          tool_calls: [
+            {
+              index: 0,
+              id: "c1",
+              function: {
+                name: "web_search",
+                arguments: '```json\n{"query": "bokybot",}\n```',
+              },
+            },
+            {
+              index: 1,
+              id: "c2",
+              function: {
+                name: "web_fetch",
+                arguments: '"{\\"url\\":\\"https://example.com\\"}"',
+              },
+            },
+          ],
+        }),
+        delta({}, "tool_calls"),
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.filter((e) => e.type === "tool_call")).toEqual([
+      {
+        type: "tool_call",
+        callId: "c1",
+        name: "web_search",
+        args: { query: "bokybot" },
+      },
+      {
+        type: "tool_call",
+        callId: "c2",
+        name: "web_fetch",
+        args: { url: "https://example.com" },
+      },
+    ]);
+  });
 
   test("a call with no name is an error", async () => {
     const { fetch } = fakeFetch({
@@ -635,7 +682,7 @@ describe("H-04 stream: tool calls", () => {
     expect(events.at(-1)?.type).toBe("error");
   });
 
-  test("two calls sharing one id are an error: the tool results could not be told apart", async () => {
+  test("two calls sharing one id are deterministically disambiguated instead of aborting the turn", async () => {
     const { fetch } = fakeFetch({
       parts: sse([
         delta({
@@ -648,8 +695,10 @@ describe("H-04 stream: tool calls", () => {
       ]),
     });
     const events = await collect(provider(fetch).stream(ask));
-    expect(events.some((e) => e.type === "tool_call")).toBe(false);
-    expect(events.at(-1)?.type).toBe("error");
+    expect(events.filter((e) => e.type === "tool_call")).toEqual([
+      { type: "tool_call", callId: "dup", name: "a", args: {} },
+      { type: "tool_call", callId: "dup_d2", name: "b", args: {} },
+    ]);
   });
 
   test("more tool calls than the cap is an error", async () => {

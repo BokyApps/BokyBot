@@ -29,7 +29,7 @@ export {
 
 export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
 export const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
-export const DEFAULT_MAX_TOKENS = 4096;
+export const DEFAULT_MAX_TOKENS = 16_384;
 
 export interface AnthropicOptions {
   baseUrl?: string | undefined;
@@ -147,7 +147,7 @@ export class AnthropicProvider implements LlmProvider {
       request.maxTokens !== undefined &&
       Number.isInteger(request.maxTokens) &&
       request.maxTokens > 0
-        ? Math.min(this.#maxTokens, request.maxTokens)
+        ? Math.min(MAX_TOKENS_LIMIT, request.maxTokens)
         : undefined;
     const body: Json = {
       model: request.model,
@@ -204,6 +204,11 @@ export class AnthropicProvider implements LlmProvider {
         if (last) last.cache_control = EPHEMERAL_CACHE;
       }
       body.tools = tools;
+      if (request.toolChoice === "none") {
+        body.tool_choice = { type: "none" };
+      } else if (request.toolChoice === "auto") {
+        body.tool_choice = { type: "auto" };
+      }
     }
     return body;
   }
@@ -252,7 +257,35 @@ function toWireMessages(messages: readonly LlmMessage[]) {
     const imgs = m.images ?? [];
     const calls = m.role === "assistant" ? (m.toolCalls ?? []) : [];
     const role = m.role === "user" ? "user" : "assistant";
-    if (m.content !== "" || (imgs.length === 0 && calls.length === 0))
+    const thinkingBlocks =
+      m.role === "assistant" &&
+      m.reasoning &&
+      (!m.reasoning.origin || m.reasoning.origin.protocol === "anthropic")
+        ? (m.reasoning.blocks ?? [])
+        : [];
+    let pushedThinking = false;
+    for (const block of thinkingBlocks) {
+      if (block.type === "thinking") {
+        push("assistant", {
+          type: "thinking",
+          thinking: block.thinking,
+          ...(block.signature !== undefined
+            ? { signature: block.signature }
+            : {}),
+        });
+        pushedThinking = true;
+      } else if (block.type === "redacted_thinking") {
+        push("assistant", {
+          type: "redacted_thinking",
+          data: block.data,
+        });
+        pushedThinking = true;
+      }
+    }
+    if (
+      m.content !== "" ||
+      (imgs.length === 0 && calls.length === 0 && !pushedThinking)
+    )
       push(role, { type: "text", text: m.content });
     for (const img of imgs)
       push(role, {
@@ -303,6 +336,11 @@ class Turn extends TurnBase {
   #cachedInputTokens: number | undefined;
   #cacheWriteInputTokens: number | undefined;
   #sawStop = false;
+  #thinkingBlocks = new Map<
+    number,
+    | { type: "thinking"; thinking: string; signature: string }
+    | { type: "redacted_thinking"; data: string }
+  >();
 
   onDoneMarker(): void {
     this.#sawStop = true;
@@ -321,11 +359,50 @@ class Turn extends TurnBase {
         const block = isObject(payload.content_block)
           ? payload.content_block
           : undefined;
-        if (idx === undefined || block?.type !== "tool_use") return;
+        if (idx === undefined || !block) return;
+        if (block.type === "thinking") {
+          this.#thinkingBlocks.set(idx, {
+            type: "thinking",
+            thinking: asStr(block.thinking) ?? "",
+            signature: asStr(block.signature) ?? "",
+          });
+          return;
+        }
+        if (block.type === "redacted_thinking") {
+          const data = asStr(block.data);
+          if (data !== undefined) {
+            this.#thinkingBlocks.set(idx, {
+              type: "redacted_thinking",
+              data,
+            });
+          }
+          return;
+        }
+        if (block.type !== "tool_use") return;
         const tool = this.getOrCreateCall(idx);
         if (typeof tool === "string")
           return yield* this.fail(tool, "too_large");
         return this.setCallMeta(tool, block.id, block.name);
+      }
+      case "content_block_stop": {
+        const idx = nonNegInt(payload.index);
+        if (idx === undefined) return;
+        const tb = this.#thinkingBlocks.get(idx);
+        if (!tb) return;
+        this.#thinkingBlocks.delete(idx);
+        if (tb.type === "redacted_thinking") {
+          yield { type: "reasoning_block", block: tb };
+        } else {
+          yield {
+            type: "reasoning_block",
+            block: {
+              type: "thinking",
+              thinking: tb.thinking,
+              ...(tb.signature !== "" ? { signature: tb.signature } : {}),
+            },
+          };
+        }
+        return;
       }
       case "content_block_delta":
         return yield* this.#blockDelta(payload);
@@ -358,9 +435,29 @@ class Turn extends TurnBase {
       if (!isObject(block)) continue;
       if (block.type === "text" && typeof block.text === "string")
         yield { type: "text", text: block.text };
-      else if (block.type === "thinking" && typeof block.thinking === "string")
+      else if (
+        block.type === "thinking" &&
+        typeof block.thinking === "string"
+      ) {
         yield { type: "reasoning", text: block.thinking };
-      else if (block.type === "tool_use") {
+        const signature = asStr(block.signature);
+        yield {
+          type: "reasoning_block",
+          block: {
+            type: "thinking",
+            thinking: block.thinking,
+            ...(signature !== undefined ? { signature } : {}),
+          },
+        };
+      } else if (
+        block.type === "redacted_thinking" &&
+        typeof block.data === "string"
+      ) {
+        yield {
+          type: "reasoning_block",
+          block: { type: "redacted_thinking", data: block.data },
+        };
+      } else if (block.type === "tool_use") {
         const call = this.getOrCreateCall(this.calls.size);
         if (typeof call === "string")
           return yield* this.fail(call, "too_large");
@@ -418,7 +515,15 @@ class Turn extends TurnBase {
       if (text) yield { type: "text", text };
     } else if (delta.type === "thinking_delta") {
       const thinking = asStr(delta.thinking);
-      if (thinking) yield { type: "reasoning", text: thinking };
+      if (thinking) {
+        const tb = this.#thinkingBlocks.get(idx);
+        if (tb?.type === "thinking") tb.thinking += thinking;
+        yield { type: "reasoning", text: thinking };
+      }
+    } else if (delta.type === "signature_delta") {
+      const sig = asStr(delta.signature);
+      const tb = this.#thinkingBlocks.get(idx);
+      if (sig && tb?.type === "thinking") tb.signature += sig;
     } else if (delta.type === "input_json_delta") {
       const partial = asStr(delta.partial_json);
       if (!partial) return;

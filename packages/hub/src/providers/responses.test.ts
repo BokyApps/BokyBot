@@ -244,7 +244,7 @@ describe("ResponsesProvider: streaming", () => {
     expect(events.at(-1)).toEqual({ type: "done", reason: "tool_calls" });
   });
 
-  test("arguments that are not a JSON object are an error, never a guessed {}", async () => {
+  test("arguments that are not a JSON object are marked malformed, never executed as guessed {}", async () => {
     const { fetch } = fake({
       frames: sse([
         {
@@ -261,10 +261,12 @@ describe("ResponsesProvider: streaming", () => {
       ]),
     });
     const events = await collect(provider(fetch).stream(hello));
-    expect(events.some((e) => e.type === "tool_call")).toBe(false);
-    expect(events.at(-1)).toMatchObject({
-      type: "error",
-      code: "bad_response",
+    const call = events.find((e) => e.type === "tool_call");
+    expect(call).toMatchObject({
+      type: "tool_call",
+      callId: "c",
+      name: "shell",
+      malformed: { code: "not_object" },
     });
   });
 

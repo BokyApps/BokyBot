@@ -84,6 +84,11 @@ import {
   type Lookup,
   resolveHost,
 } from "./hosts.ts";
+import {
+  extractCatalogLimits,
+  type ModelTokenLimits,
+  resolveModelLimits,
+} from "./limits.ts";
 import { OAuthError } from "./oauth.ts";
 import {
   isOpenRouterProvider,
@@ -116,7 +121,12 @@ import {
   SubscriptionError,
   subscriptionOf,
 } from "./subscription.ts";
-import type { FetchLike, LlmEvent, LlmProvider } from "./types.ts";
+import type {
+  FetchLike,
+  LlmEvent,
+  LlmProvider,
+  LlmReasoningProtocol,
+} from "./types.ts";
 import { defaultFetch, readCappedText } from "./wire.ts";
 
 export interface ProviderServiceOptions {
@@ -157,6 +167,10 @@ export interface ResolvedProviderModel {
   providerName?: string;
   reasoningEffort?: ReasoningEffort;
   audioInput?: AudioInputCapability;
+  /** Per-model context window & output limits (live `/models` catalog -> known family -> 32K default). */
+  limits?: ModelTokenLimits;
+  /** Wire protocol dialect for provider-native reasoning replay. */
+  protocol?: LlmReasoningProtocol;
   /** Set when someone else shares this brain: its caps, and the adapter that bills a run. */
   sharedBrain?: SharedBrainUse;
   fallbacks?: () => ResolvedProviderModel[];
@@ -413,6 +427,9 @@ function parseModelList(
     ? codexInputModalities(obj?.models)
     : openRouterInputModalities(list);
   const pricing = codex ? undefined : extractCatalogPricing(list, p);
+  const limits = extractCatalogLimits(
+    codex && obj && "models" in obj ? obj.models : list,
+  );
   const nextCursor =
     p.kind === "anthropic" &&
     obj?.has_more === true &&
@@ -427,6 +444,7 @@ function parseModelList(
     ...(live ? { reasoning: live } : {}),
     ...(modalities.size > 0 ? { inputModalities: modalities } : {}),
     ...(pricing && pricing.size > 0 ? { pricing } : {}),
+    ...(limits.size > 0 ? { limits } : {}),
     ...(nextCursor ? { nextCursor } : {}),
   };
 }
@@ -460,6 +478,10 @@ export function createProviderService(options: ProviderServiceOptions) {
   const livePricing = new Map<
     ProviderId,
     { at: number; models?: Map<string, ModelPricing> }
+  >();
+  const liveLimits = new Map<
+    ProviderId,
+    { at: number; models?: Map<string, ModelTokenLimits> }
   >();
   const liveModalitiesFor = (
     providerId: ProviderId,
@@ -730,6 +752,14 @@ export function createProviderService(options: ProviderServiceOptions) {
       fallbackPricing(ep, model, options.prices)
     );
   };
+  const limitsFor = (p: Provider, model: string): ModelTokenLimits =>
+    resolveModelLimits(model, liveLimits.get(p.id)?.models?.get(model));
+  const protocolOf = (p: Provider): LlmReasoningProtocol =>
+    p.kind === "anthropic"
+      ? "anthropic"
+      : p.auth === "oauth" && subscriptionOf(p) === "openai"
+        ? "responses"
+        : "chat";
   const pricingView = (p: Provider): ProviderView["pricing"] => {
     const out: Record<string, ModelPricing> = Object.create(null);
     for (const m of p.models) {
@@ -853,6 +883,7 @@ export function createProviderService(options: ProviderServiceOptions) {
         ? { inputModalities: first.inputModalities }
         : {}),
       ...(first.pricing ? { pricing: first.pricing } : {}),
+      ...(first.limits ? { limits: first.limits } : {}),
     };
   }
 
@@ -928,6 +959,9 @@ export function createProviderService(options: ProviderServiceOptions) {
       }
       if (listed.inputModalities) {
         liveModalities.set(p.id, { at: now(), models: listed.inputModalities });
+      }
+      if (listed.limits && listed.limits.size > 0) {
+        liveLimits.set(p.id, { at: now(), models: listed.limits });
       }
       if (
         listed.models.length > 0 &&
@@ -1221,6 +1255,11 @@ export function createProviderService(options: ProviderServiceOptions) {
       if (listed.inputModalities) {
         liveModalities.set(p.id, { at: now(), models: listed.inputModalities });
       }
+      if (listed.limits && listed.limits.size > 0) {
+        liveLimits.set(p.id, { at: now(), models: listed.limits });
+      } else {
+        liveLimits.delete(p.id);
+      }
       if (listed.pricing && listed.pricing.size > 0) {
         livePricing.set(p.id, { at: now(), models: listed.pricing });
       } else if (publishesPricing(p)) {
@@ -1411,6 +1450,7 @@ export function createProviderService(options: ProviderServiceOptions) {
       if (rekeyed && current.secretRef) dropKey(u, current.secretRef);
       liveReasoning.delete(params.providerId);
       liveModalities.delete(params.providerId);
+      liveLimits.delete(params.providerId);
       if (rekeyed || params.enabled !== undefined) {
         livePricing.delete(params.providerId);
       }
@@ -1433,6 +1473,7 @@ export function createProviderService(options: ProviderServiceOptions) {
         liveReasoning.delete(params.providerId);
         liveModalities.delete(params.providerId);
         livePricing.delete(params.providerId);
+        liveLimits.delete(params.providerId);
         const brainId = apiBrainId(params.providerId);
         storage.runtimeSettings?.deleteBrainSettings(brainId);
         storage.brainShares?.removeForBrain(u, brainId);
@@ -1776,6 +1817,8 @@ export function createProviderService(options: ProviderServiceOptions) {
       model: ref.model,
       providerId: ref.providerId,
       providerName: p.name,
+      limits: limitsFor(p, ref.model),
+      protocol: protocolOf(p),
       audioInput: resolveProviderAudioCapability(
         endpoint(p),
         ref.model,

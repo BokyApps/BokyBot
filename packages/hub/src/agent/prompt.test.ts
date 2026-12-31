@@ -199,13 +199,13 @@ function botWith(instructions: string) {
 }
 
 describe("buildSystemPrompt", () => {
-  test("the bot's enabled skills come after the devices and before the style rules, and nothing when there are none", () => {
+  test("stable style rules precede bot skills and devices for prompt caching, and skills are omitted when empty", () => {
     const ctx = botWith("Be useful.");
     const skills = "## Skills\n\n- git-flow: How to git-flow.";
     const prompt = buildSystemPrompt({ ...ctx, skills });
     const at = prompt.indexOf("## Skills");
-    expect(at).toBeGreaterThan(prompt.indexOf('"device":"laptop"'));
-    expect(at).toBeLessThan(prompt.indexOf("## Style"));
+    expect(prompt.indexOf("## Style")).toBeLessThan(at);
+    expect(at).toBeLessThan(prompt.indexOf('"device":"laptop"'));
     expect(buildSystemPrompt({ ...ctx, skills: "" })).not.toContain(
       "## Skills",
     );
@@ -347,17 +347,35 @@ describe("buildSystemPrompt", () => {
     expect(first).not.toMatch(/\d{4}-\d{2}-\d{2}/);
   });
 
-  test("the access section (SB-09) comes after the devices and before the style rules, and is left out when there is none", () => {
+  test("the access section (SB-09) comes after the devices and style rules come first, and access is left out when there is none", () => {
     const ctx = botWith("Be useful.");
     const access =
       "## Access\n\n- pc (sandboxed): your commands run in a container.";
     const prompt = buildSystemPrompt({ ...ctx, access });
     const at = prompt.indexOf("## Access");
+    expect(prompt.indexOf("## Style")).toBeLessThan(
+      prompt.indexOf('"device":"laptop"'),
+    );
     expect(at).toBeGreaterThan(prompt.indexOf('"device":"laptop"'));
-    expect(at).toBeLessThan(prompt.indexOf("## Style"));
     expect(buildSystemPrompt({ ...ctx, access: "" })).not.toContain(
       "## Access",
     );
+  });
+
+  test("includes Choosing a tool guidance only for offered tools and clarifies web_fetch vs secret_http_request", () => {
+    const ctx = botWith("Be useful.");
+    const prompt = buildSystemPrompt({
+      ...ctx,
+      tools: ["web_search", "web_fetch", "secret_http_request", "task_spawn"],
+      now: () => Date.UTC(2026, 11, 31),
+    });
+    expect(prompt).toContain("## Choosing a tool");
+    expect(prompt).toContain(
+      "Never use a Vault key to read unrelated websites",
+    );
+    expect(prompt).toContain("Text emitted alongside a tool call is internal");
+    expect(prompt).toContain("Today's date is 2026-12-31.");
+    expect(prompt).not.toContain("vault_run");
   });
 
   test("a fixed clock adds the ISO date as the last line", () => {
@@ -443,9 +461,13 @@ describe("OB-51 bots know BokyBot and look in the wiki and cross-chat history fi
     expect(prompt).toContain("bokybot-wiki-guide");
     expect(prompt).toContain("Keep the wiki current on your own initiative");
     expect(prompt).toContain("Never store passwords, keys or other secrets");
-    // Stable rules before the changing memory (DF-34's cache order).
-    const at = prompt.indexOf("## Knowledge");
-    expect(at).toBeLessThan(prompt.indexOf("## Style"));
+    // Stable rules come first for prompt caching (DF-34).
+    expect(prompt.indexOf("## Style")).toBeLessThan(
+      prompt.indexOf("## Knowledge"),
+    );
+    expect(prompt.indexOf("## Knowledge")).toBeLessThan(
+      prompt.indexOf("## Devices"),
+    );
   });
 
   test("OB-97 a bot with wiki_delete is told to remove stale pages itself and not to ask first; one without it is told nothing", () => {

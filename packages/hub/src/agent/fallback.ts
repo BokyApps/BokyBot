@@ -7,11 +7,48 @@ import type { ReasoningEffort } from "@bokybot/protocol";
 import {
   isFreeModel,
   type LlmEvent,
+  type LlmMessage,
   type LlmProvider,
   type LlmRequest,
   supportsAudioClip,
 } from "../providers/index.ts";
 import type { ResolvedModel } from "./runs/types.ts";
+
+/**
+ * Strips provider-specific reasoning payloads and opaque tool-call metadata
+ * whenever messages are sent to a different provider, protocol, or model.
+ */
+export function stripIncompatibleReasoning(
+  messages: readonly LlmMessage[],
+  target: Pick<ResolvedModel, "providerId" | "model" | "protocol">,
+): LlmMessage[] {
+  const targetProtocol = target.protocol ?? "chat";
+  return messages.map((m) => {
+    if (m.role !== "assistant") return m;
+    const origin = m.reasoning?.origin;
+    const compatible =
+      origin === undefined
+        ? m.reasoning !== undefined && targetProtocol === "chat"
+        : origin.protocol === targetProtocol &&
+          origin.model === target.model &&
+          (origin.providerId === undefined ||
+            target.providerId === undefined ||
+            origin.providerId === target.providerId);
+    const hasExtraOnCall = m.toolCalls?.some(
+      (c) => c.extraContent !== undefined,
+    );
+    if (compatible && !hasExtraOnCall) return m;
+    if (compatible && hasExtraOnCall) return m;
+    const { reasoning: _drop, ...rest } = m;
+    if (!hasExtraOnCall) return rest;
+    const cleanCalls = m.toolCalls?.map((c) => {
+      if (!c.extraContent) return c;
+      const { extraContent: _dropExtra, ...cleanCall } = c;
+      return cleanCall;
+    });
+    return cleanCalls !== undefined ? { ...rest, toolCalls: cleanCalls } : rest;
+  });
+}
 
 export const MAX_FALLBACKS = 2;
 const HTTP_5XX_RE = /HTTP (5\d\d)\b/;
@@ -48,8 +85,13 @@ export function withFallback(
   ) => void,
   mayUse: (to: ResolvedModel) => Promise<boolean> = async () => true,
   identity?: (model: ResolvedModel) => string,
+  prepareForCandidate?: (
+    candidate: ResolvedModel,
+    request: LlmRequest,
+  ) => Promise<LlmRequest> | LlmRequest,
 ): LlmProvider & {
   readonly model: string;
+  readonly currentModel: ResolvedModel;
   readonly reasoningEffort: ReasoningEffort | undefined;
   /** OB-92: exact model that emitted `event` (safe across concurrent subagents). */
   modelOf(event: LlmEvent): string | undefined;
@@ -122,11 +164,12 @@ export function withFallback(
               ...request.messages.slice(1),
             ]
           : request.messages;
-      // Never forward inline audio bytes to a fallback model that does not support them.
-      const messages =
+      // Never forward foreign provider reasoning/opaque blocks or unsupported inline audio bytes on switch.
+      const reasonCleaned = stripIncompatibleReasoning(baseMessages, answering);
+      const audioCleaned =
         answering !== primary &&
-        baseMessages.some((m) => m.role === "user" && m.audio?.length)
-          ? baseMessages.map((m) => {
+        reasonCleaned.some((m) => m.role === "user" && m.audio?.length)
+          ? reasonCleaned.map((m) => {
               if (m.role !== "user" || !m.audio?.length) return m;
               const kept = m.audio.filter((clip) =>
                 supportsAudioClip(
@@ -147,11 +190,11 @@ export function withFallback(
                 ...(kept.length > 0 ? { audio: kept } : {}),
               };
             })
-          : baseMessages;
-      for await (const event of answering.llm.stream({
+          : reasonCleaned;
+      const baseReq: LlmRequest = {
         ...rest,
         model: answering.model,
-        messages,
+        messages: audioCleaned,
         ...(answering.reasoningEffort !== undefined
           ? { reasoningEffort: answering.reasoningEffort }
           : {}),
@@ -161,7 +204,11 @@ export function withFallback(
         ...(answering.thinkingBudget !== undefined
           ? { thinkingBudget: answering.thinkingBudget }
           : {}),
-      })) {
+      };
+      const preparedReq = prepareForCandidate
+        ? await prepareForCandidate(answering, baseReq)
+        : baseReq;
+      for await (const event of answering.llm.stream(preparedReq)) {
         if (event.type === "error" && !output) {
           failed = event;
           break;
@@ -214,6 +261,9 @@ export function withFallback(
   return {
     get model() {
       return current.model;
+    },
+    get currentModel() {
+      return current;
     },
     get reasoningEffort() {
       return current.reasoningEffort;

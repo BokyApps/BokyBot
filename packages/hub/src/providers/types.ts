@@ -12,11 +12,17 @@ export type LlmRequest = mockLlm.LlmRequest;
 export type LlmEvent = mockLlm.LlmEvent;
 export type LlmMessage = mockLlm.LlmMessage;
 export type LlmToolCall = mockLlm.LlmToolCall;
+export type LlmToolCallMalformed = mockLlm.LlmToolCallMalformed;
 export type LlmToolDef = mockLlm.LlmToolDef;
+export type LlmToolChoice = mockLlm.LlmToolChoice;
 export type LlmFinishReason = mockLlm.LlmFinishReason;
 export type LlmImage = mockLlm.LlmImage;
 export type LlmAudio = mockLlm.LlmAudio;
 export type LlmErrorCode = mockLlm.LlmErrorCode;
+export type LlmThinkingBlock = mockLlm.LlmThinkingBlock;
+export type LlmReasoningProtocol = mockLlm.LlmReasoningProtocol;
+export type LlmReasoningOrigin = mockLlm.LlmReasoningOrigin;
+export type LlmMessageReasoning = mockLlm.LlmMessageReasoning;
 
 /** The slice of `fetch` a provider uses. Injected so tests never touch the network. */
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;

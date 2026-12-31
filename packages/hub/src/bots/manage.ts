@@ -35,6 +35,7 @@ import {
   type ReasoningEffort,
   RpcError,
   type RunId,
+  resolveRecommendedBotTools,
   type SandboxPath,
   STARTER_BOT_PRESETS,
   sandboxPathRefusal,
@@ -1595,7 +1596,9 @@ export function createBotManager(options: BotManagerOptions): {
               ...(p.modelPresetId
                 ? { modelPresetId: p.modelPresetId as ModelPresetId }
                 : {}),
-              tools: p.tools ?? [],
+              tools:
+                p.tools ??
+                resolveRecommendedBotTools(options.toolNames(userId)),
               skills: p.skills ?? [],
               allowedDevices: (p.allowedDevices ?? []) as Bot["allowedDevices"],
               ...(repos?.length ? { repos } : {}),

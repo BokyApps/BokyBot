@@ -38,8 +38,8 @@ export const BACKUP_FAILOVER_DELAY_MS = 10_000;
 export const BACKUP_RETRY_DELAY_MS = 30_000;
 export const IN_RUN_RECOVERY_DELAY_MS = 2_000;
 
-export const BLOAT_STEP_THRESHOLD = 25;
-export const BLOAT_INPUT_TOKENS_THRESHOLD = 60_000;
+export const BLOAT_STEP_THRESHOLD = 40;
+export const BLOAT_INPUT_TOKENS_THRESHOLD = 240_000;
 
 export type RunErrorCategory =
   | "non_retryable"

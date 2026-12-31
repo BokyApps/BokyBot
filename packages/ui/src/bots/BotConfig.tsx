@@ -26,6 +26,7 @@ import {
   LIMITS,
   type ModelPresetView,
   type ProviderView,
+  resolveRecommendedBotTools,
   type SkillCuratorEntry,
   TOS_BAN_RISK_ERROR_CODE,
   type TosBanRiskErrorData,
@@ -288,7 +289,14 @@ export function BotConfig({
   // RA-24: a legacy full-access bot is offered every device tool and cannot be narrowed here,
   // so the picker shows the union and saves nothing for it; the Hub computes that union
   // per run and the stored list stays as it was.
-  const [tools, setTools] = useState<string[]>(bot?.tools ?? []);
+  const [tools, setTools] = useState<string[]>(() =>
+    bot
+      ? bot.tools
+      : initialToolCatalog
+        ? resolveRecommendedBotTools(initialToolCatalog.map((t) => t.name))
+        : [],
+  );
+  const toolsTouched = useRef(false);
   const fullAccess = bot?.safetyPreset === "full_access";
   const sandboxMode = bot?.sandbox.mode ?? "sandboxed";
   // U-31: the skills stay local until Save now, so turning one on never writes on its own.
@@ -368,18 +376,22 @@ export function BotConfig({
     };
   }, []);
   useEffect(() => {
-    if (!open.has("tools") || catalogAsked.current) return;
+    if ((bot && !open.has("tools")) || catalogAsked.current) return;
     if (client.request === undefined) return;
     catalogAsked.current = true;
     client.request("tool.catalog", {}).then(
       (r) => {
-        if (mounted.current) setToolCatalog(r.tools);
+        if (!mounted.current) return;
+        setToolCatalog(r.tools);
+        if (!bot && !toolsTouched.current) {
+          setTools(resolveRecommendedBotTools(r.tools.map((t) => t.name)));
+        }
       },
       () => {
         if (mounted.current) setCatalogFailed(true);
       },
     );
-  }, [open, client]);
+  }, [bot, open, client]);
 
   // OB-41: the Hub refuses a backup equal to the main brain, so the form says why first. A
   // null main brain is none of its own, which the Hub reads as an empty API brain.
@@ -914,13 +926,22 @@ export function BotConfig({
                     fullAccess={fullAccess}
                     sandboxMode={sandboxMode}
                     tools={tools}
-                    onToggleTool={(toolName, on) =>
+                    onToggleTool={(toolName, on) => {
+                      toolsTouched.current = true;
                       setTools((prev) =>
                         on
                           ? [...new Set([...prev, toolName])]
                           : prev.filter((t) => t !== toolName),
-                      )
-                    }
+                      );
+                    }}
+                    onAddRecommendedTools={() => {
+                      if (!toolCatalog) return;
+                      toolsTouched.current = true;
+                      const rec = resolveRecommendedBotTools(
+                        toolCatalog.map((t) => t.name),
+                      );
+                      setTools((prev) => [...new Set([...prev, ...rec])]);
+                    }}
                     catalogFailed={catalogFailed}
                     toolCatalog={toolCatalog}
                     otherTools={otherTools}

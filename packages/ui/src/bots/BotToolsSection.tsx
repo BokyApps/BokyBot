@@ -4,6 +4,7 @@
 import {
   CONFINABLE_TOOLS,
   DEVICE_TOOL_NAMES,
+  resolveRecommendedBotTools,
   type SandboxMode,
   type SkillCuratorEntry,
 } from "@bokybot/protocol";
@@ -23,6 +24,7 @@ export interface BotToolsSectionProps {
   sandboxMode: SandboxMode;
   tools: readonly string[];
   onToggleTool: (name: string, enabled: boolean) => void;
+  onAddRecommendedTools?: () => void;
   catalogFailed: boolean;
   toolCatalog: readonly ToolCatalogEntry[] | undefined;
   otherTools: readonly ToolCatalogEntry[];
@@ -38,11 +40,18 @@ export function BotToolsSection({
   sandboxMode,
   tools,
   onToggleTool,
+  onAddRecommendedTools,
   catalogFailed,
   toolCatalog,
   otherTools,
 }: BotToolsSectionProps) {
   const skillDescIdBase = useId();
+  const recommendedAvailable = toolCatalog
+    ? resolveRecommendedBotTools(toolCatalog.map((t) => t.name))
+    : [];
+  const hasMissingRecommended = recommendedAvailable.some(
+    (name) => !tools.includes(name),
+  );
   return (
     <>
       <fieldset aria-label="Skills" className="flex flex-col gap-2">
@@ -134,7 +143,19 @@ export function BotToolsSection({
         </div>
       </fieldset>
       <fieldset aria-label="Other tools" className="flex flex-col gap-2">
-        <legend className="text-sm font-medium">Other tools</legend>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <legend className="text-sm font-medium">Other tools</legend>
+          {onAddRecommendedTools && recommendedAvailable.length > 0 ? (
+            <button
+              type="button"
+              className="min-h-9 rounded-card border border-border px-2.5 py-1 text-xs font-medium text-fg disabled:opacity-50"
+              disabled={busy || !hasMissingRecommended}
+              onClick={onAddRecommendedTools}
+            >
+              Add recommended tools
+            </button>
+          ) : null}
+        </div>
         {catalogFailed ? (
           <p className="text-sm text-muted">
             The Hub's tools couldn't be read.

@@ -37,4 +37,4 @@ export const SUBAGENT_PROMPT = [
 
 export const DEFAULT_SUBAGENTS_PER_TURN = 4;
 export const DEFAULT_SUBAGENTS_PER_RUN = 8;
-export const DEFAULT_SUBAGENT_STEPS = 8;
+export const DEFAULT_SUBAGENT_STEPS = 16;

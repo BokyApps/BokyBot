@@ -255,8 +255,11 @@ export function createSecretUses(options: SecretUsesOptions) {
     def: defineTool({
       name: SECRET_HTTP_REQUEST_TOOL,
       description: [
-        "Send an authenticated HTTPS request directly from the Hub using a Vault API key (`vlt_…` handle),",
+        "Send an authenticated HTTPS API request directly from the Hub using that service's own Vault API key (`vlt_…` handle),",
         "with no device or shell required (works in Sandboxed bots too).",
+        "NOT a general web fetcher: use `web_search` to search and `web_fetch` to read public web pages — never attach a Vault key to an unrelated website.",
+        "Known-service keys (e.g. Tavily, GitHub, Exa) are strictly locked to their official catalog API host(s).",
+        "For custom keys with no approved host yet, name the service's API `host` and the user is asked once before remembering it.",
         "The Hub injects the secret into a header (`header`, with an optional `prefix` such as",
         '"Bearer "), or into `body` / `multipart` text fields (write `{{secret}}` where the value goes).',
         "Leave `header` and `prefix` out to let the Hub send the key the way its service expects",
@@ -264,8 +267,6 @@ export function createSecretUses(options: SecretUsesOptions) {
         "Supports GET, POST, PUT, PATCH, DELETE, HEAD, optional non-framing `headers`, JSON/form/`multipart` bodies,",
         "and optional `saveTo` (relative path inside the bot's isolated scratch folder, e.g. `report.pdf`)",
         "to download binary or large responses safely for `send_file`.",
-        "A Secret Vault API key has no sites until one is approved: name the site with `host`,",
-        "and the user is asked once and only that site is remembered.",
         "Redirects are refused; responses are scrubbed of the secret.",
       ].join(" "),
       params: httpParams,
@@ -448,10 +449,40 @@ export function createSecretUses(options: SecretUsesOptions) {
             `${SECRET_HTTP_REQUEST_TOOL}: ${first.error}`,
           );
         }
+        const itemService = first.item.service;
+        const catalogService =
+          itemService !== undefined && itemService !== "custom"
+            ? vaultService(itemService)
+            : undefined;
+        // Hard catalog-host lock: known-service keys with canonical catalog hosts can ONLY
+        // ever go to those catalog hosts, refusing unrelated sites immediately with NO approval card.
+        if (catalogService && catalogService.hosts.length > 0) {
+          const catalogHosts = catalogService.hosts.map(normalizeHost);
+          const targetHost =
+            (askedHost === undefined ? undefined : normalizeHost(askedHost)) ??
+            (catalogHosts.length === 1 ? catalogHosts[0] : undefined);
+          if (targetHost === undefined) {
+            return toolError(
+              "invalid_args",
+              `${SECRET_HTTP_REQUEST_TOOL}: host: choose one of ${catalogHosts.join(", ")} for this ${catalogService.name} key`,
+            );
+          }
+          if (!catalogHosts.includes(targetHost)) {
+            return toolError(
+              "catalog_host_locked",
+              `${SECRET_HTTP_REQUEST_TOOL}: this ${catalogService.name} key can only be sent to ${catalogHosts.join(", ")}. Never use a Vault key to read unrelated websites — use web_fetch for public pages.`,
+            );
+          }
+        }
         const allowed = (first.item.hosts ?? []).map(normalizeHost);
+        const catalogAllowed =
+          catalogService && catalogService.hosts.length > 0
+            ? catalogService.hosts.map(normalizeHost)
+            : undefined;
+        const effectiveAllowed = catalogAllowed ?? allowed;
         const chosen =
           (askedHost === undefined ? undefined : normalizeHost(askedHost)) ??
-          (allowed.length === 1 ? allowed[0] : undefined);
+          (effectiveAllowed.length === 1 ? effectiveAllowed[0] : undefined);
         if (chosen === undefined) {
           return toolError(
             "invalid_args",
@@ -459,7 +490,7 @@ export function createSecretUses(options: SecretUsesOptions) {
           );
         }
         let approvedDigest: string | undefined;
-        if (!allowed.includes(chosen)) {
+        if (!effectiveAllowed.includes(chosen)) {
           if (ctx.unattended) {
             return toolError(
               "refused_unattended",
@@ -482,6 +513,10 @@ export function createSecretUses(options: SecretUsesOptions) {
             hosts: JSON.stringify(first.item.hosts ?? []),
             status: first.item.status,
           };
+          const summary =
+            allowed.length > 0
+              ? `"${first.item.name}" is currently sent only to ${allowed.join(", ")}. Also send it to ${chosen}? Whoever runs ${chosen} will receive this key.`
+              : `Let "${first.item.name}" be sent to ${chosen}? Whoever runs ${chosen} will receive this key, and BokyBot will remember this site.`;
           const decision = await options.alwaysAsk({
             userId: ctx.userId,
             bot: ctx.bot,
@@ -496,7 +531,7 @@ export function createSecretUses(options: SecretUsesOptions) {
             callId,
             signal: ctx.signal,
             ignoreYolo: true,
-            summary: `Let "${first.item.name}" be sent to ${chosen}? BokyBot will remember this site for this key.`,
+            summary,
           });
           if (decision.decision === "deny") {
             auditDeniedCall(options.audit, now, {

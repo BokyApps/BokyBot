@@ -136,7 +136,7 @@ function knowledgeSection(tools: KnowledgeTools): string {
   }
   const lines = [
     "## Knowledge",
-    `Before answering a question, ${first.join(" and ")} first, then your training. Use the web only after those.`,
+    `Before answering about the user, their systems, projects, or earlier work, ${first.join(" and ")} first, then your training. Use the web only after those.`,
   ];
   if (wiki) {
     lines.push(
@@ -499,6 +499,51 @@ export function buildRuntimeInstructions(ctx: {
     .join("\n\n");
 }
 
+function toolGuideSection(
+  tools: KnowledgeTools,
+  taskContext?: TaskExecutionContext,
+): string {
+  const { has, name } = tools;
+  const bullets: string[] = [];
+  if (has("web_search")) {
+    bullets.push(
+      has("web_fetch")
+        ? `- Look something up on the web: ${name("web_search")}, then ${name("web_fetch")} to read a result (both run on the Hub; no device or shell needed).`
+        : `- Look something up on the web: ${name("web_search")} (runs on the Hub; no device or shell needed).`,
+    );
+  }
+  if (has("web_fetch")) {
+    bullets.push(
+      `- Read or download a public URL: ${name("web_fetch")} (use \`saveTo\` to download to scratch). No key, device, or shell needed.`,
+    );
+  }
+  if (has("secret_http_request")) {
+    bullets.push(
+      `- Call an authenticated HTTPS API with a Vault key: ${name("secret_http_request")}, ONLY to that service's own official API host. Runs on the Hub (no device or shell needed). Never use a Vault key to read unrelated websites — use ${has("web_fetch") ? name("web_fetch") : "web_fetch"} for public pages.`,
+    );
+  }
+  if (has("vault_run")) {
+    bullets.push(
+      `- Run a CLI command on a device that needs a Vault key in an env var: ${name("vault_run")}.`,
+    );
+  }
+  if (has("shell") || has("files_read")) {
+    bullets.push(
+      `- Commands or files on a machine: ${[has("shell") ? name("shell") : "", has("files_read") ? "files_*" : ""].filter(Boolean).join(" / ")}, only on a device listed under Devices.`,
+    );
+  }
+  if (!taskContext && has("task_spawn")) {
+    bullets.push(
+      `- Multi-step work or anything taking >10s (research, downloads, audits, builds): ${name("task_spawn")}, then confirm briefly in 1–2 sentences.`,
+    );
+  }
+  if (bullets.length === 0) return "";
+  bullets.push(
+    "- Text emitted alongside a tool call is internal and not shown to the user; put everything they need in your final answer. If an approach fails twice, change strategy or explain what blocked you.",
+  );
+  return ["## Choosing a tool", ...bullets].join("\n");
+}
+
 export function buildSystemPrompt(ctx: {
   bot: Bot;
   devices: string;
@@ -517,30 +562,32 @@ export function buildSystemPrompt(ctx: {
 }): string {
   const apiTools = apiKnowledgeTools(ctx.tools ?? []);
   const personality = ctx.bot.personality?.trim();
+  // Stable rules first for provider prompt caching; changing per-turn context after.
   return [
-    ctx.bot.instructions.trim(),
-    personality ? `Personality and tone:\n${personality}` : "",
+    STYLE,
+    SAFETY,
+    toolGuideSection(apiTools, ctx.taskContext),
     tasksSection(apiTools, ctx.taskContext),
-    devicesSection(ctx.devices),
-    ctx.access?.trim() ?? "",
-    ctx.reach?.trim() ?? "",
-    ctx.skills?.trim() ?? "",
-    ctx.repos?.trim() ?? "",
-    ctx.externalApps?.trim() ?? "",
     knowledgeSection(apiTools),
-    proactiveSection(ctx.bot, apiTools),
     permissionsSection(apiTools),
     settingsSection(ctx.bot, ctx.primaryBotName, apiTools),
     googleRetentionSection(
       ctx.tools !== undefined ? ctx.tools : ctx.bot.tools,
       ctx.hasGoogleWorkspace,
     ),
-    STYLE,
-    SAFETY,
+    ctx.bot.instructions.trim(),
+    personality ? `Personality and tone:\n${personality}` : "",
+    proactiveSection(ctx.bot, apiTools),
+    ctx.skills?.trim() ?? "",
+    ctx.repos?.trim() ?? "",
+    ctx.externalApps?.trim() ?? "",
     ctx.pinnedWiki?.trim() ?? "",
     !ctx.taskContext && apiTools.has("task_spawn")
       ? (ctx.taskBrains?.trim() ?? "")
       : "",
+    devicesSection(ctx.devices),
+    ctx.access?.trim() ?? "",
+    ctx.reach?.trim() ?? "",
     ctx.now
       ? `Today's date is ${new Date(ctx.now()).toISOString().slice(0, 10)}.`
       : "",

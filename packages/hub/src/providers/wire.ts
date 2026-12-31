@@ -406,6 +406,166 @@ export interface PendingToolCall {
   name: string;
   args: string;
   done: boolean;
+  extraContent?: Json | undefined;
+}
+
+const RAW_PREVIEW_MAX = 240;
+
+function clipRawPreview(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  return trimmed.length > RAW_PREVIEW_MAX
+    ? `${trimmed.slice(0, RAW_PREVIEW_MAX)}…`
+    : trimmed;
+}
+
+/**
+ * Escapes raw control characters (newlines/tabs/etc.) inside JSON string literals
+ * without altering structural whitespace outside quotes.
+ */
+function escapeRawControlsInStrings(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i] ?? "";
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      continue;
+    }
+    const code = ch.charCodeAt(0);
+    if (code < 0x20) {
+      if (ch === "\n") out += "\\n";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\t") out += "\\t";
+      else out += `\\u${code.toString(16).padStart(4, "0")}`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** Strips trailing commas immediately before `}` or `]` outside string literals. */
+function stripTrailingCommas(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i] ?? "";
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j] ?? "")) j++;
+      if (input[j] === "}" || input[j] === "]") continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function stripMarkdownCodeFence(input: string): string {
+  const trimmed = input.trim();
+  const match = /^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i.exec(trimmed);
+  return match?.[1] !== undefined ? match[1].trim() : trimmed;
+}
+
+export type ToolArgsParseResult =
+  | { readonly ok: true; readonly args: Json; readonly repaired: boolean }
+  | {
+      readonly ok: false;
+      readonly code: "bad_json" | "not_object";
+      readonly detail: string;
+    };
+
+/**
+ * Parses tool-call JSON arguments with strictly safe, deterministic repairs only
+ * (markdown fences, raw control chars inside strings, trailing commas, double-encoded
+ * JSON strings). Never guesses or closes truncated braces.
+ */
+export function tryParseToolArgs(raw: string): ToolArgsParseResult {
+  const trimmed = raw.trim();
+  if (trimmed === "") return { ok: true, args: {}, repaired: false };
+
+  const tryParse = (text: string): { parsed: unknown } | null => {
+    try {
+      return { parsed: JSON.parse(text) };
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParse(trimmed);
+  if (direct) {
+    if (isObject(direct.parsed)) {
+      return { ok: true, args: direct.parsed, repaired: false };
+    }
+    if (typeof direct.parsed === "string") {
+      const unwrapped = tryParse(direct.parsed.trim());
+      if (unwrapped && isObject(unwrapped.parsed)) {
+        return { ok: true, args: unwrapped.parsed, repaired: true };
+      }
+    }
+    return {
+      ok: false,
+      code: "not_object",
+      detail: "tool call arguments must be a JSON object",
+    };
+  }
+
+  const candidate = stripTrailingCommas(
+    escapeRawControlsInStrings(stripMarkdownCodeFence(trimmed)),
+  );
+  const repaired = tryParse(candidate);
+  if (repaired) {
+    if (isObject(repaired.parsed)) {
+      return { ok: true, args: repaired.parsed, repaired: true };
+    }
+    if (typeof repaired.parsed === "string") {
+      const unwrapped = tryParse(repaired.parsed.trim());
+      if (unwrapped && isObject(unwrapped.parsed)) {
+        return { ok: true, args: unwrapped.parsed, repaired: true };
+      }
+    }
+    return {
+      ok: false,
+      code: "not_object",
+      detail: "tool call arguments must be a JSON object",
+    };
+  }
+
+  return {
+    ok: false,
+    code: "bad_json",
+    detail: "tool call arguments are not valid JSON",
+  };
 }
 
 export class TurnBase {
@@ -456,39 +616,62 @@ export class TurnBase {
       : undefined;
   }
 
-  *flushCalls(): Generator<LlmEvent> {
+  *flushCalls(options?: { truncated?: boolean }): Generator<LlmEvent> {
     if (this.#flushed) return;
     this.#flushed = true;
     const ready: LlmToolCall[] = [];
+    const usedIds = new Set<string>();
+    const dedupId = (rawId: string): string => {
+      if (!usedIds.has(rawId)) {
+        usedIds.add(rawId);
+        return rawId;
+      }
+      let n = 2;
+      while (usedIds.has(`${rawId}_d${n}`)) n++;
+      const unique = `${rawId}_d${n}`;
+      usedIds.add(unique);
+      return unique;
+    };
     for (const [, p] of [...this.calls].sort(([a], [b]) => a - b)) {
       if (p.name === "" || p.name.length > MAX_TOOL_NAME)
         return yield* this.fail(
           "a tool call has no usable name",
           "bad_response",
         );
-      let args: unknown;
-      try {
-        args = p.args.trim() === "" ? {} : JSON.parse(p.args);
-      } catch {
-        return yield* this.fail(
-          "a tool call's arguments are not valid JSON",
-          "bad_response",
-        );
+      const baseId =
+        p.id !== undefined && CALL_ID_RE.test(p.id) ? p.id : this.newCallId();
+      const callId = dedupId(baseId);
+      const parsed = tryParseToolArgs(p.args);
+      if (parsed.ok) {
+        ready.push({
+          callId,
+          name: p.name,
+          args: parsed.args,
+          ...(p.extraContent ? { extraContent: p.extraContent } : {}),
+        });
+      } else {
+        const preview = clipRawPreview(p.args);
+        const code =
+          options?.truncated && parsed.code === "bad_json"
+            ? "truncated"
+            : parsed.code;
+        const detail =
+          code === "truncated"
+            ? "tool call arguments were truncated at the output token limit"
+            : parsed.detail;
+        ready.push({
+          callId,
+          name: p.name,
+          args: {},
+          malformed: {
+            code,
+            detail,
+            ...(preview !== undefined ? { rawPreview: preview } : {}),
+          },
+          ...(p.extraContent ? { extraContent: p.extraContent } : {}),
+        });
       }
-      if (!isObject(args))
-        return yield* this.fail(
-          "a tool call's arguments are not a JSON object",
-          "bad_response",
-        );
-      ready.push({
-        callId:
-          p.id !== undefined && CALL_ID_RE.test(p.id) ? p.id : this.newCallId(),
-        name: p.name,
-        args,
-      });
     }
-    if (new Set(ready.map((c) => c.callId)).size !== ready.length)
-      return yield* this.fail("two tool calls share an id", "bad_response");
     for (const call of ready) {
       this.emitted++;
       yield { type: "tool_call", ...call };
@@ -505,7 +688,7 @@ export class TurnBase {
         "the provider stream ended before the response finished",
         "bad_response",
       );
-    yield* this.flushCalls();
+    yield* this.flushCalls({ truncated: reason === "length" });
     if (this.failed) return;
     if (usage) yield { type: "usage", ...usage };
     yield {

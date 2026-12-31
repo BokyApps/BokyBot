@@ -81,18 +81,24 @@ const code = async (p: Promise<unknown>) => {
 };
 
 describe("H-20 bot.create", () => {
-  test("a new bot is the owner's, personal, and reaches nothing until told to", async () => {
+  test("a new bot is the owner's, personal, gets recommended non-device tools by default, and reaches no device until told to", async () => {
     const h = setup();
     const { bot } = await h.a("bot.create", { name: "Chef" });
     expect(bot).toMatchObject({
       userId: h.alice.user.id,
       name: "Chef",
       visibility: "personal",
-      tools: [],
       skills: [],
       allowedDevices: [],
     });
+    expect(bot.tools).not.toContain("shell");
     expect(h.storage.bots.get(h.alice.user.id, bot.id)).toEqual(bot);
+    // Explicit empty tools array is still honored.
+    const { bot: minimal } = await h.a("bot.create", {
+      name: "Minimal",
+      tools: [],
+    });
+    expect(minimal.tools).toEqual([]);
   });
 
   test("tools, skills, devices and a model are kept when the owner has them", async () => {

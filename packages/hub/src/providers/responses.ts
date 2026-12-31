@@ -343,6 +343,7 @@ function requestBody(request: LlmRequest, defaultInstructions?: string): Json {
     }
   } else if (request.reasoningEffort !== undefined) {
     body.reasoning = { effort: request.reasoningEffort };
+    body.include = ["reasoning.encrypted_content"];
   }
   if (
     request.maxTokens !== undefined &&
@@ -353,7 +354,12 @@ function requestBody(request: LlmRequest, defaultInstructions?: string): Json {
       ? Math.max(request.maxTokens, 1024)
       : request.maxTokens;
   if (instructions !== "") body.instructions = instructions;
-  if (request.tools?.length) body.tools = request.tools.map(toWireTool);
+  if (request.tools?.length) {
+    body.tools = request.tools.map(toWireTool);
+    if (request.toolChoice !== undefined) {
+      body.tool_choice = request.toolChoice;
+    }
+  }
   return body;
 }
 
@@ -389,7 +395,18 @@ function toInputItems(m: LlmMessage): Json[] {
     return [
       { type: "function_call_output", call_id: m.callId, output: m.content },
     ];
+  const reasoningItems =
+    m.reasoning &&
+    (!m.reasoning.origin || m.reasoning.origin.protocol === "responses")
+      ? (m.reasoning.blocks ?? [])
+          .filter(
+            (b): b is Extract<typeof b, { type: "responses_item" }> =>
+              b.type === "responses_item",
+          )
+          .map((b) => b.item)
+      : [];
   return [
+    ...reasoningItems,
     ...(m.content !== ""
       ? [{ type: "message", role: "assistant", content: m.content }]
       : []),
@@ -432,6 +449,17 @@ class ResponseTurn extends TurnBase {
       }
       case "response.output_item.added":
       case "response.output_item.done": {
+        if (
+          payload.type === "response.output_item.done" &&
+          isObject(payload.item) &&
+          payload.item.type === "reasoning"
+        ) {
+          yield {
+            type: "reasoning_block",
+            block: { type: "responses_item", item: payload.item },
+          };
+          return;
+        }
         const err = this.#item(
           payload.output_index,
           payload.item,

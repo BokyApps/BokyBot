@@ -109,6 +109,8 @@ function render(event: LlmEvent): string {
   switch (event.type) {
     case "reasoning":
       return `reasoning: ${JSON.stringify(clip(event.text, 80))}`;
+    case "reasoning_block":
+      return `reasoning_block: ${event.block.type}`;
     case "text":
       return `text: ${JSON.stringify(clip(event.text, 80))}`;
     case "tool_call":

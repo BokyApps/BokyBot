@@ -48,7 +48,7 @@ describe("H-23 clipForModel", () => {
     expect(clipped.length).toBeLessThanOrEqual(1000);
     expect(clipped.startsWith("HEAD")).toBe(true);
     expect(clipped.endsWith("TAIL")).toBe(true);
-    expect(clipped).toContain("the full output is in the trace");
+    expect(clipped).toContain("chars cut; narrow your query");
   });
 });
 
@@ -63,8 +63,8 @@ describe("H-23 fitContext", () => {
     expect(r.messages).toEqual(ms);
   });
 
-  test("this run's older tool results are elided first, oldest first, keeping the newest whole and every call paired", async () => {
-    const ms = conversation(0, 5);
+  test("already-read older tool results are elided oldest first, keeping newest N and unread batch whole", async () => {
+    const ms = conversation(0, 10);
     const r = await fitContext(ms, {
       budgetTokens: tokens(ms) - 600,
       runStart: runStartOf(ms),
@@ -72,27 +72,76 @@ describe("H-23 fitContext", () => {
     expect(r.dropped).toBe(0);
     expect(r.elided).toBeGreaterThan(0);
     const results = r.messages.filter((m) => m.role === "tool");
-    expect(results).toHaveLength(5);
+    expect(results).toHaveLength(10);
     for (const m of results.slice(-KEEP_RECENT_TOOL_RESULTS))
       expect(m.content).toContain("result");
     expect(results[0]?.content).toContain("elided");
+    expect(results[0]?.content).not.toContain("in the trace");
     // Each call still has its result.
     expect(
       r.messages.filter((m) => m.role === "assistant" && m.toolCalls).length,
-    ).toBe(5);
+    ).toBe(10);
   });
 
-  test("history goes oldest first, the system prompt says so, and the kept part opens with a user turn", async () => {
+  test("two-stage compaction drops old chat BEFORE eliding current-run tool outputs and keeps system prompt byte-identical", async () => {
+    const ms = conversation(12, 4);
+    const r = await fitContext(ms, {
+      budgetTokens: tokens(ms) - 800,
+      runStart: runStartOf(ms),
+    });
+    expect(r.dropped).toBeGreaterThan(0);
+    expect(r.elided).toBe(0);
+    expect(r.messages[0]).toEqual(ms[0]);
+    expect(r.messages[1]?.role).toBe("user");
+    expect(r.messages[1]?.content).toContain(`${r.dropped} earlier message(s)`);
+  });
+
+  test("trailing unread parallel tool batch is never elided before the model reads it", async () => {
+    const ms: LlmMessage[] = [
+      { role: "system", content: "SYSTEM" },
+      { role: "user", content: "run 8 reads" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: Array.from({ length: 8 }, (_, i) => ({
+          callId: `p${i}`,
+          name: "files_read",
+          args: { path: `/f${i}` },
+        })),
+      },
+      ...Array.from({ length: 8 }, (_, i) => ({
+        role: "tool" as const,
+        callId: `p${i}`,
+        content: JSON.stringify({
+          status: "ok",
+          output: `payload-${i}-${big(1600)}`,
+        }),
+      })),
+    ];
+    const r = await fitContext(ms, {
+      budgetTokens: 400,
+      runStart: 1,
+      keepRecentToolResults: 2,
+    });
+    expect(r.elided).toBe(0);
+    const toolMsgs = r.messages.filter((m) => m.role === "tool");
+    expect(toolMsgs).toHaveLength(8);
+    for (let i = 0; i < 8; i++) {
+      expect(toolMsgs[i]?.content).toContain(`payload-${i}-`);
+    }
+  });
+
+  test("history goes oldest first, system prompt stays cache-stable, and the kept part opens with a user turn", async () => {
     const ms = conversation(10, 0);
     const r = await fitContext(ms, {
       budgetTokens: 600,
       runStart: runStartOf(ms),
     });
     expect(r.dropped).toBeGreaterThan(0);
-    expect(r.messages[0]?.role).toBe("system");
-    expect(r.messages[0]?.content).toContain(`${r.dropped} earlier messages`);
+    expect(r.messages[0]).toEqual(ms[0]);
     expect(r.messages[1]?.role).toBe("user");
-    expect(r.messages.at(-1)?.content).toBe("the current question");
+    expect(r.messages[1]?.content).toContain(`${r.dropped} earlier message(s)`);
+    expect(r.messages.at(-1)?.content).toContain("the current question");
     expect(r.messages.some((m) => m.content.startsWith("old question 0"))).toBe(
       false,
     );
@@ -128,9 +177,9 @@ describe("H-23 fitContext", () => {
     });
     expect(r.overBudget).toBe(true);
     expect(r.messages.at(-1)?.role).toBe("tool");
-    expect(r.messages.filter((m) => m.role === "user").at(-1)?.content).toBe(
-      "the current question",
-    );
+    expect(
+      r.messages.filter((m) => m.role === "user").at(-1)?.content,
+    ).toContain("the current question");
   });
 });
 

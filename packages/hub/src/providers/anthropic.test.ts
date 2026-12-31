@@ -235,7 +235,7 @@ describe("H-24 request: what goes on the wire", () => {
     expect(req?.headers.authorization).toBeUndefined();
     expect(req?.body).toEqual({
       model: "claude-sonnet-4-5",
-      max_tokens: 4096,
+      max_tokens: 16_384,
       system: [
         {
           type: "text",
@@ -789,41 +789,54 @@ describe("H-24 stream: text, thinking, usage and done", () => {
   });
 
   test.each([
-    [
-      "arguments that are not JSON",
-      "{oops",
-      "a tool call's arguments are not valid JSON",
-      "get_time",
-    ],
-    [
-      "arguments that are not an object",
-      "[1]",
-      "a tool call's arguments are not a JSON object",
-      "get_time",
-    ],
-    [
-      "a call with no usable name",
-      '{"a":1}',
-      "a tool call has no usable name",
-      "",
-    ],
-  ])("%s are an error, never {}", async (_, partial, message, name) => {
+    ["arguments that are not JSON", "{oops", "bad_json", "get_time"],
+    ["arguments that are not an object", "[1]", "not_object", "get_time"],
+  ])(
+    "%s are marked malformed, never executed as guessed {}",
+    async (_, partial, code, name) => {
+      const { fetch } = fakeFetch({
+        parts: sse([
+          start(),
+          toolStart(0, "toolu_1", name),
+          toolDelta(partial, 0),
+          blockStop(0),
+          messageDelta("tool_use"),
+          messageStop,
+        ]),
+      });
+      const events = await collect(provider(fetch).stream(ask));
+      const call = events.find((e) => e.type === "tool_call");
+      expect(call).toMatchObject({
+        type: "tool_call",
+        callId: "toolu_1",
+        name,
+        malformed: { code },
+      });
+    },
+  );
+
+  test("a call with no usable name is an error", async () => {
     const { fetch } = fakeFetch({
       parts: sse([
         start(),
-        toolStart(0, "toolu_1", name),
-        toolDelta(partial, 0),
+        toolStart(0, "toolu_1", ""),
+        toolDelta('{"a":1}', 0),
         blockStop(0),
         messageDelta("tool_use"),
         messageStop,
       ]),
     });
     const events = await collect(provider(fetch).stream(ask));
-    expect(events).toEqual([{ type: "error", code: "bad_response", message }]);
-    expect(JSON.stringify(events)).not.toContain("{}");
+    expect(events).toEqual([
+      {
+        type: "error",
+        code: "bad_response",
+        message: "a tool call has no usable name",
+      },
+    ]);
   });
 
-  test("two calls sharing an id are a broken turn", async () => {
+  test("two calls sharing an id are deterministically disambiguated", async () => {
     const { fetch } = fakeFetch({
       parts: sse([
         start(),
@@ -838,13 +851,73 @@ describe("H-24 stream: text, thinking, usage and done", () => {
       ]),
     });
     const events = await collect(provider(fetch).stream(ask));
-    expect(events).toEqual([
-      {
-        type: "error",
-        code: "bad_response",
-        message: "two tool calls share an id",
-      },
+    expect(events.filter((e) => e.type === "tool_call")).toEqual([
+      { type: "tool_call", callId: "toolu_1", name: "a", args: {} },
+      { type: "tool_call", callId: "toolu_1_d2", name: "b", args: {} },
     ]);
+  });
+
+  test("replays signed thinking and redacted_thinking blocks before tool_use and sends tool_choice none", async () => {
+    const { fetch, sent } = fakeFetch({
+      parts: sse([
+        start(),
+        textStart(),
+        textDelta("ok"),
+        blockStop(),
+        messageDelta("end_turn"),
+        messageStop,
+      ]),
+    });
+    await collect(
+      provider(fetch).stream({
+        model: "claude-sonnet-5",
+        tools: [
+          {
+            name: "web_search",
+            description: "search",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+        toolChoice: "none",
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "assistant",
+            content: "checking",
+            toolCalls: [{ callId: "t1", name: "web_search", args: {} }],
+            reasoning: {
+              origin: { protocol: "anthropic", model: "claude-sonnet-5" },
+              blocks: [
+                {
+                  type: "thinking",
+                  thinking: "step 1",
+                  signature: "sig_abc123",
+                },
+                { type: "redacted_thinking", data: "enc_xyz" },
+              ],
+            },
+          },
+          { role: "tool", callId: "t1", content: "done" },
+        ],
+      }),
+    );
+    const body = sent[0]?.body as Record<string, unknown>;
+    expect(body.tool_choice).toEqual({ type: "none" });
+    const msgs = body.messages as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    expect(msgs[1]?.content.map((b) => b.type)).toEqual([
+      "thinking",
+      "redacted_thinking",
+      "text",
+      "tool_use",
+    ]);
+    expect(msgs[1]?.content[0]).toEqual({
+      type: "thinking",
+      thinking: "step 1",
+      signature: "sig_abc123",
+    });
   });
 
   test("an unusable call id is replaced with a generated one", async () => {
@@ -926,6 +999,10 @@ describe("H-24 stream: text, thinking, usage and done", () => {
     const events = await collect(provider(fetch).stream(ask));
     expect(events).toEqual([
       { type: "reasoning", text: "let me think" },
+      {
+        type: "reasoning_block",
+        block: { type: "thinking", thinking: "let me think" },
+      },
       { type: "text", text: "hi" },
       { type: "usage", inputTokens: 8, outputTokens: 2 },
       { type: "done", reason: "stop" },

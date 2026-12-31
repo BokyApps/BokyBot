@@ -242,7 +242,12 @@ export class OpenAiCompatibleProvider implements LlmProvider {
         body.max_tokens = effectiveMax;
       }
     }
-    if (request.tools?.length) body.tools = request.tools.map(toWireTool);
+    if (request.tools?.length) {
+      body.tools = request.tools.map(toWireTool);
+      if (request.toolChoice !== undefined) {
+        body.tool_choice = request.toolChoice;
+      }
+    }
     return body;
   }
 }
@@ -322,6 +327,14 @@ function toWireMessage(m: LlmMessage): Json {
         imgs.length === 0 && audios.length === 0 ? m.content : wireContent(),
     };
   const hasCalls = (m.toolCalls?.length ?? 0) > 0;
+  const chatReasoning =
+    m.reasoning &&
+    (!m.reasoning.origin || m.reasoning.origin.protocol === "chat")
+      ? m.reasoning
+      : undefined;
+  const reasoningDetails = chatReasoning?.blocks?.flatMap((b) =>
+    b.type === "reasoning_details" ? [...b.items] : [],
+  );
   return {
     role: "assistant",
     content:
@@ -330,11 +343,18 @@ function toWireMessage(m: LlmMessage): Json {
         : hasCalls && m.content === ""
           ? null
           : m.content,
+    ...(chatReasoning?.text !== undefined && chatReasoning.text !== ""
+      ? { reasoning_content: chatReasoning.text }
+      : {}),
+    ...(reasoningDetails && reasoningDetails.length > 0
+      ? { reasoning_details: reasoningDetails }
+      : {}),
     ...(hasCalls && {
       tool_calls: m.toolCalls?.map((c) => ({
         id: c.callId,
         type: "function",
         function: { name: c.name, arguments: JSON.stringify(c.args) },
+        ...(c.extraContent ? { extra_content: c.extraContent } : {}),
       })),
     }),
   };
@@ -404,6 +424,15 @@ class Turn extends TurnBase {
     if (!isObject(delta)) return;
     const reasoning = asStr(delta.reasoning_content) ?? asStr(delta.reasoning);
     if (reasoning) yield { type: "reasoning", text: reasoning };
+    if (
+      Array.isArray(delta.reasoning_details) &&
+      delta.reasoning_details.length > 0
+    ) {
+      yield {
+        type: "reasoning_block",
+        block: { type: "reasoning_details", items: delta.reasoning_details },
+      };
+    }
     const content = asStr(delta.content);
     if (content) yield { type: "text", text: content };
     if (!Array.isArray(delta.tool_calls)) return;
@@ -440,6 +469,13 @@ class Turn extends TurnBase {
     if (typeof call === "string") return call;
     this.#lastKey = key;
     this.setCallMeta(call, id, fn.name);
+    if (isObject(fragment.extra_content)) {
+      call.extraContent = fragment.extra_content;
+    } else if (typeof fragment.thought_signature === "string") {
+      call.extraContent = {
+        google: { thought_signature: fragment.thought_signature },
+      };
+    }
     const args = asStr(fn.arguments);
     return args ? this.appendArgs(call, args) : undefined;
   }
@@ -462,7 +498,7 @@ class Turn extends TurnBase {
         : raw === "tool_calls" || raw === "function_call"
           ? "tool_calls"
           : "stop";
-    yield* this.flushCalls();
+    yield* this.flushCalls({ truncated: raw === "length" });
   }
 
   #takeUsage(raw: unknown): void {

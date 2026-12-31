@@ -227,7 +227,9 @@ export function renderDevicePrompt(
   if (handles.length === 0) {
     return [
       "## Devices",
-      "No devices are online right now, so tools that run on a device can't be used.",
+      options.reach === true
+        ? 'None of your assigned devices is ready right now. Other devices may be online but not granted to you (see "Devices other bots can reach"). Hub tools that need no device (web, wiki, Vault HTTP APIs) still work normally.'
+        : "You have no online device to act on right now, so device tools (shell, files, browser, screen) can't be used. Hub tools that need no device (web, wiki, Vault HTTP APIs) still work normally.",
     ].join("\n");
   }
   const shown = handles.slice(0, maxDevices);

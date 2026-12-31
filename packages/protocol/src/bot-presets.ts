@@ -16,7 +16,7 @@ const WEB_TOOLS = ["web_search", "web_fetch"] as const;
  * and keep the user's knowledge wiki (OB-21). What a bot learns goes in the wiki (OB-59);
  * profile memory's `memory_update` is gone.
  */
-const COMMON_TOOLS = [
+export const COMMON_TOOLS = [
   "think",
   "todo",
   "skill_read",
@@ -38,6 +38,18 @@ const COMMON_TOOLS = [
   "task_settle",
   "task_cancel",
 ] as const;
+
+/** Default safe non-device tools pre-selected for newly created custom bots. */
+export const RECOMMENDED_BOT_TOOLS = [...COMMON_TOOLS, ...WEB_TOOLS] as const;
+
+/** Filters `RECOMMENDED_BOT_TOOLS` to tools present in the caller's available catalogue. */
+export function resolveRecommendedBotTools(
+  availableTools: ReadonlySet<string> | readonly string[],
+): string[] {
+  const allowed =
+    availableTools instanceof Set ? availableTools : new Set(availableTools);
+  return RECOMMENDED_BOT_TOOLS.filter((name) => allowed.has(name));
+}
 
 /**
  * One default bot (H-21): who it is, how it works, and when to hand over. Kept short: it is

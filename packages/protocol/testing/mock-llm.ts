@@ -16,13 +16,60 @@ import { filesList, filesWrite, shell } from "./tools.ts";
 
 // ── The provider interface ──────────────────────────────────────────────────────
 
+/** Diagnostic marker when a model emitted malformed/truncated tool-call arguments. */
+export interface LlmToolCallMalformed {
+  readonly code: "bad_json" | "not_object" | "truncated";
+  readonly detail: string;
+  readonly rawPreview?: string;
+}
+
 /** A tool call the model made. `args` is the parsed object, `device` (if any) still inside. */
 export interface LlmToolCall {
   /** Provider-assigned id. Tool results refer back to it. Unique within a conversation. */
   callId: string;
   name: string;
   args: Record<string, unknown>;
+  /** Set when arguments could not be safely parsed; the loop returns an error instead of executing. */
+  malformed?: LlmToolCallMalformed;
+  /** Provider-specific opaque call metadata (e.g., Gemini `thought_signature` / `extra_content`). */
+  extraContent?: Record<string, unknown>;
 }
+
+export type LlmReasoningProtocol = "chat" | "anthropic" | "responses";
+
+/** Provider-native opaque thinking/reasoning blocks preserved verbatim for same-model replay. */
+export type LlmThinkingBlock =
+  | {
+      readonly type: "thinking";
+      readonly thinking: string;
+      readonly signature?: string;
+    }
+  | {
+      readonly type: "redacted_thinking";
+      readonly data: string;
+    }
+  | {
+      readonly type: "reasoning_details";
+      readonly items: readonly unknown[];
+    }
+  | {
+      readonly type: "responses_item";
+      readonly item: Record<string, unknown>;
+    };
+
+export interface LlmReasoningOrigin {
+  readonly protocol: LlmReasoningProtocol;
+  readonly providerId?: string;
+  readonly model: string;
+}
+
+export interface LlmMessageReasoning {
+  readonly origin?: LlmReasoningOrigin;
+  readonly text?: string;
+  readonly blocks?: readonly LlmThinkingBlock[];
+}
+
+export type LlmToolChoice = "auto" | "none";
 
 /**
  * One message of the conversation sent to the model. A `tool` message carries a tool
@@ -58,6 +105,8 @@ export type LlmMessage =
       content: string;
       toolCalls?: readonly LlmToolCall[];
       images?: readonly LlmImage[];
+      /** In-run reasoning / signed thinking blocks preserved for multi-turn tool replay. */
+      reasoning?: LlmMessageReasoning;
     }
   | { role: "tool"; callId: string; content: string };
 
@@ -88,6 +137,8 @@ export interface LlmRequest {
   model: string;
   messages: readonly LlmMessage[];
   tools?: readonly LlmToolDef[];
+  /** Controls whether the model may invoke tools on this turn (`"none"` keeps tools in schema for cache/history validity). */
+  toolChoice?: LlmToolChoice;
   /** Sampling temperature from the named model (DA-02), if it sets one. */
   temperature?: number;
   /** Reasoning-token budget from the named model, where the provider supports one. */
@@ -111,6 +162,7 @@ export type LlmFinishReason = "stop" | "tool_calls" | "length" | "cancelled";
  */
 export type LlmEvent =
   | { type: "reasoning"; text: string }
+  | { type: "reasoning_block"; block: LlmThinkingBlock }
   | { type: "text"; text: string }
   | ({ type: "tool_call" } & LlmToolCall)
   | {
@@ -185,6 +237,8 @@ export type ScriptEvent =
       callId?: string | undefined;
       name: string;
       args: Record<string, unknown>;
+      malformed?: LlmToolCallMalformed;
+      extraContent?: Record<string, unknown>;
     };
 
 /**
@@ -392,6 +446,9 @@ export class MockLlm implements LlmProvider {
       ...(request.thinkingBudget !== undefined
         ? { thinkingBudget: request.thinkingBudget }
         : {}),
+      ...(request.toolChoice !== undefined
+        ? { toolChoice: request.toolChoice }
+        : {}),
       ...(request.maxTokens !== undefined
         ? { maxTokens: request.maxTokens }
         : {}),
@@ -466,6 +523,16 @@ export class MockLlm implements LlmProvider {
             yield { type: event.type, text: delta };
           }
           break;
+        case "reasoning_block":
+          if (await aborted()) {
+            yield cancelled;
+            return;
+          }
+          yield {
+            type: "reasoning_block",
+            block: structuredClone(event.block),
+          };
+          break;
         case "tool_call": {
           if (await aborted()) {
             yield cancelled;
@@ -480,6 +547,12 @@ export class MockLlm implements LlmProvider {
             callId,
             name: event.name,
             args: structuredClone(event.args),
+            ...(event.malformed !== undefined
+              ? { malformed: structuredClone(event.malformed) }
+              : {}),
+            ...(event.extraContent !== undefined
+              ? { extraContent: structuredClone(event.extraContent) }
+              : {}),
           };
           break;
         }

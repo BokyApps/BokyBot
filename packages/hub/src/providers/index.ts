@@ -66,6 +66,26 @@ export {
   type ImageLimits,
 } from "./images.ts";
 export {
+  CHAT_CONTEXT_SOFT_CAP,
+  CONSERVATIVE_UNKNOWN_CONTEXT_TOKENS,
+  type ComputedTurnBudget,
+  computeTurnBudget,
+  DEFAULT_OUTPUT_TOKENS,
+  DEFAULT_UNKNOWN_MODEL_LIMITS,
+  estimateToolSchemaTokens,
+  extractCatalogLimits,
+  extractCatalogModelLimits,
+  fitRequestMaxOutputTokens,
+  isContextOverflowError,
+  knownFamilyLimits,
+  MAX_REQUEST_OUTPUT_TOKENS,
+  MIN_OUTPUT_RESERVE_TOKENS,
+  MIN_REQUEST_OUTPUT_TOKENS,
+  type ModelTokenLimits,
+  resolveModelLimits,
+  TASK_CONTEXT_SOFT_CAP,
+} from "./limits.ts";
+export {
   createProviderService,
   isFreeModel,
   MAX_FALLBACK_MODELS,
@@ -140,9 +160,15 @@ export type {
   LlmFinishReason,
   LlmImage,
   LlmMessage,
+  LlmMessageReasoning,
   LlmProvider,
+  LlmReasoningOrigin,
+  LlmReasoningProtocol,
   LlmRequest,
+  LlmThinkingBlock,
   LlmToolCall,
+  LlmToolCallMalformed,
+  LlmToolChoice,
   LlmToolDef,
 } from "./types.ts";
 export {
