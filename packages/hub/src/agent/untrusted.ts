@@ -39,12 +39,18 @@ export function toolResultForModel(r: {
   truncated: boolean;
   output: string;
   trust?: Trust;
+  /** Optional `${runId}:${callId}` key so live & rehydrated fences stay byte-identical for KV prompt caching. */
+  fenceKey?: string | undefined;
 }): string {
   const trusted = r.trust === "trusted";
   const body =
     !trusted && r.error?.message
       ? `error: ${cleanUntrusted(r.error.message)}\n${r.output}`
       : r.output;
+  const fence =
+    r.fenceKey !== undefined
+      ? contentFence(`${r.fenceKey}:${r.source}:${body}`)
+      : undefined;
   return JSON.stringify({
     status: r.status,
     ...(r.exitCode !== undefined ? { exitCode: r.exitCode } : {}),
@@ -56,7 +62,7 @@ export function toolResultForModel(r: {
     truncated: r.truncated,
     trust: trusted ? "trusted" : "untrusted",
     source: r.source,
-    output: trusted ? body : fenceUntrusted(r.source, body),
+    output: trusted ? body : fenceUntrusted(r.source, body, fence),
   });
 }
 

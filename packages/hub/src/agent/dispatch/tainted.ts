@@ -84,6 +84,7 @@ export interface ModelToolResult {
   truncated: boolean;
   output: string;
   trust?: Trust;
+  fenceKey?: string | undefined;
 }
 
 export function fenceForModel(r: ModelToolResult): FencedToolContent {

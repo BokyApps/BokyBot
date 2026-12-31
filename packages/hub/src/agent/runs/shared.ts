@@ -341,6 +341,7 @@ export function beginTrackedToolCall(deps: {
         ...(o.error ? { error: o.error } : {}),
         truncated: forModel.length < o.output.length,
         output: forModel,
+        fenceKey: `${runId}:${callId}`,
       });
     },
   };

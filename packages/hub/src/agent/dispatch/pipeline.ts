@@ -656,6 +656,7 @@ export function createToolExecutionPipeline(
       truncated: truncated || forModel.length < output.length,
       output: forModel,
       trust: taints ? "untrusted" : "trusted",
+      fenceKey: `${ctx.runId}:${callId}`,
     });
   }
 
@@ -1926,6 +1927,7 @@ export function createToolExecutionPipeline(
       truncated:
         result.truncated || bodyClipped || forModel.length < output.length,
       output: forModel,
+      fenceKey: `${ctx.runId}:${call.callId}`,
     });
   }
 
