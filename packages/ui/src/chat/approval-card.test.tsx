@@ -957,4 +957,36 @@ describe("JIT bot permission approval cards", () => {
     ).toBe("Approved — granted for this reply.");
     expect(approvalOutcome(devicePerm({ status: "denied" }))).toBe("Denied.");
   });
+
+  test("tainted routines approval card displays schedule, target bot, full prompt, untrusted warning banner, and no Always button", () => {
+    const routineApproval = ask({
+      tool: "routines",
+      risk: "write",
+      deviceId: undefined,
+      reason: "tainted",
+      taintSources: ["web", "file"],
+      summary: [
+        'Create routine "Daily 8 AM job search" for Alfred',
+        "Schedule: 0 8 * * * (Asia/Phnom_Penh) · Main chat",
+        "Prompt: Check new remote AI roles and update the tracker sheet.",
+      ].join("\n"),
+      args: {
+        action: "create",
+        title: "Daily 8 AM job search",
+        cron: "0 8 * * *",
+        timezone: "Asia/Phnom_Penh",
+        prompt: "Check new remote AI roles and update the tracker sheet.",
+      },
+    });
+    const html = render(routineApproval, { withResponder: true });
+    expect(html).toContain("Daily 8 AM job search");
+    expect(html).toContain("for Alfred");
+    expect(html).toContain("0 8 * * * (Asia/Phnom_Penh)");
+    expect(html).toContain(
+      "Prompt: Check new remote AI roles and update the tracker sheet.",
+    );
+    expect(html).toContain("Untrusted content in this run");
+    expect(html).toContain("a web page, a file");
+    expect(canAlways(routineApproval)).toBe(false);
+  });
 });

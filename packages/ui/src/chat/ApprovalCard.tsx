@@ -691,6 +691,9 @@ export function ApprovalCard({
   const deny = review?.kind === "deny";
   const permGrant = approval.permissionGrant;
   const isPerm = permGrant !== undefined;
+  const showTaintWarning =
+    approval.reason === "tainted" &&
+    (isPerm || approval.tool === "routines" || approval.tool === "remind_user");
   const permScopeHelper = permGrant
     ? permGrant.taskId
       ? "This Task lasts until this task finishes. Permanent saves it to bot settings."
@@ -732,14 +735,16 @@ export function ApprovalCard({
           <code>{commandPreview}</code>
         </pre>
       ) : null}
-      <p className="mt-0.5 text-xs text-muted">
-        {permGrant
-          ? permissionGrantDescription(permGrant)
-          : approvalReason(approval)}
-        {!isPerm && deviceName !== undefined
-          ? ` · on ${visible(deviceName)}`
-          : ""}
-      </p>
+      {!showTaintWarning || isPerm ? (
+        <p className="mt-0.5 text-xs text-muted">
+          {permGrant
+            ? permissionGrantDescription(permGrant)
+            : approvalReason(approval)}
+          {!isPerm && deviceName !== undefined
+            ? ` · on ${visible(deviceName)}`
+            : ""}
+        </p>
+      ) : null}
 
       {permGrant?.justification ? (
         <p
@@ -751,7 +756,7 @@ export function ApprovalCard({
         </p>
       ) : null}
 
-      {isPerm && approval.reason === "tainted" ? (
+      {showTaintWarning ? (
         <div
           role="note"
           aria-label="Untrusted content warning"

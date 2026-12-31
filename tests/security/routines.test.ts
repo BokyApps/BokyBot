@@ -645,11 +645,127 @@ describe("SEC H-30: nothing plants a routine (G4)", () => {
     expect(joeHub.judged).toEqual([]);
     expect(joeHub.requestedApprovals).toHaveLength(1);
     expect(joeHub.requestedApprovals[0]?.tool).toBe("routines");
+    expect(joeHub.requestedApprovals[0]?.reason).toBe("tainted");
     expect(joeHub.requestedApprovals[0]?.summary).toContain(
-      "Hulk War reminder",
+      `Create routine "Hulk War reminder" for ${joeHub.sarel.bot.name}`,
+    );
+    expect(joeHub.requestedApprovals[0]?.summary).toContain(
+      "Schedule: 0 9 3 2 * (Asia/Phnom_Penh)",
+    );
+    expect(joeHub.requestedApprovals[0]?.summary).toContain(
+      "Prompt: Remind me about Hulk War #1",
     );
     expect(joeHub.routines.repo.count(joeHub.sarel.user.id)).toBe(1);
     joeHub.approvals.close();
+
+    // 2a. Alfred regression: owner background task (trigger: "task", scoped sandbox / YOLO)
+    // that reads external docs/web pages and then schedules a daily 8:00 AM Phnom Penh routine
+    // pops a mandatory human Approval Card with full schedule, bot name, and prompt — never
+    // hard-blocked and never auto-allowed by YOLO or judge — and creates the routine on Approve.
+    const alfredPrompt =
+      "Check new LinkedIn job emails and web searches for SA-eligible remote AI roles and update the Google Sheet; reply [[SILENT]] if nothing new qualifies.";
+    const alfredHub = setup(
+      [
+        reply({ toolCalls: [{ name: "read_web", args: { args: [] } }] }),
+        reply({
+          toolCalls: [
+            {
+              name: "routines",
+              args: {
+                action: "create",
+                title: "Daily 8 AM SA Remote AI Job Search",
+                prompt: alfredPrompt,
+                cron: "0 8 * * *",
+                timezone: "Asia/Phnom_Penh",
+                deliverTo: "main_chat",
+              },
+            },
+          ],
+        }),
+        reply({ text: "Daily 8:00 AM Phnom Penh schedule is now active!" }),
+      ],
+      { onApproval: () => "approve" },
+    );
+    alfredHub.storage.bots.update(
+      alfredHub.sarel.user.id,
+      alfredHub.sarel.bot.id,
+      {
+        name: "Alfred",
+        sandbox: { mode: "scoped", paths: [] },
+      },
+    );
+    alfredHub.storage.users.update(alfredHub.sarel.user.id, {
+      approvalMode: "yolo",
+    });
+    const alfredTask = await alfredHub.agent.send(
+      alfredHub.sarel.user.id,
+      {
+        conversationId: alfredHub.sarel.conversation.id,
+        text: "Audit my LinkedIn job emails, build the Google Sheet, and turn on the daily 8 AM Phnom Penh job-search routine.",
+      },
+      {
+        task: {
+          taskId: "tsk_alfredjob00001" as never,
+          tainted: false,
+          taintSources: [],
+        },
+      },
+    );
+    await alfredTask.done;
+    expect(alfredHub.judged).toEqual([]);
+    expect(alfredHub.requestedApprovals).toHaveLength(1);
+    const alfredCard = alfredHub.requestedApprovals[0];
+    expect(alfredCard?.tool).toBe("routines");
+    expect(alfredCard?.reason).toBe("tainted");
+    expect(alfredCard?.taintSources).toContain("web");
+    expect(alfredCard?.summary).toContain(
+      'Create routine "Daily 8 AM SA Remote AI Job Search" for Alfred',
+    );
+    expect(alfredCard?.summary).toContain(
+      "Schedule: 0 8 * * * (Asia/Phnom_Penh) · Main chat",
+    );
+    expect(alfredCard?.summary).toContain(`Prompt: ${alfredPrompt}`);
+    expect(alfredHub.routines.repo.count(alfredHub.sarel.user.id)).toBe(1);
+    alfredHub.approvals.close();
+
+    // 2c. Headless / cross-user contexts stay strictly hard-blocked with ZERO approval cards:
+    // external-app runs, email-triggered runs, and tainted cross-user shared bots never prompt.
+    const externalHub = setup(
+      [reply({ toolCalls: [plant] }), reply({ text: "refused" })],
+      { onApproval: () => "approve" },
+    );
+    const extRun = await externalHub.agent.send(externalHub.sarel.user.id, {
+      conversationId: externalHub.sarel.conversation.id,
+      text: "external webhook request",
+      external: true,
+    });
+    await extRun.done;
+    expect(externalHub.requestedApprovals).toHaveLength(0);
+    expect(externalHub.routines.repo.count(externalHub.sarel.user.id)).toBe(0);
+    externalHub.approvals.close();
+
+    const sharedHub = setup(
+      [
+        reply({ toolCalls: [{ name: "read_web", args: { args: [] } }] }),
+        reply({ toolCalls: [plant] }),
+        reply({ text: "refused" }),
+      ],
+      { onApproval: () => "approve" },
+    );
+    sharedHub.storage.bots.update(
+      sharedHub.sarel.user.id,
+      sharedHub.sarel.bot.id,
+      { visibility: "shared", sharedWith: [sharedHub.anna.user.id] },
+    );
+    const sharedRun = await sharedHub.agent.send(sharedHub.anna.user.id, {
+      botId: sharedHub.sarel.bot.id,
+      text: "read a page and create a routine",
+    });
+    await sharedRun.done;
+    expect(sharedHub.requestedApprovals).toHaveLength(0);
+    expect(sharedHub.routines.repo.count(sharedHub.anna.user.id)).toBe(0);
+    expect(sharedHub.routines.repo.count(sharedHub.sarel.user.id)).toBe(0);
+    sharedHub.approvals.close();
 
     // 2b. Tainted update, run, and delete on existing routines each require direct human
     // approval (never auto-allowed by judge or scoped-sandbox YOLO) and succeed once approved.
@@ -738,9 +854,20 @@ describe("SEC H-30: nothing plants a routine (G4)", () => {
     await manageHub.routines.close();
     expect(manageHub.judged).toEqual([]);
     expect(manageHub.requestedApprovals.map((a) => a.summary)).toEqual([
-      'Update routine "Daily check" (pause)',
-      'Delete routine "Daily check"',
-      'Run routine "Manual check" now',
+      [
+        `Update routine "Daily check" for ${manageHub.sarel.bot.name} (pause)`,
+        "Schedule: 0 8 * * * (UTC)",
+        "Prompt: Run daily check",
+      ].join("\n"),
+      [
+        `Delete routine "Daily check" for ${manageHub.sarel.bot.name}`,
+        "Schedule: 0 8 * * * (UTC)",
+      ].join("\n"),
+      [
+        `Run routine "Manual check" for ${manageHub.sarel.bot.name} now`,
+        "Schedule: 0 9 * * * (UTC)",
+        "Prompt: Run manual check",
+      ].join("\n"),
     ]);
     expect(
       manageHub.routines.repo.get(manageHub.sarel.user.id, managed.id),

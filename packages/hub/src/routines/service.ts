@@ -447,31 +447,50 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
   const toolDef = defineTool({
     name: "routines",
     description:
-      'Schedule a prompt to run as you on a 5-field cron schedule (min 5m gap). action "create" needs title, prompt, cron, timezone (optional deliverTo: "routine_chat"|"main_chat"); "list", "update" (by routineId), "delete", "run" (run an existing routine now by routineId). Reply "[[SILENT]]" when nothing needs attention.',
+      'Schedule a prompt to run as you on a 5-field cron schedule (min 5m gap). action "create" needs title, prompt, cron, timezone (optional deliverTo: "routine_chat"|"main_chat"); "list", "update" (by routineId), "delete", "run" (run an existing routine now by routineId). Calling create/update/delete/run after reading files, docs, emails, or web pages is supported and pops up a confirmation card for the user — do not refuse or ask for a separate message. Reply "[[SILENT]]" when nothing needs attention.',
     params: ToolArgs,
     targetable: false,
     risk: "write",
   });
 
-  const cleanLabel = (value: unknown, max = 60): string => {
+  const cleanLabel = (value: unknown, max = 80): string => {
     if (typeof value !== "string") return "";
     const cleaned = stripInvisible(value).replace(/\s+/g, " ").trim();
     return cleaned ? clip(cleaned, max) : "";
   };
 
-  const summarize = (raw: Record<string, unknown>, userId: UserId): string => {
+  const cleanPrompt = (value: unknown, max = 1400): string => {
+    if (typeof value !== "string") return "";
+    const cleaned = stripInvisible(value).trim();
+    return cleaned ? clip(cleaned, max) : "";
+  };
+
+  const buildSummary = (
+    raw: Record<string, unknown>,
+    userId: UserId,
+    botName?: string,
+  ): string => {
     const parsed = ToolArgs.safeParse(raw);
     if (!parsed.success) return "Manage routines";
     const args = parsed.data;
     if (args.action === "list") return "List routines";
+    const botLabel = botName ? cleanLabel(botName, 60) : "";
+    const forBot = botLabel ? ` for ${botLabel}` : "";
+    const lines: string[] = [];
     if (args.action === "create") {
       const title = cleanLabel(args.title) || "untitled";
-      const cron = cleanLabel(args.cron, 40);
-      const tz = cleanLabel(args.timezone, 40);
-      const schedule = [cron, tz].filter(Boolean).join(", ");
-      return schedule
-        ? `Create routine "${title}" (${schedule})`
-        : `Create routine "${title}"`;
+      const cron = cleanLabel(args.cron, 60);
+      const tz =
+        cleanLabel(args.timezone, 64) ||
+        cleanLabel(repo.lastTimezone(userId), 64);
+      const delivery =
+        args.deliverTo === "main_chat" ? "Main chat" : "Routine chat";
+      lines.push(`Create routine "${title}"${forBot}`);
+      const schedule = [cron, tz ? `(${tz})` : ""].filter(Boolean).join(" ");
+      if (schedule) lines.push(`Schedule: ${schedule} · ${delivery}`);
+      const prompt = cleanPrompt(args.prompt);
+      if (prompt) lines.push(`Prompt: ${prompt}`);
+      return clip(lines.join("\n"), 1850);
     }
     const id = RoutineId.safeParse(args.routineId);
     const existing = id.success ? repo.get(userId, id.data) : null;
@@ -480,17 +499,44 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
       cleanLabel(args.title) ||
       cleanLabel(args.routineId, 40) ||
       "routine";
-    if (args.action === "delete") return `Delete routine "${label}"`;
-    if (args.action === "run") return `Run routine "${label}" now`;
-    const details: string[] = [];
-    if (args.enabled === false) details.push("pause");
-    if (args.enabled === true) details.push("resume");
-    const cron = cleanLabel(args.cron, 40);
-    if (cron) details.push(cron);
-    return details.length > 0
-      ? `Update routine "${label}" (${details.join(", ")})`
-      : `Update routine "${label}"`;
+    const effectiveCron =
+      cleanLabel(args.cron, 60) ||
+      (existing ? cleanLabel(existing.cron, 60) : "");
+    const effectiveTz =
+      cleanLabel(args.timezone, 64) ||
+      (existing ? cleanLabel(existing.timezone, 64) : "");
+    const schedule = [effectiveCron, effectiveTz ? `(${effectiveTz})` : ""]
+      .filter(Boolean)
+      .join(" ");
+    if (args.action === "delete") {
+      lines.push(`Delete routine "${label}"${forBot}`);
+      if (schedule) lines.push(`Schedule: ${schedule}`);
+      return clip(lines.join("\n"), 1850);
+    }
+    if (args.action === "run") {
+      lines.push(`Run routine "${label}"${forBot} now`);
+      if (schedule) lines.push(`Schedule: ${schedule}`);
+      const prompt = existing ? cleanPrompt(existing.prompt) : "";
+      if (prompt) lines.push(`Prompt: ${prompt}`);
+      return clip(lines.join("\n"), 1850);
+    }
+    const statusChange =
+      args.enabled === false ? "pause" : args.enabled === true ? "resume" : "";
+    lines.push(
+      statusChange
+        ? `Update routine "${label}"${forBot} (${statusChange})`
+        : `Update routine "${label}"${forBot}`,
+    );
+    if (schedule) lines.push(`Schedule: ${schedule}`);
+    const prompt =
+      cleanPrompt(args.prompt) ||
+      (existing ? cleanPrompt(existing.prompt) : "");
+    if (prompt) lines.push(`Prompt: ${prompt}`);
+    return clip(lines.join("\n"), 1850);
   };
+
+  const summarize = (raw: Record<string, unknown>, userId: UserId): string =>
+    buildSummary(raw, userId);
 
   const describe = (r: Routine) =>
     JSON.stringify({
@@ -518,11 +564,36 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
     approvalFor: (raw, ctx) => {
       const parsed = ToolArgs.safeParse(raw);
       if (!parsed.success || parsed.data.action === "list") return null;
-      if (ctx.unattended || ctx.emailRun) return null;
+      if (ctx.emailRun || ctx.externalApp) {
+        return {
+          deny: "routines: unattended or external runs can't create, run, or change routines",
+          code: "refused_unattended",
+        };
+      }
+      if (ctx.roomRun) {
+        return {
+          deny: "routines: multi-user room runs can't create, run, or change routines",
+          code: "refused_tainted",
+        };
+      }
+      if (ctx.unattended || ctx.fromRoutine) {
+        return hasOutsideTaint(ctx)
+          ? {
+              deny: "routines: a routine's run can't create, run, or change routines",
+              code: "refused_unattended",
+            }
+          : null;
+      }
       if (!hasOutsideTaint(ctx)) return null;
+      if (ctx.bot.userId !== ctx.userId) {
+        return {
+          deny: "routines: a shared bot that read outside content can't create, run, or change routines",
+          code: "refused_tainted",
+        };
+      }
       return {
         alwaysAsk: true,
-        summary: summarize(raw, ctx.userId),
+        summary: buildSummary(raw, ctx.userId, ctx.bot.name),
       };
     },
     async run(raw, ctx) {
@@ -540,10 +611,27 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
           truncated: false,
         };
       }
-      if (ctx.unattended || ctx.emailRun) {
+      if (
+        ctx.unattended ||
+        ctx.fromRoutine ||
+        ctx.emailRun ||
+        ctx.externalApp
+      ) {
         return toolError(
           "refused_unattended",
           "routines: a routine's run can't create, run, or change routines",
+        );
+      }
+      if (ctx.roomRun) {
+        return toolError(
+          "refused_tainted",
+          "routines: multi-user room runs can't create, run, or change routines",
+        );
+      }
+      if (ctx.bot.userId !== ctx.userId && hasOutsideTaint(ctx)) {
+        return toolError(
+          "refused_tainted",
+          "routines: a shared bot that read outside content can't create, run, or change routines",
         );
       }
       if (hasOutsideTaint(ctx) && ctx.approvedByUser !== true) {

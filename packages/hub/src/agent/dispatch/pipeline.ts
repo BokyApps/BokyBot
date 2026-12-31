@@ -146,7 +146,7 @@ export interface ToolPipelineContext {
   state: TurnState;
   signal: AbortSignal;
   storage: Pick<Storage, "audit" | "bots"> &
-    Partial<Pick<Storage, "devices" | "telemetry">>;
+    Partial<Pick<Storage, "devices" | "telemetry" | "rooms" | "runs">>;
   logger: Logger;
   now: () => number;
   authorize: AgentLoopOptions["authorize"];
@@ -473,6 +473,22 @@ export function createToolExecutionPipeline(
     );
   }
 
+  // Multi-user rooms (H1 / P0-1): walk parentRunId so child/delegated/ordered runs of a room
+  // turn stay classified as room runs (fail-closed on missing parent or depth cap).
+  const isRoomRun = (): boolean => {
+    if (!storage.rooms) return false;
+    let cursor: Run["id"] | undefined = runId;
+    for (let hops = 0; cursor !== undefined; hops++) {
+      if (hops >= 16) return true;
+      if (storage.rooms.turnByRunId(cursor) != null) return true;
+      const runRow: Run | null | undefined = storage.runs?.get(userId, cursor);
+      if (!runRow) return hops > 0;
+      cursor = runRow.parentRunId;
+    }
+    return false;
+  };
+  const roomRun = isRoomRun();
+
   async function runHubTool(
     tool: HubTool,
     args: Record<string, unknown>,
@@ -526,8 +542,10 @@ export function createToolExecutionPipeline(
             }
           },
           ...(provenance.unattended ? { unattended: true } : {}),
+          ...(provenance.fromRoutine ? { fromRoutine: true } : {}),
           ...(provenance.emailRun ? { emailRun: true } : {}),
           ...(provenance.externalApp ? { externalApp: true } : {}),
+          ...(roomRun ? { roomRun: true } : {}),
           ...(ctx.ceiling ? { ceiling: ctx.ceiling } : {}),
           model,
           signal,
@@ -899,22 +917,45 @@ export function createToolExecutionPipeline(
 
     let dynamicApproval: { alwaysAsk: true; summary?: string } | null = null;
     if (!askPerson && hubTool?.approvalFor) {
+      let decisionCheck: {
+        alwaysAsk?: true;
+        summary?: string;
+        deny?: string;
+        code?: string;
+      } | null = null;
       try {
-        dynamicApproval = await hubTool.approvalFor(valid.args, {
+        decisionCheck = await hubTool.approvalFor(valid.args, {
           userId,
           bot: liveBot(),
           ...(provenance.unattended && !provenance.emailRun
             ? { unattended: true }
             : {}),
+          ...(provenance.fromRoutine ? { fromRoutine: true } : {}),
           ...(provenance.emailRun ? { emailRun: true } : {}),
+          ...(provenance.externalApp ? { externalApp: true } : {}),
+          ...(roomRun ? { roomRun: true } : {}),
           ...(state.tainted ? { tainted: true } : {}),
           outsideTaint: state.outsideTaint,
           taintSources: state.taintSources,
         });
       } catch {
-        dynamicApproval = {
+        decisionCheck = {
           alwaysAsk: true,
           summary: summary ?? `Run ${spec.name}`,
+        };
+      }
+      if (decisionCheck?.deny !== undefined) {
+        return deny(decisionCheck.code ?? "denied", decisionCheck.deny, {
+          kind: "tool.refused",
+          argsHash,
+        });
+      }
+      if (decisionCheck?.alwaysAsk === true) {
+        dynamicApproval = {
+          alwaysAsk: true,
+          ...(decisionCheck.summary !== undefined
+            ? { summary: decisionCheck.summary }
+            : {}),
         };
       }
     }

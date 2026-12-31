@@ -118,9 +118,12 @@ screen control, a write by an email-started run, an external app call, and a des
 root action on a shared device. Some limits hold in every mode, **Yolo included**: secrets
 are redacted from logs and output, an explicit **deny** policy still denies, a `sudo`
 password is still requested on the secure card, creating, running, changing, or cancelling
-routines or scheduled follow-ups in a conversation that has read outside content always asks
-you on an approval card (never auto-approved by Yolo or the Approval brain), and vault logins,
-keys, passkeys, and payment cards always require their consent card (see [[bokybot-vault]]).
+routines or scheduled follow-ups in an interactive owner chat or task that has read outside
+content always asks you directly on a human-only approval card showing the target bot,
+schedule, and full prompt with an untrusted-content warning (never auto-approved by Yolo or
+the Approval brain, while unattended routines, email runs, external apps, multi-user rooms,
+and tainted cross-user shared bots stay hard-blocked), and vault logins, keys, passkeys, and
+payment cards always require their consent card (see [[bokybot-vault]]).
 
 ## Shell risk and privileged commands
 

@@ -23,8 +23,10 @@ export interface HubToolContext {
   conversationId?: ConversationId;
   originDeviceId?: DeviceId;
   unattended?: boolean;
+  fromRoutine?: boolean;
   emailRun?: boolean;
   externalApp?: boolean;
+  roomRun?: boolean;
   tainted: boolean;
   /** OB-68: absent reads as `tainted` (fail closed). */
   outsideTaint?: boolean;
@@ -48,8 +50,10 @@ export interface HubToolResult {
 }
 
 export interface HubToolApprovalRequirement {
-  alwaysAsk: true;
+  alwaysAsk?: true;
   summary?: string;
+  deny?: string;
+  code?: string;
 }
 
 export interface HubTool {
@@ -68,7 +72,10 @@ export interface HubTool {
       userId: UserId;
       bot: Bot;
       unattended?: boolean;
+      fromRoutine?: boolean;
       emailRun?: boolean;
+      externalApp?: boolean;
+      roomRun?: boolean;
       tainted?: boolean;
       outsideTaint?: boolean;
       taintSources?: readonly string[];

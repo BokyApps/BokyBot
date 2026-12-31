@@ -701,13 +701,64 @@ describe("the routines tool (H-30)", () => {
         userId: h.owner.user.id,
         bot: h.owner.bot,
         unattended: true,
+        tainted: false,
+        outsideTaint: false,
+        taintSources: [],
+      }),
+    ).toBeNull();
+    // Unattended tainted, email, external app, room, and tainted cross-user shared bot are hard-blocked.
+    expect(
+      h.routines.tool.approvalFor?.(createArgs, {
+        userId: h.owner.user.id,
+        bot: h.owner.bot,
+        unattended: true,
         tainted: true,
         outsideTaint: true,
         taintSources: ["file"],
       }),
-    ).toBeNull();
+    ).toMatchObject({ code: "refused_unattended" });
+    expect(
+      h.routines.tool.approvalFor?.(createArgs, {
+        userId: h.owner.user.id,
+        bot: h.owner.bot,
+        emailRun: true,
+        tainted: true,
+        outsideTaint: true,
+        taintSources: ["email"],
+      }),
+    ).toMatchObject({ code: "refused_unattended" });
+    expect(
+      h.routines.tool.approvalFor?.(createArgs, {
+        userId: h.owner.user.id,
+        bot: h.owner.bot,
+        externalApp: true,
+        tainted: true,
+        outsideTaint: true,
+        taintSources: ["model"],
+      }),
+    ).toMatchObject({ code: "refused_unattended" });
+    expect(
+      h.routines.tool.approvalFor?.(createArgs, {
+        userId: h.owner.user.id,
+        bot: h.owner.bot,
+        roomRun: true,
+        tainted: true,
+        outsideTaint: true,
+        taintSources: ["other_user"],
+      }),
+    ).toMatchObject({ code: "refused_tainted" });
+    const sharedBot = { ...h.owner.bot, userId: h.other.user.id };
+    expect(
+      h.routines.tool.approvalFor?.(createArgs, {
+        userId: h.owner.user.id,
+        bot: sharedBot,
+        tainted: true,
+        outsideTaint: true,
+        taintSources: ["web"],
+      }),
+    ).toMatchObject({ code: "refused_tainted" });
 
-    // Outside-tainted mutating call requires direct human approval with a clear summary.
+    // Outside-tainted mutating call requires direct human approval displaying bot, schedule, and full prompt.
     const req = h.routines.tool.approvalFor?.(createArgs, {
       userId: h.owner.user.id,
       bot: h.owner.bot,
@@ -717,7 +768,11 @@ describe("the routines tool (H-30)", () => {
     });
     expect(req).toEqual({
       alwaysAsk: true,
-      summary: 'Create routine "Comic reminder" (0 9 3 2 *, Asia/Phnom_Penh)',
+      summary: [
+        `Create routine "Comic reminder" for ${h.owner.bot.name}`,
+        "Schedule: 0 9 3 2 * (Asia/Phnom_Penh) · Main chat",
+        "Prompt: Remind me about the issue drop",
+      ].join("\n"),
     });
 
     // Defense-in-depth: direct run without approvedByUser still fails closed on outside taint.
@@ -755,7 +810,11 @@ describe("the routines tool (H-30)", () => {
     );
     expect(runReq).toEqual({
       alwaysAsk: true,
-      summary: 'Run routine "Comic reminder" now',
+      summary: [
+        `Run routine "Comic reminder" for ${h.owner.bot.name} now`,
+        "Schedule: 0 9 3 2 * (Asia/Phnom_Penh)",
+        "Prompt: Remind me about the issue drop",
+      ].join("\n"),
     });
 
     const ran = await h.routines.tool.run(
@@ -778,13 +837,39 @@ describe("the routines tool (H-30)", () => {
     expect(foreignRun.status).toBe("error");
     expect(foreignRun.error?.code).toBe("not_found");
 
-    // Unattended runs can never trigger action "run" either.
+    // Unattended, routine-descended, external app, room, and tainted shared-bot runs are hard-blocked even if approvedByUser were passed.
     const unattendedRun = await h.routines.tool.run(
       { action: "run", routineId: routine.id },
-      ctx(h, { unattended: true }),
+      ctx(h, { unattended: true, approvedByUser: true }),
     );
     expect(unattendedRun.status).toBe("error");
     expect(unattendedRun.error?.code).toBe("refused_unattended");
+    const fromRoutineRun = await h.routines.tool.run(
+      { action: "run", routineId: routine.id },
+      ctx(h, { fromRoutine: true, approvedByUser: true }),
+    );
+    expect(fromRoutineRun.error?.code).toBe("refused_unattended");
+    const externalRun = await h.routines.tool.run(
+      { action: "run", routineId: routine.id },
+      ctx(h, { externalApp: true, approvedByUser: true }),
+    );
+    expect(externalRun.error?.code).toBe("refused_unattended");
+    const roomBlocked = await h.routines.tool.run(
+      { action: "run", routineId: routine.id },
+      ctx(h, { roomRun: true, approvedByUser: true }),
+    );
+    expect(roomBlocked.error?.code).toBe("refused_tainted");
+    const sharedTaintedBlocked = await h.routines.tool.run(
+      createArgs,
+      ctx(h, {
+        bot: sharedBot,
+        tainted: true,
+        outsideTaint: true,
+        taintSources: ["web"],
+        approvedByUser: true,
+      }),
+    );
+    expect(sharedTaintedBlocked.error?.code).toBe("refused_tainted");
 
     const deleted = await h.routines.tool.run(
       { action: "delete", routineId: routine.id },

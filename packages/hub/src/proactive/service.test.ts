@@ -726,7 +726,10 @@ describe("proactive scheduler", () => {
       ),
     ).toEqual({
       alwaysAsk: true,
-      summary: 'Schedule follow-up "Call Smiths" in 5m',
+      summary: [
+        `Schedule follow-up "Call Smiths" for ${bot.name} (in 5m)`,
+        "Prompt: Remind user to call Smiths",
+      ].join("\n"),
     });
     expect(
       h.proactive.tool.approvalFor?.(
@@ -757,7 +760,42 @@ describe("proactive scheduler", () => {
           taintSources: ["file"],
         },
       ),
-    ).toBeNull();
+    ).toMatchObject({ code: "refused_unattended" });
+    expect(
+      h.proactive.tool.approvalFor?.(
+        {
+          action: "schedule",
+          title: "Call Smiths",
+          prompt: "Remind user to call Smiths",
+          delayMinutes: 5,
+        },
+        {
+          userId: h.owner.user.id,
+          bot,
+          roomRun: true,
+          tainted: true,
+          outsideTaint: true,
+          taintSources: ["other_user"],
+        },
+      ),
+    ).toMatchObject({ code: "refused_tainted" });
+    expect(
+      h.proactive.tool.approvalFor?.(
+        {
+          action: "schedule",
+          title: "Call Smiths",
+          prompt: "Remind user to call Smiths",
+          delayMinutes: 5,
+        },
+        {
+          userId: h.owner.user.id,
+          bot: { ...bot, userId: "usr_otherowner01" as never },
+          tainted: true,
+          outsideTaint: true,
+          taintSources: ["web"],
+        },
+      ),
+    ).toMatchObject({ code: "refused_tainted" });
 
     const configOnlyOk = await h.proactive.tool.run(
       {

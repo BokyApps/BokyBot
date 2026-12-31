@@ -131,7 +131,7 @@ export function createProactiveService(options: ProactiveServiceOptions) {
 
   const toolDef = defineTool({
     name: "remind_user",
-    description: `Schedule, list, or cancel a one-shot follow-up in the current chat. Always pass "action" ("schedule" | "list" | "cancel"); for "schedule" also pass "title", "prompt", and either "delayMinutes" (1..43200) or "runAt" (ISO timestamp), e.g. {"action":"schedule","title":"Call Smiths","prompt":"Remind user to call Smiths about their quote","delayMinutes":1}. Reply ${SILENT_TOKEN} when firing if nothing needs interrupting.`,
+    description: `Schedule, list, or cancel a one-shot follow-up in the current chat. Always pass "action" ("schedule" | "list" | "cancel"); for "schedule" also pass "title", "prompt", and either "delayMinutes" (1..43200) or "runAt" (ISO timestamp), e.g. {"action":"schedule","title":"Call Smiths","prompt":"Remind user to call Smiths about their quote","delayMinutes":1}. Calling schedule/cancel after reading outside content is supported and asks the user to confirm on an approval card — do not refuse or ask for a separate message. Reply ${SILENT_TOKEN} when firing if nothing needs interrupting.`,
     params: RemindUserArgs,
     targetable: false,
     risk: "write",
@@ -144,21 +144,31 @@ export function createProactiveService(options: ProactiveServiceOptions) {
       status: f.status,
     });
 
-  const cleanLabel = (value: unknown, max = 60): string => {
+  const cleanLabel = (value: unknown, max = 80): string => {
     if (typeof value !== "string") return "";
     const cleaned = stripInvisible(value).replace(/\s+/g, " ").trim();
     if (!cleaned) return "";
     return cleaned.length <= max ? cleaned : `${cleaned.slice(0, max - 1)}…`;
   };
 
-  const summarize = (
+  const cleanPrompt = (value: unknown, max = 1400): string => {
+    if (typeof value !== "string") return "";
+    const cleaned = stripInvisible(value).trim();
+    if (!cleaned) return "";
+    return cleaned.length <= max ? cleaned : `${cleaned.slice(0, max - 1)}…`;
+  };
+
+  const buildSummary = (
     raw: Record<string, unknown>,
     userId: BotFollowup["userId"],
+    botName?: string,
   ): string => {
     const parsed = RemindUserArgs.safeParse(raw);
     if (!parsed.success) return "Manage follow-ups";
     const args = parsed.data;
     if (args.action === "list") return "List follow-ups";
+    const botLabel = botName ? cleanLabel(botName, 60) : "";
+    const forBot = botLabel ? ` for ${botLabel}` : "";
     if (args.action === "cancel") {
       const id = FollowupId.safeParse(args.followupId);
       const existing = id.success ? repo.getFollowup(userId, id.data) : null;
@@ -166,18 +176,30 @@ export function createProactiveService(options: ProactiveServiceOptions) {
         (existing ? cleanLabel(existing.title) : "") ||
         cleanLabel(args.followupId, 40) ||
         "follow-up";
-      return `Cancel follow-up "${label}"`;
+      return `Cancel follow-up "${label}"${forBot}`;
     }
     const title = cleanLabel(args.title) || "follow-up";
-    if (args.delayMinutes !== undefined) {
-      return `Schedule follow-up "${title}" in ${args.delayMinutes}m`;
-    }
-    const when =
-      typeof args.runAt === "string" ? cleanLabel(args.runAt, 40) : "";
-    return when
-      ? `Schedule follow-up "${title}" at ${when}`
-      : `Schedule follow-up "${title}"`;
+    const timing =
+      args.delayMinutes !== undefined
+        ? `in ${args.delayMinutes}m`
+        : typeof args.runAt === "string" && cleanLabel(args.runAt, 40)
+          ? `at ${cleanLabel(args.runAt, 40)}`
+          : "";
+    const lines = [
+      timing
+        ? `Schedule follow-up "${title}"${forBot} (${timing})`
+        : `Schedule follow-up "${title}"${forBot}`,
+    ];
+    const prompt = cleanPrompt(args.prompt);
+    if (prompt) lines.push(`Prompt: ${prompt}`);
+    const out = lines.join("\n");
+    return out.length <= 1850 ? out : `${out.slice(0, 1849)}…`;
   };
+
+  const summarize = (
+    raw: Record<string, unknown>,
+    userId: BotFollowup["userId"],
+  ): string => buildSummary(raw, userId);
 
   const tool: HubTool = {
     def: toolDef,
@@ -190,13 +212,38 @@ export function createProactiveService(options: ProactiveServiceOptions) {
     approvalFor: (raw, ctx) => {
       const parsed = RemindUserArgs.safeParse(raw);
       if (!parsed.success || parsed.data.action === "list") return null;
-      if (ctx.unattended || ctx.emailRun) return null;
+      if (ctx.emailRun || ctx.externalApp) {
+        return {
+          deny: "remind_user: an unattended or external run cannot schedule or cancel follow-ups",
+          code: "refused_unattended",
+        };
+      }
+      if (ctx.roomRun) {
+        return {
+          deny: "remind_user: multi-user room runs cannot schedule or cancel follow-ups",
+          code: "refused_tainted",
+        };
+      }
+      if (ctx.unattended || ctx.fromRoutine) {
+        return hasOutsideTaint(ctx)
+          ? {
+              deny: "remind_user: an unattended run cannot schedule or cancel follow-ups",
+              code: "refused_unattended",
+            }
+          : null;
+      }
       const mode = ctx.bot.proactive?.mode;
       if (mode !== "follow_ups" && mode !== "proactive") return null;
       if (!hasOutsideTaint(ctx)) return null;
+      if (ctx.bot.userId !== ctx.userId) {
+        return {
+          deny: "remind_user: a shared bot that read outside content cannot schedule or cancel follow-ups",
+          code: "refused_tainted",
+        };
+      }
       return {
         alwaysAsk: true,
-        summary: summarize(raw, ctx.userId),
+        summary: buildSummary(raw, ctx.userId, ctx.bot.name),
       };
     },
     async run(raw, ctx) {
@@ -220,10 +267,27 @@ export function createProactiveService(options: ProactiveServiceOptions) {
           truncated: false,
         };
       }
-      if (ctx.unattended || ctx.emailRun) {
+      if (
+        ctx.unattended ||
+        ctx.fromRoutine ||
+        ctx.emailRun ||
+        ctx.externalApp
+      ) {
         return toolError(
           "refused_unattended",
           "remind_user: an unattended run cannot schedule or cancel follow-ups",
+        );
+      }
+      if (ctx.roomRun) {
+        return toolError(
+          "refused_tainted",
+          "remind_user: multi-user room runs cannot schedule or cancel follow-ups",
+        );
+      }
+      if (ctx.bot.userId !== ctx.userId && hasOutsideTaint(ctx)) {
+        return toolError(
+          "refused_tainted",
+          "remind_user: a shared bot that read outside content cannot schedule or cancel follow-ups",
         );
       }
       if (hasOutsideTaint(ctx) && ctx.approvedByUser !== true) {
