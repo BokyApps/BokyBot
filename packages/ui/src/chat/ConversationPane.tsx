@@ -42,6 +42,7 @@ import {
 import { BotAvatar } from "../bots/BotAvatar.tsx";
 import { ExpirySelect } from "../bots/BotChats.tsx";
 import type { State } from "../bots/pixel-avatar.ts";
+import { isTosBanRiskCancelled } from "../bots/TosSharingWarning.tsx";
 import { BrainPicker, brainOfBot, sameBrain } from "../brains/BrainPicker";
 import { browserHelpMinutesLeft } from "../devices/BrowserHelpCard.tsx";
 import { desktopHelpMinutesLeft } from "../devices/DesktopHelpCard.tsx";
@@ -454,9 +455,14 @@ export function ConversationPane({
       await onChangeBrain(editableBot.id, brainDraft);
       setBrainOpen(false);
       setBrainSave("idle");
-    } catch {
-      // The plain message, never the Hub's text.
-      setBrainSave("failed");
+    } catch (err) {
+      if (isTosBanRiskCancelled(err)) {
+        setBrainDraft(brainInitial);
+        setBrainSave("idle");
+      } else {
+        // The plain message, never the Hub's text.
+        setBrainSave("failed");
+      }
     }
   };
   // OB-32: what the last restart did, said under the header until the pane changes.
@@ -625,7 +631,9 @@ export function ConversationPane({
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (brainOpen || moreOpen || topicEdit || switcherOpen) return;
       if (
-        document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        ) !== null ||
         document.querySelector("dialog[open]") !== null ||
         document.querySelector('[data-testid="composer-brain-popover"]') !==
           null ||

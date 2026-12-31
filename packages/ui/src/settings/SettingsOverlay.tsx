@@ -98,7 +98,9 @@ export function SettingsOverlay({
       // sign-in). Its Escape and Tab belong to it: only the topmost dialog reacts.
       const target = event.target;
       const owner =
-        target instanceof Element ? target.closest('[role="dialog"]') : null;
+        target instanceof Element
+          ? target.closest('[role="dialog"], [role="alertdialog"]')
+          : null;
       if (owner !== null && owner !== dialog.current) return;
       // Sol's review of #492: a nested dialog can open without taking focus (the vault's
       // confirmations did), so the target alone can't tell. While any other modal dialog
@@ -106,7 +108,9 @@ export function SettingsOverlay({
       // are its own and Settings stays open.
       if (document.querySelector("dialog[open]") !== null) return;
       const nested = Array.from(
-        document.querySelectorAll('[role="dialog"][aria-modal="true"]'),
+        document.querySelectorAll(
+          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        ),
       ).some((d) => d !== dialog.current);
       if (nested) return;
       if (event.key === "Escape") {

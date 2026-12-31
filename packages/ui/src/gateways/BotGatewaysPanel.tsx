@@ -17,8 +17,15 @@ import type {
   GatewayTestParams,
   GatewayTestResult,
   GatewayUpdateParams,
+  TosBanRiskErrorData,
+  TosRiskyBrainEntry,
 } from "@bokybot/protocol";
+import { parseTosBanRiskError } from "@bokybot/protocol";
 import { useCallback, useEffect, useState } from "react";
+import {
+  TosBanRiskBanner,
+  TosBanRiskDialog,
+} from "../bots/TosSharingWarning.tsx";
 import { visible } from "../shared/text.ts";
 import { GatewayBindingCard } from "./GatewayBindingCard.tsx";
 import { GatewayForm, preventParentSubmitOnEnter } from "./GatewayForm.tsx";
@@ -56,6 +63,8 @@ export interface BotGatewaysPanelProps {
   initialBlocked?:
     | Partial<Record<BotGatewayId, readonly GatewayBlockedAttemptView[]>>
     | undefined;
+  /** Optional risky-brain list for the scoped bot so multi-user groups show a persistent warning. */
+  tosRiskyBrains?: readonly TosRiskyBrainEntry[] | undefined;
 }
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -71,10 +80,15 @@ export function BotGatewaysPanel({
   initialBots,
   initialQr,
   initialBlocked,
+  tosRiskyBrains,
 }: BotGatewaysPanelProps) {
   const [gateways, setGateways] = useState<BotGatewayView[] | undefined>(
     initialGateways ? [...initialGateways] : undefined,
   );
+  const [tosConfirm, setTosConfirm] = useState<{
+    data: TosBanRiskErrorData;
+    retry: () => Promise<void>;
+  } | null>(null);
   const [bots, setBots] = useState<readonly Bot[] | undefined>(initialBots);
   const [qrMap, setQrMap] = useState<
     Partial<Record<BotGatewayId, GatewayQrResult>>
@@ -256,27 +270,53 @@ export function BotGatewaysPanel({
 
   const handleCreate = async (params: GatewayCreateParams) => {
     await runAction(async () => {
-      const res = await client.gatewayCreate(params);
-      upsertGateway(res.gateway);
-      setFormState(null);
-      setNotice(`Added gateway "${visible(res.gateway.label)}".`);
-      if (
-        res.gateway.platform === "whatsapp" &&
-        (res.gateway.status === "qr_ready" ||
-          res.gateway.qrAvailable ||
-          res.gateway.enabled)
-      ) {
-        await refreshQr(res.gateway.id);
+      try {
+        const res = await client.gatewayCreate(params);
+        upsertGateway(res.gateway);
+        setFormState(null);
+        setNotice(`Added gateway "${visible(res.gateway.label)}".`);
+        if (
+          res.gateway.platform === "whatsapp" &&
+          (res.gateway.status === "qr_ready" ||
+            res.gateway.qrAvailable ||
+            res.gateway.enabled)
+        ) {
+          await refreshQr(res.gateway.id);
+        }
+      } catch (err) {
+        const tosErr = parseTosBanRiskError(err);
+        if (tosErr) {
+          setTosConfirm({
+            data: tosErr,
+            retry: () =>
+              handleCreate({ ...params, acknowledgeTosBanRisk: true }),
+          });
+          return;
+        }
+        throw err;
       }
     }, "Could not create gateway.");
   };
 
   const handleUpdate = async (params: GatewayUpdateParams) => {
     await runAction(async () => {
-      const res = await client.gatewayUpdate(params);
-      upsertGateway(res.gateway);
-      setFormState(null);
-      setNotice(`Saved gateway "${visible(res.gateway.label)}".`);
+      try {
+        const res = await client.gatewayUpdate(params);
+        upsertGateway(res.gateway);
+        setFormState(null);
+        setNotice(`Saved gateway "${visible(res.gateway.label)}".`);
+      } catch (err) {
+        const tosErr = parseTosBanRiskError(err);
+        if (tosErr) {
+          setTosConfirm({
+            data: tosErr,
+            retry: () =>
+              handleUpdate({ ...params, acknowledgeTosBanRisk: true }),
+          });
+          return;
+        }
+        throw err;
+      }
     }, "Could not update gateway.");
   };
 
@@ -365,6 +405,7 @@ export function BotGatewaysPanel({
     g: BotGatewayView,
     chatId: string,
     chatLabel: string | null,
+    acknowledgeTosBanRisk?: boolean,
   ) =>
     void runAction(async () => {
       const nextGroups = g.allowedGroups.some((x) => x.chatId === chatId)
@@ -376,13 +417,28 @@ export function BotGatewaysPanel({
               ...(chatLabel ? { label: chatLabel.slice(0, 120) } : {}),
             },
           ];
-      const res = await client.gatewayUpdate({
-        id: g.id,
-        chatMode: "allowed_groups",
-        allowedGroups: nextGroups,
-      });
-      upsertGateway(res.gateway);
-      setNotice(`Allowed group ${visible(chatLabel ?? chatId)}.`);
+      try {
+        const res = await client.gatewayUpdate({
+          id: g.id,
+          chatMode: "allowed_groups",
+          allowedGroups: nextGroups,
+          ...(acknowledgeTosBanRisk ? { acknowledgeTosBanRisk: true } : {}),
+        });
+        upsertGateway(res.gateway);
+        setNotice(`Allowed group ${visible(chatLabel ?? chatId)}.`);
+      } catch (err) {
+        const tosErr = parseTosBanRiskError(err);
+        if (tosErr) {
+          setTosConfirm({
+            data: tosErr,
+            retry: async () => {
+              handleAllowGroup(g, chatId, chatLabel, true);
+            },
+          });
+          return;
+        }
+        throw err;
+      }
     }, "Could not allow group.");
 
   const botNameById = new Map((bots ?? []).map((b) => [b.id, b.name]));
@@ -423,6 +479,14 @@ export function BotGatewaysPanel({
           </button>
         ) : null}
       </div>
+
+      {tosRiskyBrains &&
+      tosRiskyBrains.length > 0 &&
+      (gateways ?? []).some(
+        (g) => g.chatMode === "allowed_groups" && g.allowedGroups.length > 0,
+      ) ? (
+        <TosBanRiskBanner riskyBrains={tosRiskyBrains} context="gateway" />
+      ) : null}
 
       {error ? (
         <p role="alert" className="text-sm text-danger">
@@ -502,6 +566,18 @@ export function BotGatewaysPanel({
           ))}
         </div>
       )}
+      {tosConfirm ? (
+        <TosBanRiskDialog
+          data={tosConfirm.data}
+          busy={busy}
+          onCancel={() => setTosConfirm(null)}
+          onConfirm={() => {
+            const retry = tosConfirm.retry;
+            setTosConfirm(null);
+            void retry();
+          }}
+        />
+      ) : null}
     </section>
   );
 }

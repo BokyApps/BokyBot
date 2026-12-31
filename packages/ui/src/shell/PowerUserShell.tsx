@@ -17,7 +17,6 @@ import {
 } from "@bokybot/client/react";
 import type {
   Bot,
-  BotBrain,
   BrainView,
   ConversationId,
   ProviderView,
@@ -33,6 +32,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useGuardedBrainChange } from "../bots/TosSharingWarning.tsx";
 import { latestBotConversation } from "../chat/activity.ts";
 import {
   useApprovalConfirm,
@@ -382,13 +382,15 @@ export function PowerUserShell({
     [client, nav, refreshRoutines],
   );
 
-  const changeBrain = useCallback(
-    async (botId: Bot["id"], brain: BotBrain) => {
-      const r = await client.botUpdate({ botId, brain });
-      setBots((curr) => curr.map((b) => (b.id === r.bot.id ? r.bot : b)));
+  const { changeBrain, dialog: tosBrainDialog } = useGuardedBrainChange({
+    client,
+    bots,
+    providers,
+    brains,
+    onUpdated: (updated) => {
+      setBots((curr) => curr.map((b) => (b.id === updated.id ? updated : b)));
     },
-    [client],
-  );
+  });
 
   const openSplitTab = useCallback(
     (tab: SplitPaneTab) => {
@@ -436,7 +438,9 @@ export function PowerUserShell({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (
-        document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        ) !== null ||
         document.querySelector("dialog[open]") !== null
       ) {
         return;
@@ -733,6 +737,7 @@ export function PowerUserShell({
         }}
         commands={commands}
       />
+      {tosBrainDialog}
     </PowerUserContext.Provider>
   );
 }

@@ -241,6 +241,7 @@ export const GatewayCreateParams = z
       .optional(),
     forwardOwnerReplies: z.boolean().optional(),
     allowPrivateHost: z.boolean().optional(),
+    acknowledgeTosBanRisk: z.boolean().optional(),
   })
   .refine(
     (v) =>
@@ -266,6 +267,7 @@ export const GatewayUpdateParams = z.object({
     .optional(),
   forwardOwnerReplies: z.boolean().optional(),
   allowPrivateHost: z.boolean().optional(),
+  acknowledgeTosBanRisk: z.boolean().optional(),
 });
 export type GatewayUpdateParams = z.infer<typeof GatewayUpdateParams>;
 

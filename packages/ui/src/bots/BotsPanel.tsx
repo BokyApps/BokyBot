@@ -29,7 +29,9 @@ import {
   type Device,
   ErrorCode,
   type ProviderView,
+  parseTosBanRiskError,
   type SkillCuratorEntry,
+  type TosBanRiskErrorData,
 } from "@bokybot/protocol";
 import {
   useCallback,
@@ -55,6 +57,7 @@ import {
 } from "./BotConfig.tsx";
 import type { BotReposClient } from "./BotRepos.tsx";
 import { BOT_EDIT_REQUESTED, takeBotEditRequest } from "./bot-edit-request.ts";
+import { TosBanRiskDialog } from "./TosSharingWarning.tsx";
 
 const primary =
   "min-h-12 rounded-card bg-accent px-4 py-2 text-base font-semibold text-accent-fg disabled:opacity-60";
@@ -185,6 +188,10 @@ export function BotsPanel({
   const [busy, setBusy] = useState<string>();
   const [reauth, setReauth] = useState<() => void>();
   const [reauthReason, setReauthReason] = useState<string>();
+  const [tosFallback, setTosFallback] = useState<{
+    data: TosBanRiskErrorData;
+    patch: BotPatch;
+  } | null>(null);
   // DF-18/OB-40: "new", or the id of the bot whose card was opened; the config replaces the
   // list rather than opening inside a row.
   const editor = useInlineEditor<string>(initialEditing);
@@ -351,20 +358,33 @@ export function BotsPanel({
         ...(patch.proactive !== undefined
           ? { proactive: patch.proactive }
           : {}),
+        ...(patch.acknowledgeTosBanRisk === true
+          ? { acknowledgeTosBanRisk: true }
+          : {}),
       };
-      const r =
-        editing === "new"
-          ? await client.botCreate({
-              ...fields,
-              // New bots always start Sandboxed with no devices; security is widened explicitly
-              // in Settings → Security and Approvals.
-              sandbox: SANDBOXED,
-              allowedDevices: [],
-            })
-          : await client.botUpdate({
-              botId: editing as BotId,
-              ...fields,
-            });
+      let r: Awaited<ReturnType<typeof client.botUpdate>>;
+      try {
+        r =
+          editing === "new"
+            ? await client.botCreate({
+                ...fields,
+                // New bots always start Sandboxed with no devices; security is widened explicitly
+                // in Settings → Security and Approvals.
+                sandbox: SANDBOXED,
+                allowedDevices: [],
+              })
+            : await client.botUpdate({
+                botId: editing as BotId,
+                ...fields,
+              });
+      } catch (err) {
+        const tosErr = parseTosBanRiskError(err);
+        if (tosErr) {
+          setTosFallback({ data: tosErr, patch });
+          return;
+        }
+        throw err;
+      }
       editor.close();
       await load();
       // Any warning the Hub attached to the save is shown, not dropped.
@@ -384,7 +404,11 @@ export function BotsPanel({
             members={members}
             membersError={membersError}
             skills={skills}
-            {...(initialProviders === undefined ? {} : { initialProviders })}
+            {...(initialProviders === undefined
+              ? providers.length > 0
+                ? { initialProviders: providers }
+                : {}
+              : { initialProviders })}
             {...(initialToolCatalog === undefined
               ? {}
               : { initialToolCatalog })}
@@ -475,6 +499,18 @@ export function BotsPanel({
             const again = reauth;
             setReauth(undefined);
             if (ok) await again();
+          }}
+        />
+      ) : null}
+      {tosFallback ? (
+        <TosBanRiskDialog
+          data={tosFallback.data}
+          busy={busy !== undefined}
+          onCancel={() => setTosFallback(null)}
+          onConfirm={() => {
+            const approved = tosFallback.patch;
+            setTosFallback(null);
+            save({ ...approved, acknowledgeTosBanRisk: true });
           }}
         />
       ) : null}

@@ -85,13 +85,19 @@ owner's single account and keeps it out of third-party proxy serving or account 
 - **One Antigravity account per Hub**, the owner's. There is no "Another Antigravity account",
   and nothing rotates between accounts.
 - **No OpenAI-compatible proxy serving, Approval brain, or backup brain.** You can use
-  Antigravity on your own unshared bots for chats, routines, delegations/handoffs, and Project
+  Antigravity on your bots for chats, routines, delegations/handoffs, and Project
   Mode (running through official `agy`), while apps calling the Hub's OpenAI-compatible served
   endpoint, the **Approval brain** (automated approval checks risk breaching Google's Terms of
   Service — pick Claude Code, Codex, Grok, or an API brain instead), and **backup brains** refuse
   it before `agy` starts.
-- **Your own, unshared bots.** An Antigravity bot can't be shared, and family members' bots
-  can't use it.
+- **Multi-user sharing requires explicit ToS ban-risk confirmation.** Sharing an Antigravity
+  bot (or any bot on a direct personal subscription harness like Claude Code, Codex, Grok,
+  Command Code, OpenCode, or OAuth subscription providers like ChatGPT Plus/Pro and SuperGrok)
+  is not disallowed, but triggers a loud **High Risk of Account Ban** confirmation dialog
+  (backed by `acknowledgeTosBanRisk: true` on the Hub API) and shows persistent warning banners
+  in the bot's Sharing settings, Brain settings, and bot card. Metered API brains (OpenRouter,
+  Anthropic API, OpenAI API, Google Gemini API, NanoGPT, or local/self-hosted models) and
+  Claude Code / Codex running in API-key mode are safe for sharing without a ToS warning.
 - **No back-channel.** The Hub never reads Antigravity's sign-in token or asks Google anything
   itself; official `agy` does all the talking to Google (including quota bars via `agy usage`).
   It tells `agy` it is "BokyBot", not another app, and sends it no hidden system prompt. When your
@@ -108,10 +114,13 @@ Every tool call `agy` wants to make is asked of BokyBot's approvals, once each, 
 the bot's sandbox.
 
 What a bot should say if asked: "Antigravity is Google's Gemini through your own Antigravity
-subscription. The Hub has one Antigravity account, yours, and runs your own unshared bots
+subscription. The Hub has one Antigravity account, yours, and runs your bots
 through the official agy client for chats, routines, and delegations — never
-shared, never served as an OpenAI-compatible proxy, and never as approvals or a backup. Its usage bars are read through the official agy CLI, never by the Hub
-reading tokens or calling Google directly."
+served as an OpenAI-compatible proxy, and never as approvals or a backup. Sharing a bot on
+Antigravity or other personal subscription harnesses is allowed after explicitly confirming
+the High Risk of Account Ban Terms of Service warning, though metered API brains are
+recommended for shared bots. Its usage bars are read through the official agy CLI, never by
+the Hub reading tokens or calling Google directly."
 
 ### Every harness on its own sign-in
 

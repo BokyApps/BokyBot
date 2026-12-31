@@ -55,6 +55,7 @@ import {
   takeBossChatRequest,
 } from "../bots/boss-chat-request.ts";
 import { userAvatar } from "../bots/pixel-avatar.ts";
+import { useGuardedBrainChange } from "../bots/TosSharingWarning.tsx";
 import { ApprovalCard } from "../chat/ApprovalCard";
 import {
   useApprovalConfirm,
@@ -186,6 +187,16 @@ export function ChatTab({
   const tasks = useTasks();
   const [bots, setBots] = useState<readonly Bot[]>(initialBots ?? []);
   const [botsLoaded, setBotsLoaded] = useState(initialBots !== undefined);
+  const { changeBrain: guardedChangeBrain, dialog: tosBrainDialog } =
+    useGuardedBrainChange({
+      client,
+      bots,
+      onUpdated: (updated) => {
+        setBots((current) =>
+          current.map((b) => (b.id === updated.id ? updated : b)),
+        );
+      },
+    });
   /**
    * OB-81: the open chat comes from the address bar's state. A bot pick is the bot's main
    * chat when it has one (`#chats&bot=…` is that screen), and a draft waiting for its first
@@ -1366,12 +1377,7 @@ export function ChatTab({
         // Hub's brain list from the same client. Only the caller's own bots show it.
         me={me}
         brainClient={client}
-        onChangeBrain={async (botId, brain) => {
-          const r = await client.botUpdate({ botId, brain });
-          setBots((current) =>
-            current.map((b) => (b.id === r.bot.id ? r.bot : b)),
-          );
-        }}
+        onChangeBrain={guardedChangeBrain}
         onSend={async (
           text,
           attachmentIds,
@@ -1429,6 +1435,7 @@ export function ChatTab({
           onClose={closeTakeover}
         />
       ) : null}
+      {tosBrainDialog}
     </>
   );
 }

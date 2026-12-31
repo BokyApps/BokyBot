@@ -99,6 +99,12 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     attachments,
     logger,
     now,
+    runtimeAuthMode: (runtimeId) =>
+      runtimeId === "claude-code"
+        ? (config.claudeCodeAuth ?? "subscription")
+        : runtimeId === "codex"
+          ? (config.codexAuth ?? "subscription")
+          : undefined,
     adapters: deps.gatewayAdapters ?? createDefaultGatewayAdapterRegistry(),
     renderQrSvg,
   });

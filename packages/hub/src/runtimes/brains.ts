@@ -281,6 +281,7 @@ export function createBrains(options: BrainHandlerOptions): {
             ...(a.email ? { account: a.email } : {}),
             ready: a.reason === undefined,
             ...(a.reason ? { reason: a.reason } : {}),
+            ...(h.mode ? { authMode: h.mode } : {}),
             ...(allowSwarm ? { allowSwarm: true } : {}),
             ...(guardrails.allowSubtaskModels
               ? { allowSubtaskModels: true }

@@ -627,6 +627,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   let dispatchClient: ConfigToolsOptions["dispatch"] | undefined;
   const configState: ConfigState = {
     bot: (userId, id) => storage.bots.get(userId, id),
+    bots: (userId) => storage.bots.list(userId),
     device: (userId, id) => storage.devices.get(userId, id),
     provider: (userId, id) => storage.providers.get(userId, id),
     preset: (userId, id) => storage.modelPresets.get(userId, id),
@@ -1044,6 +1045,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         (a) => a.id === accountId && a.ready && !a.refused,
       );
     },
+    runtimeAuthMode: (runtimeId) =>
+      runtimeId === "claude-code"
+        ? (config.claudeCodeAuth ?? "subscription")
+        : runtimeId === "codex"
+          ? (config.codexAuth ?? "subscription")
+          : undefined,
     beforeBotDelete: (bot, chats) => {
       routines.deleteForBot(bot.id);
       proactive.deleteForBot(bot.id);

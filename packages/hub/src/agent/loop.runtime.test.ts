@@ -1336,8 +1336,12 @@ test("RuntimeVerificationError logs structured reason and surfaces Hub-authored 
   expect(genericCaptured.lines.join("\n")).not.toContain("CANARY");
 });
 
-test("only the Hub owner's own unshared bot is marked owner-only, so a subscription runtime can refuse the rest", async () => {
-  const h = harness([[{ type: "done" }], [{ type: "done" }]]);
+test("Hub owner's personal and shared bots are marked owner-only while non-owner bots are refused", async () => {
+  const h = harness([
+    [{ type: "done" }],
+    [{ type: "done" }],
+    [{ type: "done" }],
+  ]);
   await h.ask("first");
   expect(h.fake.opened[0]?.ownerOnly).toBe(true);
   const bob = seedTenant(h.storage, "bob");
@@ -1346,7 +1350,39 @@ test("only the Hub owner's own unshared bot is marked owner-only, so a subscript
     sharedWith: [bob.user.id],
   });
   await h.ask("second");
-  expect(h.fake.opened[1]?.ownerOnly).toBe(false);
+  expect(h.fake.opened[1]?.ownerOnly).toBe(true);
+
+  const bobsBot = h.storage.bots.create(bob.user.id, {
+    id: newId("bot"),
+    name: "Bob Private",
+    avatar: "preset:default",
+    instructions: "Bob's bot",
+    tools: [],
+    allowedDevices: [],
+    sandbox: { mode: "sandboxed" },
+    brain: {
+      kind: "harness",
+      runtimeId: "fake",
+      accountId: "default",
+      model: "fake-1",
+    },
+    createdAt: 0,
+    updatedAt: 0,
+  });
+  const bobsConv = h.storage.conversations.create(bob.user.id, {
+    id: newId("conversation"),
+    botId: bobsBot.id,
+    title: "bob",
+    createdAt: T0,
+    updatedAt: T0,
+  });
+  await (
+    await h.agent.send(bob.user.id, {
+      conversationId: bobsConv.id,
+      text: "third",
+    })
+  ).done;
+  expect(h.fake.opened[2]?.ownerOnly).toBe(false);
 });
 
 describe("PR-355 starter runtime bots each work in their own workspace", () => {
@@ -1789,6 +1825,7 @@ describe("OB-50 a brain change hands the chat over", () => {
     await updateBot(h, {
       botId: h.alice.bot.id,
       brain: { kind: "harness", runtimeId: "codex", accountId: "default" },
+      acknowledgeTosBanRisk: true,
     });
     expect(h.storage.runtimeSessions.get(bob.user.id, cnv, key)).toBeNull();
     await askAs(bob.user.id, "two");
@@ -1800,6 +1837,7 @@ describe("OB-50 a brain change hands the chat over", () => {
         runtimeId: "claude-code",
         accountId: "default",
       },
+      acknowledgeTosBanRisk: true,
     });
     await askAs(bob.user.id, "three");
     expect(claude.opened).toHaveLength(2);

@@ -63,7 +63,7 @@ export interface WireRuntimes {
 
 export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
   const { config, logger, now, providers } = deps;
-  const { storage, vault, stream, feature } = deps.boot;
+  const { storage, vault, stream } = deps.boot;
   const env = config.runtimeEnv ?? {};
   const enabled = (id: ManagedRuntimeId) => storage.runtimeSettings.enabled(id);
   const unavailable = (subscription: string, err?: unknown) =>
@@ -89,15 +89,13 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     },
   });
 
+  // Owner-created bots (personal or explicitly shared after ToS ban-risk confirmation)
+  // may run on the Hub owner's harnesses; non-owner bots remain refused.
   const ownerOnly = (botId: BotId) => {
     const bot = storage.bots
       .list(BOOTSTRAP_USER_ID)
       .find((b) => b.id === botId);
-    return (
-      bot?.userId === BOOTSTRAP_USER_ID &&
-      (!feature("sharing") ||
-        (bot.visibility === "personal" && !bot.sharedWith?.length))
-    );
+    return bot?.userId === BOOTSTRAP_USER_ID;
   };
   const claudeAuth = (): ClaudeAuthMode => {
     if (config.claudeCodeAuth !== "api-key") return { mode: "subscription" };

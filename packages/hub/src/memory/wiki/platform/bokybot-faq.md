@@ -74,9 +74,12 @@ architecture or inner workings.
 API providers (OpenAI-compatible, Anthropic, Gemini) with your own key, or harness brains
 (Claude Code, Codex, Grok, Antigravity, OpenCode, Command Code) where the Hub has them turned
 on. Models and reasoning effort levels are discovered live rather than hardcoded. OpenCode
-also has free models. Subscription-only accounts are the owner's own and are not shared with
-family members; Antigravity is strictly single-owner-account and cannot serve as the Approval
-brain or Backup Brain. See [[bokybot-bots-and-brains]] and [[bokybot-subscriptions-and-usage]].
+also has free models. Personal subscription harnesses and OAuth subscriptions are owned by the
+Hub owner; sharing a bot on one (or switching an already-shared bot onto one) is allowed only
+after confirming a loud **High Risk of Account Ban** Terms of Service warning, and metered API
+brains are recommended for shared bots. Antigravity is strictly single-owner-account and cannot
+serve as the Approval brain or Backup Brain. See [[bokybot-bots-and-brains]] and
+[[bokybot-subscriptions-and-usage]].
 
 ## Why is a usage bar empty?
 

@@ -15,6 +15,7 @@ import type {
   Run,
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTosBanRiskCancelled } from "../bots/TosSharingWarning.tsx";
 import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
 import {
   type BrainPickerClient,
@@ -313,8 +314,10 @@ export function ComposerBrainPill({
       if (closeOnSuccess) {
         setOpen(false);
       }
-    } catch {
-      setSaveFailed(true);
+    } catch (err) {
+      if (!isTosBanRiskCancelled(err)) {
+        setSaveFailed(true);
+      }
     } finally {
       setSaving(false);
     }

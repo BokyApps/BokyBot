@@ -1199,6 +1199,8 @@ export const ModelPresetFields = z.object({
   thinkingBudget: z.number().int().positive().max(100_000).optional(),
   /** Share it with every user of this Hub. Owner only, as for a provider. */
   shared: z.boolean().default(false),
+  /** Explicit confirmation that the owner accepts provider ToS account-ban risk for a shared named model. */
+  acknowledgeTosBanRisk: z.boolean().optional(),
 });
 export type ModelPresetFields = z.infer<typeof ModelPresetFields>;
 
@@ -1344,6 +1346,8 @@ export const BotFields = z.object({
    * clients and ignored.
    */
   acceptUntrustedModel: z.boolean().optional(),
+  /** Explicit confirmation that the owner accepts provider ToS account-ban risk for multi-user sharing. */
+  acknowledgeTosBanRisk: z.boolean().optional(),
   /** Per-bot proactive follow-up & autonomous check-in policy; null clears to off. */
   proactive: BotProactive.nullable().optional(),
 });
@@ -2839,6 +2843,7 @@ export const ClientToHub = {
       temperature: z.number().min(0).max(2).optional(),
       thinkingBudget: z.number().int().positive().max(100_000).optional(),
       shared: z.boolean().optional(),
+      acknowledgeTosBanRisk: z.boolean().optional(),
     }),
     z.object({ modelPreset: ModelPresetView }),
   ),
@@ -2867,6 +2872,8 @@ export const ClientToHub = {
       model: ModelRef,
       /** Deprecated (OB-96): accepted for older clients and ignored. */
       acceptUntrustedModel: z.boolean().optional(),
+      /** Explicit confirmation that the owner accepts provider ToS account-ban risk for a shared bot. */
+      acknowledgeTosBanRisk: z.boolean().optional(),
     }),
     SavedBot,
   ),

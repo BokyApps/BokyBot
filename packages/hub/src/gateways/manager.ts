@@ -10,11 +10,15 @@ import {
   type BotGatewayId,
   type BotGatewayView,
   type BotId,
+  classifyBotTosSharingRisk,
   ErrorCode,
   type Event,
+  formatTosBanRiskMessage,
   type GatewayBlockedReason,
   type GatewayConnectionStatus,
   RpcError,
+  TOS_BAN_RISK_ERROR_CODE,
+  type TosBanRiskErrorData,
   type UserId,
 } from "@bokybot/protocol";
 import type { AgentLoop } from "../agent/runs/types.ts";
@@ -110,7 +114,11 @@ export interface GatewayManagerOptions {
     | "runs"
     | "users"
     | "approvals"
-  >;
+  > &
+    Partial<Pick<Storage, "providers" | "modelPresets">>;
+  runtimeAuthMode?: (
+    runtimeId: string,
+  ) => "subscription" | "api-key" | undefined;
   stream: Pick<EventStream, "commit">;
   vault: Pick<Vault, "put" | "replace" | "get" | "delete" | "has">;
   attachments?: Pick<AttachmentStore, "saveUpload" | "read">;
@@ -543,6 +551,34 @@ export function createGatewayManager(options: GatewayManagerOptions) {
     ownerMayUsePrivate,
     ownGateway,
     ownBot,
+    checkGatewayGroupTosRisk: (
+      userId: UserId,
+      botId: BotId,
+      groupCount: number,
+      acknowledge: boolean | undefined,
+    ) => {
+      if (acknowledge === true || groupCount <= 0) return;
+      const bot = storage.bots.get(userId, botId);
+      if (!bot) return;
+      const risky = classifyBotTosSharingRisk(bot, {
+        providers: storage.providers?.listUsable(userId),
+        modelPresets: storage.modelPresets?.listUsable(userId, 256),
+        runtimeAuthMode: options.runtimeAuthMode,
+      });
+      if (risky.length === 0) return;
+      const data: TosBanRiskErrorData = {
+        code: TOS_BAN_RISK_ERROR_CODE,
+        trigger: "gateway_group",
+        botName: bot.name,
+        sharedUserCount: groupCount,
+        riskyBrains: risky,
+      };
+      throw new RpcError(
+        ErrorCode.Conflict,
+        formatTosBanRiskMessage(data),
+        data,
+      );
+    },
     checkPrivateHost,
     authKvFor,
     viewOf,

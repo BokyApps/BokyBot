@@ -48,6 +48,7 @@ import {
   type GatewayRow,
   type GatewayStore,
   parseGatewayConfig,
+  parseGatewayGroups,
 } from "./store.ts";
 import type {
   GatewayAdapterRegistry,
@@ -284,6 +285,12 @@ export interface GatewayRpcDeps {
   ownerMayUsePrivate: (userId: UserId) => boolean;
   ownGateway: (userId: UserId, id: BotGatewayId) => GatewayRow;
   ownBot: (userId: UserId, botId: BotId) => void;
+  checkGatewayGroupTosRisk?: (
+    userId: UserId,
+    botId: BotId,
+    groupCount: number,
+    acknowledge: boolean | undefined,
+  ) => void;
   checkPrivateHost: (userId: UserId, allow?: boolean) => void;
   authKvFor: (
     row: Pick<GatewayRow, "user_id" | "id">,
@@ -337,6 +344,17 @@ export function createGatewayRpcMethods(
           "credentials platform must match config platform",
         );
       }
+      if (
+        params.chatMode === "allowed_groups" &&
+        (params.allowedGroups?.length ?? 0) > 0
+      ) {
+        deps.checkGatewayGroupTosRisk?.(
+          userId,
+          params.botId,
+          params.allowedGroups?.length ?? 0,
+          params.acknowledgeTosBanRisk,
+        );
+      }
       const sealed =
         params.credentials !== undefined
           ? sealGatewayCredentials(vault, userId, params.credentials, null)
@@ -376,6 +394,23 @@ export function createGatewayRpcMethods(
         params,
         now(),
       );
+      if (next.chat_mode === "allowed_groups") {
+        const beforeGroups = new Set(
+          parseGatewayGroups(cur.allowed_groups_json).map((g) => g.chatId),
+        );
+        const afterGroups = parseGatewayGroups(next.allowed_groups_json);
+        const addedGroup = afterGroups.some((g) => !beforeGroups.has(g.chatId));
+        const enabledGroupsMode =
+          cur.chat_mode !== "allowed_groups" && afterGroups.length > 0;
+        if (enabledGroupsMode || addedGroup) {
+          deps.checkGatewayGroupTosRisk?.(
+            userId,
+            cur.bot_id,
+            afterGroups.length,
+            params.acknowledgeTosBanRisk,
+          );
+        }
+      }
       stream.commit((emit) => {
         store.update(next);
         emit(userId, {

@@ -14,12 +14,19 @@ import {
   type Bot,
   type BotBrain,
   type BotProactive,
+  type BrainView,
   type CapabilitySelections,
+  classifyBotTosSharingRisk,
   DEVICE_TOOL_NAMES,
+  evaluateBotTosSharingTransition,
   type HarnessId,
+  isBotShared,
   LIMITS,
+  type ModelPresetView,
   type ProviderView,
   type SkillCuratorEntry,
+  TOS_BAN_RISK_ERROR_CODE,
+  type TosBanRiskErrorData,
   type UserId,
 } from "@bokybot/protocol";
 import { useEffect, useRef, useState } from "react";
@@ -49,6 +56,11 @@ import {
 } from "./BotProactiveSection.tsx";
 import { BotToolsSection } from "./BotToolsSection.tsx";
 import { avatarParts, encode } from "./pixel-avatar.ts";
+import {
+  runtimeAuthModeFromBrains,
+  TosBanRiskBanner,
+  TosBanRiskDialog,
+} from "./TosSharingWarning.tsx";
 
 const input =
   "min-h-11 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
@@ -130,6 +142,8 @@ export interface BotPatch {
   tools: string[];
   /** Per-bot proactive follow-up / check-in settings; sent once touched or enabled on create. */
   proactive?: BotProactive | null;
+  /** Explicit owner confirmation of ToS account-ban risk for multi-user sharing. */
+  acknowledgeTosBanRisk?: boolean;
 }
 
 export interface BotConfigProps {
@@ -260,6 +274,60 @@ export function BotConfig({
   );
   const [proactiveError, setProactiveError] = useState<string>();
   const [confirming, setConfirming] = useState(false);
+  const [tosConfirm, setTosConfirm] = useState<{
+    data: TosBanRiskErrorData;
+    patch: BotPatch;
+  } | null>(null);
+  const [providers, setProviders] = useState<
+    readonly ProviderView[] | undefined
+  >(initialProviders);
+  const [brains, setBrains] = useState<readonly BrainView[] | undefined>(
+    undefined,
+  );
+  const [modelPresets, setModelPresets] = useState<
+    readonly ModelPresetView[] | undefined
+  >(undefined);
+
+  useEffect(() => {
+    if (initialProviders !== undefined) setProviders(initialProviders);
+  }, [initialProviders]);
+
+  // Load providers, harness auth modes, and model presets when available so
+  // ToS account-ban risk banners and confirmation prompts stay accurate.
+  useEffect(() => {
+    if (!owner) return;
+    let alive = true;
+    if (
+      initialProviders === undefined &&
+      typeof client.providerList === "function"
+    ) {
+      void client
+        .providerList()
+        .then((r) => {
+          if (alive && Array.isArray(r?.providers)) setProviders(r.providers);
+        })
+        .catch(() => {});
+    }
+    if (typeof client.request === "function") {
+      void client
+        .request("brain.list", {})
+        .then((r) => {
+          if (alive && Array.isArray(r?.brains)) setBrains(r.brains);
+        })
+        .catch(() => {});
+      void client
+        .request("modelPreset.list", {})
+        .then((r) => {
+          if (alive && Array.isArray(r?.modelPresets)) {
+            setModelPresets(r.modelPresets);
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      alive = false;
+    };
+  }, [client, initialProviders, owner]);
 
   // OB-41b: the Tools checklist's catalogue, read once, the first time the section opens.
   // Owner-only (the Hub refuses a member), and never for a static render that was handed
@@ -329,6 +397,34 @@ export function BotConfig({
       : {}),
   });
 
+  const tosRiskContext = {
+    providers,
+    modelPresets,
+    runtimeAuthMode: runtimeAuthModeFromBrains(brains),
+  };
+
+  const draftBotForRisk = {
+    brain: !bot || brainTouched ? brain : bot.brain,
+    backupBrain: backupTouched ? backupBrain : bot?.backupBrain,
+    model: !bot || brainTouched ? undefined : bot.model,
+    modelPresetId: !bot || brainTouched ? undefined : bot.modelPresetId,
+    visibility: (sharing
+      ? sharedWith.length > 0
+        ? "shared"
+        : "personal"
+      : (bot?.visibility ?? "personal")) as "personal" | "shared",
+    sharedWith: sharing ? sharedWith : (bot?.sharedWith ?? []),
+  };
+
+  const draftRiskyBrains = classifyBotTosSharingRisk(
+    draftBotForRisk,
+    tosRiskContext,
+  );
+  const persistedRiskyBrains =
+    bot && isBotShared(bot)
+      ? classifyBotTosSharingRisk(bot, tosRiskContext)
+      : [];
+
   const submit = () => {
     if (!bot && !picked) {
       openOnly("brain");
@@ -351,7 +447,26 @@ export function BotConfig({
       return;
     }
     setProactiveError(undefined);
-    onSave(patch());
+    const nextPatch = patch();
+    const transition = evaluateBotTosSharingTransition(
+      bot ?? null,
+      draftBotForRisk,
+      tosRiskContext,
+    );
+    if (transition) {
+      setTosConfirm({
+        data: {
+          code: TOS_BAN_RISK_ERROR_CODE,
+          trigger: transition.trigger,
+          botName: name.trim() || bot?.name || "this bot",
+          sharedUserCount: transition.sharedUserCount,
+          riskyBrains: transition.riskyBrains,
+        },
+        patch: nextPatch,
+      });
+      return;
+    }
+    onSave(nextPatch);
   };
 
   const summary = (section: BotSection): string => {
@@ -436,6 +551,14 @@ export function BotConfig({
           </label>
         </div>
       </div>
+
+      {bot && persistedRiskyBrains.length > 0 ? (
+        <TosBanRiskBanner
+          riskyBrains={persistedRiskyBrains}
+          context="sharing"
+          sharedUserCount={bot.sharedWith?.length ?? 1}
+        />
+      ) : null}
       {brain && brain.kind !== "api" ? (
         <p className="text-sm text-muted">
           <strong>Experimental</strong>: a harness brain runs only for your own
@@ -510,6 +633,19 @@ export function BotConfig({
                 ) : null}
                 {id === "brain" ? (
                   <>
+                    {(draftBotForRisk.visibility === "shared" ||
+                      (bot && isBotShared(bot))) &&
+                    draftRiskyBrains.length > 0 ? (
+                      <TosBanRiskBanner
+                        riskyBrains={draftRiskyBrains}
+                        context="brain"
+                        sharedUserCount={
+                          draftBotForRisk.sharedWith.length ||
+                          bot?.sharedWith?.length ||
+                          1
+                        }
+                      />
+                    ) : null}
                     <BrainPicker
                       client={client}
                       value={brain}
@@ -598,6 +734,7 @@ export function BotConfig({
                       botName={name.trim() || bot.name}
                       owner={owner}
                       client={gatewaysClientFor(client)}
+                      tosRiskyBrains={draftRiskyBrains}
                     />
                   ) : (
                     <p className="text-sm text-muted">
@@ -613,6 +750,13 @@ export function BotConfig({
                     <legend className="text-sm font-medium">
                       Share this bot
                     </legend>
+                    {draftRiskyBrains.length > 0 ? (
+                      <TosBanRiskBanner
+                        riskyBrains={draftRiskyBrains}
+                        context="sharing"
+                        sharedUserCount={sharedWith.length || undefined}
+                      />
+                    ) : null}
                     <p className="text-sm text-muted">
                       Chosen people get their own chats. This bot uses your
                       provider and model; you pay, including subscription usage.
@@ -791,6 +935,18 @@ export function BotConfig({
           busy={busy}
           onDelete={() => onDelete(bot)}
           onKeep={() => setConfirming(false)}
+        />
+      ) : null}
+      {tosConfirm ? (
+        <TosBanRiskDialog
+          data={tosConfirm.data}
+          busy={busy}
+          onCancel={() => setTosConfirm(null)}
+          onConfirm={() => {
+            const approved = tosConfirm.patch;
+            setTosConfirm(null);
+            onSave({ ...approved, acknowledgeTosBanRisk: true });
+          }}
         />
       ) : null}
     </form>

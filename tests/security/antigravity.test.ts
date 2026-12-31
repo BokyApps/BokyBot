@@ -386,7 +386,7 @@ describe("settings: one account, own unshared bots, never routines, approvals or
     };
   }
 
-  test("an Antigravity bot can be made for the owner alone, but not shared, not on another account, and not shared later", async () => {
+  test("an Antigravity bot requires explicit ToS ban-risk confirmation to share, still refuses a second account, and allows sharing once confirmed", async () => {
     const h = setup();
     const before = h.storage.bots.list(h.owner.user.id).length;
     const shared = await h.failure(() =>
@@ -396,8 +396,8 @@ describe("settings: one account, own unshared bots, never routines, approvals or
         sharedWith: [h.member.user.id],
       }),
     );
-    expect(shared.code).toBe(ErrorCode.InvalidParams);
-    expect(shared.message).toContain("can't be shared");
+    expect(shared.code).toBe(ErrorCode.Conflict);
+    expect(shared.message).toContain("permanent account ban");
     const other = await h.failure(() =>
       h.call("bot.create", {
         name: "Work Gemini",
@@ -418,13 +418,25 @@ describe("settings: one account, own unshared bots, never routines, approvals or
         sharedWith: [h.member.user.id],
       }),
     );
-    expect(share.code).toBe(ErrorCode.InvalidParams);
-    const after = h.storage.bots.list(h.owner.user.id).find((b) => b.id === id);
-    expect(after?.visibility).toBe("personal");
-    expect(after?.sharedWith ?? []).toEqual([]);
+    expect(share.code).toBe(ErrorCode.Conflict);
+    const afterBlocked = h.storage.bots
+      .list(h.owner.user.id)
+      .find((b) => b.id === id);
+    expect(afterBlocked?.visibility).toBe("personal");
+    expect(afterBlocked?.sharedWith ?? []).toEqual([]);
+
+    const confirmed = await h.call("bot.update", {
+      botId: id,
+      visibility: "shared",
+      sharedWith: [h.member.user.id],
+      acknowledgeTosBanRisk: true,
+    });
+    if (!("bot" in confirmed)) throw new Error("expected a bot");
+    expect(confirmed.bot.visibility).toBe("shared");
+    expect(confirmed.bot.sharedWith).toEqual([h.member.user.id]);
   });
 
-  test("a shared bot can't be switched to Antigravity, and a member can't choose it at all", async () => {
+  test("switching a shared bot to Antigravity requires ToS confirmation, succeeds once confirmed, and a member still can't manage bots", async () => {
     const h = setup();
     const made = await h.call("bot.create", {
       name: "Family",
@@ -434,11 +446,23 @@ describe("settings: one account, own unshared bots, never routines, approvals or
     const refused = await h.failure(() =>
       h.call("bot.update", { botId: made.bot.id, brain: AGY }),
     );
-    expect(refused.code).toBe(ErrorCode.InvalidParams);
+    expect(refused.code).toBe(ErrorCode.Conflict);
     const stored = h.storage.bots
       .list(h.owner.user.id)
       .find((b) => b.id === made.bot.id);
     expect(JSON.stringify(stored?.brain ?? null)).not.toContain("antigravity");
+
+    const confirmed = await h.call("bot.update", {
+      botId: made.bot.id,
+      brain: AGY,
+      acknowledgeTosBanRisk: true,
+    });
+    if (!("bot" in confirmed)) throw new Error("expected a bot");
+    expect(confirmed.bot.brain).toMatchObject({
+      kind: "harness",
+      runtimeId: "antigravity",
+    });
+
     const member = await h.failure(() =>
       h.call("bot.create", { name: "Mine", brain: AGY }, h.member.user.id),
     );
@@ -808,7 +832,7 @@ describe("runs: owner chats, routines, and delegations reach agy; served proxy, 
     expect(h.spawned()).toBe(1);
   });
 
-  test("a member's own Antigravity bot, and the owner's bot shared with a member, are refused before agy starts", async () => {
+  test("a member's own Antigravity bot is refused before agy starts, while the Hub owner's explicitly shared bot is allowed to run", async () => {
     const h = setup();
     const theirs = h.mk(h.member.user.id, "Sneaky");
     const c1 = h.chatWith(h.member.user.id, theirs.id);
@@ -833,8 +857,8 @@ describe("runs: owner chats, routines, and delegations reach agy; served proxy, 
     await (
       await h.agent.send(h.owner.user.id, { conversationId: c3.id, text: "hi" })
     ).done;
-    expect(h.specs.map((s) => s.ownerOnly)).toEqual([false, false, false]);
-    expect(h.spawned()).toBe(0);
+    expect(h.specs.map((s) => s.ownerOnly)).toEqual([false, true, true]);
+    expect(h.spawned()).toBe(2);
   });
 });
 

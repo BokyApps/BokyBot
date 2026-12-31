@@ -85,6 +85,7 @@ export function methodRequiresStepUp(method: string): boolean {
 
 export interface ConfigState {
   bot(userId: UserId, id: BotId): Bot | null;
+  bots?(userId: UserId): readonly Bot[];
   device(userId: UserId, id: DeviceId): Device | null;
   provider(userId: UserId, id: ProviderId): Provider | null;
   preset(userId: UserId, id: ModelPresetId): ModelPreset | null;
@@ -390,6 +391,14 @@ export const CONFIG_ACTIONS = {
   "modelPreset.add": {
     method: "modelPreset.add",
     level: "mixed",
+    only: [
+      "name",
+      "providerId",
+      "model",
+      "temperature",
+      "thinkingBudget",
+      "shared",
+    ],
     judge: (p) => (p.shared === true ? "power" : "setting"),
     describe: (p, s, u) =>
       `Add the named model "${String(p.name ?? "")}" (${providerNameOf(s, u, p.providerId)} · ${String(p.model ?? "")})${p.shared === true ? " shared with every user" : ""}`,
@@ -397,14 +406,33 @@ export const CONFIG_ACTIONS = {
   "modelPreset.update": {
     method: "modelPreset.update",
     level: "mixed",
+    only: [
+      "modelPresetId",
+      "name",
+      "providerId",
+      "model",
+      "temperature",
+      "thinkingBudget",
+      "shared",
+    ],
     judge: (p, s, u) => {
       if (p.shared === true) return "power";
       const cur = s.preset(u, String(p.modelPresetId ?? "") as ModelPresetId);
+      const providerOrModelChanged =
+        (typeof p.providerId === "string" &&
+          p.providerId !== cur?.providerId) ||
+        (typeof p.model === "string" && p.model !== cur?.model);
+      if (cur?.scope === "hub" && providerOrModelChanged) {
+        return "power";
+      }
       if (
-        cur?.scope === "hub" &&
-        ((typeof p.providerId === "string" &&
-          p.providerId !== cur.providerId) ||
-          (typeof p.model === "string" && p.model !== cur.model))
+        cur &&
+        providerOrModelChanged &&
+        (s.bots?.(u) ?? []).some(
+          (b) =>
+            b.modelPresetId === cur.id &&
+            (b.visibility === "shared" || (b.sharedWith?.length ?? 0) > 0),
+        )
       ) {
         return "power";
       }

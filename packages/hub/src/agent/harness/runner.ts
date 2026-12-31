@@ -564,11 +564,19 @@ export async function executeRuntime(
   let session: Awaited<ReturnType<typeof adapter.openSession>>;
   let release: (() => void) | undefined;
   let rulesDir = "";
+  // Security boundary (INV-26): shared bots NEVER get host access.
   const ownerUnshared =
     bot.userId === userId &&
     storage.users.get(userId)?.role === "owner" &&
     (options.sharing?.() === false ||
       (bot.visibility !== "shared" && !bot.sharedWith?.length));
+  // Direct subscription harnesses serve bots owned by the Hub owner, including
+  // explicitly shared bots after the owner confirms the ToS account-ban warning.
+  const ownerManagedBot =
+    storage.users.get(bot.userId)?.role === "owner" &&
+    (bot.userId === userId ||
+      (bot.visibility === "shared" &&
+        (bot.sharedWith?.includes(userId) ?? false)));
   const fallbackWorkspace = botWorkspace(runtimeOptions.dataDir, bot.id);
   const effectiveFolders: NonNullable<typeof folders> = folders ?? {
     cwd: fallbackWorkspace,
@@ -864,7 +872,7 @@ export async function executeRuntime(
         ? { disableNativeWebSearch: true }
         : {}),
       approvals: approvalsNow,
-      ownerOnly: ownerUnshared,
+      ownerOnly: ownerManagedBot,
       approve: async (req) => {
         if (signal.aborted || sessionEnded) return "deny";
         if (ctx.taskContext !== undefined && !ctx.taskContext.allowSwarm) {

@@ -1,7 +1,7 @@
 ---
 title: "Subscriptions and usage"
 summary: "Which sign-ins exist, why every harness runs on its own sign-in, and what the usage bars show"
-updated: "2026-12-28"
+updated: "2026-12-31"
 sources: []
 ---
 # Subscriptions and usage
@@ -19,14 +19,25 @@ sources: []
   that sign-in switched off. A Claude subscription is used through the Claude Code harness,
   not as a raw API key.
 
-Owner-only: a subscription brain serves only the owner's own, unshared bots. Family members'
-bots do not use your subscriptions.
+Owner-managed with ToS account-ban warnings: subscription harnesses (Antigravity, Claude
+Code, Codex, Grok, Command Code, OpenCode) and OAuth subscription providers (ChatGPT Plus/Pro,
+SuperGrok/X Premium, OpenCode Go) belong to the Hub owner. BokyBot does not disallow sharing a
+bot that runs on one, nor does it block switching an already-shared bot onto one, but sharing a
+personal subscription across multiple users risks a permanent account ban under provider Terms
+of Service. Whenever the owner shares a bot on a ToS-risky subscription brain (or adds a new
+recipient or multi-user gateway group), switches an already-shared bot from a safe API brain to
+a ToS-risky brain (primary, backup, or named model), or updates a shared named model to one,
+BokyBot pops up a loud **High Risk of Account Ban** confirmation dialog requiring explicit
+acknowledgment (`acknowledgeTosBanRisk: true` on the Hub API) and displays a persistent warning
+banner in the bot's Sharing settings, Brain settings, and bot card. For multi-user bots, use a
+metered API brain (OpenRouter, Anthropic API, OpenAI API, Google Gemini API, NanoGPT, or a
+self-hosted endpoint) instead.
 
 **Antigravity** (Google Gemini on your personal Antigravity subscription) is restricted to
-the owner's single account and unshared bots running through the unmodified official `agy`
-client (chats, routines, delegations, and project work) — never served over the
-OpenAI-compatible model proxy, and never as the Approval brain or a backup brain. See
-[[bokybot-bots-and-brains]].
+the owner's single account running through the unmodified official `agy` client (chats,
+routines, delegations, and project work) — never served over the OpenAI-compatible model proxy,
+and never as the Approval brain or a backup brain. Sharing an Antigravity bot is allowed only
+after confirming the explicit ToS account-ban warning. See [[bokybot-bots-and-brains]].
 
 ## Straight harness, no account pool
 

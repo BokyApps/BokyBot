@@ -4,10 +4,14 @@ import {
   type Bot,
   type BotId,
   type BrainView,
+  classifyProviderTosRisk,
   curatedChatModels,
   ErrorCode,
   type ErrorInfo,
   enabledModels,
+  evaluateBotTosSharingTransition,
+  formatTosBanRiskMessage,
+  isBotShared,
   isChatModel,
   isComputerUseHost,
   isDecisionModel,
@@ -28,6 +32,8 @@ import {
   type ReasoningEffort,
   RpcError,
   resolveDecisionsEndpoint,
+  TOS_BAN_RISK_ERROR_CODE,
+  type TosBanRiskErrorData,
   type UserId,
 } from "@bokybot/protocol";
 import type { z } from "zod";
@@ -1450,6 +1456,28 @@ export function createProviderService(options: ProviderServiceOptions) {
         providerId: params.providerId,
         model: params.model,
       });
+      if (params.shared === true) {
+        const provider = storage.providers.getUsable(u, params.providerId);
+        const risky = classifyProviderTosRisk(
+          provider ?? undefined,
+          "preset",
+          params.name,
+        );
+        if (risky && params.acknowledgeTosBanRisk !== true) {
+          const data: TosBanRiskErrorData = {
+            code: TOS_BAN_RISK_ERROR_CODE,
+            trigger: "update_preset",
+            botName: params.name,
+            sharedUserCount: 1,
+            riskyBrains: [risky],
+          };
+          throw new RpcError(
+            ErrorCode.Conflict,
+            formatTosBanRiskMessage(data),
+            data,
+          );
+        }
+      }
       const created = storage.modelPresets.create(u, {
         id: newId("modelPreset") as ModelPresetId,
         ...presetFields(params),
@@ -1467,11 +1495,62 @@ export function createProviderService(options: ProviderServiceOptions) {
       if (!current) throw notFound();
       if (params.shared === true && !isOwner(u))
         throw invalid("shared: only the Hub's owner can share a named model");
+      const nextProviderId = params.providerId ?? current.providerId;
       if (params.providerId !== undefined || params.model !== undefined)
         checkModel(storage, u, {
-          providerId: params.providerId ?? current.providerId,
+          providerId: nextProviderId,
           model: params.model ?? current.model,
         });
+      const sharedBots = storage.bots
+        .list(u)
+        .filter(
+          (b) => b.modelPresetId === params.modelPresetId && isBotShared(b),
+        );
+      const wasShared = current.scope === "hub" || sharedBots.length > 0;
+      const nextShared =
+        (params.shared ?? current.scope === "hub") || sharedBots.length > 0;
+      if (nextShared) {
+        const beforeProvider = storage.providers.getUsable(
+          u,
+          current.providerId,
+        );
+        const afterProvider = storage.providers.getUsable(u, nextProviderId);
+        const beforeRisk = classifyProviderTosRisk(
+          beforeProvider ?? undefined,
+          "preset",
+          current.name,
+        );
+        const afterRisk = classifyProviderTosRisk(
+          afterProvider ?? undefined,
+          "preset",
+          params.name ?? current.name,
+        );
+        const becameShared = !wasShared && nextShared;
+        const becameRisky =
+          afterRisk !== null && beforeRisk?.brainId !== afterRisk.brainId;
+        if (
+          afterRisk &&
+          (becameShared || becameRisky) &&
+          params.acknowledgeTosBanRisk !== true
+        ) {
+          const sharedUsers = new Set<string>();
+          for (const b of sharedBots) {
+            for (const id of b.sharedWith ?? []) sharedUsers.add(id);
+          }
+          const data: TosBanRiskErrorData = {
+            code: TOS_BAN_RISK_ERROR_CODE,
+            trigger: "update_preset",
+            botName: params.name ?? current.name,
+            sharedUserCount: Math.max(sharedUsers.size, 1),
+            riskyBrains: [afterRisk],
+          };
+          throw new RpcError(
+            ErrorCode.Conflict,
+            formatTosBanRiskMessage(data),
+            data,
+          );
+        }
+      }
       const updated = storage.modelPresets.update(
         u,
         params.modelPresetId,
@@ -1498,6 +1577,33 @@ export function createProviderService(options: ProviderServiceOptions) {
       checkModel(storage, u, model);
       const current = storage.bots.get(u, params.botId as BotId);
       if (!current || current.archivedAt !== undefined) throw notFound();
+      const transition = evaluateBotTosSharingTransition(
+        current,
+        {
+          ...current,
+          brain: undefined,
+          model,
+          modelPresetId: undefined,
+        },
+        {
+          providers: storage.providers.listUsable(u),
+          modelPresets: storage.modelPresets.listUsable(u, 256),
+        },
+      );
+      if (transition && params.acknowledgeTosBanRisk !== true) {
+        const data: TosBanRiskErrorData = {
+          code: TOS_BAN_RISK_ERROR_CODE,
+          trigger: transition.trigger,
+          botName: current.name,
+          sharedUserCount: transition.sharedUserCount,
+          riskyBrains: transition.riskyBrains,
+        };
+        throw new RpcError(
+          ErrorCode.Conflict,
+          formatTosBanRiskMessage(data),
+          data,
+        );
+      }
       const bot = storage.bots.update(u, current.id, {
         model,
         modelPresetId: null,

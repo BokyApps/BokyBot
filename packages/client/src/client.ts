@@ -2495,8 +2495,15 @@ export class HubClient {
   botSetModel(
     botId: BotId,
     model: ModelRef,
+    opts?: { acknowledgeTosBanRisk?: boolean },
   ): Promise<ResultOf<typeof ClientToHub, "bot.setModel">> {
-    return this.#request("bot.setModel", { botId, model });
+    return this.#request("bot.setModel", {
+      botId,
+      model,
+      ...(opts?.acknowledgeTosBanRisk !== undefined
+        ? { acknowledgeTosBanRisk: opts.acknowledgeTosBanRisk }
+        : {}),
+    });
   }
 
   /** The caller's routines (H-30), soonest next run first, paused ones last. */

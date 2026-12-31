@@ -17,6 +17,8 @@ import {
   capabilitySelectionSource,
   type DeviceId,
   ErrorCode,
+  evaluateBotTosSharingTransition,
+  formatTosBanRiskMessage,
   type GitAccountId,
   type GitProviderKind,
   hasControlChars,
@@ -34,6 +36,8 @@ import {
   type SandboxPath,
   STARTER_BOT_PRESETS,
   sandboxPathRefusal,
+  TOS_BAN_RISK_ERROR_CODE,
+  type TosBanRiskErrorData,
   type UserId,
 } from "@bokybot/protocol";
 import type { z } from "zod";
@@ -135,6 +139,10 @@ export interface BotManagerOptions {
     runtimeId: ManagedRuntimeId,
     accountId: string,
   ): Promise<boolean>;
+  /** Optional auth-mode lookup per harness runtimeId (`"api-key"` is metered and safe to share). */
+  runtimeAuthMode?: (
+    runtimeId: string,
+  ) => "subscription" | "api-key" | undefined;
   gitAccounts?: {
     get(
       userId: UserId,
@@ -195,17 +203,12 @@ function effectiveMainBrain(b: {
   };
 }
 
-function antigravityBrainRefusal(
-  main: BotBrain,
-  sharedAfter: boolean,
-): string | null {
+function antigravityAccountRefusal(main: BotBrain): string | null {
   const n = normalizeBrain(main);
   if (n.kind !== "harness" || n.runtimeId !== "antigravity") return null;
   if (n.accountId !== "default")
     return "brain: Antigravity has one account per Hub";
-  return sharedAfter
-    ? "brain: an Antigravity bot can't be shared; it runs only for the Hub owner"
-    : null;
+  return null;
 }
 
 function sameBrain(a: BotBrain, b: BotBrain): boolean {
@@ -683,6 +686,43 @@ export function createBotManager(options: BotManagerOptions): {
         detail: { targetUserId: target },
       });
     }
+  };
+
+  const checkTosSharingRisk = (
+    userId: UserId,
+    before: Bot | null,
+    after: {
+      brain?: BotBrain | undefined;
+      backupBrain?: BotBrain | undefined;
+      model?: ModelRef | undefined;
+      modelPresetId?: ModelPresetId | undefined;
+      visibility: "personal" | "shared";
+      sharedWith: readonly UserId[];
+    },
+    acknowledge: boolean | undefined,
+    botName: string,
+  ): TosBanRiskErrorData | null => {
+    const transition = evaluateBotTosSharingTransition(before, after, {
+      providers: storage.providers.listUsable(userId),
+      modelPresets: storage.modelPresets.listUsable(userId, 256),
+      runtimeAuthMode: options.runtimeAuthMode,
+    });
+    if (!transition) return null;
+    const data: TosBanRiskErrorData = {
+      code: TOS_BAN_RISK_ERROR_CODE,
+      trigger: transition.trigger,
+      botName,
+      sharedUserCount: transition.sharedUserCount,
+      riskyBrains: transition.riskyBrains,
+    };
+    if (acknowledge !== true) {
+      throw new RpcError(
+        ErrorCode.Conflict,
+        formatTosBanRiskMessage(data),
+        data,
+      );
+    }
+    return data;
   };
 
   const changed = (emit: Emit, bot: Bot) =>
@@ -1335,7 +1375,12 @@ export function createBotManager(options: BotManagerOptions): {
         "bot.create": async (conn: ClientConnection, given) => {
           const userId = conn.identity.userId;
           ownerOnly(userId);
-          const { brain: sent, backupBrain: backupSent, ...fields } = given;
+          const {
+            brain: sent,
+            backupBrain: backupSent,
+            acknowledgeTosBanRisk,
+            ...fields
+          } = given;
           const choice =
             sent === undefined ? undefined : await brainChoice(sent);
           const p = choice ? brainFields(fields, choice) : fields;
@@ -1361,12 +1406,30 @@ export function createBotManager(options: BotManagerOptions): {
           if (backup?.brain && sameBrain(backup.brain, main)) {
             throw invalid("backupBrain: same as the main brain");
           }
-          const agy = antigravityBrainRefusal(
-            main,
-            (p.sharedWith?.length ?? 0) > 0,
-          );
+          const agy = antigravityAccountRefusal(main);
           if (agy) throw invalid(agy);
           check(userId, withBackup);
+          const createdGrants = [...new Set(p.sharedWith ?? [])];
+          const tosRiskAck = checkTosSharingRisk(
+            userId,
+            null,
+            {
+              ...(choice?.brain.kind === "harness"
+                ? { brain: choice.brain }
+                : {}),
+              ...(backup?.brain ? { backupBrain: backup.brain } : {}),
+              ...(p.model && !p.modelPresetId
+                ? { model: p.model as ModelRef }
+                : {}),
+              ...(p.modelPresetId
+                ? { modelPresetId: p.modelPresetId as ModelPresetId }
+                : {}),
+              visibility: createdGrants.length ? "shared" : "personal",
+              sharedWith: createdGrants,
+            },
+            acknowledgeTosBanRisk,
+            p.name,
+          );
           if (
             choice?.enable ||
             backup?.enable ||
@@ -1423,6 +1486,22 @@ export function createBotManager(options: BotManagerOptions): {
             if (backup?.enable)
               storage.runtimeSettings.setEnabled(backup.enable, true);
             auditShares(userId, created, [], at);
+            if (tosRiskAck) {
+              auditDone(userId, at, {
+                botId: created.id,
+                kind: "bot.tos_risk_acknowledged",
+                detail: {
+                  trigger: tosRiskAck.trigger,
+                  sharedUserCount: tosRiskAck.sharedUserCount,
+                  riskyBrains: tosRiskAck.riskyBrains.map((r) => ({
+                    slot: r.slot,
+                    brainId: r.brainId,
+                    label: r.label,
+                  })),
+                },
+                summary: `Confirmed ToS account-ban risk for shared bot "${created.name}"`,
+              });
+            }
             changed(emit, created);
             return created;
           });
@@ -1439,7 +1518,13 @@ export function createBotManager(options: BotManagerOptions): {
         "bot.update": async (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
           ownerOnly(userId);
-          const { botId, brain: sent, backupBrain: backupSent, ...given } = p;
+          const {
+            botId,
+            brain: sent,
+            backupBrain: backupSent,
+            acknowledgeTosBanRisk,
+            ...given
+          } = p;
           const choice =
             sent === undefined ? undefined : await brainChoice(sent);
           const backup =
@@ -1481,17 +1566,51 @@ export function createBotManager(options: BotManagerOptions): {
           if (backupAfter && sameBrain(backupAfter, main)) {
             throw invalid("backupBrain: same as the main brain");
           }
-          const agy = antigravityBrainRefusal(
-            main,
-            given.visibility === "personal"
-              ? false
-              : given.sharedWith !== undefined
-                ? given.sharedWith.length > 0
-                : current.visibility === "shared" ||
-                  (current.sharedWith?.length ?? 0) > 0,
-          );
+          const agy = antigravityAccountRefusal(main);
           if (agy) throw invalid(agy);
           check(userId, withBackup, choice ? withoutModel(current) : current);
+          const nextSharedWith =
+            fields.visibility === "personal"
+              ? []
+              : fields.sharedWith !== undefined
+                ? [...new Set(fields.sharedWith)]
+                : [...(current.sharedWith ?? [])];
+          const nextVisibility: "personal" | "shared" =
+            fields.sharedWith !== undefined || fields.visibility === "personal"
+              ? nextSharedWith.length > 0
+                ? "shared"
+                : "personal"
+              : fields.visibility === "shared"
+                ? "shared"
+                : current.visibility;
+          const nextBrainForRisk = choice ? choice.brain : current.brain;
+          const nextModelForRisk = choice
+            ? choice.model
+            : fields.modelPresetId !== undefined
+              ? undefined
+              : ((fields.model as ModelRef | undefined) ?? current.model);
+          const nextPresetForRisk = choice
+            ? undefined
+            : fields.model !== undefined
+              ? undefined
+              : ((fields.modelPresetId as ModelPresetId | undefined) ??
+                current.modelPresetId);
+          const tosRiskAck = checkTosSharingRisk(
+            userId,
+            current,
+            {
+              ...(nextBrainForRisk ? { brain: nextBrainForRisk } : {}),
+              ...(backupAfter ? { backupBrain: backupAfter } : {}),
+              ...(nextModelForRisk ? { model: nextModelForRisk } : {}),
+              ...(nextPresetForRisk
+                ? { modelPresetId: nextPresetForRisk }
+                : {}),
+              visibility: nextVisibility,
+              sharedWith: nextSharedWith,
+            },
+            acknowledgeTosBanRisk,
+            fields.name ?? current.name,
+          );
           const widening =
             fields.sandbox !== undefined &&
             widensSandbox(current.sandbox, fields.sandbox);
@@ -1579,6 +1698,22 @@ export function createBotManager(options: BotManagerOptions): {
             if (backup?.enable)
               storage.runtimeSettings.setEnabled(backup.enable, true);
             auditShares(userId, b, current.sharedWith ?? [], b.updatedAt);
+            if (tosRiskAck) {
+              auditDone(userId, b.updatedAt, {
+                botId: b.id,
+                kind: "bot.tos_risk_acknowledged",
+                detail: {
+                  trigger: tosRiskAck.trigger,
+                  sharedUserCount: tosRiskAck.sharedUserCount,
+                  riskyBrains: tosRiskAck.riskyBrains.map((r) => ({
+                    slot: r.slot,
+                    brainId: r.brainId,
+                    label: r.label,
+                  })),
+                },
+                summary: `Confirmed ToS account-ban risk for shared bot "${b.name}"`,
+              });
+            }
             if (widening) {
               clearAlways(emit, userId, b.id);
               for (const r of storage.permissionGrants?.deleteForBot(

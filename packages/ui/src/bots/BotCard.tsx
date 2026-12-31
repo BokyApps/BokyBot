@@ -7,11 +7,16 @@
  * rendered as text children, never as markup.
  */
 import type { Bot, Device, HarnessId, ProviderView } from "@bokybot/protocol";
-import { modelEnabled } from "@bokybot/protocol";
+import {
+  classifyBotTosSharingRisk,
+  isBotShared,
+  modelEnabled,
+} from "@bokybot/protocol";
 import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
 import { DisabledModelWarning } from "../brains/ProviderModels";
 import { ACCESS_LABEL, deviceNames } from "./BotAccess.tsx";
 import { BotAvatar } from "./BotAvatar.tsx";
+import { TosBanRiskBanner } from "./TosSharingWarning.tsx";
 
 const wraps = "min-w-0 wrap-anywhere";
 
@@ -65,10 +70,23 @@ export function BotCard({
       bot.model.model,
       providers.find((p) => p.id === bot.model?.providerId)?.modelFilter,
     );
+  const tosRiskyBrains =
+    owner && isBotShared(bot)
+      ? classifyBotTosSharingRisk(bot, { providers })
+      : [];
 
   const body = (
     <>
       {disabled ? <DisabledModelWarning /> : null}
+      {tosRiskyBrains.length > 0 ? (
+        <span className="mb-2 block">
+          <TosBanRiskBanner
+            riskyBrains={tosRiskyBrains}
+            context="bot_card"
+            compact
+          />
+        </span>
+      ) : null}
       {/* Avatar | details | chevron on every width, as the owner's reference card;
           the details split into two columns from md up. */}
       <span className="flex items-start gap-3 md:gap-4">

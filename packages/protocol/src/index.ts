@@ -32,6 +32,7 @@ export * from "./routines.ts";
 export * from "./rpc.ts";
 export * from "./secret-mask.ts";
 export * from "./secrets.ts";
+export * from "./sharing-risk.ts";
 export * from "./signing.ts";
 export * from "./tools.ts";
 export * from "./ui-preferences.ts";

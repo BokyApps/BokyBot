@@ -206,6 +206,8 @@ export const BrainView = z.object({
   reason: z.string().max(240).optional(),
   /** The brain's own list; a harness that couldn't list its models has none. */
   models: z.array(BrainModel).max(1024),
+  /** For harnesses that support API-key mode (Claude Code, Codex): reports subscription vs api-key. */
+  authMode: z.enum(["subscription", "api-key"]).optional(),
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm: z.boolean().optional(),
   /** Whether subtasks on this brain may switch to bigger/unknown models without asking approval. */
