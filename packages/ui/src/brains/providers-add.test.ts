@@ -143,15 +143,17 @@ describe("adding a provider from the catalog", () => {
     expect(refused).toEqual([]);
   });
 
-  test("a member's catalog add is refused for every preset: providers are the owner's (SEC-60)", async () => {
+  test("a member adds every hosted preset for themselves, and none on the owner's network", async () => {
     const hub = realHub();
     for (const p of KEY_PRESETS) {
-      const err = await hub.add(hub.member, filledIn(p)).then(
-        () => undefined,
-        (e: unknown) => e,
+      const outcome = await hub.add(hub.member, filledIn(p)).then(
+        ({ provider }) => provider.mine,
+        (e: unknown) => (e instanceof RpcError ? e.code : e),
       );
-      expect(err).toBeInstanceOf(RpcError);
-      expect((err as RpcError).code).toBe(ErrorCode.Forbidden);
+      expect({ preset: p.id, outcome }).toEqual({
+        preset: p.id,
+        outcome: p.privateHost ? ErrorCode.InvalidParams : true,
+      });
     }
   });
 });

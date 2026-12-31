@@ -240,6 +240,10 @@ describe("no secrets in the schema", () => {
     "llm_usage.input_tokens",
     "llm_usage.output_tokens",
     "llm_budgets.daily_tokens",
+    // Shared brains: a recipient's model token counts, STRICT INTEGER too.
+    "brain_spend_ledger.input_tokens",
+    "brain_spend_ledger.output_tokens",
+    "brain_spend_ledger.cached_input_tokens",
     // SV-02: 0/1 flags saying an item HAS a username, password or MFA. The values are in
     // `vault_entries`; a STRICT INTEGER 0/1 column can't hold one.
     "vault_items.has_password",

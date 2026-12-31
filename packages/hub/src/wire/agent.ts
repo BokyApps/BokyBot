@@ -93,6 +93,7 @@ import {
   type AudioInputCapability,
   NO_AUDIO_INPUT,
 } from "../providers/audio.ts";
+import { brainAccess } from "../providers/brain-access.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { servedBotRunner } from "../proxy/served.ts";
 import { createLlmProxy } from "../proxy/service.ts";
@@ -115,6 +116,7 @@ import type { WireCapabilities } from "./capabilities.ts";
 import {
   type ConfigStepUpCall,
   type ModelFor,
+  runtimeAuthModeOf,
   type WireContext,
   wired,
 } from "./common.ts";
@@ -302,11 +304,15 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         isOwner,
         hasRuntime: hasManagedRuntime,
         resolvePresetBrain,
-        isApiModelEnabled: (u, providerId, model) =>
-          checkProviderModelEnabled(
-            storage.providers.getUsable(u, providerId),
+        isApiModelEnabled: (u, providerId, model) => {
+          const access = brainAccess(storage, u, providerId);
+          return checkProviderModelEnabled(
+            access?.share
+              ? { enabled: true, models: access.models }
+              : access?.provider,
             model,
-          ),
+          );
+        },
         canUseApiBrain: (u, b, br) =>
           providers.resolveBrainModel(u, b, br) !== null,
       },
@@ -425,7 +431,10 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       (await deps.runtimes.brains.list(userId)).brains,
     validateBrainOverride: validateTaskBrainOverride,
     resolveProviderName: (userId, providerId) =>
-      storage.providers.get(userId, providerId)?.name,
+      (
+        storage.providers.get(userId, providerId) ??
+        brainAccess(storage, userId, providerId)?.provider
+      )?.name,
     runtimeEnabled: (runtimeId) => storage.runtimeSettings.enabled(runtimeId),
     resolvePresetBrain,
     resolveWatchDevice,
@@ -1048,12 +1057,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         (a) => a.id === accountId && a.ready && !a.refused,
       );
     },
-    runtimeAuthMode: (runtimeId) =>
-      runtimeId === "claude-code"
-        ? (config.claudeCodeAuth ?? "subscription")
-        : runtimeId === "codex"
-          ? (config.codexAuth ?? "subscription")
-          : undefined,
+    runtimeAuthMode: runtimeAuthModeOf(config),
     beforeBotDelete: (bot, chats) => {
       routines.deleteForBot(bot.id);
       proactive.deleteForBot(bot.id);

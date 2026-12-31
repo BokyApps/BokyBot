@@ -1,9 +1,9 @@
 /**
- * H-20 abuse cases. Every enabled user manages their own bots; only the Hub owner shares one,
- * and only their primary bot reaches Hub settings. The user comes from the connection, never
- * from a parameter (INV-03). A member can't change, delete or share their way into anyone
- * else's bot, or delete other people's conversations; nobody puts a device or provider on a
- * bot that isn't theirs to reach. No error echoes the value it refused.
+ * H-20 abuse cases. Every enabled user manages their own bots; only the Hub owner's primary bot
+ * reaches Hub settings. The user comes from the connection, never from a parameter (INV-03).
+ * A member can't change, delete or share their way into anyone else's bot, or delete other
+ * people's conversations; nobody puts a device or provider on a bot that isn't theirs to reach.
+ * No error echoes the value it refused.
  */
 import { expect, test } from "bun:test";
 import {
@@ -65,7 +65,7 @@ function setup(hubTools: readonly string[] = []) {
   return { storage, alice, bob, call, failure };
 }
 
-test("a member can't change, share or delete the owner's bots, or share their own, and each stays as it was", async () => {
+test("a member can't change, share or delete the owner's bots, and each stays as it was", async () => {
   const h = setup();
   const { bot: home } = (await h.call(h.alice.user.id, "bot.create", {
     name: "Home",
@@ -86,45 +86,19 @@ test("a member can't change, share or delete the owner's bots, or share their ow
     });
     expect(h.storage.bots.get(h.alice.user.id, botId as never)).toEqual(before);
   }
-  // Sharing puts one person's instructions in front of another: the Hub owner's alone.
-  const own = h.storage.bots.get(h.bob.user.id, h.bob.bot.id);
-  for (const [method, params] of [
-    [
-      "bot.update",
-      {
-        botId: h.bob.bot.id,
-        visibility: "shared",
-        sharedWith: [h.alice.user.id],
-      },
-    ],
-    [
-      "bot.create",
-      {
-        name: "Ours",
-        visibility: "shared",
-        sharedWith: [h.alice.user.id],
-      },
-    ],
-  ] as const) {
-    const err = await h.failure(h.call(h.bob.user.id, method, params));
-    expect(err.code).toBe(ErrorCode.Forbidden);
-  }
-  expect(h.storage.bots.list(h.bob.user.id)).toEqual([own as never]);
 });
 
 test("a member's answer is the same for a bot that exists and one that doesn't", async () => {
   const h = setup();
-  const answers = async (botId: string) => {
-    const update = await h.failure(
+  for (const botId of [h.alice.bot.id, newId("bot")]) {
+    expect(await h.call(h.bob.user.id, "bot.delete", { botId })).toEqual({
+      deleted: false,
+    });
+    const err = await h.failure(
       h.call(h.bob.user.id, "bot.update", { botId, name: "x" }),
     );
-    return [
-      update.code,
-      update.message,
-      await h.call(h.bob.user.id, "bot.delete", { botId }),
-    ];
-  };
-  expect(await answers(h.alice.bot.id)).toEqual(await answers(newId("bot")));
+    expect([err.code, err.message]).toEqual([ErrorCode.NotFound, "not found"]);
+  }
 });
 
 test("a member trying to delete a shared bot deletes nobody's conversations", async () => {
@@ -309,7 +283,7 @@ test("a disabled member calling tool.catalog is refused before they learn anythi
   expect(err.code).toBe(ErrorCode.Forbidden);
 });
 
-test("a member sets a personality on their own bot only, and never the owner's provider as its backup brain", async () => {
+test("a member sets a personality on their own bot only, and never the owner's provider as its brain or backup", async () => {
   const h = setup();
   const { bot } = (await h.call(h.bob.user.id, "bot.update", {
     botId: h.bob.bot.id,
@@ -324,17 +298,18 @@ test("a member sets a personality on their own bot only, and never the owner's p
     }),
   );
   expect(theirs.code).toBe(ErrorCode.NotFound);
-  const borrowed = await h.failure(
-    h.call(h.bob.user.id, "bot.update", {
-      botId: h.bob.bot.id,
-      backupBrain: {
-        kind: "api",
-        providerId: h.alice.provider.id,
-        model: "m1",
-      },
-    }),
-  );
-  expect(borrowed.code).toBe(ErrorCode.NotFound);
+  const brain = {
+    kind: "api",
+    providerId: h.alice.provider.id,
+    model: "m1",
+  };
+  for (const params of [{ brain }, { backupBrain: brain }]) {
+    const err = await h.failure(
+      h.call(h.bob.user.id, "bot.update", { botId: h.bob.bot.id, ...params }),
+    );
+    expect(err.code).toBe(ErrorCode.NotFound);
+    expect(err.message).not.toContain(h.alice.provider.id);
+  }
   expect(h.storage.bots.get(h.bob.user.id, h.bob.bot.id)).toEqual(before);
 });
 
@@ -535,7 +510,7 @@ test("turning it off, or unsharing the bot while it is on, ends the reading; sha
   expect((await h.failure(h.readAs(h.alice.user.id, bobs))).code).toBe(
     ErrorCode.NotFound,
   );
-  // A member's own bot is never shared, so there is nothing to turn on.
+  // A member's own unshared bot has nobody else's chat to read.
   const member = await h.failure(
     h.call(h.bob.user.id, "bot.update", {
       botId: h.bob.bot.id,

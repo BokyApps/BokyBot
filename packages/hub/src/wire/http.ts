@@ -47,6 +47,7 @@ import {
   type LocalNodeBootstrapConfig,
   localNodeBootstrapRoutes,
 } from "../pairing/local-bootstrap.ts";
+import { brainShareHandler } from "../providers/brain-shares.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { runtimeAccountHandler } from "../runtimes/accounts.ts";
 import { runtimeHandler } from "../runtimes/handler.ts";
@@ -59,7 +60,7 @@ import { voiceRoutes } from "../voice/routes.ts";
 import type { WireAgent } from "./agent.ts";
 import type { WireCapabilities } from "./capabilities.ts";
 import { clientBootstrapRoutes } from "./client-bootstrap.ts";
-import type { WireContext } from "./common.ts";
+import { runtimeAuthModeOf, type WireContext } from "./common.ts";
 import type { WireConnectors } from "./connectors.ts";
 import type { WireNodes } from "./nodes.ts";
 import type { WireRuntimes } from "./runtimes.ts";
@@ -183,6 +184,13 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     }),
     agent.agent.handler,
     providers.handler,
+    brainShareHandler({
+      storage,
+      isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
+      people: () => storage.users.list(BOOTSTRAP_USER_ID),
+      runtimeAuthMode: runtimeAuthModeOf(config),
+      now,
+    }),
     runtimeHandler(
       runtimes.runtimeManager,
       storage,

@@ -114,6 +114,16 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     keyUrl: "https://openrouter.ai/keys",
   },
   {
+    id: "vercel-ai-gateway",
+    label: "Vercel AI Gateway",
+    description:
+      "Unified API gateway for hundreds of models with live pricing.",
+    auth: "api_key",
+    kind: "openai-compatible",
+    baseUrl: "https://ai-gateway.vercel.sh/v1",
+    keyUrl: "https://vercel.com/dashboard/ai-gateway",
+  },
+  {
     id: "ollama-local",
     label: "Ollama (on your network)",
     description: "Models running on one of your own machines.",

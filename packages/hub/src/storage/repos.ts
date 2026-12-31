@@ -8,6 +8,7 @@ import { attachmentsRepo } from "./attachments.ts";
 import { auditRepo } from "./audit.ts";
 import { botDeviceApprovalModesRepo } from "./bot-device-approval-modes.ts";
 import { botsRepo } from "./bots.ts";
+import { brainSharesRepo } from "./brain-shares.ts";
 import { conversationsRepo } from "./conversations.ts";
 import { type OpenDbOptions, openDb } from "./db.ts";
 import { devicePendingUpdatesRepo } from "./device-pending-updates.ts";
@@ -44,6 +45,7 @@ export interface Repos {
   modelPresets: ReturnType<typeof modelPresetsRepo>;
   recipes: ReturnType<typeof recipesRepo>;
   bots: ReturnType<typeof botsRepo>;
+  brainShares: ReturnType<typeof brainSharesRepo>;
   conversations: ReturnType<typeof conversationsRepo>;
   messages: ReturnType<typeof messagesRepo>;
   runs: ReturnType<typeof runsRepo>;
@@ -84,6 +86,7 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
     modelPresets: modelPresetsRepo(db),
     recipes: recipesRepo(db, now),
     bots: botsRepo(db, now, sharing),
+    brainShares: brainSharesRepo(db),
     conversations: conversationsRepo(db, now, sharing),
     messages: messagesRepo(db),
     runs: runsRepo(db),

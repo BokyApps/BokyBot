@@ -7,6 +7,7 @@ import {
   isOpenCodeGoUrl,
   isOpenCodeZenUrl,
   isSubscriptionApiProvider,
+  isVercelAiGatewayUrl,
   publishesPricing,
 } from "./pricing.ts";
 
@@ -63,6 +64,65 @@ describe("provider pricing host detection", () => {
         baseUrl: "https://opencode.ai/zen/go/v1",
       }),
     ).toBe(true);
+  });
+});
+
+describe("Vercel AI Gateway", () => {
+  const gateway = {
+    kind: "openai-compatible",
+    auth: "api_key",
+    baseUrl: "https://ai-gateway.vercel.sh/v1",
+  };
+
+  test("only its own host counts, and its live catalog is read for prices", () => {
+    expect(isVercelAiGatewayUrl(gateway.baseUrl)).toBe(true);
+    expect(isVercelAiGatewayUrl("https://eu.ai-gateway.vercel.sh/v1")).toBe(
+      true,
+    );
+    for (const other of [
+      "https://evil-ai-gateway.vercel.sh/v1",
+      "https://ai-gateway.vercel.sh.evil.example/v1",
+      "https://vercel.sh/v1",
+      "not a url",
+      undefined,
+    ]) {
+      expect(isVercelAiGatewayUrl(other)).toBe(false);
+    }
+    expect(publishesPricing(gateway)).toBe(true);
+  });
+
+  test("per-token input, output and cache prices become USD per 1M tokens", () => {
+    const parsed = extractCatalogPricing(
+      [
+        {
+          id: "anthropic/claude-sonnet-4",
+          pricing: {
+            input: "0.000003",
+            output: "0.000015",
+            input_cache_read: "0.0000003",
+            input_cache_write: "0.00000375",
+          },
+        },
+        {
+          id: "openai/numbers",
+          pricing: { input: 0.000001, output: 0.000002 },
+        },
+        { id: "bad/negative", pricing: { input: "-1", output: "0.1" } },
+        { id: "bad/no-output", pricing: { input: "0.000001" } },
+        { id: "none" },
+      ],
+      gateway,
+    );
+    expect(parsed.get("anthropic/claude-sonnet-4")).toEqual({
+      input: 3,
+      output: 15,
+      cached: 0.3,
+      cacheWrite: 3.75,
+    });
+    expect(parsed.get("openai/numbers")).toEqual({ input: 1, output: 2 });
+    for (const id of ["bad/negative", "bad/no-output", "none"]) {
+      expect(parsed.has(id)).toBe(false);
+    }
   });
 });
 

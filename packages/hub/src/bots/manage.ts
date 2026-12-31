@@ -1,7 +1,7 @@
 /**
- * H-20/OB-01/SB-02: bot management RPCs and `BotAuthoring`. Every enabled user manages their own
- * bots (`bot.create`, `bot.update`, `bot.delete`, `tool.catalog`); starter bots, bot authoring by
- * a bot, and sharing stay with the Hub owner.
+ * H-20/OB-01/SB-02: bot management RPCs (`bot.list`, `bot.create`, `bot.update`,
+ * `bot.delete`, `bot.starters.create`, `bot.reorder`, `tool.catalog`) and `BotAuthoring`.
+ * Every enabled user manages their own bots; starter bots and bot authoring stay with the Hub owner.
  */
 import {
   type Bot,
@@ -31,6 +31,7 @@ import {
   type ModelRef,
   newId,
   normalizeBrain,
+  type ProviderId,
   type ReasoningEffort,
   RpcError,
   type RunId,
@@ -49,7 +50,12 @@ import {
 } from "../approvals/permission-policy.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
-import { checkModel, checkModelPreset } from "../providers/manage.ts";
+import { isSharedWithUser } from "../providers/brain-access.ts";
+import {
+  checkBotModel,
+  checkModelPreset,
+  sharedBrainOnSharedBot,
+} from "../providers/manage.ts";
 import { isTimeZone } from "../routines/cron.ts";
 import { assertEnabledUser, ownsAccount } from "../runtimes/account-access.ts";
 import type { Storage } from "../storage/index.ts";
@@ -392,6 +398,24 @@ export function createBotManager(options: BotManagerOptions): {
     return out;
   };
 
+  /** True when the bot would think with a brain someone else shares with its owner. */
+  const usesLentBrain = (
+    userId: UserId,
+    f: Fields,
+    current: Bot | undefined,
+  ): boolean => {
+    const model =
+      f.model ?? (f.modelPresetId === undefined ? current?.model : undefined);
+    const backup =
+      f.backupBrain === undefined ? current?.backupBrain : f.backupBrain;
+    const backupProvider =
+      backup?.kind === "api" ? backup.providerId : undefined;
+    return [model?.providerId, backupProvider].some(
+      (id) =>
+        id !== undefined && isSharedWithUser(storage, userId, id as ProviderId),
+    );
+  };
+
   const check = (userId: UserId, f: Fields, current?: Bot): void => {
     if (
       f.personality !== undefined &&
@@ -461,7 +485,9 @@ export function createBotManager(options: BotManagerOptions): {
       f.model !== undefined &&
       current?.model?.providerId === f.model.providerId &&
       current.model.model === f.model.model;
-    if (f.model && !sameModel) checkModel(storage, userId, f.model as ModelRef);
+    if (f.model && !sameModel) {
+      checkBotModel(storage, userId, f.model as ModelRef);
+    }
     if (f.modelPresetId !== undefined) {
       checkModelPreset(storage, userId, f.modelPresetId as ModelPresetId);
     }
@@ -488,6 +514,9 @@ export function createBotManager(options: BotManagerOptions): {
     }
     if (willShare && !(f.sharedWith ?? current?.sharedWith)?.length) {
       throw invalid("sharedWith: choose who can use this bot");
+    }
+    if (willShare && usesLentBrain(userId, f, current)) {
+      throw sharedBrainOnSharedBot();
     }
     // T4.24: a host bot would run as the node's user for everyone it is shared with.
     if ((f.sandbox ?? current?.sandbox)?.mode === "host" && willShare) {
@@ -572,7 +601,7 @@ export function createBotManager(options: BotManagerOptions): {
           "backupBrain: decision-only models cannot be used as a backup chat brain",
         );
       }
-      checkModel(storage, userId, {
+      checkBotModel(storage, userId, {
         providerId: brain.providerId,
         model: brain.model,
       });

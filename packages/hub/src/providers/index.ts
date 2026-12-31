@@ -42,6 +42,7 @@ export {
   DEFAULT_ANTHROPIC_VERSION,
   DEFAULT_MAX_TOKENS,
 } from "./anthropic.ts";
+export type { SharedBrainUse } from "./brain-spend.ts";
 export {
   createLlmProvider,
   type ProviderDeps,

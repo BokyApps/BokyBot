@@ -40,7 +40,8 @@ import { brainHandler } from "../../packages/hub/src/runtimes/brains.ts";
 
 const KEY = "sk-alice-provider-key-0123456789abcdefABCDEF";
 const BOB_KEY = "sk-bob-attempted-key-0123456789abcdefABCDEF";
-const OWNER_ONLY = "only the Hub owner manages providers";
+const OWNER_ONLY = "only the Hub owner can do that with providers";
+const NOT_FOUND = { code: ErrorCode.NotFound, message: "not found" };
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -320,14 +321,14 @@ describe("SEC H-16: one user's providers are not another's to manage", () => {
       const error = errorOf(
         await bob.call(ClientToHub, "provider.update", params as never),
       );
-      expect(error.code).toBe(ErrorCode.Forbidden);
+      expect(error).toEqual(NOT_FOUND);
     }
-    const removed = errorOf(
+    const removed = ok<{ removed: boolean }>(
       await bob.call(ClientToHub, "provider.remove", {
         providerId: provider.id as never,
       }),
     );
-    expect(removed.code).toBe(ErrorCode.Forbidden);
+    expect(removed.removed).toBe(false);
 
     const row = w.storage.providers.get(w.alice.user.id, provider.id as never);
     expect(row).toMatchObject({ scope: "user", enabled: true });
@@ -362,10 +363,7 @@ describe("SEC H-16: one user's providers are not another's to manage", () => {
           model: { providerId: id as never, model: "good-model" },
         }),
       );
-      expect([test, setModel]).toEqual([
-        { code: ErrorCode.Forbidden, message: OWNER_ONLY },
-        { code: ErrorCode.NotFound, message: "not found" },
-      ]);
+      expect([test, setModel]).toEqual([NOT_FOUND, NOT_FOUND]);
     }
     expect(hits).toHaveLength(0);
   });
@@ -507,49 +505,84 @@ describe("SEC H-16: the Hub is never pointed at addresses no provider lives on",
   });
 });
 
-describe("SEC-60: in V1 only the Hub's owner manages providers", () => {
-  test("a member is refused every provider-managing method, the same way for a real, shared or made-up id, and nothing changes or is fetched", async () => {
+describe("SEC-60: a member manages only providers of their own", () => {
+  test("a member can't sign in to a subscription, reach a private address or touch the owner's provider; it reads like a made-up id and nothing is fetched", async () => {
     const w = await world();
     const { base, hits } = hostileProvider();
     const alice = await w.connect("alice");
     const bob = await w.connect("bob");
-    const shared = await addProvider(alice, base, "/echo/v1");
+    const owners = await addProvider(alice, base, "/echo/v1");
     const before = JSON.stringify(w.storage.providers.list(w.bob.user.id));
-    const ids = [shared.id, w.bob.provider.id, newId("provider")];
-    const attempts: [string, unknown][] = [
-      [
-        "provider.add",
-        {
-          name: "mine",
-          kind: "openai-compatible",
-          baseUrl: `${base}/echo/v1`,
-          apiKey: BOB_KEY,
-          allowPrivateHost: true,
-        },
-      ],
+    for (const [method, params] of [
       ["provider.signIn", { subscription: "xai", name: "Grok" }],
       ["provider.signInPoll", { signInId: "AAAAAAAAAAAAAAAAAAAAAAAA" }],
-      ...ids.flatMap((providerId): [string, unknown][] => [
-        ["provider.update", { providerId, name: "mine now", shared: true }],
-        ["provider.update", { providerId, apiKey: BOB_KEY }],
-        ["provider.remove", { providerId }],
-        ["provider.test", { providerId, chatModel: "good-model" }],
-      ]),
-    ];
-    for (const [method, params] of attempts) {
+    ] as const) {
       expect(errorOf(await raw(bob, method, params))).toEqual({
         code: ErrorCode.Forbidden,
         message: OWNER_ONLY,
       });
     }
+    const local = errorOf(
+      await raw(bob, "provider.add", {
+        name: "mine",
+        kind: "openai-compatible",
+        baseUrl: `${base}/echo/v1`,
+        apiKey: BOB_KEY,
+        allowPrivateHost: true,
+      }),
+    );
+    expect(local.code).toBe(ErrorCode.InvalidParams);
+    for (const providerId of [owners.id, newId("provider")]) {
+      for (const [method, params] of [
+        ["provider.update", { providerId, name: "mine now", shared: true }],
+        ["provider.update", { providerId, apiKey: BOB_KEY }],
+        ["provider.test", { providerId, chatModel: "good-model" }],
+      ] as const) {
+        expect(errorOf(await raw(bob, method, params))).toEqual(NOT_FOUND);
+      }
+      expect(
+        ok<{ removed: boolean }>(
+          await raw(bob, "provider.remove", { providerId }),
+        ).removed,
+      ).toBe(false);
+    }
     expect(hits).toHaveLength(0);
     expect(JSON.stringify(w.storage.providers.list(w.bob.user.id))).toBe(
       before,
     );
-    const row = w.storage.providers.get(w.alice.user.id, shared.id as never);
+    const row = w.storage.providers.get(w.alice.user.id, owners.id as never);
     expect(row).toMatchObject({ scope: "user", enabled: true });
     expect(w.vault.get(w.alice.user.id, row?.secretRef ?? "")).toBe(KEY);
     expect(bob.received.join("\n")).not.toContain(BOB_KEY);
+  });
+
+  test("a member's own provider is private to them: the owner can't see, test or re-key it, and the key stays in the vault", async () => {
+    const w = await world({ lookup: async () => ["93.184.216.34"] });
+    const alice = await w.connect("alice");
+    const bob = await w.connect("bob");
+    const mine = ok<{ provider: View }>(
+      await raw(bob, "provider.add", {
+        name: "Bob's gateway",
+        kind: "openai-compatible",
+        baseUrl: "https://ai-gateway.vercel.sh/v1",
+        apiKey: BOB_KEY,
+        shared: true,
+      }),
+    ).provider;
+    const row = w.storage.providers.get(w.bob.user.id, mine.id as never);
+    expect(row).toMatchObject({ scope: "user", userId: w.bob.user.id });
+    expect(w.vault.get(w.bob.user.id, row?.secretRef ?? "")).toBe(BOB_KEY);
+    const listed = await alice.call(ClientToHub, "provider.list", {});
+    expect(JSON.stringify(listed)).not.toContain(mine.id);
+    for (const [method, params] of [
+      ["provider.update", { providerId: mine.id, apiKey: KEY }],
+      ["provider.test", { providerId: mine.id }],
+    ] as const) {
+      expect(errorOf(await raw(alice, method, params))).toEqual(NOT_FOUND);
+    }
+    for (const text of [...alice.received, ...bob.received, ...w.lines]) {
+      expect(text).not.toContain(BOB_KEY);
+    }
   });
 
   test("the owner still adds, tests, changes and removes providers", async () => {
@@ -658,7 +691,7 @@ describe("SEC BUG-03: the proxy range and the own-network toggle are the owner's
     expect(proxy.provider.privateHost).toBeUndefined();
   });
 
-  test("a member is refused a proxy or private address even with the toggle, before the address is looked at", async () => {
+  test("a member is refused a proxy or private address even with the toggle", async () => {
     const w = await world();
     const bob = await w.connect("bob");
     for (const baseUrl of [
@@ -668,7 +701,7 @@ describe("SEC BUG-03: the proxy range and the own-network toggle are the owner's
       "http://10.1.2.3:11434/v1",
     ]) {
       for (const allowPrivateHost of [false, true]) {
-        // SEC-60 answers first: the member never gets the BUG-03 address reason.
+        // The same answer with and without the toggle: ticking it buys a member nothing.
         expect(
           errorOf(
             await bob.call(ClientToHub, "provider.add", {
@@ -678,7 +711,10 @@ describe("SEC BUG-03: the proxy range and the own-network toggle are the owner's
               allowPrivateHost,
             }),
           ),
-        ).toEqual({ code: ErrorCode.Forbidden, message: OWNER_ONLY });
+        ).toMatchObject({
+          code: ErrorCode.InvalidParams,
+          data: { reason: "owner_only" },
+        });
       }
     }
     // Nothing was stored: only bob's seeded provider remains.

@@ -236,7 +236,7 @@ describe("H-20 bot.create", () => {
   });
 });
 
-describe("H-20: everyone manages their own bots, and only the Hub owner shares one", () => {
+describe("H-20: everyone manages their own bots", () => {
   test("a member creates, edits and deletes their own bot, which starts sandboxed and private", async () => {
     const h = setup();
     const { bot } = await h.b("bot.create", { name: "Mine" });
@@ -266,6 +266,39 @@ describe("H-20: everyone manages their own bots, and only the Hub owner shares o
     ).toBe(ErrorCode.Forbidden);
     expect(await code(h.b("bot.delete", { botId: h.bob.bot.id }))).toBe(
       ErrorCode.Forbidden,
+    );
+  });
+
+  test("a member can't share a bot, leave the sandbox, use a subscription brain or touch the owner's bot", async () => {
+    const h = setup();
+    const claude = {
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+    } as const;
+    for (const wider of [
+      { sharedWith: [h.alice.user.id] },
+      { visibility: "shared" as const },
+      { sandbox: { mode: "host" as const } },
+      { brain: claude },
+      { backupBrain: claude },
+    ]) {
+      expect(await code(h.b("bot.create", { name: "Wide", ...wider }))).toBe(
+        ErrorCode.Forbidden,
+      );
+      expect(
+        await code(h.b("bot.update", { botId: h.bob.bot.id, ...wider })),
+      ).toBe(ErrorCode.Forbidden);
+    }
+    expect(
+      await code(h.b("bot.update", { botId: h.alice.bot.id, name: "x" })),
+    ).toBe(ErrorCode.NotFound);
+    expect(await h.b("bot.delete", { botId: h.alice.bot.id })).toEqual({
+      deleted: false,
+    });
+    expect(h.storage.bots.list(h.bob.user.id)).toEqual([h.bob.bot]);
+    expect(h.storage.bots.get(h.alice.user.id, h.alice.bot.id)).toEqual(
+      h.alice.bot,
     );
   });
 

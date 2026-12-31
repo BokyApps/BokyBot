@@ -1,5 +1,6 @@
 export * from "./boss-review.ts";
 export * from "./bot-presets.ts";
+export * from "./brain-shares.ts";
 export * from "./bridge.ts";
 export * from "./browser-help.ts";
 export * from "./capabilities.ts";

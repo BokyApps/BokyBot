@@ -15,6 +15,7 @@
 import type { HubClient } from "@bokybot/client";
 import {
   type BotBrain,
+  type BrainSpendSummary,
   type BrainView,
   capabilitySelectionSource,
   type HarnessId,
@@ -35,6 +36,8 @@ import {
   SCAN_FAILED,
 } from "./BrainCards";
 import { apiModelOf, BrainPicker } from "./BrainPicker";
+import { BrainShareModal, type ShareableBrain } from "./BrainShareModal.tsx";
+import { BrainSpendBreakdown } from "./BrainSpendBreakdown.tsx";
 import { BrainCard, BrainChip, ComputerUseTooltip } from "./brain-card.tsx";
 import { BrainLogo, BrainMarkGlyph, harnessMark } from "./brain-logos.tsx";
 import {
@@ -43,6 +46,7 @@ import {
   shouldShowHarnessAccount,
   useHarnessBrains,
 } from "./HarnessBrains";
+import { SharedWithYou } from "./SharedBrains.tsx";
 import { useProviderRead } from "./useProviderRead";
 
 const button =
@@ -67,6 +71,8 @@ type BrainPage = {
   extraModels: Record<string, string[]>;
   uses: Use[];
   presetRefs: Record<string, { providerId: string; model: string }>;
+  /** Brains other people share with the owner. */
+  received: readonly BrainView[];
 };
 
 /** One card in the ordered list. */
@@ -109,6 +115,7 @@ export function BrainsPanel({
   initialApprovalBrain = null,
   initialComputerUseBrain = null,
   initialBackupBrain = null,
+  initialSpend,
 }: {
   client: HubClient;
   api: AuthApi;
@@ -127,6 +134,7 @@ export function BrainsPanel({
   initialApprovalBrain?: BotBrain | null;
   initialComputerUseBrain?: BotBrain | null;
   initialBackupBrain?: BotBrain | null;
+  initialSpend?: BrainSpendSummary;
 }) {
   const [data, setData] = useState<BrainPage | undefined>(
     initialSettings
@@ -141,6 +149,7 @@ export function BrainsPanel({
           extraModels: {},
           uses: [],
           presetRefs: {},
+          received: [],
         }
       : undefined,
   );
@@ -245,6 +254,7 @@ export function BrainsPanel({
           { providerId: p.providerId, model: p.model },
         ]),
       ),
+      received: (brainList?.brains ?? []).filter((b) => b.sharedBy),
     };
   }, [client, owner]);
   const accept = useCallback((value: BrainPage) => setData(value), []);
@@ -271,6 +281,7 @@ export function BrainsPanel({
   );
   const [revealedOpen, setRevealedOpen] = useState<ManagedRuntimeId>();
   const [notice, setNotice] = useState<string>();
+  const [sharing, setSharing] = useState<ShareableBrain>();
   const [editingBackup, setEditingBackup] = useState(false);
   const [backupDraft, setBackupDraft] = useState<BotBrain | null>(null);
   const [backupSaving, setBackupSaving] = useState(false);
@@ -354,6 +365,7 @@ export function BrainsPanel({
                 }
                 onApproval={setApproval}
                 onComputerUse={setComputerUse}
+                onShare={setSharing}
               />
             ),
           });
@@ -383,6 +395,7 @@ export function BrainsPanel({
             onChanged={announce}
             onApproval={setApproval}
             onComputerUse={setComputerUse}
+            onShare={setSharing}
           />
         ),
       });
@@ -848,6 +861,8 @@ export function BrainsPanel({
           >
             {ordered.map((entry) => entry.node)}
           </ul>
+          <SharedWithYou brains={data.received} />
+          <BrainSpendBreakdown client={client} initialSummary={initialSpend} />
         </>
       )}
       {notice ? (
@@ -859,6 +874,16 @@ export function BrainsPanel({
         <p role="alert" className="text-sm text-danger">
           {brains.message}
         </p>
+      ) : null}
+      {sharing ? (
+        <BrainShareModal
+          client={client}
+          api={api}
+          totp={totp}
+          brain={sharing}
+          onClose={() => setSharing(undefined)}
+          onChanged={announce}
+        />
       ) : null}
       {brains.pending ? (
         <Reauth

@@ -16,6 +16,7 @@ import {
 } from "./android/android-bridge.ts";
 import { BotsSection } from "./bots/BotsPanel";
 import { BrainsPanel } from "./brains/BrainsPanel";
+import { MemberBrainsPanel } from "./brains/MemberBrainsPanel";
 import { applyStoredChatFontSize } from "./chat/chat-font.ts";
 import { useHubDictationSync } from "./chat/dictation-preferences.ts";
 import { clearAllDrafts } from "./chat/drafts.ts";
@@ -458,8 +459,9 @@ function Root() {
                       owner={phase.owner}
                     />
                   ) : null,
-                  // SEC-60: API providers and Hub-wide brains are the owner's. A member signs
-                  // in to harness accounts of their own, which nobody else can see or use.
+                  // SEC-60: Hub-wide roles (Approval/Computer Use/Backup/Capabilities) stay with
+                  // the Hub owner. Every user manages their own harness accounts, own API brains,
+                  // brain shares/spend, and sees brains shared with them.
                   brains: phase.client ? (
                     <>
                       <BrainsPanel

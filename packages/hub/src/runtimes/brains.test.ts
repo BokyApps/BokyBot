@@ -153,15 +153,34 @@ test("brain.list lists each ready harness with its own models and levels, a harn
   expect(h.modelReads()).toBe(1);
 });
 
-test("a member's brain list never holds the Hub owner's harness account, and the Hub default's methods are gone (OB-89)", async () => {
-  const h = setup([ready("claude-code")]);
+test("a member never sees the owner's harness accounts unless explicitly shared, and the Hub default's methods are gone (OB-89)", async () => {
+  const h = setup([ready("claude-code", { account: "me@example.com" })]);
   h.storage.runtimeSettings.setEnabled("claude-code", true);
-  const harnesses = async (userId: UserId) =>
-    (await h.call("brain.list", {}, userId)).brains.filter((b) =>
-      b.id.startsWith("harness:"),
+  const harnesses = async (userId: UserId = h.member.user.id) =>
+    (await h.call("brain.list", {}, userId)).brains.filter(
+      (b) => b.ref.kind === "harness",
     );
   expect(await harnesses(h.owner.user.id)).toHaveLength(1);
   expect(await harnesses(h.member.user.id)).toEqual([]);
+  h.storage.brainShares.upsert(h.owner.user.id, {
+    brainId: "harness:claude-code:default",
+    targetKind: "user",
+    targetUserId: h.member.user.id,
+    allowedModels: null,
+    dailyLimitUsd: null,
+    monthlyLimitUsd: null,
+    tosRiskAckAt: 1,
+    at: 1,
+  });
+  const [lent, ...rest] = await harnesses(h.member.user.id);
+  expect(rest).toEqual([]);
+  expect(lent).toMatchObject({
+    id: "harness:claude-code:default",
+    ready: false,
+    models: [],
+    sharedBy: { ownerName: "owner" },
+  });
+  expect(JSON.stringify(lent)).not.toContain("me@example.com");
   for (const method of ["brain.default.get", "brain.default.set"]) {
     expect(Object.keys(ClientToHub)).not.toContain(method);
     await expect(h.call(method as never, {})).rejects.toThrow(`no ${method}`);

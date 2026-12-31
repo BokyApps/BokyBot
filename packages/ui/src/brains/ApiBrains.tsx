@@ -11,6 +11,7 @@
 import {
   type BotBrain,
   capabilitySelectionSource,
+  classifyProviderTosRisk,
   ErrorCode,
   isApprovalChatModel,
   type ModelFilter,
@@ -25,6 +26,7 @@ import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
 import type { BrainSettings } from "./BrainCards.tsx";
 import { apiModelOf } from "./BrainPicker";
+import type { ShareableBrain } from "./BrainShareModal.tsx";
 import { BrainUsage, brainUsers } from "./BrainUsage";
 import {
   ApprovalModelPicker,
@@ -101,10 +103,12 @@ export function ApiBrainCard({
   onChanged,
   onApproval,
   onComputerUse,
+  onShare,
 }: {
   client: ProvidersClient;
   api: AuthApi;
   totp: boolean;
+  /** The caller owns the Hub: only they set Hub-wide roles like the Approval brain. */
   owner: boolean;
   provider: ProviderView;
   brains: BrainSettings;
@@ -119,6 +123,8 @@ export function ApiBrainCard({
   onApproval?: (brain: BotBrain | null) => void;
   /** The Hub's Computer Use brain after this card changed it, so every card's badge follows. */
   onComputerUse?: (brain: BotBrain | null) => void;
+  /** Opens the page's share dialog on this brain. */
+  onShare?: (brain: ShareableBrain) => void;
 }) {
   const [busy, setBusy] = useState<string>();
   const [message, setMessage] = useState<string>();
@@ -329,7 +335,7 @@ export function ApiBrainCard({
           </p>
         ) : null}
         {note ? <p className="text-xs text-muted">{note}</p> : null}
-        {p.enabled && enabled.length > 0 && tested !== false ? (
+        {owner && p.enabled && enabled.length > 0 && tested !== false ? (
           <div className="flex min-w-0 flex-col gap-1.5">
             <div className="flex flex-wrap items-end gap-2">
               <label className="flex min-w-0 max-w-full flex-col gap-1">
@@ -498,12 +504,32 @@ export function ApiBrainCard({
           </p>
         ) : null}
         <div className="flex flex-wrap items-center gap-2">
-          <SwarmToggle
-            active={p.allowSwarm === true}
-            className={button}
-            disabled={busy !== undefined}
-            onToggle={() => setSwarm(p.allowSwarm !== true)}
-          />
+          {owner ? (
+            <SwarmToggle
+              active={p.allowSwarm === true}
+              className={button}
+              disabled={busy !== undefined}
+              onToggle={() => setSwarm(p.allowSwarm !== true)}
+            />
+          ) : null}
+          {p.mine && onShare ? (
+            <button
+              type="button"
+              className={button}
+              aria-label={`Share ${p.name}`}
+              disabled={busy !== undefined}
+              onClick={() =>
+                onShare({
+                  ref: { kind: "api", providerId: p.id },
+                  label: p.name,
+                  models: enabled,
+                  risk: classifyProviderTosRisk(p),
+                })
+              }
+            >
+              Share brain
+            </button>
+          ) : null}
           {p.mine ? (
             <button
               type="button"
@@ -580,7 +606,7 @@ export function ApiBrainCard({
             </button>
           </div>
         ) : null}
-        {owner ? (
+        {p.mine ? (
           <ProviderModels
             provider={{ ...p, models: merged }}
             open={false}
@@ -625,9 +651,14 @@ export function ApiBrainCard({
                     currentPresets,
                   ] = await Promise.all([
                     client.botList(),
-                    client.request?.("brain.approval.get", {}),
-                    client.request?.("brain.computerUse.get", {}),
-                    client.capabilityList?.(),
+                    // Hub-wide roles are the Hub owner's, and never use a member's brain.
+                    owner
+                      ? client.request?.("brain.approval.get", {})
+                      : undefined,
+                    owner
+                      ? client.request?.("brain.computerUse.get", {})
+                      : undefined,
+                    owner ? client.capabilityList?.() : undefined,
                     client.request?.("modelPreset.list", {}),
                   ]);
                   const refs = new Map(
@@ -780,7 +811,8 @@ export function ApiBrainAdd({
           Cancel
         </button>
       </div>
-      {offeredRead.failed || offered === undefined || offered.length > 0 ? (
+      {owner &&
+      (offeredRead.failed || offered === undefined || offered.length > 0) ? (
         <div className="flex flex-col gap-2">
           <h4 className="text-sm font-semibold">Sign in</h4>
           {offeredRead.failed ? (

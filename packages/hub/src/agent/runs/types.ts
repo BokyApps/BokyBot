@@ -54,6 +54,7 @@ import type {
   AudioInputCapability,
   LlmMessage,
   LlmProvider,
+  SharedBrainUse,
 } from "../../providers/index.ts";
 import type { Quarantine } from "../../quarantine/index.ts";
 import type { RuntimeRegistry } from "../../runtimes/index.ts";
@@ -137,6 +138,8 @@ export interface ResolvedModel {
   providerName?: string;
   reasoningEffort?: ReasoningEffort;
   audioInput?: AudioInputCapability;
+  /** Set when someone else shares this brain with the user. */
+  sharedBrain?: SharedBrainUse;
   fallbacks?: () => readonly ResolvedModel[];
 }
 

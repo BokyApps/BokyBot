@@ -287,17 +287,16 @@ export function buildQuickBrainOptions(
   currentEffort?: ReasoningEffort | undefined,
 ): QuickBrainOption[] {
   const options: QuickBrainOption[] = [];
+  /** The current level when the model takes it, else its middle one. */
+  const effortFor = (levels: readonly string[]): ReasoningEffort | undefined =>
+    currentEffort && levels.includes(currentEffort)
+      ? currentEffort
+      : (levels[Math.floor(levels.length / 2)] as ReasoningEffort | undefined);
   for (const b of brains) {
     if (!b.ready || b.ref.kind !== "harness") continue;
     if (b.models && b.models.length > 0) {
       for (const m of b.models) {
-        const supported = m.reasoning ?? [];
-        const effort =
-          currentEffort && supported.includes(currentEffort)
-            ? currentEffort
-            : (supported[Math.floor(supported.length / 2)] as
-                | ReasoningEffort
-                | undefined);
+        const effort = effortFor(m.reasoning ?? []);
         options.push({
           id: `${b.id}:${m.id}`,
           label: `${m.label ?? m.id}`,
@@ -324,6 +323,24 @@ export function buildQuickBrainOptions(
       });
     }
   }
+  for (const b of brains) {
+    if (!b.ready || b.ref.kind !== "api" || !b.sharedBy) continue;
+    for (const m of b.models.slice(0, 12)) {
+      const effort = effortFor(m.reasoning);
+      options.push({
+        id: `${b.id}:${m.id}`,
+        label: m.label ?? m.id,
+        subtitle: `${b.label} – from ${b.sharedBy.ownerName}`,
+        ...(m.pricing ? { pricing: m.pricing } : {}),
+        brain: {
+          kind: "api",
+          providerId: b.ref.providerId,
+          model: m.id,
+          ...(effort ? { reasoning: effort } : {}),
+        },
+      });
+    }
+  }
   for (const p of providers) {
     if (!p.enabled) continue;
     const available = enabledModels(p.models, p.modelFilter);
@@ -335,13 +352,7 @@ export function buildQuickBrainOptions(
             ? []
             : undefined;
       const effort =
-        modelEfforts === undefined
-          ? currentEffort
-          : currentEffort && modelEfforts.includes(currentEffort)
-            ? currentEffort
-            : (modelEfforts[Math.floor(modelEfforts.length / 2)] as
-                | ReasoningEffort
-                | undefined);
+        modelEfforts === undefined ? currentEffort : effortFor(modelEfforts);
       const pricing =
         p.auth === "oauth" || p.subscription !== undefined
           ? undefined

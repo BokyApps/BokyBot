@@ -1108,7 +1108,15 @@ const NO_TARGET: Record<string, string> = {
   "runtime.login.cancel":
     "owner-only cancel; role and recent sign-in tested in runtimes.test",
   "brain.list":
-    "owner-only list of the owner's own brains (DF-57); member refusal tested in brains.test",
+    "the caller's own brains and those shared with them (DF-57); a member's view is tested in brains.test and brain-shares.test",
+  "brain.share.list":
+    "the caller's own grants; another owner's are unreadable, tested in brain-shares.test",
+  "brain.share.upsert":
+    "shares only the caller's own brains; someone else's reads as missing, tested in brain-shares.test",
+  "brain.share.remove":
+    "removes only the caller's own grants; a stolen id removes nothing, tested in brain-shares.test",
+  "brain.spend.summary":
+    "the caller's own brains and own budget; tested in brain-shares.test",
   "brain.approval.get":
     "Hub-wide owner-only setting (OB-88); refused for non-owners, tested below and in brains.test",
   "brain.approval.set":
@@ -1132,7 +1140,7 @@ const NO_TARGET: Record<string, string> = {
   "embed.xPost":
     "a public X post by URL, no user-owned target; the card's attachments are stored for the caller and another user's ids are unreadable, tested in x-embeds.test (OB-80)",
   "provider.add":
-    "owner only (SEC-60), member refused in providers.test; smuggled fields there too",
+    "creates the caller's own private provider; smuggled fields and a member's limits in providers.test",
   "modelPreset.add":
     "creates the caller's own named model; owner-only sharing is in model-presets.test",
   "model.trust.set":
@@ -1144,7 +1152,8 @@ const NO_TARGET: Record<string, string> = {
     "owner only (SEC-60, providers.test); a stolen id looks unknown (subscription.test)",
   "bot.starters.create":
     "Owner-only initial setup; no target id. Abuse cases in starter-bots.test.ts.",
-  "bot.create": "creates the caller's own bot; owner-only, tested below",
+  "bot.create":
+    "creates the caller's own bot; a member's limits are tested below",
   "device.lookup":
     "a join code is the capability itself; guessing is tested below",
   "device.approve": "binds a join to the caller; guessing is tested below",
@@ -1625,7 +1634,7 @@ describe("SEC-20: every client method refuses another user's objects, on the ass
 });
 
 describe("SEC-20: a member can't make themselves the owner", () => {
-  test("over the socket: no shared bot, no shared provider, no budget, and the owner's usage stays private", async () => {
+  test("over the socket: no hub-owner privileges, no budget changes, and the owner's usage stays private", async () => {
     const h = await hub();
     const m = h.memberPeer.peer;
     const mine = seedOwned(
@@ -1643,7 +1652,7 @@ describe("SEC-20: a member can't make themselves the owner", () => {
           sharedWith: [h.ownerPeer.userId],
         },
       ],
-      ["provider.update", { providerId: mine.provider.id, shared: true }],
+      ["provider.update", { providerId: mine.provider.id, allowPrivateHost: true }],
       [
         "usage.setBudget",
         { targetUserId: h.memberPeer.userId, dailyTokens: null },
@@ -1664,6 +1673,12 @@ describe("SEC-20: a member can't make themselves the owner", () => {
       },
     });
     expect(JSON.stringify(own)).not.toContain('"primary":true');
+    // `shared` was retired: a member's provider stays theirs whatever they send.
+    const update = await m.callRaw("provider.update", {
+      providerId: mine.provider.id,
+      shared: true,
+    });
+    expect(update.kind).toBe("result");
     expect(
       h.assembled.storage.providers.get(h.memberPeer.userId, mine.provider.id)
         ?.scope,

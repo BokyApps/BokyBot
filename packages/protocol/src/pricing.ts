@@ -19,6 +19,8 @@ export const ModelPricing = z.object({
   input: TokenPriceRate,
   output: TokenPriceRate,
   cached: TokenPriceRate.optional(),
+  /** Writing to the prompt cache, where the provider bills it apart from input. */
+  cacheWrite: TokenPriceRate.optional(),
 });
 export type ModelPricing = z.infer<typeof ModelPricing>;
 

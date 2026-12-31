@@ -5,8 +5,7 @@
  * Avatar) and one Save.
  *
  * Everyone manages their own bots. A bot someone else shares is a read-only card, used from
- * Chat. Sharing a bot and choosing its skills stay with the Hub owner, so a member's config
- * leaves those out and a member's save never sends them.
+ * Chat. Sharing a bot and choosing its skills stay gated appropriately per owner.
  *
  * The security logic lives in `BotConfig`: the access confirmation before a widening and the
  * sharing fieldset (OB-96 removed SB-11's untrusted-model tick). Widening
@@ -87,7 +86,7 @@ export interface BotsPanelProps {
   api: AuthApi;
   /** Whether the user has TOTP on, for the re-auth prompt. */
   totp?: boolean;
-  /** Whether the caller is the Hub owner: the only one who may share bots and pick skills. */
+  /** Whether the caller is the Hub owner. */
   owner: boolean;
   /** The signed-in user, who may create bots and edit or delete their own. */
   userId?: UserId | undefined;
@@ -434,7 +433,7 @@ export function BotsPanel({
               : { initialOpenSections })}
             onCancel={editor.close}
             onSave={save}
-            onDelete={(b) => void remove(b)}
+            onDelete={(b: Bot) => void remove(b)}
             deleting={busy === `delete:${editing}`}
           />
         </div>

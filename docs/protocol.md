@@ -661,10 +661,10 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `provider.list` | request | `{}` → `{ providers: ProviderView[] }`: only the caller's own (≤256; D-06) |
 | `reasoning.default.get` | request | `{}` → `{ effort: "none" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max" \| null }` (D-09): the Hub-wide reasoning default; null leaves the provider default unchanged |
 | `reasoning.default.set` | request | `{ effort }` → `{ effort }`: owner only; persists the Hub-wide default; null restores the provider default |
-| `provider.add` | request | `{ name, kind: "openai-compatible" \| "anthropic", baseUrl?, apiKey?, apiKeyRef?, allowPrivateHost = false }` → `{ provider }`. `baseUrl` is required for `openai-compatible`; `anthropic` defaults to `https://api.anthropic.com/v1` and needs a key. `apiKeyRef` (H-19, instead of `apiKey`): `env:NAME` or `bao:path#field`, a key kept outside the Hub. Hub owner only (SEC-60; Forbidden for a member) |
-| `provider.update` | request | `{ providerId, name?, enabled?, apiKey? }` → `{ provider }`. Hub owner only (Forbidden for a member, before any lookup); NotFound for an id the owner doesn't hold. Provider sharing is removed (D-06) |
-| `provider.remove` | request | `{ providerId }` → `{ removed }`. Hub owner only (Forbidden for a member, before any lookup); also deletes the key |
-| `provider.test` | request | `{ providerId, chatModel? }` → `{ ok, models, error?, chat?: { ok, latencyMs, error? } }`. Hub owner only (Forbidden for a member, before any lookup) |
+| `provider.add` | request | `{ name, kind: "openai-compatible" \| "anthropic", baseUrl?, apiKey?, apiKeyRef?, allowPrivateHost = false }` → `{ provider }`. `baseUrl` is required for `openai-compatible`; `anthropic` defaults to `https://api.anthropic.com/v1` and needs a key. `apiKeyRef` (H-19, instead of `apiKey`): `env:NAME` or `bao:path#field`, a key kept outside the Hub (Hub owner only). Anyone adds providers of their own; a member's is always on a public address |
+| `provider.update` | request | `{ providerId, name?, enabled?, apiKey? }` → `{ provider }`. The caller's own provider only; NotFound for any other id. To let someone else use it, share the brain (`brain.share.upsert`) |
+| `provider.remove` | request | `{ providerId }` → `{ removed }`. The caller's own provider only (`removed: false` for any other id); also deletes the key and every share of that brain |
+| `provider.test` | request | `{ providerId, chatModel? }` → `{ ok, models, error?, chat?: { ok, latencyMs, error? } }`. The caller's own provider only; NotFound for any other id |
 | `provider.subscriptions` | request | `{}` → `{ subscriptions: [{ subscription, label, availability: "available" \| "disabled" }] }` (H-17). `not_configured` is no longer returned: each subscription signs in with the provider's own CLI client |
 | `provider.signIn` | request | `{ subscription: "xai" \| "openai", name }` → `{ signInId, userCode, verificationUri, verificationUriComplete?, expiresAt, intervalMs }`. Hub owner only (Forbidden for a member). Forbidden when not available; RateLimited at 3 pending per user |
 | `provider.signInPoll` | request | `{ signInId }` → `{ status: "pending" \| "denied" \| "expired" }`, `{ status: "failed", error }` or `{ status: "ok", provider }`. Hub owner only (Forbidden for a member). NotFound for an unknown, finished or someone else's id |
@@ -678,7 +678,7 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `bot.setModel` | request | `{ botId, model: { providerId, model }, acceptUntrustedModel? }` → `{ bot }`. Bot owner only. Clears any named model, since an inline model replaces it. A model change stores a `brain` divider in the caller's conversations with the bot (OB-62). `acceptUntrustedModel` is deprecated and ignored (OB-96: any model the owner adds is trusted) |
 | `bot.list` | request | `{}` → `{ bots: Bot[], primaryBotId? }`: the caller's own bots, then bots other users share; never archived ones (H-20). Then sorted by the caller's `bot.reorder` order, when they set one (OB-86). `primaryBotId` is the caller's own Boss: the bot flagged `primary` (D-03), never matched by name |
 | `bot.starters.create` | request | `{ bots: [{ preset, model?, brain?, avatar? }] }` → `{ bots, primaryBotId }` (W-03): owner only, first-run setup in one transaction. Boss is required and becomes primary; preset ids must be known and unique (1–16 picks). Each pick carries its own brain (OB-89: there is no Hub default brain): `brain` is checked exactly as `bot.create`'s (a ready harness account, `invalid_params` otherwise; a harness that is off is turned on, which needs step-up (an active signed-in session); an `api` brain names a provider and one of its models), and `model` must be usable by the caller. A pick with neither is `invalid_params` (`brain: choose a brain for each bot`). `avatar` (D-05) is a preset key as in `bot.create`; absent, the preset's own avatar. All bots start personal and sandboxed; suggested skills grant nothing. A durable receipt makes retries return the original result, including after reconnect/restart; existing bots without a receipt give Conflict. |
-| `bot.create` | request | `{ name, avatar? ("preset:<slug>": "preset:boss", or the pixel builder's "preset:px1-<base36>"), instructions?, personality?, model?, modelPresetId?, brain?, backupBrain?, tools?, skills?, allowedDevices? ("all" or device ids), visibility?, sharedWith? (user ids), ownerCanRead?, sharedMemory?, safetyPreset? ("cautious" \| "balanced" \| "full_access") }` → `{ bot, warnings? }`: a new bot owned by the caller, any enabled user. It starts `sandboxed` and `personal`. Only the Hub owner may share one (Forbidden for a member), turn a harness on with it, or give it a capability source other than their own provider or a built-in. Omitted lists start empty (no tools, no devices). `personality` is the bot's voice and tone (≤4000 characters, appended after its instructions), and may hold tab and newlines only. `backupBrain` is the brain a run moves to when the main brain is unavailable (failover lands in OB-43): validated exactly like `brain`, and refused when it equals the main brain. `sharedWith` names the chosen enabled users; each gets a separate conversation if they have none (`conversation.created`). Empty revokes all grants; `visibility` alone never grants access. InvalidParams names the field for an unknown tool or skill or a device the caller can't reach, or a named model they can't use; NotFound for a provider they can't use; Conflict past 64 bots |
+| `bot.create` | request | `{ name, avatar? ("preset:<slug>": "preset:boss", or the pixel builder's "preset:px1-<base36>"), instructions?, personality?, model?, modelPresetId?, brain?, backupBrain?, tools?, skills?, allowedDevices? ("all" or device ids), visibility?, sharedWith? (user ids), sharedDevices? (device ids or null), ownerCanRead?, sharedMemory?, safetyPreset? ("cautious" \| "balanced" \| "full_access") }` → `{ bot, warnings? }`: a new bot owned by the caller, any enabled user. It starts `sandboxed` and `personal`. Any bot owner may use their own API providers, shared API brains, or their own isolated harness accounts, and share their own non-host bots with chosen enabled Hub users. Omitted lists start empty (no tools, no devices). `personality` is the bot's voice and tone (≤4000 characters, appended after its instructions), and may hold tab and newlines only. `backupBrain` is the brain a run moves to when the main brain is unavailable (failover lands in OB-43): validated exactly like `brain`, and refused when it equals the main brain. `sharedWith` names the chosen enabled users; each gets a separate conversation if they have none (`conversation.created`). Empty revokes all grants; `visibility` alone never grants access. InvalidParams names the field for an unknown tool or skill or a device the caller can't reach, or a named model they can't use; NotFound for a provider they can't use; Conflict past 64 bots |
 | `bot.update` | request | `{ botId, …any bot.create field }` → `{ bot, warnings? }`: changes the caller's own bot, with `bot.create`'s rules (NotFound for anyone else's, a shared one included). Omitted fields stay. Only names the change adds are checked, so a bot keeps a tool, skill or device it already lists. `personality` follows the same rule as `instructions`; `backupBrain: null` clears the backup brain. Turning it `shared` opens a conversation for each member who has none with it. `safetyPreset: null` clears the preset, leaving each device's own policy alone. A change to the bot's brain (runtime/harness, account, provider, `model`, `modelPresetId` or `reasoningEffort`) stores a `brain` divider in each of the caller's non-archived conversations with it that has a message, sent as a `message.created` (OB-62). NotFound for an unknown or archived bot |
 | `bot.delete` | request | `{ botId }` → `{ deleted }`: the caller's own bot only (false for anyone else's). Deletes the bot and every chat led by it, for every user, in one operation (OB-66): each chat gets `conversation.deleted` on its own owner's stream, a group where the bot was only a participant keeps its chat and loses the bot from its participants (`conversation.updated`), its routines, memory rows and runs go with it, and every user whose list held it gets `bot.deleted` so `bot.list` is read again. A user left with no conversation gets one with the oldest bot they can still see. Audit rows stay (INV-20). False for an unknown or archived bot; Conflict for the caller's `primary` bot (Boss is required, D-03; it can still be renamed and re-avatared) |
 | `bot.reorder` | request | `{ botIds }` → `{ botIds }`: the caller's own order for their bot list, top first (OB-86). Any signed-in user, for the bots `bot.list` shows them; an id they can't see, or a repeat, is dropped rather than refused, and the result is the order as stored. Per user: a shared bot sits wherever each person put it. `bot.list` then lists in that order, and a bot it doesn't name keeps its default place after the named ones. A deleted bot leaves the order with it |
@@ -738,6 +738,10 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `task.run` | request | `{ taskId, prompt? }` → `{ task }`: stops any active run on the thread, clears `scheduledAt`, marks `working`, and immediately starts a fresh background run with `prompt` (or the task's stored prompt). Emits `task.updated` |
 | `task.delete` | request | `{ taskId }` → `{ ok: true, taskId }`: cancels any active run on the thread, deletes its conversation (and task row via cascade), and emits `task.deleted` |
 | `brain.swarm.set` | request | `{ brain: BrainRef, allowSwarm: boolean }` → `{ brain, allowSwarm }`: toggles per-brain background swarm mode (owner only; step-up: an active signed-in session, either direction) and writes a `brain.swarm` audit record |
+| `brain.share.list` | request | `{ brain?: BrainRef }` → `{ shares: BrainShareView[], recipients: [{ userId, displayName }] }`: the grants on the caller's own brains, and who they can share with |
+| `brain.share.upsert` | request | `{ brain, targetKind: "user" \| "all_members", targetUserId?, allowedModels = null, dailyLimitUsd = null, monthlyLimitUsd = null, confirmTosRisk? }` → `{ share }`: shares one of the caller's own brains, or changes that grant (step-up: an active signed-in session). NotFound for anyone else's brain; Conflict with `TosBanRiskErrorData` (`trigger: "share_brain"`) for a personal subscription until `confirmTosRisk: true` |
+| `brain.share.remove` | request | `{ shareId }` → `{ removed }`: takes back the caller's own grant, from the recipient's next model call |
+| `brain.spend.summary` | request | `{ brain?: BrainRef }` → `{ owned, received }`: spend per recipient on the caller's brains (day, month, total, tokens, runs, caps), and the caller's own budget on brains shared with them |
 | `hub.status` | request | `{}` → `{ startedAt, lastBeatAt, intervalMs, downtime }`: the Hub's own liveness (H-85). `lastBeatAt` moves every minute; `startedAt` is this boot's first beat. `downtime` is `{ from, to, ms }` for the gap before this boot, or null when there was none or it was shorter than two intervals. The screen shows the gap, never a guess |
 | `event` | notification (Hub → client) | one `Event` |
 | `ping` | request (both ways) | `{ t? }` → `{ t }` |
@@ -936,14 +940,14 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
   may resolve privately behind a proxy or a local mirror and only the owner may confirm that (BUG-03).
 - **Providers (H-16).** `apiKey` is the only secret a client ever sends after auth, and it is inbound only:
   the Hub puts it in the vault, and no result carries it, its vault ref or the owner's user id
-  (`ProviderView` has `mine` and `hasKey` instead). In V1 only the Hub owner manages providers (SEC-60): a
-  member's `provider.add`, `update`, `remove`, `test`, `signIn` and `signInPoll` answer `Forbidden` before
-  any lookup, so the answer is the same for a real or made-up id. Providers are never shared (D-06).
+  (`ProviderView` has `mine` and `hasKey` instead). Everyone manages their own providers and nobody else's
+  (SEC-60): another user's id reads exactly like a made-up one. `signIn`, `signInPoll` and `apiKeyRef` are
+  the Hub owner's, and answer `Forbidden` to a member. A provider row is never shared (D-06); a brain on it
+  can be (see "Shared brains").
   `provider.list` and direct proxy resolution expose only the caller's own providers.
   `shared` and `acknowledgeSubscriptionSharing` are no longer RPC fields; an old client
   sending them cannot grant access. The retired wire `scope` always reads `"user"` and grants nothing;
-  migration 58 removes its storage column and audits each former provider share. A member's provider added before SEC-60 still lists and runs, but only the owner can now manage
-  any. Someone else's unshared provider answers `NotFound`, exactly like a missing one. A base URL on
+  migration 58 removes its storage column and audits each former provider share. A base URL on
   a loopback or private address needs `allowPrivateHost`; link-local and metadata addresses are always
   refused, and any other private refusal carries `{ reason: "private_host" }` in the error `data`, so the UI
   can point at the toggle (BUG-03). The `198.18.0.0/15` fake-IP range a proxy hands out (Clash, sing-box TUN
@@ -1220,7 +1224,7 @@ Defined in `domain.ts` (P-02): `User`, `Device` (+ `DeviceInfo`, `DevicePolicy`)
   `sandboxed` and marks it `sandboxMigrated`, which the bot editor shows once until the owner saves a mode
   (SB-08). This is the bot's own setting; a run's *effective* mode is the most restrictive of it, the node's
   `maxSandboxMode` ceiling and sharing (INV-26), resolved at dispatch (SB-03).
-  `bot.create`/`bot.update` take it as `BotFields.sandbox` (owner only, like every bot field; not part of a bot
+  `bot.create`/`bot.update` take it as `BotFields.sandbox` (a member's bot is always `sandboxed`; not part of a bot
   bundle, so an import is always `sandboxed`). A widening (`sandboxed` < `scoped` < `host`, a new folder, `ro`
   to `rw`) answers `ReauthRequired` from an ended session, and sets back to `ask` each risk an "always"
   approval on the bot's runs had made `auto` (audited as `policy.changed`, `via: "bot.sandbox"`). `host` on a
@@ -2059,8 +2063,25 @@ the scan as `harness:<runtimeId>:<accountId>`, with `ready` false and a `reason`
 harness's own models and their reasoning levels (`RuntimeAdapter.models()`,
 cached for 5 minutes); then each enabled provider as `api:<providerId>`, with
 the models the owner enabled (DF-29) and their DF-21 effort levels, not ready
-until tested. Labels are names and
+until tested; then the brains shared with the caller, each with `sharedBy`
+(the owner's name and the caller's budget). Labels are names and
 the account's email, never a credential.
+
+**Shared brains.** Anyone can lend a brain they own, without its key, to one user or
+to all members (`brain_shares`). A grant to a person wins over the one for all
+members. The Hub checks the grant when it lists models, when a bot is saved, and
+again before every model call, so narrowing or removing it takes effect at once.
+A lent brain works only on the recipient's own private bots, and answers only them.
+`allowedModels` narrows it to some of the models the owner has turned on.
+`dailyLimitUsd` and `monthlyLimitUsd` cap each recipient per UTC day and month:
+every call is priced into `brain_spend_ledger`, one row per run, and the next call is
+refused with `brain_spend_cap_exceeded` once the recorded spend reaches a cap. Calls
+already running still finish and are paid for, so spend can end slightly over a cap.
+A capped grant refuses a model with no known price (`brain_price_unknown`).
+A personal subscription (a harness sign-in, a ChatGPT or Grok sign-in, OpenCode Go) has
+no price per token, so no caps, and is shared only after the owner accepts the
+account-ban risk; that is kept on the grant and audited. A shared harness is
+listed for its recipient but isn't ready: it can't run their bots yet.
 
 **No Hub default brain (OB-89, `protocol!:`).** `brain.default.get` and
 `brain.default.set` are gone (`method_not_found`), with `brain.list`'s `default`
