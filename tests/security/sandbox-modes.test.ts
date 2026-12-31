@@ -190,14 +190,31 @@ function setup() {
 describe("who may set a sandbox", () => {
   test("a member can't set any bot's sandbox, the owner's or their own, and each stays sandboxed", async () => {
     const h = setup();
-    for (const botId of [h.botId, h.bob.bot.id]) {
-      const err = await h.failure(
+    const otherErr = await h.failure(
+      h.call(h.bob.user.id, "bot.update", {
+        botId: h.botId,
+        sandbox: { mode: "host" },
+      }),
+    );
+    expect(otherErr.code).toBe(ErrorCode.NotFound);
+    for (const sandbox of [
+      { mode: "host" as const },
+      h.scoped("/srv/projects", true, h.bob.device.id),
+    ]) {
+      const updateErr = await h.failure(
         h.call(h.bob.user.id, "bot.update", {
-          botId,
-          sandbox: { mode: "host" },
+          botId: h.bob.bot.id,
+          sandbox,
         }),
       );
-      expect(err.code).toBe(ErrorCode.Forbidden);
+      expect(updateErr.code).toBe(ErrorCode.Forbidden);
+      const createErr = await h.failure(
+        h.call(h.bob.user.id, "bot.create", {
+          name: "MemberWide",
+          sandbox,
+        }),
+      );
+      expect(createErr.code).toBe(ErrorCode.Forbidden);
     }
     expect(h.sandboxOf()).toEqual({ mode: "sandboxed" });
     expect(h.storage.bots.get(h.bob.user.id, h.bob.bot.id)?.sandbox).toEqual({
@@ -740,7 +757,10 @@ describe("the effective mode at dispatch (SB-03, INV-26)", () => {
       expect.objectContaining({
         kind: "tool.call",
         tool: "shell",
-        detail: { sandboxMode: "sandboxed", sandboxReason: "not_device_owner" },
+        detail: expect.objectContaining({
+          sandboxMode: "sandboxed",
+          sandboxReason: "not_device_owner",
+        }),
       }),
     );
   });
@@ -757,7 +777,10 @@ describe("the effective mode at dispatch (SB-03, INV-26)", () => {
     expect(h.audit()).toContainEqual(
       expect.objectContaining({
         kind: "tool.call",
-        detail: { sandboxMode: "sandboxed", sandboxReason: "shared_bot" },
+        detail: expect.objectContaining({
+          sandboxMode: "sandboxed",
+          sandboxReason: "shared_bot",
+        }),
       }),
     );
   });

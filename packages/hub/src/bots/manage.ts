@@ -572,6 +572,14 @@ export function createBotManager(options: BotManagerOptions): {
         });
         if (refused) throw invalid(`sandbox: ${refused}`);
       }
+      // SB-02 / multi-user: a member's bot is always sandboxed; only the Hub owner may
+      // widen a bot to scoped folders or host access.
+      if (!options.isOwner(userId) && f.sandbox.mode !== "sandboxed") {
+        throw new RpcError(
+          ErrorCode.Forbidden,
+          "sandbox: only the Hub owner can give a bot more access",
+        );
+      }
     }
     if (f.ownerCanRead === true && !willShare) {
       throw invalid("ownerCanRead: only on a shared bot");

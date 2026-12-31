@@ -803,4 +803,45 @@ describe("S3: any bot owner can share their own bot", () => {
       .find((r) => r.tool === "files_write");
     expect(refused?.status).toBe("actor_wiki_exfil_blocked");
   });
+
+  test("recipientBotView hides unshared owner device IDs and scoped paths from bot.list", async () => {
+    const h = setup([done]);
+    const teacher = h.teacher.user.id;
+    const colleague = h.colleague.user.id;
+    const privatePath = "/srv/teacher-private";
+    h.storage.bots.update(teacher, h.pisnoka.id, {
+      sandbox: {
+        mode: "scoped",
+        paths: [
+          { device: h.school.id, path: SCHOOL_ROOT, ro: false },
+          { device: h.teacher.device.id, path: privatePath, ro: false },
+        ],
+      },
+    });
+    await h.rpc(teacher, "bot.update", {
+      botId: h.pisnoka.id,
+      allowedDevices: [h.school.id, h.teacher.device.id],
+      visibility: "shared",
+      sharedWith: [colleague],
+      sharedDevices: [h.school.id],
+    });
+    const list = (await h.rpc(colleague, "bot.list", {})) as {
+      bots: {
+        id: BotId;
+        allowedDevices: unknown;
+        sharedDevices?: unknown;
+        sandbox: unknown;
+      }[];
+    };
+    const shared = list.bots.find((b) => b.id === h.pisnoka.id);
+    expect(shared).toBeDefined();
+    expect(shared?.allowedDevices).toEqual([h.school.id]);
+    expect(shared?.sharedDevices).toEqual([h.school.id]);
+    expect(shared?.sandbox).toEqual({
+      mode: "scoped",
+      paths: [{ device: h.school.id, path: SCHOOL_ROOT, ro: false }],
+    });
+    expect(JSON.stringify(shared)).not.toContain(h.teacher.device.id);
+    expect(JSON.stringify(shared)).not.toContain(privatePath);
+  });
 });

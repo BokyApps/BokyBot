@@ -9,6 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { HarnessView } from "@bokybot/protocol";
@@ -30,6 +31,8 @@ import {
 import {
   createAccountIsolation,
   ISOLATION_UNAVAILABLE,
+  isolatedSocketParent,
+  probeIsolation,
 } from "./account-isolation.ts";
 import { RuntimeRefused } from "./types.ts";
 
@@ -218,4 +221,89 @@ describe("process isolation", () => {
       RuntimeRefused,
     );
   });
+
+  const realBwrap = probeIsolation();
+  test.skipIf(!realBwrap)(
+    "real bubblewrap hides hub.db, vault.key, and owner accounts while allowing workspace writes and MCP Unix sockets",
+    async () => {
+      if (!realBwrap) return;
+      for (const procMode of [realBwrap.proc, "tmpfs"] as const) {
+        const root = realpathSync(mkdtempSync(join(homedir(), ".boky-bwrap-")));
+        const dataDir = join(root, "data");
+        const botDir = isolatedSocketParent(dataDir, "bot_member1");
+        const ws = join(botDir, "workspace");
+        const ownerDir = join(
+          dataDir,
+          "runtimes",
+          "codex",
+          "accounts",
+          "default",
+        );
+        mkdirSync(ws, { recursive: true });
+        mkdirSync(ownerDir, { recursive: true });
+        writeFileSync(join(dataDir, "hub.db"), "SECRET_DB");
+        writeFileSync(join(dataDir, "vault.key"), "SECRET_KEY");
+        writeFileSync(join(ownerDir, "auth.json"), "SECRET_OWNER");
+        await createAccountHome(dataDir, "codex", "a-bob");
+        const memberHome = accountDirs(dataDir, "codex", "a-bob").home;
+        writeFileSync(join(memberHome, "member.txt"), "MEMBER_OK");
+
+        const sockPath = join(botDir, "mcp.sock");
+        const srv = createServer((c) => {
+          c.write("HUB_MCP_PONG\n");
+          c.end();
+        });
+        await new Promise<void>((res) => srv.listen(sockPath, res));
+        try {
+          const isolation = createAccountIsolation({
+            dataDir,
+            restricted: (_id, accountId) => accountId !== "default",
+            probe: () => ({ path: realBwrap.path, proc: procMode }),
+          });
+          const env = { ...process.env, HOME: memberHome };
+          const script = [
+            'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+            'import { connect } from "node:net";',
+            `const db = existsSync(${JSON.stringify(join(dataDir, "hub.db"))});`,
+            `const key = existsSync(${JSON.stringify(join(dataDir, "vault.key"))});`,
+            `const owner = existsSync(${JSON.stringify(join(ownerDir, "auth.json"))});`,
+            `const mine = readFileSync(${JSON.stringify(join(memberHome, "member.txt"))}, "utf8");`,
+            `writeFileSync(${JSON.stringify(join(ws, "ok.txt"))}, "ok");`,
+            "let parentCode = 'writable';",
+            `try { writeFileSync(${JSON.stringify(join(botDir, "escape.txt"))}, "no"); } catch (e) { parentCode = e.code; }`,
+            `const sock = await new Promise((r) => { const s = connect(${JSON.stringify(sockPath)}); s.on("data", (d) => { r(d.toString().trim()); s.end(); }); s.on("error", (e) => r("ERR:" + e.code)); });`,
+            "console.log(JSON.stringify({ db, key, owner, mine, parentCode, sock }));",
+          ].join("\n");
+          const argv = isolation.wrap(
+            [process.execPath, "-e", script],
+            env,
+            ws,
+          );
+          const child = Bun.spawn(argv, {
+            env,
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const [out, err, code] = await Promise.all([
+            new Response(child.stdout).text(),
+            new Response(child.stderr).text(),
+            child.exited,
+          ]);
+          expect(err).toBe("");
+          expect(code).toBe(0);
+          expect(JSON.parse(out.trim())).toEqual({
+            db: false,
+            key: false,
+            owner: false,
+            mine: "MEMBER_OK",
+            parentCode: "EROFS",
+            sock: "HUB_MCP_PONG",
+          });
+        } finally {
+          srv.close();
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+    },
+  );
 });

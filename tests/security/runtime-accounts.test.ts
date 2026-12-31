@@ -98,6 +98,7 @@ function setup() {
     );
   }
   symlinkSync(process.execPath, join(bin, "bun"));
+  writeFileSync(join(bin, "bwrap"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const storage = openStorage({ dir: dataDir, now: () => T0 });
   cleanup.push(() => storage.close());
   const owner = seedTenant(storage, "owner", "owner");

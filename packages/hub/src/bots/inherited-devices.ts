@@ -144,6 +144,14 @@ export function recipientBotView<B extends InheritableBot>(
   bot: B,
 ): B {
   const reached = inheritedDeviceIds(devices, viewerId, bot);
+  const reachedSet = new Set<DeviceId>(reached);
+  const sandbox =
+    bot.sandbox.mode === "scoped"
+      ? {
+          mode: "scoped" as const,
+          paths: bot.sandbox.paths.filter((p) => reachedSet.has(p.device)),
+        }
+      : bot.sandbox;
   const {
     allowSubtaskModels: _m,
     allowOtherBrains: _b,
@@ -154,6 +162,8 @@ export function recipientBotView<B extends InheritableBot>(
   };
   return {
     ...(rest as B),
+    allowedDevices: reached,
+    sandbox,
     sharedWith: [],
     sharedDevices: reached.length > 0 ? reached : undefined,
   };

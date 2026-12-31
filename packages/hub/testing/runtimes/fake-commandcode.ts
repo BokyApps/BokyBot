@@ -116,7 +116,11 @@ for (const t of tools) {
       result: [{ type: "text", text: `ran ${t.name}` }],
     });
 }
-if (process.env.FAKE_CC_HANG) await new Promise(() => {});
+if (process.env.FAKE_CC_HANG) {
+  await new Promise(() => {
+    setInterval(() => {}, 60_000);
+  });
+}
 event({ type: "thinking_delta", delta: "thinking" });
 event({ type: "text_delta", delta: "pong" });
 event({

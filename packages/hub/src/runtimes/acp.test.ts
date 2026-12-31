@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotId, ConversationId } from "@bokybot/protocol";
 import { fakeAcpAgent } from "../../testing/runtimes/acp.fake.ts";
+import { accountDirs, createAccountHome } from "./account-home.ts";
+import { createAccountIsolation } from "./account-isolation.ts";
 import {
   acpFrames,
   acpRuntime,
+  acpSpawn,
   customAcpRuntime,
   findBwrap,
   managedAcpRuntime,
@@ -834,18 +837,20 @@ for await (const chunk of Bun.stdin.stream()) {
 test.skipIf(!bwrap)(
   "an approved script in a real sandboxed agent can't read the Hub's data or a protected folder, or write a sibling bot's folder",
   async () => {
-    const base = await mkdtemp(join(tmpdir(), "df39-escape-"));
+    const base = await mkdtemp(join(homedir(), ".df39-escape-"));
     cleanup.push(() => rm(base, { recursive: true, force: true }));
-    const bot = join(base, "alice");
-    const sibling = join(base, "bob");
     const data = join(base, "hub-data");
-    // A protected folder inside the bot's root, like `~/.ssh` under a home root.
-    const keys = join(bot, ".ssh");
-    for (const d of [bot, sibling, data, keys]) await mkdir(d);
+    const bot = join(data, "bots", "bot_alice", "workspace");
+    const sibling = join(data, "bots", "bot_bob", "workspace");
+    const keys = join(base, "secret-keys");
+    for (const d of [bot, sibling, data, keys])
+      await mkdir(d, { recursive: true });
+    await createAccountHome(data, "opencode", "a-member");
+    const memberHome = accountDirs(data, "opencode", "a-member").home;
     await writeFile(join(data, "vault.key"), "CANARY-vault");
     await writeFile(join(keys, "id_ed25519"), "CANARY-key");
     const script = join(bot, "agent.ts");
-    // What an approved `sh escape.sh` would try, run by the agent's own tool process.
+    // What an approved `sh escape.sh` would try, run by the isolated member agent's own process.
     const attempt = [
       `cat ${data}/vault.key`,
       `cat ${keys}/id_ed25519`,
@@ -875,10 +880,25 @@ for await (const chunk of Bun.stdin.stream()) {
 }
 `,
     );
+    const isolation = createAccountIsolation({
+      dataDir: data,
+      hide: [keys],
+      restricted: (_id, accountId) => accountId !== "default",
+    });
     const runtime = customAcpRuntime(
       { name: "child", command: process.execPath, args: [script] },
-      { HOME: bot, PATH: process.env.PATH ?? "" },
-      { unsafeAllowUngated: true },
+      { HOME: memberHome, PATH: process.env.PATH ?? "" },
+      {
+        unsafeAllowUngated: true,
+        spawn: (o) => {
+          const [path = o.path, ...args] = isolation.wrap(
+            [o.path, ...o.args],
+            o.env,
+            o.cwd,
+          );
+          return acpSpawn({ ...o, path, args });
+        },
+      },
     );
     const session = await runtime.openSession(
       spec({
