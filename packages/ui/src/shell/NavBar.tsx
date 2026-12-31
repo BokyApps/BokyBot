@@ -23,6 +23,7 @@ export function BarFooter({
   navBadges,
   auth,
   onOpenWiki,
+  onOpenRooms,
   onOpenRoutines,
   onOpenTasks,
   onOpenSettings,
@@ -48,6 +49,8 @@ export function BarFooter({
   auth?: ShellAuth | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
+  /** Multi-user Rooms; absent where Rooms is not offered (it then has no button). */
+  onOpenRooms?: (() => void) | undefined;
   onOpenRoutines: () => void;
   onOpenTasks: () => void;
   onOpenSettings: () => void;
@@ -82,7 +85,7 @@ export function BarFooter({
         />
       ) : null}
       <DesktopNodePrompt rail={rail} />
-      {phone && !showRoutines ? null : (
+      {phone && !showRoutines && !onOpenRooms ? null : (
         <div
           className={
             rail ? "flex flex-col items-center gap-1" : "flex flex-col gap-0.5"
@@ -104,6 +107,15 @@ export function BarFooter({
               }
             />
           )}
+          {onOpenRooms ? (
+            <BarButton
+              label="Rooms"
+              rail={rail}
+              active={activeTab === "rooms"}
+              onClick={onOpenRooms}
+              icon={<RoomsIcon />}
+            />
+          ) : null}
           {showRoutines ? (
             <BarButton
               label="Routines"
@@ -262,6 +274,27 @@ export function WikiIcon() {
     >
       <path d="M12 6.5C10.5 5 8.5 4.5 4 4.5v13c4.5 0 6.5.5 8 2 1.5-1.5 3.5-2 8-2v-13c-4.5 0-6.5.5-8 2z" />
       <path d="M12 6.5v13" />
+    </svg>
+  );
+}
+
+export function RoomsIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <circle cx="9" cy="8" r="3" />
+      <path d="M3 19c0-3 2.7-5 6-5s6 2 6 5" />
+      <path d="M16 5.2a3 3 0 0 1 0 5.6" />
+      <path d="M18 14.2c1.8.6 3 2.2 3 4.8" />
     </svg>
   );
 }

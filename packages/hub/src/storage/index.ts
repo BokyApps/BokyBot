@@ -103,6 +103,18 @@ export {
   type Repos,
   type Storage,
 } from "./repos.ts";
+export type {
+  NewRoom,
+  NewRoomMessage,
+  NewRoomTurn,
+  RoomPatch,
+  RoomsRepo,
+  StoredRoomBot,
+  StoredRoomMember,
+  StoredRoomMessage,
+  StoredRoomTurn,
+  TurnTransition,
+} from "./rooms.ts";
 export type { NewRun, RunPatch, RunsRepo } from "./runs.ts";
 export {
   type ErrorCategoryCount,

@@ -128,6 +128,7 @@ export function ChatTab({
   onOpenTasks,
   onOpenTask,
   onOpenWiki,
+  onOpenRooms,
 }: {
   initialTraceRunId: string | undefined;
   initialBots: readonly Bot[] | undefined;
@@ -160,6 +161,8 @@ export function ChatTab({
   onOpenTask?: ((taskId: TaskId) => void) | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
+  /** Multi-user Rooms: its button in the bar's foot. */
+  onOpenRooms?: (() => void) | undefined;
 }) {
   const client = useHubClient();
   const nav = useNav();
@@ -1255,6 +1258,7 @@ export function ChatTab({
             taskNeedsAttention={taskNeedsAttention}
             auth={auth}
             onOpenWiki={onOpenWiki}
+            onOpenRooms={onOpenRooms}
             onOpenRoutines={onOpenRoutines}
             onOpenTasks={onOpenTasks}
             onOpenSettings={onOpenSettings}

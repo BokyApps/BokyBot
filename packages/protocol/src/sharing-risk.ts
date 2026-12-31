@@ -250,6 +250,9 @@ export function classifyBotTosSharingRisk(
   return found;
 }
 
+/** Canonical short name for `classifyBotTosSharingRisk` (an empty array means metered API only). */
+export const classifyBotTosRisk = classifyBotTosSharingRisk;
+
 /** True when a bot is shared with other users. */
 export function isBotShared(
   bot: Pick<BotRiskShape, "visibility" | "sharedWith">,

@@ -29,6 +29,7 @@ export * from "./projects.ts";
 export * from "./provider-catalog.ts";
 export * from "./reasoning.ts";
 export * from "./recipe.ts";
+export * from "./rooms.ts";
 export * from "./routines.ts";
 export * from "./rpc.ts";
 export * from "./secret-mask.ts";

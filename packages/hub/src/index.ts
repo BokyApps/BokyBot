@@ -81,6 +81,7 @@ export {
 export * from "./quarantine/index.ts";
 export * from "./registry/index.ts";
 export * from "./registry/service.ts";
+export * from "./rooms/index.ts";
 export * from "./routines/index.ts";
 export * from "./runtimes/handler.ts";
 export * from "./runtimes/manager.ts";

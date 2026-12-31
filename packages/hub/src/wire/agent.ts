@@ -99,6 +99,7 @@ import type { ProviderService } from "../providers/index.ts";
 import { servedBotRunner } from "../proxy/served.ts";
 import { createLlmProxy } from "../proxy/service.ts";
 import { usageRepo } from "../proxy/usage.ts";
+import { createRooms } from "../rooms/index.ts";
 import { createRoutines } from "../routines/index.ts";
 import { ownsAccount } from "../runtimes/account-access.ts";
 import { accountDirs } from "../runtimes/account-home.ts";
@@ -154,6 +155,7 @@ export interface WireAgentDeps extends WireContext {
 export interface WireAgent {
   agent: ReturnType<typeof createAgentLoop>;
   routines: ReturnType<typeof createRoutines>;
+  rooms: ReturnType<typeof createRooms>;
   proactive: ProactiveService;
   projects: ProjectService;
   proxy: ReturnType<typeof createLlmProxy>;
@@ -1043,6 +1045,24 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     now,
   });
 
+  const runtimeAuthMode = (runtimeId: string) =>
+    runtimeId === "claude-code"
+      ? (config.claudeCodeAuth ?? "subscription")
+      : runtimeId === "codex"
+        ? (config.codexAuth ?? "subscription")
+        : undefined;
+
+  // Multi-user rooms: every bot turn runs on its own owner's account via the ordinary agent loop.
+  const rooms = createRooms({
+    storage,
+    stream,
+    send: (userId, params, origin) => agent.send(userId, params, origin),
+    cancel: (userId, runId) => agent.cancel(userId, runId),
+    runtimeAuthMode,
+    logger,
+    now,
+  });
+
   const bots = createBotManager({
     storage,
     stream,
@@ -1062,7 +1082,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         (a) => a.id === accountId && a.ready && !a.refused,
       );
     },
-    runtimeAuthMode: runtimeAuthModeOf(config),
+    runtimeAuthMode,
     beforeBotDelete: (bot, chats) => {
       routines.deleteForBot(bot.id);
       proactive.deleteForBot(bot.id);
@@ -1086,6 +1106,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   return {
     agent,
     routines,
+    rooms,
     proactive,
     projects,
     proxy,

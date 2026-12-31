@@ -212,6 +212,8 @@ import {
   PushSubscriptionId,
   QuarantineId,
   RecipeId,
+  RoomId,
+  RoomTurnId,
   RoutineId,
   RunId,
   SecretRequestId,
@@ -254,6 +256,20 @@ import {
 } from "./projects.ts";
 import { ModelReasoning, ReasoningEffort } from "./reasoning.ts";
 import { Recipe, RecipeView } from "./recipe.ts";
+import {
+  ROOM_MAX_BOTS,
+  ROOM_MAX_MEMBERS,
+  ROOM_USER_MESSAGE_MAX,
+  RoomDetail,
+  RoomMaxHops,
+  RoomMessage,
+  RoomSnapshot,
+  RoomStatus,
+  RoomSummary,
+  RoomTitle,
+  RoomTurn,
+  RoomTurnPolicy,
+} from "./rooms.ts";
 import { ROUTINE_MAX_PER_USER, Routine, RoutineFields } from "./routines.ts";
 import { notification, request } from "./rpc.ts";
 import {
@@ -3657,6 +3673,111 @@ export const ClientToHub = {
       limit: z.number().int().min(1).max(100).optional(),
     }),
     z.object({ runs: z.array(Run).max(100) }),
+  ),
+  /**
+   * Multi-user rooms the caller is an active member of, most recently active first.
+   * Each row carries the ToS governance (effective turn mode) and how many bot turns wait
+   * for the caller's approval.
+   */
+  "room.list": request(
+    z.object({}),
+    z.object({ rooms: z.array(RoomSummary).max(200) }),
+  ),
+  /** One room with members, bots, governance and recent transcript. NotFound unless the caller is an active member. */
+  "room.get": request(
+    z.object({
+      roomId: RoomId,
+      messageLimit: z.number().int().min(1).max(500).optional(),
+    }),
+    z.object({ detail: RoomDetail }),
+  ),
+  /**
+   * Create a room (the caller becomes its owner). Optionally invite Hub users and attach
+   * the caller's OWN bots. `autonomous_api` is refused (Conflict) while any attached bot
+   * runs on a personal subscription brain.
+   */
+  "room.create": request(
+    z.object({
+      title: RoomTitle,
+      turnPolicy: RoomTurnPolicy.optional(),
+      maxAutonomousHops: RoomMaxHops.optional(),
+      memberUserIds: z.array(UserId).max(ROOM_MAX_MEMBERS).optional(),
+      botIds: z.array(BotId).max(ROOM_MAX_BOTS).optional(),
+    }),
+    z.object({ detail: RoomDetail }),
+  ),
+  /** Room owner only: change title, turn policy, hop cap or archive. */
+  "room.update": request(
+    z.object({
+      roomId: RoomId,
+      title: RoomTitle.optional(),
+      turnPolicy: RoomTurnPolicy.optional(),
+      maxAutonomousHops: RoomMaxHops.optional(),
+      status: RoomStatus.optional(),
+    }),
+    z.object({ snapshot: RoomSnapshot }),
+  ),
+  /** Room owner only: add a Hub user to the room. */
+  "room.member.add": request(
+    z.object({ roomId: RoomId, userId: UserId }),
+    z.object({ snapshot: RoomSnapshot }),
+  ),
+  /** Room owner removes anyone; a member may remove only themselves. Their bots leave too. */
+  "room.member.remove": request(
+    z.object({ roomId: RoomId, userId: UserId }),
+    z.object({ ok: z.literal(true) }),
+  ),
+  /** Attach one of the CALLER'S OWN bots. A bot owned by someone else is refused (Forbidden). */
+  "room.bot.add": request(
+    z.object({ roomId: RoomId, botId: BotId }),
+    z.object({ snapshot: RoomSnapshot }),
+  ),
+  /** The bot's owner or the room owner detaches a bot and cancels its open turns. */
+  "room.bot.remove": request(
+    z.object({ roomId: RoomId, botId: BotId }),
+    z.object({ snapshot: RoomSnapshot }),
+  ),
+  /**
+   * Post a message. With `targetBotId` it also asks that bot to take a turn (same rules as
+   * `room.turn.request`). A message from a person resets the autonomous hop counter.
+   */
+  "room.message.send": request(
+    z.object({
+      roomId: RoomId,
+      text: z.string().trim().min(1).max(ROOM_USER_MESSAGE_MAX),
+      targetBotId: BotId.optional(),
+    }),
+    z.object({
+      message: RoomMessage,
+      turn: RoomTurn.optional(),
+    }),
+  ),
+  /**
+   * Ask one room bot to respond. Another user's bot (or any bot in a room with a personal
+   * subscription brain) gets a `pending_owner` turn only ITS owner can approve.
+   */
+  "room.turn.request": request(
+    z.object({
+      roomId: RoomId,
+      botId: BotId,
+      note: z.string().trim().max(500).optional(),
+    }),
+    z.object({ turn: RoomTurn }),
+  ),
+  /** Only the target bot's OWNER: run that bot's pending turn on the owner's own brain. */
+  "room.turn.approve": request(
+    z.object({ turnId: RoomTurnId }),
+    z.object({ turn: RoomTurn }),
+  ),
+  /** Only the target bot's OWNER: decline a pending turn. */
+  "room.turn.decline": request(
+    z.object({ turnId: RoomTurnId }),
+    z.object({ turn: RoomTurn }),
+  ),
+  /** The room owner or the target bot's owner stops a turn (and halts an autonomous chain). */
+  "room.turn.cancel": request(
+    z.object({ turnId: RoomTurnId }),
+    z.object({ turn: RoomTurn }),
   ),
   /**
    * Lists the caller's scheduled one-shot bot follow-ups, soonest `runAt` first.
