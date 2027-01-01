@@ -3,17 +3,63 @@
  * (RF-16). Boss is a row like the others, starred and always first; a hold lifts any
  * other row to drag it to a new place.
  */
-import type { Bot, Conversation } from "@bokybot/protocol";
+import type { Bot, Conversation, TaskId } from "@bokybot/protocol";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { BotAvatar, STATE_DOT, stateLabel } from "../bots/BotAvatar.tsx";
 import { useHoldToReorder } from "../bots/bot-order.ts";
 import type { State } from "../bots/pixel-avatar.ts";
+import {
+  type BotActiveTaskBadge,
+  botTaskBadgeLabel,
+  formatBotTaskBadgeCount,
+} from "./ActiveTasksPill.tsx";
 import {
   type Activity,
   botLiveConversations,
   dominantState,
   previewText,
 } from "./activity.ts";
+
+function BotAvatarTaskBadge({
+  botId,
+  botName,
+  badge,
+  rail,
+  onOpenBotTasks,
+}: {
+  botId: Bot["id"];
+  botName: string;
+  badge: BotActiveTaskBadge | undefined;
+  rail: boolean;
+  onOpenBotTasks?: ((botId: Bot["id"], topTaskId?: TaskId) => void) | undefined;
+}) {
+  if (!badge || badge.count <= 0) return null;
+  const label = botTaskBadgeLabel(botName, badge);
+  const toneClass = badge.needsAttention
+    ? "bg-warning text-warning-fg"
+    : "bg-accent text-accent-fg";
+  const layoutClass = rail
+    ? "sidebar-bot-task-badge-rail top-0 left-0 h-[18px] min-w-[18px] px-1 text-[10px] after:-inset-[3px]"
+    : "top-1 left-1 h-[22px] min-w-[22px] px-1 text-[11px] after:-inset-1.5 md:top-0.5 md:left-1 md:h-[20px] md:min-w-[20px] md:px-1 md:text-[10px] md:after:-inset-1";
+  return (
+    <button
+      type="button"
+      data-testid={`bot-task-badge-${botId}`}
+      data-bot-task-badge={botId}
+      data-attention={badge.needsAttention ? "true" : undefined}
+      aria-label={label}
+      title={label}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpenBotTasks?.(botId, badge.topTaskId);
+      }}
+      className={`sidebar-bot-task-badge absolute z-10 inline-flex cursor-pointer touch-manipulation select-none items-center justify-center rounded-full border-2 border-surface font-semibold leading-none tabular-nums shadow-xs transition-transform duration-150 ease-out after:absolute after:content-[''] hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent active:scale-95 motion-reduce:transition-none motion-reduce:hover:scale-100 motion-reduce:active:scale-100 ${toneClass} ${layoutClass}`}
+    >
+      {formatBotTaskBadgeCount(badge.count)}
+    </button>
+  );
+}
 
 function botRowState(
   b: Bot,
@@ -79,6 +125,8 @@ export function BotList({
   searchOpen,
   onSearchOpenChange,
   hideSearchButton = false,
+  botTaskBadges,
+  onOpenBotTasks,
 }: {
   bots: readonly Bot[];
   /** Newest first, so a bot's first one is its row. */
@@ -110,6 +158,10 @@ export function BotList({
   onSearchOpenChange?: ((open: boolean) => void) | undefined;
   /** Hides the dedicated search button row when the header owns the toggle. */
   hideSearchButton?: boolean | undefined;
+  /** Per-bot live running background task counts (top-left avatar corner badges). */
+  botTaskBadges?: Readonly<Record<string, BotActiveTaskBadge>> | undefined;
+  /** Opens the task list when the user clicks a bot's running-tasks badge. */
+  onOpenBotTasks?: ((botId: Bot["id"], topTaskId?: TaskId) => void) | undefined;
 }) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -187,6 +239,7 @@ export function BotList({
                 primary?.id,
               );
             const row = drag.rowDrag(b.id);
+            const taskBadge = botTaskBadges?.[b.id];
             return (
               <li
                 key={b.id}
@@ -195,49 +248,58 @@ export function BotList({
                 style={row.style}
                 className={`relative ${row.lifted ? "rounded-card bg-surface shadow-lg" : ""}`}
               >
-                <button
-                  type="button"
-                  aria-current={open ? "true" : undefined}
-                  aria-label={ariaLabel}
-                  title={
-                    open && !mainSelected
-                      ? `${b.name} · Open main chat`
-                      : b.name
-                  }
-                  onClick={() => onSelectBot(b.id)}
-                  {...(star ? {} : row.handlers)}
-                  className="relative grid size-12 touch-manipulation select-none place-items-center rounded-card p-1 [-webkit-touch-callout:none] hover:bg-surface-2 aria-[current=true]:bg-surface-2"
-                >
-                  <BotAvatar
-                    avatar={b.avatar}
-                    state={state}
-                    {...(id === selectedId && doneAnimationRunId
-                      ? {
-                          doneRunId: doneAnimationRunId,
-                          onDone: onDoneAnimationComplete,
-                        }
-                      : {})}
-                    className="size-10"
-                  />
-                  <span
-                    aria-hidden="true"
-                    className={`absolute bottom-0 left-0 size-3.5 rounded-full border-2 border-surface ${STATE_DOT[state]}`}
-                  />
-                  {star ? (
-                    <span
-                      aria-hidden="true"
-                      className="absolute -right-0.5 -bottom-0.5 grid size-4 place-items-center rounded-full border-2 border-surface bg-warning text-[8px] text-warning-fg"
-                    >
-                      ★
-                    </span>
-                  ) : null}
-                  {unreadCount > 0 ? (
-                    <span
-                      aria-hidden="true"
-                      className="absolute top-0 right-0 size-2 rounded-full bg-accent"
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-current={open ? "true" : undefined}
+                    aria-label={ariaLabel}
+                    title={
+                      open && !mainSelected
+                        ? `${b.name} · Open main chat`
+                        : b.name
+                    }
+                    onClick={() => onSelectBot(b.id)}
+                    {...(star ? {} : row.handlers)}
+                    className="relative grid size-12 touch-manipulation select-none place-items-center rounded-card p-1 [-webkit-touch-callout:none] hover:bg-surface-2 aria-[current=true]:bg-surface-2"
+                  >
+                    <BotAvatar
+                      avatar={b.avatar}
+                      state={state}
+                      {...(id === selectedId && doneAnimationRunId
+                        ? {
+                            doneRunId: doneAnimationRunId,
+                            onDone: onDoneAnimationComplete,
+                          }
+                        : {})}
+                      className="size-10"
                     />
-                  ) : null}
-                </button>
+                    <span
+                      aria-hidden="true"
+                      className={`absolute bottom-0 left-0 size-3.5 rounded-full border-2 border-surface ${STATE_DOT[state]}`}
+                    />
+                    {star ? (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -right-0.5 -bottom-0.5 grid size-4 place-items-center rounded-full border-2 border-surface bg-warning text-[8px] text-warning-fg"
+                      >
+                        ★
+                      </span>
+                    ) : null}
+                    {unreadCount > 0 ? (
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-0 right-0 size-2 rounded-full bg-accent"
+                      />
+                    ) : null}
+                  </button>
+                  <BotAvatarTaskBadge
+                    botId={b.id}
+                    botName={b.name}
+                    badge={taskBadge}
+                    rail
+                    onOpenBotTasks={onOpenBotTasks}
+                  />
+                </div>
                 {b.id === activeBotId ? chats : null}
               </li>
             );
@@ -309,6 +371,7 @@ export function BotList({
                   primary?.id,
                 );
               const row = drag.rowDrag(b.id);
+              const taskBadge = botTaskBadges?.[b.id];
               const rowTitle =
                 open && !mainSelected
                   ? !star && hint
@@ -328,72 +391,81 @@ export function BotList({
                     row.lifted ? "bg-surface shadow-lg ring-1 ring-border" : ""
                   }`}
                 >
-                  <button
-                    type="button"
-                    aria-current={open ? "true" : undefined}
-                    // The name, the state and the preview, in one sentence for a screen reader.
-                    aria-label={ariaLabel}
-                    {...(open ? { "aria-expanded": true } : {})}
-                    {...(rowTitle ? { title: rowTitle } : {})}
-                    {...(!star && onReorder
-                      ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown" }
-                      : {})}
-                    onClick={() => onSelectBot(b.id)}
-                    {...(star ? {} : row.handlers)}
-                    // OB-86: the open bot's row is strong while its main chat is open and
-                    // light while one of its topical chats is (that chat's row is strong).
-                    className={`sidebar-bot-row flex w-full min-w-0 touch-manipulation select-none items-center gap-3 rounded-card p-2 text-left [-webkit-touch-callout:none] hover:bg-surface-2 md:gap-2.5 md:px-2 md:py-1.5 ${
-                      open
-                        ? mainSelected
-                          ? "bg-surface-2"
-                          : "bg-surface-2/50"
-                        : ""
-                    }`}
-                  >
-                    <span className="relative shrink-0">
-                      <BotAvatar
-                        avatar={b.avatar}
-                        state={state}
-                        {...(id === selectedId && doneAnimationRunId
-                          ? {
-                              doneRunId: doneAnimationRunId,
-                              onDone: onDoneAnimationComplete,
-                            }
-                          : {})}
-                        className="sidebar-bot-avatar size-16 md:size-12"
-                      />
-                      <span
-                        aria-hidden="true"
-                        className={`sidebar-bot-dot absolute -bottom-1 -left-1 size-4 md:size-3.5 rounded-full border-2 border-surface ${STATE_DOT[state]}`}
-                      />
-                      {star ? (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      aria-current={open ? "true" : undefined}
+                      // The name, the state and the preview, in one sentence for a screen reader.
+                      aria-label={ariaLabel}
+                      {...(open ? { "aria-expanded": true } : {})}
+                      {...(rowTitle ? { title: rowTitle } : {})}
+                      {...(!star && onReorder
+                        ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown" }
+                        : {})}
+                      onClick={() => onSelectBot(b.id)}
+                      {...(star ? {} : row.handlers)}
+                      // OB-86: the open bot's row is strong while its main chat is open and
+                      // light while one of its topical chats is (that chat's row is strong).
+                      className={`sidebar-bot-row flex w-full min-w-0 touch-manipulation select-none items-center gap-3 rounded-card p-2 text-left [-webkit-touch-callout:none] hover:bg-surface-2 md:gap-2.5 md:px-2 md:py-1.5 ${
+                        open
+                          ? mainSelected
+                            ? "bg-surface-2"
+                            : "bg-surface-2/50"
+                          : ""
+                      }`}
+                    >
+                      <span className="relative shrink-0">
+                        <BotAvatar
+                          avatar={b.avatar}
+                          state={state}
+                          {...(id === selectedId && doneAnimationRunId
+                            ? {
+                                doneRunId: doneAnimationRunId,
+                                onDone: onDoneAnimationComplete,
+                              }
+                            : {})}
+                          className="sidebar-bot-avatar size-16 md:size-12"
+                        />
                         <span
                           aria-hidden="true"
-                          data-testid="primary-star"
-                          className="sidebar-bot-star absolute -right-1 -bottom-1 grid size-5 place-items-center rounded-full border-2 border-surface bg-warning text-[10px] text-warning-fg md:size-[18px] md:text-[9px]"
-                        >
-                          ★
+                          className={`sidebar-bot-dot absolute -bottom-1 -left-1 size-4 md:size-3.5 rounded-full border-2 border-surface ${STATE_DOT[state]}`}
+                        />
+                        {star ? (
+                          <span
+                            aria-hidden="true"
+                            data-testid="primary-star"
+                            className="sidebar-bot-star absolute -right-1 -bottom-1 grid size-5 place-items-center rounded-full border-2 border-surface bg-warning text-[10px] text-warning-fg md:size-[18px] md:text-[9px]"
+                          >
+                            ★
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-bold" dir="auto">
+                          {b.name}
                         </span>
+                        <span
+                          className="sidebar-bot-preview block truncate text-sm text-muted"
+                          dir="auto"
+                        >
+                          {preview ?? "No messages yet"}
+                        </span>
+                      </span>
+                      {unreadCount > 0 ? (
+                        <span
+                          aria-hidden="true"
+                          className="size-2 shrink-0 rounded-full bg-accent"
+                        />
                       ) : null}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate font-bold" dir="auto">
-                        {b.name}
-                      </span>
-                      <span
-                        className="sidebar-bot-preview block truncate text-sm text-muted"
-                        dir="auto"
-                      >
-                        {preview ?? "No messages yet"}
-                      </span>
-                    </span>
-                    {unreadCount > 0 ? (
-                      <span
-                        aria-hidden="true"
-                        className="size-2 shrink-0 rounded-full bg-accent"
-                      />
-                    ) : null}
-                  </button>
+                    </button>
+                    <BotAvatarTaskBadge
+                      botId={b.id}
+                      botName={b.name}
+                      badge={taskBadge}
+                      rail={false}
+                      onOpenBotTasks={onOpenBotTasks}
+                    />
+                  </div>
                   {open ? chats : null}
                 </li>
               );

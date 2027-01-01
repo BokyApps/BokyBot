@@ -15,9 +15,15 @@ export {
   ActiveTasksPill,
   type ActiveTasksPillProps,
   type ActiveTasksPillSummary,
+  type BotActiveTaskBadge,
+  botTaskBadgeLabel,
+  formatBotTaskBadgeCount,
   type SelectActiveBotTasksParams,
+  type SelectActiveTasksByBotParams,
   selectActiveBotTasks,
+  selectActiveTasksByBot,
   summarizeActiveTasksPill,
+  summarizeBotTaskBadges,
 } from "./ActiveTasksPill.tsx";
 export type { Activity } from "./activity.ts";
 export {

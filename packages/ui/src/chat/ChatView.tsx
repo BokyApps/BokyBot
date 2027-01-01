@@ -131,7 +131,9 @@ export function ChatView({
   taskByConversation,
   runs,
   activeBotTasks,
+  botTaskBadges,
   onOpenTask,
+  onOpenBotTasks,
   taskReviewBotIds,
 }: ChatViewProps) {
   // Read once per render, so a parent that doesn't re-render can't freeze the card's expiry.
@@ -480,6 +482,15 @@ export function ChatView({
             searchOpen={showHeaderSearch ? botSearchOpen : undefined}
             onSearchOpenChange={showHeaderSearch ? setBotSearchOpen : undefined}
             hideSearchButton={showHeaderSearch}
+            botTaskBadges={botTaskBadges}
+            onOpenBotTasks={
+              onOpenBotTasks
+                ? (botId, topTaskId) => {
+                    settleDrawer();
+                    onOpenBotTasks(botId, topTaskId);
+                  }
+                : undefined
+            }
             chats={
               chatBot && (onCreateTopic || onUpdateTopic) ? (
                 botsRail ? (

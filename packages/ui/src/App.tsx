@@ -471,6 +471,34 @@ function AppInner({
           page: undefined,
         });
       }}
+      onOpenBotTasks={(_botId, topTaskId) => {
+        if (desktop && topTaskId !== undefined) {
+          setOpenTaskId(topTaskId);
+          if (nav.state.screen === "tasks") {
+            nav.replace({ taskId: topTaskId });
+            return;
+          }
+          nav.push({
+            screen: "tasks",
+            taskId: topTaskId,
+            overlay: undefined,
+            page: undefined,
+          });
+          return;
+        }
+        if (nav.state.screen === "tasks") {
+          if (nav.state.taskId !== undefined) {
+            nav.push({ taskId: undefined });
+          }
+          return;
+        }
+        nav.push({
+          screen: "tasks",
+          taskId: undefined,
+          overlay: undefined,
+          page: undefined,
+        });
+      }}
       onOpenWiki={() => show("wiki")}
       onOpenRooms={() => show("rooms")}
     />

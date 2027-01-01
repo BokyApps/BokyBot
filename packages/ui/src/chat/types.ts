@@ -34,7 +34,10 @@ import type { PendingChatShare } from "../android/android-share.ts";
 import type { TopicInput } from "../bots/BotChats.tsx";
 import type { BrainPickerClient } from "../brains/BrainPicker";
 import type { SecretAnswer } from "../vault/SecretCard.tsx";
-import type { ActiveBotTaskItem } from "./ActiveTasksPill.tsx";
+import type {
+  ActiveBotTaskItem,
+  BotActiveTaskBadge,
+} from "./ActiveTasksPill.tsx";
 import type { Activity } from "./activity.ts";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
@@ -325,8 +328,12 @@ export interface ChatViewProps {
   runs?: Readonly<Record<string, Run>> | undefined;
   /** Active/working background tasks for the currently viewed bot (strictly owned by `me`). */
   activeBotTasks?: readonly ActiveBotTaskItem[] | undefined;
+  /** Per-bot live active background task counts for sidebar avatar badges (strictly owned by `me`). */
+  botTaskBadges?: Readonly<Record<string, BotActiveTaskBadge>> | undefined;
   /** Opens the Tasks screen focused on a specific task thread. */
   onOpenTask?: ((taskId: TaskId) => void) | undefined;
+  /** Opens the Tasks list from a bot's sidebar avatar running-tasks badge. */
+  onOpenBotTasks?: ((botId: Bot["id"], topTaskId?: TaskId) => void) | undefined;
   /** Bots with unattached background tasks currently awaiting review (draft state). */
   taskReviewBotIds?: ReadonlySet<string> | undefined;
   /**

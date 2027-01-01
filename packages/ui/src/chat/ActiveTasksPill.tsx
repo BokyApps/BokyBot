@@ -130,14 +130,51 @@ function priorityTier(item: ActiveBotTaskItem): number {
   }
 }
 
+export type SelectActiveTasksByBotParams = Omit<
+  SelectActiveBotTasksParams,
+  "botId"
+>;
+
+export interface BotActiveTaskBadge {
+  readonly count: number;
+  readonly needsAttention: boolean;
+  readonly topTaskId: TaskId;
+}
+
+function compareActiveBotTaskItems(
+  a: ActiveBotTaskItem,
+  b: ActiveBotTaskItem,
+): number {
+  const tierDiff = priorityTier(a) - priorityTier(b);
+  if (tierDiff !== 0) return tierDiff;
+  if (
+    priorityTier(a) === 2 &&
+    isQueuedTask(a.task, a.latestRun?.status) &&
+    isQueuedTask(b.task, b.latestRun?.status)
+  ) {
+    const posDiff =
+      (a.task.queuePosition ?? Number.MAX_SAFE_INTEGER) -
+      (b.task.queuePosition ?? Number.MAX_SAFE_INTEGER);
+    if (posDiff !== 0) return posDiff;
+    const queuedDiff =
+      (a.task.queuedAt ?? a.task.createdAt) -
+      (b.task.queuedAt ?? b.task.createdAt);
+    if (queuedDiff !== 0) return queuedDiff;
+  }
+  return (
+    b.task.updatedAt - a.task.updatedAt ||
+    (a.task.id < b.task.id ? -1 : a.task.id > b.task.id ? 1 : 0)
+  );
+}
+
 /**
- * Selects active/working background tasks for the currently open bot, strictly scoped
+ * Selects active/working background tasks for every bot in one pass, strictly scoped
  * to `currentUserId` (fail-closed multi-user isolation) and excluding settled and
- * far-future pending scheduled tasks.
+ * far-future pending scheduled tasks. Powers both the chatbox active-tasks pill and
+ * the sidebar avatar count badges so their counts never disagree.
  */
-export function selectActiveBotTasks({
+export function selectActiveTasksByBot({
   tasks,
-  botId,
   currentUserId,
   runs = {},
   runIdsByConv = {},
@@ -147,8 +184,10 @@ export function selectActiveBotTasks({
   desktopHelps,
   quarantines,
   now,
-}: SelectActiveBotTasksParams): ActiveBotTaskItem[] {
-  if (!botId || !currentUserId || tasks.length === 0) return [];
+}: SelectActiveTasksByBotParams): Readonly<
+  Record<string, ActiveBotTaskItem[]>
+> {
+  if (!currentUserId || tasks.length === 0) return {};
 
   const approvalConvs = new Set<string>();
   const personConvs = new Set<string>();
@@ -195,10 +234,9 @@ export function selectActiveBotTasks({
     }
   }
 
-  const active: ActiveBotTaskItem[] = [];
+  const byBot: Record<string, ActiveBotTaskItem[]> = {};
   for (const task of tasks) {
     if (task.userId !== currentUserId) continue;
-    if (task.botId !== botId) continue;
     if (task.state !== "working") continue;
 
     const convRunId = runIdsByConv[task.conversationId]?.at(-1);
@@ -233,39 +271,74 @@ export function selectActiveBotTasks({
       continue;
     }
 
-    active.push({
+    const list = byBot[task.botId] ?? [];
+    list.push({
       task,
       latestRun,
       needsApproval,
       needsPerson,
       display,
     });
+    byBot[task.botId] = list;
   }
 
-  active.sort((a, b) => {
-    const tierDiff = priorityTier(a) - priorityTier(b);
-    if (tierDiff !== 0) return tierDiff;
-    if (
-      priorityTier(a) === 2 &&
-      isQueuedTask(a.task, a.latestRun?.status) &&
-      isQueuedTask(b.task, b.latestRun?.status)
-    ) {
-      const posDiff =
-        (a.task.queuePosition ?? Number.MAX_SAFE_INTEGER) -
-        (b.task.queuePosition ?? Number.MAX_SAFE_INTEGER);
-      if (posDiff !== 0) return posDiff;
-      const queuedDiff =
-        (a.task.queuedAt ?? a.task.createdAt) -
-        (b.task.queuedAt ?? b.task.createdAt);
-      if (queuedDiff !== 0) return queuedDiff;
-    }
-    return (
-      b.task.updatedAt - a.task.updatedAt ||
-      (a.task.id < b.task.id ? -1 : a.task.id > b.task.id ? 1 : 0)
-    );
-  });
+  for (const list of Object.values(byBot)) {
+    list.sort(compareActiveBotTaskItems);
+  }
 
-  return active;
+  return byBot;
+}
+
+/**
+ * Selects active/working background tasks for the currently open bot, strictly scoped
+ * to `currentUserId` (fail-closed multi-user isolation) and excluding settled and
+ * far-future pending scheduled tasks.
+ */
+export function selectActiveBotTasks({
+  botId,
+  ...rest
+}: SelectActiveBotTasksParams): ActiveBotTaskItem[] {
+  if (!botId) return [];
+  const byBot = selectActiveTasksByBot(rest);
+  return byBot[botId] ?? [];
+}
+
+/**
+ * Derives compact per-bot sidebar badge metadata from `selectActiveTasksByBot` so
+ * every sidebar avatar icon stays in exact lockstep with the chatbox active-tasks pill.
+ */
+export function summarizeBotTaskBadges(
+  byBot: Readonly<Record<string, readonly ActiveBotTaskItem[]>>,
+): Readonly<Record<string, BotActiveTaskBadge>> {
+  const badges: Record<string, BotActiveTaskBadge> = {};
+  for (const [botId, items] of Object.entries(byBot)) {
+    const first = items[0];
+    if (!first) continue;
+    const summary = summarizeActiveTasksPill(items);
+    badges[botId] = {
+      count: summary.total,
+      needsAttention: summary.needsAttention,
+      topTaskId: first.task.id,
+    };
+  }
+  return badges;
+}
+
+/** Formats the numeric count shown in the top-left avatar badge (caps huge counts at `99+`). */
+export function formatBotTaskBadgeCount(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
+
+/** Accessible label and tooltip for a bot's sidebar running-tasks badge. */
+export function botTaskBadgeLabel(
+  botName: string,
+  badge: Pick<BotActiveTaskBadge, "count" | "needsAttention">,
+): string {
+  const noun = badge.count === 1 ? "running task" : "running tasks";
+  const attention = badge.needsAttention ? " (needs attention)" : "";
+  const trimmedName = visible(botName).trim();
+  const scope = trimmedName ? ` for ${trimmedName}` : "";
+  return `${badge.count} ${noun}${scope}${attention} — open task list`;
 }
 
 export interface ActiveTasksPillSummary {

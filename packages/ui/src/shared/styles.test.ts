@@ -189,4 +189,16 @@ describe("active background tasks popover animation and reduced-motion rules", (
     expect(css).toContain("transform-origin: bottom right;");
     expect(css).toContain("active-tasks-popover-enter-reduced");
   });
+
+  test(".sidebar-bot-task-badge uses center-origin GPU animation with reduced-motion fallback and compact desktop sizing", () => {
+    const at = css.indexOf(".sidebar-bot-task-badge {");
+    expect(at).toBeGreaterThan(-1);
+    const block = css.slice(at, css.indexOf("}", at));
+    expect(block).toContain("transform-origin: center;");
+    expect(block).toContain("animation: sidebar-bot-task-badge-enter 160ms");
+    expect(css).toContain("sidebar-bot-task-badge-enter-reduced");
+    expect(css).toContain(
+      ".sidebar-bot-task-badge:not(.sidebar-bot-task-badge-rail)",
+    );
+  });
 });

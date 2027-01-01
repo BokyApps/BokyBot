@@ -51,6 +51,12 @@ conversations into clear thread types so long or automated work never clutters d
   SSE, and clicking any task jumps straight to that task in the **Tasks** tab. Shared-bot
   members never see another user's background tasks, and pressing Escape closes the popover
   without stopping an active chat reply.
+- **Sidebar bot avatar running-tasks badge:** Every bot avatar in the sidebar (expanded
+  list, collapsed desktop icon rail, and mobile chats list/drawer) shows a compact numeric
+  badge in its top-left corner whenever that bot has one or more active background tasks
+  owned by you, using the exact same live SSE state and attention highlighting as the
+  in-chat pill (hidden at 0). Clicking or tapping the number opens the **Tasks** list
+  directly without switching the active chat.
 - **External Bot Bridge threads:** Dedicated topical threads connecting one external app or
   bot to a BokyBot conversation.
 - **Group chats:** Multi-bot topical threads coordinated by a lead bot.
