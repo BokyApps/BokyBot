@@ -632,6 +632,36 @@ export function createGatewayManager(options: GatewayManagerOptions) {
               e.data.run.status,
             ),
           );
+        } else if (
+          e.type === "message.created" &&
+          e.data.message.boundary?.tone === "warn" &&
+          e.data.message.boundary.label
+        ) {
+          const msg = e.data.message;
+          const noticeText = msg.boundary?.label;
+          if (noticeText) {
+            const thread = store.getThreadByConversation(msg.conversationId);
+            if (thread && thread.user_id === userId) {
+              const row = store.get(userId, thread.gateway_id);
+              // Only deliver quota/failover notices to owner-only DM gateways so private
+              // brain/account labels never leak into multi-user gateway groups.
+              if (
+                row?.enabled === 1 &&
+                row.chat_mode === "dm_only" &&
+                (turnRunner.hasActiveConversation(msg.conversationId) ||
+                  row.forward_owner_replies === 1)
+              ) {
+                void track(
+                  sendReply(
+                    row,
+                    thread.external_chat_id,
+                    thread.external_thread_id,
+                    noticeText,
+                  ),
+                );
+              }
+            }
+          }
         } else if (e.type === "approval.requested") {
           void track(approvalsBridge.onRequested(userId, e.data.approval));
         } else if (e.type === "approval.resolved") {

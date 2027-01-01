@@ -59,11 +59,18 @@ import {
   ERROR_RECOVERY_BACKOFF_MS,
   effectivePrimaryBrain,
   isAutoRecoveryPrompt,
+  isQuotaError,
   isSessionResetRecoveryPrompt,
   recoveryBackoffMs,
   sameBotBrain,
 } from "../agent/error-recovery.ts";
 import type { PriceTable } from "../agent/prices.ts";
+import {
+  createQuotaNoticePoster,
+  type QuotaNoticeKind,
+  type QuotaNoticePoster,
+  type RuntimeLimitUntilFn,
+} from "../agent/quota-notice.ts";
 import {
   HUB_RESTART_ERROR,
   HUB_RESTART_ERROR_CODE,
@@ -249,6 +256,10 @@ export interface TaskServiceOptions {
     currentBrain: BotBrain | undefined,
     triedBrains?: readonly BotBrain[],
   ) => BotBrain | null;
+  /** Shared user-facing quota & failover chat notice poster (deduplicated per conversation + cooldown). */
+  quotaNotice?: QuotaNoticePoster | undefined;
+  /** Active rate-limit reset timestamp lookup for harness runtimes. */
+  runtimeLimitUntil?: RuntimeLimitUntilFn | undefined;
   /** Optional test overrides for auto-recovery delays (ms). */
   errorRecoveryBackoffMs?: readonly number[] | undefined;
   backupFailoverDelayMs?: number | undefined;
@@ -262,7 +273,10 @@ export interface TaskServiceOptions {
   /** Operator-configured model prices used for downgrade vs upgrade classification. */
   prices?: PriceTable | undefined;
   modelPresets?: Pick<Storage["modelPresets"], "getUsable">;
-  runtimeAccounts?: Pick<Storage["runtimeAccounts"], "list">;
+  runtimeAccounts?:
+    | (Pick<Storage["runtimeAccounts"], "list"> &
+        Partial<Pick<Storage["runtimeAccounts"], "getForUser">>)
+    | undefined;
   send: (
     userId: UserId,
     params: SendParams,
@@ -1164,6 +1178,28 @@ export function createProjectService(options: TaskServiceOptions) {
       includeReasoning: true,
     });
   };
+
+  const quotaNotice =
+    options.quotaNotice ??
+    createQuotaNoticePoster({
+      storage: {
+        messages: options.messages,
+        users: options.users,
+        ...(options.runtimeAccounts
+          ? { runtimeAccounts: options.runtimeAccounts }
+          : {}),
+      },
+      stream: options.stream,
+      ...(options.resolveProviderName
+        ? {
+            resolvers: {
+              resolveProviderName: options.resolveProviderName,
+            },
+          }
+        : {}),
+      logger: options.logger,
+      now,
+    });
 
   const validateTaskBrain = (
     userId: UserId,
@@ -2947,6 +2983,21 @@ export function createProjectService(options: TaskServiceOptions) {
     let clearSessionForConv:
       | { userId: UserId; conversationId: ConversationId }
       | undefined;
+    let pendingQuotaNotice:
+      | {
+          userId: UserId;
+          taskId: TaskId;
+          taskConversationId: ConversationId;
+          targetConversationId?: ConversationId | undefined;
+          taskTitle: string;
+          bot?: Bot | undefined;
+          kind: "failover" | "failed";
+          primaryBrain?: BotBrain | undefined;
+          backupBrain?: BotBrain | undefined;
+          resetsAt?: number | undefined;
+          errorMessage?: string | undefined;
+        }
+      | undefined;
     options.stream.commit((emit) => {
       const latest = repo.get(run.userId, current.id);
       if (
@@ -3017,6 +3068,7 @@ export function createProjectService(options: TaskServiceOptions) {
       let clearTransientRetries = false;
       let nextCheckinRetryCount: number | undefined;
       let nextBackupRetryCount: number | undefined;
+      let quotaFailureReportText: string | undefined;
       const reportBackupBrainLabel =
         event.type === "run.finished" &&
         run.status === "succeeded" &&
@@ -3191,6 +3243,38 @@ export function createProjectService(options: TaskServiceOptions) {
                     conversationId: latest.conversationId,
                   };
                   autoRecovering = true;
+                  if (
+                    classification.isQuota === true ||
+                    isQuotaError(run.error)
+                  ) {
+                    const failedResetsAt =
+                      failedBrain?.kind === "harness"
+                        ? options.runtimeLimitUntil?.(
+                            failedBrain.runtimeId,
+                            failedBrain.accountId,
+                          )
+                        : undefined;
+                    const targetConv = resolveTaskTargetConversation(
+                      targetEnsurer,
+                      run.userId,
+                      next,
+                    );
+                    pendingQuotaNotice = {
+                      userId: run.userId,
+                      taskId: latest.id,
+                      taskConversationId: latest.conversationId,
+                      ...(targetConv && targetConv.id !== latest.conversationId
+                        ? { targetConversationId: targetConv.id }
+                        : {}),
+                      taskTitle: latest.title,
+                      ...(assignedBot ? { bot: assignedBot } : {}),
+                      kind: "failover",
+                      primaryBrain: failedBrain,
+                      backupBrain: backup,
+                      resetsAt: failedResetsAt,
+                      errorMessage: run.error?.message,
+                    };
+                  }
                   options.logger?.warn(
                     "failing over background task to backup brain",
                     {
@@ -3272,6 +3356,48 @@ export function createProjectService(options: TaskServiceOptions) {
           }
         }
       }
+      if (
+        event.type === "run.finished" &&
+        run.status === "failed" &&
+        !autoRecovering &&
+        isQuotaError(run.error)
+      ) {
+        const assignedBot = options.bots.get(run.userId, latest.botId);
+        const failedBrain =
+          run.brain ??
+          latest.activeBackupBrain ??
+          latest.brainOverride ??
+          (assignedBot
+            ? effectivePrimaryBrain(assignedBot, options.resolvePresetBrain)
+            : undefined);
+        const failedResetsAt =
+          failedBrain?.kind === "harness"
+            ? options.runtimeLimitUntil?.(
+                failedBrain.runtimeId,
+                failedBrain.accountId,
+              )
+            : undefined;
+        quotaFailureReportText = quotaNotice.formatNotice({
+          userId: run.userId,
+          ...(assignedBot ? { bot: assignedBot } : {}),
+          kind: "failed",
+          primaryBrain: failedBrain,
+          resetsAt: failedResetsAt,
+          errorMessage: run.error?.message,
+          subject: "task",
+        });
+        pendingQuotaNotice = {
+          userId: run.userId,
+          taskId: latest.id,
+          taskConversationId: latest.conversationId,
+          taskTitle: latest.title,
+          ...(assignedBot ? { bot: assignedBot } : {}),
+          kind: "failed",
+          primaryBrain: failedBrain,
+          resetsAt: failedResetsAt,
+          errorMessage: run.error?.message,
+        };
+      }
       const saved = repo.update(run.userId, next);
       if (!saved) return;
       if (autoSettled) {
@@ -3340,7 +3466,7 @@ export function createProjectService(options: TaskServiceOptions) {
               botName: assignedBot?.name,
               includeBotName: saved.botId !== targetConv.botId,
               answerText: finalMsg?.text,
-              errorMessage: run.error?.message,
+              errorMessage: quotaFailureReportText ?? run.error?.message,
               ...(reportBackupBrainLabel
                 ? { backupBrainLabel: reportBackupBrainLabel }
                 : {}),
@@ -3379,6 +3505,38 @@ export function createProjectService(options: TaskServiceOptions) {
         clearSessionForConv.userId,
         clearSessionForConv.conversationId,
       );
+    }
+    if (pendingQuotaNotice) {
+      quotaNotice.post({
+        userId: pendingQuotaNotice.userId,
+        conversationId: pendingQuotaNotice.taskConversationId,
+        ...(pendingQuotaNotice.bot ? { bot: pendingQuotaNotice.bot } : {}),
+        kind: pendingQuotaNotice.kind,
+        primaryBrain: pendingQuotaNotice.primaryBrain,
+        backupBrain: pendingQuotaNotice.backupBrain,
+        resetsAt: pendingQuotaNotice.resetsAt,
+        errorMessage: pendingQuotaNotice.errorMessage,
+        subject: "task",
+      });
+      if (
+        pendingQuotaNotice.kind === "failover" &&
+        pendingQuotaNotice.targetConversationId &&
+        pendingQuotaNotice.targetConversationId !==
+          pendingQuotaNotice.taskConversationId
+      ) {
+        quotaNotice.post({
+          userId: pendingQuotaNotice.userId,
+          conversationId: pendingQuotaNotice.targetConversationId,
+          ...(pendingQuotaNotice.bot ? { bot: pendingQuotaNotice.bot } : {}),
+          kind: "failover",
+          primaryBrain: pendingQuotaNotice.primaryBrain,
+          backupBrain: pendingQuotaNotice.backupBrain,
+          resetsAt: pendingQuotaNotice.resetsAt,
+          errorMessage: pendingQuotaNotice.errorMessage,
+          taskTitle: pendingQuotaNotice.taskTitle,
+          scopeKey: `${pendingQuotaNotice.targetConversationId}:task:${pendingQuotaNotice.taskId}`,
+        });
+      }
     }
     if (reportedRunId !== undefined) rememberReported(reportedRunId);
     if (event.type === "run.finished") {
@@ -4853,6 +5011,38 @@ export function createProjectService(options: TaskServiceOptions) {
       );
     },
     formatBrainLabel,
+    notifyTaskQuota(input: {
+      userId: UserId;
+      taskId: TaskId;
+      bot: Bot;
+      kind: QuotaNoticeKind;
+      primaryBrain?: BotBrain | undefined;
+      backupBrain?: BotBrain | undefined;
+      resetsAt?: number | undefined;
+      errorMessage?: string | undefined;
+    }): void {
+      const task = repo.get(input.userId, input.taskId);
+      if (!task) return;
+      const targetConv = resolveTaskTargetConversation(
+        targetEnsurer,
+        input.userId,
+        task,
+      );
+      if (!targetConv || targetConv.id === task.conversationId) return;
+      quotaNotice.post({
+        userId: input.userId,
+        conversationId: targetConv.id,
+        bot: input.bot,
+        kind: input.kind,
+        primaryBrain: input.primaryBrain,
+        backupBrain: input.backupBrain,
+        resetsAt: input.resetsAt,
+        errorMessage: input.errorMessage,
+        taskTitle: task.title,
+        subject: "task",
+        scopeKey: `${targetConv.id}:task:${task.id}`,
+      });
+    },
     async resolveBrainOverrideInput(
       userId: UserId,
       bot: Bot,

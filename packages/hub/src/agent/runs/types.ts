@@ -76,6 +76,7 @@ import type {
 } from "../attachments.ts";
 import type { PricedSession, SpendHandle } from "../cost/tracker.ts";
 import type { PriceTable } from "../prices.ts";
+import type { QuotaNoticeKind, QuotaNoticePoster } from "../quota-notice.ts";
 import type { SandboxMode } from "../sandbox.ts";
 import type { Specialist } from "../specialists.ts";
 import type { ProgressJudge } from "../watchdog.ts";
@@ -204,6 +205,21 @@ export interface AgentLoopOptions {
     currentBrain: BotBrain | undefined,
     triedBrains?: readonly BotBrain[],
   ) => BotBrain | null;
+  /** Shared user-facing quota & failover chat notice poster (deduplicated per conversation + cooldown). */
+  quotaNotice?: QuotaNoticePoster | undefined;
+  /** Optional hook to mirror a background task's quota notice into its parent chat when distinct. */
+  onTaskQuotaNotice?:
+    | ((input: {
+        userId: UserId;
+        taskId: TaskId;
+        bot: Bot;
+        kind: QuotaNoticeKind;
+        primaryBrain?: BotBrain | undefined;
+        backupBrain?: BotBrain | undefined;
+        resetsAt?: number | undefined;
+        errorMessage?: string | undefined;
+      }) => void)
+    | undefined;
   /** Resolve native audio input capability for a bot's active brain/model (or override). */
   resolveAudioCapability?: (
     userId: UserId,

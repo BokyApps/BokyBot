@@ -28,6 +28,55 @@ export function ContextDivider({
     minute: "2-digit",
     hour12: false,
   });
+  if (boundary.tone === "warn" || boundary.tone === "info") {
+    const isWarn = boundary.tone === "warn";
+    return (
+      <li className="min-w-0 py-1.5">
+        <div
+          role="status"
+          data-notice-tone={boundary.tone}
+          className={`mx-auto flex w-fit max-w-[94%] items-start gap-2 rounded-xl border px-3 py-2 text-left text-xs leading-relaxed sm:max-w-[85%] sm:px-3.5 sm:text-[13px] ${
+            isWarn
+              ? "border-warning/35 bg-warning/10 text-fg"
+              : "border-border bg-surface/80 text-fg"
+          }`}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 20 20"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className={`mt-0.5 size-4 shrink-0 ${
+              isWarn ? "text-warning" : "text-muted"
+            }`}
+          >
+            {isWarn ? (
+              <>
+                <path d="M10 2.75 17.5 16a1 1 0 0 1-.87 1.5H3.37a1 1 0 0 1-.87-1.5L10 2.75Z" />
+                <path d="M10 8v3.75" />
+                <path d="M10 14.5h.01" />
+              </>
+            ) : (
+              <>
+                <circle cx="10" cy="10" r="7.25" />
+                <path d="M10 9v4" />
+                <path d="M10 6.5h.01" />
+              </>
+            )}
+          </svg>
+          <p className="min-w-0 flex-1 wrap-anywhere">
+            <span>{text}</span>
+            <span className="ml-1.5 whitespace-nowrap text-[11px] tabular-nums text-muted">
+              · {time}
+            </span>
+          </p>
+        </div>
+      </li>
+    );
+  }
   const rule =
     boundary.kind === "restart"
       ? "border-border"

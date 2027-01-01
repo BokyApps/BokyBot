@@ -332,6 +332,9 @@ export function createGatewayTurnRunner(deps: GatewayTurnRunnerDeps) {
       gatewayRuns.has(runId) ||
       (convId !== undefined && pendingConversationMeta.has(convId)),
 
+    hasActiveConversation: (convId: ConversationId): boolean =>
+      busyConversations.has(convId) || pendingConversationMeta.has(convId),
+
     async submit(
       row: GatewayRow,
       conversationId: ConversationId,

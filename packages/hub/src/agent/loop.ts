@@ -49,6 +49,7 @@ import {
   detectRunBloatSignals,
   effectivePrimaryBrain,
   IN_RUN_RECOVERY_DELAY_MS,
+  isQuotaError,
   sameBotBrain,
 } from "./error-recovery.ts";
 import { DEFAULT_MAX_HANDOFFS } from "./handoff.ts";
@@ -61,6 +62,7 @@ import {
   isRoutineOriginatedRun,
   recordRunTaintProvenance,
 } from "./provenance.ts";
+import { createQuotaNoticePoster } from "./quota-notice.ts";
 import { createRunAccess } from "./runs/access.ts";
 import { createChatCoordinator } from "./runs/chat.ts";
 import { executeApiConversation } from "./runs/converse.ts";
@@ -295,6 +297,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     maxHandoffs: limits.maxHandoffs,
   });
 
+  const quotaNotice =
+    options.quotaNotice ??
+    createQuotaNoticePoster({
+      storage,
+      stream,
+      logger,
+      now,
+    });
+
   function pickReadyBackupBrain(
     userId: UserId,
     bot: Bot,
@@ -383,6 +394,50 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         startHarness && startHeldUntil !== undefined
           ? pickReadyBackupBrain(userId, bot, startHarness)
           : null;
+      const startTaskId = fromTask?.taskId ?? preConvTask?.id;
+      if (startHarness && startHeldUntil !== undefined) {
+        if (preemptiveBackup) {
+          quotaNotice.post({
+            userId,
+            conversationId: run.conversationId,
+            bot,
+            kind: "failover",
+            primaryBrain: startHarness,
+            backupBrain: preemptiveBackup,
+            resetsAt: startHeldUntil,
+          });
+          if (startTaskId) {
+            options.onTaskQuotaNotice?.({
+              userId,
+              taskId: startTaskId,
+              bot,
+              kind: "failover",
+              primaryBrain: startHarness,
+              backupBrain: preemptiveBackup,
+              resetsAt: startHeldUntil,
+            });
+          }
+        } else {
+          quotaNotice.post({
+            userId,
+            conversationId: run.conversationId,
+            bot,
+            kind: "queued",
+            primaryBrain: startHarness,
+            resetsAt: startHeldUntil,
+          });
+          if (startTaskId) {
+            options.onTaskQuotaNotice?.({
+              userId,
+              taskId: startTaskId,
+              bot,
+              kind: "queued",
+              primaryBrain: startHarness,
+              resetsAt: startHeldUntil,
+            });
+          }
+        }
+      }
       const heldRun = preemptiveBackup
         ? run
         : await waitForRuntimeLimit({
@@ -1537,6 +1592,16 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         continue;
       }
 
+      const quotaHit =
+        classification.isQuota === true || isQuotaError(res.error);
+      const currentResetsAt =
+        currentBrain?.kind === "harness"
+          ? options.runtimes?.limits?.until(
+              currentBrain.runtimeId,
+              currentBrain.accountId,
+            )
+          : undefined;
+
       const canSwitchBackup =
         !usedBackup ||
         (Boolean(preemptiveBackup) &&
@@ -1551,6 +1616,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           triedBrains,
         );
         if (backup) {
+          const failedBrain = currentBrain;
           usedBackup = true;
           inRunBackupSwitched = true;
           resetSession = true;
@@ -1561,6 +1627,18 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             "warn",
             `Primary brain failed (${classification.reason}); switching to backup brain: ${brainDisplayLabel(backup)}.`,
           );
+          if (quotaHit) {
+            quotaNotice.post({
+              userId,
+              conversationId,
+              bot,
+              kind: "failover",
+              primaryBrain: failedBrain,
+              backupBrain: backup,
+              resetsAt: currentResetsAt,
+              errorMessage: res.error.message,
+            });
+          }
           continuationPrompt = buildRecoveryContinuationPrompt({
             errorReason: classification.reason,
             sessionReset: true,
@@ -1570,6 +1648,19 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           });
           continue;
         }
+      }
+
+      if (quotaHit) {
+        quotaNotice.post({
+          userId,
+          conversationId,
+          bot,
+          kind: "failed",
+          primaryBrain: currentBrain,
+          resetsAt: currentResetsAt,
+          errorMessage: res.error.message,
+          subject: "request",
+        });
       }
 
       return finish(userId, runId, "failed", res.error, accumulatedUsage);

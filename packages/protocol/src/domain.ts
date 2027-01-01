@@ -1090,6 +1090,8 @@ export type MessageRequester = z.infer<typeof MessageRequester>;
 export const MessageBoundary = z.object({
   kind: z.enum(["restart", "brain"]),
   label: z.string().min(1).max(200).optional(),
+  /** Optional emphasis for inline status notices (for example quota exhaustion or backup failover). */
+  tone: z.enum(["info", "warn"]).optional(),
 });
 export type MessageBoundary = z.infer<typeof MessageBoundary>;
 

@@ -250,6 +250,15 @@ long multi-step reliability, low token cost, and high prompt-cache hit rates:
   with a sanitized, fenced continuation summary. Failover never relaxes sandbox, devices,
   tools, approvals, sticky taint, or account ownership, and never escalates an API-only bot to
   a harness brain (see [[bokybot-tasks]]).
+- **In-chat quota & failover notices:** Whenever a brain hits its usage/quota limit — mid-turn
+  or while an active cooldown hold is already in effect — BokyBot posts a concise, persisted
+  status notice directly in the chat (and in both the task thread and parent chat for background
+  tasks, as well as owner-only direct messaging gateways) naming which brain ran out of quota,
+  when it resets if known, and either which Backup Brain took over or that no backup brain is
+  available (queued for reset or stopped). Notices are deduplicated per conversation and
+  cooldown window so follow-up messages during the same hold stay quiet, while re-notifying if
+  a different backup brain takes over or a new cooldown begins. Private account and provider
+  labels are scoped strictly to their owner and never leaked on shared bots or group gateways.
 
 ## Upstream model transparency and silent-swap detection
 

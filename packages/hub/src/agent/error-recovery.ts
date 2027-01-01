@@ -54,6 +54,8 @@ export interface RunErrorClassification {
   shouldResetSession: boolean;
   /** True when primary retries should be skipped in favor of immediate Backup Brain failover. */
   immediateBackupFailover: boolean;
+  /** True when the failure was caused by quota, usage limit, billing, or rate limiting. */
+  isQuota?: boolean;
 }
 
 export interface RunErrorClassificationInput {
@@ -242,6 +244,18 @@ export function detectRunBloatSignals(
 /**
  * Classifies a run failure into one of four mutually exclusive recovery categories.
  */
+export function isQuotaError(error: ErrorInfo | undefined): boolean {
+  if (!error) return false;
+  const code = (error.code ?? "").trim().toLowerCase();
+  const message = (error.message ?? "").trim();
+  return (
+    code === "rate_limited" ||
+    code === "quota_exceeded" ||
+    code === "billing_error" ||
+    BIG_ERROR_QUOTA_RE.test(message)
+  );
+}
+
 export function classifyRunError(
   input: RunErrorClassificationInput,
 ): RunErrorClassification {
@@ -280,22 +294,24 @@ export function classifyRunError(
     BIG_ERROR_AUTH_RE.test(message) ||
     isPermanentUnavailable
   ) {
-    const reason =
+    const quota =
       BIG_ERROR_QUOTA_RE.test(message) ||
       code === "rate_limited" ||
       code === "quota_exceeded" ||
-      code === "billing_error"
-        ? "primary brain hit quota or rate limit"
-        : BIG_ERROR_AUTH_RE.test(message) ||
-            code === "bad_key" ||
-            code === "auth_error"
-          ? "primary brain authentication failed"
-          : "primary brain is unavailable";
+      code === "billing_error";
+    const reason = quota
+      ? "primary brain hit quota or rate limit"
+      : BIG_ERROR_AUTH_RE.test(message) ||
+          code === "bad_key" ||
+          code === "auth_error"
+        ? "primary brain authentication failed"
+        : "primary brain is unavailable";
     return {
       category: "big_error",
       reason,
       shouldResetSession: true,
       immediateBackupFailover: true,
+      ...(quota ? { isQuota: true } : {}),
     };
   }
 

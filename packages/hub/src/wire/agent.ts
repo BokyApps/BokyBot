@@ -37,6 +37,7 @@ import {
   SUBAGENT_TOOL,
   subagentDef,
 } from "../agent/index.ts";
+import { createQuotaNoticePoster } from "../agent/quota-notice.ts";
 import { cleanUntrusted } from "../agent/untrusted.ts";
 import { resolveEffectiveApprovalMode } from "../approvals/effective-mode.ts";
 import type { Approvals } from "../approvals/service.ts";
@@ -347,6 +348,29 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       brain,
     );
   const limits = runtimeLimits({ now });
+  const resolveProviderDisplayName = (
+    userId: UserId,
+    providerId: import("@bokybot/protocol").ProviderId,
+  ) =>
+    (
+      storage.providers.get(userId, providerId) ??
+      brainAccess(storage, userId, providerId)?.provider
+    )?.name;
+  const quotaNotice = createQuotaNoticePoster({
+    storage,
+    stream,
+    resolvers: {
+      resolveAccountLabel: (userId, runtimeId, accountId) => {
+        const label = storage.runtimeAccounts
+          .getForUser(runtimeId, accountId, userId, isOwner(userId))
+          ?.label?.trim();
+        return label ? label : undefined;
+      },
+      resolveProviderName: resolveProviderDisplayName,
+    },
+    logger,
+    now,
+  });
   const resolveBackupBrain = (
     userId: UserId,
     bot: Bot,
@@ -456,14 +480,13 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     browserHelp,
     isOwner,
     resolveBackupBrain,
+    quotaNotice,
+    runtimeLimitUntil: (runtimeId, accountId) =>
+      limits.until(runtimeId, accountId),
     listBrains: async (userId) =>
       (await deps.runtimes.brains.list(userId)).brains,
     validateBrainOverride: validateTaskBrainOverride,
-    resolveProviderName: (userId, providerId) =>
-      (
-        storage.providers.get(userId, providerId) ??
-        brainAccess(storage, userId, providerId)?.provider
-      )?.name,
+    resolveProviderName: resolveProviderDisplayName,
     runtimeEnabled: (runtimeId) => storage.runtimeSettings.enabled(runtimeId),
     resolvePresetBrain,
     resolveWatchDevice,
@@ -1012,6 +1035,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     },
     taskForConversation: (userId, conversationId) =>
       projects.getByConversation(userId, conversationId),
+    quotaNotice,
+    onTaskQuotaNotice: (input) => projects.notifyTaskQuota(input),
     validateTaskBrainOverride,
     taskBrainsPrompt: (userId, bot) =>
       formatTaskBrainsPromptSummary(

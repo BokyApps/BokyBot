@@ -987,6 +987,87 @@ describe("Interactive AgentLoop in-run failover preserves taint and security pol
           ? call2.origin.task.brainOverride
           : undefined,
       ).toEqual(workClaude);
+
+      // Quota failover notice was posted cleanly in both task thread and parent chat.
+      const taskNotices = s.storage.messages
+        .listByConversation(s.owner.user.id, task.conversationId)
+        .filter((m) => m.boundary?.tone === "warn");
+      expect(taskNotices).toHaveLength(1);
+      expect(taskNotices[0]?.boundary?.label).toContain(
+        "hit its usage limit (resets 4:30pm UTC). Switched to backup brain:",
+      );
+
+      const parentNotices = s.storage.messages
+        .listByConversation(s.owner.user.id, s.owner.conversation.id)
+        .filter((m) => m.boundary?.tone === "warn");
+      expect(parentNotices).toHaveLength(1);
+      expect(parentNotices[0]?.boundary?.label).toContain(
+        "Scorsese render job:",
+      );
+      expect(parentNotices[0]?.boundary?.label).toContain(
+        "Switched to backup brain:",
+      );
+    } finally {
+      s.service.stop();
+    }
+  });
+
+  test("background task quota failure with no backup posts task-thread notice and clean parent report without raw stderr", async () => {
+    const personalClaude: BotBrain = {
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+      model: "opus",
+      reasoning: "high",
+    };
+    const s = setupTaskService({});
+    s.storage.bots.update(s.owner.user.id, s.owner.bot.id, {
+      brain: personalClaude,
+      backupBrain: null,
+    });
+    try {
+      const task = await s.service.createTask(
+        s.owner.user.id,
+        { kind: "user" },
+        {
+          title: "Scorsese render job",
+          prompt: "Render the updated devlog cut",
+          botId: s.owner.bot.id,
+          sourceConversationId: s.owner.conversation.id,
+        },
+      );
+      const firstRunId = must(task.lastRunId, "firstRunId");
+
+      s.finishRun(firstRunId, "failed", {
+        error: {
+          code: "rate_limited",
+          message:
+            "claude-code failed: You've hit your 5-hour limit · resets 4:30pm (UTC) · out of usage credits",
+        },
+      });
+
+      const taskNotices = s.storage.messages
+        .listByConversation(s.owner.user.id, task.conversationId)
+        .filter((m) => m.boundary?.tone === "warn");
+      expect(taskNotices).toHaveLength(1);
+      expect(taskNotices[0]?.boundary?.label).toBe(
+        "Claude Code (opus) hit its usage limit (resets 4:30pm UTC). No backup brain is available, so this task could not continue.",
+      );
+
+      // Parent chat receives a single clean Task failed report (no duplicate warning banner, no raw stderr).
+      const parentMessages = s.storage.messages.listByConversation(
+        s.owner.user.id,
+        s.owner.conversation.id,
+      );
+      expect(
+        parentMessages.filter((m) => m.boundary?.tone === "warn"),
+      ).toHaveLength(0);
+      const report = parentMessages.find((m) => m.role === "assistant");
+      expect(report?.text).toContain("Task failed");
+      expect(report?.text).toContain(
+        "No backup brain is available, so this task could not continue.",
+      );
+      expect(report?.text).not.toContain("claude-code failed:");
     } finally {
       s.service.stop();
     }

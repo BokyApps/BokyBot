@@ -125,6 +125,7 @@ function harness(
       typeof createAgentLoop
     >[0]["resolveBackupBrain"];
     inRunRecoveryDelayMs?: number;
+    now?: () => number;
   } = {},
 ) {
   const storage = memoryStorage();
@@ -231,6 +232,7 @@ function harness(
         }) ?? (() => ({ cwd: "/srv/bots/alice", roots: ["/srv/bots/alice"] })),
     },
     logger: opts.logger ?? silentLogger,
+    ...(opts.now ? { now: opts.now } : {}),
   });
   const newConversation = (): ConversationId =>
     storage.conversations.create(alice.user.id, {
@@ -1981,6 +1983,173 @@ describe("Claude Code usage-limit failover to backup account", () => {
       "default",
       "a-work",
     ]);
+  });
+
+  test("posts in-chat notice on mid-turn quota failover and deduplicates consecutive follow-ups in the same cooldown", async () => {
+    let clock = Date.UTC(2027, 0, 1, 15, 0, 0);
+    const reset1 = Date.UTC(2027, 0, 1, 16, 30, 0);
+    const reset2 = Date.UTC(2027, 0, 1, 21, 0, 0);
+    const limits = runtimeLimits({ now: () => clock });
+    const claude = fakeRuntime(
+      [
+        [
+          {
+            type: "rate_limit",
+            window: "five_hour",
+            status: "rejected",
+            resetsAt: reset1,
+          },
+          {
+            type: "error",
+            message:
+              "You've hit your 5-hour limit · resets 4:30pm (UTC) · out of usage credits",
+          },
+        ],
+        [
+          { type: "text", text: "First reply from Work Claude." },
+          { type: "done" },
+        ],
+        [
+          { type: "text", text: "Second reply from Work Claude." },
+          { type: "done" },
+        ],
+        [
+          { type: "text", text: "Third reply after new cooldown." },
+          { type: "done" },
+        ],
+      ],
+      "claude-code",
+    );
+    const h = harness([], {
+      adapters: [claude.adapter],
+      limits,
+      now: () => clock,
+      inRunRecoveryDelayMs: 0,
+      resolveBackupBrain: (userId, bot, currentBrain, triedBrains) =>
+        resolveBackupBrainCandidate(
+          {
+            isOwner: (u) => u === h.owner,
+            hasRuntime: () => true,
+            isRateLimited: (runtimeId, accountId) =>
+              limits.until(runtimeId, accountId) !== undefined,
+          },
+          userId,
+          bot,
+          currentBrain,
+          triedBrains,
+        ),
+    });
+    h.storage.runtimeAccounts.ensureDefault("claude-code", clock);
+    h.storage.runtimeAccounts.rename("claude-code", "default", "Personal");
+    h.storage.runtimeAccounts.add("claude-code", "a-work", clock, h.owner);
+    h.storage.runtimeAccounts.rename("claude-code", "a-work", "Claude Work");
+    h.storage.bots.update(h.owner, h.alice.bot.id, {
+      brain: personalClaude,
+      backupBrain: workClaude,
+    });
+
+    const quotaNotices = () =>
+      h.storage.messages
+        .listByConversation(h.owner, h.alice.conversation.id)
+        .filter((m) => m.boundary?.tone === "warn");
+
+    // 1. Mid-turn quota hit -> failover notice posted in chat before Work Claude reply.
+    const first = await h.ask("first turn");
+    expect(first.run.status).toBe("succeeded");
+    expect(quotaNotices()).toHaveLength(1);
+    expect(quotaNotices()[0]?.boundary?.label).toBe(
+      "Claude Code – Personal hit its usage limit (resets 4:30pm UTC). Switched to backup brain: Claude Code – Claude Work.",
+    );
+
+    // 2. Follow-up message while still in the same cooldown -> preemptive failover, NO duplicate notice.
+    clock += 120_000;
+    const second = await h.ask("follow-up during cooldown");
+    expect(second.run.status).toBe("succeeded");
+    expect(quotaNotices()).toHaveLength(1);
+
+    // 3. New cooldown starts after the first expires -> re-notifies cleanly.
+    clock = reset1 + 60_000;
+    limits.hit("claude-code", reset2, "default");
+    const third = await h.ask("turn in new cooldown");
+    expect(third.run.status).toBe("succeeded");
+    expect(quotaNotices()).toHaveLength(2);
+    expect(quotaNotices()[1]?.boundary?.label).toBe(
+      "Claude Code – Personal hit its usage limit (resets 9pm UTC). Switched to backup brain: Claude Code – Claude Work.",
+    );
+  });
+
+  test("posts clear in-chat notices when quota is hit with no backup brain available (failed and queued)", async () => {
+    const clock = Date.UTC(2027, 0, 1, 15, 0, 0);
+    const resetAt = Date.UTC(2027, 0, 1, 16, 30, 0);
+    const limits = runtimeLimits({ now: () => clock });
+    const claude = fakeRuntime(
+      [
+        [
+          {
+            type: "rate_limit",
+            window: "five_hour",
+            status: "rejected",
+            resetsAt: resetAt,
+          },
+          {
+            type: "error",
+            message:
+              "You've hit your 5-hour limit · resets 4:30pm (UTC) · out of usage credits",
+          },
+        ],
+      ],
+      "claude-code",
+    );
+    const h = harness([], {
+      adapters: [claude.adapter],
+      limits,
+      now: () => clock,
+      inRunRecoveryDelayMs: 0,
+      resolveBackupBrain: () => null,
+    });
+    h.storage.runtimeAccounts.ensureDefault("claude-code", clock);
+    h.storage.runtimeAccounts.rename("claude-code", "default", "Personal");
+    h.storage.bots.update(h.owner, h.alice.bot.id, {
+      brain: personalClaude,
+      backupBrain: null,
+    });
+
+    const quotaNotices = () =>
+      h.storage.messages
+        .listByConversation(h.owner, h.alice.conversation.id)
+        .filter((m) => m.boundary?.tone === "warn");
+
+    // 1. Mid-turn failure with no backup -> posts "could not continue" notice.
+    const failedTurn = await h.ask("hit quota with no backup");
+    expect(failedTurn.run.status).toBe("failed");
+    expect(quotaNotices()).toHaveLength(1);
+    expect(quotaNotices()[0]?.boundary?.label).toBe(
+      "Claude Code – Personal hit its usage limit (resets 4:30pm UTC). No backup brain is available, so this request could not continue.",
+    );
+
+    // 2. Subsequent message while already on cooldown with no backup -> queued notice posted immediately.
+    const queuedSend = await h.agent.send(h.owner, {
+      conversationId: h.alice.conversation.id,
+      text: "try while cooled down",
+    });
+    for (
+      let n = 0;
+      n < 50 && !h.storage.runs.get(h.owner, queuedSend.runId)?.waiting;
+      n++
+    ) {
+      await Bun.sleep(2);
+    }
+    expect(h.storage.runs.get(h.owner, queuedSend.runId)?.waiting).toEqual({
+      runtimeId: "claude-code",
+      until: resetAt,
+    });
+    expect(quotaNotices()).toHaveLength(2);
+    expect(quotaNotices()[1]?.boundary?.label).toBe(
+      "Claude Code – Personal hit its usage limit (resets 4:30pm UTC). No backup brain is available — queued to retry at reset.",
+    );
+
+    h.agent.cancel(h.owner, queuedSend.runId);
+    expect((await queuedSend.done).status).toBe("cancelled");
   });
 });
 
