@@ -546,11 +546,6 @@ export function createBrains(options: BrainHandlerOptions): {
         "brain.backup.set": async (conn, { brain: sent }) => {
           const userId = conn.identity.userId;
           owner(userId);
-          if (sent && sent.kind !== "api" && sent.runtimeId === "antigravity")
-            throw new RpcError(
-              ErrorCode.InvalidParams,
-              "backup brain: Antigravity can't be a backup brain; it runs only as a primary brain",
-            );
           const brain = sent === null ? null : await validBrain(userId, sent);
           if (
             brain?.kind === "api" &&

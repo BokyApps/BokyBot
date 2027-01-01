@@ -670,7 +670,6 @@ export function BrainsPanel({
                       value={backupDraft}
                       label="Default backup brain"
                       nullLabel="None"
-                      excludeRuntimes={["antigravity"]}
                       explicitReasoning
                       initialProviders={data.providers}
                       disabled={backupSaving || brains.busy}

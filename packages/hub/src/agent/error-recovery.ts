@@ -6,7 +6,6 @@
  * - Fail closed: unknown errors and explicit stops/denials are never retried.
  * - Switching to a Backup Brain only changes brain/model fields; sandbox,
  *   devices, tools, approvals, and sticky taint are never relaxed.
- * - Antigravity is never used as a Backup Brain (ToS parity).
  * - Continuation handoffs sanitize and fence step summaries as data.
  */
 
@@ -469,8 +468,8 @@ export interface BackupBrainResolverDeps {
  * 1. Per-bot `bot.backupBrain`
  * 2. Hub-wide default `backup_brain` singleton
  *
- * Never returns Antigravity, never returns the same brain that just failed,
- * and never leaves the harness accounts the user owns.
+ * Never returns an already-tried `(brain, model)` pair, never escalates an
+ * API-only bot into a harness brain, and never leaves the harness accounts the user owns.
  */
 export function resolveBackupBrainCandidate(
   deps: BackupBrainResolverDeps,
@@ -520,8 +519,6 @@ export function resolveBackupBrainCandidate(
     if (visited.some((seen) => sameBotBrain(norm, seen))) continue;
 
     if (norm.kind === "harness") {
-      // ToS parity: Antigravity is primary-only and never a backup brain.
-      if (norm.runtimeId === "antigravity") continue;
       // Security invariant (H2): never escalate an API-only bot into a harness brain with native tools.
       const primaryKind = botPrimary
         ? normalizeBrain(botPrimary).kind

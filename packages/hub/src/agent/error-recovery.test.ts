@@ -370,7 +370,7 @@ describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
     model: "gemini-4-neon",
   };
 
-  test("prefers per-bot backupBrain, falls back to Hub default, rejects Antigravity & same brain", () => {
+  test("prefers per-bot backupBrain, falls back to Hub default, supports Antigravity & same-brain different-model, rejects exact same brain+model", () => {
     const bot = makeBot({ backupBrain: claudeBackup });
     expect(
       resolveBackupBrainCandidate(
@@ -402,18 +402,69 @@ describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
       ),
     ).toEqual(apiBackup);
 
-    // Refuses Antigravity even if somehow stored in backup slot.
-    const badBackup = makeBot({ backupBrain: antigravityBrain });
+    // Allows Antigravity as per-bot or Hub default backup brain on an owned harness-primary bot.
+    const claudeWithAgyBackup = makeBot({
+      brain: claudeBackup,
+      backupBrain: antigravityBrain,
+    });
     expect(
       resolveBackupBrainCandidate(
         {
-          defaultBackupBrain: () => antigravityBrain,
+          defaultBackupBrain: () => apiBackup,
+          isOwner: () => true,
+          hasRuntime: () => true,
+          canUseApiBrain: () => true,
+        },
+        OWNER,
+        claudeWithAgyBackup,
+        claudeBackup,
+      ),
+    ).toEqual(antigravityBrain);
+
+    // Allows failing over to a DIFFERENT model on the same Antigravity brain (separate quota).
+    const antigravityAltModel: BotBrain = {
+      kind: "harness",
+      runtimeId: "antigravity",
+      accountId: "default",
+      model: "claude-opus-5-5",
+      reasoning: "high",
+    };
+    const agySameBrainDifferentModel = makeBot({
+      brain: { ...antigravityBrain, reasoning: "high" },
+      backupBrain: antigravityAltModel,
+    });
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => apiBackup,
+          isOwner: () => true,
+          hasRuntime: () => true,
+          canUseApiBrain: () => true,
+        },
+        OWNER,
+        agySameBrainDifferentModel,
+        { ...antigravityBrain, reasoning: "high" },
+      ),
+    ).toEqual(antigravityAltModel);
+
+    // Rejects failing over to the exact same (brain, model) even if reasoning differs.
+    const agySameModelDiffReasoning: BotBrain = {
+      ...antigravityBrain,
+      reasoning: "low",
+    };
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => agySameModelDiffReasoning,
           isOwner: () => true,
           hasRuntime: () => true,
         },
         OWNER,
-        badBackup,
-        claudeBackup,
+        makeBot({
+          brain: { ...antigravityBrain, reasoning: "high" },
+          backupBrain: agySameModelDiffReasoning,
+        }),
+        { ...antigravityBrain, reasoning: "high" },
       ),
     ).toBeNull();
 
@@ -432,11 +483,14 @@ describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
     ).toBeNull();
 
     // A member uses a harness backup only on an account of their own; someone else's falls
-    // through to a usable API backup.
-    const memberBot = makeBot({ userId: MEMBER, backupBrain: claudeBackup });
+    // through to a usable API backup (applies to Antigravity too).
+    const memberBot = makeBot({
+      userId: MEMBER,
+      backupBrain: antigravityBrain,
+    });
     for (const [accountOwner, expected] of [
       [OWNER, apiBackup],
-      [MEMBER, claudeBackup],
+      [MEMBER, antigravityBrain],
     ] as const) {
       expect(
         resolveBackupBrainCandidate(
@@ -449,15 +503,16 @@ describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
           },
           MEMBER,
           memberBot,
-          antigravityBrain,
+          claudeBackup,
         ),
       ).toEqual(expected);
     }
 
-    // Security invariant (H2): an API-primary bot NEVER escalates to a harness backup brain.
+    // Security invariant (H2): an API-primary bot NEVER escalates to a harness backup brain
+    // (including Antigravity).
     const apiPrimaryBot = makeBot({
       brain: apiBackup,
-      backupBrain: claudeBackup,
+      backupBrain: antigravityBrain,
     });
     expect(
       resolveBackupBrainCandidate(

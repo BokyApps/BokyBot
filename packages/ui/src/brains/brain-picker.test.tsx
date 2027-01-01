@@ -544,13 +544,17 @@ describe("OB-58: a brain list that hasn't arrived is loading, not missing", () =
   });
 });
 
-describe("OB-99: the backup picker never offers Antigravity", () => {
+describe("Backup brain picker and Antigravity selection", () => {
   const agy: BrainView = {
     id: "harness:antigravity:default",
     ref: { kind: "harness", runtimeId: "antigravity", accountId: "default" },
     label: "Antigravity",
+    account: "Personal",
     ready: true,
-    models: [{ id: "gemini-3-pro", reasoning: ["low", "high"] }],
+    models: [
+      { id: "gemini-4-neon", reasoning: ["low", "high"] },
+      { id: "claude-opus-5-5", reasoning: ["low", "high"] },
+    ],
   };
   const list = { brains: [...brains.brains, agy] };
   const client = {
@@ -579,11 +583,11 @@ describe("OB-99: the backup picker never offers Antigravity", () => {
     return values;
   };
 
-  test("the main picker lists Antigravity, and a picker told to leave it out doesn't, keeping every other brain", () => {
+  test("lists Antigravity by default, and excludeRuntimes still filters when explicitly passed", () => {
     expect(offered()).toContain("harness:antigravity:default");
-    const backup = offered(["antigravity"]);
-    expect(backup).not.toContain("harness:antigravity:default");
-    expect(backup).toEqual([
+    const filtered = offered(["antigravity"]);
+    expect(filtered).not.toContain("harness:antigravity:default");
+    expect(filtered).toEqual([
       "",
       "harness:claude-code:default",
       "harness:codex:default",
@@ -591,7 +595,7 @@ describe("OB-99: the backup picker never offers Antigravity", () => {
     ]);
   });
 
-  test("Edit bot's Backup brain select leaves Antigravity out while its Brain select offers it", async () => {
+  test("Edit bot's Backup brain select offers Antigravity alongside Brain", async () => {
     const saved = brains.brains.splice(0, brains.brains.length, ...list.brains);
     try {
       const h = hub(bot());
@@ -601,7 +605,7 @@ describe("OB-99: the backup picker never offers Antigravity", () => {
           ...(q.getByRole("combobox", { name }) as HTMLSelectElement).options,
         ].map((o) => o.value);
       expect(opts("Brain")).toContain("harness:antigravity:default");
-      expect(opts("Backup brain")).not.toContain("harness:antigravity:default");
+      expect(opts("Backup brain")).toContain("harness:antigravity:default");
     } finally {
       brains.brains.splice(0, brains.brains.length, ...saved);
     }

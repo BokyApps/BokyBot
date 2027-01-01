@@ -6,9 +6,9 @@
  * polled Google itself (docs/design/antigravity-brain.md). So, each enforced here:
  * the Hub never reads the token or calls Google; each user signs in to accounts of their
  * own, through a validated Google link; an account serves only its owner's bots running the
- * official `agy` loop (chats, routines, delegations, Project Mode) — never a served
- * (OpenAI-compatible) proxy request, another user's bot, the Approval brain, or a backup
- * brain; and symlinked token or conversation files are never followed.
+ * official `agy` loop (chats, routines, delegations, backup failover on owned bots, Project
+ * Mode) — never a served (OpenAI-compatible) proxy request, another user's bot, or the
+ * Approval brain; and symlinked token or conversation files are never followed.
  */
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -530,21 +530,74 @@ describe("settings: own accounts on own bots, never approvals or a backup", () =
     });
   });
 
-  test("Antigravity can't be a backup brain", async () => {
+  test("Antigravity works as a backup brain for its owner, blocks exact same brain+model, isolates other users, and enforces ToS warning on shared bots", async () => {
     const h = setup();
-    const refused = await h.failure(() =>
-      h.call("bot.update", { botId: h.owner.bot.id, backupBrain: AGY }),
+    const agyNeon = {
+      ...AGY,
+      model: "gemini-4-neon",
+      reasoning: "high" as const,
+    };
+    const agyOpus = {
+      ...AGY,
+      model: "claude-opus-5-5",
+      reasoning: "high" as const,
+    };
+
+    // Owner can set Antigravity as backup brain on a non-Antigravity bot.
+    const updated = await h.call("bot.update", {
+      botId: h.owner.bot.id,
+      backupBrain: agyNeon,
+    });
+    if (!("bot" in updated)) throw new Error("expected a bot");
+    expect(updated.bot.backupBrain).toMatchObject(agyNeon);
+
+    // Owner can set a different Antigravity model as backup when primary is Antigravity.
+    const created = await h.call("bot.create", {
+      name: "AgyTwoModels",
+      brain: agyNeon,
+      backupBrain: agyOpus,
+    });
+    if (!("bot" in created)) throw new Error("expected a bot");
+    expect(created.bot.backupBrain).toMatchObject(agyOpus);
+
+    // Exact same (brain, model) as primary is rejected (even if reasoning differs).
+    const sameModelErr = await h.failure(() =>
+      h.call("bot.update", {
+        botId: created.bot.id,
+        backupBrain: { ...agyNeon, reasoning: "low" },
+      }),
     );
-    expect(refused.code).toBe(ErrorCode.InvalidParams);
-    expect(refused.message).toContain("backup");
-    const created = await h.failure(() =>
-      h.call("bot.create", { name: "B", backupBrain: AGY }),
+    expect(sameModelErr.code).toBe(ErrorCode.InvalidParams);
+
+    // Another user cannot pick the owner's Antigravity account as a backup brain.
+    const memberErr = await h.failure(() =>
+      h.call(
+        "bot.create",
+        { name: "StolenBackup", backupBrain: agyNeon },
+        h.member.user.id,
+      ),
     );
-    expect(created.code).toBe(ErrorCode.InvalidParams);
-    const bot = h.storage.bots
-      .list(h.owner.user.id)
-      .find((b) => b.id === h.owner.bot.id);
-    expect(JSON.stringify(bot)).not.toContain("antigravity");
+    expect(memberErr.code).toBe(ErrorCode.InvalidParams);
+
+    // Setting Antigravity as backup brain on a shared bot requires explicit ToS confirmation.
+    const sharedBlocked = await h.failure(() =>
+      h.call("bot.create", {
+        name: "SharedBackupAgy",
+        visibility: "shared",
+        sharedWith: [h.member.user.id],
+        backupBrain: agyNeon,
+      }),
+    );
+    expect(sharedBlocked.code).toBe(ErrorCode.Conflict);
+    const sharedConfirmed = await h.call("bot.create", {
+      name: "SharedBackupAgy",
+      visibility: "shared",
+      sharedWith: [h.member.user.id],
+      backupBrain: agyNeon,
+      acknowledgeTosBanRisk: true,
+    });
+    if (!("bot" in sharedConfirmed)) throw new Error("expected a bot");
+    expect(sharedConfirmed.bot.backupBrain).toMatchObject(agyNeon);
   });
 
   test("Antigravity can't be the Approval brain, even signed in and ready", async () => {

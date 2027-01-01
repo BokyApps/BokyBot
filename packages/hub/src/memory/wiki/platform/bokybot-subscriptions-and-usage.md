@@ -35,9 +35,10 @@ self-hosted endpoint) instead.
 
 **Antigravity** (Google Gemini on your personal Antigravity subscription) is restricted to
 the owner's single account running through the unmodified official `agy` client (chats,
-routines, delegations, and project work) — never served over the OpenAI-compatible model proxy,
-and never as the Approval brain or a backup brain. Sharing an Antigravity bot is allowed only
-after confirming the explicit ToS account-ban warning. See [[bokybot-bots-and-brains]].
+routines, delegations, Backup Brain failover on owned bots, and project work) — never served
+over the OpenAI-compatible model proxy, and never as the Approval brain. Sharing a bot that
+uses Antigravity (as primary or backup brain) is allowed only after confirming the explicit
+ToS account-ban warning. See [[bokybot-bots-and-brains]].
 
 ## Straight harness, no account pool
 

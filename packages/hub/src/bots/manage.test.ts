@@ -199,6 +199,59 @@ describe("H-20 bot.create", () => {
     );
   });
 
+  test("Antigravity can be a backup brain (on another brain or a different model on Antigravity), while exact same brain+model is refused even if reasoning differs", async () => {
+    const h = setup();
+    h.storage.runtimeSettings.setEnabled("antigravity", true);
+    h.storage.runtimeAccounts.add("antigravity", "default", 1, h.alice.user.id);
+    const agyNeonHigh = {
+      kind: "harness" as const,
+      runtimeId: "antigravity" as const,
+      accountId: "default",
+      model: "gemini-4-neon",
+      reasoning: "high" as const,
+    };
+    const agyNeonLow = {
+      ...agyNeonHigh,
+      reasoning: "low" as const,
+    };
+    const agyOpus = {
+      kind: "harness" as const,
+      runtimeId: "antigravity" as const,
+      accountId: "default",
+      model: "claude-opus-5-5",
+      reasoning: "high" as const,
+    };
+
+    // 1. Non-Antigravity primary with Antigravity backup succeeds.
+    const { bot: apiBot } = await h.a("bot.create", {
+      name: "BackupAgy",
+      backupBrain: agyNeonHigh,
+    });
+    expect(apiBot.backupBrain).toEqual(agyNeonHigh);
+
+    // 2. Antigravity primary with a different Antigravity model as backup succeeds.
+    const { bot: sameBrainDiffModel } = await h.a("bot.create", {
+      name: "SameBrainDiffModel",
+      brain: agyNeonHigh,
+      backupBrain: agyOpus,
+    });
+    expect(sameBrainDiffModel.brain).toEqual(agyNeonHigh);
+    expect(sameBrainDiffModel.backupBrain).toEqual(agyOpus);
+
+    // 3. Exact same (brain, model) with different reasoning is refused.
+    expect(
+      await code(
+        h.a("bot.update", {
+          botId: sameBrainDiffModel.id,
+          backupBrain: agyNeonLow,
+        }),
+      ),
+    ).toBe(ErrorCode.InvalidParams);
+    expect(
+      h.storage.bots.get(h.alice.user.id, sameBrainDiffModel.id)?.backupBrain,
+    ).toEqual(agyOpus);
+  });
+
   test("OB-41 tool.catalog returns every tool a bot may enable, sorted, with its summary", async () => {
     const h = setup();
     const { tools } = await h.a("tool.catalog", {});

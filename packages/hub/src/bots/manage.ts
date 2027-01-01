@@ -226,12 +226,12 @@ function effectiveMainBrain(b: {
   };
 }
 
-function sameBrain(a: BotBrain, b: BotBrain): boolean {
+function sameBrainModel(a: BotBrain, b: BotBrain): boolean {
   const key = (brain: BotBrain): string => {
     const n = normalizeBrain(brain);
     return n.kind === "api"
-      ? `api\0${n.providerId ?? ""}\0${n.model ?? ""}\0${n.reasoning ?? ""}`
-      : `harness\0${n.runtimeId}\0${n.accountId}\0${n.model ?? ""}\0${n.reasoning ?? ""}`;
+      ? `api\0${n.providerId ?? ""}\0${n.model ?? ""}`
+      : `harness\0${n.runtimeId}\0${n.accountId}\0${n.model ?? ""}`;
   };
   return key(a) === key(b);
 }
@@ -653,11 +653,6 @@ export function createBotManager(options: BotManagerOptions): {
         model: brain.model,
       });
       return { brain };
-    }
-    if (brain.kind === "harness" && brain.runtimeId === "antigravity") {
-      throw invalid(
-        "backupBrain: Antigravity can't be a backup brain; it runs only as a primary brain",
-      );
     }
     const c = await brainChoice(userId, brain);
     return { brain: c.brain, ...(c.enable ? { enable: c.enable } : {}) };
@@ -1102,8 +1097,14 @@ export function createBotManager(options: BotManagerOptions): {
         : presetId
           ? undefined
           : inherited;
-      if (backup?.brain && mainBrain && sameBrain(backup.brain, mainBrain)) {
-        throw invalid("backupBrain: same as the main brain");
+      if (
+        backup?.brain &&
+        mainBrain &&
+        sameBrainModel(backup.brain, mainBrain)
+      ) {
+        throw invalid(
+          "backupBrain: same brain and model as the main brain; pick a different model or another brain",
+        );
       }
       if (storage.bots.list(userId).length >= MAX_BOTS) {
         throw new RpcError(ErrorCode.Conflict, `at most ${MAX_BOTS} bots`);
@@ -1196,8 +1197,10 @@ export function createBotManager(options: BotManagerOptions): {
       const nextMain = choice?.brain ?? current.brain;
       const nextBackup =
         backup !== undefined ? backup?.brain : current.backupBrain;
-      if (nextMain && nextBackup && sameBrain(nextMain, nextBackup)) {
-        throw invalid("backupBrain: same as the main brain");
+      if (nextMain && nextBackup && sameBrainModel(nextMain, nextBackup)) {
+        throw invalid(
+          "backupBrain: same brain and model as the main brain; pick a different model or another brain",
+        );
       }
       const patch: Record<string, unknown> = { ...given };
       if (choice) {
@@ -1536,8 +1539,10 @@ export function createBotManager(options: BotManagerOptions): {
               p.reasoningEffort ??
               undefined) as ReasoningEffort | undefined,
           });
-          if (backup?.brain && sameBrain(backup.brain, main)) {
-            throw invalid("backupBrain: same as the main brain");
+          if (backup?.brain && sameBrainModel(backup.brain, main)) {
+            throw invalid(
+              "backupBrain: same brain and model as the main brain; pick a different model or another brain",
+            );
           }
           check(userId, withBackup);
           const createdGrants = [...new Set(p.sharedWith ?? [])];
@@ -1719,8 +1724,10 @@ export function createBotManager(options: BotManagerOptions): {
               });
           const backupAfter =
             backup !== undefined ? backup?.brain : current.backupBrain;
-          if (backupAfter && sameBrain(backupAfter, main)) {
-            throw invalid("backupBrain: same as the main brain");
+          if (backupAfter && sameBrainModel(backupAfter, main)) {
+            throw invalid(
+              "backupBrain: same brain and model as the main brain; pick a different model or another brain",
+            );
           }
           check(userId, withBackup, choice ? withoutModel(current) : current);
           const nextSharedWith =
